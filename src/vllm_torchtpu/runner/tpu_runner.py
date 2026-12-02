@@ -9786,7 +9786,9 @@ class TPUModelRunner(GPUModelRunner):
         # would.
         key = (
             padded_num_reqs,
-            logits.dtype,
+            # The dtype of the uploaded temperatures, which `temp_dtype` may
+            # set apart from the logits dtype.
+            temps_cpu.dtype,
             str(logits.device),
             _host_bytes(temps_cpu),
             _host_bytes(top_k_cpu),

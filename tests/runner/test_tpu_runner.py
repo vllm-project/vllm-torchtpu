@@ -3593,6 +3593,41 @@ def test_sampling_param_reuse_keeps_float32_temperatures_apart(h2d_uploads):
     assert len(runner._sampling_param_uploads) == 2
 
 
+def test_sampling_param_reuse_keys_on_the_uploaded_temperature_dtype(h2d_uploads):
+    """The key holds the dtype of the temperatures it uploads, not the logits
+    dtype. Float32 rows built next to bfloat16 hidden states and next to
+    float32 logits are one upload, and all-greedy rows, whose temperatures are
+    zero bytes in either 16-bit type, stay apart when `temp_dtype` asks for
+    float16 next to bfloat16 logits."""
+    runner = _sampling_param_runner()
+    runner.input_batch.temperature_cpu_tensor[:4] = torch.tensor([0.5, 1.0, 0.25, 0.7])
+    hidden = torch.zeros(16, 8, dtype=torch.bfloat16)
+    logits = torch.zeros(16, 8, dtype=torch.float32)
+    uploads = []
+    for rows, temp_dtype in [(hidden, torch.float32), (logits, None)] * 2:
+        expected = _fresh_padded_sampling_params(
+            runner, 0, 4, rows, temp_dtype=temp_dtype
+        )
+        before = h2d_uploads.count
+        actual = _padded_sampling_params(runner, 0, 4, rows, temp_dtype=temp_dtype)
+        _assert_same_tensors(actual, expected)
+        assert actual[0].dtype == torch.float32
+        uploads.append(h2d_uploads.count - before)
+    assert uploads == [3, 0, 0, 0]
+    assert len(runner._sampling_param_uploads) == 1
+
+    greedy = _sampling_param_runner()
+    greedy.input_batch.temperature_cpu_tensor[:16] = 0.0
+    for temp_dtype in (None, torch.float16, None, torch.float16):
+        expected = _fresh_padded_sampling_params(
+            greedy, 0, 16, hidden, temp_dtype=temp_dtype
+        )
+        actual = _padded_sampling_params(greedy, 0, 16, hidden, temp_dtype=temp_dtype)
+        _assert_same_tensors(actual, expected)
+        assert actual[0].dtype == (temp_dtype or torch.bfloat16)
+    assert len(greedy._sampling_param_uploads) == 2
+
+
 @pytest.mark.usefixtures("h2d_uploads")
 def test_sampling_param_reuse_keys_on_values_not_buffers():
     """A cached upload does not follow later writes to the persistent batch: a
