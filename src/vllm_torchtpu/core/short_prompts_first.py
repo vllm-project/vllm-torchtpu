@@ -31,6 +31,8 @@ Two schedulers use it:
 """
 
 from collections.abc import Iterable
+import os
+import time
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
@@ -84,8 +86,19 @@ def fit_short_prompts[T](
     return reserved, taken
 
 
+def _lookup_ttl_s() -> float:
+    """Host-only compile-cache-invariant TTL in seconds for refreshing waiting
+    uncached and tier-prefix lookups (XCLIMB_PREFIX_AWARE_LOOKUP_TTL_S)."""
+    raw = os.getenv("XCLIMB_PREFIX_AWARE_LOOKUP_TTL_S", "").strip()
+    return max(0.0, float(raw)) if raw else 0.0
+
+
 class ShortPromptsFirstScheduler(AsyncScheduler):
     """The running-prefill cap and the lookups both schedulers share."""
+
+    _lookup_ttl_s: float = 0.0
+    _uncached_ts_by_request: dict[str, float] | None = None
+    _tier_prefix_meta_by_request: dict[str, tuple[float, int]] | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -95,6 +108,9 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
             self._connector_tier() if envs.TPU_PREFIX_AWARE_RANK_WITH_TIER else None
         )
         self._tier_prefix_by_request: dict[str, int] = {}
+        self._lookup_ttl_s = _lookup_ttl_s()
+        self._uncached_ts_by_request = {} if self._lookup_ttl_s > 0.0 else None
+        self._tier_prefix_meta_by_request = {} if self._lookup_ttl_s > 0.0 else None
 
     def _connector_tier(self) -> OffloadingConnectorScheduler:
         """The offloading KV connector's scheduler side: the tier admission
@@ -157,12 +173,27 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
 
     def _uncached_once(self, request: Request) -> int:
         """The request's uncached prompt tokens, looked up once per stay in
-        the waiting queue."""
-        if request.request_id not in self._uncached_by_request:
-            self._uncached_by_request[request.request_id] = self._look_up_uncached(
-                request
-            )
-        return self._uncached_by_request[request.request_id]
+        the waiting queue (or refreshed after _lookup_ttl_s when enabled)."""
+        request_id = request.request_id
+        ttl = self._lookup_ttl_s
+        if ttl <= 0.0:
+            if request_id not in self._uncached_by_request:
+                self._uncached_by_request[request_id] = self._look_up_uncached(request)
+            return self._uncached_by_request[request_id]
+        now = time.monotonic()
+        ts_map = self._uncached_ts_by_request
+        if ts_map is None:
+            ts_map = {}
+            self._uncached_ts_by_request = ts_map
+        prev_ts = ts_map.get(request_id)
+        if (
+            request_id not in self._uncached_by_request
+            or prev_ts is None
+            or (now - prev_ts) >= ttl
+        ):
+            self._uncached_by_request[request_id] = self._look_up_uncached(request)
+            ts_map[request_id] = now
+        return self._uncached_by_request[request_id]
 
     def _look_up_uncached(self, request: Request) -> int:
         return request.num_tokens - self._admission_cached_tokens(request)
@@ -182,12 +213,32 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
     def _tier_prefix_once(self, request: Request, hbm_tokens: int) -> int:
         """Where the prefix admission would find cached ends, given the
         request's HBM prefix now. The tier is read once per stay in the
-        waiting queue; the HBM prefix is read at every call."""
+        waiting queue (or refreshed on hbm_tokens change / _lookup_ttl_s when
+        enabled); the HBM prefix is read at every call."""
         request_id = request.request_id
-        if request_id not in self._tier_prefix_by_request:
+        ttl = self._lookup_ttl_s
+        if ttl <= 0.0:
+            if request_id not in self._tier_prefix_by_request:
+                self._tier_prefix_by_request[request_id] = self._tier_prefix_end(
+                    request, hbm_tokens
+                )
+            return max(hbm_tokens, self._tier_prefix_by_request[request_id])
+        now = time.monotonic()
+        meta_map = self._tier_prefix_meta_by_request
+        if meta_map is None:
+            meta_map = {}
+            self._tier_prefix_meta_by_request = meta_map
+        meta = meta_map.get(request_id)
+        if (
+            request_id not in self._tier_prefix_by_request
+            or meta is None
+            or meta[1] != hbm_tokens
+            or (now - meta[0]) >= ttl
+        ):
             self._tier_prefix_by_request[request_id] = self._tier_prefix_end(
                 request, hbm_tokens
             )
+            meta_map[request_id] = (now, hbm_tokens)
         return max(hbm_tokens, self._tier_prefix_by_request[request_id])
 
     def _tier_prefix_end(self, request: Request, hbm_tokens: int) -> int:
@@ -260,12 +311,26 @@ class ShortPromptsFirstScheduler(AsyncScheduler):
         )
         return cached
 
+    def _evict_cached_lookup(self, request_id: str) -> None:
+        self._uncached_by_request.pop(request_id, None)
+        self._tier_prefix_by_request.pop(request_id, None)
+        if self._uncached_ts_by_request is not None:
+            self._uncached_ts_by_request.pop(request_id, None)
+        if self._tier_prefix_meta_by_request is not None:
+            self._tier_prefix_meta_by_request.pop(request_id, None)
+
     def _forget_requests_that_left_waiting(self) -> None:
         waiting = {request.request_id for request in self.waiting}
         for request_id in self._uncached_by_request.keys() - waiting:
             del self._uncached_by_request[request_id]
         for request_id in self._tier_prefix_by_request.keys() - waiting:
             del self._tier_prefix_by_request[request_id]
+        if self._uncached_ts_by_request is not None:
+            for request_id in self._uncached_ts_by_request.keys() - waiting:
+                del self._uncached_ts_by_request[request_id]
+        if self._tier_prefix_meta_by_request is not None:
+            for request_id in self._tier_prefix_meta_by_request.keys() - waiting:
+                del self._tier_prefix_meta_by_request[request_id]
 
     def _free_sequence_slots(self) -> int:
         return (

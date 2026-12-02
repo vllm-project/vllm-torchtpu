@@ -991,6 +991,10 @@ def all_gather_chunks(
 ):
     """One all_gather per `chunk`-row chunk of this core's rows x, the outputs
     in chunk order: `lax.all_gather(tiled=True)` of each chunk, concatenated."""
+    if not vmem and x.shape[0] > chunk and x.shape[0] % chunk == 0:
+        return all_gather_many_chunks(
+            (x,), rank, table, axis=axis, chunk=chunk, dict_ids=dict_ids, vmem=False
+        )[0]
     return _chunked(
         x,
         chunk,
@@ -1000,11 +1004,183 @@ def all_gather_chunks(
     )
 
 
+def _all_gather_many_multichunk_hbm(
+    xs, rank, table, *, axis, chunk, dict_ids=True, interpret=None, name=None
+):
+    """Single-kernel multi-chunk rotated all-gather (bit-identical to
+    `all_gather_many_chunks(..., vmem=False)`). Eliminates inter-chunk kernel
+    launch, second barrier, and `jnp.concatenate` HBM copies."""
+    xs = tuple(xs)
+    spec = spec_for_table(table)
+    cores, chips, phases, nsub = spec.cores, spec.chips, spec.phases, spec.nsub
+    ag_blocks = chips - 1
+    r_total = xs[0].shape[0]
+    nchunks = r_total // chunk
+    r = chunk
+    T_total = cores * r_total
+    count = len(xs)
+    widths = [part_widths(x.shape[1], parts=nsub) for x in xs]
+    starts = [[sum(ws[:j]) for j in range(nsub)] for ws in widths]
+
+    def hbm_kernel(rank_ref, t_ref, *refs):
+        x_refs, o_refs = refs[:count], refs[count : 2 * count]
+        stages = refs[2 * count : 3 * count]
+        lsem, send, recv, msend, mrecv = refs[3 * count :]
+        me = rank_ref[0]
+        base = me * TABLE_WIDTH
+
+        def at(column):
+            return t_ref[base + column]
+
+        def blk(a, c, block, j):
+            return o_refs[a].at[
+                pl.ds((c * cores + block) * r, r),
+                pl.ds(starts[a][j], widths[a][j]),
+            ]
+
+        def own(a, c, j):
+            return x_refs[a].at[
+                pl.ds(c * r, r),
+                pl.ds(starts[a][j], widths[a][j]),
+            ]
+
+        mate = at(spec.mate)
+        peers = [
+            at(spec.partner + j * phases + k)
+            for j in range(nsub)
+            for k in range(phases)
+        ]
+        bsem = pltpu.get_barrier_semaphore()
+        for p in [mate] + peers[:phases]:
+            pl.semaphore_signal(
+                bsem, 1, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+            )
+
+        local_in = [
+            pltpu.make_async_copy(x_refs[a], stages[a], lsem.at[a])
+            for a in range(count)
+        ]
+        for cp in local_in:
+            cp.start()
+        pl.semaphore_wait(bsem, phases + 1)
+
+        def remote(src, dst, s, rv, p):
+            pltpu.make_async_remote_copy(
+                src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+            ).start()
+
+        for c in range(nchunks):
+            for j in range(nsub):
+                for a in range(count):
+                    remote(own(a, c, j), blk(a, c, me, j), msend, mrecv, mate)
+        for k in range(phases + 1):
+            for c in range(nchunks):
+                for j in range(nsub):
+                    if k > 0:
+                        for i in range(2 ** (k - 1)):
+                            n = j * ag_blocks + 2 ** (k - 1) - 1 + i
+                            block = at(spec.ag_recv + n)
+                            sem_idx = c * count * ag_blocks * nsub
+                            for a in range(count):
+                                _wait(
+                                    blk(a, c, block, j),
+                                    recv.at[sem_idx + a * ag_blocks * nsub + n],
+                                )
+                            for a in range(count):
+                                remote(
+                                    blk(a, c, block, j),
+                                    blk(a, c, block, j),
+                                    msend,
+                                    mrecv,
+                                    mate,
+                                )
+                    if k < phases:
+                        partner = peers[j * phases + k]
+                        for i in range(2**k):
+                            n = j * ag_blocks + 2**k - 1 + i
+                            block = at(spec.ag_send + n)
+                            sem_idx = c * count * ag_blocks * nsub
+                            for a in range(count):
+                                src = own(a, c, j) if i == 0 else blk(a, c, block, j)
+                                remote(
+                                    src,
+                                    blk(a, c, block, j),
+                                    send,
+                                    recv.at[sem_idx + a * ag_blocks * nsub + n],
+                                    partner,
+                                )
+        local_out = []
+        for a in range(count):
+            local_in[a].wait()
+            for c in range(nchunks):
+                cp = pltpu.make_async_copy(
+                    stages[a].at[pl.ds(c * r, r)],
+                    o_refs[a].at[pl.ds((c * cores + me) * r, r)],
+                    lsem.at[count + a * nchunks + c],
+                )
+                cp.start()
+                local_out.append(cp)
+        for a in range(count):
+            _wait(o_refs[a].at[pl.ds(0, nchunks * ag_blocks * r)], send)
+            _wait(o_refs[a].at[pl.ds(0, nchunks * chips * r)], msend)
+            _wait(o_refs[a].at[pl.ds(0, nchunks * chips * r)], mrecv)
+        for cp in local_out:
+            cp.wait()
+
+    stage_bytes = sum(r_total * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs)
+    kw = {"interpret": interpret} if interpret is not None else {}
+    hidden = "_".join(str(x.shape[1]) for x in xs)
+    return pl.pallas_call(
+        hbm_kernel,
+        out_shape=tuple(
+            jax.ShapeDtypeStruct((T_total, x.shape[1]), x.dtype) for x in xs
+        ),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            *(pl.BlockSpec(memory_space=pl.ANY) for _ in xs),
+        ],
+        out_specs=tuple(pl.BlockSpec(memory_space=pl.ANY) for _ in xs),
+        scratch_shapes=[
+            *(pltpu.VMEM(x.shape, x.dtype) for x in xs),
+            pltpu.SemaphoreType.DMA((count + nchunks * count,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((nchunks * ag_blocks * nsub * count,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
+        ],
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=min(max(32 << 20, stage_bytes + (8 << 20)), 64 << 20),
+        ),
+        name=name or f"rotated_all_gather_mc_c{cores}_t{T_total}_nc{nchunks}_h{hidden}",
+        **kw,
+    )(rank.reshape(1).astype(jnp.int32), table, *xs)
+
+
 def all_gather_many_chunks(
     xs, rank, table, *, axis, chunk, dict_ids=True, vmem=False
 ):
     """`all_gather_chunks` of several arrays of the same rows in one kernel
     per chunk: the outputs of each array in chunk order."""
+    xs = tuple(xs)
+    nchunks = xs[0].shape[0] // chunk
+    if (
+        nchunks > 1
+        and not vmem
+        and xs[0].shape[0] % chunk == 0
+        and all(
+            all_gather_supports(chunk, x.shape[1], x.dtype, cores=cores_of_table(table))
+            for x in xs
+        )
+    ):
+        stage_bytes = sum(
+            x.shape[0] * x.shape[1] * jnp.dtype(x.dtype).itemsize for x in xs
+        )
+        if stage_bytes <= (48 << 20):
+            return _all_gather_many_multichunk_hbm(
+                xs, rank, table, axis=axis, chunk=chunk, dict_ids=dict_ids
+            )
     calls = [
         all_gather_many(
             [x[c * chunk : (c + 1) * chunk] for x in xs],
@@ -1014,7 +1190,7 @@ def all_gather_many_chunks(
             dict_ids=dict_ids,
             vmem=vmem,
         )
-        for c in range(xs[0].shape[0] // chunk)
+        for c in range(nchunks)
     ]
     if len(calls) == 1:
         return calls[0]
@@ -1340,12 +1516,413 @@ def matmul_reduce_scatter(
     )
 
 
+def _matmul_reduce_scatter_bf16_vmem(
+    chunk, k, hidden, cores=CORES, *, fuse_own_add=True
+):
+    spec = spec_for(cores)
+    r = chunk // cores
+    nsub = spec.nsub
+    W = hidden // nsub
+    buf_bytes = (
+        nsub * spec.slots + spec.chips * nsub + (0 if fuse_own_add else 2)
+    ) * r * W * 2
+    padded_r = -(-r // 32) * 32
+    return (
+        buf_bytes
+        + k * hidden
+        + cores * padded_r * k
+        + cores * padded_r * LANES * 4
+        + 2 * padded_r * k * 2
+        + 8 * hidden * 4
+    )
+
+
+def matmul_reduce_scatter_bf16_supports(
+    chunk, k, hidden, w_dtype, cores=CORES
+):
+    """Whether `matmul_reduce_scatter_bf16_chunks` supports `chunk`-row blocks."""
+    if not matmul_reduce_scatter_supports(
+        chunk, k, hidden, w_dtype, cores=cores
+    ):
+        return False
+    r = chunk // cores
+    if r != 16 and r % 32 != 0:
+        return False
+    return _matmul_reduce_scatter_bf16_vmem(chunk, k, hidden, cores=cores) <= _FUSED_VMEM_MAX
+
+
+def matmul_reduce_scatter_bf16_chunks(
+    x_bf16,
+    w_q,
+    w_s,
+    rank,
+    table,
+    *,
+    axis,
+    chunk,
+    dict_ids=True,
+    interpret=None,
+    name=None,
+):
+    """Fused per-row FP8 quantization + multi-chunk rotated `matmul_reduce_scatter`.
+
+    Takes 2D `x_bf16 [nchunks * chunk, k]` directly from HBM (`pl.ANY`),
+    double-buffers `[r, k]` bf16 blocks into VMEM, quantizes in-VMEM into
+    `(xq_buf, xs_buf)` without materializing `x_q` in HBM, pins `w_q` in VMEM
+    across all chunks, fuses own-partial bf16 rounding + f32 accumulation
+    directly into `buf`, and writes `[nchunks * r, hidden]` directly without
+    `jnp.concatenate`. Bit-exact with `quantize_tensor(x_bf16, w_q.dtype)`
+    followed by `matmul_reduce_scatter_chunks(..., fast=True)`."""
+    spec = spec_for_table(table)
+    cores, chips, phases, nsub, slots = (
+        spec.cores,
+        spec.chips,
+        spec.phases,
+        spec.nsub,
+        spec.slots,
+    )
+    T_total, K = x_bf16.shape
+    H = w_q.shape[1]
+    if T_total % chunk != 0 or not matmul_reduce_scatter_bf16_supports(
+        chunk, K, H, w_q.dtype, cores=cores
+    ):
+        raise ValueError(
+            f"matmul_reduce_scatter_bf16_chunks ({cores} cores, chunk={chunk}) "
+            f"does not take [{T_total}, {K}] x [{K}, {H}]"
+        )
+    nchunks = T_total // chunk
+    r = chunk // cores
+    W = H // nsub
+    RC = 16
+    if r >= 256 and W % 256 == 0:
+        CC = 256
+    else:
+        CC = 512 if W % 512 == 0 else LANES
+    qs_rows = (
+        64
+        if (r >= 64 and r % 64 == 0)
+        else (32 if (r >= 32 and r % 32 == 0) else r)
+    )
+    fast_order = (7, 6, 3, 5, 2, 4, 1, 0) if cores == 16 else (3, 2, 1, 0)
+    q_max = float(jnp.finfo(w_q.dtype).max)
+    use_tmp = (
+        nchunks == 1
+        and _matmul_reduce_scatter_bf16_vmem(
+            chunk, K, H, cores=cores, fuse_own_add=False
+        )
+        <= _FUSED_VMEM_MAX
+    )
+    fuse_own_add = not use_tmp
+    overlap_quant = use_tmp
+
+    def slot(buf, j, s):
+        return buf.at[j * slots + s]
+
+    def add_into(dst, src):
+        step_r = 32 if r >= 32 and r % 32 == 0 else RC
+        step_c = W if W <= 2048 else next(
+            s for s in (2048, 1536, 1024, 512, LANES) if W % s == 0
+        )
+        if (r // step_r) * (W // step_c) * slots * nsub <= 360:
+            for a in range(0, r, step_r):
+                rs = pl.ds(a, step_r)
+                for b in range(0, W, step_c):
+                    cs = pl.ds(b, step_c)
+                    dst[rs, cs] = (
+                        dst[rs, cs].astype(jnp.float32)
+                        + src[rs, cs].astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+            return
+
+        def rows(a, carry):
+            rs = pl.ds(pl.multiple_of(a * RC, RC), RC)
+
+            def cols(b, carry2):
+                cs = pl.ds(pl.multiple_of(b * CC, CC), CC)
+                dst[rs, cs] = (
+                    dst[rs, cs].astype(jnp.float32) + src[rs, cs].astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+                return carry2
+
+            return lax.fori_loop(0, W // CC, cols, carry)
+
+        lax.fori_loop(0, r // RC, rows, 0)
+
+    def kernel(
+        rank_ref,
+        t_ref,
+        xbf_in,
+        w_ref,
+        ws_ref,
+        o_ref,
+        *scratch,
+    ):
+        if fuse_own_add:
+            buf, stage, xq_buf, xs_buf, xbf_stage, send, recv, msend, osem, xsem = (
+                scratch
+            )
+            tmp = None
+        else:
+            (
+                buf,
+                stage,
+                tmp,
+                xq_buf,
+                xs_buf,
+                xbf_stage,
+                send,
+                recv,
+                msend,
+                osem,
+                xsem,
+            ) = scratch
+        base = rank_ref[0] * TABLE_WIDTH
+
+        def at(column):
+            return t_ref[base + column]
+
+        def _quant_block_from_stage(src_s, dst_blk):
+            for s0 in range(0, r, qs_rows):
+                rs = pl.ds(s0, qs_rows)
+                xf = src_s[rs, :].astype(jnp.float32)
+                amax = jnp.max(jnp.abs(xf), axis=1, keepdims=True)
+                scale = amax / jnp.float32(q_max)
+                scale = jnp.where(scale == 0.0, jnp.float32(1.0), scale)
+                xs_buf[dst_blk, rs, :] = scale
+                xq_buf[dst_blk, rs, :] = jnp.clip(xf / scale, -q_max, q_max).astype(
+                    w_q.dtype
+                )
+
+        def quantize_list(c, blks, prefetched_0=None):
+            n_blks = len(blks)
+            copies = [None] * n_blks
+            if prefetched_0 is not None:
+                copies[0] = prefetched_0
+            else:
+                b0 = blks[0]
+                copies[0] = pltpu.make_async_copy(
+                    xbf_in.at[pl.ds((c * cores + b0) * r, r)],
+                    xbf_stage.at[0],
+                    xsem.at[0],
+                )
+                copies[0].start()
+            for idx in range(n_blks):
+                if idx + 1 < n_blks:
+                    bn = blks[idx + 1]
+                    copies[idx + 1] = pltpu.make_async_copy(
+                        xbf_in.at[pl.ds((c * cores + bn) * r, r)],
+                        xbf_stage.at[(idx + 1) % 2],
+                        xsem.at[(idx + 1) % 2],
+                    )
+                    copies[idx + 1].start()
+                copies[idx].wait()
+                _quant_block_from_stage(xbf_stage.at[idx % 2], blks[idx])
+
+        def project(dst, block, j):
+            xs_col = xs_buf[block]
+
+            def cols(b, carry):
+                cs = pl.ds(pl.multiple_of(j * W + b * CC, CC), CC)
+                y = lax.dot_general(
+                    xq_buf[block],
+                    w_ref[:, cs],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                dst[:, pl.ds(pl.multiple_of(b * CC, CC), CC)] = (
+                    y * xs_col * ws_ref[:, cs]
+                ).astype(jnp.bfloat16)
+                return carry
+
+            lax.fori_loop(0, W // CC, cols, 0)
+
+        def project_add(dst, block, j):
+            xs_col = xs_buf[block]
+
+            def cols(b, carry):
+                cs_w = pl.ds(pl.multiple_of(j * W + b * CC, CC), CC)
+                cs_d = pl.ds(pl.multiple_of(b * CC, CC), CC)
+                y = lax.dot_general(
+                    xq_buf[block],
+                    w_ref[:, cs_w],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                own_bf16 = (y * xs_col * ws_ref[:, cs_w]).astype(jnp.bfloat16)
+                dst[:, cs_d] = (
+                    dst[:, cs_d].astype(jnp.float32) + own_bf16.astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+                return carry
+
+            lax.fori_loop(0, W // CC, cols, 0)
+
+        mate = at(spec.mate)
+        peers = [mate] + [at(spec.partner + k) for k in range(phases)]
+
+        def remote(src, dst, s, rv, p):
+            pltpu.make_async_remote_copy(
+                src, dst, s, rv, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+            ).start()
+
+        bsem = pltpu.get_barrier_semaphore()
+        first_i = fast_order[0]
+        mate_blks = [at(spec.rs_to_mate + i) for i in fast_order]
+        own_blks = [at(spec.rs_own + i) for i in fast_order]
+        first_blk = mate_blks[0] if overlap_quant else 0
+        next_b0 = pltpu.make_async_copy(
+            xbf_in.at[pl.ds(first_blk * r, r)], xbf_stage.at[0], xsem.at[0]
+        )
+        next_b0.start()
+
+        for c in range(nchunks):
+            for p in peers:
+                pl.semaphore_signal(
+                    bsem, 1, device_id=_peer(p, axis, dict_ids), device_id_type=MESH
+                )
+            if overlap_quant:
+                quantize_list(c, mate_blks, next_b0)
+                next_b0 = None
+                own_b0 = pltpu.make_async_copy(
+                    xbf_in.at[pl.ds((c * cores + own_blks[0]) * r, r)],
+                    xbf_stage.at[0],
+                    xsem.at[0],
+                )
+                own_b0.start()
+            else:
+                quantize_list(c, list(range(cores)), next_b0)
+                next_b0 = None
+                own_b0 = None
+                if c + 1 < nchunks:
+                    next_b0 = pltpu.make_async_copy(
+                        xbf_in.at[pl.ds(((c + 1) * cores) * r, r)],
+                        xbf_stage.at[0],
+                        xsem.at[0],
+                    )
+                    next_b0.start()
+
+            project(stage.at[0], at(spec.rs_to_mate + first_i), 0)
+            pl.semaphore_wait(bsem, len(peers))
+
+            n = 0
+            done_k = 0
+            outs = []
+            for step_idx, i in enumerate(fast_order):
+                for j in range(nsub):
+                    if not (step_idx == 0 and j == 0):
+                        project(stage.at[n], at(spec.rs_to_mate + j * chips + i), j)
+                    remote(
+                        stage.at[n],
+                        slot(buf, j, i),
+                        msend,
+                        recv.at[j * slots + i],
+                        mate,
+                    )
+                    n += 1
+                if overlap_quant and step_idx == 0:
+                    quantize_list(c, own_blks, own_b0)
+                    if c + 1 < nchunks:
+                        next_b0 = pltpu.make_async_copy(
+                            xbf_in.at[pl.ds(((c + 1) * cores + mate_blks[0]) * r, r)],
+                            xbf_stage.at[0],
+                            xsem.at[0],
+                        )
+                        next_b0.start()
+                for j in range(nsub):
+                    if fuse_own_add:
+                        _wait(slot(buf, j, i), recv.at[j * slots + i])
+                        project_add(
+                            slot(buf, j, i), at(spec.rs_own + j * chips + i), j
+                        )
+                    else:
+                        project(
+                            tmp.at[done_k % 2], at(spec.rs_own + j * chips + i), j
+                        )
+                        _wait(slot(buf, j, i), recv.at[j * slots + i])
+                        add_into(slot(buf, j, i), tmp.at[done_k % 2])
+                    done_k += 1
+                    for k in spec.phase_ks:
+                        if (i >> k) & 1:
+                            dst = spec.base[k] + i - (1 << k)
+                            remote(
+                                slot(buf, j, i),
+                                slot(buf, j, dst),
+                                send,
+                                recv.at[j * slots + dst],
+                                at(spec.partner + j * phases + k),
+                            )
+                            break
+                        s = spec.base[k] + i
+                        _wait(slot(buf, j, s), recv.at[j * slots + s])
+                        add_into(slot(buf, j, i), slot(buf, j, s))
+                    if i == 0:
+                        oc = pltpu.make_async_copy(
+                            slot(buf, j, 0),
+                            o_ref.at[pl.ds(c * r, r), pl.ds(j * W, W)],
+                            osem,
+                        )
+                        oc.start()
+                        outs.append(oc)
+
+            _wait(stage, msend)
+            _wait(buf.at[pl.ds(0, (chips - 1) * nsub)], send)
+            for oc in outs:
+                oc.wait()
+
+    need = _matmul_reduce_scatter_bf16_vmem(
+        chunk, K, H, cores=cores, fuse_own_add=fuse_own_add
+    )
+    scratch_shapes = [
+        pltpu.VMEM((nsub * slots, r, W), jnp.bfloat16),
+        pltpu.VMEM((chips * nsub, r, W), jnp.bfloat16),
+    ]
+    if not fuse_own_add:
+        scratch_shapes.append(pltpu.VMEM((2, r, W), jnp.bfloat16))
+    scratch_shapes += [
+        pltpu.VMEM((cores, r, K), w_q.dtype),
+        pltpu.VMEM((cores, r, 1), jnp.float32),
+        pltpu.VMEM((2, r, K), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA((nsub * slots,)),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    tag = f"{'fa' if fuse_own_add else 'tmp'}_{'ov' if overlap_quant else 'seq'}_q{qs_rows}_cc{CC}"
+    kw = {"interpret": interpret} if interpret is not None else {}
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((nchunks * r, H), jnp.bfloat16),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        scratch_shapes=scratch_shapes,
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=min(max(32 << 20, need + (6 << 20)), 64 << 20),
+        ),
+        name=name or f"rotated_matmul_reduce_scatter_bf16_c{cores}_t{T_total}_nc{nchunks}_{tag}",
+        **kw,
+    )(
+        rank.reshape(1).astype(jnp.int32),
+        table,
+        x_bf16,
+        w_q,
+        w_s.astype(jnp.float32).reshape(1, H),
+    )
+
+
 def matmul_reduce_scatter_chunks(
     x_q, x_scale, w_q, w_s, rank, table, *, axis, chunk, dict_ids=True, fast=False
 ):
     """One matmul_reduce_scatter per `chunk`-row chunk of the core's quantized
     activations, the outputs in chunk order: the per-chunk reduce-scatter of
     ``xla_quantized_matmul``, concatenated."""
+    nchunks = x_q.shape[0] // chunk
     outs = [
         matmul_reduce_scatter(
             x_q[c * chunk : (c + 1) * chunk],
@@ -1358,6 +1935,6 @@ def matmul_reduce_scatter_chunks(
             dict_ids=dict_ids,
             fast=fast,
         )
-        for c in range(x_q.shape[0] // chunk)
+        for c in range(nchunks)
     ]
     return outs[0] if len(outs) == 1 else jnp.concatenate(outs, 0)

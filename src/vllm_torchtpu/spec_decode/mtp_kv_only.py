@@ -739,6 +739,25 @@ class _KvOnlyWriteOp:
         return self.mla_layer.layer_name, self.indexer_op.k_cache.prefix
 
 
+def mtp_layer_hidden(
+    mtp: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> tuple[nn.Module, torch.Tensor]:
+    """The MTP decoder layer and its pre-input-norm residual tensor (after
+    `embed_tokens`, `enorm`, `hnorm`, `eh_proj`), at draft step 0."""
+    layer = _single_mtp_layer(mtp)
+    assert layer is not None
+    inputs_embeds = mtp.model.embed_tokens(input_ids)
+    # masking inputs at position 0, as not needed by MTP
+    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+    inputs_embeds = layer.enorm(inputs_embeds)
+    previous_hidden_states = layer.hnorm(hidden_states)
+    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+    return layer, hidden
+
+
 def mtp_layer_input(
     mtp: Any,
     input_ids: torch.Tensor,
@@ -749,14 +768,7 @@ def mtp_layer_input(
     `DeepSeekMultiTokenPredictor.forward` -> `DeepSeekMultiTokenPredictorLayer
     .forward` -> `DeepseekV2DecoderLayer.forward` (residual None) up to the
     `self_attn` call, at draft step 0."""
-    layer = _single_mtp_layer(mtp)
-    assert layer is not None
-    inputs_embeds = mtp.model.embed_tokens(input_ids)
-    # masking inputs at position 0, as not needed by MTP
-    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
-    inputs_embeds = layer.enorm(inputs_embeds)
-    previous_hidden_states = layer.hnorm(hidden_states)
-    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+    layer, hidden = mtp_layer_hidden(mtp, input_ids, positions, hidden_states)
     return layer, layer.mtp_block.input_layernorm(hidden)
 
 
@@ -780,6 +792,7 @@ class MtpKvOnlyModel(nn.Module):
         if reason is not None:
             raise ValueError(reason)
         self.mtp = mtp
+        self._return_hidden = False
         layer = _single_mtp_layer(mtp)
         assert layer is not None
         self._write = _KvOnlyWriteOp(layer.mtp_block.self_attn.mla_attn, mesh)
@@ -794,5 +807,110 @@ class MtpKvOnlyModel(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        _, attn_input = mtp_layer_input(self.mtp, input_ids, positions, hidden_states)
-        return self._write(positions, attn_input)
+        layer, eh_hidden = mtp_layer_hidden(
+            self.mtp, input_ids, positions, hidden_states
+        )
+        k_pe = self._write(positions, layer.mtp_block.input_layernorm(eh_hidden))
+        if getattr(self, "_return_hidden", False):
+            return eh_hidden
+        return k_pe
+
+
+class _Identity(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+class _TakeSecondHalf(nn.Module):
+    """Drop the concatenated `inputs_embeds` half and return the pre-computed
+    `eh_proj` hidden state passed in via `previous_hidden_states`."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        return x[..., half:]
+
+
+def _shallow_copy_module(mod: nn.Module) -> Any:
+    import copy
+
+    clone = copy.copy(mod)
+    clone._modules = dict(mod._modules)
+    return clone
+
+
+class _MtpPass2Module(nn.Module):
+    """Pass 2 of a two-pass MTP step 0 reusing Pass 1's `eh_proj` output.
+
+    Shallow-copies the MTP wrapper, predictor, and layer so `embed_tokens`,
+    `enorm`, `hnorm`, and `eh_proj` become no-ops while `mtp_block` and
+    `shared_head` share the exact original module objects and weights. Compiled
+    only at loop buckets (all `<= fused_max_rows()`), so it also unlocks fused
+    `W_UV + o_proj + AR` inside Pass 2.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        mtp: nn.Module,
+        allow_fused_uv_oproj: bool = False,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.allow_fused_uv_oproj = allow_fused_uv_oproj
+        layer = _single_mtp_layer(mtp)
+        if layer is None:
+            raise ValueError("MtpPass2Model requires a single-layer DeepSeek MTP")
+        start = str(mtp.model.mtp_start_layer_idx)
+        pass2_layer = _shallow_copy_module(layer)
+        pass2_layer._modules["enorm"] = _Identity()
+        pass2_layer._modules["hnorm"] = _Identity()
+        pass2_layer._modules["eh_proj"] = _TakeSecondHalf()
+        pass2_layers = _shallow_copy_module(mtp.model.layers)
+        pass2_layers._modules[start] = pass2_layer
+        pass2_predictor = _shallow_copy_module(mtp.model)
+        pass2_predictor._modules["embed_tokens"] = _Identity()
+        pass2_predictor._modules["layers"] = pass2_layers
+        pass2_mtp = _shallow_copy_module(mtp)
+        pass2_mtp._modules["model"] = pass2_predictor
+        self._pass2_mtp = pass2_mtp
+
+    def forward(
+        self,
+        eh_hidden: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Any:
+        # Passing `eh_hidden` as both `input_ids` and `previous_hidden_states`
+        # routes through `_Identity` -> `_TakeSecondHalf`, returning `eh_hidden`
+        # untouched even at position 0.
+        return type(self._pass2_mtp).forward(
+            self._pass2_mtp,
+            eh_hidden,
+            positions,
+            eh_hidden,
+            None,
+            None,
+            spec_step_idx=0,
+        )
+
+
+def build_mtp_pass2_model(
+    *,
+    vllm_config: VllmConfig,
+    prefix: str,
+    mtp: nn.Module,
+    allow_fused_uv_oproj: bool = False,
+) -> nn.Module:
+    """Compile `_MtpPass2Module` with dynamic token dim on `(eh_hidden, positions)`."""
+    draft_dims = getattr(mtp, "_dynamic_arg_dims", None) or {}
+    dims = {"eh_hidden": 0, "positions": draft_dims.get("positions", 0)}
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type("MtpPass2Model", (_MtpPass2Module,), {})
+    )
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        allow_fused_uv_oproj=allow_fused_uv_oproj,
+    )

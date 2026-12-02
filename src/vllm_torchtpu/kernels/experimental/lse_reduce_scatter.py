@@ -120,6 +120,39 @@ def head_lse_tiles(lse, hb, cores=CORES):
 def _merge_rows(dst, ldst, src, lsrc, rows, H):
     """(dst, ldst) = the merge of (dst, ldst) and (src, lsrc) over `rows` rows;
     a partial of weight 0 is dropped whatever its value (it may be NaN)."""
+    n_tiles = rows // ROW_TILE
+    vec_rows = 8 if (H == 256 and n_tiles % 8 == 0) else (4 if (H == 256 and n_tiles % 4 == 0) else 0)
+    if vec_rows:
+        for g in range(0, n_tiles, vec_rows):
+            l1 = ldst[pl.ds(g, vec_rows), :]
+            l2 = lsrc[pl.ds(g, vec_rows), :]
+            hi = jnp.maximum(l1, l2)
+            lo = jnp.minimum(l1, l2)
+            live = hi > -jnp.inf
+            d = jnp.where(lo > -jnp.inf, lo - hi, -jnp.inf)
+            ed = jnp.exp(d)
+            s = 1.0 + ed
+            ldst[pl.ds(g, vec_rows), :] = jnp.where(live, hi + jnp.log(s), -jnp.inf)
+            inv_s = 1.0 / s
+            w_big = jnp.where(live, inv_s, 0.0)
+            w_sml = jnp.where(live, ed * inv_s, 0.0)
+            ge = l1 >= l2
+            w1_all = jnp.where(ge, w_big, w_sml)
+            w2_all = jnp.where(ge, w_sml, w_big)
+            for a in range(vec_rows):
+                w1 = _column(w1_all[a : a + 1, :])
+                w2 = _column(w2_all[a : a + 1, :])
+                rs = pl.ds((g + a) * ROW_TILE, ROW_TILE)
+                for b in range(2):
+                    cs = pl.ds(b * ROW_TILE, ROW_TILE)
+                    v1 = dst[rs, cs].astype(jnp.float32)
+                    v2 = src[rs, cs].astype(jnp.float32)
+                    dst[rs, cs] = (
+                        jnp.where(w1 > 0, v1 * w1, 0.0)
+                        + jnp.where(w2 > 0, v2 * w2, 0.0)
+                    ).astype(jnp.bfloat16)
+        return
+
     CC = 512 if H % 512 == 0 else LANES
 
     def tile(a, carry):
@@ -151,7 +184,7 @@ def _merge_rows(dst, ldst, src, lsrc, rows, H):
 
         return lax.fori_loop(0, H // CC, cols, carry)
 
-    lax.fori_loop(0, rows // ROW_TILE, tile, 0)
+    lax.fori_loop(0, n_tiles, tile, 0)
 
 
 CHUNK_TOKENS = 256

@@ -17,6 +17,7 @@ import dataclasses
 import functools
 import logging
 import math
+import os
 from typing import Any
 
 import jax
@@ -29,8 +30,10 @@ from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     BITS_NEG_INF,
+    bitmask_a2a_fits,
     rank_major_merge_fits,
     sparsecore_topk,
+    sparsecore_topk_dcp_bitmask,
     sparsecore_topk_dcp_merge,
 )
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import sparsecore_topk_dcp
@@ -1728,6 +1731,24 @@ def streamindex_topk(
         page_size = page_size_per_kv_packing * kv_packing
     pages_per_seq = page_indices.shape[0] // max_num_seqs
 
+    # On small packed decode buckets (T <= 8, e.g. c8) with local contexts up
+    # to 256k keys/rank (pages_per_seq <= 1024), 16 KV pages per block halves
+    # ring fill/drain latency versus 32 pages with bit-identical scores.
+    if (
+        decode_pack
+        and decode_ring > 0
+        and num_kv_pages_per_blocks[2] == 32
+        and q.shape[0] <= 8
+        and kv_layout == KVLayout.SEQ_ALONG_LANE
+        and page_size >= 256
+        and pages_per_seq <= 1024
+    ):
+        num_kv_pages_per_blocks = (
+            num_kv_pages_per_blocks[0],
+            num_kv_pages_per_blocks[1],
+            16,
+        )
+
     for bkv_p in num_kv_pages_per_blocks:
         bkv_sz = page_size * bkv_p
         if bkv_sz % 128 != 0:
@@ -2521,6 +2542,15 @@ def streamindex_topk_dcp(
             k,
         )
     )
+    bitmask_a2a = (
+        a2a_merge
+        and not hist_merge
+        and (
+            os.getenv("TPU_DCP_INDEXER_BITMASK_A2A", "0").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        and bitmask_a2a_fits(q.shape[0] // dcp_size, dcp_size, k)
+    )
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND
     small_ag_mode = (
         "pairs"
@@ -2630,22 +2660,35 @@ def streamindex_topk_dcp(
             else:
                 idxs, scores = local
             ov_in = tuple(ov_args)
-        if (flat_merge or a2a_small_coll) and scores is not None:
+        if (flat_merge or a2a_small_coll or bitmask_a2a) and scores is not None:
             # Flat from here on, so the overlap barrier below holds the local
             # kernel's own [T * k] output rather than a 2-D relayout of it.
             scores = scores.reshape(-1)
 
+        merge_pinned_a2a = a2a_merge and pin and merge_overlap_fn is not None
         ov = None
+        merged_early = False
         if overlap_fn is not None:
             ov = overlap_fn(*ov_in)
             if pin and not hist_merge:
+                # For large decode buckets (T >= 64, e.g. c48/c54), local
+                # SparseCore top-k exceeds q_b_proj alone: run absorb_q
+                # (merge_overlap_fn) under local top-k too so the TensorCore
+                # stays busy instead of stalling on SC and overhanging Stage 4.
+                if bitmask_a2a and merge_pinned_a2a and q.shape[0] >= 64:
+                    ov = (
+                        merge_overlap_fn(ov, *mov_args)
+                        if mov_args
+                        else merge_overlap_fn(ov)
+                    )
+                    merged_early = True
                 # The candidate exchange, and so the merge, waits for the work.
                 scores, ov = lax.optimization_barrier((scores, ov))
 
         def _ret(topk, merge_pinned=False):
             if overlap_fn is None:
                 return topk
-            if merge_overlap_fn is None:
+            if merge_overlap_fn is None or merged_early:
                 return topk, ov
             out = merge_overlap_fn(ov, *mov_args) if mov_args else merge_overlap_fn(ov)
             if merge_pinned:
@@ -2660,6 +2703,87 @@ def streamindex_topk_dcp(
             tokens_per_core = q.shape[0] // dcp_size
             rank_1d = jnp.reshape(dcp_rank, (1,))
             merge_pinned = pin and merge_overlap_fn is not None
+            if bitmask_a2a:
+                mask_words = k // 32
+                slot_words = align_to(tokens_per_core * mask_words, 1024)
+                # Stage 1. Rank-major flat all-to-all (zero VMEM/HBM transpose).
+                if a2a_small_coll:
+                    scores_1d = small_indexer_a2a.small_indexer_score_all_to_all(
+                        scores,
+                        num_cores=dcp_size,
+                        tokens_per_core=tokens_per_core,
+                        k=k,
+                        axis=dcp_axis_name,
+                        rank=rank_1d,
+                        lane_axis=lane_axis,
+                        lane=lane,
+                        hbm_operand=small_ag_hbm,
+                        rank_major_out=True,
+                    )
+                else:
+                    scores_1d = lax.all_to_all(
+                        scores,
+                        dcp_axis_name,
+                        split_axis=0,
+                        concat_axis=0,
+                        tiled=True,
+                    )
+                if merge_pinned and not merged_early:
+                    _, ov = lax.optimization_barrier((scores_1d[:128], ov))
+                # Stage 2. Exact global top-k emitting 2048-bit lane-packed
+                # winner bitmasks per rank directly to HBM.
+                masks_1d = sparsecore_topk_dcp_bitmask(
+                    scores_1d,
+                    k,
+                    num_rows=tokens_per_core,
+                    dcp_size=dcp_size,
+                    slot_words=slot_words,
+                    scheduling_group_id=global_scheduling_group_id,
+                )
+                # For smaller decode buckets (T < 64, e.g. c16/c32), overlap
+                # absorb_q with Stage 2 SC top-k instead of hanging after Stage 3.
+                if merge_pinned and not merged_early:
+                    ov = (
+                        merge_overlap_fn(ov, *mov_args)
+                        if mov_args
+                        else merge_overlap_fn(ov)
+                    )
+                    merged_early = True
+                    masks_1d, ov = lax.optimization_barrier((masks_1d, ov))
+                # Stage 3. Exchange 32x-smaller bitmasks via all-to-all.
+                if a2a_small_coll:
+                    recv_masks = small_indexer_a2a.small_indexer_score_all_to_all(
+                        masks_1d,
+                        num_cores=dcp_size,
+                        tokens_per_core=1,
+                        k=slot_words,
+                        axis=dcp_axis_name,
+                        rank=rank_1d,
+                        lane_axis=lane_axis,
+                        lane=lane,
+                        collective_id=small_indexer_a2a.MASK_COLLECTIVE_ID,
+                        hbm_operand=small_ag_hbm,
+                        rank_major_out=True,
+                    )
+                else:
+                    recv_masks = lax.all_to_all(
+                        masks_1d,
+                        dcp_axis_name,
+                        split_axis=0,
+                        concat_axis=0,
+                        tiled=True,
+                    )
+                # Stage 4. Sequential bitmask compaction (no random gather).
+                return _ret(
+                    dcp_sc_compact.pack_owned_winners_bitmask(
+                        recv_masks,
+                        idxs,
+                        dcp_size=dcp_size,
+                        tokens_per_core=tokens_per_core,
+                        slot_words=slot_words,
+                    ),
+                    merge_pinned=False,
+                )
             # Stage 1. Rank `j` collects every rank's scores for token block
             # `j`: [T, k] -> [T / dcp, dcp * k], rank-major like the gather.
             if a2a_small_coll:
@@ -2674,14 +2798,14 @@ def streamindex_topk_dcp(
                     lane=lane,
                     hbm_operand=small_ag_hbm,
                 )
-                if merge_pinned:
+                if merge_pinned and not merged_early:
                     _, ov = lax.optimization_barrier((scores_1d[:128], ov))
                 scores = scores_1d.reshape(tokens_per_core, dcp_size * k)
             else:
                 scores = lax.all_to_all(
                     scores, dcp_axis_name, split_axis=0, concat_axis=1, tiled=True
                 )
-                if merge_pinned:
+                if merge_pinned and not merged_early:
                     _, ov = lax.optimization_barrier((scores[:1, :128], ov))
             # Stage 2. This block's exact global top-k. Full width as the row
             # length: -inf entries (unfilled local slots, padding tokens) are

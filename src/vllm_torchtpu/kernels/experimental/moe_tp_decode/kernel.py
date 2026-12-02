@@ -286,6 +286,10 @@ def kernel_name(
     rs_pair_rows=0,
     wire="bf16",
     ar_fast_pairs=False,
+    ar_hop_xor=0,
+    ar_fp_pieces=1,
+    ar_flat_opt=False,
+    ar_small_fold="",
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -308,7 +312,15 @@ def kernel_name(
         )
         if ar_fast_pairs:
             tag += "_fp"
+            if ar_hop_xor:
+                tag += f"h{ar_hop_xor}"
+            if ar_fp_pieces > 1:
+                tag += f"p{ar_fp_pieces}"
         name += tag
+    elif ar_flat_opt:
+        name += f"-fo{ar_hop_xor}" if ar_hop_xor else "-fo"
+    if ar_small_fold:
+        name += f"-sf_{ar_small_fold}"
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -344,6 +356,10 @@ def can_use_moe_tp_decode(
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
     ar_fast_pairs: bool = False,
+    ar_hop_xor: int = 0,
+    ar_fp_pieces: int = 1,
+    ar_flat_opt: bool = False,
+    ar_small_fold: str = "",
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -424,6 +440,10 @@ def can_use_moe_tp_decode(
             rs_pairs,
             ar_wire,
             fast_pairs=ar_fast_pairs,
+            hop_xor=ar_hop_xor,
+            fp_pieces=ar_fp_pieces,
+            flat_opt=ar_flat_opt,
+            small_fold=ar_small_fold,
         )
     except ValueError:
         return False
@@ -1142,6 +1162,10 @@ def _kernel(
         "rs_pairs",
         "ar_wire",
         "ar_fast_pairs",
+        "ar_hop_xor",
+        "ar_fp_pieces",
+        "ar_flat_opt",
+        "ar_small_fold",
         "half_n_chunk",
         "gather_down",
         "mxu_order",
@@ -1173,6 +1197,10 @@ def moe_tp_decode(
     rs_pairs: int = 0,
     ar_wire: str = "bf16",
     ar_fast_pairs: bool = False,
+    ar_hop_xor: int = 0,
+    ar_fp_pieces: int = 1,
+    ar_flat_opt: bool = False,
+    ar_small_fold: str = "",
     half_n_chunk: bool = False,
     gather_down: bool = False,
     mxu_order: bool = False,
@@ -1257,6 +1285,10 @@ def moe_tp_decode(
         rs_pairs,
         ar_wire,
         fast_pairs=ar_fast_pairs,
+        hop_xor=ar_hop_xor,
+        fp_pieces=ar_fp_pieces,
+        flat_opt=ar_flat_opt,
+        small_fold=ar_small_fold,
     )
     ic = _i_chunk(i)
     plan = _vmem_plan(
@@ -1397,6 +1429,10 @@ def moe_tp_decode(
             ar_spec.rs_pair_rows,
             ar_spec.wire,
             ar_spec.fast_pairs,
+            ar_spec.hop_xor,
+            ar_spec.fp_pieces,
+            ar_spec.flat_opt,
+            ar_spec.small_fold,
         ),
     )(
         *metas,

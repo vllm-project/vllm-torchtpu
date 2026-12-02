@@ -270,6 +270,12 @@ class RaidenOffloadingManager(OffloadingManager):
         self._capacity_keys = offload_logical_blocks_capacity
         self._device_block_size_factor = device_block_size_factor
         self._key_namespace = key_namespace
+        self._sub_hash_suffixes = tuple(
+            i.to_bytes(4, "big") for i in range(device_block_size_factor)
+        )
+        self._sub_hash_suffix0 = (
+            self._sub_hash_suffixes[0] if device_block_size_factor == 1 else b""
+        )
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
         self._enable_global = bool(global_registry_address)
@@ -355,6 +361,32 @@ class RaidenOffloadingManager(OffloadingManager):
         self._block_status = store_types.BlockStatus
         self._block_id_cls = store_types.RaidenBlockId
         self._raiden_id = self._store.raiden_id
+        self._servable_statuses = frozenset(
+            (
+                self._block_status.HOST,
+                self._block_status.HOST_AND_HBM,
+                self._block_status.SHARED_STORAGE,
+            )
+        )
+        self._skip_pin_statuses = frozenset(
+            (
+                self._block_status.REMOTE,
+                self._block_status.SHARED_STORAGE,
+            )
+        )
+        self._whole_host_statuses = frozenset(
+            (
+                self._block_status.HOST,
+                self._block_status.HOST_AND_HBM,
+            )
+        )
+        self._resident_statuses = frozenset(
+            (
+                self._block_status.HOST,
+                self._block_status.HOST_AND_HBM,
+                self._block_status.REMOTE,
+            )
+        )
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
@@ -407,19 +439,39 @@ class RaidenOffloadingManager(OffloadingManager):
     def _sub_hashes(self, key: OffloadKey) -> list[bytes]:
         # The namespace prefix makes registry keys byte-distinct
         # across incompatible engines; locally it is inert.
-        return [
-            self._key_namespace + key + i.to_bytes(4, "big")
-            for i in range(self._device_block_size_factor)
-        ]
+        ns = self._key_namespace
+        if self._device_block_size_factor == 1:
+            return [
+                (ns + key + self._sub_hash_suffix0)
+                if ns
+                else (key + self._sub_hash_suffix0)
+            ]
+        prefixed = ns + key if ns else key
+        return [prefixed + suffix for suffix in self._sub_hash_suffixes]
 
     def _expand_keys(self, keys: list[OffloadKey]) -> list[bytes]:
+        ns = self._key_namespace
+        if self._device_block_size_factor == 1:
+            s0 = self._sub_hash_suffix0
+            if ns:
+                return [ns + key + s0 for key in keys]
+            return [key + s0 for key in keys]
+        suffixes = self._sub_hash_suffixes
         out: list[bytes] = []
-        for key in keys:
-            out.extend(self._sub_hashes(key))
+        extend = out.extend
+        if ns:
+            for key in keys:
+                prefixed = ns + key
+                extend(prefixed + suffix for suffix in suffixes)
+        else:
+            for key in keys:
+                extend(key + suffix for suffix in suffixes)
         return out
 
     def _expand_device_blocks(self, device_block_ids: list[int]) -> list[int]:
         f = self._device_block_size_factor
+        if f == 1:
+            return list(device_block_ids)
         return [b * f + i for b in device_block_ids for i in range(f)]
 
     # -- pin bookkeeping -------------------------------------------------
@@ -622,19 +674,57 @@ class RaidenOffloadingManager(OffloadingManager):
         keys = list(keys)
         warm = 0
         i = 0
-        while i < len(keys):
-            if keys[i] in self._inflight_store_keys:
+        n_keys = len(keys)
+        inflight = self._inflight_store_keys
+        factor = self._device_block_size_factor
+        servable = self._servable_statuses
+        hbm_status = self._block_status.HBM
+        hash_to_admission = self._hash_to_admission
+        while i < n_keys:
+            if keys[i] in inflight:
                 warm += 1
                 i += 1
                 continue
             j = i
-            while j < len(keys) and keys[j] not in self._inflight_store_keys:
+            while j < n_keys and keys[j] not in inflight:
                 j += 1
-            run = [self._sub_hashes(key) for key in keys[i:j]]
-            matches = self._probe([h for subs in run for h in subs])
-            answered = self._count_warm_prefix(run, matches)
+            run_len = j - i
+            flat_subs = self._expand_keys(keys[i:j])
+            matches = self._probe(flat_subs)
+            n_matches = len(matches)
+            answered = 0
+            if factor == 1:
+                for idx in range(min(run_len, n_matches)):
+                    sub_hash, block = matches[idx]
+                    st_val = block.status
+                    if st_val in servable or (
+                        st_val == hbm_status and sub_hash in hash_to_admission
+                    ):
+                        answered += 1
+                    else:
+                        break
+            else:
+                pos = 0
+                for _ in range(run_len):
+                    end = pos + factor
+                    if end > n_matches:
+                        break
+                    ok = True
+                    for idx in range(pos, end):
+                        sub_hash, block = matches[idx]
+                        st_val = block.status
+                        if st_val in servable or (
+                            st_val == hbm_status and sub_hash in hash_to_admission
+                        ):
+                            continue
+                        ok = False
+                        break
+                    if not ok:
+                        break
+                    pos = end
+                    answered += 1
             warm += answered
-            if answered < len(run):
+            if answered < run_len:
                 break
             i = j
         return warm
@@ -681,7 +771,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # that order, the prefix would end up least recent, so the LRU would
         # drop a conversation's head first and strand the rest (a hit needs
         # the prefix). Releasing the tail first leaves the prefix most recent.
-        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        skip = self._skip_pin_statuses
         for key in reversed(list(keys)):
             sub_hashes = self._sub_hashes(key)
             held = [
@@ -714,8 +804,8 @@ class RaidenOffloadingManager(OffloadingManager):
         released; peer (REMOTE) and storage-tier (SHARED_STORAGE) answers hold
         no pin, as in `touch`.
         """
-        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
-        whole_statuses = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        skip = self._skip_pin_statuses
+        whole_statuses = self._whole_host_statuses
         refreshed = 0
         for key in keys:
             if key in self._inflight_store_keys:
@@ -853,11 +943,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
         keys_to_store: list[OffloadKey] = []
-        resident_statuses = (
-            self._block_status.HOST,
-            self._block_status.HOST_AND_HBM,
-            self._block_status.REMOTE,
-        )
+        resident_statuses = self._resident_statuses
         for key in keys:
             if key in self._inflight_store_keys:
                 continue

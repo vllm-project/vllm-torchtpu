@@ -59,7 +59,9 @@ fp8_oproj_all_reduce.py), bitwise the two-call path, for blocks of at most
 layer's own forward.
 """
 
+import contextlib
 import faulthandler
+import os
 
 import jax
 import torch
@@ -79,6 +81,7 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode.all_reduce import (
     check_chip_pairs,
 )
 from vllm_torchtpu.kernels.experimental.small_collectives import (
+    all_gather,
     all_reduce,
     reduce_scatter,
 )
@@ -157,6 +160,331 @@ _MM_AR_OP = None
 # The same kernel with the value up-projection first (TPU_FUSED_UV_OPROJ).
 _UV_MM_AR_OP = None
 _UV_SCALED_MM_AR_OP = None
+# Tiny f32 one-shot VMEM collectives for vocab-parallel sampling
+# (TPU_SAMPLER_VP_SMALL_COLL).
+MAX_F32_SMALL_ELEMS = 4096
+_AR_F32_OP = None
+_AG_F32_OP = None
+# Symbolic-row-safe small all-gathers for MTP drafter graphs (compiled once
+# with dynamic dim 0 and specialized per bucket in JAX):
+# - _AG_PAIR_F32_OP: [rows, 2] f32 -> [tp, rows, 2] f32 via VMEM one-shot AG.
+# - _AG_BF16_COLS_OP: [rows, cols] bf16 -> [rows, tp * cols] bf16 via VMEM
+#   one-shot AG (rows <= 32) or HBM chip-pair AG (32 < rows <= 128).
+_AG_PAIR_F32_OP = None
+_AG_BF16_COLS_OP = None
+_TP_ALL_REDUCE = False
+# Set while tracing MtpFusedLoop whose compile_sizes are all guaranteed
+# <= min(fused_max_rows(), fused_limit_m()), so uv_oproj_fits can check
+# static geometry without comparing symbolic rows.
+_IN_MTP_FUSED_LOOP = False
+
+
+@contextlib.contextmanager
+def mtp_fused_loop_scope(enabled: bool):
+    global _IN_MTP_FUSED_LOOP
+    prev = _IN_MTP_FUSED_LOOP
+    if enabled:
+        _IN_MTP_FUSED_LOOP = True
+    try:
+        yield
+    finally:
+        _IN_MTP_FUSED_LOOP = prev
+
+
+def _build_f32_all_reduce(mesh, lane_axis: str | None = None):
+    """One-shot VMEM f32 all-reduce of a [rows, 128] block over ``mesh``."""
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+    suffix = "_dp_tp" if lane_axis is not None else ""
+    op_name = f"pallas::small_all_reduce_f32{suffix}"
+
+    if lane_axis is not None:
+
+        def body_lane(block, rank, lane):
+            return all_reduce.small_all_reduce(
+                block,
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                rank=rank,
+                lane_axis=lane_axis,
+                lane=lane,
+                form="oneshot",
+            )
+
+        def fn_lane(x: jax.Array, rank: jax.Array, lane: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                body_lane,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )(x, rank, lane)
+
+        return sharded_jax_op(
+            op_name,
+            fn_lane,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec),
+            output_partition_specs=spec,
+            fake=lambda x, rank, lane: torch.empty_like(x),
+        )
+
+    def body(block, rank):
+        return all_reduce.small_all_reduce(
+            block, num_cores=n, axis=EP_AXIS_NAME, rank=rank, form="oneshot"
+        )
+
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, rank)
+
+    return sharded_jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+        fake=lambda x, rank: torch.empty_like(x),
+    )
+
+
+def _build_f32_all_gather(mesh, lane_axis: str | None = None):
+    """One-shot VMEM f32 all-gather of a [rows, 128] block over ``mesh``."""
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+    suffix = "_dp_tp" if lane_axis is not None else ""
+    op_name = f"pallas::small_all_gather_f32{suffix}"
+
+    if lane_axis is not None:
+
+        def body_lane(block, rank, lane):
+            return all_reduce.small_all_gather_vmem(
+                block,
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                rank=rank,
+                lane_axis=lane_axis,
+                lane=lane,
+            )
+
+        def fn_lane(x: jax.Array, rank: jax.Array, lane: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                body_lane,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )(x, rank, lane)
+
+        return sharded_jax_op(
+            op_name,
+            fn_lane,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec),
+            output_partition_specs=spec,
+            fake=lambda x, rank, lane: x.new_empty((n * x.shape[0], x.shape[1])),
+        )
+
+    def body(block, rank):
+        return all_reduce.small_all_gather_vmem(
+            block, num_cores=n, axis=EP_AXIS_NAME, rank=rank
+        )
+
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, rank)
+
+    return sharded_jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+        fake=lambda x, rank: x.new_empty((n * x.shape[0], x.shape[1])),
+    )
+
+
+def _build_f32_pair_all_gather(mesh, lane_axis: str | None = None):
+    """Symbolic-row-safe f32 pair all-gather: `[rows, 2]` -> `[n, rows, 2]`.
+
+    Takes the concrete bucket shape inside JAX (like `_AR_SIZED_OP`), routing
+    small blocks (`numel <= MAX_F32_SMALL_ELEMS`) through `small_all_gather_vmem`
+    and larger blocks through `jax.lax.all_gather`.
+    """
+    import jax.numpy as jnp
+
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+    suffix = "_dp_tp" if lane_axis is not None else ""
+    op_name = f"pallas::small_all_gather_pair_f32{suffix}"
+
+    def _run_ag(block, rank, lane=None):
+        rows, width = block.shape
+        numel = rows * width
+        if 0 < numel <= MAX_F32_SMALL_ELEMS:
+            tile = 8 * LANES
+            padded = ((numel + tile - 1) // tile) * tile
+            flat = block.reshape(-1)
+            if padded > numel:
+                flat = jnp.pad(flat, (0, padded - numel))
+            kw = {"lane_axis": lane_axis, "lane": lane} if lane_axis is not None else {}
+            gathered = all_reduce.small_all_gather_vmem(
+                flat.reshape(padded // LANES, LANES),
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                rank=rank,
+                **kw,
+            )
+            return gathered.reshape(n, padded)[:, :numel].reshape(n, rows, width)
+        return jax.lax.all_gather(block, EP_AXIS_NAME, axis=0, tiled=False)
+
+    if lane_axis is not None:
+
+        def body_lane(block, rank, lane):
+            return _run_ag(block, rank, lane)
+
+        def fn_lane(x: jax.Array, rank: jax.Array, lane: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                body_lane,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )(x, rank, lane)
+
+        return sharded_jax_op(
+            op_name,
+            fn_lane,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec),
+            output_partition_specs=spec,
+            fake=lambda x, rank, lane: x.new_empty((n, x.shape[0], x.shape[1])),
+        )
+
+    def body(block, rank):
+        return _run_ag(block, rank)
+
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, rank)
+
+    return sharded_jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+        fake=lambda x, rank: x.new_empty((n, x.shape[0], x.shape[1])),
+    )
+
+
+def _build_bf16_cols_all_gather(
+    mesh, pair_rows: int = 0, lane_axis: str | None = None
+):
+    """Symbolic-row-safe bf16 column all-gather: `[rows, cols]` -> `[rows, n * cols]`.
+
+    At concrete export shape inside JAX:
+    - `1 <= rows <= 32` (`cols % 128 == 0`): one-shot VMEM `small_all_gather_vmem`
+      (reshaping e.g. `8x768 -> 16x384` with zero padding when divisible by
+      `16 * 128`, or padding rows to a multiple of 16).
+    - `32 < rows <= 128` (`numel % (2 * 8 * 128) == 0`): HBM `small_all_gather`
+      over bitcast `uint32` words (`mode="pairs"` when chip pairs are verified
+      and `n >= 4` even, else `"oneshot"`).
+    - Otherwise: `jax.lax.all_gather`.
+    """
+    import jax.numpy as jnp
+
+    n = mesh.shape[EP_AXIS_NAME]
+    spec = PartitionSpec(EP_AXIS_NAME)
+    suffix = "_dp_tp" if lane_axis is not None else ""
+    op_name = f"pallas::small_all_gather_bf16_cols{suffix}"
+    hbm_operand = bool(envs.TPU_SMALL_COLL_HBM_OPERAND)
+    use_pairs = pair_rows > 0 and n >= 4 and (n % 2 == 0)
+
+    def _run_ag(block, rank, lane=None):
+        rows, cols = block.shape
+        numel = rows * cols
+        kw = {"lane_axis": lane_axis, "lane": lane} if lane_axis is not None else {}
+        if 1 <= rows <= 32 and cols > 0 and cols % LANES == 0:
+            if rows % 16 == 0:
+                gathered = all_reduce.small_all_gather_vmem(
+                    block, num_cores=n, axis=EP_AXIS_NAME, rank=rank, **kw
+                ).reshape(n, rows, cols)
+            elif numel % (16 * LANES) == 0:
+                gathered = all_reduce.small_all_gather_vmem(
+                    block.reshape(16, numel // 16),
+                    num_cores=n,
+                    axis=EP_AXIS_NAME,
+                    rank=rank,
+                    **kw,
+                ).reshape(n, rows, cols)
+            else:
+                r_pad = ((rows + 15) // 16) * 16
+                padded = jnp.pad(block, ((0, r_pad - rows), (0, 0)))
+                gathered = all_reduce.small_all_gather_vmem(
+                    padded, num_cores=n, axis=EP_AXIS_NAME, rank=rank, **kw
+                ).reshape(n, r_pad, cols)[:, :rows, :]
+        elif 32 < rows <= 128 and numel > 0 and numel % (2 * 8 * LANES) == 0:
+            u32 = jax.lax.bitcast_convert_type(block.reshape(-1, 2), jnp.uint32)
+            out_u32 = all_gather.small_all_gather(
+                u32,
+                num_cores=n,
+                axis=EP_AXIS_NAME,
+                rank=rank,
+                collective_id=all_gather.COLLECTIVE_ID,
+                hbm_operand=hbm_operand,
+                mode="pairs" if use_pairs else "oneshot",
+                **kw,
+            )
+            gathered = jax.lax.bitcast_convert_type(
+                out_u32, jnp.bfloat16
+            ).reshape(n, rows, cols)
+        else:
+            gathered = jax.lax.all_gather(block, EP_AXIS_NAME, axis=0, tiled=False)
+        return jnp.transpose(gathered, (1, 0, 2)).reshape(rows, n * cols)
+
+    if lane_axis is not None:
+
+        def body_lane(block, rank, lane):
+            return _run_ag(block, rank, lane)
+
+        def fn_lane(x: jax.Array, rank: jax.Array, lane: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                body_lane,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )(x, rank, lane)
+
+        return sharded_jax_op(
+            op_name,
+            fn_lane,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec),
+            output_partition_specs=spec,
+            fake=lambda x, rank, lane: x.new_empty((x.shape[0], n * x.shape[1])),
+        )
+
+    def body(block, rank):
+        return _run_ag(block, rank)
+
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            body, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False
+        )(x, rank)
+
+    return sharded_jax_op(
+        op_name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec),
+        output_partition_specs=spec,
+        fake=lambda x, rank: x.new_empty((x.shape[0], n * x.shape[1])),
+    )
 
 
 def _build_all_reduce(
@@ -319,6 +647,7 @@ def _build_matmul_all_reduce(
     ag_pair_rows: int = 0,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    oneshot_pairs_max_m: int = 0,
 ):
     """The fused op over ``mesh``: fn(x [rows, k] bf16, w [k, n] fp8, w_s [n] f32,
     rank int32 [1] [, lane int32 [1]]) per core -> the sum over the cores of
@@ -344,6 +673,7 @@ def _build_matmul_all_reduce(
                 ag_pair_rows=ag_pair_rows,
                 wire=wire,
                 fast_pairs=fast_pairs,
+                oneshot_pairs_max_m=oneshot_pairs_max_m,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -388,6 +718,7 @@ def _build_matmul_all_reduce(
             ag_pair_rows=ag_pair_rows,
             wire=wire,
             fast_pairs=fast_pairs,
+            oneshot_pairs_max_m=oneshot_pairs_max_m,
             max_m=max_m,
             limit_m=limit_m,
         )
@@ -420,6 +751,7 @@ def _build_uv_matmul_all_reduce(
     ag_pair_rows: int = 0,
     wire: str = "bf16",
     fast_pairs: bool = False,
+    oneshot_pairs_max_m: int = 0,
 ):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
     latent, v], [w_uv_s,] w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]
@@ -450,6 +782,7 @@ def _build_uv_matmul_all_reduce(
                     ag_pair_rows=ag_pair_rows,
                     wire=wire,
                     fast_pairs=fast_pairs,
+                    oneshot_pairs_max_m=oneshot_pairs_max_m,
                     max_m=max_m,
                     limit_m=limit_m,
                 )
@@ -501,6 +834,7 @@ def _build_uv_matmul_all_reduce(
                 ag_pair_rows=ag_pair_rows,
                 wire=wire,
                 fast_pairs=fast_pairs,
+                oneshot_pairs_max_m=oneshot_pairs_max_m,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -552,6 +886,7 @@ def _build_uv_matmul_all_reduce(
                 ag_pair_rows=ag_pair_rows,
                 wire=wire,
                 fast_pairs=fast_pairs,
+                oneshot_pairs_max_m=oneshot_pairs_max_m,
                 max_m=max_m,
                 limit_m=limit_m,
             )
@@ -599,6 +934,7 @@ def _build_uv_matmul_all_reduce(
             ag_pair_rows=ag_pair_rows,
             wire=wire,
             fast_pairs=fast_pairs,
+            oneshot_pairs_max_m=oneshot_pairs_max_m,
             max_m=max_m,
             limit_m=limit_m,
         )
@@ -911,6 +1247,7 @@ def prebuild(hidden_size: int = 0) -> None:
     global _CORES, _MESH_RANKS, _TP_GROUP_RANKS, _DP_COMBINE
     global _AR_VALID_OP, _VALID_TILE_ROWS, _MM_AR_OP, _UV_MM_AR_OP
     global _UV_SCALED_MM_AR_OP, _PAIR_ROWS
+    global _AR_F32_OP, _AG_F32_OP, _AG_PAIR_F32_OP, _AG_BF16_COLS_OP, _TP_ALL_REDUCE
     if not envs.TPU_SMALL_ALL_REDUCE or _AR_OP is not None:
         return
     mesh = build_ep_mesh()
@@ -978,6 +1315,14 @@ def prebuild(hidden_size: int = 0) -> None:
     if envs.TPU_SMALL_ALL_REDUCE_CHIP_PAIRS:
         _PAIR_ROWS = _arm_chip_pairs(ar_mesh, mesh_index, hidden_size, **lane_kw)
     _AR_OP = _build_all_reduce(ar_mesh, pair_rows=_PAIR_ROWS, **lane_kw)
+    _TP_ALL_REDUCE = tp_all_reduce
+    if tp_all_reduce and type(ar_mesh).__name__ == "Mesh":
+        _AR_F32_OP = _build_f32_all_reduce(ar_mesh, **lane_kw)
+        _AG_F32_OP = _build_f32_all_gather(ar_mesh, **lane_kw)
+        _AG_PAIR_F32_OP = _build_f32_pair_all_gather(ar_mesh, **lane_kw)
+        _AG_BF16_COLS_OP = _build_bf16_cols_all_gather(
+            ar_mesh, pair_rows=_PAIR_ROWS, **lane_kw
+        )
     if envs.TPU_SMALL_ALL_REDUCE_DRAFT:
         _AR_SIZED_OP = _build_all_reduce(
             ar_mesh, psum_above=max_rows(), pair_rows=_PAIR_ROWS, **lane_kw
@@ -994,9 +1339,15 @@ def prebuild(hidden_size: int = 0) -> None:
         )
     oproj_wire = (envs.TPU_FUSED_OPROJ_AR_WIRE or "bf16").lower()
     oproj_fast_pairs = bool(envs.TPU_FUSED_OPROJ_AR_FAST_PAIRS)
+    raw_oneshot_max_m = os.getenv("TPU_FUSED_OPROJ_AR_ONESHOT_PAIRS_MAX_M", "0").strip()
+    oneshot_max_m = max(0, int(raw_oneshot_max_m)) if raw_oneshot_max_m else 0
+    oproj_oneshot_pairs_max_m = oneshot_max_m if _PAIR_ROWS > 0 else 0
     fused_pair_rows = (
         _PAIR_ROWS
-        if (envs.TPU_FUSED_OPROJ_AR_CHIP_PAIRS or oproj_wire != "bf16")
+        if (
+            _PAIR_ROWS > 0
+            and (envs.TPU_FUSED_OPROJ_AR_CHIP_PAIRS or oproj_wire != "bf16")
+        )
         else 0
     )
     if envs.TPU_FUSED_OPROJ_AR and tp_all_reduce:
@@ -1008,6 +1359,7 @@ def prebuild(hidden_size: int = 0) -> None:
             ag_pair_rows=_PAIR_ROWS,
             wire=oproj_wire,
             fast_pairs=oproj_fast_pairs,
+            oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
             **lane_kw,
         )
         if envs.TPU_FUSED_UV_OPROJ:
@@ -1019,6 +1371,7 @@ def prebuild(hidden_size: int = 0) -> None:
                 ag_pair_rows=_PAIR_ROWS,
                 wire=oproj_wire,
                 fast_pairs=oproj_fast_pairs,
+                oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
                 **lane_kw,
             )
             _UV_SCALED_MM_AR_OP = _build_uv_matmul_all_reduce(
@@ -1030,6 +1383,7 @@ def prebuild(hidden_size: int = 0) -> None:
                 ag_pair_rows=_PAIR_ROWS,
                 wire=oproj_wire,
                 fast_pairs=oproj_fast_pairs,
+                oneshot_pairs_max_m=oproj_oneshot_pairs_max_m,
                 **lane_kw,
             )
     logger.info(
@@ -1147,6 +1501,99 @@ def all_reduce_or(x: torch.Tensor, ranks, fallback) -> torch.Tensor:
     return retain(fallback(x))
 
 
+def small_all_reduce_f32_or(x: torch.Tensor, fallback) -> torch.Tensor:
+    """One-shot VMEM Pallas all-reduce of a small float32 tensor over TP,
+    falling back to ``fallback(x)`` when unarmed, eager, CPU, or too large."""
+    if (
+        _AR_F32_OP is None
+        or not _TP_ALL_REDUCE
+        or not torch.compiler.is_compiling()
+        or x.dtype != torch.float32
+        or x.device.type == "cpu"
+    ):
+        return fallback(x)
+    numel = x.numel()
+    if numel == 0 or numel > MAX_F32_SMALL_ELEMS:
+        return fallback(x)
+    tile = 8 * LANES
+    padded = ((numel + tile - 1) // tile) * tile
+    rows = padded // LANES
+    flat = x.reshape(-1)
+    if padded > numel:
+        flat = torch.nn.functional.pad(flat, (0, padded - numel))
+    out = _AR_F32_OP(flat.view(rows, LANES), *_rank_args())
+    return out.reshape(-1)[:numel].view(x.shape)
+
+
+def small_all_gather_f32_or(x: torch.Tensor, tp_size: int, fallback) -> torch.Tensor:
+    """One-shot VMEM Pallas all-gather of a small float32 tensor along dim 0
+    over TP (matching ``tensor_model_parallel_all_gather(x, dim=0)``),
+    falling back to ``fallback(x)`` when unarmed, eager, CPU, or too large."""
+    if (
+        _AG_F32_OP is None
+        or not _TP_ALL_REDUCE
+        or _CORES != tp_size
+        or not torch.compiler.is_compiling()
+        or x.dtype != torch.float32
+        or x.device.type == "cpu"
+    ):
+        return fallback(x)
+    numel = x.numel()
+    if numel == 0 or numel > MAX_F32_SMALL_ELEMS:
+        return fallback(x)
+    tile = 8 * LANES
+    padded = ((numel + tile - 1) // tile) * tile
+    rows = padded // LANES
+    flat = x.reshape(-1)
+    if padded > numel:
+        flat = torch.nn.functional.pad(flat, (0, padded - numel))
+    gathered = _AG_F32_OP(flat.view(rows, LANES), *_rank_args())
+    gathered = gathered.view(tp_size, padded)[:, :numel]
+    return gathered.reshape(tp_size * x.shape[0], *x.shape[1:])
+
+
+def small_all_gather_pair_f32_armed(tp_size: int) -> bool:
+    """Whether symbolic-row-safe f32 pair VMEM all-gather is armed for `tp_size`."""
+    return _AG_PAIR_F32_OP is not None and _TP_ALL_REDUCE and _CORES == tp_size
+
+
+def small_all_gather_pair_f32_or(
+    pair: torch.Tensor, tp_size: int, fallback
+) -> torch.Tensor:
+    """All-gather `[rows, 2]` f32 -> `[tp_size, rows, 2]` f32 through
+    `_AG_PAIR_F32_OP` (symbolic-row-safe inside MTP drafter graphs), falling
+    back to `fallback(pair)` when unarmed, eager, CPU, or non-2D/f32."""
+    if (
+        not small_all_gather_pair_f32_armed(tp_size)
+        or not torch.compiler.is_compiling()
+        or pair.dim() != 2
+        or pair.dtype != torch.float32
+        or pair.device.type == "cpu"
+    ):
+        return fallback(pair)
+    return _AG_PAIR_F32_OP(pair, *_rank_args())
+
+
+def small_all_gather_bf16_cols_or(
+    local: torch.Tensor, tp_size: int, fallback
+) -> torch.Tensor:
+    """Column all-gather `[rows, cols]` bf16 -> `[rows, tp_size * cols]` bf16
+    through `_AG_BF16_COLS_OP` (symbolic-row-safe inside MTP drafter graphs),
+    falling back to `fallback(local)` when unarmed, eager, CPU, or unsupported."""
+    if (
+        _AG_BF16_COLS_OP is None
+        or not _TP_ALL_REDUCE
+        or _CORES != tp_size
+        or not torch.compiler.is_compiling()
+        or local.dim() != 2
+        or local.dtype != torch.bfloat16
+        or local.device.type == "cpu"
+        or local.shape[1] % LANES != 0
+    ):
+        return fallback(local)
+    return _AG_BF16_COLS_OP(local, *_rank_args())
+
+
 def dp_combine_or(x: torch.Tensor, fallback) -> torch.Tensor:
     """The DP MoE combine of ``x`` ([dp * rows, hidden], block r for DP rank
     r): the kernel for a small block when the DP group is the mesh,
@@ -1219,11 +1666,13 @@ def _uv_weight(attn_layer):
 
 def uv_oproj_fits(rows, attn_layer, layer) -> bool:
     """Whether a decode block of ``rows`` takes W_UV + o_proj + all-reduce in one
-    kernel (TPU_FUSED_UV_OPROJ): a warmup trace, the fused o_proj kernel's
-    weights, a supported W_UV (+ optional W_UV_scale) and a supported block.
-    Static at trace time, so the attention op is told before it runs whether to
-    return the latent."""
-    if not (torch.compiler.is_compiling() and shape_variants.in_warmup()):
+    kernel (TPU_FUSED_UV_OPROJ): a warmup trace (or an MtpFusedLoop trace whose
+    compile_sizes are all guaranteed <= min(fused_max_rows(), fused_limit_m())),
+    the fused o_proj kernel's weights, a supported W_UV (+ optional W_UV_scale)
+    and a supported block. Static at trace time, so the attention op is told
+    before it runs whether to return the latent."""
+    in_loop = _IN_MTP_FUSED_LOOP
+    if not (torch.compiler.is_compiling() and (shape_variants.in_warmup() or in_loop)):
         return False
     weights = _fused_layer_weights(layer)
     uv_weights = _uv_weight(attn_layer)
@@ -1237,8 +1686,9 @@ def uv_oproj_fits(rows, attn_layer, layer) -> bool:
         return False
     w, _ = weights
     heads, latent, _ = w_uv.shape
+    check_rows = 1 if in_loop else rows
     return fp8_oproj_all_reduce.supports_uv(
-        rows,
+        check_rows,
         heads,
         latent,
         w.shape[0],

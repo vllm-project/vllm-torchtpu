@@ -91,11 +91,13 @@ def small_all_gather(
     """
     if x.ndim != 1:
         raise ValueError(f"small_all_gather takes a flat block, got {x.shape}")
-    if mode not in ("oneshot", "pairs"):
-        raise ValueError(f"small_all_gather mode must be 'oneshot' or 'pairs', got {mode!r}")
+    if mode not in ("oneshot", "pairs", "pairs_vmem"):
+        raise ValueError(
+            f"small_all_gather mode must be 'oneshot', 'pairs', or 'pairs_vmem', got {mode!r}"
+        )
     n = num_cores
-    if mode == "pairs" and (n < 4 or n % 2 != 0):
-        raise ValueError(f"small_all_gather mode='pairs' needs even num_cores >= 4, got {n}")
+    if mode in ("pairs", "pairs_vmem") and (n < 4 or n % 2 != 0):
+        raise ValueError(f"small_all_gather mode={mode!r} needs even num_cores >= 4, got {n}")
     size = x.shape[0]
     if size % (8 * LANES):
         raise ValueError(f"small_all_gather needs a multiple of {8 * LANES} words")
@@ -109,7 +111,17 @@ def small_all_gather(
     rows = size // LANES
     data_rank = rank is not None
     data_lane = lane_axis is not None and lane is not None
-    use_pairs = mode == "pairs"
+    chips = n // 2
+    vmem_bytes = chips * rows * LANES * jnp.dtype(x.dtype).itemsize
+    use_pairs_vmem = mode == "pairs_vmem" or (
+        mode == "pairs" and vmem_bytes <= 2 * 1024 * 1024
+    )
+    use_pairs = mode == "pairs" and not use_pairs_vmem
+    step_order = (
+        [1, chips - 1] + list(range(2, chips - 1))
+        if chips >= 4
+        else list(range(1, chips))
+    )
 
     def kernel(*refs):
         refs = list(refs)
@@ -120,13 +132,77 @@ def small_all_gather(
             my_lane = refs.pop(0)[0]
         else:
             my_lane = lax.axis_index(lane_axis)
-        x_ref, o_ref, send_sem, recv_sem, local_sem = refs
 
         def peer(j):
             ids = {axis: jnp.int32(j)}
             if lane_axis is not None:
                 ids[lane_axis] = my_lane
             return ids
+
+        if use_pairs_vmem:
+            x_ref, o_ref, x_buf, recv_buf, send_sem, recv_sem, opp_sem, local_sem = refs
+            # Overlap the single HBM->VMEM load of x_ref with the barrier.
+            load_x = pltpu.make_async_copy(x_ref, x_buf, local_sem)
+            load_x.start()
+
+            sem = pltpu.get_barrier_semaphore()
+            for j in range(n):
+                pl.semaphore_signal(sem, 1, device_id=peer(j), device_id_type=MESH)
+            pl.semaphore_wait(sem, n)
+            load_x.wait()
+
+            parity = lax.rem(me, 2)
+            chip = lax.div(me, 2)
+            mate = lax.bitwise_xor(me, 1)
+            mine = o_ref.at[pl.ds(pl.multiple_of(me * rows, rows), rows)]
+
+            # Stage 1: write own slot locally, push own block to mate's o_ref,
+            # and push own block to same-parity peers' VMEM recv_buf in
+            # neighbor-first order (1-hop before 2-hop diagonal).
+            pltpu.make_async_copy(x_buf, mine, local_sem).start()
+            pltpu.make_async_remote_copy(
+                src_ref=x_buf,
+                dst_ref=mine,
+                send_sem=send_sem,
+                recv_sem=opp_sem,
+                device_id=peer(mate),
+                device_id_type=MESH,
+            ).start()
+            for step in step_order:
+                to = 2 * lax.rem(chip + step, chips) + parity
+                pltpu.make_async_remote_copy(
+                    src_ref=x_buf,
+                    dst_ref=recv_buf.at[step - 1],
+                    send_sem=send_sem,
+                    recv_sem=recv_sem.at[step - 1],
+                    device_id=peer(to),
+                    device_id_type=MESH,
+                ).start()
+
+            # Stage 2: as each same-parity peer lands in VMEM (neighbor-first),
+            # write to own o_ref AND forward directly from VMEM to mate's o_ref.
+            for step in step_order:
+                slot = 2 * lax.rem(chip + chips - step, chips) + parity
+                slot_view = o_ref.at[pl.ds(pl.multiple_of(slot * rows, rows), rows)]
+                wait_bytes_of(recv_buf.at[step - 1], recv_sem.at[step - 1])
+                pltpu.make_async_remote_copy(
+                    src_ref=recv_buf.at[step - 1],
+                    dst_ref=slot_view,
+                    send_sem=send_sem,
+                    recv_sem=opp_sem,
+                    device_id=peer(mate),
+                    device_id_type=MESH,
+                ).start()
+                pltpu.make_async_copy(recv_buf.at[step - 1], slot_view, local_sem).start()
+
+            opp_blocks = o_ref.at[pl.ds(0, chips * rows)]
+            wait_bytes_of(opp_blocks, opp_sem)
+            wait_bytes_of(opp_blocks, local_sem)
+            others = o_ref.at[pl.ds(0, (n - 1) * rows)]
+            wait_bytes_of(others, send_sem)
+            return
+
+        x_ref, o_ref, send_sem, recv_sem, local_sem = refs
 
         sem = pltpu.get_barrier_semaphore()
         for j in range(n):
@@ -135,7 +211,6 @@ def small_all_gather(
 
         mine = o_ref.at[pl.ds(pl.multiple_of(me * rows, rows), rows)]
         if use_pairs:
-            chips = n // 2
             parity = lax.rem(me, 2)
             chip = lax.div(me, 2)
             mate = lax.bitwise_xor(me, 1)
@@ -215,16 +290,26 @@ def small_all_gather(
     block = x.reshape(rows, LANES)
     if hbm_operand:
         block = pltpu.with_memory_space_constraint(block, pltpu.HBM)
-    scratch = (
-        [
+    if use_pairs_vmem:
+        scratch = [
+            pltpu.VMEM((rows, LANES), x.dtype),
+            pltpu.VMEM((chips - 1, rows, LANES), x.dtype),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((chips - 1,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
+        ]
+        pairs_tag = "_pairs_vmem" if mode == "pairs_vmem" else "_pairs"
+    elif use_pairs:
+        scratch = [
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA((n,)),
             pltpu.SemaphoreType.DMA,
         ]
-        if use_pairs
-        else [pltpu.SemaphoreType.DMA] * 3
-    )
-    pairs_tag = "_pairs" if use_pairs else ""
+        pairs_tag = "_pairs"
+    else:
+        scratch = [pltpu.SemaphoreType.DMA] * 3
+        pairs_tag = ""
     out = pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n * rows, LANES), x.dtype),

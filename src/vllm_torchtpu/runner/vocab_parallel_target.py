@@ -40,6 +40,7 @@ class VocabShardHead:
     width: int  # local columns, padding included
     tp_size: int
     vocab_size: int  # the full logits' columns (the original vocabulary)
+    verify_meta: torch.Tensor | None = None
 
 
 def resolve_head(model: torch.nn.Module) -> VocabShardHead:
@@ -75,13 +76,51 @@ def resolve_head(model: torch.nn.Module) -> VocabShardHead:
             "TPU_SAMPLER_VOCAB_PARALLEL_TARGET."
         )
     start = int(shard.padded_org_vocab_start_index)
+    dev = head.weight.device
+    if dev.type == "tpu":
+        from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+            prebuild_vp_spec_verify_ops,
+        )
+
+        prebuild_vp_spec_verify_ops()
     return VocabShardHead(
         owner=module,
-        vocab_start=torch.tensor(start, dtype=torch.int32).to(head.weight.device),
+        vocab_start=torch.tensor(start, dtype=torch.int32).to(dev),
         num_org_local=int(shard.num_org_elements),
         width=int(shard.num_org_elements_padded),
         tp_size=int(head.tp_size),
         vocab_size=int(processor.org_vocab_size),
+        verify_meta=torch.tensor(
+            [int(shard.num_org_elements), start, int(shard.num_org_elements_padded)],
+            dtype=torch.int32,
+        ).to(dev),
+    )
+
+
+def can_fuse_lm_head(head: VocabShardHead | None) -> bool:
+    """Whether ``shard_logits_and_verify_stats`` can fuse target ``lm_head``
+    and per-shard softmax/argmax statistics into the spec-verify program."""
+    if head is None or head.verify_meta is None:
+        return False
+    processor = getattr(head.owner, "logits_processor", None)
+    lm_head = getattr(head.owner, "lm_head", None)
+    if (
+        processor is None
+        or lm_head is None
+        or getattr(processor, "soft_cap", None) is not None
+        or getattr(processor, "logits_as_input", False)
+        or getattr(processor, "scale", 1.0) != 1.0
+        or getattr(processor, "head_dtype", None) not in (None, torch.bfloat16)
+    ):
+        return False
+    qm = getattr(lm_head, "quant_method", None)
+    w = getattr(lm_head, "weight", None)
+    return (
+        getattr(lm_head, "bias", None) is None
+        and bool(getattr(qm, "lm_head_hbm", False))
+        and getattr(qm, "_verify_stats_op", None) is not None
+        and isinstance(w, torch.Tensor)
+        and w.dtype == torch.bfloat16
     )
 
 
@@ -91,6 +130,19 @@ def shard_logits(head: VocabShardHead, hidden_states: torch.Tensor) -> torch.Ten
     included."""
     processor = cast("LogitsProcessor", head.owner.logits_processor)
     return processor(head.owner.lm_head, hidden_states, skip_gather=True)
+
+
+def shard_logits_and_verify_stats(
+    head: VocabShardHead,
+    hidden_states: torch.Tensor,
+    divisor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused HBM-streaming ``lm_head`` + per-shard softmax/argmax statistics."""
+    assert head.verify_meta is not None
+    lm_head = head.owner.lm_head
+    return lm_head.quant_method.apply_with_verify_stats(
+        lm_head, hidden_states, divisor, head.verify_meta
+    )
 
 
 def step_eligible(

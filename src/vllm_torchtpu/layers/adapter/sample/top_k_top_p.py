@@ -37,6 +37,7 @@ def _int32_bsearch(
     radix_bits: int = 1,
     skip_bits: int = 0,
     top_clear_bits: int = 0,
+    low_skip_bits: int = 0,
 ) -> torch.Tensor:
     """Batched binary search over int32 values.
 
@@ -78,15 +79,16 @@ def _int32_bsearch(
         current_bits = current_bits | torch.where(
             predicate(current_bits), sign_bit, zero
         )
-    # Bits hi-1..0 remain to be searched.
+    # Bits hi-1..lo remain to be searched.
     hi = 31 if top_clear_bits == 0 else 32 - top_clear_bits
+    lo = low_skip_bits
 
     if radix_bits > 1:
-        # Bits hi-1..0 in digits of up to radix_bits bits, high digit first.
+        # Bits hi-1..lo in digits of up to radix_bits bits, high digit first.
         # Within a fixed sign bit, int32 order is the order of the low 31 bits,
         # so candidate j of a digit at `shift` is current | (j << shift).
-        while hi > 0:
-            width = min(radix_bits, hi)
+        while hi > lo:
+            width = min(radix_bits, hi - lo)
             shift = hi - width
             num_cand = (1 << width) - 1
             cand = (
@@ -102,7 +104,10 @@ def _int32_bsearch(
         return current_bits
 
     for i in range(31):
-        bit = 1 << (30 - i)
+        bit_pos = 30 - i
+        if bit_pos < lo:
+            break
+        bit = 1 << bit_pos
         if skip_bits & bit or bit >= 1 << hi:
             continue
         bit_t = torch.full_like(current_bits, bit)
@@ -164,6 +169,7 @@ def _float32_bsearch(
     radix_bits: int = 1,
     skip_bits: int = 0,
     top_clear_bits: int = 0,
+    low_skip_bits: int = 0,
 ) -> torch.Tensor:
     """Binary search on finite float32 numbers.
 
@@ -203,7 +209,13 @@ def _float32_bsearch(
     # We search over bit patterns, which requires bit shifting and ordering of
     # bit patterns. This is natively supported on int32 but not on float32.
     result = _int32_bsearch(
-        batch_shape, int32_predicate, device, radix_bits, skip_bits, top_clear_bits
+        batch_shape,
+        int32_predicate,
+        device,
+        radix_bits,
+        skip_bits,
+        top_clear_bits,
+        low_skip_bits,
     )
     return _monotonic_int32_to_float32(result)
 
@@ -300,7 +312,12 @@ def _topp_bisect_threshold(
 
 
 def vocab_parallel_topp_threshold(
-    probs: torch.Tensor, top_p: torch.Tensor, radix_bits: int
+    probs: torch.Tensor,
+    top_p: torch.Tensor,
+    radix_bits: int,
+    low_skip_bits: int = 0,
+    use_small_coll: bool = False,
+    probs_padded256: bool = False,
 ) -> torch.Tensor:
     """The top-p threshold of each row from this rank's vocabulary shard.
 
@@ -317,19 +334,67 @@ def vocab_parallel_topp_threshold(
     keeps every column; here the positive search ends at +0.0, which keeps
     every column as well (probs >= 0). So the kept set {probs >= t} is the
     full search's in both cases. Needs top_p > 0.
+
+    ``low_skip_bits`` > 0 leaves the lowest ``low_skip_bits`` mantissa bits at
+    0 (e.g. 15 keeps 8 mantissa bits, 2x finer than bf16, and halves 3-bit
+    radix rounds from 10 to 5 while guaranteeing ``mass(probs >= t) >= top_p``).
+    ``use_small_coll`` routes the tiny f32 all-reduce through the one-shot
+    VMEM Pallas collective in ``small_all_reduce_op``.
     """
     from vllm.distributed import tensor_model_parallel_all_reduce
 
-    zero_val = torch.zeros_like(probs)
+    cand_mass_op = None
+    probs_256 = probs
+    if use_small_coll:
+        from vllm_torchtpu.layers.adapter.small_all_reduce_op import (
+            MAX_F32_SMALL_ELEMS,
+            small_all_reduce_f32_or,
+        )
+
+        def reduce_fn(x: torch.Tensor) -> torch.Tensor:
+            return small_all_reduce_f32_or(x, tensor_model_parallel_all_reduce)
+
+        if probs.device.type == "tpu" and torch.compiler.is_compiling():
+            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+                MAX_N_PAD,
+                get_vp_topp_cand_mass_op,
+            )
+
+            if (
+                radix_bits == 3
+                and low_skip_bits >= 15
+                and 15 * probs.shape[0] <= MAX_F32_SMALL_ELEMS
+            ):
+                radix_bits = 4
+            rem = probs.shape[-1] % 256
+            if not (probs_padded256 and rem == 0):
+                probs_256 = (
+                    torch.nn.functional.pad(probs, (0, 256 - rem)) if rem else probs
+                )
+            if 0 < probs_256.shape[-1] <= MAX_N_PAD:
+                cand_mass_op = get_vp_topp_cand_mass_op()
+    else:
+        reduce_fn = tensor_model_parallel_all_reduce
+
+    zero_val = None if cand_mass_op is not None and radix_bits > 1 else torch.zeros_like(probs)
 
     def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        local_mass = torch.sum(
-            torch.where(probs >= threshold.unsqueeze(-1), probs, zero_val), dim=-1
-        )
-        return tensor_model_parallel_all_reduce(local_mass) < top_p
+        if cand_mass_op is not None and threshold.ndim == 2:
+            local_mass = cand_mass_op(probs_256, threshold)
+        else:
+            zv = torch.zeros_like(probs) if zero_val is None else zero_val
+            local_mass = torch.sum(
+                torch.where(probs >= threshold.unsqueeze(-1), probs, zv), dim=-1
+            )
+        return reduce_fn(local_mass) < top_p
 
     return _float32_bsearch(
-        probs.shape[:-1], predicate, probs.device, radix_bits, top_clear_bits=2
+        probs.shape[:-1],
+        predicate,
+        probs.device,
+        radix_bits,
+        top_clear_bits=2,
+        low_skip_bits=low_skip_bits,
     )
 
 

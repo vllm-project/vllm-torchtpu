@@ -78,6 +78,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import TYPE_CHECKING
 
 import torch
@@ -265,6 +266,10 @@ class _LazyOffload:
     # Block id -> key of every block the previous scan saw, so a block that
     # waits in the window across steps is refreshed once, not every step.
     refreshed: dict[int, OffloadKey] = field(default_factory=dict)
+    # Bounded cache of block_hash -> (chunk_tokens, OffloadKey) across steps.
+    key_cache: dict[object, tuple[int | None, OffloadKey | None]] = field(
+        default_factory=dict
+    )
     # stored: jobs created; cancelled: flushed before launch (the block was
     # reused first); drained: flushed in flight (waited for); failed;
     # refreshed: tier-resident keys moved to the Most Recently Used end.
@@ -538,27 +543,51 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         block_ids: list[int] = []
         seen: set[OffloadKey] = set()
         partial_keys: set[OffloadKey] = set()
-        for position, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if position >= lazy.window_blocks:
-                break
+        chunk_tokens_by_group = lazy.chunk_tokens
+        partial_blocks = lazy.partial_blocks
+        tokens_per_hash = self.config.tokens_per_hash
+        pending_by_block = self._block_id_to_pending_jobs
+        failed_keys = lazy.failed_keys
+        key_cache = lazy.key_cache
+        if len(key_cache) > 8192:
+            key_cache.clear()
+        for block in islice(
+            pool.free_block_queue.iter_blocks_after(None), lazy.window_blocks
+        ):
             block_hash = block.block_hash
             if (
                 block_hash is None
                 or block.is_null
-                or block.block_id in self._block_id_to_pending_jobs
+                or block.block_id in pending_by_block
             ):
                 continue
-            chunk_tokens = lazy.chunk_tokens.get(get_group_id(block_hash))
             num_tokens = block.block_hash_num_tokens
-            if chunk_tokens is None or not num_tokens:
+            if not num_tokens:
                 continue
-            is_partial = bool(num_tokens % chunk_tokens)
-            if is_partial and not (
-                lazy.partial_blocks and num_tokens % self.config.tokens_per_hash == 0
-            ):
-                continue
-            key = make_offload_key(get_block_hash(block_hash), get_group_id(block_hash))
-            if key in lazy.failed_keys or key in seen:
+            cached = key_cache.get(block_hash)
+            if cached is None:
+                group_id = get_group_id(block_hash)
+                chunk_tokens = chunk_tokens_by_group.get(group_id)
+                if chunk_tokens is None:
+                    key_cache[block_hash] = (None, None)
+                    continue
+                is_partial = bool(num_tokens % chunk_tokens)
+                if is_partial and not (
+                    partial_blocks and num_tokens % tokens_per_hash == 0
+                ):
+                    continue
+                key = make_offload_key(get_block_hash(block_hash), group_id)
+                key_cache[block_hash] = (chunk_tokens, key)
+            else:
+                chunk_tokens, key = cached
+                if chunk_tokens is None or key is None:
+                    continue
+                is_partial = bool(num_tokens % chunk_tokens)
+                if is_partial and not (
+                    partial_blocks and num_tokens % tokens_per_hash == 0
+                ):
+                    continue
+            if key in failed_keys or key in seen:
                 continue
             seen.add(key)
             keys.append(key)

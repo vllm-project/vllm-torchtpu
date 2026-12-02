@@ -108,6 +108,16 @@ def fused_vspace_weighted_hm(
             f"Unsupported fused_vspace_weighted_hm shape: o={o.shape}, "
             f"w_uv={w_uv.shape}"
         )
+    hb = HEAD_BLOCK
+    use_f6 = fast_mode == 0 and tokens >= 512 and tokens % 512 == 0 and heads % 16 == 0
+    if use_f6:
+        hb = 16
+        block_t = 512
+        t_sub = 256
+        tag = "_f6"
+    else:
+        t_sub = 128 if (fast_mode == 2 and block_t > 128 and block_t % 128 == 0) else block_t
+        tag = f"_f{fast_mode}" if fast_mode in (1, 2) else ""
     o_bf16 = o if o.dtype == jnp.bfloat16 else o.astype(jnp.bfloat16)
     w_hm = jnp.swapaxes(w.astype(jnp.float32), 0, 1)
     try:
@@ -118,9 +128,7 @@ def fused_vspace_weighted_hm(
         )
     except ValueError:
         vmem_limit = None
-    grid = (heads // HEAD_BLOCK, tokens // block_t)
-    t_sub = 128 if (fast_mode == 2 and block_t > 128 and block_t % 128 == 0) else block_t
-    tag = f"_f{fast_mode}" if fast_mode in (1, 2) else ""
+    grid = (heads // hb, tokens // block_t)
 
     if w_uv_scale is not None:
         scale_hv = w_uv_scale.astype(jnp.float32).reshape(heads, v_head_dim)
@@ -128,14 +136,14 @@ def fused_vspace_weighted_hm(
         def _scaled_kernel(o_ref, whm_ref, wuv_ref, s_ref, out_ref):
             w_hb_t = whm_ref[...]
             sc_hv = s_ref[...]
-            if fast_mode in (1, 2):
+            if use_f6 or fast_mode in (1, 2):
                 for t0 in range(0, block_t, t_sub):
                     o_htc = (
                         jnp.swapaxes(o_ref[...], 0, 1)
                         if t_sub == block_t
                         else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
                     )
-                    for sub in range(HEAD_BLOCK):
+                    for sub in range(hb):
                         ws = (
                             w_hb_t[sub][:, None]
                             if t_sub == block_t
@@ -157,7 +165,7 @@ def fused_vspace_weighted_hm(
                 return
             o_htc = jnp.swapaxes(o_ref[...], 0, 1)
             outs = []
-            for sub in range(HEAD_BLOCK):
+            for sub in range(hb):
                 ws = w_hb_t[sub][:, None]
                 acc = (
                     jnp.dot(
@@ -182,16 +190,16 @@ def fused_vspace_weighted_hm(
             grid=grid,
             in_specs=[
                 pl.BlockSpec(
-                    (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+                    (block_t, hb, latent_dim), lambda h, t: (t, h, 0)
                 ),
-                pl.BlockSpec((HEAD_BLOCK, block_t), lambda h, t: (h, t)),
+                pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
                 pl.BlockSpec(
-                    (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
+                    (hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
                 ),
-                pl.BlockSpec((HEAD_BLOCK, v_head_dim), lambda h, t: (h, 0)),
+                pl.BlockSpec((hb, v_head_dim), lambda h, t: (h, 0)),
             ],
             out_specs=pl.BlockSpec(
-                (HEAD_BLOCK, block_t, v_head_dim), lambda h, t: (h, t, 0)
+                (hb, block_t, v_head_dim), lambda h, t: (h, t, 0)
             ),
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel", "parallel"),
@@ -203,14 +211,14 @@ def fused_vspace_weighted_hm(
 
     def _unscaled_kernel(o_ref, whm_ref, wuv_ref, out_ref):
         w_hb_t = whm_ref[...]
-        if fast_mode in (1, 2):
+        if use_f6 or fast_mode in (1, 2):
             for t0 in range(0, block_t, t_sub):
                 o_htc = (
                     jnp.swapaxes(o_ref[...], 0, 1)
                     if t_sub == block_t
                     else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
                 )
-                for sub in range(HEAD_BLOCK):
+                for sub in range(hb):
                     ws = (
                         w_hb_t[sub][:, None]
                         if t_sub == block_t
@@ -229,7 +237,7 @@ def fused_vspace_weighted_hm(
             return
         o_htc = jnp.swapaxes(o_ref[...], 0, 1)
         outs = []
-        for sub in range(HEAD_BLOCK):
+        for sub in range(hb):
             ws = w_hb_t[sub][:, None]
             acc = jnp.dot(
                 o_htc[sub],
@@ -249,15 +257,15 @@ def fused_vspace_weighted_hm(
         grid=grid,
         in_specs=[
             pl.BlockSpec(
-                (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+                (block_t, hb, latent_dim), lambda h, t: (t, h, 0)
             ),
-            pl.BlockSpec((HEAD_BLOCK, block_t), lambda h, t: (h, t)),
+            pl.BlockSpec((hb, block_t), lambda h, t: (h, t)),
             pl.BlockSpec(
-                (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
+                (hb, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
             ),
         ],
         out_specs=pl.BlockSpec(
-            (HEAD_BLOCK, block_t, v_head_dim), lambda h, t: (h, t, 0)
+            (hb, block_t, v_head_dim), lambda h, t: (h, t, 0)
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),

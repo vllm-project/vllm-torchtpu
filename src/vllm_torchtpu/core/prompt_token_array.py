@@ -40,6 +40,8 @@ logger = init_logger(__name__)
 
 # Attribute on vllm.v1.request.Request holding the int32 copy.
 ATTR = "_tpu_prompt_token_array"
+# Temporary attribute optionally stashed by block_hash_reuse on the input thread.
+_PREPACKED_INT32_ATTR = "_tpu_packed_int32_array"
 _PATCH_FLAG = "_tpu_prompt_token_array_patch"
 # vLLM's entry-point group for installed logits processor plugins.
 _LOGITSPROCS_GROUP = "vllm.logits_processors"
@@ -79,9 +81,17 @@ def eligible(request) -> bool:
 
 def attach(request) -> None:
     """Stores the int32 copy of ``request``'s prompt on it."""
+    prepacked = request.__dict__.pop(_PREPACKED_INT32_ATTR, None)
     token_ids = request.prompt_token_ids
     if type(token_ids) is list and eligible(request):
-        arr = prompt_array(token_ids)
+        if (
+            prepacked is not None
+            and prepacked[0] is token_ids
+            and len(prepacked[1]) == len(token_ids)
+        ):
+            arr = np.frombuffer(prepacked[1], dtype=np.int32)
+        else:
+            arr = prompt_array(token_ids)
         if arr is not None:
             setattr(request, ATTR, arr)
 
@@ -147,6 +157,8 @@ def patch_prompt_token_array() -> None:
                 )
         if allowed:
             attach(req)
+        else:
+            req.__dict__.pop(_PREPACKED_INT32_ATTR, None)
         return req, wave
 
     functools.update_wrapper(preprocess_add_request, orig_preprocess)

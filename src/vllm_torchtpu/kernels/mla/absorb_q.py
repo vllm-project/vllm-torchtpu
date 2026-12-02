@@ -477,6 +477,88 @@ def fused_qb_absorb(
     q_s_b = jnp.broadcast_to(q_scale.reshape(tokens, 1), (tokens, lanes))
     s_qb_2d = s_qb.reshape(1, heads * head_dim)
     bf16, f32 = jnp.bfloat16, jnp.float32
+    suffix = "_flat" if flat_out else ""
+
+    if (
+        flat_out
+        and not interpret
+        and k_dim >= 2048
+        and heads >= 64
+        and heads % 16 == 0
+        and tokens >= 512
+        and tokens % 512 == 0
+    ):
+        vmem_limit_v2 = pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
+        if tokens == 2048:
+            v2_grp, v2_bt, v2_hs, v2_st = 16, 512, 8, 256
+        elif tokens >= 1024 and tokens % 1024 == 0:
+            v2_grp, v2_bt, v2_hs, v2_st = 8, 1024, 8, 512
+        else:
+            v2_grp, v2_bt, v2_hs, v2_st = 8, 512, 4, 512
+        v2_grp_cols = v2_grp * head_dim
+        v2_need = (
+            2 * v2_bt * k_dim
+            + 2 * v2_bt * lanes * 4
+            + 2 * k_dim * v2_grp_cols
+            + 2 * 8 * v2_grp_cols * 4
+            + 2 * v2_grp * nope * rank * 2
+            + 2 * v2_bt * (v2_grp * rank + v2_grp * pe_lanes) * 2
+            + v2_st * (v2_hs * head_dim) * 6
+            + v2_st * rank * 4
+        )
+        if v2_need <= vmem_limit_v2:
+            q_s_2d = q_scale.reshape(tokens, 1).astype(f32)
+            s_qb_f32 = s_qb_2d.astype(f32)
+
+            def _kern_flat_v2(
+                qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref
+            ):
+                for t0 in range(0, v2_bt, v2_st):
+                    ts = pl.ds(t0, v2_st)
+                    qq_t = qq_ref[ts, :]
+                    qs_t = qs_ref[ts, :]
+                    for h0 in range(0, v2_grp, v2_hs):
+                        cs = pl.ds(h0 * head_dim, v2_hs * head_dim)
+                        q_f32 = jnp.dot(
+                            qq_t, wqb_ref[:, cs], preferred_element_type=f32
+                        )
+                        q_g = (q_f32 * qs_t * sqb_ref[:, cs]).astype(bf16)
+                        for dh in range(v2_hs):
+                            h = h0 + dh
+                            hc = dh * head_dim
+                            o_ref[ts, pl.ds(h * rank, rank)] = jnp.dot(
+                                q_g[:, hc : hc + nope],
+                                wuk_ref[h],
+                                preferred_element_type=f32,
+                            ).astype(bf16)
+                            pe_ref[ts, pl.ds(h * pe_lanes, pe_lanes)] = q_g[
+                                :, hc + head_dim - pe_lanes : hc + head_dim
+                            ]
+
+            return pl.pallas_call(
+                _kern_flat_v2,
+                grid=(heads // v2_grp, tokens // v2_bt),
+                in_specs=[
+                    pl.BlockSpec((v2_bt, k_dim), lambda g, t: (t, 0)),
+                    pl.BlockSpec((v2_bt, 1), lambda g, t: (t, 0)),
+                    pl.BlockSpec((k_dim, v2_grp_cols), lambda g, t: (0, g)),
+                    pl.BlockSpec((1, v2_grp_cols), lambda g, t: (0, g)),
+                    pl.BlockSpec((v2_grp, nope, rank), lambda g, t: (g, 0, 0)),
+                ],
+                out_specs=[
+                    pl.BlockSpec((v2_bt, v2_grp * rank), lambda g, t: (t, g)),
+                    pl.BlockSpec((v2_bt, v2_grp * pe_lanes), lambda g, t: (t, g)),
+                ],
+                out_shape=[
+                    jax.ShapeDtypeStruct((tokens, heads * rank), bf16),
+                    jax.ShapeDtypeStruct((tokens, heads * pe_lanes), bf16),
+                ],
+                compiler_params=pltpu.CompilerParams(
+                    dimension_semantics=("parallel", "parallel"),
+                    vmem_limit_bytes=vmem_limit_v2,
+                ),
+                name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
+            )(q_q, q_s_2d, w_qb, s_qb_f32, w_uk_t)
 
     def _kern_3d(qq_ref, qs_ref, wqb_ref, sqb_ref, wuk_ref, o_ref, pe_ref):
         qs = qs_ref[:, 0:1]
@@ -512,7 +594,6 @@ def fused_qb_absorb(
             ]
 
     grp_cols = grp * head_dim
-    suffix = "_flat" if flat_out else ""
     out_specs = (
         [
             pl.BlockSpec((block_t, grp * rank), lambda g, t: (t, g)),
@@ -558,3 +639,550 @@ def fused_qb_absorb(
         ),
         name=f"fused_qb_absorb_t{tokens}_h{heads}{suffix}",
     )(q_q, q_s_b, w_qb, s_qb_2d, w_uk_t)
+
+
+# Free barrier collective ID (distinct from small_collectives / moe_tp_decode).
+COLLECTIVE_ID_CHIP_PAIRS = 29
+_PAIRS_HEAD_GROUP = 8
+
+
+def can_use_fused_qb_absorb_chip_pairs(
+    q_in: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    *,
+    num_cores: int,
+    prequant: bool,
+    q_scale: jax.Array | None = None,
+    max_tokens: int = 128,
+) -> bool:
+    """Whether 2-way intra-chip head-sharded `fused_qb_absorb_chip_pairs` serves
+    these shapes and dtypes."""
+    if num_cores < 2 or num_cores % 2 != 0:
+        return False
+    if (
+        q_in.ndim != 2
+        or w_qb.ndim != 2
+        or s_qb.ndim not in (1, 2)
+        or w_uk_t.ndim != 3
+    ):
+        return False
+    tokens, k_dim = q_in.shape
+    heads, nope, rank = w_uk_t.shape
+    if tokens <= 0 or tokens > max_tokens:
+        return False
+    if prequant:
+        if tokens % 16 != 0 or q_in.dtype != jnp.float8_e4m3fn:
+            return False
+        if (
+            q_scale is None
+            or q_scale.dtype != jnp.float32
+            or q_scale.shape
+            not in ((tokens,), (tokens, 1), (tokens, _FUSED_QB_LANES))
+        ):
+            return False
+    else:
+        if tokens % 8 != 0 or q_in.dtype != jnp.bfloat16:
+            return False
+    if k_dim <= 0 or k_dim % _FUSED_QB_LANES != 0:
+        return False
+    if heads < 2 * _PAIRS_HEAD_GROUP or heads % (2 * _PAIRS_HEAD_GROUP) != 0:
+        return False
+    if w_qb.shape[0] != k_dim or w_qb.shape[1] % heads != 0:
+        return False
+    head_dim = w_qb.shape[1] // heads
+    if head_dim < max(nope, HEAD_TAIL_LANES) or head_dim % _FUSED_QB_LANES != 0:
+        return False
+    if rank <= 0 or rank % _FUSED_QB_LANES != 0:
+        return False
+    if w_qb.dtype != jnp.float8_e4m3fn:
+        return False
+    if (
+        s_qb.shape not in ((heads * head_dim,), (1, heads * head_dim))
+        or s_qb.dtype != jnp.float32
+    ):
+        return False
+    if w_uk_t.dtype != jnp.bfloat16:
+        return False
+    try:
+        info = pltpu.get_tpu_info()
+    except ValueError:
+        return False
+    vmem_limit = info.vmem_capacity_bytes * 3 // 4
+    wqb_ring = 2 * k_dim * _PAIRS_HEAD_GROUP * head_dim
+    wuk_ring = 2 * _PAIRS_HEAD_GROUP * nope * rank * 2
+    out_bytes = tokens * heads * (rank + HEAD_TAIL_LANES) * 2
+    swap_bytes = 2 * tokens * (heads // 2) * (rank + HEAD_TAIL_LANES) * 2
+    in_bytes = (
+        tokens * k_dim + tokens * _FUSED_QB_LANES * 4
+        if prequant
+        else 2 * tokens * k_dim * 2 + tokens * 4
+    )
+    need = wqb_ring + wuk_ring + out_bytes + swap_bytes + in_bytes + 512 * 1024
+    if need > vmem_limit:
+        return False
+    if prequant:
+        return info.num_cores == 1 and info.is_matmul_supported(
+            jnp.float8_e4m3fn, jnp.float8_e4m3fn
+        )
+    return info.num_cores == 1
+
+
+def _qb_pairs_kernel(
+    rank_ref,
+    *all_refs,
+    axis: str,
+    lane_axis: str | None,
+    has_lane: bool,
+    heads: int,
+    head_dim: int,
+    nope: int,
+    rank: int,
+    prequant: bool,
+):
+    mesh_type = pl.DeviceIdType.MESH
+    grp = _PAIRS_HEAD_GROUP
+    pe_lanes = HEAD_TAIL_LANES
+    grp_cols = grp * head_dim
+    n_chunks = heads // (2 * grp)
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    if has_lane:
+        lane_ref, *refs = all_refs
+        my_lane = lane_ref[0]
+    else:
+        refs = all_refs
+        my_lane = jnp.int32(0) if lane_axis is not None else None
+
+    if prequant:
+        (
+            qq_ref,
+            qs_ref,
+            wqb_hbm,
+            sqb_ref,
+            wuk_hbm,
+            o_ref,
+            pe_ref,
+            wqb_buf,
+            wuk_buf,
+            wqb_sem,
+            wuk_sem,
+            send_buf,
+            recv_buf,
+            send_sem,
+            recv_sem,
+        ) = refs
+        qc_ref = xq_v = xs_v = None
+    else:
+        (
+            qc_ref,
+            wqb_hbm,
+            sqb_ref,
+            wuk_hbm,
+            o_ref,
+            pe_ref,
+            wqb_buf,
+            wuk_buf,
+            wqb_sem,
+            wuk_sem,
+            send_buf,
+            recv_buf,
+            send_sem,
+            recv_sem,
+            xq_v,
+            xs_v,
+        ) = refs
+        qq_ref = qs_ref = None
+
+    me = rank_ref[0]
+    parity = jax.lax.rem(me, 2)
+    mate = jax.lax.bitwise_xor(me, 1)
+    bsem = pltpu.get_barrier_semaphore()
+
+    def peer_id(j):
+        if lane_axis is not None:
+            return {lane_axis: my_lane, axis: jnp.int32(j)}
+        return {axis: jnp.int32(j)}
+
+    def start_wqb(c: int):
+        slot = c % 2
+
+        @pl.when(parity == 0)
+        def _():
+            pltpu.make_async_copy(
+                wqb_hbm.at[:, pl.ds(c * grp_cols, grp_cols)],
+                wqb_buf.at[slot],
+                wqb_sem.at[slot],
+            ).start()
+
+        @pl.when(parity == 1)
+        def _():
+            c1 = c + n_chunks
+            pltpu.make_async_copy(
+                wqb_hbm.at[:, pl.ds(c1 * grp_cols, grp_cols)],
+                wqb_buf.at[slot],
+                wqb_sem.at[slot],
+            ).start()
+
+    def start_wuk(c: int):
+        slot = c % 2
+
+        @pl.when(parity == 0)
+        def _():
+            pltpu.make_async_copy(
+                wuk_hbm.at[pl.ds(c * grp, grp), :, :],
+                wuk_buf.at[slot],
+                wuk_sem.at[slot],
+            ).start()
+
+        @pl.when(parity == 1)
+        def _():
+            c1 = c + n_chunks
+            pltpu.make_async_copy(
+                wuk_hbm.at[pl.ds(c1 * grp, grp), :, :],
+                wuk_buf.at[slot],
+                wuk_sem.at[slot],
+            ).start()
+
+    def wait_wqb(c: int):
+        slot = c % 2
+        pltpu.make_async_copy(
+            wqb_buf.at[slot], wqb_buf.at[slot], wqb_sem.at[slot]
+        ).wait()
+
+    def wait_wuk(c: int):
+        slot = c % 2
+        pltpu.make_async_copy(
+            wuk_buf.at[slot], wuk_buf.at[slot], wuk_sem.at[slot]
+        ).wait()
+
+    # Prime double-buffered weight rings and mate-only entry barrier (0 ICI).
+    start_wqb(0)
+    start_wuk(0)
+    if n_chunks > 1:
+        start_wqb(1)
+        start_wuk(1)
+    pl.semaphore_signal(bsem, 1, device_id=peer_id(me), device_id_type=mesh_type)
+    pl.semaphore_signal(bsem, 1, device_id=peer_id(mate), device_id_type=mesh_type)
+
+    if prequant:
+        assert qq_ref is not None and qs_ref is not None
+        q_act = qq_ref[...]
+        q_s = qs_ref[:, 0:1]
+    else:
+        assert qc_ref is not None and xq_v is not None and xs_v is not None
+        x = qc_ref[...]
+        q_max = float(jnp.finfo(wqb_buf.dtype).max)
+        scale = jnp.max(jnp.abs(x), axis=1, keepdims=True).astype(f32) * jnp.float32(
+            1.0 / q_max
+        )
+        scale = jnp.where(scale == 0, jnp.float32(1.0), scale)
+        x_q = jnp.clip(
+            x.astype(f32) * (jnp.float32(1.0) / scale), -q_max, q_max
+        ).astype(wqb_buf.dtype)
+        xq_v[...] = x_q.astype(bf16)
+        xs_v[...] = scale
+        q_act = xq_v[...]
+        q_s = xs_v[...]
+
+    dn = (((1,), (0,)), ((), ()))
+    half_heads = heads // 2
+
+    # Stream 8-head chunks: split w_qb / w_uk waits so w_qb[c+2] starts under
+    # w_uk[c] compute, and push each finished 8-head chunk on-chip immediately.
+    for c in range(n_chunks):
+        slot = c % 2
+        wait_wqb(c)
+        if prequant:
+            q_f32 = jnp.dot(q_act, wqb_buf[slot], preferred_element_type=f32)
+        else:
+            q_f32 = jax.lax.dot_general(
+                q_act, wqb_buf[slot], dn, preferred_element_type=f32
+            )
+        if c + 2 < n_chunks:
+            start_wqb(c + 2)
+        s_g = jnp.where(
+            parity == 0,
+            sqb_ref[:, pl.ds(c * grp_cols, grp_cols)],
+            sqb_ref[:, pl.ds((c + n_chunks) * grp_cols, grp_cols)],
+        )
+        q_g = (q_f32 * q_s * s_g).astype(bf16)
+        wait_wuk(c)
+        out_g = [
+            jnp.dot(
+                q_g[:, h * head_dim : h * head_dim + nope],
+                wuk_buf[slot, h],
+                preferred_element_type=f32,
+            ).astype(bf16)
+            for h in range(grp)
+        ]
+        if c + 2 < n_chunks:
+            start_wuk(c + 2)
+        pe_g = [
+            q_g[:, (h + 1) * head_dim - pe_lanes : (h + 1) * head_dim]
+            for h in range(grp)
+        ]
+        o_c = pltpu.einshape("htd->thd", jnp.stack(out_g))
+        pe_c = pltpu.einshape("htd->thd", jnp.stack(pe_g))
+        send_buf[c, :, :, pl.ds(0, rank)] = o_c
+        send_buf[c, :, :, pl.ds(rank, pe_lanes)] = pe_c
+        if c == 0:
+            pl.semaphore_wait(bsem, 2)
+        pltpu.make_async_remote_copy(
+            src_ref=send_buf.at[c],
+            dst_ref=recv_buf.at[c],
+            send_sem=send_sem,
+            recv_sem=recv_sem.at[c],
+            device_id=peer_id(mate),
+            device_id_type=mesh_type,
+        ).start()
+
+        @pl.when(parity == 0)
+        def _(c=c, o_c=o_c, pe_c=pe_c):
+            o_ref[:, pl.ds(c * grp, grp), :] = o_c
+            pe_ref[:, pl.ds(c * grp, grp), :] = pe_c
+
+        @pl.when(parity == 1)
+        def _(c=c, o_c=o_c, pe_c=pe_c):
+            o_ref[:, pl.ds(half_heads + c * grp, grp), :] = o_c
+            pe_ref[:, pl.ds(half_heads + c * grp, grp), :] = pe_c
+
+    for c in range(n_chunks):
+        pltpu.make_async_copy(
+            recv_buf.at[c], recv_buf.at[c], recv_sem.at[c]
+        ).wait()
+        r_o = recv_buf[c, :, :, pl.ds(0, rank)]
+        r_pe = recv_buf[c, :, :, pl.ds(rank, pe_lanes)]
+
+        @pl.when(parity == 0)
+        def _(c=c, r_o=r_o, r_pe=r_pe):
+            o_ref[:, pl.ds(half_heads + c * grp, grp), :] = r_o
+            pe_ref[:, pl.ds(half_heads + c * grp, grp), :] = r_pe
+
+        @pl.when(parity == 1)
+        def _(c=c, r_o=r_o, r_pe=r_pe):
+            o_ref[:, pl.ds(c * grp, grp), :] = r_o
+            pe_ref[:, pl.ds(c * grp, grp), :] = r_pe
+
+    pltpu.make_async_copy(send_buf, send_buf, send_sem).wait()
+
+
+@functools.cache
+def _build_qb_pairs(
+    tokens: int,
+    k_dim: int,
+    heads: int,
+    head_dim: int,
+    nope: int,
+    rank: int,
+    w_dtype,
+    axis: str,
+    lane_axis: str | None,
+    has_lane: bool,
+    prequant: bool,
+):
+    grp = _PAIRS_HEAD_GROUP
+    pe_lanes = HEAD_TAIL_LANES
+    n_chunks = heads // (2 * grp)
+    bf16 = jnp.bfloat16
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    # Tight VMEM budget so XLA keeps q/q_pe and prefetches live around the 57 calls.
+    w_bytes = 2 * k_dim * grp * head_dim * jnp.dtype(w_dtype).itemsize
+    wk_bytes = 2 * grp * nope * rank * 2
+    out_bytes = tokens * heads * (rank + pe_lanes) * 2
+    comm_bytes = 2 * n_chunks * tokens * grp * (rank + pe_lanes) * 2
+    misc_bytes = tokens * (k_dim * 4 + 2048) + heads * head_dim * 32
+    est_vmem = w_bytes + wk_bytes + out_bytes + comm_bytes + misc_bytes + 6 * 1024 * 1024
+    align = 2 * 1024 * 1024
+    max_vmem = pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+    vmem_limit = min(
+        max_vmem,
+        max(22 * 1024 * 1024, ((est_vmem + align - 1) // align) * align),
+    )
+    scratch = [
+        pltpu.VMEM((2, k_dim, grp * head_dim), w_dtype),
+        pltpu.VMEM((2, grp, nope, rank), bf16),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.VMEM((n_chunks, tokens, grp, rank + pe_lanes), bf16),
+        pltpu.VMEM((n_chunks, tokens, grp, rank + pe_lanes), bf16),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA((n_chunks,)),
+    ]
+    if prequant:
+        in_specs = [vmem, vmem, hbm, vmem, hbm]
+    else:
+        in_specs = [vmem, hbm, vmem, hbm]
+        scratch += [
+            pltpu.VMEM((tokens, k_dim), bf16),
+            pltpu.VMEM((tokens, 1), jnp.float32),
+        ]
+    kern = functools.partial(
+        _qb_pairs_kernel,
+        axis=axis,
+        lane_axis=lane_axis,
+        has_lane=has_lane,
+        heads=heads,
+        head_dim=head_dim,
+        nope=nope,
+        rank=rank,
+        prequant=prequant,
+    )
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=2 if has_lane else 1,
+        in_specs=in_specs,
+        out_specs=[vmem, vmem],
+        scratch_shapes=scratch,
+    )
+    mode_tag = "pq" if prequant else "bf16"
+    return pl.pallas_call(
+        kern,
+        out_shape=[
+            jax.ShapeDtypeStruct((tokens, heads, rank), bf16),
+            jax.ShapeDtypeStruct((tokens, heads, pe_lanes), bf16),
+        ],
+        grid_spec=grid_spec,
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID_CHIP_PAIRS,
+            vmem_limit_bytes=vmem_limit,
+        ),
+        name=f"fused_qb_absorb_pairs_{mode_tag}_t{tokens}_h{heads}",
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qb_pairs_pq(call, rank, q_q, q_s_b, w_qb, s_qb_2d, w_uk_t):
+    return call(
+        rank,
+        q_q,
+        q_s_b,
+        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
+        s_qb_2d,
+        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qb_pairs_pq_lane(call, rank, lane, q_q, q_s_b, w_qb, s_qb_2d, w_uk_t):
+    return call(
+        rank,
+        lane,
+        q_q,
+        q_s_b,
+        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
+        s_qb_2d,
+        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qb_pairs_bf16(call, rank, q_c, w_qb, s_qb_2d, w_uk_t):
+    return call(
+        rank,
+        q_c,
+        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
+        s_qb_2d,
+        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(0,))
+def _call_qb_pairs_bf16_lane(call, rank, lane, q_c, w_qb, s_qb_2d, w_uk_t):
+    return call(
+        rank,
+        lane,
+        q_c,
+        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
+        s_qb_2d,
+        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
+    )
+
+
+def fused_qb_absorb_chip_pairs(
+    q_in: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    rank: jax.Array,
+    *,
+    num_cores: int,
+    axis: str,
+    lane_axis: str | None = None,
+    lane: jax.Array | None = None,
+    q_scale: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """2-way intra-chip head-sharded `fused_qb_absorb` with zero ICI traffic.
+
+    Adjacent ranks `(2c, 2c + 1)` on the same physical TPU chip hold identical
+    replicated `q_in`, `w_qb`, `s_qb`, and `w_uk_t`. Each core streams only half
+    the heads of `w_qb` and `w_uk_t` from HBM and exchanges finished 16-head
+    blocks with its on-chip mate over VMEM DMA.
+    """
+    if lane is not None and lane_axis is None:
+        raise ValueError("lane requires lane_axis")
+    prequant = q_scale is not None
+    tokens, k_dim = q_in.shape
+    heads, nope, rank_dim = w_uk_t.shape
+    head_dim = w_qb.shape[1] // heads
+    if not can_use_fused_qb_absorb_chip_pairs(
+        q_in,
+        w_qb,
+        s_qb,
+        w_uk_t,
+        num_cores=num_cores,
+        prequant=prequant,
+        q_scale=q_scale,
+    ):
+        raise ValueError(
+            f"fused_qb_absorb_chip_pairs unsupported: q={q_in.shape}/{q_in.dtype}, "
+            f"w_qb={w_qb.shape}, w_uk_t={w_uk_t.shape}, num_cores={num_cores}, "
+            f"prequant={prequant}"
+        )
+    has_lane = lane_axis is not None and lane is not None
+    call = _build_qb_pairs(
+        tokens,
+        k_dim,
+        heads,
+        head_dim,
+        nope,
+        rank_dim,
+        w_qb.dtype,
+        axis,
+        lane_axis,
+        has_lane,
+        prequant,
+    )
+    s_qb_2d = (
+        s_qb
+        if (s_qb.ndim == 2 and s_qb.dtype == jnp.float32)
+        else s_qb.reshape(1, heads * head_dim).astype(jnp.float32)
+    )
+    rank_i32 = rank.reshape(1).astype(jnp.int32)
+    if prequant:
+        assert q_scale is not None
+        q_s_b = (
+            q_scale
+            if (
+                q_scale.ndim == 2
+                and q_scale.shape == (tokens, _FUSED_QB_LANES)
+                and q_scale.dtype == jnp.float32
+            )
+            else jnp.broadcast_to(
+                q_scale.astype(jnp.float32).reshape(tokens, 1),
+                (tokens, _FUSED_QB_LANES),
+            )
+        )
+        if has_lane:
+            assert lane is not None
+            return _call_qb_pairs_pq_lane(
+                call, rank_i32, lane.reshape(1).astype(jnp.int32), q_in, q_s_b, w_qb, s_qb_2d, w_uk_t
+            )
+        return _call_qb_pairs_pq(call, rank_i32, q_in, q_s_b, w_qb, s_qb_2d, w_uk_t)
+    if has_lane:
+        assert lane is not None
+        return _call_qb_pairs_bf16_lane(
+            call, rank_i32, lane.reshape(1).astype(jnp.int32), q_in, w_qb, s_qb_2d, w_uk_t
+        )
+    return _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)

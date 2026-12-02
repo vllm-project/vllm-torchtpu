@@ -20,6 +20,8 @@ either via the dedicated ``TPUConnectorHMA`` connector class or via
 import dataclasses
 import importlib
 import json
+import logging
+import os
 import queue
 import threading
 import time
@@ -129,6 +131,25 @@ _STAGE3_REGISTRY_STATUS_CANCELLED = 4
 # kHz while a load waits; rate-limit the controller RPCs per parked request.
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
 _STAGE3_REGISTRATION_CANCELLED_ERROR = "Request block registration was cancelled"
+
+
+def _xclimb_glm_stage3_register_ahead_enabled() -> bool:
+    """Opt-in compile-cache-invariant knob enabling Stage-3 register-ahead for GLM."""
+    return os.environ.get(
+        "XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _xclimb_stage3_reattempt_min_interval_s() -> float:
+    """Optional compile-cache-invariant override for deferred-submit retry cadence."""
+    raw = os.environ.get("XCLIMB_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S", "").strip()
+    if not raw:
+        return _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
+    try:
+        val = float(raw)
+        return val if val >= 0.0 else _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
+    except ValueError:
+        return _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
 # Pool selection is vLLM policy expressed as request data: the connector names
 # the manifest tags to move and raiden resolves them against both peers'
 # registered manifests. Each GDN state class rides a sibling transfer with a
@@ -1611,18 +1632,44 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         step after the finish response, and under async scheduling that
         step first waits for the next batch's forward (and, with a drafter,
         for every KV write) before it registers, so the consumer's load
-        parks on the deferred-submit path for a whole prefill step. GLM,
+        parks on the deferred-submit path for a whole prefill step. GLM
+        producers opt in via XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD=1;
         DSv4 and Kimi-K3 producers keep finish-time registration."""
-        return (
-            self.is_producer
-            and _use_raiden_stage3_transport()
-            and not _use_raiden_glm_admission()
-            and not _use_raiden_dsv4_admission()
-            and not _uses_tp_stage3_source(self.vllm_config)
-            and (
-                _engine_is_pipeline(self.vllm_config)
-                or dist_utils.get_stage3_register_ahead_enabled()
+        if not (self.is_producer and _use_raiden_stage3_transport()):
+            return False
+        if _use_raiden_dsv4_admission():
+            return False
+        if _use_raiden_glm_admission():
+            # GLM-5.2 Prefill with async TP-sharded Eagle3/MTP drafter fences
+            # all backbone and MTP KV writes under the sampled-token copy
+            # (`tpu_runner.py` `_fence_spec_kv_under_token_copy`), so
+            # register-ahead is safe when explicitly enabled via
+            # XCLIMB_RAIDEN_STAGE3_GLM_REGISTER_AHEAD=1. Guard out replicated
+            # drafters (`draft_tensor_parallel_size == 1` with `tp > 1`), which
+            # sync proposals across TP after `fence_pending_device_work()`.
+            spec_cfg = getattr(self.vllm_config, "speculative_config", None)
+            tp_size = getattr(
+                getattr(self.vllm_config, "parallel_config", None),
+                "tensor_parallel_size",
+                1,
             )
+            if (
+                spec_cfg is not None
+                and getattr(spec_cfg, "draft_tensor_parallel_size", None) == 1
+                and tp_size > 1
+            ):
+                return False
+            return (
+                _xclimb_glm_stage3_register_ahead_enabled()
+                and not _is_kimi(self.vllm_config)
+                and (
+                    _engine_is_pipeline(self.vllm_config)
+                    or dist_utils.get_stage3_register_ahead_enabled()
+                )
+            )
+        return not _uses_tp_stage3_source(self.vllm_config) and (
+            _engine_is_pipeline(self.vllm_config)
+            or dist_utils.get_stage3_register_ahead_enabled()
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -4692,6 +4739,31 @@ class TPURaidenConnectorWorker:
             self._stage3_reported_sends.discard(req_id)
             self._stage3_prune_state_send_tracking(req_id)
 
+        # Retires this rank's registration of a uuid the scheduler published
+        # ahead of the finish and did not hand to a consumer; no
+        # finished_sending is reported for it.
+        for req_id, uuid in metadata.reqs_to_release.items():
+            registration = self._stage3_registered_sends.get(req_id)
+            if registration is None or registration.uuid != int(uuid):
+                continue
+            del self._stage3_registered_sends[req_id]
+            self._stage3_status_probe_next.pop(req_id, None)
+            self._stage3_send_outcomes.pop(req_id, None)
+            facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
+            if logger.isEnabledFor(logging.INFO):
+                logger.info(
+                    "%s",
+                    json.dumps(
+                        {
+                            "event": "raiden_stage3_registration_released",
+                            "req_id": req_id,
+                            "uuid": int(uuid),
+                            "transfer_rank": transfer_rank,
+                        },
+                        sort_keys=True,
+                    ),
+                )
+
         tag_geometry = self._stage3_row_geometry
         page_tokens = int(self.vllm_config.cache_config.block_size)
         # A pipeline stage holds every token of its own layers: it owns every
@@ -4731,7 +4803,7 @@ class TPURaidenConnectorWorker:
                         dcp_rank=transfer_rank % dst_dcp_size,
                         dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
@@ -4743,7 +4815,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                         dst_dcp_size=dst_dcp_size,
                         interleave_tokens=dst_interleave_tokens,
                     )
@@ -4759,7 +4831,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
@@ -4845,28 +4917,35 @@ class TPURaidenConnectorWorker:
                     uuid,
                 )
                 continue
+            registered_ahead = (
+                pipeline or getattr(req_meta, "registered_ahead", False) is True
+            )
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=registered_ids,
                 num_tokens=num_tokens,
-                expiration_time=expiration_time,
+                expiration_time=(float("inf") if registered_ahead else expiration_time),
+                finish_pending=registered_ahead,
             )
             if not has_work:
                 # No pages owned: terminal immediately, no transfer.
                 self._stage3_send_outcomes.setdefault(req_id, "done")
-            event = {
-                "event": "raiden_stage3_request_blocks_registered",
-                "req_id": req_id,
-                "uuid": uuid,
-                "num_tokens": num_tokens,
-                "transfer_rank": transfer_rank,
-                "parallelism": parallelism,
-                "page_tokens": page_tokens,
-                "request_pages": len(scheduler_ids),
-                "owned_pages": owned_pages,
-                "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
-            }
-            logger.info("%s", json.dumps(event, sort_keys=True))
+            if logger.isEnabledFor(logging.INFO):
+                event = {
+                    "event": "raiden_stage3_request_blocks_registered",
+                    "req_id": req_id,
+                    "uuid": uuid,
+                    "num_tokens": num_tokens,
+                    "transfer_rank": transfer_rank,
+                    "parallelism": parallelism,
+                    "page_tokens": page_tokens,
+                    "request_pages": len(scheduler_ids),
+                    "owned_pages": owned_pages,
+                    "declared_bytes": {
+                        reg.tag: reg.declared_bytes for reg in pool_spans
+                    },
+                }
+                logger.info("%s", json.dumps(event, sort_keys=True))
 
     def _stage3_dsv4_group_blocks(
         self, req_meta: Any, num_tokens: int
@@ -5385,11 +5464,29 @@ class TPURaidenConnectorWorker:
     def _stage3_ready_producer_send_terminals(
         self,
     ) -> tuple[set[str], set[str], set[str]]:
-        """Returns terminal base requests (T3.1: no sibling aggregation)."""
-        outcomes, self._stage3_send_outcomes = self._stage3_send_outcomes, {}
-        done = {r for r, outcome in outcomes.items() if outcome == "done"}
-        failed = {r for r, outcome in outcomes.items() if outcome == "failed"}
-        cancelled = {r for r, outcome in outcomes.items() if outcome == "cancelled"}
+        """Returns terminal base requests (T3.1: no sibling aggregation).
+
+        Outcomes for registrations still awaiting scheduler finish
+        (``finish_pending``) are held until ``finished_req_ids`` arms them so
+        a rank that owns no pages (immediate ``done``) does not report
+        completion before the scheduler starts tracking delayed block free.
+        """
+        done: set[str] = set()
+        failed: set[str] = set()
+        cancelled: set[str] = set()
+        remaining: dict[str, str] = {}
+        for req_id, outcome in self._stage3_send_outcomes.items():
+            registration = self._stage3_registered_sends.get(req_id)
+            if registration is not None and registration.finish_pending:
+                remaining[req_id] = outcome
+                continue
+            if outcome == "done":
+                done.add(req_id)
+            elif outcome == "failed":
+                failed.add(req_id)
+            elif outcome == "cancelled":
+                cancelled.add(req_id)
+        self._stage3_send_outcomes = remaining
         return done, failed, cancelled
 
     def _probe_stage3_registrations(self, facade: Any, now: float) -> None:
@@ -6410,12 +6507,10 @@ class TPURaidenConnectorWorker:
                     pending.uuid,
                 )
         now = time.time()
+        reattempt_interval_s = _xclimb_stage3_reattempt_min_interval_s()
         for destination_req_id in list(self._stage3_pending_submits):
             pending = self._stage3_pending_submits[destination_req_id]
-            if (
-                now - pending.last_attempt_s
-                < _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
-            ):
+            if now - pending.last_attempt_s < reattempt_interval_s:
                 continue
             del self._stage3_pending_submits[destination_req_id]
             self._dispatch_stage3_load_submit(pending)

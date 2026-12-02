@@ -1141,7 +1141,8 @@ def send_layout_applies(
         and is_backbone
         and dtype == torch.bfloat16
         and num_tokens <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
-        and num_tokens <= sparse_kernel.FUSED_PREP_MAX_TOKENS
+        and num_tokens
+        <= sparse_kernel.fused_prep_max_tokens(envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS)
         and num_tokens > envs.bucket_gate_edge(envs.TPU_DCP_MLA_SEND_LAYOUT_MIN_TOKENS)
     ):
         return False
@@ -1181,6 +1182,7 @@ def merge_send_layout(
     world, block, vdim = send.shape
     local = (block - SEND_PAD_ROWS) // num_tokens
     rows = num_tokens * local
+    extra = 1 if 2 * rows <= vdim else 2
     # Padded with the real count, so the last entry is that count.
     real = query_start_loc[-1:].to(torch.int32)
     if send_small_a2a_applies(num_tokens):
@@ -1203,7 +1205,7 @@ def merge_send_layout(
         prebuild_send_small(world)
         o_recv, l_recv = _SEND_SMALL_OPS[world](
             send.reshape(world * block, vdim).contiguous(),
-            1 + real * local,
+            extra + real * local,
             _DCP_RANK,
             dcp_lane_operand(),
         )
@@ -1216,7 +1218,9 @@ def merge_send_layout(
         # the merge below is the incumbent's, on the same bits.
         prebuild_send_group(world, group_rows)
         o_recv, l_recv = _SEND_GROUP_OPS[(world, group_rows)](
-            send.reshape(world * block, vdim).contiguous(), 1 + real * local, _DCP_RANK
+            send.reshape(world * block, vdim).contiguous(),
+            extra + real * local,
+            _DCP_RANK,
         )
         o_recv = o_recv.reshape(world, num_tokens, local, vdim)
         l_recv = l_recv.reshape(world, num_tokens, local)
@@ -1225,19 +1229,28 @@ def merge_send_layout(
         # The exchange and the unpack (row slices and bitcasts only: bits
         # move, nothing is computed) as one JAX op; the merge below is the
         # incumbent's, on the same partials and lse.
-        prebuild_send_unpack(world)
-        o_recv, l_recv = _SEND_UNPACK_OPS[world](
-            send.reshape(world * block, vdim).contiguous(), 1 + real * local, _DCP_RANK
+        unpack_key = world if extra == 1 else (world, extra)
+        prebuild_send_unpack(world, extra=extra)
+        o_recv, l_recv = _SEND_UNPACK_OPS[unpack_key](
+            send.reshape(world * block, vdim).contiguous(),
+            extra + real * local,
+            _DCP_RANK,
         )
         o_recv = o_recv.reshape(world, num_tokens, local, vdim)
         l_recv = l_recv.reshape(world, num_tokens, local)
         return _merge_received(o_recv, l_recv).to(torch.bfloat16)
-    recv = _ragged_all_to_all(send, 1 + real * local, group, skip=SEND_PAD_ROWS - 1)
+    recv = _ragged_all_to_all(
+        send, extra + real * local, group, skip=SEND_PAD_ROWS - extra
+    )
     o_recv = recv[:, SEND_PAD_ROWS:].reshape(world, num_tokens, local, vdim)
     o_recv = o_recv.view(torch.bfloat16)
-    l_recv_words = recv[:, SEND_PAD_ROWS - 1]
-    hi = l_recv_words[:, :rows].to(torch.int32)
-    lo = l_recv_words[:, rows : 2 * rows].to(torch.int32)
+    if extra == 1:
+        l_recv_words = recv[:, SEND_PAD_ROWS - 1]
+        hi = l_recv_words[:, :rows].to(torch.int32)
+        lo = l_recv_words[:, rows : 2 * rows].to(torch.int32)
+    else:
+        hi = recv[:, SEND_PAD_ROWS - 1, :rows].to(torch.int32)
+        lo = recv[:, SEND_PAD_ROWS - 2, :rows].to(torch.int32)
     l_recv = (
         ((hi << 16) | (lo & 0xFFFF))
         .view(torch.float32)
@@ -1402,15 +1415,16 @@ def merge_received_jax(o, lse, variant: str = MERGE_JAX_VARIANTS[0]):
 _SEND_UNPACK_OPS: dict = {}
 
 
-def prebuild_send_unpack(world: int) -> None:
+def prebuild_send_unpack(world: int, extra: int = 1) -> None:
     """Build (register) the send-layout exchange + unpack op
     (`TPU_DCP_MLA_SEND_LAYOUT_UNPACK`) for a DCP group of `world` ranks."""
     global _DCP_RANK
-    if world not in _SEND_UNPACK_OPS:
+    key = world if extra == 1 else (world, extra)
+    if key not in _SEND_UNPACK_OPS:
         from vllm_torchtpu.distributed.dcp import dcp_rank_operand
 
         _DCP_RANK = dcp_rank_operand(torch.device("tpu"))
-        _SEND_UNPACK_OPS[world] = _build_send_unpack(world)
+        _SEND_UNPACK_OPS[key] = _build_send_unpack(world, extra=extra)
 
 
 def _send_unpack_fake(x: torch.Tensor, rows: torch.Tensor, rank: torch.Tensor):
@@ -1426,7 +1440,7 @@ def _send_unpack_fake(x: torch.Tensor, rows: torch.Tensor, rank: torch.Tensor):
     )
 
 
-def _build_send_unpack(world: int):
+def _build_send_unpack(world: int, extra: int = 1):
     import jax.numpy as jnp
     from jax import lax
     from jax.sharding import PartitionSpec as P
@@ -1438,7 +1452,7 @@ def _build_send_unpack(world: int):
     mesh = get_or_create_dcp_mesh()
     assert mesh.shape[DCP_AXIS_NAME] == world, (mesh.shape, world)
     rank_spec = P(DCP_AXIS_NAME)
-    skip = SEND_PAD_ROWS - 1
+    skip = SEND_PAD_ROWS - extra
 
     def body(x, rows, rank):
         block = x.shape[0] // world
@@ -1457,9 +1471,13 @@ def _build_send_unpack(world: int):
         ).reshape(world, block, vdim)
         tl = block - SEND_PAD_ROWS
         o = lax.bitcast_convert_type(recv[:, SEND_PAD_ROWS:], jnp.bfloat16)
-        words = recv[:, SEND_PAD_ROWS - 1]
-        hi = words[:, :tl].astype(jnp.int32)
-        lo = words[:, tl : 2 * tl].astype(jnp.int32)
+        if 2 * tl <= vdim:
+            words = recv[:, SEND_PAD_ROWS - 1]
+            hi = words[:, :tl].astype(jnp.int32)
+            lo = words[:, tl : 2 * tl].astype(jnp.int32)
+        else:
+            hi = recv[:, SEND_PAD_ROWS - 1, :tl].astype(jnp.int32)
+            lo = recv[:, SEND_PAD_ROWS - 2, :tl].astype(jnp.int32)
         lse = lax.bitcast_convert_type((hi << 16) | (lo & 0xFFFF), jnp.float32)
         return o, lse
 
@@ -1474,8 +1492,13 @@ def _build_send_unpack(world: int):
             check_vma=False,
         )(x, rows, rank)
 
+    op_name = (
+        f"pallas::dcp_send_layout_unpack_{world}"
+        if extra == 1
+        else f"pallas::dcp_send_layout_unpack_{world}_e{extra}"
+    )
     return sharded_jax_op(
-        f"pallas::dcp_send_layout_unpack_{world}",
+        op_name,
         fn,
         mesh=mesh,
         input_partition_specs=(rank_spec, P(), rank_spec),
@@ -1575,7 +1598,7 @@ def fused_small_a2a_applies(num_tokens: int) -> bool:
         steps_cap = min(
             envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS,
             envs.TPU_DCP_MLA_SEND_SMALL_A2A_MAX_TOKENS,
-            sparse_kernel.FUSED_PREP_MAX_TOKENS,
+            sparse_kernel.fused_prep_max_tokens(envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS),
         )
         cap = max(cap, steps_cap)
     return bool(
@@ -1640,21 +1663,23 @@ def send_small_unpack_local(
 
     block = x.shape[0] // world
     vdim = x.shape[1]
+    tl = block - SEND_PAD_ROWS
+    extra = 1 if 2 * tl <= vdim else 2
     live = {}
     if envs.TPU_DCP_MLA_SEND_SMALL_A2A_LIVE_ROWS:
-        live = dict(live_rows=jnp.reshape(rows, (1,)), live_row0=SEND_PAD_ROWS - 1)
+        live = dict(live_rows=jnp.reshape(rows, (1,)), live_row0=SEND_PAD_ROWS - extra)
     recv = small_all_to_all(
         x,
         num_cores=world,
         axis=axis_name,
-        row0=(SEND_PAD_ROWS - 1) // 8 * 8,
+        row0=(SEND_PAD_ROWS - extra) // 8 * 8,
         rank=jnp.reshape(rank, (1,)),
         lane_axis=lane_axis,
         lane=None if lane_axis is None else jnp.reshape(lane, (1,)),
         hbm_operand=envs.TPU_SMALL_COLL_HBM_OPERAND,
         **live,
     ).reshape(world, block, vdim)
-    return _mask_unpack(recv, rows, block - SEND_PAD_ROWS)
+    return _mask_unpack(recv, rows, tl)
 
 
 def _build_send_small(world: int):
@@ -1814,18 +1839,23 @@ def prebuild_send_group(world: int, group_rows: int) -> None:
 
 def _mask_unpack(recv, rows, tl: int):
     """`_build_send_unpack`'s unpack of received blocks `[world, block, V]`
-    with partial rows at or past `rows - 1` (the real ones) zeroed."""
+    with partial rows at or past `rows - extra` (the real ones) zeroed."""
     from vllm_torchtpu.kernels.mla.sparse.kernel import SEND_PAD_ROWS
 
     world, _, vdim = recv.shape
-    live = jnp.clip(rows[0] - 1, 0, tl).astype(jnp.int32)
+    extra = 1 if 2 * tl <= vdim else 2
+    live = jnp.clip(rows[0] - extra, 0, tl).astype(jnp.int32)
     row = jax.lax.broadcasted_iota(jnp.int32, (world, tl, vdim), 1)
     part = recv[:, SEND_PAD_ROWS:]
     part = jnp.where(row < live, part, jnp.zeros_like(part))
     o = jax.lax.bitcast_convert_type(part, jnp.bfloat16)
-    words = recv[:, SEND_PAD_ROWS - 1]
-    hi = words[:, :tl].astype(jnp.int32)
-    lo = words[:, tl : 2 * tl].astype(jnp.int32)
+    if extra == 1:
+        words = recv[:, SEND_PAD_ROWS - 1]
+        hi = words[:, :tl].astype(jnp.int32)
+        lo = words[:, tl : 2 * tl].astype(jnp.int32)
+    else:
+        hi = recv[:, SEND_PAD_ROWS - 1, :tl].astype(jnp.int32)
+        lo = recv[:, SEND_PAD_ROWS - 2, :tl].astype(jnp.int32)
     lse = jax.lax.bitcast_convert_type((hi << 16) | (lo & 0xFFFF), jnp.float32)
     return o, lse
 
@@ -1834,25 +1864,18 @@ def send_group_unpack_local(
     x, rows, rank, *, world: int, group_rows: int, axis_name: str
 ):
     """One rank's `TPU_DCP_MLA_SEND_GROUP_ROWS` exchange + unpack inside a
-    `shard_map` over the DCP axis: `_build_send_unpack`'s result, bit for bit.
-
-    `x` is this rank's int16 send buffer `[world * block, V]`, `rows` int32
-    `[1]` the row-ragged exchange's count `1 + real * local` from row
-    `SEND_PAD_ROWS - 1`, `rank` this rank's int32 `[1]` DCP index. The ragged
-    all-to-all moves whole `group_rows`-row groups `[first, last]` of each
-    block, `first` holding the lse word row and `last` the last real partial
-    row; on the (8,128)-tiled int16 buffer a group is one contiguous tile row,
-    so XLA exchanges it in place. The extra rows it carries (pad rows before
-    the lse row, padding tokens' partial rows) are never read or are zeroed."""
+    `shard_map` over the DCP axis: `_build_send_unpack`'s result, bit for bit."""
     from vllm_torchtpu.kernels.mla.sparse.kernel import SEND_PAD_ROWS
 
     g = group_rows
     block = x.shape[0] // world
     vdim = x.shape[1]
+    tl = block - SEND_PAD_ROWS
+    extra = 1 if 2 * tl <= vdim else 2
     gb = block // g
-    first = (SEND_PAD_ROWS - 1) // g
+    first = (SEND_PAD_ROWS - extra) // g
     me = rank[0].astype(jnp.int32)
-    end = SEND_PAD_ROWS - 1 + jnp.clip(rows[0], 0, block - SEND_PAD_ROWS + 1)
+    end = SEND_PAD_ROWS - extra + jnp.clip(rows[0], 0, block - SEND_PAD_ROWS + extra)
     n = jnp.clip((end + g - 1) // g - first, 0, gb - first).astype(jnp.int32)
     sizes = jnp.full((world,), n, jnp.int32)
     xg = x.reshape(world * gb, g, vdim)
@@ -1865,7 +1888,7 @@ def send_group_unpack_local(
         sizes,
         axis_name=axis_name,
     ).reshape(world, block, vdim)
-    return _mask_unpack(recv, rows, block - SEND_PAD_ROWS)
+    return _mask_unpack(recv, rows, tl)
 
 
 def _build_send_group(world: int, group_rows: int):
@@ -2005,6 +2028,10 @@ def sized_merge_local(
     a2a_max_tokens: int,
     axis_name: str,
     small: dict | None = None,
+    online_mode: str = "",
+    online_max_single_pass_tokens: int = 128,
+    online_fast_pairs: bool = False,
+    online_wire: str = "bf16",
 ) -> jax.Array:
     """One rank's merge inside a `shard_map` over the DCP axis.
 
@@ -2013,6 +2040,11 @@ def sized_merge_local(
     block `[T, local, V]` in `o.dtype`. `T` is concrete here, so the exchange is
     chosen per bucket:
 
+    - `online_mode` armed and `16 <= T <= online_max_single_pass_tokens`
+      (`T % 16 == 0`, bf16): `dcp_online_lse_combine` Pallas kernel (replaces
+      XLA all-to-all / all-gather+reduce-scatter and multi-op small_a2a).
+    - `T <= small["max_tokens"]` (when `small` is armed, e.g. `T = 8` or `24`):
+      packed Pallas small all-to-all.
     - `T <= a2a_max_tokens`: head block `d` of the partial and lse goes to rank
       `d` in one packed all-to-all; each rank weights the received partials as
       the reduce-scatter merge would (same lse gather values, logsumexp, exp,
@@ -2031,6 +2063,48 @@ def sized_merge_local(
     tokens, heads, vdim = o.shape
     local = heads // world
     lse = lse.astype(jnp.float32)
+    if (
+        online_mode
+        and small is not None
+        and o.dtype == jnp.bfloat16
+        and tokens >= 16
+        and tokens % 16 == 0
+        and tokens <= online_max_single_pass_tokens
+    ):
+        from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+            dcp_online_lse_combine,
+            online_lse_combine_supported,
+        )
+
+        if online_lse_combine_supported(
+            tokens,
+            heads,
+            world,
+            vdim,
+            mode=online_mode,
+            max_single_pass_tokens=online_max_single_pass_tokens,
+            wire=online_wire,
+            fast_pairs=online_fast_pairs,
+        ):
+            return dcp_online_lse_combine(
+                o,
+                lse,
+                num_cores=world,
+                axis=axis_name,
+                mode=online_mode,
+                rank=jnp.reshape(small["rank"], (1,)),
+                lane_axis=small["lane_axis"],
+                lane=(
+                    None
+                    if small["lane_axis"] is None
+                    else jnp.reshape(small["lane"], (1,))
+                ),
+                live_tokens=None,
+                out_vmem=(tokens <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS),
+                max_single_pass_tokens=online_max_single_pass_tokens,
+                wire=online_wire,
+                fast_pairs=online_fast_pairs,
+            )
     if tokens > a2a_max_tokens:
         lses = jax.lax.all_gather(lse, axis_name, axis=0)
         weighted = _rs_weighted(o, lse, lses)
@@ -2138,6 +2212,9 @@ def prebuild_sized_merge(world: int) -> None:
     # as data on every bucket (the small all-to-all addresses peers by them);
     # buckets above the small cap ignore them.
     from vllm_torchtpu.distributed.dcp import dcp_lane_operand, dcp_rank_operand
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        MAX_SINGLE_PASS_TOKENS,
+    )
 
     small_cap = int(envs.TPU_MTP_DCP_MERGE_SMALL_A2A_MAX_TOKENS)
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
@@ -2145,6 +2222,19 @@ def prebuild_sized_merge(world: int) -> None:
     lane_axis = lane_axes[0] if lane_axes else None
     rank_t = dcp_rank_operand(torch.device("tpu"))
     lane_t = dcp_lane_operand(torch.device("tpu"))
+    online_mode = ""
+    online_max_sp = (
+        envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS or MAX_SINGLE_PASS_TOKENS
+    )
+    online_fast_pairs = False
+    online_wire = "bf16"
+    if online_lse_combine_mode_requested():
+        online_mode = _resolve_online_combine_mode(mesh, get_dcp_group())
+        if online_mode == "pairs":
+            online_wire = (
+                (envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE or "bf16").strip().lower()
+            )
+            online_fast_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS)
 
     def body_small(o, lse, rank, lane):
         small = {
@@ -2160,6 +2250,10 @@ def prebuild_sized_merge(world: int) -> None:
             a2a_max_tokens=cap,
             axis_name=DCP_AXIS_NAME,
             small=small,
+            online_mode=online_mode,
+            online_max_single_pass_tokens=online_max_sp,
+            online_fast_pairs=online_fast_pairs,
+            online_wire=online_wire,
         )
 
     def fn_small(
@@ -2239,9 +2333,24 @@ def online_lse_combine_applies(
     world = int(group.world_size)
     if world <= 1:
         return False
-    # Exclude the smallest decode bucket (<= 8 tokens) so tiny single-request
-    # buckets keep the existing send_layout / small-A2A path.
-    if num_tokens <= envs.bucket_gate_edge(16):
+    # Exclude small decode buckets that stay on send_layout / fused small-A2A
+    # (including multi-step fused exchange up to TPU_MLA_FUSED_XCHG_MAX_TOKENS).
+    min_online_edge = envs.bucket_gate_edge(16)
+    if (
+        envs.TPU_MLA_FUSED_SMALL_A2A
+        and envs.TPU_MLA_FUSED_SMALL_A2A_MERGE
+        and envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS > min_online_edge
+    ):
+        from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel
+
+        xchg_cap = min(
+            envs.TPU_MLA_FUSED_XCHG_MAX_TOKENS,
+            envs.TPU_DCP_MLA_SEND_SMALL_A2A_MAX_TOKENS,
+            sparse_kernel.fused_prep_max_tokens(envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS),
+        )
+        if xchg_cap > min_online_edge:
+            min_online_edge = xchg_cap
+    if num_tokens <= min_online_edge:
         return False
     if num_tokens > MAX_COMBINE_TOKENS or num_tokens % TILE_ROWS != 0:
         return False

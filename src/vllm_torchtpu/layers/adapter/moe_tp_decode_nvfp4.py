@@ -33,6 +33,7 @@ Supports both EP x TP MoE (e.g. ``EP2xTP4`` or ``EP4xTP2`` via
 """
 
 import dataclasses
+import os
 from typing import Any, cast
 
 import jax
@@ -103,16 +104,139 @@ class _OpStatics(fp8_decode._OpStatics):
     # TPU_MOE_TP_DECODE_NVFP4_DP: number of DP replicas whose tokens and
     # routed/shared partials are fused over the 1-D EP mesh (1 = plain TP/EPxTP).
     dp_size: int = 1
+    # Opt-in NVFP4 decode schedule knobs (read via os.getenv, default off).
+    nvfp4_opt: bool = False
+    auto_bucket: bool = False
+    fuse_shared_owner: bool = False
+    compact_tab_rows: int = 0
+    ar_s1_pieces: bool = False
+    fast_tail: bool = False
+    fused_x_quant: bool = False
+    compact_xq_u32: bool = False
+    extra_rows: tuple[int, ...] = ()
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    raw = os.getenv(name, "").strip()
+    return int(raw) if raw else default
+
+
+def _env_bool_default(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _w2_group_size(w2: Any) -> int:
+    shape = getattr(w2, "shape", ())
+    if len(shape) == 3 and int(shape[0]) > 0 and int(shape[1]) > 0:
+        return kernel.group_size(int(shape[1]), int(shape[0]))
+    return 1
+
+
+def _bucket_w2_n_chunk(
+    m: int, w2: Any, decode_w2_n_chunk: int, use_auto: bool
+) -> int:
+    if not use_auto or m <= 0 or m > kernel.EXTENDED_ROW_BUCKETS[-1]:
+        return decode_w2_n_chunk
+    return 2048 if (m >= 32 or _w2_group_size(w2) >= 2) else 1024
+
+
+def _nvfp4_opt_kwargs(
+    *,
+    nvfp4_opt: bool,
+    auto_bucket: bool = False,
+    fuse_shared_owner: bool,
+    compact: bool,
+    row_gather: bool,
+    compact_rows: int,
+    compact_tab_rows: int = 0,
+    ar_fast_pairs: bool,
+    rs_pairs: int,
+    for_decode: bool,
+    ar_s1_pieces: bool = False,
+    fast_tail: bool = False,
+    fused_x_quant: bool = False,
+    compact_xq_u32: bool = False,
+    m: int = 0,
+) -> dict[str, Any]:
+    """Non-default NVFP4 decode optimization kwargs (empty when off)."""
+    out: dict[str, Any] = {}
+    use_auto = nvfp4_opt and auto_bucket and not row_gather
+    if nvfp4_opt and not row_gather:
+        out["local_wtab"] = True
+        out["vpu_opt"] = True
+        out["hoist_wtab"] = True
+        if for_decode:
+            out["early_prime"] = True
+            out["fast_route_prime"] = True
+        if compact:
+            out["compact_tab_rows"] = (
+                compact_tab_rows if compact_tab_rows > 0 else compact_rows
+            )
+            out["wslot_opt"] = True
+        elif ar_fast_pairs and rs_pairs > 0:
+            out["dense_staged"] = True
+    elif compact and compact_tab_rows > 0:
+        out["compact_tab_rows"] = compact_tab_rows
+    if fuse_shared_owner and not row_gather:
+        out["fuse_shared_owner"] = True
+    if (ar_s1_pieces or (use_auto and compact and m >= rs_pairs)) and (
+        ar_fast_pairs and rs_pairs > 0
+    ):
+        out["ar_s1_pieces"] = True
+    if use_auto and ar_fast_pairs and rs_pairs > 0 and m >= max(24, rs_pairs):
+        out["ar_fp_pieces"] = 3
+    if (fast_tail or use_auto) and compact:
+        out["fast_tail"] = True
+    if (
+        fused_x_quant
+        or (use_auto and (compact or (0 < m <= kernel.EXTENDED_ROW_BUCKETS[-1])))
+    ) and not row_gather:
+        out["fused_x_quant"] = True
+    if (compact_xq_u32 or use_auto) and compact:
+        out["compact_xq_u32"] = True
+    return out
+
+
+def _parse_extra_rows(extra_raw: Any = None) -> tuple[int, ...]:
+    if extra_raw is None:
+        extra_raw = getattr(envs, "TPU_MOE_TP_DECODE_EXTRA_ROWS", None)
+        if extra_raw is None:
+            extra_raw = os.getenv("TPU_MOE_TP_DECODE_EXTRA_ROWS", "")
+    if not extra_raw:
+        return ()
+    items = (
+        [s.strip() for s in extra_raw.split(",") if s.strip()]
+        if isinstance(extra_raw, str)
+        else list(extra_raw)
+    )
+    extra: set[int] = set()
+    for item in items:
+        try:
+            r = int(item)
+        except (TypeError, ValueError):
+            continue
+        if r >= 16 and r % getattr(kernel, "_GROUP", 8) == 0:
+            extra.add(r)
+    return tuple(sorted(extra))
 
 
 def _row_buckets(
-    rows_above_64: bool, dp_size: int = 1, compact: bool = False
+    rows_above_64: bool,
+    dp_size: int = 1,
+    compact: bool = False,
+    extra_rows: tuple[int, ...] | None = None,
 ) -> tuple[int, ...]:
     """Decode row buckets enabled for ``moe_tp_decode_nvfp4`` (DP with the
-    compact schedule: up to 256 combined rows)."""
+    compact schedule: up to 256 combined rows; non-DP merges optional
+    ``TPU_MOE_TP_DECODE_EXTRA_ROWS`` multiples of 8 >= 16, e.g. ``m = 24``)."""
     if dp_size > 1:
         return kernel.DP_COMPACT_ROW_BUCKETS if compact else kernel.DP_ROW_BUCKETS
-    return kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
+    base = kernel.EXTENDED_ROW_BUCKETS if rows_above_64 else kernel.ROW_BUCKETS
+    parsed = _parse_extra_rows() if extra_rows is None else extra_rows
+    return tuple(sorted(set(base) | set(parsed))) if parsed else base
 
 
 def _row_cap_ok(m: int, max_rows: int) -> bool:
@@ -324,35 +448,81 @@ def _admit(
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
     rs_pairs, ar_wire = fp8_decode._resolve_ar_rs_pairs(ag_pairs)
     ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
+    _, ar_fp_pieces, ar_flat_opt, ar_small_fold = fp8_decode._resolve_ar_opts(
+        rs_pairs, ar_fast_pairs
+    )
+    nvfp4_opt = fp8_decode._env_bool("TPU_MOE_TP_DECODE_NVFP4_OPT")
+    auto_bucket = nvfp4_opt and _env_bool_default(
+        "TPU_MOE_TP_DECODE_NVFP4_AUTO_BUCKET", True
+    )
+    fuse_shared_owner = fp8_decode._env_bool(
+        "TPU_MOE_TP_DECODE_NVFP4_FUSE_SHARED_OWNER"
+    )
+    compact_tab_rows = _env_int("TPU_MOE_TP_DECODE_NVFP4_COMPACT_TAB_ROWS", 0)
+    ar_s1_pieces = fp8_decode._env_bool("TPU_MOE_TP_DECODE_AR_S1_PIECES")
+    fast_tail = fp8_decode._env_bool("TPU_MOE_TP_DECODE_NVFP4_FAST_TAIL")
+    fused_x_quant = fp8_decode._env_bool("TPU_MOE_TP_DECODE_NVFP4_FUSED_X_QUANT")
+    compact_xq_u32 = fp8_decode._env_bool("TPU_MOE_TP_DECODE_NVFP4_COMPACT_XQ_U32")
     rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64)
     eff_dp = dp_size if allow_dp else 1
     compact = bool(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT)
     compact_min_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS)
     compact_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS)
     decode_w2_n_chunk = int(envs.TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK) or 2048
-    row_buckets = _row_buckets(rows_above_64, dp_size=eff_dp, compact=compact)
+    extra_rows = _parse_extra_rows()
+    row_buckets = _row_buckets(
+        rows_above_64, dp_size=eff_dp, compact=compact, extra_rows=extra_rows
+    )
     max_rows = int(envs.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS)
     extra_ar: dict[str, Any] = (
         {"rs_pairs": rs_pairs, "ar_wire": ar_wire} if rs_pairs else {}
     )
     if ar_fast_pairs:
         extra_ar["ar_fast_pairs"] = True
+    extra_ar.update(
+        fp8_decode._ar_opt_kwargs(0, ar_fp_pieces, ar_flat_opt, ar_small_fold)
+    )
 
     def _can_use_admit(*args, topk: int, n_ranks: int) -> bool:
+        m = args[0].shape[0]
+        w2_sds = args[4]
+
         def can_use(**schedule) -> bool:
+            is_compact = bool(schedule.get("compact"))
+            is_rg = bool(schedule.get("row_gather"))
+            use_auto = nvfp4_opt and auto_bucket and not is_rg
+            w2_nc = _bucket_w2_n_chunk(m, w2_sds, decode_w2_n_chunk, use_auto)
+            opt_kw = _nvfp4_opt_kwargs(
+                nvfp4_opt=nvfp4_opt,
+                auto_bucket=auto_bucket,
+                fuse_shared_owner=fuse_shared_owner,
+                compact=is_compact,
+                row_gather=is_rg,
+                compact_rows=compact_rows,
+                compact_tab_rows=compact_tab_rows,
+                ar_fast_pairs=ar_fast_pairs,
+                rs_pairs=rs_pairs,
+                for_decode=False,
+                ar_s1_pieces=ar_s1_pieces,
+                fast_tail=fast_tail,
+                fused_x_quant=fused_x_quant,
+                compact_xq_u32=compact_xq_u32,
+                m=m,
+            )
+            kw: dict[str, Any] = dict(extra_ar)
+            kw.update(opt_kw)
+            kw.update(schedule)
             return kernel.can_use_moe_tp_decode_nvfp4(
                 *args,
                 topk=topk,
                 n_ranks=n_ranks,
-                w2_n_chunk=decode_w2_n_chunk,
+                w2_n_chunk=w2_nc,
                 ag_pairs=ag_pairs,
                 exchange_pieces=exchange_pieces,
                 row_buckets=row_buckets,
-                **extra_ar,
-                **schedule,
+                **kw,
             )
 
-        m = args[0].shape[0]
         compact_kw = (
             {"compact": True, "compact_rows": compact_rows}
             if compact_rows != 32
@@ -430,6 +600,15 @@ def _admit(
             compact_min_rows=compact_min_rows,
             compact_rows=compact_rows,
             dp_size=eff_dp,
+            nvfp4_opt=nvfp4_opt,
+            auto_bucket=auto_bucket,
+            fuse_shared_owner=fuse_shared_owner,
+            compact_tab_rows=compact_tab_rows,
+            ar_s1_pieces=ar_s1_pieces,
+            fast_tail=fast_tail,
+            fused_x_quant=fused_x_quant,
+            compact_xq_u32=compact_xq_u32,
+            extra_rows=extra_rows,
         )
 
     adm = fp8_decode._admit_common(
@@ -600,7 +779,10 @@ def _dp_gather_inputs(
 def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """Per-rank body under ``shard_map`` over ``axis``."""
     row_buckets = _row_buckets(
-        statics.rows_above_64, dp_size=statics.dp_size, compact=statics.compact
+        statics.rows_above_64,
+        dp_size=statics.dp_size,
+        compact=statics.compact,
+        extra_rows=statics.extra_rows,
     )
 
     def _above(
@@ -681,18 +863,48 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     )
     if statics.ar_fast_pairs and statics.rs_pairs:
         extra_ar["ar_fast_pairs"] = True
+    extra_ar.update(
+        fp8_decode._ar_opt_kwargs(
+            statics.ar_hop_xor,
+            statics.ar_fp_pieces,
+            statics.ar_flat_opt,
+            statics.ar_small_fold,
+        )
+    )
 
     def _can_use(
         x, scores, bias, *weights, row_gather: bool = False, compact: bool = False
     ) -> bool:
+        m = x.shape[0]
+        use_auto = statics.nvfp4_opt and statics.auto_bucket and not row_gather
+        w2_nc = _bucket_w2_n_chunk(m, weights[1], decode_w2_n_chunk, use_auto)
         extra: dict[str, Any] = dict(extra_ar)
+        extra.update(
+            _nvfp4_opt_kwargs(
+                nvfp4_opt=statics.nvfp4_opt,
+                auto_bucket=statics.auto_bucket,
+                fuse_shared_owner=statics.fuse_shared_owner,
+                compact=compact,
+                row_gather=row_gather,
+                compact_rows=statics.compact_rows,
+                compact_tab_rows=statics.compact_tab_rows,
+                ar_fast_pairs=statics.ar_fast_pairs,
+                rs_pairs=statics.rs_pairs,
+                for_decode=False,
+                ar_s1_pieces=statics.ar_s1_pieces,
+                fast_tail=statics.fast_tail,
+                fused_x_quant=statics.fused_x_quant,
+                compact_xq_u32=statics.compact_xq_u32,
+                m=m,
+            )
+        )
         if compact:
             extra["compact"] = True
             if statics.compact_rows != 32:
                 extra["compact_rows"] = statics.compact_rows
         return (
-            x.shape[0] in row_buckets
-            and _row_cap_ok(x.shape[0], statics.max_rows)
+            m in row_buckets
+            and _row_cap_ok(m, statics.max_rows)
             and kernel.can_use_moe_tp_decode_nvfp4(
                 x,
                 scores,
@@ -700,7 +912,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 *weights,
                 topk=statics.topk,
                 n_ranks=n_ranks,
-                w2_n_chunk=decode_w2_n_chunk,
+                w2_n_chunk=w2_nc,
                 ag_pairs=statics.ag_pairs,
                 exchange_pieces=statics.exchange_pieces,
                 row_buckets=row_buckets,
@@ -727,14 +939,36 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         # traced row count (compact first); the dense schedule where neither is
         # enabled at this row count or admitted (one expert per slot, VMEM).
         weights = weights_and_e0[:-1]
+        m = x.shape[0]
         compact = _compact_ok(x, scores, bias, *weights)
         row_gather = (
             not compact
             and statics.row_gather
-            and x.shape[0] >= statics.row_gather_min_rows
+            and m >= statics.row_gather_min_rows
             and _can_use(x, scores, bias, *weights, row_gather=True)
         )
+        use_auto = statics.nvfp4_opt and statics.auto_bucket and not row_gather
+        w2_nc = _bucket_w2_n_chunk(m, weights[1], decode_w2_n_chunk, use_auto)
         schedule: dict[str, Any] = dict(extra_ar)
+        schedule.update(
+            _nvfp4_opt_kwargs(
+                nvfp4_opt=statics.nvfp4_opt,
+                auto_bucket=statics.auto_bucket,
+                fuse_shared_owner=statics.fuse_shared_owner,
+                compact=compact,
+                row_gather=row_gather,
+                compact_rows=statics.compact_rows,
+                compact_tab_rows=statics.compact_tab_rows,
+                ar_fast_pairs=statics.ar_fast_pairs,
+                rs_pairs=statics.rs_pairs,
+                for_decode=True,
+                ar_s1_pieces=statics.ar_s1_pieces,
+                fast_tail=statics.fast_tail,
+                fused_x_quant=statics.fused_x_quant,
+                compact_xq_u32=statics.compact_xq_u32,
+                m=m,
+            )
+        )
         if compact:
             schedule["compact"] = True
             if statics.compact_rows != 32:
@@ -754,7 +988,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             fast=statics.fast,
             hbm_operands=statics.hbm_operands,
             split_meta=statics.split_meta,
-            w2_n_chunk=decode_w2_n_chunk,
+            w2_n_chunk=w2_nc,
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
             **schedule,
@@ -853,6 +1087,56 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     return dp_body
 
 
+def _gather_x_and_routes(x_q, w, ids, x_scale, rank, rotated, axis: str, n_ranks: int):
+    """Gather core-major `(x_q, w, ids, x_scale)` across `axis`, fusing routes
+    into `row_all_gather.all_gather_with_meta` when supported."""
+    k = ids.shape[1]
+    meta_cols = 2 * k + 1
+    lanes = fp8_decode.row_all_gather.rc.LANES
+    if (
+        rotated is not None
+        and meta_cols <= lanes
+        and fp8_decode.row_all_gather.supports_with_meta(
+            x_q.shape, x_q.dtype, (x_q.shape[0], lanes), jnp.int32, cores=n_ranks
+        )
+    ):
+        meta_raw = jnp.concatenate(
+            [
+                ids.astype(jnp.int32),
+                fp8_decode._as_words(w),
+                fp8_decode._as_words(x_scale.reshape(-1, 1)),
+            ],
+            axis=1,
+        )
+        meta_pad = jnp.pad(meta_raw, ((0, 0), (0, lanes - meta_cols)))
+        x_q_all, meta_all = fp8_decode.row_all_gather.all_gather_with_meta(
+            x_q,
+            meta_pad,
+            rank.reshape(1),
+            jnp.asarray(rotated[0]),
+            axis=axis,
+        )
+        ids_all = meta_all[:, :k]
+        w_all = fp8_decode._from_words(meta_all[:, k : 2 * k], w.dtype)
+        x_scale_all = fp8_decode._from_words(meta_all[:, 2 * k], x_scale.dtype)
+        return x_q_all, w_all, ids_all, x_scale_all
+
+    w, ids, x_scale = fp8_decode.gather_routes(w, ids, x_scale, axis)
+    if rotated is not None and fp8_decode.row_all_gather.supports(
+        x_q.shape, x_q.dtype, cores=n_ranks
+    ):
+        x_q = fp8_decode.row_all_gather.all_gather(
+            x_q,
+            rank.reshape(1),
+            jnp.asarray(rotated[0]),
+            axis=axis,
+            vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
+        )
+    else:
+        x_q = jax.lax.all_gather(x_q, axis, axis=0, tiled=True)
+    return x_q, w, ids, x_scale
+
+
 def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
     """Per-rank body for ``TPU_PREFILL_SEQ_PARALLEL`` over ``own_rows``.
 
@@ -930,19 +1214,9 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
                 else fp8_decode._quantize_rows(x, jnp.float8_e4m3fn)
             )
             if core_major:
-                w, ids, x_scale = fp8_decode.gather_routes(w, ids, x_scale, axis)
-                if rotated is not None and fp8_decode.row_all_gather.supports(
-                    x_q.shape, x_q.dtype, cores=n_ranks
-                ):
-                    x_q = fp8_decode.row_all_gather.all_gather(
-                        x_q,
-                        rank.reshape(1),
-                        jnp.asarray(rotated[0]),
-                        axis=axis,
-                        vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
-                    )
-                else:
-                    x_q = jax.lax.all_gather(x_q, axis, axis=0, tiled=True)
+                x_q, w, ids, x_scale = _gather_x_and_routes(
+                    x_q, w, ids, x_scale, rank, rotated, axis, n_ranks
+                )
             else:
                 x_q, x_scale, w, ids = (
                     fp8_decode.gather_rows(a, axis)
@@ -1090,6 +1364,32 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         topology_fn=_topology,
         on_arm_fn=_on_arm,
     )
+
+
+def arm_prequant_op(layer: Any) -> int | None:
+    """``TPU_FUSED_ADD_RMSNORM_QUANT_MOE``: build (at load, outside Dynamo) the
+    prequant variant of an armed NVFP4/FP4 layer's op when
+    ``FUSED_MOE_PREFILL_NVFP4_KERNEL`` uses ``w4a8`` activations. Returns
+    ``statics.prefill_above`` or ``None``."""
+    if not envs.FUSED_MOE_PREFILL_NVFP4_KERNEL:
+        return None
+    op = getattr(layer.quant_method, _OP_ATTR, None)
+    if op is None:
+        return None
+    entry = next(((k, v) for k, v in _OPS.items() if v is op), None)
+    if entry is None:
+        return None
+    (mesh, statics, prequant, split, *_), _ = entry
+    if (
+        prequant
+        or split
+        or statics.prefill_above is None
+        or statics.dp_size > 1
+        or statics.prefill_act_mode != "w4a8"
+    ):
+        return None
+    setattr(layer.quant_method, _OP_PREQUANT_ATTR, _get_op(mesh, statics, True))
+    return statics.prefill_above
 
 
 def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] | None:

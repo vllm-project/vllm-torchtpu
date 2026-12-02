@@ -113,6 +113,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 )
 from vllm_torchtpu.layers.adapter.sample.vocab_parallel_verify import (
     vocab_parallel_spec_verify,
+    vocab_parallel_spec_verify_from_hidden,
 )
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -1047,7 +1048,18 @@ class TPUModelRunner(GPUModelRunner):
         self._vp_target = bool(envs.TPU_SAMPLER_VOCAB_PARALLEL_TARGET)
         self._vp_radix_bits = int(envs.TPU_SAMPLER_VP_RADIX_BITS)
         self._vp_uniform_slice = bool(envs.TPU_SAMPLER_VP_UNIFORM_SLICE)
+        self._vp_topp_low_skip_bits = int(
+            os.environ.get("TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS", "") or "0"
+        )
+        self._vp_small_coll = os.environ.get(
+            "TPU_SAMPLER_VP_SMALL_COLL", "0"
+        ).strip().lower() in ("1", "true", "yes")
+        self._vp_shard_rng = os.environ.get(
+            "TPU_SAMPLER_VP_SHARD_RNG", "0"
+        ).strip().lower() in ("1", "true", "yes")
         self._vp_head: vocab_parallel_target.VocabShardHead | None = None
+        self._vp_fuse_lm_head: bool = False
+        self._sampling_params_fast_cache: tuple | None = None
 
         # TPU async-scheduling state (passed between execute_model and
         # sample_tokens, mirroring vLLM's async path).
@@ -2446,10 +2458,8 @@ class TPUModelRunner(GPUModelRunner):
         if self._pre_async_results is None:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
-        token_in_tpu_cur_input_indices_list = []
-        token_in_tpu_pre_next_tokens_indices_list = []
-        acc_cur_len = 0
         layout_plan = self._last_sequence_layout_plan
+        idx_map = self._pre_async_results.req_id_to_index_copy
 
         # 1+K for spec — `[bonus, draft_1..K]`), so a request's source span
         # starts at `position * stride`.
@@ -2460,28 +2470,112 @@ class TPUModelRunner(GPUModelRunner):
         ):
             stride = 1 + self.speculative_config.num_speculative_tokens
 
+        # Fast path for identity sequence layouts (no layout plan, or standard
+        # SequenceLayoutKind.ALL with zero local_start and no token remap):
+        # avoids per-token local_index_for_request_major_token() calls and
+        # reuses immutable int32 index arrays across steady-state decode steps.
+        req_ids = self.input_batch.req_ids
+        is_identity_layout = False
+        if layout_plan is None:
+            is_identity_layout = True
+        elif (
+            layout_plan._request_major_to_packed_token_indices is None
+            and layout_plan.token_slice.step in (None, 1)
+            and layout_plan.token_slice.stop is not None
+            and int(layout_plan.token_slice.start or 0) == 0
+        ):
+            total_sched = int(num_scheduled_tokens_per_req.sum()) if num_reqs > 0 else 0
+            if total_sched <= int(layout_plan.token_slice.stop):
+                is_identity_layout = True
+
+        if is_identity_layout:
+            if not idx_map or num_reqs == 0:
+                return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+            req_slice = req_ids[start_index : start_index + num_reqs]
+            pairs: list[tuple[int, int]] = []
+            for i in range(num_reqs):
+                req_id = req_slice[i]
+                assert req_id is not None
+                pairs.append(
+                    (idx_map.get(req_id, -1), int(num_scheduled_tokens_per_req[i]))
+                )
+            prep_key = (stride, tuple(pairs))
+            cached_prep = getattr(self, "_subst_idx_prep_cache", None)
+            if cached_prep is not None and cached_prep[0] == prep_key:
+                return cached_prep[1]
+
+            total_mapped = 0
+            all_present = True
+            uniform_k = pairs[0][1]
+            for pos, n_sched in pairs:
+                if pos < 0:
+                    all_present = False
+                else:
+                    total_mapped += n_sched
+                if n_sched != uniform_k:
+                    uniform_k = -1
+
+            if total_mapped == 0:
+                cur_arr = np.array([], dtype=np.int32)
+                pre_arr = np.array([], dtype=np.int32)
+            elif all_present and uniform_k > 0:
+                cur_arr = np.arange(total_mapped, dtype=np.int32)
+                pos_arr = np.fromiter(
+                    (pos for pos, _ in pairs), dtype=np.int32, count=num_reqs
+                )
+                if uniform_k == 1:
+                    pre_arr = pos_arr * stride if stride != 1 else pos_arr
+                else:
+                    pre_arr = (
+                        pos_arr[:, None] * stride
+                        + np.arange(uniform_k, dtype=np.int32)[None, :]
+                    ).reshape(-1)
+            else:
+                cur_arr = np.empty(total_mapped, dtype=np.int32)
+                pre_arr = np.empty(total_mapped, dtype=np.int32)
+                acc = 0
+                out = 0
+                for pos, n_sched in pairs:
+                    if pos >= 0 and n_sched > 0:
+                        src_start = pos * stride
+                        cur_arr[out : out + n_sched] = np.arange(
+                            acc, acc + n_sched, dtype=np.int32
+                        )
+                        pre_arr[out : out + n_sched] = np.arange(
+                            src_start, src_start + n_sched, dtype=np.int32
+                        )
+                        out += n_sched
+                    acc += n_sched
+
+            cur_arr.flags.writeable = False
+            pre_arr.flags.writeable = False
+            res = (cur_arr, pre_arr)
+            self._subst_idx_prep_cache = (prep_key, res)
+            return res
+
+        token_in_tpu_cur_input_indices_list = []
+        token_in_tpu_pre_next_tokens_indices_list = []
+        acc_cur_len = 0
+
         for i in range(num_reqs):
-            req_id = self.input_batch.req_ids[start_index + i]
+            req_id = req_ids[start_index + i]
             n_sched = int(num_scheduled_tokens_per_req[i])
             acc_cur_len += n_sched
             assert req_id is not None
-            if req_id not in self._pre_async_results.req_id_to_index_copy:
+            if req_id not in idx_map:
                 continue
 
             # Map this request's last `n_sched` input slots to its source span
             # `[position*stride .. +n_sched-1]`. Non-spec (stride 1, n_sched 1)
             # reduces to the original single-slot mapping.
-            src_start = self._pre_async_results.req_id_to_index_copy[req_id] * stride
+            src_start = idx_map[req_id] * stride
             for j in range(n_sched):
                 request_major_index = acc_cur_len - n_sched + j
-                if layout_plan is None:
-                    cur_input_index = request_major_index
-                else:
-                    cur_input_index = layout_plan.local_index_for_request_major_token(
-                        request_major_index
-                    )
-                    if cur_input_index is None:
-                        continue
+                cur_input_index = layout_plan.local_index_for_request_major_token(
+                    request_major_index
+                )
+                if cur_input_index is None:
+                    continue
                 token_in_tpu_cur_input_indices_list.append(cur_input_index)
                 token_in_tpu_pre_next_tokens_indices_list.append(src_start + j)
 
@@ -2571,6 +2665,83 @@ class TPUModelRunner(GPUModelRunner):
                 self._cached_subst_key = subst_key
                 self._cached_cur_input_indices = cur_input_indices
                 self._cached_pre_next_tokens_indices = pre_next_tokens_indices
+        elif envs.TPU_H2D_REUSE_STEADY:
+            # Reuse padded device index tensors across steady-state steps while
+            # dispatching the exact same compiled `_substitute_placeholder_token`
+            # kernel (zero XLA recompiles, eliminates 2 H2D uploads + numpy pad).
+            n_input = len(input_ids)
+            dev_key = (n_input, str(self.device))
+            prev = getattr(self, "_subst_dev_steady_cache", None)
+            if (
+                prev is not None
+                and prev[0] == dev_key
+                and prev[1] is token_in_tpu_cur_input_indices
+                and prev[2] is token_in_tpu_pre_next_tokens_indices
+                and not token_in_tpu_cur_input_indices.flags.writeable
+                and not token_in_tpu_pre_next_tokens_indices.flags.writeable
+            ):
+                cur_input_indices, pre_next_tokens_indices = prev[4]
+            else:
+                bytes_key = (
+                    dev_key,
+                    token_in_tpu_cur_input_indices.tobytes(),
+                    token_in_tpu_pre_next_tokens_indices.tobytes(),
+                )
+                if prev is not None and prev[3] == bytes_key:
+                    cur_input_indices, pre_next_tokens_indices = prev[4]
+                    if (
+                        not token_in_tpu_cur_input_indices.flags.writeable
+                        and not token_in_tpu_pre_next_tokens_indices.flags.writeable
+                    ):
+                        self._subst_dev_steady_cache = (
+                            dev_key,
+                            token_in_tpu_cur_input_indices,
+                            token_in_tpu_pre_next_tokens_indices,
+                            bytes_key,
+                            prev[4],
+                        )
+                else:
+                    idx_pad_len = n_input - len(token_in_tpu_cur_input_indices)
+                    if idx_pad_len == 0:
+                        padded_cur = np.array(
+                            token_in_tpu_cur_input_indices, dtype=np.int32, copy=True
+                        )
+                        padded_pre = np.array(
+                            token_in_tpu_pre_next_tokens_indices,
+                            dtype=np.int32,
+                            copy=True,
+                        )
+                    else:
+                        _missing_mask = np.ones(n_input, dtype=bool)
+                        _missing_mask[token_in_tpu_cur_input_indices] = False
+                        missing_values = np.flatnonzero(_missing_mask).astype(np.int32)
+                        padded_cur = np.concatenate(
+                            (token_in_tpu_cur_input_indices, missing_values)
+                        )
+                        padded_pre = np.pad(
+                            token_in_tpu_pre_next_tokens_indices,
+                            (0, idx_pad_len),
+                            mode="constant",
+                            constant_values=-1,
+                        )
+                    cur_input_indices = self._upload_unless_unchanged(
+                        "subst_cur_input_indices", torch.from_numpy(padded_cur)
+                    )
+                    pre_next_tokens_indices = self._upload_unless_unchanged(
+                        "subst_pre_next_tokens_indices", torch.from_numpy(padded_pre)
+                    )
+                    dev_pair = (cur_input_indices, pre_next_tokens_indices)
+                    self._subst_dev_steady_cache = (
+                        dev_key,
+                        token_in_tpu_cur_input_indices
+                        if not token_in_tpu_cur_input_indices.flags.writeable
+                        else None,
+                        token_in_tpu_pre_next_tokens_indices
+                        if not token_in_tpu_pre_next_tokens_indices.flags.writeable
+                        else None,
+                        bytes_key,
+                        dev_pair,
+                    )
         else:
             idx_pad_len = len(input_ids) - len(token_in_tpu_cur_input_indices)
             _missing_mask = np.ones(len(input_ids), dtype=bool)
@@ -2728,7 +2899,8 @@ class TPUModelRunner(GPUModelRunner):
         # correction. The TPU runner does its own async rejection correction,
         # so letting the base also correct would double-count.
         for req_state in self.requests.values():
-            req_state.prev_num_draft_len = 0
+            if req_state.prev_num_draft_len != 0:
+                req_state.prev_num_draft_len = 0
         from vllm_torchtpu.runner.decode_prompt_copy import (
             install_decode_skip_prompt_copy,
         )
@@ -2790,10 +2962,13 @@ class TPUModelRunner(GPUModelRunner):
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
+            rows = pre_next_tokens_cpu.tolist()
+            invalid_id = INVALID_TOKEN_ID
             valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
+                row
+                if invalid_id not in row
+                else [tok for tok in row if tok != invalid_id]
+                for row in rows
             ]
 
         for i in pre_discard_sampled_tokens_req_indices:
@@ -2940,6 +3115,47 @@ class TPUModelRunner(GPUModelRunner):
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
+        drafter = getattr(self, "drafter", None)
+        padded_drafts_list = (
+            getattr(drafter, "_last_padded_drafts_per_chunk", None)
+            if getattr(drafter, "_last_returned_drafts", None) is drafts
+            else None
+        )
+        max_reqs = getattr(self, "max_num_reqs", None)
+        if (
+            padded_drafts_list is not None
+            and len(next_tokens_per_chunk) == 1
+            and len(padded_drafts_list) == 1
+            and state.spec_decode_metadata_list[0] is not None
+            and max_reqs is not None
+            and next_tokens_per_chunk[0].device.type == "tpu"
+            and not getattr(self, "enforce_eager", False)
+        ):
+            nt_chunk = next_tokens_per_chunk[0]
+            num_reqs = state.num_reqs_list[0]
+            md = state.spec_decode_metadata_list[0]
+            if md.draft_lengths.shape[0] == nt_chunk.shape[0]:
+                K = self.speculative_config.num_speculative_tokens
+                bound = max_reqs * (1 + K)
+                num_reqs_dev = drafter._get_int32_scalar(num_reqs, nt_chunk.device)
+                src_padded, rej_padded = self._compiled_assemble_spec_tokens(
+                    nt_chunk,
+                    padded_drafts_list[0],
+                    md.draft_lengths,
+                    num_reqs_dev,
+                    bound,
+                    max_reqs,
+                )
+                num_draft_per_req = {
+                    r: int(md.draft_lengths_cpu[r]) for r in range(num_reqs)
+                }
+                next_token_indices = {r: r for r in range(num_reqs)}
+                return (
+                    [src_padded],
+                    next_token_indices,
+                    rej_padded,
+                    num_draft_per_req,
+                )
         next_tokens_tpu_chunks: list[torch.Tensor] = []
         next_token_indices: dict[int, int] = {}
         num_rejected_chunks: list[torch.Tensor] = []
@@ -2979,6 +3195,258 @@ class TPUModelRunner(GPUModelRunner):
             spec_num_rejected,
             num_draft_per_req,
         )
+
+    @staticmethod
+    @contextmanager
+    def _without_dynamo_marks(*tensors: Any):
+        saved: list[tuple[dict, str, object]] = []
+        out: list[Any] = []
+        for a in tensors:
+            if isinstance(a, torch.Tensor):
+                d = a.__dict__
+                for attr in (
+                    "_dynamo_dynamic_indices",
+                    "_dynamo_weak_dynamic_indices",
+                ):
+                    if attr in d:
+                        saved.append((d, attr, d.pop(attr)))
+                if a.ndim > 0 and getattr(a, "_dynamo_dynamic_indices", None):
+                    out.append(a[:])
+                    continue
+            out.append(a)
+        try:
+            yield out
+        finally:
+            for d, attr, val in saved:
+                d[attr] = val
+
+    @staticmethod
+    def _unmark_dynamo_tensor(a: Any) -> Any:
+        if (
+            isinstance(a, torch.Tensor)
+            and a.ndim > 0
+            and getattr(a, "_dynamo_dynamic_indices", None)
+        ):
+            return a[:]
+        return a
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_assemble_spec_tokens(
+        self,
+        nt_chunk: torch.Tensor,
+        padded_drafts: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        num_reqs_dev: torch.Tensor,
+        bound: int,
+        max_num_reqs: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        M = min(nt_chunk.shape[0], padded_drafts.shape[0])
+        nt = nt_chunk[:M]
+        dr = padded_drafts[:M]
+        dl = draft_lengths[:M]
+        req_active = (
+            torch.arange(M, dtype=torch.int32, device=nt_chunk.device) < num_reqs_dev
+        )
+        num_valid = (nt != -1).sum(dim=1)
+        last_valid_col = (num_valid.clamp(min=1) - 1).to(torch.int64)
+        bonus = nt.gather(1, last_valid_col.unsqueeze(1)).to(dr.dtype)
+        packed = torch.where(
+            req_active.unsqueeze(1), torch.cat((bonus, dr), dim=1), 0
+        ).reshape(-1)
+        if packed.shape[0] < bound:
+            src_padded = torch.nn.functional.pad(packed, (0, bound - packed.shape[0]))
+        else:
+            src_padded = packed[:bound]
+
+        raw_rej = (dl.to(torch.int32) - num_valid.to(torch.int32) + 1).clamp(min=0)
+        rej_m = torch.where(req_active, raw_rej, 0)
+        if M < max_num_reqs:
+            rej_padded = torch.nn.functional.pad(rej_m, (0, max_num_reqs - M))
+        else:
+            rej_padded = rej_m[:max_num_reqs]
+        return src_padded, rej_padded
+
+    def _compiled_assemble_spec_tokens(
+        self,
+        nt_chunk: torch.Tensor,
+        padded_drafts: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        num_reqs_dev: torch.Tensor,
+        bound: int,
+        max_num_reqs: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self._without_dynamo_marks(
+            nt_chunk, padded_drafts, draft_lengths
+        ) as (u_nt, u_dr, u_dl):
+            return self._tpu_assemble_spec_tokens(
+                u_nt,
+                u_dr,
+                u_dl,
+                num_reqs_dev,
+                bound,
+                max_num_reqs,
+            )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_subtract_num_rejected(
+        self,
+        seq_lens: torch.Tensor,
+        positions: torch.Tensor,
+        num_rejected: torch.Tensor,
+        seq_idx: torch.Tensor,
+        pos_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        seq_sub = torch.where(
+            seq_idx >= 0,
+            torch.index_select(num_rejected, 0, seq_idx.clamp(min=0)),
+            0,
+        )
+        out_seq = seq_lens - seq_sub
+        pos_sub = torch.where(
+            pos_idx >= 0,
+            torch.index_select(num_rejected, 0, pos_idx.clamp(min=0)),
+            0,
+        )
+        if positions.ndim == 2:
+            pos_sub = pos_sub.unsqueeze(0)
+        out_pos = positions - pos_sub
+        return out_seq, out_pos
+
+    def _compiled_subtract_num_rejected(
+        self,
+        seq_lens: torch.Tensor,
+        positions: torch.Tensor,
+        num_rejected: torch.Tensor,
+        seq_idx: torch.Tensor,
+        pos_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if seq_lens.device.type == "tpu" and not getattr(self, "enforce_eager", False):
+            with self._without_dynamo_marks(
+                seq_lens, positions, num_rejected, seq_idx, pos_idx
+            ) as (u_sl, u_pos, u_rej, u_sidx, u_pidx):
+                return self._tpu_subtract_num_rejected(
+                    u_sl, u_pos, u_rej, u_sidx, u_pidx
+                )
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            subtract_num_rejected_tokens,
+        )
+
+        return subtract_num_rejected_tokens(
+            seq_lens, positions, num_rejected, seq_idx, pos_idx
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_extract_draft_tokens(
+        self,
+        input_ids: torch.Tensor,
+        logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        idx1 = (target_logits_indices + 1).clamp(0, logits_indices.shape[0] - 1)
+        idx2 = torch.index_select(logits_indices, 0, idx1).clamp(
+            0, input_ids.shape[0] - 1
+        )
+        return torch.index_select(input_ids, 0, idx2)
+
+    def _compiled_extract_draft_tokens(
+        self,
+        input_ids: torch.Tensor,
+        logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        if input_ids.device.type == "tpu" and not getattr(self, "enforce_eager", False):
+            with self._without_dynamo_marks(
+                input_ids, logits_indices, target_logits_indices
+            ) as (u_ids, u_li, u_tli):
+                return self._tpu_extract_draft_tokens(u_ids, u_li, u_tli)
+        from vllm_torchtpu.runner.tpu_runner_async_output import (
+            extract_draft_token_ids,
+        )
+
+        return extract_draft_token_ids(
+            input_ids, logits_indices, target_logits_indices
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _tpu_subst_and_extract_drafts(
+        self,
+        next_tokens_tpu: torch.Tensor,
+        logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        input_ids = next_tokens_tpu[:num_tokens].to(torch.int32)
+        idx1 = (target_logits_indices + 1).clamp(0, logits_indices.shape[0] - 1)
+        idx2 = torch.index_select(logits_indices, 0, idx1).clamp(0, num_tokens - 1)
+        draft_token_ids = torch.index_select(input_ids, 0, idx2)
+        return input_ids, draft_token_ids
+
+    def _compiled_subst_and_extract_drafts(
+        self,
+        next_tokens_tpu: torch.Tensor,
+        logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        num_tokens: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with self._without_dynamo_marks(
+            next_tokens_tpu, logits_indices, target_logits_indices
+        ) as (u_nt, u_li, u_tli):
+            return self._tpu_subst_and_extract_drafts(
+                u_nt, u_li, u_tli, num_tokens
+            )
+
+    def _try_fused_1to1_subst_and_extract(
+        self,
+        input_ids: torch.Tensor,
+        cur_input_indices: np.ndarray,
+        pre_next_tokens_indices: np.ndarray,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            spec_decode_metadata is None
+            or not self.scheduler_config.async_scheduling
+            or not getattr(self, "_fast_token_substitution", False)
+            or self.speculative_config is None
+            or input_ids.device.type != "tpu"
+            or getattr(self, "enforce_eager", False)
+            or input_ids.dtype != torch.int32
+            or self._pre_async_results is None
+            or self._pre_async_results.next_tokens_tpu is None
+        ):
+            return None
+        n_subst = len(cur_input_indices)
+        if n_subst == 0 or n_subst != len(input_ids):
+            return None
+        next_tpu = self._pre_async_results.next_tokens_tpu
+        bound = self.max_num_reqs * (
+            1 + self.speculative_config.num_speculative_tokens
+        )
+        if next_tpu.ndim != 1 or next_tpu.shape[0] != bound or bound < n_subst:
+            return None
+        arange_cache = self.__dict__.setdefault("_arange_i32_cache", {})
+        ident = arange_cache.get(n_subst)
+        if ident is None:
+            ident = np.arange(n_subst, dtype=np.int32)
+            arange_cache[n_subst] = ident
+        if not (
+            np.array_equal(cur_input_indices, ident)
+            and np.array_equal(pre_next_tokens_indices, ident)
+        ):
+            return None
+        return self._compiled_subst_and_extract_drafts(
+            next_tpu,
+            spec_decode_metadata.final_logits_indices,
+            spec_decode_metadata.target_logits_indices,
+            n_subst,
+        )
+
+    def _identity_row_map(self, n: int) -> torch.Tensor:
+        cache = self.__dict__.setdefault("_identity_row_map_cache", {})
+        row_map = cache.get(n)
+        if row_map is None:
+            row_map = torch.arange(n, dtype=torch.int32).to(self.device)
+            cache[n] = row_map
+        return row_map
 
     def _assemble_async_prefill_bootstrap(
         self, drafts, combined_selected_tokens, combined_real_lens
@@ -3081,10 +3549,11 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 end_index = num_reqs
         max_num_scheduled_tokens_all_reqs = max(num_scheduled_tokens_per_req)
+        min_num_scheduled_tokens_all_reqs = min(num_scheduled_tokens_per_req)
+        total_num_scheduled_tokens = sum(num_scheduled_tokens_per_req)
         num_scheduled_tokens_per_req = np.array(
             num_scheduled_tokens_per_req, dtype=np.int32
         )
-        total_num_scheduled_tokens = sum(num_scheduled_tokens_per_req)
         assert max_num_scheduled_tokens_all_reqs > 0
 
         num_reqs = len(num_scheduled_tokens_per_req)
@@ -3119,6 +3588,41 @@ class TPUModelRunner(GPUModelRunner):
                 0,
                 torch.from_numpy(token_indices),
                 out=self.input_ids_cpu[:num_reqs],
+            )
+        elif min_num_scheduled_tokens_all_reqs == max_num_scheduled_tokens_all_reqs:
+            # Fast path for uniform-K speculative decode (e.g. K=3 MTP -> 4
+            # tokens/req): avoids per-step np.repeat and num_reqs-way
+            # np.concatenate by broadcasting positions and caching the strided
+            # request-row offset vector.
+            k = int(max_num_scheduled_tokens_all_reqs)
+            token_stride = int(self.input_batch.token_ids_cpu.shape[1])
+            mtp_key = (start_index, num_reqs, k, token_stride)
+            cached_mtp = getattr(self, "_uniform_mtp_indices_cache", None)
+            if cached_mtp is not None and cached_mtp[0] == mtp_key:
+                req_indices_stride = cached_mtp[1]
+            else:
+                req_indices_stride = (
+                    np.repeat(self.arange_np[start_index : start_index + num_reqs], k)
+                    * token_stride
+                )
+                req_indices_stride.flags.writeable = False
+                self._uniform_mtp_indices_cache = (mtp_key, req_indices_stride)
+
+            positions_np = self.positions_np[:total_num_scheduled_tokens]
+            np.add(
+                self.input_batch.num_computed_tokens_cpu[
+                    start_index : start_index + num_reqs, None
+                ],
+                self.arange_np[:k],
+                out=positions_np.reshape(num_reqs, k),
+            )
+            token_indices = positions_np + req_indices_stride
+
+            torch.index_select(
+                self.input_batch.token_ids_cpu_tensor.flatten(),
+                0,
+                torch.from_numpy(token_indices),
+                out=self.input_ids_cpu[:total_num_scheduled_tokens],
             )
         else:
             # General path: mixed prefill + decode.
@@ -3269,31 +3773,58 @@ class TPUModelRunner(GPUModelRunner):
             and self._pre_async_results.spec_decode_num_rejected_tokens is not None
             and self._pre_async_results.req_id_to_index_copy
         ):
-            from vllm_torchtpu.runner.tpu_runner_async_output import (
-                subtract_num_rejected_tokens,
-            )
-
-            seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
-            pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
-            acc = 0
-            for i in range(num_reqs):
-                req_id = self.input_batch.req_ids[start_index + i]
-                n_sched = int(num_scheduled_tokens_per_req[i])
-                pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
-                if pos is not None:
-                    seq_idx_np[i] = pos
-                    pos_idx_np[acc : acc + n_sched] = pos
-                acc += n_sched
-            seq_lens, self.position_ids = subtract_num_rejected_tokens(
+            idx_map = self._pre_async_results.req_id_to_index_copy
+            req_slice = self.input_batch.req_ids[start_index : start_index + num_reqs]
+            steady_key = None
+            seq_idx_dev = None
+            pos_idx_dev = None
+            if envs.TPU_H2D_REUSE_STEADY:
+                steady_key = (
+                    target_num_reqs,
+                    padded_total_num_scheduled_tokens,
+                    self.device,
+                    tuple(
+                        (
+                            idx_map.get(req_slice[i], -1),
+                            int(num_scheduled_tokens_per_req[i]),
+                        )
+                        for i in range(num_reqs)
+                    ),
+                )
+                cached_rej = getattr(self, "_rejected_idx_steady_cache", None)
+                if cached_rej is not None and cached_rej[0] == steady_key:
+                    seq_idx_dev, pos_idx_dev = cached_rej[1]
+            if seq_idx_dev is None or pos_idx_dev is None:
+                seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
+                pos_idx_np = np.full(
+                    padded_total_num_scheduled_tokens, -1, dtype=np.int32
+                )
+                acc = 0
+                for i in range(num_reqs):
+                    req_id = req_slice[i]
+                    n_sched = int(num_scheduled_tokens_per_req[i])
+                    pos = idx_map.get(req_id)
+                    if pos is not None:
+                        seq_idx_np[i] = pos
+                        pos_idx_np[acc : acc + n_sched] = pos
+                    acc += n_sched
+                seq_idx_dev = self._upload_unless_unchanged(
+                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+                )
+                pos_idx_dev = self._upload_unless_unchanged(
+                    "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                )
+                if steady_key is not None:
+                    self._rejected_idx_steady_cache = (
+                        steady_key,
+                        (seq_idx_dev, pos_idx_dev),
+                    )
+            seq_lens, self.position_ids = self._compiled_subtract_num_rejected(
                 seq_lens,
                 self.position_ids,
                 self._pre_async_results.spec_decode_num_rejected_tokens,
-                self._upload_unless_unchanged(
-                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
-                ),
-                self._upload_unless_unchanged(
-                    "rejected_pos_idx", torch.from_numpy(pos_idx_np)
-                ),
+                seq_idx_dev,
+                pos_idx_dev,
             )
 
         # For decode-only case, cache constant device tensors to skip H2D.
@@ -3388,8 +3919,14 @@ class TPUModelRunner(GPUModelRunner):
                 self._request_distribution_cpu[0] = chunk_num_decode
                 self._request_distribution_cpu[1] = chunk_num_decode
                 self._request_distribution_cpu[2] = num_reqs
-                request_distribution = self._request_distribution_cpu.to(
-                    self.device, non_blocking=True
+                request_distribution = (
+                    self._upload_unless_unchanged(
+                        "request_distribution", self._request_distribution_cpu
+                    )
+                    if envs.TPU_H2D_REUSE_STEADY
+                    else self._request_distribution_cpu.to(
+                        self.device, non_blocking=True
+                    )
                 )
             else:
                 # Replaced below by a view of the combined RPA + GDN upload;
@@ -3983,34 +4520,44 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
+            fused_subst = self._try_fused_1to1_subst_and_extract(
+                self.input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                spec_decode_metadata,
             )
-            # Async spec: the drafts the target verifies live in the substituted
-            # input_ids (host input_ids_cpu holds placeholders), so re-source the
-            # rejection sampler's draft_token_ids from the device.
-            if (
-                self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            ):
-                from vllm_torchtpu.runner.tpu_runner_async_output import (
-                    extract_draft_token_ids,
+            if fused_subst is not None:
+                assert spec_decode_metadata is not None
+                input_ids, spec_decode_metadata.draft_token_ids = fused_subst
+            else:
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids, cur_input_indices, pre_next_tokens_indices
                 )
-
-                spec_decode_metadata.draft_token_ids = extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
-            elif (
-                spec_decode_metadata is not None
-                and spec_decode_metadata.draft_token_ids is None
-            ):
-                # Nothing substituted this chunk, so the host drafts are real.
-                spec_decode_metadata.draft_token_ids = (
-                    spec_decode_metadata.upload_deferred_draft_token_ids(self.device)
-                )
+                # Async spec: the drafts the target verifies live in the substituted
+                # input_ids (host input_ids_cpu holds placeholders), so re-source the
+                # rejection sampler's draft_token_ids from the device.
+                if (
+                    self.scheduler_config.async_scheduling
+                    and spec_decode_metadata is not None
+                    and len(cur_input_indices) > 0
+                ):
+                    spec_decode_metadata.draft_token_ids = (
+                        self._compiled_extract_draft_tokens(
+                            input_ids,
+                            spec_decode_metadata.final_logits_indices,
+                            spec_decode_metadata.target_logits_indices,
+                        )
+                    )
+                elif (
+                    spec_decode_metadata is not None
+                    and spec_decode_metadata.draft_token_ids is None
+                ):
+                    # Nothing substituted this chunk, so the host drafts are real.
+                    spec_decode_metadata.draft_token_ids = (
+                        spec_decode_metadata.upload_deferred_draft_token_ids(
+                            self.device
+                        )
+                    )
             draft_input_ids_src = input_ids
 
             # Slice the per-chunk multimodal mask/embeddings (the chunk
@@ -4172,9 +4719,21 @@ class TPUModelRunner(GPUModelRunner):
                             hidden_states, logits_indices
                         )
                     elif vp_target and spec_decode_metadata is not None:
-                        logits = self.compute_selected_shard_logits(
-                            hidden_states, logits_indices
-                        )
+                        if getattr(self, "_vp_fuse_lm_head", False):
+                            if hidden_states.shape[0] == logits_indices.shape[0]:
+                                logits = (hidden_states, logits_indices)
+                            else:
+                                sel_h = self.compute_selected_verify_hidden(
+                                    hidden_states, logits_indices
+                                )
+                                logits = (
+                                    sel_h,
+                                    self._identity_row_map(sel_h.shape[0]),
+                                )
+                        else:
+                            logits = self.compute_selected_shard_logits(
+                                hidden_states, logits_indices
+                            )
                     else:
                         logits = self.compute_selected_logits(
                             hidden_states, logits_indices
@@ -4184,9 +4743,15 @@ class TPUModelRunner(GPUModelRunner):
                         sample_hidden_states
                     )
                 elif vp_target and spec_decode_metadata is not None:
-                    logits = self.compute_shard_logits_from_hidden_states(
-                        sample_hidden_states
-                    )
+                    if getattr(self, "_vp_fuse_lm_head", False):
+                        logits = (
+                            sample_hidden_states,
+                            self._identity_row_map(sample_hidden_states.shape[0]),
+                        )
+                    else:
+                        logits = self.compute_shard_logits_from_hidden_states(
+                            sample_hidden_states
+                        )
                 else:
                     logits = self.compute_logits_from_hidden_states(
                         sample_hidden_states
@@ -4549,6 +5114,32 @@ class TPUModelRunner(GPUModelRunner):
             all_greedy=True,
         )
 
+    @staticmethod
+    def _pad_non_verify_selected_tokens_impl(
+        selected: torch.Tensor, num_spec_tokens: int
+    ) -> torch.Tensor:
+        col0 = selected.reshape(-1, 1)
+        pad = torch.full(
+            (col0.shape[0], num_spec_tokens),
+            INVALID_TOKEN_ID,
+            dtype=col0.dtype,
+            device=col0.device,
+        )
+        return torch.cat((col0, pad), dim=1)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _pad_non_verify_selected_tokens_tpu(
+        self, selected: torch.Tensor, num_spec_tokens: int
+    ) -> torch.Tensor:
+        return self._pad_non_verify_selected_tokens_impl(selected, num_spec_tokens)
+
+    def _pad_non_verify_selected_tokens(
+        self, selected: torch.Tensor, num_spec_tokens: int
+    ) -> torch.Tensor:
+        if selected.device.type == "tpu" and not getattr(self, "enforce_eager", False):
+            return self._pad_non_verify_selected_tokens_tpu(selected, num_spec_tokens)
+        return self._pad_non_verify_selected_tokens_impl(selected, num_spec_tokens)
+
     def _sample_spec_verify_chunk(
         self,
         logits: torch.Tensor,
@@ -4796,24 +5387,32 @@ class TPUModelRunner(GPUModelRunner):
 
     def _sample_spec_verify_chunk_on_shard(
         self,
-        logits: torch.Tensor,
+        logits: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         md: SpecDecodeMetadata,
         cur_start_idx: int,
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
     ) -> torch.Tensor:
         """Bonus-token sampling + draft rejection for one spec-verify chunk
-        whose ``logits`` are this rank's vocabulary shard
-        (TPU_SAMPLER_VOCAB_PARALLEL_TARGET); the rejection sampler's
-        [num_reqs, 1 + num_spec_tokens] output."""
+        whose ``logits`` are this rank's vocabulary shard (or a
+        ``(hidden_states, row_map)`` pair when ``_vp_fuse_lm_head`` is armed);
+        the rejection sampler's [num_reqs, 1 + num_spec_tokens] output."""
         assert md.draft_token_ids is not None, "deferred draft_token_ids never filled"
         assert self._vp_head is not None
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         head = self._vp_head
+        fused_hidden = isinstance(logits, tuple)
+        tensor_ref = logits[0] if fused_hidden else logits
+        if getattr(self, "_vp_small_coll", False) and tensor_ref.device.type == "tpu":
+            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+                prebuild_vp_spec_verify_ops,
+            )
+
+            prebuild_vp_spec_verify_ops()
         num_reqs = md.bonus_logits_indices.shape[0]
         temperatures, _, top_p = self._build_padded_sampling_params(
-            cur_start_idx, cur_end_idx, logits, padded_num_reqs=num_reqs
+            cur_start_idx, cur_end_idx, tensor_ref, padded_num_reqs=num_reqs
         )
         verify_rows = 0
         if self._sampler_verify_trim_rows:
@@ -4827,19 +5426,19 @@ class TPUModelRunner(GPUModelRunner):
             bonus_u = torch.rand(
                 (num_reqs, head.vocab_size),
                 dtype=torch.float32,
-                device=logits.device,
+                device=tensor_ref.device,
                 generator=sampling_generator,
             )
             accept_u = torch.rand(
                 md.draft_token_ids.shape,
                 dtype=torch.float32,
-                device=logits.device,
+                device=tensor_ref.device,
                 generator=sampling_generator,
             )
             recover_u = torch.rand(
                 (md.target_logits_indices.shape[0], head.vocab_size),
                 dtype=torch.float32,
-                device=logits.device,
+                device=tensor_ref.device,
                 generator=sampling_generator,
             )
         else:
@@ -4848,6 +5447,26 @@ class TPUModelRunner(GPUModelRunner):
             assert sampling_generator is None or (
                 sampling_generator is self._get_sampling_generator()
             )
+        if fused_hidden:
+            with self._without_dynamo_marks(logits[0], logits[1]) as (u_h, u_rm):
+                return self.spec_verify_hidden_on_shard(
+                    u_h,
+                    u_rm,
+                    md.target_logits_indices,
+                    md.bonus_logits_indices,
+                    md.draft_token_ids,
+                    md.draft_lengths,
+                    md.segment_ids,
+                    md.group_indices,
+                    temperatures,
+                    top_p,
+                    accept_u,
+                    recover_u,
+                    bonus_u,
+                    self.rejection_sampler.synthetic_conditional_rates,
+                    **self._spec_verify_on_shard_kwargs(),
+                    verify_rows=verify_rows,
+                )
         return self.spec_verify_on_shard(
             logits,
             md.target_logits_indices,
@@ -4882,6 +5501,9 @@ class TPUModelRunner(GPUModelRunner):
             "radix_bits": self._vp_radix_bits,
             "graph_rng": self._sampler_graph_rng,
             "uniform_slice": self._vp_uniform_slice,
+            "topp_low_skip_bits": getattr(self, "_vp_topp_low_skip_bits", 0),
+            "use_small_coll": getattr(self, "_vp_small_coll", False),
+            "shard_rng": getattr(self, "_vp_shard_rng", False),
         }
 
     def sample_tokens(
@@ -5049,16 +5671,9 @@ class TPUModelRunner(GPUModelRunner):
                                 **self._sampler_kwargs(),
                             )
                     assert self.speculative_config is not None
-                    padded = torch.full(
-                        (
-                            selected.shape[0],
-                            self.speculative_config.num_speculative_tokens + 1,
-                        ),
-                        INVALID_TOKEN_ID,
-                        dtype=selected.dtype,
-                        device=selected.device,
+                    padded = self._pad_non_verify_selected_tokens(
+                        selected, self.speculative_config.num_speculative_tokens
                     )
-                    padded[:, 0] = selected.view(-1)
                     combined_selected_tokens.append(padded)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(padded)
@@ -5394,6 +6009,11 @@ class TPUModelRunner(GPUModelRunner):
                         next_tokens_tpu = torch.nn.functional.pad(
                             next_tokens_tpu, (0, bound - next_tokens_tpu.shape[0])
                         )
+                    if spec_num_rejected.shape[0] < self.max_num_reqs:
+                        spec_num_rejected = torch.nn.functional.pad(
+                            spec_num_rejected,
+                            (0, self.max_num_reqs - spec_num_rejected.shape[0]),
+                        )
                 self._pre_async_results = AsyncPreResults(
                     req_ids=req_ids,
                     next_tokens_tpu=next_tokens_tpu,
@@ -5565,6 +6185,7 @@ class TPUModelRunner(GPUModelRunner):
                 else None,
                 envs.TPU_LM_HEAD_HBM,
             )
+        self._vp_fuse_lm_head = vocab_parallel_target.can_fuse_lm_head(self._vp_head)
 
         # After the drafter, so its MTP layer is armed too. With
         # USE_MOE_TP_DECODE_KERNEL it runs after that arming instead (below):
@@ -5657,6 +6278,19 @@ class TPUModelRunner(GPUModelRunner):
                     self._async_drafter.draft_model if self._is_async_drafter else None
                 )
                 moe_tp_decode_nvfp4.arm(self.model, draft)
+            if (
+                envs.TPU_FUSED_ADD_RMSNORM
+                and envs.TPU_FUSED_ADD_RMSNORM_QUANT_MOE
+                and envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
+            ):
+                from vllm_torchtpu.layers.adapter.rmsnorm import arm_prequant_moe
+
+                n_moe_pairs = arm_prequant_moe(self.model)
+                logger.info(
+                    "TPU_FUSED_ADD_RMSNORM_QUANT_MOE (nvfp4): %d norm -> fused "
+                    "MoE prefill (stage A) pairs",
+                    n_moe_pairs,
+                )
 
         # After moe_tp_decode and its prequant pairing: the split reuses their ops.
         if envs.TPU_PREFILL_SEQ_PARALLEL:
@@ -6602,14 +7236,9 @@ class TPUModelRunner(GPUModelRunner):
                 1 + self.speculative_config.num_speculative_tokens
             )
             next_variants.append((spec_span, torch.int64))
-            if envs.TPU_PRECOMPILE_SPEC_MIXED:
-                # The async spec source is assembled in the drafts' dtype
-                # (assemble_spec_next_tokens / _assemble_async_prefill_bootstrap:
-                # torch.cat([bonus.to(drafts.dtype), drafts])), and eagle3
-                # proposes int32 -- so the int64 span above never matches a
-                # real call, and every mixed step's token bucket compiled
-                # on the serving path instead.
-                next_variants.append((spec_span, torch.int32))
+            # Always precompile the int32 spec span: eagle3/MTP proposes int32
+            # tokens on every decode and mixed step, not just TPU_PRECOMPILE_SPEC_MIXED.
+            next_variants.append((spec_span, torch.int32))
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -6631,6 +7260,97 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(out)
                     logger.info("  -- num_tokens: %d, next_len: %d", num_tokens, nlen)
+            if self._is_async_drafter and self.device.type == "tpu":
+                assert self.speculative_config is not None
+                K = self.speculative_config.num_speculative_tokens
+                bound = self.max_num_reqs * (1 + K)
+                rej_max = torch.zeros(self.max_num_reqs, dtype=torch.int32).to(
+                    self.device
+                )
+                knr_vals = sorted(
+                    {
+                        k
+                        for k in (
+                            getattr(self, "num_reqs_most_model_len", None),
+                            getattr(self, "num_reqs_max_model_len", None),
+                        )
+                        if k is not None
+                    }
+                )
+                for knr in knr_vals:
+                    sl = torch.zeros(knr, dtype=torch.int32).to(self.device)
+                    s_idx = torch.full((knr,), -1, dtype=torch.int32).to(self.device)
+                    for num_tokens in self.num_tokens_paddings:
+                        pos = torch.zeros(
+                            (3, num_tokens) if self.uses_mrope else (num_tokens,),
+                            dtype=torch.int32,
+                        ).to(self.device)
+                        p_idx = torch.full((num_tokens,), -1, dtype=torch.int32).to(
+                            self.device
+                        )
+                        o_seq, o_pos = self._compiled_subtract_num_rejected(
+                            sl, pos, rej_max, s_idx, p_idx
+                        )
+                        synchronize_tensors([o_seq, o_pos])
+                seen_extract: set[tuple[int, int]] = set()
+                for logits_len, _ in _spec_verify_warmup_pairs(self):
+                    li = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
+                    tli = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
+                    for num_tokens in self.num_tokens_paddings:
+                        if num_tokens < logits_len or (num_tokens, logits_len) in seen_extract:
+                            continue
+                        seen_extract.add((num_tokens, logits_len))
+                        ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+                        synchronize_tensors(
+                            self._compiled_extract_draft_tokens(ids, li, tli)
+                        )
+                        if (
+                            getattr(self, "_fast_token_substitution", False)
+                            and bound >= num_tokens
+                        ):
+                            for nt_dtype in (torch.int32, torch.int64):
+                                nt_buf = torch.zeros(bound, dtype=nt_dtype).to(
+                                    self.device
+                                )
+                                synchronize_tensors(
+                                    self._compiled_subst_and_extract_drafts(
+                                        nt_buf, li, tli, num_tokens
+                                    )
+                                )
+                if hasattr(self.drafter, "_loop_bucket"):
+                    req_pads = sorted(self.num_reqs_paddings)
+                    n_scalar = torch.tensor(1, dtype=torch.int32, device=self.device)
+                    for r_i, R in enumerate(req_pads):
+                        for sel_dtype in (torch.int32, torch.int64):
+                            sel_dummy = torch.zeros(
+                                R, dtype=sel_dtype, device=self.device
+                            )
+                            synchronize_tensors(
+                                self._pad_non_verify_selected_tokens(sel_dummy, K)
+                            )
+                        lo_req = 1 if r_i == 0 else (req_pads[r_i - 1] + 1)
+                        hi_req = min(R, self.max_num_reqs)
+                        if lo_req > hi_req:
+                            continue
+                        p_set = sorted(
+                            {
+                                self.drafter._loop_bucket(n)
+                                for n in range(lo_req, hi_req + 1)
+                            }
+                        )
+                        nt_c = torch.full(
+                            (R, 1 + K), -1, dtype=torch.int32, device=self.device
+                        )
+                        nt_c[:, 0] = 0
+                        dl_c = torch.zeros(R, dtype=torch.int32, device=self.device)
+                        for p in p_set:
+                            pd_c = torch.zeros(
+                                (p, K), dtype=torch.int32, device=self.device
+                            )
+                            s_p, r_p = self._compiled_assemble_spec_tokens(
+                                nt_c, pd_c, dl_c, n_scalar, bound, self.max_num_reqs
+                            )
+                            synchronize_tensors([s_p, r_p])
 
     def _precompile_spec_sample_verify_fused(
         self,
@@ -6924,6 +7644,13 @@ class TPUModelRunner(GPUModelRunner):
                 self.device.index or 0
             ]
             default_gen_state = default_gen.get_state()
+        fuse_lm_head = bool(getattr(self, "_vp_fuse_lm_head", False))
+        if getattr(self, "_vp_small_coll", False) and self.device.type == "tpu":
+            from vllm_torchtpu.kernels.vp_spec_verify_pallas import (
+                prebuild_vp_spec_verify_ops,
+            )
+
+            prebuild_vp_spec_verify_ops()
         kwargs = self._spec_verify_on_shard_kwargs()
         with self._precompile_timed("vocab-parallel target verify"):
             token_inputs: tuple[torch.Tensor, ...] = ()
@@ -6934,21 +7661,27 @@ class TPUModelRunner(GPUModelRunner):
                         (num_tokens, hsize), dtype=self._hidden_states_dtype
                     ).to(self.device)
                     indices = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
-                    shard = self.compute_selected_shard_logits(hidden, indices)
-                    synchronize_tensors(shard)
-                    if uses_hidden_rows:
-                        shard = self.compute_shard_logits_from_hidden_states(hidden)
+                    if fuse_lm_head:
+                        primary = hidden
+                    else:
+                        shard = self.compute_selected_shard_logits(hidden, indices)
                         synchronize_tensors(shard)
+                        if uses_hidden_rows:
+                            shard = self.compute_shard_logits_from_hidden_states(hidden)
+                            synchronize_tensors(shard)
+                        primary = shard
                     # Distinct tensors: Dynamo guards on inputs that alias.
                     token_inputs = (
-                        shard,
+                        primary,
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
+                        torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                     )
                 (
-                    shard,
+                    primary,
+                    row_map,
                     target_logits_indices,
                     draft_token_ids,
                     segment_ids,
@@ -6976,24 +7709,44 @@ class TPUModelRunner(GPUModelRunner):
                 for rows in [0, *self._verify_trim_buckets(num_tokens)]:
                     if rows and not self._sampler_verify_trim_rows:
                         continue
-                    out = self.spec_verify_on_shard(
-                        shard,
-                        target_logits_indices,
-                        bonus_logits_indices,
-                        draft_token_ids,
-                        draft_lengths,
-                        segment_ids,
-                        group_indices,
-                        temperatures,
-                        top_p,
-                        accept_u,
-                        recover_u,
-                        bonus_u,
-                        head.vocab_start,
-                        self.rejection_sampler.synthetic_conditional_rates,
-                        **kwargs,
-                        verify_rows=rows,
-                    )
+                    if fuse_lm_head:
+                        out = self.spec_verify_hidden_on_shard(
+                            primary,
+                            row_map,
+                            target_logits_indices,
+                            bonus_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            segment_ids,
+                            group_indices,
+                            temperatures,
+                            top_p,
+                            accept_u,
+                            recover_u,
+                            bonus_u,
+                            self.rejection_sampler.synthetic_conditional_rates,
+                            **kwargs,
+                            verify_rows=rows,
+                        )
+                    else:
+                        out = self.spec_verify_on_shard(
+                            primary,
+                            target_logits_indices,
+                            bonus_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            segment_ids,
+                            group_indices,
+                            temperatures,
+                            top_p,
+                            accept_u,
+                            recover_u,
+                            bonus_u,
+                            head.vocab_start,
+                            self.rejection_sampler.synthetic_conditional_rates,
+                            **kwargs,
+                            verify_rows=rows,
+                        )
                     synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
@@ -7016,9 +7769,14 @@ class TPUModelRunner(GPUModelRunner):
                         (num_tokens, hsize), dtype=self._hidden_states_dtype
                     ).to(self.device)
                     indices = torch.zeros(logits_len, dtype=torch.int32).to(self.device)
-                    synchronize_tensors(
-                        self.compute_selected_shard_logits(hidden, indices)
-                    )
+                    if fuse_lm_head:
+                        synchronize_tensors(
+                            self.compute_selected_verify_hidden(hidden, indices)
+                        )
+                    else:
+                        synchronize_tensors(
+                            self.compute_selected_shard_logits(hidden, indices)
+                        )
         if default_gen is not None and default_gen_state is not None:
             default_gen.set_state(default_gen_state)
 
@@ -8239,6 +8997,26 @@ class TPUModelRunner(GPUModelRunner):
         # padded_num_reqs defaults to the rows of logits (the bonus logits).
         if padded_num_reqs is None:
             padded_num_reqs = logits.shape[0]
+        reuse_steady = envs.TPU_H2D_REUSE_STEADY
+        fast_key = None
+        if reuse_steady:
+            t_in = self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+            k_in = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
+            p_in = self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
+            fast_key = (
+                padded_num_reqs,
+                logits.dtype,
+                logits.device,
+                self.vocab_size,
+                t_in.contiguous().view(torch.uint8).numpy().tobytes(),
+                k_in.contiguous().view(torch.uint8).numpy().tobytes(),
+                p_in.contiguous().view(torch.uint8).numpy().tobytes(),
+            )
+            cached = getattr(self, "_sampling_params_fast_cache", None)
+            if cached is not None and cached[0] == fast_key:
+                if getattr(self, "_sampler_light", False):
+                    self._sampler_need_top_k, self._sampler_need_top_p = cached[2]
+                return cached[1]
         num_active_reqs = cur_end_idx - cur_start_idx
         temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
@@ -8264,10 +9042,10 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_need_top_k = bool((top_k_cpu > 0).any())
             self._sampler_need_top_p = bool((top_p_cpu < 1.0).any())
 
-        if envs.TPU_H2D_REUSE_STEADY:
+        if reuse_steady:
             # The three are read-only inputs of the sampler programs and their
             # values repeat while the batch's requests do.
-            return (
+            out = (
                 self._upload_unless_unchanged(
                     "sampling_temperature", temps_cpu.unsqueeze(1), logits.device
                 ),
@@ -8278,6 +9056,15 @@ class TPUModelRunner(GPUModelRunner):
                     "sampling_top_p", top_p_cpu.unsqueeze(1), logits.device
                 ),
             )
+            self._sampling_params_fast_cache = (
+                fast_key,
+                out,
+                (
+                    getattr(self, "_sampler_need_top_k", True),
+                    getattr(self, "_sampler_need_top_p", True),
+                ),
+            )
+            return out
         return (
             temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
@@ -8350,6 +9137,12 @@ class TPUModelRunner(GPUModelRunner):
             and not self._dp_lockstep_enabled()
             and vocab_parallel_target.step_eligible(self.input_batch, self.requests)
         )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_selected_verify_hidden(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.index_select(hidden_states, 0, indices_do_sample)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def compute_selected_shard_logits(
@@ -8658,6 +9451,9 @@ class TPUModelRunner(GPUModelRunner):
         graph_rng: bool = False,
         verify_rows: int = 0,
         uniform_slice: bool = False,
+        topp_low_skip_bits: int = 0,
+        use_small_coll: bool = False,
+        shard_rng: bool = False,
     ) -> torch.Tensor:
         """The non-greedy verify of one chunk from this rank's logit shard
         (TPU_SAMPLER_VOCAB_PARALLEL_TARGET); holds TP collectives, so every
@@ -8665,25 +9461,37 @@ class TPUModelRunner(GPUModelRunner):
         TPU_SAMPLER_GRAPH_RNG): draw bonus_u, accept_u and recover_u here from
         the default generator, at the shapes and in the order of the unfused
         path. ``uniform_slice`` (static, TPU_SAMPLER_VP_UNIFORM_SLICE): slice
-        the shard's uniform columns along the last dimension."""
+        the shard's uniform columns along the last dimension. ``shard_rng``
+        (static, TPU_SAMPLER_VP_SHARD_RNG): draw a 4-word shared key instead of
+        full-vocab uniforms and expand only this rank's columns via Threefry."""
+        rng_key: torch.Tensor | None = None
         if graph_rng:
             device = shard_logits.device
-            bonus_u = torch.rand(
-                (bonus_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
-            accept_u = torch.rand(
-                draft_token_ids.shape, dtype=torch.float32, device=device
-            )
-            recover_u = torch.rand(
-                (target_logits_indices.shape[0], vocab_size),
-                dtype=torch.float32,
-                device=device,
-            )
+            if shard_rng:
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                rng_key = torch.rand(
+                    (4,), dtype=torch.float32, device=device
+                ).view(torch.int32)
+            else:
+                bonus_u = torch.rand(
+                    (bonus_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                recover_u = torch.rand(
+                    (target_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
         assert accept_u is not None
-        assert recover_u is not None
-        assert bonus_u is not None
+        if rng_key is None:
+            assert recover_u is not None
+            assert bonus_u is not None
         return vocab_parallel_spec_verify(
             shard_logits,
             target_logits_indices,
@@ -8707,6 +9515,96 @@ class TPUModelRunner(GPUModelRunner):
             SAMPLING_EPS,
             verify_rows,
             uniform_slice,
+            topp_low_skip_bits=topp_low_skip_bits,
+            use_small_coll=use_small_coll,
+            rng_key=rng_key,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def spec_verify_hidden_on_shard(
+        self,
+        hidden_states: torch.Tensor,
+        logits_row_map: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_p: torch.Tensor,
+        accept_u: torch.Tensor | None,
+        recover_u: torch.Tensor | None,
+        bonus_u: torch.Tensor | None,
+        synthetic_conditional_rates: torch.Tensor | None,
+        num_org_local: int,
+        tp_size: int,
+        vocab_size: int,
+        max_draft_tokens: int,
+        synthetic_mode: bool,
+        radix_bits: int,
+        graph_rng: bool = False,
+        verify_rows: int = 0,
+        uniform_slice: bool = False,
+        topp_low_skip_bits: int = 0,
+        use_small_coll: bool = False,
+        shard_rng: bool = False,
+    ) -> torch.Tensor:
+        """Fused target ``lm_head`` + vocabulary-parallel speculative verify."""
+        assert self._vp_head is not None
+        rng_key: torch.Tensor | None = None
+        if graph_rng:
+            device = hidden_states.device
+            if shard_rng:
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                rng_key = torch.rand(
+                    (4,), dtype=torch.float32, device=device
+                ).view(torch.int32)
+            else:
+                bonus_u = torch.rand(
+                    (bonus_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape, dtype=torch.float32, device=device
+                )
+                recover_u = torch.rand(
+                    (target_logits_indices.shape[0], vocab_size),
+                    dtype=torch.float32,
+                    device=device,
+                )
+        assert accept_u is not None
+        if rng_key is None:
+            assert recover_u is not None
+            assert bonus_u is not None
+        return vocab_parallel_spec_verify_from_hidden(
+            hidden_states,
+            logits_row_map,
+            target_logits_indices,
+            bonus_logits_indices,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            temperatures,
+            top_p,
+            accept_u,
+            recover_u,
+            bonus_u,
+            self._vp_head,
+            max_draft_tokens,
+            synthetic_conditional_rates,
+            synthetic_mode,
+            radix_bits,
+            SAMPLING_EPS,
+            verify_rows,
+            uniform_slice,
+            topp_low_skip_bits=topp_low_skip_bits,
+            use_small_coll=use_small_coll,
+            rng_key=rng_key,
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)

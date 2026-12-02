@@ -47,6 +47,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives.common import (
 # small all-gather (9), MLA send small all-to-all (11), sparse MLA send (13),
 # rotated collectives (15), prefill (17, 19), and online-LSE combine (21).
 COLLECTIVE_ID = 23
+MASK_COLLECTIVE_ID = 25
 
 # Default scoped VMEM cap when scratch is used so XLA keeps most of VMEM free
 # for surrounding weight prefetches across the custom call.
@@ -114,6 +115,7 @@ def small_indexer_score_all_to_all(
     collective_id: int = COLLECTIVE_ID,
     hbm_operand: bool = False,
     vmem_limit_bytes: int | None = None,
+    rank_major_out: bool = False,
 ) -> jax.Array:
     """Flat 1-D score exchange for ``[T, k] -> [T // n, n * k]``.
 
@@ -160,7 +162,7 @@ def small_indexer_score_all_to_all(
     total_rows = n * block_rows
     data_rank = rank is not None
     data_lane = lane_axis is not None and lane is not None
-    direct_hbm = tokens_per_core == 1
+    direct_hbm = (tokens_per_core == 1) or rank_major_out
 
     def kernel(*refs):
         refs_list = list(refs)
@@ -196,34 +198,37 @@ def small_indexer_score_all_to_all(
         sem = pltpu.get_barrier_semaphore()
         for j in range(n):
             pl.semaphore_signal(sem, 1, device_id=peer(j), device_id_type=MESH)
-        pl.semaphore_wait(sem, n)
 
         if direct_hbm:
+            # Start our disjoint local HBM copy before waiting on the barrier
+            # and stagger remote sends cyclically to avoid rank-0 incast.
             mine = o_ref.at[pl.ds(pl.multiple_of(me * block_rows, 8), block_rows)]
-            for j in range(n):
-
-                @pl.when(jnp.int32(j) != me)
-                def _(j=j):
-                    pltpu.make_async_remote_copy(
-                        src_ref=x_ref.at[pl.ds(j * block_rows, block_rows)],
-                        dst_ref=mine,
-                        send_sem=send_sem,
-                        recv_sem=recv_sem,
-                        device_id=peer(j),
-                        device_id_type=MESH,
-                    ).start()
-
             local = pltpu.make_async_copy(
                 x_ref.at[pl.ds(pl.multiple_of(me * block_rows, 8), block_rows)],
                 mine,
                 local_sem,
             )
             local.start()
+            pl.semaphore_wait(sem, n)
+            for step in range(1, n):
+                dst = jnp.where(me + step >= n, me + step - n, me + step)
+                pltpu.make_async_remote_copy(
+                    src_ref=x_ref.at[
+                        pl.ds(pl.multiple_of(dst * block_rows, 8), block_rows)
+                    ],
+                    dst_ref=mine,
+                    send_sem=send_sem,
+                    recv_sem=recv_sem,
+                    device_id=peer(dst),
+                    device_id_type=MESH,
+                ).start()
             others = o_ref.at[pl.ds(0, (n - 1) * block_rows)]
             wait_bytes_of(others, recv_sem)
             local.wait()
             wait_bytes_of(others, send_sem)
             return
+
+        pl.semaphore_wait(sem, n)
 
         assert recv_ref is not None and out_ref is not None and out_sem is not None
 
@@ -306,6 +311,9 @@ def small_indexer_score_all_to_all(
         out_specs=hbm,
         scratch_shapes=scratch,
         compiler_params=compiler_params,
-        name=f"small_idx_score_a2a_n{n}_t{tokens_per_core}_k{k}",
+        name=(
+            f"small_idx_score_a2a_n{n}_t{tokens_per_core}_k{k}"
+            f"{'_rm' if rank_major_out and tokens_per_core > 1 else ''}"
+        ),
     )(*scalars, block)
     return out.reshape(expected)

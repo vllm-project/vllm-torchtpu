@@ -215,6 +215,11 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
     rows, hidden = x.shape
     chips, own, half = n // 2, hidden // n, hidden // 2
     dict_ids = rank is not None or lane_axis is not None
+    step_order = (
+        [1, chips - 1] + list(range(2, chips - 1))
+        if (chips >= 4 and rows <= 32)
+        else list(range(1, chips))
+    )
 
     def kernel(*refs):
         me, my_lane, refs = split_rank_and_lane(
@@ -255,7 +260,8 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
                     ).astype(chip_sums.dtype)
 
         # round 1: chip sum i into slot `chip` of the owner of my parity on chip i
-        for k in range(1, chips):
+        # (neighbor-first order on >=4 chips).
+        for k in step_order:
             to = lax.rem(chip + k, chips)
             push(
                 chip_sums.at[to],
@@ -272,8 +278,8 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         wait_bytes_of(slices.at[pl.ds(0, chips - 1)], recv1)
         gathered[pl.ds(mine, 1)] = sum_slots(slices, chips).astype(gathered.dtype)[None]
 
-        # round 2: my sum to my parity on the other chips and to my mate, then
-        # each chunk of my parity on to my mate as it lands
+        # round 2: my sum to my mate and my parity on the other chips, then
+        # each chunk of my parity on to my mate as it lands (neighbor-first).
         def send(c, to):
             push(
                 gathered.at[c],
@@ -290,10 +296,10 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         def landed(c):
             wait_bytes_of(gathered.at[c], recv2.at[c])
 
-        for k in range(1, chips):
-            send(mine, 2 * lax.rem(chip + k, chips) + parity)
         send(mine, mate)
-        for k in range(1, chips):
+        for k in step_order:
+            send(mine, 2 * lax.rem(chip + k, chips) + parity)
+        for k in step_order:
             c = parity * chips + lax.rem(chip + chips - k, chips)
             landed(c)
             send(c, mate)
@@ -606,12 +612,89 @@ def small_all_reduce(
     if lane is not None and lane_axis is None:
         raise ValueError("lane requires lane_axis")
     rows, hidden = x.shape
-    if hidden % (num_cores * LANES):
+    form = form or form_for(rows, hidden, jnp.dtype(x.dtype).itemsize, pair_rows)
+    if form == "oneshot":
+        if hidden % LANES:
+            raise ValueError(
+                f"oneshot hidden {hidden} is not a multiple of {LANES} lanes"
+            )
+    elif hidden % (num_cores * LANES):
         raise ValueError(
             f"hidden {hidden} is not a multiple of {num_cores} cores x {LANES} lanes"
         )
-    form = form or form_for(rows, hidden, jnp.dtype(x.dtype).itemsize, pair_rows)
     if form == "pairs" and num_cores % 2:
         raise ValueError(f"the pairs form needs an even core count, not {num_cores}")
-    build = {"oneshot": _oneshot, "twoshot": _twoshot, "pairs": _twoshot_pairs}[form]
+    build = {
+        "oneshot": _oneshot,
+        "twoshot": _twoshot,
+        "pairs": _twoshot_pairs,
+    }[form]
     return build(x, num_cores, axis, rank, collective_id, lane_axis, lane)
+
+
+def small_all_gather_vmem(
+    x,
+    *,
+    num_cores,
+    axis,
+    rank=None,
+    lane_axis=None,
+    lane=None,
+    collective_id=COLLECTIVE_ID,
+):
+    """One-shot VMEM all-gather of a tiny [rows, hidden] block (e.g. f32 [8, 128]).
+
+    Returns [num_cores * rows, hidden] where core j's block sits at
+    [j * rows : (j + 1) * rows, :], bitwise identical to
+    ``lax.all_gather(x, axis, tiled=True)`` without an HBM round-trip.
+    """
+    if lane is not None and lane_axis is None:
+        raise ValueError("lane requires lane_axis")
+    rows, hidden = x.shape
+    if hidden % LANES:
+        raise ValueError(f"hidden {hidden} is not a multiple of {LANES} lanes")
+    n = num_cores
+    dict_ids = rank is not None or lane_axis is not None
+
+    def kernel(*refs):
+        me, my_lane, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank_and_lane(
+            refs, rank is not None, axis, lane_axis, lane is not None
+        )
+        barrier(n, axis, dict_ids, lane_axis, my_lane)
+        for j in range(n):
+
+            @pl.when(jnp.int32(j) != me)
+            def _(j=j):
+                push(
+                    x_ref,
+                    arrivals.at[me],
+                    send_sem,
+                    recv_sem,
+                    j,
+                    axis,
+                    dict_ids,
+                    lane_axis,
+                    my_lane,
+                )
+
+        arrivals[pl.ds(me, 1)] = x_ref[...][None]
+        wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], recv_sem)
+        for j in range(n):
+            o_ref[pl.ds(j * rows, rows), :] = arrivals[j]
+        wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], send_sem)
+
+    scratch = [
+        pltpu.VMEM((n, rows, hidden), x.dtype),
+        pltpu.SemaphoreType.DMA,
+        pltpu.SemaphoreType.DMA,
+    ]
+    return call(
+        kernel,
+        x,
+        n * rows,
+        rank,
+        scratch,
+        collective_id,
+        f"small_all_gather_vmem_r{rows}",
+        lane=lane if lane_axis is not None else None,
+    )

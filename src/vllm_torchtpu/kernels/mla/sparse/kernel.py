@@ -1172,8 +1172,21 @@ def prepare_capped_window_live_fused(
 
 
 # Decode buckets the fused window prep serves (one chunk, whole top-k block in
-# VMEM: 32 tokens x 2048 x i32 = 256 KiB).
+# VMEM: 32 tokens x 2048 x i32 = 256 KiB; up to 48 tokens = 384 KiB when
+# TPU_DCP_MLA_SMALL_CHUNK_TOKENS explicitly opts a larger decode chunk in).
 FUSED_PREP_MAX_TOKENS = 32
+FUSED_PREP_MAX_EXTENDED_TOKENS = 48
+
+
+def fused_prep_max_tokens(small_chunk_tokens: int = 0) -> int:
+    """Largest decode bucket `prepare_capped_window_fused` serves: 32 by
+    default, raised up to `FUSED_PREP_MAX_EXTENDED_TOKENS` (48) when
+    `small_chunk_tokens` explicitly opts a larger decode chunk in."""
+    if small_chunk_tokens > FUSED_PREP_MAX_TOKENS:
+        return min(small_chunk_tokens, FUSED_PREP_MAX_EXTENDED_TOKENS)
+    return FUSED_PREP_MAX_TOKENS
+
+
 # Rows the fused prep appends after the window rows: one (8, 128) i32 tile
 # whose first row is the native gather's live vector (lanes [0, 16) the live
 # logical-batch count, [16, 32) the per-owner trip count), read by the gather
@@ -1323,9 +1336,9 @@ def prepare_capped_window_fused(
           (`dsa_gather_native_sc(live_vec_offset=num_tokens * topk)`).
     """
     num_tokens, topk = topk_indices.shape
-    if num_tokens > FUSED_PREP_MAX_TOKENS:
+    if num_tokens > FUSED_PREP_MAX_EXTENDED_TOKENS:
         raise ValueError(
-            f"fused window prep serves <= {FUSED_PREP_MAX_TOKENS} tokens, "
+            f"fused window prep serves <= {FUSED_PREP_MAX_EXTENDED_TOKENS} tokens, "
             f"got {num_tokens}"
         )
     if topk % topk_cap or topk_cap % 128:
@@ -1423,7 +1436,8 @@ def live_group_one_gather(
     `gather_and_attention_chunk_size=chunk_size` takes the live-group capped
     path in a single chunk: one SparseCore gather then serves the whole call,
     and it can carry the call's `kv_write`."""
-    if topk_cap is None or not FUSED_PREP_MAX_TOKENS < num_tokens <= chunk_size:
+    eff_prep_max = fused_prep_max_tokens(small_chunk_tokens)
+    if topk_cap is None or not eff_prep_max < num_tokens <= chunk_size:
         return False
     _, batch = _chunk_kernel_batch_size(
         num_tokens,
@@ -1762,31 +1776,39 @@ SEND_EXCHANGE_FAULTS = (
 # and the chunks in loops.
 
 
-def send_layout_lanes(num_tokens: int, num_heads: int, world: int) -> int:
-    """Lane width of the in-kernel lse word build: hi words at lanes
-    `[0, T * L)`, lo words at `[T * L, 2 * T * L)`, block-reversed source
-    rows at `[0, heads)` and `[T * L, T * L + heads)`."""
+def send_layout_lanes(
+    num_tokens: int, num_heads: int, world: int, vdim: int | None = None
+) -> int:
+    """Lane width of the in-kernel lse word build (power-of-two multiple of
+    128): single-row `[hi, lo]` when `2 * T * L <= V`, else full-f32 words at
+    `[0, T * L)` split across `SEND_PAD_ROWS - 2` (`lo`) and `SEND_PAD_ROWS - 1`
+    (`hi`)."""
     rows = num_tokens * (num_heads // world)
-    return align_to(max(2 * rows, rows + num_heads), 128)
+    if vdim is not None and 2 * rows > vdim:
+        need = max(rows, num_heads)
+    else:
+        need = max(2 * rows, rows + num_heads)
+    n = align_to(max(need, 128), 128)
+    return 1 << (n - 1).bit_length()
 
 
 def send_layout_supported(
     num_tokens: int, num_heads: int, world: int, vdim: int, batch_size: int
 ) -> bool:
     """Whether the kernel can write the send buffer for this geometry: at least
-    one token, one lse word row per destination (`2 * T * L <= V`), a
+    one token, one or two lse word rows per destination (`T * L <= V`), a
     power-of-two `L`, and grid steps whose `batch_size * L` partial rows fill
     whole 16-row tiles."""
     if num_tokens <= 0 or world < 2 or num_heads % world or vdim % 128:
         return False
     per = num_heads // world
     rows = num_tokens * per
-    lanes = send_layout_lanes(num_tokens, num_heads, world)
+    lanes = send_layout_lanes(num_tokens, num_heads, world, vdim)
     return (
         per & (per - 1) == 0
-        and rows & (rows - 1) == 0
+        and rows % small_all_to_all.MERGE_CHUNK_ROWS == 0
         and lanes & (lanes - 1) == 0
-        and 2 * rows <= vdim
+        and rows <= vdim
         and lanes <= vdim
         # The word build's strided roll shifts sublane d by d*L < a vreg.
         and (world - 1) * per < 128
@@ -2158,7 +2180,7 @@ def _attention_kernel(
         ), (num_tokens, num_q_heads, send_world, o_dim, batch_size)
         send_per = num_q_heads // send_world
         send_rows = num_tokens * send_per
-        send_lanes = send_layout_lanes(num_tokens, num_q_heads, send_world)
+        send_lanes = send_layout_lanes(num_tokens, num_q_heads, send_world, o_dim)
     # First partial row of a destination's slab in the bo tile.
     slab_row0 = SEND_SLAB_ROW0 if xchg and not xchg_steps else 0
     if xchg:
@@ -2768,56 +2790,72 @@ def _attention_kernel(
             ]
 
     def build_send_lse_words():
-        """Every destination's lse word row from `fill_ref`, as the int16
-        [W, SEND_PAD_ROWS, o_dim] head of its block (row SEND_PAD_ROWS - 1)."""
+        """Every destination's lse word row(s) from `fill_ref`, as the int16
+        [W, SEND_PAD_ROWS, o_dim] head of its block (row SEND_PAD_ROWS - 1 when
+        2 * send_rows <= o_dim, else lo at SEND_PAD_ROWS - 2 and hi at
+        SEND_PAD_ROWS - 1)."""
         lanes = send_lanes
+        two_row_lse = 2 * send_rows > o_dim
         x = jnp.concatenate(
             [fill_ref[i] for i in range(num_tokens // batch_size)], axis=0
         )  # f32 [tokens, lanes], block-reversed heads
         bits = lax.bitcast_convert_type(x, jnp.int32)
-        hi = lax.shift_right_arithmetic(bits, jnp.int32(16))
-        # The low half as a signed 16-bit value (the packed merge's words).
-        lo = ((bits & 0xFFFF) ^ 0x8000) - 0x8000
-        lo_src = pltpu.roll(lo, send_rows % lanes, 1) if send_rows % lanes else lo
-        if fault == "send_lse_lo_skip":
-            lo_src = jnp.zeros_like(lo_src)
-        # Sublane d of the result is rolled by d*L once at the end (one
-        # strided roll, shifts below a vreg width); before it, lane j of
-        # sublane d holds what lands at J = (j + d*L) mod lanes. Token t's
-        # source rows, rolled by t*L - (W-1)*L, put head d*L+l (lane
-        # (W-1-d)*L + l) at J = t*L + l and its lo half at rows + t*L + l, so
-        # each lane takes the token whose words cover its J.
         shape = (send_world, lanes)
         big_j = (
             lax.broadcasted_iota(jnp.int32, shape, 1)
             + lax.broadcasted_iota(jnp.int32, shape, 0) * send_per
         ) & (lanes - 1)
-        tok = lax.shift_right_logical(
-            big_j & (send_rows - 1), jnp.int32(send_per.bit_length() - 1)
-        )
-        if send_rows < num_q_heads:
-            # num_tokens < send_world: the hi lanes [0, heads) and the lo lanes
-            # [rows, rows + heads) of one source row overlap, so the hi and lo
-            # rows are rolled and picked separately. Neither needs a mask: a
-            # token picks only hi lanes below heads and lo lanes inside
-            # [rows, rows + heads).
-            parts = (
-                (hi, jnp.where(big_j < send_rows, tok, -1)),
-                (
-                    lo_src,
-                    jnp.where((big_j >= send_rows) & (big_j < 2 * send_rows), tok, -1),
-                ),
+        if two_row_lse:
+            if fault == "send_lse_lo_skip":
+                bits = bits & jnp.int32(-0x10000)
+            tok = lax.shift_right_logical(
+                big_j, jnp.int32(send_per.bit_length() - 1)
             )
-        else:
             lane = lax.broadcasted_iota(jnp.int32, x.shape, 1)
-            src = jnp.where(
-                lane < num_q_heads,
-                hi,
-                jnp.where(
-                    (lane >= send_rows) & (lane < send_rows + num_q_heads), lo_src, 0
-                ),
+            src = jnp.where(lane < num_q_heads, bits, jnp.int32(0))
+            parts = ((src, jnp.where(big_j < send_rows, tok, -1)),)
+        else:
+            hi = lax.shift_right_arithmetic(bits, jnp.int32(16))
+            # The low half as a signed 16-bit value (the packed merge's words).
+            lo = ((bits & 0xFFFF) ^ 0x8000) - 0x8000
+            lo_src = pltpu.roll(lo, send_rows % lanes, 1) if send_rows % lanes else lo
+            if fault == "send_lse_lo_skip":
+                lo_src = jnp.zeros_like(lo_src)
+            # Sublane d of the result is rolled by d*L once at the end (one
+            # strided roll, shifts below a vreg width); before it, lane j of
+            # sublane d holds what lands at J = (j + d*L) mod lanes. Token t's
+            # source rows, rolled by t*L - (W-1)*L, put head d*L+l (lane
+            # (W-1-d)*L + l) at J = t*L + l and its lo half at rows + t*L + l,
+            # so each lane takes the token whose words cover its J.
+            local_j = jnp.where(big_j < send_rows, big_j, big_j - send_rows)
+            tok = lax.shift_right_logical(
+                local_j, jnp.int32(send_per.bit_length() - 1)
             )
-            parts = ((src, jnp.where(big_j < 2 * send_rows, tok, -1)),)
+            if send_rows < num_q_heads:
+                # num_tokens < send_world: the hi lanes [0, heads) and the lo
+                # lanes [rows, rows + heads) of one source row overlap, so the
+                # hi and lo rows are rolled and picked separately.
+                parts = (
+                    (hi, jnp.where(big_j < send_rows, tok, -1)),
+                    (
+                        lo_src,
+                        jnp.where(
+                            (big_j >= send_rows) & (big_j < 2 * send_rows), tok, -1
+                        ),
+                    ),
+                )
+            else:
+                lane = lax.broadcasted_iota(jnp.int32, x.shape, 1)
+                src = jnp.where(
+                    lane < num_q_heads,
+                    hi,
+                    jnp.where(
+                        (lane >= send_rows) & (lane < send_rows + num_q_heads),
+                        lo_src,
+                        0,
+                    ),
+                )
+                parts = ((src, jnp.where(big_j < 2 * send_rows, tok, -1)),)
         acc = jnp.zeros(shape, jnp.int32)
         for t in range(num_tokens):
             shift = (t * send_per - (send_world - 1) * send_per) % lanes
@@ -2831,13 +2869,14 @@ def _attention_kernel(
             acc = jnp.concatenate(
                 [acc, jnp.zeros((send_world, o_dim - lanes), jnp.int32)], axis=1
             )
-        # int16 row 2r+1 is the high half of int32 row r: the word row goes
-        # to int16 row SEND_PAD_ROWS - 1, every other head row is zero.
+        # int16 row 2r+1 is the high half of int32 row r and row 2r is its low
+        # half: single-row LSE shifts acc up 16 into row SEND_PAD_ROWS - 1;
+        # two-row LSE stores full 32-bit LSE into int32 row SEND_PAD_ROWS // 2 - 1
+        # (lo -> SEND_PAD_ROWS - 2, hi -> SEND_PAD_ROWS - 1).
         tile_shape = (send_world, SEND_PAD_ROWS // 2, o_dim)
         r = lax.broadcasted_iota(jnp.int32, tile_shape, 1)
-        word = jnp.broadcast_to(
-            lax.shift_left(acc, jnp.int32(16))[:, None, :], tile_shape
-        )
+        word_vec = acc if two_row_lse else lax.shift_left(acc, jnp.int32(16))
+        word = jnp.broadcast_to(word_vec[:, None, :], tile_shape)
         if xchg and not xchg_steps:
             assert bo_x2_ref is not None
             # Fused exchange: the word row is int16 row SEND_SLAB_ROW0 - 1 of
@@ -2977,14 +3016,69 @@ def _attention_kernel(
                     pltpu.make_async_copy(s, s, sems.at[2, i]).wait()
 
         live = jnp.clip(start_end_seq_idx_ref[4] * send_per, 0, tl)
-        small_all_to_all.merge_weights(
-            recv_v_ref,
-            merge_w_ref,
-            num_cores=n,
-            word_row=SEND_PAD_ROWS - 1,
-            tl=tl,
-            rolled=True,
-        )
+        lanes_w = small_all_to_all.LANES
+        if tl <= lanes_w:
+            small_all_to_all.merge_weights(
+                recv_v_ref,
+                merge_w_ref,
+                num_cores=n,
+                word_row=SEND_PAD_ROWS - 1,
+                tl=tl,
+                rolled=True,
+            )
+        else:
+            # Multi-tile LSE weights when send_rows (tl) > LANES (e.g. T=24 ->
+            # tl=192, T=32 -> tl=256, T=48 -> tl=384).
+            assert tl <= o_dim, (tl, o_dim)
+            two_row_lse = 2 * tl > o_dim
+            senders = small_all_to_all.merge_sender_rows(n)
+            word_row = SEND_PAD_ROWS - 1
+            head0 = word_row // chunk * chunk
+            sub = lax.broadcasted_iota(jnp.int32, (senders, lanes_w), 0)
+            col_w = lax.broadcasted_iota(jnp.int32, (1, lanes_w), 1)
+            num_w_tiles = cdiv(tl, lanes_w)
+            for tile in range(num_w_tiles):
+                tile_valid = min(lanes_w, tl - tile * lanes_w)
+                lse_t = jnp.full((senders, lanes_w), -jnp.inf, jnp.float32)
+
+                def take_sender_t(w, lse_acc, _tile=tile, _valid=tile_valid):
+                    if two_row_lse:
+                        head_i32 = pltpu.bitcast(
+                            recv_v_ref[w, pl.ds(head0, chunk), :], jnp.int32
+                        )
+                        w_r = (word_row - head0) // 2
+                        bits = head_i32[w_r : w_r + 1]
+                    else:
+                        head = recv_v_ref[w, pl.ds(head0, chunk), :].astype(jnp.int32)
+                        words = head[word_row - head0 : word_row - head0 + 1]
+                        lo = pltpu.roll(words, o_dim - tl, 1)
+                        bits = lax.shift_left(words, jnp.int32(16)) | (lo & 0xFFFF)
+                    row = lax.bitcast_convert_type(bits, jnp.float32)[
+                        :, _tile * lanes_w : (_tile + 1) * lanes_w
+                    ]
+                    if _valid < lanes_w:
+                        row = jnp.where(col_w < _valid, row, -jnp.inf)
+                    return jnp.where(
+                        sub == w, jnp.broadcast_to(row, lse_acc.shape), lse_acc
+                    )
+
+                lse_t = lax.fori_loop(0, n, take_sender_t, lse_t)
+                finite_t = jnp.isfinite(lse_t)
+                shift_t = jnp.max(
+                    jnp.where(finite_t, lse_t, -jnp.inf), axis=0, keepdims=True
+                )
+                shift_t = jnp.where(jnp.isfinite(shift_t), shift_t, 0.0)
+                weights_t = jnp.where(finite_t, jnp.exp(lse_t - shift_t), 0.0)
+                denom_t = jnp.sum(weights_t, axis=0, keepdims=True)
+                weights_t = weights_t / jnp.where(denom_t > 0, denom_t, 1.0)
+                w_hi_t = weights_t.astype(jnp.bfloat16).astype(jnp.float32)
+                w_lo_t = weights_t - w_hi_t
+                if fault == "send_merge_lo_skip":
+                    w_lo_t = jnp.zeros_like(w_lo_t)
+                pad_t = jnp.zeros((lanes_w - 2 * senders, lanes_w), jnp.float32)
+                merge_w_ref[pl.ds(tile * lanes_w, lanes_w), :] = jnp.concatenate(
+                    [w_hi_t, w_lo_t, pad_t], axis=0
+                ).T
 
         def merge_rows(c, carry):
             first = pl.multiple_of(c * chunk, chunk)
@@ -3039,20 +3133,15 @@ def _attention_kernel(
             return lse_hbm_ref.at[pl.ds(start, xchg_rows)]
 
         mine = rows_of(slot)
-        for j in range(n):
-            skip = jnp.int32(j) == me
-            if drop:
-                skip = skip | (jnp.int32(j) == lax.rem(me + 3, n))
-
-            @pl.when(jnp.logical_not(skip))
-            def _(j=j):
-                if fault == "send_xchg_rm_round":
-                    # Timing only: the round without the peers -- slab j
-                    # copied into this rank's own slot j.
-                    pltpu.make_async_copy(
-                        bo_x2_ref.at[0, j], rows_of(j), recv_sem
-                    ).start()
-                    return
+        for k in range(1, n):
+            if drop and k == 3:
+                continue
+            j = lax.rem(me + k, n)
+            if fault == "send_xchg_rm_round":
+                pltpu.make_async_copy(
+                    bo_x2_ref.at[0, j], rows_of(j), recv_sem
+                ).start()
+            else:
                 pltpu.make_async_remote_copy(
                     src_ref=bo_x2_ref.at[0, j],
                     dst_ref=mine,
@@ -3723,7 +3812,7 @@ def _attention_kernel(
                     q_dtype=q_dtype,
                     o_dim=o_dim,
                     rows=rows,
-                    store_out=store_out,
+                    store_out=store_out if send else None,
                     load_q_pe=load_q_pe_128 if split_q else None,
                     bq_stage_ref=bq_stage_ref,
                     fuse_qk=True if turboquant_fuse_qk else None,
@@ -4563,11 +4652,13 @@ def sparse_ragged_paged_attention(
     if decode_row_widths and (
         topk_cap is None
         or list(decode_row_widths) != sorted(set(decode_row_widths))
-        or any(w % 128 or not 0 < w < topk_cap for w in decode_row_widths)
+        or any(
+            w % GATHER_ATOM_ROWS or not 0 < w < topk_cap for w in decode_row_widths
+        )
     ):
         raise ValueError(
             f"decode_row_widths {decode_row_widths} must be ascending multiples of "
-            f"128 below topk_cap ({topk_cap})"
+            f"{GATHER_ATOM_ROWS} below topk_cap ({topk_cap})"
         )
     if not set(mixed_body_levers) <= set(MIXED_BODY_LEVERS):
         raise ValueError(
@@ -4605,9 +4696,8 @@ def sparse_ragged_paged_attention(
         )
         decode_body_levers = tuple(v for v in decode_body_levers if v != "q128")
     if turboquant:
-        # `run_tq_batch` never uses the fp8 `kv_stage_ref` ring ("pair"/"quad"),
-        # `packed_gather` (which drops RoPE bytes 64..127 holding the bf16 norm),
-        # or `gather_window_cache` (which assumes 128-word NoPE rows).
+        # `run_tq_batch` never uses the fp8 `kv_stage_ref` ring ("pair"/"quad")
+        # or `packed_gather` (which drops RoPE bytes 64..127 holding the bf16 norm).
         mixed_body_levers = tuple(
             v for v in mixed_body_levers if v not in ("pair", "quad")
         )
@@ -4618,7 +4708,6 @@ def sparse_ragged_paged_attention(
             v for v in decode_body_levers if v not in ("pair", "quad")
         )
         packed_gather = False
-        gather_window_cache = False
     num_chunks = cdiv(q.shape[0], gather_and_attention_chunk_size)
     # With the cap, translate the top-k once per call straight into the capped
     # window-major layout, live windows only (`prepare_capped_window_indices`),
@@ -4635,16 +4724,17 @@ def sparse_ragged_paged_attention(
     window_cache = False
     group_tab = None
     group_num_live = None
+    eff_fused_prep_max = fused_prep_max_tokens(small_chunk_tokens)
     fused_prep = (
         fused_window_prep
         and window_prep
         and num_chunks == 1
-        and q.shape[0] <= FUSED_PREP_MAX_TOKENS
+        and q.shape[0] <= eff_fused_prep_max
     )
     live_group = (
         window_prep
         and mixed_live_gather
-        and q.shape[0] > FUSED_PREP_MAX_TOKENS
+        and q.shape[0] > eff_fused_prep_max
         and topk_cap is not None
         and live_group_supported(
             uniform_chunk,
@@ -5293,7 +5383,6 @@ def sparse_attention_chunk(
         group_levers = tuple(v for v in group_levers if v not in ("pair", "quad"))
         row_levers = tuple(v for v in row_levers if v not in ("pair", "quad"))
         packed_gather = False
-        gather_window_cache = False
     if topk_cap is not None and not sparsecore_layout:
         raise ValueError("topk_cap requires the sparsecore cache layout")
     if packed_rope and not sparsecore_layout:
@@ -5484,7 +5573,7 @@ def sparse_attention_chunk(
                 jnp.int16,
             )
         send_lanes = (
-            send_layout_lanes(q_arg.shape[0], num_q_heads, send_world)
+            send_layout_lanes(q_arg.shape[0], num_q_heads, send_world, out_head_dim)
             if send_world
             else 0
         )
@@ -5620,8 +5709,14 @@ def sparse_attention_chunk(
             # send blocks' layout), the last scratch refs.
             assert send_recv_in is None, "merge mode has no receive buffer"
             send_rows = q_arg.shape[0] * num_q_heads // send_world
+            merge_w_rows = align_to(
+                max(small_all_to_all.LANES, send_rows), small_all_to_all.LANES
+            )
             scratch_shapes += [
-                pltpu.VMEM((small_all_to_all.LANES,) * 2, jnp.float32),
+                pltpu.VMEM(
+                    (merge_w_rows, small_all_to_all.LANES),
+                    jnp.float32,
+                ),
                 pltpu.VMEM((send_rows, out_head_dim), jnp.int16),
                 pltpu.VMEM(
                     (send_world, SEND_PAD_ROWS + send_rows, out_head_dim),

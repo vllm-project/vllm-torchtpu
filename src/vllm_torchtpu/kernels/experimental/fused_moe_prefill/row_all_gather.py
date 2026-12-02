@@ -109,6 +109,11 @@ def all_gather(
                 return t_ref[base + column]
 
             mate = at(spec.mate)
+            mate_base = mate * rc.TABLE_WIDTH
+
+            def mate_at(column):
+                return t_ref[mate_base + column]
+
             peers = [
                 at(spec.partner + j * phases + k)
                 for j in range(parts)
@@ -140,8 +145,19 @@ def all_gather(
                     device_id_type=rc.MESH,
                 ).start()
 
+            def drain(block, j):
+                pltpu.make_async_copy(
+                    blk(o_buf, block, j), blk(o_ref, block, j), lsem.at[1]
+                ).start()
+
             for j in range(parts):
-                remote(blk(o_buf, me, j), blk(o_buf, me, j), msend, mrecv, mate)
+                remote(
+                    blk(o_buf, me, j), blk(o_buf, me, j), msend, mrecv.at[j], mate
+                )
+            # Drain own block to HBM overlapped with ICI phases.
+            pltpu.make_async_copy(
+                o_buf.at[pl.ds(me * r, r)], o_ref.at[pl.ds(me * r, r)], lsem.at[1]
+            ).start()
             for k in range(phases + 1):
                 for j in range(parts):
                     if k > 0:
@@ -150,7 +166,8 @@ def all_gather(
                             block = at(spec.ag_recv + n)
                             land = blk(o_buf, block, j)
                             rc._wait(land, recv.at[n])
-                            remote(land, land, msend, mrecv, mate)
+                            remote(land, land, msend, mrecv.at[parts + n], mate)
+                            drain(block, j)
                     if k < phases:
                         partner = peers[j * phases + k]
                         for i in range(2**k):
@@ -158,12 +175,33 @@ def all_gather(
                             block = at(spec.ag_send + n)
                             src = blk(o_buf, me, j) if i == 0 else blk(o_buf, block, j)
                             remote(src, blk(o_buf, block, j), send, recv.at[n], partner)
-            rc._wait(o_buf.at[pl.ds(0, chips * r)], mrecv)
-            local_out = pltpu.make_async_copy(o_buf, o_ref, lsem.at[1])
-            local_out.start()
+                # While phase k ICI is in flight, drain mate blocks sent in previous phase.
+                if k == 1:
+                    for j in range(parts):
+                        rc._wait(blk(o_buf, mate, j), mrecv.at[j])
+                        drain(mate, j)
+                elif k > 1:
+                    for j in range(parts):
+                        for i in range(2 ** (k - 2)):
+                            n = j * ag_blocks + 2 ** (k - 2) - 1 + i
+                            mblk = mate_at(spec.ag_recv + n)
+                            rc._wait(blk(o_buf, mblk, j), mrecv.at[parts + n])
+                            drain(mblk, j)
+            # Drain final phase's mate blocks.
+            if phases == 0:
+                for j in range(parts):
+                    rc._wait(blk(o_buf, mate, j), mrecv.at[j])
+                    drain(mate, j)
+            else:
+                for j in range(parts):
+                    for i in range(2 ** (phases - 1)):
+                        n = j * ag_blocks + 2 ** (phases - 1) - 1 + i
+                        mblk = mate_at(spec.ag_recv + n)
+                        rc._wait(blk(o_buf, mblk, j), mrecv.at[parts + n])
+                        drain(mblk, j)
             rc._wait(o_buf.at[pl.ds(0, ag_blocks * r)], send)
             rc._wait(o_buf.at[pl.ds(0, chips * r)], msend)
-            local_out.wait()
+            pltpu.make_async_copy(o_buf, o_ref, lsem.at[1]).wait()
 
         kw = {"interpret": interpret} if interpret is not None else {}
         return pl.pallas_call(
@@ -181,7 +219,7 @@ def all_gather(
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA((ag_blocks * parts,)),
                 pltpu.SemaphoreType.DMA,
-                pltpu.SemaphoreType.DMA,
+                pltpu.SemaphoreType.DMA((chips * parts,)),
             ],
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
@@ -272,3 +310,237 @@ def all_gather(
         name=name or f"rotated_row_all_gather_c{cores}_r{r}",
         **kw,
     )(rank.reshape(1).astype(jnp.int32), table, x)
+
+
+def supports_with_meta(x_shape, x_dtype, meta_shape, meta_dtype, cores=rc.CORES):
+    """Whether `all_gather_with_meta` accepts `(x, meta)` in one VMEM collective."""
+    if not supports(x_shape, x_dtype, cores=cores):
+        return False
+    if len(meta_shape) != 2 or meta_shape[0] != x_shape[0] or meta_shape[1] != rc.LANES:
+        return False
+    spec = rc.spec_for(cores)
+    counts = part_rows(x_shape[0], row_align(x_shape, x_dtype), parts=spec.nsub)
+    m_align = row_align(meta_shape, meta_dtype)
+    if any(c % m_align != 0 for c in counts):
+        return False
+    trail = 1
+    for dim in x_shape[1:]:
+        trail *= dim
+    out_bytes = cores * x_shape[0] * trail * jnp.dtype(x_dtype).itemsize
+    meta_bytes = cores * meta_shape[0] * meta_shape[1] * jnp.dtype(meta_dtype).itemsize
+    return (out_bytes + meta_bytes) <= _ROW_AG_VMEM_MAX
+
+
+def all_gather_with_meta(
+    x, meta, rank, table, *, axis, dict_ids=True, interpret=None, name=None
+):
+    """Joint VMEM row all-gather of `x [r, ...]` and `meta [r, 128]` in one
+    collective and one barrier, with overlapped per-block HBM drain.
+
+    Bitwise identical to `(lax.all_gather(x, axis, axis=0, tiled=True),
+    lax.all_gather(meta, axis, axis=0, tiled=True))`.
+    """
+    spec = rc.spec_for_table(table)
+    cores, chips, phases, parts, ag_blocks = (
+        spec.cores,
+        spec.chips,
+        spec.phases,
+        spec.nsub,
+        spec.ag_blocks,
+    )
+    r = x.shape[0]
+    if not supports_with_meta(x.shape, x.dtype, meta.shape, meta.dtype, cores=cores):
+        raise ValueError(
+            f"row all_gather_with_meta ({cores} cores) does not take "
+            f"x={x.dtype}{x.shape}, meta={meta.dtype}{meta.shape}"
+        )
+    counts = part_rows(r, row_align(x.shape, x.dtype), parts=parts)
+    starts = [sum(counts[:j]) for j in range(parts)]
+    trail = 1
+    for dim in x.shape[1:]:
+        trail *= dim
+    out_bytes = cores * r * trail * jnp.dtype(x.dtype).itemsize
+    meta_bytes = cores * r * meta.shape[1] * jnp.dtype(meta.dtype).itemsize
+
+    def blk(ref, block, j):
+        return ref.at[pl.ds(block * r + starts[j], counts[j])]
+
+    def vmem_kernel(
+        rank_ref,
+        t_ref,
+        x_ref,
+        m_ref,
+        o_ref,
+        mo_ref,
+        o_buf,
+        mo_buf,
+        lsem,
+        send,
+        recv,
+        msend,
+        mrecv,
+        meta_send,
+        meta_recv,
+        meta_msend,
+        meta_mrecv,
+    ):
+        me = rank_ref[0]
+        base = me * rc.TABLE_WIDTH
+
+        def at(column):
+            return t_ref[base + column]
+
+        mate = at(spec.mate)
+        mate_base = mate * rc.TABLE_WIDTH
+
+        def mate_at(column):
+            return t_ref[mate_base + column]
+
+        peers = [
+            at(spec.partner + j * phases + k)
+            for j in range(parts)
+            for k in range(phases)
+        ]
+        bsem = pltpu.get_barrier_semaphore()
+        for p in [mate] + peers[:phases]:
+            pl.semaphore_signal(
+                bsem,
+                1,
+                device_id=rc._peer(p, axis, dict_ids),
+                device_id_type=rc.MESH,
+            )
+
+        local_in_x = pltpu.make_async_copy(
+            x_ref, o_buf.at[pl.ds(me * r, r)], lsem.at[0]
+        )
+        local_in_m = pltpu.make_async_copy(
+            m_ref, mo_buf.at[pl.ds(me * r, r)], lsem.at[2]
+        )
+        local_in_x.start()
+        local_in_m.start()
+        pl.semaphore_wait(bsem, phases + 1)
+        local_in_x.wait()
+        local_in_m.wait()
+
+        def remote(src, dst, s, rv, p):
+            pltpu.make_async_remote_copy(
+                src,
+                dst,
+                s,
+                rv,
+                device_id=rc._peer(p, axis, dict_ids),
+                device_id_type=rc.MESH,
+            ).start()
+
+        def drain(block, j):
+            pltpu.make_async_copy(
+                blk(o_buf, block, j), blk(o_ref, block, j), lsem.at[1]
+            ).start()
+
+        for j in range(parts):
+            remote(blk(o_buf, me, j), blk(o_buf, me, j), msend, mrecv.at[j], mate)
+            remote(
+                blk(mo_buf, me, j), blk(mo_buf, me, j), meta_msend, meta_mrecv, mate
+            )
+        pltpu.make_async_copy(
+            o_buf.at[pl.ds(me * r, r)], o_ref.at[pl.ds(me * r, r)], lsem.at[1]
+        ).start()
+        for k in range(phases + 1):
+            for j in range(parts):
+                if k > 0:
+                    for i in range(2 ** (k - 1)):
+                        n = j * ag_blocks + 2 ** (k - 1) - 1 + i
+                        block = at(spec.ag_recv + n)
+                        land = blk(o_buf, block, j)
+                        mland = blk(mo_buf, block, j)
+                        rc._wait(land, recv.at[n])
+                        remote(land, land, msend, mrecv.at[parts + n], mate)
+                        drain(block, j)
+                        rc._wait(mland, meta_recv.at[n])
+                        remote(mland, mland, meta_msend, meta_mrecv, mate)
+                if k < phases:
+                    partner = peers[j * phases + k]
+                    for i in range(2**k):
+                        n = j * ag_blocks + 2**k - 1 + i
+                        block = at(spec.ag_send + n)
+                        src = blk(o_buf, me, j) if i == 0 else blk(o_buf, block, j)
+                        msrc = blk(mo_buf, me, j) if i == 0 else blk(mo_buf, block, j)
+                        remote(src, blk(o_buf, block, j), send, recv.at[n], partner)
+                        remote(
+                            msrc,
+                            blk(mo_buf, block, j),
+                            meta_send,
+                            meta_recv.at[n],
+                            partner,
+                        )
+            if k == 1:
+                for j in range(parts):
+                    rc._wait(blk(o_buf, mate, j), mrecv.at[j])
+                    drain(mate, j)
+            elif k > 1:
+                for j in range(parts):
+                    for i in range(2 ** (k - 2)):
+                        n = j * ag_blocks + 2 ** (k - 2) - 1 + i
+                        mblk = mate_at(spec.ag_recv + n)
+                        rc._wait(blk(o_buf, mblk, j), mrecv.at[parts + n])
+                        drain(mblk, j)
+        rc._wait(mo_buf.at[pl.ds(0, chips * r)], meta_mrecv)
+        local_out_m = pltpu.make_async_copy(mo_buf, mo_ref, lsem.at[3])
+        local_out_m.start()
+        if phases == 0:
+            for j in range(parts):
+                rc._wait(blk(o_buf, mate, j), mrecv.at[j])
+                drain(mate, j)
+        else:
+            for j in range(parts):
+                for i in range(2 ** (phases - 1)):
+                    n = j * ag_blocks + 2 ** (phases - 1) - 1 + i
+                    mblk = mate_at(spec.ag_recv + n)
+                    rc._wait(blk(o_buf, mblk, j), mrecv.at[parts + n])
+                    drain(mblk, j)
+        rc._wait(o_buf.at[pl.ds(0, ag_blocks * r)], send)
+        rc._wait(o_buf.at[pl.ds(0, chips * r)], msend)
+        rc._wait(mo_buf.at[pl.ds(0, ag_blocks * r)], meta_send)
+        rc._wait(mo_buf.at[pl.ds(0, chips * r)], meta_msend)
+        pltpu.make_async_copy(o_buf, o_ref, lsem.at[1]).wait()
+        local_out_m.wait()
+
+    kw = {"interpret": interpret} if interpret is not None else {}
+    return pl.pallas_call(
+        vmem_kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((cores * r, *x.shape[1:]), x.dtype),
+            jax.ShapeDtypeStruct((cores * r, meta.shape[1]), meta.dtype),
+        ),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=(
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ),
+        scratch_shapes=[
+            pltpu.VMEM((cores * r, *x.shape[1:]), x.dtype),
+            pltpu.VMEM((cores * r, meta.shape[1]), meta.dtype),
+            pltpu.SemaphoreType.DMA((4,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((ag_blocks * parts,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((chips * parts,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((ag_blocks * parts,)),
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA,
+        ],
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=min(
+                max(32 << 20, out_bytes + meta_bytes + (8 << 20)), 64 << 20
+            ),
+        ),
+        name=name or f"rotated_row_all_gather_meta_c{cores}_r{r}_vmem",
+        **kw,
+    )(rank.reshape(1).astype(jnp.int32), table, x, meta)

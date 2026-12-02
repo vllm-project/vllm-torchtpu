@@ -1199,7 +1199,9 @@ def dcp_mixed_gather_atoms(num_tokens: int) -> int:
                     f"TPU_DCP_MLA_MIXED_GATHER_ATOMS: duplicate default {entry!r}"
                 )
             default_atoms = atoms
-    if num_tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS:
+    if num_tokens <= sparse_mla_kernel.fused_prep_max_tokens(
+        envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS
+    ):
         return 16
     if num_tokens in bucket_atoms:
         return bucket_atoms[num_tokens]
@@ -1348,7 +1350,9 @@ def one_capped_gather(num_tokens: int, topk_cap: int | None) -> bool:
     TPU_DCP_MLA_FUSED_PREP), or a live-group call (TPU_DCP_MLA_MIXED_LIVE) of
     one TPU_DCP_MLA_TOPK_CAP_CHUNK chunk. `topk_cap` is the cap the call
     takes, None when it takes none."""
-    if num_tokens <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS:
+    if num_tokens <= sparse_mla_kernel.fused_prep_max_tokens(
+        envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS
+    ):
         return bool(envs.TPU_DCP_MLA_MASK_IN_KERNEL and envs.TPU_DCP_MLA_FUSED_PREP)
     return bool(
         envs.TPU_DCP_MLA_MIXED_LIVE
@@ -1578,7 +1582,9 @@ def sparse_mla_attention_dcp(
                 "send_layout needs the prologue (q_rope_table) and "
                 "TPU_DCP_MLA_MASK_IN_KERNEL"
             )
-        if num_tokens > sparse_mla_kernel.FUSED_PREP_MAX_TOKENS:
+        if num_tokens > sparse_mla_kernel.fused_prep_max_tokens(
+            envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS
+        ):
             raise ValueError(f"send_layout is decode-only, got {num_tokens} tokens")
         out_specs = out_specs[:2] + (P(dcp_axis_name, None, None),)  # send
     lane_axis = None
@@ -1665,7 +1671,9 @@ def sparse_mla_attention_dcp(
             dcp_rank = extra_[int(q_rope)][0]
         else:
             dcp_rank = streamindex_topk.cp_rank_as_data(dcp_axis_name, dcp_size)
-        decode_bucket = topk_idx.shape[0] <= sparse_mla_kernel.FUSED_PREP_MAX_TOKENS
+        decode_bucket = topk_idx.shape[0] <= sparse_mla_kernel.fused_prep_max_tokens(
+            envs.TPU_DCP_MLA_SMALL_CHUNK_TOKENS
+        )
         # The capped path (and its chunk) applies only where the kernel takes
         # it: SparseCore caches and a top-k wider than the cap.
         topk_cap = dcp_mla_topk_cap(dcp_size)
@@ -1907,7 +1915,6 @@ def sparse_mla_attention_dcp(
                 {"gather_window_cache": True}
                 if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
                 and not decode_bucket
-                and not use_tq
                 else {}
             ),
         )
@@ -1923,8 +1930,10 @@ def sparse_mla_attention_dcp(
                 else ql_nope.shape[1]
             )
             per = ql_heads // dcp_size
-            block = sparse_mla_kernel.SEND_PAD_ROWS + num_tokens * per
-            rows = 1 + query_start_loc_[-1:].astype(jnp.int32) * per
+            tl_rows = num_tokens * per
+            extra_rows = 1 if 2 * tl_rows <= lkv_dim else 2
+            block = sparse_mla_kernel.SEND_PAD_ROWS + tl_rows
+            rows = extra_rows + query_start_loc_[-1:].astype(jnp.int32) * per
             if merge_here:
                 # The kernel merged: its second output is the merged rows' words.
                 merged = jax.lax.bitcast_convert_type(lse, jnp.bfloat16)
