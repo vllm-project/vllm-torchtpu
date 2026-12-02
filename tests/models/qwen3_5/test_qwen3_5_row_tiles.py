@@ -161,6 +161,19 @@ def test_qk_kernel_pads_a_row_count_without_a_multiple_of_8_divisor():
         )
 
 
+def test_the_step_budget_binds_when_the_kv_heads_and_rope_are_wide():
+    """8 q and 8 kv heads of 256 with a full 256-column rope in bf16: the q
+    block alone allows 512 rows, but a row of the step's double-buffered blocks
+    takes 51,200 bytes, so the 24 MiB budget allows 491. No served geometry
+    reaches this term; it bounds the others."""
+    heads, kv_heads, dim, rot, itemsize = 8, 8, 256, 256, 2
+    row_bytes = 2 * (itemsize * (4 * heads + 2 * kv_heads) * dim + 4 * rot)
+    assert qk.MAX_Q_BLOCK_BYTES // (heads * dim * itemsize) == 512
+    assert row_bytes == 51200
+    assert qk.row_cap(heads, kv_heads, dim, rot, itemsize) == 491
+    assert 491 * row_bytes <= qk.TILE_VMEM_BUDGET_BYTES < 492 * row_bytes
+
+
 def test_an_f32_step_keeps_its_blocks_within_the_vmem_budget():
     """f32 activations at the 397B TP8 heads: the q/k kernel's row cap counts
     the itemsize, the kv heads and the rope rows, so a 4096-row step runs as

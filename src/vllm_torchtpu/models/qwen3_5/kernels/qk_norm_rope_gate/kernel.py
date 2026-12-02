@@ -97,10 +97,10 @@ MAX_Q_BLOCK_BYTES = 2 << 20
 
 # VMEM all of one grid step's double-buffered blocks may take: q_gate, k and
 # the f32 rope rows in; q, k and gate out (the two norm weights are one row
-# each). The kernel sets no vmem_limit_bytes, so it runs under the 32 MiB
-# default scoped limit; this leaves 8 MiB of it for the kernel's own f32
-# temporaries. At the served bf16 geometries the q-side bound above is the
-# smaller one.
+# each). The kernel sets no vmem_limit_bytes, so it runs under the backend's
+# default scoped limit, 32 MiB in current libtpu (the default varies by Mosaic
+# version); this leaves 8 MiB of that for the kernel's own f32 temporaries. At
+# the served bf16 geometries the q-side bound above is the smaller one.
 TILE_VMEM_BUDGET_BYTES = 24 << 20
 
 
