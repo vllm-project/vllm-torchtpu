@@ -168,26 +168,33 @@ def test_n14c_deferred_large_m_hoists_meta_shares_3d_and_skips_nested_cond(
         wrapper.fused_conv1d_gdn.clear_cache()
 
     assert meta_calls == 1
-    assert switch_calls == 0
-    # Only the outer use_2d_per_seq_rt cond; no nested cond around _exec_per_seq
-    # and no cond wrapping _run_deferred_batched.
-    assert cond_calls == 1
-    assert len(dr_calls) == 1
-    assert dr_calls[0]["zero_initialize_out"] is True
-    # N15a: deferred replay receives raw 2-D bfloat16 activations directly.
-    assert dr_calls[0]["q"].ndim == 2 and dr_calls[0]["q"].dtype == jnp.bfloat16
-    assert dr_calls[0]["q"].shape[0] == batch_size
-    assert dr_calls[0]["b"].shape == (batch_size, 4)
-    assert dr_calls[0]["b"].dtype == jnp.bfloat16
-    assert dr_calls[0]["a"].shape == (batch_size, 4)
-    assert dr_calls[0]["a"].dtype == jnp.bfloat16
+    # S2a replaces the outer 2-way cond with a single flat top-level 5-way
+    # switch (3-D fallback, pure 2-D, direct mixed 2-D, packed mixed 2-D,
+    # packed pure 2-D) with zero nested conds around _exec_per_seq.
+    assert switch_calls == 1
+    assert cond_calls == 0
+    assert len(dr_calls) == 3
+    for dc in dr_calls:
+        assert dc["zero_initialize_out"] is True
+        # N15a: deferred replay receives raw 2-D bfloat16 activations directly.
+        assert dc["q"].ndim == 2 and dc["q"].dtype == jnp.bfloat16
+        assert dc["q"].shape[0] == batch_size
+        assert dc["b"].shape == (batch_size, 4)
+        assert dc["b"].dtype == jnp.bfloat16
+        assert dc["a"].shape == (batch_size, 4)
+        assert dc["a"].dtype == jnp.bfloat16
 
-    assert len(pallas_calls) == 2
-    p2d = [c for c in pallas_calls if "_2d" in c["name"]]
-    p3d = [c for c in pallas_calls if "_2d" not in c["name"]]
-    assert len(p2d) == 1 and len(p3d) == 1
-    # 2-D pure prefill branch receives raw 2-D bfloat16 activations.
-    assert p2d[0]["args"][1].ndim == 2 and p2d[0]["args"][1].dtype == jnp.bfloat16
+    pack_calls = [c for c in pallas_calls if c["name"].startswith("pack_per_seq_qba")]
+    gdn_calls = [
+        c for c in pallas_calls if not c["name"].startswith("pack_per_seq_qba")
+    ]
+    p2d = [c for c in gdn_calls if "_2d" in c["name"]]
+    p3d = [c for c in gdn_calls if "_2d" not in c["name"]]
+    assert len(pack_calls) == 2
+    assert len(p2d) == 4 and len(p3d) == 1
+    # All 2-D PER_SEQ branches (pure, direct mixed, packed mixed/pure) take 2-D bf16.
+    for c in p2d:
+        assert c["args"][1].ndim == 2 and c["args"][1].dtype == jnp.bfloat16
     # 3-D PER_SEQ fallback inside _exec_per_seq casts to 3-D float32 only there.
     assert p3d[0]["args"][1].shape == (batch_size, 1, dim)
     assert p3d[0]["args"][1].dtype == jnp.float32
@@ -287,8 +294,9 @@ def test_n14c_deferred_batched_only_skips_per_seq_metadata(monkeypatch):
 @pytest.mark.parametrize(
     ("batch_size", "d_k", "d_v", "exp_cond", "exp_switch"),
     [
-        # M=1024 > 128*4: can_2d_per_seq=True, can_2d_batched=False, no nested cond.
-        (1024, 128, 128, 1, 0),
+        # M=1024 > 128*4: can_2d_per_seq=True, can_pack_2d=True, can_2d_batched=False
+        # -> single flat 3-way switch (3-D, pure 2-D, packed pure 2-D), no nested cond.
+        (1024, 128, 128, 0, 1),
         # M=1024 > 128*4: non-2D else branch skips nested cond too.
         (1024, 16, 16, 0, 0),
         # M=512 <= 128*4: can_2d_batched=True (outer cond) + nested _run_3d cond.
@@ -447,3 +455,115 @@ def test_n14c_spec_deferred_replay_decode_cap_m16384_bit_exact(monkeypatch):
             g_np.view(np.uint16),
             r_np.view(np.uint16),
         )
+
+
+def test_s2a_pf_starts_aligned_ignores_decode_slots_and_checks_align():
+    """S2a alignment predicate inspects only PER_SEQ `[d0, d_end)` slots."""
+    seq_ids = jnp.arange(9, dtype=jnp.int32)
+    # 4 decode slots at 0, 4, 8, 12 (unaligned mod 16), prefill starts at 16 & 48.
+    qsl = jnp.array([0, 4, 8, 12, 16, 48, 80, 80, 80], dtype=jnp.int32)
+    dist = jnp.array([4, 6, 6], dtype=jnp.int32)
+    # Decode slot 1 has unaligned ckpt offset 3; prefill slots have 32 and -1.
+    pco = jnp.array([-1, 3, -1, -1, 32, -1, -1, -1], dtype=jnp.int32)
+    assert bool(wrapper._pf_starts_aligned(qsl, dist, seq_ids, 16, pco)) is True
+    assert bool(wrapper._pf_starts_aligned(qsl, dist, seq_ids, 32, pco)) is False
+
+    # Unaligned prefill start (20 = 5 decode slots) fails mod 16.
+    qsl_un = jnp.array([0, 4, 8, 12, 16, 20, 84, 84, 84], dtype=jnp.int32)
+    dist_un = jnp.array([5, 6, 6], dtype=jnp.int32)
+    assert bool(wrapper._pf_starts_aligned(qsl_un, dist_un, seq_ids, 16, None)) is False
+
+    # Unaligned prefill checkpoint offset on active prefill slot fails mod 16.
+    pco_un = jnp.array([-1, -1, -1, -1, 17, -1, -1, -1], dtype=jnp.int32)
+    assert bool(wrapper._pf_starts_aligned(qsl, dist, seq_ids, 16, pco_un)) is False
+
+
+def test_s2a_packed_metadata_preserves_out_r_base_and_ckpt_match():
+    """Packed metadata aligns input offsets to 16 and keeps original ckpt rows."""
+    from vllm_torchtpu.kernels.gdn.v3 import memory_ref
+
+    shape = (1, 1)
+    orig_rb = jnp.array([44, 300, 355, 0, 0, 0, 0, 0], dtype=jnp.int32)
+    r_sizes = jnp.array([256, 55, 19, 99, 0, 0, 0, 0], dtype=jnp.int32)
+    s_idx = jnp.array([0, 0, 1, 0, 0, 0, 0, 0], dtype=jnp.int32)
+    flags = jnp.zeros((8,), dtype=jnp.bool_)
+    meta = memory_ref.MetadataRef(
+        num_tiles=jnp.int32(3),
+        p_id_to_s_idx=memory_ref.SmemWrapper(s_idx, shape),
+        p_id_to_r_base=memory_ref.SmemWrapper(orig_rb, shape),
+        p_id_to_r_size=memory_ref.SmemWrapper(r_sizes, shape),
+        p_id_is_first_tile=memory_ref.SmemWrapper(flags, shape),
+        p_id_is_last_tile=memory_ref.SmemWrapper(flags, shape),
+        s_idx_has_initial_state=jnp.zeros((2,), dtype=jnp.bool_),
+        s_idx_to_state_indices=jnp.zeros((2,), dtype=jnp.int32),
+        s_idx_to_read_offset=jnp.zeros((2,), dtype=jnp.int32),
+        s_idx_to_prefill_ckpt_row=jnp.array([355, -1], dtype=jnp.int32),
+        s_idx_to_prefill_ckpt_index=jnp.array([7, -1], dtype=jnp.int32),
+    )
+    packed, total = wrapper._build_packed_2d_metadata(meta, max_tokens=8, row_align=16)
+    # 256 -> 256, 55 -> 64, 19 -> 32; tile 3 (size 99) is >= num_tiles -> masked 0.
+    assert int(total) == 256 + 64 + 32
+    np.testing.assert_array_equal(
+        np.asarray(packed.p_id_to_r_base.data[:4]), [0, 256, 320, 352]
+    )
+    assert packed.p_id_to_out_r_base is not None
+    np.testing.assert_array_equal(
+        np.asarray(packed.p_id_to_out_r_base.data[:3]), [44, 300, 355]
+    )
+    # Tile 1 ends at original row 300 + 55 == 355 (not packed row 256 + 55 == 311).
+    assert bool(packed.is_prefill_ckpt_tile(jnp.int32(0), 0)) is False
+    assert bool(packed.is_prefill_ckpt_tile(jnp.int32(1), 0)) is True
+    assert bool(packed.is_prefill_ckpt_tile(jnp.int32(2), 0)) is False
+
+
+def test_s2a_deferred_fp8_epi_uses_single_flat_switch(monkeypatch):
+    """With G1c-epi enabled, dispatch stays one flat 5-way switch (0 nested cond)."""
+    _patch_fake_tpu(monkeypatch)
+    monkeypatch.setenv("TPU_GDN_SPEC_DEFERRED_REPLAY", "rec")
+    monkeypatch.setenv("TPU_GDN_SCHUR_TRI_INV", "1")
+
+    cond_calls = 0
+    switch_calls = 0
+    orig_cond = jax.lax.cond
+    orig_switch = jax.lax.switch
+
+    def _spy_cond(*args, **kwargs):
+        nonlocal cond_calls
+        cond_calls += 1
+        return orig_cond(*args, **kwargs)
+
+    def _spy_switch(*args, **kwargs):
+        nonlocal switch_calls
+        switch_calls += 1
+        return orig_switch(*args, **kwargs)
+
+    pallas_calls: list[dict] = []
+    monkeypatch.setattr(jax.lax, "cond", _spy_cond)
+    monkeypatch.setattr(jax.lax, "switch", _spy_switch)
+    monkeypatch.setattr(
+        spec_deferred_replay,
+        "run_spec_deferred_replay_batched",
+        lambda q_, b_, a_, st_in, *a, **kw: (
+            st_in,
+            jnp.zeros((q_.shape[0], kw["n_v"], kw["d_v"]), q_.dtype),
+        ),
+    )
+    monkeypatch.setattr(wrapper.pl, "pallas_call", _make_stub_pallas(pallas_calls))
+
+    _, args, kwargs = _make_lower_args(batch_size=4096, num_seqs=128)
+    kwargs["out_norm_weight"] = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+    kwargs["out_norm_eps"] = 1e-6
+    kwargs["fallback_epilogue_fn"] = lambda oa, qkv, nw: (
+        jnp.zeros((oa.shape[0], oa.shape[1]), jnp.float8_e4m3fn),
+        jnp.ones((oa.shape[0],), jnp.float32),
+    )
+    wrapper.fused_conv1d_gdn.clear_cache()
+    try:
+        wrapper.fused_conv1d_gdn.lower(*args, **kwargs)
+    finally:
+        wrapper.fused_conv1d_gdn.clear_cache()
+
+    assert cond_calls == 0
+    assert switch_calls == 1
+    epi_calls = [c for c in pallas_calls if c["name"].endswith("_fp8epi")]
+    assert len(epi_calls) == 1

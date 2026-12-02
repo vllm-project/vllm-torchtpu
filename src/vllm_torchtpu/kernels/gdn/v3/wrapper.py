@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from typing import Any
@@ -1318,11 +1319,13 @@ def outer_kernel(
     if zero_tail_rows:
         last_p = jnp.maximum(num_tiles - 1, 0)
         valid_rows = jnp.int32(0)
+        out_r_base = (
+            metadata_ref.p_id_to_out_r_base
+            if metadata_ref.p_id_to_out_r_base is not None
+            else metadata_ref.p_id_to_r_base
+        )
         for idx in range(cfg.seq_tile_size):
-            end_r = (
-                metadata_ref.p_id_to_r_base[last_p, idx]
-                + metadata_ref.p_id_to_r_size[last_p, idx]
-            )
+            end_r = out_r_base[last_p, idx] + metadata_ref.p_id_to_r_size[last_p, idx]
             valid_rows = jnp.maximum(valid_rows, end_r)
         valid_rows = jnp.where(num_tiles > 0, valid_rows, jnp.int32(0))
 
@@ -1356,6 +1359,283 @@ def outer_kernel(
                 jax.lax.while_loop(_cond, _body, valid_rows)
 
             _fill_zero()
+
+
+def _shift_bf16_tile_rows(
+    src_ref: jax.Ref,
+    rem: jax.Array,
+    tmp_ref: jax.Ref,
+    in_rows: int,
+    n8: int,
+) -> None:
+    """Shift a `(tile_rows + 16, cols)` bf16 VMEM tile up by `rem in [0, 15]`."""
+
+    @pl.when((rem & 8) != 0)
+    def _s8():
+        tmp_ref[...] = src_ref[8:in_rows]
+
+    @pl.when((rem & 8) == 0)
+    def _ns8():
+        tmp_ref[...] = src_ref[0:n8]
+
+    @pl.when((rem & 4) != 0)
+    def _s4():
+        tmp_ref[...] = pltpu.roll(tmp_ref[...], n8 - 4, axis=0)
+
+    @pl.when((rem & 2) != 0)
+    def _s2():
+        tmp_ref[...] = pltpu.roll(tmp_ref[...], n8 - 2, axis=0)
+
+    @pl.when((rem & 1) != 0)
+    def _s1():
+        tmp_ref[...] = pltpu.roll(tmp_ref[...], n8 - 1, axis=0)
+
+
+def _pack_per_seq_qba_2d(
+    qkv: jax.Array,
+    b_pad: jax.Array,
+    a_pad: jax.Array,
+    packed_meta: memory_ref.MetadataRef,
+    *,
+    dim: int,
+    tile_rows: int,
+    out_rows: int,
+    vmem_limit_bytes: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Pack unaligned PER_SEQ tiles into 16-row-aligned 2-D bf16 buffers.
+
+    Reads only the `num_tiles` active prefill tiles from `(qkv, b_pad, a_pad)`
+    using double-buffered HBM<->VMEM DMAs and conditional bit-exact row shifts
+    (0 rolls for `rem in {0, 8}`, 1 roll for `rem in {4, 12}`), writing them
+    at `packed_meta.p_id_to_r_base` (16-row aligned). `OutBufferedRef` still
+    writes directly to `packed_meta.p_id_to_out_r_base`, so no output unpack
+    copy is needed.
+    """
+    ar = 16
+    in_rows = tile_rows + ar
+    n8 = tile_rows + 8
+    aligned_v = b_pad.shape[1]
+    aligned_g = a_pad.shape[1]
+    use_col_slice = qkv.shape[1] > dim
+    assert packed_meta.p_id_to_out_r_base is not None
+    orig_rbase = packed_meta.p_id_to_out_r_base.data.astype(jnp.int32)
+    dst_rbase = packed_meta.p_id_to_r_base.data.astype(jnp.int32)
+    dsize = packed_meta.p_id_to_r_size.data.astype(jnp.int32)
+    ntiles_1d = packed_meta.num_tiles.astype(jnp.int32).reshape((1,))
+
+    def _kernel(
+        q_ref,
+        b_ref,
+        a_ref,
+        rb_ref,
+        dst_ref,
+        ds_ref,
+        nt_ref,
+        qo_ref,
+        bo_ref,
+        ao_ref,
+    ):
+        nt = nt_ref[0]
+        m_in = q_ref.shape[0]
+
+        @pl.when(nt > 0)
+        def _has_work():
+            @pl.with_scoped(
+                qi=pltpu.VMEM((2, in_rows, dim), jnp.bfloat16),
+                qo=pltpu.VMEM((2, tile_rows, dim), jnp.bfloat16),
+                qt=pltpu.VMEM((n8, dim), jnp.bfloat16),
+                bi=pltpu.VMEM((2, in_rows, aligned_v), jnp.bfloat16),
+                bo=pltpu.VMEM((2, tile_rows, aligned_v), jnp.bfloat16),
+                bt=pltpu.VMEM((n8, aligned_v), jnp.bfloat16),
+                ai=pltpu.VMEM((2, in_rows, aligned_g), jnp.bfloat16),
+                ao=pltpu.VMEM((2, tile_rows, aligned_g), jnp.bfloat16),
+                at=pltpu.VMEM((n8, aligned_g), jnp.bfloat16),
+                si=pltpu.SemaphoreType.DMA((2,)),
+                so=pltpu.SemaphoreType.DMA((2,)),
+            )
+            def _run(qi, qo, qt, bi, bo, bt, ai, ao, at, si, so):
+                def _dma_in_bounds(t):
+                    rb = rb_ref[t]
+                    ds = ds_ref[t]
+                    rf = (rb // ar) * ar
+                    rem = rb - rf
+                    want = ((rem + ds + ar - 1) // ar) * ar
+                    return rf, jnp.minimum(want, m_in - rf)
+
+                def _out_sz(t):
+                    ds = ds_ref[t]
+                    return ((ds + ar - 1) // ar) * ar
+
+                def _start_in(t):
+                    s = t & 1
+                    rf, sz = _dma_in_bounds(t)
+                    q_src = (
+                        q_ref.at[pl.ds(rf, sz), pl.ds(0, dim)]
+                        if use_col_slice
+                        else q_ref.at[pl.ds(rf, sz)]
+                    )
+                    pltpu.make_async_copy(
+                        q_src, qi.at[s, pl.ds(0, sz)], si.at[s]
+                    ).start()
+                    pltpu.make_async_copy(
+                        b_ref.at[pl.ds(rf, sz)], bi.at[s, pl.ds(0, sz)], si.at[s]
+                    ).start()
+                    pltpu.make_async_copy(
+                        a_ref.at[pl.ds(rf, sz)], ai.at[s, pl.ds(0, sz)], si.at[s]
+                    ).start()
+
+                def _wait_in(t):
+                    s = t & 1
+                    _, sz = _dma_in_bounds(t)
+                    pltpu.make_async_copy(
+                        qi.at[s, pl.ds(0, sz)], qi.at[s, pl.ds(0, sz)], si.at[s]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        bi.at[s, pl.ds(0, sz)], bi.at[s, pl.ds(0, sz)], si.at[s]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        ai.at[s, pl.ds(0, sz)], ai.at[s, pl.ds(0, sz)], si.at[s]
+                    ).wait()
+
+                def _wait_out(t):
+                    s = t & 1
+                    oz = _out_sz(t)
+                    pltpu.make_async_copy(
+                        qo.at[s, pl.ds(0, oz)], qo.at[s, pl.ds(0, oz)], so.at[s]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        bo.at[s, pl.ds(0, oz)], bo.at[s, pl.ds(0, oz)], so.at[s]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        ao.at[s, pl.ds(0, oz)], ao.at[s, pl.ds(0, oz)], so.at[s]
+                    ).wait()
+
+                _start_in(jnp.int32(0))
+
+                def _body(t, _):
+                    s = t & 1
+
+                    @pl.when(t + 1 < nt)
+                    def _prefetch():
+                        _start_in(t + 1)
+
+                    _wait_in(t)
+
+                    @pl.when(t >= 2)
+                    def _drain_prev():
+                        _wait_out(t - 2)
+
+                    rem = rb_ref[t] & (ar - 1)
+                    oz = _out_sz(t)
+                    dr = (dst_ref[t] // ar) * ar
+
+                    @pl.when(rem == 0)
+                    def _aligned():
+                        qo.at[s][...] = qi[s, 0:tile_rows]
+                        bo.at[s][...] = bi[s, 0:tile_rows]
+                        ao.at[s][...] = ai[s, 0:tile_rows]
+
+                    @pl.when(rem != 0)
+                    def _unaligned():
+                        _shift_bf16_tile_rows(qi.at[s], rem, qt, in_rows, n8)
+                        qo.at[s][...] = qt[0:tile_rows]
+                        _shift_bf16_tile_rows(bi.at[s], rem, bt, in_rows, n8)
+                        bo.at[s][...] = bt[0:tile_rows]
+                        _shift_bf16_tile_rows(ai.at[s], rem, at, in_rows, n8)
+                        ao.at[s][...] = at[0:tile_rows]
+
+                    pltpu.make_async_copy(
+                        qo.at[s, pl.ds(0, oz)],
+                        qo_ref.at[pl.ds(dr, oz)],
+                        so.at[s],
+                    ).start()
+                    pltpu.make_async_copy(
+                        bo.at[s, pl.ds(0, oz)],
+                        bo_ref.at[pl.ds(dr, oz)],
+                        so.at[s],
+                    ).start()
+                    pltpu.make_async_copy(
+                        ao.at[s, pl.ds(0, oz)],
+                        ao_ref.at[pl.ds(dr, oz)],
+                        so.at[s],
+                    ).start()
+                    return None
+
+                jax.lax.fori_loop(0, nt, _body, None)
+
+                @pl.when(nt >= 2)
+                def _drain_penultimate():
+                    _wait_out(nt - 2)
+
+                _wait_out(nt - 1)
+
+            _run()
+
+    hbm_s = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem_s = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((out_rows, dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((out_rows, aligned_v), jnp.bfloat16),
+            jax.ShapeDtypeStruct((out_rows, aligned_g), jnp.bfloat16),
+        ),
+        in_specs=(hbm_s, hbm_s, hbm_s, smem_s, smem_s, smem_s, smem_s),
+        out_specs=(hbm_s, hbm_s, hbm_s),
+        grid=(),
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True, vmem_limit_bytes=vmem_limit_bytes
+        ),
+        name=f"pack_per_seq_qba_2d_t{tile_rows}",
+    )(qkv, b_pad, a_pad, orig_rbase, dst_rbase, dsize, ntiles_1d)
+
+
+def _build_packed_2d_metadata(
+    meta: memory_ref.MetadataRef,
+    max_tokens: int,
+    row_align: int = 16,
+) -> tuple[memory_ref.MetadataRef, jax.Array]:
+    """Derive 16-row-aligned input offsets while preserving original output rows."""
+    r_sizes = meta.p_id_to_r_size.data.astype(jnp.int32)
+    valid = jnp.arange(max_tokens, dtype=jnp.int32) < meta.num_tiles
+    aligned_sizes = jnp.where(
+        valid, ((r_sizes + row_align - 1) // row_align) * row_align, 0
+    )
+    cum = jnp.cumulative_sum(aligned_sizes, include_initial=True)
+    packed_meta = dataclasses.replace(
+        meta,
+        p_id_to_r_base=memory_ref.SmemWrapper(cum[:-1], meta.p_id_to_r_base.shape),
+        p_id_to_out_r_base=meta.p_id_to_r_base,
+    )
+    return packed_meta, cum[-1]
+
+
+def _pf_starts_aligned(
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    seq_ids: jax.Array,
+    align: int,
+    prefill_ckpt_offsets: jax.Array | None,
+) -> jax.Array:
+    """Return whether all PER_SEQ `[d0, d_end)` starts & ckpt offsets align."""
+    d0 = distribution[0]
+    d_end = distribution[-1]
+    is_pf = jnp.logical_and(seq_ids >= d0, seq_ids < d_end)
+    ok = jnp.all(jnp.where(is_pf, (query_start_loc % align) == 0, True))
+    if prefill_ckpt_offsets is not None:
+        seq_ids_n = seq_ids[:-1]
+        is_pf_n = jnp.logical_and(seq_ids_n >= d0, seq_ids_n < d_end)
+        ok = jnp.logical_and(
+            ok,
+            jnp.all(
+                jnp.where(
+                    jnp.logical_and(is_pf_n, prefill_ckpt_offsets >= 0),
+                    (prefill_ckpt_offsets % align) == 0,
+                    True,
+                )
+            ),
+        )
+    return ok
 
 
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
@@ -2115,6 +2395,23 @@ def fused_conv1d_gdn(
         )
     )
     row_align_rt = epi_row_align if can_2d_epi else row_align_2d
+    pack_tile_rows = super_tile_size if can_2d_super else mixed_tile_size
+    pack_out_rows = padded_batch_size + 256
+    pack_vmem_limit = config.GDNConfig.get_vmem_limit_bytes(1)
+    pack_vmem_bytes = (
+        (2 * (pack_tile_rows + 16) + 2 * pack_tile_rows + (pack_tile_rows + 8))
+        * (dim + aligned_num_v_heads + (gate_dim + gate_padding_size))
+        * raw_act_dtype.itemsize
+    )
+    can_pack_2d = (
+        can_2d_per_seq
+        and raw_act_dtype == jnp.bfloat16
+        and row_align_2d == 16
+        and dim % num_lanes == 0
+        and pack_tile_rows >= 16
+        and pack_tile_rows % 16 == 0
+        and pack_vmem_bytes <= int(0.60 * pack_vmem_limit)
+    )
     batched_tile_rows = decode_tile_size * window_size
     can_2d_batched = (
         base_2d_ok
@@ -2286,30 +2583,32 @@ def fused_conv1d_gdn(
 
         if can_2d_per_seq and not batched_only:
             seq_ids = jnp.arange(num_seqs + 1)
-            starts_ok = jnp.logical_and(
-                query_start_loc[0] == 0,
-                jnp.all(
-                    (
-                        jnp.where(seq_ids < distribution[-1], query_start_loc, 0)
-                        % row_align_rt
-                    )
-                    == 0
-                ),
+            d0 = distribution[0]
+            d_end = distribution[-1]
+            has_pf = d_end > d0
+            is_pure_pf = jnp.logical_and(d0 == 0, has_pf)
+            starts_ok_rt = _pf_starts_aligned(
+                query_start_loc,
+                distribution,
+                seq_ids,
+                row_align_rt,
+                prefill_ckpt_offsets,
             )
-            if prefill_ckpt_offsets is not None:
-                starts_ok = jnp.logical_and(
-                    starts_ok,
-                    jnp.all(
-                        jnp.where(
-                            prefill_ckpt_offsets >= 0,
-                            (prefill_ckpt_offsets % row_align_rt) == 0,
-                            True,
-                        )
-                    ),
+            starts_ok_2d = (
+                starts_ok_rt
+                if row_align_rt == row_align_2d
+                else _pf_starts_aligned(
+                    query_start_loc,
+                    distribution,
+                    seq_ids,
+                    row_align_2d,
+                    prefill_ckpt_offsets,
                 )
-            use_2d_per_seq_rt = jnp.logical_and(
-                jnp.logical_and(distribution[0] == 0, distribution[-1] > 0), starts_ok
             )
+            use_2d_per_seq_rt = jnp.logical_and(
+                is_pure_pf, jnp.logical_and(query_start_loc[0] == 0, starts_ok_rt)
+            )
+            use_mixed_direct_2d_rt = jnp.logical_and(has_pf, starts_ok_2d)
 
             dr_per_seq_2d_metadata = (
                 metadata.compute_per_seq_metadata(
@@ -2332,6 +2631,122 @@ def fused_conv1d_gdn(
                 if can_2d_super
                 else dr_per_seq_metadata
             )
+            assert dr_per_seq_2d_metadata is not None
+            dr_packed_2d_metadata = None
+            dr_packed_total = None
+            if can_pack_2d:
+                dr_packed_2d_metadata, dr_packed_total = _build_packed_2d_metadata(
+                    dr_per_seq_2d_metadata, padded_batch_size, row_align_2d
+                )
+
+            def _call_dr_2d_per_seq(st_in, in_act_, q_in, b_in, a_in, meta_):
+                s_k = (
+                    st_in
+                    if is_shared
+                    else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
+                )
+                oa2, os2 = call_kernel(
+                    s_k,
+                    in_act_,
+                    config.GDNMode.PER_SEQ,
+                    q_in,
+                    b_in,
+                    a_in,
+                    use_2d_act=True,
+                    tile_size_override=super_tile_size if can_2d_super else None,
+                    sub_chunk_size=mixed_tile_size if can_2d_super else 0,
+                    precomputed_metadata=meta_,
+                )
+                if not is_shared and conv_state_shape is not None:
+                    os2 = (os2[0].reshape(conv_state_shape), os2[1])
+                return oa2, os2
+
+            def _run_pure_2d_per_seq(st_in, q_, b_, a_):
+                bp, ap = _pad_ba_2d(b_, a_)
+                return _call_dr_2d_per_seq(
+                    st_in, None, q_, bp, ap, dr_per_seq_2d_metadata
+                )
+
+            def _run_mixed_2d_per_seq(st_in, q_, b_, a_):
+                oa, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
+                bp, ap = _pad_ba_2d(b_, a_)
+                return _call_dr_2d_per_seq(
+                    os_raw, oa, q_, bp, ap, dr_per_seq_2d_metadata
+                )
+
+            def _run_packed_mixed_2d_per_seq(st_in, q_, b_, a_):
+                assert dr_packed_2d_metadata is not None
+                oa, os_raw = _run_deferred_batched(st_in, q_, b_, a_)
+                bp, ap = _pad_ba_2d(b_, a_)
+                qp, bp, ap = _pack_per_seq_qba_2d(
+                    q_,
+                    bp,
+                    ap,
+                    dr_packed_2d_metadata,
+                    dim=dim,
+                    tile_rows=pack_tile_rows,
+                    out_rows=pack_out_rows,
+                    vmem_limit_bytes=pack_vmem_limit,
+                )
+                return _call_dr_2d_per_seq(
+                    os_raw, oa, qp, bp, ap, dr_packed_2d_metadata
+                )
+
+            def _run_packed_pure_2d_per_seq(st_in, q_, b_, a_):
+                assert dr_packed_2d_metadata is not None
+                bp, ap = _pad_ba_2d(b_, a_)
+                qp, bp, ap = _pack_per_seq_qba_2d(
+                    q_,
+                    bp,
+                    ap,
+                    dr_packed_2d_metadata,
+                    dim=dim,
+                    tile_rows=pack_tile_rows,
+                    out_rows=pack_out_rows,
+                    vmem_limit_bytes=pack_vmem_limit,
+                )
+                return _call_dr_2d_per_seq(
+                    st_in, None, qp, bp, ap, dr_packed_2d_metadata
+                )
+
+            if can_pack_2d:
+                assert dr_packed_total is not None
+                pack_fits = dr_packed_total <= pack_out_rows
+                use_packed_pure_rt = jnp.logical_and(
+                    is_pure_pf, jnp.logical_and(query_start_loc[0] == 0, pack_fits)
+                )
+                use_packed_mixed_rt = jnp.logical_and(has_pf, pack_fits)
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt,
+                    1,
+                    jnp.where(
+                        use_mixed_direct_2d_rt,
+                        2,
+                        jnp.where(
+                            use_packed_pure_rt,
+                            4,
+                            jnp.where(use_packed_mixed_rt, 3, 0),
+                        ),
+                    ),
+                )
+                base_branches: tuple[Callable[..., Any], ...] = (
+                    _run_deferred_with_per_seq,
+                    _run_pure_2d_per_seq,
+                    _run_mixed_2d_per_seq,
+                    _run_packed_mixed_2d_per_seq,
+                    _run_packed_pure_2d_per_seq,
+                )
+            else:
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt,
+                    1,
+                    jnp.where(use_mixed_direct_2d_rt, 2, 0),
+                )
+                base_branches = (
+                    _run_deferred_with_per_seq,
+                    _run_pure_2d_per_seq,
+                    _run_mixed_2d_per_seq,
+                )
 
             if can_2d_epi:
                 assert out_norm_weight is not None and fallback_epilogue_fn is not None
@@ -2357,17 +2772,23 @@ def fused_conv1d_gdn(
                         os2 = (os2[0].reshape(conv_state_shape), os2[1])
                     return fp8_pair, os2
 
-                def _run_deferred_with_per_seq_epi(st_in, q_, b_, a_):
-                    oa, os_raw = _run_deferred_with_per_seq(st_in, q_, b_, a_)
-                    fp8_pair = fallback_epilogue_fn(
-                        oa.reshape(padded_batch_size, -1), q_, out_norm_weight
-                    )
-                    return fp8_pair, os_raw
+                def _wrap_epi(fn):
+                    def _wrapped(st_in, q_, b_, a_):
+                        oa, os_raw = fn(st_in, q_, b_, a_)
+                        fp8_pair = fallback_epilogue_fn(
+                            oa.reshape(padded_batch_size, -1), q_, out_norm_weight
+                        )
+                        return fp8_pair, os_raw
 
-                fp8_out, out_states = jax.lax.cond(
-                    use_2d_per_seq_rt,
-                    _run_pure_2d_per_seq_epi,
-                    _run_deferred_with_per_seq_epi,
+                    return _wrapped
+
+                epi_branches = tuple(
+                    _run_pure_2d_per_seq_epi if i == 1 else _wrap_epi(fn)
+                    for i, fn in enumerate(base_branches)
+                )
+                fp8_out, out_states = jax.lax.switch(
+                    branch_idx,
+                    epi_branches,
                     states_raw,
                     qkv_raw,
                     b_raw,
@@ -2375,33 +2796,9 @@ def fused_conv1d_gdn(
                 )
                 return out_states, (fp8_out[0][:batch_size], fp8_out[1][:batch_size])
 
-            def _run_pure_2d_per_seq(st_in, q_, b_, a_):
-                b_, a_ = _pad_ba_2d(b_, a_)
-                s_k = (
-                    st_in
-                    if is_shared
-                    else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
-                )
-                oa2, os2 = call_kernel(
-                    s_k,
-                    None,
-                    config.GDNMode.PER_SEQ,
-                    q_,
-                    b_,
-                    a_,
-                    use_2d_act=True,
-                    tile_size_override=super_tile_size if can_2d_super else None,
-                    sub_chunk_size=mixed_tile_size if can_2d_super else 0,
-                    precomputed_metadata=dr_per_seq_2d_metadata,
-                )
-                if not is_shared and conv_state_shape is not None:
-                    os2 = (os2[0].reshape(conv_state_shape), os2[1])
-                return oa2, os2
-
-            out_act, out_states = jax.lax.cond(
-                use_2d_per_seq_rt,
-                _run_pure_2d_per_seq,
-                _run_deferred_with_per_seq,
+            out_act, out_states = jax.lax.switch(
+                branch_idx,
+                base_branches,
                 states_raw,
                 qkv_raw,
                 b_raw,
@@ -2482,6 +2879,22 @@ def fused_conv1d_gdn(
                 else per_seq_metadata
             )
 
+            per_seq_packed_metadata = None
+            use_packed_2d_per_seq_rt = jnp.bool_(False)
+            if can_pack_2d:
+                per_seq_packed_metadata, per_seq_packed_total = (
+                    _build_packed_2d_metadata(
+                        per_seq_2d_metadata, padded_batch_size, row_align_2d
+                    )
+                )
+                use_packed_2d_per_seq_rt = jnp.logical_and(
+                    jnp.logical_and(distribution[0] == 0, distribution[-1] > 0),
+                    jnp.logical_and(
+                        query_start_loc[0] == 0,
+                        per_seq_packed_total <= pack_out_rows,
+                    ),
+                )
+
             def _run_2d_per_seq(st_in, q_, b_, a_):
                 b_, a_ = _pad_ba_2d(b_, a_)
                 return call_kernel(
@@ -2495,6 +2908,32 @@ def fused_conv1d_gdn(
                     tile_size_override=super_tile_size if can_2d_super else None,
                     sub_chunk_size=mixed_tile_size if can_2d_super else 0,
                     precomputed_metadata=per_seq_2d_metadata,
+                )
+
+            def _run_packed_2d_per_seq(st_in, q_, b_, a_):
+                assert per_seq_packed_metadata is not None
+                bp, ap = _pad_ba_2d(b_, a_)
+                qp, bp, ap = _pack_per_seq_qba_2d(
+                    q_,
+                    bp,
+                    ap,
+                    per_seq_packed_metadata,
+                    dim=dim,
+                    tile_rows=pack_tile_rows,
+                    out_rows=pack_out_rows,
+                    vmem_limit_bytes=pack_vmem_limit,
+                )
+                return call_kernel(
+                    st_in,
+                    None,
+                    config.GDNMode.PER_SEQ,
+                    qp,
+                    bp,
+                    ap,
+                    use_2d_act=True,
+                    tile_size_override=super_tile_size if can_2d_super else None,
+                    sub_chunk_size=mixed_tile_size if can_2d_super else 0,
+                    precomputed_metadata=per_seq_packed_metadata,
                 )
 
         batched_metadata = None
@@ -2611,6 +3050,15 @@ def fused_conv1d_gdn(
                     os,
                 )
 
+            def _run_packed_2d_per_seq_epi(st_in, q_, b_, a_):
+                oa, os = _run_packed_2d_per_seq(st_in, q_, b_, a_)
+                return (
+                    fallback_epilogue_fn(
+                        oa.reshape(padded_batch_size, -1), q_, out_norm_weight
+                    ),
+                    os,
+                )
+
             if can_2d_batched:
 
                 def _run_2d_batched_epi(st_in, q_, b_, a_):
@@ -2622,12 +3070,48 @@ def fused_conv1d_gdn(
                         os,
                     )
 
+                if can_pack_2d:
+                    branch_idx = jnp.where(
+                        use_2d_per_seq_rt,
+                        1,
+                        jnp.where(
+                            use_2d_batched_rt,
+                            2,
+                            jnp.where(use_packed_2d_per_seq_rt, 3, 0),
+                        ),
+                    )
+                    branches_nd: tuple[Callable[..., Any], ...] = (
+                        _run_3d_epi,
+                        _run_2d_per_seq_epi,
+                        _run_2d_batched_epi,
+                        _run_packed_2d_per_seq_epi,
+                    )
+                else:
+                    branch_idx = jnp.where(
+                        use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
+                    )
+                    branches_nd = (
+                        _run_3d_epi,
+                        _run_2d_per_seq_epi,
+                        _run_2d_batched_epi,
+                    )
+                out_act, out_states = jax.lax.switch(
+                    branch_idx,
+                    branches_nd,
+                    states,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
+            elif can_pack_2d:
                 branch_idx = jnp.where(
-                    use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
+                    use_2d_per_seq_rt,
+                    1,
+                    jnp.where(use_packed_2d_per_seq_rt, 2, 0),
                 )
                 out_act, out_states = jax.lax.switch(
                     branch_idx,
-                    (_run_3d_epi, _run_2d_per_seq_epi, _run_2d_batched_epi),
+                    (_run_3d_epi, _run_2d_per_seq_epi, _run_packed_2d_per_seq_epi),
                     states,
                     qkv_raw,
                     b_raw,
@@ -2644,27 +3128,60 @@ def fused_conv1d_gdn(
                     a_raw,
                 )
         elif can_2d_per_seq and can_2d_batched:
-            branch_idx = jnp.where(
-                use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
-            )
+            if can_pack_2d:
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt,
+                    1,
+                    jnp.where(
+                        use_2d_batched_rt,
+                        2,
+                        jnp.where(use_packed_2d_per_seq_rt, 3, 0),
+                    ),
+                )
+                branches_nd = (
+                    _run_3d,
+                    _run_2d_per_seq,
+                    _run_2d_batched,
+                    _run_packed_2d_per_seq,
+                )
+            else:
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt, 1, jnp.where(use_2d_batched_rt, 2, 0)
+                )
+                branches_nd = (_run_3d, _run_2d_per_seq, _run_2d_batched)
             out_act, out_states = jax.lax.switch(
                 branch_idx,
-                (_run_3d, _run_2d_per_seq, _run_2d_batched),
+                branches_nd,
                 states,
                 qkv_raw,
                 b_raw,
                 a_raw,
             )
         elif can_2d_per_seq:
-            out_act, out_states = jax.lax.cond(
-                use_2d_per_seq_rt,
-                _run_2d_per_seq,
-                _run_3d,
-                states,
-                qkv_raw,
-                b_raw,
-                a_raw,
-            )
+            if can_pack_2d:
+                branch_idx = jnp.where(
+                    use_2d_per_seq_rt,
+                    1,
+                    jnp.where(use_packed_2d_per_seq_rt, 2, 0),
+                )
+                out_act, out_states = jax.lax.switch(
+                    branch_idx,
+                    (_run_3d, _run_2d_per_seq, _run_packed_2d_per_seq),
+                    states,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
+            else:
+                out_act, out_states = jax.lax.cond(
+                    use_2d_per_seq_rt,
+                    _run_2d_per_seq,
+                    _run_3d,
+                    states,
+                    qkv_raw,
+                    b_raw,
+                    a_raw,
+                )
         else:
             out_act, out_states = jax.lax.cond(
                 use_2d_batched_rt,

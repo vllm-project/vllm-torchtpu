@@ -111,6 +111,11 @@ class MetadataRef:
     # block s_idx_to_prefill_ckpt_index[s].
     s_idx_to_prefill_ckpt_row: Any = None
     s_idx_to_prefill_ckpt_index: Any = None
+    # Optional original (unpacked) output row base per tile (PER_SEQ packed 2D
+    # path). When set, inputs read from aligned `p_id_to_r_base` while
+    # OutBufferedRef and prefill checkpoint matching use `p_id_to_out_r_base`
+    # directly with zero output unpack copy.
+    p_id_to_out_r_base: SmemWrapper | None = None
 
     @classmethod
     def create(
@@ -153,7 +158,12 @@ class MetadataRef:
         """
         assert self.s_idx_to_prefill_ckpt_row is not None
         s_idx = self.p_id_to_s_idx[p_id, idx]
-        tile_end = self.p_id_to_r_base[p_id, idx] + self.p_id_to_r_size[p_id, idx]
+        out_r_base = (
+            self.p_id_to_out_r_base
+            if self.p_id_to_out_r_base is not None
+            else self.p_id_to_r_base
+        )
+        tile_end = out_r_base[p_id, idx] + self.p_id_to_r_size[p_id, idx]
         return tile_end == self.s_idx_to_prefill_ckpt_row[s_idx]
 
     def __len__(self) -> int:
@@ -369,8 +379,13 @@ class OutBufferedRef(BaseBufferedRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
+        out_r_base = (
+            self.metadata_ref.p_id_to_out_r_base
+            if self.metadata_ref.p_id_to_out_r_base is not None
+            else self.metadata_ref.p_id_to_r_base
+        )
         for idx in range(self.cfg.seq_tile_size):
-            r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
+            r_base = out_r_base[p_id, idx]
             dma_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
             pltpu.make_async_copy(
                 vmem_ref.at[idx, pl.ds(0, dma_size)],
