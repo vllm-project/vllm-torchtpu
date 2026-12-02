@@ -195,6 +195,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_ARRIVAL_TOUCH: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1310,6 +1311,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
     ),
+    # Scheduler: on request arrival (Scheduler.add_request), rotate any
+    # already-cached unreferenced HBM prefix blocks and resident host-tier
+    # offload blocks to the MRU end without modifying ref counts or holding
+    # pins (core/arrival_touch.py). Default off. Host-only.
+    "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH", default=False),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
     "TPU_SHARDED_LOAD_SYNC_EVERY": env_int("TPU_SHARDED_LOAD_SYNC_EVERY", 512),
