@@ -664,8 +664,9 @@ class BaseMetadataComputer:
         bkv_sz_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
         new_sz = jnp.minimum(cfgs.bkv_sz - bkv_sz_cache, kv_left_frm_new)
 
-        # Writeback logic: each new k block is written back by the first q block
-        # that attends to it.
+        # Writeback logic: each new k block is written back by the q block that
+        # holds its first new token. With causal attention that is the first q
+        # block that attends to it; non-causal q blocks all attend to it.
         q_wb = jnp.maximum(0, (kv_len_start - kv_cache_len)) // cfgs.bq_sz
         do_writeback = jnp.where((new_sz > 0) & (q_idx == q_wb), 1, 0)
         schedule.do_writeback[step, target_lane] = do_writeback

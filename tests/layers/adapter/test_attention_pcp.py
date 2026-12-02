@@ -599,6 +599,8 @@ def test_pcp_streaming_rejects_non_causal_layers():
     # DFlash draft) would silently run causal attention.
     impl = PallasAttentionBackendImpl.__new__(PallasAttentionBackendImpl)
     impl.kv_layout = KVLayout.HEAD_ALONG_SUBLANE
+    impl.head_size = 128
+    impl.sliding_window = None
     impl.sinks = None
     impl.logits_soft_cap = None
     impl.use_causal_mask = False
@@ -606,6 +608,25 @@ def test_pcp_streaming_rejects_non_causal_layers():
         impl._validate_pcp_streaming_support(skip_kv_update=False)
     impl.use_causal_mask = True
     impl._validate_pcp_streaming_support(skip_kv_update=False)
+
+
+def test_initialize_kernel_rejects_non_causal_layers_under_dcp(
+    cpu_vllm_config_context,
+):
+    # The DCP kernels take no causal flag, so a non-causal layer (e.g. a DFlash
+    # draft) would silently run causal attention.
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=2
+        ),
+    )
+    impl = _impl(use_causal_mask=False)
+    with (
+        set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=vllm_config),
+        pytest.raises(NotImplementedError, match="non-causal layers"),
+    ):
+        impl.initialize_kernel(_layer())
 
 
 def test_adapter_make_streaming_kernel_has_eight_tensor_signature_and_calls_wrapper(

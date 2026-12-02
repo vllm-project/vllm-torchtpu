@@ -760,6 +760,49 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         )
 
     @parameterized.product(
+        kv_dtype=[jnp.float8_e4m3fn, jnp.float8_e5m2],
+        stage=["decode", "mixed"],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+    )
+    def test_ragged_paged_attention_non_causal_quantized_kv_cache(
+        self, kv_dtype, stage, kv_layout
+    ):
+        # Non-causal attention on an FP8 KV cache with KV scales, as a DFlash
+        # draft runs under --kv-cache-dtype fp8: the DECODE stage with 16-query
+        # draft blocks, and ragged prefill and decode in the MIXED stage.
+        if not jtu.is_device_tpu_at_least(version=5):
+            self.skipTest("Expect TPUv5+")
+        if stage == "decode":
+            q_len = 16
+            seq_lens = [(q_len, kv_len) for kv_len in (16, 17, 257, 597, 1328)]
+            stage_kwargs = dict(
+                bq_sz=q_len,
+                bq_csz=q_len,
+                distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
+                decode_query_size=q_len,
+            )
+        else:
+            seq_lens = [(192, 328), (1, 129), (7, 300), (130, 515)]
+            stage_kwargs = {}
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            jnp.bfloat16,
+            kv_dtype,
+            1000,
+            k_scale=0.5,
+            v_scale=0.5,
+            kv_layout=kv_layout,
+            use_causal_mask=False,
+            **stage_kwargs,
+        )
+
+    @parameterized.product(
         dtype=[jnp.float32, jnp.bfloat16],
         kv_layout=[
             configs.KVLayout.HEAD_ALONG_SUBLANE,

@@ -84,12 +84,20 @@ def _expected_mask(cfgs, bq_start, rows, causal):
     return out
 
 
-def _step_meta(causal):
+def _step_meta():
     return kernel.ComputeMetadata(
         causal_offset=[jnp.int32(k_id - q_base) for q_base, k_id, _ in _SEQS],
-        kv_len_in_tile=(
-            None if causal else [jnp.int32(total - k_id) for _, k_id, total in _SEQS]
-        ),
+    )
+
+
+def _stitch_meta():
+    # Each tile's valid KV count, `min(max(total - k_id, 0), BKV_SZ)`, split
+    # between cached and new tokens so the mask must use their sum.
+    counts = [min(max(total - k_id, 0), BKV_SZ) for _, k_id, total in _SEQS]
+    return kernel.StitchMetadata(
+        bkv_sz_frm_cache=[jnp.int32(c - c // 2) for c in counts],
+        bkv_sz_frm_new=[jnp.int32(c // 2) for c in counts],
+        new_kv_len_start=[jnp.int32(0) for _ in counts],
     )
 
 
@@ -101,7 +109,8 @@ def test_generate_mask(causal, bq_start):
     masks = kernel.generate_mask(
         (2, NUM_KV_HEADS, rows, BKV_SZ),
         bq_start=bq_start,
-        step_meta=_step_meta(causal),
+        step_meta=_step_meta(),
+        stitch_meta=_stitch_meta(),
         cfgs=cfgs,
     )
     for actual, expected in zip(masks, _expected_mask(cfgs, bq_start, rows, causal)):
@@ -117,7 +126,8 @@ def test_noncausal_mask_drops_stale_tile_tail():
         kernel.generate_mask(
             (2, NUM_KV_HEADS, rows, BKV_SZ),
             bq_start=0,
-            step_meta=_step_meta(causal=False),
+            step_meta=_step_meta(),
+            stitch_meta=_stitch_meta(),
             cfgs=cfgs,
         )[1]
     )

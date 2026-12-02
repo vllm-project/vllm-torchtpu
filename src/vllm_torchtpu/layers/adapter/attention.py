@@ -1495,6 +1495,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
         )
         if dcp_configured:
+            # The DCP kernels take no causal flag, so a non-causal layer (e.g. a
+            # DFlash/DSpark draft layer) would run causal attention.
+            if not self.use_causal_mask:
+                raise NotImplementedError(
+                    "Decode context parallel attention does not support "
+                    "non-causal layers such as DFlash/DSpark draft layers; "
+                    "set decode_context_parallel_size to 1."
+                )
             # These backends allocate NHD even when the global layout is HND.
             # Passing HND to LONGCTX would reinterpret the physical KV pool.
             if self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE and (

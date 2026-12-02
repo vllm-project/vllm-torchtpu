@@ -219,7 +219,11 @@ def get_scale_factors(
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class StitchMetadata:
-    """Scalars needed to merge newly arrived KV into the cached KV window."""
+    """Scalars that merge newly arrived KV into the cached KV window.
+
+    Their sum is also the tile's valid KV count, which bounds the V mask and
+    the non-causal QK mask (see `_tile_kv_len`).
+    """
 
     bkv_sz_frm_cache: list[jax.Array]
     bkv_sz_frm_new: list[jax.Array]
@@ -234,13 +238,16 @@ class ComputeMetadata:
     causal_offset: list[jax.Array]
     local_k_start: list[jax.Array] | None = None
     local_k_end: list[jax.Array] | None = None
-    # Non-causal only: the sequence's KV length minus this KV tile's start, i.e.
-    # how many of its KV tokens remain from this tile onward. It can exceed
-    # bkv_sz (the whole tile is valid); in the last tile it marks where real KV
-    # ends. The causal mask bounds keys by each query's position, which also
-    # stops at the sequence's end; this bound replaces it so non-causal queries
-    # never attend to the stale tail of a partial tile.
-    kv_len_in_tile: list[jax.Array] | None = None
+
+
+def _tile_kv_len(stitch_meta: StitchMetadata, b_idx: int) -> jax.Array:
+    """Number of valid KV tokens in this lane's KV tile.
+
+    That is `min(kv_len - k_id, bkv_sz)` clamped at 0: the whole tile, or in a
+    sequence's last tile, where its KV ends. Both the V mask and the non-causal
+    QK mask bound keys with it.
+    """
+    return stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
 
 
 def _compute_valid_kv_mask(
@@ -252,9 +259,7 @@ def _compute_valid_kv_mask(
     """Builds a boolean mask for valid token slices before PV."""
     # PV reduces over the whole tile: zero probabilities do not isolate NaNs
     # from stale VMEM or another request in a fetched new-KV page.
-    valid = token < (
-        stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-    )
+    valid = token < _tile_kv_len(stitch_meta, b_idx)
     if step_meta.local_k_start is not None:
         valid &= token >= step_meta.local_k_start[b_idx]
     if step_meta.local_k_end is not None:
@@ -323,7 +328,6 @@ def fetch_compute_metadata(
     schedule_ref: schedule.RpaSchedule,
     q_offsets_ref: jax.Ref,
     kv_cache_lens_ref: jax.Ref,
-    kv_new_lens_ref: jax.Ref,
     *,
     cfgs: configs.RpaConfigs,
 ) -> ComputeMetadata:
@@ -334,9 +338,7 @@ def fetch_compute_metadata(
         schedule_ref: Per-step sequence, query, and KV block indices.
         q_offsets_ref: Query offset per sequence.
         kv_cache_lens_ref: Cached KV length per sequence. Only read when the
-            attention scope needs `local_k_end`, or for non-causal attention.
-        kv_new_lens_ref: Newly arrived KV length per sequence. Only read for
-            non-causal attention.
+            attention scope needs `local_k_end`.
         cfgs: Kernel configs.
 
     Returns:
@@ -351,7 +353,6 @@ def fetch_compute_metadata(
     local_k_end_list = (
         [] if cfgs.serve.attention_scope == configs.AttentionScope.CACHE_ONLY else None
     )
-    kv_len_in_tile_list = None if cfgs.model.causal else []
 
     for b_idx in range(cfgs.batch_size):
         s_idx = schedule_ref.s_idx[step, b_idx]
@@ -371,17 +372,11 @@ def fetch_compute_metadata(
         if local_k_end_list is not None:
             kv_cache_len_val = jnp.where(is_valid, kv_cache_lens_ref[s_idx], 0)
             local_k_end_list.append(kv_cache_len_val - k_id)
-        if kv_len_in_tile_list is not None:
-            # Same total as `fetch_stitch_metadata`.
-            kv_cache_len_val = jnp.where(is_valid, kv_cache_lens_ref[s_idx], 0)
-            kv_new_len_val = jnp.where(is_valid, kv_new_lens_ref[s_idx], 0)
-            kv_len_in_tile_list.append(kv_cache_len_val + kv_new_len_val - k_id)
 
     return ComputeMetadata(
         causal_offset=causal_offset_list,
         local_k_start=local_k_start_list,
         local_k_end=local_k_end_list,
-        kv_len_in_tile=kv_len_in_tile_list,
     )
 
 
@@ -390,21 +385,24 @@ def generate_mask(
     *,
     bq_start: int,
     step_meta: ComputeMetadata,
+    stitch_meta: StitchMetadata,
     cfgs: configs.RpaConfigs,
 ) -> list[jax.Array]:
     """Generates the per-batch-lane QK masks.
 
     Causal attention combines the causal, sliding-window and attention-scope
-    masks. Non-causal attention bounds keys by the sequence's KV length only.
+    masks. Non-causal attention bounds keys by the tile's valid KV count only.
     """
     b, k_heads, tq, s = shape
 
     kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
     if not cfgs.model.causal:
-        # Every query sees its sequence's whole KV range. Sliding window and
-        # attention scopes are rejected for non-causal in `validate_non_causal`.
-        assert step_meta.kv_len_in_tile is not None
-        return [kv_iota < step_meta.kv_len_in_tile[b_idx] for b_idx in range(b)]
+        # Every query sees its sequence's whole KV range. The causal mask stops
+        # keys at each query's position, which also keeps them off the stale
+        # tail of a partial last tile; this bound does that instead. Sliding
+        # window and attention scopes are rejected for non-causal in
+        # `validate_non_causal`.
+        return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
 
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
@@ -469,8 +467,9 @@ def rpa_body(
     # pyrefly: ignore[bad-assignment]
     kv_in_vref = pltpu.annotate(kv_in_vref, no_hazard_no_deps=True)
 
-    # Step 1: Fetch the metadata the stitch needs. Everything the mask needs is
-    # deferred until after the fence below, so it does not gate the writeback.
+    # Step 1: Fetch the metadata the stitch needs. Everything else the masks
+    # need is deferred until after the fence below, so it does not gate the
+    # writeback.
     stitch_meta = fetch_stitch_metadata(
         step,
         schedule_ref,
@@ -523,7 +522,6 @@ def rpa_body(
         schedule_ref,
         q_offsets_ref,
         kv_cache_lens_ref,
-        kv_new_lens_ref,
         cfgs=cfgs,
     )
 
@@ -668,6 +666,7 @@ def rpa_body(
             ),
             bq_start=bq_start,
             step_meta=step_meta,
+            stitch_meta=stitch_meta,
             cfgs=cfgs,
         )
 
