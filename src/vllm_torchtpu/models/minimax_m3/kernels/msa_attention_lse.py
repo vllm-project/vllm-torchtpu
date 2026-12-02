@@ -19,6 +19,7 @@ their log-sum-exps. The kernel is `msa_attention._kernel_v2` with one more
 output; the work list, page unpacking and masking are shared with it.
 """
 
+import contextlib
 import functools
 import logging
 import math
@@ -2144,10 +2145,17 @@ def _pair_loop(
 
     def two_at_a_time(i, carry):
         w = lo + 2 * i
-        start_if(w + 2)
-        start_if(w + 3)
-        wait(w)
-        wait(w + 1)
+        with _trace_scope("k30_issue"):
+            start_if(w + 2)
+            start_if(w + 3)
+        with _trace_scope("k30_wait"):
+            wait(w)
+            wait(w + 1)
+        with _trace_scope("k30_body"):
+            _pair_body(i, w)
+        return carry
+
+    def _pair_body(i, w):
         outs = ([], [])
         ga = group(w, mode="setup", sink=outs[0])
         gb = group(w + 1, mode="setup", sink=outs[1])
@@ -2177,8 +2185,6 @@ def _pair_loop(
             gb.empty()
             store()
 
-        return carry
-
     if tiles_per_step % 2:  # no pairs in a step
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
         return
@@ -2186,7 +2192,8 @@ def _pair_loop(
 
     @pl.when(paired)
     def _pairs():
-        jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
+        with _trace_scope("k30_step"):
+            jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
 
     @pl.when(jnp.logical_not(paired))
     def _singles():
@@ -3234,6 +3241,15 @@ def decode_row_span() -> int:
     if spec.startswith("w") and spec[1:].isdigit() and int(spec[1:]) > 0:
         return int(spec[1:])
     raise ValueError(f"{DECODE_ROW_SPAN_ENV}: {spec!r} is not 0, 1 or w<N>")
+
+
+def _trace_scope(name: str):
+    """Timing probe (bench only, same bits): with TPU_MINIMAX_M3_MSA_PROBE_TRACE=1
+    (read when the kernel is traced) a named scope, which Mosaic lowers to
+    device trace_start / trace_stop events in an xprof capture."""
+    if os.environ.get("TPU_MINIMAX_M3_MSA_PROBE_TRACE", "0") == "1":
+        return jax.named_scope(name)
+    return contextlib.nullcontext()
 
 
 def _rows_queue() -> int:
