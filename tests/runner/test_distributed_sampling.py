@@ -738,12 +738,12 @@ def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
     assert distributed_sampling.resolve_head_owner(bias_ok, dp_lockstep=False) is (
         bias_ok
     )
-    # Greedy top-tokens ignores head bias until upstream forwarding lands.
+    # top_tokens forwards lm_head.bias, so the greedy path admits this head.
     assert (
         distributed_sampling.resolve_greedy_head_owner(
             bias_ok, dp_lockstep=False, config=Config.GREEDY
         )
-        is None
+        is bias_ok
     )
     # Omitting head.bias or passing a different tensor is rejected.
     assert (
