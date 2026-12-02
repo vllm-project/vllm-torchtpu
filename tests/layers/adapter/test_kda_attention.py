@@ -439,3 +439,56 @@ def test_kda_layer_conforms_to_the_spec_state_commit_protocol() -> None:
     layer.defers_spec_state_commit = True
 
     assert isinstance(layer, SpecStateCommitLayer)
+
+
+def test_kda_commit_spec_forwards_operands_and_requires_singleton_pool() -> None:
+    layer = _bare_layer(HEAD_K, HEAD_K)
+    layer.conv_weight_fused = torch.zeros(CONV, 3, HEADS, HEAD_K)
+    layer.A_log = nn.Parameter(torch.zeros(HEADS))
+    layer.dt_bias = nn.Parameter(torch.zeros(layer.local_key_size))
+    layer.defers_spec_state_commit = True
+    layer.verify_cache_qkv = torch.zeros(8, 3 * layer.local_key_size)
+    layer.verify_cache_gate = torch.zeros(8, layer.local_key_size)
+    layer.verify_cache_beta = torch.zeros(8, HEADS)
+    calls = []
+    layer.pooled_kda_commit_op = lambda *args: calls.append(args)
+
+    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+    state_indices = torch.tensor([1], dtype=torch.int32)
+    seq_lens = torch.tensor([10], dtype=torch.int32)
+    window_distribution = torch.tensor([1, 1, 1], dtype=torch.int32)
+    accepted_lens = torch.tensor([3], dtype=torch.int32)
+
+    pool = torch.empty(4, 2, 1, 1)
+    layer.kv_cache = [pool]
+    layer.commit_spec(
+        query_start_loc, state_indices, seq_lens, window_distribution, accepted_lens
+    )
+    assert len(calls) == 1
+    expected_args = (
+        pool,
+        layer.verify_cache_qkv,
+        layer.verify_cache_gate,
+        layer.verify_cache_beta,
+        layer.conv_weight_fused,
+        layer.A_log,
+        layer.dt_bias,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        window_distribution,
+        accepted_lens,
+    )
+    assert len(calls[0]) == len(expected_args)
+    assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+    for bad_cache in (None, [pool, pool]):
+        layer.kv_cache = bad_cache
+        with pytest.raises(NotImplementedError, match="unified KV pool"):
+            layer.commit_spec(
+                query_start_loc,
+                state_indices,
+                seq_lens,
+                window_distribution,
+                accepted_lens,
+            )

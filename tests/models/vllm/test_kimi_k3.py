@@ -992,7 +992,7 @@ def test_kda_defers_spec_commit_on_the_unified_pool(
     )
     built = []
 
-    def build_verify_commit(prefix, **kwargs):
+    def build_verify_commit(**kwargs):
         built.append(kwargs["num_spec_tokens"])
         return (lambda *args: None), (lambda *args: None)
 
@@ -1434,6 +1434,89 @@ def test_core_attention_pooled_forwards_speculative_verify_metadata(
     )
     assert len(calls[0]) == len(expected_args)
     assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+
+def test_core_attention_pooled_dispatches_to_verify_op_when_deferring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred spec commit routes pooled verify to `pooled_kda_verify_op`."""
+    layer = _make_bare_kda_layer()
+    layer.defers_spec_state_commit = True
+    layer.verify_cache_qkv = torch.zeros(8, 12)
+    layer.verify_cache_gate = torch.zeros(8, 4)
+    layer.verify_cache_beta = torch.zeros(8, 2)
+    monkeypatch.setattr(
+        kda_attention, "is_pcp_streaming_attention_metadata", lambda md: False
+    )
+    mixed_qkv = torch.zeros(6, 12)
+    raw_gate = torch.zeros(6, 4)
+    beta = torch.zeros(6, 2)
+    output_gate = torch.zeros(6, 4)
+    pool = torch.empty(12, 1, 1, 1)
+    expected_output = torch.ones(6, 2, 2)
+    calls = []
+
+    def pooled_kda_verify_op(*args):
+        calls.append(args)
+        return expected_output
+
+    layer.pooled_kda_verify_op = pooled_kda_verify_op
+    # Verify steps have request_distribution=[0, 0, N] (no 1-token decodes)
+    # while mamba_request_distribution=[N, N, N] counts the W-token verify
+    # windows. The verify op must receive mamba_request_distribution so GDN v3
+    # stays on the batched StateWrite.NONE path instead of PER_SEQ StateWrite.ALL.
+    req_dist = torch.tensor([0, 0, 1], dtype=torch.int32)
+    mamba_dist = torch.tensor([1, 1, 1], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        mamba_state_indices=torch.tensor([1], dtype=torch.int32),
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        request_distribution=req_dist,
+        mamba_request_distribution=mamba_dist,
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+    )
+    output = layer._core_attention_pooled(
+        mixed_qkv, raw_gate, beta, output_gate, pool, metadata
+    )
+    assert output is expected_output
+    assert len(calls) == 1
+    expected_args = (
+        mixed_qkv,
+        raw_gate,
+        beta,
+        output_gate,
+        pool,
+        layer.conv_weight_fused,
+        layer.A_log,
+        layer.dt_bias,
+        layer.o_norm.weight,
+        metadata.query_start_loc,
+        metadata.mamba_state_indices,
+        metadata.seq_lens,
+        mamba_dist,
+        layer.verify_cache_qkv,
+        layer.verify_cache_gate,
+        layer.verify_cache_beta,
+    )
+    assert len(calls[0]) == len(expected_args)
+    assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+    # When mamba_request_distribution is absent, fall back to request_distribution.
+    metadata_fallback = SimpleNamespace(
+        query_start_loc=metadata.query_start_loc,
+        mamba_state_indices=metadata.mamba_state_indices,
+        seq_lens=metadata.seq_lens,
+        request_distribution=req_dist,
+        mamba_request_distribution=None,
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+    )
+    layer._core_attention_pooled(
+        mixed_qkv, raw_gate, beta, output_gate, pool, metadata_fallback
+    )
+    assert len(calls) == 2
+    assert calls[1][12] is req_dist
 
 
 def test_core_attention_pooled_requires_state_indices(

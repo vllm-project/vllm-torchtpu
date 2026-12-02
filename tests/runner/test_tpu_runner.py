@@ -4840,6 +4840,27 @@ class TestSpecStateCommit:
         *_, accepted = self._commit(next_tokens, num_reqs=1)
         assert accepted.tolist() == [1, 0, 0, 0]
 
+    def test_multi_layer_commit_forwards_per_layer_indices_and_truncates_rows(self):
+        invalid = tpu_runner.INVALID_TOKEN_ID
+        layer_a = _FakeSpecCommitLayer("layers.0.attn", num_spec_tokens=3)
+        layer_b = _FakeSpecCommitLayer("layers.1.attn", num_spec_tokens=3)
+        runner = _spec_commit_runner((layer_a, layer_b))
+        md_a = _spec_commit_metadata(layer_a.prefix, width=2, mamba_distribution=True)
+        md_b = _spec_commit_metadata(layer_b.prefix, width=2, mamba_distribution=True)
+        md_b[layer_b.prefix].mamba_state_indices = torch.tensor(
+            [9, 10], dtype=torch.int32
+        )
+        metadata = {**md_a, **md_b}
+        next_tokens = torch.tensor(
+            [[5, 6, invalid], [5, 6, 7], [5, 6, 7]], dtype=torch.int64
+        )
+        TPUModelRunner._commit_spec_state(runner, metadata, next_tokens, num_reqs=2)
+        assert len(layer_a.calls) == 1 and len(layer_b.calls) == 1
+        assert layer_a.calls[0][1].tolist() == [1, 2]
+        assert layer_b.calls[0][1].tolist() == [9, 10]
+        assert layer_a.calls[0][4].tolist() == [2, 3]
+        assert layer_b.calls[0][4].tolist() == [2, 3]
+
     def test_chunk_without_drafts_commits_full_windows(self):
         *_, accepted = self._commit(None, num_reqs=2)
         assert accepted.tolist() == [4, 4, 0, 0]
@@ -4857,28 +4878,38 @@ class TestSpecStateCommit:
         TPUModelRunner._commit_spec_state(runner, {}, None, 2)
         runner._spec_commit_fn.assert_not_called()
 
-    def test_layers_discovered_by_protocol_and_flag(self):
+    def test_layers_discovered_by_protocol_and_flag(self, monkeypatch):
         deferring = _FakeSpecCommitLayer("b.attn", num_spec_tokens=3)
         other = _FakeSpecCommitLayer("a.attn", num_spec_tokens=3)
         not_deferring = _FakeSpecCommitLayer("c.attn", 3, defers=False)
-        runner = SimpleNamespace(
-            _spec_commit_layers_cache=None,
-            _spec_commit_fn=None,
-            vllm_config=SimpleNamespace(
-                compilation_config=SimpleNamespace(
-                    static_forward_context={
-                        "b.attn": deferring,
-                        "c.attn": not_deferring,
-                        "mla": torch.nn.Linear(2, 2),
-                        "a.attn": other,
-                    }
-                )
-            ),
+        compiled_calls = []
+        monkeypatch.setattr(
+            tpu_runner,
+            "_tpu_compile",
+            lambda fn: compiled_calls.append(fn) or fn,
         )
-        layers = TPUModelRunner._spec_commit_layers(runner)
-        assert layers == (other, deferring)
-        assert runner._spec_commit_layers_cache == layers
-        assert runner._spec_commit_fn is not None
+        for dev_type, expect_compiled in (("cpu", False), ("tpu", True)):
+            compiled_calls.clear()
+            runner = SimpleNamespace(
+                device=SimpleNamespace(type=dev_type),
+                _spec_commit_layers_cache=None,
+                _spec_commit_fn=None,
+                vllm_config=SimpleNamespace(
+                    compilation_config=SimpleNamespace(
+                        static_forward_context={
+                            "b.attn": deferring,
+                            "c.attn": not_deferring,
+                            "mla": torch.nn.Linear(2, 2),
+                            "a.attn": other,
+                        }
+                    )
+                ),
+            )
+            layers = TPUModelRunner._spec_commit_layers(runner)
+            assert layers == (other, deferring)
+            assert runner._spec_commit_layers_cache == layers
+            assert runner._spec_commit_fn is not None
+            assert bool(compiled_calls) is expect_compiled
 
     def test_offsets_reset_after_a_deferred_commit_and_return_read_offsets(self):
         expected_offsets = torch.zeros(2, dtype=torch.int32)

@@ -254,7 +254,7 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class SpecStateCommitLayer(Protocol):
-    """A recurrent-state layer whose verify forward has no side effects."""
+    """A recurrent-state layer that defers writing verify state until `commit_spec`."""
 
     prefix: str
     num_spec_tokens: int
@@ -385,7 +385,7 @@ def _check_single_chunk_spec_commit(
         raise NotImplementedError(
             "Speculative verify with deferred state commit supports "
             f"single-chunk steps only (got {num_chunks} forward chunks); "
-            "lower max_num_batched_tokens or disable chunking."
+            "lower max_num_seqs or disable multi-chunk runner execution."
         )
 
 
@@ -5430,8 +5430,9 @@ class TPUModelRunner(GPUModelRunner):
             )
             self._spec_commit_layers_cache = layers
             if layers:
-                self._spec_commit_fn = _tpu_compile(
-                    functools.partial(_spec_state_commit_impl, layers)
+                fn = functools.partial(_spec_state_commit_impl, layers)
+                self._spec_commit_fn = (
+                    _tpu_compile(fn) if self.device.type == "tpu" else fn
                 )
         return layers
 

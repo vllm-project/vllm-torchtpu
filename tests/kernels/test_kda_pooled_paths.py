@@ -147,7 +147,7 @@ class TestVerifyAndCommit:
         )
         return b, wdist, result
 
-    def test_verify_is_side_effect_free_and_caches_inputs(self, kernel):
+    def test_verify_uses_state_write_none_and_caches_inputs(self, kernel):
         b, _, (out, pool, cq, cg, cb) = self._verify(
             kernel, [8, 5, 8], pad_rows=2, num_tokens=32, cache_rows=4 * W
         )
@@ -237,12 +237,137 @@ class TestVerifyAndCommit:
         np.testing.assert_array_equal(np.asarray(call["window_lens"]), [3, 1, 8])
         np.testing.assert_array_equal(np.asarray(call["read_offsets"]), 0)
 
+    def test_verify_cache_truncates_extra_tokens_and_preserves_tail(self, kernel):
+        b_big, _, (_, _, cq_big, cg_big, cb_big) = self._verify(
+            kernel, [8, 8], pad_rows=0, num_tokens=24, cache_rows=2 * W
+        )
+        np.testing.assert_array_equal(
+            np.asarray(cq_big), np.asarray(b_big["mixed_qkv"][: 2 * W])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(cg_big), np.asarray(b_big["raw_gate"][: 2 * W])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(cb_big), np.asarray(b_big["beta"][: 2 * W])
+        )
+
+        b_small = _batch(np.random.default_rng(5), [8], pad_rows=0, num_tokens=8)
+        tail_val = jnp.asarray(7.0, jnp.bfloat16)
+        caches = (
+            jnp.full((2 * W, 3 * H * D), tail_val, jnp.bfloat16),
+            jnp.full((2 * W, H * D), tail_val, jnp.bfloat16),
+            jnp.full((2 * W, H), tail_val, jnp.bfloat16),
+        )
+        _, _, cq_s, cg_s, cb_s = kop.pooled_kda_verify(
+            b_small["mixed_qkv"],
+            b_small["raw_gate"],
+            b_small["beta"],
+            b_small["output_gate"],
+            b_small["pool"],
+            b_small["conv_weight"],
+            b_small["a_log"],
+            b_small["dt_bias"],
+            b_small["norm_weight"],
+            b_small["query_start_loc"],
+            b_small["state_indices"],
+            b_small["seq_lens"],
+            jnp.asarray([1, 1, 1], jnp.int32),
+            *caches,
+            lower_bound=LOWER_BOUND,
+            eps=EPS,
+            pool_block_tokens=b_small["pool_block_tokens"],
+            num_spec_tokens=K_SPEC,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(cq_s[:8]), np.asarray(b_small["mixed_qkv"])
+        )
+        np.testing.assert_array_equal(np.asarray(cq_s[8:]), np.asarray(caches[0][8:]))
+        np.testing.assert_array_equal(np.asarray(cg_s[8:]), np.asarray(caches[1][8:]))
+        np.testing.assert_array_equal(np.asarray(cb_s[8:]), np.asarray(caches[2][8:]))
+
+    def test_split_pool_round_trip_and_non_divisible_block_count(self, kernel):
+        b = _batch(np.random.default_rng(6), [8], pad_rows=0, num_tokens=8)
+        num_blocks, rows, pack, lanes = b["pool"].shape
+        assert rows % 2 == 0
+        split_pool = b["pool"].reshape(num_blocks * 2, rows // 2, pack, lanes)
+        caches = (
+            jnp.zeros((W, 3 * H * D), jnp.bfloat16),
+            jnp.zeros((W, H * D), jnp.bfloat16),
+            jnp.zeros((W, H), jnp.bfloat16),
+        )
+        _, new_pool, *_ = kop.pooled_kda_verify(
+            b["mixed_qkv"],
+            b["raw_gate"],
+            b["beta"],
+            b["output_gate"],
+            split_pool,
+            b["conv_weight"],
+            b["a_log"],
+            b["dt_bias"],
+            b["norm_weight"],
+            b["query_start_loc"],
+            b["state_indices"],
+            b["seq_lens"],
+            jnp.asarray([1, 1, 1], jnp.int32),
+            *caches,
+            lower_bound=LOWER_BOUND,
+            eps=EPS,
+            pool_block_tokens=b["pool_block_tokens"],
+            num_spec_tokens=K_SPEC,
+        )
+        assert new_pool.shape == split_pool.shape
+        assert kernel.calls[-1]["states"].shape == b["pool"].shape
+
+        odd_pool = jnp.zeros((num_blocks * 2 + 1, rows // 2, pack, lanes), jnp.bfloat16)
+        with pytest.raises(ValueError, match="not divisible by manager block split"):
+            kop.pooled_kda_verify(
+                b["mixed_qkv"],
+                b["raw_gate"],
+                b["beta"],
+                b["output_gate"],
+                odd_pool,
+                b["conv_weight"],
+                b["a_log"],
+                b["dt_bias"],
+                b["norm_weight"],
+                b["query_start_loc"],
+                b["state_indices"],
+                b["seq_lens"],
+                jnp.asarray([1, 1, 1], jnp.int32),
+                *caches,
+                lower_bound=LOWER_BOUND,
+                eps=EPS,
+                pool_block_tokens=b["pool_block_tokens"],
+                num_spec_tokens=K_SPEC,
+            )
+
+    def test_commit_requires_positive_spec_tokens(self, kernel):
+        b = _batch(np.random.default_rng(7), [1], pad_rows=0, num_tokens=1)
+        z = jnp.zeros((1, 1), jnp.bfloat16)
+        with pytest.raises(ValueError, match="num_spec_tokens"):
+            kop.pooled_kda_commit(
+                b["pool"],
+                z,
+                z,
+                z,
+                b["conv_weight"],
+                b["a_log"],
+                b["dt_bias"],
+                b["query_start_loc"],
+                b["state_indices"],
+                b["seq_lens"],
+                jnp.zeros((3,), jnp.int32),
+                jnp.zeros((1,), jnp.int32),
+                lower_bound=LOWER_BOUND,
+                pool_block_tokens=b["pool_block_tokens"],
+                num_spec_tokens=0,
+            )
+
 
 class TestVerifyCommitBuilder:
     def test_requires_spec_tokens(self):
         with pytest.raises(ValueError, match="num_spec_tokens"):
             kop.build_pooled_kda_verify_commit_ops(
-                "layer",
                 lower_bound=LOWER_BOUND,
                 eps=EPS,
                 vllm_config=None,
@@ -258,7 +383,6 @@ class TestVerifyCommitBuilder:
         assert not kop.supports_deferred_spec_commit(vllm_config)
         with pytest.raises(NotImplementedError, match="unified"):
             kop.build_pooled_kda_verify_commit_ops(
-                "layer",
                 lower_bound=LOWER_BOUND,
                 eps=EPS,
                 vllm_config=vllm_config,
@@ -266,18 +390,32 @@ class TestVerifyCommitBuilder:
             )
 
     @pytest.mark.parametrize(
-        ("enable_prefix_caching", "mamba_cache_mode", "kv_connector", "expected"),
+        (
+            "pp_size",
+            "raiden_mgr",
+            "raiden_k3",
+            "enable_prefix_caching",
+            "mamba_cache_mode",
+            "kv_connector",
+            "expected",
+        ),
         [
-            (False, "none", None, True),
-            (False, "none", "DecodeBenchConnector", True),
-            (True, "none", None, False),
-            (False, "align", None, False),
-            (False, "none", "TPURaidenConnector", False),
+            (1, False, False, False, "none", None, True),
+            (1, False, False, False, "none", "DecodeBenchConnector", True),
+            (1, True, False, False, "none", None, True),
+            (1, True, True, False, "none", None, False),
+            (2, False, False, False, "none", None, False),
+            (1, False, False, True, "none", None, False),
+            (1, False, False, False, "align", None, False),
+            (1, False, False, False, "none", "TPURaidenConnector", False),
         ],
     )
     def test_supports_deferred_spec_commit_admission_gates(
         self,
         monkeypatch,
+        pp_size,
+        raiden_mgr,
+        raiden_k3,
         enable_prefix_caching,
         mamba_cache_mode,
         kv_connector,
@@ -286,9 +424,11 @@ class TestVerifyCommitBuilder:
         monkeypatch.setattr(
             kop, "unified_kv_layout_enabled_for_architecture", lambda _arch: True
         )
-        monkeypatch.setattr(kop, "_pooled_conv_shard_heads", lambda _cfg: None)
+        monkeypatch.setattr(kop.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raiden_mgr)
+        monkeypatch.setattr(kop.tpu_envs, "TPU_RAIDEN_KIMIK3_ADMISSION", raiden_k3)
         vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(architecture="KimiK3ForCausalLM"),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=pp_size),
             cache_config=SimpleNamespace(
                 enable_prefix_caching=enable_prefix_caching,
                 mamba_cache_mode=mamba_cache_mode,
@@ -307,23 +447,37 @@ class TestVerifyCommitBuilder:
         recorded = []
 
         def fake_jax_op(name, fn, **kwargs):
-            op = SimpleNamespace(name=name, fn=fn, kwargs=kwargs, fakes=[])
+            def op(*args):
+                if "verify" in name:
+                    out = torch.full((args[0].size(0), H, D), 3.0, dtype=args[0].dtype)
+                    return (
+                        out,
+                        args[4] + 1,
+                        args[13] + 2,
+                        args[14] + 3,
+                        args[15] + 4,
+                    )
+                return args[0] + 5
+
+            op.name = name
+            op.fn = fn
+            op.kwargs = kwargs
+            op.fakes = []
             op.register_fake = op.fakes.append
             recorded.append(op)
             return op
 
+        monkeypatch.setattr(kop, "_POOLED_KDA_VERIFY_COMMIT_OPS", {})
         monkeypatch.setattr(kop.pallas, "jax_op", fake_jax_op)
         monkeypatch.setattr(kop, "supports_deferred_spec_commit", lambda _cfg: True)
         vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=340))
-        kop.build_pooled_kda_verify_commit_ops(
-            "layers.0.attn",
+        verify_impl, commit_impl = kop.build_pooled_kda_verify_commit_ops(
             lower_bound=LOWER_BOUND,
             eps=EPS,
             vllm_config=vllm_config,
             num_spec_tokens=K_SPEC,
         )
         kop.build_pooled_kda_verify_commit_ops(
-            "layers.1.attn",
             lower_bound=LOWER_BOUND,
             eps=EPS,
             vllm_config=vllm_config,
@@ -336,12 +490,17 @@ class TestVerifyCommitBuilder:
         assert verify_op.kwargs["donate_argnums"] == (4, 13, 14, 15)
         assert commit_op.kwargs["donate_argnums"] == (0,)
         (fake_verify,) = verify_op.fakes
+        (fake_commit,) = commit_op.fakes
+        pool = torch.zeros((2, 4), dtype=torch.bfloat16)
+        cq = torch.zeros((8, 3 * H * D), dtype=torch.bfloat16)
+        cg = torch.zeros((8, H * D), dtype=torch.bfloat16)
+        cb = torch.zeros((8, H), dtype=torch.bfloat16)
         out, *_ = fake_verify(
             torch.empty((8, 3 * H * D), dtype=torch.bfloat16),
             None,
             None,
             None,
-            torch.empty((2, 4), dtype=torch.bfloat16),
+            pool,
             None,
             torch.empty((H,)),
             None,
@@ -350,18 +509,56 @@ class TestVerifyCommitBuilder:
             None,
             None,
             None,
-            torch.empty((8, 3 * H * D), dtype=torch.bfloat16),
-            torch.empty((8, H * D), dtype=torch.bfloat16),
-            torch.empty((8, H), dtype=torch.bfloat16),
+            cq,
+            cg,
+            cb,
         )
         assert out.shape == (8, H, D)
+        assert fake_commit(pool).shape == pool.shape
+
+        v_out = verify_impl(
+            torch.zeros((8, 3 * H * D), dtype=torch.bfloat16),
+            None,
+            None,
+            None,
+            pool,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            cq,
+            cg,
+            cb,
+        )
+        assert torch.all(v_out == 3.0)
+        assert torch.all(pool == 1.0)
+        assert torch.all(cq == 2.0)
+        assert torch.all(cg == 3.0)
+        assert torch.all(cb == 4.0)
+        commit_impl(pool, cq, cg, cb, None, None, None, None, None, None, None, None)
+        assert torch.all(pool == 6.0)
+
+        # Distinct configs must register distinct custom-op names (no collision).
+        other_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=340))
+        kop.build_pooled_kda_verify_commit_ops(
+            lower_bound=None,
+            eps=EPS,
+            vllm_config=other_config,
+            num_spec_tokens=K_SPEC,
+        )
+        assert len(recorded) == 4
+        assert recorded[2].name != verify_op.name
+        assert recorded[3].name != commit_op.name
 
     def test_rejects_beta_scale_and_unequal_head_widths(self, monkeypatch):
         monkeypatch.setattr(kop, "supports_deferred_spec_commit", lambda _cfg: True)
         vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=340))
         with pytest.raises(NotImplementedError, match="beta_scale"):
             kop.build_pooled_kda_verify_commit_ops(
-                "layers.0.attn",
                 lower_bound=LOWER_BOUND,
                 eps=EPS,
                 vllm_config=vllm_config,

@@ -334,8 +334,8 @@ class KdaAttention(nn.Module, MambaBase):
         # block-size derivation for the pool runs after model construction
         # (hybrid layers are built before the adjusted value exists), so the
         # op reads cache_config.block_size per call, not here.
-        # Under speculative decoding the unified-pool KDA runs a
-        # side-effect-free W = 1 + K verify that caches its kernel inputs, and
+        # Under speculative decoding the unified-pool KDA runs a W = 1 + K
+        # verify pass (`StateWrite.NONE`) that caches its kernel inputs, and
         # the runner commits each request's accepted prefix after rejection
         # sampling (`commit_spec`): one state write per request instead of
         # W. The caches hold the leading `max_num_seqs * W` token rows, which
@@ -354,7 +354,6 @@ class KdaAttention(nn.Module, MambaBase):
         if self.defers_spec_state_commit:
             self.pooled_kda_verify_op, self.pooled_kda_commit_op = (
                 build_pooled_kda_verify_commit_ops(
-                    prefix,
                     lower_bound=gate_lower_bound,
                     eps=norm_eps,
                     vllm_config=vllm_config,
@@ -573,16 +572,18 @@ class KdaAttention(nn.Module, MambaBase):
         )
         slot_read_offsets = cast(torch.Tensor | None, metadata.mamba_slot_read_offsets)
         ckpt_indices = cast(torch.Tensor | None, metadata.mamba_ckpt_indices)
-        conv_weight = self.conv_weight_fused
         if self.defers_spec_state_commit:
             assert self.pooled_kda_verify_op is not None
+            assert self.verify_cache_qkv is not None
+            assert self.verify_cache_gate is not None
+            assert self.verify_cache_beta is not None
             return self.pooled_kda_verify_op(
                 mixed_qkv,
                 raw_gate,
                 beta,
                 output_gate,
                 pool,
-                conv_weight,
+                self.conv_weight_fused,
                 self.A_log,
                 self.dt_bias,
                 self.o_norm.weight,
@@ -607,7 +608,7 @@ class KdaAttention(nn.Module, MambaBase):
             beta,
             output_gate,
             pool,
-            conv_weight,
+            self.conv_weight_fused,
             self.A_log,
             self.dt_bias,
             self.o_norm.weight,
