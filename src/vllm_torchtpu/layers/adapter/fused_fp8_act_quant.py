@@ -63,6 +63,7 @@ from vllm.model_executor.layers.linear import (
 )
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     ATTN_OUT_FENCE_OP_ATTR,
     KEEP_VLLM_LAYOUT_ATTR,
@@ -278,6 +279,91 @@ def _add_rmsnorm_bf16_and_fp8_quant_jax(
         ],
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(x, residual, weight)
+
+
+def _add_rmsnorm_ba_and_fp8_quant_jax(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    w_ba: jax.Array,
+    eps: float,
+    is_gemma: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fuse residual add + RMSNorm + FP8 quant + small BF16 in_proj_ba in VMEM."""
+    num_rows, hidden = x.shape
+    out_dim = w_ba.shape[1]
+    if out_dim <= 0 or out_dim > _COL_ALIGN or w_ba.shape[0] != hidden:
+        raise ValueError(
+            f"Unsupported w_ba shape {w_ba.shape} for x shape {x.shape} in "
+            "fused_add_rmsnorm_ba_and_fp8_quant."
+        )
+    # Dropping y_bf16 saves 4B/elem double-buffered (18B -> 14B/elem = 17.5 MiB
+    # at bm=256, H=5120); w_ba_pad [H, 128] bf16 adds 1.25 MiB (1x invariant).
+    bm = _pick_bm(num_rows, hidden, 14)
+    if bm == 0:
+        raise ValueError(
+            f"Unsupported shape {x.shape} for fused_add_rmsnorm_ba_and_fp8_quant."
+        )
+    w_ba_pad = (
+        jnp.pad(w_ba, ((0, 0), (0, _COL_ALIGN - out_dim)))
+        if out_dim < _COL_ALIGN
+        else w_ba
+    )
+    inv_hidden = 1.0 / float(hidden)
+    scale_1d = _use_1d_scale(bm)
+
+    def _kernel(x_ref, r_ref, w_ref, wba_ref, ro_ref, xq_ref, sc_ref, ba_ref):
+        res_new = (
+            x_ref[...].astype(jnp.float32) + r_ref[...].astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        ro_ref[...] = res_new
+        rf = res_new.astype(jnp.float32)
+        mean_sq = jnp.sum(rf * rf, axis=-1, keepdims=True) * inv_hidden
+        inv_rms = jax.lax.rsqrt(mean_sq + eps)
+        wf = w_ref[...].astype(jnp.float32)
+        if is_gemma:
+            wf = wf + 1.0
+        y_bf = (rf * inv_rms * wf[None, :]).astype(jnp.bfloat16)
+        ba_ref[...] = jax.lax.dot_general(
+            y_bf,
+            wba_ref[...],
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+        y = y_bf.astype(jnp.float32)
+        amax = jnp.max(jnp.abs(y), axis=-1, keepdims=True)
+        sc = amax * _INV_FP8_E4M3_MAX
+        sc = jnp.where(sc == 0.0, 1.0, sc)
+        xq_ref[...] = jnp.clip(y * (1.0 / sc), -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(
+            jnp.float8_e4m3fn
+        )
+        sc_ref[...] = sc[:, 0] if scale_1d else sc
+
+    res_out, xq, sc, ba_pad = pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_rows, hidden), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct(_scale_shape(num_rows, bm), jnp.float32),
+            jax.ShapeDtypeStruct((num_rows, _COL_ALIGN), jnp.bfloat16),
+        ),
+        grid=(num_rows // bm,),
+        in_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((hidden,), lambda i: (0,)),
+            pl.BlockSpec((hidden, _COL_ALIGN), lambda i: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            pl.BlockSpec((bm, hidden), lambda i: (i, 0)),
+            _scale_spec(bm),
+            pl.BlockSpec((bm, _COL_ALIGN), lambda i: (i, 0)),
+        ],
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(x, residual, weight, w_ba_pad)
+    ba = ba_pad[:, :out_dim] if out_dim < _COL_ALIGN else ba_pad
+    return res_out, xq, sc, ba
 
 
 def _rmsnorm_gated_fp8_quant_jax(
@@ -615,6 +701,7 @@ _op_lock = Lock()
 _silu_mul_op: Callable[..., Any] | None = None
 _add_rmsnorm_op: Callable[..., Any] | None = None
 _add_rmsnorm_bf16_op: Callable[..., Any] | None = None
+_add_rmsnorm_ba_op: Callable[..., Any] | None = None
 _rmsnorm_gated_op: Callable[..., Any] | None = None
 _rmsnorm_gated_3d_op: Callable[..., Any] | None = None
 _sigmoid_gate_op: Callable[..., Any] | None = None
@@ -714,6 +801,42 @@ def _get_add_rmsnorm_bf16_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _add_rmsnorm_bf16_op = op
+        return op
+
+
+def _get_add_rmsnorm_ba_op() -> Callable[..., Any]:
+    global _add_rmsnorm_ba_op
+    if _add_rmsnorm_ba_op is not None:
+        return _add_rmsnorm_ba_op
+    with _op_lock:
+        if _add_rmsnorm_ba_op is not None:
+            return _add_rmsnorm_ba_op
+        op = pallas.jax_op(
+            "pallas::fused_add_rmsnorm_ba_and_fp8_quant",
+            _add_rmsnorm_ba_and_fp8_quant_jax,
+        )
+
+        def _fake(
+            x: torch.Tensor,
+            residual: torch.Tensor,
+            weight: torch.Tensor,
+            w_ba: torch.Tensor,
+            eps: float,
+            is_gemma: bool,
+        ):
+            del residual, weight, eps, is_gemma
+            m, h = x.shape
+            out_dim = w_ba.shape[1]
+            bm = _pick_bm(m, h, 14)
+            return (
+                torch.empty((m, h), dtype=torch.bfloat16, device=x.device),
+                torch.empty((m, h), dtype=torch.float8_e4m3fn, device=x.device),
+                torch.empty(_scale_shape(m, bm), dtype=torch.float32, device=x.device),
+                torch.empty((m, out_dim), dtype=torch.bfloat16, device=x.device),
+            )
+
+        op.register_fake(_fake)
+        _add_rmsnorm_ba_op = op
         return op
 
 
@@ -984,7 +1107,7 @@ def _wrap_mlp_silu(mlp: torch.nn.Module, min_rows: int) -> bool:
 
 def _wrap_prequant_col_linear(
     linear: torch.nn.Module,
-    slot: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None],
+    slot: list[tuple[torch.Tensor, ...] | None],
 ) -> None:
     orig_forward = linear.forward
     lin = cast(Any, linear)
@@ -994,9 +1117,62 @@ def _wrap_prequant_col_linear(
     def _forward(x: torch.Tensor) -> tuple[torch.Tensor, None]:
         cached = slot[0]
         if cached is not None and x is cached[0]:
-            weight = lin.weight.transpose(0, 1) if keep_layout else lin.weight
-            out = fp8_dot_op(cached[1], cached[2], weight, lin.weight_scale)
+            if len(cached) == 5:
+                weight, weight_scale = cached[3], cached[4]
+            else:
+                weight = lin.weight.transpose(0, 1) if keep_layout else lin.weight
+                weight_scale = lin.weight_scale
+            out = fp8_dot_op(cached[1], cached[2], weight, weight_scale)
             return out, None
+        return orig_forward(x)
+
+    lin.forward = _forward
+
+
+def _is_eligible_bf16_ba_linear(layer: object, in_width: int) -> tuple[bool, bool]:
+    """Return (eligible, weight_is_flipped) for a small unquantized BF16 in_proj_ba."""
+    if not isinstance(layer, (ColumnParallelLinear, MergedColumnParallelLinear)):
+        return False, False
+    qm = getattr(layer, "quant_method", None)
+    if type(qm).__name__ not in (
+        "VllmUnquantizedLinearMethod",
+        "UnquantizedLinearMethod",
+    ):
+        return False, False
+    if getattr(layer, "bias", None) is not None:
+        return False, False
+    if getattr(layer, "skip_bias_add", False) or getattr(layer, "gather_output", False):
+        return False, False
+    if getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None) is not None:
+        return False, False
+    # Keep pinned [in_width, 128] bf16 weight <= 2 MiB inside the 24 MiB VMEM budget.
+    if in_width * _COL_ALIGN * 2 > 2 * 1024 * 1024:
+        return False, False
+    w: Any = getattr(layer, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
+        return False, False
+    flipped = bool(getattr(layer, WEIGHT_FLIPPED_ATTR, False)) and not bool(
+        getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+    )
+    in_dim, out_dim = (w.shape[0], w.shape[1]) if flipped else (w.shape[1], w.shape[0])
+    if in_dim != in_width or out_dim <= 0 or out_dim > _COL_ALIGN:
+        return False, False
+    if getattr(layer, "output_size_per_partition", out_dim) != out_dim:
+        return False, False
+    return True, flipped
+
+
+def _wrap_precomputed_col_linear(
+    linear: torch.nn.Module,
+    slot: list[tuple[torch.Tensor, torch.Tensor] | None],
+) -> None:
+    orig_forward = linear.forward
+    lin = cast(Any, linear)
+
+    def _forward(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+        cached = slot[0]
+        if cached is not None and x is cached[0]:
+            return cached[1], None
         return orig_forward(x)
 
     lin.forward = _forward
@@ -1036,10 +1212,16 @@ def _wrap_decoder_layer(
     in_norm_m = cast(Any, getattr(layer, "input_layernorm", None))
     ok_in, in_is_gemma = _is_eligible_norm(in_norm_m)
     in_eps = float(in_norm_m.variance_epsilon) if ok_in else 0.0
-    in_slot: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None]
+    in_slot: list[tuple[torch.Tensor, ...] | None] = [None]
+    ba_slot: list[tuple[torch.Tensor, torch.Tensor] | None] = [None]
     in_mode = "none"
     add_rmsnorm_op = _get_add_rmsnorm_op()
     add_rmsnorm_bf16_op: Callable[..., Any] | None = None
+    add_rmsnorm_ba_op: Callable[..., Any] | None = None
+    qkvz_linear_m: Any = None
+    qkvz_keep_layout = False
+    ba_linear_m: Any = None
+    ba_weight_flipped = False
     silu_mul_op = _get_silu_mul_op()
     fp8_dot_op = _get_fp8_dot_op()
     if fuse_input_norm and ok_in:
@@ -1070,6 +1252,20 @@ def _wrap_decoder_layer(
             ):
                 _wrap_prequant_col_linear(cast(torch.nn.Module, qkvz), in_slot)
                 add_rmsnorm_bf16_op = _get_add_rmsnorm_bf16_op()
+                in_proj_ba = getattr(attn, "in_proj_ba", None)
+                ok_ba, ba_weight_flipped = _is_eligible_bf16_ba_linear(
+                    in_proj_ba, in_width
+                )
+                if ok_ba and in_proj_ba is not None:
+                    _wrap_precomputed_col_linear(
+                        cast(torch.nn.Module, in_proj_ba), ba_slot
+                    )
+                    add_rmsnorm_ba_op = _get_add_rmsnorm_ba_op()
+                    qkvz_linear_m = cast(Any, qkvz)
+                    qkvz_keep_layout = bool(
+                        getattr(qkvz_linear_m, KEEP_VLLM_LAYOUT_ATTR, False)
+                    )
+                    ba_linear_m = cast(Any, in_proj_ba)
                 in_mode = "gdn"
             elif (
                 attn is not None
@@ -1106,6 +1302,46 @@ def _wrap_decoder_layer(
             in_slot[0] = (residual, xq, xs)
             hidden_states = residual
             used_in_slot = True
+        elif (
+            can_fuse
+            and in_mode == "gdn"
+            and add_rmsnorm_ba_op is not None
+            and not (
+                callable(
+                    getattr(layer_m.linear_attn, "_has_active_pooled_pcp_state", None)
+                )
+                and layer_m.linear_attn._has_active_pooled_pcp_state(
+                    getattr(layer_m.linear_attn, "kv_cache", None)
+                )
+            )
+        ):
+            # Preserve FX placeholder lift order (in_norm, qkvz.weight,
+            # qkvz.weight_scale, ba.weight) to match the unfused trace checked
+            # by shape_variants._signature across token-bucket retraces.
+            in_w = in_norm_m.weight.view(-1)
+            w_qkvz = (
+                qkvz_linear_m.weight.transpose(0, 1)
+                if qkvz_keep_layout
+                else qkvz_linear_m.weight.view(qkvz_linear_m.weight.shape)
+            )
+            ws_qkvz = qkvz_linear_m.weight_scale.view(-1)
+            w_ba = (
+                ba_linear_m.weight
+                if ba_weight_flipped
+                else ba_linear_m.weight.transpose(0, 1)
+            )
+            residual, xq, xs, ba_out = add_rmsnorm_ba_op(
+                hidden_states,
+                residual,
+                in_w,
+                w_ba,
+                in_eps,
+                in_is_gemma,
+            )
+            in_slot[0] = (residual, xq, xs, w_qkvz, ws_qkvz)
+            ba_slot[0] = (residual, ba_out)
+            hidden_states = residual
+            used_in_slot = True
         elif can_fuse and in_mode == "gdn" and add_rmsnorm_bf16_op is not None:
             residual, hidden_states, xq, xs = add_rmsnorm_bf16_op(
                 hidden_states, residual, in_norm_m.weight, in_eps, in_is_gemma
@@ -1127,6 +1363,7 @@ def _wrap_decoder_layer(
         finally:
             if used_in_slot:
                 in_slot[0] = None
+                ba_slot[0] = None
 
         if _can_run_fused_rows(hidden_states, min_rows):
             residual, yq, ys = add_rmsnorm_op(
@@ -1145,6 +1382,7 @@ def _wrap_decoder_layer(
 
     layer_m.forward = _fused_layer_forward
     layer_m._tpu_fused_fp8_wrapped = True
+    layer_m._tpu_fused_gdn_ba_wrapped = add_rmsnorm_ba_op is not None
     return True, in_mode
 
 
@@ -1447,6 +1685,7 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     patched_layers = 0
     gqa_in_patched = 0
     gdn_in_patched = 0
+    gdn_ba_patched = 0
     patched_mlps: set[int] = set()
     if mode in ("mlp", "all", "full"):
         fuse_input = mode in ("all", "full")
@@ -1460,6 +1699,8 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
                     gqa_in_patched += 1
                 elif in_mode == "gdn":
                     gdn_in_patched += 1
+                    if getattr(module, "_tpu_fused_gdn_ba_wrapped", False):
+                        gdn_ba_patched += 1
                 patched_mlps.add(id(module.mlp))
 
     patched_silu_only = 0
@@ -1488,13 +1729,14 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     if total > 0:
         logger.info(
             "TPU_FUSED_FP8_MLP=%s: patched %d decoder layer(s) "
-            "(gqa_in=%d, gdn_in=%d), %d standalone MLP(s), and "
+            "(gqa_in=%d, gdn_in=%d, gdn_ba=%d), %d standalone MLP(s), and "
             "output proj (gdn_out=%d, gdn_qkvz_3d=%d, gqa_out=%d) "
             "(active for 2-D bf16 batches M >= %d, M %% %d == 0).",
             mode,
             patched_layers,
             gqa_in_patched,
             gdn_in_patched,
+            gdn_ba_patched,
             patched_silu_only,
             gdn_out_patched,
             gdn_qkvz_3d_patched,
