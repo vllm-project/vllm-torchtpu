@@ -27,7 +27,16 @@ from torch_tpu._internal import pallas
 
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode import hc_decode_mix
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_cmp import (
+    hc_decode_mix_auto,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_norm import _normalize
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_cmp import (
+    hc_prefill_mix_cmp,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_fused import (
+    hc_prefill_mix,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_resources import HcHardware
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_up import _up_epilogue
 
@@ -54,12 +63,16 @@ def _hardware_tag(hardware: HcHardware | None) -> str:
 
 @functools.cache
 def build_gated_residual_op(
-    branches: int, hidden: int, token_tile: int, hardware: HcHardware | None = None
+    branches: int,
+    hidden: int,
+    token_tile: int,
+    hardware: HcHardware | None = None,
+    partial: bool = False,
 ):
     op = pallas.jax_op(
         f"qwen4_exp::gated_residual_b{branches}_h{hidden}_m{token_tile}"
-        f"_l{_hardware_tag(hardware)}_v2",
-        gated_residual_fn(branches, hidden, token_tile, hardware),
+        f"_l{_hardware_tag(hardware)}{'_p' if partial else ''}_v2",
+        gated_residual_fn(branches, hidden, token_tile, hardware, partial=partial),
     )
 
     @op.register_fake
@@ -93,6 +106,7 @@ def build_full_mix_op(
     up_t: bool = False,
     inject: bool = False,
     up_transposed: bool = False,
+    partial: bool = False,
 ):
     """``up_t``: the kernel reads the up projection as its [low rank, width]
     transpose, taken inside the op unless ``up_transposed`` is already set;
@@ -110,6 +124,7 @@ def build_full_mix_op(
         up_t=kernel_up_t,
         hardware=hardware,
         norm_impl=norm_impl,
+        partial=partial,
     )
     _up = _up_operand(up_t and not up_transposed)
     # torch.library.infer_schema takes explicit tensor parameters only.
@@ -135,6 +150,7 @@ def build_full_mix_op(
         f"qwen4_exp::hc_full_c{branches}_h{hidden}_m{token_tile}_e{eps_tag}"
         f"_l{_hardware_tag(hardware)}_ut{int(up_transposed)}"
         f"{'_upt' if up_t else ''}{'_inj' if inject else ''}"
+        f"{'_p' if partial else ''}"
         f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}_v2",
         core,
     )
@@ -161,6 +177,7 @@ def build_combine_full_mix_op(
     up_t: bool = False,
     inject: bool = False,
     up_transposed: bool = False,
+    partial: bool = False,
 ):
     """``(mixed, norm, combined)``: the gated residual merge, then the full mix
     (``inject``: the gate projection in place of ``norm``, as ``build_full_mix_op``)."""
@@ -176,6 +193,7 @@ def build_combine_full_mix_op(
         up_t=kernel_up_t,
         hardware=hardware,
         norm_impl=norm_impl,
+        partial=partial,
     )
     _up = _up_operand(up_t and not up_transposed)
     if inject:
@@ -211,6 +229,7 @@ def build_combine_full_mix_op(
         f"qwen4_exp::hc_combine_full_c{branches}_h{hidden}_m{token_tile}_e{eps_tag}"
         f"_l{_hardware_tag(hardware)}_ut{int(up_transposed)}"
         f"{'_upt' if up_t else ''}{'_inj' if inject else ''}"
+        f"{'_p' if partial else ''}"
         f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}_v2",
         core,
     )
@@ -293,6 +312,8 @@ def build_decode_mix_op(
     eps: float,
     inject: bool,
     up_transposed: bool = False,
+    max_tile: int = 0,
+    cmp: bool = False,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
 
@@ -300,9 +321,24 @@ def build_decode_mix_op(
     from the same normalized input), else ``mixed`` only.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
-    static = dict(
-        branches=branches, hidden=hidden, eps=eps, up_transposed=up_transposed
-    )
+    if cmp:
+        static: dict = dict(
+            branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
+        )
+        _up = _up_operand(up_transposed)
+        mix = hc_decode_mix_auto
+    else:
+        static = dict(
+            branches=branches,
+            hidden=hidden,
+            eps=eps,
+            max_tile=max_tile,
+            up_transposed=up_transposed,
+        )
+        _up = _up_operand(False)
+        mix = hc_decode_mix
+    tile_tag = f"_r{max_tile}" if max_tile else ""
+    cmp_tag = "_cmp" if cmp else ""
     if inject:
 
         def core(
@@ -312,18 +348,18 @@ def build_decode_mix_op(
             up: jax.Array,
             inject_weight: jax.Array,
         ) -> tuple[jax.Array, jax.Array]:
-            return hc_decode_mix(x, weight, down, up, inject_weight, **static)
+            return mix(x, weight, down, _up(up), inject_weight, **static)
 
     else:
 
         def core(
             x: jax.Array, weight: jax.Array, down: jax.Array, up: jax.Array
         ) -> jax.Array:
-            return hc_decode_mix(x, weight, down, up, **static)[0]
+            return mix(x, weight, down, _up(up), **static)[0]
 
     op = pallas.jax_op(
         f"qwen4_exp::hc_decode_c{branches}_h{hidden}_e{eps_tag}"
-        f"{'_inj' if inject else ''}_ut{int(up_transposed)}_v1",
+        f"{'_inj' if inject else ''}_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1",
         core,
     )
 
@@ -348,14 +384,193 @@ def build_decode_mix_op(
 
 @functools.cache
 def build_decode_combine_mix_op(
-    branches: int, hidden: int, eps: float, up_transposed: bool = False
+    branches: int,
+    hidden: int,
+    eps: float,
+    up_transposed: bool = False,
+    inject: bool = True,
+    max_tile: int = 0,
+    cmp: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
 
-    Returns ``(mixed, injection, combined)``; ``combined`` is the hyper input
-    this HC mixed (the next combine's residual).
+    Returns ``(mixed, injection, combined)`` when ``inject`` is True, else
+    ``(mixed, combined)``; ``combined`` is the hyper input this HC mixed.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
+    if cmp:
+        static: dict = dict(
+            branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
+        )
+        _up = _up_operand(up_transposed)
+        mix = hc_decode_mix_auto
+    else:
+        static = dict(
+            branches=branches,
+            hidden=hidden,
+            eps=eps,
+            max_tile=max_tile,
+            up_transposed=up_transposed,
+        )
+        _up = _up_operand(False)
+        mix = hc_decode_mix
+    tile_tag = f"_r{max_tile}" if max_tile else ""
+    cmp_tag = "_cmp" if cmp else ""
+    if inject:
+
+        def core(
+            residual: jax.Array,
+            block: jax.Array,
+            prev_injection: jax.Array,
+            weight: jax.Array,
+            down: jax.Array,
+            up: jax.Array,
+            inject_weight: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return mix(
+                residual,
+                weight,
+                down,
+                _up(up),
+                inject_weight,
+                block=block,
+                prev_injection=prev_injection,
+                **static,
+            )
+
+        op_name = (
+            f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
+            f"_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1"
+        )
+    else:
+
+        def core(
+            residual: jax.Array,
+            block: jax.Array,
+            prev_injection: jax.Array,
+            weight: jax.Array,
+            down: jax.Array,
+            up: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            mixed, _, combined = mix(
+                residual,
+                weight,
+                down,
+                _up(up),
+                block=block,
+                prev_injection=prev_injection,
+                **static,
+            )
+            return mixed, combined
+
+        op_name = (
+            f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
+            f"_noinj_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1"
+        )
+
+    op = pallas.jax_op(op_name, core)
+
+    def mixed_like(residual):
+        return residual.new_empty((residual.shape[0], hidden), dtype=torch.bfloat16)
+
+    def combined_like(residual):
+        return residual.new_empty(residual.shape, dtype=torch.bfloat16)
+
+    if inject:
+
+        @op.register_fake
+        def fake(residual, block, prev_injection, weight, down, up, inject_weight):
+            gate = residual.new_empty(
+                (residual.shape[0], branches), dtype=torch.float32
+            )
+            return mixed_like(residual), gate, combined_like(residual)
+
+    else:
+
+        @op.register_fake
+        def fake(residual, block, prev_injection, weight, down, up):
+            return mixed_like(residual), combined_like(residual)
+
+    return op
+
+
+@functools.cache
+def build_prefill_inj_mix_op(
+    branches: int,
+    hidden: int,
+    eps: float,
+    token_tile: int,
+    partial: bool = False,
+    norm_impl: str = "vpu",
+    cmp: bool = False,
+    up_transposed: bool = False,
+):
+    """TPU_QWEN4_HC_PREFILL_FUSED_MIX: prefill HC mix returning ``(mixed,
+    injection)``; ``norm`` stays on chip. Callers gate it to whole tiles.
+    ``cmp`` (TPU_QWEN4_HC_PREFILL_COMPARE): hc_prefill_cmp's kernel, which
+    ignores ``norm_impl``."""
+    eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
+    mix = hc_prefill_mix_cmp if cmp else hc_prefill_mix
+    _up = _up_operand(up_transposed)
+
+    def core(
+        x: jax.Array,
+        weight: jax.Array,
+        down: jax.Array,
+        up: jax.Array,
+        inject_weight: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return mix(
+            x,
+            weight,
+            down,
+            _up(up),
+            inject_weight,
+            branches=branches,
+            hidden=hidden,
+            eps=eps,
+            token_tile=token_tile,
+            partial=partial,
+            norm_impl=norm_impl,
+        )
+
+    op = pallas.jax_op(
+        f"qwen4_exp::hc_prefill_inj_c{branches}_h{hidden}_m{token_tile}_e{eps_tag}"
+        f"_ut{int(up_transposed)}{'_p' if partial else ''}"
+        f"{'_cmp' if cmp else '' if norm_impl == 'vpu' else '_n' + norm_impl}_v1",
+        core,
+    )
+
+    @op.register_fake
+    def fake(x, weight, down, up, inject_weight):
+        return (
+            x.new_empty((x.shape[0], hidden), dtype=torch.bfloat16),
+            x.new_empty((x.shape[0], branches), dtype=torch.float32),
+        )
+
+    return op
+
+
+@functools.cache
+def build_prefill_combine_mix_op(
+    branches: int,
+    hidden: int,
+    eps: float,
+    token_tile: int,
+    partial: bool = False,
+    norm_impl: str = "vpu",
+    cmp: bool = False,
+    up_transposed: bool = False,
+):
+    """The previous HC's combine fused ahead of this HC's prefill mix.
+
+    Returns ``(mixed, injection, combined)``; ``combined`` is the hyper input
+    this HC mixed (the next combine's residual). ``cmp`` as in
+    ``build_prefill_inj_mix_op``.
+    """
+    eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
+    mix = hc_prefill_mix_cmp if cmp else hc_prefill_mix
+    _up = _up_operand(up_transposed)
 
     def core(
         residual: jax.Array,
@@ -366,23 +581,26 @@ def build_decode_combine_mix_op(
         up: jax.Array,
         inject_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return hc_decode_mix(
+        return mix(
             residual,
             weight,
             down,
-            up,
+            _up(up),
             inject_weight,
             branches=branches,
             hidden=hidden,
             eps=eps,
+            token_tile=token_tile,
             block=block,
             prev_injection=prev_injection,
-            up_transposed=up_transposed,
+            partial=partial,
+            norm_impl=norm_impl,
         )
 
     op = pallas.jax_op(
-        f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
-        f"_ut{int(up_transposed)}_v1",
+        f"qwen4_exp::hc_prefill_combine_c{branches}_h{hidden}_m{token_tile}"
+        f"_e{eps_tag}_ut{int(up_transposed)}{'_p' if partial else ''}"
+        f"{'_cmp' if cmp else '' if norm_impl == 'vpu' else '_n' + norm_impl}_v1",
         core,
     )
 

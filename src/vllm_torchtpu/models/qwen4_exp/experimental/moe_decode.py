@@ -810,7 +810,12 @@ def arm_model(
         mesh = None
     n_ranks = mesh.shape[EP_AXIS_NAME] if mesh is not None else 0
     global _RANK_BUFFER, _RANK_BUFFER_START, _RANK_BUFFER_INDEX
-    max_tokens = MAX_TOKENS
+    # experimental-env-read: shared switch
+    max_tokens = shared_envs.FUSED_MOE_DECODE_KERNEL_MAX_TOKENS
+    if max_tokens < 1:
+        raise ValueError(
+            f"FUSED_MOE_DECODE_KERNEL_MAX_TOKENS={max_tokens}: must be >= 1."
+        )
     plan = []
     rejected: dict[str, int] = {}
     for runner in runners if mesh is not None else ():

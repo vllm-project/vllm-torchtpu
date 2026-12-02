@@ -29,8 +29,6 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
@@ -204,7 +202,6 @@ class _BlockedPrefillConfig:
         )
 
 
-
 _STEP_FLAGS_LOGGED = False
 
 
@@ -220,8 +217,12 @@ def _log_step_flags_once(dense_step, tail_skip, bq_sz, bkv_p):
         init_logger(__name__).warning(
             "StreamIndex decode flags active: dense_step=%s tail_skip=%d "
             "(first traced kernel: bq %d, bkv_p %d)",
-            bool(dense_step), tail_skip, bq_sz, bkv_p,
+            bool(dense_step),
+            tail_skip,
+            bq_sz,
+            bkv_p,
         )
+
 
 def kernel(
     # Prefetch
@@ -502,6 +503,20 @@ def kernel(
         """[n_tok*H, D] head-minor rows -> [H*n_tok, D] head-major rows."""
         return bq_rows.transpose(1, 0, 2).reshape(num_q_heads * n_tok, head_dim)
 
+    # Tokens per head in the cached head-major q block of the per-step path.
+    # Whole 8-row sublane groups keep each head's [tokens, bkv] slice of q @ k
+    # vreg-aligned: at the 7-token verify window a head straddles two groups,
+    # and realigning every slice costs more VPU work than the reduction itself.
+    # The zero pad rows are scored and dropped.
+    hm_tok = align_to(bq_sz, 8)
+
+    def pad_tokens(bq_rows, n_tok):
+        """[n_tok, H, D] -> [hm_tok, H, D], zero rows appended."""
+        if n_tok == hm_tok:
+            return bq_rows
+        pad = jnp.zeros((hm_tok - n_tok, *bq_rows.shape[1:]), bq_rows.dtype)
+        return jnp.concatenate([bq_rows, pad], axis=0)
+
     def reduce_heads(bq_rows, bkv, bq_weights, head_major=False):
         """relu(q @ k) weighted-summed over heads.
 
@@ -535,14 +550,19 @@ def kernel(
             return st.sum(axis=1)
 
         # Prefill. Transpose to head-major if needed.
-        rows_hm = bq_rows if head_major else transpose_to_head_major(bq_rows, n_tok)
-        st = qk(rows_hm).reshape(num_q_heads, n_tok, -1)
+        if head_major:
+            # The cached block carries `hm_tok` tokens per head.
+            rows_hm, rows_tok = bq_rows, hm_tok
+            w = jnp.pad(w, ((0, rows_tok - n_tok), (0, 0)))
+        else:
+            rows_hm, rows_tok = transpose_to_head_major(bq_rows, n_tok), n_tok
+        st = qk(rows_hm).reshape(num_q_heads, rows_tok, -1)
         acc = jnp.maximum(st[0], 0.0) * w[:, 0:1]
         # Loop over heads 1..H-1, accumulating the sum of relu(st[h] * w[:, h]).
         for h in range(1, num_q_heads):
             relu_st = jnp.maximum(st[h], 0.0)  # relu
             acc = acc + relu_st * w[:, h : h + 1]  # fused multiply-add.
-        return acc
+        return acc[:n_tok]
 
     def score_tokens(bq, bkv, scale_val, bq_weights, bq_pos_compressed, k_span, kv_len):
         """Decode scores of each token of a multi-token block, one at a time.
@@ -594,9 +614,9 @@ def kernel(
         bkv_vec,
         scale_val_vec,
         bq_weights_vec,
-        bq_pos_compressed_vec,
-        bkv_idx,
-        batch_start_seq_idx,
+        batch_start_seq_idx=None,
+        bkv_idx=None,
+        bq_pos_compressed_vec=None,
         cp_rank=0,
         q_is_head_major=False,
     ):
@@ -604,7 +624,6 @@ def kernel(
         assert len(bkv_vec) == seq_batch_size
         assert len(scale_val_vec) == seq_batch_size
         assert len(bq_weights_vec) == seq_batch_size
-        assert len(bq_pos_compressed_vec) == seq_batch_size
         ret = []
 
         for batch_idx in range(seq_batch_size):
@@ -612,9 +631,13 @@ def kernel(
             bkv = bkv_vec[batch_idx]
             scale_val = scale_val_vec[batch_idx]
             bq_weights = bq_weights_vec[batch_idx]
-            bq_pos_compressed = bq_pos_compressed_vec[batch_idx]
 
             if per_token_scores:
+                assert (
+                    bkv_idx is not None
+                    and batch_start_seq_idx is not None
+                    and bq_pos_compressed_vec is not None
+                )
                 k_local = bkv_idx * bkv_sz + lax.broadcasted_iota(
                     jnp.int32, (1, bkv_sz), 1
                 )
@@ -626,7 +649,7 @@ def kernel(
                         bkv,
                         scale_val,
                         bq_weights,
-                        bq_pos_compressed,
+                        bq_pos_compressed_vec[batch_idx],
                         k_span,
                         seq_len >> shift_comp,
                     )
@@ -634,27 +657,16 @@ def kernel(
                 continue
 
             s_summed = reduce_heads(bq, bkv, bq_weights, head_major=q_is_head_major)
+            # Positions a token cannot see are left unmasked, as in
+            # `blocked_prefill_step`: the top-k reads each row only up to its
+            # `row_lengths` entry, the causal and end-of-sequence limit.
             s_summed = s_summed * scale_val
-            k_local = bkv_idx * bkv_sz + lax.broadcasted_iota(
-                jnp.int32, s_summed.shape, 1
-            )
-            k_span = cp_local_to_global(k_local, cp_rank, cp_size, interleave_c)
-            seq_len = seq_lens_ref[batch_start_seq_idx + batch_idx]
-            kv_len = seq_len >> shift_comp
-
-            valid_mask = k_span < kv_len
-            causal_mask = k_span <= bq_pos_compressed[:, None]
-            mask = jnp.logical_and(valid_mask, causal_mask)
-            s_summed = jnp.where(mask, s_summed, -jnp.inf)
             ret.append(s_summed.reshape(-1, num_sublanes_bkv, 128))
         return jnp.concatenate(ret, axis=0)
 
     def step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref=None):
         p_id = pl.program_id(0)
-        batch_start_seq_idx = seq_tile(p_id)
-        bq_idx = bq_block(p_id)
         bkv_idx = bkv_block(p_id)
-        cp_rank = cp_rank_ref[0]
 
         if q_hm_ref is not None:
             # The head-major reordering depends only on the q block, but the grid
@@ -664,7 +676,9 @@ def kernel(
             # == 0` marks exactly the first step of each new q block.
             @pl.when(bkv_idx == 0)
             def _():
-                q_hm_ref[...] = transpose_to_head_major(q_vmem[...], bq_sz)
+                q_hm_ref[...] = transpose_to_head_major(
+                    pad_tokens(q_vmem[...], bq_sz), hm_tok
+                )
 
             bq_vec = [q_hm_ref[...]]
         else:
@@ -673,20 +687,27 @@ def kernel(
         w_data = weights_vmem[...].reshape(seq_batch_size, -1, num_q_heads)
         bq_weights_vec = [w_data[batch_idx] for batch_idx in range(seq_batch_size)]
 
-        # Blocks are laid out from the chunk's first token, 0 when unchunked.
-        chunk_start = start_end_seq_idx_ref[2]
-        bq_pos_compressed_vec = []
-        for batch_idx in range(seq_batch_size):
-            s_l = seq_lens_ref[batch_start_seq_idx + batch_idx]
-            q_s = cu_q_lens_ref[batch_start_seq_idx + batch_idx]
-            q_e = cu_q_lens_ref[batch_start_seq_idx + batch_idx + 1]
-            q_l = q_e - q_s
-            # Offset of this block's first token within the sequence.
-            block_start = bq_idx * bq_sz + jnp.maximum(0, chunk_start - q_s)
-            q_pos = s_l - q_l + block_start + jnp.arange(bq_sz, dtype=jnp.int32)
-            if components is not None:
-                q_pos = components.schedule.positions(q_pos)
-            bq_pos_compressed_vec.append(q_pos >> shift_comp)
+        batch_start_seq_idx = None
+        bq_pos_compressed_vec = None
+        cp_rank = 0
+        if per_token_scores:
+            batch_start_seq_idx = seq_tile(p_id)
+            bq_idx = bq_block(p_id)
+            cp_rank = cp_rank_ref[0]
+            # Blocks are laid out from the chunk's first token, 0 when unchunked.
+            chunk_start = start_end_seq_idx_ref[2]
+            bq_pos_compressed_vec = []
+            for batch_idx in range(seq_batch_size):
+                s_l = seq_lens_ref[batch_start_seq_idx + batch_idx]
+                q_s = cu_q_lens_ref[batch_start_seq_idx + batch_idx]
+                q_e = cu_q_lens_ref[batch_start_seq_idx + batch_idx + 1]
+                q_l = q_e - q_s
+                # Offset of this block's first token within the sequence.
+                block_start = bq_idx * bq_sz + jnp.maximum(0, chunk_start - q_s)
+                q_pos = s_l - q_l + block_start + jnp.arange(bq_sz, dtype=jnp.int32)
+                if components is not None:
+                    q_pos = components.schedule.positions(q_pos)
+                bq_pos_compressed_vec.append(q_pos >> shift_comp)
 
         bkvs = []
         bkv_scales = []
@@ -733,11 +754,11 @@ def kernel(
             bkvs,
             bkv_scales,
             bq_weights_vec,
-            bq_pos_compressed_vec,
-            bkv_idx,
-            batch_start_seq_idx,
-            q_is_head_major=q_hm_ref is not None,
+            batch_start_seq_idx=batch_start_seq_idx,
+            bkv_idx=bkv_idx,
+            bq_pos_compressed_vec=bq_pos_compressed_vec,
             cp_rank=cp_rank,
+            q_is_head_major=q_hm_ref is not None,
         )
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
 
@@ -745,9 +766,7 @@ def kernel(
     # repeated in both halves of one vreg.
     dense_sum_rows = 8 if bq_sz == 4 else bq_sz
 
-    def dense_step_body(
-        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, sum_ref
-    ):
+    def dense_step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, sum_ref):
         """`step_body` of a per-token block on whole vregs, same scores.
 
         Row h * bq + t of the cached head-major q block holds token t's head
@@ -780,9 +799,7 @@ def kernel(
             q_hm_ref[...] = transpose_to_head_major(q_vmem[...], bq_sz)
 
         w = weights_vmem[...].astype(jnp.float32)
-        w_col = jnp.concatenate(
-            [w[:, h : h + 1] for h in range(num_q_heads)], axis=0
-        )
+        w_col = jnp.concatenate([w[:, h : h + 1] for h in range(num_q_heads)], axis=0)
         keys = components.keys.read_block(bkv_vmem, 0, bkv_sz, head_dim)
         st = jnp.einsum(
             "nd,md->nm", q_hm_ref[...], keys, preferred_element_type=jnp.float32
@@ -818,9 +835,7 @@ def kernel(
             tok = flat[pl.ds(t, num_sublanes_bkv, stride=dense_sum_rows), :]
             tok = jnp.where(tok == 0.0, 0.0, tok)
             mask = jnp.logical_and(valid, k_span <= (q_pos >> shift_comp))
-            scores_vmem[t] = pltpu.bitcast(
-                jnp.where(mask, tok, -jnp.inf), jnp.int32
-            )
+            scores_vmem[t] = pltpu.bitcast(jnp.where(mask, tok, -jnp.inf), jnp.int32)
 
     def blocked_prefill_step(
         q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
@@ -1053,14 +1068,12 @@ def kernel(
         pl.run_scoped(
             _run_all,
             pltpu.VMEM((num_q_heads * bq_sz, head_dim), q_hbm_ref.dtype),
-            sum_ref=pltpu.VMEM(
-                (num_sublanes_bkv, dense_sum_rows, 128), jnp.float32
-            ),
+            sum_ref=pltpu.VMEM((num_sublanes_bkv, dense_sum_rows, 128), jnp.float32),
         )
     elif seq_batch_size == 1 and bq_sz > 1 and not per_token_scores:
         pl.run_scoped(
             _run_all,
-            pltpu.VMEM((num_q_heads * bq_sz, head_dim), q_hbm_ref.dtype),
+            pltpu.VMEM((num_q_heads * hm_tok, head_dim), q_hbm_ref.dtype),
         )
     else:
         _run_all()
@@ -1334,12 +1347,16 @@ def _effective_row_lengths(
         "cp_size",
         "interleave_size",
         "return_scores",
+        "uniform_q_len",
         "components",
         "topk_backend",
         "decode_passes",
         "hoist_step_metadata",
         "tile_aligned_scores",
         "scheduling_group_slot",
+        "score_scheduling_group_id",
+        "topk_scheduling_group_id",
+        "score_sublane_align",
     ),
 )
 def streamindex_topk(
@@ -1368,13 +1385,18 @@ def streamindex_topk(
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
     return_scores: bool = False,
+    uniform_q_len: int | None = None,
     components: indexing.StreamIndexComponents | None = None,
     topk_backend: TopKBackend = _DEFAULT_TOPK_BACKEND,
     decode_passes: bool = True,
     hoist_step_metadata: bool = False,
     tile_aligned_scores: bool = False,
     scheduling_group_slot: int | None = None,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    score_scheduling_group_id: int | None = None,
+    topk_scheduling_group_id: int | None = None,
+    carry: Any = None,
+    score_sublane_align: int = 1,
+) -> Any:
     """StreamIndex Top-K retrieval.
 
     ``tile_aligned_scores=True`` rounds each token's score rows up to a whole
@@ -1473,6 +1495,17 @@ def streamindex_topk(
     # `cache_kv`, keeping HBM transactions fused.
 
     kv_layout = KVLayout.parse(kv_layout)
+    pinned = (
+        score_scheduling_group_id is not None
+        or topk_scheduling_group_id is not None
+        or carry is not None
+    )
+    if pinned and enable_early_exit:
+        # The top-k would sit inside the lax.cond branch, where XLA cannot
+        # schedule the caller's ops, and `carry` cannot leave the branch.
+        raise ValueError(
+            "score/topk scheduling groups and carry need enable_early_exit=False."
+        )
 
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -1574,12 +1607,16 @@ def streamindex_topk(
                 f"bkv_sz ({page_size} * {bkv_p} = {bkv_sz}) must be a multiple of 128."
             )
 
-    num_sublanes_total = max(
-        align_to(pages_per_seq, bkv_p) * page_size // 128
-        for bkv_p in num_kv_pages_per_blocks
+    effective_align = (
+        max(score_sublane_align, 8) if tile_aligned_scores else score_sublane_align
     )
-    if tile_aligned_scores:
-        num_sublanes_total = align_to(num_sublanes_total, 8)
+    num_sublanes_total = align_to(
+        max(
+            align_to(pages_per_seq, bkv_p) * page_size // 128
+            for bkv_p in num_kv_pages_per_blocks
+        ),
+        effective_align,
+    )
 
     def _block_sizes(num_queries_per_block, bkv_p, static_q_len):
         """Query and KV block sizes a pass runs with."""
@@ -1747,15 +1784,32 @@ def streamindex_topk(
                 ),
             )
         )
+        uniform = (
+            ()
+            if uniform_q_len is None
+            else (
+                dict(
+                    num_kv_pages_per_block=num_kv_pages_per_blocks[1],
+                    num_queries_per_block=num_queries_per_blocks[1],
+                    buffer_count=buffer_counts[1],
+                    start_seq_idx=distribution[0],
+                    end_seq_idx=distribution[1],
+                    static_q_len=uniform_q_len,
+                    seq_batch_size=1,
+                    case=MlaCase.PREFILL,
+                ),
+            )
+        )
         return (
             *batched_decode,
             # Handle num_decode_seqs % decode_req_batch_size != 0 case.
             dict(
                 start_seq_idx=decode_batch_end,
-                end_seq_idx=distribution[1],
+                end_seq_idx=distribution[0 if uniform else 1],
                 seq_batch_size=1,
                 **decode_cfg,
             ),
+            *uniform,
             mixed,
         )
 
@@ -1853,14 +1907,19 @@ def streamindex_topk(
         )
         return decode_batch_end, eff_row_lengths
 
-    if chunk_tokens is None or max_num_tokens % chunk_tokens:
-        num_chunks, chunk_len = 1, max_num_tokens
-    else:
-        num_chunks, chunk_len = max_num_tokens // chunk_tokens, chunk_tokens
+    num_chunks = config.num_chunks(max_num_tokens, chunk_tokens)
+    chunk_len = max_num_tokens // num_chunks
 
     chunk_starts = (
         (None,) if num_chunks == 1 else tuple(m * chunk_len for m in range(num_chunks))
     )
+    if pinned and num_chunks > 1:
+        raise ValueError(
+            "score/topk scheduling groups and carry cover single-chunk calls; "
+            "chunk_tokens pairs the chunks itself."
+        )
+    # `carry` after its optimization barrier with the scores.
+    carried = []
 
     def _passes(decode_batch_end):
         return tuple(
@@ -1914,6 +1973,10 @@ def streamindex_topk(
                 if m < num_chunks - 1 and topk_backend.overlaps_scoring
                 else None
             )
+            if num_chunks == 1:
+                # The caller's pairing (both None unless it asked).
+                tc_group = score_scheduling_group_id
+                sc_group = topk_scheduling_group_id
 
             start = m * chunk_len
             scores = _scores_for_chunk(
@@ -1924,6 +1987,19 @@ def streamindex_topk(
                 out_dtype,
                 tc_group,
             )
+            if carry is not None:
+                # Single chunk (checked above): these are the last scores, so
+                # the returned carry is ordered after every scoring kernel. The
+                # scores cross the barrier flat, the form the SparseCore reads
+                # (a bitcast of the kernel's output): in the [rows, positions]
+                # shape the barrier gives them a layout that costs two
+                # SparseCore relayouts per top-k. The top-k takes the barrier's
+                # scores output, so the barrier (and its ordering) stays live.
+                flat, carry_out = jax.lax.optimization_barrier(
+                    (scores.reshape(-1), carry)
+                )
+                scores = flat.reshape(scores.shape)
+                carried.append(carry_out)
             scores = scores.reshape(chunk_len, -1)
             if scores.shape[1] < k:
                 scores = jnp.pad(
@@ -1970,27 +2046,23 @@ def streamindex_topk(
         return out, scores_out
 
     def _fast_path(_):
-        token_idx = jnp.arange(q.shape[0])
-        seq_idx = jnp.minimum(
-            sorted_search.searchsorted(cu_q_lens[1:], token_idx, side="right"),
-            seq_lens.shape[0] - 1,
+        # Every visible position wins, so a row is just its first row-length
+        # positions. Shares the scoring path's row lengths so the two agree.
+        row_lengths = _effective_row_lengths(
+            seq_lens=seq_lens,
+            cu_q_lens=cu_q_lens,
+            distribution=distribution,
+            num_tokens=q.shape[0],
+            num_positions=k,
+            compression_ratio=compression_ratio,
+            components=components,
         )
-        seq_len = seq_lens[seq_idx]
-        q_len = cu_q_lens[seq_idx + 1] - cu_q_lens[seq_idx]
-        q_start = cu_q_lens[seq_idx]
-        q_abs_pos = (seq_len - q_len) + (token_idx - q_start)
-        if components is not None:
-            q_abs_pos = components.schedule.positions(q_abs_pos)
-        max_valid_idx = jnp.minimum(
-            seq_len // compression_ratio - 1,
-            q_abs_pos // compression_ratio,
-        )
-        max_valid_idx = jnp.where(token_idx < cu_q_lens[-1], max_valid_idx, -1)
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
-        return jnp.where(s_idx <= max_valid_idx[:, None], s_idx, -1)
+        return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
 
     if not enable_early_exit:
-        return _common_path(None)
+        result = _common_path(None)
+        return result if carry is None else (result, carried[0])
     return jax.lax.cond(
         jnp.max(seq_lens) // compression_ratio <= k,
         _fast_path,

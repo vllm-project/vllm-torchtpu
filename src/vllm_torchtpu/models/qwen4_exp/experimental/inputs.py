@@ -318,6 +318,9 @@ class Qwen4ExpAdapter(ModelAdapter):
             "target model",
             padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
         )
+        from .ops import tp_ar_decode
+
+        tp_ar_decode.arm(self.runner)
 
     def bind_draft(self, drafter):
         """Attach the MTP proposer once the draft model has loaded.
@@ -759,10 +762,9 @@ class Qwen4ExpAdapter(ModelAdapter):
         if not plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return
         runner = self.runner
-        if not substitution_sources:
+        if not substitution_sources and hasattr(runner, "_step_substitution_sources"):
             # The shared capture passes none: take Qwen38Runner's.
-            if hasattr(runner, "_step_substitution_sources"):
-                substitution_sources = runner._step_substitution_sources()
+            substitution_sources = runner._step_substitution_sources()
         device = runner.device
         window = _ngram_window()
         store_rows = runner.input_batch.token_ids_cpu_tensor.shape[0]

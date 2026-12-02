@@ -185,6 +185,7 @@ class ResidentPLETable(Qwen4ExpPLETable):
             self.embedding_dim,
             envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
             envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
+            envs.VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS,
         )
 
     def lookup_raw(self, ids: torch.Tensor) -> torch.Tensor:

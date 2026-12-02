@@ -64,6 +64,22 @@ def decode_token_tile(tokens: int) -> int | None:
     return None
 
 
+def decode_kernel_tile(tokens: int, max_tile: int = 0) -> int | None:
+    """Row tile the kernel runs for a concrete ``tokens``, or None.
+
+    ``max_tile`` 0 takes ``decode_token_tile``. Otherwise ``tokens`` of at
+    least 128 split into the fewest equal tiles of at most ``max_tile`` rows
+    that are a multiple of 16 (192 rows: one tile, 448: two of 224).
+    """
+    tile = decode_token_tile(tokens)
+    if tile is None or not max_tile or tokens < _SINGLE_TILE_MAX:
+        return tile
+    for count in range(-(-tokens // max_tile), tokens // tile):
+        if tokens % count == 0 and (tokens // count) % 16 == 0:
+            return tokens // count
+    return tile
+
+
 def _kernel(
     *refs,
     branches: int,
@@ -71,6 +87,7 @@ def _kernel(
     eps: float,
     prologue: bool,
     inject: bool,
+    chunk_tail: bool = False,
     up_transposed: bool = False,
 ):
     refs_list: list = list(refs)
@@ -208,13 +225,17 @@ def _kernel(
             inj_ref[pl.ds(offset, rows), :] = 2.0 * jax.nn.sigmoid(logits / branches)
 
     tile = norm_vm.shape[0]
-    if tile >= 2 * _ROW_CHUNK and tile % _ROW_CHUNK == 0:
-        # Bound the live FP32 row working set like hc_full's 32-row loop.
+    chunks, tail = divmod(tile, _ROW_CHUNK)
+    if chunks >= 2 and (tail == 0 or (chunk_tail and tail % 16 == 0)):
+        # Bound the live FP32 row working set like hc_full's 32-row loop; a
+        # 16-row tail (tiles of 16 * odd rows) runs after the loop.
         def chunk(index, carry):
             normalize_rows(pl.multiple_of(index * _ROW_CHUNK, _ROW_CHUNK), _ROW_CHUNK)
             return carry
 
-        jax.lax.fori_loop(0, tile // _ROW_CHUNK, chunk, jnp.int32(0))
+        jax.lax.fori_loop(0, chunks, chunk, jnp.int32(0))
+        if tail:
+            normalize_rows(chunks * _ROW_CHUNK, tail)
     else:
         normalize_rows(0, tile)
 
@@ -282,6 +303,7 @@ def hc_decode_mix(
     eps: float,
     block=None,
     prev_injection=None,
+    max_tile: int = 0,
     interpret=False,
     up_transposed: bool = False,
 ):
@@ -290,7 +312,8 @@ def hc_decode_mix(
     ``x`` is the [T, hc*H] hyper input, or with ``block``/``prev_injection``
     the previous HC's residual that is combined first. Returns
     ``(mixed, injection)`` (``injection`` is None without ``inject_weight``),
-    plus the combined hyper input when ``block`` is given.
+    plus the combined hyper input when ``block`` is given. ``max_tile``: see
+    ``decode_kernel_tile`` (TPU_QWEN4_HC_DECODE_TILE_ROWS).
     """
     return _hc_decode_mix(
         x,
@@ -303,6 +326,7 @@ def hc_decode_mix(
         branches=branches,
         hidden=hidden,
         eps=eps,
+        max_tile=max_tile,
         interpret=interpret,
         up_transposed=up_transposed,
     )
@@ -310,7 +334,14 @@ def hc_decode_mix(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("branches", "hidden", "eps", "interpret", "up_transposed"),
+    static_argnames=(
+        "branches",
+        "hidden",
+        "eps",
+        "max_tile",
+        "interpret",
+        "up_transposed",
+    ),
 )
 def _hc_decode_mix(
     x,
@@ -324,14 +355,19 @@ def _hc_decode_mix(
     branches,
     hidden,
     eps,
-    interpret,
+    max_tile=0,
+    interpret=False,
     up_transposed=False,
 ):
     tokens, width = x.shape
     lowrank = down.shape[0]
+    if (block is None) != (prev_injection is None):
+        raise ValueError(
+            "HC decode combine prologue requires both block and prev_injection"
+        )
     prologue = block is not None
     inject = inject_weight is not None
-    tile = decode_token_tile(tokens)
+    tile = decode_kernel_tile(tokens, max_tile)
     expected_up_shape = (lowrank, width) if up_transposed else (width, lowrank)
     if (
         tile is None
@@ -396,6 +432,7 @@ def _hc_decode_mix(
             eps=eps,
             prologue=prologue,
             inject=inject,
+            chunk_tail=bool(max_tile),
             up_transposed=up_transposed,
         ),
         grid=(tokens // tile,),

@@ -26,6 +26,16 @@ import enum
 # stay disjoint from the shared ids. Re-exported so existing callers keep
 # working.
 from vllm_torchtpu.kernels.scheduling_groups import (
+    MAX_IDS_PER_SLOT as MAX_IDS_PER_SLOT,
+)
+from vllm_torchtpu.kernels.scheduling_groups import (
+    MAX_SCHEDULING_GROUP_SLOT as MAX_SCHEDULING_GROUP_SLOT,
+)
+from vllm_torchtpu.kernels.scheduling_groups import SLOT_ID_BASE as SLOT_ID_BASE
+from vllm_torchtpu.kernels.scheduling_groups import (
+    layer_scheduling_group_slot as layer_scheduling_group_slot,
+)
+from vllm_torchtpu.kernels.scheduling_groups import (
     reserve_scheduling_group_ids as reserve_scheduling_group_ids,
 )
 from vllm_torchtpu.kernels.scheduling_groups import (
@@ -107,3 +117,27 @@ class KVLayout(enum.Enum):
 # Default buffer_count for (DECODE, PREFILL, MIXED) cases.
 # Determined from microbenchmarks for 8k/1k and 256k/1k.
 DEFAULT_BUFFER_COUNT: tuple[int, int, int] = (4, 3, 3)
+
+
+def num_chunks(num_tokens: int, chunk_tokens: int | None) -> int:
+    """How many chunks the top-k pipeline cuts a `num_tokens` bucket into.
+
+    One (an unpipelined pass) unless `chunk_tokens` divides `num_tokens` into
+    at least two.
+    """
+    if chunk_tokens is None or num_tokens % chunk_tokens:
+        return 1
+    return num_tokens // chunk_tokens
+
+
+def chunked_scheduling_group_slot(
+    slot: int | None, num_tokens: int, chunk_tokens: int | None
+) -> int | None:
+    """`slot` if a `num_tokens` call is pipelined, else None.
+
+    Only a pipelined call has scheduling groups, so only it needs its own
+    slot. The slot is a static argument of the jitted kernel: passing one to
+    an unpipelined call would split `jax.jit`'s trace cache by call site for
+    nothing, and every layer would trace every unchunked bucket again.
+    """
+    return slot if num_chunks(num_tokens, chunk_tokens) > 1 else None
