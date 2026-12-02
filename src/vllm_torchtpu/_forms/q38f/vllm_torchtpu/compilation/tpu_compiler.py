@@ -664,6 +664,8 @@ _NATIVE_TPU_COMPILE_ENV_VARS = (
     "XLA_FLAGS",
 )
 
+_VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
+
 _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
@@ -680,6 +682,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
+    # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
+    # body this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
     # Still listed: on this base `pp_shift.py` is a second caller, so the
     # module stays even though the fused EP op no longer needs it.
     "vllm_torchtpu/distributed/sharded_jax_op.py",
@@ -868,6 +873,11 @@ def compute_tpu_compilation_hash(
         "libtpu": importlib_metadata.version("libtpu"),
         "env": _tpu_compile_env_factors(),
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        # vLLM env vars that pick a different TPU program without changing
+        # vLLM's config hash. The pooled GDN op compares the raw
+        # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
+        # vLLM resolves HND and LBHNC to one layout.
+        "vllm_env": {name: os.getenv(name) for name in _VLLM_TPU_COMPILE_ENV_VARS},
         "parallel": {
             "effective_data_parallel_size": utils.get_dp_size(
                 vllm_config.parallel_config
