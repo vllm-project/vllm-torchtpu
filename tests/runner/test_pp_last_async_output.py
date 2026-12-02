@@ -21,13 +21,22 @@ import random
 import threading
 import time
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 from vllm.v1.executor.multiproc_executor import WorkerProc
 from vllm.v1.outputs import AsyncModelRunnerOutput
 
+from tests.runner.runner_output_test_utils import (
+    _sample_tokens_runner,
+    run_sample_tokens,
+)
 from vllm_torchtpu.runner import pp_last_async_output
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUModelRunnerOutput
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 
 
 class _ReplyRing:
@@ -59,15 +68,18 @@ class _StepOutput:
 
 class _Unwaited(AsyncModelRunnerOutput):
     """Stands in for AsyncTPUModelRunnerOutput: get_output blocks until the
-    step's device work (here a timer) is done."""
+    step's device work (here a timer or an explicit gate event) is done."""
 
-    def __init__(self, step, ready_at, log):
-        self.step, self.ready_at, self.log = step, ready_at, log
+    def __init__(self, step, ready_at, log, gate=None):
+        self.step, self.ready_at, self.log, self.gate = step, ready_at, log, gate
 
     def get_output(self):
-        delay = self.ready_at - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
+        if self.gate is not None:
+            assert self.gate.wait(timeout=10.0)
+        else:
+            delay = self.ready_at - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
         self.log.append(("get_output", self.step, threading.current_thread().name))
         return _StepOutput(self.step, tokens=[1000 + self.step])
 
@@ -80,8 +92,8 @@ class _Worker:
     receive post, connector bind and load), sample_tokens polls the connector and
     returns the step's output, unwaited when ``unwaited`` is set."""
 
-    def __init__(self, unwaited, delays):
-        self.unwaited, self.delays = unwaited, delays
+    def __init__(self, unwaited, delays, gate=None):
+        self.unwaited, self.delays, self.gate = unwaited, delays, gate
         self.hooks = []
         self.last_forward_end = time.monotonic()
 
@@ -108,7 +120,7 @@ class _Worker:
         self.last_forward_end = (
             max(self.last_forward_end, time.monotonic()) + self.delays[step]
         )
-        out = _Unwaited(step, self.last_forward_end, self.log)
+        out = _Unwaited(step, self.last_forward_end, self.log, gate=self.gate)
         return out if self.unwaited else out.get_output()
 
 
@@ -119,21 +131,22 @@ def _calls(steps):
     return calls
 
 
-def _run(unwaited, steps, delays):
+def _run(unwaited, steps, delays, gate=None):
     proc = object.__new__(WorkerProc)
     proc.rank = 7
     proc.use_async_scheduling = False
     proc.worker_response_mq = _ReplyRing()
-    worker = _Worker(unwaited, delays)
+    worker = _Worker(unwaited, delays, gate=gate)
     worker.log = []
     proc.worker = worker
     calls = _calls(steps)
-    t0 = time.monotonic()
     for method, arg in calls:
         proc._execute_worker_rpc((method, (arg,), {}, None))
-    main_done = time.monotonic() - t0
+    if gate is not None:
+        assert not worker.log
+        gate.set()
     replies = proc.worker_response_mq.wait_for(len(calls))
-    return proc, worker, replies, main_done
+    return proc, worker, replies
 
 
 @pytest.fixture
@@ -148,9 +161,12 @@ def patched():
 def test_replies_keep_call_order_through_the_output_thread(patched):
     random.seed(0)
     steps = 12
-    delays = [random.uniform(0.005, 0.03) for _ in range(steps)]
-    proc, worker, replies, main_done = _run(True, steps, delays)
-    _, ref_worker, ref_replies, ref_main_done = _run(False, steps, delays)
+    delays = [0.0] * steps
+    # Blocking get_output on a gate proves the main loop dispatches every RPC
+    # before any copy completes, without depending on wall-clock timing.
+    gate = threading.Event()
+    proc, worker, replies = _run(True, steps, delays, gate=gate)
+    _, ref_worker, ref_replies = _run(False, steps, delays)
 
     # Same replies, same order, as the synchronous worker; failures stay in place.
     assert replies == ref_replies
@@ -180,10 +196,6 @@ def test_replies_keep_call_order_through_the_output_thread(patched):
     assert {name for kind, _, name in ref_worker.log} == {
         threading.current_thread().name
     }
-
-    # The main thread did not wait on the copies: it dispatched every call well
-    # before the last forward ended, while the synchronous worker waited each one.
-    assert main_done < 0.5 * sum(delays) < ref_main_done
 
 
 def test_next_steps_hooks_run_before_the_previous_reply(patched):
@@ -364,3 +376,83 @@ def test_scheduled_token_ids_match_the_synchronous_update():
         )
         == 0
     )
+
+
+def test_maybe_install_worker_output_thread_gates_on_flag_and_pp(monkeypatch):
+    from vllm_torchtpu import envs
+
+    installed = []
+    monkeypatch.setattr(
+        pp_last_async_output,
+        "install_worker_output_thread",
+        lambda: installed.append(True),
+    )
+
+    monkeypatch.setattr(envs, "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", False, raising=False)
+    pp_last_async_output.maybe_install_worker_output_thread(_config(pp=8))
+    assert not installed
+
+    monkeypatch.setattr(envs, "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", True, raising=False)
+    pp_last_async_output.maybe_install_worker_output_thread(_config(pp=1))
+    assert not installed
+
+    pp_last_async_output.maybe_install_worker_output_thread(_config(pp=8))
+    assert installed == [True]
+
+
+def test_runner_sample_tokens_returns_async_output_when_flag_on():
+    logits = torch.zeros((2, 8), dtype=torch.float32)
+    logits[0, 5] = 10.0
+    logits[1, 3] = 10.0
+    runner = _sample_tokens_runner([logits], [2], _pp_last_async_output=True)
+    before_tokens = runner.input_batch.token_ids_cpu.copy()
+    before_lens = list(runner.input_batch.num_tokens_no_spec)
+
+    out = run_sample_tokens(runner)
+
+    assert isinstance(out, AsyncTPUModelRunnerOutput)
+    # Runner state is left untouched; tokens come back in the next _update_states.
+    assert runner.requests["r0"].output_token_ids == []
+    assert runner.requests["r1"].output_token_ids == []
+    assert np.array_equal(runner.input_batch.token_ids_cpu, before_tokens)
+    assert runner.input_batch.num_tokens_no_spec == before_lens
+    assert out.get_output().sampled_token_ids == [[5], [3]]
+
+
+def test_runner_update_states_applies_scheduled_tokens_when_flag_on():
+    sync_reqs = {"r0": _Req([10, 11]), "r1": _Req([20, 21], [30])}
+    sync_batch = _batch(sync_reqs, ["r0", "r1"])
+    _sync_update(sync_reqs, sync_batch, {"r0": [5], "r1": [3]})
+
+    reqs = {"r0": _Req([10, 11]), "r1": _Req([20, 21], [30])}
+    batch = _batch(reqs, ["r0", "r1"])
+    runner = object.__new__(TPUModelRunner)
+    runner._pp_last_async_output = True
+    runner.requests = reqs
+    runner.input_batch = batch
+    runner._mamba_state_pos = {}
+    runner._mamba_slot_by_req_id = {}
+    runner._free_mamba_slots = []
+    runner._mamba_offset_seeded = set()
+    runner._pre_async_results = None
+    runner._install_spec_token_room_guard = lambda: None
+    runner._min_tokens = NS(discard=lambda _: None, add=lambda *_: None)
+    runner._thinking_budget = None
+    runner.is_unified_pool_used = lambda: False
+    runner._dense_kv_copy_supported = lambda: False
+
+    scheduler_output = NS(
+        finished_req_ids=set(),
+        preempted_req_ids=None,
+        kv_cache_block_copies=None,
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=NS(
+            req_ids=["r0", "r1"],
+            new_token_ids=[[5], [3]],
+            num_computed_tokens=[2, 3],
+        ),
+    )
+    with patch.object(GPUModelRunner, "_update_states", return_value=None):
+        TPUModelRunner._update_states(runner, scheduler_output)
+
+    assert _state(reqs, batch) == _state(sync_reqs, sync_batch)

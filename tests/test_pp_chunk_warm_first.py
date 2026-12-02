@@ -23,7 +23,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm_torchtpu.core import pp_chunk_scheduler
 from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
 
-# Prompt tokens a second the served Qwen3.8-Flash PP8 prefill clears.
+# Prompt tokens a second an 8-stage pipeline prefill clears.
 PREFILL_RATE = 97_000.0
 _EMPTY_STEP = SimpleNamespace(total_num_scheduled_tokens=0)
 
@@ -79,10 +79,11 @@ def _scheduler(
     policy=SchedulingPolicy.FCFS,
     connector=None,
     tier=False,
-    window=0,
+    window=pp_chunk_scheduler._WARM_FIRST_WINDOW,
 ):
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler.connector = connector
+    scheduler._spread_max_prefix = 0
     scheduler._init_warm_first(enabled, aging, tier, window)
     scheduler.policy = policy
     scheduler.waiting = FCFSRequestQueue()
@@ -340,19 +341,29 @@ def test_off_by_default_keeps_first_come_first_served(monkeypatch):
     assert cache.lookups == 0
 
 
-def test_a_negative_aging_rate_is_refused():
+@pytest.mark.parametrize("bad_aging", [-1.0, float("nan"), float("inf")])
+def test_invalid_aging_rate_is_refused(monkeypatch, bad_aging):
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler.connector = None
     with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_AGING"):
-        scheduler._init_warm_first(True, -1.0)
+        scheduler._init_warm_first(True, bad_aging)
+    monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", str(bad_aging))
+    with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_AGING"):
+        _ = pp_chunk_scheduler.envs.TPU_PP_WARM_FIRST_AGING
 
 
-def test_warm_first_window_default_positive_unbounded_and_validation():
+def test_warm_first_window_default_positive_unbounded_and_validation(monkeypatch):
+    monkeypatch.delenv("TPU_PP_WARM_FIRST_WINDOW", raising=False)
+    assert (
+        pp_chunk_scheduler.envs.TPU_PP_WARM_FIRST_WINDOW
+        == pp_chunk_scheduler._WARM_FIRST_WINDOW
+    )
+
     reqs = [_request(f"c{i}", 100_000, float(i)) for i in range(150)]
     reqs.append(_request("warm_tail", 100_000, 151.0))
     warmth = {"warm_tail": 98_000}
 
-    s_def, _ = _scheduler(reqs, warmth, window=0)
+    s_def, _ = _scheduler(reqs, warmth)
     assert s_def._warm_first_window == pp_chunk_scheduler._WARM_FIRST_WINDOW
     s_def._order_waiting(now=200.0)
     assert _ids(s_def.waiting)[-1] == "warm_tail"
@@ -371,8 +382,9 @@ def test_warm_first_window_default_positive_unbounded_and_validation():
 
     bad = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     bad.connector = None
-    with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_WINDOW"):
-        bad._init_warm_first(True, 0.0, False, -2)
+    for invalid_window in (0, -2):
+        with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_WINDOW"):
+            bad._init_warm_first(True, 0.0, False, invalid_window)
 
 
 def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
