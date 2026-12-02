@@ -68,6 +68,11 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
+    # After the PiecewiseBackend patch: records the calls it makes.
+    Patch(
+        "vllm_torchtpu.compilation.module_direct_call:patch_module_direct_call",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_disable_sequence_parallel_moe", _ACTIVE),
