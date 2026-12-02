@@ -802,7 +802,6 @@ class TpuPlatform(Platform):
             "MASTER_ADDR",
             "MASTER_PORT",
             "NODE_RANK",
-            "RAIDEN_DISABLE_SINGLETON_WORKER",
             "RANK",
             "TORCH_TPU_DP_MASTER_ADDR",
             "TORCH_TPU_DP_MASTER_PORT",

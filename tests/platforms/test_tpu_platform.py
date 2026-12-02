@@ -1550,6 +1550,9 @@ class TestForwardKnobsToRayDpActors:
         forwarded = {
             # Defaults (setdefault) or extends (flags not already present).
             "LIBTPU_INIT_ARGS",
+            # Set to the constant "1" after checking an operator's explicit
+            # off value, which the actors must see to refuse it too.
+            "RAIDEN_DISABLE_SINGLETON_WORKER",
             "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
             "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
             "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
