@@ -128,6 +128,13 @@ def _load_failed(finished_job: Any) -> bool:
     return finished_job.op == AdmissionOp.LOAD and not finished_job.success
 
 
+def _local_hit_tokens(request: Request) -> int:
+    """The local HBM hit that the pipeline chunk scheduler records on a
+    request (``_tpu_local_hit_tokens``), with the sub-block tail it strips
+    before asking the connector; 0 for a request it did not record."""
+    return getattr(request, "_tpu_local_hit_tokens", 0)
+
+
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
     """Asynchronously dispatches graph execution for KV pool buffers without blocking.
 
@@ -543,6 +550,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    def _lookup_partial_tail(
+        self, req_status: Any, boundary: int, bridge_pending: bool
+    ) -> tuple[bool, bool]:
+        """Upstream's partial-tail lookup, which skips under host_tier_recency
+        a boundary at or below the local HBM hit inside the block that starts
+        at the locally computed tokens: HBM already holds those tokens, so a
+        hit there loads nothing it lacks. ``_local_hit_tokens`` keeps the
+        sub-block tail the scheduler strips before asking the connector, so
+        the hit ends inside that block."""
+        if self._host_tier_recency:
+            local_tokens = req_status.num_locally_computed_tokens
+            in_local_block = boundary < local_tokens + self._partial_tail_block_size
+            if in_local_block and boundary <= _local_hit_tokens(req_status.req):
+                return False, bridge_pending
+        return super()._lookup_partial_tail(req_status, boundary, bridge_pending)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -647,6 +670,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         what an active conversation loses first under host pressure.
         """
         local_tokens = req_status.num_locally_computed_tokens
+        # The local HBM hit the pipeline chunk scheduler recorded keeps the
+        # sub-block tail it strips before asking the connector: its partial
+        # tail is the one HBM holds, so it is the one refreshed below.
+        local_hit = _local_hit_tokens(req_status.req)
+        if local_hit > local_tokens:
+            local_tokens = local_hit
         shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
         # 1. Touch ALL FullAttention chunks in reverse order (tail -> chunk_0)
         #    so the entire active conversation stays ahead of inactive
@@ -768,9 +797,109 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             req_status.num_locally_computed_tokens = orig_local
             req_status.partial_tail_boundary = orig_boundary
 
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request: Request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        """Return the block-aligned local FullAttention prefix length to retain
+        in HBM when HBM has a divergent hybrid hit (FullAttention > Mamba), or
+        None if the host tier cannot advance past ``num_reconciled``.
+
+        The pipeline chunk scheduler's local-hit lookup
+        (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
+        when the connector reports divergent local hybrid hits."""
+        if request.skip_reading_prefix_cache:
+            return None
+        req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            self.on_new_request(request)
+            req_status = self._req_status.get(request.request_id)
+        if req_status is None:
+            return None
+        if req_status.transfer_jobs:
+            return (num_local // block_size) * block_size
+        # The local-hit lookup can run before the step's first connector hook
+        # opens schedule()'s region; outside it the probes hold the manager.
+        if self._step_region is None:
+            with self._manager_locked():
+                return self._resolve_divergent_hit(
+                    req_status, num_local, num_reconciled, block_size
+                )
+        return self._resolve_divergent_hit(
+            req_status, num_local, num_reconciled, block_size
+        )
+
+    def _resolve_divergent_hit(
+        self,
+        req_status: Any,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        req_status.update_offload_keys()
+        fa_aligned = (num_local // block_size) * block_size
+        reconciled_aligned = (num_reconciled // block_size) * block_size
+
+        # 1. Check if the host tier has tokens strictly above fa_aligned
+        #    (e.g. a partial tail at fa_aligned + 128 or additional chunks).
+        ext_above = self._quiet_lookup(req_status, fa_aligned)
+        if ext_above is None:
+            return fa_aligned
+        if ext_above > 0 and fa_aligned + ext_above > num_reconciled:
+            return fa_aligned
+
+        # 2. Common case: FullAttention in HBM covers all full blocks of the
+        #    previous turn (or its partial tail), and the host tier holds the
+        #    Mamba boundary in that final block [fa_aligned - block_size, fa_aligned].
+        #    Back off by 1 block so get_num_new_matched_tokens loads only the
+        #    final block (1 FA block + 1 Mamba block) while keeping the other
+        #    (fa_aligned // block_size - 1) FA blocks in HBM.
+        one_back = fa_aligned - block_size
+        if one_back >= reconciled_aligned and one_back >= 0:
+            ext_last = self._quiet_lookup(req_status, one_back)
+            if ext_last is None:
+                return one_back
+            if ext_last > 0 and one_back + ext_last > num_reconciled:
+                ext_end = one_back + ext_last
+                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+
+        # 3. General case: FullAttention in HBM extends past the latest Mamba
+        #    boundary stored in the host tier (e.g. shared prefix from a longer
+        #    request). Scan downward from one_back - block_size to
+        #    reconciled_aligned to find the highest chunk where the host tier can
+        #    supply both the Mamba boundary and its corresponding FA chunk.
+        min_chunk = max(0, reconciled_aligned // block_size)
+        max_chunk = (one_back // block_size) - 1
+        for chunk_idx in range(max_chunk, min_chunk - 1, -1):
+            base = chunk_idx * block_size
+            ext_hit = self._quiet_lookup(req_status, base)
+            if ext_hit is None:
+                return base
+            if ext_hit > 0 and base + ext_hit > num_reconciled:
+                ext_end = base + ext_hit
+                return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
+
+        return None
+
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
+
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request: Request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.resolve_divergent_local_hit_tokens(
+            request, num_local, num_reconciled, block_size
+        )
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:

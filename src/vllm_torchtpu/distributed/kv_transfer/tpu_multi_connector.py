@@ -24,7 +24,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    DivergentHitResolver,
     TransferPoller,
+)
+from vllm_torchtpu.distributed.kv_transfer.connector_options import (
+    MultiConnectorOptions,
+    read_options,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -44,7 +49,26 @@ class TPUMultiConnector(MultiConnector):
     """
 
     def __init__(self, vllm_config, role, kv_cache_config):
+        # Opt-in: on a producer, report divergent local hybrid hits when any
+        # child can complete them. See supports_divergent_local_hybrid_hits.
+        # Read before the children are built, so a wrong option fails first.
+        options = read_options(
+            MultiConnectorOptions,
+            vllm_config.kv_transfer_config.kv_connector_extra_config,
+        )
+        if (
+            options.producer_divergent_hits
+            and not vllm_config.kv_transfer_config.is_kv_producer
+        ):
+            # A consumer keeps upstream's every-child rule; the option would
+            # do nothing there.
+            raise ValueError(
+                "kv_connector_extra_config['producer_divergent_hits'] applies "
+                "to a KV producer, not to kv_role "
+                f"{vllm_config.kv_transfer_config.kv_role!r}"
+            )
         super().__init__(vllm_config, role, kv_cache_config)
+        self._producer_divergent_hits = options.producer_divergent_hits
         # Only a consumer starts from a decode-local hit; on a producer the
         # transfer child always reports False, whatever the other children say.
         if (
@@ -105,6 +129,26 @@ class TPUMultiConnector(MultiConnector):
             index = child_index
         return index
 
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        """Claims divergent hybrid hits when any child can complete them.
+
+        Upstream's MultiConnector requires every child. The offloading child
+        restores the lagging recurrent state from the host tier by itself, so
+        a disagg producer next to it (which never loads) must not veto the
+        capability. The pipeline chunk scheduler's local-hit lookup
+        (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) then asks
+        that child, through ``resolve_divergent_local_hit_tokens``, how much
+        of the hit to keep.
+
+        This applies only on a producer whose kv_connector_extra_config sets
+        producer_divergent_hits; otherwise upstream's every-child rule holds,
+        which on a producer is False because the transfer child never loads.
+        """
+        if self._producer_divergent_hits:
+            return any(c.supports_divergent_local_hybrid_hits for c in self._connectors)
+        return super().supports_divergent_local_hybrid_hits
+
     def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None:
         """The children's finished transfers, from each child's schedule-start
         poll, in one output shaped like the workers' echo: the finished
@@ -135,3 +179,21 @@ class TPUMultiConnector(MultiConnector):
                 metadata=tuple(metadata)
             ),
         )
+
+    def resolve_divergent_local_hit_tokens(
+        self,
+        request,
+        num_local: int,
+        num_reconciled: int,
+        block_size: int,
+    ) -> int | None:
+        """Returns the first child's answer; None when no child can serve it
+        (asked by the pipeline chunk scheduler's local-hit lookup)."""
+        for c in self._connectors:
+            if isinstance(c, DivergentHitResolver):
+                res = c.resolve_divergent_local_hit_tokens(
+                    request, num_local, num_reconciled, block_size
+                )
+                if res is not None:
+                    return res
+        return None

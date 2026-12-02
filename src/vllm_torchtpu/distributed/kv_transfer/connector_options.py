@@ -56,7 +56,10 @@ class RaidenOffloadingOptions:
             on every lookup and store, offers FullAttention chunks for
             storing from chunk 0 again, and launches fence-acknowledged
             stores largest first. A request whose local hit ends inside a
-            chunk loads nothing from the host tier.
+            chunk loads nothing from the host tier. On a pipeline engine
+            with tpu_pp_scheduler.prefix_aware, partial tails at or below
+            the local hit the pipeline chunk scheduler records are not
+            probed.
         max_async_loads: Host-tier loads in flight before a request with a
             host-tier hit is deferred to a later step; 0 is no cap.
     """
@@ -65,8 +68,22 @@ class RaidenOffloadingOptions:
     max_async_loads: int = 0
 
 
+@dataclasses.dataclass(frozen=True)
+class MultiConnectorOptions:
+    """``TPUMultiConnector``'s options.
+
+    Attributes:
+        producer_divergent_hits: On a KV producer, report divergent local
+            hybrid hits when any child can complete them, instead of
+            upstream's every-child rule.
+    """
+
+    producer_divergent_hits: bool = False
+
+
 # The options of each connector, by the class name --kv-transfer-config gives.
 CONNECTOR_OPTIONS: dict[str, type] = {
+    "TPUMultiConnector": MultiConnectorOptions,
     "TPURaidenConnector": RaidenTransferOptions,
     "TPURaidenOffloadingConnector": RaidenOffloadingOptions,
 }

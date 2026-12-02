@@ -22,7 +22,7 @@ the real children). No TPU or network access is required.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config.kv_transfer import KVTransferConfig
@@ -240,10 +240,40 @@ class TestTPUMultiConnectorSchedulerHooks:
     the pipeline chunk scheduler's prefix-aware admission calls."""
 
     @staticmethod
-    def _multi(*children):
+    def _multi(*children, producer_divergent_hits=True):
         connector = object.__new__(TPUMultiConnector)
         connector._connectors = list(children)
+        connector._producer_divergent_hits = producer_divergent_hits
         return connector
+
+    def test_divergent_hits_claimed_when_any_child_supports_them(self):
+        producer = SimpleNamespace(supports_divergent_local_hybrid_hits=False)
+        offload = SimpleNamespace(supports_divergent_local_hybrid_hits=True)
+
+        assert self._multi(producer, offload).supports_divergent_local_hybrid_hits
+        assert not self._multi(producer).supports_divergent_local_hybrid_hits
+
+    def test_divergent_hit_resolved_by_first_child_with_an_answer(self):
+        disagg = SimpleNamespace()
+        declines = SimpleNamespace(resolve_divergent_local_hit_tokens=lambda *a: None)
+        offload = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=256)
+        )
+        later = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=128)
+        )
+
+        multi = self._multi(disagg, declines, offload, later)
+        assert multi.resolve_divergent_local_hit_tokens("req", 512, 128, 128) == 256
+        offload.resolve_divergent_local_hit_tokens.assert_called_once_with(
+            "req", 512, 128, 128
+        )
+        # The first answer is taken: a later child is not asked.
+        later.resolve_divergent_local_hit_tokens.assert_not_called()
+        assert (
+            self._multi(disagg).resolve_divergent_local_hit_tokens("req", 512, 128, 128)
+            is None
+        )
 
     def test_transfer_polls_merge_into_one_output_shaped_like_the_echo(self):
         first_meta, third_meta = object(), object()
@@ -302,3 +332,71 @@ class TestTPUMultiConnectorSchedulerHooks:
         multi = self._multi(child(None), child(meta))
         multi.update_connector_output(multi.poll_and_complete_transfers(False))
         assert seen == [(None, {"r1"}), (meta, {"r1"})]
+
+
+class TestProducerDivergentHitsOption:
+    """producer_divergent_hits is opt-in: unset, upstream's every-child rule
+    decides, which on a producer is False (the transfer child never loads)."""
+
+    @staticmethod
+    def _config(kv_role, option):
+        cfg = _make_vllm_config(kv_role, children=("_IncapableChild", "_CapableChild"))
+        if option is not None:
+            cfg.kv_transfer_config.kv_connector_extra_config[
+                "producer_divergent_hits"
+            ] = option
+        return cfg
+
+    @pytest.mark.parametrize(
+        ("kv_role", "option", "expected"),
+        [
+            ("kv_producer", None, False),
+            ("kv_producer", False, False),
+            ("kv_producer", True, True),
+            # kv_both is a producer too (is_kv_producer).
+            ("kv_both", True, True),
+            # A consumer keeps upstream's rule: every child must agree.
+            ("kv_consumer", False, False),
+            ("kv_consumer", None, False),
+        ],
+    )
+    def test_capability(self, kv_role, option, expected):
+        connector = TPUMultiConnector(
+            self._config(kv_role, option), KVConnectorRole.SCHEDULER, MagicMock()
+        )
+        assert connector.supports_divergent_local_hybrid_hits is expected
+
+    def test_the_option_is_refused_on_a_consumer(self):
+        """On a consumer the option would do nothing (Knob hygiene: an
+        explicit value that cannot work raises), refused before upstream's
+        __init__ builds the children."""
+        with (
+            patch.object(
+                MultiConnector, "__init__", side_effect=AssertionError("built")
+            ),
+            pytest.raises(
+                ValueError,
+                match=r"\['producer_divergent_hits'\] applies to a KV producer, "
+                "not to kv_role 'kv_consumer'",
+            ),
+        ):
+            TPUMultiConnector(
+                self._config("kv_consumer", True),
+                KVConnectorRole.SCHEDULER,
+                MagicMock(),
+            )
+
+    @pytest.mark.parametrize("value", ["true", 1, "1"])
+    def test_option_must_be_a_json_boolean(self, value):
+        # Refused before upstream's __init__ builds the children.
+        with (
+            patch.object(
+                MultiConnector, "__init__", side_effect=AssertionError("built")
+            ),
+            pytest.raises(ValueError, match="producer_divergent_hits"),
+        ):
+            TPUMultiConnector(
+                self._config("kv_producer", value),
+                KVConnectorRole.SCHEDULER,
+                MagicMock(),
+            )
