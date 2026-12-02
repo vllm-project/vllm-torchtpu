@@ -193,8 +193,6 @@ spec:
                   value: "600"
                 - name: TPU_KV_TRANSFER_PORT
                   value: "9100"
-                - name: TORCH_TPU_TIER2_COMPILATION_CACHE
-                  value: "disabled"
                 - name: TPU_RAIDEN_JOB_NAME
                   value: "prefill"
                 - name: TPU_RAIDEN_ENGINE_ID
@@ -392,8 +390,6 @@ spec:
                   value: "600"
                 - name: TPU_KV_TRANSFER_PORT
                   value: "9100"
-                - name: TORCH_TPU_TIER2_COMPILATION_CACHE
-                  value: "disabled"
                 - name: TPU_RAIDEN_JOB_NAME
                   value: "decode"
                 - name: TPU_RAIDEN_ENGINE_ID
