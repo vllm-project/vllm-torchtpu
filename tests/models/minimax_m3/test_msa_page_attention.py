@@ -13,9 +13,11 @@
 # limitations under the License.
 """Page-major MSA attention (`msa_page_attention`) against the dense reference."""
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
 
 from tests.models.minimax_m3 import test_msa_attention_lse as lse_test
 from tests.models.minimax_m3.packing import CACHE_DTYPES
@@ -207,26 +209,82 @@ def test_fits_counts_the_page_ring():
     assert not msa_page_attention.fits(2048, 49152, 16, 128, 128, 1 << 20)
 
 
-def test_plan_page_keys_stay_in_the_table():
-    """Every item's page key, the invalid pairs' and the padding's included,
-    indexes the page table: the kernel's copies run past the valid pairs
-    without bounds checks (interpret mode clamps, so only the plan shows it)."""
+def _work_list(pairs, seen, num_tokens, page_size, key_bits):
+    """`msa_page_attention._work_list` of row-major ``pairs`` / ``seen [N]``
+    in a kernel (interpret mode): ``(words, items, partial, count)``."""
+    rows = pairs.shape[0] // 128
+
+    def kernel(p_ref, s_ref, w_ref, i_ref, c_ref):
+        w, i, partial, count = msa_page_attention._work_list(
+            p_ref[...],
+            s_ref[...],
+            num_tokens=num_tokens,
+            page_size=page_size,
+            key_bits=key_bits,
+        )
+        w_ref[...], i_ref[...] = w, i
+        lane = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        c_ref[...] = jnp.where(lane == 0, partial, count)
+
+    words, items, counts = pl.pallas_call(
+        kernel,
+        out_shape=[jax.ShapeDtypeStruct((rows, 128), jnp.int32)] * 2
+        + [jax.ShapeDtypeStruct((8, 128), jnp.int32)],
+        interpret=True,
+    )(pairs.reshape(rows, 128), seen.reshape(rows, 128))
+    return (
+        np.asarray(words).reshape(-1),
+        np.asarray(items).reshape(-1),
+        int(counts[0, 0]),
+        int(counts[0, 1]),
+    )
+
+
+def test_work_list_matches_reference():
+    """The kernel-built work list against a NumPy reference, over a block
+    with invalid (-1) keys, repeated keys, partly seen local pages and page
+    runs longer than an item; every item's page key (the invalid pairs'
+    included) indexes the page table, since the kernel's copies run past the
+    valid pairs without bounds checks (interpret mode clamps, so only the
+    work list shows it)."""
     rng = np.random.default_rng(0)
-    num_tokens, topk, num_keys = 64, 16, 49152
-    keys = rng.integers(0, num_keys, (num_tokens, topk), dtype=np.int32)
+    num_tokens, topk, num_keys, page = 64, 16, 49152, 128
+    keys = rng.integers(0, 40, (num_tokens, topk), dtype=np.int32) * 1000
     keys[:, topk // 2 :] = -1  # fewer pages than topk
     keys[::5] = -1  # padding tokens
+    keys[1, 1] = keys[1, 0]  # a repeated key
     local_key = keys[:, 0]
-    local_limit = np.full(num_tokens, 7, np.int32)
-    _, items, starts = msa_page_attention.plan(
+    local_limit = (np.arange(num_tokens, dtype=np.int32) % page) + 1
+    pairs, seen = msa_page_attention.sort_pairs(
         jnp.asarray(keys),
         jnp.asarray(local_key),
         jnp.asarray(local_limit),
-        128,
+        page,
         num_keys,
     )
-    page_keys = np.asarray(items) >> msa_page_attention._LENGTH_BITS
-    assert int(starts[2]) == int((keys >= 0).sum())
+    key_bits = msa_page_attention._bits(num_keys)
+    words, items, partial, count = _work_list(pairs, seen, num_tokens, page, key_bits)
+
+    p, sn = np.asarray(pairs), np.asarray(seen)
+    valid = p != np.iinfo(np.int32).max
+    used = valid & (p != np.concatenate([[-1], p[:-1]]))
+    token = np.where(used, p & 2047, num_tokens)
+    want_words = np.where(sn < page, token | (sn << 16), token)
+    run = p >> 11
+    length = np.array(
+        [
+            next(
+                (k for k in range(1, 32) if i + k >= len(p) or run[i + k] != run[i]), 32
+            )
+            for i in range(len(p))
+        ]
+    )
+    key = np.where(valid, run & ((1 << key_bits) - 1), 0)
+    np.testing.assert_array_equal(words, want_words)
+    np.testing.assert_array_equal(items, (key << 6) | length)
+    assert count == int((keys >= 0).sum())
+    assert partial == int(((keys >= 0) & (keys == local_key[:, None])).sum())
+    page_keys = items >> msa_page_attention._LENGTH_BITS
     assert page_keys.min() >= 0 and page_keys.max() < num_keys
 
 

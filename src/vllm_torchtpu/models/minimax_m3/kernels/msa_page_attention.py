@@ -130,26 +130,18 @@ def fits(
     )
 
 
-def plan(keys, local_key, local_limit, page_size, num_keys):
+def sort_pairs(keys, local_key, local_limit, page_size, num_keys):
     """A block's (token, page) pairs sorted by (whole page seen, page key,
-    token): ``(words, items [N + _PAIR_PAD], starts [3])``. They sort as
-    ``whole << (key bits + _TOKEN_BITS) | key << _TOKEN_BITS | token``, so the
-    pairs that see only part of their page (a token on its local page) come
-    first and no item mixes the two. A pair's word holds the token and,
-    for a partly seen page, above `_SEEN_SHIFT` the slots the token sees (its
-    `local_limit`). A repeated pair (a key twice in a token's row adds
-    nothing) and the words past the valid pairs name the padding token
-    (`num_tokens`). ``items[i]`` is the page key of pair ``i`` above
-    (`_LENGTH_BITS`) the length of an item that starts there: to its run's
-    end, at most `ITEM_TOKENS`. Invalid pairs and the entries past the pairs
-    name page key 0 (past them, items are `ITEM_TOKENS` long). The partly seen pairs are
-    ``starts[0] .. starts[1] - 1``, the wholly seen ones ``starts[1] ..
-    starts[2] - 1`` (the invalid ones sort last)."""
+    token), ``(pairs, seen) [N]`` (`_work_list` makes the kernel's work list
+    of them). A pair is ``whole << (key bits + _TOKEN_BITS) | key <<
+    _TOKEN_BITS | token``, so the pairs that see only part of their page (a
+    token on its local page; ``seen``, its `local_limit`, is below
+    `page_size`) come first and no item mixes the two; invalid pairs (key -1)
+    are `_INT_MAX` and sort last."""
     num_tokens, topk = keys.shape
     key_bits = _bits(num_keys)
     if num_tokens > 1 << _TOKEN_BITS or key_bits + _TOKEN_BITS + 1 > 31:
         raise ValueError(f"{num_tokens} tokens over {num_keys} page keys do not pack")
-    n = num_tokens * topk
     tok = jax.lax.broadcasted_iota(jnp.int32, keys.shape, 0)
 
     def flat(x):
@@ -163,7 +155,7 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
     valid = keys >= 0
     # Unstable: equal pairs (a repeated key) carry equal `seen`, and a stable
     # sort adds an index operand (kernel bench: 17.6 -> 7.9 us per block).
-    pairs, seen = jax.lax.sort(
+    return jax.lax.sort(
         (
             flat(
                 jnp.where(
@@ -179,28 +171,51 @@ def plan(keys, local_key, local_limit, page_size, num_keys):
         num_keys=1,
         is_stable=False,
     )
-    used = pairs != jnp.roll(pairs, 1).at[0].set(-1)
+
+
+def _shifted(x, k: int, fill: int):
+    """``y[i] = x[i + k]`` of the row-major flattening of ``x [R, 128]``
+    (``k`` in ``(-128, 128)``), `fill` past either end."""
+    rows, lanes = x.shape
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    same = pltpu.roll(x, (-k) % lanes, 1)  # [r, c] <- [r, (c + k) % 128]
+    if k > 0:
+        other = pltpu.roll(same, rows - 1, 0)  # from row r + 1
+        y = jnp.where(lane < lanes - k, same, other)
+        return jnp.where((row == rows - 1) & (lane >= lanes - k), fill, y)
+    other = pltpu.roll(same, 1, 0)  # from row r - 1
+    y = jnp.where(lane >= -k, same, other)
+    return jnp.where((row == 0) & (lane < -k), fill, y)
+
+
+def _work_list(pairs, seen, *, num_tokens: int, page_size: int, key_bits: int):
+    """The work list of sorted ``pairs`` / ``seen [R, 128]`` (`sort_pairs`,
+    row-major), as vector values: ``(words, items [R, 128], partial, count)``.
+
+    A pair's word holds its token and, for a partly seen page, above
+    `_SEEN_SHIFT` the slots the token sees; a repeated pair (a key twice in
+    a token's row adds nothing) and the invalid pairs name the padding token
+    (`num_tokens`). ``items[i]`` is the page key of pair ``i`` above
+    (`_LENGTH_BITS`) the length of an item that starts there: to its run's
+    end, at most `ITEM_TOKENS`; invalid pairs name page key 0, so the copies
+    that run past the valid pairs stay inside the page table. The partly
+    seen pairs are the first `partial`, the valid ones the first `count`."""
+    used = (pairs != _shifted(pairs, -1, -1)) & (pairs != _INT_MAX)
     token = jnp.where(used, pairs & ((1 << _TOKEN_BITS) - 1), num_tokens)
     words = jnp.where(seen < page_size, token | (seen << _SEEN_SHIFT), token)
-    words = jnp.pad(words, (0, _PAIR_PAD), constant_values=num_tokens)
     run = pairs >> _TOKEN_BITS
-    # A min over the next ITEM_TOKENS - 1 pairs' keys (XLA's reverse cummin
+    # A min over the next ITEM_TOKENS - 1 pairs' runs (XLA's reverse cummin
     # over the whole block, then capped, took ~3x the time: kernel bench).
-    padded = jnp.pad(run, (0, ITEM_TOKENS), constant_values=-1)
-    length = jnp.full((n,), ITEM_TOKENS, jnp.int32)
+    length = jnp.full(pairs.shape, ITEM_TOKENS, jnp.int32)
     for k in range(ITEM_TOKENS - 1, 0, -1):
-        length = jnp.where(padded[k : k + n] != run, k, length)
-    # Invalid pairs (sorted last) name page key 0: the copies run past the
-    # valid pairs, and their page-table lookup must stay inside the table.
-    key = jnp.where(
-        pairs != _INT_MAX, (pairs >> _TOKEN_BITS) & ((1 << key_bits) - 1), 0
-    )
-    items = jnp.pad(
-        (key << _LENGTH_BITS) | length, (0, _PAIR_PAD), constant_values=ITEM_TOKENS
-    )
+        length = jnp.where(_shifted(run, k, -1) != run, k, length)
+    valid = pairs != _INT_MAX
+    key = jnp.where(valid, run & ((1 << key_bits) - 1), 0)
+    items = (key << _LENGTH_BITS) | length
     count = jnp.sum(valid.astype(jnp.int32))
-    partial = jnp.sum((valid & ~whole).astype(jnp.int32))
-    return words, items, jnp.stack([jnp.int32(0), partial, count])
+    partial = jnp.sum((pairs < (1 << (key_bits + _TOKEN_BITS))).astype(jnp.int32))
+    return words, items, partial, count
 
 
 def _permutation(n: int, m: int) -> jax.Array:
@@ -236,20 +251,20 @@ def _token_major(qh_ref, q_ref, scale: float):
 
 def _kernel(
     block_ref,  # [1] the call's block of tokens
-    starts_ref,  # [3] (`plan`)
-    words_hbm_ref,  # [N + _PAIR_PAD] the block's work list (`plan`)
-    items_hbm_ref,  # [N + _PAIR_PAD]
+    pairs_hbm_ref,  # [N / 128, 128] the block's sorted pairs (`sort_pairs`)
+    seen_hbm_ref,  # [N / 128, 128]
     page_table_hbm_ref,  # page key -> physical page
     *refs,  # queries ([Hg, T, D] head-major, the heads in order), kv pages
     # [pages, S / p, p, G * 2D], [scale pages], [earlier blocks' out
     # (aliased)], out (HBM), lse, q, acc ([values | sums]), page ring,
-    # semaphores, work list and page table (SMEM), head-major queries, [scale
-    # ring, semaphores]
+    # semaphores, work list and page table (SMEM), head-major queries, sorted
+    # pairs and work list (VMEM), [scale ring, semaphores]
     head: int,
     fp4_rows: tuple[int, int] | None,
     aliased: bool,
     num_q: int,
     q_scale: float,
+    key_bits: int,
 ):
     q_hbm_refs, (kv_hbm_ref, *refs) = refs[:num_q], refs[num_q:]
     fp4 = fp4_rows is not None
@@ -258,8 +273,12 @@ def _kernel(
     if aliased:
         refs = refs[1:]
     out_hbm_ref, lse_ref, q_ref, acc_ref, buf_ref, sem_ref = refs[:6]
-    words_ref, items_ref, page_table_ref, qh_ref = refs[6:10]
-    scale_buf_ref, scale_sem_ref = refs[10:12] if fp4 else (None, None)
+    words_2d, items_2d, page_table_ref, qh_ref = refs[6:10]
+    # One-dimensional views for the loops' lookups.
+    words_ref = words_2d.reshape(words_2d.shape[0] * _LANES)
+    items_ref = items_2d.reshape(items_2d.shape[0] * _LANES)
+    pairs_v, seen_v, words_v, items_v = refs[10:14]
+    scale_buf_ref, scale_sem_ref = refs[14:16] if fp4 else (None, None)
     rows_tok, num_heads, head_dim = q_ref.shape
     block_tokens = rows_tok - 1  # the last row: padding rows' (any) query
     rows_per_page, packing = buf_ref.shape[2:4]
@@ -302,17 +321,44 @@ def _kernel(
             )
         )
         h += x_ref.shape[0]
-    # The work list's copies into SMEM run beside the queries' and the
-    # zeroing (as scalar prefetch they came before the kernel's start).
+    # The work list is built here (`_work_list`) from the sorted pairs and
+    # copied into SMEM; its copies and the page table's run beside the
+    # queries' copy and the zeroing.
+    pair_copies = [
+        pltpu.make_async_copy(src, dst, sem_ref.at[ring + 1])
+        for src, dst in ((pairs_hbm_ref, pairs_v), (seen_hbm_ref, seen_v))
+    ]
+    table_copy = pltpu.make_async_copy(
+        page_table_hbm_ref, page_table_ref, sem_ref.at[ring + 1]
+    )
+    for cp in q_copies + pair_copies + [table_copy]:
+        cp.start()
+    for cp in pair_copies:
+        cp.wait()
+    num_rows = pairs_v.shape[0]
+    words, items, partial, count = _work_list(
+        pairs_v[...],
+        seen_v[...],
+        num_tokens=block_tokens,
+        page_size=page_size,
+        key_bits=key_bits,
+    )
+    list_rows = items_v.shape[0]
+    words_v[pl.ds(0, num_rows)] = words
+    items_v[pl.ds(0, num_rows)] = items
+    pad = (list_rows - num_rows, _LANES)
+    words_v[pl.ds(num_rows, pad[0])] = jnp.full(pad, block_tokens, jnp.int32)
+    items_v[pl.ds(num_rows, pad[0])] = jnp.full(pad, ITEM_TOKENS, jnp.int32)
+    # The starts ride in the words' last rows: 0, partial, count, count ...
+    lane = jax.lax.broadcasted_iota(jnp.int32, (8, _LANES), 1)
+    words_v[pl.ds(list_rows, 8)] = jnp.where(
+        lane == 0, 0, jnp.where(lane == 1, partial, count)
+    )
     list_copies = [
         pltpu.make_async_copy(src, dst, sem_ref.at[ring + 1])
-        for src, dst in (
-            (words_hbm_ref, words_ref),
-            (items_hbm_ref, items_ref),
-            (page_table_hbm_ref, page_table_ref),
-        )
+        for src, dst in ((words_v, words_2d), (items_v, items_2d))
     ]
-    for cp in q_copies + list_copies:
+    for cp in list_copies:
         cp.start()
     acc_ref[...] = jnp.zeros_like(acc_ref)
     for cp in q_copies:
@@ -420,10 +466,11 @@ def _kernel(
             for cp in copies(ring_slot(n + d), end):
                 cp.wait()
 
-    for cp in list_copies:
+    for cp in list_copies + [table_copy]:
         cp.wait()
-    segment(starts_ref[0], starts_ref[1], partial=True)
-    segment(starts_ref[1], starts_ref[2], partial=False)
+    starts = [words_ref[list_rows * _LANES + i] for i in range(3)]
+    segment(starts[0], starts[1], partial=True)
+    segment(starts[1], starts[2], partial=False)
 
     # Results normalized `_OUT_GROUP_TOKENS` tokens at a time, turned
     # head-major (rows h * T + t) on the MXU by a permutation matrix (exact:
@@ -568,16 +615,22 @@ def msa_page_attention_lse(
     _, rows_per_page, packing, _ = kv_cache.shape
     ring = AHEAD + UNROLL
     block_rows = bt * num_heads
-    list_len = bt * keys.shape[1] + _PAIR_PAD
+    num_pairs = bt * keys.shape[1]
+    # Whole 128-entry rows (`_work_list` builds them in VMEM).
+    list_len = -(-(num_pairs + _PAIR_PAD) // _LANES) * _LANES
     scratch = [
         pltpu.VMEM((bt + 1, num_heads, head_dim), jnp.bfloat16),
         pltpu.VMEM((bt + 1, num_heads, head_dim + _SUM_COLS), jnp.float32),
         pltpu.VMEM((ring, 1, rows_per_page, packing, 2 * head_dim), kv_cache.dtype),
         pltpu.SemaphoreType.DMA((ring + 2,)),
-        pltpu.SMEM((list_len,), jnp.int32),
-        pltpu.SMEM((list_len,), jnp.int32),
+        pltpu.SMEM((list_len // _LANES + 8, _LANES), jnp.int32),  # + the starts
+        pltpu.SMEM((list_len // _LANES, _LANES), jnp.int32),
         pltpu.SMEM((num_keys,), jnp.int32),
         pltpu.VMEM((num_heads, bt, head_dim), q_dtype),
+        pltpu.VMEM((num_pairs // _LANES, _LANES), jnp.int32),
+        pltpu.VMEM((num_pairs // _LANES, _LANES), jnp.int32),
+        pltpu.VMEM((list_len // _LANES + 8, _LANES), jnp.int32),
+        pltpu.VMEM((list_len // _LANES, _LANES), jnp.int32),
     ]
     args = [*qs, kv_cache]
     if fp4:
@@ -590,11 +643,12 @@ def msa_page_attention_lse(
     out, lses = None, []
     for b in range(num_blocks):
         rows = slice(b * bt, (b + 1) * bt)
-        words, items, starts = plan(
+        pairs, seen = sort_pairs(
             keys[rows], local_key[rows], local_limit[rows], page_size, num_keys
         )
-        operands = (jnp.full((1,), b, jnp.int32), starts)
-        call_args = [words, items, page_table] + args + ([] if out is None else [out])
+        operands = (jnp.full((1,), b, jnp.int32),)
+        call_args = [x.reshape(-1, _LANES) for x in (pairs, seen)] + [page_table]
+        call_args += args + ([] if out is None else [out])
         grid_spec = pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(operands),
             grid=(1,),
@@ -613,6 +667,7 @@ def msa_page_attention_lse(
                 aliased=out is not None,
                 num_q=len(qs),
                 q_scale=sm_scale * _LOG2_E,
+                key_bits=_bits(num_keys),
             ),
             grid_spec=grid_spec,
             out_shape=[
