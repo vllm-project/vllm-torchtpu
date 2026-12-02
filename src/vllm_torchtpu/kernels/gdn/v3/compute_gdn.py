@@ -120,8 +120,9 @@ def invert_triangular_matrix_schur(
         )
         return invert_triangular_matrix(t, block_size=bs)
 
-    iota_r = jax.lax.broadcasted_iota(jnp.int32, t.shape, 1)
-    iota_c = jax.lax.broadcasted_iota(jnp.int32, t.shape, 2)
+    mask_shape = (1, chunk, chunk)
+    iota_r = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 1)
+    iota_c = jax.lax.broadcasted_iota(jnp.int32, mask_shape, 2)
     eye = jnp.where(iota_r == iota_c, 1.0, 0.0).astype(jnp.float32)
     l_mat = jnp.where(iota_r > iota_c, t.astype(jnp.float32), 0.0)
     # Base bs=1: exact 2x2 diagonal block inverses I - B_1 (0 MXU dots).
@@ -144,15 +145,16 @@ def invert_triangular_matrix_schur(
     return inv.astype(out_dtype)
 
 
-def fused_transpose_broadcast(x: jax.Array, src_dim: int, dst_dim: int) -> jax.Array:
+def fused_transpose_broadcast(
+    x: jax.Array, src_dim: int, dst_dim: int, dst_size: int | None = None
+) -> jax.Array:
     """Perform 1D transpose where results are broadcasted along src_dim."""
     assert x.shape[dst_dim] == 1
 
     dtype = x.dtype
     mask_dtype = get_mask_dtype(dtype)
     mask_shape = list(x.shape)
-    mask_size = mask_shape[src_dim]
-    mask_shape[dst_dim] = mask_size
+    mask_shape[dst_dim] = mask_shape[src_dim] if dst_size is None else dst_size
     src_mask = jax.lax.broadcasted_iota(mask_dtype, mask_shape, src_dim)
     dst_mask = jax.lax.broadcasted_iota(mask_dtype, mask_shape, dst_dim)
     mask = src_mask == dst_mask
@@ -183,18 +185,21 @@ def chunked_gdn_per_seq(
     g_cum_sum_log = jnp.concat(g_cum_sum_list, axis=1)
 
     # [num_v_heads, chunk, 1]
-    g_cum_sum_log = fused_transpose_broadcast(g_cum_sum_log, src_dim=2, dst_dim=0)
-    g_cum_sum_log = g_cum_sum_log[: cfg.num_v_heads]
-    beta = fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
-    beta_large = beta[: cfg.num_v_heads]
+    g_cum_sum_log = fused_transpose_broadcast(
+        g_cum_sum_log, src_dim=2, dst_dim=0, dst_size=cfg.num_v_heads
+    )
+    beta_large = fused_transpose_broadcast(
+        beta, src_dim=2, dst_dim=0, dst_size=cfg.num_v_heads
+    )
 
     # [num_v_heads, 1, chunk]
     g_cum_sum_log_t = fused_transpose_broadcast(g_cum_sum_log, src_dim=1, dst_dim=2)
     # [num_v_heads, chunk, chunk]
     g_cum_sum_diff_log = g_cum_sum_log - g_cum_sum_log_t
     mask_dtype = get_mask_dtype(cfg.dtypes.compute)
-    iota_r = jax.lax.broadcasted_iota(mask_dtype, g_cum_sum_diff_log.shape, 1)
-    iota_c = jax.lax.broadcasted_iota(mask_dtype, g_cum_sum_diff_log.shape, 2)
+    mask_shape = (1, cfg.chunk_size, cfg.chunk_size)
+    iota_r = jax.lax.broadcasted_iota(mask_dtype, mask_shape, 1)
+    iota_c = jax.lax.broadcasted_iota(mask_dtype, mask_shape, 2)
     identity_mask = iota_r == iota_c
     strictly_lower_mask = iota_r > iota_c
     lower_mask = iota_r >= iota_c

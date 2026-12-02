@@ -14,6 +14,7 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config, memory_ref
@@ -139,26 +140,52 @@ def load_and_select_states(
         is_first_tile = metadata_ref.p_id_is_first_tile[p_id, idx]
         has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
 
-        # NOTE: Conv1D mandates fp32 due to its usage of compact layout.
-        hbm_conv_state = conv_state_in_slot_ref[idx, 0].astype(jnp.float32)
-        prev_conv_state = jnp.where(has_initial_state, hbm_conv_state, 0)
+        if (
+            carry_conv_scratch_ref is not None
+            and carry_recurrent_scratch_ref is not None
+        ):
+            is_first = is_first_tile != 0
+            has_init = has_initial_state != 0
 
-        if carry_conv_scratch_ref is not None:
-            prev_tile_conv = carry_conv_scratch_ref[idx]
-            prev_conv_state = jnp.where(is_first_tile, prev_conv_state, prev_tile_conv)
+            @pl.when(is_first)
+            def _seed_carry_states(idx=idx, has_init=has_init):
+                # NOTE: Conv1D mandates fp32 due to its usage of compact layout.
+                hbm_conv_state = conv_state_in_slot_ref[idx, 0].astype(jnp.float32)
+                carry_conv_scratch_ref[idx] = jnp.where(has_init, hbm_conv_state, 0.0)
+                # Unpack the uint32 words to the state dtype, then upcast
+                # because compute runs in fp32.
+                hbm_recurrent_state = pltpu.bitcast(
+                    recurrent_in_slot_ref[idx, 0], cfg.dtypes.recurrent_state
+                ).astype(jnp.float32)
+                carry_recurrent_scratch_ref[idx] = jnp.where(
+                    has_init, hbm_recurrent_state, 0.0
+                )
 
-        # Unpack the uint32 words to the state dtype, then upcast because
-        # compute runs in fp32.
-        hbm_recurrent_state = pltpu.bitcast(
-            recurrent_in_slot_ref[idx, 0], cfg.dtypes.recurrent_state
-        ).astype(jnp.float32)
-        prev_recurrent_state = jnp.where(has_initial_state, hbm_recurrent_state, 0)
+            prev_conv_state = carry_conv_scratch_ref[idx]
+            prev_recurrent_state = carry_recurrent_scratch_ref[idx]
+        else:
+            # NOTE: Conv1D mandates fp32 due to its usage of compact layout.
+            hbm_conv_state = conv_state_in_slot_ref[idx, 0].astype(jnp.float32)
+            prev_conv_state = jnp.where(has_initial_state, hbm_conv_state, 0)
 
-        if carry_recurrent_scratch_ref is not None:
-            prev_tile_recurrent_scratch = carry_recurrent_scratch_ref[idx]
-            prev_recurrent_state = jnp.where(
-                is_first_tile, prev_recurrent_state, prev_tile_recurrent_scratch
-            )
+            if carry_conv_scratch_ref is not None:
+                prev_tile_conv = carry_conv_scratch_ref[idx]
+                prev_conv_state = jnp.where(
+                    is_first_tile, prev_conv_state, prev_tile_conv
+                )
+
+            # Unpack the uint32 words to the state dtype, then upcast because
+            # compute runs in fp32.
+            hbm_recurrent_state = pltpu.bitcast(
+                recurrent_in_slot_ref[idx, 0], cfg.dtypes.recurrent_state
+            ).astype(jnp.float32)
+            prev_recurrent_state = jnp.where(has_initial_state, hbm_recurrent_state, 0)
+
+            if carry_recurrent_scratch_ref is not None:
+                prev_tile_recurrent_scratch = carry_recurrent_scratch_ref[idx]
+                prev_recurrent_state = jnp.where(
+                    is_first_tile, prev_recurrent_state, prev_tile_recurrent_scratch
+                )
 
         real_sizes_list.append(real_sizes)
         prev_conv_state_list.append(prev_conv_state)

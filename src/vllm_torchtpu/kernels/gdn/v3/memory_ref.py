@@ -438,23 +438,21 @@ class StateInBufferedRef(_GranuleStateRef):
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
+            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx] != 0
             s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx] != 0
             should_read = jnp.logical_and(is_first_tile, has_initial_state)
-            dma_size = jnp.where(should_read, 1, 0)
 
-            # Resume from the checkpoint of the last accepted token.
-            read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
-            state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
-
-            pltpu.make_async_copy(
-                src_ref.at[
-                    pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                ],
-                vmem_ref.at[idx, pl.ds(0, dma_size)],
-                sem,
-            ).start()
+            @pl.when(should_read)
+            def _start_copy_in(idx=idx, s_idx=s_idx):
+                # Resume from the checkpoint of the last accepted token.
+                read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
+                state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
+                pltpu.make_async_copy(
+                    src_ref.at[pl.ds(state_idx, 1), pl.ds(self.offset, num_granules)],
+                    vmem_ref.at[idx, pl.ds(0, 1)],
+                    sem,
+                ).start()
 
     def wait_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
@@ -464,19 +462,21 @@ class StateInBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        dma_size = 0
+        dma_size = jnp.int32(0)
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
+            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx] != 0
             s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx] != 0
             should_read = jnp.logical_and(is_first_tile, has_initial_state)
-            dma_size += jnp.where(should_read, 1, 0)
+            dma_size = dma_size + jnp.where(should_read, 1, 0)
 
-        # NOTE: With bounds checks disabled, the self-copy descriptor may
-        # nominally exceed the window row; it is never executed, only used
-        # to wait for the same number of bytes `copy_in` issued.
-        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
-        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+        @pl.when(dma_size > 0)
+        def _wait_copy_in():
+            # NOTE: With bounds checks disabled, the self-copy descriptor may
+            # nominally exceed the window row; it is never executed, only used
+            # to wait for the same number of bytes `copy_in` issued.
+            wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+            pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
 @jax.tree_util.register_dataclass
@@ -511,7 +511,7 @@ class StateOutBufferedRef(_GranuleStateRef):
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx] != 0
             s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
             # Write one checkpoint per valid window position, starting at the
             # group's base slot. `r_size` never exceeds `window_size` for
@@ -522,33 +522,35 @@ class StateOutBufferedRef(_GranuleStateRef):
 
             for t in range(self.cfg.window_size):
                 should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
-                dma_size = jnp.where(should_write, 1, 0)
-                state_idx = self._ckpt_state_idx(s_idx, t)
-                pltpu.make_async_copy(
-                    vmem_ref.at[pl.ds(idx, dma_size), t],
-                    dst_ref.at[
-                        pl.ds(state_idx, dma_size), pl.ds(self.offset, num_granules)
-                    ],
-                    sem,
-                ).start()
+
+                @pl.when(should_write)
+                def _start_copy_out(idx=idx, s_idx=s_idx, t=t):
+                    state_idx = self._ckpt_state_idx(s_idx, t)
+                    pltpu.make_async_copy(
+                        vmem_ref.at[pl.ds(idx, 1), t],
+                        dst_ref.at[
+                            pl.ds(state_idx, 1), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
 
             if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
                 assert self.cfg.mode == config.GDNMode.PER_SEQ
                 assert self.cfg.window_size == 1
                 is_ckpt_tile = self.metadata_ref.is_prefill_ckpt_tile(p_id, idx)
-                dma_size = jnp.where(is_ckpt_tile, 1, 0)
-                # -1 marks a sequence without a checkpoint; clamp so the
-                # zero-length DMA below never starts at a negative row.
-                ckpt_idx = jnp.maximum(
-                    self.metadata_ref.s_idx_to_prefill_ckpt_index[s_idx], 0
-                )
-                pltpu.make_async_copy(
-                    vmem_ref.at[pl.ds(idx, dma_size), 0],
-                    dst_ref.at[
-                        pl.ds(ckpt_idx, dma_size), pl.ds(self.offset, num_granules)
-                    ],
-                    sem,
-                ).start()
+
+                @pl.when(is_ckpt_tile)
+                def _start_ckpt_copy_out(idx=idx, s_idx=s_idx):
+                    ckpt_idx = jnp.maximum(
+                        self.metadata_ref.s_idx_to_prefill_ckpt_index[s_idx], 0
+                    )
+                    pltpu.make_async_copy(
+                        vmem_ref.at[pl.ds(idx, 1), 0],
+                        dst_ref.at[
+                            pl.ds(ckpt_idx, 1), pl.ds(self.offset, num_granules)
+                        ],
+                        sem,
+                    ).start()
 
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
@@ -558,20 +560,22 @@ class StateOutBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        dma_size = 0
+        dma_size = jnp.int32(0)
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx] != 0
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
             num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
-            dma_size += jnp.where(is_last_tile, num_ckpts, 0)
+            dma_size = dma_size + jnp.where(is_last_tile, num_ckpts, 0)
             if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
                 is_ckpt_tile = self.metadata_ref.is_prefill_ckpt_tile(p_id, idx)
-                dma_size += jnp.where(is_ckpt_tile, 1, 0)
+                dma_size = dma_size + jnp.where(is_ckpt_tile, 1, 0)
 
-        # Each checkpoint moved one window row's worth of bytes; see
-        # StateInBufferedRef.wait_in for why this counts them on the typed tile.
-        wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
-        pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+        @pl.when(dma_size > 0)
+        def _wait_copy_out():
+            # Each checkpoint moved one window row's worth of bytes; see
+            # StateInBufferedRef.wait_in for why this counts them on the typed tile.
+            wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
+            pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
 def create_allocs(

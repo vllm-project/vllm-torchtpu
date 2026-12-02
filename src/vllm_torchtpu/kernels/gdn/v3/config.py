@@ -86,6 +86,8 @@ class GDNConfig:
     use_2d_act: bool = False
     # Use masked recursive Schur doubling for GDN PER_SEQ triangular inversion.
     use_schur_tri_inv: bool = False
+    # Optional inner GDN chunk size for 2D PER_SEQ super-tiling (0 = disabled).
+    sub_chunk_size: int = 0
 
     @property
     def conv_hbm_offset(self) -> int:
@@ -217,6 +219,8 @@ class GDNConfig:
             suffix += "_2d"
         if self.use_schur_tri_inv and not self.is_kda:
             suffix += "_schur"
+        if self.sub_chunk_size > 0:
+            suffix += f"_sc{self.sub_chunk_size}"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
