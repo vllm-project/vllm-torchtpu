@@ -129,6 +129,9 @@ if TYPE_CHECKING:
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_HANDOFF: str = "wave"
+    TPU_PP_RING_DEPTH: int = 2
+    TPU_PP_EXTRA_STEPS_IN_FLIGHT: int = -1
     TPU_PP_WARM_FIRST: bool = False
     TPU_PP_WARM_FIRST_AGING: float = 10000.0
     TPU_PP_WARM_FIRST_TIER: bool = False
@@ -990,6 +993,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # How pipeline stages hand activations on: "wave" runs one collective
+    # launch on every stage per forward (distributed/pp_wave.py), "ring"
+    # sends each forward's output point to point (distributed/pp_ring.py),
+    # "buffered" runs upstream's buffered hand-off (distributed/pp_buffered.py,
+    # depth TPU_PP_HANDOFF_DEPTH).
+    "TPU_PP_HANDOFF": env_with_choices(
+        "TPU_PP_HANDOFF", "wave", ["wave", "ring", "buffered"]
+    ),
+    # With TPU_PP_HANDOFF=ring: the forwards a stage may queue for sending
+    # to the next stage before end_forward waits for room.
+    "TPU_PP_RING_DEPTH": env_int("TPU_PP_RING_DEPTH", 2),
+    # Steps the engine keeps in flight beyond the pipeline's stage count, for
+    # either hand-off (distributed/pp_push.py extra_steps_in_flight). -1 keeps
+    # each hand-off's default: 0 for the wave, stages // 2 for the ring.
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT": env_int("TPU_PP_EXTRA_STEPS_IN_FLIGHT", -1),
     # Pipeline chunk scheduler: the head of the waiting queue is ordered by
     # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
     # for every second a request has waited, then by arrival (core/
