@@ -107,6 +107,9 @@ def test_olmo35_generates_with_default_flags(monkeypatch, tiny_olmo35: str):
             ),
         )
     finally:
+        # Wait for the engine process to exit: the next engine in this session
+        # needs the chip, and `del llm` alone does not wait for it.
+        llm.llm_engine.engine_core.shutdown()
         del llm
         cleanup_dist_env_and_memory()
 
