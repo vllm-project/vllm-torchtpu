@@ -27,6 +27,8 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+from vllm_torchtpu import envs
+
 
 class TpuNullAll2AllManager(All2AllManagerBase):
     """Probe-only stub; TPU EP dispatch/combine never goes through it."""
@@ -47,6 +49,16 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
 
         out = pallas_all_reduce.all_reduce(self.ranks, input_)
         return super().all_reduce(input_) if out is None else out
+
+    def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        """TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: dim-0 reduce-scatters of the
+        armed group take the armed pair reduce-scatter op; otherwise vLLM's."""
+        out = None
+        if envs.TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES > 0 and dim % max(input_.dim(), 1) == 0:
+            from vllm_torchtpu.distributed import pallas_all_reduce
+
+            out = pallas_all_reduce.reduce_scatter(self.ranks, input_)
+        return super().reduce_scatter(input_, dim) if out is None else out
 
     def _moe_group(self, is_sequence_parallel: bool):
         group = get_ep_group() if is_sequence_parallel else get_dp_group()
