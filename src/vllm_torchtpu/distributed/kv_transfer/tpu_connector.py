@@ -7025,6 +7025,9 @@ class TPURaidenConnectorWorker:
                     num_tokens=registration.num_tokens,
                     expiration_time=tombstone_deadline,
                 )
+                # Only the registration this cleanup read is retired; the
+                # scheduler gives a request a new uuid only after releasing
+                # the old one, which deletes it under this lock first.
                 if self._stage3_registered_sends.get(req_id) is registration:
                     del self._stage3_registered_sends[req_id]
                 self._stage3_terminal_cleanup.pop(req_id, None)
@@ -7037,8 +7040,6 @@ class TPURaidenConnectorWorker:
         ):
             self._drain_stage3_submit_outcomes()
         done_sending, done_recving, failed_recving = engine.poll_stats()
-        sender_failures: set[str] = set()
-        cancelled_sends: set[str] = set()
         if self.is_producer and not self._raiden_stage3_enabled():
             for req_id in done_sending:
                 self._legacy_registered_sends.discard(str(req_id))
@@ -7129,9 +7130,7 @@ class TPURaidenConnectorWorker:
                     self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
-        native_terminal_sends = set(done_sending) | sender_failures
-        terminal_sends = native_terminal_sends | cancelled_sends
-        self._done_sending.update(terminal_sends)
+        self._done_sending.update(done_sending)
         self._done_recving.update(done_recving)
         newly_failed = set(failed_recving) - self._failed_recving
         self._failed_recving.update(failed_recving)
@@ -7146,12 +7145,6 @@ class TPURaidenConnectorWorker:
                 "TPURaidenConnectorWorker rank%d --> failed_recving=%s",
                 self.tp_rank,
                 failed_recving,
-            )
-        if sender_failures:
-            logger.error(
-                "TPURaidenConnectorWorker rank%d --> failed_sending=%s",
-                self.tp_rank,
-                sender_failures,
             )
         if self._raiden_stage3_enabled():
             for req_id in done_recving:

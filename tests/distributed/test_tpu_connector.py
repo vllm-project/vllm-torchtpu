@@ -9431,7 +9431,7 @@ class TestStage3AsyncOptionsThroughGetFinished:
             uuid=78, local_block_ids=(2,), num_tokens=4, expiration_time=now + 60
         )
 
-        def side_thread_registers_again():
+        def register_again_during_the_rpc():
             with worker._stage3_poll_lock:
                 worker._stage3_registered_sends["r1"] = newer
 
@@ -9439,14 +9439,14 @@ class TestStage3AsyncOptionsThroughGetFinished:
             worker._stage3_status_probe_next["r1"] = now - 1
 
             def get_request_block_status(keys):
-                side_thread_registers_again()
+                register_again_during_the_rpc()
                 return [_STAGE3_REGISTRY_STATUS_CANCELLED for _ in keys]
 
             facade.get_request_block_status = get_request_block_status
         elif rpc == "cancel":
 
             def cancel_request_blocks_if_unclaimed(**kwargs):
-                side_thread_registers_again()
+                register_again_during_the_rpc()
                 return True
 
             facade.cancel_request_blocks_if_unclaimed = (
@@ -9456,7 +9456,7 @@ class TestStage3AsyncOptionsThroughGetFinished:
             engine.poll_results = [(["r1"], [], [])]
 
             def complete_request_blocks(**kwargs):
-                side_thread_registers_again()
+                register_again_during_the_rpc()
 
             facade.complete_request_blocks = complete_request_blocks
         with (
