@@ -200,10 +200,10 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
   weights (including mixed `bf16` hidden states with `fp32` weights and
   `head_dtype="float32"` without copying `bf16` weights to `fp32` in HBM), and
   serves sampled-token `logprobs=0` directly when every active request is
-  greedy or has `temperature == 1.0` (matching vLLM's raw unscaled
-  log-probabilities) and `top_k <= merged_candidates`. Requires an unquantized,
-  unbiased LM head; ineligible configs log one warning at load and fall back to
-  full logits.
+  greedy or has `|temperature - 1.0| <= SAMPLING_EPS` (matching vLLM's raw
+  unscaled log-probabilities) and `top_k <= merged_candidates`. Requires an
+  unquantized, unbiased LM head; ineligible configs log one warning at load and
+  fall back to full logits.
 
 Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), chunks
 with `top_k > merged_candidates` (under `"flash_nucleus"`), steps

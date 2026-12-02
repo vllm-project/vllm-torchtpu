@@ -456,7 +456,7 @@ def select_flash_nucleus_chunk_mode(
 
 
 def log_step_path(
-    mode: DistributedSamplingMode | FlashNucleusMode,
+    mode: DistributedChunkMode,
     req_ids: Sequence[str | None],
 ) -> None:
     """Logs once per mode when served traffic (not warmup) takes this path."""

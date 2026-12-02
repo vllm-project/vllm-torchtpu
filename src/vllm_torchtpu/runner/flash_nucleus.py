@@ -197,9 +197,9 @@ def sample_flash_nucleus_step(
         distributed_sampling.log_step_path(mode, runner.input_batch.req_ids)
         need_rank_cpu = torch.zeros((rows,), dtype=torch.bool)
         need_rank_cpu[: cur_end_idx - cur_start_idx] = True
-        need_rank = need_rank_cpu.to(
-            device=sample_hidden_states.device, non_blocking=True
-        )
+        # Blocking upload: need_rank_cpu is a fresh local tensor and TorchTPU
+        # does not retain a reference for non_blocking=True transfers.
+        need_rank = need_rank_cpu.to(device=sample_hidden_states.device)
     else:
         need_rank = torch.zeros(
             (rows,), dtype=torch.bool, device=sample_hidden_states.device

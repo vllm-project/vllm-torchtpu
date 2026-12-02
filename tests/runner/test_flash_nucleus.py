@@ -422,19 +422,19 @@ def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     np.testing.assert_allclose(lists.logprobs, [[-0.5]])
     assert lists.sampled_token_ranks.tolist() == [2]
 
-    # Non-zero cur_start_idx must still mark local chunk rows [0 : end - start].
+    # Non-zero cur_start_idx with >1 active row checks both offset and length.
     flash_nucleus_runner.sample_flash_nucleus_step(
         runner,
         torch.zeros((4, 16), dtype=torch.bfloat16),
         mode,
-        2,
+        1,
         3,
         None,
         needs_logprobs=True,
     )
     temps_off, _, need_rank_off = seen[key]
-    np.testing.assert_allclose(temps_off.squeeze(-1).numpy(), [1.0, 0.0, 0.0, 0.0])
-    assert need_rank_off.tolist() == [True, False, False, False]
+    np.testing.assert_allclose(temps_off.squeeze(-1).numpy(), [0.0, 1.0, 0.0, 0.0])
+    assert need_rank_off.tolist() == [True, True, False, False]
 
 
 def test_runner_sample_tokens_flash_nucleus_logprobs_zero_bypasses_gather():
