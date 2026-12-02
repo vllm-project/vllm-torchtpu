@@ -96,14 +96,16 @@ def cp_lse_ag_out_rs(
     # TODO(weiyulin): Evaluate if we need LSE and reduce to be fp32.
     lse = lse.to(torch.float32)
     if lses is None:
-        lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+        gathered = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
     elif tuple(lses.shape) != (int(group.world_size), *lse.shape):
         # A flat [world * T, H] would broadcast through the logsumexp below.
         raise ValueError(
             f"lses must be [world, *lse.shape] = "
             f"{[int(group.world_size), *lse.shape]}, got {list(lses.shape)}"
         )
-    merged_lse = torch.logsumexp(lses, dim=0)
+    else:
+        gathered = lses
+    merged_lse = torch.logsumexp(gathered, dim=0)
 
     if output.device.type == "tpu":
         # Head-major, so the reduce-scatter's leading axis is the heads and
