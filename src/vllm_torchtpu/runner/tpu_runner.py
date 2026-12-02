@@ -8179,22 +8179,26 @@ class TPUModelRunner(GPUModelRunner):
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
                 self.vllm_config, self.device, self.model
             )
-            max_step_tokens = (
-                self.mm_budget.get_encoder_budget()
-                if self.mm_budget is not None
-                else self.scheduler_config.max_num_encoder_input_tokens
-            )
-            if self.encoder_cudagraph_manager is not None:
-                with self._precompile_timed("multimodal vision encoder"):
-                    self.encoder_cudagraph_manager.precompile_vision_encoder(
-                        max_step_tokens=max_step_tokens
-                    )
             # nn.Module.__getattr__ makes the overlap check fire; the protocol
-            # only tests for precompile_audio_encoder on the model class.
+            # only tests that the model has precompile_audio_encoder.
             # pyrefly: ignore[unsafe-overlap]
-            if isinstance(self.model, SupportsAudioEncoderWarmup):
-                with self._precompile_timed("multimodal audio encoder"):
-                    self.model.precompile_audio_encoder(max_step_tokens=max_step_tokens)
+            audio_warmup = isinstance(self.model, SupportsAudioEncoderWarmup)
+            if self.encoder_cudagraph_manager is not None or audio_warmup:
+                max_step_tokens = (
+                    self.mm_budget.get_encoder_budget()
+                    if self.mm_budget is not None
+                    else self.scheduler_config.max_num_encoder_input_tokens
+                )
+                if self.encoder_cudagraph_manager is not None:
+                    with self._precompile_timed("multimodal vision encoder"):
+                        self.encoder_cudagraph_manager.precompile_vision_encoder(
+                            max_step_tokens=max_step_tokens
+                        )
+                if audio_warmup:
+                    with self._precompile_timed("multimodal audio encoder"):
+                        self.model.precompile_audio_encoder(
+                            max_step_tokens=max_step_tokens
+                        )
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

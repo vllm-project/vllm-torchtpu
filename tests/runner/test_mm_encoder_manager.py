@@ -601,14 +601,16 @@ class _AudioWarmupModel:
 
 @pytest.mark.parametrize(("mm_budget_tokens", "expected"), [(24, 24), (None, 16)])
 @pytest.mark.parametrize("audio_warmup", [True, False], ids=["audio", "no_audio"])
+@pytest.mark.parametrize("replay", [True, False], ids=["replay", "no_replay"])
 def test_capture_model_passes_encoder_step_budget_to_precompile(
-    monkeypatch, mm_budget_tokens, expected, audio_warmup
+    monkeypatch, mm_budget_tokens, expected, audio_warmup, replay
 ):
     """The vision manager and, for a model with the audio warmup capability,
-    its audio warmup get the same budget; other models skip the audio warmup."""
+    its audio warmup get the same budget. The audio warmup also runs without a
+    manager (the default, cudagraph_mm_encoder=False); other models skip it."""
     from vllm_torchtpu.runner import tpu_runner
 
-    encoder_mgr = Mock()
+    encoder_mgr = Mock() if replay else None
     monkeypatch.setattr(
         tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: encoder_mgr
     )
@@ -627,9 +629,10 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
     tpu_runner.TPUModelRunner.capture_model(runner)
-    encoder_mgr.precompile_vision_encoder.assert_called_once_with(
-        max_step_tokens=expected
-    )
+    if replay:
+        encoder_mgr.precompile_vision_encoder.assert_called_once_with(
+            max_step_tokens=expected
+        )
     assert isinstance(runner.model, mm.SupportsAudioEncoderWarmup) == audio_warmup
     if audio_warmup:
         runner.model.precompile_audio_encoder.assert_called_once_with(
