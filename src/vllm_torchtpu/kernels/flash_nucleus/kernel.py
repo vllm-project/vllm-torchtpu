@@ -527,6 +527,8 @@ def _compute_local_monoid(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    use_pallas: bool,
+    vmem_spill_threshold_bytes: int,
     k_lane: int,
     scale: float,
     soft_cap: float | None,
@@ -534,7 +536,38 @@ def _compute_local_monoid(
     seed0: jax.Array,
     seed1: jax.Array,
 ) -> ShardMonoid:
-    """Projects shard logits and accumulates the lane-parallel certified monoid."""
+    """Dispatches local shard projection + monoid to Pallas or fused XLA."""
+    from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import (
+        flash_nucleus_shard_pallas,
+        is_pallas_supported,
+    )
+
+    rows = x.shape[0]
+    shard_vocab = weight.shape[1] if weight_transposed else weight.shape[0]
+    logit_bytes = rows * shard_vocab * 4
+    use_pallas_now = (
+        use_pallas
+        and jax.default_backend() == "tpu"
+        and is_pallas_supported(x.shape[1], shard_vocab, weight.dtype)
+        and (
+            vmem_spill_threshold_bytes <= 0 or logit_bytes >= vmem_spill_threshold_bytes
+        )
+    )
+    if use_pallas_now:
+        return flash_nucleus_shard_pallas(
+            x,
+            weight,
+            inv_temp,
+            vocab_start,
+            num_padding,
+            weight_transposed=weight_transposed,
+            k_lane=k_lane,
+            scale=scale,
+            soft_cap=soft_cap,
+            with_gumbel=with_gumbel,
+            seed0=seed0 if with_gumbel else None,
+            seed1=seed1 if with_gumbel else None,
+        )
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     z_local = lax.dot_general(x, weight, dims, preferred_element_type=jnp.float32)
     out_dtype = jnp.result_type(x.dtype, weight.dtype)
@@ -632,6 +665,8 @@ def _flash_nucleus_exact_body(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    use_pallas: bool,
+    vmem_spill_threshold_bytes: int,
     k_lane: int,
     scale: float,
     soft_cap: float | None,
@@ -657,6 +692,8 @@ def _flash_nucleus_exact_body(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
+        use_pallas=use_pallas,
+        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
@@ -725,6 +762,8 @@ def flash_nucleus_single_shard_exact(
     num_padding: jax.Array,
     *,
     weight_transposed: bool,
+    use_pallas: bool = True,
+    vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -743,6 +782,8 @@ def flash_nucleus_single_shard_exact(
         jnp.int32(0),
         num_padding,
         weight_transposed=weight_transposed,
+        use_pallas=use_pallas,
+        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
@@ -769,6 +810,8 @@ def flash_nucleus_tp_shard_exact(
     tp_size: int,
     k_send: int,
     weight_transposed: bool,
+    use_pallas: bool = True,
+    vmem_spill_threshold_bytes: int = 0,
     k_lane: int = DEFAULT_K_LANE,
     scale: float = 1.0,
     soft_cap: float | None = None,
@@ -790,6 +833,8 @@ def flash_nucleus_tp_shard_exact(
         vocab_start,
         num_padding,
         weight_transposed=weight_transposed,
+        use_pallas=use_pallas,
+        vmem_spill_threshold_bytes=vmem_spill_threshold_bytes,
         k_lane=k_lane,
         scale=scale,
         soft_cap=soft_cap,
