@@ -305,8 +305,14 @@ _DECODE_OPT_LOGGED = False
 # TPU_MINIMAX_M3_INDEXER_DECODE_PROBE (bench only, wrong scores): timing
 # probes of the transposed (decode) tiles of kernel v3. ``nodma``: no page
 # copies or waits; ``nocomp``: no dots or maxima (the copies still run).
+# Skeleton cuts: ``notable`` (with ``nodma``): no block-table run copies;
+# ``empty``: a kernel body that does nothing (launch, grid steps, output
+# write-back only); ``nokernel``: no pallas_call (the XLA glue around it
+# only); ``nolanemax``: per-page cross-lane maxima + lane selects replaced by
+# an elementwise max over the page vregs; ``nocvt``: 4-bit keys bitcast to
+# fp8 (no int4 -> fp8 conversion).
 _DECODE_PROBE_ENV = "TPU_MINIMAX_M3_INDEXER_DECODE_PROBE"
-_DECODE_PROBE_ITEMS = ("nodma", "nocomp")
+_DECODE_PROBE_ITEMS = ("nodma", "nocomp", "notable", "empty", "nokernel", "nolanemax", "nocvt")
 
 
 def decode_probe() -> frozenset:
@@ -315,6 +321,8 @@ def decode_probe() -> frozenset:
     bad = items - set(_DECODE_PROBE_ITEMS)
     if bad:
         raise ValueError(f"{_DECODE_PROBE_ENV}: unknown items {sorted(bad)} in {spec!r}")
+    if "notable" in items and "nodma" not in items:
+        raise ValueError(f"{_DECODE_PROBE_ENV}: notable needs nodma (page reads use the table)")
     if items:
         logger.warning("%s=%s: timing probe, WRONG indexer scores.", _DECODE_PROBE_ENV, spec)
     return items
@@ -600,6 +608,8 @@ def _chunk_maxima_t(
     lanes_acc=None,
     lane_base=0,
     nocomp=False,
+    nolanemax=False,
+    nocvt=False,
 ) -> jax.Array:
     """``[Bq, chunk]`` block maxima of the pages ``buf[first : first + chunk]``
     with the scores computed transposed, ``[2 Bq, tokens]``: the MXU result
@@ -626,7 +636,12 @@ def _chunk_maxima_t(
         for side, p in enumerate((first + j, first + half + j)):
             # Only the right page of a pair can be past the end while its
             # partner is not.
-            pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
+            if nocvt and folded:
+                # Timing probe: the words as fp8 keys, no int4 conversion.
+                k8 = pltpu.bitcast(buf[p, : rows - 1], jnp.float8_e4m3fn)
+                pair.append(jnp.concatenate([k8] * (_page_tokens(rows, dtype) // k8.shape[0]), axis=0))
+            else:
+                pair.append(_transposed_keys(buf, p, live, dtype, folded, side == 1))
             if folded:
                 s = pltpu.bitcast(buf[p, rows - 1 :], jnp.float32)  # [1, S]
                 # Stale VMEM past the request's end, unwritten slots: scale 0.
@@ -658,6 +673,21 @@ def _chunk_maxima_t(
     if not reduce:
         return s
     if lanes_acc is not None:
+        if nolanemax:
+            # Timing probe: one elementwise max over the pages' score vregs.
+            m = functools.reduce(
+                jnp.maximum,
+                [
+                    s[side * block_q : (side + 1) * block_q, j * page_size : (j + 1) * page_size]
+                    for j in range(half)
+                    for side in range(2)
+                ],
+            )  # [Bq, S]
+            width = lanes_acc.shape[1]
+            m = m[:, :width] if width <= page_size else jnp.concatenate(
+                [m] * (width // page_size), axis=1
+            )
+            return jnp.maximum(lanes_acc, m)
         return _fold_maxima_lanes(lanes_acc, s, half, page_size, base=lane_base)
     return _maxima_t(s, half, page_size)
 
@@ -806,6 +836,8 @@ def _kernel_v3(
     A folded 4-bit page (`msa_fp4.scales_in_page`) is ``S / 8`` word rows of
     int4 keys and one row of f32 slot scales (`_chunk_maxima_t`).
     """
+    if "empty" in probe:
+        return  # timing probe: launch + grid steps + output write-back
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
     block_q = q_ref.shape[0]
@@ -1010,6 +1042,8 @@ def _kernel_v3(
                 lanes_acc=None if deferred else acc,
                 lane_base=first,
                 nocomp="nocomp" in probe,
+                nolanemax="nolanemax" in probe,
+                nocvt="nocvt" in probe,
             )  # [Bq, size]
             if acc is not None and not deferred:
                 return m  # the group's [Bq, pages_per_step] block so far
@@ -1248,6 +1282,9 @@ def _kernel_v3_table_runs(
     `_TABLE_RUN_WORDS` words holding its group's entries (`table_runs_fit`).
     Step 0 starts every work item's run and waits for the ones its own copies
     read; step 1 waits for the rest."""
+    probe = kwargs.get("probe", frozenset())
+    if "empty" in probe:
+        return  # timing probe: launch + grid steps + output write-back
     slots, pages_per_step = buf.shape[:2]
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
@@ -1271,7 +1308,7 @@ def _kernel_v3_table_runs(
 
         jax.lax.fori_loop(0, count, body, 0)
 
-    @pl.when(step == 0)
+    @pl.when((step == 0) & ("notable" not in probe))
     def _():
         def start(w, carry):
             copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
@@ -1280,7 +1317,7 @@ def _kernel_v3_table_runs(
         jax.lax.fori_loop(0, num_steps, start, 0)
         wait(first, table_sems.at[0])
 
-    @pl.when(step == 1)
+    @pl.when((step == 1) & ("notable" not in probe))
     def _():
         wait(num_steps - first, table_sems.at[1])
 
@@ -1587,7 +1624,7 @@ def _class_scores(
             kernel_fn = functools.partial(_kernel_v3, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)]
             operands = (work, tile_info, table, seq_pages, q_rows, index_cache)
-        scores_t = pl.pallas_call(
+        call = pl.pallas_call(
             kernel_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=num_prefetch,
@@ -1600,7 +1637,17 @@ def _class_scores(
             compiler_params=params,
             interpret=interpret,
             name="minimax_m3_msa_block_scores",
-        )(*operands)
+        )
+        if "nokernel" in v3_options.get("probe", ()):
+            # Timing probe: the glue only; the scores depend on every operand
+            # but the cache (only element 0 survives in the bench chains).
+            dep = sum(
+                jnp.sum(x.astype(jnp.float32))
+                for x in (work, tile_info, seq_pages, q_rows, grid_spec.grid[0])
+            )
+            scores_t = jnp.zeros(out_shape.shape, jnp.float32) + dep * 0.0
+        else:
+            scores_t = call(*operands)
     else:
         kernel_fn = _KERNELS[kernel]
         if fp4:

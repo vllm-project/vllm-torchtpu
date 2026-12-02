@@ -65,6 +65,7 @@ def _parse():
     p.add_argument("--step-layers", type=int, default=30)
     p.add_argument("--iters", type=int, default=8)
     p.add_argument("--xprof", default="")
+    p.add_argument("--xprof-parts", default="scores")
     p.add_argument("--smoke", action="store_true")
     return p.parse_args()
 
@@ -200,7 +201,12 @@ def main():
                 )  # fmt: skip
                 return plan.small().scores
 
-            fns = {"scores": scores_fn, "kernel": kernel_fn}
+            def fold_fn(q, idx):
+                q = msa_fp4.rotate_queries(q)
+                folded, _ = msa.fold_index_heads(q, lens, cu)
+                return jnp.sum(folded.astype(jnp.float32)).reshape(1)
+
+            fns = {"scores": scores_fn, "kernel": kernel_fn, "fold": fold_fn}
 
             def chain(fn, n, x, idx):
                 def body(_, c):
@@ -245,14 +251,14 @@ def main():
                     ref[0][2].setdefault(part, us)
                     out.append(f"{part} {us:7.1f} ({(us / ref[0][2][part] - 1) * 100:+.1f}%, "
                                f"{us * A.step_layers / 1000:.2f} ms/step)")
-                    if part == "scores" and A.xprof:
+                    if part in A.xprof_parts.split(",") and A.xprof:
                         d = tempfile.mkdtemp(dir=A.xprof)
                         jax.block_until_ready(f(nhi, iq, idx))
                         with jax.profiler.trace(d):
                             jax.block_until_ready(f(nhi, iq, idx))
                         top = op_sums(d, nhi)
                         total = sum(t for _, t in top)
-                        print(f"OPS {case} {name}: device {total:.1f} us/layer", flush=True)
+                        print(f"OPS {case} {name} {part}: device {total:.1f} us/layer", flush=True)
                         for n_, t in top[: 16 if os.environ.get("K21_RAW_OPS") else 10]:
                             print(f"OPS   {t:8.2f}  {n_[:110]}", flush=True)
                 print(f"RES {case:16s} {name:12s} " + " | ".join(out)
