@@ -742,7 +742,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             return w
         return self.conv1d.weight
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(
+        self, act_dtype: torch.dtype | None = None
+    ) -> None:
         """Back the conv weight with a buffer of its own 3-D shape.
 
         The upstream layer rebinds `conv1d.weight` to an `unsqueeze(1)` view
