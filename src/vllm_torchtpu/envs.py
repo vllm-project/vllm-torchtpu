@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_VISIBLE_DEVICE_PATHS: str = ""
+    LWS_WORKER_INDEX: int | None = None
+    LWS_LEADER_ADDRESS: str = ""
     TPU_MULTIHOST_BACKEND: str = ""
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     PYTHON_TRACER_LEVEL: int = 1
@@ -152,6 +155,7 @@ if TYPE_CHECKING:
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
+    RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_KV_TRANSFER_PORT: str = "9100"
@@ -314,6 +318,19 @@ def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
     process runs with a pool size nobody asked for.
     """
     return _nonnegative(env_int(env_name, default), env_name)
+
+
+def env_optional_nonnegative_int(env_name: str) -> Callable[[], int | None]:
+    """Optional integer knob (>= 0 when set; unset or empty reads as ``None``)."""
+    parse_int = env_nonnegative_int(env_name, 0)
+
+    def _get_optional_nonnegative_int_env() -> int | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_int()
+
+    return _get_optional_nonnegative_int_env
 
 
 def _nonnegative(parse: Callable[[], Any], env_name: str) -> Callable[[], Any]:
@@ -543,6 +560,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
+    "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
+    # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_WORKER_INDEX": env_optional_nonnegative_int("LWS_WORKER_INDEX"),
+    # Leader pod DNS address injected by Kubernetes LeaderWorkerSet (LWS)
+    "LWS_LEADER_ADDRESS": env_str("LWS_LEADER_ADDRESS", ""),
     # Backend for multi-host communication on TPU. "" auto-detects: "mp" is
     # used whenever --nnodes > 1 and this isn't set to "ray"; set explicitly
     # to "mp" to force it (e.g. to silence the auto-detection log line).
@@ -1101,6 +1124,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
     ),
+    # Byte cap for Run:AI model streamer CPU buffers per rank (None when unset).
+    "RUNAI_STREAMER_MEMORY_LIMIT": env_optional_int("RUNAI_STREAMER_MEMORY_LIMIT"),
     # KV transfer / Raiden knobs. Each getter in distributed/utils.py
     # documents what its knob does; this is the parsing and the default.
     # Base port for the Raiden connector KV transfer control endpoints.
