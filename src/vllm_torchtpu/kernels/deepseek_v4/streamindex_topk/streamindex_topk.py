@@ -1473,6 +1473,7 @@ def _effective_row_lengths(
         "decode_ring",
         "shared_meta",
         "dcp_axis_name",
+        "per_block_one_subcore",
     ),
 )
 def streamindex_topk(
@@ -1510,6 +1511,7 @@ def streamindex_topk(
     decode_ring: int = 0,
     shared_meta: bool = False,
     dcp_axis_name: str | None = None,
+    per_block_one_subcore: bool = False,
 ) -> jax.Array | tuple[Any, ...]:  # (out, [scores,] [tied])
     """StreamIndex Top-K retrieval.
 
@@ -1620,6 +1622,8 @@ def streamindex_topk(
         ranks), and the result is this rank's share of it, as rank-local
         positions packed into a prefix and `-1` padded. No merge is needed
         afterwards. Needs `return_scores=False`.
+      per_block_one_subcore: forwarded to `sparsecore_topk`; see there. Bitwise
+        identical.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
@@ -2178,6 +2182,7 @@ def streamindex_topk(
                     write_empty_rows=True,
                     scheduling_group_id=sc_group,
                     return_scores=True,
+                    per_block_one_subcore=per_block_one_subcore,
                 )
                 topk_scores_list.append(chunk_topk_scores)
             else:
@@ -2188,6 +2193,7 @@ def streamindex_topk(
                     write_empty_rows=True,
                     scheduling_group_id=sc_group,
                     return_scores=False,
+                    per_block_one_subcore=per_block_one_subcore,
                 )
             topk_idxs.append(chunk_topk_idxs)
             if lane_gather_axis is not None:
@@ -2294,6 +2300,7 @@ SMALL_AG_MAX_TOKENS = 8
         "decode_pack",
         "decode_ring",
         "shared_meta",
+        "per_block_one_subcore",
     ),
 )
 def streamindex_topk_dcp(
@@ -2337,6 +2344,7 @@ def streamindex_topk_dcp(
     lane_split: bool = False,
     lane_local: bool = False,
     chunk_gather: bool = False,
+    per_block_one_subcore: bool = False,
 ) -> jax.Array | tuple[jax.Array, Any]:
     """Exact global top-k over a DCP-sharded KV cache, delivered rank-local.
 
@@ -2420,6 +2428,8 @@ def streamindex_topk_dcp(
       decode_pack: forwarded to `streamindex_topk`; see there. Same result.
       decode_ring: forwarded to `streamindex_topk`; see there. Same result.
       shared_meta: forwarded to `streamindex_topk`; see there. Same result.
+      per_block_one_subcore: forwarded to `streamindex_topk` and
+        `sparsecore_topk`; see there. Bitwise identical.
       lane_split: each lane (the mesh axis beside `dcp_axis_name`, whose ranks
         hold replicas of the same shards) scores only its share of the tokens;
         an all-gather over the lanes restores the token axis. Needs
@@ -2642,6 +2652,7 @@ def streamindex_topk_dcp(
             shared_meta=shared_meta,
             dcp_axis_name=dcp_axis_name if hist_merge else None,
             lane_gather_axis=lane_axis if chunk_gather else None,
+            per_block_one_subcore=per_block_one_subcore,
         )
         scores = None
         if pin:
@@ -2700,6 +2711,7 @@ def streamindex_topk_dcp(
                     (scores.shape[0],), scores.shape[1], dtype=jnp.int32
                 ),
                 write_empty_rows=True,
+                per_block_one_subcore=per_block_one_subcore,
             )
             # Stage 3. Every rank's merged block back, in token order: [T, k]
             # slots. A slot names its source rank and that rank's own list, so
