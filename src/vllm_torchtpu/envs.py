@@ -95,7 +95,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
     TPU_MINIMAX_M3_SP_A2A_E4M3: bool = False
-    TPU_MINIMAX_M3_SP_QUANT_PALLAS: bool = False
+    TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
@@ -1074,10 +1074,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # contracts e4m3 x e4m3 (a change to o_proj's input precision).
     "TPU_MINIMAX_M3_SP_A2A_E4M3": env_bool("TPU_MINIMAX_M3_SP_A2A_E4M3", default=False),
     # With TPU_MINIMAX_M3_SP_A2A_E4M3: the e4m3 row quantization of the heads
-    # runs as one Pallas pass (kernels/sp_quant_rows.py, same bits as the XLA
-    # chain).
-    "TPU_MINIMAX_M3_SP_QUANT_PALLAS": env_bool(
-        "TPU_MINIMAX_M3_SP_QUANT_PALLAS", default=False
+    # runs as Pallas (kernels/sp_quant_rows.py):
+    # "2k" (two passes, amax then quantize, scales by XLA's expression: same
+    # bits) / "jnp" (one pass, the expression in the kernel) / "exact" (one
+    # pass, exact power-of-two scale from amax's bits: differs from XLA's
+    # where XLA's log2(amax / 448) is off at amax = 448 * 2^k).
+    "TPU_MINIMAX_M3_SP_QUANT_PALLAS": env_with_choices(
+        "TPU_MINIMAX_M3_SP_QUANT_PALLAS", "off", ["off", "2k", "2ki", "jnp", "exact"]
     ),
     # Sequence-parallel row reduce-scatters (TPU_MINIMAX_M3_SP_MODE) of at
     # least TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8

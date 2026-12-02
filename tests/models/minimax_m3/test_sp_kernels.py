@@ -114,7 +114,7 @@ def test_quantize_rows_pallas_matches_exact(rows):
     q_ref, s_ref = _pow2_rows_exact(x)
     # Rows [T, 256] and token-major heads [T, 2, 128] (same rows).
     for xin in (x, x.reshape(rows, 2, 128)):
-        q, s = sp_quant_rows.quantize_rows_pow2(xin, interpret=True)
+        q, s = sp_quant_rows.quantize_rows_pow2(xin, mode="exact", interpret=True)
         assert q.dtype == jnp.float8_e4m3fn and q.shape == (rows, 256)
         assert s.shape == (rows, 1)
         np.testing.assert_array_equal(np.asarray(s), s_ref)
@@ -132,7 +132,7 @@ def test_quantize_rows_pallas_all_bf16_maxima():
     x[:, 0] = vals[:rows]
     x[:, 5] = -vals[:rows] * 0.5
     x = jnp.asarray(x, jnp.bfloat16)
-    q, s = sp_quant_rows.quantize_rows_pow2(x, interpret=True)
+    q, s = sp_quant_rows.quantize_rows_pow2(x, mode="exact", interpret=True)
     q_ref, s_ref = _pow2_rows_exact(x)
     np.testing.assert_array_equal(np.asarray(s), s_ref)
     np.testing.assert_array_equal(
@@ -180,3 +180,24 @@ def test_e4m3_rows_matmul_matches_f64():
     ref = (np.asarray(q, np.float64) * np.asarray(rs, np.float64)) @ np.asarray(w, np.float64)
     ref *= np.asarray(ws, np.float64)
     assert _rel(out, ref) < 4e-3
+
+
+@pytest.mark.parametrize("mode", ["2k", "2ki", "jnp"])
+@pytest.mark.parametrize("rows", [24, 1024])
+def test_quantize_rows_pallas_matches_xla_chain(mode, rows):
+    """The modes that evaluate XLA's scale expression: the XLA chain's bits
+    (interpret mode on CPU; on TPU "2k" keeps the expression in XLA)."""
+    rng = np.random.default_rng(rows + 3)
+    x = rng.standard_normal((rows, 256)) * 10.0 ** rng.integers(-3, 4, (rows, 1))
+    x[:, 5] = 448.0 * np.exp2(rng.integers(-20, 20, rows))
+    x[0] = 0.0
+    x = jnp.asarray(x, jnp.bfloat16)
+    q, s = sp_quant_rows.quantize_rows_pow2(x, mode=mode, interpret=True)
+    q_ref, s_ref = sp_o_proj._quantize_rows_pow2_xla(x)
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s_ref))
+    if mode == "2ki":  # x * (1 / scale): equal where the scale is a power of two
+        assert np.mean(np.asarray(q).view(np.uint8) == np.asarray(q_ref).view(np.uint8)) > 0.99
+    else:
+        np.testing.assert_array_equal(
+            np.asarray(q).view(np.uint8), np.asarray(q_ref).view(np.uint8)
+        )
