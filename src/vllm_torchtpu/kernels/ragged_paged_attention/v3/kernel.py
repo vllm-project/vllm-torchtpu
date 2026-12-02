@@ -1029,6 +1029,111 @@ def _ragged_paged_attention_kernel_loop(
             s_scale = sm_scale
             if k_scale is not None:
                 s_scale *= k_scale
+            use_blocked_bf16 = (
+                case != RpaCase.DECODE
+                and not mask_last_chunk
+                and step_bkv_csz == 512
+                and len(indices) > 8
+                and q_dtype == jnp.bfloat16
+            )
+
+            def _run_blocked_bf16_vreg(kv_head_idx, bq_cs, lm_slices):
+                # Accumulate long unmasked bkv blocks (>8 sub-chunks) in local
+                # bf16, then merge once per block in fp32 to prevent bf16
+                # denominator swamping without fp32 inner-loop VREG spills.
+                chunk_cnt = len(bq_cs)
+                m_sub = [None] * chunk_cnt
+                l_sub = [None] * chunk_cnt
+                acc_sub = [None] * chunk_cnt
+                prev_p = None
+                prev_v = None
+                prev_c = -1
+                prev_e = None
+                for g_pos, idx in enumerate(indices):
+                    bk_c, bv_c = load_bkv(
+                        bkv_sem_idx,
+                        kv_head_idx,
+                        idx * step_bkv_csz,
+                        step_bkv_csz,
+                    )
+                    for c_idx in range(chunk_cnt):
+                        s = (
+                            jnp.matmul(
+                                bq_cs[c_idx],
+                                bk_c.T,
+                                preferred_element_type=jnp.float32,
+                            ).astype(q_dtype)
+                            * s_scale
+                        )
+                        s_rm = jnp.max(s, axis=1, keepdims=True)
+                        if g_pos == 0:
+                            m_sub[c_idx] = s_rm
+                            cur_p = jnp.exp(s - jnp.broadcast_to(s_rm, s.shape))
+                            cur_e = None
+                            l_sub[c_idx] = jnp.sum(
+                                cur_p, axis=1, keepdims=True, dtype=q_dtype
+                            )
+                        else:
+                            m_prev = m_sub[c_idx]
+                            m_new = jnp.maximum(m_prev, s_rm)
+                            m_sub[c_idx] = m_new
+                            cur_p = jnp.exp(s - jnp.broadcast_to(m_new, s.shape))
+                            cur_e = jnp.exp(m_prev - m_new)
+                            l_sub[c_idx] = cur_e * l_sub[c_idx] + jnp.sum(
+                                cur_p, axis=1, keepdims=True, dtype=q_dtype
+                            )
+                        if prev_p is not None:
+                            pv = jnp.matmul(
+                                prev_p,
+                                prev_v,
+                                preferred_element_type=jnp.float32,
+                            ).astype(q_dtype)
+                            if v_scale is not None:
+                                pv *= v_scale
+                            if prev_e is None:
+                                acc_sub[prev_c] = pv
+                            else:
+                                acc_sub[prev_c] = (
+                                    jnp.broadcast_to(prev_e, acc_sub[prev_c].shape)
+                                    * acc_sub[prev_c]
+                                    + pv
+                                )
+                        prev_p, prev_v, prev_c, prev_e = cur_p, bv_c, c_idx, cur_e
+                assert prev_p is not None
+                pv = jnp.matmul(
+                    prev_p,
+                    prev_v,
+                    preferred_element_type=jnp.float32,
+                ).astype(q_dtype)
+                if v_scale is not None:
+                    pv *= v_scale
+                if prev_e is None:
+                    acc_sub[prev_c] = pv
+                else:
+                    acc_sub[prev_c] = (
+                        jnp.broadcast_to(prev_e, acc_sub[prev_c].shape)
+                        * acc_sub[prev_c]
+                        + pv
+                    )
+                for c_idx in range(chunk_cnt):
+                    sl = lm_slices[c_idx]
+                    m_g = m_vmem_ref.at[*sl][...].astype(jnp.float32)
+                    l_g = l_vmem_ref.at[*sl][...].astype(jnp.float32)
+                    a_g = acc_vmem_ref.at[*sl][...].astype(jnp.float32)
+                    m_s = m_sub[c_idx].astype(jnp.float32)
+                    l_s = l_sub[c_idx].astype(jnp.float32)
+                    a_s = acc_sub[c_idx].astype(jnp.float32)
+                    m_n = jnp.maximum(m_g, m_s)
+                    e_g = jnp.exp(m_g - m_n)
+                    e_s = jnp.exp(m_s - m_n)
+                    m_vmem_ref.at[*sl][...] = m_n.astype(m_vmem_ref.dtype)
+                    l_vmem_ref.at[*sl][...] = (e_g * l_g + e_s * l_s).astype(
+                        l_vmem_ref.dtype
+                    )
+                    acc_vmem_ref.at[*sl][...] = (
+                        broadcast_minor(e_g, a_g.shape) * a_g
+                        + broadcast_minor(e_s, a_s.shape) * a_s
+                    ).astype(acc_vmem_ref.dtype)
 
             def _run_vreg_bq_chunk(bq_start, kv_head_idx):
                 bq_c = load_bq(
@@ -1046,6 +1151,9 @@ def _ragged_paged_attention_kernel_loop(
                         cur_bq_csz * num_q_heads_per_kv_head,
                     ),
                 )
+                if use_blocked_bf16:
+                    _run_blocked_bf16_vreg(kv_head_idx, [bq_c], [lm_slice])
+                    return
                 m_val = m_vmem_ref.at[*lm_slice][...].astype(out_dtype)
                 l_val = l_vmem_ref.at[*lm_slice][...].astype(out_dtype)
                 acc_val = acc_vmem_ref.at[*lm_slice][...].astype(out_dtype)
@@ -1156,6 +1264,9 @@ def _ragged_paged_attention_kernel_loop(
                     )
                     for offset in range(chunk_cnt)
                 ]
+                if use_blocked_bf16:
+                    _run_blocked_bf16_vreg(kv_head_idx, bq_cs, lm_slices)
+                    return
                 m_vals = [m_vmem_ref.at[*sl][...].astype(out_dtype) for sl in lm_slices]
                 l_vals = [l_vmem_ref.at[*sl][...].astype(out_dtype) for sl in lm_slices]
                 acc_vals = [
@@ -1709,7 +1820,10 @@ def _ragged_paged_attention_kernel_loop(
                         if (
                             use_causal_mask
                             and sliding_window is None
-                            and bkv_csz >= 1280
+                            and (
+                                bkv_csz >= 1280
+                                or (bkv_csz == 512 and bkv_sz // bkv_csz > 8)
+                            )
                             and bkv_csz % 256 == 0
                         )
                         else (
@@ -2481,6 +2595,7 @@ def get_default_block_sizes(
     case: RpaCase = RpaCase.MIXED,
     share_decode_prefix: bool = False,
     static_q_len: int | None = None,
+    allow_blocked_bf16: bool = True,
 ):
     """Get (bq, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -2564,6 +2679,20 @@ def get_default_block_sizes(
                             bkv_csz = cand
                             break
                         cand -= 128
+                    cand_bkv = 4 * page_size
+                    if (
+                        allow_blocked_bf16
+                        and q_dtype == jnp.bfloat16
+                        and bkv_csz == page_size
+                        and kv_packing >= 4
+                        and page_size > 128
+                        and cand_bkv <= max_kv
+                        and cand_bkv % 512 == 0
+                        and (cand_bkv * num_kv_heads_x2 * head_dim * 4 // kv_packing)
+                        <= 7 * 1024 * 1024
+                    ):
+                        bkv_sz = cand_bkv
+                        bkv_csz = 512
                 else:
                     bkv_csz = min(page_size, bkv_sz)
                     cand_bkv = 4 * page_size
@@ -2801,8 +2930,21 @@ def ragged_paged_attention(
         if has_bank_conflicts(bkv_stride):
             bkv_stride += 1
 
+        use_blocked_bf16_acc = (
+            case != RpaCase.DECODE
+            and bkv_csz == 512
+            and bkv_sz >= 4 * page_size
+            and bkv_sz // bkv_csz > 8
+            and sliding_window is None
+            and soft_cap is None
+            and q_scale is None
+            and q.dtype == jnp.bfloat16
+            and out_dtype == jnp.bfloat16
+        )
         acc_dtype = (
-            jnp.float32 if (case == RpaCase.DECODE or bkv_csz < 800) else out_dtype
+            jnp.float32
+            if (case == RpaCase.DECODE or (bkv_csz < 800 and not use_blocked_bf16_acc))
+            else out_dtype
         )
 
         double_buf_vmem_bytes = get_vmem_estimate_bytes(
@@ -3086,6 +3228,12 @@ def ragged_paged_attention(
                 case=case,
                 share_decode_prefix=share_decode_prefix,
                 static_q_len=static_q_len,
+                allow_blocked_bf16=(
+                    sliding_window is None
+                    and soft_cap is None
+                    and q_scale is None
+                    and out_dtype == jnp.bfloat16
+                ),
             )
         return {
             "bq_sz": block_sizes[0],

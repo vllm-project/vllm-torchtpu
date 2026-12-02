@@ -108,7 +108,7 @@ def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_
         (jnp.bfloat16, 800, (1, 8000, 1, 800), (512, 1600, 128, 800)),
         (jnp.bfloat16, 1024, (1, 8192, 1, 1024), (512, 2048, 128, 1024)),
         (jnp.float8_e4m3fn, 1600, (1, 12800, 1, 1600), (256, 6400, 128, 1280)),
-        (jnp.float8_e4m3fn, 1664, (1, 13312, 1, 1664), (256, 3328, 128, 1664)),
+        (jnp.float8_e4m3fn, 1664, (1, 13312, 1, 1664), (256, 6656, 128, 512)),
         (jnp.float8_e4m3fn, 1792, (1, 14336, 1, 1792), (256, 3584, 128, 512)),
     ],
 )
@@ -656,3 +656,61 @@ def test_prefill_diag_subchunk_unaligned_multiseq_parity(page_size):
     assert not np.isnan(out_f32).any()
     rel_l2 = np.linalg.norm(out_f32 - ref) / (np.linalg.norm(ref) + 1e-12)
     assert rel_l2 < 0.025, f"page_size={page_size} rel_l2={rel_l2:.6f}"
+
+
+def test_p1664_4page_512_promotion_guards():
+    """Verify 4*1664/512 tiling requires max_kv >= 4*page_size and <=7 MiB bkv."""
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+        short = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            12,
+            2,
+            256,
+            1664,
+            2048,
+            32,
+            3,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert (short["bkv_sz"], short["bkv_csz"]) == (3328, 1664)
+        wide_kv = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            16,
+            4,
+            256,
+            1664,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert (wide_kv["bkv_sz"], wide_kv["bkv_csz"]) == (3328, 1664)
+        no_blk = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.float8_e4m3fn,
+            12,
+            2,
+            256,
+            1664,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+            allow_blocked_bf16=False,
+        )
+        assert (no_blk["bkv_sz"], no_blk["bkv_csz"]) == (3328, 1664)
+        f32_q = rpa_v3.get_default_block_sizes(
+            jnp.float32,
+            jnp.float8_e4m3fn,
+            12,
+            2,
+            256,
+            1664,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert (f32_q["bkv_sz"], f32_q["bkv_csz"]) == (3328, 1664)
