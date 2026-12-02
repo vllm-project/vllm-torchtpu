@@ -248,6 +248,7 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import moe_redundant
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
 
     _note_use(hidden_states)
@@ -265,9 +266,9 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
         norm_w = norm.weight
     gu, dn = shared.gate_up_proj, shared.down_proj
     is_padding = _padding(partial.shape[0], partial.device)
-    rx = getattr(routed, "_rx_copies_flat", None)
-    if rx is None:
-        rx = getattr(routed, "_rx_copies", None)
+    # The replica table the served path's to_physical reads (_rx_moves under
+    # TPU_MOE_REPLICA_ASSIGN_MOVES): another buffer changes the input list.
+    rx = moe_redundant.served_table(routed)
     if rx is None:
         rx = torch.zeros((1,), dtype=torch.int32, device=partial.device)
     start = getattr(routed, "_experts_start", None)

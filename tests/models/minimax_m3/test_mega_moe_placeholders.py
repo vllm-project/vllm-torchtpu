@@ -20,9 +20,14 @@ Kernel A trace sliced the padding mask ahead of the op, so the bool buffer's
 first use moved ahead of the post-attention norm weight. This checks the
 Kernel A forward against a stand-in for the served path that reads the same
 operands in the served order (the mask, sliced, right after the router's
-correction bias), at two decode buckets, with
+correction bias), at the c16 decode buckets up to Kernel A's 48 rows, with
 tests/utils/placeholder_signature.py. It fails on the pre-fix forward
 (9b1d8e71b8) and passes on the fix (6895c8c86b).
+
+j-af859c42 and j-4be79e33 (c16 env, TPU_MOE_REPLICA_ASSIGN_MOVES=1) failed the
+same way at 57 positions: Kernel A passed the [128, 2] copies table where the
+served to_physical reads the [32] move table. The replica table is now checked
+in each replica-assign mode, with the pre-fix pick as a negative control.
 """
 
 import pytest
@@ -85,7 +90,13 @@ def _fake_layer():
         "_tpd_s",
     ):
         setattr(routed, name, p(2, 2))
-    routed._rx_copies_flat = torch.zeros(E, 2, dtype=torch.int32)
+    # The three replica buffers moe_redundant.install registers, each its own
+    # shape so a swap shows in the placeholder list (served shapes: _rx_copies
+    # [128, 2], _rx_moves [32]).
+    routed._rx_plan = object()
+    routed._rx_copies = torch.zeros(E, 2, dtype=torch.int32)
+    routed._rx_copies_flat = torch.zeros(E * 4, dtype=torch.int32)
+    routed._rx_moves = torch.zeros(3, dtype=torch.int32)
     moe.experts = torch.nn.Module()
     moe.experts.routed_experts = routed
     layer.block_sparse_moe = moe
@@ -113,12 +124,22 @@ def padded_step(monkeypatch):
     return token_padding
 
 
-def test_kernel_a_subgraph_inputs_match_the_served_path(padded_step):
+# The buffer moe_redundant.to_physical reads on TPU per replica-assign mode.
+_SERVED_TABLE = {"plain": "_rx_copies", "fast": "_rx_copies_flat", "moves": "_rx_moves"}
+
+
+def _set_mode(monkeypatch, mode):
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    monkeypatch.setattr(moe_redundant, "FAST", mode == "fast")
+    monkeypatch.setattr(moe_redundant, "MOVES", mode == "moves")
+
+
+def _check(token_padding, mode):
     import vllm.distributed
 
     from vllm_torchtpu.distributed import pallas_all_reduce
 
-    token_padding = padded_step
     layer = _fake_layer()
     moe = layer.block_sparse_moe
     shared, routed = moe.shared_experts, moe.experts.routed_experts
@@ -149,7 +170,7 @@ def test_kernel_a_subgraph_inputs_match_the_served_path(padded_step):
             [
                 *touched[1:],
                 mask,
-                routed._rx_copies_flat,
+                getattr(routed, _SERVED_TABLE[mode]),
                 routed.w13_weight,
                 routed.w2_weight,
                 routed.w13_weight_scale,
@@ -168,6 +189,29 @@ def test_kernel_a_subgraph_inputs_match_the_served_path(padded_step):
         return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, H))
 
     assert_same_placeholders(
-        {"served": served, "kernel_a": kernel_a}, make_args, num_tokens=(4, 8)
+        {"served": served, "kernel_a": kernel_a}, make_args, num_tokens=(4, 8, 24, 40, 48)
     )
     assert layer.self_attn.o_proj.reduce_results is True
+
+
+@pytest.mark.parametrize("mode", ["plain", "fast", "moves"])
+def test_kernel_a_subgraph_inputs_match_the_served_path(padded_step, monkeypatch, mode):
+    _set_mode(monkeypatch, mode)
+    _check(padded_step, mode)
+
+
+def test_flat_table_under_moves_is_caught(padded_step, monkeypatch):
+    """Negative control: the pre-fix pick (_rx_copies_flat, else _rx_copies)
+    under TPU_MOE_REPLICA_ASSIGN_MOVES, as in the c16 env of j-af859c42 and
+    j-4be79e33 ([128, 2] where the served subgraph has the [32] move table)."""
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    _set_mode(monkeypatch, "moves")
+
+    def pre_fix(layer):
+        rx = getattr(layer, "_rx_copies_flat", None)
+        return rx if rx is not None else getattr(layer, "_rx_copies", None)
+
+    monkeypatch.setattr(moe_redundant, "served_table", pre_fix)
+    with pytest.raises(AssertionError, match="placeholder lists differ"):
+        _check(padded_step, "moves")

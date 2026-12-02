@@ -685,6 +685,22 @@ def copies_table(plan: LayerPlacement) -> torch.Tensor:
     return table
 
 
+def served_table(layer: Any) -> torch.Tensor | None:
+    """The replica buffer ``to_physical`` reads on TPU: ``_rx_moves`` with
+    TPU_MOE_REPLICA_ASSIGN_MOVES, ``_rx_copies_flat`` with
+    TPU_MOE_REPLICA_ASSIGN_FAST, else ``_rx_copies``; None without a placement.
+
+    An op that stands in for the served MoE (models/minimax_m3/mega_moe.py)
+    takes this buffer so its graph inputs match the served path's."""
+    if getattr(layer, "_rx_plan", None) is None:
+        return None
+    if MOVES:
+        return layer._rx_moves
+    if FAST:
+        return layer._rx_copies_flat
+    return layer._rx_copies
+
+
 def to_physical(
     layer: Any, topk_ids: torch.Tensor, topk_weights: torch.Tensor
 ) -> torch.Tensor:
