@@ -115,7 +115,7 @@ def _apply_logit_postprocess(
     scale: float,
     soft_cap: float | None,
 ) -> jax.Array:
-    """Matches vLLM ``LogitsProcessor.forward`` (``soft_cap`` then ``scale``)."""
+    """Applies ``soft_cap`` then ``scale`` in fp32 before casting to ``out_dtype``."""
     z_out = z.astype(out_dtype).astype(jnp.float32)
     if soft_cap is not None:
         z_out = (
