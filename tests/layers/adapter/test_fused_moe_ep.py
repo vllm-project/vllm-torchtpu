@@ -1386,11 +1386,14 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     [
         ("situ:4.0:25.0", (4.0, 25.0)),
         ("situ:4.0:none", (4.0, None)),
+        ("situ:1e-05:25.0", (1e-5, 25.0)),
         ("situ", None),
         ("situ:4.0", None),
+        ("situ:abc:25.0", None),
         ("situ:0.0:25.0", None),
         ("situ:-1.0:25.0", None),
         ("situ:4.0:0.0", None),
+        ("situ:4.0:-1.0", None),
         ("situ:nan:25.0", None),
         ("situ:4.0:inf", None),
         ("gelu", None),
@@ -1398,11 +1401,11 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
 )
 def test_situ_activation_parsing_and_admission(activation, expected):
     from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+        _act_tag,
         _apply_act,
         is_supported_act_fn,
-        parse_situ_act_fn,
     )
-    from vllm_torchtpu.kernels.megablox.gmm_v2 import situ_and_mul
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import parse_situ_act_fn, situ_and_mul
 
     assert parse_situ_act_fn(activation) == expected
     assert is_supported_act_fn(activation) == (expected is not None)
@@ -1418,6 +1421,8 @@ def test_situ_activation_parsing_and_admission(activation, expected):
     else:
         assert op == "op"
         assert seen[0][3] == activation
+        tag = _act_tag(activation)
+        assert tag.startswith("_") and tag[1:].replace("_", "").isalnum()
         gate = jnp.asarray([[-3.0, 0.5, 7.0]], dtype=jnp.float32)
         up = jnp.asarray([[-30.0, 2.0, 40.0]], dtype=jnp.float32)
         np.testing.assert_allclose(
@@ -1571,3 +1576,240 @@ def test_compressed_tensors_mxfp4_armed_dispatch_and_internal_mk(monkeypatch):
     assert seen[0][3].shape == (2, 2, 256)
     assert seen[0][4].shape == (2, 2, 128)
     assert seen[0][7].shape == (4,)
+
+    # SP prefill routes through apply_with_routing even when fused EP is armed.
+    # It must unsqueeze the 3-D base buffers inside the forward rather than
+    # lifting the 4-D Parameter views as graph inputs.
+    method._tpu_activation_str = "situ:4.0:25.0"
+    method._tpu_topk_weights_float32 = False
+    layer._experts_start = torch.zeros((), dtype=torch.int32)
+    gmm_calls = []
+    monkeypatch.setattr(
+        mod.token_padding,
+        "zero_routing_weights_for_padding",
+        lambda ids, weights, **_kw: (ids, weights),
+    )
+    monkeypatch.setattr(mod, "fused_moe_gmm", lambda **kw: gmm_calls.append(kw) or x)
+    routed_out = method.apply_with_routing(
+        layer,
+        x,
+        torch.full((4, 2), 0.5, dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.int32),
+    )
+    assert routed_out is x
+    assert len(gmm_calls) == 1
+    assert gmm_calls[0]["w1_scale"].shape == (2, 2, 1, 256)
+    assert gmm_calls[0]["w2_scale"].shape == (2, 2, 1, 128)
+    assert gmm_calls[0]["w1_scale"]._base is layer._tpu_fused_w13_scale
+    assert gmm_calls[0]["w2_scale"]._base is layer._tpu_fused_w2_scale
+
+
+class _CpuAsTpu:
+    """Test helper returning a CPU tensor when loader code calls `.to("tpu")`."""
+
+    def __init__(self, tensor: torch.Tensor):
+        self._tensor = tensor
+
+    def to(self, device: str) -> torch.Tensor:
+        assert device == "tpu"
+        return self._tensor
+
+
+@pytest.mark.parametrize("configured_block", [None, 128])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        None,
+        "mesh",
+        "tokens",
+        "smem",
+        "routing",
+        "experts",
+        "activation",
+        "simulation",
+        "prepared_scales",
+    ],
+)
+def test_compressed_tensors_mxfp4_admission_and_prepared_weight_validation(
+    monkeypatch, refusal, configured_block
+):
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_mxfp4 as mod,
+    )
+
+    hidden, inter, experts = 512, 512, 1
+    layer = _compressed_tensors_mxfp4_layer(hidden=hidden, inter=inter, experts=experts)
+    layer.moe_config.experts_per_token = 2
+    layer.e_score_correction_bias = torch.full(
+        (experts * _STUB_EP,), 0.25, dtype=torch.bfloat16
+    )
+    originals = (layer.w13_weight_packed, layer.w2_weight_packed)
+    method = object.__new__(mod.VllmCompressedTensorsW4ANMxfp4MoEMethod)
+    method.moe = SimpleNamespace(
+        intermediate_size_per_partition=inter,
+        intermediate_size_per_partition_unpadded=inter,
+    )
+    method.group_size = 32
+    admission = {}
+    if refusal == "mesh":
+        admission["has_mesh"] = False
+    elif refusal == "tokens":
+        admission["node_tokens"] = 1
+    elif refusal == "smem":
+        admission["smem_bytes"] = 1
+    elif refusal == "routing":
+        layer.hash_indices_table = torch.zeros(8, dtype=torch.int32)
+    elif refusal == "experts":
+        layer.global_num_experts = 3
+    elif refusal == "activation":
+        layer.activation = "gelu"
+    elif refusal == "simulation":
+        monkeypatch.setattr(mod.moe_routing, "_SIMULATION_STRATEGY", object())
+
+    loads = []
+    requants = []
+    events = []
+
+    def load(w):
+        events.append("load")
+        loads.append(w.clone())
+        e, n, half_k = w.shape
+        return torch.empty((e, 2 * half_k, n // 2), dtype=torch.float4_e2m1fn_x2)
+
+    def requant(w, scales, block):
+        events.append("requant")
+        requants.append(block)
+        # Checkpoint packed weights must remain intact before validation.
+        assert layer.w13_weight_packed is originals[0]
+        assert layer.w2_weight_packed is originals[1]
+        e, n, half_k = w.shape
+        weight = torch.empty((e, 2 * half_k, n // 2), dtype=torch.float4_e2m1fn_x2)
+        scale = torch.ones(e, 2 * half_k // block, 1, n, dtype=torch.float32)
+        if refusal == "prepared_scales":
+            scale = scale[..., :-1]
+        return weight, scale
+
+    original_prebuild = bridge.prebuild_fused_moe_ep
+
+    def prebuild(candidate, **kwargs):
+        events.append("admission")
+        assert requants == [] and loads == []
+        assert candidate.w13_weight_packed is originals[0]
+        assert candidate.w2_weight_packed is originals[1]
+        with patch.object(bridge, "prebuild_fused_moe_ep", original_prebuild):
+            return _prebuild(candidate, **admission, **kwargs)
+
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", True)
+    monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", configured_block)
+    monkeypatch.setattr(mod, "RoutedExperts", torch.nn.Module)
+    monkeypatch.setattr(mod, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(mod, "load_kmajor_fp4", load)
+    monkeypatch.setattr(mod, "requant_load_kmajor_fp4", requant)
+    monkeypatch.setattr(mod, "prebuild_fused_moe_kernel", lambda **kw: None)
+    monkeypatch.setattr(mod, "release_memory_to_os", lambda: None)
+    monkeypatch.setattr(
+        mod.moe_routing, "register_experts_start_buffer", lambda *a, **kw: None
+    )
+    monkeypatch.setattr(
+        mod.moe_routing, "validate_linear_ep_placement", lambda *a: None
+    )
+    monkeypatch.setattr(method, "_loaded_data", lambda param: _CpuAsTpu(param.data))
+    monkeypatch.setattr(bridge, "prebuild_fused_moe_ep", prebuild)
+
+    if refusal == "prepared_scales":
+        with pytest.raises(
+            AssertionError,
+            match="prepared weights violate the admitted layout: w1_scale",
+        ):
+            method.process_weights_after_loading(layer)
+        assert events == ["admission", "requant", "requant"]
+        assert requants == [configured_block or 64] * 2
+        assert loads == []
+        assert layer.w13_weight_packed is originals[0]
+        assert layer.w2_weight_packed is originals[1]
+        assert not bridge.fused_moe_ep_supported(method)
+        return
+
+    method.process_weights_after_loading(layer)
+    assert events[0] == "admission"
+    assert not hasattr(layer, "w13_weight_packed")
+    assert not hasattr(layer, "w2_weight_packed")
+
+    if refusal is None:
+        expected_block = configured_block or 64
+        assert events == ["admission", "requant", "requant"]
+        assert requants == [expected_block, expected_block]
+        assert loads == []
+        assert bridge.fused_moe_ep_supported(method)
+        assert layer._tpu_fused_w13_scale.shape == (
+            experts,
+            hidden // expected_block,
+            2 * inter,
+        )
+        assert layer._tpu_fused_w2_scale.shape == (
+            experts,
+            inter // expected_block,
+            hidden,
+        )
+        assert (
+            layer.w13_weight_scale.data_ptr() == layer._tpu_fused_w13_scale.data_ptr()
+        )
+        assert layer.w2_weight_scale.data_ptr() == layer._tpu_fused_w2_scale.data_ptr()
+        staged_bias = bridge.score_bias_operand(layer)
+        assert staged_bias is not None and staged_bias.dtype == torch.float32
+        torch.testing.assert_close(
+            staged_bias, torch.full((experts * _STUB_EP,), 0.25, dtype=torch.float32)
+        )
+    else:
+        assert not bridge.fused_moe_ep_supported(method)
+        assert not hasattr(layer, "_tpu_fused_w13_scale")
+        assert bridge.score_bias_operand(layer) is None
+        expected_block = configured_block or 32
+        assert layer.w13_weight_scale.shape == (
+            experts,
+            hidden // expected_block,
+            1,
+            2 * inter,
+        )
+        assert layer.w2_weight_scale.shape == (
+            experts,
+            inter // expected_block,
+            1,
+            hidden,
+        )
+        if configured_block is None:
+            assert requants == []
+            assert len(loads) == 2
+        else:
+            assert requants == [configured_block, configured_block]
+            assert loads == []
+
+
+@pytest.mark.parametrize("bad_block", [0, -64])
+def test_compressed_tensors_mxfp4_rejects_nonpositive_requant_block(
+    monkeypatch, bad_block
+):
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+        compressed_tensors_moe_w4an_mxfp4 as mod,
+    )
+
+    hidden, inter, experts = 512, 512, 1
+    layer = _compressed_tensors_mxfp4_layer(hidden=hidden, inter=inter, experts=experts)
+    method = object.__new__(mod.VllmCompressedTensorsW4ANMxfp4MoEMethod)
+    method.moe = SimpleNamespace(
+        intermediate_size_per_partition=inter,
+        intermediate_size_per_partition_unpadded=inter,
+    )
+    method.group_size = 32
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", True)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_ENABLE_W4A8", True)
+    monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", bad_block)
+    monkeypatch.setattr(mod, "RoutedExperts", torch.nn.Module)
+    monkeypatch.setattr(mod, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(method, "_loaded_data", lambda param: _CpuAsTpu(param.data))
+
+    with pytest.raises(
+        ValueError, match="MOE_REQUANTIZE_BLOCK_SIZE must be a positive integer"
+    ):
+        method.process_weights_after_loading(layer)

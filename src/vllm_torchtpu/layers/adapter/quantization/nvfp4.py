@@ -202,55 +202,18 @@ def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
 
 def _prebuild_w4a8(layer, activation, configured_block):
     """Admit the proposed runtime layout while checkpoint weights are intact."""
-    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_fused_moe_ep
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_w4a8_fused_moe_ep
 
-    if not (
-        envs.USE_MOE_FUSED_EP_KERNEL
-        and envs.MOE_FUSED_EP_ENABLE_W4A8
-        and layer.moe_config.moe_parallel_config.use_ep
-    ):
-        return None, configured_block
-    from vllm_torchtpu.kernels.fused_moe.v2.host import PACK4, U32_SUBLANE_TILE
-
-    block = U32_SUBLANE_TILE * PACK4 if configured_block is None else configured_block
-    hidden = layer.w13_weight.shape[-1] * 2
-    inter = layer.w2_weight.shape[-1] * 2
-    if block <= 0 or hidden % block:
-        logger.info_once(
-            "NVFP4 fused EP not engaged: weight block-%d cannot "
-            "serve hidden=%d; retaining the GMM weight recipe.",
-            block,
-            hidden,
-        )
-        return None, configured_block
-    inter = align_to(inter, block)
-    experts = layer.w13_weight.shape[0]
-    # Admission reads only shapes/dtypes. Meta tensors allocate no weight
-    # storage and describe Torch's packed, K-major FP4 representation.
-    weights = (
-        torch.empty(
-            (experts, hidden, inter), dtype=torch.float4_e2m1fn_x2, device="meta"
-        ),
-        torch.empty(
-            (experts, inter, hidden // 2), dtype=torch.float4_e2m1fn_x2, device="meta"
-        ),
-        torch.empty(
-            (experts, hidden // block, 1, 2 * inter), dtype=torch.float32, device="meta"
-        ),
-        torch.empty(
-            (experts, inter // block, 1, hidden), dtype=torch.float32, device="meta"
-        ),
-    )
-    op = prebuild_fused_moe_ep(
+    return prebuild_w4a8_fused_moe_ep(
         layer,
-        topk=layer.moe_config.experts_per_token,
-        renormalize=layer.renormalize,
-        activation=activation,
-        weight_format="fp4",
-        rhs_qb=block,
-        weights=weights,
+        activation,
+        configured_block,
+        experts=layer.w13_weight.shape[0],
+        hidden=layer.w13_weight.shape[-1] * 2,
+        inter=layer.w2_weight.shape[-1] * 2,
+        pad_inter=True,
+        format_label="NVFP4",
     )
-    return op, block if op is not None else configured_block
 
 
 @register_quantization_config(get_tpu_quant_method(NVFP4))
