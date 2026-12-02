@@ -195,22 +195,25 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
   full-vocabulary all-gather. When a shard's `[batch, shard_vocab]` float32
   logits reach 4× per-core VMEM and `shard_vocab % 512 == 0`, the fused Pallas
   kernel avoids materializing `[batch, shard_vocab]` logits in HBM; smaller
-  shapes use the fused XLA monoid. Uncertified rows run an exact on-device
-  micro-batched `lax.cond` fallback. Supports `bf16` and `fp32` `lm_head`
-  weights (including mixed `bf16` hidden states with `fp32` weights and
-  `head_dtype="float32"` without copying `bf16` weights to `fp32` in HBM), and
-  serves sampled-token `logprobs=0` directly when every active request is
-  greedy or has `|temperature - 1.0| <= SAMPLING_EPS` (matching vLLM's raw
-  unscaled log-probabilities) and `top_k <= merged_candidates`. Requires an
+  shapes use the fused XLA monoid. Uncertified rows (and under `logprobs=0`,
+  certified rows whose sampled logit falls at or below the global ceiling so
+  their inclusive rank cannot be certified from candidates alone) run an exact
+  on-device micro-batched `lax.cond` fallback without resampling certified
+  tokens. Supports `bf16` and `fp32` `lm_head` weights (including mixed `bf16`
+  hidden states with `fp32` weights and `head_dtype="float32"` without copying
+  `bf16` weights to `fp32` in HBM), and serves sampled-token `logprobs=0`
+  directly when every active request is greedy or has
+  `|temperature - 1.0| <= 1e-5` (matching vLLM's raw unscaled
+  log-probabilities) and `top_k <= merged_candidates`. Requires an
   unquantized, unbiased LM head; ineligible configs log one warning at load and
   fall back to full logits.
 
 Chunks with `top_p` without `top_k` or `top_k > 100` (under `"all"`), chunks
-with `top_k > merged_candidates` (under `"flash_nucleus"`), steps
-with `logprobs > 0` (or `logprobs=0` under `"all"`, or `logprobs=0` with
-non-greedy `temperature != 1.0` under `"flash_nucleus"`), structured outputs,
-`min_tokens`, `repetition_penalty`, or `thinking_token_budget` fall back to
-full logits. Ineligible model/parallelism
+with `top_k > merged_candidates` (under `"flash_nucleus"`, or the full step
+when `logprobs=0` is active), steps with `logprobs > 0` (or `logprobs=0` under
+`"all"`, or `logprobs=0` with non-greedy `temperature != 1.0` under
+`"flash_nucleus"`), structured outputs, `min_tokens`, `repetition_penalty`, or
+`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1` or EP lockstep under `"all"`, EP lockstep with `TP > 1`
 under `"flash_nucleus"`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, added vocab, or custom `compute_logits`)

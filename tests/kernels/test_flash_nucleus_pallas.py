@@ -27,6 +27,7 @@ from tests.kernels.test_flash_nucleus_kernel import (
 from vllm_torchtpu.kernels.flash_nucleus import (
     DEFAULT_K_LANE,
     LANE_WIDTH,
+    flash_nucleus_exact,
     flash_nucleus_shard_pallas,
     flash_nucleus_shard_xla,
     flash_nucleus_single_shard_exact,
@@ -560,3 +561,100 @@ def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
     assert len(warnings) == 1
     assert bool(np.asarray(cert_u)[0])
     assert np.all((np.asarray(toks_u) >= 0) & (np.asarray(toks_u) < 300))
+
+
+@pytest.mark.tpu_test
+def test_pallas_bf16_exact_rank_parity_on_fallback_rows_on_tpu():
+    """bf16 Pallas and XLA fallback agree on ranks when cert=True, rank_exact=False."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    rng = np.random.default_rng(7)
+    batch, shard_v, hidden, num_pad = 8, 1024, 128, 19
+    valid_v = shard_v - num_pad
+    x_np = rng.normal(0.0, 0.25, size=(batch, hidden)).astype(np.float32)
+    w_np = rng.normal(0.0, 0.25, size=(shard_v, hidden)).astype(np.float32)
+
+    # Rows 0..1: 6 lane-0 tokens whose fp32 logits differ slightly (~0.004) so
+    # they tie after bf16 soft_cap/scale rounding (forcing m_star == theta_cert)
+    # but would split ranks if XLA folded away bf16 rounding inside lax.cond.
+    x_np[0] = 0.0
+    x_np[0, 0] = 1.0
+    x_np[0, 1] = 1.0
+    x_np[1] = x_np[0]
+    for slot in range(6):
+        tid = slot * LANE_WIDTH
+        w_np[tid, 0] = 6.0
+        w_np[tid, 1] = float(slot) * 0.003
+
+    x = jnp.asarray(x_np, dtype=jnp.bfloat16)
+    w = jnp.asarray(w_np, dtype=jnp.bfloat16)
+    temps = np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
+    top_k = np.full((batch,), -1, dtype=np.int32)
+    top_p = np.ones((batch,), dtype=np.float32)
+    u = rng.uniform(0.05, 0.95, size=(batch, 512)).astype(np.float32)
+    s0 = np.arange(100, 100 + batch, dtype=np.uint32)
+    s1 = np.arange(200, 200 + batch, dtype=np.uint32)
+
+    def _run(need_rank_arr):
+        return flash_nucleus_exact(
+            x,
+            w,
+            jnp.asarray(temps),
+            jnp.asarray(top_k),
+            jnp.asarray(top_p),
+            jnp.asarray(u),
+            jnp.asarray(s0),
+            jnp.asarray(s1),
+            jnp.int32(0),
+            jnp.int32(num_pad),
+            weight_transposed=False,
+            use_pallas=True,
+            vmem_spill_threshold_bytes=0,
+            scale=0.9,
+            soft_cap=30.0,
+            with_gumbel=True,
+            need_rank=need_rank_arr,
+        )
+
+    jitted = jax.jit(_run)
+    toks_no_r, cert_no_r, lps_no_r, _ = jitted(jnp.zeros((batch,), dtype=jnp.bool_))
+    toks, cert, lps, ranks = jitted(jnp.ones((batch,), dtype=jnp.bool_))
+
+    toks_np = np.asarray(toks)
+    cert_np = np.asarray(cert)
+    lps_np = np.asarray(lps)
+    ranks_np = np.asarray(ranks)
+    assert bool(cert_np.all())
+    assert np.array_equal(toks_np, np.asarray(toks_no_r))
+    np.testing.assert_allclose(lps_np, np.asarray(lps_no_r), atol=0.0, rtol=0.0)
+
+    # Build exact bf16-rounded reference matching _apply_logit_postprocess.
+    raw = np.asarray(
+        jax.lax.dot_general(
+            x, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+    )
+    ref_bf16 = np.array(
+        _apply_logit_postprocess(
+            jnp.asarray(raw, jnp.float32),
+            out_dtype=jnp.bfloat16,
+            scale=0.9,
+            soft_cap=30.0,
+        ),
+        copy=True,
+    )
+    ref_bf16[:, valid_v:] = -np.inf
+    expected_lps = exact_ref_log_probs(ref_bf16, temps, toks_np)
+    np.testing.assert_allclose(lps_np, expected_lps, atol=1e-4)
+
+    expected_ranks = np.array(
+        [
+            int(np.sum(ref_bf16[b] >= ref_bf16[b, int(toks_np[b])]))
+            for b in range(batch)
+        ],
+        dtype=np.int32,
+    )
+    assert expected_ranks[0] >= 6
+    assert np.array_equal(ranks_np, expected_ranks)
+    # Confirm at least one pure-temp row drew a low-ranked tail token.
+    assert int(np.max(ranks_np[2:])) > 512
