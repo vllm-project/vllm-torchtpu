@@ -1533,7 +1533,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched._unreported_jobs = []
         sched._unreported_store_ids = []
         sched._pending_failed_jobs = []
-        sched._max_async_load_reqs = 0
+        sched._max_async_loads = 0
         sched._req_status = {}
         sched._jobs = {}
         sched._job_counter = 0
