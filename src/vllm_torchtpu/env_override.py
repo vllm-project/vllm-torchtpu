@@ -208,8 +208,9 @@ if not _user_has_flag("--xla_tpu_use_dynamic_smem_negotiation"):
 # raise the SC-offload threshold to the per-tensor-core VMEM capacity so
 # typical per-layer AR/AG collectives run on TensorCore instead of being
 # offloaded to SparseCore. The chip family is detected from
-# TPU_ACCELERATOR_TYPE / GCE metadata and mapped to a VMEM constant above;
-# each flag is added only if the user hasn't supplied it explicitly.
+# TPU_ACCELERATOR_TYPE, then local VFIO sysfs, then GCE metadata, and mapped
+# to a VMEM constant above; each flag is added only if the user hasn't
+# supplied it explicitly.
 _sc_offload_bytes = _resolve_sc_offload_threshold_bytes()
 if _sc_offload_bytes is not None:
     for _flag_name in (

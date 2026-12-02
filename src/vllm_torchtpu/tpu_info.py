@@ -212,7 +212,15 @@ def get_node_worker_id() -> int:
 
 
 def get_num_cores_per_chip() -> int:
-    return int(get_chip_version().num_physical_tensor_cores_per_chip)
+    """Physical tensor cores per chip of the detected accelerator type.
+
+    Raises ValueError when no type is detected or the type names no chip.
+    """
+    # Not get_chip_version(): _log_tpu_info() calls this during `import vllm`,
+    # before a Ray worker receives the driver's TPU_ACCELERATOR_TYPE, and that
+    # cache would keep the import-time chip for the rest of the process.
+    chip_version = parse_chip_version(get_tpu_type() or "")
+    return int(chip_version.num_physical_tensor_cores_per_chip)
 
 
 def get_num_chips() -> int:

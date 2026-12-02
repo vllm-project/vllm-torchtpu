@@ -109,55 +109,39 @@ class _SliceHostLayout:
     sb_host_by_ip: dict[str, str]
 
 
-def _validate_ray_tpu_device_counts(
-    nodes_with_device: list[dict[str, Any]],
-    *,
-    device_str: str,
-    local_usable_devices: int,
-) -> None:
-    """Fail fast when Ray over-counts bare-metal SR-IOV VFIO groups.
+def _validate_driver_ray_tpu_device_count(device_str: str) -> None:
+    """Fail fast when Ray counts more TPU devices on this node than it has.
 
     TODO(https://github.com/ray-project/ray/issues/68548): remove once Ray
     excludes SR-IOV physical functions and ICI management VFs on bare-metal TPU
-    hosts. Ray < 2.58 counts every numeric ``/dev/vfio`` group, and Ray >= 2.58
-    filters by vendor ``0x1ae0`` but still counts SR-IOV PFs and management VFs
-    in privileged bare-metal pods.
-    """
-    alive_counts = [
-        (
-            str(n.get("NodeManagerAddress") or n.get("NodeID") or "<unknown>"),
-            int(n["Resources"][device_str]),
-        )
-        for n in nodes_with_device
-        if n.get("Alive", True)
-    ]
-    if not alive_counts:
-        return
+    hosts. Ray counts them as TPU devices, so a privileged bare-metal pod
+    reports more TPU resources than it has compute devices, and the slice this
+    executor builds from Ray's counts would be wrong.
 
-    if local_usable_devices > 0:
-        over_reported = [
-            (addr, count)
-            for addr, count in alive_counts
-            if count > local_usable_devices
-        ]
-        if over_reported:
+    Checks only the node this process runs on: `get_num_chips()` counts local
+    devices, and other hosts may hold a different number of them. Does nothing
+    when `get_num_chips()` finds no device.
+    """
+    local_usable_devices = get_num_chips()
+    if local_usable_devices <= 0:
+        return
+    driver_node_id = ray.get_runtime_context().get_node_id()
+    for node in ray.nodes():
+        if node.get("NodeID") != driver_node_id:
+            continue
+        reported_devices = int(node.get("Resources", {}).get(device_str, 0))
+        if reported_devices > local_usable_devices:
             resources_arg = f'{{"{device_str}": {local_usable_devices}}}'
             raise ValueError(
-                f"Ray reports more {device_str} devices than the "
-                f"{local_usable_devices} usable TPU compute devices on this "
-                f"host: {over_reported}. Restart Ray on every host with "
-                f"`ray start --resources '{resources_arg}'`."
+                f"Ray reports {reported_devices} {device_str} devices on node "
+                f"{node.get('NodeManagerAddress')}, but only "
+                f"{local_usable_devices} usable TPU compute devices were found "
+                "there. Restart Ray on that host with "
+                f"`ray start --resources '{resources_arg}'`. Other hosts are "
+                "not checked: start Ray with an explicit count on each "
+                "bare-metal TPU host."
             )
-
-    unique_counts = {count for _, count in alive_counts}
-    if len(unique_counts) > 1:
-        min_count = min(unique_counts)
-        raise ValueError(
-            f"Ray TPU slice hosts report inconsistent {device_str} counts "
-            f"({dict(alive_counts)}); a remote host may have over-counted "
-            "SR-IOV VFIO groups. Restart Ray on every host with "
-            f"`ray start --resources '{{\"{device_str}\": {min_count}}}'`."
-        )
+        return
 
 
 class RayDistributedExecutorV2(RayExecutorV2):
@@ -816,6 +800,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
         """Initialize Ray and select this engine's placement group."""
         # Check if placement group is already provided (e.g., by ray.serve.llm)
         if self.parallel_config.placement_group is not None:
+            # _init_executor builds the slice from Ray's device counts on this
+            # path too.
+            _validate_driver_ray_tpu_device_count(current_platform.ray_device_key)
             logger.info(
                 "Using existing placement group: %s",
                 self.parallel_config.placement_group,
@@ -851,11 +838,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
             len(ray_nodes),
         )
 
-        _validate_ray_tpu_device_counts(
-            nodes_with_device,
-            device_str=device_str,
-            local_usable_devices=get_num_chips(),
-        )
+        _validate_driver_ray_tpu_device_count(device_str)
 
         dp_size, dp_rank, _ = self._get_dp_geometry()
         if pp_size == 1 and dp_size > 1:
