@@ -129,6 +129,13 @@ if TYPE_CHECKING:
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_WARMUP_BARRIER: bool = False
+    TPU_PP_MTP_WARMUP_BARRIER: bool = False
+    TPU_PP_SPREAD_MAX_PREFIX: int = 0
+    TPU_PP_WARM_FIRST: bool = False
+    TPU_PP_WARM_FIRST_AGING: float = 10000.0
+    TPU_PP_WARM_FIRST_TIER: bool = False
+    TPU_PP_WARM_FIRST_WINDOW: int = 0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -192,6 +199,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -984,6 +992,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # Pipeline parallelism: meet every stage on the world CPU barrier before
+    # the hand-off warmup so cross-host compile skew does not time out the
+    # first hand-off transfer (runner/tpu_runner.py _pp_warmup_barrier).
+    "TPU_PP_WARMUP_BARRIER": env_bool("TPU_PP_WARMUP_BARRIER", default=False),
+    # Pipeline parallelism: meet every stage on the world CPU barrier before
+    # each prompt length of MTP prefill warmup so stages enter hand-off
+    # together (runner/tpu_runner.py _pp_warmup_barrier).
+    "TPU_PP_MTP_WARMUP_BARRIER": env_bool("TPU_PP_MTP_WARMUP_BARRIER", default=False),
+    # Pipeline chunk scheduler: pending prefill of requests that have at least
+    # this many tokens computed is left out of the spread over the stages, so
+    # their chunks are cut by the step's time budget alone (full steps at long
+    # context instead of halves). 0: every request spreads (core/pp_chunk_
+    # scheduler.py _pending_step_limit).
+    "TPU_PP_SPREAD_MAX_PREFIX": env_int("TPU_PP_SPREAD_MAX_PREFIX", 0),
+    # Pipeline chunk scheduler: the head of the waiting queue is ordered by
+    # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
+    # for every second a request has waited, then by arrival (core/
+    # pp_chunk_scheduler.py _order_waiting). Off: first come, first served.
+    # Host-only.
+    "TPU_PP_WARM_FIRST": env_bool("TPU_PP_WARM_FIRST", default=False),
+    # Aging rate of TPU_PP_WARM_FIRST in prompt tokens per second waited. A
+    # request with U uncached tokens is passed only by requests that arrive
+    # less than U / rate seconds after it. 0: no aging. Host-only.
+    "TPU_PP_WARM_FIRST_AGING": env_float("TPU_PP_WARM_FIRST_AGING", 10000.0),
+    # With TPU_PP_WARM_FIRST: a prompt's tokens that the raiden offload
+    # connector's host pool holds count as cached too, as a tier load computes
+    # nothing (offload/raiden_connector.py host_tier_hit_tokens). Off: only the
+    # local prefix cache counts. Host-only.
+    "TPU_PP_WARM_FIRST_TIER": env_bool("TPU_PP_WARM_FIRST_TIER", default=False),
+    # Maximum number of waiting requests ordered by TPU_PP_WARM_FIRST each
+    # step. 0 keeps the default window of 128; positive values scan up to that
+    # many waiting requests; -1 scans the full waiting queue (unbounded).
+    # Host-only.
+    "TPU_PP_WARM_FIRST_WINDOW": env_int("TPU_PP_WARM_FIRST_WINDOW", 0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -1262,6 +1304,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # With async scheduling off, the last pipeline stage returns its sampled
+    # tokens unwaited and replies from the worker's output thread, so its next
+    # step's host work overlaps the forward (runner/pp_last_async_output.py).
+    # Host-only.
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT": env_bool(
+        "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", default=False
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
