@@ -593,10 +593,11 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 # Chip-pair split (``fused_output_projection_pair``): the two TensorCores of a
 # chip each run half of the wo_a groups and half of wo_b's output columns for
 # both cores' rows, so each core streams half of the weights.
-# Rows per core: STORE_ROWS multiples up to PAIR_MAX_ROWS. At 16, both cores'
-# rows fill the QUANT_ROWS accumulator tile a single core's rows pad to; up to
-# 64 (128 rows) the split kernel stays weight-stream bound (v7, 8 cores, us
-# per call replicated -> split: T48 29.5 -> 18.4, T64 28.9 -> 18.0).
+# Rows per core: up to PAIR_MAX_ROWS, each core's in a slot of the next
+# STORE_ROWS multiple. At 16, both cores' rows fill the QUANT_ROWS accumulator
+# tile a single core's rows pad to; up to 64 (128 rows) the split kernel stays
+# weight-stream bound (v7, 8 cores, us per call replicated -> split: T48 29.5
+# -> 18.4, T64 28.9 -> 18.0; T40, the DSpark draft's rows, 26.5 -> 15.9).
 PAIR_MAX_ROWS = 64
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
@@ -615,11 +616,7 @@ def is_pair_supported(
     x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
 ) -> bool:
     """Whether ``fused_output_projection_pair`` takes these per-core inputs."""
-    return (
-        x.shape[0] % STORE_ROWS == 0
-        and x.shape[0] <= PAIR_MAX_ROWS
-        and is_supported(x, wa, sa, wb, sb)
-    )
+    return x.shape[0] <= PAIR_MAX_ROWS and is_supported(x, wa, sa, wb, sb)
 
 
 def _pair_kernel(
@@ -629,21 +626,22 @@ def _pair_kernel(
     sa,  # HBM [1, 8192] f32
     wb,  # HBM [8192, 5120] fp8
     sb,  # HBM [5120] f32
-    out,  # HBM [T, 5120] bf16
-    # VMEM scratch. Rows are both cores' (2T = one QUANT_ROWS tile), half
-    # h's at rows h * T, in the same place on both cores.
-    xb,  # [G, 2T, 8, 512] bf16: this half's G wo_a groups
+    out,  # HBM [S, 5120] bf16: this core's rows in a slot of S >= T rows
+    # VMEM scratch. Rows are both cores' slots (2S, QUANT_ROWS tiles), half
+    # h's at rows h * S, in the same place on both cores; rows past T stay
+    # zero.
+    xb,  # [G, 2S, 8, 512] bf16: this half's G wo_a groups
     wab,  # [GROUP_DEPTH, 4096, 1024] fp8
-    qa,  # [2, 2T, 4096] fp8
-    ia,  # [2, 2T, 1] f32
-    y,  # [2T, 8192] bf16: this half's columns computed here, the rest received
-    ya,  # [2T, 1] f32
-    qb,  # [2T, 8192] fp8
-    xs,  # [2T, 1] f32
+    qa,  # [2, 2S, 4096] fp8
+    ia,  # [2, 2S, 1] f32
+    y,  # [2S, 8192] bf16: this half's columns computed here, the rest received
+    ya,  # [2S, 1] f32
+    qb,  # [2S, 8192] fp8
+    xs,  # [2S, 1] f32
     wbb,  # [W, 8192, PAIR_WINDOW] fp8: this half's wo_b columns
     sav,  # [1, 8192] f32
     sbv,  # [5120] f32
-    ob,  # [W, 2T, PAIR_WINDOW] bf16
+    ob,  # [W, 2S, PAIR_WINDOW] bf16
     xsem,  # DMA [G]
     wsem,  # DMA [GROUP_DEPTH]
     bsem,  # DMA [W, PAIR_WINDOW_CHUNKS]
@@ -656,13 +654,14 @@ def _pair_kernel(
 ):
     tokens = x.shape[0]
     rows_p = y.shape[0]
+    span = rows_p // 2  # rows per core slot
     chunks = rows_p // QUANT_ROWS
     groups, group_depth = xb.shape[0], wab.shape[0]
     width = wab.shape[2]
     windows, window = wbb.shape[0], wbb.shape[2]
     mate, half = ids[0], ids[1]
-    mine = pl.multiple_of(half * tokens, STORE_ROWS)
-    theirs = pl.multiple_of(tokens - mine, STORE_ROWS)
+    mine = pl.multiple_of(half * span, STORE_ROWS)
+    theirs = pl.multiple_of(span - mine, STORE_ROWS)
     first = half * groups  # this half's first wo_a group
     mate_first = groups - first
     col0 = half * (windows * window)  # this half's first wo_b column
@@ -710,11 +709,11 @@ def _pair_kernel(
         return out.at[:, _aligned(col0 + i * window, window)]
 
     def out_copy(i):
-        return pltpu.make_async_copy(ob.at[i, pl.ds(mine, tokens)], out_cols(i), osem)
+        return pltpu.make_async_copy(ob.at[i, pl.ds(mine, span)], out_cols(i), osem)
 
     def out_send(i):
         return pltpu.make_async_remote_copy(
-            ob.at[i, pl.ds(theirs, tokens)], out_cols(i), send, orecv, **peer
+            ob.at[i, pl.ds(theirs, span)], out_cols(i), send, orecv, **peer
         )
 
     sa_copy = pltpu.make_async_copy(sa, sav, ssem.at[0])
@@ -779,6 +778,10 @@ def _pair_kernel(
         for j in range(1, group_depth):
             wa_copy(j, j).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
+        if span > tokens:
+            for h in range(2):
+                pad = pl.ds(h * span + tokens, span - tokens)
+                xb[:, pad] = jnp.zeros((groups, span - tokens) + xb.shape[2:], xb.dtype)
         pl.semaphore_wait(barrier, 1)
         for j in range(groups):
             x_send(j).start()
@@ -912,8 +915,9 @@ def fused_output_projection_pair(
     groups = heads // HEADS_PER_GROUP // 2
     width = features // (2 * groups)
     windows = n // 2 // PAIR_WINDOW
-    rows = 2 * tokens
-    assert rows % QUANT_ROWS == 0 and tokens % STORE_ROWS == 0
+    slot = -(-tokens // STORE_ROWS) * STORE_ROWS
+    rows = 2 * slot
+    assert rows % QUANT_ROWS == 0
     assert n == 2 * windows * PAIR_WINDOW and PAIR_WINDOW % (2 * MXU_TILE) == 0
     assert len(PAIR_B_ISSUE) == windows and max(PAIR_B_ISSUE) < groups
     assert k % (PAIR_WINDOW_CHUNKS * MXU_TILE) == 0
@@ -925,7 +929,7 @@ def fused_output_projection_pair(
     group_depth = min(GROUP_DEPTH, groups)
     return pl.pallas_call(
         _pair_kernel,
-        out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
@@ -960,4 +964,4 @@ def fused_output_projection_pair(
             vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES,
         ),
         name="fused_output_projection_pair",
-    )(ids.astype(jnp.int32).reshape(2), *inputs)
+    )(ids.astype(jnp.int32).reshape(2), *inputs)[:tokens]
