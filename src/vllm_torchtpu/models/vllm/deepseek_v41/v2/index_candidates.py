@@ -190,13 +190,92 @@ def select_indices_and_blocks(
     sparse_logits: bool,
     unordered: bool,
     score_width: int,
-    consume: Callable | None = None,
-) -> tuple[jax.Array, Any]:
+) -> tuple[jax.Array, jax.Array]:
     """Select this layer's tokens and optionally publish blocks for later layers.
 
-    With ``consume`` (dense selection only, see `select_topk_indices`), the
-    second result is the consumer's final state instead of the candidates.
+    The signature is a registered op's: arrays and plain values only.
     """
+    return _select(
+        q,
+        banks,
+        page_table,
+        weights,
+        lengths,
+        candidates,
+        requests,
+        batch_max,
+        query_start_loc,
+        layout_args,
+        topk,
+        block_size,
+        candidate_write,
+        sparse_logits,
+        unordered,
+        score_width,
+    )
+
+
+def select_dense_and_consume(
+    q: jax.Array,
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    requests: jax.Array,
+    batch_max: jax.Array,
+    query_start_loc: jax.Array,
+    layout_args: tuple[int, ...],
+    topk: int,
+    block_size: int,
+    score_width: int,
+    consume: Callable,
+) -> tuple[jax.Array, Any]:
+    """Unordered dense selection whose IDs ``consume`` takes as they are selected.
+
+    See `select_topk_indices`. Returns the IDs and the consumer's final state.
+    """
+    return _select(
+        q,
+        banks,
+        page_table,
+        weights,
+        lengths,
+        jnp.empty((q.shape[0], 0), jnp.int32),
+        requests,
+        batch_max,
+        query_start_loc,
+        layout_args,
+        topk,
+        block_size,
+        False,
+        False,
+        True,
+        score_width,
+        consume=consume,
+    )
+
+
+def _select(
+    q: jax.Array,
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    batch_max: jax.Array,
+    query_start_loc: jax.Array,
+    layout_args: tuple[int, ...],
+    topk: int,
+    block_size: int,
+    candidate_write: bool,
+    sparse_logits: bool,
+    unordered: bool,
+    score_width: int,
+    consume: Callable | None = None,
+) -> tuple[jax.Array, Any]:
+    """`select_indices_and_blocks`; with ``consume`` (dense selection only), the
+    second result is the consumer's final state instead of the candidates."""
     if candidate_write and sparse_logits:
         raise ValueError("Candidate sources must not use sparse logits")
     if consume is not None and (candidate_write or sparse_logits):

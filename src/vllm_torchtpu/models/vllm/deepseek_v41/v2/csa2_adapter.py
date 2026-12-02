@@ -232,7 +232,6 @@ def _select_gather_attend(
     index_table: jax.Array,
     weights: jax.Array,
     index_lengths: jax.Array,
-    candidates: jax.Array,
     requests: jax.Array,
     batch_max: jax.Array,
     index_starts: jax.Array,
@@ -274,7 +273,7 @@ def _select_gather_attend(
     IDs [T,512] for stage reuse, and the gathered words, scales and valid
     counts.
     """
-    from .index_candidates import select_indices_and_blocks
+    from .index_candidates import select_dense_and_consume
 
     tokens = q.shape[0]
     swa_pages = swa_word_pages(
@@ -388,24 +387,20 @@ def _select_gather_attend(
         kv = (owners[0].reshape(tokens, 512, 128), owners[1].reshape(tokens, 512))
         return (out, *kv, all_counts), following
 
-    selected, (output, words, gathered_scales, counts) = select_indices_and_blocks(
+    selected, (output, words, gathered_scales, counts) = select_dense_and_consume(
         index_q,
         index_banks,
         index_table,
         weights,
         index_lengths,
-        candidates,
         requests,
         batch_max,
         index_starts,
         layout_args,
         topk,
         block_size,
-        False,
-        False,
-        True,
         score_width,
-        consume=consume,
+        consume,
     )
     return output, mask(0, selected), words, gathered_scales, counts
 
@@ -420,7 +415,7 @@ def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
 
 
 def _fake_select_gather_attend(index_q, index_banks, index_table, weights, *rest):
-    q, raw, high, scales = rest[7:11]
+    q, raw, high, scales = rest[6:10]
     return (
         torch.empty_like(q),
         raw.new_empty((q.shape[0], 512), dtype=torch.int32),
@@ -662,7 +657,7 @@ def initialize_csa2_ops() -> None:
         (
             "select_gather_attend",
             _select_gather_attend,
-            (P(),) * 26 + (None,) * 10,
+            (P(),) * 25 + (None,) * 10,
             _fake_select_gather_attend,
         ),
         (
@@ -922,7 +917,6 @@ def select_attention(
         index_table.int(),
         weights,
         index_lengths.flatten().int(),
-        index_lengths.new_empty((index_q.shape[0], 0), dtype=torch.int32),
         requests.int(),
         batch_max.reshape(1).int(),
         index_starts.int(),
