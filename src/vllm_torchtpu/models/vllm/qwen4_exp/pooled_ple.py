@@ -70,6 +70,7 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._finalized = False
         self._conv: Callable[..., torch.Tensor] | None = None
         self._speculative_conv: Callable[..., torch.Tensor] | None = None
+        self._uniform_conv: Callable[..., torch.Tensor] | None = None
         self._prefill_checkpoint: Callable[..., None] | None = None
 
     @property
@@ -130,6 +131,10 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._speculative_conv = build_pooled_speculative_short_conv_op(
             self.conv_dilation, self.conv_state_len
         )
+        if envs.VLLM_TPU_MK_PLE_KERNELS:
+            self._uniform_conv = build_pooled_speculative_short_conv_op(
+                self.conv_dilation, self.conv_state_len, uniform=True
+            )
         if envs.VLLM_TPU_MAMBA_TAIL_FOLD:
             self._prefill_checkpoint = build_pooled_prefill_checkpoint_op(
                 self.conv_state_len
@@ -197,9 +202,14 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         sequence_parallel: bool = False,
         prefill_ckpt: tuple[torch.Tensor, torch.Tensor] | None = None,
         combined_raw: torch.Tensor | None = None,
+        uniform_verify: bool = False,
     ) -> torch.Tensor:
         """``speculative`` is (read_ids, ckpt_ids, windowed) on the unified pool
         with speculative decoding; see ``pooled_short_conv_speculative``.
+
+        ``uniform_verify``: a megakernel program's uniform verify step
+        (``pooled_short_conv_uniform``), traced with the uniform ops under
+        VLLM_TPU_MK_PLE_KERNELS.
 
         ``prefill_ckpt`` is (offsets, block ids) per request on the unified
         pool (VLLM_TPU_MAMBA_TAIL_FOLD): the history at each nonzero offset
@@ -248,7 +258,10 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         else:
             assert self._speculative_conv is not None, "bind the pool first"
             read_ids, ckpt_ids, windowed = speculative
-            conv = self._speculative_conv(
+            spec_conv = self._speculative_conv
+            if uniform_verify and self._uniform_conv is not None:
+                spec_conv = self._uniform_conv
+            conv = spec_conv(
                 normed,
                 self.conv1d.weight[:, 0],
                 self.cache_owners[0],

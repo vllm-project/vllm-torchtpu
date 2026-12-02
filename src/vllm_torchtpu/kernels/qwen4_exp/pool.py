@@ -295,6 +295,183 @@ def pooled_short_conv_speculative(
     return pool, output
 
 
+def pooled_short_conv_uniform(
+    x: jax.Array,
+    weight: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    ids: jax.Array,
+    initial: jax.Array,
+    read_ids: jax.Array,
+    ckpt_ids: jax.Array,
+    windowed: jax.Array,
+    *,
+    dilation: int,
+    state_len: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``pooled_short_conv_speculative`` of a uniform verify step: the live
+    request rows ``0 .. n - 1`` hold ``W`` tokens each (``starts[q] = W * min(q,
+    n)``, ``W`` the checkpoint window), as the megakernel programs serve them
+    (``qsa.uniform_token_meta``). Row ``q`` then owns tokens ``q*W .. q*W+W-1``
+    statically, and one Pallas call reads each row's history once, assembles
+    every token's conv taps and writes its checkpoint windows with all the
+    step metadata in scalar memory. The conv itself is ``windowed_conv``'s.
+
+    Same outputs and pool bytes as the speculative op on such steps: the taps
+    and windows are the same rows (history rows masked by ``initial``), and a
+    checkpoint is the history region's raw rows after the token's position
+    followed by the encoded rows of the chunk tokens up to it.
+    """
+    token_count, channels = x.shape
+    count, window = ckpt_ids.shape
+    distances = [state_len - tap * dilation for tap in range(weight.shape[-1] - 1)]
+    ntok, view_rows = region_rows(pool, state_len * channels, jnp.bfloat16)
+    lanes = pool.shape[-1]
+    # One history step is a whole number of pool token rows.
+    step_tok, step_rows = ntok // state_len, channels // lanes
+    assert token_count % window == 0 and window <= state_len, (token_count, window)
+    assert step_tok * state_len == ntok and step_rows * state_len == view_rows
+    assert step_rows * lanes == channels and min(distances) > 0
+    rows = min(count, token_count // window)
+    payload = tuple(pool.shape[2:])
+
+    def kernel(
+        starts_r,
+        ids_r,
+        initial_r,
+        read_r,
+        ckpt_r,
+        windowed_r,
+        x_ref,
+        pool_in,
+        taps_ref,
+        valid_ref,
+        pool_out,
+        history,
+        encoded,
+        sems,
+    ):
+        reads = []
+        for q in range(rows):
+            block = jnp.maximum(read_r[q], 0)
+            reads.append(
+                pltpu.make_async_copy(
+                    pool_in.at[block, pl.ds(0, ntok)], history.at[q], sems.at[q, 0]
+                )
+            )
+            reads[-1].start()
+        for t in range(token_count):
+            typed_ldst.store_typed(
+                encoded.at[pl.ds(t * step_tok, step_tok)],
+                x_ref[pl.ds(t, 1), :].reshape(step_rows, lanes),
+            )
+        for read in reads:
+            read.wait()
+        end = starts_r[count]
+        writes = []
+        for q in range(rows):
+
+            @pl.when(initial_r[q] == 0)
+            def _(q=q):
+                history[q] = jnp.zeros(history.shape[1:], history.dtype)
+
+            length = starts_r[q + 1] - starts_r[q]
+            active = (ids_r[q] > 0) & (length > 0)
+            win = windowed_r[q] != 0
+            for j in range(window):
+                t = q * window + j
+                live = (t < end) & active
+                valid_ref[t] = live.astype(jnp.int32)
+                for tap, distance in enumerate(distances):
+                    if j >= distance:
+                        value = x_ref[pl.ds(t - distance, 1), :]
+                    else:
+                        step = j - distance + state_len
+                        value = typed_ldst.load_typed(
+                            history.at[q, pl.ds(step * step_tok, step_tok)],
+                            view_dtype=jnp.bfloat16,
+                        ).reshape(1, channels)
+                    taps_ref[tap, pl.ds(t, 1), :] = value
+                target = ckpt_r[q, jnp.where(win, j, 0)]
+                write = live & jnp.where(win, True, j == length - 1) & (target > 0)
+                # The window ending at token j: history steps j+1 .. state_len-1,
+                # then this chunk's tokens 0 .. j.
+                past = (state_len - j - 1) * step_tok
+                copies = [
+                    pltpu.make_async_copy(
+                        encoded.at[pl.ds(q * window * step_tok, (j + 1) * step_tok)],
+                        pool_out.at[target, pl.ds(past, (j + 1) * step_tok)],
+                        sems.at[q, 1 + 2 * j],
+                    )
+                ]
+                if past:
+                    copies.append(
+                        pltpu.make_async_copy(
+                            history.at[q, pl.ds(ntok - past, past)],
+                            pool_out.at[target, pl.ds(0, past)],
+                            sems.at[q, 2 + 2 * j],
+                        )
+                    )
+
+                @pl.when(write)
+                def _(copies=copies):
+                    for copy in copies:
+                        copy.start()
+
+                writes.append((write, copies))
+        for t in range(rows * window, token_count):
+            valid_ref[t] = 0
+            taps_ref[:, pl.ds(t, 1), :] = jnp.zeros(
+                (len(distances), 1, channels), x.dtype
+            )
+        for write, copies in writes:
+
+            @pl.when(write)
+            def _(copies=copies):
+                for copy in copies:
+                    copy.wait()
+
+    def whole(shape):
+        return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
+
+    any_space = pl.BlockSpec(memory_space=pltpu.HBM)
+    taps, valid, pool = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=6,
+            grid=(1,),
+            in_specs=[whole(x.shape), any_space],
+            out_specs=[
+                whole((len(distances),) + x.shape),
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                any_space,
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((max(rows, 1), ntok) + payload, pool.dtype),
+                pltpu.VMEM((token_count * step_tok,) + payload, pool.dtype),
+                pltpu.SemaphoreType.DMA((max(rows, 1), 1 + 2 * window)),
+            ],
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((len(distances),) + x.shape, x.dtype),
+            jax.ShapeDtypeStruct((token_count,), jnp.int32),
+            jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        ),
+        input_output_aliases={7: 2},
+        name="pooled_short_conv_uniform",
+    )(
+        starts.astype(jnp.int32),
+        ids.astype(jnp.int32),
+        initial.astype(jnp.int32),
+        read_ids.astype(jnp.int32),
+        ckpt_ids.astype(jnp.int32),
+        windowed.astype(jnp.int32),
+        x,
+        pool,
+    )
+    return pool, windowed_conv(taps, x, weight, valid != 0)
+
+
 def request_checkpoints(x, history, final, starts, initial, active, ckpt_ids, windowed):
     """(values, targets) for every (request, window position) pair."""
     count, window = ckpt_ids.shape

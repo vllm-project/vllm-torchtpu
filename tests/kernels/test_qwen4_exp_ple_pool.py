@@ -494,3 +494,75 @@ def test_pooled_ple_speculative_checkpoints(channels):
     after = np.asarray(pool).view(np.uint8)
     untouched = [0, 1, 6, 7, 8, 10, 11, 12, 13, 14, 15]
     np.testing.assert_array_equal(after[untouched], before[untouched])
+
+
+def _uniform_verify_step(rng, rows, live, buckets, channels, idle=()):
+    """Random pooled PLE operands of a uniform verify step (``qsa.uniform_token_meta``):
+    ``rows`` request rows, the first ``live`` with 4 tokens each, ``buckets`` * 4
+    tokens. Every block id is unique; ``idle`` rows have no PLE slot."""
+    window = 4
+    blocks = rng.permutation(np.arange(1, 1 + rows * (window + 1)))
+    ckpt = blocks[: rows * window].reshape(rows, window).astype(np.int32)
+    ckpt[rng.random(ckpt.shape) < 0.1] = 0
+    offsets = rng.integers(0, window, rows)
+    read_ids = np.where(
+        rng.random(rows) < 0.2, blocks[rows * window :], ckpt[np.arange(rows), offsets]
+    ).astype(np.int32)
+    ids = blocks[rows * window :].astype(np.int32).copy()
+    ids[list(idle)] = 0
+    starts = (window * np.minimum(np.arange(rows + 1), live)).astype(np.int32)
+    windowed = rng.random(rows) < 0.85
+    initial = rng.random(rows) < 0.8
+    pool_blocks = 2 + rows * (window + 1)
+    # Random bytes without bit 6: no byte pair can encode a BF16 NaN or Inf.
+    pool = rng.integers(0, 256, (pool_blocks, 192, 1, 4, 256), dtype=np.uint8) & 0xBF
+    pool = jnp.asarray(pool).view(jnp.float8_e4m3fn)
+    x = jnp.asarray(rng.normal(size=(buckets * window, channels)), jnp.bfloat16)
+    weight = jnp.asarray(rng.normal(size=(channels, 4)), jnp.bfloat16)
+    return (
+        x,
+        weight,
+        pool,
+        jnp.asarray(starts),
+        jnp.asarray(ids),
+        jnp.asarray(initial),
+        jnp.asarray(read_ids),
+        jnp.asarray(ckpt),
+        jnp.asarray(windowed),
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("channels", [512, 10240])
+@pytest.mark.parametrize(
+    "rows,live,buckets,idle",
+    [
+        (16, 1, 1, ()),
+        (16, 2, 2, ()),
+        (16, 3, 4, (1,)),
+        (16, 16, 16, (5, 9)),
+        (2, 2, 4, ()),
+        (16, 0, 2, ()),
+    ],
+)
+def test_pooled_ple_uniform_matches_speculative(channels, rows, live, buckets, idle):
+    """The uniform-verify kernel gives the speculative op's conv output and pool
+    bytes (every block, incl. unwritten ones) on uniform verify steps."""
+    from vllm_torchtpu.kernels.qwen4_exp.pool import (
+        pooled_short_conv_speculative,
+        pooled_short_conv_uniform,
+    )
+
+    rng = np.random.default_rng(rows * 1000 + live * 100 + buckets + channels)
+    args = _uniform_verify_step(rng, rows, live, buckets, channels, idle)
+    statics = ("dilation", "state_len")
+    outs = []
+    for fn in (pooled_short_conv_speculative, pooled_short_conv_uniform):
+        pool, out = jax.jit(fn, static_argnames=statics)(*args, dilation=3, state_len=9)
+        outs.append((np.asarray(pool).view(np.uint8), np.asarray(out).view(np.uint16)))
+    (pool_ref, out_ref), (pool_new, out_new) = outs
+    np.testing.assert_array_equal(out_new, out_ref)
+    np.testing.assert_array_equal(pool_new, pool_ref)
+    # The step wrote something (else the pool comparison proves little).
+    if live:
+        assert (pool_ref != np.asarray(args[2]).view(np.uint8)).any()

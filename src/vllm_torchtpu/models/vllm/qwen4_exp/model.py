@@ -596,6 +596,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             sequence_parallel=sequence_parallel,
             prefill_ckpt=prefill_ckpt,
             combined_raw=ple_combined_raw,
+            uniform_verify=uniform_verify,
         )
         return hidden + sp.pad_shard(addend, sp_pad)
 

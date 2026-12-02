@@ -18,6 +18,7 @@ from vllm_torchtpu.kernels.qwen4_exp.ple_gate import normalized_gate_dot
 from vllm_torchtpu.kernels.qwen4_exp.pool import (
     pooled_short_conv,
     pooled_short_conv_speculative,
+    pooled_short_conv_uniform,
     write_prefill_checkpoint,
 )
 
@@ -127,13 +128,19 @@ def build_pooled_short_conv_op(dilation, state_len):
 
 
 @functools.cache
-def build_pooled_speculative_short_conv_op(dilation, state_len):
-    """Pooled PLE history with per-verify-position checkpoint blocks."""
+def build_pooled_speculative_short_conv_op(dilation, state_len, uniform=False):
+    """Pooled PLE history with per-verify-position checkpoint blocks.
+
+    ``uniform``: the op of uniform verify steps (``pooled_short_conv_uniform``).
+    """
     fn = functools.partial(
-        pooled_short_conv_speculative, dilation=dilation, state_len=state_len
+        pooled_short_conv_uniform if uniform else pooled_short_conv_speculative,
+        dilation=dilation,
+        state_len=state_len,
     )
+    kind = "uniform" if uniform else "spec"
     op = pallas.jax_op(
-        f"qwen4_exp::pooled_spec_short_conv_{dilation}_{state_len}",
+        f"qwen4_exp::pooled_{kind}_short_conv_{dilation}_{state_len}",
         fn,
         donate_argnums=(2,),
     )
