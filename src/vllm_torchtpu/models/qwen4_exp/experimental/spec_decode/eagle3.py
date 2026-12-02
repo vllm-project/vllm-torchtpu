@@ -36,6 +36,7 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs as shared_envs  # experimental-env-read: shared MoE flag
+from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
@@ -48,6 +49,10 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver import (
+    MegakernelSetupError,
+)
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -66,7 +71,6 @@ from vllm_torchtpu.utils import synchronize_tensors
 from .. import envs
 from ..compilation.direct_dispatch import tpu_compile
 from ..megakernel import envs as mk_envs
-from ..megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from .shard_argmax import attach_fp8_head, greedy_draft_token
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
@@ -288,7 +292,7 @@ logger = init_logger(__name__)
 def _mk_program(fn, what: str):
     """`fn` with its failures (compile or run) raised as `MegakernelSetupError`:
     an MK draft program that fails must stop the server, not be swallowed by the
-    spec-decode warmup and served as dead (exos j-5ac1be1f: partitionId compile
+    spec-decode warmup and served as dead (exos <job>: partitionId compile
     error in qwen38_mk_draft_t1, warmup "continuing", every request failed).
     VLLM_TPU_MK_ALLOW_FALLBACK=1 keeps the original exception."""
     if mk_envs.VLLM_TPU_MK_ALLOW_FALLBACK:
@@ -482,6 +486,15 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # Draft step 0 evaluated at each request's last token only
         # (always, where the draft supports it). Resolved in load_model.
         self._draft_rows = False
+        # VLLM_TPU_MTP_DRAFT_DECODE_ROWS: step 0 at decode_rows_count(T) rows
+        # as its own program (_build_step0_decode_rows_model), whether it has
+        # run once, and whether the capacity-row program (the draft's own) has.
+        self._decode_rows_model: torch.nn.Module | None = None
+        self._decode_rows_warm = False
+        self._draft_step0_warm = False
+        # The draft's QSA modules with a no-indexer-writes op
+        # (VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES); found on first use.
+        self._skip_write_modules: list[torch.nn.Module] | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -569,6 +582,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
         self._draft_rows = self._resolve_draft_rows()
+        self._build_step0_decode_rows_model()
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -674,6 +688,167 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             return False
         logger.info("MTP draft step 0 runs at each request's last token only.")
         return True
+
+    def _build_step0_decode_rows_model(self) -> None:
+        """Build the decode-rows step-0 program for VLLM_TPU_MTP_DRAFT_DECODE_ROWS."""
+        if not envs.VLLM_TPU_MTP_DRAFT_DECODE_ROWS:
+            return
+        draft_dims = getattr(self.draft_model, "_dynamic_arg_dims", None)
+        if not self._draft_rows or draft_dims is None:
+            logger.warning(
+                "VLLM_TPU_MTP_DRAFT_DECODE_ROWS needs row-selected step 0 on a "
+                "compiled MTP draft; ignoring it."
+            )
+            return
+        from vllm_torchtpu.spec_decode.mtp_loop_model import (
+            build_mtp_step0_rows_model,
+        )
+
+        assert self.draft_model is not None
+        K = self.speculative_config.num_speculative_tokens
+        with (
+            set_model_tag("eagle_head"),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+            ),
+            set_current_vllm_config(self.draft_vllm_config),
+        ):
+            self._decode_rows_model = build_mtp_step0_rows_model(
+                vllm_config=self.draft_vllm_config,
+                prefix=f"mtp_step0_decode_rows_k{K}",
+                mtp=self.draft_model,
+                dynamic_arg_dims=draft_dims,
+                tokens_per_request=K + 1,
+            )
+            logger.info(
+                "MTP draft step 0 of a step with at most %d * ceil(T / %d) "
+                "requests evaluates that many rows.",
+                16,
+                16 * (K + 1),
+            )
+
+    def _min_draft_rows_len(self) -> int:
+        """The smaller request capacity a draft chunk can carry."""
+        runner = self.runner
+        caps = [
+            c
+            for c in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+            if c is not None
+        ]
+        assert caps
+        return int(min(caps))
+
+    def _decode_rows_serves(self, tokens: int) -> bool:
+        """Whether the decode-rows step-0 program has a ``tokens`` bucket:
+        those where it evaluates fewer rows than the capacity-row program."""
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        K = self.speculative_config.num_speculative_tokens
+        return decode_rows_count(tokens, K + 1) < self._min_draft_rows_len()
+
+    def _forward_draft_step0(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: torch.Tensor,
+        num_rejected_np: np.ndarray | None,
+        last_token_indices: torch.Tensor,
+        program: str = "auto",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draft step 0 of one chunk on the program that serves it.
+
+        Row-selected step 0 evaluates the chunk's request capacity of rows on
+        the draft's own program. VLLM_TPU_MTP_DRAFT_DECODE_ROWS runs a chunk
+        with at most decode_rows_count(T) requests on a second program that
+        evaluates that many rows.
+        """
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        tokens = input_ids.shape[0]
+        K = self.speculative_config.num_speculative_tokens
+
+        def run(rows_len, step0_model=None, serves=None, prebuilt_rows=None):
+            if rows_len:
+                evaluated = (
+                    decode_rows_count(rows_len, K + 1)
+                    if step0_model is self._decode_rows_model
+                    and step0_model is not None
+                    else rows_len
+                )
+                self._mark_draft_padding(chunk.num_reqs, evaluated)
+            draft_rows = (
+                prebuilt_rows
+                if prebuilt_rows is not None
+                else (
+                    self._padded_draft_rows(last_token_indices, rows_len)
+                    if rows_len
+                    else None
+                )
+            )
+            return self._forward_draft(
+                chunk=chunk,
+                input_ids=input_ids,
+                positions=positions,
+                target_hidden_states=target_hidden_states,
+                step_idx=0,
+                seq_lens_delta=0,
+                num_rejected_np=num_rejected_np,
+                num_tokens_padded=tokens,
+                draft_rows=draft_rows,
+                step0_model=step0_model,
+                serves=serves,
+            )
+
+        if not self._draft_rows:
+            return run(0)
+        capacity = self._draft_rows_len(chunk)
+        seed_capacity_rows = (
+            self._seed_extras[id(chunk)][0] if id(chunk) in self._seed_extras else None
+        )
+        decode = getattr(self, "_decode_rows_model", None)
+        if (
+            program == "capacity"
+            or decode is None
+            or not self._decode_rows_serves(tokens)
+            or chunk.num_reqs > decode_rows_count(tokens, K + 1)
+        ):
+            if not getattr(self, "_draft_step0_warm", False) and decode is not None:
+                run(capacity, prebuilt_rows=seed_capacity_rows)
+            self._draft_step0_warm = True
+            return run(capacity, prebuilt_rows=seed_capacity_rows)
+        if not getattr(self, "_draft_step0_warm", False):
+            # Compile the capacity-row program now, inside the warmup, rather
+            # than on the first step with more requests than decode rows.
+            run(capacity, prebuilt_rows=seed_capacity_rows)
+            self._draft_step0_warm = True
+        serves = self._decode_rows_serves
+        if not getattr(self, "_decode_rows_warm", False):
+            run(tokens, decode, serves)
+            self._decode_rows_warm = True
+        return run(tokens, decode, serves)
+
+    def _set_skip_indexer_writes(self, skip: bool) -> None:
+        """Pick the draft QSA ops traced next: without (``skip``) or with the
+        indexer cache writes. Only a program's first call reads it."""
+        modules = getattr(self, "_skip_write_modules", None)
+        if modules is None:
+            assert self.draft_model is not None
+            modules_fn = getattr(self.draft_model, "modules", None)
+            modules = [
+                m
+                for m in (modules_fn() if callable(modules_fn) else ())
+                if getattr(m, "_shared_skip_ops", None) is not None
+            ]
+            self._skip_write_modules = modules
+            if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
+                logger.info(
+                    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: %d draft QSA layer(s) "
+                    "write their main KV only.",
+                    len(modules),
+                )
+        for m in modules:
+            m.skip_indexer_writes = skip
 
     def _validate_mtp_layer_count(self) -> None:
         """One nextn layer only: the proposer's per-step wiring assumes it.
@@ -1096,7 +1271,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # The compile wrapper takes its backend (and so its compile sizes) from the
             # current config at construction: it must be the MK config, or the step-0
             # program is built at every stock size up to max_num_batched_tokens
-            # (za9j j-d4040629: draft kernel at 3072 rows, VMEM 678 MiB, warmup hang).
+            # (za9j <job>: draft kernel at 3072 rows, VMEM 678 MiB, warmup hang).
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
@@ -1647,12 +1822,16 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self, draft_attn_layer_names: set[str]
     ) -> None:
         """Validate draft KV-cache capabilities known only after model load."""
+        allowed = getattr(self.draft_model, "prefill_only_kv_spec_types", None) or (
+            FullAttentionSpec,
+        )
         kv_cache_specs = self.runner.get_kv_cache_spec()
         for layer_name in sorted(draft_attn_layer_names):
             spec = kv_cache_specs.get(layer_name)
-            if not isinstance(spec, FullAttentionSpec):
+            if not isinstance(spec, allowed):
+                names = ", ".join(t.__name__ for t in allowed)
                 raise NotImplementedError(
-                    "A prefill-only MTP draft requires FullAttentionSpec for layer "
+                    f"A prefill-only MTP draft requires ({names}) for layer "
                     f"{layer_name}, got {type(spec).__name__}"
                 )
 
@@ -2128,32 +2307,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 positions_carry_per_chunk.append(positions_carry)
                 draft_tokens_per_chunk.append([fused_token0])
                 continue
-            capacity_rows = (
-                (
-                    self._seed_extras[id(chunk)][0]
-                    if id(chunk) in self._seed_extras
-                    else self._padded_draft_rows(
-                        last_token_indices, self._draft_rows_len(chunk)
-                    )
-                )
-                if self._draft_rows
-                else None
-            )
-            if capacity_rows is not None:
-                # VLLM_TPU_MTP_DRAFT_PADDING_MASK: step 0 evaluates the
-                # capacity rows; the ones past the chunk's requests are MoE
-                # padding.
-                self._mark_draft_padding(chunk.num_reqs, capacity_rows.shape[0])
-            last_hidden, hidden = self._forward_draft(
+            last_hidden, hidden = self._forward_draft_step0(
                 chunk=chunk,
                 input_ids=input_ids,
                 positions=positions,
                 target_hidden_states=target_hidden_states,
-                step_idx=0,
-                seq_lens_delta=0,
                 num_rejected_np=rejected_np_per_chunk[ci],
-                num_tokens_padded=input_ids.shape[0],
-                draft_rows=capacity_rows,
+                last_token_indices=last_token_indices,
             )
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
@@ -3239,7 +3399,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
         draft_rows: torch.Tensor | None = None,
+        step0_model: torch.nn.Module | None = None,
+        serves: Callable[[int], bool] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``step0_model``: an ``MtpStep0RowsModel`` program running step 0
+        instead of the draft's own, compiled for the ``serves`` buckets."""
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
             step_idx=step_idx,
@@ -3258,13 +3422,16 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             "positions": positions,
             "hidden_states": target_hidden_states,
         }
-        if self.speculative_config.method == "mtp":
+        if self.speculative_config.method == "mtp" and step0_model is None:
             kwargs["spec_step_idx"] = step_idx
         if draft_rows is not None:
             kwargs["draft_rows"] = draft_rows
 
-        model = self._draft_model_for_step(step_idx)
+        model = step0_model or self._draft_model_for_step(step_idx)
         with (
+            bucket_filter.serving(serves)
+            if serves is not None
+            else contextlib.nullcontext(),
             set_model_tag("eagle_head"),
             set_forward_context(
                 attn_metadata,

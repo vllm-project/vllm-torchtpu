@@ -82,6 +82,7 @@ from ..gdn_attention import (
 from ..kernels.gdn_v3 import wrapper as gdn_v3_wrapper
 from ..kernels.gdn_v3.input_layout import (
     Conv1DInput,
+    QKVColumns,
 )
 from ..mamba_tail_fold import prefill_checkpoint_of
 from ..metadata_access import (
@@ -210,7 +211,7 @@ def gdn_attention_core_tpu(
 
 
 def gdn_attention_pooled_core_tpu(
-    mixed_qkv: jax.Array | Conv1DInput,
+    mixed_qkv: jax.Array | Conv1DInput | QKVColumns,
     b: jax.Array,
     a: jax.Array,
     recurrent_state: jax.Array,
@@ -224,6 +225,8 @@ def gdn_attention_pooled_core_tpu(
     seq_lens: jax.Array,
     slot_read_offsets: jax.Array | None = None,
     ckpt_indices: jax.Array | None = None,
+    stacked_state_indices: jax.Array | None = None,
+    layer_row: jax.Array | None = None,
     *,
     mesh: jax.sharding.Mesh,
     n_kq: int,
@@ -241,6 +244,8 @@ def gdn_attention_pooled_core_tpu(
     packed_metadata: jax.Array | None = None,
     metadata_only: bool = False,
     packed_size: int = 0,
+    window_log: bool = False,
+    window_factored: bool = False,
 ) -> tuple[jax.Array, jax.Array] | jax.Array:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -257,6 +262,8 @@ def gdn_attention_pooled_core_tpu(
         seq_lens,
         slot_read_offsets,
         ckpt_indices,
+        stacked_state_indices,
+        layer_row,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -273,6 +280,8 @@ def gdn_attention_pooled_core_tpu(
         packed_metadata=packed_metadata,
         metadata_only=metadata_only,
         packed_size=packed_size,
+        window_log=window_log,
+        window_factored=window_factored,
     )
 
 
@@ -517,6 +526,16 @@ def _half_step(
     )
 
 
+# Prefixes of every GDN layer built with the pooled op, the rows of the stacks
+# VLLM_TPU_GDN_LEAN_GLUE passes to each layer's kernels.
+_POOLED_GDN_PREFIXES: set[str] = set()
+
+
+def stacked_gdn_prefixes(attn_metadata) -> list[str]:
+    """The pooled GDN layers of this forward, in stack row order."""
+    return sorted(p for p in _POOLED_GDN_PREFIXES if p in attn_metadata)
+
+
 # Not registered with register_oot: the shared op serves every other model's
 # QwenGatedDeltaNetAttention; this copy is built only by Qwen3.8-Flash, which
 # constructs its subclass (gdn.Qwen4ExpGatedDeltaNetAttention) directly.
@@ -527,6 +546,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     _bm_kernel: bool = False
     _pooled_conv_state_dtype: torch.dtype = torch.bfloat16
     _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
+    pooled_qkvz_input: bool = False
+    # Whether this layer's pooled state may run the GDN window log
+    # (VLLM_TPU_GDN_WINDOW_LOG); the model's config validation admits it.
+    window_log_supported: bool = False
+    _pooled_pass_qkvz: bool = False
+    gdn_pooled_stacked_op: Callable[..., torch.Tensor] | None = None
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -560,6 +585,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
+        _POOLED_GDN_PREFIXES.add(self.prefix)
+        self.gdn_pooled_stacked_op = (
+            self._build_pooled_gdn_op(stacked=True)
+            if envs.VLLM_TPU_GDN_LEAN_GLUE and not self._bm_kernel
+            else None
+        )
+        self._pooled_pass_qkvz = bool(
+            envs.VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ
+            and type(self).pooled_qkvz_input
+            and self.tp_size == 1
+            and hasattr(self, "in_proj_qkvz")
+        )
         # VLLM_TPU_MAMBA_TAIL_FOLD: used on steps whose metadata carries
         # internal prefill checkpoints (mamba_tail_fold.py).
         self.gdn_pooled_ckpt_op = (
@@ -624,6 +661,45 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         assert self._bm_region is not None
         pool_index, layout = self._bm_region
         return flat_manager_ids(ids, pool_index, layout.num_pools)
+
+    def _stacked_slot_rows(
+        self, state_indices: torch.Tensor, slot_read_offsets: torch.Tensor | None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Every pooled GDN layer's state indices of the step, stacked
+        [layers, max_reqs], and this layer's row (VLLM_TPU_GDN_LEAN_GLUE).
+
+        Each layer builds the same stack from the forward context, so the
+        read-offset gather, the PER_SEQ roll and the kernels' SMEM operands
+        are one computation a step (XLA merges the identical ops) and each
+        kernel reads its row. (None, None) when the flag is off, without
+        speculative decoding, or with the block-major pool, whose per-layer
+        id mapping the stack does not apply.
+        """
+        if (
+            not envs.VLLM_TPU_GDN_LEAN_GLUE
+            or slot_read_offsets is None
+            or self._bm_kernel
+        ):
+            return None, None
+        attn_metadata = get_forward_context().attn_metadata
+        prefixes = stacked_gdn_prefixes(attn_metadata)
+        if self.prefix not in prefixes:
+            return None, None
+        rows = []
+        for p in prefixes:
+            md_state = mamba_state_of(attn_metadata[p])
+            assert md_state is not None
+            rows.append(md_state.to(torch.int32))
+        stacked = torch.stack(rows)
+        if stacked.shape[-1] != state_indices.shape[0]:
+            raise RuntimeError(
+                f"GDN layers disagree on the request count: {tuple(stacked.shape)} "
+                f"vs {tuple(state_indices.shape)}"
+            )
+        row = torch.full(
+            (1,), prefixes.index(self.prefix), dtype=torch.int32, device=stacked.device
+        )
+        return stacked, row
 
     @property
     def tp_head_geometry(self) -> GdnHeadGeometry:
@@ -936,7 +1012,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         mixed_qkv: jax.Array,
         seq_lens: jax.Array,
         mesh: jax.sharding.Mesh,
-    ) -> jax.Array | Conv1DInput:
+    ) -> jax.Array | Conv1DInput | QKVColumns:
         """Keep the ordinary projection input unchanged."""
         return mixed_qkv
 
@@ -948,6 +1024,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         prefill_ckpt: bool = False,
         prefill_state_rows: bool = False,
         kernel_metadata: str | None = None,
+        stacked: bool = False,
     ):
         """The pooled GDN op. ``prefill_ckpt``: the variant taking internal
         prefill checkpoint offsets and blocks (VLLM_TPU_MAMBA_TAIL_FOLD);
@@ -956,7 +1033,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         (VLLM_TPU_SP_MICROBATCH_FOLD_ALIGN, ``fused_conv1d_gdn``).
         ``kernel_metadata`` (VLLM_TPU_GDN_STEP_KERNEL_METADATA): ``"step"``
         builds the op returning the step's packed kernel metadata;
-        ``"layer"`` the layer op taking it as a last operand."""
+        ``"layer"`` the layer op taking it as a last operand.
+        ``stacked`` (VLLM_TPU_GDN_LEAN_GLUE): takes the step's stacked GDN
+        layer state indices and this layer's row index."""
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
@@ -973,6 +1052,20 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
         num_spec_tokens = self.num_spec
         conv_weight_kmajor = _OPTIONS["GDN_CONV_WEIGHT_KMAJOR"]
+        # The window log replaces checkpoints 1..K with the draft operands
+        # in checkpoint block 0; every pooled call of the engine runs it.
+        window_log = bool(envs.VLLM_TPU_GDN_WINDOW_LOG)
+        window_factored = bool(envs.VLLM_TPU_GDN_WINDOW_FACTORED)
+        if window_factored and not window_log:
+            raise ValueError(
+                "VLLM_TPU_GDN_WINDOW_FACTORED refused: it needs VLLM_TPU_GDN_WINDOW_LOG"
+            )
+        if window_log and (not type(self).window_log_supported or num_spec_tokens < 1):
+            raise ValueError(
+                f"VLLM_TPU_GDN_WINDOW_LOG refused: {type(self).__name__} with "
+                f"{num_spec_tokens} speculative tokens does not run the GDN "
+                "window log"
+            )
         # VLLM_TPU_GDN_STEP_KERNEL_METADATA: the step op's output length, from
         # the scheduler's static limits only (the token dim is dynamic in the
         # traced forward; no shape of it may reach a Python int).
@@ -1007,6 +1100,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             prefill_ckpt=None,
             packed_metadata=None,
             metadata_only=False,
+            stacked_state_indices=None,
+            layer_row=None,
         ):
             # Fold the `(num_blocks, rows_per_block, *page)` block-major pool so
             # pool adapters index flat kernel blocks along dim 0; both reshapes
@@ -1028,6 +1123,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 seq_lens,
                 slot_read_offsets,
                 ckpt_indices,
+                stacked_state_indices,
+                layer_row,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
@@ -1050,6 +1147,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 packed_metadata=packed_metadata,
                 metadata_only=metadata_only,
                 packed_size=packed_size if metadata_only else 0,
+                window_log=window_log,
+                window_factored=window_factored,
             )
             if not block_major or metadata_only:
                 return result
@@ -1299,6 +1398,43 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             op.register_fake(_fake_step_kmeta)
             return op
 
+        def wrapped_stacked_fn(
+            mixed_qkv: jax.Array,
+            b: jax.Array,
+            a: jax.Array,
+            recurrent_state: jax.Array,
+            conv_weight: jax.Array,
+            conv_bias: jax.Array | None,
+            A_log: jax.Array,
+            dt_bias: jax.Array,
+            state_indices: jax.Array,
+            query_start_loc: jax.Array,
+            distribution: jax.Array,
+            seq_lens: jax.Array,
+            slot_read_offsets: jax.Array | None,
+            ckpt_indices: jax.Array | None,
+            stacked_state_indices: jax.Array,
+            layer_row: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return run(
+                mixed_qkv,
+                b,
+                a,
+                recurrent_state,
+                conv_weight,
+                conv_bias,
+                A_log,
+                dt_bias,
+                state_indices,
+                query_start_loc,
+                distribution,
+                seq_lens,
+                slot_read_offsets,
+                ckpt_indices,
+                stacked_state_indices=stacked_state_indices,
+                layer_row=layer_row,
+            )
+
         def build_op(op_name: str):
             # The recurrent state (arg 3) is the attention-shaped pool: the ssm
             # and conv byte-regions are read/written through it by the pool
@@ -1315,6 +1451,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 if prefill_ckpt
                 else wrapped_kmeta_fn
                 if kernel_metadata == "layer"
+                else wrapped_stacked_fn
+                if stacked
                 else wrapped_fn,
                 donate_argnums=(3,),
             )
@@ -1322,15 +1460,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             return op
 
         if kernel_metadata is not None:
-            assert not block_major and not prefill_ckpt and not hoisted
+            assert not block_major and not prefill_ckpt and not hoisted and not stacked
             kind = (
                 "gdn_kernel_metadata"
                 if kernel_metadata == "step"
                 else "gdn_attention_pooled_kmeta"
             )
         elif hoisted:
-            assert not block_major and not prefill_ckpt
+            assert not block_major and not prefill_ckpt and not stacked
             kind = "gdn_attention_pooled_hoisted"
+        elif stacked:
+            assert not block_major and not prefill_ckpt
+            kind = "gdn_attention_pooled_stacked"
         else:
             kind = "gdn_attention_pooled_bm" if block_major else "gdn_attention_pooled"
             if prefill_ckpt:
@@ -1353,6 +1494,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 conv_state_dtype,
                 num_spec_tokens,
                 conv_weight_kmajor,
+                window_log,
+                window_factored,
+                bool(envs.VLLM_TPU_GDN_LEAN_GLUE),
+                bool(envs.VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT),
+                bool(envs.VLLM_TPU_GDN_DIRECT_SOLVE),
+                bool(envs.VLLM_TPU_GDN_PREFILL_DENSE_CONV),
             ),
             build_step_kmeta_op if kernel_metadata == "step" else build_op,
         )
@@ -1385,13 +1532,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             # read offsets / int32 checkpoint ids, followed by the rolled
             # per-sequence inputs (see gdn_step_metadata). Checkpoint variant:
             # followed by the checkpoint offsets and blocks (and state rows).
+            # Stacked variant: followed by (stacked_state_indices, layer_row).
             assert len(step_metadata) == (
                 5
                 if hoisted
                 else 3
                 if prefill_state_rows
                 else 2
-                if prefill_ckpt
+                if (prefill_ckpt or stacked)
                 else 1
                 if kernel_metadata == "layer"
                 else 0
@@ -1750,7 +1898,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 self.head_k_dim, self.head_v_dim
             )
             z_size = self.value_dim // self.tp_size
-            mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+            if self._pooled_pass_qkvz and kv_cache is not None and len(kv_cache) == 1:
+                mixed_qkv = mixed_qkvz
+                z = mixed_qkvz[:, qkv_size : qkv_size + z_size]
+            else:
+                mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
@@ -1924,6 +2076,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     )
                     step_metadata = tuple(rest)
                     pooled_op = self.gdn_pooled_hoisted_op
+                elif sp_half is None and self.gdn_pooled_stacked_op is not None:
+                    stacked_state_indices, layer_row = self._stacked_slot_rows(
+                        state_indices, slot_read_offsets
+                    )
+                    if stacked_state_indices is not None:
+                        assert layer_row is not None
+                        step_metadata = (stacked_state_indices, layer_row)
+                        pooled_op = self.gdn_pooled_stacked_op
                 core_attn_out = pooled_op(
                     mixed_qkv,
                     b,

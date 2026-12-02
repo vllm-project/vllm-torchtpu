@@ -23,7 +23,7 @@ Stock semantics (`kernels/qwen4_exp`, `streamindex_topk` decode path):
   sel     = top-K of score (ties -> lower group id); n_vis <= K selects every visible
   group
 
-Selection (measured exact on every row, ~2 µs/row, P1b j-988c4e1c): bisection on the f32
+Selection (measured exact on every row, ~2 µs/row, bench): bisection on the f32
 bit pattern with per-row counts as a vector, a tie-break bisection on ids, then
 compaction
 by matmuls: in-row ranks `P` (transposed), row offsets `O = c @ Us`, the row of output slot
@@ -39,7 +39,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..ops import BF16, F32, I32, rmsnorm, rnd
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm
+from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
 
 IDX_HEADS, IDX_DIM = 4, 128
 I16 = jnp.int16
@@ -107,8 +108,15 @@ def score_rows(qr: jax.Array, ck: jax.Array) -> jax.Array:
     return (jnp.maximum(st, 0.0) * IDX_DIM**-0.5).reshape(T, IDX_HEADS, -1).sum(axis=1)
 
 
-def thresholds(bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int,
-               tie_skip: bool = False, early_exit: tuple = ()):
+def thresholds(
+    bits: jax.Array,
+    ids: jax.Array,
+    nv: jax.Array,
+    K: int,
+    G: int,
+    tie_skip: bool = False,
+    early_exit: tuple = (),
+):
     """Per-row `(thr, tmax)` [R, 1, 1] for bit patterns `bits [R, S, 128]` (-1 =
     invisible).
 
@@ -193,7 +201,9 @@ def _value_passes16(bits: jax.Array, K: int) -> jax.Array:
     k = K - _count16(hi > p)
     for b in range(15, -1, -1):
         cand = lo | (1 << b)
-        lo = jnp.where(_count16(low >= ((cand & 0xFFFF) - 32768).astype(I16)) >= k, cand, lo)
+        lo = jnp.where(
+            _count16(low >= ((cand & 0xFFFF) - 32768).astype(I16)) >= k, cand, lo
+        )
     return lo
 
 
@@ -262,10 +272,12 @@ def compact_sel(sel: jax.Array, nv: jax.Array, K: int, consts: tuple) -> jax.Arr
     E_col = jnp.transpose(jnp.broadcast_to(O_row + c_row, (128, S)))  # [S, 128]: E[r]
     jf = jrow.astype(F32)
     E = jnp.concatenate([E_col] * -(-K // 128), axis=1)[:, :K]
-    r_j = sum_rows((E <= jf).astype(I32))
+    r_j = sum_rows((jf >= E).astype(I32))
     oh = (scol == r_j).astype(F32).astype(BF16)  # [S, K]
     O_hi = jnp.floor(O_row * (1.0 / 256.0))
-    lhs = jnp.concatenate([PT, O_hi, O_row - 256.0 * O_hi, jnp.zeros((6, S), F32)], axis=0)
+    lhs = jnp.concatenate(
+        [PT, O_hi, O_row - 256.0 * O_hi, jnp.zeros((6, S), F32)], axis=0
+    )
     g = jnp.dot(lhs.astype(BF16), oh, preferred_element_type=F32)  # [136, K]
     O_rj = 256.0 * g[128:129] + g[129:130]
     lane_j = sum_rows((g[:128] <= jf - O_rj).astype(I32))
@@ -327,8 +339,16 @@ def compact_consts(S: int, K: int) -> tuple:
 # The functions below are `thresholds` / `compact_row` restricted to the sublane rows that
 # hold visible groups: every other row is all -1 (invisible) and adds nothing to any count,
 # so the same thresholds, ids and order come out of fewer passes over fewer rows.
-def thresholds_chunks(load_bits, load_ids, n_ch: Any, nv: jax.Array, K: int, G: int,
-                      shape: tuple, digit: int = 1):
+def thresholds_chunks(
+    load_bits,
+    load_ids,
+    n_ch: Any,
+    nv: jax.Array,
+    K: int,
+    G: int,
+    shape: tuple,
+    digit: int = 1,
+):
     """`thresholds` over `n_ch` (traced) score chunks: `load_bits(c)` / `load_ids(c)` give
     chunk `c`'s bit patterns (-1 = invisible) / group ids, both `shape = [R, CH, 128]`; the
     rows outside the chunks must be invisible. Integer counts: any summation order.
@@ -343,7 +363,9 @@ def thresholds_chunks(load_bits, load_ids, n_ch: Any, nv: jax.Array, K: int, G: 
         def body(c: Any, accs: Any) -> Any:
             return tuple(a + f(c).astype(I32) for a, f in zip(accs, fs))
 
-        accs = jax.lax.fori_loop(0, n_ch, body, tuple(jnp.zeros(shape, I32) for _ in fs))
+        accs = jax.lax.fori_loop(
+            0, n_ch, body, tuple(jnp.zeros(shape, I32) for _ in fs)
+        )
         return [jnp.sum(a, axis=(1, 2), keepdims=True) for a in accs]
 
     over = nv > K
@@ -379,7 +401,9 @@ def _thresholds_digits(load_bits, load_ids, n_ch, nv, K, G, shape, digit):
                 out.append(a + (jnp.sum(m.reshape(part), axis=1) if part else m))
             return tuple(out)
 
-        accs = jax.lax.fori_loop(0, n_ch, body, tuple(jnp.zeros(acc_shape, I32) for _ in fs))
+        accs = jax.lax.fori_loop(
+            0, n_ch, body, tuple(jnp.zeros(acc_shape, I32) for _ in fs)
+        )
         return [jnp.sum(a, axis=(1, 2), keepdims=True) for a in accs]
 
     def steps(top: int):
@@ -402,9 +426,12 @@ def _thresholds_digits(load_bits, load_ids, n_ch, nv, K, G, shape, digit):
     t = jnp.zeros(nv.shape, I32)
     for s, w in steps(int(G - 1).bit_length() - 1):
         cands = [t | (k << s) for k in range(1, 1 << w)]
-        ns = cnt([
-            lambda c, cd=cd: (load_bits(c) == thr) & (load_ids(c) < cd) for cd in cands
-        ])
+        ns = cnt(
+            [
+                lambda c, cd=cd: (load_bits(c) == thr) & (load_ids(c) < cd)
+                for cd in cands
+            ]
+        )
         k = sum((n < need).astype(I32) for n in ns)
         t = t | (k << s)
     tmax = jnp.where(over & (n_eq > need), t, G)

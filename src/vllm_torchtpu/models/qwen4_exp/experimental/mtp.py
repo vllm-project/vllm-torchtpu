@@ -40,7 +40,7 @@ import copy
 import itertools
 import re
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import Any, ClassVar, Literal, cast
 
 import torch
 from torch import nn
@@ -55,6 +55,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
@@ -104,6 +105,30 @@ def draft_quant_config(quant_config, first_layer):
     config = copy.copy(quant_config)
     config.ignored_layers = remap_mtp_ignored_layers(ignored, first_layer)
     return config
+
+
+# The target's embedding in the checkpoint (Qwen4ExpForCausalLM.hf_to_vllm_mapper maps
+# "model.language_model." to "model."); the draft shares it.
+TARGET_EMBED_CHECKPOINT_NAMES = (
+    "model.language_model.embed_tokens.weight",
+    "model.embed_tokens.weight",
+)
+
+
+def draft_needs_own_embedding(vllm_config) -> bool:
+    """Whether this engine's draft must hold its own copy of the shared embedding.
+
+    A pipeline builds the target's ``embed_tokens`` on its first stage only
+    (``Qwen4ExpBackbone``: ``PPMissingLayer`` elsewhere), while the draft runs
+    on the last stage: there the draft loads the checkpoint embedding itself;
+    everywhere else it borrows the target's.
+    """
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if int(getattr(parallel, "pipeline_parallel_size", 1) or 1) <= 1:
+        return False
+    from vllm.distributed import get_pp_group
+
+    return not get_pp_group().is_first_rank
 
 
 def mtp_checkpoint_name(name):
@@ -359,14 +384,32 @@ class Qwen4ExpMTP(nn.Module):
     # Draft step 0 consumes the target's second output, the multi-stream
     # hidden state, rather than its LM-head input (see Eagle3Proposer).
     uses_target_aux_hidden_states = True
+    # Borrowed from the target, except on a pipeline stage without the target's
+    # embedding (draft_needs_own_embedding, set per instance in __init__).
     has_own_embed_tokens = False
     has_own_lm_head = False
+    # compute_logits is exactly lm_head + logits_processor (spec_step_idx is
+    # unused), so vocabulary-parallel argmax reproduces its argmax.
+    plain_compute_logits = True
+    # Draft cache specs a prefill-only producer may hold: the QSA main KV and
+    # compressed keys (FullAttentionSpec family) and the raw ring.
+    prefill_only_kv_spec_types = (FullAttentionSpec, CircularBufferSpec)
     # Draft step 0 may pass `draft_rows` (each request's last token): the
     # draft then writes its QSA caches for every token but evaluates the
     # layer, and returns both outputs, at those rows only.
     supports_draft_rows = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
+    # A pipeline producer runs this draft (prefill-only, K = 1) whole on its
+    # last stage. vLLM's config check requires every model under a pipeline to
+    # satisfy SupportsPP.
+    supports_pp: ClassVar[Literal[True]] = True
+
+    def make_empty_intermediate_tensors(self, batch_size, dtype, device):
+        raise NotImplementedError(
+            "the Qwen4Exp MTP draft runs whole on the last pipeline stage; it has "
+            "no intermediate tensors"
+        )
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -380,6 +423,7 @@ class Qwen4ExpMTP(nn.Module):
         )
         cfg.additional_config = draft_additional_config(vllm_config.additional_config)
         self.config = t
+        self.has_own_embed_tokens = draft_needs_own_embedding(vllm_config)
         self.model = Qwen4ExpMultiTokenPredictor(cfg, prefixes)
         self.lm_head = ParallelLMHead(t.vocab_size, t.hidden_size, prefix="lm_head")
         self.logits_processor = LogitsProcessor(t.vocab_size)
@@ -493,6 +537,11 @@ class Qwen4ExpMTP(nn.Module):
         """Checkpoint tensors the draft does not load (the main model's, and
         other EP ranks' routed-expert FP8 block scales), so the loader can
         skip them before reading their bytes."""
+        if (
+            getattr(self, "has_own_embed_tokens", False)
+            and weight_name in TARGET_EMBED_CHECKPOINT_NAMES
+        ):
+            return False
         if mtp_checkpoint_name(weight_name) is None:
             return True
         if not weight_name.endswith(".weight_scale_inv"):
@@ -514,11 +563,20 @@ class Qwen4ExpMTP(nn.Module):
         ]
         loaded: set[str] = set()
         source: set[str] = set()
+        own_embed = bool(self.has_own_embed_tokens)
+        seen_embed = False
 
         def _classified_weights():
             """(("mlp", layer), item) for MLP tensors, (None, item) otherwise,
             so consecutive tensors of one layer's MLP load as one batch."""
+            nonlocal seen_embed
             for original, weight in weights:
+                if own_embed and original in TARGET_EMBED_CHECKPOINT_NAMES:
+                    if seen_embed:
+                        raise ValueError(f"Duplicate checkpoint embedding {original}")
+                    seen_embed = True
+                    yield None, (original, "model.embed_tokens.weight", "", weight)
+                    continue
                 name = mtp_checkpoint_name(original)
                 if name is None:
                     continue
@@ -588,6 +646,8 @@ class Qwen4ExpMTP(nn.Module):
             for name in ordinary - loaded
             if _parameter_storage_key(parameters[name]) not in loaded_storage
         }
+        if own_embed and "model.embed_tokens.weight" not in loaded:
+            missing.add("model.embed_tokens.weight (the shared checkpoint embedding)")
         if missing:
             raise ValueError(f"Incomplete Qwen4Exp MTP checkpoint: {sorted(missing)}")
         for module in self.modules():

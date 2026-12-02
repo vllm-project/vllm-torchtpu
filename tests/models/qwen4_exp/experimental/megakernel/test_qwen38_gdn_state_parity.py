@@ -50,19 +50,26 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E402
-    pool_regions as pool_adapters,  # reference region helpers (interpret flag)
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import REC
+from vllm_torchtpu.megakernel.core.ops import BF16 as REC
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (
     HAS_STATE,
     POOL,
     READ_BLOCKS,
     Qwen38PoolGDN,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import Qwen38GdnPoolLayout
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import scatter_gdn_ckpts_fast
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import T_VERIFY, gdn_blocks
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    pool_regions as pool_adapters,  # reference region helpers (interpret flag)
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
+    Qwen38GdnPoolLayout,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import (
+    scatter_gdn_ckpts_fast,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (
+    T_VERIFY,
+    gdn_blocks,
+)
 
 T = T_VERIFY
 NB = 24  # manager blocks
@@ -183,9 +190,13 @@ def mk_gather(pool, rb, hi, direct=False):
 
     def kernel(rb_ref, hi_ref, pool_ref, rec_out, conv_out, *scr_refs):
         names = [f"pg_raw{b}{j}" for b in range(2) for j in range(3)] + [
-            "pg_craw0", "pg_craw1", "pg_sem", "recb" if direct else "pg_rec", "pg_conv",
+            "pg_craw0",
+            "pg_craw1",
+            "pg_sem",
+            "recb" if direct else "pg_rec",
+            "pg_conv",
         ]
-        scr = dict(zip(names, scr_refs))
+        scr = dict(zip(names, scr_refs, strict=False))
         ctx = types.SimpleNamespace(
             extra={POOL: pool_ref, READ_BLOCKS: rb_ref, HAS_STATE: hi_ref},
             scr=scr,
@@ -196,7 +207,9 @@ def mk_gather(pool, rb, hi, direct=False):
         blk._gather(ctx, 0, direct)
         if direct:
             for s in range(NS):
-                rec_out[s * VH : (s + 1) * VH] = scr["recb"][s * T * VH : s * T * VH + VH]
+                rec_out[s * VH : (s + 1) * VH] = scr["recb"][
+                    s * T * VH : s * T * VH + VH
+                ]
         else:
             rec_out[...] = scr["pg_rec"][...]
         conv_out[...] = scr["pg_conv"][...]

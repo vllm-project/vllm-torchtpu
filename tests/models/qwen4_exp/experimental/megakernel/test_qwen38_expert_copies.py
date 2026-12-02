@@ -23,9 +23,15 @@ import types
 import numpy as np
 import torch
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35, qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_weights as ww
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.weights.eplb import (
+    default_eplb_cores,
+    encode_eplb_ecopy,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_wholestep_weights as ww,
+)
 
 
 def test_expert_copy_operands_hold_the_placed_experts(monkeypatch):
@@ -89,7 +95,7 @@ def test_expert_copy_operands_hold_the_placed_experts(monkeypatch):
             )
         ]
 
-    cores = qwen35.default_eplb_cores(dataclasses.replace(gi, e_slots=ER + copies), R)
+    cores = default_eplb_cores(dataclasses.replace(gi, e_slots=ER + copies), R)
     for r in range(R):
         tp.rank_in_group, me["r"] = r, r
         e13x, e2x, esx, ecopy = ww.expert_copy_operands(mlps(r), gi, ex, copies, es(r))
@@ -104,8 +110,6 @@ def test_expert_copy_operands_hold_the_placed_experts(monkeypatch):
         np.testing.assert_array_equal(
             ecopy.numpy(),
             np.asarray(
-                qwen35.encode_eplb_ecopy(
-                    dataclasses.replace(gi, e_slots=ER + copies), R
-                )
+                encode_eplb_ecopy(dataclasses.replace(gi, e_slots=ER + copies), R)
             ),
         )

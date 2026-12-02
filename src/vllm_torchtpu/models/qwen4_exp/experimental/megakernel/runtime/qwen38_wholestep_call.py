@@ -29,26 +29,41 @@ and writes every QSA layer's step tokens through the stock writer sequence
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-import os
-
+from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.ops import BF16 as REC
+from vllm_torchtpu.megakernel.core.ops import F32
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import F32, REC
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW, UNION_STATS
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
-
-from .qwen38_scatter import scatter_gdn_ckpts_fast
-from .qwen38_segment_call import GDN_META, T_VERIFY, gdn_blocks, ring_depths, segment_tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
+    KV_NEW,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+    IR_NEW,
+    KR_NEW,
+    UNION_STATS,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
+from .qwen38_scatter import scatter_gdn_ckpts_fast
+from .qwen38_segment_call import (
+    GDN_META,
+    T_VERIFY,
+    gdn_blocks,
+    ring_depths,
+    segment_tiles,
+)
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_inputs import qsa_step_inputs
 
@@ -58,7 +73,7 @@ QSA_TABLES = 3  # per QSA layer: ring ids, main table, compressed table
 # at a time, and only the key chunks a request's rows can see (exact vs the stock
 # selection,
 # tests/models/qwen4_exp/experimental/megakernel/test_wholestep.py long mode). Without the last, every request streams
-# max_groups keys per QSA layer: 22.4 ms at 64 rows for max_groups 8192 (j-dcafcac7).
+# max_groups keys per QSA layer: 22.4 ms at 64 rows for max_groups 8192 (bench).
 LONG_CONTEXT = dict(hbm_tables=True, per_request_scores=True, bounded_chunks=True)
 # `VLLM_TPU_MEGAKERNEL=...,wholeshard=1`: each rank scores and selects its own run of
 # requests and
@@ -127,8 +142,13 @@ def indexed_options(B: int | None = None) -> dict:
     """The served indexer options (`LONG_CONTEXT`, the request-sharded selection, union attention,
     the main-KV DCP size, compressed-key DCP) of the `B`-row kernel (key-ring slots)."""
     return dict(
-        LONG_CONTEXT, shard_index=SHARD_INDEX, union_attn=UNION_ATTN, union_stats=union_stats_on(),
-        loop_requests=LOOP_REQUESTS, union_phys=UNION_ATTN and UNION_PHYS, dcp=main_kv_dcp(),
+        LONG_CONTEXT,
+        shard_index=SHARD_INDEX,
+        union_attn=UNION_ATTN,
+        union_stats=union_stats_on(),
+        loop_requests=LOOP_REQUESTS,
+        union_phys=UNION_ATTN and UNION_PHYS,
+        dcp=main_kv_dcp(),
         compressed_dcp=compressed_dcp(),
         async_dma=envs.VLLM_TPU_MK_QSEL_ASYNC,
         xreq_prefetch=envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH,
@@ -161,7 +181,7 @@ def main_call_options() -> dict:
 
 # Under main-KV DCP-2 the union tile stream across requests stops paying above 48 rows
 # (tpu_bench_wholestep_call, c32 env, scoped kernel op vs without it: b24 -41, b32 -51,
-# b48 -90, b64 +183 us; j-7d315b5f).
+# b48 -90, b64 +183 us; bench).
 XREQ_STREAM_DCP_MAX_ROWS = 48
 
 
@@ -183,7 +203,7 @@ def xreq_prefetch_for(B: int) -> int:
     DCP (both bits exact)."""
     x = envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH
     rows = envs.VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS
-    if not (x & 2 and rows and B >= rows):
+    if not (x & 2 and rows and rows <= B):
         return x
     if main_kv_dcp() > 1 and B > XREQ_STREAM_DCP_MAX_ROWS:
         return x
@@ -192,17 +212,17 @@ def xreq_prefetch_for(B: int) -> int:
 
 # VLLM_TPU_MK_BUCKET_TUNE: knob overrides per row bucket (core `Tiles` fields or
 # `<block>.<field>` tunables), measured with tpu_bench_wholestep_call (~/q38f/d1/BUCKETS.md).
-# rel_fetch (trace-time-decoded dense refills; exact): j-01f264b1, bitwise at b4/b8/b16,
+# rel_fetch (trace-time-decoded dense refills; exact): bench, bitwise at b4/b8/b16,
 # 3.84 -> 3.67 / 4.11 -> 3.95 / 5.33 -> 5.14 ms per call. No VMEM headroom for deeper rings
 # even at b4 (nbd 14 / nbe 16: 66 MiB of 62).
 # moe.topk_lanes (Batcher top-k on lanes instead of ten cross-lane max reductions; the
-# keys are distinct, so the same picks): tpu_bench_wholestep_call j-05dba402, output hashes
+# keys are distinct, so the same picks): tpu_bench_wholestep_call bench, output hashes
 # identical, -16/-19/-18/-18/-15/-14 us at b4/b8/b16/b24/b32/b48, b64 within noise.
 BUCKET_TUNE: dict[int, dict[str, Any]] = {
     4: {"rel_fetch": True, "moe.topk_lanes": True},
     8: {"rel_fetch": True, "moe.topk_lanes": True},
     16: {"rel_fetch": True, "moe.topk_lanes": True},
-    # exos j-fd684c46 (bitwise): b24 6.46 -> 6.27, b32 7.32 -> 7.19 ms. lazy=false and the
+    # bench (bitwise): b24 6.46 -> 6.27, b32 7.32 -> 7.19 ms. lazy=false and the
     # nbe/nbd trades (14/8, 10/12, 8/8) are within noise or worse on top of rel_fetch.
     24: {"rel_fetch": True, "moe.topk_lanes": True},
     32: {"rel_fetch": True, "moe.topk_lanes": True},
@@ -211,7 +231,9 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
 # VLLM_TPU_MK_BUCKET_TUNE_WIDE=1 (default off): rel_fetch at b48/b64 too (the L45 partial-cycle
 # hang is fixed; exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
 # output hash identical, ~/q38f/mkc32/mk_c32_budget.md section 8).
-if os.environ.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", "0") == "1":  # experimental-env-read: MK knob
+if (
+    os.environ.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", "0") == "1"  # experimental-env-read: deployment config
+):  # experimental-env-read: MK knob
     for _b in (48, 64):
         BUCKET_TUNE.setdefault(_b, {})["rel_fetch"] = True
 
@@ -233,26 +255,29 @@ def _apply_tile_overrides(t: Tiles, over: dict[str, Any]) -> Tiles:
             blocks.setdefault(blk, {})[field] = _tile_value(v)
     if core:
         t = dataclasses.replace(t, **core)
-    return t.with_blocks(blocks) if blocks else t
+    return t.with_modules(blocks) if blocks else t
 
 
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     """`_wholestep_tiles`; with main-KV DCP-2 up to 32 rows the expert ring drops one more 2 MiB
     slot: the pair exchange buffers and the doubled-head union attention put b32 (f32 state)
-    over scoped VMEM (tpu_bench_wholestep_call j-677db355: CompileTimeScopedVmemOom), and the
-    owned-only per-rank unions (`qu_id` / `qu_cd` / `qgu_*` x2) b16 too (served j-af65b422:
+    over scoped VMEM (tpu_bench_wholestep_call bench: CompileTimeScopedVmemOom), and the
+    owned-only per-rank unions (`qu_id` / `qu_cd` / `qgu_*` x2) b16 too (bench:
     62.49M at qwen38_mk_whole_b16)."""
     t = _wholestep_tiles(B, max_groups)
     if main_kv_dcp() > 1 and B <= 32:
         # Above 32 rows the GDN chunk gather (no NS-sized pg_rec) leaves room for the full
-        # expert ring: at b48 the trimmed 5 slots cost 0.3-0.4 ms per call vs 6 (j-74ef730a).
+        # expert ring: at b48 the trimmed 5 slots cost 0.3-0.4 ms per call vs 6 (bench).
         t = dataclasses.replace(t, nbe=t.nbe - 1)
     # Head-major GDN state update on the chunked (WIDE, > 16 rows) path: per-head states stay
-    # in vregs (same-pod A/B j-ed2d3a52: b32 8.42 -> 8.24 ms, b64 14.28 -> 13.99 ms; gdn_rec was
+    # in vregs (same-pod A/B bench: b32 8.42 -> 8.24 ms, b64 14.28 -> 13.99 ms; gdn_rec was
     # 1.7x its VPU floor). Reassociates the f32 sums (`GDNTunables` "approx").
     # VLLM_TPU_MK_GDN_HM=0 restores the whole-state update.
-    if os.environ.get("VLLM_TPU_MK_GDN_HM", "1") not in ("", "0"):  # experimental-env-read: MK knob
-        t = t.with_blocks({"gdn": {"gdn_head_major": True}})
+    if os.environ.get("VLLM_TPU_MK_GDN_HM", "1") not in (  # experimental-env-read: deployment config
+        "",
+        "0",
+    ):  # experimental-env-read: MK knob
+        t = t.with_modules({"gdn": {"gdn_head_major": True}})
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
@@ -263,11 +288,11 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # VLLM_TPU_MK_EXPERT_COPIES: the copies are placed in vector code
     # (`MoETunables.copy_rounds`), not by scalar passes over the hit experts.
     if envs.VLLM_TPU_MK_EXPERT_COPIES:
-        t = t.with_blocks({"moe": {"copy_rounds": True}})
+        t = t.with_modules({"moe": {"copy_rounds": True}})
     # VLLM_TPU_MK_ROW_BUCKET: each expert's e13 / e2 on its gathered routed rows (PIPE_EP;
     # bitwise vs the dense loop, tests/models/qwen4_exp/experimental/megakernel/test_moe_rowbucket.py). No-op up to 16 rows.
     if envs.VLLM_TPU_MK_ROW_BUCKET:
-        t = t.with_blocks({"moe": {"row_bucket": True}})
+        t = t.with_modules({"moe": {"row_bucket": True}})
     # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / block knobs (BUCKET_TUNE, by row bucket).
     if envs.VLLM_TPU_MK_BUCKET_TUNE:
         t = _apply_tile_overrides(t, BUCKET_TUNE.get(B, {}))
@@ -297,8 +322,12 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     [MB, 10240] f32); `lean`: no unused GDN `pg_raw*` staging under the chunk gather
     (`Tiles.lean_scratch`, -0.75 MiB); `vmem64`: Mosaic scoped limit 62 -> 64 MiB (the
     compile still checks the 63.94M device capacity); `ring`: `VMEM_CUT_RINGS`."""
-    cuts = {x for x in os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "").split(",") if x}  # experimental-env-read: MK knob
-    if not cuts or B < int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33")):  # experimental-env-read: MK knob
+    cuts = {
+        x for x in os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "").split(",") if x  # experimental-env-read: deployment config
+    }  # experimental-env-read: MK knob
+    if (
+        not cuts or int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33")) > B  # experimental-env-read: deployment config
+    ):  # experimental-env-read: MK knob
         return t
     upd: dict[str, Any] = {}
     if "io" in cuts:
@@ -335,25 +364,25 @@ VMEM_CUT_RINGS: dict[int, tuple[int, int]] = {
 def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     """Segment tiles, with the 64-row ring depths from 48 rows up: at 48 rows the segment's
     (6, 10) rings leave the whole-step kernel 0.65 MiB over the 62 MiB VMEM limit (w01
-    j-508c1d10: CompileTimeScopedVmemOom 62.63M at qwen38_mk_whole_b48). Past 32768 groups
+    bench: CompileTimeScopedVmemOom 62.63M at qwen38_mk_whole_b48). Past 32768 groups
     (262K contexts) the 16-row kernel's selection temporaries double and miss by 0.13 MiB
-    (j-38d236d7: 62.23M at 65536 groups), so up to 16 rows the expert ring drops one 2 MiB slot.
+    (bench: 62.23M at 65536 groups), so up to 16 rows the expert ring drops one 2 MiB slot.
     An f32 GDN state (`VLLM_TPU_MK_GDN_REC_F32=1`) on the WIDE rows (17..47) misses by 0.43 MiB
-    (j-f4f467fc: 64.37M at qwen38_mk_whole_b32; 2.16 MiB in tpu_bench_wholestep_call j-5ae41ffb,
+    (bench: 64.37M at qwen38_mk_whole_b32; 2.16 MiB in tpu_bench_wholestep_call bench,
     where one expert slot fell 8 KiB short): the chunked GDN state ring (f32 chunk 3 MiB) drops
     from 3 to 2 buffers there; scheduling only. Up to 16 rows (whole-state path, f32 `recb`) it
-    misses by 0.30 MiB (j-4aeaf924: 62.30M at qwen38_mk_whole_b16): one more expert slot.
+    misses by 0.30 MiB (bench: 62.30M at qwen38_mk_whole_b16): one more expert slot.
     Above 32 rows the GDN chunks read their states from the pool per `recb` slot (chunk
     gather, `qwen38_gdn_pool`; no NS-sized `pg_rec`); above 64 rows the dense ring drops to
     3 slots. Scratch (f32 state): b48 42.1 / b64 47.9 / b96 53.7 MiB (CPU plan)."""
     if B > 64:
         t = segment_tiles(B, rings=(6, 3))
-        return t.with_blocks({"gdn": {"gdn_bufs": 2}}) if REC == F32 else t
+        return t.with_modules({"gdn": {"gdn_bufs": 2}}) if REC == F32 else t
     if B >= 48:
         t = segment_tiles(B, rings=(6, 4))
-        return t.with_blocks({"gdn": {"gdn_bufs": 2}}) if REC == F32 else t
+        return t.with_modules({"gdn": {"gdn_bufs": 2}}) if REC == F32 else t
     if REC == F32 and B > 16:
-        return segment_tiles(B).with_blocks({"gdn": {"gdn_bufs": 2}})
+        return segment_tiles(B).with_modules({"gdn": {"gdn_bufs": 2}})
     if B <= 16 and (max_groups > 32768 or REC == F32):
         nbe, nbd = ring_depths(B)
         drop = int(max_groups > 32768) + int(REC == F32)
@@ -387,12 +416,21 @@ def build_wholestep_call(
     R = mesh.size
     T = T_VERIFY
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
-    scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)  # experimental-env-read: MK knob
+    scopes = int(
+        os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0  # experimental-env-read: deployment config
+    )  # experimental-env-read: MK knob
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
-    skip = frozenset(x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x)  # experimental-env-read: MK knob
+    skip = frozenset(
+        x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x  # experimental-env-read: deployment config
+    )  # experimental-env-read: MK knob
     ex = ExecSpec(
-        R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
-        interpret=interpret, debug=DebugOptions(scopes=scopes, skip=skip),
+        R=R,
+        B=B,
+        T=T,
+        ctx=128,
+        tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
+        interpret=interpret,
+        debug=DebugOptions(scopes=scopes, skip=skip),
     )
     # QSA layers in the L-layer kernel (first="qsa": a partial last cycle is its QSA
     # layer, VLLM_TPU_MK_WHOLE_L45).
@@ -440,7 +478,7 @@ def build_wholestep_call(
     # the same bytes) and they are reshaped to [L, nt, tk, N] here, under jit, for free.
     # Every 4-D operand is re-laid out by an execute_as_strided program per call at the
     # torch_tpu boundary (q32/q40: all copied operands are 4-D, no 3-D one is).
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
+    from vllm_torchtpu.megakernel.core import kernel
 
     def weight_targets(sp: Any) -> list[tuple[int, ...] | None]:
         _, info = kernel.make_step(mesh, sp, ex)
@@ -505,7 +543,9 @@ def build_wholestep_call(
     )
     out_specs_in = tuple(tp if n in hbm else rep for n in names)
 
-    def per_rank_inputs(pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att):
+    def per_rank_inputs(
+        pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att
+    ):
         tables = [
             tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
         ][lo:hi]
@@ -546,17 +586,37 @@ def build_wholestep_call(
 
     dcp_size = main_kv_dcp()
 
-    def per_rank_writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables_flat, positions, starts,
-                        context, trig, norms_flat, ring, tags, *rest):
+    def per_rank_writes(
+        pool,
+        conv_ck,
+        rec_ck,
+        wb,
+        kv,
+        kr,
+        ir,
+        tables_flat,
+        positions,
+        starts,
+        context,
+        trig,
+        norms_flat,
+        ring,
+        tags,
+        *rest,
+    ):
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
-            kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
-                          ((kv, kv_t), (kr, kr_t), (ir, ir_t)))
+            kv, kr, ir = (
+                jnp.concatenate([a, b[:1]])
+                for a, b in ((kv, kv_t), (kr, kr_t), (ir, ir_t))
+            )
             ring = jnp.concatenate([ring, ring_t])
             tags = jnp.concatenate([tags, tags_t])
         else:
             rank = rest
-        pool = scatter_gdn_ckpts_fast(pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret)
+        pool = scatter_gdn_ckpts_fast(
+            pool, conv_ck, rec_ck, wb, layout=layout, interpret=interpret
+        )
         if not write:
             return pool
         Bq = len(positions)
@@ -565,14 +625,29 @@ def build_wholestep_call(
             for o in range(n_qsa)
         ]
         norms = [tuple(norms_flat[2 * o : 2 * o + 2]) for o in range(n_qsa)]
-        tables = [tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)]
+        tables = [
+            tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
+        ]
         # Main-KV DCP: this rank's pair rank, the QSA layers' `dcp_rank` buffer (int32 [1] per
         # rank; `axis_index` lowers to a partition id, which the served SPMD compile refuses).
         dcp = (rank[0].reshape(1), dcp_size) if dcp_size > 1 else None
         return wholestep_qsa_writes(
-            pool, rows, norms, tables, qsa_layers, positions, trig, starts, context,
-            compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
-            num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
+            pool,
+            rows,
+            norms,
+            tables,
+            qsa_layers,
+            positions,
+            trig,
+            starts,
+            context,
+            compress_ratio=4,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            max_query_len=T,
+            num_requests=M // T,
+            dcp=dcp,
+            compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags),
         )
 
@@ -607,8 +682,12 @@ def build_wholestep_call(
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
-        norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
-        rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
+        norms = args[
+            i + 4 : i + 4 + 2 * n_qsa
+        ]  # per QSA layer: k_norm, index k_norm (cache writer)
+        rank = args[
+            i + 4 + 2 * n_qsa :
+        ]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
         rb, wb, hi = gdn_blocks(meta, NS, write)
         *xin, ring, tags = inputs(pool, tables, positions, starts, context, trig)
@@ -624,12 +703,35 @@ def build_wholestep_call(
             xt = dict(zip(names, xin_t, strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
-        pool = writes(pool, conv_ck, rec_ck, wb, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, ring, tags, *extra, *rank)
+        pool = writes(
+            pool,
+            conv_ck,
+            rec_ck,
+            wb,
+            kv,
+            kr,
+            ir,
+            tables,
+            positions,
+            starts,
+            context,
+            trig,
+            norms,
+            ring,
+            tags,
+            *extra,
+            *rank,
+        )
         return (unpad(res), pool, outs[6]) if stats else (unpad(res), pool)
 
     in_specs = (
-        (tp,) + (tp,) * (n_w + n_w_t) + (tp,) + (rep,) * n_meta + (rep,) * n_tab + (rep,) * 4
-        + (rep,) * (2 * n_qsa) + ((tp,) if dcp_size > 1 else ())
+        (tp,)
+        + (tp,) * (n_w + n_w_t)
+        + (tp,)
+        + (rep,) * n_meta
+        + (rep,) * n_tab
+        + (rep,) * 4
+        + (rep,) * (2 * n_qsa)
+        + ((tp,) if dcp_size > 1 else ())
     )
     return call, in_specs, (tp, tp, tp) if stats else (tp, tp), (1 + n_w + n_w_t,)

@@ -34,27 +34,29 @@ except ImportError:
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
-import jax  # noqa: E402
-import jax.numpy as jnp  # noqa: E402
-import numpy as np  # noqa: E402
-import pytest  # noqa: E402
-from jax.sharding import Mesh, NamedSharding  # noqa: E402
-from jax.sharding import PartitionSpec as P  # noqa: E402
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (  # noqa: E402
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+    qwen38,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.exported_bridge import (  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     make_typed_step_wrapper,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_mtp_tail import (
-    build_tail_call,  # noqa: E402
+    build_tail_call,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (
     T_VERIFY,
     build_segment_call,
 )
@@ -110,12 +112,14 @@ def test_small_counts_build_at_their_own_rows():
 def _greedy_tail_case(fp8, B, monkeypatch):
     """`(tail options, ex, plain-tail args, greedy-tail args, hc params, reference
     lm_head)` of one random greedy-tail case at `B` rows."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38_inputs
+    from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_inputs,
+    )
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
         _hc_params,
         hc_weight_arrays,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32, FP8
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
         LM_SCALE,
         vocab_chunk_width,
@@ -188,8 +192,10 @@ def _greedy_tail_case(fp8, B, monkeypatch):
 def _assert_reference_picks(tokens, res, B, hc, ref_lm):
     """`tokens` are the stock greedy pick on `res`: exact where the reference's
     top-2 gap exceeds one BF16 ulp of its maximum, within that ulp everywhere."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import tail_reference
+    from vllm_torchtpu.megakernel.core.ops import BF16
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        tail_reference,
+    )
 
     x = jnp.asarray(res[:B]).astype(BF16)  # every rank holds the residual
     want, logits = tail_reference(

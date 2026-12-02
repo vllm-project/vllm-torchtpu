@@ -38,24 +38,28 @@ except ImportError:
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 
-import jax  # noqa: E402
-import jax.numpy as jnp  # noqa: E402
-import numpy as np  # noqa: E402
-from jax.sharding import Mesh, NamedSharding  # noqa: E402
-from jax.sharding import PartitionSpec as P  # noqa: E402
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (  # noqa: E402
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+    qwen38,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (
-    segment_reference,  # noqa: E402
+    segment_reference,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_gdn_state as gs  # noqa: E402
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (  # noqa: E402
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_gdn_state as gs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (
     T_VERIFY,
     build_segment_call,
 )
@@ -186,7 +190,9 @@ def test_segment_call_matches_reference_and_writes_checkpoints(
     assert len(in_specs) == len(lead) + len(flat) + 1 + len(meta)
     assert donate == (len(lead) + len(flat),)
     # Through the fixed-arity wrapper the TPU bridge needs (no *args signature).
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.exported_bridge import make_typed_step_wrapper
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+        make_typed_step_wrapper,
+    )
 
     typed = make_typed_step_wrapper("seg_call_test", fn, len(in_specs), len(out_specs))
     res, new_pool = jax.jit(typed)(*lead, *flat, pool, *meta)

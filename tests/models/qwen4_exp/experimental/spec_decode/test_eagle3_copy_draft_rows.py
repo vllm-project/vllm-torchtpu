@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
@@ -172,3 +171,59 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+def test_decode_rows_step0_routes_small_decode_chunks_to_decode_program():
+    """VLLM_TPU_MTP_DRAFT_DECODE_ROWS routes chunks fitting decode_rows_count(T, K+1)
+    to the decode-rows step-0 program and larger chunks to capacity rows."""
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer._draft_rows = True
+    proposer.runner = SimpleNamespace(
+        num_reqs_max_model_len=64,
+        num_reqs_most_model_len=64,
+        device=device,
+    )
+    decode_model = object()
+    proposer._decode_rows_model = decode_model
+    proposer._draft_step0_warm = True
+    proposer._decode_rows_warm = True
+
+    seen = []
+
+    def fake_forward_draft(*, draft_rows=None, step0_model=None, serves=None, **_):
+        seen.append((len(draft_rows), step0_model, serves is not None))
+        return torch.zeros(1, 4), torch.zeros(1, 4)
+
+    proposer._forward_draft = fake_forward_draft
+    proposer._mark_draft_padding = lambda *_a: None
+
+    # T=64, K=3 -> decode_rows_count(64, 4) = 16 < 64: small decode chunk uses
+    # decode_model.
+    chunk_small = SimpleNamespace(
+        num_reqs=8, attn_ctx=SimpleNamespace(use_max_model_len=True)
+    )
+    proposer._forward_draft_step0(
+        chunk=chunk_small,
+        input_ids=torch.zeros(64, dtype=torch.int32),
+        positions=torch.zeros(64, dtype=torch.int32),
+        target_hidden_states=torch.zeros(64, 4),
+        num_rejected_np=None,
+        last_token_indices=torch.arange(8, dtype=torch.int32),
+    )
+    assert seen[-1] == (64, decode_model, True)
+
+    # num_reqs=20 > 16 falls back to the capacity-row draft model
+    chunk_many = SimpleNamespace(
+        num_reqs=20, attn_ctx=SimpleNamespace(use_max_model_len=True)
+    )
+    proposer._forward_draft_step0(
+        chunk=chunk_many,
+        input_ids=torch.zeros(64, dtype=torch.int32),
+        positions=torch.zeros(64, dtype=torch.int32),
+        target_hidden_states=torch.zeros(64, 4),
+        num_rejected_np=None,
+        last_token_indices=torch.arange(20, dtype=torch.int32),
+    )
+    assert seen[-1] == (64, None, False)

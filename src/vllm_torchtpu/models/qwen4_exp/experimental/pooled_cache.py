@@ -21,7 +21,9 @@ import gc
 from dataclasses import replace
 
 import torch
+from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.core.kv_cache_planning import (
+    _project_kv_cache_groups_to_worker,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
 )
@@ -39,15 +41,21 @@ from vllm_torchtpu.utils import compute_hbm_budget, synchronize_tensors
 from .attention import Qwen4ExpPooledQSABackend
 from .cache import TEMP_HEADROOM, logger
 from .config import (
-    POOL_HEADROOM_BYTES,
+    check_producer_draft_grouping,
+    ensure_kv_group_size_rule,
     get_qsa_kv_cache_bytes_per_block,
     hbm_pool_sizing,
     mtp_layer_prefixes,
     native_cache_capacity,
     num_speculative_tokens,
+    pd_prefill_mtp_producer,
+    pool_graph_copies,
+    pool_headroom_bytes,
     pooled_pool_blocks,
 )
+from .pd import TransferGroup, build_transfer_groups
 from .pool_layout import check_packed_compressed_groups, pooled_cache_specs
+from .pp import is_last_stage, owns_cache, pipeline_size, stage_layers
 
 
 class Qwen4ExpPooledCache:
@@ -65,25 +73,48 @@ class Qwen4ExpPooledCache:
 
     def __init__(self, runner, model):
         self.runner, self.model = runner, model
-        self.layout, self.specs = pooled_cache_specs(runner.vllm_config)
-        self.groups = get_kv_cache_groups(runner.vllm_config, self.specs)
-        check_packed_compressed_groups(self.layout, self.groups)
-        self.block_bytes = get_qsa_kv_cache_bytes_per_block(
-            self.groups, runner.vllm_config
-        )
-        self.hbm_sizing = hbm_pool_sizing(runner.vllm_config)
-        # Pages of the current pool; for static sizing, the fixed capacity.
-        self.pages = (
-            0
-            if self.hbm_sizing
-            else native_cache_capacity(runner.vllm_config, self.specs)
-        )
+        cfg = runner.vllm_config
+        ensure_kv_group_size_rule(cfg)
+        # The page layout always describes the whole model, so every
+        # pipeline stage shares one page geometry and block ID space.
+        self.layout, model_specs = pooled_cache_specs(cfg)
+        if pipeline_size(cfg) == 1:
+            self.specs = model_specs
+            self.groups = get_kv_cache_groups(cfg, self.specs)
+            check_packed_compressed_groups(self.layout, self.groups)
+        else:
+            # A stage registers its own owners and plans the whole model's
+            # groups projected onto them, exactly as vLLM's planner does for
+            # each worker, so the plans agree.
+            layers, last = stage_layers(cfg), is_last_stage(cfg)
+            self.specs = {
+                name: spec
+                for name, spec in model_specs.items()
+                if owns_cache(name, layers, last)
+            }
+            model_groups = get_kv_cache_groups(cfg, dict(model_specs))
+            check_packed_compressed_groups(self.layout, model_groups)
+            if pd_prefill_mtp_producer(cfg):
+                check_producer_draft_grouping(cfg, model_specs, model_groups)
+            self.groups = _project_kv_cache_groups_to_worker(model_groups, self.specs)
+        self.block_bytes = get_qsa_kv_cache_bytes_per_block(self.groups, cfg)
+        self.hbm_sizing = hbm_pool_sizing(cfg)
+        # Pages of the current pool; for static sizing, the fixed capacity
+        # the config hook planned from the whole model.
+        self.pages = 0 if self.hbm_sizing else native_cache_capacity(cfg, model_specs)
+        self.scheduler_pages = self.pages
         self.final = False
         self.materialized = None
         self.native_config = None
 
     def get_specs(self):
         return self.specs
+
+    def get_transfer_groups(self) -> tuple[TransferGroup, ...]:
+        """Use the bound scheduler plan, including auxiliary and state groups."""
+        if self.materialized is None or self.native_config is None:
+            raise ValueError("Initialize Qwen caches before describing PD ownership")
+        return build_transfer_groups(self.native_config.kv_cache_groups)
 
     def dummy_pages(self, seq_lens: list[int], active_rows: int) -> int:
         """Pages ``dummy_metadata`` hands out for these rows, null page included."""
@@ -159,10 +190,17 @@ class Qwen4ExpPooledCache:
             physical_available=budget.total_limit - budget.total_used + scratch,
             min_blocks=min_blocks,
         )
+        if self.layout.merged_compressed:
+            # Leave room for the compressed-key pages appended to `blocks`.
+            total, cols = blocks, self.layout.compressed_columns_per_page
+            blocks = total * cols // (cols + 1)
+            while blocks + self.layout.compressed_region_pages(blocks) > total:
+                blocks -= 1
         logger.info(
             "Qwen4Exp unified pool sizing: hbm_limit=%.2fGiB used=%.2fGiB "
             "(scratch pool %.2fGiB) cap_available=%.2fGiB -> %d blocks "
-            "(%.2fGiB, %d tokens per QSA group) with %.2fGiB headroom",
+            "(%.2fGiB, %d tokens per QSA group) with %d graph-time pool "
+            "copies and %.2fGiB headroom",
             budget.total_limit / 1024**3,
             budget.total_used / 1024**3,
             scratch / 1024**3,
@@ -170,7 +208,8 @@ class Qwen4ExpPooledCache:
             blocks,
             blocks * self.block_bytes / 1024**3,
             blocks * self.layout.block_size,
-            POOL_HEADROOM_BYTES / 1024**3,
+            pool_graph_copies(),
+            pool_headroom_bytes() / 1024**3,
         )
         return blocks * self.block_bytes
 
@@ -179,6 +218,8 @@ class Qwen4ExpPooledCache:
         if self.materialized is None:
             return
         for layer in self.model.model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue
             if layer.layer_type == "linear_attention":
                 layer.linear_attn.kv_cache = None
             else:
@@ -196,10 +237,30 @@ class Qwen4ExpPooledCache:
 
     def _materialize(self, pages: int, *, final: bool) -> None:
         runner = self.runner
-        config = get_kv_cache_config_from_groups(
-            runner.vllm_config, self.groups, pages * self.block_bytes
-        )
+        cache_config = runner.vllm_config.cache_config
+        override = cache_config.num_gpu_blocks_override
+
+        # The planner applies --num-gpu-blocks-override, which under
+        # QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR is the scheduler's block-ID
+        # count, larger than this stage's pool: plan the pool's own pages.
+        def plan(num_blocks: int):
+            cache_config.num_gpu_blocks_override = num_blocks
+            try:
+                return get_kv_cache_config_from_groups(
+                    runner.vllm_config, self.groups, num_blocks * self.block_bytes
+                )
+            finally:
+                cache_config.num_gpu_blocks_override = override
+
+        config = plan(pages)
         assert config.num_blocks == pages, (config.num_blocks, pages)
+        # QWEN4_EXP_MERGE_COMPRESSED_K: the carriers also hold the compressed
+        # keys of every block, in pages appended after the scheduler's `pages`.
+        # The scheduler plan stays `config`; only the allocation grows.
+        alloc_pages = pages + self.layout.compressed_region_pages(pages)
+        alloc = plan(alloc_pages) if alloc_pages != pages else config
+        assert alloc.num_blocks == alloc_pages, (alloc.num_blocks, alloc_pages)
+        self.scheduler_pages = pages
         # EngineCore attaches the resolved layout after invoking the planner.
         # Profiling allocates earlier, so preserve that same final contract.
         config.kv_cache_layout = runner.cache_config.kv_cache_layout
@@ -219,7 +280,7 @@ class Qwen4ExpPooledCache:
         budget = compute_hbm_budget(
             [runner.device], runner.cache_config.gpu_memory_utilization
         )
-        required = max(t.size for t in config.kv_cache_tensors)
+        required = max(t.size for t in alloc.kv_cache_tensors)
         if not self.hbm_sizing and required + TEMP_HEADROOM > budget.available:
             raise ValueError(
                 f"Qwen4Exp unified pool needs {required} bytes plus {TEMP_HEADROOM} "
@@ -230,14 +291,16 @@ class Qwen4ExpPooledCache:
             # XLA needs the pool in physical HBM, past vLLM's utilization
             # cap. Fail here rather than in the compiler.
             physical = budget.total_limit - budget.total_used
-            if required > physical:
+            needed = required * (1 + pool_graph_copies())
+            if needed > physical:
                 raise ValueError(
-                    f"Qwen4Exp unified pool needs {required} bytes, but only "
-                    f"{physical} bytes of HBM are free; pick a smaller pool budget "
-                    "(model plan pool_budget)"
+                    f"Qwen4Exp unified pool of {required} bytes needs {needed} "
+                    f"bytes with {pool_graph_copies()} graph-time copies, but "
+                    f"only {physical} bytes of HBM are free; set "
+                    "QWEN4_EXP_MAX_POOL_BYTES or QWEN4_EXP_POOL_HEADROOM_BYTES"
                 )
         self.materialized = materialize_kv_cache_tensors(
-            kv_cache_config=config,
+            kv_cache_config=alloc,
             attn_groups=self.attn_groups,
             kernel_block_sizes=self.kernel_block_sizes,
             device=runner.device,
@@ -245,6 +308,8 @@ class Qwen4ExpPooledCache:
         )
         caches = self.materialized.kv_caches
         for i, layer in enumerate(self.model.model.layers):
+            if isinstance(layer, PPMissingLayer):
+                continue
             prefix = f"model.layers.{i}"
             if layer.layer_type == "linear_attention":
                 layer.linear_attn.kv_cache = tuple(caches[prefix + ".linear_attn"])
@@ -257,6 +322,14 @@ class Qwen4ExpPooledCache:
         self.pages, self.final = pages, final
         if final:
             self.native_config = config
+        if alloc_pages != pages:
+            logger.info(
+                "Qwen4Exp merged compressed keys: %d region pages after %d "
+                "scheduler pages (%d blocks of keys per page)",
+                alloc_pages - pages,
+                pages,
+                self.layout.compressed_columns_per_page,
+            )
         logger.info(
             "Qwen4Exp unified pool%s: manager_tokens=%d page_bytes=%d "
             "blocks=%d pools=%d bytes=%d",
@@ -267,6 +340,46 @@ class Qwen4ExpPooledCache:
             len(self.materialized.raw_tensors),
             required,
         )
+
+    def _bind_stage_page_map(self, config):
+        """Install the stage's block-ID -> page map; return the physical plan.
+
+        Only a pipeline stage under QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR plans
+        a scheduler pool larger than its own; anything else is a plan
+        mismatch.
+        """
+        from .config import pp_logical_block_factor
+        from .stage_pages import StagePageMap
+
+        cfg = self.runner.vllm_config
+        native = self.native_config
+        assert native is not None
+        factor = pp_logical_block_factor(cfg)
+        if factor <= 1 or config.num_blocks != native.num_blocks * factor:
+            raise AssertionError(
+                "Qwen4Exp native pool plan changed after profiling: scheduler "
+                f"{config.num_blocks} blocks, stage {native.num_blocks}"
+            )
+        if [g.layer_names for g in config.kv_cache_groups] != [
+            g.layer_names for g in native.kv_cache_groups
+        ] or [g.kv_cache_spec for g in config.kv_cache_groups] != [
+            g.kv_cache_spec for g in native.kv_cache_groups
+        ]:
+            raise AssertionError("Qwen4Exp scheduler and stage cache groups differ")
+        own = [gid for gid, g in enumerate(native.kv_cache_groups) if g.layer_names]
+        self.runner.qwen4_stage_page_map = StagePageMap(
+            native.num_blocks, config.num_blocks, own, len(native.kv_cache_groups)
+        )
+        logger.info(
+            "Qwen4Exp stage pages: %d scheduler block IDs on %d pages "
+            "(factor %d), own groups %s of %d",
+            config.num_blocks,
+            native.num_blocks,
+            factor,
+            own,
+            len(native.kv_cache_groups),
+        )
+        return native
 
     def bind_draft(self) -> None:
         """Bind the MTP draft's QSA layers once both they and the pool exist.
@@ -287,6 +400,9 @@ class Qwen4ExpPooledCache:
 
     def _bind_qsa(self, attention, name, caches) -> None:
         owner = self.layout.compressed_owner(name)
+        if self.layout.merged_compressed:
+            # The keys' region starts after the scheduler's pages.
+            owner = (owner[0], self.layout.merged_compressed_slot(self.scheduler_pages))
         main_owner = self.layout.main_owner(name)
         main = caches[main_owner[0]]
         assert main is caches[owner[0]] is caches[name + ".raw_ring"], (
@@ -304,19 +420,27 @@ class Qwen4ExpPooledCache:
             self._materialize(config.num_blocks, final=True)
         else:
             self.allocate()
-        # vLLM 0.32's engine core also resolves the layout and prefix-cache
+        runner = self.runner
+        runner.qwen4_stage_page_map = None
+        planned = self.native_config
+        assert planned is not None
+        if getattr(config, "num_blocks", None) != getattr(planned, "num_blocks", None):
+            # The scheduler plans more block IDs than this stage has pages;
+            # the stage maps its own groups' IDs onto its pool.
+            config = self._bind_stage_page_map(config)
+        # vLLM 0.32+'s engine core also resolves the layout and prefix-cache
         # granularity into the config it hands back; only the pool plan must
         # match. Adopt the engine's resolved fields.
-        planned = self.native_config
-        assert planned is not None and (
-            config.num_blocks,
-            config.kv_cache_tensors,
+        assert (
+            getattr(config, "num_blocks", None),
+            getattr(config, "kv_cache_tensors", None),
             config.kv_cache_groups,
-        ) == (planned.num_blocks, planned.kv_cache_tensors, planned.kv_cache_groups), (
-            "Qwen4Exp native pool plan changed after profiling"
-        )
+        ) == (
+            getattr(planned, "num_blocks", None),
+            getattr(planned, "kv_cache_tensors", None),
+            planned.kv_cache_groups,
+        ), "Qwen4Exp native pool plan changed after profiling"
         self.native_config = config
-        runner = self.runner
         runner.kv_cache_config = config
         runner.empty_slot_mappings = {
             gid: torch.empty(0, device=runner.device) for gid in range(len(self.groups))

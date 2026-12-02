@@ -27,9 +27,12 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import pool_adapters, typed_ldst
+
+from .. import envs
 from ..kernels.cache_regions import (
     region_rows,
 )
+from ..kernels.history_rows import gather_history_rows, history_row_kernel_enabled
 from ..kernels.ple import request_rows, short_conv
 
 
@@ -45,17 +48,65 @@ def read_region(pool, ids, *, elements, dtype, tok0=0):
     return values.reshape(len(ids), rows * pool.shape[-1])[:, :elements]
 
 
+def _last_selected_row(selected):
+    """For each row, the last row at or before it where ``selected`` holds
+    (0 if none)."""
+    rows = jnp.arange(selected.shape[0], dtype=jnp.int32)
+    return jax.lax.cummax(jnp.where(selected, rows, 0))
+
+
+def read_selected_region(pool, ids, selected, *, elements, dtype):
+    """``read_region`` that moves bytes only for the rows where ``selected`` holds.
+
+    Unselected rows of the result are not written: callers must mask them.
+    Selected rows are byte-identical to ``read_region``.
+    """
+    ntok, rows = region_rows(pool, elements, dtype)
+    count = ids.shape[0]
+    assert ntok <= pool.shape[1], "state region exceeds its manager page"
+    payload = tuple(pool.shape[2:-1])
+    lanes = pool.shape[-1]
+    owner = _last_selected_row(selected)
+    blocks = jnp.maximum(ids, 0)[owner]
+    pad = (0,) * (len(payload) + 1)
+
+    def kernel(blocks_ref, owner_ref, source, out):
+        @pl.when(owner_ref[pl.program_id(0)] == pl.program_id(0))
+        def load():
+            out[...] = typed_ldst.load_typed(source.at[0], view_dtype=dtype)[None]
+
+    values = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(count,),
+            in_specs=[
+                pl.BlockSpec(
+                    (1, ntok) + payload + (lanes,),
+                    lambda i, blocks, owner: (blocks[i], 0) + pad,
+                )
+            ],
+            out_specs=pl.BlockSpec(
+                (1, rows, lanes), lambda i, blocks, owner: (owner[i], 0, 0)
+            ),
+        ),
+        out_shape=jax.ShapeDtypeStruct((count, rows, lanes), dtype),
+    )(blocks, owner, pool)
+    return values.reshape(count, rows * lanes)[:, :elements]
+
+
 # Rows one write_region grid step stages: at most this many, in at most this
 # many bytes of values (staged twice: the values block and the encoded rows).
 WRITE_GROUP_ROWS = 32
 WRITE_GROUP_BYTES = 4 << 20
 
 
-def write_region(pool, values, ids, *, tok0=0):
+def write_region(pool, values, ids, *, tok0=0, skip_idle_source=False):
     """Write unique positive manager IDs; idle/null IDs leave all bytes intact.
 
     Each grid step stages a group of rows, starts all of their DMAs and then
-    waits for them, so the row copies overlap.
+    waits for them, so the row copies overlap. With ``skip_idle_source`` the
+    value rows of idle IDs are not fetched either.
     """
     count, elements = values.shape
     ntok, rows = region_rows(pool, elements, values.dtype)
@@ -65,6 +116,45 @@ def write_region(pool, values, ids, *, tok0=0):
         count, rows, lanes
     )
     payload = tuple(pool.shape[2:])
+    if skip_idle_source:
+        src_row = _last_selected_row(ids > 0)
+
+        def kernel_skip(indices, src_rows, source, old, target):
+            block = indices[pl.program_id(0)]
+
+            @pl.when(block > 0)
+            def write():
+                def copy(encoded, semaphore):
+                    typed_ldst.store_typed(encoded, source[0])
+                    dma = pltpu.make_async_copy(
+                        encoded, target.at[block, pl.ds(tok0, ntok)], semaphore
+                    )
+                    dma.start()
+                    dma.wait()
+
+                pl.run_scoped(
+                    copy,
+                    pltpu.VMEM((ntok,) + payload, pool.dtype),
+                    pltpu.SemaphoreType.DMA,
+                )
+
+        return pl.pallas_call(
+            kernel_skip,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(count,),
+                in_specs=[
+                    pl.BlockSpec(
+                        (1, rows, lanes),
+                        lambda i, indices, src_rows: (src_rows[i], 0, 0),
+                    ),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                ],
+                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            ),
+            out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+            input_output_aliases={3: 0},
+        )(ids, src_row, values, pool)
     row_bytes = rows * lanes * values.dtype.itemsize
     group = max(1, min(count, WRITE_GROUP_ROWS, WRITE_GROUP_BYTES // row_bytes))
 
@@ -204,7 +294,12 @@ def speculative_history_windows(
     steps = jnp.arange(window, dtype=jnp.int32)[:, None]
     # [window, state_len] chunk-relative source positions.
     positions = steps + 1 - state_len + jnp.arange(state_len, dtype=jnp.int32)[None]
-    past = history[:, jnp.clip(positions + state_len, 0, state_len - 1)]
+    clipped = jnp.clip(positions + state_len, 0, state_len - 1)
+    if history_row_kernel_enabled():
+        rows = jnp.arange(history.shape[0], dtype=jnp.int32)[:, None, None]
+        past = gather_history_rows(history, rows * state_len + clipped[None])
+    else:
+        past = history[:, clipped]
     past = jnp.where(initial[:, None, None, None], past, 0)
     current = x[
         jnp.clip(
@@ -242,11 +337,21 @@ def pooled_short_conv_speculative(
     """
     channels = x.shape[-1]
     count, window = ckpt_ids.shape
-    history = read_region(
-        pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
-    ).reshape(count, state_len, channels)
     lengths = starts[1:] - starts[:-1]
     active = (ids > 0) & (lengths > 0)
+    skip_idle = bool(envs.VLLM_TPU_PLE_SKIP_IDLE_ROWS)
+    if skip_idle:
+        history = read_selected_region(
+            pool,
+            read_ids,
+            active & initial,
+            elements=state_len * channels,
+            dtype=jnp.bfloat16,
+        ).reshape(count, state_len, channels)
+    else:
+        history = read_region(
+            pool, read_ids, elements=state_len * channels, dtype=jnp.bfloat16
+        ).reshape(count, state_len, channels)
     slots = jnp.where(active, jnp.arange(count, dtype=jnp.int32), -1)
     output, final = short_conv(
         x,
@@ -266,7 +371,7 @@ def pooled_short_conv_speculative(
         values, targets = request_checkpoints(
             x, history, final, starts, initial, active, ckpt_ids, windowed
         )
-    pool = write_region(pool, values, targets)
+    pool = write_region(pool, values, targets, skip_idle_source=skip_idle)
     return pool, output
 
 
@@ -312,9 +417,13 @@ def token_checkpoints(x, history, starts, initial, active, ckpt_ids, windowed):
     # A row gather from the flat [count * state_len, channels] history: indexing
     # the 3-D history by (request, position) made XLA relayout it and gather
     # slowly (whole call at 16 tokens on v7x: 54 -> 27 us).
-    past = history.reshape(count * state_len, -1)[
-        req[:, None] * state_len + jnp.clip(positions + state_len, 0, state_len - 1)
-    ]
+    clipped = jnp.clip(positions + state_len, 0, state_len - 1)
+    if history_row_kernel_enabled():
+        past = gather_history_rows(history, req[:, None] * state_len + clipped)
+    else:
+        past = history.reshape(count * state_len, -1)[
+            req[:, None] * state_len + clipped
+        ]
     past = jnp.where(request_rows(initial, req)[:, None, None], past, 0)
     current = x[jnp.clip(first[:, None] + positions, 0, max(token_count - 1, 0))]
     values = jnp.where((positions >= 0)[..., None], current, past.astype(x.dtype))

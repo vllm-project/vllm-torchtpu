@@ -42,12 +42,16 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import inputs as wi
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
+    inputs as wi,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+    wholestep_spec,
+)
 
 
 def tiles_for(B: int, nbd: int | None, nbe: int | None) -> Tiles:
@@ -60,7 +64,7 @@ def tiles_for(B: int, nbd: int | None, nbe: int | None) -> Tiles:
         nbd=nbd or d_nbd - 1,
         vmem_mib=62,
         hier=1 if B > 32 else 0,
-    ).with_blocks({"moe": {"pipe_ep": True, "moe_unroll": True}})
+    ).with_modules({"moe": {"pipe_ep": True, "moe_unroll": True}})
 
 
 def _shard(tree: Any, R: int, mesh: Mesh) -> Any:

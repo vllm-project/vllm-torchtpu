@@ -220,16 +220,14 @@ def test_pool_page_override_respects_upstream_prefix_validation(monkeypatch, pre
     assert {spec.page_size_bytes for spec in specs.values()} == {layout.page_bytes}
 
 
-@pytest.mark.parametrize(
-    "connector", ["Qwen4ExpRaidenConnector", "TPURaidenOffloadingConnector"]
-)
-def test_rejects_any_kv_connector(connector):
+@pytest.mark.parametrize("connector", ["NixlConnector", "UnsupportedConnector"])
+def test_rejects_unsupported_kv_connector(connector):
     from types import SimpleNamespace
 
     cfg = config()
     validate_config(cfg)
     cfg.kv_transfer_config = SimpleNamespace(kv_connector=connector)
-    with pytest.raises(ValueError, match="no KV connector"):
+    with pytest.raises(ValueError, match="Qwen4Exp PD requires"):
         validate_config(cfg)
 
 

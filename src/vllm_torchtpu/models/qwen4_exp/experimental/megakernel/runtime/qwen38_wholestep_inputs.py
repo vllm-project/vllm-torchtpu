@@ -38,9 +38,13 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+    compressed_kernel_pages,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+    read_ring_and_tags,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import compressed_kernel_pages
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import read_ring_and_tags
 
 RING_ROWS = 8  # newest positions kept per request (lane = position % 8), >= ratio
 IDX_DIM = 128
@@ -92,7 +96,7 @@ def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per
     """`qsa_step_inputs`' per-layer table and ring prep for all layers at once
     (VLLM_TPU_MK_WHOLE_BATCHED_INPUTS): `[layers, nreq, cols]` page tables and one ring
     read for every layer's requests. Same values as the per-layer loop; 11 ring-read calls
-    and ~200 small ops per step become a few (xprof j-30c70bee: ~216 us of the head).
+    and ~200 small ops per step become a few (bench: ~216 us of the head).
     """
     def stacked(i, cols):
         t = jnp.stack([_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables])
@@ -211,7 +215,7 @@ def qsa_step_inputs(
     # first member's position, from the step or from the ring tags).
     j0 = ctx + (GROUP - 1 - ctx % GROUP) % GROUP - (GROUP - 1)
     # Both rope row sets in one gather, then widen: converting the whole
-    # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
+    # [max_model_len, 128] table every step cost 64 us (bench, convert
     # f32[262144,128]); same values.
     rope = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])].astype(jnp.float32)
     return {

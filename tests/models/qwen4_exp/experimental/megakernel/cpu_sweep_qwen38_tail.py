@@ -22,16 +22,20 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import segment_reference
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    shard_step_inputs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (
+    segment_reference,
+)
 
 
 def run(name, R=8, B=8, T=4, L=1, key=8, same_experts=False, router_gain=30.0, **over):

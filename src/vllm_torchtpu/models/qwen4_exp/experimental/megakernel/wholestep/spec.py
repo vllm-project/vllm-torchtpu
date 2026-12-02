@@ -27,7 +27,9 @@ import dataclasses
 import functools
 from typing import Any
 
-from ..blocks.hc import HCSublayer
+from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
+from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, SwitchSlot
+
 from ..models.qwen38 import (
     QWEN38_SEGMENT,
     Qwen38GDN,
@@ -35,7 +37,6 @@ from ..models.qwen38 import (
     Qwen38MoE,
     Qwen38ResidualGeometry,
 )
-from ..spec import LayerType, ModelSpec, SwitchSlot
 from .qsa_full import QSAFullBlock
 
 WHOLESTEP = "qwen38_wholestep"

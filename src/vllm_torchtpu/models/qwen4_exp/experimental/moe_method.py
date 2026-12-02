@@ -23,7 +23,10 @@ and processing stay, and on top of them
   leading axis (MOE_ADAPTIVE_AG_LEAD_AXIS), plus a token-sharded variant for
   the sequence-parallel prefill backbone (`SEQUENCE_PARALLEL_OP_ATTR`);
 - a layer armed for the fused MoE decode kernel (moe_decode) runs it ahead of
-  the adaptive op.
+  the adaptive op;
+- non-EP layers with any `TPU_MOE_NONEP_*` / `TPU_SC_COMBINE_*` optimization
+  enabled run the model-owned non-EP MoE and SparseCore combine copy
+  (kernels/nonep_moe).
 
 Layers of any other quantization keep their method.
 """
@@ -31,20 +34,87 @@ Layers of any other quantization keep their method.
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
+    enable_pipelined_collective_and_compute,
+)
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
 from . import envs
 from .kernels.adaptive_fused_moe import vllm_adapter as adaptive_moe
+from .kernels.nonep_moe import vllm_adapter as nonep_moe
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
 
 
+def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
+    return nonep_moe.NonepMoEConfig(
+        permute=envs.TPU_MOE_NONEP_PERMUTE,
+        gather=envs.TPU_MOE_NONEP_GATHER,
+        gather_cols=envs.TPU_MOE_NONEP_GATHER_COLS,
+        gather_chunk=envs.TPU_MOE_NONEP_GATHER_CHUNK,
+        combine_split=int(envs.TPU_MOE_NONEP_COMBINE_SPLIT),
+        gmm_tile_m=int(envs.TPU_MOE_NONEP_GMM_TILE_M),
+        gmm_hoist_quant=envs.TPU_MOE_NONEP_GMM_HOIST_QUANT,
+        gmm2_rhs_split=int(envs.TPU_MOE_NONEP_GMM2_RHS_SPLIT),
+        gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
+        gmm2_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT),
+        fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
+        combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
+        gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
+        sc_combine_dense=envs.TPU_SC_COMBINE_DENSE,
+        sc_combine_bench=envs.TPU_SC_COMBINE_BENCH,
+        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+        onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
+        dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
+    )
+
+
+def _nonep_moe_eligible(method: VllmFp8MoEMethodTPU, layer: torch.nn.Module) -> bool:
+    moe_config = getattr(layer, "moe_config", None)
+    if moe_config is None or moe_config.moe_parallel_config.use_ep:
+        return False
+    if getattr(layer, "_experts_start", None) is not None:
+        return False
+    from vllm_torchtpu.layers.adapter.fused_moe_decode import (
+        fused_moe_decode_supported,
+    )
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+    from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+
+    if (
+        fused_moe_ep_supported(method)
+        or moe_tp_decode_supported(method)
+        or fused_moe_decode_supported(method)
+    ):
+        return False
+    return not (
+        enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
+    )
+
+
 class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
-    """VllmFp8MoEMethodTPU with this model's adaptive MoE ops and fused decode."""
+    """VllmFp8MoEMethodTPU with this model's adaptive, non-EP, and decode ops."""
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
         if not self._use_adaptive_fused_moe:
+            cfg = _nonep_moe_config()
+            moe_config = getattr(layer, "moe_config", None)
+            if (
+                cfg.enabled
+                and moe_config is not None
+                and not moe_config.moe_parallel_config.use_ep
+                and self._tpu_activation_str is not None
+            ):
+                nonep_moe.prebuild_fused_moe_kernel(
+                    topk=moe_config.experts_per_token,
+                    activation=self._tpu_activation_str,
+                    use_ep=False,
+                    skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+                    topk_weights_float32=self._tpu_topk_weights_float32,
+                    config=cfg,
+                )
             return
         kwargs = dict(
             # pyrefly: ignore[missing-attribute]
@@ -75,6 +145,7 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Deferred: the fused decode adapter loads its kernel copy.
         from .moe_decode import fused_moe_decode_forward
@@ -101,6 +172,50 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
                 w2_scale,
                 router_logits,
             )
+        cfg = _nonep_moe_config()
+        if cfg.enabled and _nonep_moe_eligible(self, layer):
+            assert x_scale is None, "TPU FP8 MoE takes unquantized input"
+            activation_str = self._tpu_activation_str
+            assert activation_str is not None, (
+                "[moe] process_weights_after_loading did not run for this layer"
+            )
+            topk_weights, topk_ids = moe_routing.route(
+                layer,
+                x,
+                router_logits,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+            )
+            skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
+            if skip_padded_tokens:
+                topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
+                    topk_ids,
+                    topk_weights,
+                    is_local_tensor=False,
+                )
+            return nonep_moe.fused_moe_gmm(
+                hidden_states=x,
+                # pyrefly: ignore[bad-argument-type]
+                w1=layer.w13_weight,
+                # pyrefly: ignore[bad-argument-type]
+                w2=layer.w2_weight,
+                # pyrefly: ignore[bad-argument-type]
+                w1_scale=layer.w13_weight_scale_inv,
+                # pyrefly: ignore[bad-argument-type]
+                w2_scale=layer.w2_weight_scale_inv,
+                w1_bias=getattr(layer, "w13_bias", None),
+                w2_bias=getattr(layer, "w2_bias", None),
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                experts_start=None,
+                # pyrefly: ignore[missing-attribute]
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                skip_padded_tokens=skip_padded_tokens,
+                topk_weights_float32=self._tpu_topk_weights_float32,
+                config=cfg,
+            )
+        if x_scale is not None:
+            return super().apply_monolithic(layer, x, router_logits, input_ids, x_scale)
         return super().apply_monolithic(layer, x, router_logits, input_ids)
 
 

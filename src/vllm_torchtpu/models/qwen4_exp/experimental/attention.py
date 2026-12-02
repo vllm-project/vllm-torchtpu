@@ -56,6 +56,43 @@ from .ops.rows_update_op import (
 
 logger = init_logger(__name__)
 
+# One row-shard bind line per process (every TP rank logs its own).
+_ROWSHARD_LOGGED = False
+
+
+def _log_row_shard_bind(tp_rank: int, tp_size: int, dcp: int, min_rows: int) -> None:
+    global _ROWSHARD_LOGGED
+    if _ROWSHARD_LOGGED:
+        return
+    _ROWSHARD_LOGGED = True
+    logger.info(
+        "QSA compressed-DCP row shard: on (TP rank %d of %d, DCP %d, row shard "
+        "%d of %d, min rows %d; VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD)",
+        tp_rank,
+        tp_size,
+        dcp,
+        tp_rank // dcp,
+        tp_size // dcp,
+        min_rows,
+    )
+
+
+def compressed_row_shard_applies(
+    tokens: int, slots: int, shards: int, max_query_len: int, min_rows: int = 0
+) -> bool:
+    """Whether a graph of ``tokens`` rows over ``slots`` request slots takes
+    the row-sharded owned-group indexer (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD):
+    decode / verify-shaped (at most ``max_query_len`` rows per slot, the decode
+    indexer's own routing in ``select_blocks``), ``tokens`` divisible by the
+    ``shards`` (TP / DCP), and at least ``min_rows`` (0 = no gate). Static per
+    graph."""
+    return (
+        shards > 1
+        and tokens % shards == 0
+        and tokens <= slots * max_query_len
+        and tokens >= min_rows
+    )
+
 
 def shared_step0_rows(
     source: torch.Tensor, rows: torch.Tensor, num_tokens: int
@@ -422,16 +459,41 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         # rank pairs sharing a KV head; the MTP draft keeps whole pages unless
         # VLLM_TPU_QSA_MTP_KV_DCP splits it the same way.
         self.main_kv_dcp = 1
+        # VLLM_TPU_QSA_DCP_MERGE=proj: each rank projects its share of every
+        # group head with `o_proj_group_weight`.
+        self._proj_merge = False
+        # VLLM_TPU_QSA_DCP_LOCAL_QGATE: the group's q/gate projected locally
+        # (`q_proj_group_weight`) on the DCP merge paths.
+        self._group_qgate = False
+        self._draft_dcp = False
+        # Prefill context parallelism: every rank of a PCP group runs the
+        # step's tokens and heads, and the group splits main KV by token like
+        # main-KV DCP, in units of pcp_interleave() tokens (pool_layout).
+        from vllm_torchtpu.distributed.pcp import get_pcp_rank, get_pcp_world_size
+
+        self.pcp = get_pcp_world_size() if pooled and "mtp" not in prefix else 1
+        self.dcp_interleave = 0
         dcp = int(plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") or 0)
-        if (
+        if self.pcp > 1:
+            from .pool_layout import pcp_interleave
+
+            assert dcp <= 1 and tp_size == 1, "PCP replaces main-KV DCP and runs TP1"
+            self.main_kv_dcp = self.pcp
+            self.dcp_interleave = pcp_interleave()
+            self.register_buffer(
+                "dcp_rank",
+                torch.full((1,), get_pcp_rank(), dtype=torch.int32, device=device),
+                persistent=False,
+            )
+        elif (
             dcp > 1
             and pooled
             and ("mtp" not in prefix or plan.value("VLLM_TPU_QSA_MTP_KV_DCP"))
         ):
-            if dcp != 2 or tp_size % dcp:
+            if dcp not in (2, 4) or tp_size % dcp:
                 raise ValueError(
-                    "VLLM_TPU_QSA_MAIN_KV_DCP supports rank pairs only (2) on an "
-                    f"even tensor_parallel_size, got {dcp} with tp={tp_size}"
+                    "VLLM_TPU_QSA_MAIN_KV_DCP supports groups of 2 or 4 dividing "
+                    f"tensor_parallel_size, got {dcp} with tp={tp_size}"
                 )
             self.main_kv_dcp = dcp
             self.register_buffer(
@@ -439,12 +501,39 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 torch.full((1,), tp_rank % dcp, dtype=torch.int32, device=device),
                 persistent=False,
             )
+            if envs.VLLM_TPU_QSA_DCP_LOCAL_QGATE:
+                # The q_proj rows of the DCP group's TP ranks (dcp * (tp_rank //
+                # dcp) onward, heads in group-rank order), filled by load_weights.
+                self._group_qgate = True
+                self.register_buffer(
+                    "q_proj_group_weight",
+                    torch.empty(
+                        (dcp * 2 * self.num_heads * self.head_dim, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                    persistent=False,
+                )
+            if envs.VLLM_TPU_QSA_DCP_MERGE == "proj":
+                # The o_proj columns of the DCP group's heads (TP ranks
+                # dcp * (tp_rank // dcp) onward), filled by load_weights.
+                self._proj_merge = True
+                self.register_buffer(
+                    "o_proj_group_weight",
+                    torch.empty(
+                        (self.hidden_size, dcp * self.num_heads * self.head_dim),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                    persistent=False,
+                )
         # VLLM_TPU_QSA_DECODE_TOKEN_SHARD: the replicated backbone's indexer
         # token-sharded over the DCP pairs (the target's compressed-DCP layers).
         self.decode_token_shard = bool(
             plan.value("VLLM_TPU_QSA_DECODE_TOKEN_SHARD")
             and plan.value("VLLM_TPU_QSA_COMPRESSED_DCP")
             and self.main_kv_dcp > 1
+            and self.pcp == 1
             and "mtp" not in prefix
         )
         # VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD: the token-sharded
@@ -460,6 +549,22 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 torch.full((1,), tp_rank, dtype=torch.int32, device=device),
                 persistent=False,
             )
+        # VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD: target layers split the
+        # owned-group decode indexer's rows over the TP / DCP groups.
+        self.compressed_row_shard = self._compressed_row_shard_mode(
+            self.main_kv_dcp, tp_size, self.pcp, prefix
+        )
+        if self.compressed_row_shard:
+            # The TP rank as an operand (the shard is rank // DCP), so every
+            # rank traces the same program; read once here, never in forward.
+            self.register_buffer(
+                "row_shard_index",
+                torch.full((1,), tp_rank, dtype=torch.int32, device=device),
+                persistent=False,
+            )
+            self.row_shard_min_rows = int(
+                envs.VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD_MIN_ROWS
+            )
         with torch.device(device or "cpu"):
             set_default_quant_scales(self, register_buffer=True)
         self.cache_owners: tuple[torch.Tensor, ...] = ()
@@ -472,6 +577,24 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             token_topk=self.token_topk,
             norm_eps=float(self.q_norm.variance_epsilon),
             rotary_dim=int(self.head_dim * partial_rotary_factor),
+        )
+
+    @staticmethod
+    def _compressed_row_shard_mode(main_kv_dcp, tp_size, pcp, prefix):
+        """Whether this layer splits its owned-group decode indexer's rows over
+        the TP / DCP groups. Target QSA layers under VLLM_TPU_QSA_COMPRESSED_DCP
+        with more TP ranks than the DCP group only: ranks ``r`` and ``r + DCP``
+        own the same compressed groups, so each group scores one token shard.
+        The MTP draft never does (it attends the target's selection, and its
+        single graph is traced once for every bucket)."""
+        return bool(
+            envs.VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD
+            and plan.value("VLLM_TPU_QSA_COMPRESSED_DCP")
+            and pcp == 1
+            and main_kv_dcp > 1
+            and tp_size > main_kv_dcp
+            and tp_size % main_kv_dcp == 0
+            and "mtp" not in prefix
         )
 
     @staticmethod
@@ -592,6 +715,10 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._rows_op = partial(build_pooled_qsa_rows_op(), **keywords)
         self._shared_ops = None
         self._shared_main_kv_op = None
+        # VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: the shared ops without this
+        # layer's compressed-key, ring and tag writes (only its own indexer
+        # reads them). Built for the DCP draft ops below.
+        self._shared_skip_ops = None
         if plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
             from .ops.qsa_op import (
                 build_pooled_qsa_shared_op,
@@ -620,8 +747,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
             self._select_op = partial(build_pooled_qsa_select_op(), **keywords)
         self.main_slot = max(main_slot, 0)
-        # The TP-sharded indexer (VLLM_TPU_QSA_INDEXER_SHARD) is not served,
-        # so neither is its megakernel select op.
+        self._shard_op = None
         self._shard_select_op = None
         self._token_shard_op = None
         if getattr(self, "token_shard", False) or getattr(
@@ -644,7 +770,35 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._dcp_op = None
         self._token_shard_dcp_op = None
         self._decode_token_shard_dcp_op = None
-        if getattr(self, "main_kv_dcp", 0) > 1:
+        self._row_shard_dcp_op = None
+        self._row_plain_dcp_op = None
+        # The pair-merge ops (not the PCP one) take `global_selection`.
+        self._compressed_dcp = False
+        if getattr(self, "pcp", 1) > 1:
+            from vllm_torchtpu.distributed.pcp import get_pcp_group
+
+            from .ops.qsa_op import build_pooled_qsa_pcp_op
+            from .pool_layout import pcp_split_compressed_k_enabled
+
+            if pcp_split_compressed_k_enabled():
+                from .ops.qsa_op import build_pooled_qsa_pcp_compressed_dcp_op
+
+                # QWEN4_EXP_PCP_SPLIT_COMPRESSED_K: owned-key scoring, pair merge.
+                self._dcp_op = partial(
+                    build_pooled_qsa_pcp_compressed_dcp_op(
+                        get_pcp_group(), self.pcp, self.dcp_interleave
+                    ),
+                    kv_heads=self.num_kv_heads,
+                    **keywords,
+                )
+            else:
+                self._dcp_op = partial(
+                    build_pooled_qsa_pcp_op(
+                        get_pcp_group(), self.pcp, self.dcp_interleave
+                    ),
+                    **keywords,
+                )
+        elif getattr(self, "main_kv_dcp", 1) > 1:
             from vllm.distributed import get_tp_group
 
             from .ops.qsa_op import (
@@ -698,6 +852,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
                     self._shared_main_kv_op = None  # _attach_mtp_tail refuses DCP
+                    if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
+                        self._shared_skip_ops = tuple(
+                            partial(op, indexer_writes=False) for op in self._shared_ops
+                        )
+                self._draft_dcp = True
             if getattr(self, "token_shard", False) or getattr(
                 self, "replicated_token_shard", False
             ):
@@ -711,8 +870,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     kv_heads=self.num_kv_heads,
                     **keywords,
                 )
-            self._decode_token_shard_dcp_op = None
-            if self.decode_token_shard:
+            if getattr(self, "decode_token_shard", False):
                 from .ops.qsa_op import (
                     build_pooled_qsa_token_shard_compressed_dcp_op,
                 )
@@ -725,8 +883,77 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     kv_heads=self.num_kv_heads,
                     **keywords,
                 )
+            if compressed and getattr(self, "compressed_row_shard", False):
+                from .ops.qsa_op import (
+                    build_pooled_qsa_row_plain_compressed_dcp_op,
+                    build_pooled_qsa_token_shard_compressed_dcp_op,
+                )
+
+                # Decode-shaped graphs at or above the min rows take the
+                # token-sharded owned-group op with the decode indexer; the
+                # module's other graphs take the plain op with the same shard
+                # operand (one input list for every compile range).
+                group = get_tp_group()
+                assert int(group.world_size) == self.tp_size
+                assert int(group.rank_in_group) == self.tp_rank
+                self._row_shard_dcp_op = partial(
+                    build_pooled_qsa_token_shard_compressed_dcp_op(
+                        group, pair, self.main_kv_dcp, decode_rows=True
+                    ),
+                    kv_heads=self.num_kv_heads,
+                    **keywords,
+                )
+                self._row_plain_dcp_op = partial(
+                    build_pooled_qsa_row_plain_compressed_dcp_op(
+                        pair, self.main_kv_dcp
+                    ),
+                    kv_heads=self.num_kv_heads,
+                    **keywords,
+                )
+                _log_row_shard_bind(
+                    self.tp_rank,
+                    self.tp_size,
+                    self.main_kv_dcp,
+                    int(getattr(self, "row_shard_min_rows", 0)),
+                )
             if envs.VLLM_TPU_QSA_PREFILL_UNION_PROBE:
                 self._attach_union_probe(pool)
+        # With VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP a single-graph module (the
+        # MTP draft, traced once for every bucket including prefill chunks)
+        # keeps the replicated indexer: it cannot pick per bucket.
+        if (
+            envs.VLLM_TPU_QSA_INDEXER_SHARD
+            and self.tp_size > 1
+            and not (self.single_graph and envs.VLLM_TPU_QSA_INDEXER_SHARD_SKIP_SP)
+            # The key-sharded ops attend whole main-KV pages; under DCP they
+            # would take a DCP draft's rows path.
+            and getattr(self, "main_kv_dcp", 1) == 1
+        ):
+            from vllm.distributed import get_tp_group
+
+            from .ops.qsa_op import build_pooled_qsa_shard_op
+
+            group = get_tp_group()
+            assert int(group.world_size) == self.tp_size
+            assert int(group.rank_in_group) == self.tp_rank
+            # The all-to-all merge is chosen by the token count while tracing;
+            # a single-graph module (the MTP draft) always all-gathers.
+            a2a_min_tokens = envs.VLLM_TPU_QSA_INDEXER_SHARD_A2A_MIN_TOKENS
+            if self.single_graph:
+                a2a_min_tokens = 0
+            self._shard_op = partial(
+                build_pooled_qsa_shard_op(group, a2a_min_tokens),
+                kv_heads=self.num_kv_heads,
+                **keywords,
+            )
+            if self._select_op is not None:
+                # The megakernel's select op, with the indexer sharded too.
+                from .ops.qsa_op import build_pooled_qsa_shard_select_op
+
+                self._shard_select_op = partial(
+                    build_pooled_qsa_shard_select_op(group, a2a_min_tokens),
+                    **keywords,
+                )
 
     def get_kv_cache_spec(self, vllm_config):
         return get_qsa_cache_specs(self.config, self.tp_size, self.cache_dtype)[0]
@@ -837,12 +1064,24 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             with torch.no_grad():
                 if name in ("q_proj.weight", "k_proj.weight", "v_proj.weight"):
                     cast(BasevLLMParameter, parameter).weight_loader(parameter, weight)
+                    if name == "q_proj.weight" and getattr(self, "_group_qgate", False):
+                        span = self.main_kv_dcp * 2 * self.num_heads * self.head_dim
+                        first = self.tp_rank // self.main_kv_dcp * span
+                        cast(torch.Tensor, self.q_proj_group_weight).copy_(
+                            weight[first : first + span]
+                        )
                 elif name == "o_proj.weight":
                     width = self.num_heads * self.head_dim
                     self.o_proj.weight_loader(
                         parameter,
                         weight[:, self.tp_rank * width : (self.tp_rank + 1) * width],
                     )
+                    if getattr(self, "_proj_merge", False):
+                        span = self.main_kv_dcp * width
+                        first = self.tp_rank // self.main_kv_dcp * span
+                        cast(torch.Tensor, self.o_proj_group_weight).copy_(
+                            weight[:, first : first + span]
+                        )
                 else:
                     parameter.copy_(weight)
             loaded.add(name)
@@ -900,6 +1139,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         decode_token_shard=False,
         write_sink=True,
         output_projection=True,
+        replicated_indexer=False,
     ):
         """Attention output and selected tokens.
 
@@ -912,12 +1152,14 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         caches are still written for every token. Pooled QSA attends only
         the rows; the dedicated-cache path attends all tokens and picks.
 
-        ``token_shard`` (static per graph, the prefill sequence-parallel
-        backbone): index this rank's token shard of the step and all-gather
-        the selections, when built.
+        ``replicated_indexer`` (static per graph): keep the replicated indexer
+        even when the TP-sharded one is built. ``token_shard`` (static per
+        graph, the prefill sequence-parallel backbone): index this rank's
+        token shard of the step and all-gather the selections, when built.
         ``write_sink=False``: leave the MTP draft's shared selection to the
         caller (``write_selection_sink``), which runs a step in token halves.
         """
+        proj_merge = getattr(self, "_proj_merge", False)
         output, selected = self.attend_with_indices(
             hidden,
             positions,
@@ -927,12 +1169,26 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             shared,
             decode_token_shard,
             write_sink,
+            replicated_indexer=replicated_indexer,
+            project_shares=proj_merge,
         )
         if not output_projection:
             return output, selected
-        output = self.o_proj(output)
+        if proj_merge:
+            # This rank's share of every group head; the TP sum below (or the
+            # caller's) adds the group's shares.
+            output = torch.nn.functional.linear(
+                output, cast(torch.Tensor, self.o_proj_group_weight)
+            )
+        else:
+            output = self.o_proj(output)
         if reduce and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output)
+            from .ops import tp_ar_decode
+
+            if tp_ar_decode.use_kernel(output):
+                output = tp_ar_decode.kernel_all_reduce(output)
+            else:
+                output = tensor_model_parallel_all_reduce(output)
         return output, selected
 
     def attend(self, hidden, positions, metadata: QSAMetadata, main_kv_only=False):
@@ -953,6 +1209,8 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         decode_token_shard=False,
         write_sink=True,
         main_kv_only=False,
+        replicated_indexer=False,
+        project_shares=False,
     ):
         """``forward_with_indices`` without the output projection and all-reduce.
 
@@ -962,7 +1220,18 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         ``main_kv_only`` (an MTP draft loop step on the carried selection,
         VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): write main K/V only, not the indexer's
         ring and compressed keys (``pooled_qsa_shared_main_kv_step``).
+
+        ``project_shares`` (VLLM_TPU_QSA_DCP_MERGE=proj, from
+        ``forward_with_indices`` only): the output is this rank's share of all
+        the DCP group's heads, for ``o_proj_group_weight``.
         """
+        proj_merge = getattr(self, "_proj_merge", False)
+        draft_dcp = getattr(self, "_draft_dcp", False)
+        if proj_merge and not project_shares:
+            raise NotImplementedError(
+                "VLLM_TPU_QSA_DCP_MERGE=proj returns per-rank shares of the group's "
+                "heads; only forward_with_indices projects them"
+            )
         assert len(self.cache_owners) == (1 if self.pooled else 4), (
             "Task4 must bind real or profiling scratch QSA owners"
         )
@@ -984,9 +1253,21 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
         pick_rows = rows is not None and not self.pooled
         op = self._op if rows is None or pick_rows else self._rows_op
+        # Whether `op` merges over the DCP group (_dcp_finish).
+        dcp_merge = not (rows is None or pick_rows) and draft_dcp
+        if (
+            self.pooled
+            and getattr(self, "_shard_op", None) is not None
+            and not replicated_indexer
+        ):
+            # The TP-sharded indexer; it also takes an optional rows operand.
+            op = self._shard_op
+            dcp_merge = False
         token_shard_op = getattr(self, "_token_shard_op", None)
         if token_shard and rows is None and token_shard_op is not None:
+            # Takes precedence over the key-sharded indexer in this graph.
             op = partial(token_shard_op, shard_index=self.token_shard_index)
+            dcp_merge = False
         if getattr(self, "_dcp_op", None) is not None and rows is None:
             # VLLM_TPU_QSA_MAIN_KV_DCP: this rank's main-KV rows, pair-combined.
             if token_shard and self._token_shard_dcp_op is not None:
@@ -1002,9 +1283,29 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                     shard_index=self.token_shard_index,
                     dcp_rank=self.dcp_rank,
                 )
+            elif (row_shard_op := getattr(self, "_row_shard_dcp_op", None)) is not None:
+                # Row-sharded owned-group indexer on decode-shaped graphs, else
+                # the plain op with the same operand.
+                row_plain_op = getattr(self, "_row_plain_dcp_op", None)
+                assert row_plain_op is not None
+                op = partial(
+                    row_shard_op
+                    if self._row_shard_applies(hidden, metadata)
+                    else row_plain_op,
+                    shard_index=self.row_shard_index,
+                    dcp_rank=self.dcp_rank,
+                )
             else:
                 # pyrefly: ignore[bad-argument-type, not-callable]
                 op = partial(self._dcp_op, dcp_rank=self.dcp_rank)
+            if getattr(self, "_compressed_dcp", False) and (
+                getattr(self, "_selection_sink", None) is not None
+            ):
+                # The MTP draft attends this layer's selection
+                # (bind_shared_selection): keep it whole under
+                # VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE.
+                op = partial(op, global_selection=True)
+            dcp_merge = getattr(self, "pcp", 1) == 1
         shared_ops = getattr(self, "_shared_ops", None)
         source = getattr(self, "_selection_source", None)
         if shared is None and source is not None and shared_ops is not None:
@@ -1021,15 +1322,31 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         use_shared = shared is not None and shared_ops is not None and not pick_rows
         if use_shared:
             op = shared_ops[rows is not None]
+            dcp_merge = draft_dcp
+            skip_ops = getattr(self, "_shared_skip_ops", None)
+            if skip_ops is not None and getattr(self, "skip_indexer_writes", True):
+                op = skip_ops[rows is not None]
         if main_kv_only:
             assert use_shared and rows is None, "main_kv_only: an all-token shared step"
             assert self._shared_main_kv_op is not None, (
                 "main_kv_only: VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY unset at pool binding"
             )
             op = self._shared_main_kv_op
+            dcp_merge = False
+        group_qgate = dcp_merge and getattr(self, "_group_qgate", False)
+        if project_shares and not dcp_merge:
+            raise NotImplementedError(
+                "VLLM_TPU_QSA_DCP_MERGE=proj on a path without the DCP merge"
+            )
         assert op is not None
         output, selected = op(
-            self.q_proj(hidden),
+            (
+                torch.nn.functional.linear(
+                    hidden, cast(torch.Tensor, self.q_proj_group_weight)
+                )
+                if group_qgate
+                else self.q_proj(hidden)
+            ),
             self.k_proj(hidden),
             self.v_proj(hidden),
             self.indexer.index_qk_proj(hidden),
@@ -1052,6 +1369,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 if self.fp8_kv
                 else {}
             ),
+            **({"group_qgate": True} if group_qgate else {}),
         )
         if rows is None and getattr(self, "_union_probe_selected", None) is not None:
             # VLLM_TPU_QSA_PREFILL_UNION_PROBE (debug, log-only): copies only.
@@ -1066,6 +1384,18 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if write_sink and rows is None:
             self.write_selection_sink(selected)
         return output, selected
+
+    def _row_shard_applies(self, hidden, metadata: QSAMetadata) -> bool:
+        """Whether this graph takes the row-sharded owned-group indexer
+        (static per graph). No import and no logging here (inside the
+        fullgraph Dynamo capture); the select step logs each traced shape."""
+        return compressed_row_shard_applies(
+            int(hidden.shape[0]),
+            int(metadata.context_lens.shape[0]),
+            self.tp_size // self.main_kv_dcp,
+            self.max_query_len,
+            int(getattr(self, "row_shard_min_rows", 0)),
+        )
 
     def write_selection_sink(self, selected):
         """The target's selection of a whole step for the MTP draft

@@ -29,14 +29,15 @@ import torch
 import torch.nn.functional as F
 
 from vllm_torchtpu.layers.adapter.quantization.unquantized import WEIGHT_FLIPPED_ATTR
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import planner
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.gdn import GDNBlock
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import Qwen38Geometry
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import rup
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.spec import ModelSpec
-
-from .weight_collector import pack_expert_views_layer
+from vllm_torchtpu.megakernel.adapter.expert_views import pack_expert_views_layer
+from vllm_torchtpu.megakernel.core import planner
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
+from vllm_torchtpu.megakernel.core.ops import round_up as rup
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    Qwen38Geometry,
+)
 
 
 def kn(proj: Any, k: int, n: int) -> torch.Tensor:
@@ -243,7 +244,9 @@ def pack_segment_operands(
         row("sh2_s", j, torch.ones(g.H, device=dev))
 
     if tail is not None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import LM_SCALE
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+            LM_SCALE,
+        )
 
         from .qwen38_wholestep_weights import pack_tail_operands
 
@@ -281,7 +284,7 @@ def pack_segment_operands(
                 t = F.pad(t, (0, 0, 0, nt * tk - k_in))
             # Merged tile dims ([..., nt * tk, N]); the kernel's unpack_local_weight
             # splits them under jit. A rank-4 operand is re-laid out by torch_tpu
-            # on every call (q40 j-c2430942: ~1.8 ms/step of execute_as_strided).
+            # on every call (bench: ~1.8 ms/step of execute_as_strided).
             out.append(t.contiguous())
     if boundary:
         # torch_tpu re-materializes (eager as_strided, every call) a device

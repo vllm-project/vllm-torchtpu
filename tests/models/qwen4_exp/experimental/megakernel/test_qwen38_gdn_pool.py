@@ -22,16 +22,20 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core import kernel
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import shard_step_inputs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import segment_reference
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_pack import (
+    shard_step_inputs,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (
+    segment_reference,
+)
 
 G = qwen38.TINY
 TILES = Tiles(bank=1 << 20, nbd=10, nbe=8, ebank=512 << 10, vmem_mib=64)
@@ -117,7 +121,9 @@ def test_pool_gdn_segment_matches_reference(fresh: bool):
         assert float(np.abs(res[r] - refn).mean()) < 1e-2 * scale
     rec_mk = np.asarray(outs["rec_ckpt"], np.float32).reshape(R, NL, NS, T, 6, 128, 128)
     for l in range(NL):
-        rec_ref = np.asarray(ref_states[l]["rec_ckpt"], np.float32).reshape(R, NS, T, 6, 128, 128)
+        rec_ref = np.asarray(ref_states[l]["rec_ckpt"], np.float32).reshape(
+            R, NS, T, 6, 128, 128
+        )
         np.testing.assert_allclose(rec_mk[:, l], rec_ref, atol=2e-2, rtol=2e-2)
 
 
@@ -125,7 +131,9 @@ def _wide_pool_step(
     monkeypatch, chunk_gather: str, has_state: np.ndarray, state_prefetch: bool = True
 ):
     """Residual and checkpoints of a WIDE (chunked-state) pool segment step."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38_gdn_pool
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
 
     monkeypatch.setattr(qwen38_gdn_pool, "CHUNK_GATHER", chunk_gather)
     R, L, T, NS = 2, qwen38.SEGMENT_LAYERS, 4, 6
@@ -150,7 +158,9 @@ def _wide_pool_step(
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos, hid, w_mk, st = shard_step_inputs(mesh, ex, inp.pos, inp.x, w_mk, {})
     tp, rep = NamedSharding(mesh, P("tp")), NamedSharding(mesh, P())
-    pool = jnp.concatenate([jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws])
+    pool = jnp.concatenate(
+        [jax.lax.bitcast_convert_type(jnp.asarray(r), jnp.float8_e4m3fn) for r in raws]
+    )
     extras = (
         jax.device_put(kernel.fold(attn), tp),
         jax.device_put(pool, tp),
@@ -189,7 +199,9 @@ def test_pool_gdn_staging_refill_is_exact(monkeypatch, chunk_gather):
     """Fewer staging buffers than requests (each refilled once its request is read out), with
     the copies started before the HC mix == no prefetch, bitwise, over 6 requests, for the
     whole-state and the chunk gather."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38_gdn_pool
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import (
+        qwen38_gdn_pool,
+    )
 
     NL, NS = qwen38.SEGMENT_LAYERS - 1, 6
     has_state = (np.arange(NL * NS).reshape(NL, NS) % 3 != 1).astype(np.int32)

@@ -29,6 +29,8 @@ from ..kernels.pooled_qsa import (
     pooled_qsa_select_step,
     pooled_qsa_shard_attend_rows_step,
     pooled_qsa_shard_attend_step,
+    pooled_qsa_shard_merge,
+    pooled_qsa_shard_pages_step,
     pooled_qsa_shard_select_rows_step,
     pooled_qsa_shard_select_step,
     pooled_qsa_shared_main_kv_step,
@@ -36,6 +38,7 @@ from ..kernels.pooled_qsa import (
     pooled_qsa_shared_step,
     pooled_qsa_step,
     pooled_qsa_token_select_step,
+    token_shard_unpermute,
 )
 from ..kernels.qsa_rpa import qsa_step
 
@@ -392,6 +395,40 @@ def build_pooled_qsa_shared_op(with_rows: bool, main_kv_only: bool = False):
             compressed_slot=0,
             main_slot=-1,
             max_query_len=1,
+            indexer_writes=True,
+        ):
+            return shapes(qgate, positions, pool, shared, compress_ratio, token_topk)
+
+    elif main_kv_only:
+
+        @op.register_fake
+        def fake_main_kv_only(
+            qgate,
+            key,
+            value,
+            index_qk,
+            nq,
+            nk,
+            niq,
+            nik,
+            positions,
+            trig,
+            pool,
+            starts,
+            context,
+            ring_ids,
+            main_table,
+            compressed_table,
+            shared,
+            compress_ratio,
+            token_topk,
+            norm_eps,
+            rotary_dim,
+            k_scale=1.0,
+            v_scale=1.0,
+            compressed_slot=0,
+            main_slot=-1,
+            max_query_len=1,
         ):
             return shapes(qgate, positions, pool, shared, compress_ratio, token_topk)
 
@@ -425,6 +462,7 @@ def build_pooled_qsa_shared_op(with_rows: bool, main_kv_only: bool = False):
             compressed_slot=0,
             main_slot=-1,
             max_query_len=1,
+            indexer_writes=True,
         ):
             return shapes(qgate, positions, pool, shared, compress_ratio, token_topk)
 
@@ -448,6 +486,32 @@ def _qgate_dims(qgate: torch.Tensor) -> tuple[int, int]:
     if qgate.dim() == 3:
         return qgate.shape[1], qgate.shape[0] * qgate.shape[2]
     return qgate.shape[0], qgate.shape[1]
+
+
+@functools.cache
+def _unpermute_op():
+    op = pallas.jax_op("qwen4_exp::token_shard_unpermute", token_shard_unpermute)
+
+    @op.register_fake
+    def fake(gathered, starts, context, size):
+        return torch.empty_like(gathered)
+
+    return op
+
+
+def _token_shard_step_order(gathered, starts, context, world: int, unpermute):
+    """The all-gathered token-shard blocks in step order.
+
+    Under VLLM_TPU_QSA_INDEXER_BALANCED_SHARD the shards wider than the
+    request slots hold the balanced layout (``balanced_token_shard_plan``);
+    narrower ones (decode buckets) keep the contiguous one.
+    """
+    tokens, slots = gathered.shape[0], context.shape[0]
+    if unpermute is None or tokens % world or tokens // world <= slots:
+        return gathered
+    # No logging here: Dynamo traces this function (full graph).
+    # token_shard_unpermute logs when JAX traces it.
+    return unpermute(gathered, starts, context, size=world)
 
 
 def _all_gather_ranks(x: torch.Tensor, group) -> torch.Tensor:
@@ -656,6 +720,104 @@ def _shard_ops(with_rows: bool):
 
 
 @functools.cache
+def _merge_op():
+    merge = pallas.jax_op("qwen4_exp::pooled_qsa_shard_merge", pooled_qsa_shard_merge)
+
+    @merge.register_fake
+    def merge_fake(received, compress_ratio, token_topk):
+        return received.new_empty(
+            (received.shape[1], token_topk // compress_ratio), dtype=torch.int32
+        )
+
+    return merge
+
+
+def _exchange_candidates(candidates, tp_group, a2a_min_tokens, merge_op, ratio, topk):
+    """Cross the TP group with every rank's local top-k candidates.
+
+    Returns ``(gathered, merged)``: ``[ranks, tokens, k, 2]`` candidates, or,
+    for steps of at least ``a2a_min_tokens`` tokens (0: never), ``[tokens, k]``
+    blocks merged per 1/TP token block after an all-to-all and all-gathered.
+    """
+    world = int(tp_group.world_size)
+    tokens = candidates.shape[0]
+    # Fixed at trace time: each token bucket compiles its own graph.
+    if a2a_min_tokens and tokens >= a2a_min_tokens and tokens % world == 0:
+        received = _all_to_all(
+            candidates.reshape(world, tokens // world, *candidates.shape[1:]),
+            tp_group,
+        )
+        blocks = merge_op(received, ratio, topk)
+        return _all_gather_ranks(blocks, tp_group).reshape(tokens, -1), True
+    return _all_gather_ranks(candidates, tp_group), False
+
+
+def build_pooled_qsa_shard_op(tp_group, a2a_min_tokens: int = 0):
+    """``build_pooled_qsa_op`` with the indexer split across ``tp_group``.
+
+    Each rank scores an interleaved 1/TP of every request's compressed keys
+    and keeps its local top-k (scores and global positions). The candidates
+    cross the TP group once, then every rank merges the exact global top-k
+    and attends its own heads. Steps of at least ``a2a_min_tokens`` tokens
+    (0: never) instead merge a 1/TP token block per rank after an
+    all-to-all, then all-gather the merged blocks.
+
+    The returned callable takes the pooled op's operands plus an optional
+    trailing ``rows`` operand (as ``build_pooled_qsa_rows_op``) and a
+    ``kv_heads`` keyword.
+    """
+    world = int(tp_group.world_size)
+    rank = int(tp_group.rank_in_group)
+    # Build the Pallas ops now, at layer construction: jax_op inspects the
+    # step function's signature, which Dynamo cannot trace inside forward.
+    shard_ops = {with_rows: _shard_ops(with_rows) for with_rows in (False, True)}
+    merge_op = _merge_op()
+
+    def run(*args, kv_heads, **kwargs):
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15, 16):
+            if index < len(args):
+                args[index] = args[index].to(torch.int32)
+        with_rows = len(args) == 17
+        select, attend = shard_ops[with_rows]
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, candidates = select(
+            *args, shard_rank=rank, shard_size=world, **kwargs
+        )
+        pool.copy_(updated)
+        ratio, topk = kwargs["compress_ratio"], kwargs["token_topk"]
+        gathered, merged = _exchange_candidates(
+            candidates, tp_group, a2a_min_tokens, merge_op, ratio, topk
+        )
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, output, selected = attend(
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            gathered,
+            *args[16:],
+            kv_heads=kv_heads,
+            compress_ratio=ratio,
+            token_topk=topk,
+            merged=merged,
+            **attend_kwargs,
+        )
+        pool.copy_(updated)
+        return output, selected
+
+    return run
+
+
+@functools.cache
 def _token_select_op():
     select = pallas.jax_op(
         "qwen4_exp::pooled_qsa_token_select",
@@ -730,6 +892,8 @@ def build_pooled_qsa_token_shard_op(tp_group):
     world = int(tp_group.world_size)
     select = _token_select_op()
     _, attend = _shard_ops(False)
+    # Built here: Dynamo traces run() and does not see functools.cache hits.
+    unpermute = _unpermute_op() if envs.VLLM_TPU_QSA_INDEXER_BALANCED_SHARD else None
 
     def run(*args, shard_index, kv_heads, **kwargs):
         tokens, slots = args[0].shape[0], args[12].shape[0]
@@ -759,7 +923,13 @@ def build_pooled_qsa_token_shard_op(tp_group):
             args[14],
             args[12],
             pool,
-            _all_gather_ranks(blocks, tp_group).reshape(tokens, -1),
+            _token_shard_step_order(
+                _all_gather_ranks(blocks, tp_group).reshape(tokens, -1),
+                args[11],
+                args[12],
+                world,
+                unpermute,
+            ),
             kv_heads=kv_heads,
             compress_ratio=kwargs["compress_ratio"],
             token_topk=kwargs["token_topk"],
@@ -768,6 +938,78 @@ def build_pooled_qsa_token_shard_op(tp_group):
         )
         pool.copy_(updated)
         return output, selected
+
+    return run
+
+
+@functools.cache
+def _shard_pages_op():
+    pages = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_shard_pages", pooled_qsa_shard_pages_step
+    )
+
+    @pages.register_fake
+    def pages_fake(
+        q,
+        gate,
+        lengths,
+        req,
+        main_table,
+        context,
+        gathered,
+        compress_ratio,
+        token_topk,
+        page_size,
+        merged=False,
+    ):
+        tokens = q.shape[0]
+        return (
+            q.new_empty(q.shape, dtype=torch.bfloat16),
+            gate.new_empty(gate.shape, dtype=torch.bfloat16),
+            lengths.new_empty((tokens, token_topk // compress_ratio + 1)),
+            lengths.new_empty((tokens,)),
+        )
+
+    return pages
+
+
+def build_pooled_qsa_shard_select_op(tp_group, a2a_min_tokens: int = 0):
+    """``build_pooled_qsa_select_op`` with the indexer split across ``tp_group``
+    (as ``build_pooled_qsa_shard_op``): returns ``(q, gate, pages, kv_lens)``
+    for an attention computed in the Qwen3.8 segment megakernel."""
+    world = int(tp_group.world_size)
+    rank = int(tp_group.rank_in_group)
+    # Build the Pallas ops now, at layer construction (see build_pooled_qsa_shard_op).
+    select, _ = _shard_ops(False)
+    merge_op = _merge_op()
+    pages_op = _shard_pages_op()
+
+    def run(*args, **kwargs):
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, candidates = select(
+            *args, shard_rank=rank, shard_size=world, **kwargs
+        )
+        pool.copy_(updated)
+        ratio, topk = kwargs["compress_ratio"], kwargs["token_topk"]
+        gathered, merged = _exchange_candidates(
+            candidates, tp_group, a2a_min_tokens, merge_op, ratio, topk
+        )
+        return pages_op(
+            q,
+            gate,
+            lengths,
+            req,
+            args[14],
+            args[12],
+            gathered,
+            ratio,
+            topk,
+            pool.shape[1],
+            merged=merged,
+        )
 
     return run
 
@@ -829,6 +1071,7 @@ def _dcp_ops():
         compressed_slot=0,
         main_slot=-1,
         max_query_len=1,
+        dcp_interleave=0,
     ):
         return partial_shapes(qgate, nq, positions, pool, compress_ratio, token_topk)
 
@@ -946,8 +1189,93 @@ def _dcp_ops():
     return step, select, attend, combine
 
 
-def _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine):
-    """Gather the pair's partial attention and merge this rank's heads."""
+@functools.cache
+def _dcp_merge_ops():
+    """The VLLM_TPU_QSA_DCP_MERGE ops: the rank's reduce-scatter addend (f32
+    and bf16), the merge finish, and the projected share."""
+    from ..kernels.qsa_rpa import (
+        dcp_merge_finish_step,
+        dcp_merge_proj_share_step,
+        dcp_merge_scale_bf16_step,
+        dcp_merge_scale_step,
+    )
+
+    def addend_shape(out, lse_all):
+        size = lse_all.shape[0]
+        tokens, heads_all, dim = out.shape
+        return (size, tokens, heads_all // size, dim)
+
+    scale = pallas.jax_op("qwen4_exp::qsa_dcp_merge_scale", dcp_merge_scale_step)
+
+    @scale.register_fake
+    def scale_fake(out, lse, lse_all):
+        return out.new_empty(addend_shape(out, lse_all), dtype=torch.float32)
+
+    scale_bf16 = pallas.jax_op(
+        "qwen4_exp::qsa_dcp_merge_scale_bf16", dcp_merge_scale_bf16_step
+    )
+
+    @scale_bf16.register_fake
+    def scale_bf16_fake(out, lse, lse_all):
+        return out.new_empty(addend_shape(out, lse_all), dtype=torch.bfloat16)
+
+    finish = pallas.jax_op("qwen4_exp::qsa_dcp_merge_finish", dcp_merge_finish_step)
+
+    @finish.register_fake
+    def finish_fake(summed, lse_all, gate, rank):
+        return gate.new_empty(
+            (*gate.shape[:-1], summed.shape[-1]), dtype=torch.bfloat16
+        )
+
+    share = pallas.jax_op(
+        "qwen4_exp::qsa_dcp_merge_proj_share", dcp_merge_proj_share_step
+    )
+
+    @share.register_fake
+    def share_fake(out, lse, lse_all, gate_all):
+        return gate_all.new_empty(gate_all.shape, dtype=torch.bfloat16)
+
+    return scale, scale_bf16, finish, share
+
+
+def _dcp_merge_setup():
+    """``(mode, ops)`` for ``_dcp_finish`` under VLLM_TPU_QSA_DCP_MERGE, else
+    None. Called when an op is built: dynamo cannot trace the ops' construction
+    inside a forward."""
+    if envs.VLLM_TPU_QSA_DCP_MERGE:
+        return envs.VLLM_TPU_QSA_DCP_MERGE, _dcp_merge_ops()
+    return None
+
+
+def _reduce_scatter_heads(addends, pair_group):
+    """Sum ``[S, T, H, D]`` addends over the group; rank ``r`` gets block ``r``."""
+    size, tokens, heads, dim = addends.shape
+    return pair_group.reduce_scatter(addends.reshape(size * tokens, heads, dim), dim=0)
+
+
+def _dcp_finish(
+    out,
+    lse,
+    qgate,
+    head_dim,
+    dcp_rank,
+    pair_group,
+    combine,
+    merge=None,
+    qgate_all=None,
+):
+    """Gather the pair's partial attention and merge this rank's heads.
+
+    ``out`` [T, S * H, D] and ``lse`` [T, S * H] are this rank's partials over
+    the group's heads; ``qgate`` [T, H * 2D] this rank's query and gate rows.
+    VLLM_TPU_QSA_DCP_MERGE picks the collectives: unset, all-gather the
+    partials and LSEs and combine (or all-to-all under QSA_DCP_HEAD_EXCHANGE);
+    "rs" / "rs_bf16", all-gather the LSEs and reduce-scatter the weighted
+    partials; "proj", return this rank's share of the gated merge of all
+    S * H heads, [T, S * H * D] (``qgate_all``, the group's ``qgate`` rows,
+    gives their gates), for a projection over those heads whose TP sum adds the
+    shares. ``merge`` is ``_dcp_merge_setup()``.
+    """
     tokens = qgate.shape[0]
     heads = qgate.shape[1] // (2 * head_dim)
     gate = qgate.reshape(tokens, heads, 2 * head_dim)
@@ -955,6 +1283,21 @@ def _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine):
         # The strided gate half runs as a standalone slice plus a relayout
         # copy; with the flag the combine slices it, fused with its consumer.
         gate = gate[..., head_dim:]
+    if merge is not None:
+        mode, (scale, scale_bf16, finish, share) = merge
+        lse_all = pair_group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+        size = int(lse_all.shape[0])
+        if mode == "proj":
+            assert qgate_all is not None, "the proj merge needs the group's gates"
+            gate_all = qgate_all.reshape(tokens, size * heads, 2 * head_dim)[
+                ..., head_dim:
+            ]
+            return share(out, lse, lse_all, gate_all).reshape(
+                tokens, size * heads * head_dim
+            )
+        addend = scale_bf16 if mode == "rs_bf16" else scale
+        summed = _reduce_scatter_heads(addend(out, lse, lse_all), pair_group)
+        return finish(summed, lse_all, gate, dcp_rank).reshape(tokens, heads * head_dim)
     if isinstance(combine, tuple):
         # QSA_DCP_HEAD_EXCHANGE: each rank sends every other rank
         # only that rank's heads of its partials (an all-to-all over the
@@ -978,12 +1321,30 @@ def _dcp_finish(out, lse, qgate, head_dim, dcp_rank, pair_group, combine):
     return combine(out_pair, lse_pair, gate, dcp_rank).reshape(tokens, heads * head_dim)
 
 
-def build_pooled_qsa_dcp_op(pair_group, size: int):
-    """``build_pooled_qsa_op`` with the main KV split over ``pair_group``
-    (VLLM_TPU_QSA_MAIN_KV_DCP): the pair's q heads are gathered, each rank
-    attends its owned main-KV rows for all of them, and ``dcp_combine`` merges
-    this rank's heads. Takes a trailing ``dcp_rank`` (int32 ``[1]``) keyword."""
-    step, _, _, combine = _dcp_ops()
+@functools.cache
+def _pcp_combine_op():
+    from ..kernels.qsa_rpa import pcp_combine_step
+
+    combine = pallas.jax_op("qwen4_exp::qsa_pcp_combine", pcp_combine_step)
+
+    @combine.register_fake
+    def combine_fake(out_pair, lse_pair, gate):
+        return gate.new_empty(gate.shape, dtype=torch.bfloat16)
+
+    return combine
+
+
+def build_pooled_qsa_pcp_op(pcp_group, size: int, interleave: int):
+    """``build_pooled_qsa_op`` for a prefill-context-parallel group.
+
+    Every rank of ``pcp_group`` runs the step on all of its tokens and heads
+    (qwen4_exp replicates the token work under PCP) but stores and attends only
+    the main-KV rows it owns: units of ``interleave`` tokens alternate over
+    the ranks (``qsa_rpa.dcp_owner_row``). The ranks' partial attention is then
+    merged over every head (``qsa_rpa.pcp_combine``). Takes a trailing
+    ``dcp_rank`` (int32 ``[1]``, the PCP rank) keyword."""
+    step = _dcp_ops()[0]
+    combine = _pcp_combine_op()
 
     def run(*args, dcp_rank, **kwargs):
         args = list(args)
@@ -991,11 +1352,114 @@ def build_pooled_qsa_dcp_op(pair_group, size: int):
             args[index] = args[index].to(torch.int32)
         qgate = args[0]
         head_dim = args[4].shape[0]
-        args[0] = pair_group.all_gather(qgate.contiguous(), dim=-1)
+        updated, out, lse, blocks = step(
+            *args, dcp_rank, dcp_size=size, dcp_interleave=interleave, **kwargs
+        )
+        args[10].copy_(updated)
+        tokens = qgate.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        gate = qgate.reshape(tokens, heads, 2 * head_dim)[..., head_dim:]
+        out_pair = pcp_group.all_gather(out.unsqueeze(0).contiguous(), dim=0)
+        lse_pair = pcp_group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+        return (
+            combine(out_pair, lse_pair, gate).reshape(tokens, heads * head_dim),
+            blocks,
+        )
+
+    return run
+
+
+def build_pooled_qsa_pcp_compressed_dcp_op(pcp_group, size: int, interleave: int):
+    """``build_pooled_qsa_pcp_op`` with the compressed keys split over the PCP
+    group too (QWEN4_EXP_PCP_SPLIT_COMPRESSED_K, merged keys): each rank keeps
+    and scores the keys of the pages it owns, the group gathers the local
+    top-k lists and both ranks merge them into the global selection, then
+    attend their owned main-KV rows (``interleave`` units) and merge every
+    head as ``build_pooled_qsa_pcp_op`` does. Takes ``dcp_rank`` and
+    ``kv_heads`` keywords."""
+    select, attend, _ = _compressed_dcp_ops()
+    combine = _pcp_combine_op()
+
+    def run(*args, dcp_rank, kv_heads, **kwargs):
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        tokens = qgate.shape[0]
+        heads = qgate.shape[1] // (2 * head_dim)
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, vals, pos = select(
+            *args, dcp_rank, dcp_size=size, dcp_interleave=interleave, **kwargs
+        )
+        pool.copy_(updated)
+        vals_pair, pos_pair = _gathered_lists(vals, pos, pcp_group, size, tokens)
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, out, lse, selected = attend(
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            vals_pair,
+            pos_pair,
+            dcp_rank,
+            kv_heads=kv_heads,
+            compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"],
+            dcp_size=size,
+            dcp_interleave=interleave,
+            **attend_kwargs,
+        )
+        pool.copy_(updated)
+        qg = qgate.reshape(tokens, heads, 2 * head_dim)[..., head_dim:]
+        out_pair = pcp_group.all_gather(out.unsqueeze(0).contiguous(), dim=0)
+        lse_pair = pcp_group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+        return (
+            combine(out_pair, lse_pair, qg).reshape(tokens, heads * head_dim),
+            selected,
+        )
+
+    return run
+
+
+def build_pooled_qsa_dcp_op(pair_group, size: int):
+    """``build_pooled_qsa_op`` with the main KV split over ``pair_group``
+    (VLLM_TPU_QSA_MAIN_KV_DCP): the pair's q heads are gathered, each rank
+    attends its owned main-KV rows for all of them, and ``dcp_combine`` merges
+    this rank's heads. Takes a trailing ``dcp_rank`` (int32 ``[1]``) keyword."""
+    step, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+
+    def run(*args, dcp_rank, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        head_dim = args[4].shape[0]
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            pair_major=False,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
         updated, out, lse, blocks = step(*args, dcp_rank, dcp_size=size, **kwargs)
         args[10].copy_(updated)
         return _dcp_finish(
-            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
         ), blocks
 
     return run
@@ -1101,6 +1565,7 @@ def _dcp_draft_ops():
         main_slot=-1,
         max_query_len=1,
         compressed_dcp=False,
+        indexer_writes=True,
     ):
         return shapes(
             qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk
@@ -1144,6 +1609,7 @@ def _dcp_draft_ops():
         main_slot=-1,
         max_query_len=1,
         compressed_dcp=False,
+        indexer_writes=True,
     ):
         return shapes(
             qgate, nq, positions, pool, shared.shape[0], compress_ratio, token_topk
@@ -1164,22 +1630,46 @@ def build_pooled_qsa_draft_dcp_op(
     rows_op, shared_op, shared_rows_op = _dcp_draft_ops()
     step = (shared_rows_op if with_rows else shared_op) if shared else rows_op
     _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
     extra = int(with_rows) + int(shared)
     ints = (8, 11, 12, 13, 14, 15) + tuple(range(16, 16 + extra))
 
     def run(*args, dcp_rank, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
         args = list(args)
         for index in ints:
             args[index] = args[index].to(torch.int32)
         qgate = args[0]
         head_dim = args[4].shape[0]
-        args[0] = pair_group.all_gather(qgate.contiguous(), dim=-1)
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            pair_major=False,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
         updated, out, lse, blocks = step(*args, dcp_rank, dcp_size=size, **kwargs)
         args[10].copy_(updated)
         # The combine gates each attended row with its token's gate.
-        gate_rows = qgate[args[16].clamp_min(0)] if with_rows else qgate
+        picked = args[16].clamp_min(0) if with_rows else None
+        gate_rows = qgate[picked] if with_rows else qgate
+        gate_all = None
+        if merge is not None and merge[0] == "proj":
+            gate_all = args[0][picked] if with_rows else args[0]
         return _dcp_finish(
-            out, lse, gate_rows, head_dim, dcp_rank, pair_group, combine
+            out,
+            lse,
+            gate_rows,
+            head_dim,
+            dcp_rank,
+            pair_group,
+            combine,
+            merge,
+            gate_all,
         ), blocks
 
     return run
@@ -1230,6 +1720,7 @@ def _compressed_dcp_ops():
         compressed_slot=0,
         main_slot=-1,
         max_query_len=1,
+        dcp_interleave=0,
     ):
         (tokens, width), head_dim = _qgate_dims(qgate), nq.shape[0]
         heads = width // (2 * head_dim)
@@ -1272,6 +1763,8 @@ def _compressed_dcp_ops():
         v_scale=1.0,
         main_slot=-1,
         max_query_len=1,
+        dcp_interleave=0,
+        local_merge=False,
     ):
         tokens = q.shape[0]
         return (
@@ -1320,6 +1813,7 @@ def _compressed_dcp_ops():
         compressed_slot=0,
         main_slot=-1,
         max_query_len=1,
+        decode_rows=False,
     ):
         out = select_fake(
             qgate,
@@ -1394,6 +1888,8 @@ def _shard_merge_ops():
         v_scale=1.0,
         main_slot=-1,
         max_query_len=1,
+        dcp_interleave=0,
+        local_merge=False,
     ):
         tokens = q.shape[0]
         return (
@@ -1406,6 +1902,68 @@ def _shard_merge_ops():
         )
 
     return merge, attend_blocks
+
+
+@functools.cache
+def _row_plain_compressed_dcp_op():
+    """VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD: the owned-group select step of a
+    row-sharded module's graphs that do not take the row shard, with an unused
+    ``shard_index`` operand where the row-shard select takes it
+    (``pooled_qsa_row_plain_compressed_dcp_step``)."""
+    from ..kernels.pooled_qsa import pooled_qsa_row_plain_compressed_dcp_step
+
+    plain = pallas.jax_op(
+        "qwen4_exp::pooled_qsa_row_plain_compressed_dcp",
+        pooled_qsa_row_plain_compressed_dcp_step,
+        donate_argnums=(10,),
+    )
+
+    @plain.register_fake
+    def plain_fake(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        shard_index,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=2,
+        k_scale=1.0,
+        v_scale=1.0,
+        compressed_slot=0,
+        main_slot=-1,
+        max_query_len=1,
+    ):
+        (tokens, width), head_dim = _qgate_dims(qgate), nq.shape[0]
+        heads = width // (2 * head_dim)
+        k = token_topk // compress_ratio
+        return (
+            torch.empty_like(pool),
+            qgate.new_empty((tokens, heads, head_dim)),
+            qgate.new_empty((tokens, heads, head_dim)),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((tokens,), dtype=torch.int32),
+            positions.new_empty((starts.shape[0],), dtype=torch.int32),
+            qgate.new_empty((tokens, k), dtype=torch.float32),
+            positions.new_empty((tokens, k), dtype=torch.int32),
+        )
+
+    return plain
 
 
 def _shard_merged_blocks(
@@ -1434,14 +1992,23 @@ def _gathered_lists(vals, pos, group, size, tokens):
     """``[size, tokens, k]`` lists per pair rank from a ``group`` all-gather:
     rank ``r`` = pair ``r // size``'s DCP rank ``r % size``, each holding its
     pair's token shard (one shard for the whole step when ``group`` is the
-    pair)."""
+    pair). Under VLLM_TPU_QSA_COMPRESSED_DCP_PACKED_GATHER or
+    VLLM_TPU_QSA_DCP_PACK_LISTS one all-gather carries both lists."""
     k = vals.shape[-1]
 
     def gather(x):
+        width = x.shape[-1]
         g = group.all_gather(x.unsqueeze(0).contiguous(), dim=0)
         g = g.reshape(-1, size, *x.shape).permute(1, 0, 2, 3)
-        return g.reshape(size, -1, k)[:, :tokens]
+        return g.reshape(size, -1, width)[:, :tokens]
 
+    if envs.VLLM_TPU_QSA_COMPRESSED_DCP_PACKED_GATHER:
+        assert vals.dtype == torch.float32 and pos.dtype == torch.int32, (
+            vals.dtype,
+            pos.dtype,
+        )
+        both = gather(torch.cat((vals.contiguous().view(torch.int32), pos), dim=-1))
+        return both[..., :k].contiguous().view(torch.float32), both[..., k:]
     if (
         envs.VLLM_TPU_QSA_DCP_PACK_LISTS
         and vals.dtype == torch.float32
@@ -1456,24 +2023,41 @@ def _gathered_lists(vals, pos, group, size, tokens):
     return gather(vals), gather(pos)
 
 
+def _local_merge(global_selection: bool) -> bool:
+    """VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE, unless the caller needs the
+    whole selection back (the MTP draft's shared-selection source)."""
+    return bool(envs.VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE) and not global_selection
+
+
 def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
     """``build_pooled_qsa_dcp_op`` with the compressed keys split too
     (VLLM_TPU_QSA_COMPRESSED_DCP): each rank scores its owned groups, the
     pair gathers the local top-k lists (values and group ids, ``2 * T * k``
     words per rank), and both ranks merge them into the global selection
     before attending their owned main KV. Takes ``dcp_rank`` and ``kv_heads``
-    keywords."""
+    keywords, and ``global_selection`` (the returned ``selected`` must be the
+    whole selection even under VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE)."""
     select, attend, _ = _compressed_dcp_ops()
     _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
 
-    def run(*args, dcp_rank, kv_heads, **kwargs):
+    def run(*args, dcp_rank, kv_heads, global_selection=False, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
         args = list(args)
         for index in (8, 11, 12, 13, 14, 15):
             args[index] = args[index].to(torch.int32)
         qgate = args[0]
         head_dim = args[4].shape[0]
-        args[0] = _pair_qgate(
-            qgate, head_dim, pair_group, pair_major=True, q_gather=False
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            pair_major=True,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
         )
         pool = args[10]
         updated, q, gate, lengths, req, starts, vals, pos = select(
@@ -1504,61 +2088,96 @@ def build_pooled_qsa_compressed_dcp_op(pair_group, size: int):
             compress_ratio=kwargs["compress_ratio"],
             token_topk=kwargs["token_topk"],
             dcp_size=size,
+            local_merge=_local_merge(global_selection),
             **attend_kwargs,
         )
         pool.copy_(updated)
         return _dcp_finish(
-            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
         ), selected
 
     return run
 
 
-def _pair_qgate(qgate, head_dim, pair_group, pair_major=False, q_gather=True):
-    """The pair's ``qgate`` for the DCP prefill select step: ``[T, pair * C]``
-    (heads joined by a dim -1 all-gather, which copies the rows into place).
+def _pair_qgate(
+    qgate,
+    head_dim,
+    pair_group,
+    dcp_rank,
+    size: int,
+    *,
+    group_qgate: bool = False,
+    pair_major: bool = False,
+    q_gather: bool = True,
+    need_gates: bool = False,
+):
+    """Return ``(own_qgate, group_qgate_for_step)``.
 
-    QSA_DCP_Q_GATHER: gather only the q halves and zero the gates;
-    the DCP attention returns ungated partials and ``_dcp_finish`` gates with
-    this rank's own ``qgate``, so half the bytes and the same values.
-    ``pair_major`` with QSA_DCP_QGATE_PAIR_MAJOR (steps that join the
-    heads themselves): the dim-0 gather's rank-major ``[pair, T, C]``, or with
-    the q gather ``[pair, T, H, D]`` q heads whose zero gates the step adds.
-    ``q_gather=False``: never drop the gates (ops the q gather does not cover)."""
-    q_only = q_gather and _OPTIONS["QSA_DCP_Q_GATHER"]
+    ``group_qgate`` (VLLM_TPU_QSA_DCP_LOCAL_QGATE): ``qgate`` is already the
+    group's ``[T, S * H * 2D]``, projected locally with the group's q_proj
+    rows, and this rank's ``[T, H * 2D]`` is its block ``dcp_rank``.
+
+    Otherwise ``qgate`` is this rank's and the group's is all-gathered:
+    ``[T, pair * C]`` (heads joined by a dim -1 all-gather).
+
+    QSA_DCP_Q_GATHER: gather only the q halves and zero the gates (when not
+    ``need_gates``); the DCP attention returns ungated partials and
+    ``_dcp_finish`` gates with this rank's own ``qgate``.
+    ``pair_major`` with QSA_DCP_QGATE_PAIR_MAJOR (when not ``need_gates``):
+    the dim-0 gather's rank-major ``[pair, T, C]``, or with the q gather
+    ``[pair, T, H, D]`` q heads whose zero gates the step adds.
+    """
     tokens = qgate.shape[0]
+    if group_qgate:
+        own = qgate.reshape(tokens, size, -1).index_select(
+            1, dcp_rank.reshape(1).long()
+        )
+        return own.reshape(tokens, -1), qgate
+    q_only = q_gather and not need_gates and _OPTIONS["QSA_DCP_Q_GATHER"]
+    gather_in = qgate
     if q_only:
-        qgate = qgate.reshape(tokens, -1, 2 * head_dim)[..., :head_dim]
-    if pair_major and _OPTIONS["QSA_DCP_QGATE_PAIR_MAJOR"]:
-        return pair_group.all_gather(qgate.contiguous().unsqueeze(0), dim=0)
+        gather_in = qgate.reshape(tokens, -1, 2 * head_dim)[..., :head_dim]
+    if pair_major and not need_gates and _OPTIONS["QSA_DCP_QGATE_PAIR_MAJOR"]:
+        return qgate, pair_group.all_gather(gather_in.contiguous().unsqueeze(0), dim=0)
     if not q_only:
-        return pair_group.all_gather(qgate.contiguous(), dim=-1)
-    q_pair = pair_group.all_gather(qgate.contiguous(), dim=1)
-    return torch.cat([q_pair, torch.zeros_like(q_pair)], dim=-1).reshape(tokens, -1)
+        return qgate, pair_group.all_gather(gather_in.contiguous(), dim=-1)
+    q_pair = pair_group.all_gather(gather_in.contiguous(), dim=1)
+    return qgate, torch.cat([q_pair, torch.zeros_like(q_pair)], dim=-1).reshape(
+        tokens, -1
+    )
 
 
 def build_pooled_qsa_token_shard_compressed_dcp_op(
-    tp_group, pair_group, size: int, shard_merge: bool | None = None
+    tp_group,
+    pair_group,
+    size: int,
+    shard_merge: bool | None = None,
+    decode_rows: bool = False,
 ):
     """``build_pooled_qsa_compressed_dcp_op`` for the prefill sequence-parallel
-    graph (and, with VLLM_TPU_QSA_DECODE_TOKEN_SHARD, the replicated backbone,
-    whose shards of at most one row per request slot take the decode
-    indexer): each DCP pair scores one token shard (``TP / size`` shards, both
-    ranks over their owned groups), one TP all-gather brings every pair's
-    local lists, and every rank merges all rows. Takes ``shard_index`` (the
-    TP rank), ``dcp_rank`` and ``kv_heads`` keywords. ``shard_merge``
-    (default QSA_DCP_SHARD_MERGE): split the merge over the ranks;
-    it reshapes by the step's rows, so graphs traced with symbolic rows (the
-    replicated backbone) build the op without it."""
+    graph (and, with VLLM_TPU_QSA_DECODE_TOKEN_SHARD or
+    VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD, the replicated backbone): each DCP
+    pair scores one token shard (``TP / size`` shards, both ranks over their
+    owned groups), one TP all-gather brings every pair's local lists, and every
+    rank merges all rows. Takes ``shard_index`` (the TP rank), ``dcp_rank``,
+    ``kv_heads`` and ``global_selection`` keywords.
+
+    ``shard_merge`` (default QSA_DCP_SHARD_MERGE): split the merge over the
+    ranks; graphs traced with symbolic rows build the op without it.
+    ``decode_rows`` (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): each shard keeps
+    the decode indexer (``pooled_qsa_token_select_compressed_dcp_step``)."""
     world = int(tp_group.world_size)
+    row_kwargs = {"decode_rows": True} if decode_rows else {}
     _, attend, token_select = _compressed_dcp_ops()
     _, _, _, combine = _dcp_ops()
+    dcp_merge = _dcp_merge_setup()
     if shard_merge is None:
-        shard_merge = _OPTIONS["QSA_DCP_SHARD_MERGE"]
+        shard_merge = _OPTIONS["QSA_DCP_SHARD_MERGE"] and not decode_rows
     # Built here, outside the traced forward: jax_op inspects the step.
     merge, attend_blocks = _shard_merge_ops() if shard_merge else (None, None)
 
-    def run(*args, shard_index, dcp_rank, kv_heads, **kwargs):
+    def run(*args, shard_index, dcp_rank, kv_heads, global_selection=False, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
         args = list(args)
         for index in (8, 11, 12, 13, 14, 15):
             args[index] = args[index].to(torch.int32)
@@ -1568,7 +2187,17 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
             f"token-sharded indexer: {tokens} rows do not split over "
             f"{world // size} DCP pairs"
         )
-        args[0] = _pair_qgate(qgate, head_dim, pair_group, pair_major=True)
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            pair_major=True,
+            q_gather=not decode_rows,
+            need_gates=dcp_merge is not None and dcp_merge[0] == "proj",
+        )
         pool = args[10]
         updated, q, gate, lengths, req, starts, vals, pos = token_select(
             *args,
@@ -1576,6 +2205,7 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
             dcp_rank,
             shard_size=world // size,
             dcp_size=size,
+            **row_kwargs,
             **kwargs,
         )
         pool.copy_(updated)
@@ -1584,7 +2214,8 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
             for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
             if name in kwargs
         }
-        if merge is not None:
+        use_local = _local_merge(global_selection)
+        if merge is not None and not use_local:
             blocks = _shard_merged_blocks(
                 merge,
                 vals,
@@ -1632,11 +2263,94 @@ def build_pooled_qsa_token_shard_compressed_dcp_op(
                 compress_ratio=kwargs["compress_ratio"],
                 token_topk=kwargs["token_topk"],
                 dcp_size=size,
+                local_merge=use_local,
                 **attend_kwargs,
             )
         pool.copy_(updated)
         return _dcp_finish(
-            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+            out,
+            lse,
+            qgate,
+            head_dim,
+            dcp_rank,
+            pair_group,
+            combine,
+            dcp_merge,
+            args[0],
+        ), selected
+
+    return run
+
+
+def build_pooled_qsa_row_plain_compressed_dcp_op(pair_group, size: int):
+    """``build_pooled_qsa_compressed_dcp_op`` for the graphs of a row-sharded
+    module (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD) that do not take the row
+    shard. Same keywords as the row-shard op
+    (``build_pooled_qsa_token_shard_compressed_dcp_op`` with ``decode_rows``):
+    ``shard_index`` goes through the same ``torch.div`` into the select step's
+    ``shard_index`` position, just before ``dcp_rank``, so both graphs first
+    use every input in the same order and their compile ranges share one input
+    list."""
+    _, attend, _ = _compressed_dcp_ops()
+    select = _row_plain_compressed_dcp_op()
+    _, _, _, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+
+    def run(*args, shard_index, dcp_rank, kv_heads, global_selection=False, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
+        args = list(args)
+        for index in (8, 11, 12, 13, 14, 15):
+            args[index] = args[index].to(torch.int32)
+        qgate = args[0]
+        tokens, head_dim = qgate.shape[0], args[4].shape[0]
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            pair_major=True,
+            q_gather=False,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
+        pool = args[10]
+        updated, q, gate, lengths, req, starts, vals, pos = select(
+            *args,
+            torch.div(shard_index, size, rounding_mode="floor"),
+            dcp_rank,
+            dcp_size=size,
+            **kwargs,
+        )
+        pool.copy_(updated)
+        vals_pair, pos_pair = _gathered_lists(vals, pos, pair_group, size, tokens)
+        attend_kwargs = {
+            name: kwargs[name]
+            for name in ("k_scale", "v_scale", "main_slot", "max_query_len")
+            if name in kwargs
+        }
+        updated, out, lse, selected = attend(
+            q,
+            gate,
+            lengths,
+            req,
+            starts,
+            args[14],
+            args[12],
+            pool,
+            vals_pair,
+            pos_pair,
+            dcp_rank,
+            kv_heads=kv_heads,
+            compress_ratio=kwargs["compress_ratio"],
+            token_topk=kwargs["token_topk"],
+            dcp_size=size,
+            local_merge=_local_merge(global_selection),
+            **attend_kwargs,
+        )
+        pool.copy_(updated)
+        return _dcp_finish(
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
         ), selected
 
     return run
@@ -1646,15 +2360,27 @@ def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
     """``build_pooled_qsa_token_shard_op`` with the DCP main-KV split."""
     world = int(tp_group.world_size)
     _, select, attend, combine = _dcp_ops()
+    merge = _dcp_merge_setup()
+    # Built here: Dynamo traces run() and does not see functools.cache hits.
+    unpermute = _unpermute_op() if envs.VLLM_TPU_QSA_INDEXER_BALANCED_SHARD else None
 
     def run(*args, shard_index, dcp_rank, kv_heads, **kwargs):
+        group_qgate = kwargs.pop("group_qgate", False)
         tokens = args[0].shape[0]
         args = list(args)
         for index in (8, 11, 12, 13, 14, 15):
             args[index] = args[index].to(torch.int32)
         qgate = args[0]
         head_dim = args[4].shape[0]
-        args[0] = _pair_qgate(qgate, head_dim, pair_group)
+        qgate, args[0] = _pair_qgate(
+            qgate,
+            head_dim,
+            pair_group,
+            dcp_rank,
+            size,
+            group_qgate=group_qgate,
+            need_gates=merge is not None and merge[0] == "proj",
+        )
         pool = args[10]
         updated, q, gate, lengths, req, starts, blocks = select(
             *args, shard_index, dcp_rank, shard_size=world, dcp_size=size, **kwargs
@@ -1674,7 +2400,15 @@ def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
             args[14],
             args[12],
             pool,
-            _all_gather_ranks(blocks, tp_group).reshape(-1, blocks.shape[-1])[:tokens],
+            _token_shard_step_order(
+                _all_gather_ranks(blocks, tp_group).reshape(-1, blocks.shape[-1])[
+                    :tokens
+                ],
+                args[11],
+                args[12],
+                world,
+                unpermute,
+            ),
             dcp_rank,
             kv_heads=kv_heads,
             compress_ratio=kwargs["compress_ratio"],
@@ -1685,7 +2419,7 @@ def build_pooled_qsa_token_shard_dcp_op(tp_group, pair_group, size: int):
         )
         pool.copy_(updated)
         return _dcp_finish(
-            out, lse, qgate, head_dim, dcp_rank, pair_group, combine
+            out, lse, qgate, head_dim, dcp_rank, pair_group, combine, merge, args[0]
         ), selected
 
     return run

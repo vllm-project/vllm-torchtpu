@@ -254,7 +254,9 @@ def replicated_token_shard_eligible(
 
 def min_tokens(tp_size: int, rows: int = ROW_ALIGNMENT) -> int:
     """Smallest bucket of the sequence-parallel graph."""
-    return max(MIN_TOKENS_FLOOR, tp_size * rows)
+    return max(
+        int(envs.QWEN4_EXP_PREFILL_SP_MIN_TOKENS), MIN_TOKENS_FLOOR, tp_size * rows
+    )
 
 
 def tp_world_size() -> int:
@@ -511,6 +513,10 @@ def reduce(x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         if groups == 1:
             return reduce_scatter_rows(x)
         return torch.cat([reduce_scatter_rows(p) for p in group_rows(x, groups)])
+    from .ops import tp_ar_decode
+
+    if tp_ar_decode.use_kernel(x):
+        return tp_ar_decode.kernel_all_reduce(x)
     return tensor_model_parallel_all_reduce(x)
 
 

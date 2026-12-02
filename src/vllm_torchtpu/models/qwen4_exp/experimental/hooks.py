@@ -54,6 +54,24 @@ def _megakernel_compile_key_factors(vllm_config) -> dict:
     return mk_envs.compile_key_factors(vllm_config)
 
 
+def _qwen4_exp_compile_key_factors(vllm_config) -> dict:
+    from . import envs
+    from .ops import tp_ar_decode
+
+    factors = dict(plan.compile_key_factors(vllm_config))
+    exp_env = {}
+    for name, getter in envs.environment_variables.items():
+        try:
+            exp_env[name] = getter()
+        except Exception:
+            continue
+    factors["experimental_env"] = exp_env
+    ar_factors = tp_ar_decode.compile_factors()
+    if ar_factors:
+        factors["tp_ar_decode"] = ar_factors
+    return factors
+
+
 def register_runtime() -> None:
     """Register the runner-side extensions of the experimental model.
 
@@ -89,8 +107,11 @@ def register_runtime() -> None:
 
     register_compile_cache_key(
         "qwen4_exp",
-        paths=("vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",),
-        env_factors=plan.compile_key_factors,
+        paths=(
+            "vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",
+            "vllm_torchtpu/models/qwen4_exp/experimental/pd_staging.py",
+        ),
+        env_factors=_qwen4_exp_compile_key_factors,
     )
     # VLLM_TPU_MEGAKERNEL: the megakernel knobs, which the served reference
     # hashed and froze with the shared envs module.
