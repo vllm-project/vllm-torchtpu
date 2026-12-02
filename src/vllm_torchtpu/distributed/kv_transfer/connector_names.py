@@ -13,6 +13,7 @@
 # limitations under the License.
 """The KV connectors a KV transfer config puts in effect (no vLLM imports)."""
 
+import importlib
 from collections.abc import Container
 from typing import Any
 
@@ -24,6 +25,63 @@ MULTI_CONNECTORS = ("MultiConnector", "TPUMultiConnector")
 # deprecated compatibility alias of `TPURaidenConnector`; every check that asks
 # "is this the Raiden P/D connector?" must accept both.
 RAIDEN_PD_CONNECTOR_NAMES: tuple[str, ...] = ("TPURaidenConnector", "TPUConnector")
+
+_EXTRA_SUPPORTED_TPU_KV_CONNECTORS: set[str] = set()
+_EXTRA_TPU_KV_CONNECTOR_SPECS: dict[str, tuple[str, str]] = {}
+_AUTO_REGISTERED = False
+
+
+def _ensure_registered() -> None:
+    """Populate model-owned KV connector registrations without loading model code.
+
+    ``patch_registry.apply("engine_core")`` runs before ``EngineCore.__init__``
+    calls ``load_general_plugins()``, so model directories' ``register()`` hooks
+    have not run yet when ``_register_tpu_kv_connectors()`` executes in a
+    spawned engine core. Scanning ``MODEL_DIRECTORIES`` for import-free
+    ``register_kv_connectors()`` hooks ensures model-owned connectors are always
+    visible to ``KVConnectorFactory``.
+    """
+    global _AUTO_REGISTERED
+    if _AUTO_REGISTERED:
+        return
+    _AUTO_REGISTERED = True
+    from vllm_torchtpu.models import MODEL_DIRECTORIES  # noqa: PLC0415
+
+    for name in MODEL_DIRECTORIES:
+        pkg = importlib.import_module(f"vllm_torchtpu.models.{name}")
+        fn = getattr(pkg, "register_kv_connectors", None)
+        if callable(fn):
+            fn()
+
+
+def register_supported_tpu_kv_connector(
+    name: str,
+    module_path: str | None = None,
+    class_name: str | None = None,
+) -> None:
+    """Register a model-owned KV connector name as supported on TPU.
+
+    When ``module_path`` and ``class_name`` are provided, the connector is also
+    registered lazily in vLLM's ``KVConnectorFactory`` so multi-connector
+    metrics collection can resolve it by name.
+    """
+    if (module_path is None) != (class_name is None):
+        raise ValueError("module_path and class_name must be provided together")
+    _EXTRA_SUPPORTED_TPU_KV_CONNECTORS.add(name)
+    if module_path is not None and class_name is not None:
+        _EXTRA_TPU_KV_CONNECTOR_SPECS[name] = (module_path, class_name)
+
+
+def extra_supported_tpu_kv_connectors() -> frozenset[str]:
+    """Return model-owned KV connector names registered for TPU."""
+    _ensure_registered()
+    return frozenset(_EXTRA_SUPPORTED_TPU_KV_CONNECTORS)
+
+
+def extra_tpu_kv_connector_specs() -> dict[str, tuple[str, str]]:
+    """Return lazy ``(module_path, class_name)`` specs for model-owned connectors."""
+    _ensure_registered()
+    return dict(_EXTRA_TPU_KV_CONNECTOR_SPECS)
 
 
 def kv_connector_names(
