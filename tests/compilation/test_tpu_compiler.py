@@ -229,6 +229,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+            "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
