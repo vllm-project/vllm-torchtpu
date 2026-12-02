@@ -15,21 +15,23 @@
 
 from __future__ import annotations
 
+import html
 from typing import TYPE_CHECKING
 
 from . import chips
 from .constants import (
-    DECODE_MED_REF_INDEX,
     GAIN_BASIS_CALIBRATED_E2E,
     MAX_TABLE_BLOCKERS,
     MIN_PROVENANCE_BAND_LEN,
     MOE_MODE_SHORT_HINTS,
     SCOPE_HINTS,
+    STEP_FLOOR_E2E_LABELS,
+    STEP_FLOOR_UNIT_LABELS,
 )
 from .specs import as_scalar_number
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from .specs import (
         AdvisorReport,
@@ -40,9 +42,19 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "derated_gain_pct",
+    "escape_html",
+    "find_reference_regime",
     "format_advisor_summary",
     "format_layer_group_search",
     "format_regime_table",
+    "format_ring_slots",
+    "format_step_floor_suffix",
+    "gain_basis_label",
+    "recommended_scope_dict",
+    "report_derated_gain_pct",
+    "step_floor_e2e_label",
+    "step_floor_unit_label",
     "vector_register_load_cap_line",
 ]
 
@@ -65,11 +77,114 @@ def _mapping_float(
     return default if num is None else num
 
 
+def escape_html(value: object) -> str:
+    """Escape an arbitrary value for HTML and SVG attributes or text."""
+    return "" if value is None else html.escape(str(value), quote=True)
+
+
+def step_floor_unit_label(step_floor_kind: str) -> str:
+    """Return unit label (`1-stage` or `1-microbatch`) for E2E-scaled rows."""
+    return STEP_FLOOR_UNIT_LABELS.get(step_floor_kind, "")
+
+
+def format_step_floor_suffix(step_floor_kind: str) -> str:
+    """Return parenthesized ` (1-stage)` / ` (1-microbatch)` suffix, or empty string."""
+    unit_label = step_floor_unit_label(step_floor_kind)
+    return f" ({unit_label})" if unit_label else ""
+
+
+def step_floor_e2e_label(step_floor_kind: str) -> str:
+    """Return `E2E pipeline` or `E2E microbatch` label for scaled rows."""
+    return STEP_FLOOR_E2E_LABELS.get(step_floor_kind, "E2E microbatch")
+
+
+def find_reference_regime(
+    regimes: Sequence[RegimeEntry],
+    *,
+    preferred_prefixes: Sequence[str] = ("Decode Med",),
+) -> RegimeEntry | None:
+    """Return first regime matching `preferred_prefixes`, a decode row, or row 0."""
+    if not regimes:
+        return None
+    for prefix in preferred_prefixes:
+        for entry in regimes:
+            if entry.label.startswith(prefix):
+                return entry
+    for entry in regimes:
+        if entry.phase == "decode":
+            return entry
+    return regimes[0]
+
+
+def format_ring_slots(dense_slots: int, expert_slots: int) -> str:
+    """Format `(dense_slots,expert_slots)` pair, or `"-"` when unbuffered."""
+    return f"({dense_slots},{expert_slots})" if dense_slots > 0 else "-"
+
+
+def gain_basis_label(gain_basis: str) -> str:
+    """Return human-readable label for a gain-basis enum string."""
+    return (
+        "calibrated whole-server E2E"
+        if gain_basis == GAIN_BASIS_CALIBRATED_E2E
+        else "fused-scope device estimate"
+    )
+
+
+def recommended_scope_dict(regime_entry: RegimeEntry) -> Mapping[str, object]:
+    """Return serialized scope dict matching `regime_entry.recommended_scope`."""
+    return _scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
+
+
+def _gain_pct_from_us(per_op_us: float, recommended_us: float) -> float:
+    """Return percentage reduction from `per_op_us` to `recommended_us`."""
+    return 100.0 * (per_op_us - recommended_us) / per_op_us if per_op_us > 0.0 else 0.0
+
+
+def derated_gain_pct(regime_entry: RegimeEntry) -> float:
+    """Return the recommended scope's derated step gain against `per_op`, in percent."""
+    recommended_us = _mapping_float(
+        recommended_scope_dict(regime_entry),
+        "step_achievable_us",
+        regime_entry.step_achievable_us,
+    )
+    per_op_us = _mapping_float(
+        _scope_dict_by_name(regime_entry, "per_op"),
+        "step_achievable_us",
+        recommended_us,
+    )
+    return _gain_pct_from_us(per_op_us, recommended_us)
+
+
+def report_derated_gain_pct(advisor_report: AdvisorReport) -> float:
+    """Return recommended scope's derated gain vs `per_op` in percent."""
+    rec_scope = next(
+        (
+            scope_est
+            for scope_est in advisor_report.scopes
+            if scope_est.scope == advisor_report.recommended_scope
+        ),
+        None,
+    )
+    per_op_scope = next(
+        (
+            scope_est
+            for scope_est in advisor_report.scopes
+            if scope_est.scope == "per_op"
+        ),
+        rec_scope,
+    )
+    if rec_scope is None or per_op_scope is None:
+        return 0.0
+    return _gain_pct_from_us(
+        per_op_scope.step_achievable_us, rec_scope.step_achievable_us
+    )
+
+
 def _format_ring_pair(scope_dict: Mapping[str, object]) -> str:
     """Format `(dense_slots, expert_slots)` ring depths when present."""
     dense = int(_mapping_float(scope_dict, "selected_dense_slots"))
     expert = int(_mapping_float(scope_dict, "selected_expert_slots"))
-    return f"({dense},{expert})" if dense > 0 else "-"
+    return format_ring_slots(dense, expert)
 
 
 def _metric_float(
@@ -143,11 +258,7 @@ def _format_gain_summary_lines(report: AdvisorReport) -> list[str]:
             if calibrated
             else ""
         )
-        basis = (
-            "calibrated whole-server E2E"
-            if calibrated
-            else "fused-scope device estimate"
-        )
+        basis = gain_basis_label(report.gain_basis)
         e2e_tag = "E2E " if report.step_floor_kind != "single" else ""
         lines.append(
             f"{prefix}{e2e_tag}Fusion gain (estimate): "
@@ -405,11 +516,7 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
         "step_achievable_us",
         achievable_low_us,
     )
-    recommended_gain_pct = (
-        100.0 * (per_op_achievable_us - achievable_low_us) / per_op_achievable_us
-        if per_op_achievable_us > 0.0
-        else 0.0
-    )
+    recommended_gain_pct = derated_gain_pct(regime_entry)
     physics_gain_us = _metric_float(regime_entry.metrics, "compiler_proof_gain_us")
     dispatch_gain_us = _metric_float(regime_entry.metrics, "dispatch_bubble_gain_us")
     physics_gain_pct = _metric_float(regime_entry.metrics, "compiler_proof_gain_pct")
@@ -681,20 +788,8 @@ def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) 
             ]
         )
         if unresolved:
-            fallback = (
-                sweep.regimes[DECODE_MED_REF_INDEX]
-                if len(sweep.regimes) > DECODE_MED_REF_INDEX
-                else sweep.regimes[0]
-            )
-            decode_ref = next(
-                (
-                    entry
-                    for entry in sweep.regimes
-                    if entry.label.startswith("Decode Med")
-                ),
-                fallback,
-            )
-            if decode_ref.unresolved_assumptions:
+            decode_ref = find_reference_regime(sweep.regimes)
+            if decode_ref is not None and decode_ref.unresolved_assumptions:
                 lines.extend(
                     [
                         "",

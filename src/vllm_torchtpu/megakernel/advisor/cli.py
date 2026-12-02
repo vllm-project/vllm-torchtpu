@@ -67,6 +67,11 @@ from .regimes import (
     advise_regimes,
     recommend_parallelism,
 )
+from .report import (
+    build_bucket_schedule,
+    write_advisor_html,
+    write_bucket_schedule,
+)
 from .specs import (
     VALID_SOURCE_SCOPES,
     DispatchRegime,
@@ -285,16 +290,39 @@ def derive_decoding_sequences(
     return exact_seqs, max(1, round(exact_seqs))
 
 
-def _validate_json_dest(dest: str) -> str:
-    """Validate `--json` destination is non-empty and not an existing directory."""
-    cleaned = dest.strip()
+def _validate_output_file_arg(
+    raw_path: str,
+    flag_name: str,
+    *,
+    allow_stdout: bool = False,
+    empty_msg: str | None = None,
+) -> str:
+    """Validate that a file output flag is non-empty and not an existing dir."""
+    cleaned = raw_path.strip()
     if not cleaned:
-        msg = "--json path must not be empty"
+        msg = empty_msg or (
+            f"{flag_name} requires a non-empty file path or '-' (stdout)."
+            if allow_stdout
+            else f"{flag_name} requires a non-empty file path, not '-' (stdout)."
+        )
+        raise errors.MegakernelConfigError(msg)
+    if not allow_stdout and cleaned == "-":
+        msg = f"{flag_name} requires a non-empty file path, not '-' (stdout)."
         raise errors.MegakernelConfigError(msg)
     if cleaned != "-" and Path(cleaned).is_dir():
-        msg = f"--json path is a directory: {dest!r}"
+        msg = f"{flag_name} path is a directory: {raw_path!r}"
         raise errors.MegakernelConfigError(msg)
     return cleaned
+
+
+def _validate_json_dest(dest: str) -> str:
+    """Validate `--json` destination is non-empty and not an existing directory."""
+    return _validate_output_file_arg(
+        dest,
+        "--json",
+        allow_stdout=True,
+        empty_msg="--json path must not be empty",
+    )
 
 
 def _emit_json(payload: dict[str, object], dest: str) -> None:
@@ -479,6 +507,12 @@ def _add_output_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--search-layer-groups", action="store_true", help="Layer-group search."
     )
+    parser.add_argument(
+        "--html",
+        type=str,
+        default=None,
+        help="Write self-contained HTML audit report to disk.",
+    )
     parser.add_argument("--json", nargs="?", const="-", help="JSON stdout or file.")
     parser.add_argument("--explain", action="store_true", help="Metric provenance.")
     parser.add_argument("--unresolved", action="store_true", help="Assumed inputs.")
@@ -487,6 +521,15 @@ def _add_output_args(parser: argparse.ArgumentParser) -> None:
         action="store_false",
         dest="deployment_preset",
         help="Ignore presets.",
+    )
+    parser.add_argument(
+        "--bucket-schedule",
+        type=str,
+        default=None,
+        help=(
+            "Write advisory advisor.bucket_schedule.v1 JSON schedule to this path "
+            "(or '-' for stdout)."
+        ),
     )
 
 
@@ -564,7 +607,7 @@ def _validate_non_empty_cli_values(args: argparse.Namespace) -> None:
 
 def _is_sweep_mode(args: argparse.Namespace) -> bool:
     """Return whether parsed CLI arguments select a regime sweep run."""
-    return bool(args.regime_sweep)
+    return bool(args.regime_sweep or args.bucket_schedule is not None)
 
 
 FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
@@ -626,6 +669,8 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--dispatch-regime",
         "--objective",
         "--measurements",
+        "--html",
+        "--bucket-schedule",
     }
 )
 CLI_KNOWN_FLAGS: frozenset[str] = (
@@ -684,6 +729,8 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
     "calibrate": (
         "--regime-sweep",
         "--search-layer-groups",
+        "--html",
+        "--bucket-schedule",
         "--explain",
         "--unresolved",
         "--isl",
@@ -824,7 +871,10 @@ def _validate_cli_combinations(
     parsed_flags = vars(args)
     is_sweep = _is_sweep_mode(args)
     if not args.deployment_preset and not is_sweep:
-        msg = "--no-deployment-preset requires a sweep mode (--regime-sweep)"
+        msg = (
+            "--no-deployment-preset requires a sweep mode "
+            "(--regime-sweep or --bucket-schedule)"
+        )
         raise errors.MegakernelConfigError(msg)
     if args.list_models:
         return
@@ -832,7 +882,8 @@ def _validate_cli_combinations(
         if bad := _disallowed_flags_for_mode(
             "regime_sweep", parsed_flags, explicit_flags
         ):
-            msg = f"--regime-sweep cannot be combined with {', '.join(bad)}"
+            mode_flag = "--regime-sweep" if args.regime_sweep else "--bucket-schedule"
+            msg = f"{mode_flag} cannot be combined with {', '.join(bad)}"
             raise errors.MegakernelConfigError(msg)
         return
     if args.search_layer_groups and (
@@ -848,6 +899,11 @@ def _validate_cli_combinations(
     ):
         msg = f"{', '.join(bad)} is not valid with --phase {phase}"
         raise errors.MegakernelConfigError(msg)
+    if (
+        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
+    ) and args.layer_groups is not None:
+        msg = "--segment-layers cannot be combined with --layer-groups"
+        raise errors.MegakernelConfigError(msg)
     eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
     if args.context is not None and 0 < args.context < eff_isl:
         msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
@@ -858,6 +914,63 @@ def _validate_cli_combinations(
         and args.microbatches is not None
     ):
         msg = "--microbatches cannot be combined with positive --chunk-size"
+        raise errors.MegakernelConfigError(msg)
+
+
+def _validate_unique_output_paths(args: argparse.Namespace) -> None:
+    """Reject output destination collisions across file-writing CLI flags."""
+    seen_paths: dict[Path, str] = {}
+    for flag_name, raw_dest in (
+        ("--html", args.html),
+        ("--bucket-schedule", args.bucket_schedule),
+        ("--json", args.json),
+    ):
+        if raw_dest is None or raw_dest == "-":
+            continue
+        resolved = Path(raw_dest).resolve()
+        if (prior_flag := seen_paths.get(resolved)) is not None:
+            msg = (
+                f"Cannot write both {prior_flag} and {flag_name} "
+                f"to the same path: {raw_dest!r}."
+            )
+            raise errors.MegakernelConfigError(msg)
+        seen_paths[resolved] = flag_name
+
+
+def _validate_output_exclusivity(args: argparse.Namespace) -> None:
+    """Enforce valid CLI output paths and flag combinations before evaluation."""
+    if args.html is not None:
+        args.html = _validate_output_file_arg(args.html, "--html")
+    if args.bucket_schedule is not None:
+        args.bucket_schedule = _validate_output_file_arg(
+            args.bucket_schedule, "--bucket-schedule", allow_stdout=True
+        )
+    if _is_sweep_mode(args) and args.unresolved and not args.regime_sweep:
+        msg = (
+            "--unresolved requires --regime-sweep or single-run output "
+            "and cannot be combined with --bucket-schedule alone."
+        )
+        raise errors.MegakernelConfigError(msg)
+    if args.unresolved and args.json is not None:
+        msg = "--unresolved cannot be combined with --json."
+        raise errors.MegakernelConfigError(msg)
+    if args.explain and args.json is not None:
+        msg = "--explain cannot be combined with --json."
+        raise errors.MegakernelConfigError(msg)
+    if args.search_layer_groups and args.html is not None:
+        msg = "--search-layer-groups cannot be combined with --html."
+        raise errors.MegakernelConfigError(msg)
+    _validate_unique_output_paths(args)
+    if args.bucket_schedule != "-":
+        return
+    if args.json == "-":
+        msg = "Cannot output both --bucket-schedule and --json to stdout ('-')."
+        raise errors.MegakernelConfigError(msg)
+    if args.regime_sweep and args.json is None:
+        msg = (
+            "Cannot output --bucket-schedule to stdout ('-') when --regime-sweep "
+            "text table is requested."
+        )
         raise errors.MegakernelConfigError(msg)
 
 
@@ -997,7 +1110,7 @@ def _run_sweep_command(
     chip_spec: ChipSpec,
     measurements_path: str | None,
 ) -> int:
-    """Execute `--regime-sweep` and emit plain-text or JSON outputs."""
+    """Execute a regime sweep and emit text, JSON, HTML, or schedule outputs."""
     base_workload = replace(
         _build_base_workload(args),
         tp=args.tp or 1,
@@ -1023,11 +1136,21 @@ def _run_sweep_command(
     invalid = any(
         entry.verdict.startswith("invalid_config(") for entry in sweep.regimes
     )
+    exit_code = INVALID_CONFIG_EXIT_CODE if invalid else 0
+    if args.html is not None:
+        write_advisor_html(sweep, args.html)
+    if args.bucket_schedule is not None:
+        if args.bucket_schedule == "-":
+            _emit_json(build_bucket_schedule(sweep).to_dict(), "-")
+        else:
+            write_bucket_schedule(sweep, args.bucket_schedule)
+    if args.json is None and not args.regime_sweep:
+        return exit_code
     return _finish_output(
         args,
         sweep.to_dict(),
         lambda: format_regime_table(sweep, unresolved=args.unresolved),
-        INVALID_CONFIG_EXIT_CODE if invalid else 0,
+        exit_code,
     )
 
 
@@ -1138,6 +1261,8 @@ def _run_single_command(
         layout_source = _format_single_layout_source(
             args, profile, workload, report.layout
         )
+        if args.html is not None:
+            write_advisor_html(report, args.html)
         exit_code = _finish_output(
             args,
             report.to_dict(),
@@ -1162,6 +1287,7 @@ def _dispatch(
 ) -> int:
     """Dispatch parsed CLI arguments to listing, regime sweep, or estimate."""
     _validate_cli_combinations(args, explicit_flags)
+    _validate_output_exclusivity(args)
     if args.list_models:
         sys.stdout.write(format_model_listing() + "\n")
         return 0

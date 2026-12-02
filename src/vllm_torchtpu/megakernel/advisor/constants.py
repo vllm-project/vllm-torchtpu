@@ -362,6 +362,43 @@ MOE_MODE_SHORT_HINTS: Mapping[str, str] = {
     "call, so the kernel boundary falls at each MoE",
     "dense_mlp": "Dense feed-forward; no routed experts",
 }
+SVG_MIN_FONT_PX = 13
+# Width of one glyph as a fraction of font size, a conservative upper bound for
+# the system sans-serif stack on digits, Latin letters, and punctuation.
+SVG_GLYPH_EM = 0.62
+SVG_TICKS: tuple[int, ...] = (1, 8, 64, 512, 4096, 32768)
+# Okabe-Ito colorblind-safe palette; each scope also has its own marker shape.
+SCOPE_MARKS: Mapping[str, tuple[str, str]] = {
+    "whole_step": ("#009E73", "circle"),
+    "layer_group": ("#56B4E9", "diamond"),
+    "single_layer": ("#E69F00", "triangle"),
+    "per_op": ("#CC79A7", "square"),
+}
+PROVENANCE_TAGS: tuple[str, ...] = ("DERIVED", "ASSUMED", "MEASURED")
+MEGAKERNEL_LABELS: Mapping[str, str] = {
+    "whole_step": "WHOLE-STEP MEGAKERNEL",
+    "layer_group": "LAYER-GROUP MEGAKERNEL",
+}
+DECISION_TABLE_COLS = 12
+BYTES_PER_MIB: float = float(1 << 20)
+PHASE_SORT_ORDER: Mapping[str, int] = {
+    "decode": 0,
+    "verify": 1,
+    "mixed": 2,
+    "prefill": 3,
+}
+STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = {
+    "pipeline": "1-stage",
+    "microbatch": "1-microbatch",
+}
+STEP_FLOOR_E2E_LABELS: Mapping[str, str] = {
+    "pipeline": "E2E pipeline",
+    "microbatch": "E2E microbatch",
+}
+INFEASIBLE_DIMMED_COLOR = "#64748B"
+INVALID_STATUS_COLOR = "#EF4444"
+INVALID_STATUS_TEXT_COLOR = "#FCA5A5"
+OVERFLOW_STATUS_COLOR = "#F59E0B"
 SCOPE_HINTS: Mapping[str, str] = {
     "whole_step": "one call for the whole step; [T, H] stays in VMEM. Rows past "
     "max_rows_per_call run as separate calls that stream weights again; "
