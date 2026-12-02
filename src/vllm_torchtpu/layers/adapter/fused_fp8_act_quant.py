@@ -727,6 +727,26 @@ def _fp8_dot_prequant_jax(
 
 
 _op_lock = Lock()
+
+
+def _concat_rows_inplace_jax(a: jax.Array, b: jax.Array) -> jax.Array:
+    """Join two equal-width 2-D tensors via lax.empty + dynamic_update_slice.
+
+    Avoids XLA TPU lowering concatenate to a materialized pad_maximum_fusion
+    copy by letting BufferAssignment alias both half-wave producer dots
+    directly into the contiguous row halves (bit-exact vs jnp.concatenate).
+    """
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1] or a.dtype != b.dtype:
+        raise ValueError(
+            f"Unsupported shapes/dtypes a={a.shape}/{a.dtype}, "
+            f"b={b.shape}/{b.dtype} for concat_rows_inplace."
+        )
+    m0, cols = a.shape
+    buf = jax.lax.empty((m0 + b.shape[0], cols), a.dtype)
+    buf = jax.lax.dynamic_update_slice(buf, a, (0, 0))
+    return jax.lax.dynamic_update_slice(buf, b, (m0, 0))
+
+
 _silu_mul_op: Callable[..., Any] | None = None
 _add_rmsnorm_op: Callable[..., Any] | None = None
 _add_rmsnorm_bf16_op: Callable[..., Any] | None = None
@@ -738,6 +758,7 @@ _sigmoid_gate_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_op: Callable[..., Any] | None = None
 _sigmoid_gate_5d_slice_op: Callable[..., Any] | None = None
 _fp8_dot_op: Callable[..., Any] | None = None
+_concat_rows_inplace_op: Callable[..., Any] | None = None
 
 
 def _get_silu_mul_op() -> Callable[..., Any]:
@@ -1120,6 +1141,27 @@ def _get_fp8_dot_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _fp8_dot_op = op
+        return op
+
+
+def _get_concat_rows_inplace_op() -> Callable[..., Any]:
+    global _concat_rows_inplace_op
+    if _concat_rows_inplace_op is not None:
+        return _concat_rows_inplace_op
+    with _op_lock:
+        if _concat_rows_inplace_op is not None:
+            return _concat_rows_inplace_op
+        op = pallas.jax_op("pallas::concat_rows_inplace", _concat_rows_inplace_jax)
+
+        def _fake(a: torch.Tensor, b: torch.Tensor):
+            return torch.empty(
+                (a.shape[0] + b.shape[0], a.shape[1]),
+                dtype=a.dtype,
+                device=a.device,
+            )
+
+        op.register_fake(_fake)
+        _concat_rows_inplace_op = op
         return op
 
 
@@ -2001,6 +2043,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
     silu_mul_op = _get_silu_mul_op()
     fp8_dot_op = _get_fp8_dot_op()
     barrier_pair_op = optimization_barrier_pair_op()
+    concat_rows_op = _get_concat_rows_inplace_op()
     n_layers = len(layer_specs)
     carry: list[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
@@ -2161,8 +2204,8 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                     m0, d1 = barrier_pair_op(m0, d1)
                     m1 = tensor_model_parallel_all_reduce(d1)
                     return _orig_fwd(
-                        torch.cat([m0, m1], dim=0),
-                        torch.cat([res_h0, res_h1], dim=0),
+                        concat_rows_op(m0, m1),
+                        concat_rows_op(res_h0, res_h1),
                         positions,
                         **kwargs,
                     )
@@ -2209,8 +2252,8 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         ba1, _ = _in_proj_ba_m(h_bf1)
                     _in_slot[0] = (
                         res_h0,
-                        torch.cat([p0, p1], dim=0),
-                        torch.cat([ba0, ba1], dim=0),
+                        concat_rows_op(p0, p1),
+                        concat_rows_op(ba0, ba1),
                     )
                 else:
                     res_h0, iq0, is0 = add_rmsnorm_op(
@@ -2223,7 +2266,7 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                         m1, res_h1, in_w, _in_eps, _in_is_gemma
                     )
                     p1 = fp8_dot_op(iq1, is1, w_in, ws_in)
-                    _in_slot[0] = (res_h0, torch.cat([p0, p1], dim=0))
+                    _in_slot[0] = (res_h0, concat_rows_op(p0, p1))
 
                 _out_slot[0] = True
                 try:
@@ -2237,18 +2280,14 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
                     _out_slot[0] = None
 
                 if not isinstance(out_pair, tuple):
-                    return _mlp_full_fallback(
-                        attn_out, torch.cat([res_h0, res_h1], dim=0)
-                    )
+                    return _mlp_full_fallback(attn_out, concat_rows_op(res_h0, res_h1))
                 m0, d1, res_h0, res_h1 = _mlp_two_wave(
                     out_pair[0], out_pair[1], res_h0, res_h1
                 )
                 if _is_last:
                     m0, d1 = barrier_pair_op(m0, d1)
                     m1 = tensor_model_parallel_all_reduce(d1)
-                    return torch.cat([m0, m1], dim=0), torch.cat(
-                        [res_h0, res_h1], dim=0
-                    )
+                    return concat_rows_op(m0, m1), concat_rows_op(res_h0, res_h1)
                 carry[0] = (m0, d1, res_h0, res_h1)
                 return res_h0, res_h1
 
