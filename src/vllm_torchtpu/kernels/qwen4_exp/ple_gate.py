@@ -17,6 +17,33 @@ _VECTOR_WIDTH = 128
 _REDUCTION_BLOCK = 4 * _VECTOR_WIDTH
 
 
+def stream_dot(key_f32, query_f32, key_scale, query_scale, key_weight, query_weight):
+    """One stream's BF16 [T, 1] normalized gate dot from FP32 [T, H] raw slices,
+    FP32 [T, 1] inverse RMS and BF16 [H] norm weights (a multiple of
+    ``_REDUCTION_BLOCK`` lanes)."""
+    tile, hidden = key_f32.shape
+    kw = 1.0 + key_weight.astype(jnp.float32)[None, :]
+    qw = 1.0 + query_weight.astype(jnp.float32)[None, :]
+    key_bf16 = (key_f32 * key_scale * kw).astype(jnp.bfloat16)
+    query_bf16 = (query_f32 * query_scale * qw).astype(jnp.bfloat16)
+    product_bf16 = (
+        key_bf16.astype(jnp.float32) * query_bf16.astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    product_f32 = product_bf16.astype(jnp.float32)
+
+    dot_f32 = jnp.zeros((tile, 1), jnp.float32)
+    for block in range(hidden // _REDUCTION_BLOCK):
+        start = block * _REDUCTION_BLOCK
+        values = product_f32[:, start : start + _REDUCTION_BLOCK]
+        lanes = values[:, :_VECTOR_WIDTH]
+        for vector in range(1, _REDUCTION_BLOCK // _VECTOR_WIDTH):
+            start = vector * _VECTOR_WIDTH
+            lanes = lanes + values[:, start : start + _VECTOR_WIDTH]
+        partial = jnp.sum(lanes, axis=-1, keepdims=True)
+        dot_f32 = dot_f32 + partial
+    return dot_f32.astype(jnp.bfloat16)
+
+
 def _gate_dot_kernel(
     key, query, key_inv, query_inv, key_weight, query_weight, out, *, streams, hidden
 ):
@@ -26,30 +53,14 @@ def _gate_dot_kernel(
     column = jnp.arange(streams)[None, :]
     for stream in range(streams):
         start = stream * hidden
-        key_f32 = key[:, pl.ds(start, hidden)].astype(jnp.float32)
-        query_f32 = query[:, pl.ds(start, hidden)].astype(jnp.float32)
-        key_scale = key_inv[:, pl.ds(stream, 1)].astype(jnp.float32)
-        query_scale = query_inv[:, pl.ds(stream, 1)].astype(jnp.float32)
-        kw = 1.0 + key_weight[pl.ds(start, hidden)].astype(jnp.float32)[None, :]
-        qw = 1.0 + query_weight[pl.ds(start, hidden)].astype(jnp.float32)[None, :]
-        key_bf16 = (key_f32 * key_scale * kw).astype(jnp.bfloat16)
-        query_bf16 = (query_f32 * query_scale * qw).astype(jnp.bfloat16)
-        product_bf16 = (
-            key_bf16.astype(jnp.float32) * query_bf16.astype(jnp.float32)
-        ).astype(jnp.bfloat16)
-        product_f32 = product_bf16.astype(jnp.float32)
-
-        dot_f32 = jnp.zeros((tile, 1), jnp.float32)
-        for block in range(hidden // _REDUCTION_BLOCK):
-            start = block * _REDUCTION_BLOCK
-            values = product_f32[:, start : start + _REDUCTION_BLOCK]
-            lanes = values[:, :_VECTOR_WIDTH]
-            for vector in range(1, _REDUCTION_BLOCK // _VECTOR_WIDTH):
-                start = vector * _VECTOR_WIDTH
-                lanes = lanes + values[:, start : start + _VECTOR_WIDTH]
-            partial = jnp.sum(lanes, axis=-1, keepdims=True)
-            dot_f32 = dot_f32 + partial
-        dot = dot_f32.astype(jnp.bfloat16)
+        dot = stream_dot(
+            key[:, pl.ds(start, hidden)].astype(jnp.float32),
+            query[:, pl.ds(start, hidden)].astype(jnp.float32),
+            key_inv[:, pl.ds(stream, 1)].astype(jnp.float32),
+            query_inv[:, pl.ds(stream, 1)].astype(jnp.float32),
+            key_weight[pl.ds(start, hidden)],
+            query_weight[pl.ds(start, hidden)],
+        )
         result = jnp.where(column == stream, dot, result)
     out[...] = result
 

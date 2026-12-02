@@ -5,8 +5,11 @@ Only requested regions cross HBM. Type reinterpretation and lane reshaping
 take place inside Pallas; the persistent pool never gets a typed XLA view.
 """
 
+import math
+
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -20,6 +23,7 @@ from vllm_torchtpu.kernels.qwen4_exp.ple import (
     token_windows,
     windowed_conv,
 )
+from vllm_torchtpu.kernels.qwen4_exp.ple_gate import stream_dot
 
 
 def read_region(pool, ids, *, elements, dtype, tok0=0):
@@ -295,6 +299,155 @@ def pooled_short_conv_speculative(
     return pool, output
 
 
+class _UniformGeometry:
+    """Static shapes of a uniform verify step's PLE short conv."""
+
+    def __init__(
+        self, token_count, channels, pool, kernel, ckpt_shape, *, dilation, state_len
+    ):
+        self.count, self.window = ckpt_shape
+        self.token_count, self.channels = token_count, channels
+        self.state_len = state_len
+        self.distances = [state_len - tap * dilation for tap in range(kernel - 1)]
+        self.ntok, view_rows = region_rows(pool, state_len * channels, jnp.bfloat16)
+        self.lanes = pool.shape[-1]
+        # One history step is a whole number of pool token rows.
+        self.step_tok, self.step_rows = self.ntok // state_len, channels // self.lanes
+        assert token_count % self.window == 0 and self.window <= state_len
+        assert self.step_tok * state_len == self.ntok
+        assert self.step_rows * state_len == view_rows
+        assert self.step_rows * self.lanes == channels and min(self.distances) > 0
+        self.rows = min(self.count, token_count // self.window)
+        self.payload = tuple(pool.shape[2:])
+        self.dtype = pool.dtype
+
+    def scratch(self):
+        """History rows, encoded token rows and DMA semaphores."""
+        return [
+            pltpu.VMEM((max(self.rows, 1), self.ntok) + self.payload, self.dtype),
+            pltpu.VMEM((self.token_count * self.step_tok,) + self.payload, self.dtype),
+            pltpu.SemaphoreType.DMA((max(self.rows, 1), 1 + 2 * self.window)),
+        ]
+
+
+def _uniform_conv_steps(
+    g,
+    scalars,
+    x_ref,
+    pool_in,
+    pool_out,
+    history,
+    encoded,
+    sems,
+    emit,
+    between=None,
+    after=None,
+):
+    """The body of ``pooled_short_conv_uniform``'s kernel: reads each row's history,
+    writes every checkpoint window and calls ``emit(t, taps, live, kept)`` for
+    each token in order, with its conv taps ([1, C] values, tap order), whether
+    the conv applies (``live``) and whether the PLE layer keeps its row. Tokens
+    past the live rows get ``taps=None`` and both flags False. ``between()`` runs
+    after the history reads start and before the token rows are encoded,
+    ``after()`` after the last ``emit``, while the checkpoint writes fly."""
+    starts_r, ids_r, initial_r, read_r, ckpt_r, windowed_r = scalars
+    ntok, step_tok, step_rows = g.ntok, g.step_tok, g.step_rows
+    reads = []
+    for q in range(g.rows):
+        block = jnp.maximum(read_r[q], 0)
+        reads.append(
+            pltpu.make_async_copy(
+                pool_in.at[block, pl.ds(0, ntok)], history.at[q], sems.at[q, 0]
+            )
+        )
+        reads[-1].start()
+    if between is not None:
+        between()
+    for t in range(g.token_count):
+        typed_ldst.store_typed(
+            encoded.at[pl.ds(t * step_tok, step_tok)],
+            x_ref[pl.ds(t, 1), :].reshape(step_rows, g.lanes),
+        )
+    for read in reads:
+        read.wait()
+    end = starts_r[g.count]
+    writes = []
+    for q in range(g.rows):
+
+        @pl.when(initial_r[q] == 0)
+        def _(q=q):
+            history[q] = jnp.zeros(history.shape[1:], history.dtype)
+
+        length = starts_r[q + 1] - starts_r[q]
+        active = (ids_r[q] > 0) & (length > 0)
+        slot = ids_r[q] >= 0
+        win = windowed_r[q] != 0
+        for j in range(g.window):
+            t = q * g.window + j
+            live = (t < end) & active
+            taps = []
+            for distance in g.distances:
+                if j >= distance:
+                    taps.append(x_ref[pl.ds(t - distance, 1), :])
+                else:
+                    step = j - distance + g.state_len
+                    taps.append(
+                        typed_ldst.load_typed(
+                            history.at[q, pl.ds(step * step_tok, step_tok)],
+                            view_dtype=jnp.bfloat16,
+                        ).reshape(1, g.channels)
+                    )
+            emit(t, taps, live, (t < end) & slot)
+            target = ckpt_r[q, jnp.where(win, j, 0)]
+            write = live & jnp.where(win, True, j == length - 1) & (target > 0)
+            # The window ending at token j: history steps j+1 .. state_len-1,
+            # then this chunk's tokens 0 .. j.
+            past = (g.state_len - j - 1) * step_tok
+            copies = [
+                pltpu.make_async_copy(
+                    encoded.at[pl.ds(q * g.window * step_tok, (j + 1) * step_tok)],
+                    pool_out.at[target, pl.ds(past, (j + 1) * step_tok)],
+                    sems.at[q, 1 + 2 * j],
+                )
+            ]
+            if past:
+                copies.append(
+                    pltpu.make_async_copy(
+                        history.at[q, pl.ds(ntok - past, past)],
+                        pool_out.at[target, pl.ds(0, past)],
+                        sems.at[q, 2 + 2 * j],
+                    )
+                )
+
+            @pl.when(write)
+            def _(copies=copies):
+                for copy in copies:
+                    copy.start()
+
+            writes.append((write, copies))
+    for t in range(g.rows * g.window, g.token_count):
+        emit(t, None, False, False)
+    if after is not None:
+        after()
+    for write, copies in writes:
+
+        @pl.when(write)
+        def _(copies=copies):
+            for copy in copies:
+                copy.wait()
+
+
+def _uniform_scalars(starts, ids, initial, read_ids, ckpt_ids, windowed):
+    return tuple(
+        a.astype(jnp.int32)
+        for a in (starts, ids, initial, read_ids, ckpt_ids, windowed)
+    )
+
+
+def _whole(shape):
+    return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
+
+
 def pooled_short_conv_uniform(
     x: jax.Array,
     weight: jax.Array,
@@ -325,121 +478,34 @@ def pooled_short_conv_uniform(
     checkpoint is the history region's raw rows after the token's position
     followed by the encoded rows of the chunk tokens up to it.
     """
-    token_count, channels = x.shape
-    count, window = ckpt_ids.shape
-    distances = [state_len - tap * dilation for tap in range(weight.shape[-1] - 1)]
-    ntok, view_rows = region_rows(pool, state_len * channels, jnp.bfloat16)
-    lanes = pool.shape[-1]
-    # One history step is a whole number of pool token rows.
-    step_tok, step_rows = ntok // state_len, channels // lanes
-    assert token_count % window == 0 and window <= state_len, (token_count, window)
-    assert step_tok * state_len == ntok and step_rows * state_len == view_rows
-    assert step_rows * lanes == channels and min(distances) > 0
-    rows = min(count, token_count // window)
-    payload = tuple(pool.shape[2:])
+    g = _UniformGeometry(
+        x.shape[0],
+        x.shape[1],
+        pool,
+        weight.shape[-1],
+        ckpt_ids.shape,
+        dilation=dilation,
+        state_len=state_len,
+    )
+    taps_count = len(g.distances)
 
-    def kernel(
-        starts_r,
-        ids_r,
-        initial_r,
-        read_r,
-        ckpt_r,
-        windowed_r,
-        x_ref,
-        pool_in,
-        taps_ref,
-        valid_ref,
-        kept_ref,
-        pool_out,
-        history,
-        encoded,
-        sems,
-    ):
-        reads = []
-        for q in range(rows):
-            block = jnp.maximum(read_r[q], 0)
-            reads.append(
-                pltpu.make_async_copy(
-                    pool_in.at[block, pl.ds(0, ntok)], history.at[q], sems.at[q, 0]
+    def kernel(*refs):
+        scalars, (x_ref, pool_in, taps_ref, valid_ref, kept_ref, pool_out) = (
+            refs[:6],
+            refs[6:12],
+        )
+
+        def emit(t, taps, live, kept):
+            valid_ref[t] = jnp.asarray(live).astype(jnp.int32)
+            kept_ref[t] = jnp.asarray(kept).astype(jnp.int32)
+            if taps is None:
+                taps_ref[:, pl.ds(t, 1), :] = jnp.zeros(
+                    (taps_count, 1, g.channels), x.dtype
                 )
-            )
-            reads[-1].start()
-        for t in range(token_count):
-            typed_ldst.store_typed(
-                encoded.at[pl.ds(t * step_tok, step_tok)],
-                x_ref[pl.ds(t, 1), :].reshape(step_rows, lanes),
-            )
-        for read in reads:
-            read.wait()
-        end = starts_r[count]
-        writes = []
-        for q in range(rows):
+            for tap, value in enumerate(taps or ()):
+                taps_ref[tap, pl.ds(t, 1), :] = value
 
-            @pl.when(initial_r[q] == 0)
-            def _(q=q):
-                history[q] = jnp.zeros(history.shape[1:], history.dtype)
-
-            length = starts_r[q + 1] - starts_r[q]
-            active = (ids_r[q] > 0) & (length > 0)
-            slot = ids_r[q] >= 0
-            win = windowed_r[q] != 0
-            for j in range(window):
-                t = q * window + j
-                live = (t < end) & active
-                valid_ref[t] = live.astype(jnp.int32)
-                kept_ref[t] = ((t < end) & slot).astype(jnp.int32)
-                for tap, distance in enumerate(distances):
-                    if j >= distance:
-                        value = x_ref[pl.ds(t - distance, 1), :]
-                    else:
-                        step = j - distance + state_len
-                        value = typed_ldst.load_typed(
-                            history.at[q, pl.ds(step * step_tok, step_tok)],
-                            view_dtype=jnp.bfloat16,
-                        ).reshape(1, channels)
-                    taps_ref[tap, pl.ds(t, 1), :] = value
-                target = ckpt_r[q, jnp.where(win, j, 0)]
-                write = live & jnp.where(win, True, j == length - 1) & (target > 0)
-                # The window ending at token j: history steps j+1 .. state_len-1,
-                # then this chunk's tokens 0 .. j.
-                past = (state_len - j - 1) * step_tok
-                copies = [
-                    pltpu.make_async_copy(
-                        encoded.at[pl.ds(q * window * step_tok, (j + 1) * step_tok)],
-                        pool_out.at[target, pl.ds(past, (j + 1) * step_tok)],
-                        sems.at[q, 1 + 2 * j],
-                    )
-                ]
-                if past:
-                    copies.append(
-                        pltpu.make_async_copy(
-                            history.at[q, pl.ds(ntok - past, past)],
-                            pool_out.at[target, pl.ds(0, past)],
-                            sems.at[q, 2 + 2 * j],
-                        )
-                    )
-
-                @pl.when(write)
-                def _(copies=copies):
-                    for copy in copies:
-                        copy.start()
-
-                writes.append((write, copies))
-        for t in range(rows * window, token_count):
-            valid_ref[t] = 0
-            kept_ref[t] = 0
-            taps_ref[:, pl.ds(t, 1), :] = jnp.zeros(
-                (len(distances), 1, channels), x.dtype
-            )
-        for write, copies in writes:
-
-            @pl.when(write)
-            def _(copies=copies):
-                for copy in copies:
-                    copy.wait()
-
-    def whole(shape):
-        return pl.BlockSpec(shape, lambda i, *_: (0,) * len(shape))
+        _uniform_conv_steps(g, scalars, x_ref, pool_in, pool_out, *refs[12:], emit)
 
     any_space = pl.BlockSpec(memory_space=pltpu.HBM)
     taps, valid, kept, pool = pl.pallas_call(
@@ -447,38 +513,211 @@ def pooled_short_conv_uniform(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             grid=(1,),
-            in_specs=[whole(x.shape), any_space],
+            in_specs=[_whole(x.shape), any_space],
             out_specs=[
-                whole((len(distances),) + x.shape),
+                _whole((taps_count,) + x.shape),
                 pl.BlockSpec(memory_space=pltpu.SMEM),
                 pl.BlockSpec(memory_space=pltpu.SMEM),
                 any_space,
             ],
-            scratch_shapes=[
-                pltpu.VMEM((max(rows, 1), ntok) + payload, pool.dtype),
-                pltpu.VMEM((token_count * step_tok,) + payload, pool.dtype),
-                pltpu.SemaphoreType.DMA((max(rows, 1), 1 + 2 * window)),
-            ],
+            scratch_shapes=g.scratch(),
         ),
         out_shape=(
-            jax.ShapeDtypeStruct((len(distances),) + x.shape, x.dtype),
-            jax.ShapeDtypeStruct((token_count,), jnp.int32),
-            jax.ShapeDtypeStruct((token_count,), jnp.int32),
+            jax.ShapeDtypeStruct((taps_count,) + x.shape, x.dtype),
+            jax.ShapeDtypeStruct((g.token_count,), jnp.int32),
+            jax.ShapeDtypeStruct((g.token_count,), jnp.int32),
             jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         ),
         input_output_aliases={7: 3},
         name="pooled_short_conv_uniform",
+    )(*_uniform_scalars(starts, ids, initial, read_ids, ckpt_ids, windowed), x, pool)
+    return pool, windowed_conv(taps, x, weight, valid != 0), kept
+
+
+# The PLE gate's constants as XLA folds them: ``dot / sqrt(hidden)`` becomes a
+# product with the BF16 reciprocal and ``clamp_min(1e-6)`` a BF16 maximum.
+def _gate_constants(hidden):
+    root = np.asarray(math.sqrt(hidden), jnp.bfloat16).astype(np.float32)
+    return float(np.asarray(1 / root, jnp.bfloat16)), float(
+        np.asarray(1e-6, jnp.bfloat16)
+    )
+
+
+def _sigmoid_f32(x):
+    return 1.0 / (jnp.exp(-x) + 1.0)
+
+
+def pooled_ple_uniform(
+    hidden: jax.Array,
+    key: jax.Array,
+    key_inv: jax.Array,
+    value: jax.Array,
+    key_weight: jax.Array,
+    query_weight: jax.Array,
+    norm_weight: jax.Array,
+    conv_weight: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    ids: jax.Array,
+    initial: jax.Array,
+    read_ids: jax.Array,
+    ckpt_ids: jax.Array,
+    windowed: jax.Array,
+    *,
+    eps: float,
+    dilation: int,
+    state_len: int,
+) -> tuple[jax.Array, jax.Array]:
+    """The PLE layer of a uniform verify step after its projections, in one call:
+    ``(pool, hidden + PLE output)`` as ``Qwen4ExpPooledPLE.forward_with_history``
+    (fused gate dot, ``pooled_short_conv_uniform``) and ``apply_ple`` give them.
+
+    ``hidden`` BF16 [T, S*H] (the gate's query and the residual), ``key`` BF16
+    [T, S*H] and ``key_inv`` FP32 [T, S] (its per-stream inverse RMS), ``value``
+    BF16 [T, H], the three grouped norms' BF16 [S*H] weights (key, query, conv)
+    and the conv's BF16 [S*H, kernel] weight; the rest as
+    ``pooled_short_conv_uniform`` takes them.
+
+    Same bits as those ops as XLA compiles them: every rounding is where XLA's
+    fusions round (it keeps FP32 within a fusion: the gate's scale, root, sign
+    and sigmoid; the conv norm's sum of products; the residual's two adds), the
+    RMS sums are the lane reductions XLA's reduce performs, and the gate dot is
+    ``ple_gate.stream_dot``. The history reads are issued first, so the gate
+    math runs under their latency.
+    """
+    token_count, channels = hidden.shape
+    streams = key_inv.shape[1]
+    width = channels // streams
+    g = _UniformGeometry(
+        token_count,
+        channels,
+        pool,
+        conv_weight.shape[-1],
+        ckpt_ids.shape,
+        dilation=dilation,
+        state_len=state_len,
+    )
+    scale, floor = _gate_constants(width)
+    inverse_width = 1.0 / width  # the FP32 constant XLA's mean multiplies by
+
+    def inverse_rms(squares):
+        return jax.lax.rsqrt(
+            jnp.sum(squares, axis=-1, keepdims=True) * inverse_width + eps
+        )
+
+    def kernel(*refs):
+        scalars = refs[:6]
+        (h_ref, k_ref, kinv_ref, v_ref, kw_ref, qw_ref, nw_ref, cw_ref, pool_in) = refs[
+            6:15
+        ]
+        out_ref, pool_out = refs[15:17]
+        x_ref, gated_ref, taps_v, flags_r = refs[17:21]
+
+        def gate():
+            v = v_ref[...]
+            v_f32 = v.astype(jnp.float32)
+            for stream in range(streams):
+                cols = pl.ds(stream * width, width)
+                query = h_ref[:, cols].astype(jnp.float32)
+                dot = stream_dot(
+                    k_ref[:, cols].astype(jnp.float32),
+                    query,
+                    kinv_ref[:, pl.ds(stream, 1)],
+                    inverse_rms(query * query),
+                    kw_ref[cols],
+                    qw_ref[cols],
+                )
+                d = dot.astype(jnp.float32) * scale
+                root = jnp.sqrt(jnp.maximum(jnp.abs(d), floor))
+                sig = _sigmoid_f32(root * jnp.sign(d)).astype(jnp.bfloat16)
+                gated = sig * v
+                product = sig.astype(jnp.float32) * v_f32
+                normed = (
+                    gated.astype(jnp.float32) * inverse_rms(product * product)
+                ) * (nw_ref[cols].astype(jnp.float32) + 1.0)
+                gated_ref[:, cols] = gated
+                x_ref[:, cols] = normed.astype(jnp.bfloat16)
+
+        def emit(t, taps, live, kept):
+            flags_r[0, t] = jnp.asarray(live).astype(jnp.int32)
+            flags_r[1, t] = jnp.asarray(kept).astype(jnp.int32)
+            if taps is None:
+                taps_v[:, pl.ds(t, 1), :] = jnp.zeros(
+                    (len(g.distances), 1, channels), jnp.bfloat16
+                )
+            for tap, value in enumerate(taps or ()):
+                taps_v[tap, pl.ds(t, 1), :] = value
+
+        def conv_and_residual():
+            # Every token's row at once (windowed_conv, then the residual add).
+            token = jax.lax.broadcasted_iota(jnp.int32, (token_count, 1), 0)
+            live = jnp.zeros((token_count, 1), jnp.bool_)
+            kept = jnp.zeros((token_count, 1), jnp.bool_)
+            for t in range(token_count):
+                live = live | ((token == t) & (flags_r[0, t] != 0))
+                kept = kept | ((token == t) & (flags_r[1, t] != 0))
+            values = [taps_v[tap] for tap in range(len(g.distances))] + [x_ref[...]]
+            accum = None
+            for tap, value in enumerate(values):
+                term = value.astype(jnp.float32) * cw_ref[pl.ds(tap, 1), :]
+                accum = term if accum is None else accum + term
+            pre = accum.astype(jnp.bfloat16).astype(jnp.float32)
+            conv = (pre * _sigmoid_f32(pre)).astype(jnp.bfloat16)
+            conv = jnp.where(live, conv, jnp.zeros_like(conv)).astype(jnp.float32)
+            added = gated_ref[...].astype(jnp.float32) + conv
+            residual = h_ref[...].astype(jnp.float32)
+            out_ref[...] = (residual + jnp.where(kept, added, 0.0)).astype(jnp.bfloat16)
+
+        _uniform_conv_steps(
+            g,
+            scalars,
+            x_ref,
+            pool_in,
+            pool_out,
+            *refs[21:],
+            emit,
+            between=gate,
+            after=conv_and_residual,
+        )
+
+    any_space = pl.BlockSpec(memory_space=pltpu.HBM)
+    operands = (
+        hidden,
+        key,
+        key_inv.astype(jnp.float32),
+        value,
+        key_weight,
+        query_weight,
+        norm_weight,
+        conv_weight.T.astype(jnp.float32),
+    )
+    out, pool = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=6,
+            grid=(1,),
+            in_specs=[_whole(o.shape) for o in operands] + [any_space],
+            out_specs=[_whole(hidden.shape), any_space],
+            scratch_shapes=[
+                pltpu.VMEM(hidden.shape, jnp.bfloat16),
+                pltpu.VMEM(hidden.shape, jnp.bfloat16),
+                pltpu.VMEM((len(g.distances),) + hidden.shape, jnp.bfloat16),
+                pltpu.SMEM((2, token_count), jnp.int32),
+            ]
+            + g.scratch(),
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
+            jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        ),
+        input_output_aliases={6 + len(operands): 1},
+        name="pooled_ple_uniform",
     )(
-        starts.astype(jnp.int32),
-        ids.astype(jnp.int32),
-        initial.astype(jnp.int32),
-        read_ids.astype(jnp.int32),
-        ckpt_ids.astype(jnp.int32),
-        windowed.astype(jnp.int32),
-        x,
+        *_uniform_scalars(starts, ids, initial, read_ids, ckpt_ids, windowed),
+        *operands,
         pool,
     )
-    return pool, windowed_conv(taps, x, weight, valid != 0), kept
+    return pool, out
 
 
 def request_checkpoints(x, history, final, starts, initial, active, ckpt_ids, windowed):

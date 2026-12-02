@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pooled state contracts: exact continuation and preservation of other owners."""
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -575,3 +577,88 @@ def test_pooled_ple_uniform_matches_speculative(channels, rows, live, buckets, i
     # The step wrote something (else the pool comparison proves little).
     if live:
         assert (pool_ref != np.asarray(args[2]).view(np.uint8)).any()
+
+
+def _served_ple_layer(hidden, key, key_inv, value, kw, qw, nw, cw, *conv_args):
+    """The PLE layer after its projections as the served program computes it:
+    the fused gate dot kernel, XLA's gate, conv norm and residual (rounding where
+    its fusions round: the barriers) and the uniform short conv op."""
+    from vllm_torchtpu.kernels.qwen4_exp.ple_gate import normalized_gate_dot
+    from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_short_conv_uniform
+
+    tokens, channels = hidden.shape
+    streams = key_inv.shape[1]
+    width = channels // streams
+    barrier = jax.lax.optimization_barrier
+
+    def inv_rms(x):
+        x = x.astype(jnp.float32).reshape(tokens, streams, -1)
+        return jax.lax.rsqrt(jnp.sum(x * x, axis=-1) * (1.0 / width) + 1e-6)
+
+    dot = normalized_gate_dot(
+        key, hidden, key_inv, inv_rms(hidden), kw, qw, streams=streams
+    )
+    # XLA folds torch's division by sqrt(width) into a product with the
+    # reciprocal and lowers the sigmoid to 1 / (exp(-x) + 1).
+    scale = np.asarray(
+        1 / np.float32(np.asarray(width**0.5, jnp.bfloat16)), jnp.bfloat16
+    )
+    gate = dot * scale
+    root = jnp.sqrt(jnp.maximum(jnp.abs(gate), jnp.bfloat16(1e-6))) * jnp.sign(gate)
+    sig = barrier(
+        (1.0 / (jnp.exp(-root.astype(jnp.float32)) + 1.0)).astype(jnp.bfloat16)
+    )
+    gated = barrier((sig[:, :, None] * value[:, None, :]).reshape(tokens, channels))
+    normed = barrier(
+        (
+            gated.astype(jnp.float32).reshape(tokens, streams, -1)
+            * inv_rms(sig[:, :, None] * value[:, None, :])[..., None]
+            * (nw.astype(jnp.float32) + 1.0).reshape(streams, -1)
+        )
+        .astype(jnp.bfloat16)
+        .reshape(tokens, channels)
+    )
+    pool, conv, kept = pooled_short_conv_uniform(
+        normed, cw, *conv_args, dilation=3, state_len=9
+    )
+    return pool, hidden + jnp.where((kept != 0)[:, None], gated + conv, 0)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "rows,live,buckets,idle", [(16, 1, 1, ()), (16, 2, 2, (0,)), (16, 3, 4, (1, 2))]
+)
+def test_pooled_ple_uniform_layer_matches_served_ops(rows, live, buckets, idle):
+    """``pooled_ple_uniform`` gives the served ops' output rows and pool bytes."""
+    from vllm_torchtpu.kernels.qwen4_exp.pool import pooled_ple_uniform
+
+    channels, streams = 10240, 4
+    rng = np.random.default_rng(rows * 100 + live * 10 + buckets)
+    x, weight, pool, *meta = _uniform_verify_step(
+        rng, rows, live, buckets, channels, idle
+    )
+    tokens = x.shape[0]
+
+    def rows_of(shape, spread=3.0):
+        scale = np.exp(rng.uniform(-spread, spread, (shape[0], 1)))
+        return rng.normal(size=shape) * scale
+
+    hidden = jnp.asarray(rows_of((tokens, channels)), jnp.bfloat16)
+    key = jnp.asarray(rows_of((tokens, channels)), jnp.bfloat16)
+    k = np.asarray(key, np.float32).reshape(tokens, streams, -1)
+    key_inv = jnp.asarray(1 / np.sqrt((k * k).mean(-1) + 1e-6), jnp.float32)
+    value = jnp.asarray(rows_of((tokens, channels // streams)), jnp.bfloat16)
+    kw, qw, nw = (
+        jnp.asarray(rng.normal(size=channels) * 0.3, jnp.bfloat16) for _ in range(3)
+    )
+    args = (hidden, key, key_inv, value, kw, qw, nw, weight, pool, *meta)
+    pool_ref, out_ref = jax.jit(_served_ple_layer)(*args)
+    pool_new, out_new = jax.jit(
+        functools.partial(pooled_ple_uniform, eps=1e-6, dilation=3, state_len=9)
+    )(*args)
+    np.testing.assert_array_equal(
+        np.asarray(out_new).view(np.uint16), np.asarray(out_ref).view(np.uint16)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(pool_new).view(np.uint8), np.asarray(pool_ref).view(np.uint8)
+    )
