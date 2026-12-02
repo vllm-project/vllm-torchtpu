@@ -61,9 +61,17 @@ def select_topk_indices(
     from_scores: Callable,
     blocks: TileBlocks | None = None,
     narrow_prefill: bool = True,
+    consume: Callable | None = None,
 ):
-    """Select token IDs and optional block IDs. Requests ascend; padding trails."""
+    """Select token IDs and optional block IDs. Requests ascend; padding trails.
+
+    ``consume`` (see `pipeline_score_topk`) takes the selected token IDs:
+    tile by tile in a pipelined prefill chunk, at once otherwise. The result
+    is then the token IDs and the consumer's final state.
+    """
     tokens = q.shape[0]
+    if consume is not None and (blocks is not None or not tokens):
+        raise ValueError("A selection consumer takes a nonempty batch, no blocks")
     if not tokens:
         ids = jnp.empty((0, min(topk, score_width)), jnp.int32)
         return (ids, jnp.empty((0, blocks.count), jnp.int32)) if blocks else ids
@@ -276,24 +284,58 @@ def select_topk_indices(
         output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
         if blocks is not None:
             output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
+        bounded = use_pipeline and (
+            prefill_chunk_rows is not None or blocks is not None or serial_padding != 0
+        )
+        # Prefill chunks feed the consumer tile by tile; decode batches feed it
+        # whole (one gather and attention after selection is faster there).
+        if (
+            consume is not None
+            and bounded
+            and prefill_chunk_rows is not None
+            and tile_order is None
+        ):
+            short = jnp.minimum(batch_max.max(), width) <= topk
+            ids = jnp.arange(topk, dtype=jnp.int32)
+
+            def consume_tile(start, selected, state, following):
+                # finalize() per tile: short batches select every visible key.
+                row_lengths = jax.lax.dynamic_slice_in_dim(
+                    tile_lengths, start, selected.shape[0]
+                )
+                visible = jnp.where(ids < row_lengths[:, None], ids, -1)
+                selected = jnp.where(short, visible, selected)
+                rows, inner = state
+                rows = jax.lax.dynamic_update_slice_in_dim(rows, selected, start, 0)
+                inner, following = consume(start, selected, inner, following)
+                return (rows, inner), following
+
+            return pipeline_score_topk(
+                num_tiles,
+                tile_rows,
+                lambda start, group: score(start, tile_rows, group),
+                select_tile,
+                (output, None),
+                bounded=True,
+                consume=consume_tile,
+            )
         selected = pipeline_score_topk(
             num_tiles,
             tile_rows,
             lambda start, group: score(start, tile_rows, group),
             select_tile,
             output,
-            bounded=use_pipeline
-            and (
-                prefill_chunk_rows is not None
-                or blocks is not None
-                or serial_padding != 0
-            ),
+            bounded=bounded,
             serial=not use_pipeline,
             tile_order=tile_order,
         )
         if not use_pipeline:
-            return jax.tree.map(lambda x: x[:tokens], selected)
-        return finalize(selected, tile_lengths, width)
+            result = jax.tree.map(lambda x: x[:tokens], selected)
+        else:
+            result = finalize(selected, tile_lengths, width)
+        if consume is None:
+            return result
+        return result, consume(0, result, None, None)[0]
 
     if blocks or not narrow_prefill or not unordered:
         return select_width(score_width)

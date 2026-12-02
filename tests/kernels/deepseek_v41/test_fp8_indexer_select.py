@@ -18,6 +18,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 from vllm_torchtpu.models.vllm.deepseek_v41.v2.index_candidates import (
     select_indices_and_blocks,
 )
@@ -277,3 +278,32 @@ def test_prefill_live_width_selects_top_scores(longest):
         kth = np.sort(scores[row, : lengths[row]])[-TOPK]
         tolerance = 2e-2 * np.abs(scores[row, : lengths[row]]).max()
         assert scores[row, ids].min() >= kth - tolerance
+
+
+@pytest.mark.parametrize("num_tiles", [1, 2, 5])
+def test_pipeline_consumer_gets_each_tile_in_order(num_tiles):
+    """A consumer gets every tile's selection once, in order, as written."""
+    rows = 4
+    scores = jnp.arange(num_tiles * rows * 3, dtype=jnp.int32).reshape(-1, 3)
+
+    def score(start, group):
+        return jax.lax.dynamic_slice_in_dim(scores, start, rows)
+
+    def select(tile, tile_scores, group):
+        return tile_scores * 2 + tile
+
+    written = pipeline_score_topk(
+        num_tiles, rows, score, select, jnp.zeros_like(scores), bounded=True
+    )
+
+    def consume(start, selected, state, following):
+        return [*state, (start, selected)], following
+
+    seen = pipeline_score_topk(
+        num_tiles, rows, score, select, [], bounded=True, consume=consume
+    )
+    assert [start for start, _ in seen] == [t * rows for t in range(num_tiles)]
+    assert all(isinstance(start, int) for start, _ in seen)
+    np.testing.assert_array_equal(
+        np.concatenate([np.asarray(tile) for _, tile in seen]), written
+    )

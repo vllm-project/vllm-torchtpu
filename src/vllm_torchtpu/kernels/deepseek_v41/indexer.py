@@ -11,6 +11,9 @@ from jax import lax
 
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
+# The bounded pipeline unrolls up to this many tiles; more run in a loop.
+_MAX_UNROLLED_TILES = 16
+
 
 def pipeline_score_topk(
     num_tiles: int,
@@ -22,15 +25,33 @@ def pipeline_score_topk(
     bounded: bool,
     serial: bool = False,
     tile_order: jax.Array | None = None,
+    consume: Callable[[int, Any, Any, Any], tuple[Any, Any]] | None = None,
 ) -> Any:
     """Score and select each fixed tile, optionally limiting score lifetimes.
 
     Small decode batches can expose independent tiles to XLA. Bounded batches
     pair next-tile scoring with current selection and use a loop for long runs.
     An optional permutation changes execution order while preserving output rows.
+
+    ``consume(start, selected, state, following) -> (state, following)``, if
+    given, takes each tile's selection instead of writing it into ``output``,
+    which is then the consumer's initial state. ``start`` is the tile's first
+    row (a Python int) and ``following`` the input of the pipeline's next
+    step: the next tile's start, the last tile's scores, or None at the end.
+    Work the consumer gates ``following`` on is issued before that step, so a
+    tile's gather runs beside the next tile's scoring. It needs the bounded,
+    unrolled pipeline in natural tile order, and runs without scheduling
+    groups: a group admits no other work, such as the consumer's SparseCore
+    gather.
     """
     if num_tiles < 1:
         raise ValueError("The score/top-k pipeline requires at least one tile")
+    if consume is not None:
+        if not bounded or tile_order is not None or num_tiles > _MAX_UNROLLED_TILES:
+            raise ValueError(
+                "A tile consumer needs the bounded unrolled pipeline in tile order"
+            )
+        return _pipeline_consume(num_tiles, tile_rows, score, select, consume, output)
 
     def physical(tile):
         return tile if tile_order is None else tile_order[tile]
@@ -58,7 +79,7 @@ def pipeline_score_topk(
             scores = score(prepare(index), None)
             output = write(index, select_tile(index, scores, None), output)
         return output
-    if num_tiles > 16:
+    if num_tiles > _MAX_UNROLLED_TILES:
         return _pipeline_loop(num_tiles, prepare, score, select_tile, write, output)
 
     group_base = (
@@ -86,6 +107,39 @@ def pipeline_score_topk(
             output = write(jnp.int32(num_tiles - 2), previous, output)
         last = jnp.int32(num_tiles - 1)
         return write(last, select_tile(last, current, None), output)
+
+
+def _pipeline_consume(num_tiles, tile_rows, score, select, consume, state):
+    """The bounded pipeline with each selection handed to a consumer.
+
+    Scores and next starts are gated on the previous selection, as in the
+    bounded pipeline; the consumer's state is not, so its work on one tile
+    (attention one tile behind its gather) need not wait for the next
+    selection.
+    """
+    with jax.named_scope("DSV41ScoreTopKBoundedPipeline"):
+        current = score(jnp.int32(0), None)
+        previous = None
+        for tile in range(num_tiles - 1):
+            prepared = jnp.int32((tile + 1) * tile_rows)
+            if previous is not None:
+                previous, current, prepared = lax.optimization_barrier(
+                    (previous, current, prepared)
+                )
+                state, prepared = consume(
+                    (tile - 1) * tile_rows, previous, state, prepared
+                )
+            following = score(prepared, None)
+            previous = select(jnp.int32(tile), current, None)
+            current = following
+        if previous is not None:
+            previous, current = lax.optimization_barrier((previous, current))
+            state, current = consume(
+                (num_tiles - 2) * tile_rows, previous, state, current
+            )
+        last = num_tiles - 1
+        selected = select(jnp.int32(last), current, None)
+        return consume(last * tile_rows, selected, state, None)[0]
 
 
 def _pipeline_loop(num_tiles, prepare, score, select, write, output):

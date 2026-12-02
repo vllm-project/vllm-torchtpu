@@ -4,6 +4,8 @@
 
 import functools
 import inspect
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -188,10 +190,17 @@ def select_indices_and_blocks(
     sparse_logits: bool,
     unordered: bool,
     score_width: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Select this layer's tokens and optionally publish blocks for later layers."""
+    consume: Callable | None = None,
+) -> tuple[jax.Array, Any]:
+    """Select this layer's tokens and optionally publish blocks for later layers.
+
+    With ``consume`` (dense selection only, see `select_topk_indices`), the
+    second result is the consumer's final state instead of the candidates.
+    """
     if candidate_write and sparse_logits:
         raise ValueError("Candidate sources must not use sparse logits")
+    if consume is not None and (candidate_write or sparse_logits):
+        raise ValueError("A selection consumer takes the dense selection")
     count = candidates.shape[1]
     gather = (
         sparse_logits
@@ -231,8 +240,9 @@ def select_indices_and_blocks(
             from_scores=from_scores,
             blocks=blocks,
             narrow_prefill=not candidate_write and not filter_candidates,
+            consume=consume,
         )
-        return result if blocks else (result, candidates)
+        return result if blocks or consume else (result, candidates)
 
     if not gather:
         return dense()
