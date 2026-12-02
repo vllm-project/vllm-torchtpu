@@ -275,6 +275,17 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         # all layers' context K/V.
         self.register_buffer("context_kv_weight", None, persistent=False)
 
+    def forward(self, *args, **kwargs):
+        """The DSpark backbone forward with every all-reduce in it (the
+        embedding's and the layers' o_proj / down_proj) on the draft op
+        (`pallas_all_reduce.enter_draft_scope`): never the int8 payload modes
+        the target may take, so the draft keeps the precision it ships in."""
+        prev = pallas_all_reduce.enter_draft_scope()
+        try:
+            return super().forward(*args, **kwargs)
+        finally:
+            pallas_all_reduce.exit_draft_scope(prev)
+
     def prepare_draft_kv_write(self) -> None:
         """With TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE, build the all-layer sharded
         context K/V write (outside any compiled forward) when every layer

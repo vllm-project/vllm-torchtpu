@@ -84,9 +84,17 @@ class _Armed:
     max_bytes: int = 0
     # The op's `_make_op` arguments (`reduce_body`).
     op_args: tuple = ()
+    # The all-reduce the draft model's forward takes (`draft_scope`): `op`
+    # without the int8 payload modes (qar, qdq, RH i8 / i8rs -> bf16), so the
+    # draft keeps the precision it ships in. `op` itself when `op` has none.
+    draft_op: Any = None
 
 
 _ARMED: _Armed | None = None
+# Set while the draft model's forward runs (`enter_draft_scope`): its
+# all-reduces take `_Armed.draft_op`. Read at trace time, so each compiled
+# program bakes in one op.
+_DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
@@ -289,8 +297,10 @@ def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
 def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
-             rh_tab: np.ndarray | None = None):
-    """The op's per-device body over (x, rank) (`_make_op`'s arguments)."""
+             rh_tab: np.ndarray | None = None,
+             rh_mode: str | None = None):
+    """The op's per-device body over (x, rank) (`_make_op`'s arguments).
+    `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op)."""
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
@@ -299,7 +309,7 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
-                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                 rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
 
@@ -307,13 +317,15 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
-             rh_tab: np.ndarray | None = None):
+             rh_tab: np.ndarray | None = None,
+             rh_mode: str | None = None, tag: str = ""):
     axis = mesh.axis_names[0]
+    rh_mode = rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         _op_body(mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows,
-                 hier_tab, rh_tab),
+                 hier_tab, rh_tab, rh_mode),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -335,7 +347,8 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + ("_qdq" if qdq_min_rows else "")
         + ("_qar" if qar_min_rows else "")
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
-        + (f"_rh_{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE}" if rh_tab is not None else ""),
+        + (f"_rh_{rh_mode}" if rh_tab is not None else "")
+        + tag,
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -847,6 +860,7 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
+    draft_op = _make_draft_op(op, op_args, rank, mesh_index, n, hidden, device)
     _ARMED = _Armed(
         ranks=tuple(int(r) for r in tp.ranks),
         op=op,
@@ -857,6 +871,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         mesh=mesh,
         max_bytes=max_bytes,
         op_args=op_args,
+        draft_op=draft_op,
     )
     logger.info(
         "tp_all_reduce: armed over %d ranks (mesh index %d), Pallas up to %d B views"
@@ -878,6 +893,65 @@ def arm(hidden: int, device: torch.device) -> bool:
     return True
 
 
+def draft_rh_mode(rh_mode: str) -> str:
+    """The RH kernel mode of the draft op: bf16 in place of the int8 modes."""
+    return "bf16" if rh_mode in rh_ar.Q_MODES else rh_mode
+
+
+def draft_op_args(op_args: tuple) -> tuple:
+    """`_make_op` arguments of the draft op from the target op's: no qdq, no
+    qar (the int8 payload paths)."""
+    mesh, max_bytes, direct_rows, _qdq, _qar, hier_tab, rh_tab = op_args
+    return (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
+
+
+def target_ar_quantized(op_args: tuple, rh_mode: str) -> bool:
+    """Whether the target op takes an int8 payload at some size: qdq, qar, or
+    an int8 RH mode with the RH kernel armed."""
+    _mesh, _bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = op_args
+    return bool(qdq_min_rows or qar_min_rows
+                or (rh_tab is not None and rh_mode in rh_ar.Q_MODES))
+
+
+def _make_draft_op(op, op_args: tuple, rank, mesh_index: int, n: int, hidden: int, device):
+    """The draft model's all-reduce (`draft_scope`). InferenceX serves the
+    draft at the precision it ships in, so it never takes the int8 payload
+    modes the target may use (TPU_TP_QAR_MIN_TOKENS, TPU_TP_AR_QDQ_ROWS,
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs): the same op with those off and
+    the RH kernel in bf16. The target op is unchanged."""
+    rh_mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    if not target_ar_quantized(op_args, rh_mode):
+        logger.info("draft AR: %s (the target all-reduce has no int8 payload mode;"
+                    " the draft shares it)", "bf16" if op_args[6] is None else
+                    f"bf16 wire, RH {rh_mode}")
+        return op
+    draft_op = _make_op(*draft_op_args(op_args), rh_mode=draft_rh_mode(rh_mode),
+                        tag="_draft")
+    failures = _gather(_selftest(draft_op, rank, mesh_index, n, hidden, device))
+    if any(failures):
+        raise RuntimeError(f"tp_all_reduce (draft): self-test failed (rows per rank): {failures}")
+    logger.info(
+        "draft AR: bf16 (excluded from quantized AR): target keeps qar >= %d rows,"
+        " qdq >= %d rows, RH %s; draft RH %s, no qar/qdq; self-test passed",
+        op_args[4], op_args[3], rh_mode, draft_rh_mode(rh_mode),
+    )
+    return draft_op
+
+
+def enter_draft_scope() -> bool:
+    """Route this rank's all-reduces to the draft op until `exit_draft_scope`;
+    returns the previous state. Called by the draft model's forward."""
+    global _DRAFT_SCOPE
+    prev = _DRAFT_SCOPE
+    _DRAFT_SCOPE = True
+    return prev
+
+
+def exit_draft_scope(prev: bool) -> None:
+    global _DRAFT_SCOPE
+    _DRAFT_SCOPE = prev
+
+
 def all_reduce(ranks, x: torch.Tensor) -> torch.Tensor | None:
     """The armed op's all-reduce of x over the group of `ranks`, or None when
     this group or tensor is not armed (the caller takes its usual path)."""
@@ -889,7 +963,10 @@ def all_reduce(ranks, x: torch.Tensor) -> torch.Tensor | None:
     # Every size goes to the op, which decides on the static size inside: a
     # branch here would give the model's Dynamo traces different graphs (and
     # inputs) per bucket, which shape_variants refuses to hand buckets between.
-    return armed.op(x, armed.rank)
+    # The draft scope is fixed per program (the draft forward sets it), not
+    # per bucket.
+    op = armed.draft_op if _DRAFT_SCOPE and armed.draft_op is not None else armed.op
+    return op(x, armed.rank)
 
 
 def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
