@@ -61,3 +61,17 @@ def register() -> None:
     ModelRegistry.register_model("Qwen4ExpMTP", _MTP_MODEL)
     # The worker builds the experimental runner subclass for these architectures.
     register_model_runner(_RUNNER, *ARCHITECTURES)
+
+
+def shared_features(vllm_config) -> dict:
+    """The default-off shared features (`vllm_torchtpu.model_features`) the
+    served profile turns on, for the Qwen4Exp architectures only; the profile
+    is read lazily from the experimental model plan."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None or model_config.architecture not in ARCHITECTURES:
+        return {}
+    from vllm_torchtpu.models.qwen4_exp.experimental.plan import (
+        shared_features as plan_shared_features,
+    )
+
+    return plan_shared_features(vllm_config)
