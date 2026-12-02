@@ -19,7 +19,7 @@ import json
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
@@ -34,6 +34,9 @@ from .constants import (
     MIN_VMEM_MIB,
     RECOMMEND_DEFAULT_BATCH,
     TP_CANDIDATE_DEGREES,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    TURBOQUANT_SUPPORTED_PAGE_SIZES,
+    ExecutionMode,
 )
 from .models import DEPLOYMENT_PRESETS
 from .report import build_bucket_schedule, render_advisor_html
@@ -48,6 +51,7 @@ from .specs import (
     format_measurements_source,
     measurements_for_workload,
     workload_spec_from_mapping,
+    workload_spec_from_serialized,
 )
 from .text_format import (
     escape_html,
@@ -58,7 +62,7 @@ from .verdict import ROUND_US_DECIMALS, advise
 from .vmem import effective_pcp
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from .chips import ChipSpec
     from .models import ModelProfile
@@ -66,6 +70,7 @@ if TYPE_CHECKING:
         AdvisorReport,
         AdvisorSweepReport,
         FusionScope,
+        HostTableBreakSpec,
         MeasurementsData,
         ScopeEstimate,
     )
@@ -191,17 +196,6 @@ def _select_knob(
     )
 
 
-def _coerce_workload(workload: WorkloadSpec | Mapping[str, object]) -> WorkloadSpec:
-    """Convert a serialized `RegimeEntry.workload` mapping into `WorkloadSpec`."""
-    if type(workload) is WorkloadSpec:
-        return workload
-    workload_map = as_mapping(workload)
-    if workload_map is None:
-        msg = f"Expected WorkloadSpec or Mapping, got {type(workload).__name__}"
-        raise TypeError(msg)
-    return workload_spec_from_mapping(workload_map)
-
-
 def _find_scope_estimate(
     report: AdvisorReport, scope_name: FusionScope
 ) -> ScopeEstimate:
@@ -285,7 +279,14 @@ def evaluate_workbench_payload(
     measurements: MeasurementsData | None = None,
 ) -> dict[str, object]:
     """Evaluate `advise()` in Python and return serialized report and waterfall."""
-    resolved_workload = _coerce_workload(workload)
+    workload_map = as_mapping(workload)
+    if workload_map is not None:
+        resolved_workload = workload_spec_from_mapping(workload_map)
+    elif type(workload) is WorkloadSpec:
+        resolved_workload = workload
+    else:
+        msg = f"Expected WorkloadSpec or Mapping, got {type(workload).__name__}"
+        raise TypeError(msg)
     scoped_measurements = measurements_for_workload(
         measurements,
         resolved_workload,
@@ -309,7 +310,7 @@ def sweep_reference_workload(
     """Derive a default workload preserving sweep tuning flags and phase mesh."""
     ref_entry = find_reference_regime(sweep.regimes)
     ref_spec = (
-        _coerce_workload(ref_entry.workload)
+        workload_spec_from_serialized(ref_entry.workload)
         if ref_entry is not None
         else WorkloadSpec(phase=phase, vmem_budget_mib=sweep.vmem_budget_mib)
     )
@@ -321,22 +322,31 @@ def sweep_reference_workload(
     dp_size = max(1, layout.dp)
     default_batch = 1 if phase == "prefill" else RECOMMEND_DEFAULT_BATCH
     aligned_batch = ((default_batch + dp_size - 1) // dp_size) * dp_size
-    verify_spec_tokens = 0
-    if phase == "verify":
+    if phase in ("mixed", "prefill"):
+        resolved_spec_tokens = 0
+    elif phase == "verify":
+        resolved_spec_tokens = 0
         verify_entry = next(
             (entry for entry in sweep.regimes if entry.phase == "verify"), None
         )
         if verify_entry is not None:
-            verify_spec_tokens = _coerce_workload(verify_entry.workload).spec_tokens
-        if verify_spec_tokens <= 0 and ref_spec.spec_tokens > 0:
-            verify_spec_tokens = ref_spec.spec_tokens
-        if verify_spec_tokens <= 0 and sweep.parallelism.source == "deployment preset":
+            resolved_spec_tokens = workload_spec_from_serialized(
+                verify_entry.workload
+            ).spec_tokens
+        if resolved_spec_tokens <= 0 and ref_spec.spec_tokens > 0:
+            resolved_spec_tokens = ref_spec.spec_tokens
+        if (
+            resolved_spec_tokens <= 0
+            and sweep.parallelism.source == "deployment preset"
+        ):
             preset = DEPLOYMENT_PRESETS.get(sweep.model)
             if preset is not None and preset.decode.spec_tokens > 0:
-                verify_spec_tokens = preset.decode.spec_tokens
-        if verify_spec_tokens <= 0:
-            verify_spec_tokens = DEFAULT_SPEC_TOKENS
-    return replace(
+                resolved_spec_tokens = preset.decode.spec_tokens
+        if resolved_spec_tokens <= 0:
+            resolved_spec_tokens = DEFAULT_SPEC_TOKENS
+    else:
+        resolved_spec_tokens = ref_spec.spec_tokens
+    resolved = replace(
         ref_spec,
         phase=phase,
         batch=aligned_batch,
@@ -344,9 +354,12 @@ def sweep_reference_workload(
         osl=DEFAULT_PREFILL_OSL if phase == "prefill" else DEFAULT_DECODE_OSL,
         context=0,
         chunk_size=0,
-        spec_tokens=verify_spec_tokens,
+        spec_tokens=resolved_spec_tokens,
         batch_explicit=phase != "prefill",
     ).with_layout(layout, override_layer_groups=True)
+    if phase in ("mixed", "prefill") and resolved.spec_tokens != 0:
+        return replace(resolved, spec_tokens=0)
+    return resolved
 
 
 def build_phase_map_payload(
@@ -402,12 +415,13 @@ def build_phase_map_payload(
                 cell_isl = DEFAULT_PREFILL_ISL
                 cell_chunk = 0
                 cell_spec = 0
+            cell_context = max(context_tokens, cell_chunk)
             cell_workload = replace(
                 reference_workload,
                 phase=phase,
                 batch=cell_batch,
                 isl=cell_isl,
-                context=context_tokens,
+                context=cell_context,
                 chunk_size=cell_chunk,
                 spec_tokens=cell_spec,
             )
@@ -428,6 +442,7 @@ def build_phase_map_payload(
                 {
                     "tokens": token_count,
                     "context": context_tokens,
+                    "effective_context": cell_context,
                     "active_tokens": report.active_tokens,
                     "batch": cell_batch,
                     "isl": cell_isl,
@@ -508,9 +523,29 @@ def build_workbench_seed(
         "model": sweep.model,
         "chip": sweep.chip,
         "layout": parallelism.label(),
+        "layout_axes": {
+            "tp": parallelism.tp,
+            "ep": parallelism.ep,
+            "dp": parallelism.dp,
+            "pp": parallelism.pp,
+            "dcp": parallelism.dcp,
+            "pcp": parallelism.pcp,
+            "execution": parallelism.execution,
+            "host_table_hbm_overrides": dict(
+                sorted(parallelism.host_table_hbm_overrides)
+            ),
+        },
+        "host_tables": [
+            {"name": tbl.name, "hbm_resident": tbl.hbm_resident}
+            for tbl in profile.host_tables
+        ],
+        "kv_page_sizes": list(TURBOQUANT_SUPPORTED_PAGE_SIZES),
+        "default_kv_page_size": TURBOQUANT_DEFAULT_PAGE_SIZE,
+        "execution_modes": list(get_args(ExecutionMode)),
         "vmem_budget_mib": sweep.vmem_budget_mib,
         "measurements_source": _calibrated_source_label(measurements),
         "default_efficiency": asdict(EfficiencySpec()),
+        "workload_defaults": asdict(WorkloadSpec()),
         "workload_fields": sorted(ALLOWED_WORKLOAD_MAPPING_KEYS),
         "phase_defaults": WORKBENCH_PHASE_DEFAULTS,
         "phase_layouts": {
@@ -525,17 +560,49 @@ def build_workbench_seed(
     }
 
 
+def _render_host_table_controls(
+    host_tables: Sequence[HostTableBreakSpec],
+) -> str:
+    """Render per-table HBM residency override dropdown controls."""
+    if not host_tables:
+        return ""
+    rows: list[str] = []
+    for table in host_tables:
+        t_esc = escape_html(table.name)
+        default_place = "hbm" if table.hbm_resident else "cpu"
+        rows.append(
+            f'<div class="wb-knob-row"><div class="wb-knob-head">'
+            f"<span>{t_esc}</span>"
+            f'<span class="tabular" data-host-table-lbl="{t_esc}">'
+            f"default ({default_place})</span></div>"
+            f'<select id="ctl-host-table-{t_esc}" data-host-table="{t_esc}" '
+            'class="wb-host-table-sel" onchange="wbOnControl()">'
+            f'<option value="">default ({default_place})</option>'
+            '<option value="true">hbm</option>'
+            '<option value="false">cpu</option>'
+            "</select></div>"
+        )
+    return (
+        '<details class="wb-eta-details" open><summary>Host Tables (HBM)</summary>'
+        f"{''.join(rows)}</details>"
+    )
+
+
 def _render_sidebar_controls(
     sweep: AdvisorSweepReport,
     vmem_max_mib: float,
     *,
     calibrated_source: str | None = None,
+    host_tables: Sequence[HostTableBreakSpec] = (),
 ) -> str:
     """Render sidebar scratchpad, efficiency, workload, mesh, and upload controls."""
     mesh_options = tuple((str(val), str(val)) for val in TP_CANDIDATE_DEGREES)
     mesh_grid = "".join(
         _select_knob(axis_name, axis_name.upper(), "1", mesh_options)
         for axis_name in ("tp", "ep", "dp", "pp", "dcp", "pcp")
+    )
+    kv_page_options = tuple(
+        (str(sz), f"{sz} tok") for sz in TURBOQUANT_SUPPORTED_PAGE_SIZES
     )
     default_efficiency = EfficiencySpec()
     eta_rows = "".join(
@@ -585,7 +652,22 @@ def _render_sidebar_controls(
         )
         + _select_knob("alias", "Scratch Alias", "on", (("1", "on"), ("0", "off")))
         + "</div>"
-        f'<details class="wb-eta-details"><summary>Efficiency (&eta;)</summary>'
+        + '<div class="wb-knob-pair">'
+        + _select_knob(
+            "execution",
+            "Execution Mode",
+            "auto",
+            (("", "auto (layout)"), ("full", "full"), ("ced", "ced")),
+        )
+        + _select_knob(
+            "kv-page-size",
+            "KV Page Size",
+            f"{TURBOQUANT_DEFAULT_PAGE_SIZE} tok",
+            kv_page_options,
+        )
+        + "</div>"
+        + _render_host_table_controls(host_tables)
+        + f'<details class="wb-eta-details"><summary>Efficiency (&eta;)</summary>'
         f"{eta_rows}</details>"
     )
     workload_knobs_html = (
@@ -615,7 +697,7 @@ def _render_sidebar_controls(
         'placeholder="TPOT ms"/></div>'
         '<button class="wb-mini-btn" type="button" '
         'onclick="wbApplyLittlesLaw()">Apply</button></details>'
-        + _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 8192, 1, 1))
+        + _range_knob("seq-tokens", "Tokens/Seq", "1", (1, 16384, 1, 1))
         + _range_knob("context", "Context (S)", "4K", (512, 1048576, 1, 4096))
         + '<details class="wb-eta-details"><summary>6-Axis Mesh</summary>'
         f'<div class="wb-mesh-grid">{mesh_grid}</div></details>'
@@ -738,31 +820,44 @@ def _render_workbench_shell(
     *,
     default_eval: Mapping[str, object] | None = None,
     calibrated_source: str | None = None,
+    host_tables: Sequence[HostTableBreakSpec] = (),
 ) -> str:
     """Render the 3-pane Fusion Workbench HTML layout shell."""
     model_esc = escape_html(sweep.model)
     chip_esc = escape_html(sweep.chip)
     layout_esc = escape_html(sweep.parallelism.label())
     controls_html = _render_sidebar_controls(
-        sweep, vmem_max_mib, calibrated_source=calibrated_source
+        sweep,
+        vmem_max_mib,
+        calibrated_source=calibrated_source,
+        host_tables=host_tables,
     )
     init_report = as_mapping((default_eval or {}).get("report"))
     if init_report is None and sweep.regimes:
         init_report = sweep.regimes[0].to_dict()
     init_kpis, init_pill, init_summary = _initial_shell_fields(init_report)
-    kpis = "".join(
-        f'<div class="wb-pill-kpi">{kpi_label}: '
-        f'<strong class="tabular" id="wb-kpi-{kpi_key}">'
-        f"{init_kpis[kpi_key]}</strong></div>"
-        for kpi_key, kpi_label in (
-            ("scope", "SCOPE"),
-            ("core", "CORE"),
-            ("floor", "FLOOR"),
-            ("tmax", "MAX TOKENS"),
-            ("tps", "TOKENS/S/CHIP"),
-            ("bind", "BIND"),
+    kpi_rows: list[str] = []
+    for kpi_key, kpi_label in (
+        ("scope", "SCOPE"),
+        ("core", "CORE"),
+        ("floor", "FLOOR"),
+        ("tmax", "MAX TOKENS"),
+        ("tps", "TOKENS/S/CHIP"),
+        ("bind", "BIND"),
+    ):
+        is_pcie_bind = kpi_key == "bind" and init_kpis[kpi_key] == "pcie"
+        kpi_cls = "tabular badge badge-bind-pcie" if is_pcie_bind else "tabular"
+        kpi_attrs = (
+            ' data-binding-unit="pcie" title="PCIe Host-to-Device (pcie)"'
+            if is_pcie_bind
+            else ""
         )
-    )
+        kpi_rows.append(
+            f'<div class="wb-pill-kpi">{kpi_label}: '
+            f'<strong class="{kpi_cls}" id="wb-kpi-{kpi_key}"{kpi_attrs}>'
+            f"{init_kpis[kpi_key]}</strong></div>"
+        )
+    kpis = "".join(kpi_rows)
     scope_options_html = "".join(
         f'<option value="{scope_name}">{scope_name}</option>'
         for scope_name in ("whole_step", "layer_group", "single_layer", "per_op")
@@ -862,7 +957,7 @@ def render_workbench_html(
         profile, chip_spec, sweep, mode=mode, measurements=measurements
     )
     safe_seed_json = (
-        json.dumps(seed, allow_nan=False)
+        json.dumps(seed, sort_keys=True, allow_nan=False)
         .replace("&", "\\u0026")
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -874,6 +969,7 @@ def render_workbench_html(
         max(vmem_max_mib, sweep.vmem_budget_mib),
         default_eval=as_mapping(seed.get("default_eval")),
         calibrated_source=_calibrated_source_label(measurements),
+        host_tables=profile.host_tables,
     )
     title = escape_html(f"Megakernel Fusion Workbench - {sweep.model} ({sweep.chip})")
     return (

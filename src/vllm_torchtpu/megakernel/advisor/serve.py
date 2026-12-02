@@ -131,11 +131,6 @@ def validate_loopback_host(host: str) -> str:
     return cleaned
 
 
-def _workload_from_json(payload: Mapping[str, object]) -> WorkloadSpec:
-    """Construct validated `WorkloadSpec` (with `EfficiencySpec`) from JSON."""
-    return workload_spec_from_mapping(payload)
-
-
 def _validate_upload_filename(raw_name: object) -> str:
     """Validate uploaded trace filename against path traversal and suffixes."""
     if type(raw_name) is not str or not raw_name.strip():
@@ -480,8 +475,38 @@ def _apply_base_tuning_defaults(
             if "latent_proj_tp" in body
             else base_workload.latent_proj_tp
         ),
+        execution=(
+            workload.execution
+            if workload.execution is not None
+            else base_workload.execution
+        ),
+        host_table_hbm_overrides=_merge_server_table_overrides(
+            base_workload, workload.host_table_hbm_overrides
+        ),
+        kv_page_size=(
+            workload.kv_page_size
+            if body.get("kv_page_size") is not None
+            else base_workload.kv_page_size
+        ),
         efficiency=efficiency,
     )
+
+
+def _merge_server_table_overrides(
+    base_workload: WorkloadSpec | None,
+    request_overrides: tuple[tuple[str, bool], ...] | None,
+) -> tuple[tuple[str, bool], ...] | None:
+    """Layer CLI host-table overrides beneath explicit JSON overrides."""
+    base_overrides = (
+        None if base_workload is None else base_workload.host_table_hbm_overrides
+    )
+    if request_overrides is None:
+        return base_overrides
+    if not request_overrides or not base_overrides:
+        return request_overrides
+    merged = dict(base_overrides)
+    merged.update(request_overrides)
+    return tuple(sorted(merged.items()))
 
 
 def _workload_with_server_defaults(
@@ -503,6 +528,8 @@ def _workload_with_server_defaults(
             if body.get("layer_groups") is None
             else parsed.layer_groups
         ),
+        execution=layout.execution,
+        host_table_hbm_overrides=layout.host_table_hbm_overrides,
     )
     resolved = (
         parsed
@@ -765,7 +792,7 @@ class _WorkbenchHandler(BaseHTTPRequestHandler):
         """Serialize `payload` as strict UTF-8 JSON and transmit."""
         self._send_bytes(
             status,
-            json.dumps(payload, allow_nan=False).encode("utf-8"),
+            json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8"),
             "application/json; charset=utf-8",
         )
 

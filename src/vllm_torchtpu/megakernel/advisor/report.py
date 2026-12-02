@@ -41,6 +41,7 @@ from .constants import (
     SVG_GLYPH_EM,
     SVG_MIN_FONT_PX,
     SVG_TICKS,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
 )
 from .models import has_dsa_profile
 from .roofline import evaluate_scopes
@@ -51,11 +52,10 @@ from .specs import (
     AdvisorSweepReport,
     BucketScheduleEntry,
     BucketScheduleReport,
-    MoEMode,
     ScopeUiStatus,
-    WorkloadSpec,
     as_scalar_number,
     scope_ui_status,
+    workload_spec_from_serialized,
 )
 from .text_format import (
     derated_gain_pct,
@@ -98,12 +98,6 @@ SVG_PAD_PX = 16.0
 SVG_GAP_PX = 16.0
 SVG_TITLE_FONT_PX = 15
 SVG_BADGE_FONT_PX = 11
-MOE_MODE_MAP: dict[object, MoEMode] = {
-    "masked_on_chip": "masked_on_chip",
-    "grouped_on_chip": "grouped_on_chip",
-    "grouped_in_hbm": "grouped_in_hbm",
-    "dense_mlp": "dense_mlp",
-}
 MEGA_ONLY_FLAGS: frozenset[str] = frozenset(
     {"multi_call_unmodeled", "microbatch_rerun", "above_default_buckets"}
 )
@@ -114,7 +108,6 @@ SCOPE_LABELS_HTML: Mapping[str, str] = {
     "per_op": "SEPARATE OPS",
 }
 DOT_PLOT_MARKS: tuple[tuple[str, str], ...] = (
-    ("whole_step scratchpad ceiling", "#009E73"),
     ("single_layer scratchpad ceiling", "#E69F00"),
     ("compute-bound point", "#38BDF8"),
 )
@@ -208,6 +201,20 @@ def _badge(suffix: str, label_html: str, *, title: str = "") -> str:
         f'<span class="badge badge-{escape_html(suffix)}"{title_attr}>'
         f"{label_html}</span>"
     )
+
+
+def _binding_unit_html(raw_unit: object) -> str:
+    """Render a binding hardware unit with distinct styling for PCIe H2D."""
+    unit = "" if raw_unit is None else str(raw_unit)
+    if unit == "pcie":
+        return _badge(
+            "bind-pcie",
+            "pcie (PCIe H2D)",
+            title="PCIe Host-to-Device H2D transfer",
+        )
+    if not unit:
+        return _code("")
+    return _code(unit)
 
 
 def _prov_tag(tag: object) -> str:
@@ -436,23 +443,25 @@ def _vmem_tick_series(
     """Evaluate adaptive ring slots and static VMEM for each Chart 1 token tick."""
     ref_entry = find_reference_regime(sweep.regimes)
     ref_workload = ref_entry.workload if ref_entry is not None else {}
+    ref_spec = workload_spec_from_serialized(ref_workload)
     recommended_layout = sweep.parallelism
     usable_mib = chip_spec.vmem_usable_bytes / BYTES_PER_MIB
     vmem_budget, fit_headroom = _resolve_tick_budget_and_headroom(
         sweep, ref_workload, usable_mib
     )
     kv_split = max(
-        1, _scalar_int(ref_workload.get("kv_split"), max(1, recommended_layout.dcp))
+        1,
+        ref_spec.kv_split
+        if "kv_split" in ref_workload
+        else max(1, recommended_layout.dcp),
     )
-    moe_mode = MOE_MODE_MAP.get(ref_workload.get("moe_mode"), "masked_on_chip")
     bars: list[_VmemTickBar] = []
     for token_count in VMEM_TOKEN_TICKS:
-        tick_workload = WorkloadSpec(
+        tick_workload = replace(
+            ref_spec,
             phase="decode",
             batch=token_count * recommended_layout.dp,
             kv_split=kv_split,
-            moe_mode=moe_mode,
-            vmem_alias=bool(ref_workload.get("vmem_alias", True)),
             vmem_fit_headroom=fit_headroom,
             vmem_budget_mib=vmem_budget,
             dma_buffers=sweep.dma_buffers,
@@ -646,18 +655,40 @@ def _render_vmem_svg(
     return canvas.render()
 
 
-def _row_limits(regime_entry: RegimeEntry) -> tuple[int, int, int]:
-    """Return `(whole_step_max_tokens, single_layer_max_tokens, ridge_tokens)`."""
+def _row_limits(regime_entry: RegimeEntry) -> tuple[str, int, int, int]:
+    """Return `(multi_scope, multi_max_tokens, single_max_tokens, ridge_tokens)`."""
     ceils = {
         str(scope_dict["scope"]): _scalar_int(scope_dict.get("max_vmem_tokens"))
         for scope_dict in regime_entry.scopes
         if scope_dict.get("feasible")
     }
+    if ceils.get("whole_step", 0) > 0:
+        multi_scope, multi_tokens = "whole_step", ceils["whole_step"]
+    elif ceils.get("layer_group", 0) > 0:
+        multi_scope, multi_tokens = "layer_group", ceils["layer_group"]
+    else:
+        multi_scope, multi_tokens = "", 0
     return (
-        ceils.get("whole_step", 0),
+        multi_scope,
+        multi_tokens,
         ceils.get("single_layer", 0),
         round(_require_metric_float(regime_entry.metrics, "compute_bound_at")),
     )
+
+
+def _dot_plot_legend_marks(
+    row_limits: Sequence[tuple[str, int, int, int]],
+) -> tuple[tuple[str, str], ...]:
+    """Build Chart 2 legend marks from multi-layer scopes plotted across rows."""
+    multi_marks = tuple(
+        (f"{scope} scratchpad ceiling", SCOPE_MARKS[scope][0])
+        for scope in ("whole_step", "layer_group")
+        if any(
+            row_scope == scope and multi_tokens > 0
+            for row_scope, multi_tokens, _, _ in row_limits
+        )
+    )
+    return (*multi_marks, *DOT_PLOT_MARKS)
 
 
 def _scope_floor_us(regime_entry: RegimeEntry, scope_name: str) -> float:
@@ -723,12 +754,18 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         [
             MIN_PLOT_TOKENS,
             *(entry.active_tokens for entry in regimes),
-            *(tok for lims in row_limits for tok in lims if tok > 0),
+            *(
+                tok
+                for _, multi_tokens, single_tokens, ridge_tokens in row_limits
+                for tok in (multi_tokens, single_tokens, ridge_tokens)
+                if tok > 0
+            ),
         ]
     )
     ticks = tuple(tick for tick in SVG_TICKS if tick <= hi_tokens)
     log_hi = math.log2(max(hi_tokens, ticks[-1]))
-    mark_labels = [f"{name} (this row's layout)" for name, _ in DOT_PLOT_MARKS]
+    dot_plot_marks = _dot_plot_legend_marks(row_limits)
+    mark_labels = [f"{name} (this row's layout)" for name, _ in dot_plot_marks]
     title = "Where each workload lands: tokens per core vs on-chip limits"
     width_px = max(
         x_end + SVG_GAP_PX + right_w + SVG_PAD_PX,
@@ -744,7 +781,7 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
             for scope_name in SCOPE_MARKS
         ),
     )
-    top_y = top_base + mark_step * len(DOT_PLOT_MARKS) + 8.0
+    top_y = top_base + mark_step * len(dot_plot_marks) + 8.0
     bottom_y = top_y + row_h * len(regimes)
     legend_y = bottom_y + 60.0
     canvas = _SvgCanvas(width_px, legend_y + 22.0 * len(SCOPE_MARKS) + 12.0)
@@ -755,7 +792,7 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         extra='font-weight="700"',
     )
     for idx, ((_, mark_color), mark_label) in enumerate(
-        zip(DOT_PLOT_MARKS, mark_labels, strict=True)
+        zip(dot_plot_marks, mark_labels, strict=True)
     ):
         label_y = top_base + mark_step * (idx + 1)
         canvas.line(
@@ -769,13 +806,25 @@ def render_regime_dot_plot_svg(sweep: AdvisorSweepReport) -> str:
         f'fill="none" stroke="{CHART_GRID}" stroke-width="1.5" stroke-dasharray="2,4"'
     )
     muted_attr = f'fill="{MUTED}"'
-    for idx, (entry, limits, (right_lbl, color, text_extra, status_note)) in enumerate(
+    for idx, (entry, row_limit, row_view) in enumerate(
         zip(regimes, row_limits, row_views, strict=True)
     ):
+        right_lbl, color, text_extra, status_note = row_view
         center_y = top_y + row_h * idx + row_h / 2.0
-        for (mark_name, mark_color), limit_tokens in zip(
-            DOT_PLOT_MARKS, limits, strict=True
-        ):
+        multi_scope, multi_tokens, single_tokens, ridge_tokens = row_limit
+        multi_color = (
+            SCOPE_MARKS[multi_scope][0] if multi_scope in SCOPE_MARKS else "#009E73"
+        )
+        row_marks = (
+            (
+                f"{multi_scope} scratchpad ceiling",
+                multi_color,
+                multi_tokens,
+            ),
+            (DOT_PLOT_MARKS[0][0], DOT_PLOT_MARKS[0][1], single_tokens),
+            (DOT_PLOT_MARKS[1][0], DOT_PLOT_MARKS[1][1], ridge_tokens),
+        )
+        for mark_name, mark_color, limit_tokens in row_marks:
             if limit_tokens > 0:
                 mark_x = _tokens_to_x(limit_tokens, x_start, plot_w, log_hi)
                 canvas.line(
@@ -1217,7 +1266,10 @@ def _hardware_fact_rows(
 
 
 def _model_fact_rows(
-    model_profile: ModelProfile, model_sources: Mapping[str, str]
+    model_profile: ModelProfile,
+    model_sources: Mapping[str, str],
+    *,
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE,
 ) -> list[tuple[str, str, str]]:
     """Build `(label, value_html, source)` model geometry and dtype rows."""
     attention_desc = (
@@ -1254,7 +1306,7 @@ def _model_fact_rows(
         f"<strong>{model_profile.num_layers} layers &middot; "
         f"hidden={model_profile.hidden_size}</strong>"
     )
-    spec_rows = (
+    spec_rows: list[tuple[str, str, str, str]] = [
         (
             "Source Configuration",
             f"<strong>{escape_html(model_profile.model_type)}</strong>",
@@ -1275,7 +1327,81 @@ def _model_fact_rows(
             "Dense MLP",
         ),
         ("Weight & KV Dtypes", dtype_html, "dtypes", "HF config.json"),
-    )
+    ]
+    if (sparse := model_profile.sparse_attn) is not None:
+        sparse_parts = [f"kind={sparse.kind}"]
+        if sparse.window_tokens > 0:
+            sparse_parts.append(f"window={sparse.window_tokens}")
+        if sparse.select_tokens > 0:
+            sparse_parts.append(f"select={sparse.select_tokens}")
+        if sparse.index_heads > 0:
+            sparse_parts.append(f"index_heads={sparse.index_heads}")
+        if sparse.kv_owners:
+            sparse_parts.append(f"kv_owners={len(sparse.kv_owners)}")
+        if sparse.index_owners:
+            sparse_parts.append(f"index_owners={len(sparse.index_owners)}")
+        spec_rows.append(
+            (
+                "Sparse Attention",
+                f"<strong>{escape_html(', '.join(sparse_parts))}</strong>",
+                "sparse_attn",
+                "Model SparseAttnSpec",
+            )
+        )
+    if model_profile.ced_boundary > 0:
+        spec_rows.append(
+            (
+                "CED Boundary",
+                (
+                    f"<strong>{model_profile.ced_boundary} / "
+                    f"{model_profile.num_layers} layers</strong>"
+                ),
+                "ced_boundary",
+                "Model CED boundary",
+            )
+        )
+    if (hc := model_profile.hyper_connection) is not None:
+        hc_parts = [f"kind={hc.kind}", f"streams={hc.num_streams}"]
+        if hc.lowrank_dim > 0:
+            hc_parts.append(f"lowrank={hc.lowrank_dim}")
+        if hc.sinkhorn_iters > 0:
+            hc_parts.append(f"sinkhorn_iters={hc.sinkhorn_iters}")
+        if hc.has_final_mixer:
+            hc_parts.append("final_mixer=True")
+        spec_rows.append(
+            (
+                "Hyper-Connections",
+                f"<strong>{escape_html(', '.join(hc_parts))}</strong>",
+                "hyper_connection",
+                "Model HyperConnectionSpec",
+            )
+        )
+    if model_profile.host_tables:
+        table_descs = [
+            f"{tbl.name} ({'hbm' if tbl.hbm_resident else 'cpu'}, "
+            f"layers={len(tbl.layers)}, {tbl.table_bytes_total / 1e9:.2f} GB)"
+            for tbl in model_profile.host_tables
+        ]
+        spec_rows.append(
+            (
+                "Host Lookup Tables",
+                f"<strong>{escape_html(', '.join(table_descs))}</strong>",
+                "host_tables",
+                "Model HostTableBreakSpec",
+            )
+        )
+    if (
+        model_profile.kv_dtype.startswith("turboquant")
+        or kv_page_size != TURBOQUANT_DEFAULT_PAGE_SIZE
+    ):
+        spec_rows.append(
+            (
+                "KV Cache Page Size",
+                f"<strong>{kv_page_size} tokens</strong>",
+                "kv_page_size",
+                "TurboQuant 4-bit",
+            )
+        )
     return [
         (label, value_html, model_sources.get(key, default_source))
         for label, value_html, key, default_source in spec_rows
@@ -1394,8 +1520,17 @@ def _render_facts_ledger_card(
     hardware_table = _render_fact_table(
         _hardware_fact_rows(sweep, chip_spec, chip_sources)
     )
+    ref_entry = find_reference_regime(sweep.regimes)
+    raw_page_size = (
+        ref_entry.workload.get("kv_page_size") if ref_entry is not None else None
+    )
+    active_kv_page_size = _scalar_int(raw_page_size, TURBOQUANT_DEFAULT_PAGE_SIZE)
     model_table = _render_fact_table(
-        _model_fact_rows(model_profile, sweep.model_sources)
+        _model_fact_rows(
+            model_profile,
+            sweep.model_sources,
+            kv_page_size=active_kv_page_size,
+        )
     )
     ledger_sub = _sub(
         "Sourced specs below; values computed from them are tagged DERIVED "
@@ -1559,7 +1694,7 @@ def _scope_row_html(
         for latency_us in (floor_us, upper_us, strict_us, achievable_us)
     )
     if single_mode:
-        bind = _code(str(scope_dict.get("binding_unit") or ""))
+        bind = _binding_unit_html(scope_dict.get("binding_unit"))
         return (
             f"<tr{row_cls}><td>{_badge(raw_scope, scope_name)}</td><td>{feasible}</td>"
             f"<td>{_badge(raw_support, support)}</td>{lat_cells}"
@@ -1721,10 +1856,15 @@ def _render_decision_row(regime_entry: RegimeEntry) -> str:
         _scalar_int(rec_scope_dict.get("selected_expert_slots")),
     )
     ring_sub = _sub(f"ring={_code(ring)}") if ring != "-" else ""
+    bind_sub = (
+        _sub(f"bind: {_binding_unit_html(regime_entry.binding_unit)}")
+        if regime_entry.binding_unit == "pcie"
+        else ""
+    )
     flags_html = _render_flags_pills(regime_entry.flags, regime_entry.recommended_scope)
     scope_cell = (
         f"{_badge(regime_entry.recommended_scope, scope_esc)}"
-        f"{_sub(_code(regime_entry.recommended_moe_mode))}{ring_sub}"
+        f"{_sub(_code(regime_entry.recommended_moe_mode))}{ring_sub}{bind_sub}"
     )
     latency_cell_html = (
         f'<td class="tabular"><strong>{unit_prefix}'
@@ -2151,7 +2291,7 @@ def _single_report_scope_kpi(advisor_report: AdvisorReport) -> tuple[str, str, s
         f"MoE: {_code(advisor_report.recommended_moe_mode)} &middot; "
         f"build={advisor_report.build_megakernel} &middot; "
         f"rank={escape_html(advisor_report.ranking_metric)} "
-        f"(bind={escape_html(advisor_report.binding_unit)}){floor_sub}",
+        f"(bind={_binding_unit_html(advisor_report.binding_unit)}){floor_sub}",
     )
 
 
@@ -2485,7 +2625,12 @@ def write_bucket_schedule(sweep: AdvisorSweepReport, path: str | Path) -> Path:
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload_json = (
-        json.dumps(build_bucket_schedule(sweep).to_dict(), indent=2, allow_nan=False)
+        json.dumps(
+            build_bucket_schedule(sweep).to_dict(),
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+        )
         + "\n"
     )
     output_path.write_text(payload_json, encoding="utf-8")

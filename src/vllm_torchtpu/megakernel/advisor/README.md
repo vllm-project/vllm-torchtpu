@@ -72,7 +72,7 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
 | `--html <out.html>` | Write a self-contained static HTML/SVG audit report (with zero JavaScript) to `out.html` (distinct destination path; invalid with `--search-layer-groups`). |
 | `--bucket-schedule <out.json>` | Write an advisory `advisor.bucket_schedule.v1` JSON bucket schedule to `out.json` (or `-` for stdout; distinct destination path). |
 | `--workbench-html <out.html>` | Write a static-snapshot 3-pane Fusion Workbench HTML file to `out.html`. |
-| `serve --model <m> --port <p>` | Launch the loopback (`127.0.0.1`) Python-backed interactive Fusion Workbench server (`--no-browser` skips opening the URL; `--export-html <out.html>` writes a static snapshot and exits). |
+| `serve --model <m> --port <p>` | Launch the loopback (`127.0.0.1`) Python-backed interactive Fusion Workbench server (supports `--config` / `--hf-repo`, `--chip`, `--measurements`, `--pp`, `--execution`, `--host-table-hbm`, `--host`, `--no-browser`, and `--export-html <out.html>` to write a static snapshot and exit). |
 
 ### `calibrate` Subcommand Flags
 

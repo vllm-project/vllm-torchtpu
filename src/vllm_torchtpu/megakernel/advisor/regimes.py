@@ -965,16 +965,35 @@ def _evaluate_sweep_workloads(
             for scope_est in advisor_report.scopes
             if scope_est.scope == advisor_report.recommended_scope
         )
-        workload_dict = asdict(
+        sorted_overrides = (
+            None
+            if workload.host_table_hbm_overrides is None
+            else tuple(sorted(workload.host_table_hbm_overrides))
+        )
+        sorted_layout_overrides = tuple(
+            sorted(workload.layout_host_table_hbm_overrides)
+        )
+        raw_workload_dict = asdict(
             replace(
                 workload,
                 context=advisor_report.effective_context,
                 tiles=None,
-                execution=workload.effective_execution,
-                host_table_hbm_overrides=workload.effective_host_table_hbm_overrides,
+                host_table_hbm_overrides=sorted_overrides,
+                layout_host_table_hbm_overrides=sorted_layout_overrides,
             )
         )
-        workload_dict["layer_groups"] = list(workload.layer_groups)
+        raw_workload_dict["layer_groups"] = list(workload.layer_groups)
+        raw_workload_dict["host_table_hbm_overrides"] = (
+            None
+            if sorted_overrides is None
+            else [[name, resident] for name, resident in sorted_overrides]
+        )
+        raw_workload_dict["layout_host_table_hbm_overrides"] = [
+            [name, resident] for name, resident in sorted_layout_overrides
+        ]
+        workload_dict = {
+            key: raw_workload_dict[key] for key in sorted(raw_workload_dict)
+        }
         entries.append(
             RegimeEntry(
                 label=label,
