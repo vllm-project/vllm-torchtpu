@@ -59,8 +59,14 @@ DECODE_SCENARIO = Scenario(
 )
 SCENARIOS = {s.name: s for s in (SCENARIO, DECODE_SCENARIO)}
 # The AgentX decode host: 128 requests at a 144K-token cached context.
+# DSV41_SLOTS_PER_RANK serves AgentX sweeps above 128 users from more slots.
 SCENARIOS["decode_agentx"] = Scenario(
-    "decode", 128, prefix_tokens=147456, output_tokens=512, chunk_tokens=2048
+    "decode",
+    128,
+    prefix_tokens=147456,
+    output_tokens=512,
+    chunk_tokens=2048,
+    slots_per_rank=int(os.environ.get("DSV41_SLOTS_PER_RANK", "0")),
 )
 # DSV41_DP16_REQUESTS / DSV41_DP16_PREFIX_TOKENS size it, e.g. 192 requests at
 # 147456 tokens for the AgentX decode slice. DSV41_DP16_SLOTS_PER_RANK serves
