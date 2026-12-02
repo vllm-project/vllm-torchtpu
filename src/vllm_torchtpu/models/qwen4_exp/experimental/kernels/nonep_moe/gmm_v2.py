@@ -412,11 +412,10 @@ class GmmConfigs:
     # inside it (where the same ops repeat tile_n // mxu_size times and the
     # repeats are left to CSE). Same ops on the same values.
     hoist_lhs_quant: bool = False
-    # Phase trace scopes inside each visit (0 off; >= 2 adds gmm_quant, gmm_mxu,
-    # gmm_epilogue under the existing per-visit bm<rows>_* scopes). They appear
-    # on xprof's "XLA TraceMe" line only with libtpu's
-    # --xla_enable_custom_call_region_trace=true. Profiling builds only: a
-    # scoped build is not guaranteed bit-identical.
+    # Phase trace scopes inside each visit (0 off; >= 2 adds jax.named_scope
+    # phase markers gmm_quant, gmm_mxu, gmm_epilogue under the per-visit
+    # bm<rows>_* scopes). Profiling builds only: a scoped build is not
+    # guaranteed bit-identical.
     trace_scopes: int = 0
     # Deliver each weight tile as this many column parts (one pipeline input,
     # hence one concurrent DMA, each). Non-fused GMM with one N tile only.
@@ -1568,6 +1567,12 @@ def gmm_mlp_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
     inter = w1.shape[2] // 2
+    w2_k = w2.shape[1] * get_packing_factor(w2.dtype, rhs_quant_dtype)
+    if w1.shape[2] != 2 * w2_k:
+        raise ValueError(
+            f"gmm_mlp_v2 requires w1.shape[2] == 2 * w2_k, "
+            f"got w1.shape[2]={w1.shape[2]} vs 2 * {w2_k}"
+        )
     common = dict(
         vmem_limit_bytes=vmem_limit_bytes,
         acc_dtype=None,
@@ -1603,6 +1608,10 @@ def gmm_mlp_v2(
     )
     if cfgs1.rhs_cfgs.has_compact_scale or cfgs2.rhs_cfgs.has_compact_scale:
         raise ValueError("gmm_mlp_v2 does not support compact uint8 scales")
+    if cfgs1.rhs_cfgs.should_unpack or cfgs2.rhs_cfgs.should_unpack:
+        raise ValueError("gmm_mlp_v2 does not support packed sub-byte weights")
+    num_lanes = pltpu.get_tpu_info().num_lanes
+    aligned_n = align_to(cfgs2.out_size_n, num_lanes)
     t1, t2 = cfgs1.tiles, cfgs2.tiles
     if not (
         t1.tile_m == t2.tile_m
@@ -1610,12 +1619,19 @@ def gmm_mlp_v2(
         and t1.tile_k >= cfgs1.dims.size_k
         and t2.tile_k == cfgs2.dims.size_k
         and t1.tile_n == cfgs1.out_size_n
-        and t2.tile_n >= cfgs2.out_size_n
+        and t2.tile_n == aligned_n
         and cfgs1.dims.size_lhs_sublane == cfgs2.dims.size_lhs_sublane
     ):
         raise ValueError(
             "gmm_mlp_v2 needs one m tiling and single k/n tiles "
             f"in both GMMs ({t1=}, {t2=})"
+        )
+    combined_vmem = estimate_fused_mlp_vmem_bytes(cfgs1, cfgs2)
+    if combined_vmem > vmem_limit_bytes:
+        raise ValueError(
+            f"gmm_mlp_v2 combined VMEM estimate ({combined_vmem} bytes) "
+            f"exceeds vmem_limit_bytes ({vmem_limit_bytes} bytes) for "
+            f"experts_per_visit={experts_per_visit}, {t1=}, {t2=}"
         )
     dims = cfgs1.dims
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, t1.tile_m) - 1
@@ -1623,8 +1639,6 @@ def gmm_mlp_v2(
         w1_scale = w1_scale.astype(jnp.float32)
     if w2_scale is not None:
         w2_scale = w2_scale.astype(jnp.float32)
-    num_lanes = pltpu.get_tpu_info().num_lanes
-    aligned_n = align_to(cfgs2.out_size_n, num_lanes)
     out_init = (
         jax.ShapeDtypeStruct((dims.size_m, aligned_n // 2), jnp.uint32)
         if pack_out
@@ -1679,6 +1693,112 @@ def gmm_mlp_v2(
     return out[:size_m, : cfgs2.out_size_n // 2 if pack_out else cfgs2.out_size_n]
 
 
+def estimate_gmm_vmem_bytes(
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    lhs_cfgs: InputConfigs,
+    rhs_cfgs: InputConfigs,
+    *,
+    fuse_act: str | None = None,
+    experts_per_visit: int = 1,
+) -> int:
+    """Estimated VMEM footprint for one GMM kernel pipeline."""
+    lhs_bits = jax.dtypes.itemsize_bits(lhs_cfgs.dtype)
+    rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
+    rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
+    fuse_act_factor = 2 if fuse_act is not None else 1
+
+    # 1. LHS tile (double-buffered HBM load)
+    lhs_vmem = 2 * tile_m * tile_k * (lhs_bits // 8)
+    # If LHS is quantized on-the-fly, we need an extra single-buffered cast
+    # buffer in VMEM.
+    if lhs_cfgs.should_quantize:
+        lhs_quant_bits = jax.dtypes.itemsize_bits(cast(jnp.dtype, lhs_cfgs.quant_dtype))
+        lhs_vmem += tile_m * tile_k * (lhs_quant_bits // 8)
+
+    # 2. RHS tile (triple-buffered, scaled by fuse_act and experts_per_visit)
+    rhs_weight_vmem = tile_k * tile_n * rhs_bits // 8
+    rhs_scale_vmem = 0
+    if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
+        num_quant_blocks_per_tile_k = pl.cdiv(tile_k, rhs_cfgs.quant_block_size)
+        # Compact E4M3 block scales stay one byte in VMEM.
+        scale_bytes = 1 if rhs_cfgs.has_compact_scale else 4
+        rhs_scale_vmem = num_quant_blocks_per_tile_k * tile_n * scale_bytes
+    # FP32 per-channel inputs of shape [1, tile_n]: the bias and the global scale.
+    num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
+    rhs_per_channel_vmem = num_per_channel * tile_n * 4
+    rhs_vmem = (
+        fuse_act_factor
+        * experts_per_visit
+        * (3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem)
+    )
+
+    # 3. Accumulator
+    acc_cols = fuse_act_factor * tile_n
+    acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
+    acc_vmem = tile_m * acc_cols * acc_dtype_bytes
+
+    # 4. Output tile (double-buffered)
+    out_dtype_bytes = lhs_bits // 8
+    out_vmem = 2 * tile_m * tile_n * out_dtype_bytes
+
+    return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
+
+
+def estimate_fused_mlp_vmem_bytes(cfgs1: GmmConfigs, cfgs2: GmmConfigs) -> int:
+    """Estimated combined VMEM footprint of ``fused_mlp_kernel_main``."""
+    t1, t2 = cfgs1.tiles, cfgs2.tiles
+    e = cfgs1.experts_per_visit
+    sub = cfgs1.dims.size_lhs_sublane
+    lhs_bytes = jax.dtypes.itemsize_bits(cfgs1.lhs_cfgs.dtype) // 8
+    out1_bytes = jax.dtypes.itemsize_bits(cfgs1.out_dtype) // 8
+    out2_bytes = jax.dtypes.itemsize_bits(cfgs2.out_dtype) // 8
+    acc1_bytes = jax.dtypes.itemsize_bits(cfgs1.acc_dtype) // 8
+    acc2_bytes = jax.dtypes.itemsize_bits(cfgs2.acc_dtype) // 8
+
+    lhs_vmem = 2 * t1.tile_m * t1.tile_k * lhs_bytes
+    out_vmem = 2 * t2.tile_m * t2.tile_n * out2_bytes
+    lhs_q1 = (
+        t1.tile_m
+        * t1.tile_k
+        * (jax.dtypes.itemsize_bits(cast(jnp.dtype, cfgs1.lhs_cfgs.quant_dtype)) // 8)
+        if cfgs1.lhs_cfgs.should_quantize
+        else 0
+    )
+    lhs_q2 = (
+        t2.tile_m
+        * t2.tile_k
+        * (jax.dtypes.itemsize_bits(cast(jnp.dtype, cfgs2.lhs_cfgs.quant_dtype)) // 8)
+        if cfgs2.lhs_cfgs.should_quantize
+        else 0
+    )
+    lhs_q_vmem = max(lhs_q1, lhs_q2)
+
+    def _rhs_vmem(cfgs: GmmConfigs, factor: int) -> int:
+        t = cfgs.tiles
+        r = cfgs.rhs_cfgs
+        rhs_bits = jax.dtypes.itemsize_bits(r.quant_dtype or r.dtype)
+        w_vmem = t.tile_k * t.tile_n * rhs_bits // 8
+        s_vmem = 0
+        if r.has_scale and r.quant_block_size is not None:
+            num_qb = pl.cdiv(t.tile_k, r.quant_block_size)
+            s_bytes = 1 if r.has_compact_scale else 4
+            s_vmem = num_qb * t.tile_n * s_bytes
+        return factor * e * (3 * w_vmem + 2 * s_vmem)
+
+    rhs1_vmem = _rhs_vmem(cfgs1, factor=2)
+    rhs2_vmem = _rhs_vmem(cfgs2, factor=1)
+    scratch_vmem = (
+        sub * t1.tile_n * out1_bytes
+        + t1.tile_m * 2 * t1.tile_n * acc1_bytes
+        + t1.tile_m * cfgs1.out_size_n * out1_bytes
+        + sub * t2.tile_n * out2_bytes
+        + t2.tile_m * t2.tile_n * acc2_bytes
+    )
+    return lhs_vmem + lhs_q_vmem + rhs1_vmem + rhs2_vmem + out_vmem + scratch_vmem
+
+
 def calculate_tiling(
     dims: Dimensions,
     lhs_cfgs: InputConfigs,
@@ -1688,10 +1808,7 @@ def calculate_tiling(
 ) -> TileSizes:
     """Calculate optimal tile sizes for GMM kernel."""
 
-    lhs_dtype = lhs_cfgs.dtype
     rhs_dtype = rhs_cfgs.quant_dtype or rhs_cfgs.dtype
-
-    lhs_bits = jax.dtypes.itemsize_bits(lhs_dtype)
     rhs_bits = jax.dtypes.itemsize_bits(rhs_dtype)
 
     # When using bf16 for lhs and rhs, 128 is the largest tile_m value that is
@@ -1730,44 +1847,9 @@ def calculate_tiling(
     tile_n = align_to(size_n_per_rhs, num_lanes)
 
     def _gmm_vmem_estimate(tm: int, tn: int, tk: int) -> int:
-        # 1. LHS tile (double-buffered HBM load)
-        lhs_tile_bytes = lhs_bits // 8
-        lhs_vmem = 2 * tm * tk * lhs_tile_bytes
-        # If LHS is quantized on-the-fly, we need an extra single-buffered cast
-        # buffer in VMEM.
-        if lhs_cfgs.should_quantize:
-            lhs_quant_bits = jax.dtypes.itemsize_bits(
-                cast(jnp.dtype, lhs_cfgs.quant_dtype)
-            )
-            lhs_vmem += tm * tk * (lhs_quant_bits // 8)
-
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
-        # If fuse_act is enabled, we have both gate and up weights,
-        # so RHS memory is doubled.
-        rhs_weight_vmem = tk * tn * rhs_bits // 8
-        rhs_scale_vmem = 0
-        if rhs_cfgs.has_scale and rhs_cfgs.quant_block_size is not None:
-            num_quant_blocks_per_tile_k = pl.cdiv(tk, rhs_cfgs.quant_block_size)
-            # Compact E4M3 block scales stay one byte in VMEM.
-            scale_bytes = 1 if rhs_cfgs.has_compact_scale else 4
-            rhs_scale_vmem = num_quant_blocks_per_tile_k * tn * scale_bytes
-        # FP32 per-channel inputs of shape [1, tn]: the bias and the global scale.
-        num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
-        rhs_per_channel_vmem = num_per_channel * tn * 4
-        rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+        return estimate_gmm_vmem_bytes(
+            tm, tn, tk, lhs_cfgs, rhs_cfgs, fuse_act=fuse_act
         )
-
-        # 3. Accumulator
-        acc_cols = fuse_act_factor * tn
-        acc_dtype_bytes = 2 if lhs_cfgs.quant_dtype is not None else 4
-        acc_vmem = tm * acc_cols * acc_dtype_bytes
-
-        # 4. Output tile (double-buffered)
-        out_dtype_bytes = jax.dtypes.itemsize_bits(lhs_cfgs.dtype) // 8
-        out_vmem = 2 * tm * tn * out_dtype_bytes
-
-        return lhs_vmem + rhs_vmem + acc_vmem + out_vmem
 
     # Multiple k tiles will introduce accumulation overhead. Thus, we first try
     # to fit the tensors into vmem by only adjusting tile_n.
@@ -2093,6 +2175,21 @@ def make_gmm_configs(
             tile_k=tiles.tile_k,
             rhs_split=rhs_split,
         )
+        epv_vmem = estimate_gmm_vmem_bytes(
+            tiles.tile_m,
+            tiles.tile_n,
+            tiles.tile_k,
+            lhs_cfgs,
+            rhs_cfgs,
+            fuse_act=fuse_act,
+            experts_per_visit=experts_per_visit,
+        )
+        if vmem_limit_bytes > 0 and epv_vmem > vmem_limit_bytes:
+            raise ValueError(
+                f"experts_per_visit={experts_per_visit} VMEM estimate "
+                f"({epv_vmem} bytes) exceeds vmem_limit_bytes "
+                f"({vmem_limit_bytes} bytes) for {dims=}, {tiles=}"
+            )
 
     if pack_out and not (
         fuse_act is None
@@ -2101,7 +2198,7 @@ def make_gmm_configs(
         and not zero_initialize
         and jnp.dtype(out_dtype) == jnp.bfloat16
         and tiles.tile_n == dims.size_n
-        and (dims.size_n // 2) % pltpu.get_tpu_info().num_lanes == 0
+        and dims.size_n % (2 * pltpu.get_tpu_info().num_lanes) == 0
     ):
         raise ValueError(
             f"pack_out needs a bf16, non-fused, unwindowed GMM with one lane-aligned "
@@ -2254,9 +2351,8 @@ def gmm_v2(
             without the window.
         hoist_lhs_quant: Quantize each lhs k-block once per tile before the n
             loop instead of once per mxu-wide column chunk. Same values.
-        trace_scopes: >= 2 adds phase trace scopes (gmm_quant, gmm_mxu,
-            gmm_epilogue) for in-kernel profiling with libtpu's
-            --xla_enable_custom_call_region_trace=true. Profiling only.
+        trace_scopes: >= 2 adds jax.named_scope phase markers (gmm_quant,
+            gmm_mxu, gmm_epilogue) for in-kernel profiling builds only.
         rhs_split: Deliver each weight tile as this many column parts, each
             its own pipeline input (a concurrent DMA). Non-fused GMM with one
             N tile; every output column is computed as without the split.

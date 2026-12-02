@@ -37,6 +37,9 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _TOKEN_SUBCHUNK = 16
 _NUM_TOKEN_SUBCHUNKS = 4
@@ -51,32 +54,30 @@ _VALID_BENCH_MODES = frozenset(
 
 
 def _bench_mode(mode: str = "") -> str:
-    """Bench-only attribution knob (TPU_SC_COMBINE_BENCH): "skip_math" keeps
-    the row gathers and drops the scatter-adds, "half_cols" scatter-adds the
-    first half of each column partition. With TPU_SC_COMBINE_DENSE=reg,
-    "dense_pairadd" reassociates each run's sums and "dense_forcegate" sends
-    partial blocks through the run table: must-fail controls of the hash
-    comparison. Must stay unset in serving (the output is then wrong)."""
+    """Bench-only attribution knob (``bench_mode``): "skip_math" keeps the row
+    gathers and drops the scatter-adds, "half_cols" scatter-adds the first half
+    of each column partition. With ``dense_mode="reg"``, "dense_pairadd"
+    reassociates each run's sums and "dense_forcegate" sends partial blocks
+    through the run table: must-fail controls of the hash comparison. Must stay
+    unset in serving (the output is then wrong)."""
     normalized = mode.strip()
     if normalized not in _VALID_BENCH_MODES:
         raise ValueError(
-            f"TPU_SC_COMBINE_BENCH={normalized!r}: expected one of "
-            f"{sorted(_VALID_BENCH_MODES)}"
+            f"bench_mode={normalized!r}: expected one of {sorted(_VALID_BENCH_MODES)}"
         )
     return normalized
 
 
 def _dense_mode(mode: str = "") -> str:
-    """TPU_SC_COMBINE_DENSE: accumulate all-valid blocks with a static run
-    table instead of indexed scatter-adds. "reg" sums each destination's
-    consecutive routes in registers (one load and one store per run);
-    "addupdate" keeps the memory-side add but as contiguous row updates.
-    Unset = the indexed scatter-add for every block. Same additions in the
-    same order either way."""
+    """``dense_mode``: accumulate all-valid blocks with a static run table
+    instead of indexed scatter-adds. "reg" sums each destination's consecutive
+    routes in registers (one load and one store per run); "addupdate" keeps the
+    memory-side add but as contiguous row updates. Unset = the indexed
+    scatter-add for every block. Same additions in the same order either way."""
     normalized = mode.strip()
     if normalized not in ("", "reg", "addupdate"):
         raise ValueError(
-            f"TPU_SC_COMBINE_DENSE={normalized!r}: expected reg, addupdate or unset"
+            f"dense_mode={normalized!r}: expected 'reg', 'addupdate', or ''"
         )
     return normalized
 
@@ -463,7 +464,16 @@ def _main_kernel(
                                     continue
                                 acc_hi = accum_vmem_ref[row, col_slice]
                                 acc_lo = accum_vmem_ref[row, lo_slice]
-                                for route_lane in range(first, first + length):
+                                lanes = range(first, first + length)
+                                if pair_add:
+                                    lanes = list(lanes)
+                                    while len(lanes) >= 2:
+                                        h0, l0 = packed_halves(lanes[0], col_slice)
+                                        h1, l1 = packed_halves(lanes[1], col_slice)
+                                        acc_hi = acc_hi + (h0 + h1)
+                                        acc_lo = acc_lo + (l0 + l1)
+                                        lanes = lanes[2:]
+                                for route_lane in lanes:
                                     high, low = packed_halves(route_lane, col_slice)
                                     acc_hi = acc_hi + high
                                     acc_lo = acc_lo + low
@@ -617,6 +627,12 @@ def ragged_gather_reduce(
     result is the same bf16 [tokens, hidden] as for the unpacked rows."""
     bench_mode = _bench_mode(bench_mode)
     dense_mode = _dense_mode(dense_mode)
+    if bench_mode:
+        logger.warning_once(
+            "ragged_gather_reduce_v3 running with bench_mode=%r; "
+            "outputs are intentionally altered for benchmarking.",
+            bench_mode,
+        )
     sc_info = get_sparse_core_info()
     if x_packed:
         assert x.dtype == jnp.uint32, x.dtype

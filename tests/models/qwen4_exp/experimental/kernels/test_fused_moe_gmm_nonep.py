@@ -1318,6 +1318,269 @@ def test_gmm_mlp_v2_rejects_epv4_and_compact_scales(monkeypatch):
             cs2,
         )
 
+    # Packed sub-byte weights (should_unpack=True) raise ValueError instead of
+    # tracing an unpacked HBM DMA against packed int32 weights.
+    x_p = jax.ShapeDtypeStruct((640, 512), jnp.bfloat16)
+    w1_p = jax.ShapeDtypeStruct((4, 512 // 8, 512), jnp.int32)
+    w2_p = jax.ShapeDtypeStruct((4, 256 // 8, 512), jnp.int32)
+    s1_p = jax.ShapeDtypeStruct((4, 2, 1, 512), jnp.float32)
+    s2_p = jax.ShapeDtypeStruct((4, 1, 1, 512), jnp.float32)
+    gs_p = jax.ShapeDtypeStruct((4,), jnp.int32)
+    with pytest.raises(ValueError, match="packed sub-byte"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu", rhs_quant_dtype=jnp.int4
+            ),
+            x_p,
+            w1_p,
+            w2_p,
+            gs_p,
+            s1_p,
+            s2_p,
+        )
+
+    # Intermediate-padded w1 raises ValueError (not AssertionError).
+    w1_pad = jax.ShapeDtypeStruct((8, 256, 768), jnp.float8_e4m3fn)
+    s1_pad = jax.ShapeDtypeStruct((8, 1, 1, 768), jnp.float32)
+    with pytest.raises(ValueError, match="w1.shape"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu"
+            ),
+            x,
+            w1_pad,
+            w2,
+            gs,
+            s1_pad,
+            s2,
+        )
+
+    # Explicit tile_info2 with tile_n > aligned_n is rejected cleanly.
+    t_ok = gmm_v2.TileSizes(tile_m=128, tile_k=256, tile_n=256, bucket_base=128)
+    t_wide = gmm_v2.TileSizes(tile_m=128, tile_k=256, tile_n=512, bucket_base=128)
+    with pytest.raises(ValueError, match="single k/n tiles"):
+        jax.eval_shape(
+            lambda a, b, c, d, e, f: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, e, f, fuse_act="silu", tile_info1=t_ok, tile_info2=t_wide
+            ),
+            x,
+            w1,
+            w2,
+            gs,
+            s1,
+            s2,
+        )
+
+
+def test_vmem_guards_reject_oversized_epv_fused_mlp_and_tile_m(monkeypatch):
+    """Combined fused-MLP VMEM, E-scaled experts_per_visit VMEM, and
+    tiling_with_tile_m overrides stay within vmem_limit_bytes on TPU v7x."""
+    from jax._src import tpu_info as ti
+    from jax._src.pallas.mosaic import tpu_info as pti
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = ti.get_tpu_info_for_chip(ti.ChipVersion.TPU_7X, 1)
+    for mod in (pltpu, ti, pti):
+        monkeypatch.setattr(mod, "get_tpu_info", lambda: info, raising=False)
+    vmem_lim = int(info.vmem_capacity_bytes * 0.9)
+
+    # BF16 Qwen3.8 fused MLP at E=2 exceeds v7x's 64 MiB VMEM (~75 MiB).
+    x_bf = jax.ShapeDtypeStruct((32000, HIDDEN), jnp.bfloat16)
+    w1_bf = jax.ShapeDtypeStruct((EXPERTS, HIDDEN, 2 * INTER), jnp.bfloat16)
+    w2_bf = jax.ShapeDtypeStruct((EXPERTS, INTER, HIDDEN), jnp.bfloat16)
+    gs = jax.ShapeDtypeStruct((EXPERTS,), jnp.int32)
+    with pytest.raises(ValueError, match="combined VMEM"):
+        jax.eval_shape(
+            lambda a, b, c, d: gmm_v2.gmm_mlp_v2(
+                a, b, c, d, None, None, fuse_act="silu", experts_per_visit=2
+            ),
+            x_bf,
+            w1_bf,
+            w2_bf,
+            gs,
+        )
+
+    # Larger FP8 expert shape where E=1 fits (~52 MiB) but E=2 overflows (~88 MiB).
+    x_lg = jax.ShapeDtypeStruct((32000, 4096), jnp.bfloat16)
+    w_lg = jax.ShapeDtypeStruct((128, 4096, 3072), jnp.float8_e4m3fn)
+    s_lg = jax.ShapeDtypeStruct((128, 1, 1, 3072), jnp.float32)
+    gs_lg = jax.ShapeDtypeStruct((128,), jnp.int32)
+    with pytest.raises(ValueError, match="experts_per_visit=2 VMEM"):
+        jax.eval_shape(
+            lambda a, b, c, d: gmm_v2.gmm_v2(
+                a,
+                b,
+                c,
+                rhs_scale=d,
+                fuse_act="silu",
+                zero_initialize=False,
+                experts_per_visit=2,
+            ),
+            x_lg,
+            w_lg,
+            gs_lg,
+            s_lg,
+        )
+
+    # tiling_with_tile_m declines an override that would exceed vmem_limit_bytes.
+    fused_moe_gmm.tiling_with_tile_m.cache_clear()
+    go = jax.ShapeDtypeStruct((1,), jnp.int32)
+    base_cfg = gmm_v2.make_gmm_configs(
+        x_lg,
+        w_lg,
+        s_lg,
+        None,
+        gs_lg,
+        go,
+        tile_info=gmm_v2.calculate_tiling,
+        out_dtype=jnp.bfloat16,
+        vmem_limit_bytes=vmem_lim,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=False,
+        fuse_act="silu",
+    )
+    over = fused_moe_gmm.tiling_with_tile_m(2048)(
+        base_cfg.dims, base_cfg.lhs_cfgs, base_cfg.rhs_cfgs, vmem_lim, "silu"
+    )
+    assert over == base_cfg.tiles
+
+
+def test_prepare_routed_gmm_inputs_rejects_unknown_modes():
+    """Direct calls validate nonep_permute and nonep_gather instead of silently
+    falling back on typos."""
+    x = _hidden(64, 128)
+    ids = jnp.zeros((64, 2), jnp.int32)
+    w = jnp.ones((64, 2), jnp.bfloat16)
+    with pytest.raises(ValueError, match="nonep_permute"):
+        prepare_routed_gmm_inputs(
+            x,
+            ids,
+            w,
+            local_num_experts=8,
+            topk=2,
+            use_ep=False,
+            use_sparse_core=False,
+            nonep_permute="two_sort",
+        )
+    with pytest.raises(ValueError, match="nonep_gather"):
+        prepare_routed_gmm_inputs(
+            x,
+            ids,
+            w,
+            local_num_experts=8,
+            topk=2,
+            use_ep=False,
+            use_sparse_core=False,
+            nonep_gather="sc_pad",
+        )
+
+
+def test_fused_mlp_stays_off_when_w2_is_not_8bit(monkeypatch):
+    """fused_mlp admission checks w2.dtype bitwidth as well as w1.dtype."""
+    experts, hidden, inter, topk, tokens = 16, 512, 128, 4, 640
+    k1, k2, k3 = jax.random.split(jax.random.key(19), 3)
+    w1, s1 = _fp8_per_channel(k1, (experts, hidden, 2 * inter))
+    w2 = (jax.random.normal(k2, (experts, inter, hidden), jnp.float32) / 16).astype(
+        jnp.bfloat16
+    )
+    s2 = jnp.ones((experts, 1, 1, hidden), jnp.float32)
+    x = (jax.random.normal(k3, (tokens, hidden), jnp.float32) / 4).astype(jnp.bfloat16)
+    rng = np.random.default_rng(20)
+    ids = jnp.asarray(
+        np.stack([rng.choice(experts, topk, replace=False) for _ in range(tokens)]),
+        jnp.int32,
+    )
+    w = jnp.asarray(rng.random((tokens, topk)), jnp.bfloat16)
+    calls, mlp_calls = [], []
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", _ref_gmm(calls))
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "mlp_wrapper",
+        lambda *a, **k: mlp_calls.append((a, k)),
+    )
+    xs, gs, rev, wf, valid, tok = prepare_routed_gmm_inputs(
+        x,
+        ids,
+        w,
+        local_num_experts=experts,
+        topk=topk,
+        use_ep=False,
+        use_sparse_core=False,
+    )
+    fused_moe_gmm.moe_gmm(
+        xs,
+        w1,
+        s1,
+        None,
+        w2,
+        s2,
+        None,
+        gs,
+        rev,
+        wf,
+        valid,
+        tok,
+        activation="silu",
+        num_tokens=tokens,
+        topk=topk,
+        use_ep=False,
+        use_sparse_core=False,
+        nonep_fused_mlp=True,
+    )
+    assert mlp_calls == [] and len(calls) == 2
+
+
+def test_ragged_gather_reduce_warns_on_bench_mode_and_traces_packed_pairadd(
+    monkeypatch,
+):
+    """Non-empty bench_mode emits a warning_once, and dense_pairadd traces
+    under x_packed=True."""
+    from jax._src import tpu_info as ti
+    from jax._src.pallas.mosaic import tpu_info as pti
+    from jax.experimental.pallas import tpu as pltpu
+
+    warns = []
+
+    class _Log:
+        def warning_once(self, msg, *args):
+            warns.append(msg % args if args else msg)
+
+    monkeypatch.setattr(ragged_gather_reduce_v3, "logger", _Log())
+    x = jnp.zeros((8, 128), jnp.bfloat16)
+    idx = jnp.arange(8, dtype=jnp.int32)
+    w = jnp.ones((8,), jnp.float32)
+    valid = jnp.ones((8,), jnp.bool_)
+    ragged_gather_reduce_v3.ragged_gather_reduce(
+        x, idx, w, valid, reduce_group_size=2, bench_mode="skip_math"
+    )
+    assert len(warns) == 1 and "skip_math" in warns[0]
+
+    info = ti.get_tpu_info_for_chip(ti.ChipVersion.TPU_7X, 1)
+    for mod in (pltpu, ti, pti):
+        monkeypatch.setattr(mod, "get_tpu_info", lambda: info, raising=False)
+    x_p = jax.ShapeDtypeStruct((64000, HIDDEN // 2), jnp.uint32)
+    idx_p = jax.ShapeDtypeStruct((64000,), jnp.int32)
+    w_p = jax.ShapeDtypeStruct((64000,), jnp.float32)
+    valid_p = jax.ShapeDtypeStruct((64000,), jnp.bool_)
+    out = jax.eval_shape(
+        lambda a, b, c, d: ragged_gather_reduce_v3.ragged_gather_reduce(
+            a,
+            b,
+            c,
+            d,
+            reduce_group_size=TOPK,
+            x_packed=True,
+            dense_mode="reg",
+            bench_mode="dense_pairadd",
+        ),
+        x_p,
+        idx_p,
+        w_p,
+        valid_p,
+    )
+    assert out.shape == (6400, HIDDEN) and out.dtype == jnp.bfloat16
+
 
 @pytest.mark.parametrize("trim_rows", [True, False])
 def test_ragged_gather_v2_traces_with_either_trim_choice(monkeypatch, trim_rows):
@@ -1515,10 +1778,14 @@ def test_vllm_adapter_caches_distinct_ops_per_config(monkeypatch):
 
 @pytest.mark.parametrize("return_rows", [False, True])
 @pytest.mark.parametrize("with_row_info", [False, True])
-def test_vllm_adapter_fused_moe_gmm_real_jax_op_meta(return_rows, with_row_info):
+def test_vllm_adapter_fused_moe_gmm_real_jax_op_meta(
+    monkeypatch, return_rows, with_row_info
+):
     """vllm_adapter.fused_moe_gmm registers through the real pallas.jax_op
     bridge and runs _fake_fused_moe with positional row_info=None or Tensor."""
     import torch
+
+    monkeypatch.setattr(vllm_adapter, "_fused_moe_kernel_cache", {})
 
     tokens, hidden, inter, experts, topk = 8, 128, 128, 4, 2
     hidden_states = torch.empty((tokens, hidden), dtype=torch.bfloat16, device="meta")

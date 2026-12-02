@@ -45,6 +45,7 @@ from vllm_torchtpu.logger import init_logger
 
 from .gmm_v2 import (
     calculate_tiling,
+    estimate_gmm_vmem_bytes,
     get_packing_factor,
     gmm_mlp_v2,
     gmm_v2,
@@ -228,9 +229,25 @@ def tiling_with_tile_m(tile_m: int):
         tm = min(tile_m, align_to_multiple(dims.size_m, t.bucket_base))
         if tm == t.tile_m or tm % t.bucket_base:
             return t
-        return dataclasses.replace(
+        cand = dataclasses.replace(
             t, tile_m=tm, bucket_base=max(t.bucket_base, tm // 4)
         )
+        if (
+            vmem_limit_bytes > 0
+            and lhs_cfgs is not None
+            and rhs_cfgs is not None
+            and estimate_gmm_vmem_bytes(
+                cand.tile_m,
+                cand.tile_n,
+                cand.tile_k,
+                lhs_cfgs,
+                rhs_cfgs,
+                fuse_act=fuse_act,
+            )
+            > vmem_limit_bytes
+        ):
+            return t
+        return cand
 
     return tiling
 
@@ -331,8 +348,8 @@ def mlp_wrapper(
     experts_per_visit=1,
     pack_out=False,
 ):
-    """Both non-EP GMMs as one fused expert-MLP kernel (gmm_v2.gmm_mlp_v2,
-    TPU_MOE_NONEP_FUSED_MLP): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
+    """Both non-EP GMMs as one fused expert-MLP kernel (``gmm_v2.gmm_mlp_v2``,
+    ``nonep_fused_mlp``): bit-identical to gmm_wrapper(gmm_wrapper(x, w1,
     fuse_act), w2) with the same tiling. Raises ValueError where the two GMMs'
     tilings cannot share one pipeline (the caller falls back)."""
     tile_info = (
@@ -481,9 +498,8 @@ def prepare_routed_gmm_inputs(
     ignored without ``skip_padded_tokens``.
 
     ``nonep_permute`` and ``nonep_gather`` select how the non-EP path above the
-    single-sort row cap builds its permutation and gathers the routed rows
-    (``TPU_MOE_NONEP_PERMUTE``, ``TPU_MOE_NONEP_GATHER``). Every choice gives
-    bitwise the same outputs.
+    single-sort row cap builds its permutation and gathers the routed rows.
+    Every choice gives bitwise the same outputs.
 
     For non-EP runs `topk_indices_local` is always non-negative, so without
     ``skip_padded_tokens`` the valid-mask path computed below is a no-op
@@ -492,6 +508,16 @@ def prepare_routed_gmm_inputs(
     negative id which the mask filters out. Always running the masked branch
     keeps a single code path.
     """
+    valid_permutes = ("sorts", "two_sorts", "counting")
+    if nonep_permute not in valid_permutes:
+        raise ValueError(
+            f"nonep_permute={nonep_permute!r}: expected one of {valid_permutes}"
+        )
+    valid_gathers = ("xla", "xla_colchunk", "xla_chunked", "sc", "sc_padded")
+    if nonep_gather not in valid_gathers:
+        raise ValueError(
+            f"nonep_gather={nonep_gather!r}: expected one of {valid_gathers}"
+        )
     num_tokens_local = hidden_states_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
@@ -832,10 +858,10 @@ def moe_gmm(
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
-    ``nonep_combine_split`` > 1 (``TPU_MOE_NONEP_COMBINE_SPLIT``) runs the
-    second GMM and the SparseCore combine per block of output columns, so each
-    block's combine can run on the SparseCores while the TensorCore computes
-    the next block. Every column is computed and reduced exactly as unsplit.
+    ``nonep_combine_split`` > 1 runs the second GMM and the SparseCore combine
+    per block of output columns, so each block's combine can run on the
+    SparseCores while the TensorCore computes the next block. Every column is
+    computed and reduced exactly as unsplit.
 
     The valid-mask gating below is a no-op for non-EP runs without
     padded-token skipping (mask is all True); with skipping it also zeroes
@@ -844,7 +870,7 @@ def moe_gmm(
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
-    # m-tile override of the non-EP GMMs (TPU_MOE_NONEP_GMM_TILE_M); 0 = default.
+    # m-tile override of the non-EP GMMs; 0 = default.
     tile_m = 0 if use_ep else nonep_gmm_tile_m
     hoist = nonep_gmm_hoist_quant and not use_ep
     # gmm2's weight tile as this many concurrent column-part DMAs (non-EP).
@@ -852,19 +878,19 @@ def moe_gmm(
     # Consecutive experts per gmm_v2 pipeline step in both GMMs (non-EP: all
     # groups local, no group offset).
     epv = 1 if use_ep else nonep_gmm_experts_per_visit
-    # gmm2's own experts per step (TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT); 0 =
-    # gmm1's. gmm2's per-expert weight block is half gmm1's, so it streams
-    # slower; more experts per step give it larger blocks.
+    # gmm2's own experts per step; 0 = gmm1's. gmm2's per-expert weight block
+    # is half gmm1's, so it streams slower; more experts per step give it
+    # larger blocks.
     epv2 = (
         epv
         if use_ep or not nonep_gmm2_experts_per_visit
         else nonep_gmm2_experts_per_visit
     )
-    # Finer row buckets for both non-EP GMMs (TPU_MOE_NONEP_GMM_BUCKET); 0 = default.
+    # Finer row buckets for both non-EP GMMs; 0 = default.
     bucket = 0 if use_ep else nonep_gmm_bucket
 
-    # TPU_MOE_NONEP_FUSED_MLP: both GMMs in one kernel (one weight step of w1 +
-    # w2 per expert visit), bit-identical to the two calls below.
+    # Fused expert MLP: both GMMs in one kernel (one weight step of w1 + w2
+    # per expert visit), bit-identical to the two calls below.
     fused_mlp = (
         nonep_fused_mlp
         and not use_ep
@@ -878,6 +904,7 @@ def moe_gmm(
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
         and jax.dtypes.itemsize_bits(w1.dtype) == 8
+        and jax.dtypes.itemsize_bits(w2.dtype) == 8
         and w1.shape[2] == 2 * w2.shape[1]
     )
     if fused_mlp:
@@ -960,10 +987,10 @@ def moe_gmm(
             )
         return jnp.concatenate(blocks, axis=1)
 
-    # TPU_MOE_NONEP_COMBINE_PACKED: gmm2 stores each row's bf16 column pairs
-    # (j, j + hidden / 2) as whole 32-bit words (gmm_v2 pack_out) and the
-    # SparseCore combine gathers single rows instead of row pairs: half the
-    # gather bytes, the same values and sums.
+    # Packed combine: gmm2 stores each row's bf16 column pairs (j, j + hidden
+    # / 2) as whole 32-bit words (gmm_v2 pack_out) and the SparseCore combine
+    # gathers single rows instead of row pairs: half the gather bytes, the same
+    # values and sums.
     packed = (
         nonep_combine_packed
         and not use_ep
@@ -971,7 +998,7 @@ def moe_gmm(
         and rhs_split == 1
         and x.dtype == jnp.bfloat16
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and (size_n // 2) % 128 == 0
+        and size_n % 2 == 0
         and _local_ragged_combine_eligible(
             gmm1_res.shape[0], size_n, x.dtype, packed=True, **combine_kw
         )
