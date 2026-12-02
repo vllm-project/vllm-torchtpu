@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
+    TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: str = ""
     TPU_MINIMAX_M3_PT16: bool = False
     TPU_MINIMAX_M3_INDEX_FOLD_OPT: str = ""
     TPU_MINIMAX_M3_DECODE_GLUE_K25: str = ""
@@ -2871,6 +2872,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bf16 reduce-scatter, not bit-identical to it.
     "TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A": env_bool(
         "TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A", default=False
+    ),
+    # MiniMax M3 head-parallel prefill steps: their decode rows' DCP attention
+    # (query/candidate gathers, sparse attention, partial merge) runs over the
+    # static max_num_seqs * decode_rows rows, padded whatever the step's
+    # decode requests (c64 mixed steps: 512 rows for 22-30 requests). With
+    # "<rows>/<rows>/..." the step uses the smallest such row count that
+    # holds its decode rows (a lax.switch in the same program, so no extra
+    # compiled programs). Rows are independent: same outputs bit for bit.
+    # Multiples of 8 below the static count; empty (default) = off.
+    "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS": env_str(
+        "TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS", ""
     ),
     # MiniMax M3 MSA kernels read the block table from SMEM as 16-bit page
     # ids, two per 32-bit word (`models/minimax_m3/kernels/page_table.py`):
