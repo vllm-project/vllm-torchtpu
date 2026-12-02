@@ -30,10 +30,12 @@ from typing import Any
 from vllm_torchtpu import envs as tpu_envs
 
 from .pool_manifest import (
+    FA_BLOCK_ROW_REGION_NAME,
     TAG_DSA_IDX,
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_GDN_STATE,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     PoolManifest,
@@ -92,7 +94,11 @@ def fa_page_tokens(manifest: PoolManifest) -> int:
                 "FA page geometry requires exactly one live region per pool"
             )
         region = pool.regions[0]
-        tokens = int(region.num_units)
+        tokens = (
+            int(region.units_per_stride)
+            if region.name == FA_BLOCK_ROW_REGION_NAME
+            else int(region.num_units)
+        )
         if tokens <= 0:
             raise ValueError("FA page geometry must be positive")
         page_tokens.add(tokens)
@@ -203,6 +209,26 @@ def measured_fa_layout_fingerprint(
     unit_bytes = gdn_state_unit_bytes(manifest)
     if unit_bytes:
         payload["gdn_state_unit_bytes"] = unit_bytes
+    if any(
+        class_tag(pool.tag).startswith(TAG_GDN_STATE)
+        or any(r.name == FA_BLOCK_ROW_REGION_NAME for r in pool.regions)
+        for pool in manifest.pools
+    ):
+        counts = manifest.tag_counts()
+        coalesced_meta: dict[str, Any] = {}
+        for pool in manifest.pools:
+            if pool.tag in coalesced_meta:
+                continue
+            coalesced_meta[pool.tag] = {
+                "count": counts[pool.tag],
+                "dtype_tag": pool.dtype_tag,
+                "base_offset_bytes": int(pool.base_offset_bytes),
+                "block_stride_bytes": int(pool.block_stride_bytes),
+                "live_bytes_per_block": int(pool.live_bytes_per_block),
+                "regions": [region.to_dict() for region in pool.regions],
+            }
+        payload["coalesced_pools"] = True
+        payload["coalesced_pool_geometry"] = coalesced_meta
     return canonical_layout_fingerprint(payload), payload
 
 

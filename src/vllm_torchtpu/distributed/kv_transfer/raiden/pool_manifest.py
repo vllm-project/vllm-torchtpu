@@ -74,11 +74,13 @@ from .tags import (
     TAG_FA,
     TAG_GDN_CONV,
     TAG_GDN_SSM,
+    TAG_GDN_STATE,
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     class_tag,
     dsv4_group_tag,
     layer_tag,
+    split_layer_tag,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +88,7 @@ if TYPE_CHECKING:
 
 BINDING_PRIVATE_TYPED = "private_typed"
 BINDING_ALIASED_RAW = "aliased_raw"
+FA_BLOCK_ROW_REGION_NAME = "fa_block_row"
 
 
 class DeadStorageError(RuntimeError):
@@ -793,6 +796,7 @@ def build_qwen35_pool_manifest(
     fa_layout: FaLayoutHook | None = None,
     block_major: BlockMajorPoolLayout | None = None,
     layer_index_by_name: Mapping[str, int] | None = None,
+    coalesce_pools: bool = False,
 ) -> PoolManifest:
     """Builds the canonical pool manifest from the live materialization.
 
@@ -979,7 +983,308 @@ def build_qwen35_pool_manifest(
                 ),
             )
         )
-    return _bind_pool_manifest(entries, raw_tensors)
+    manifest = _bind_pool_manifest(entries, raw_tensors)
+    if coalesce_pools:
+        if per_layer_tags:
+            raise ManifestError(
+                "coalesce_pools is incompatible with per-layer pool tags"
+            )
+        if fa_layout is not None:
+            raise ManifestError(
+                "coalesce_pools requires the default token-major (NHD) FA layout"
+            )
+        return coalesce_qwen35_pool_manifest(manifest, block_major=block_major)
+    return manifest
+
+
+def coalesce_qwen35_pool_manifest(
+    manifest: PoolManifest,
+    *,
+    block_major: BlockMajorPoolLayout | None = None,
+) -> PoolManifest:
+    """Coalesce an admitted NHD Qwen3.5/3.6 manifest for identity head sharding.
+
+    Honors the PR #106 pooled ABI where each GDN layer stores SSM at offset 0
+    and conv immediately after SSM inside the same region page:
+    - Layer-major (``block_major is None``): merges each layer's contiguous
+      ``(gdn.ssm, gdn.conv)`` pair into one ``gdn.state`` pool (e.g.
+      ``113 -> 65`` pools on Qwen3.6-27B MTP: 17 FA + 48 GDN).
+    - Block-major (``block_major is not None``, single merged storage):
+      collapses all ``P`` contiguous FA regions into one ``fa`` pool
+      (``fa_block_row``) and each Mamba group's layers into one strided
+      ``gdn.state.g{ordinal}`` pool (e.g. ``113 -> 4`` pools: 1 FA + 3 GDN).
+    """
+    if manifest.binding != BINDING_ALIASED_RAW:
+        raise ManifestError(
+            f"pool coalescing requires aliased_raw binding; got {manifest.binding!r}"
+        )
+    if block_major is not None and len(manifest.storages) != 1:
+        raise ManifestError(
+            "block-major pool coalescing requires exactly 1 storage; got "
+            f"{len(manifest.storages)}"
+        )
+    for pool in manifest.pools:
+        if split_layer_tag(pool.tag)[1] is not None:
+            raise ManifestError(
+                f"pool coalescing does not support per-layer tag {pool.tag!r}"
+            )
+
+    fa_pools: list[PoolEntry] = []
+    conv_by_layer: dict[str, PoolEntry] = {}
+    ssm_by_layer: dict[str, PoolEntry] = {}
+    ordered_items: list[tuple[str, Any]] = []
+    seen_gdn_layers: set[str] = set()
+    for pool in manifest.pools:
+        if pool.tag == TAG_FA:
+            fa_pools.append(pool)
+            ordered_items.append(("fa", pool))
+        elif pool.tag == TAG_GDN_CONV or pool.tag.startswith(f"{TAG_GDN_CONV}."):
+            if pool.layer_name in conv_by_layer:
+                raise ManifestError(f"duplicate GDN conv pool for {pool.layer_name}")
+            conv_by_layer[pool.layer_name] = pool
+            if pool.layer_name not in seen_gdn_layers:
+                seen_gdn_layers.add(pool.layer_name)
+                ordered_items.append(("gdn", pool.layer_name))
+        elif pool.tag == TAG_GDN_SSM or pool.tag.startswith(f"{TAG_GDN_SSM}."):
+            if pool.layer_name in ssm_by_layer:
+                raise ManifestError(f"duplicate GDN ssm pool for {pool.layer_name}")
+            ssm_by_layer[pool.layer_name] = pool
+            if pool.layer_name not in seen_gdn_layers:
+                seen_gdn_layers.add(pool.layer_name)
+                ordered_items.append(("gdn", pool.layer_name))
+        else:
+            raise ManifestError(
+                f"pool coalescing encountered unsupported tag {pool.tag!r}"
+            )
+    if set(conv_by_layer) != set(ssm_by_layer):
+        raise ManifestError("pool coalescing requires paired gdn.conv and gdn.ssm")
+
+    def _merge_gdn_pair(layer_name: str) -> tuple[str, PoolEntry]:
+        ssm = ssm_by_layer[layer_name]
+        conv = conv_by_layer[layer_name]
+        ssm_suffix = ssm.tag[len(TAG_GDN_SSM) :]
+        conv_suffix = conv.tag[len(TAG_GDN_CONV) :]
+        if ssm_suffix != conv_suffix:
+            raise ManifestError(
+                f"GDN conv/ssm suffix mismatch for {layer_name}: "
+                f"{conv.tag!r} vs {ssm.tag!r}"
+            )
+        if (
+            ssm.storage_index != conv.storage_index
+            or ssm.block_stride_bytes != conv.block_stride_bytes
+            or ssm.num_blocks != conv.num_blocks
+        ):
+            raise ManifestError(
+                f"GDN conv/ssm storage geometry mismatch for {layer_name}"
+            )
+        ssm_live = int(ssm.live_bytes_per_block)
+        conv_live = int(conv.live_bytes_per_block)
+        if (
+            min(r.offset_bytes for r in ssm.regions) != 0
+            or max(r.extent_end_bytes for r in ssm.regions) != ssm_live
+        ):
+            raise ManifestError(f"GDN ssm region is not dense for {layer_name}")
+        if (
+            min(r.offset_bytes for r in conv.regions) != 0
+            or max(r.extent_end_bytes for r in conv.regions) != conv_live
+        ):
+            raise ManifestError(f"GDN conv region is not dense for {layer_name}")
+        # PR #106 pooled ABI places SSM first and conv immediately after SSM.
+        if conv.base_offset_bytes != ssm.base_offset_bytes + ssm_live:
+            raise ManifestError(
+                f"GDN state for {layer_name} is not contiguous SSM-then-conv: "
+                f"ssm_base={ssm.base_offset_bytes}, ssm_live={ssm_live}, "
+                f"conv_base={conv.base_offset_bytes}"
+            )
+        state_bytes = ssm_live + conv_live
+        if ssm.base_offset_bytes + state_bytes > ssm.block_stride_bytes:
+            raise ManifestError(
+                f"coalesced GDN state for {layer_name} exceeds block stride"
+            )
+        merged = PoolEntry(
+            tag=TAG_GDN_STATE + ssm_suffix,
+            layer_name=layer_name,
+            storage_index=ssm.storage_index,
+            base_offset_bytes=ssm.base_offset_bytes,
+            block_stride_bytes=ssm.block_stride_bytes,
+            num_blocks=ssm.num_blocks,
+            regions=(
+                RegionSpec(
+                    name="gdn_state",
+                    offset_bytes=0,
+                    stride_bytes=state_bytes,
+                    unit_bytes=state_bytes,
+                    num_units=1,
+                    units_per_stride=1,
+                ),
+            ),
+            dtype_tag=ssm.dtype_tag,
+        )
+        return ssm_suffix, merged
+
+    if block_major is None:
+        layer_major_pools: list[PoolEntry] = []
+        for kind, item in ordered_items:
+            if kind == "fa":
+                layer_major_pools.append(item)
+            else:
+                _, merged = _merge_gdn_pair(item)
+                layer_major_pools.append(merged)
+        result = PoolManifest(
+            binding=manifest.binding,
+            storages=list(manifest.storages),
+            pools=layer_major_pools,
+        )
+        result.geometry_by_tag()
+        return result
+
+    num_regions = int(block_major.num_pools)
+    if len(fa_pools) != num_regions:
+        raise ManifestError(
+            "block-major FA coalescing requires one FA pool per region: "
+            f"got {len(fa_pools)}, expected {num_regions}"
+        )
+    fa_sorted = sorted(fa_pools, key=lambda p: p.base_offset_bytes)
+    first_fa = fa_sorted[0]
+    if len(first_fa.regions) != 1:
+        raise ManifestError("block-major FA coalescing requires one region per FA pool")
+    first_region = first_fa.regions[0]
+    page_tokens = int(first_region.num_units)
+    token_bytes = int(first_region.stride_bytes)
+    if first_region.offset_bytes != 0 or token_bytes != int(
+        first_region.unit_bytes
+    ) * int(first_region.units_per_stride):
+        raise ManifestError("block-major FA coalescing requires dense token regions")
+    region_bytes = page_tokens * token_bytes
+    row_bytes = num_regions * region_bytes
+    for idx, pool in enumerate(fa_sorted):
+        if (
+            pool.storage_index != 0
+            or pool.base_offset_bytes != idx * region_bytes
+            or pool.block_stride_bytes != row_bytes
+            or pool.live_bytes_per_block != region_bytes
+            or pool.dtype_tag != first_fa.dtype_tag
+            or pool.regions != first_fa.regions
+        ):
+            raise ManifestError(
+                "block-major FA pools do not form contiguous uniform regions "
+                f"at index {idx} ({pool.layer_name})"
+            )
+
+    coalesced_pools: list[PoolEntry] = [
+        PoolEntry(
+            tag=TAG_FA,
+            layer_name=first_fa.layer_name,
+            storage_index=0,
+            base_offset_bytes=0,
+            block_stride_bytes=row_bytes,
+            num_blocks=first_fa.num_blocks,
+            regions=(
+                RegionSpec(
+                    name=FA_BLOCK_ROW_REGION_NAME,
+                    offset_bytes=0,
+                    stride_bytes=region_bytes,
+                    unit_bytes=token_bytes,
+                    num_units=num_regions,
+                    units_per_stride=page_tokens,
+                ),
+            ),
+            dtype_tag=first_fa.dtype_tag,
+        )
+    ]
+
+    groups: dict[str, list[PoolEntry]] = {}
+    for kind, item in ordered_items:
+        if kind != "gdn":
+            continue
+        suffix, merged = _merge_gdn_pair(item)
+        groups.setdefault(suffix, []).append(merged)
+
+    for suffix, members in groups.items():
+        members_sorted = sorted(members, key=lambda p: p.base_offset_bytes)
+        head = members_sorted[0]
+        state_bytes = int(head.live_bytes_per_block)
+        offsets: list[int] = []
+        for entry in members_sorted:
+            if (
+                entry.storage_index != 0
+                or entry.block_stride_bytes != row_bytes
+                or entry.num_blocks != head.num_blocks
+                or entry.live_bytes_per_block != state_bytes
+                or entry.dtype_tag != head.dtype_tag
+            ):
+                raise ManifestError(
+                    f"block-major GDN group {suffix!r} has non-uniform entries "
+                    f"({entry.layer_name})"
+                )
+            offsets.append(int(entry.base_offset_bytes))
+        first_offset = offsets[0]
+        if len(offsets) == 1:
+            gdn_regions: tuple[RegionSpec, ...] = (
+                RegionSpec(
+                    name="gdn_state",
+                    offset_bytes=0,
+                    stride_bytes=state_bytes,
+                    unit_bytes=state_bytes,
+                    num_units=1,
+                    units_per_stride=1,
+                ),
+            )
+        else:
+            deltas = [offsets[i + 1] - offsets[i] for i in range(len(offsets) - 1)]
+            if any(delta < state_bytes for delta in deltas):
+                raise ManifestError(
+                    f"block-major GDN group {suffix!r} regions overlap: {offsets}"
+                )
+            if len(set(deltas)) == 1:
+                gdn_regions = (
+                    RegionSpec(
+                        name="gdn_state",
+                        offset_bytes=0,
+                        stride_bytes=deltas[0],
+                        unit_bytes=state_bytes,
+                        num_units=len(offsets),
+                        units_per_stride=1,
+                    ),
+                )
+            else:
+                gdn_regions = tuple(
+                    RegionSpec(
+                        name=f"gdn_state_{i}",
+                        offset_bytes=off - first_offset,
+                        stride_bytes=state_bytes,
+                        unit_bytes=state_bytes,
+                        num_units=1,
+                        units_per_stride=1,
+                    )
+                    for i, off in enumerate(offsets)
+                )
+        last_byte = first_offset + max(r.extent_end_bytes for r in gdn_regions)
+        if last_byte > row_bytes:
+            raise ManifestError(
+                f"block-major coalesced GDN group {suffix!r} extends past row "
+                f"stride ({last_byte} > {row_bytes})"
+            )
+        coalesced_pools.append(
+            PoolEntry(
+                tag=TAG_GDN_STATE + suffix,
+                layer_name=head.layer_name,
+                storage_index=0,
+                base_offset_bytes=first_offset,
+                block_stride_bytes=row_bytes,
+                num_blocks=head.num_blocks,
+                regions=gdn_regions,
+                dtype_tag=head.dtype_tag,
+            )
+        )
+
+    result = PoolManifest(
+        binding=manifest.binding,
+        storages=list(manifest.storages),
+        pools=coalesced_pools,
+    )
+    result.geometry_by_tag()
+    return result
 
 
 # KV dtypes the Kimi pool is admitted with. The KDA state regions keep their

@@ -24,6 +24,7 @@ from collections.abc import Callable
 TAG_FA = "fa"
 TAG_GDN_CONV = "gdn.conv"
 TAG_GDN_SSM = "gdn.ssm"
+TAG_GDN_STATE = "gdn.state"
 TAG_DSA_IDX = "dsa.idx"
 TAG_MLA_NOPE = "mla.nope"
 TAG_MLA_ROPE = "mla.rope"

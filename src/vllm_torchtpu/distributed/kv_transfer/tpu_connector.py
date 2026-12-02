@@ -2331,6 +2331,7 @@ class TPURaidenConnectorWorker:
                     gdn_geometry=gdn_geometry,
                     block_major=runner.bm_pool_layout,
                     layer_index_by_name=layer_index_by_name,
+                    coalesce_pools=self._stage3_coalesce_pools_enabled(),
                 )
         # Hard-fail before manager construction if the pools point at storage
         # that the model kernels do not actually use.
@@ -2395,6 +2396,11 @@ class TPURaidenConnectorWorker:
             for tag, count in counts.items()
             if str(tag).startswith(rpm.TAG_GDN_SSM)
         )
+        gdn_state_count = sum(
+            count
+            for tag, count in counts.items()
+            if str(tag).startswith(rpm.TAG_GDN_STATE)
+        )
         summary_geometry = {tag: dict(geo) for tag, geo in geometry.items()}
         summary.update(
             {
@@ -2409,7 +2415,7 @@ class TPURaidenConnectorWorker:
 
         logger.info(
             "Raiden pool admission complete topology=%s role=%s binding=%s "
-            "pools=%d storages=%d fa=%d gdn.conv=%d gdn.ssm=%d",
+            "pools=%d storages=%d fa=%d gdn.conv=%d gdn.ssm=%d gdn.state=%d",
             topology,
             role,
             manifest.binding,
@@ -2418,6 +2424,7 @@ class TPURaidenConnectorWorker:
             len(manifest.pools_of_class(rpm.TAG_FA)),
             gdn_conv_count,
             gdn_ssm_count,
+            gdn_state_count,
         )
         for tag, geo in geometry.items():
             logger.info(
@@ -3608,25 +3615,46 @@ class TPURaidenConnectorWorker:
                         f"divisible by {_TPU_PHYSICAL_TOKEN_BYTES}; "
                         f"got {token_bytes}"
                     )
-                fa_registration = lower_fa_spans(
-                    num_tokens=num_tokens,
-                    transfer_rank=lowering_rank,
-                    parallelism=lowering_parallelism,
-                    interleave_tokens=interleave_tokens,
-                    page_tokens=page_tokens,
-                    token_bytes=token_bytes,
-                    block_ids=list(local_ids),
-                )
-                if identity_tp_nhd:
-                    fa_registration = dataclasses.replace(
-                        fa_registration,
-                        spans=tuple(
-                            dataclasses.replace(
-                                span, dst_unit_ordinal=int(self.tp_rank)
-                            )
-                            for span in fa_registration.spans
+                coalesced_fa_region = self._stage3_coalesced_fa_block_row_region()
+                if coalesced_fa_region is not None:
+                    from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (  # noqa: E501
+                        lower_block_major_fa_spans,
+                    )
+
+                    if lowering_parallelism != 1 or dst_dcp_size != 1:
+                        raise ValueError(
+                            "coalesced block-major FA lowering requires pcp=1 and dcp=1"
+                        )
+                    fa_registration = lower_block_major_fa_spans(
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens,
+                        token_bytes=int(coalesced_fa_region.unit_bytes),
+                        num_regions=int(coalesced_fa_region.num_units),
+                        block_ids=list(local_ids),
+                        dst_unit_ordinal=(
+                            int(self.tp_rank) if identity_tp_nhd else None
                         ),
                     )
+                else:
+                    fa_registration = lower_fa_spans(
+                        num_tokens=num_tokens,
+                        transfer_rank=lowering_rank,
+                        parallelism=lowering_parallelism,
+                        interleave_tokens=interleave_tokens,
+                        page_tokens=page_tokens,
+                        token_bytes=token_bytes,
+                        block_ids=list(local_ids),
+                    )
+                    if identity_tp_nhd:
+                        fa_registration = dataclasses.replace(
+                            fa_registration,
+                            spans=tuple(
+                                dataclasses.replace(
+                                    span, dst_unit_ordinal=int(self.tp_rank)
+                                )
+                                for span in fa_registration.spans
+                            ),
+                        )
             if fa_registration.spans:
                 # One identical declaration per FA tag this rank holds
                 # (one per FA layer under per-layer tags).
@@ -4317,13 +4345,94 @@ class TPURaidenConnectorWorker:
             raise RuntimeError("Stage-3 admitted manifest contains no FA pools")
         return tags
 
+    def _stage3_coalesce_pools_enabled(self) -> bool:
+        """Whether opt-in Stage-3 pool coalescing is active on this worker."""
+        if not tpu_envs.TPU_RAIDEN_COALESCE_POOLS:
+            return False
+        if _use_per_layer_pool_tags():
+            raise ValueError(
+                "TPU_RAIDEN_COALESCE_POOLS=1 is incompatible with "
+                "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1"
+            )
+        if _raiden_seq_on_lane_layout():
+            raise ValueError(
+                "TPU_RAIDEN_COALESCE_POOLS=1 requires NHD (non-HND) layout"
+            )
+        if self._stage3_kimi:
+            raise ValueError("TPU_RAIDEN_COALESCE_POOLS=1 does not support Kimi K3")
+        parallel = self.vllm_config.parallel_config
+        pcp_size = int(parallel.prefill_context_parallel_size or 1)
+        dcp_size = (
+            _raiden_dst_dcp_size(self.vllm_config)
+            if self.is_producer
+            else int(parallel.decode_context_parallel_size or 1)
+        )
+        if pcp_size != 1 or dcp_size != 1:
+            raise ValueError(
+                "TPU_RAIDEN_COALESCE_POOLS=1 requires identity sharding "
+                f"(pcp=1, dcp=1); got pcp={pcp_size}, dcp={dcp_size}"
+            )
+        if self.is_producer:
+            dst_shards = _raiden_dst_shards()
+            if dst_shards != int(self.tp_size):
+                raise ValueError(
+                    "TPU_RAIDEN_COALESCE_POOLS=1 requires identity TP head "
+                    f"sharding (dst_shards == tp_size); got "
+                    f"dst_shards={dst_shards}, tp_size={self.tp_size}"
+                )
+        elif tpu_envs.TPU_RAIDEN_DST_SHARDS is not None and int(
+            tpu_envs.TPU_RAIDEN_DST_SHARDS
+        ) != int(self.tp_size):
+            raise ValueError(
+                "TPU_RAIDEN_COALESCE_POOLS=1 consumer requires matching "
+                f"TPU_RAIDEN_DST_SHARDS == tp_size; got "
+                f"{tpu_envs.TPU_RAIDEN_DST_SHARDS} vs {self.tp_size}"
+            )
+        return True
+
+    def _stage3_coalesced_fa_block_row_region(self) -> Any | None:
+        """Return the fa_block_row RegionSpec when FA pools are coalesced."""
+        manifest = self._raiden_manifest
+        if manifest is None or not hasattr(manifest, "pools_of_class"):
+            return None
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            FA_BLOCK_ROW_REGION_NAME,
+        )
+
+        fa_pools = manifest.pools_of_class("fa")
+        if (
+            len(fa_pools) == 1
+            and len(fa_pools[0].regions) == 1
+            and fa_pools[0].regions[0].name == FA_BLOCK_ROW_REGION_NAME
+        ):
+            return fa_pools[0].regions[0]
+        return None
+
+    def _stage3_state_is_coalesced(self) -> bool:
+        """Whether admitted GDN state pools use coalesced gdn.state tags."""
+        manifest = self._raiden_manifest
+        pools = tuple(getattr(manifest, "pools", ()) or ())
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import TAG_GDN_STATE
+
+        return any(
+            str(getattr(pool, "tag", "")).startswith(TAG_GDN_STATE) for pool in pools
+        )
+
     def _stage3_state_registration_tags(self) -> list[tuple[str, int]]:
         """(exact state tag, mamba group ordinal) pairs this rank declares:
         one per state class and group, or one per state pool under
         per-layer tags. Class order first, then manifest order."""
-        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            TAG_GDN_STATE,
+            split_layer_tag,
+        )
 
         if not _use_per_layer_pool_tags():
+            if self._stage3_state_is_coalesced():
+                return [
+                    (f"{TAG_GDN_STATE}.g{ordinal}", ordinal)
+                    for ordinal in range(self._stage3_state_group_count)
+                ]
             return [
                 (f"{tag}.g{ordinal}", ordinal)
                 for tag in _STAGE3_STATE_CLASS_TAGS
@@ -4375,6 +4484,7 @@ class TPURaidenConnectorWorker:
                 f"groups={self._stage3_state_group_count}"
             )
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_coalesced_gdn_state_spans,
             lower_kda_state_shard_spans,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
@@ -4390,6 +4500,7 @@ class TPURaidenConnectorWorker:
             registration_source_bytes,
             sol_fa_geometry_from_manifest,
         )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import TAG_GDN_STATE
 
         assert self._raiden_manifest is not None
         aliased_raw = self._raiden_manifest.binding == BINDING_ALIASED_RAW
@@ -4458,6 +4569,18 @@ class TPURaidenConnectorWorker:
                     parallelism=parallelism,
                     dst_shards=dst_shards,
                     regions=self._stage3_state_regions(exact_tag),
+                )
+            elif exact_tag == TAG_GDN_STATE or exact_tag.startswith(
+                f"{TAG_GDN_STATE}."
+            ):
+                registration = lower_coalesced_gdn_state_spans(
+                    tag=exact_tag,
+                    block_id=int(block_id),
+                    live_bytes_per_block=admitted_live_bytes,
+                    dst_unit_ordinal=(
+                        int(self.tp_rank) if int(self.tp_size) > 1 else None
+                    ),
+                    physical_granule_bytes=physical_granule,
                 )
             else:
                 registration = lower_gdn_state_shard_spans_sol(
@@ -5017,9 +5140,16 @@ class TPURaidenConnectorWorker:
                 dst_shards=1,
             )
         else:
-            token_bytes = self._stage3_fa_token_bytes(
-                int(self.vllm_config.cache_config.block_size)
-            )
+            page_tokens = int(self.vllm_config.cache_config.block_size)
+            if (
+                self._stage3_coalesced_fa_block_row_region() is not None
+                and skip_tokens % page_tokens != 0
+            ):
+                raise ValueError(
+                    "coalesced block-major FA prefix skip must cover whole "
+                    f"blocks: skip_tokens={skip_tokens}, page_tokens={page_tokens}"
+                )
+            token_bytes = self._stage3_fa_token_bytes(page_tokens)
             return skip_tokens * token_bytes
 
     def _stage3_load_wire_args(
@@ -6313,7 +6443,11 @@ class TPURaidenConnectorWorker:
             storage = int(pool.storage_index)
             if tag.startswith(rpm.TAG_FA):
                 blocks = fa_pages
-            elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(rpm.TAG_GDN_SSM):
+            elif (
+                tag.startswith(rpm.TAG_GDN_CONV)
+                or tag.startswith(rpm.TAG_GDN_SSM)
+                or tag.startswith(rpm.TAG_GDN_STATE)
+            ):
                 blocks = 1
             else:
                 full_mirror.add(storage)
@@ -6397,8 +6531,10 @@ class TPURaidenConnectorWorker:
                 table = group_of_layer.get(layer_name, layer_name)
                 if tag.startswith(rpm.TAG_FA):
                     fa_storages.add(storage)
-                elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(
-                    rpm.TAG_GDN_SSM
+                elif (
+                    tag.startswith(rpm.TAG_GDN_CONV)
+                    or tag.startswith(rpm.TAG_GDN_SSM)
+                    or tag.startswith(rpm.TAG_GDN_STATE)
                 ):
                     state_tables.setdefault(storage, set()).add(table)
                 else:

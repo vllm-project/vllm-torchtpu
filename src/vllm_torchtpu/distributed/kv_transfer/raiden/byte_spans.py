@@ -159,6 +159,105 @@ def lower_fa_spans(
     )
 
 
+def lower_block_major_fa_spans(
+    *,
+    num_tokens: int,
+    page_tokens: int,
+    token_bytes: int,
+    num_regions: int,
+    block_ids: Sequence[int],
+    dst_unit_ordinal: int | None = None,
+    physical_granule_bytes: int = _TPU_PHYSICAL_TOKEN_BYTES,
+) -> PoolSpanRegistration:
+    """Lower identity-sharded coalesced block-major FA rows to byte spans.
+
+    Every request page (including a partial tail page) transfers as one
+    contiguous ``num_regions * page_tokens * token_bytes`` row span so the
+    Raiden planner observes gap-free destination coverage within each block
+    (matching ``lower_glm_dcp_identity_spans``). Trailing slots past
+    ``num_tokens`` on the final page are never read by attention kernels and
+    are overwritten as decode appends.
+    """
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    if page_tokens <= 0 or token_bytes <= 0 or num_regions <= 0:
+        raise ValueError("page_tokens, token_bytes, and num_regions must be positive")
+    if physical_granule_bytes <= 0 or token_bytes % physical_granule_bytes:
+        raise ValueError(
+            "coalesced block-major FA token_bytes must be a whole multiple of "
+            f"{physical_granule_bytes}; got {token_bytes}"
+        )
+    num_pages = (num_tokens + page_tokens - 1) // page_tokens
+    if len(block_ids) != num_pages:
+        raise ValueError(
+            "block_ids must match block-major FA page count: "
+            f"got {len(block_ids)}, expected {num_pages} for {num_tokens} tokens"
+        )
+    row_bytes = num_regions * page_tokens * token_bytes
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=page,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=page * row_bytes,
+            size_bytes=row_bytes,
+            dst_unit_ordinal=dst_unit_ordinal,
+        )
+        for page in range(num_pages)
+    )
+    return PoolSpanRegistration(
+        tag="fa",
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=spans,
+        declared_bytes=num_pages * row_bytes,
+        dst_space_version=1,
+    )
+
+
+def lower_coalesced_gdn_state_spans(
+    *,
+    tag: str,
+    block_id: int,
+    live_bytes_per_block: int,
+    dst_unit_ordinal: int | None = None,
+    physical_granule_bytes: int = _TPU_PHYSICAL_TOKEN_BYTES,
+) -> PoolSpanRegistration:
+    """Lower one identity-sharded coalesced GDN state pool (SSM-then-conv).
+
+    Raiden byte spans address compact-live byte space ``[0, live_bytes_per_block)``;
+    under block-major coalescing the pool's strided ``RegionSpec`` maps that
+    compact range onto each layer's ``[SSM | conv]`` bytes across regions while
+    skipping the unused inter-layer tail gap.
+    """
+    if not tag:
+        raise ValueError("state pool tag must not be empty")
+    if block_id < 0:
+        raise ValueError("state block id must be non-negative")
+    if live_bytes_per_block <= 0 or physical_granule_bytes <= 0:
+        raise ValueError("live_bytes_per_block and physical granule must be positive")
+    if live_bytes_per_block % physical_granule_bytes:
+        raise ValueError(
+            "coalesced GDN state live bytes must be whole physical tokens: "
+            f"bytes={live_bytes_per_block}, granule={physical_granule_bytes}"
+        )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=(int(block_id),),
+        spans=(
+            PoolByteSpan(
+                src_block_ordinal=0,
+                src_offset_bytes=0,
+                dst_block_index=0,
+                dst_offset_bytes=0,
+                size_bytes=live_bytes_per_block,
+                dst_unit_ordinal=dst_unit_ordinal,
+            ),
+        ),
+        declared_bytes=live_bytes_per_block,
+        dst_space_version=0,
+    )
+
+
 def _region_value(region: object, name: str) -> int | str:
     value = region[name] if isinstance(region, dict) else getattr(region, name)
     return str(value) if name == "name" else int(value)
