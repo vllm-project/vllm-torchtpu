@@ -1477,6 +1477,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
     ),
+    # gmm_decode_stream_fold: move epilogue work under the first weight
+    # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the
+    # prologue, "mask" zeroes the unwritten routed-buffer blocks there so the
+    # epilogue reads rows unmasked, "hid" issues the first hidden-state block
+    # ahead of the weights. "1"/"on" = all three. Same values. Empty = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", ""
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =
