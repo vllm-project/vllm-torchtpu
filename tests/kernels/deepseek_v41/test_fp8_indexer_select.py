@@ -222,79 +222,123 @@ def test_paged_mqa_key_tile_aligns_v7_fragment_groups(width, page_size):
     assert tile % page_size == 0
 
 
-@pytest.mark.parametrize("publish", [False, True], ids=["dense", "publish"])
-def test_short_context_entry_bypass_and_candidate_skip(publish):
-    """Short batches (batch_max <= topk) bypass scoring, publishing and gather."""
+@pytest.mark.parametrize("width", [49416, 524288])
+def test_short_context_prefill_bypass_and_candidate_skip(width):
+    """Short prefill batches (T >= 512, batch_max <= topk) skip scoring and gather."""
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
-    tokens, width, page_size, count, block = 48, 98832, 256, 2048 if publish else 0, 8
+    tokens, page_size, count, block = 512, 256, 2048, 8
     layout = PackedFP8Layout(8, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
     pool = _pack(jnp.ones((layout.pages * page_size, 128), jnp.bfloat16), layout)
     table = jnp.zeros((8, -(-width // page_size)), jnp.int32)
     q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
     weights = jnp.ones((tokens, 32), jnp.float32)
-    # 7 active requests (42 rows) + 6 trailing padding rows (-1)
+    # 7 active requests (448 rows, 64 rows each) + 64 trailing padding rows (-1)
     requests = jnp.concatenate(
-        (jnp.repeat(jnp.arange(7, dtype=jnp.int32), 6), jnp.full((6,), -1, jnp.int32))
+        (jnp.repeat(jnp.arange(7, dtype=jnp.int32), 64), jnp.full((64,), -1, jnp.int32))
     )
-    row_lens = np.tile(np.array([0, 1, 8, 9, 511, 512], dtype=np.int32), 7)
-    lengths = jnp.asarray(np.concatenate((row_lens, np.zeros(6, dtype=np.int32))))
-    offsets = jnp.array([0, 6, 12, 18, 24, 30, 36, 42, 42], dtype=jnp.int32)
-    cands = jnp.full((tokens, count), -1, jnp.int32)
+    row_lens = np.tile(np.arange(1, 65, dtype=np.int32), 7)
+    lengths = jnp.asarray(np.concatenate((row_lens, np.zeros(64, dtype=np.int32))))
+    offsets = jnp.array([0, 64, 128, 192, 256, 320, 384, 448, 448], dtype=jnp.int32)
+    empty_cands = jnp.empty((tokens, 0), jnp.int32)
 
-    selected, published = jax.jit(
+    select_fn = jax.jit(
         lambda: select_indices_and_blocks(
             q,
             (pool,),
             table,
             weights,
             lengths,
-            cands,
+            empty_cands,
             requests,
             lengths.max().reshape(1),
             offsets,
             layout_args,
             TOPK,
             block,
-            publish,
+            False,
             False,
             True,
             width,
-        )
-    )()
-    selected_np, published_np = np.asarray(selected), np.asarray(published)
-    assert (selected_np[42:] == -1).all()
-    for row in range(42):
+        )[0]
+    )
+    lowered_text = select_fn.lower().as_text()
+    # Flat dispatch: 1 stablehlo.case on both 98K (cond) and 1M (3-way switch).
+    assert lowered_text.count("stablehlo.case") == 1
+    selected_np = np.asarray(select_fn())
+    assert (selected_np[448:] == -1).all()
+    for row in (0, 1, 63, 64, 447):
         length = int(row_lens[row])
         np.testing.assert_array_equal(selected_np[row, :length], np.arange(length))
         assert (selected_np[row, length:] == -1).all()
-        if publish:
-            nblk = (length + block - 1) // block
-            np.testing.assert_array_equal(published_np[row, :nblk], np.arange(nblk))
-            assert (published_np[row, nblk:] == -1).all()
-    if publish:
-        assert (published_np[42:] == -1).all()
-        gathered = jax.jit(
-            lambda: prepare_candidate_keys(
-                (pool,),
-                table,
-                published,
-                requests,
-                layout_args,
-                block,
-                width,
-                skip=jnp.bool_(True),
+
+    # Candidate gather skip sets SparseCore live/active_steps to 0 while
+    # preserving valid_queries for select_from_prepared_candidates.
+    pub_cands = jnp.full((tokens, count), -1, jnp.int32)
+    gathered = jax.jit(
+        lambda: prepare_candidate_keys(
+            (pool,),
+            table,
+            pub_cands,
+            requests,
+            layout_args,
+            block,
+            width,
+            skip=jnp.bool_(True),
+        )
+    )()
+    sel_prep = np.asarray(
+        jax.jit(
+            lambda: select_from_prepared_candidates(
+                q, weights, lengths, gathered, TOPK, block, True, width
             )
         )()
-        sel_prep = np.asarray(
-            jax.jit(
-                lambda: select_from_prepared_candidates(
-                    q, weights, lengths, gathered, TOPK, block, True, width
-                )
-            )()
+    )
+    np.testing.assert_array_equal(sel_prep, selected_np)
+
+
+def test_publish_prefill_emits_no_conditional_barrier():
+    """Publishing layers (L20) stay free of kConditional scheduling barriers."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 selection requires TPU")
+    tokens, width, page_size, count, block = 512, 524288, 256, 2048, 8
+    layout = PackedFP8Layout(8, page_size=page_size)
+    layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
+    pool = _pack(jnp.ones((layout.pages * page_size, 128), jnp.bfloat16), layout)
+    table = jnp.zeros((1, -(-width // page_size)), jnp.int32)
+    q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((tokens, 32), jnp.float32)
+    requests = jnp.zeros((tokens,), jnp.int32)
+    lengths = jnp.arange(1, tokens + 1, dtype=jnp.int32)
+    offsets = jnp.array([0, tokens], dtype=jnp.int32)
+    cands = jnp.full((tokens, count), -1, jnp.int32)
+
+    lowered_text = (
+        jax.jit(
+            lambda: select_indices_and_blocks(
+                q,
+                (pool,),
+                table,
+                weights,
+                lengths,
+                cands,
+                requests,
+                lengths.max().reshape(1),
+                offsets,
+                layout_args,
+                TOPK,
+                block,
+                True,
+                False,
+                True,
+                width,
+            )
         )
-        np.testing.assert_array_equal(sel_prep, selected_np)
+        .lower()
+        .as_text()
+    )
+    assert lowered_text.count("stablehlo.case") == 0
 
 
 @pytest.mark.parametrize(
@@ -306,10 +350,10 @@ def test_short_context_entry_bypass_and_candidate_skip(publish):
         (192, 524288, 8192),
     ],
 )
-def test_narrow_prefill_and_decode_match_reference(tokens, score_width, max_len):
-    """Dynamic narrow prefill (8K) and decode (16K) paths match reference top-k."""
+def test_prefill_and_decode_dispatch_and_reference_parity(tokens, score_width, max_len):
+    """Decode emits 0 kConditional barriers; prefill uses 1 flat dispatch."""
     if jax.default_backend() != "tpu" or pltpu.get_tpu_info().generation != 7:
-        pytest.skip("TPU v7 narrow selection check requires TPU v7")
+        pytest.skip("TPU v7 selection check requires TPU v7")
     rng = np.random.default_rng(23)
     page_size = 128
     num_pages = 128
@@ -362,10 +406,9 @@ def test_narrow_prefill_and_decode_match_reference(tokens, score_width, max_len)
     lowered_text = select_fn.lower().as_text()
     if tokens == 192:
         assert "fp8_paged_mqa_logits_dense_v2" in lowered_text
-        # 49416 is already block_topk-resident (1 cond: short bypass only);
-        # 524288 is non-resident and adds the 16K narrow decode branch (2 conds).
-        expected_cases = 1 if score_width == 49416 else 2
-        assert lowered_text.count("stablehlo.case") == expected_cases
+        assert lowered_text.count("stablehlo.case") == 0
+    else:
+        assert lowered_text.count("stablehlo.case") == 1
     selected = np.asarray(select_fn())
 
     ref_width = max_len
