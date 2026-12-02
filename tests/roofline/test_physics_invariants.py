@@ -19,7 +19,7 @@ import ast
 import inspect
 import json
 import math
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar
 
@@ -53,6 +53,7 @@ from vllm_torchtpu.roofline import (
     envelope_ttft_ms,
     eval_link_subset_bound_s,
     floor_throughput_per_chip,
+    format_parallelism,
     format_solve_json,
     from_hf_config,
     is_valid_expert_parallel,
@@ -76,6 +77,7 @@ from vllm_torchtpu.roofline.constants import (
     UNIT_MILLIS_PER_SECOND,
     UNKNOWN_THINK_TIME_WARNING,
 )
+from vllm_torchtpu.roofline.families import reference_layout_report
 from vllm_torchtpu.roofline.memory import (
     SeqKvLayout,
     hbm_breakdown_per_core_bytes,
@@ -1844,6 +1846,23 @@ def test_osl_one_verdict_ignores_tpot_slo_across_mixed_and_disagg() -> None:
         )
         assert UNKNOWN_THINK_TIME_WARNING not in plan_no_think.warnings
         assert not any("tpot_slo_ms" in w for w in plan_no_think.warnings)
+
+    scenario_ttft_ruled = replace(scenario, ttft_slo_ms=0.001)
+    plan_ttft_ruled = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario_ttft_ruled,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    assert plan_ttft_ruled.ruled_out_candidates
+    sample_ruled = plan_ttft_ruled.ruled_out_candidates[0]
+    ruled_spec = format_parallelism(asdict(sample_ruled.decode_pool))
+    ref_rep = reference_layout_report(plan_ttft_ruled, ruled_spec, "")
+    assert ref_rep["found"] is True
+    assert ref_rep["ruled_out"] is True
+    assert "TTFT lower bound" in ref_rep["rejected_by"]
+    assert "TPOT" not in ref_rep["rejected_by"]
 
 
 def test_disagg_ttft_bound_and_rate_ceiling_include_dcn_transfer() -> None:

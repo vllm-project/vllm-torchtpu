@@ -16,8 +16,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict
 
 from .chips import count_hosts
 from .constants import (
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from .chips import ChipSpec, SliceTopology
+    from .geometry import ModelGeometry
 
 type SortBy = Literal["throughput", "interactivity"]
 
@@ -301,6 +302,9 @@ class ServingPlan:
         default_factory=ExpertActivationModel
     )
     ruled_out_candidates: tuple[ParetoPoint, ...] = ()
+    sweep_candidates: tuple[ParetoPoint, ...] = ()
+    winner_prefix_hit_range: tuple[float, float] | None = None
+    prefix_hit_crossover_rate: float | None = None
 
 
 class HfConfigDiffPayload(TypedDict):
@@ -358,7 +362,15 @@ class ReferenceLayoutReport(TypedDict):
     rank_by_tpot_bound: int | None
     rank_by_estimated_throughput: int | None
     point: Mapping[str, object] | None
+    family_in_ordered_top_k: bool
+    ordered_family_peer: str | None
     rejected_by: str
+    slo_verdict: SloVerdict | None
+    bound_tpot_ms: float | None
+    bound_ttft_ms: float | None
+    floor_throughput_per_chip: float | None
+    hbm_used_gb: float | None
+    min_decode_seqs: float | None
 
 
 class SolvePayload(TypedDict):
@@ -396,6 +408,8 @@ class SolvePayload(TypedDict):
     concurrency_top_k: NotRequired[dict[str, list[TopKEntry]]]
     bound_families_by_concurrency: NotRequired[dict[str, list[BoundFamilyEntry]]]
     solver_assumptions: NotRequired[list[dict[str, object]]]
+    winner_prefix_hit_range: NotRequired[tuple[float, float] | None]
+    prefix_hit_crossover_rate: NotRequired[float | None]
     reference: NotRequired[ReferenceLayoutReport | Mapping[str, object]]
     activation_regime: NotRequired[str]
     spec_tokens: NotRequired[int]
@@ -591,6 +605,27 @@ def _point_struct_key(
     return (point.mode, _pool_key(point.prefill_pool), _pool_key(point.decode_pool))
 
 
+def shared_prefix_tokens(scenario: TrafficScenario) -> int:
+    """Return rounded shared-prefix token count for one traffic scenario."""
+    return round(scenario.prefix_hit_rate * scenario.isl)
+
+
+def resolve_spec_k(
+    geometry: ModelGeometry,
+    scenario: TrafficScenario,
+    spec_k: int | None = None,
+) -> int:
+    """Resolve effective speculative draft step count for a scenario."""
+    if spec_k is not None:
+        return spec_k
+    if scenario.spec_tokens is not None:
+        return scenario.spec_tokens
+    effective_accept_len = max(1.0, scenario.accept_len)
+    if effective_accept_len > 1.0:
+        return max(geometry.mtp_layers, math.ceil(effective_accept_len) - 1)
+    return 0
+
+
 def candidate_sort_key(
     point: ParetoPoint,
     sort_by: SortBy,
@@ -662,3 +697,27 @@ def pool_record_verdict(query: PoolVerdictQuery) -> SloVerdict:
     return (
         SLO_VERDICT_RULED_OUT if (tpot_ruled or ttft_ruled) else SLO_VERDICT_UNDECIDED
     )
+
+
+_DATACLASS_FIELDS_CACHE: dict[type[object], tuple[str, ...]] = {}
+_SIMPLE_ASDICT_TYPES: Final[tuple[type[object], ...]] = (int, float, str, bool)
+
+
+def fast_asdict(value: object) -> object:
+    """Convert frozen dataclass graphs to nested dicts without deepcopy overhead."""
+    if value is None or type(value) in _SIMPLE_ASDICT_TYPES:
+        return value
+    if is_dataclass(value) and not isinstance(value, type):
+        cls = type(value)
+        field_names = _DATACLASS_FIELDS_CACHE.get(cls)
+        if field_names is None:
+            field_names = tuple(dc_field.name for dc_field in fields(cls))
+            _DATACLASS_FIELDS_CACHE[cls] = field_names
+        return {name: fast_asdict(getattr(value, name)) for name in field_names}
+    if isinstance(value, tuple):
+        return tuple(fast_asdict(item) for item in value)
+    if isinstance(value, list):
+        return [fast_asdict(item) for item in value]
+    if isinstance(value, dict):
+        return {key: fast_asdict(item) for key, item in value.items()}
+    return value

@@ -811,7 +811,7 @@ def _write_solve_text_output(
                 )
             else:
                 pools = (
-                    f"1x{point.decode_pool.topology}"
+                    f"{point.decode_pool.instances}x{point.decode_pool.topology}"
                     f"({_format_pool_axes(point.decode_pool)})"
                 )
             mark = "*" if point.is_pareto else ""
@@ -937,7 +937,11 @@ def _dispatch_solve(
         return _dispatch_ceiling(args, serving_plan, dtypes=resolved_dtypes)
     model_source = args.model if args.model is not None else (model_ref or args.config)
     ref_report = _build_reference_report_for_cli(
-        args.reference_layout, geometry, serving_plan, chip, solve_opts
+        args.reference_layout,
+        geometry,
+        serving_plan,
+        (chip, solve_opts),
+        top_k=args.top_k,
     )
     payload = (
         build_solve_payload(
@@ -970,12 +974,14 @@ def _build_reference_report_for_cli(
     ref_layout: str | None,
     geometry: ModelGeometry,
     serving_plan: ServingPlan,
-    chip: ChipSpec,
-    solve_opts: SolveOptions,
+    chip_and_opts: tuple[ChipSpec, SolveOptions],
+    *,
+    top_k: int | None = None,
 ) -> ReferenceLayoutReport | None:
     """Build optional reference-layout diagnostic report for solve CLI."""
     if ref_layout is None:
         return None
+    chip, solve_opts = chip_and_opts
     resolved_ref = parse_layout(ref_layout)
     ref_opts = (
         replace(solve_opts, max_chips=serving_plan.budget)
@@ -983,11 +989,18 @@ def _build_reference_report_for_cli(
         else solve_opts
     )
     topos = resolve_solve_topologies(ref_opts, chip=chip)
-    rejected_by = explain_layout_rejection(geometry, resolved_ref, topos, solve_opts)
+    rejected_by = explain_layout_rejection(
+        geometry,
+        resolved_ref,
+        topos,
+        ref_opts,
+        concurrencies=serving_plan.scenario.concurrencies,
+    )
     return reference_layout_report(
         serving_plan,
         ref_layout,
         rejected_by,
+        top_k=top_k,
     )
 
 

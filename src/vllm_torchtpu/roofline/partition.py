@@ -22,7 +22,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Final, Literal, TypedDict, Unpack
 
 from .collectives import CollectiveConfig, make
-from .constants import ACTIVATION_BYTES_BF16
+from .constants import ACTIVATION_BYTES_BF16, CAUSAL_MIDPOINT_HALF
 from .geometry import layer_ffn_kinds
 from .memory import (
     HbmBreakdown,
@@ -89,6 +89,39 @@ def _pp_handoff_mods(
             unique_collectives=((p2p, 1),),
         )
     ]
+
+
+def pp_microbatch_step_shape(
+    base_shape: StepShape,
+    pp: int,
+    local_batch: int | None = None,
+) -> tuple[StepShape, int, int]:
+    """Build one pipeline-parallel microbatch StepShape.
+
+    Returns ``(mb_shape, num_microbatches, micro_batch)`` with prefill tokens
+    and effective prefix hit rate split across microbatches when
+    ``base_shape.prefill_tokens > 0`` and ``num_microbatches > 1``.
+    """
+    batch = max(1, base_shape.batch if local_batch is None else local_batch)
+    num_microbatches = min(max(1, pp), batch)
+    micro_batch = math.ceil(batch / num_microbatches)
+    if base_shape.prefill_tokens > 0 and num_microbatches > 1:
+        cached_prior = float(base_shape.prefill_tokens) * base_shape.prefix_hit_rate
+        total_new = float(base_shape.prefill_tokens) * max(
+            0.0, 1.0 - base_shape.prefix_hit_rate
+        )
+        mb_new = total_new / float(num_microbatches)
+        avg_prior_mb = cached_prior + CAUSAL_MIDPOINT_HALF * (total_new - mb_new)
+        mb_span = avg_prior_mb + mb_new
+        mb_shape = replace(
+            base_shape,
+            batch=micro_batch,
+            prefill_tokens=max(1, round(mb_span)),
+            prefix_hit_rate=(avg_prior_mb / mb_span if mb_span > 0.0 else 0.0),
+        )
+    else:
+        mb_shape = replace(base_shape, batch=micro_batch)
+    return (mb_shape, num_microbatches, micro_batch)
 
 
 @dataclass(frozen=True, slots=True)
