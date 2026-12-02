@@ -379,6 +379,10 @@ class Olmo35DecoderLayer(nn.Module):
 class Olmo35Model(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        # The compile wrapper keys the on-disk compile cache on self.prefix;
+        # without it the key falls back to a per-process counter and the cache
+        # is never reused across restarts.
+        self.prefix = prefix
         config = _config(vllm_config)
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
