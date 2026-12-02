@@ -98,6 +98,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
+    TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
     TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS: int = 0
     TPU_MINIMAX_M3_FP8_CAST_SKIP: str = "shared_experts.gate_up_proj"
     TPU_MINIMAX_M3_FP8_CAST_IN_TORCH: bool = False
@@ -1096,6 +1097,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_QRS": env_bool("TPU_MINIMAX_M3_SP_QRS", default=False),
     "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS", 2048
+    ),
+    # Row parts qar_reduce_scatter interleaves per rank chunk (1, 2 or 4;
+    # falls back to fewer when the padded chunk does not split into whole
+    # 256-row tiles). 4 halves the bf16 sibling transfer that precedes the
+    # first int8 ring step. Same bits for every value.
+    "TPU_MINIMAX_M3_SP_QRS_PARTS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_QRS_PARTS", 2
     ),
     # MiniMax-M3 e4m3 linears: token buckets of at least this many rows cast
     # the bf16 activations to e4m3 unscaled (clamped to +-448; no abs-max

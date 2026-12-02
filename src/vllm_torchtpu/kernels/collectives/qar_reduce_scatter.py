@@ -264,16 +264,31 @@ def _pad_chunks(x: jax.Array, cr: int, crp: int) -> jax.Array:
     return jnp.pad(x.reshape(_N, cr, h), ((0, 0), (0, crp - cr), (0, 0))).reshape(_N * crp, h)
 
 
-def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None) -> jax.Array:
+def halves(crp: int, want: int = 2) -> int:
+    """Row parts the fused call interleaves for a padded chunk of crp rows:
+    `want` (1, 2 or 4) if the chunk splits into that many whole tiles, else
+    the most of 2, 1 that do. More parts shorten the d2d fill before ring
+    step 0 and the last step's tail; the per-row math is the same."""
+    if want not in (1, 2, 4):
+        raise ValueError(f"halves {want} must be 1, 2 or 4")
+    for nh in (want, 2, 1):
+        if nh <= want and crp % (nh * TILE) == 0:
+            return nh
+    return 1
+
+
+def reduce_scatter(x: jax.Array, me: jax.Array, tab: np.ndarray, interpret=None,
+                   parts: int = 2) -> jax.Array:
     """Row reduce-scatter (TPU; `interpret` for CPU tests): bf16 x [rows, h]
     per rank -> rank me's chunk [rows / 8, h] of the sum. Call under
-    shard_map over the 1-D mesh whose order `tab` (layout_table) describes."""
+    shard_map over the 1-D mesh whose order `tab` (layout_table) describes.
+    `parts`: row parts interleaved per chunk (`halves`); same bits for any."""
     rows, h = x.shape
     if rows % _N:
         raise ValueError(f"rows {rows} must be a multiple of {_N}")
     cr = rows // _N
     crp = chunk_rows(rows)
-    nh = 2 if crp % (2 * TILE) == 0 else 1
+    nh = halves(crp, parts)
     x = _pad_chunks(x.astype(BF16), cr, crp)
     rank = me.reshape(1).astype(jnp.int32)
     out = _fused_call(crp, h, nh, interpret)(rank, jnp.asarray(tab), x)[0]
