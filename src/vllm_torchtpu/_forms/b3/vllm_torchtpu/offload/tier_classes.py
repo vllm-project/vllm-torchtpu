@@ -813,6 +813,10 @@ class TieredOffloadingManager(OffloadingManager):
         parent.waiting.discard(c)
         if not finished.success:
             parent.failed = True
+            # q38 FIX-H2: which classes' children failed (take_failed_load_groups).
+            self.__dict__.setdefault("_q38_failed_classes", {}).setdefault(
+                finished.job_id, set()
+            ).add(c)
         if self._check is not None and finished.stored_keys:
             # Saved by this child, whatever its siblings do: a later load
             # can restore them.
@@ -824,6 +828,12 @@ class TieredOffloadingManager(OffloadingManager):
         if parent.waiting:
             return
         del self._parents[finished.job_id]
+        failed_classes = self.__dict__.get("_q38_failed_classes", {}).pop(finished.job_id, None)
+        if failed_classes and parent.op == AdmissionOp.LOAD:
+            # q38 FIX-H2: the groups of the failed children of this load.
+            self.__dict__.setdefault("_q38_failed_load_groups", {})[finished.job_id] = frozenset(
+                g for fc in failed_classes for g in self._classes[fc].groups
+            )
         if parent.op == AdmissionOp.LOAD and self.__dict__.get("_excl", False):
             for manager in self._managers:
                 manager.excl_resolve(finished.job_id, not parent.failed)
@@ -851,6 +861,12 @@ class TieredOffloadingManager(OffloadingManager):
                 ),
             )
         )
+
+    def take_failed_load_groups(self, job_id: int) -> frozenset | None:
+        """q38 FIX-H2: the KV cache groups whose class children failed in the
+        failed load ``job_id``, handed out once (None: no record, e.g. a job
+        refused unpinned before any child ran, or one that succeeded)."""
+        return self.__dict__.get("_q38_failed_load_groups", {}).pop(job_id, None)
 
     def poll_finished_jobs(self) -> list[FinishedJob]:
         for c, manager in enumerate(self._managers):

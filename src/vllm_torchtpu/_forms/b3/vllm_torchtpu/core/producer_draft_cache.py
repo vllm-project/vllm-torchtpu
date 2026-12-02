@@ -56,6 +56,10 @@ REQUEST_ATTR = "_q38_producer_draft_hit"
 # the first allocation to the window the load uses (start, Dp).
 LOCAL_ATTR = "_q38_draft_local"
 TIER_ATTR = "_q38_draft_tier"
+# q38 FIX-H: the draft end of a request whose draft window was dropped (its
+# pins lost at prepare): its draft managers hash no block at or above it
+# (_clip_cache_blocks). Cleared by the next first allocation (a resume).
+CAP_ATTR = "_q38_draft_load_cap"
 _TIER = "_q38_draft_tier_cfg"
 _TIER_TEL = "_q38_draft_tier_tel"
 
@@ -247,6 +251,9 @@ def _clip_cache_blocks(single, limits) -> None:
 
     def cache_blocks(request, num_tokens, *args, **kwargs):
         limit = limits.get(request.request_id)
+        cap = getattr(request, CAP_ATTR, None)  # q38 FIX-H (drop_draft_window)
+        if cap is not None and (limit is None or cap < limit):
+            limit = cap
         if limit is not None and num_tokens > limit:
             num_tokens = limit
         return original(request, num_tokens, *args, **kwargs)
@@ -276,6 +283,8 @@ def _first_allocation(manager, state, request, num_new_computed_tokens, new_comp
     # window looked up from this allocation's own local draft end counts (a
     # stale or missing lookup loads nothing). update_state_after_alloc reads
     # the window back from TIER_ATTR.
+    if getattr(request, CAP_ATTR, None) is not None:
+        setattr(request, CAP_ATTR, None)  # q38 FIX-H: a fresh measurement
     tier = getattr(request, TIER_ATTR, None)
     window = (dp, dp)
     if int(num_external_computed_tokens or 0) > 0 and tier is not None and int(tier[0]) == dp:
@@ -453,13 +462,34 @@ def _install_tier(sched, kv_cache_config) -> None:
         raise ValueError("QWEN4_EXP_PD_DRAFT_CACHE=1 host tier refused: " + "; ".join(problems))
     sched._lookup_groups = tuple(i for i in sched._lookup_groups if i not in draft)
     sched.__dict__[_TIER] = draft
-    sched.__dict__[_TIER_TEL] = dict(lookups=0, deferred=0, windows=0, window_tokens=0, loads=0, load_tokens=0)
+    sched.__dict__[_TIER_TEL] = dict(
+        lookups=0, deferred=0, windows=0, window_tokens=0, loads=0, load_tokens=0,
+        inflight_cuts=0, pin_drops=0,  # q38 FIX-H
+    )
+    sched.__dict__["_q38_draft_failure_hook"] = divert_draft_load_failure  # q38 FIX-H2
     logger.info(
         "q38 DKV-E stage 2: draft groups %s in the host tier (target lookup groups %s; draft run looked up "
         "from min(Dl, Hp))",
         [configs[i].group_idx for i in draft],
         list(sched._lookup_groups),
     )
+
+
+def _inflight_cut(sched, keys, n: int, tel) -> int:
+    """q38 FIX-H: the draft run ends at its first chunk another request's
+    load has in flight. vLLM's own check (OffloadingConnectorScheduler.
+    _lookup_complete_chunks over _chunks_being_loaded) covers only each
+    group's [Hl, Hp), and this window starts at min(Dl, Hp), below Hl when the
+    draft's HBM run is shorter than the target's; uncut, two requests could
+    load the same draft chunks at once."""
+    loading = getattr(sched, "_chunks_being_loaded", None)
+    if not loading or n <= 0:
+        return n
+    for j, key in enumerate(keys[:n]):
+        if key in loading:
+            tel["inflight_cuts"] = tel.get("inflight_cuts", 0) + 1
+            return j
+    return n
 
 
 def draft_tier_lookup(sched, req_status, ext: int) -> tuple[int, int]:
@@ -489,6 +519,7 @@ def draft_tier_lookup(sched, req_status, ext: int) -> tuple[int, int]:
             if n is None:
                 tel["deferred"] += 1
                 n = 0
+            n = _inflight_cut(sched, keys[first:stop], n, tel)
         dx = min(dx, max(start, min(hp, (first + n) * tpc)))
     if dx > start:
         tel["windows"] += 1
@@ -521,10 +552,16 @@ def update_state_after_alloc_e(sched, request, blocks, num_external_tokens: int)
     dst_block_ids: list[int] = []
     group_sizes: list[int] = []
     block_indices: list[int] = []
+    # q38 FIX-H: where the draft groups' keys, blocks and group entries sit
+    # in the job's lists (prepared after the target's: _prepare_load_e).
+    draft_key_pos: list[int] = []
+    draft_block_pos: list[int] = []
+    draft_group_pos: list[tuple[int, int]] = []
     for config_idx, (group_config, group_state) in enumerate(
         zip(sched.config.kv_group_configs, req_status.group_states)
     ):
         group_blocks = blocks.blocks[group_config.group_idx]
+        k0, b0 = len(keys_to_load), len(dst_block_ids)  # q38 FIX-H
         sched._current_batch_allocated_block_ids.update(
             block.block_id for block in group_blocks if block.block_id != 0
         )
@@ -565,6 +602,10 @@ def update_state_after_alloc_e(sched, request, blocks, num_external_tokens: int)
         dst_block_ids.extend(block.block_id for block in group_blocks[load_start_gpu_block_idx:num_gpu_blocks])
         group_sizes.append(num_pending_gpu_blocks)
         block_indices.append(load_start_gpu_block_idx)
+        if config_idx in draft:  # q38 FIX-H
+            draft_key_pos.extend(range(k0, len(keys_to_load)))
+            draft_block_pos.extend(range(b0, len(dst_block_ids)))
+            draft_group_pos.append((len(group_sizes) - 1, first_fresh_gpu_block_idx))
         if req_status.offloading_context.policy == osched.OffloadPolicy.CHUNK_LEVEL:
             # Every group (the draft too) skips storing below Hp: the draft
             # hole [Dp, Hp) is never stored.
@@ -574,7 +615,10 @@ def update_state_after_alloc_e(sched, request, blocks, num_external_tokens: int)
     if d_end > d_start:
         tel["loads"] += 1
         tel["load_tokens"] += d_end - d_start
-    src_spec = sched.manager.prepare_load(keys_to_load, req_status.req_context)
+    src_spec, keys_to_load, dst_block_ids = _prepare_load_e(
+        sched, request, req_status, keys_to_load, dst_block_ids, group_sizes, block_indices,
+        draft_key_pos, draft_block_pos, draft_group_pos, d_start, d_end,
+    )
     dst_spec = osched.GPULoadStoreSpec(dst_block_ids, group_sizes=group_sizes, block_indices=block_indices)
     load_job_id = sched._generate_job_id()
     sched._current_batch_load_jobs[load_job_id] = osched.TransferJob(
@@ -590,7 +634,94 @@ def update_state_after_alloc_e(sched, request, blocks, num_external_tokens: int)
     )
     if sched._chunks_being_loaded is not None:
         sched._chunks_being_loaded.update(keys_to_load)
+    if draft_key_pos and src_spec.pinned and getattr(request, CAP_ATTR, None) is None:
+        # q38 FIX-H2: this job loads a draft window (divert_draft_load_failure).
+        sched.__dict__.setdefault(_DRAFT_JOBS, {})[load_job_id] = (request, d_start, d_end)
     req_status.partial_tail_boundary = None
+
+
+def drop_draft_window(sched, request, d_start: int, d_end: int, why: str) -> None:
+    """q38 FIX-H: the draft window [d_start, d_end) of ``request`` is not
+    loaded; the target's load goes ahead. The request's draft end Dp falls to
+    d_start, as if the tier had held no draft run there: no draft block at or
+    above it is hashed (CAP_ATTR, read by _clip_cache_blocks) or published (the
+    PD connector publishes min(recorded Dp, REQUEST_ATTR))."""
+    setattr(request, TIER_ATTR, (d_start, d_start))
+    dp = getattr(request, REQUEST_ATTR, None)
+    setattr(request, REQUEST_ATTR, d_start if dp is None else min(int(dp), d_start))
+    setattr(request, CAP_ATTR, d_start)
+    tel = sched.__dict__.get(_TIER_TEL)
+    if tel is None:
+        return
+    key = why + "_drops"
+    tel[key] = tel.get(key, 0) + 1
+    if tel[key] <= 20 or tel[key] % 100 == 0:
+        logger.warning(
+            "q38 FIX-H: draft window [%d, %d) of request %s dropped (%s): Dp -> %d, "
+            "target load kept | stage-2 %s",
+            d_start, d_end, request.request_id, why, d_start, tel,
+        )
+
+
+# q38 FIX-H2: load job id -> (request, d_start, d_end) of the fix-E jobs that load a draft window.
+_DRAFT_JOBS = "_q38_draft_jobs"
+
+
+def divert_draft_load_failure(sched, finished_job) -> bool:
+    """q38 FIX-H2: the offload scheduler's hook for every finished load job
+    (TPURaidenOffloadingScheduler._q38_failed_load_blocks). True = a failure
+    confined to the draft window: every failed child belongs to a draft tier
+    class (TieredOffloadingManager.take_failed_load_groups), so the target's
+    children landed. The window is dropped (drop_draft_window, Dp -> d_start)
+    and nothing is reported: the request goes on with its target load. Any
+    other failure, or a manager that cannot name the failed groups, is False
+    (reported for the request)."""
+    rec = sched.__dict__.get(_DRAFT_JOBS, {}).pop(finished_job.job_id, None)
+    if rec is None or finished_job.success or not finished_job.failed_device_block_ids:
+        return False
+    take = getattr(sched.__dict__.get("_raiden_manager"), "take_failed_load_groups", None)
+    groups = take(finished_job.job_id) if take is not None else None
+    draft = {sched.config.kv_group_configs[i].group_idx for i in draft_tier_config_indices(sched)}
+    if not groups or not draft or not groups <= draft:
+        return False
+    request, d_start, d_end = rec
+    drop_draft_window(sched, request, d_start, d_end, "fail")
+    return True
+
+
+def _prepare_load_e(sched, request, req_status, keys, dst, group_sizes, block_indices,
+                    draft_key_pos, draft_block_pos, draft_group_pos, d_start, d_end):
+    """q38 FIX-H: prepare_load of one fix-E load job, the target's keys first
+    and the draft window's on their own after them. Returns (spec, keys, dst).
+
+    A target that loses its pin race fails the whole job as before (the
+    manager gave back every pin it took; nothing of the draft is pinned yet).
+    A draft window that loses its own (each manager gives back its partial
+    pins) is dropped: its keys and blocks leave the job, its groups load
+    nothing (group size 0 at the index an empty window has), and
+    drop_draft_window lowers Dp. One prepare per part pins what one prepare of
+    the whole job pins: pins and peer slices are per sub-hash, and the draft
+    groups' keys are disjoint from the target's."""
+    from vllm_torchtpu.offload.raiden_store import RaidenLoadStoreSpec
+
+    ctx = req_status.req_context
+    if not draft_key_pos:
+        return sched.manager.prepare_load(keys, ctx), keys, dst
+    in_draft = set(draft_key_pos)
+    target_keys = [k for i, k in enumerate(keys) if i not in in_draft]
+    target_spec = sched.manager.prepare_load(target_keys, ctx)
+    if not target_spec.pinned:
+        return RaidenLoadStoreSpec(keys, pinned=False), keys, dst
+    draft_spec = sched.manager.prepare_load([keys[i] for i in draft_key_pos], ctx)
+    if draft_spec.pinned:
+        return RaidenLoadStoreSpec(keys), keys, dst
+    in_draft_blocks = set(draft_block_pos)
+    dst = [b for i, b in enumerate(dst) if i not in in_draft_blocks]
+    for pos, empty_idx in draft_group_pos:
+        group_sizes[pos] = 0
+        block_indices[pos] = empty_idx
+    drop_draft_window(sched, request, d_start, d_end, "pin")
+    return RaidenLoadStoreSpec(target_keys), target_keys, dst
 
 
 def patch_draft_tier() -> None:
