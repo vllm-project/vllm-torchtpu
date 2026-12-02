@@ -63,7 +63,9 @@ class Qwen35Settings:
     and off elsewhere (``hooks.fused_gdn_norm_quant``); an engine with LoRA
     keeps it off, since the fused projection never calls ``out_proj`` and so
     would drop the adapter vLLM wraps around it. ``true`` turns it on for any
-    Qwen3.5 engine whose GDN layers all allow it (and is refused with LoRA);
+    Qwen3.5 engine: it is refused at engine start when the engine serves
+    LoRA, and loading raises when a GDN layer cannot take the kernel, naming
+    the layer and the reason (a model without GDN layers is left alone).
     ``false`` turns it off."""
 
     fused_qk_norm_rope: bool | None = None
