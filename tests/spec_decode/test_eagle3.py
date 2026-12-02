@@ -34,8 +34,8 @@ from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
     _force_draft_tp1,
     _maybe_pad_dim0,
-    _static_shape_args,
 )
+from vllm_torchtpu.spec_decode.utils import static_shape_args
 
 from .proposer_test_utils import make_proposer
 
@@ -2919,7 +2919,7 @@ def test_kv_sharing_fails_closed_on_unsupported_backends(
     assert proposer._draft_kv_shared is False
 
 
-def test_static_shape_args_strips_dynamo_dynamic_marks():
+def teststatic_shape_args_strips_dynamo_dynamic_marks():
     """A marked tensor must not reach a `dynamic=False` compiled region.
 
     `@support_torch_compile` calls `torch._dynamo.mark_dynamic` on the model's
@@ -2932,7 +2932,7 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
 
     seen: list[frozenset | None] = []
 
-    @_static_shape_args
+    @static_shape_args
     def region(a, b, *, c):
         for t in (a, b, c):
             seen.append(getattr(t, "_dynamo_dynamic_indices", None))
@@ -2956,10 +2956,10 @@ def test_static_shape_args_strips_dynamo_dynamic_marks():
     assert getattr(marked_kw, "_dynamo_dynamic_indices", None) == {0}
 
 
-def test_static_shape_args_passes_non_tensors_through():
+def teststatic_shape_args_passes_non_tensors_through():
     """Ints, None and other non-tensor args must survive unchanged."""
 
-    @_static_shape_args
+    @static_shape_args
     def region(t, step_idx, flag=None):
         return t, step_idx, flag
 
