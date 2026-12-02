@@ -57,6 +57,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     gumbel_noise_from_uniform,
     monotonic_int_keys,
+    quaternary_search_keys,
 )
 
 if TYPE_CHECKING:
@@ -220,7 +221,7 @@ def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
     return torch.where(temps <= SAMPLING_EPS, 1.0, temps)
 
 
-def _vp_4way_bsearch(
+def _vp_4way_key_search(
     keys: torch.Tensor,
     values: torch.Tensor,
     target: torch.Tensor,
@@ -234,9 +235,7 @@ def _vp_4way_bsearch(
     ``[B, 3]`` TP all-reduce per round (8 rounds for ``bfloat16``, 16 for
     ``float32``).
     """
-    num_rounds = total_bits // 2
     zero = torch.zeros((), dtype=values.dtype, device=values.device)
-    key_dtype = keys.dtype
     target_col = target.unsqueeze(-1)
 
     def _quarter(q1: torch.Tensor, q2: torch.Tensor, q3: torch.Tensor) -> torch.Tensor:
@@ -251,26 +250,7 @@ def _vp_4way_bsearch(
         masses = tensor_model_parallel_all_reduce(masses)
         return (masses >= target_col).to(torch.int32).sum(dim=-1, dtype=torch.int32)
 
-    # Round 0 splits [-2^(B-1), 2^(B-1)-1] into four exact quarters using
-    # signed constants so intermediate int32 values never overflow.
-    shift0 = total_bits - 2
-    j0 = _quarter(
-        torch.tensor((-1) << shift0, dtype=key_dtype, device=keys.device),
-        torch.zeros((), dtype=key_dtype, device=keys.device),
-        torch.tensor(1 << shift0, dtype=key_dtype, device=keys.device),
-    )
-    prefix = (j0 - 2) << shift0
-
-    for r in range(1, num_rounds):
-        shift = total_bits - 2 * (r + 1)
-        j = _quarter(
-            (prefix | (1 << shift)).to(key_dtype).unsqueeze(-1),
-            (prefix | (2 << shift)).to(key_dtype).unsqueeze(-1),
-            (prefix | (3 << shift)).to(key_dtype).unsqueeze(-1),
-        )
-        prefix = prefix | (j << shift)
-
-    return prefix.to(key_dtype)
+    return quaternary_search_keys(keys.dtype, total_bits, keys.device, _quarter)
 
 
 def sample_topk_topp(
@@ -388,11 +368,53 @@ def sample_pure_temp(
     )
 
 
+def _vp_topp_general_keep_mask(
+    logits: torch.Tensor,
+    scaled: torch.Tensor,
+    scaled_max: torch.Tensor,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor,
+    tp_size: int,
+    *,
+    apply_topk: bool,
+) -> torch.Tensor:
+    """Computes the exact per-shard keep mask for ``TOPP_ONLY`` / ``TOPP_GENERAL``."""
+    finite_mask = torch.isfinite(scaled)
+    zero_f32 = torch.zeros((), dtype=torch.float32, device=scaled.device)
+    weights = torch.where(
+        finite_mask, torch.exp(scaled - scaled_max.unsqueeze(-1)), zero_f32
+    )
+
+    keys, total_bits = monotonic_int_keys(logits)
+    keep = finite_mask
+    w_cur = weights
+    if apply_topk:
+        assert top_k is not None
+        vocab_size = logits.shape[-1] * tp_size
+        tk = top_k.squeeze(-1)
+        has_topk = (tk > 0) & (tk < vocab_size)
+        k_target = torch.where(
+            has_topk, tk.to(torch.float32), torch.ones_like(scaled_max)
+        )
+        theta_k = _vp_4way_key_search(
+            keys, finite_mask.to(torch.float32), k_target, total_bits
+        )
+        keep = keep & ((~has_topk.unsqueeze(-1)) | (keys >= theta_k.unsqueeze(-1)))
+        w_cur = torch.where(keep, weights, zero_f32)
+    z_cur = tensor_model_parallel_all_reduce(w_cur.sum(dim=-1))
+
+    tp = top_p.squeeze(-1).to(torch.float32)
+    has_topp = tp < 1.0
+    p_eff = torch.clamp(tp, min=_MIN_TOP_P_EPS)
+    theta_p = _vp_4way_key_search(keys, w_cur, p_eff * z_cur, total_bits)
+    return keep & ((~has_topp.unsqueeze(-1)) | (keys >= theta_p.unsqueeze(-1)))
+
+
 def sample_topp_general(
     owner: torch.nn.Module,
     hidden_states: torch.Tensor,
     temperatures: torch.Tensor,
-    top_k: torch.Tensor,
+    top_k: torch.Tensor | None,
     top_p: torch.Tensor,
     u: torch.Tensor,
     *,
@@ -415,34 +437,15 @@ def sample_topp_general(
     scaled_max = torch.where(
         torch.isfinite(global_max), global_max / safe_temps.squeeze(-1), 0.0
     )
-    finite_mask = torch.isfinite(scaled)
-    zero_f32 = torch.zeros((), dtype=torch.float32, device=scaled.device)
-    weights = torch.where(
-        finite_mask, torch.exp(scaled - scaled_max.unsqueeze(-1)), zero_f32
+    keep = _vp_topp_general_keep_mask(
+        logits,
+        scaled,
+        scaled_max,
+        top_k,
+        top_p,
+        tp_size,
+        apply_topk=apply_topk,
     )
-    z_cur = tensor_model_parallel_all_reduce(weights.sum(dim=-1))
-
-    keys, total_bits = monotonic_int_keys(logits)
-    keep = finite_mask
-    w_cur = weights
-    if apply_topk:
-        vocab_size = logits.shape[-1] * tp_size
-        tk = top_k.squeeze(-1)
-        has_topk = (tk > 0) & (tk < vocab_size)
-        k_target = torch.where(has_topk, tk.to(torch.float32), torch.ones_like(z_cur))
-        theta_k = _vp_4way_bsearch(
-            keys, finite_mask.to(torch.float32), k_target, total_bits
-        )
-        keep = keep & ((~has_topk.unsqueeze(-1)) | (keys >= theta_k.unsqueeze(-1)))
-        w_cur = torch.where(keep, weights, zero_f32)
-        z_cur = tensor_model_parallel_all_reduce(w_cur.sum(dim=-1))
-
-    tp = top_p.squeeze(-1).to(torch.float32)
-    has_topp = tp < 1.0
-    p_eff = torch.clamp(tp, min=_MIN_TOP_P_EPS)
-    theta_p = _vp_4way_bsearch(keys, w_cur, p_eff * z_cur, total_bits)
-    keep = keep & ((~has_topp.unsqueeze(-1)) | (keys >= theta_p.unsqueeze(-1)))
-
     masked = torch.where(keep, scaled, torch.full_like(scaled, float("-inf")))
     return _vp_gumbel_sample_from_shard(
         masked,

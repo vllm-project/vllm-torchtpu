@@ -17,6 +17,8 @@ Includes fast, exact algorithms for top-k masking and top-p masking on
 probability distributions.
 """
 
+from collections.abc import Callable
+
 import torch
 
 MASKED_LOGIT_VALUE = -1e12
@@ -60,6 +62,42 @@ def monotonic_int_keys(x: torch.Tensor) -> tuple[torch.Tensor, int]:
     return bits32 ^ torch.where(bits32 < 0, flip32, z32), 32
 
 
+def quaternary_search_keys(
+    key_dtype: torch.dtype,
+    total_bits: int,
+    device: torch.device,
+    quarter_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Bit-sliced 4-way search over signed ``total_bits``-bit integer keys.
+
+    Resolves 2 bits per round (``total_bits // 2`` rounds total). On each round,
+    ``quarter_fn(q1, q2, q3)`` receives the three quarter thresholds and must
+    return an ``int32`` tensor with values in ``{0, 1, 2, 3}`` giving how many
+    of ``(q1, q2, q3)`` satisfy the monotone predicate.
+    """
+    num_rounds = total_bits // 2
+    # Round 0 splits [-2^(B-1), 2^(B-1)-1] into four exact quarters using
+    # signed constants so intermediate int32 values never overflow.
+    shift0 = total_bits - 2
+    j0 = quarter_fn(
+        torch.tensor((-1) << shift0, dtype=key_dtype, device=device),
+        torch.zeros((), dtype=key_dtype, device=device),
+        torch.tensor(1 << shift0, dtype=key_dtype, device=device),
+    )
+    prefix = (j0 - 2) << shift0
+
+    for r in range(1, num_rounds):
+        shift = total_bits - 2 * (r + 1)
+        j = quarter_fn(
+            (prefix | (1 << shift)).to(key_dtype).unsqueeze(-1),
+            (prefix | (2 << shift)).to(key_dtype).unsqueeze(-1),
+            (prefix | (3 << shift)).to(key_dtype).unsqueeze(-1),
+        )
+        prefix = prefix | (j << shift)
+
+    return prefix.to(key_dtype)
+
+
 def _4way_count_search(
     keys: torch.Tensor,
     k: torch.Tensor,
@@ -72,8 +110,6 @@ def _4way_count_search(
     exist; ``max_key`` if ``k <= 0``). Resolves 2 bits per pass using 3 fused
     comparisons per HBM scan: 8 passes for 16-bit keys, 16 passes for 32-bit.
     """
-    num_rounds = total_bits // 2
-    key_dtype = keys.dtype
 
     def _quarter(q1: torch.Tensor, q2: torch.Tensor, q3: torch.Tensor) -> torch.Tensor:
         # Pass dtype=torch.int32 explicitly so TPU VPU avoids emulated int64 sum.
@@ -86,26 +122,7 @@ def _4way_count_search(
             + (c3 >= k).to(torch.int32)
         )
 
-    # Round 0 splits [-2^(B-1), 2^(B-1)-1] into four exact quarters using
-    # signed constants so intermediate int32 values never overflow.
-    shift0 = total_bits - 2
-    j0 = _quarter(
-        torch.tensor((-1) << shift0, dtype=key_dtype, device=keys.device),
-        torch.zeros((), dtype=key_dtype, device=keys.device),
-        torch.tensor(1 << shift0, dtype=key_dtype, device=keys.device),
-    )
-    prefix = (j0 - 2) << shift0
-
-    for r in range(1, num_rounds):
-        shift = total_bits - 2 * (r + 1)
-        j = _quarter(
-            (prefix | (1 << shift)).to(key_dtype).unsqueeze(-1),
-            (prefix | (2 << shift)).to(key_dtype).unsqueeze(-1),
-            (prefix | (3 << shift)).to(key_dtype).unsqueeze(-1),
-        )
-        prefix = prefix | (j << shift)
-
-    return prefix.to(key_dtype)
+    return quaternary_search_keys(keys.dtype, total_bits, keys.device, _quarter)
 
 
 def _4way_prob_search(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:

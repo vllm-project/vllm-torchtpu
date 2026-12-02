@@ -941,8 +941,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     preselected_hidden,
 ):
     """Real TPUModelRunner.execute_model + sample_tokens with an active owner:
-    per-chunk modes route eligible chunks through hidden states and fallback
-    chunks through full logits."""
+    per-chunk modes route TOPK_TOPP, MIXED, and TOPP_ONLY chunks through hidden
+    states without computing full logits."""
     # Chunk 0: req 0 (TOPK_TOPP); Chunk 1: req 1,2 (MIXED); Chunk 2: req 3 (top_p-only).
     ib, reqs = _make_batch(
         SamplingParams(temperature=1.0, top_k=64, top_p=0.95),
@@ -1174,7 +1174,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         _Owner(shard, 512), dp_lockstep=False
     )
     select_grad_modes: list[bool] = []
-    seen_u: list[torch.Tensor] = []
+    seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
     mixed_calls: list[int] = []
 
@@ -1182,9 +1182,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         select_grad_modes.append(torch.is_grad_enabled())
         return h.index_select(0, idx)
 
-    def _rec_sample(temps: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+    def _rec_sample(
+        mode_val: Mode, temps: torch.Tensor, u: torch.Tensor
+    ) -> torch.Tensor:
         seen_temp_dtypes.append(temps.dtype)
-        seen_u.append(u)
+        seen_u.append((mode_val, u))
         return torch.zeros((u.shape[0], 1), dtype=torch.int64)
 
     @contextlib.contextmanager
@@ -1205,10 +1207,16 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         max_num_reqs=8,
         _precompile_timed=_timed,
         select_sample_hidden_states=_rec_select,
-        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(t, u),
-        sample_distributed_topp_only=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_topp_general=lambda _h, t, _k, _p, u: _rec_sample(t, u),
+        sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(
+            Mode.TOPK_TOPP, t, u
+        ),
+        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(Mode.PURE_TEMP, t, u),
+        sample_distributed_topp_only=lambda _h, t, _p, u: _rec_sample(
+            Mode.TOPP_ONLY, t, u
+        ),
+        sample_distributed_topp_general=lambda _h, t, _k, _p, u: _rec_sample(
+            Mode.TOPP_GENERAL, t, u
+        ),
         select_mixed_distributed_tokens=lambda tk, a, b: (
             mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)
         ),
@@ -1217,7 +1225,13 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     assert select_grad_modes and not any(select_grad_modes)
     assert seen_temp_dtypes == [torch.float32] * 8
     assert len(seen_u) == 8
-    assert len({id(t) for t in seen_u}) == 4
+    assert len({id(u) for _, u in seen_u}) == 8
+    assert owner is not None
+    tp_size, v_loc = distributed_sampling.head_tp_and_shard_vocab(owner)
+    for mode_val, u in seen_u:
+        assert u.shape[1] == distributed_sampling_ops.rng_width(
+            mode_val, tp_size, v_loc
+        )
     assert mixed_calls == [4, 8]
 
 
@@ -1226,11 +1240,19 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 def test_sample_topp_general_matches_full_vocab_support_and_greedy(
     monkeypatch, tp_size, dtype
 ):
-    """Sharded 4-way search handles top_p-only, wide top_k, mixed rows, padding,
-    and ties identically to full-vocab apply_top_k_top_p."""
+    """Sharded 4-way search matches full-vocab apply_top_k_top_p support
+    bit-for-bit across top_p-only, wide top_k, binding top_k+top_p, cross-shard
+    ties at the k-th cutoff, padding, and greedy rows."""
     gen = torch.Generator().manual_seed(101 + tp_size)
     vocab, hidden = 613, 16
     weight = (torch.randn(vocab, hidden, generator=gen) * 1.5).to(dtype)
+    # Dedicate column 0 to an exact cross-shard tie at rank k=4 on row 4.
+    weight[:, 0] = 0.0
+    shard_rows = max(math.ceil(vocab / tp_size), 160)
+    tie_a, tie_b = 10, shard_rows + 10
+    assert tie_b < vocab
+    for idx, val in ((0, 5.0), (1, 4.0), (shard_rows, 3.0), (tie_a, 2.0), (tie_b, 2.0)):
+        weight[idx, 0] = val
     shards = _shards(weight, tp_size, min_shard_rows=160)
     owners = [
         distributed_sampling.resolve_head_owner(
@@ -1239,11 +1261,24 @@ def test_sample_topp_general_matches_full_vocab_support_and_greedy(
         for r in range(tp_size)
     ]
 
-    h = torch.randn(5, hidden, generator=gen).to(dtype)
+    h = torch.randn(6, hidden, generator=gen).to(dtype)
+    h[:, 0] = 0.0
+    # Row 3: low-variance logits so unconstrained top_p=0.99 keeps many tokens
+    # while top_k=3 strictly binds.
+    h[3] = h[3] * 0.15
+    # Row 4: selects column 0 directly so tie_a (shard 0) and tie_b (shard 1)
+    # tie at the 4th-largest logit.
+    h[4] = 0.0
+    h[4, 0] = 1.0
+
     full_logits = torch.tanh((h @ weight.T) / 30.0) * 30.0
-    temps = torch.tensor([[0.0], [0.8], [1.0], [0.9], [1.1]], dtype=torch.float32)
-    top_k = torch.tensor([[0], [-1], [150], [32], [0]], dtype=torch.int32)
-    top_p = torch.tensor([[1.0], [0.75], [0.85], [0.9], [1.0]], dtype=torch.float32)
+    temps = torch.tensor(
+        [[0.0], [0.8], [1.0], [0.9], [1.0], [1.1]], dtype=torch.float32
+    )
+    top_k = torch.tensor([[0], [-1], [150], [3], [4], [0]], dtype=torch.int32)
+    top_p = torch.tensor(
+        [[1.0], [0.75], [1.0], [0.99], [1.0], [1.0]], dtype=torch.float32
+    )
 
     safe_t = torch.where(temps <= 1e-5, torch.ones_like(temps), temps)
     scaled_full = full_logits.to(torch.float32) / safe_t
@@ -1251,16 +1286,72 @@ def test_sample_topp_general_matches_full_vocab_support_and_greedy(
     ref_support = ref_masked > -1e11
     ref_greedy = int(torch.argmax(full_logits[0].to(torch.float32)).item())
 
+    # Confirm top_k actually binds on rows 2, 3, and 4 (and ties expand row 4 to 5).
+    assert int(ref_support[2].sum().item()) == 150
+    unconstrained_row3 = (
+        apply_top_k_top_p(
+            scaled_full[3:4],
+            torch.tensor([[0]], dtype=torch.int32),
+            top_p[3:4],
+        )
+        > -1e11
+    )
+    assert int(unconstrained_row3.sum().item()) > 10
+    assert int(ref_support[3].sum().item()) <= 3
+    assert int(ref_support[4].sum().item()) == 5
+    assert bool(ref_support[4, tie_a]) and bool(ref_support[4, tie_b])
+
+    # Verify exact row-by-row keep mask parity across TP shards (catches both
+    # too-tight and too-loose cutoffs, missing apply_topk, or broken ties).
+    def _rank_keep(r: int, *, apply_topk: bool) -> torch.Tensor:
+        logits_r, _, greedy_r, tp = distributed_sampling_ops._prepare_shard_logits(
+            owners[r], h
+        )
+        scaled_r = logits_r.to(torch.float32) / safe_t
+        global_max, _ = distributed_sampling_ops._gather_greedy_max_and_argmax(
+            greedy_r, tp
+        )
+        scaled_max = torch.where(
+            torch.isfinite(global_max), global_max / safe_t.squeeze(-1), 0.0
+        )
+        return distributed_sampling_ops._vp_topp_general_keep_mask(
+            logits_r,
+            scaled_r,
+            scaled_max,
+            top_k if apply_topk else None,
+            top_p,
+            tp,
+            apply_topk=apply_topk,
+        )
+
+    keeps_general = _run_across_ranks(
+        lambda r: _rank_keep(r, apply_topk=True), tp_size, monkeypatch
+    )
+    vp_support_general = torch.cat(keeps_general, dim=-1)[:, :vocab]
+    assert torch.equal(vp_support_general, ref_support)
+
+    keeps_topp_only = _run_across_ranks(
+        lambda r: _rank_keep(r, apply_topk=False), tp_size, monkeypatch
+    )
+    vp_support_topp_only = torch.cat(keeps_topp_only, dim=-1)[:, :vocab]
+    assert torch.equal(vp_support_topp_only[[0, 1, 5]], ref_support[[0, 1, 5]])
+
     _, v_loc = distributed_sampling.head_tp_and_shard_vocab(owners[0])
     width = distributed_sampling_ops.rng_width(Mode.TOPP_GENERAL, tp_size, v_loc)
-    for apply_topk, row_indices in ((True, range(5)), (False, [0, 1, 4])):
-        for trial in range(12):
-            u = torch.rand((5, width), generator=gen, dtype=torch.float32)
+    for apply_topk, row_indices in ((True, range(6)), (False, [0, 1, 5])):
+        for trial in range(8):
+            u = torch.rand((6, width), generator=gen, dtype=torch.float32)
             outs = _run_across_ranks(
                 lambda r,
                 _u=u,
                 _ak=apply_topk: distributed_sampling_ops.sample_topp_general(
-                    owners[r], h, temps, top_k, top_p, _u, apply_topk=_ak
+                    owners[r],
+                    h,
+                    temps,
+                    top_k if _ak else None,
+                    top_p,
+                    _u,
+                    apply_topk=_ak,
                 ),
                 tp_size,
                 monkeypatch,
@@ -1322,9 +1413,15 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         (4, distributed_sampling_ops.rng_width(Mode.PURE_TEMP, tp_size, v_loc)), 0.5
     )
 
+    def _sample_topp_only(owner, h_in, t_in, p_in, u_in):
+        return distributed_sampling_ops.sample_topp_general(
+            owner, h_in, t_in, None, p_in, u_in, apply_topk=False
+        )
+
     for fn, args in (
         (distributed_sampling_ops.sample_topk_topp, (h, temps, top_k, top_p, u_tktp)),
         (distributed_sampling_ops.sample_pure_temp, (h, temps, u_temp)),
+        (_sample_topp_only, (h, temps, top_p, u_temp)),
         (
             distributed_sampling_ops.sample_topp_general,
             (h, temps, top_k, top_p, u_temp),
