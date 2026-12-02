@@ -38,6 +38,7 @@ unchanged up to rounding: ``(q H / 128) . (k H) = q . k``. ``H`` and the
 the model.
 """
 
+import logging
 import os
 
 import numpy as np
@@ -135,14 +136,38 @@ def k29_glue(lever: str) -> bool:
     return spec == "1" or lever in spec.split("+")
 
 
+_K29_ROUTES: set = set()
+
+
+def k29_route(lever: str, taken: bool, shape, reason: str = "") -> None:
+    """Once per process, lever and shape: "TPU_MINIMAX_M3_K29:<lever> taken
+    <shape>" / "... skip <shape> <reason>". Call only while JAX traces (never
+    from Dynamo-traced torch code)."""
+    key = (lever, taken, tuple(shape), reason)
+    if key in _K29_ROUTES:
+        return
+    _K29_ROUTES.add(key)
+    shape = "x".join(str(int(d)) for d in shape)
+    msg = f"TPU_MINIMAX_M3_K29:{lever} " + (f"taken {shape}" if taken else f"skip {shape} {reason}")
+    logging.getLogger(__name__).warning("%s", msg)
+    print(msg, flush=True)  # workers may log nowhere
+
+
 def unrotate_head_major_rows(x: jax.Array) -> jax.Array | None:
     """`unrotate_head_major` of a head-major ``x [Hl, T, D]`` as token-major
     rows ``[T, Hl * D]`` (one Pallas pass, the same bits as the XLA dot),
     or None where the kernel does not apply. A ``[T, Hl, D]`` array and its
     ``[T, Hl * D]`` rows tile differently on TPU (each a relayout of the
     other); the rows are what o_proj's input wants."""
-    if not (k29_glue("unrot2d") and _rot_rows_ok(x, x.shape[1])):
+    if not k29_glue("unrot2d"):
         return None
+    if not _rot_rows_ok(x, x.shape[1]):
+        k29_route(
+            "unrot2d", False, x.shape,
+            f"needs bf16 [H, T, 128], T >= {_ROT_MIN_ROWS}, T % {_ROT_BLOCK} == 0",
+        )  # fmt: skip
+        return None
+    k29_route("unrot2d", True, x.shape)
     heads, rows, n = x.shape
     h = jnp.asarray(hadamard(n), jnp.bfloat16)
     return pl.pallas_call(
