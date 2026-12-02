@@ -36,7 +36,10 @@ split's precision, not its bits.
 
 TPU_MINIMAX_M3_MEGA_MOE_OPTS: kernel options (OPTIONS), each the same bits:
 gate_pre casts the router weight under the first all-reduce; shot1 / shot2 run
-the first / second all-reduce as one round; wdma fetches the router and
+the first / second all-reduce as one round (measured slower, j-bc81d93d); hier
+runs both all-reduces in-kernel with the served two-level protocol on the
+served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
+bits as the served two-level kernel there, not the flat one); wdma fetches the router and
 shared-expert weights in-kernel at entry (measured slower, j-5ac21e88).
 
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
@@ -112,7 +115,7 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics):
+def _jax_body(n, statics, hier=None):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
@@ -129,13 +132,13 @@ def _jax_body(n, statics):
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek, **kw)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, hier=hier, **kw)
 
     return body
 
 
-def _build_op(mesh, n: int, statics: tuple):
-    key = (id(mesh), n, statics)
+def _build_op(mesh, n: int, statics: tuple, hier=None):
+    key = (id(mesh), n, statics, None if hier is None else (hier[0].tobytes(), *hier[1:]))
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -146,7 +149,7 @@ def _build_op(mesh, n: int, statics: tuple):
     # Every operand is this rank's tensor (sharded on axis 0) except the EP
     # start, a 0-d per-rank value the kernel never reads.
     specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1))
-    body = _jax_body(n, statics)
+    body = _jax_body(n, statics, hier)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
 
     # torch_tpu reads the operand types from these annotations.
@@ -165,13 +168,13 @@ def _build_op(mesh, n: int, statics: tuple):
     return op
 
 
-OPTIONS = ("gate_pre", "shot1", "shot2", "wdma")
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier")
 
 
 def options() -> tuple[str, ...]:
     """TPU_MINIMAX_M3_MEGA_MOE_OPTS as a sorted tuple; an unknown name raises."""
     raw = [o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split(",") if o.strip()]
-    bad = [o for o in raw if o not in OPTIONS]
+    bad = [o for o in raw if o not in OPTIONS and not (o.startswith("hier") and o[4:].isdigit())]
     if bad:
         raise ValueError(f"TPU_MINIMAX_M3_MEGA_MOE_OPTS: unknown {bad}; known {OPTIONS}")
     return tuple(sorted(set(raw)))
@@ -195,6 +198,19 @@ def arm(model: torch.nn.Module) -> int:
         logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS ignored: the Pallas TP all-reduce is not "
                        "armed on a rank-ordered mesh (TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES)")
         return 0
+    # The served all-reduce's two-level range (TPU_TP_PALLAS_ALL_REDUCE_HIER_*): Kernel A runs the same protocol
+    # in-kernel there, so its all-reduces keep the served bits.
+    # Only with the "hier" / "hier<N>" option (hier<N>: from N padded rows, in the served mode or "full").
+    hier = None
+    opts = options()
+    hopt = [o for o in opts if o.startswith("hier")]
+    if hopt:
+        tab = pallas_all_reduce._hier_table(armed.mesh, tp.world_size, 0)
+        if tab is not None and hopt[0] == "hier" and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0:
+            hier = (tab, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE, max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, 1),
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS)
+        elif tab is not None and hopt[0] != "hier":
+            hier = (tab, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE or "full", int(hopt[0][4:]), 48)
     count, reasons = 0, {}
     for layer in model.modules():
         if not isinstance(layer, MiniMaxM3DecoderLayer):
@@ -211,10 +227,12 @@ def arm(model: torch.nn.Module) -> int:
                    int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
                    float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2),
                    options())
-        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
+        layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics, hier)
         count += 1
-    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s (opts %s)",
-                   MAX_TOKENS, count, f" (not armed: {reasons})" if reasons else "", ",".join(options()) or "-")
+    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s%s (opts %s)",
+                   MAX_TOKENS, count, f" (not armed: {reasons})" if reasons else "",
+                   f" (two-level all-reduce {hier[1]} on {hier[2]}..{hier[3]} rows)" if hier else "",
+                   ",".join(options()) or "-")
     return count
 
 
