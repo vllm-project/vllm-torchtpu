@@ -169,8 +169,11 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
-        from vllm_torchtpu import patch_registry
+        from vllm_torchtpu import model_features, patch_registry
 
+        # Before the worker patches: some install only for the features the
+        # served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings

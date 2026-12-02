@@ -34,6 +34,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 from vllm_torchtpu import (
     additional_config_flags,
     envs,
+    model_features,
     patch_registry,
     rope_in_graph_flag,
 )
@@ -1117,6 +1118,9 @@ class TpuPlatform(Platform):
         additional_config_flags.additional_config_bool(
             vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
         )
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        model_features.configure(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
