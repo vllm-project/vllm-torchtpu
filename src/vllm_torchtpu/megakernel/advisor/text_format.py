@@ -334,6 +334,17 @@ def _format_explain_lines(report: AdvisorReport) -> list[str]:
     return lines
 
 
+def _format_host_table_overrides_text(
+    overrides: tuple[tuple[str, bool], ...],
+) -> str:
+    """Format `(name, is_hbm)` overrides cleanly for plain-text output."""
+    if not overrides:
+        return "default"
+    return ", ".join(
+        f"{name}={'hbm' if is_hbm else 'cpu'}" for name, is_hbm in overrides
+    )
+
+
 def format_advisor_summary(
     advisor_report: AdvisorReport,
     *,
@@ -352,6 +363,9 @@ def format_advisor_summary(
         else ""
     )
     layout_suffix = f" ({layout_source})" if layout_source else ""
+    overrides_text = _format_host_table_overrides_text(
+        advisor_report.host_table_hbm_overrides
+    )
     scope_unit_note = (
         " [1 stage]"
         if advisor_report.step_floor_kind == "pipeline"
@@ -367,6 +381,15 @@ def format_advisor_summary(
         *(
             (f"Layout: {advisor_report.layout}{layout_suffix}",)
             if advisor_report.layout
+            else ()
+        ),
+        *(
+            (
+                f"Execution: {advisor_report.execution} | "
+                f"Host-Table Overrides: {overrides_text}",
+            )
+            if advisor_report.execution != "full"
+            or advisor_report.host_table_hbm_overrides
             else ()
         ),
         (
@@ -390,6 +413,11 @@ def format_advisor_summary(
         *(
             (f"Measurements: {advisor_report.measurements_source}",)
             if advisor_report.measurements_source
+            else ()
+        ),
+        *(
+            (f"Host Tables: {'; '.join(advisor_report.host_table_summary)}",)
+            if advisor_report.host_table_summary
             else ()
         ),
         _format_hbm_status_line(advisor_report),
@@ -455,13 +483,19 @@ def format_advisor_summary(
                 (
                     f"  * [CHOSEN] phase={advisor_report.phase}, "
                     f"active_tokens={advisor_report.active_tokens}, "
-                    f"effective_context={advisor_report.effective_context}"
+                    f"effective_context={advisor_report.effective_context}, "
+                    f"execution={advisor_report.execution}, "
+                    f"host_table_hbm={overrides_text}"
                 ),
                 (
                     f"  * [FACT] chip={advisor_report.chip}, "
                     f"model={advisor_report.model}, "
                     f"hbm_capacity_gb={advisor_report.hbm_capacity_gb}, "
                     f"vmem_budget_mib={advisor_report.vmem_budget_mib}"
+                ),
+                *(
+                    f"  * [HOST_TABLE] {summary_line}"
+                    for summary_line in advisor_report.host_table_summary
                 ),
             ]
         )

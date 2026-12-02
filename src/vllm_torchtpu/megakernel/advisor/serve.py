@@ -577,6 +577,11 @@ def _matches_startup_bucket_schedule(
         return False
     if workload.effective_execution != ref.effective_execution:
         return False
+    if (
+        workload.effective_host_table_hbm_overrides
+        != ref.effective_host_table_hbm_overrides
+    ):
+        return False
     vmem = (
         workload.vmem_budget_mib
         if workload.vmem_budget_mib is not None
@@ -609,6 +614,8 @@ def _matches_startup_bucket_schedule(
         moe_mode_explicit=ref.moe_mode_explicit,
         execution=ref.execution,
         layout_execution=ref.layout_execution,
+        host_table_hbm_overrides=ref.host_table_hbm_overrides,
+        layout_host_table_hbm_overrides=ref.layout_host_table_hbm_overrides,
         vmem_budget_mib=ref.vmem_budget_mib
         if math.isclose(vmem, ref_vmem, rel_tol=0.0, abs_tol=1e-6)
         else workload.vmem_budget_mib,

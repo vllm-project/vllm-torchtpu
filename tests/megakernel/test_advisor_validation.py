@@ -94,7 +94,9 @@ MOE_MODES: dict[str, advisor.MoEMode] = {
     "grouped_on_chip": "grouped_on_chip",
     "grouped_in_hbm": "grouped_in_hbm",
 }
-VALID_BINDING_UNITS = frozenset({"hbm", "matmul", "vector", "comm", "launch"})
+VALID_BINDING_UNITS = frozenset(
+    {"hbm", "pcie", "matmul", "vector", "comm", "launch", "host"}
+)
 VALID_SCOPE_ASSUMPTIONS = frozenset(
     {
         "launch_gap_us",
@@ -3597,21 +3599,24 @@ def _assert_balanced_stage_plan_splits() -> None:
     """Verify StagePlan spreads residual layers evenly and conserves totals."""
     q35 = advisor.resolve_model_profile("qwen3.5-397b")
     kimi = advisor.resolve_model_profile("kimi-k3")
+    chip = advisor.resolve_chip_spec("tpu7x")
     q35_pp4_expected = [4, 4, 4, 3]
     q35_pp8_expected = [2, 2, 2, 2, 2, 2, 2, 1]
     kimi_pp8_expected = [4, 3, 3, 3, 3, 3, 3, 2]
     pp_four, pp_eight = 4, 8
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_four)).stages
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_four), chip).stages
     ] == q35_pp4_expected
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_eight)).stages
+        for stage in build_stage_plan(q35, specs.WorkloadSpec(pp=pp_eight), chip).stages
     ] == q35_pp8_expected
     assert [
         stage.attn_layers
-        for stage in build_stage_plan(kimi, specs.WorkloadSpec(pp=pp_eight)).stages
+        for stage in build_stage_plan(
+            kimi, specs.WorkloadSpec(pp=pp_eight), chip
+        ).stages
     ] == kimi_pp8_expected
     assert _split_residual(11, [15, 15, 15]) == [4, 4, 3]
     for profile in (q35, kimi):
@@ -3619,7 +3624,7 @@ def _assert_balanced_stage_plan_splits() -> None:
             profile.num_indexer_layers if models.has_dsa_profile(profile) else 0
         )
         for pp_degree in (2, 3, 4, 5, 8):
-            plan = build_stage_plan(profile, specs.WorkloadSpec(pp=pp_degree))
+            plan = build_stage_plan(profile, specs.WorkloadSpec(pp=pp_degree), chip)
             assert sum(stage.num_layers for stage in plan.stages) == profile.num_layers
             assert (
                 sum(stage.attn_layers for stage in plan.stages)
@@ -3653,12 +3658,9 @@ def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
         layer_groups=groups,
     )
     eval_res = _evaluate_scopes_with_context(q35, wl, chip)
-    plan = build_stage_plan(q35, eval_res.eval_workload)
+    plan = build_stage_plan(q35, eval_res.eval_workload, chip)
     stage_ests: list[tuple[specs.ScopeEstimate, ...]] = []
     for stage_idx, stage in enumerate(plan.stages):
-        if stage == plan.slowest_stage and stage_idx < plan.pp - 1:
-            stage_ests.append(eval_res.estimates)
-            continue
         sub_ctx = dataclasses.replace(
             _ScopeContextBuilder(
                 q35,
@@ -3666,6 +3668,7 @@ def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
                 chip,
                 stage_slice=stage,
                 include_pp_handoff=stage_idx < plan.pp - 1,
+                stage_plan=plan,
             ).build("", None),
             launch_gap_upper_us=eval_res.scope_context.launch_gap_upper_us,
         )

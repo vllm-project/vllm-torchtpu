@@ -223,6 +223,43 @@ def _parse_layer_groups(raw: str) -> tuple[int, ...]:
         raise errors.MegakernelConfigError(msg) from exc
 
 
+def _parse_host_table_hbm(
+    raw_items: Sequence[str] | None,
+) -> tuple[tuple[str, bool], ...] | None:
+    """Parse repeated `--host-table-hbm <name>=hbm|cpu` CLI flags."""
+    if raw_items is None:
+        return None
+    overrides: dict[str, bool] = {}
+    true_tokens = frozenset({"hbm", "true", "1", "yes"})
+    false_tokens = frozenset({"cpu", "host", "false", "0", "no"})
+    for raw_entry in raw_items:
+        if "=" not in raw_entry:
+            msg = (
+                f"Invalid --host-table-hbm {raw_entry!r}; expected <table_name>=hbm|cpu"
+            )
+            raise errors.MegakernelConfigError(msg)
+        raw_table_name, raw_placement_value = raw_entry.split("=", 1)
+        table_name = raw_table_name.strip()
+        normalized_placement = raw_placement_value.strip().lower()
+        if not table_name:
+            msg = f"Empty table name in --host-table-hbm {raw_entry!r}"
+            raise errors.MegakernelConfigError(msg)
+        if table_name in overrides:
+            msg = f"Duplicate --host-table-hbm override for {table_name!r}"
+            raise errors.MegakernelConfigError(msg)
+        if normalized_placement in true_tokens:
+            overrides[table_name] = True
+        elif normalized_placement in false_tokens:
+            overrides[table_name] = False
+        else:
+            msg = (
+                f"Invalid placement {raw_placement_value!r} in "
+                f"--host-table-hbm {raw_entry!r}; expected hbm/cpu or true/false"
+            )
+            raise errors.MegakernelConfigError(msg)
+    return tuple(overrides.items())
+
+
 def _format_chip_budget_lines() -> list[str]:
     """Build `--list-models` chip core-budget lines from `CORE_LIMITS`."""
     budget_chips = [
@@ -252,6 +289,22 @@ def _format_chip_budget_lines() -> list[str]:
     return lines
 
 
+def _format_listing_layout_extras(layout: ParallelLayout) -> str:
+    """Format non-default execution, spec_tokens, and table override metadata."""
+    extras: list[str] = []
+    if layout.execution != "full":
+        extras.append(f"execution={layout.execution}")
+    if layout.spec_tokens > 0:
+        extras.append(f"spec_tokens={layout.spec_tokens}")
+    if layout.host_table_hbm_overrides:
+        override_text = ",".join(
+            f"{name}={'hbm' if is_hbm else 'cpu'}"
+            for name, is_hbm in layout.host_table_hbm_overrides
+        )
+        extras.append(f"host_table_hbm={override_text}")
+    return f" [{', '.join(extras)}]" if extras else ""
+
+
 def format_model_listing() -> str:
     """Format validated physics-only model presets and 6-axis reference layouts.
 
@@ -267,14 +320,28 @@ def format_model_listing() -> str:
         profile = resolve_model_profile(preset_name)
         families_text = ",".join(profile.layer_families) or "none"
         basis_phrase = DTYPE_BASIS_PHRASES[MODEL_PRESET_DTYPE_BASIS[preset_name]]
+        ced_note = (
+            f" | ced_boundary={profile.ced_boundary}"
+            if profile.ced_boundary > 0
+            else ""
+        )
         lines.append(
             f"  {preset_name}: families={families_text} | "
-            f"dtypes={profile.weight_dtype}/{profile.expert_dtype} ({basis_phrase})"
+            f"dtypes={profile.weight_dtype}/{profile.expert_dtype} "
+            f"({basis_phrase}){ced_note}"
         )
         lines.append(f"    source: {MODEL_PRESET_SOURCES.get(preset_name, '')}")
+        if profile.host_tables:
+            tables_desc = ", ".join(
+                f"{table.name}({'hbm' if table.hbm_resident else 'cpu'}, "
+                f"layers={list(table.layers)}, axis={table.shard_axis})"
+                for table in profile.host_tables
+            )
+            lines.append(f"    host_tables: {tables_desc}")
         if (deployment := DEPLOYMENT_PRESETS.get(preset_name)) is not None:
             lines.extend(
                 f"    {role}: {layout.label()} ({layout.submodule_label()})"
+                f"{_format_listing_layout_extras(layout)}"
                 for role, layout in deployment.named_layouts()
             )
     return "\n".join(lines)
@@ -514,11 +581,25 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         default="step",
         help="Optimization objective.",
     )
+    _add_execution_and_host_table_args(parser)
+
+
+def _add_execution_and_host_table_args(parser: argparse.ArgumentParser) -> None:
+    """Register `--execution` and repeatable `--host-table-hbm` flags."""
     parser.add_argument(
         "--execution",
         choices=get_args(ExecutionMode),
         default=None,
         help="Step execution mode (`full` or Chunked Encoder-Decoder `ced`).",
+    )
+    parser.add_argument(
+        "--host-table-hbm",
+        action="append",
+        default=None,
+        help=(
+            "Override host-table HBM residency as <table_name>=hbm|cpu; "
+            "pass repeatedly (aliases: true/1/yes, host/false/0/no)."
+        ),
     )
 
 
@@ -708,6 +789,7 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
         "--dispatch-regime",
         "--objective",
         "--execution",
+        "--host-table-hbm",
         "--measurements",
         "--html",
         "--workbench-html",
@@ -813,6 +895,7 @@ FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
         "--kv-dtype",
         "--state-dtype",
         "--execution",
+        "--host-table-hbm",
         "--config",
         "--hf-repo",
         "--decoding-seqs",
@@ -1049,6 +1132,7 @@ def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
 def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
     """Construct shared `WorkloadSpec` defaults for sweep and single evaluation."""
     host_per_op_us, host_fused_us, host_explicit = args.host_head_us
+    host_table_hbm_overrides = _parse_host_table_hbm(args.host_table_hbm)
     return WorkloadSpec(
         vmem_alias=args.vmem_alias,
         vmem_fit_headroom=args.vmem_fit_headroom,
@@ -1070,6 +1154,7 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
             if args.kv_page_size is None
             else args.kv_page_size
         ),
+        host_table_hbm_overrides=host_table_hbm_overrides,
     )
 
 
@@ -1312,6 +1397,7 @@ def _run_single_command(
             base_workload=base_workload,
             execution=args.execution,
             kv_page_size=args.kv_page_size,
+            host_table_hbm_overrides=_parse_host_table_hbm(args.host_table_hbm),
         )
         recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
         tp_degree, dcp_degree, ep_degree = (
