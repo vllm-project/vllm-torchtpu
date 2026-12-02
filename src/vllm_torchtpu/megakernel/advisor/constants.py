@@ -407,3 +407,21 @@ SCOPE_HINTS: Mapping[str, str] = {
     "single_layer": "one call per layer",
     "per_op": "one call per operator; activations hand off through HBM",
 }
+
+VALID_ACT_DTYPES: frozenset[str] = frozenset(
+    dtype for dtype in DTYPE_BYTES if dtype not in SUB_BYTE_EXPERT_DTYPES
+)
+CANONICAL_WEIGHT_BLOCK_K: Mapping[str, int] = {
+    "fp32": 0,
+    "bf16": 0,
+    "fp16": 0,
+    "fp8": 0,
+    "fp8_e4m3": 0,
+    "fp8_e4m3fn": 0,
+    "fp8_e5m2": 0,
+    "int8": 0,
+    "int4": 0,
+    "mxfp4": 32,
+    "nvfp4": 16,
+    "fp4": 16,
+}
