@@ -44,7 +44,6 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_b
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
-import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
@@ -100,7 +99,8 @@ from vllm_torchtpu.layers.core.attention_interface import (
     attention_bundled,
     mla_attention,
     ragged_paged_attention,
-    ragged_paged_attention_batched,
+    resolve_batched_rpa_fn,
+    resolve_batched_rpa_kv_cache_shape_fn,
     uses_seq_along_lane_kv_page,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -285,7 +285,7 @@ def _pallas_rpa_kernel_impl(
     packed_pool_shape = None
     if kv_cache.ndim == 4:
         if uses_seq_along_lane_kv_page(kv_layout, query.shape[2]):
-            native_shape = rpa_batched_wrapper.get_kv_cache_shape(
+            native_shape = resolve_batched_rpa_kv_cache_shape_fn()(
                 total_num_pages=1,
                 page_size=pool_shape[3],
                 actual_num_kv_heads=key.shape[1],
@@ -558,6 +558,7 @@ def _pallas_rpa_kernel_batched(
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
     `PallasBatchedRPAAttentionBackendImpl`."""
+    rpa_base_fn = resolve_batched_rpa_fn()
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -575,11 +576,9 @@ def _pallas_rpa_kernel_batched(
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
         rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
+            functools.partial(rpa_base_fn, decode_query_size=decode_query_size)
             if decode_query_size > 1
-            else ragged_paged_attention_batched
+            else rpa_base_fn
         ),
         sm_scale=sm_scale,
         soft_cap=soft_cap,
@@ -863,7 +862,10 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         kv_layout = KV_LAYOUT_BY_VLLM_LAYOUT[
             get_current_vllm_config().cache_config.get_resolved_kv_cache_layout()
         ]
-        if not uses_seq_along_lane_kv_page(kv_layout, head_size):
+        if (
+            envs.TPU_BATCHED_RPA_IMPL != "tokamax"
+            and not uses_seq_along_lane_kv_page(kv_layout, head_size)
+        ):
             return PallasAttentionBackend.get_kv_cache_shape(
                 num_blocks, block_size, num_kv_heads, head_size, cache_dtype_str
             )
@@ -871,7 +873,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
         # Resolve the chip here rather than in the kernel: the scheduler
         # process calls this and owns no chip, so the wrapper must not query a
         # live device.
-        return rpa_batched_wrapper.get_kv_cache_shape(
+        return resolve_batched_rpa_kv_cache_shape_fn()(
             total_num_pages=num_blocks,
             page_size=block_size,
             actual_num_kv_heads=num_kv_heads,

@@ -209,6 +209,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_BATCHED_RPA_IMPL: str = "default"
 
 
 def env_with_choices(
@@ -1333,6 +1334,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Implementation for PallasBatchedRPAAttentionBackend (--attention-backend CUSTOM).
+    # "default" uses the built-in experimental batched RPA kernel; "tokamax" dispatches
+    # to the optional tokamax package's batched RPA kernel.
+    "TPU_BATCHED_RPA_IMPL": env_with_choices(
+        "TPU_BATCHED_RPA_IMPL", "default", ["default", "tokamax"]
     ),
 }
 

@@ -48,6 +48,10 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache_dcp,
 )
 from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
+from vllm_torchtpu.kernels.tokamax_bridge import (
+    tokamax_get_kv_cache_shape,
+    tokamax_ragged_paged_attention,
+)
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_megacore
@@ -65,6 +69,20 @@ MAX_ALLOWED_PAGE_INDICES_N = 128 * 1024
 ragged_paged_attention = rpa_default.ragged_paged_attention
 ragged_paged_attention_batched = rpa_batched.ragged_paged_attention
 get_kv_cache_shape = rpa_default.get_kv_cache_shape
+
+
+def resolve_batched_rpa_fn() -> Callable[..., Any]:
+    """Return the active Batched RPA kernel entry point for `TPU_BATCHED_RPA_IMPL`."""
+    if envs.TPU_BATCHED_RPA_IMPL == "tokamax":
+        return tokamax_ragged_paged_attention
+    return ragged_paged_attention_batched
+
+
+def resolve_batched_rpa_kv_cache_shape_fn() -> Callable[..., tuple[int, ...]]:
+    """Return the Batched RPA KV-cache shape helper for `TPU_BATCHED_RPA_IMPL`."""
+    if envs.TPU_BATCHED_RPA_IMPL == "tokamax":
+        return tokamax_get_kv_cache_shape
+    return rpa_batched.get_kv_cache_shape
 
 ragged_paged_attention_hd64 = rpa_hd64.ragged_paged_attention_hd64
 get_kv_cache_shape_hd64 = rpa_hd64.get_kv_cache_shape
