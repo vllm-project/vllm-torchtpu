@@ -24,6 +24,7 @@ pool and returns `(residual[, pool])`. A bridge wraps it as a torch op.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import dataclasses
@@ -33,7 +34,7 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
 from vllm_torchtpu.megakernel.models import qwen38
 from vllm_torchtpu.megakernel.models.qwen38_step import make_flat_segment_step
 
@@ -295,6 +296,8 @@ def build_segment_call(
         ctx=128,
         tiles=tiles,
         interpret=interpret,
+        # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
+        debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),
     )
     pool_gdn = pool_gdn and has_gdn
     if ckpt_write is None:
