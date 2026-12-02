@@ -139,6 +139,7 @@ def _initialize_stock_dcp_kernel(monkeypatch, arch: str, dcp_size: int) -> list:
     impl.scale = 1.0
     impl.logits_soft_cap = None
     impl.decode_query_size = 1
+    impl.kv_replicated_over_dcp = False
     config = SimpleNamespace(
         model_config=_model(arch), parallel_config=_parallel(8, dcp_size)
     )
