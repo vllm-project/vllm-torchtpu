@@ -321,3 +321,110 @@ def test_ngram_ids_kernel_head_window_lookup(token_count):
         np.testing.assert_array_equal(
             np.asarray(got), _expected(rows, np.asarray(ids), start)
         )
+
+
+@pytest.fixture
+def tpu_interpret(monkeypatch):
+    """Pallas TPU kernels on CPU, in the TPU interpreter (DMAs, SMEM, semaphores)."""
+    import functools
+
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    monkeypatch.setattr(
+        pl,
+        "pallas_call",
+        functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
+    )
+
+
+@pytest.mark.parametrize(
+    "requests,token_count,live", [(16, 4, 1), (16, 8, 2), (16, 16, 3), (4, 16, 0)]
+)
+def test_head_embed_rows_matches_embedding_and_lookup(
+    tpu_interpret, requests, token_count, live
+):
+    """``head_embed_rows`` gives the masked vocab-parallel embedding rows and the
+    hashed head-window lookup's raw rows on every shard: tokens in each shard's
+    org and added ranges and at their edges, EOS resets, idle requests (no rows
+    from ``starts[-1]`` on), owned and unowned ids of every window column."""
+    from vllm_torchtpu.kernels.qwen4_exp.ple import head_embed_rows, head_window
+
+    rng = np.random.default_rng(requests * 100 + token_count + live)
+    shards, per, context_len, eos = 4, 8, 2, 7
+    org, padding, added, hidden = 60, 4, 4, 256
+    vocab = org + padding + added  # one shard's embedding rows
+    sizes = [int(s) for s in rng.integers(13, 19, context_len * per)]
+    offsets = [sum(sizes[:h]) for h in range(len(sizes))]
+    head_rows = _head_rows(sizes)
+    local_rows = -(-sum(sizes) // shards // 16) * 16  # whole 128-byte segments
+    window = head_window(head_rows, local_rows)
+    assert window is not None
+    kw = dict(
+        multipliers=[int(m) | 1 for m in rng.integers(1, 2**40, context_len + 1)],
+        vocab_sizes=sizes,
+        offsets=offsets,
+        eos_token_id=eos,
+        heads_per_ngram=per,
+    )
+    call = jax.jit(
+        lambda *args: head_embed_rows(
+            *args, **kw, local_rows=local_rows, head_dim=HEAD_DIM, window=window
+        )
+    )
+    added_start = shards * org
+    for shard in range(shards):
+        org_start = shard * org
+        tokens = rng.integers(0, shards * org + added, token_count)
+        edges = [max(org_start - 1, 0), org_start, org_start + org - 1, org_start + org]
+        tokens[:4] = rng.permutation(edges + [added_start, added_start + added - 1])[:4]
+        tokens[rng.random(token_count) < 0.15] = eos
+        starts = np.minimum(4 * np.arange(requests + 1), 4 * live)
+        context = rng.integers(0, vocab, (requests, context_len))
+        context[rng.random(context.shape) < 0.2] = eos
+        rows = rng.integers(-128, 128, (local_rows, HEAD_DIM), dtype=np.int8)
+        table = rows.view(np.uint8).reshape(-1, 128)
+        embedding = rng.standard_normal((vocab, hidden)).astype(np.float32)
+        bounds = [
+            shard * local_rows,
+            org_start,
+            org_start + org,
+            padding,
+            added_start,
+            added_start + added,
+        ]
+        part, raw = call(
+            jnp.asarray(table),
+            jnp.asarray(embedding, jnp.bfloat16),
+            jnp.asarray(tokens, jnp.int32),
+            jnp.asarray(starts, jnp.int32),
+            jnp.asarray(context.T, jnp.int32),
+            jnp.asarray(bounds, jnp.int32),
+        )
+        in_org = (tokens >= org_start) & (tokens < org_start + org)
+        in_added = (tokens >= added_start) & (tokens < added_start + added)
+        local = np.where(
+            in_org, tokens - org_start, tokens - added_start + org + padding
+        )
+        want_part = np.where(
+            (in_org | in_added)[:, None],
+            embedding.astype(jnp.bfloat16)[np.where(in_org | in_added, local, 0)],
+            0,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(part).view(np.uint16),
+            want_part.astype(jnp.bfloat16).view(np.uint16),
+        )
+        ids = _ngram_ids_reference(
+            tokens, starts, context, kw["multipliers"], sizes, offsets, eos, per
+        )
+        np.testing.assert_array_equal(
+            np.asarray(raw), _expected_rows(rows, ids, shard * local_rows, local_rows)
+        )
+
+
+def _expected_rows(rows, ids, start, local_rows):
+    local = ids - start
+    owned = (local >= 0) & (local < local_rows)
+    out = np.where(owned[..., None], rows[np.where(owned, local, 0)], 0)
+    return out.reshape(ids.shape[0], -1).astype(np.int8)

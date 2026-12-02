@@ -2,6 +2,7 @@
 """Compact embedding lookup and request-owned dilated convolution."""
 
 import bisect
+import functools
 import math
 
 import jax
@@ -236,6 +237,72 @@ def _remainder(limbs, divisors):
     return rest
 
 
+def _window_first(vocab_start, window):
+    """``resident_lookup_raw``'s first head-window column, from scalar code."""
+    ends, span = window
+    owned_from = sum((vocab_start >= end).astype(jnp.int32) for end in ends)
+    return jnp.minimum(owned_from, len(ends) - span)
+
+
+def _hash_ngram_ids(
+    ids_r,
+    starts_r,
+    context_at,
+    requests: int,
+    tokens_ref,
+    *,
+    multipliers,
+    vocab_sizes,
+    offsets,
+    eos_token_id: int,
+    heads_per_ngram: int,
+):
+    """``ngram_ids_kernel``'s int32 [T, heads] value inside a kernel: the SMEM
+    token ids and starts, ``context_at(request, column)`` an SMEM read and
+    ``tokens_ref`` a VMEM int32 [context_len + 1, T, heads] scratch."""
+    context_len = len(multipliers) - 1
+    _, token_count, heads = tokens_ref.shape
+    req = jnp.int32(0)
+    for t in range(token_count):
+        req = jax.lax.while_loop(
+            lambda r, t=t: (r < requests - 1) & (starts_r[r + 1] <= t),
+            lambda r: r + 1,
+            req,
+        )
+        pos = t - starts_r[req]
+        values = [ids_r[t]]
+        crossed = False
+        for shift in range(1, context_len + 1):
+            column = jnp.clip(context_len - shift + pos, 0, context_len - 1)
+            token = context_at(req, column)
+            if t >= shift:
+                token = jnp.where(pos >= shift, ids_r[t - shift], token)
+            token = jnp.where(crossed, eos_token_id, token)
+            crossed = crossed | (token == eos_token_id)
+            values.append(token)
+        for shift, token in enumerate(values):
+            tokens_ref[shift, pl.ds(t, 1), :] = jnp.full((1, heads), token)
+    lane = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 1)
+    row = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 0)
+
+    def per_lane(values):
+        out = jnp.full((token_count, heads), values[0], jnp.int32)
+        for head, value in enumerate(values[1:], 1):
+            out = jnp.where(lane == head, value, out)
+        return out
+
+    mixed = _product(tokens_ref[0], multipliers[0])
+    hashed = mixed
+    for shift in range(1, context_len + 1):
+        term = _product(tokens_ref[shift], multipliers[shift])
+        mixed = [a ^ b for a, b in zip(mixed, term, strict=True)]
+        # Heads of n-gram block `shift - 1` hash its value.
+        block = lane >= (shift - 1) * heads_per_ngram
+        hashed = [jnp.where(block, m, h) for m, h in zip(mixed, hashed, strict=True)]
+    ids = _remainder(hashed, per_lane(vocab_sizes)) + per_lane(offsets)
+    return jnp.where(row < starts_r[requests], ids, -1)
+
+
 def ngram_ids_kernel(
     input_ids,
     starts,
@@ -276,55 +343,24 @@ def ngram_ids_kernel(
         assert window is None
         return jnp.zeros((0, heads), jnp.int32)
 
+    hash_ids = functools.partial(
+        _hash_ngram_ids,
+        multipliers=multipliers,
+        vocab_sizes=vocab_sizes,
+        offsets=offsets,
+        eos_token_id=eos_token_id,
+        heads_per_ngram=heads_per_ngram,
+    )
+
     def kernel(ids_r, starts_r, context_r, *refs):
         if window is None:
             out_ref, tokens_ref = refs
         else:
             start_r, out_ref, first_ref, tokens_ref = refs
-            ends, span = window
-            owned_from = sum((start_r[0] >= end).astype(jnp.int32) for end in ends)
-            first_ref[0] = jnp.minimum(owned_from, heads - span)
-        req = jnp.int32(0)
-        for t in range(token_count):
-            req = jax.lax.while_loop(
-                lambda r, t=t: (r < requests - 1) & (starts_r[r + 1] <= t),
-                lambda r: r + 1,
-                req,
-            )
-            pos = t - starts_r[req]
-            values = [ids_r[t]]
-            crossed = False
-            for shift in range(1, context_len + 1):
-                column = jnp.clip(context_len - shift + pos, 0, context_len - 1)
-                token = context_r[req, column]
-                if t >= shift:
-                    token = jnp.where(pos >= shift, ids_r[t - shift], token)
-                token = jnp.where(crossed, eos_token_id, token)
-                crossed = crossed | (token == eos_token_id)
-                values.append(token)
-            for shift, token in enumerate(values):
-                tokens_ref[shift, pl.ds(t, 1), :] = jnp.full((1, heads), token)
-        lane = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 1)
-        row = jax.lax.broadcasted_iota(jnp.int32, (token_count, heads), 0)
-
-        def per_lane(values):
-            out = jnp.full((token_count, heads), values[0], jnp.int32)
-            for head, value in enumerate(values[1:], 1):
-                out = jnp.where(lane == head, value, out)
-            return out
-
-        mixed = _product(tokens_ref[0], multipliers[0])
-        hashed = mixed
-        for shift in range(1, context_len + 1):
-            term = _product(tokens_ref[shift], multipliers[shift])
-            mixed = [a ^ b for a, b in zip(mixed, term, strict=True)]
-            # Heads of n-gram block `shift - 1` hash its value.
-            block = lane >= (shift - 1) * heads_per_ngram
-            hashed = [
-                jnp.where(block, m, h) for m, h in zip(mixed, hashed, strict=True)
-            ]
-        ids = _remainder(hashed, per_lane(vocab_sizes)) + per_lane(offsets)
-        out_ref[...] = jnp.where(row < starts_r[requests], ids, -1)
+            first_ref[0] = _window_first(start_r[0], window)
+        out_ref[...] = hash_ids(
+            ids_r, starts_r, lambda r, c: context_r[r, c], requests, tokens_ref
+        )
 
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -342,6 +378,241 @@ def ngram_ids_kernel(
         scratch_shapes=[pltpu.VMEM((context_len + 1, token_count, heads), jnp.int32)],
         name="ple_ngram_ids",
     )(*[x.astype(jnp.int32) for x in operands])
+
+
+# ``head_embed_rows``'s ``bounds`` operand, int32 [BOUND_COUNT]: the PLE shard's
+# first row, then ``get_masked_input_and_mask``'s arguments after the ids.
+BOUND_COUNT = 6
+(
+    BOUND_PLE_START,
+    BOUND_ORG_START,
+    BOUND_ORG_END,
+    BOUND_ORG_PADDING,
+    BOUND_ADDED_START,
+    BOUND_ADDED_END,
+) = range(BOUND_COUNT)
+_PLE_GROUP = 8  # table rows one DMA fetches: whole (4-row) packed groups
+
+
+def head_embed_rows(
+    table,
+    embedding,
+    input_ids,
+    starts,
+    context,
+    bounds,
+    *,
+    multipliers,
+    vocab_sizes,
+    offsets,
+    eos_token_id: int,
+    heads_per_ngram: int,
+    local_rows: int,
+    head_dim: int,
+    window,
+):
+    """The token embedding's masked vocab-parallel rows and this shard's raw PLE
+    rows of the step's n-gram ids, in one Pallas call: (BF16 [T, H], INT8
+    [T, heads * head_dim]).
+
+    The same values as the masked embedding lookup (``get_masked_input_and_mask``,
+    a row gather, zero where masked) and as ``resident_lookup_raw`` of
+    ``ngram_ids_kernel``'s ids with ``window`` (``head_window``): every element is
+    a copy of one table element or zero. ``table`` is the UINT8 [rows, 128] PLE
+    table, ``embedding`` the shard's BF16 [V, H] rows, ``context`` int32
+    [ngram_size - 1, R] (the step's ``ngram_context`` transposed, the layout it
+    arrives in) and ``bounds`` int32 [BOUND_COUNT] (``BOUND_*``). The scalars
+    are copied to SMEM, the embedding rows (whole packed row pairs) are fetched
+    while the ids hash, then one DMA per windowed id fetches the 8-row group
+    holding its two segments.
+    """
+    (token_count,) = input_ids.shape
+    context_len, requests = context.shape
+    heads = len(vocab_sizes)
+    ends, span = window
+    table_rows, segment = table.shape
+    vocab, hidden = embedding.shape
+    alignment = math.gcd(head_dim, segment)
+    rows_per_group = segment // alignment
+    segments_per_group = head_dim // alignment
+    assert table.dtype == jnp.uint8 and embedding.dtype == jnp.bfloat16
+    assert len(multipliers) == context_len + 1 and len(ends) == heads
+    assert head_dim + segment - alignment <= 2 * segment, (head_dim, segment)
+    assert table_rows >= _PLE_GROUP and table_rows % 4 == 0 and vocab % 2 == 0
+    assert token_count > 0
+    hash_ids = functools.partial(
+        _hash_ngram_ids,
+        multipliers=multipliers,
+        vocab_sizes=vocab_sizes,
+        offsets=offsets,
+        eos_token_id=eos_token_id,
+        heads_per_ngram=heads_per_ngram,
+    )
+    slots = token_count * span
+    window_lanes = pl.cdiv(segment - alignment + span * head_dim, segment) * segment
+
+    # One operand for every scalar: XLA stages each small HBM operand of a call
+    # in VMEM with a copy of its own, a DMA latency each at the step's start.
+    starts_at = token_count
+    bounds_at = starts_at + requests + 1
+    scalars = jnp.concatenate(
+        [x.reshape(-1).astype(jnp.int32) for x in (input_ids, starts, bounds)]
+    )
+
+    def kernel(
+        scalars_h,
+        context_h,
+        table_h,
+        embedding_h,
+        part_ref,
+        raw_ref,
+        scalars_r,
+        context_r,
+        place_v,
+        place_r,
+        tokens_ref,
+        rows_v,
+        groups_v,
+        words_v,
+        window_v,
+        wide_ref,
+        sems,
+    ):
+        copies = [
+            pltpu.make_async_copy(scalars_h, scalars_r, sems.at[0]),
+            pltpu.make_async_copy(context_h, context_r, sems.at[0]),
+        ]
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.wait()
+        ids_r = scalars_r.at[pl.ds(0, token_count)]
+        starts_r = scalars_r.at[pl.ds(starts_at, requests + 1)]
+        bounds_r = scalars_r.at[pl.ds(bounds_at, BOUND_COUNT)]
+        # get_masked_input_and_mask, then the gather's index clamp.
+        org_start, org_end = bounds_r[BOUND_ORG_START], bounds_r[BOUND_ORG_END]
+        added_start = bounds_r[BOUND_ADDED_START]
+        added_end = bounds_r[BOUND_ADDED_END]
+        added_offset = added_start - (org_end - org_start) - bounds_r[BOUND_ORG_PADDING]
+        kept = []
+        fetches = []
+        for t in range(token_count):
+            token = ids_r[t]
+            in_org = (token >= org_start) & (token < org_end)
+            in_added = (token >= added_start) & (token < added_end)
+            offset = jnp.where(in_org, org_start, 0) + jnp.where(
+                in_added, added_offset, 0
+            )
+            row = jnp.clip(
+                jnp.where(in_org | in_added, token - offset, 0), 0, vocab - 1
+            )
+            kept.append((in_org | in_added, row % 2))
+            first_row = pl.multiple_of(row - row % 2, 2)
+            fetch = pltpu.make_async_copy(
+                embedding_h.at[pl.ds(first_row, 2)],
+                rows_v.at[pl.ds(2 * t, 2)],
+                sems.at[1],
+            )
+            fetch.start()
+            fetches.append(fetch)
+        hashed = hash_ids(
+            ids_r,
+            starts_r,
+            lambda r, c: context_r[c, r],
+            requests,
+            tokens_ref,
+        )
+        # compact_rows' addressing for every id at once: the 8-row group holding its
+        # two segments, the first segment's row in it (-2: not owned) and its lane.
+        start = bounds_r[BOUND_PLE_START]
+        owned = (hashed >= start) & (hashed < start + local_rows)
+        local = jnp.where(owned, hashed - start, 0)
+        element = (local % rows_per_group) * head_dim
+        seg = (local // rows_per_group) * segments_per_group + element // segment
+        base = jnp.minimum(seg - seg % 4, table_rows - _PLE_GROUP)
+        place_v[0] = base
+        place_v[1] = jnp.where(owned, seg - base, -2)
+        place_v[2] = element % segment
+        to_smem = pltpu.make_async_copy(place_v, place_r, sems.at[0])
+        to_smem.start()
+        to_smem.wait()
+        first = _window_first(start, window)
+        for t in range(token_count):
+            for c in range(span):
+                fetch = pltpu.make_async_copy(
+                    table_h.at[
+                        pl.ds(pl.multiple_of(place_r[0, t, first + c], 4), _PLE_GROUP)
+                    ],
+                    groups_v.at[t * span + c],
+                    sems.at[2],
+                )
+                fetch.start()
+                fetches.append(fetch)
+        for fetch in fetches:
+            fetch.wait()
+        for t in range(token_count):
+            keep, odd = kept[t]
+            pair = rows_v[pl.ds(2 * t, 2), :]
+            chosen = jnp.where(odd == 1, pair[1:2], pair[0:1])
+            part_ref[pl.ds(t, 1), :] = jnp.where(keep, chosen, jnp.zeros_like(chosen))
+        words_v[...] = groups_v[...].astype(jnp.int32)
+        # The window's columns, in lanes from the 128-lane block holding its first
+        # byte: each id's two segment rows rotated once onto its column's lanes.
+        block = first * head_dim // segment
+        lane = jax.lax.broadcasted_iota(jnp.int32, (1, window_lanes), 1)
+        for t in range(token_count):
+            row = jnp.zeros((1, window_lanes), jnp.int32)
+            for c in range(span):
+                rel, shift = place_r[1, t, first + c], place_r[2, t, first + c]
+                at = (first + c) * head_dim - block * segment
+                split = jnp.where(rel >= 0, at + segment - shift, at)
+                end = jnp.where(rel >= 0, at + head_dim, at)
+                two = words_v[t * span + c, pl.ds(jnp.maximum(rel, 0), 2), :]
+                turn = (at - shift) % segment
+                lo = jnp.tile(
+                    pltpu.roll(two[0:1], turn, 1), (1, window_lanes // segment)
+                )
+                hi = jnp.tile(
+                    pltpu.roll(two[1:2], turn, 1), (1, window_lanes // segment)
+                )
+                row = jnp.where((lane >= at) & (lane < split), lo, row)
+                row = jnp.where((lane >= split) & (lane < end), hi, row)
+            window_v[pl.ds(t, 1), :] = row
+        wide_ref[...] = jnp.zeros(wide_ref.shape, jnp.int32)
+        for start_block in range(heads * head_dim // segment):
+            width = min(window_lanes, heads * head_dim - start_block * segment)
+
+            @pl.when(block == start_block)
+            def _(start_block=start_block, width=width):
+                wide_ref[:, pl.ds(start_block * segment, width)] = window_v[:, :width]
+
+        raw_ref[...] = wide_ref[...].astype(jnp.int8)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        in_specs=[hbm] * 4,
+        out_specs=(vmem, vmem),
+        out_shape=(
+            jax.ShapeDtypeStruct((token_count, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((token_count, heads * head_dim), jnp.int8),
+        ),
+        scratch_shapes=[
+            pltpu.SMEM(scalars.shape, jnp.int32),
+            pltpu.SMEM(context.shape, jnp.int32),
+            pltpu.VMEM((3, token_count, heads), jnp.int32),
+            pltpu.SMEM((3, token_count, heads), jnp.int32),
+            pltpu.VMEM((context_len + 1, token_count, heads), jnp.int32),
+            pltpu.VMEM((2 * token_count, hidden), jnp.bfloat16),
+            pltpu.VMEM((slots, _PLE_GROUP, segment), jnp.uint8),
+            pltpu.VMEM((slots, _PLE_GROUP, segment), jnp.int32),
+            pltpu.VMEM((token_count, window_lanes), jnp.int32),
+            pltpu.VMEM((token_count, heads * head_dim), jnp.int32),
+            pltpu.SemaphoreType.DMA((3,)),
+        ],
+        name="ple_head_embed_rows",
+    )(scalars, context.astype(jnp.int32), table, embedding)
 
 
 def decode_embeddings(raw_embeddings, scale):
