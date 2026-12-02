@@ -5426,7 +5426,7 @@ class TPUModelRunner(GPUModelRunner):
                 # compiled against row-major tables, so a {0,1} draft table
                 # fails at launch with RuntimeProgramInputMismatch.
                 runner_utils.relayout_rope_tables(draft_model)
-                self._init_draft_output_projection_pairs(draft_model)
+                self._init_draft_projection_pairs(draft_model)
 
         # After the drafter: an MTP draft re-reads the target checkpoint.
         from vllm_torchtpu.model_loader_patches import evict_loaded_weights_page_cache
@@ -8090,15 +8090,18 @@ class TPUModelRunner(GPUModelRunner):
                 "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT"
             ).pair_q_projections()
 
-    def _init_draft_output_projection_pairs(self, draft_model) -> None:
-        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT for the draft's DeepSeek-V4.1
-        attention layers, when every lockstep rank runs the draft forward at
-        the same token bucket (a draft with EP collectives)."""
-        if not envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT:
+    def _init_draft_projection_pairs(self, draft_model) -> None:
+        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT and TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
+        for the draft's DeepSeek-V4.1 attention layers, when every lockstep
+        rank runs the draft forward at the same token bucket (a draft with EP
+        collectives)."""
+        split_o = envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT
+        split_q = envs.TPU_DEEPSEEK_V41_QB_CHIP_SPLIT
+        if not (split_o or split_q):
             return
         drafter = self._async_drafter
         if not (isinstance(drafter, DFlashProposer) and drafter._dp_lockstep_sharded()):
-            logger.info("Draft output projections stay replicated: no lockstep draft")
+            logger.info("Draft projections stay replicated: no lockstep draft")
             return
         from vllm_torchtpu.models.vllm.deepseek_v41.v2.attention import (
             DeepseekV41Attention,
@@ -8107,11 +8110,19 @@ class TPUModelRunner(GPUModelRunner):
         layers = [
             module
             for module in draft_model.modules()
-            if isinstance(module, DeepseekV41Attention) and module._fused_wo_b
+            if isinstance(module, DeepseekV41Attention)
         ]
-        for layer in layers:
+        paired_o = [layer for layer in layers if split_o and layer._fused_wo_b]
+        paired_q = [layer for layer in layers if split_q and layer._fused_preprocess]
+        for layer in paired_o:
             layer.pair_output_projection()
-        logger.info("Draft output projections split over chip pairs: %d", len(layers))
+        for layer in paired_q:
+            layer.pair_q_projection()
+        logger.info(
+            "Draft projections split over chip pairs: %d output, %d Q-B",
+            len(paired_o),
+            len(paired_q),
+        )
 
     def _lockstep_deepseek_v41(self, flag: str):
         """The DeepSeek-V4.1 model, for a flag whose collectives every EP

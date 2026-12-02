@@ -30,8 +30,8 @@ def _on_tpu7x() -> bool:
 
 
 # 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the single-core
-# kernel.
-@pytest.mark.parametrize("rows", [16, 48, qb_rope.PAIR_MAX_ROWS, 128])
+# kernel. 8 and 40 rows (the DSpark draft's) pair in 16 and 48-row slots.
+@pytest.mark.parametrize("rows", [8, 16, 40, 48, qb_rope.PAIR_MAX_ROWS, 128])
 def test_pairs_match_single_core(rows):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
