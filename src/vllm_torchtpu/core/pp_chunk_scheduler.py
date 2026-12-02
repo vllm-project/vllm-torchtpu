@@ -565,12 +565,27 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         blocks, num_local, shared_prefix_boundary, hit_diverged = (
             super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
         )
-        if hit_diverged and self._hit_resolver is not None:
-            kvm = self.kv_cache_manager
+        kvm = self.kv_cache_manager
+        if (
+            hit_diverged
+            and self._hit_resolver is not None
+            # get_computed_blocks emits the reused blocks' KV events for a
+            # request in "full" report mode, and vLLM looks the reconciled
+            # hit up only when nothing loads. Such a request keeps vLLM's
+            # handling, so its events are emitted as vLLM emits them.
+            and not (
+                kvm.enable_kv_cache_events
+                and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+            )
+        ):
             reconciled_blocks, num_reconciled, reconciled_boundary = (
                 kvm.get_computed_blocks(request, max_cache_hit_length)
             )
             block_size = self._get_block_size()
+            # The resolver's host-tier probes read the recorded local hit as
+            # their partial-tail floor: record the reconciled hit first, so a
+            # hit recorded on an earlier step cannot hide a tail above it.
+            request._tpu_local_hit_tokens = num_reconciled
             target_local = self._hit_resolver.resolve_divergent_local_hit_tokens(
                 request, num_local, num_reconciled, block_size
             )

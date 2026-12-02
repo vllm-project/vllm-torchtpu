@@ -259,12 +259,17 @@ class TestTPUMultiConnectorSchedulerHooks:
         offload = SimpleNamespace(
             resolve_divergent_local_hit_tokens=MagicMock(return_value=256)
         )
+        later = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=MagicMock(return_value=128)
+        )
 
-        multi = self._multi(disagg, declines, offload)
+        multi = self._multi(disagg, declines, offload, later)
         assert multi.resolve_divergent_local_hit_tokens("req", 512, 128, 128) == 256
         offload.resolve_divergent_local_hit_tokens.assert_called_once_with(
             "req", 512, 128, 128
         )
+        # The first answer is taken: a later child is not asked.
+        later.resolve_divergent_local_hit_tokens.assert_not_called()
         assert (
             self._multi(disagg).resolve_divergent_local_hit_tokens("req", 512, 128, 128)
             is None

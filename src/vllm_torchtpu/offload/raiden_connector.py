@@ -628,16 +628,6 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # on every lookup that ran (one deferred for in-flight transfers
             # did not).
             self._touch(req_status)
-        if num_hit_tokens == 0:
-            local_hit = _local_hit_tokens(request)
-            if local_hit > num_computed_tokens and req_status is not None:
-                req_status.num_locally_computed_tokens = local_hit
-                if (
-                    self.config.supports_partial_tail
-                    and local_hit % self._partial_tail_block_size != 0
-                    and local_hit % self.config.tokens_per_hash == 0
-                ):
-                    self._touch_partial_tail(request, req_status.req_context, local_hit)
         return num_hit_tokens, load_async
 
     def update_state_after_alloc(
@@ -680,6 +670,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         what an active conversation loses first under host pressure.
         """
         local_tokens = req_status.num_locally_computed_tokens
+        # The local HBM hit the pipeline chunk scheduler recorded keeps the
+        # sub-block tail it strips before asking the connector: its partial
+        # tail is the one HBM holds, so it is the one refreshed below.
         local_hit = _local_hit_tokens(req_status.req)
         if local_hit > local_tokens:
             local_tokens = local_hit
@@ -813,7 +806,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> int | None:
         """Return the block-aligned local FullAttention prefix length to retain
         in HBM when HBM has a divergent hybrid hit (FullAttention > Mamba), or
-        None if Raiden CPU cannot advance past ``num_reconciled``.
+        None if the host tier cannot advance past ``num_reconciled``.
 
         The pipeline chunk scheduler's local-hit lookup
         (``TpuPipelineChunkScheduler._get_local_prefix_cache_hit``) asks this
@@ -850,7 +843,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         fa_aligned = (num_local // block_size) * block_size
         reconciled_aligned = (num_reconciled // block_size) * block_size
 
-        # 1. Check if Raiden CPU has tokens strictly above fa_aligned
+        # 1. Check if the host tier has tokens strictly above fa_aligned
         #    (e.g. a partial tail at fa_aligned + 128 or additional chunks).
         ext_above = self._quiet_lookup(req_status, fa_aligned)
         if ext_above is None:
@@ -859,7 +852,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return fa_aligned
 
         # 2. Common case: FullAttention in HBM covers all full blocks of the
-        #    previous turn (or its partial tail), and Raiden CPU holds the
+        #    previous turn (or its partial tail), and the host tier holds the
         #    Mamba boundary in that final block [fa_aligned - block_size, fa_aligned].
         #    Back off by 1 block so get_num_new_matched_tokens loads only the
         #    final block (1 FA block + 1 Mamba block) while keeping the other
@@ -874,9 +867,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 return min(fa_aligned, ((ext_end - 1) // block_size) * block_size)
 
         # 3. General case: FullAttention in HBM extends past the latest Mamba
-        #    boundary stored in Raiden CPU (e.g. shared prefix from a longer
+        #    boundary stored in the host tier (e.g. shared prefix from a longer
         #    request). Scan downward from one_back - block_size to
-        #    reconciled_aligned to find the highest chunk where Raiden CPU can
+        #    reconciled_aligned to find the highest chunk where the host tier can
         #    supply both the Mamba boundary and its corresponding FA chunk.
         min_chunk = max(0, reconciled_aligned // block_size)
         max_chunk = (one_back // block_size) - 1

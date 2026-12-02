@@ -730,7 +730,14 @@ def test_without_prefix_aware_the_local_hit_is_the_base_schedulers():
         resolve_divergent_local_hit_tokens=lambda *a: resolve.append(a) or 0,
     )
     request = _req(0, 8192)
-    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+    with (
+        patch.object(Scheduler, "_get_local_prefix_cache_hit", base),
+        patch.object(
+            pp_chunk_scheduler,
+            "memo_local_prefix_cache_hit",
+            side_effect=AssertionError("the memo runs without prefix_aware"),
+        ),
+    ):
         s = _sched(connector=connector, _hit_resolver=connector)
         # vLLM passes the cap positionally.
         assert s._get_local_prefix_cache_hit(request, 2048) == (
@@ -762,6 +769,7 @@ def test_prefix_aware_resolves_a_divergent_hit_through_the_connector(
     answer, expected, local_hit
 ):
     seen = []
+    caps = []
     asked = []
 
     def base(self, request, max_cache_hit_length=None):
@@ -769,18 +777,23 @@ def test_prefix_aware_resolves_a_divergent_hit_through_the_connector(
         return "blocks", 8192, 0, True
 
     kvm = SimpleNamespace(
-        get_computed_blocks=lambda request, cap: ("reconciled", 2048, 777),
+        get_computed_blocks=lambda request, cap: caps.append(cap)
+        or ("reconciled", 2048, 777),
         truncate_computed_blocks=lambda blocks, n: f"{blocks}[:{n}]",
         empty_kv_cache_blocks="empty",
+        enable_kv_cache_events=False,
     )
+    # The resolver's probes read the recorded hit as their partial-tail
+    # floor: they see the reconciled hit, not a hit an earlier step recorded.
     connector = SimpleNamespace(
         supports_divergent_local_hybrid_hits=True,
         resolve_divergent_local_hit_tokens=lambda req, n, rec, bs: asked.append(
-            (n, rec, bs)
+            (n, rec, bs, req._tpu_local_hit_tokens)
         )
         or answer,
     )
     request = _req(0, 16384)
+    request._tpu_local_hit_tokens = 8192
     with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
         s = _sched(
             connector=connector,
@@ -791,11 +804,57 @@ def test_prefix_aware_resolves_a_divergent_hit_through_the_connector(
         s._get_block_size = lambda: 2048
         got = s._get_local_prefix_cache_hit(request, 12288)
     assert got == expected
-    assert asked == [(8192, 2048, 2048)]
+    assert asked == [(8192, 2048, 2048, 2048)]
+    assert caps == [12288]
     assert request._tpu_local_hit_tokens == local_hit
     # The Raiden offloading connector reads the hit under the same name.
     assert raiden_connector._local_hit_tokens(request) == local_hit
     assert seen == [12288]
+
+
+@pytest.mark.parametrize(
+    ("events", "mode", "resolved"),
+    [
+        (True, "full", False),
+        (True, "incremental", True),
+        (False, "full", True),
+    ],
+)
+def test_a_full_kv_event_report_keeps_vllms_divergent_hit(events, mode, resolved):
+    """get_computed_blocks emits the reused blocks' KV events for a request in
+    "full" report mode, and vLLM looks the reconciled hit up only when nothing
+    loads. With KV events on, such a request keeps vLLM's diverged hit and is
+    not resolved, so its events are not emitted an extra time."""
+    caps = []
+
+    def base(self, request, max_cache_hit_length=None):
+        return "blocks", 8192, 0, True
+
+    kvm = SimpleNamespace(
+        get_computed_blocks=lambda request, cap: caps.append(cap)
+        or ("reconciled", 2048, 777),
+        enable_kv_cache_events=events,
+    )
+    connector = SimpleNamespace(
+        supports_divergent_local_hybrid_hits=True,
+        resolve_divergent_local_hit_tokens=lambda *a: None,
+    )
+    request = _req(0, 16384)
+    request.kv_cache_report_mode = mode
+    with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
+        s = _sched(
+            connector=connector,
+            _hit_resolver=connector,
+            _prefix_aware=True,
+            kv_cache_manager=kvm,
+        )
+        s._get_block_size = lambda: 2048
+        got = s._get_local_prefix_cache_hit(request, 12288)
+    if resolved:
+        assert got == ("reconciled", 2048, 777, False) and caps == [12288]
+    else:
+        assert got == ("blocks", 8192, 0, True) and caps == []
+        assert request._tpu_local_hit_tokens == 8192
 
 
 @pytest.mark.parametrize(
@@ -832,6 +891,7 @@ def test_a_decode_leg_keeps_a_divergent_hit_for_its_transfer_connector(
 
     kvm = SimpleNamespace(
         get_computed_blocks=lambda request, cap: ("reconciled", 2048, 777),
+        enable_kv_cache_events=False,
     )
     request = _req(0, 16384)
     with patch.object(Scheduler, "_get_local_prefix_cache_hit", base):
