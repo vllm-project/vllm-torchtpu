@@ -70,6 +70,7 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `verify_logits(runner, scheduler_output, hidden_states, logits_indices)` | `execute_model`, for each spec-verify chunk. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. |
 | `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
 | `accepts_substitution()` | `_substitute_fresh_ids` and `_step_substitution_sources`. | `False`. | Only a `ModelAdapter` owns the step inputs. Applies to the text-only first pipeline stage with fast token substitution, `subst_fresh_ids`, `subst_extract_fused` and an async drafter; the adapter's input program then substitutes the ids (`ModelInputSnapshot.substitution`). |
+| `on_dynamo_reset(runner)` | `profile_run`, right after its `torch._dynamo.reset()` (and, with `SharedFeatures.direct_dispatch`, `direct_dispatch.reset()`). | No-op. | Drop only what holds on to the graphs the reset dropped; the stock precompile runs after it. |
 
 ## Supported configurations and limits
 
