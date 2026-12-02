@@ -53,10 +53,11 @@ With TPU_FUSED_OPROJ_AR a row-parallel per-channel FP8 layer served by the
 weight-streaming kernel (TPU_FP8_LINEAR_PALLAS) whose output this all-reduce
 would sum -- attention's o_proj -- takes ``row_parallel_or`` instead: one kernel
 for the matmul and the all-reduce (kernels/quantized_matmul/
-fp8_oproj_all_reduce.py), bitwise the two-call path, for blocks of at most
-16 rows inside the warmup (TPU_FUSED_OPROJ_AR_MAX_ROWS raises the cap to 32 or
-64 rows, where the two-call path's matmul is XLA's). Everything else keeps the
-layer's own forward.
+fp8_oproj_all_reduce.py), bitwise the two-call path by default (opt-in
+TPU_FUSED_OPROJ_AR_FAST_PAIRS uses chip-pair bf16 summation order), for blocks
+of at most 16 rows inside the warmup (TPU_FUSED_OPROJ_AR_MAX_ROWS raises the
+cap to 32 or 64 rows, where the two-call path's matmul is XLA's). Everything
+else keeps the layer's own forward.
 """
 
 import faulthandler
@@ -213,7 +214,7 @@ def _build_valid_rows_all_reduce(mesh, tile_rows: int):
     )
 
 
-def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
+def _build_matmul_all_reduce(mesh, waves: bool, max_m: int, **oproj_kwargs):
     """The fused op over ``mesh``: fn(x [rows, k] bf16, w [k, n] fp8, w_s [n] f32,
     rank int32 [1]) per core -> the sum over the cores of x @ w * scales, [rows, n]."""
     n = mesh.shape[EP_AXIS_NAME]
@@ -229,6 +230,7 @@ def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
             axis=EP_AXIS_NAME,
             waves=waves,
             max_m=max_m,
+            **oproj_kwargs,
         )
 
     def fn(x: jax.Array, w: jax.Array, w_s: jax.Array, rank: jax.Array) -> jax.Array:
@@ -249,7 +251,7 @@ def _build_matmul_all_reduce(mesh, waves: bool, max_m: int):
     )
 
 
-def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int):
+def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int, **oproj_kwargs):
     """The fused op with W_UV first: fn(x_lat [rows, heads * latent], w_uv [heads,
     latent, v], w [heads * v, n] fp8, w_s [n] f32, rank int32 [1]) per core -> the
     sum over the cores of bf16(per-head x_lat @ w_uv) @ w * scales, [rows, n]."""
@@ -268,6 +270,7 @@ def _build_uv_matmul_all_reduce(mesh, waves: bool, max_m: int):
             out_dtype=jax.numpy.bfloat16,
             waves=waves,
             max_m=max_m,
+            **oproj_kwargs,
         )
 
     def fn(
@@ -506,14 +509,58 @@ def prebuild(hidden_size: int = 0) -> None:
     # is the mesh, DP rank r's rows go to mesh core r.
     _DP_COMBINE = tuple(int(r) for r in get_dp_group().ranks) == _MESH_RANKS
     tp_all_reduce = tuple(int(r) for r in get_tp_group().ranks) == _MESH_RANKS
+    oproj_status: str | bool = False
     if envs.TPU_FUSED_OPROJ_AR and tp_all_reduce:
+        oproj_max_rows = fused_max_rows()
+        oproj_fast_pairs = bool(envs.TPU_FUSED_OPROJ_AR_FAST_PAIRS)
+        oproj_halves = bool(envs.TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES)
+        fast_pairs_active = bool(
+            oproj_fast_pairs
+            and 0 < _PAIR_ROWS <= oproj_max_rows
+            and _CORES >= 4
+            and _CORES % 2 == 0
+        )
+        if (oproj_fast_pairs or oproj_halves) and not fast_pairs_active:
+            logger.warning(
+                "TPU_FUSED_OPROJ_AR_FAST_PAIRS=%s / HALVES=%s inactive "
+                "(requires FAST_PAIRS=1, 0 < chip_pairs=%d <= max_rows=%d, "
+                "even cores=%d >= 4); running plain two-shot.",
+                oproj_fast_pairs,
+                oproj_halves,
+                _PAIR_ROWS,
+                oproj_max_rows,
+                _CORES,
+            )
+        halves_active = fast_pairs_active and oproj_halves
+        if halves_active and hidden_size > 0:
+            own = hidden_size // _CORES
+            if hidden_size % _CORES != 0 or own % (2 * fp8_oproj_all_reduce.LANES) != 0:
+                logger.warning_once(
+                    "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES=1 disabled because "
+                    "own=%d (hidden_size=%d, cores=%d) is not divisible by %d; "
+                    "running single-chunk fast-pairs.",
+                    own,
+                    hidden_size,
+                    _CORES,
+                    2 * fp8_oproj_all_reduce.LANES,
+                )
+                halves_active = False
+        oproj_kwargs = dict(
+            pair_rows=_PAIR_ROWS,
+            fast_pairs=fast_pairs_active,
+            fast_pairs_halves=halves_active,
+        )
         _MM_AR_OP = _build_matmul_all_reduce(
-            mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, fused_max_rows()
+            mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, oproj_max_rows, **oproj_kwargs
         )
         if envs.TPU_FUSED_UV_OPROJ:
             _UV_MM_AR_OP = _build_uv_matmul_all_reduce(
-                mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, fused_max_rows()
+                mesh, envs.TPU_FUSED_OPROJ_AR_WAVES, oproj_max_rows, **oproj_kwargs
             )
+        oproj_status = (
+            f"on (max_rows={oproj_max_rows}, fast_pairs={fast_pairs_active}, "
+            f"halves={halves_active})"
+        )
     logger.info(
         "Small collectives armed | cores=%d | max_rows=%d | "
         "combine_max_rows=%d | one_shot_max_bytes=%d | tp_all_reduce=%s | "
@@ -531,7 +578,7 @@ def prebuild(hidden_size: int = 0) -> None:
         f"fold into {_VALID_TILE_ROWS}-row tiles (needs the token-padding mask)"
         if _AR_VALID_OP is not None
         else "off",
-        _MM_AR_OP is not None,
+        oproj_status,
         f"from {_PAIR_ROWS} rows" if _PAIR_ROWS else "off",
     )
 

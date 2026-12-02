@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The fused row-parallel FP8 matmul + all-reduce: its static geometry, and the kernel
-on 16 CPU devices in the Pallas TPU interpreter with the race detector at 16, 32 and 64
-rows, bit for bit against a numpy oracle of fp8_skinny's partial summed in float32 in
-rank order, and with W_UV first (uv mode) against the bf16 per-head bmm followed by the
-plain kernel. The interpreter does not model VMEM, so whether 64 rows fit the scoped
-limit is left to a chip."""
+"""The fused row-parallel FP8 matmul + all-reduce: static geometry, TPU7x Mosaic
+lowering (TP8 halves and TP16 fallback at M=48/64), and 16- and 8-device Pallas
+TPU interpret-mode tests with race detection covering the default two-shot path,
+W_UV mode, pure bf16 fast-pairs waves=True/False, and two-half overlap. The
+interpreter does not model VMEM, so whether 64 rows fit the scoped limit is left
+to a chip."""
 
 import json
 import os
@@ -75,6 +75,76 @@ def test_owner_waves_cover_every_owner_once_after_its_last_column():
             assert ((j + 1) * own - 1) // 2048 == tile
 
 
+def test_resolve_fast_pairs_and_halves_fallback_warning(monkeypatch):
+    warnings: list[tuple] = []
+    monkeypatch.setattr(k.logger, "warning_once", lambda *a: warnings.append(a))
+    # Below pair_rows cutoff or disabled -> (False, False), no warning.
+    assert k._resolve_fast_pairs(16, N_OUT, 8, 32, True, True) == (False, False)
+    assert k._resolve_fast_pairs(64, N_OUT, 8, 32, False, True) == (False, False)
+    assert warnings == []
+    # TP8 (own=768, 768 % 256 == 0): halves active, no warning.
+    assert k._resolve_fast_pairs(64, N_OUT, 8, 32, True, True) == (True, True)
+    assert warnings == []
+    # TP16 (own=384, 384 % 256 != 0): halves disabled with warning_once.
+    assert k._resolve_fast_pairs(64, N_OUT, 16, 32, True, True) == (True, False)
+    assert len(warnings) == 1 and warnings[0][1] == 384
+
+
+@pytest.mark.parametrize("m", [48, 64])
+@pytest.mark.parametrize(
+    "n_cores,halves",
+    [(8, False), (8, True), (16, True)],
+)
+def test_deviceless_tpu7x_fast_pairs_export(m, n_cores, halves):
+    """Verify TPU7x Mosaic lowering for reachable (1024, 6144) on TP8 (halves
+    on/off) and TP16 (halves fallback) at M=48/64."""
+    from jax.sharding import AbstractDevice, AbstractMesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    dev = AbstractDevice(device_kind="TPU7x", num_cores=2, platform="tpu")
+    mesh = AbstractMesh((n_cores,), (AXIS,), abstract_device=dev)
+    sh = NamedSharding(mesh, P(AXIS))
+
+    def fn(x, w, ws, rank):
+        return jax.shard_map(
+            lambda x_, w_, ws_, r_: k.fp8_matmul_all_reduce(
+                x_,
+                w_,
+                ws_,
+                r_,
+                num_cores=n_cores,
+                axis=AXIS,
+                waves=True,
+                max_m=k.LIMIT_M,
+                pair_rows=32,
+                fast_pairs=True,
+                fast_pairs_halves=halves,
+            ),
+            mesh=mesh,
+            in_specs=(P(AXIS),) * 4,
+            out_specs=P(AXIS),
+            check_vma=False,
+        )(x, w, ws, rank)
+
+    with jax.sharding.use_abstract_mesh(mesh):
+        hlo = (
+            jax.jit(fn)
+            .lower(
+                jax.ShapeDtypeStruct((n_cores * m, K), jnp.bfloat16, sharding=sh),
+                jax.ShapeDtypeStruct((n_cores * K, N_OUT), F8, sharding=sh),
+                jax.ShapeDtypeStruct((n_cores * N_OUT,), jnp.float32, sharding=sh),
+                jax.ShapeDtypeStruct((n_cores,), jnp.int32, sharding=sh),
+            )
+            .as_text()
+        )
+    tag = (
+        "_pairs_fp_h2"
+        if (halves and (N_OUT // n_cores) % (2 * k.LANES) == 0)
+        else "_pairs_fp"
+    )
+    assert f"{tag}_w_m" in hlo, f"missing {tag}_w_m in TPU7x HLO for n={n_cores} m={m}"
+
+
 def _partial(x, w_q, w_s):
     """fp8_skinny's bf16 partial of one rank: x [m, k] quantized per row."""
     q_max = float(jnp.finfo(F8).max)
@@ -94,25 +164,54 @@ def _all_reduce(partials):
     return acc.astype(jnp.bfloat16)
 
 
-def _exact_activations(rng, m):
-    """x [N, m, K] bf16 whose quantization is exact: each row 2^e times integers,
-    one of them +-448 (the fp8 max) and the rest in [-16, 16], so x_q is those
-    integers and the float32 matmul is exact in any order."""
-    v = rng.integers(-16, 17, (N, m, K)).astype(np.float32)
-    v[:, np.arange(m), rng.integers(0, K, m)] = 448.0 * rng.choice([-1, 1], m)
-    return (v * 2.0 ** rng.integers(-6, 3, (N, m, 1))).astype(jnp.bfloat16)
+def _fast_pairs_oracle(partials):
+    """Chip-paired bf16 fast_pairs sum matching the kernel's per-chip order."""
+    n = len(partials)
+    chips = n // 2
+    own = partials[0].shape[1] // n
+    p_arr = jnp.stack([jnp.asarray(p) for p in partials], axis=0)
+
+    @jax.jit
+    def compute(arr):
+        chunks = []
+        for p in range(2):
+            for owner_chip in range(chips):
+                c_id = p * chips + owner_chip
+                cols = slice(c_id * own, (c_id + 1) * own)
+                pair_own = arr[2 * owner_chip, :, cols].astype(jnp.float32) + arr[
+                    2 * owner_chip + 1, :, cols
+                ].astype(jnp.float32)
+                acc = pair_own.astype(jnp.bfloat16).astype(jnp.float32)
+                for c_idx in range(chips - 1):
+                    sender = (owner_chip - (c_idx + 1)) % chips
+                    pair_s = arr[2 * sender, :, cols].astype(jnp.float32) + arr[
+                        2 * sender + 1, :, cols
+                    ].astype(jnp.float32)
+                    acc = acc + pair_s.astype(jnp.bfloat16).astype(jnp.float32)
+                chunks.append(acc.astype(jnp.bfloat16))
+        return jnp.concatenate(chunks, axis=1)
+
+    return np.asarray(compute(p_arr))
 
 
-def _run_worker():
+def _exact_activations(rng, m, n_cores=N, k_dim=K):
+    """x [n_cores, m, k_dim] bf16 whose quantization is exact: each row 2^e times
+    integers, one +-448 (fp8 max) and the rest in [-16, 16], so x_q is exact."""
+    v = rng.integers(-16, 17, (n_cores, m, k_dim)).astype(np.float32)
+    v[:, np.arange(m), rng.integers(0, k_dim, m)] = 448.0 * rng.choice([-1, 1], m)
+    return (v * 2.0 ** rng.integers(-6, 3, (n_cores, m, 1))).astype(jnp.bfloat16)
+
+
+def _run_worker(mode: str, n_cores: int):
     flags = os.environ.get("XLA_FLAGS", "")
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
-        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={N}"
+        XLA_FLAGS=f"{flags} --xla_force_host_platform_device_count={n_cores}"
         " --xla_allow_excess_precision=false",
     )
     proc = subprocess.run(
-        [sys.executable, __file__, "worker"],
+        [sys.executable, __file__, mode],
         env=env,
         capture_output=True,
         text=True,
@@ -125,7 +224,12 @@ def _run_worker():
 
 @pytest.fixture(scope="module")
 def on_16_devices():
-    return _run_worker()
+    return _run_worker("worker", N)
+
+
+@pytest.fixture(scope="module")
+def on_8_devices():
+    return _run_worker("worker8", 8)
 
 
 @pytest.mark.parametrize("m", ROWS)
@@ -145,26 +249,54 @@ def test_uv_mode_is_bmm_then_kernel_bit_for_bit(on_16_devices, m):
     assert got["equal"] and not got["races"], got
 
 
-def _worker():
+@pytest.mark.parametrize("m", (32, 64))
+def test_fast_pairs_16_devices_waves(on_16_devices, m):
+    """Pure bf16 fast-pairs on 16 devices matches the chip-pair oracle
+    bit-for-bit at M=32/64 with waves=True and zero races."""
+    got = on_16_devices[f"fp16_{m}_w1"]
+    assert got["equal"] and not got["races"] and got["close"], got
+
+
+def test_fast_pairs_16_devices_no_waves(on_16_devices):
+    got = on_16_devices["fp16_32_w0"]
+    assert got["equal"] and not got["races"] and got["close"], got
+
+
+def test_fast_pairs_uv_16_devices(on_16_devices):
+    got = on_16_devices["fp16_uv_32"]
+    assert got["equal"] and not got["races"], got
+
+
+def test_fast_pairs_halves_8_devices_bit_identical(on_8_devices):
+    """On TP8 reachable (1024, 6144) (own=768, even lane groups), halves=True is
+    race-free and bitwise identical to halves=False."""
+    got = on_8_devices["fp8_halves_w1"]
+    assert got["oracle_h1"] and got["halves_equal"] and not got["races"], got
+
+
+def test_fast_pairs_halves_8_devices_no_waves(on_8_devices):
+    """waves=False with halves=True flushes half-1 RS after the tile loop and is
+    race-free and bitwise identical to halves=False."""
+    got = on_8_devices["fp8_halves_w0"]
+    assert got["oracle_h1"] and got["halves_equal"] and not got["races"], got
+
+
+def _make_runner(n_cores: int):
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
 
     devices = sorted(jax.devices("cpu"), key=lambda d: d.id)
-    assert len(devices) == N, devices
+    assert len(devices) == n_cores, devices
     mesh = Mesh(np.asarray(devices), (AXIS,))
     sharding = NamedSharding(mesh, P(AXIS))
-    rng = np.random.default_rng(0)
 
     def run(body, *blocks):
-        """body(rank [1], *this core's blocks) on every core in the interpreter:
-        its outputs stacked by core, and whether the race detector fired."""
-
         def per_core(rank, *xs):
             out = body(rank, *(x[0] for x in xs))
             return jax.tree.map(lambda y: y[None], out)
 
-        args = [np.arange(N, dtype=np.int32), *blocks]
+        args = [np.arange(n_cores, dtype=np.int32), *blocks]
         args = [jax.device_put(jnp.asarray(a), sharding) for a in args]
         fn = jax.jit(
             jax.shard_map(
@@ -180,8 +312,16 @@ def _worker():
             out = jax.tree.map(np.asarray, jax.block_until_ready(fn(*args)))
         return out, bool(interpret_pallas_call.races.races_found)
 
-    def same(a, b):
-        return np.array_equal(a.view(np.uint16), np.asarray(b).view(np.uint16))
+    return run
+
+
+def _same(a, b):
+    return np.array_equal(a.view(np.uint16), np.asarray(b).view(np.uint16))
+
+
+def _worker():
+    run = _make_runner(N)
+    rng = np.random.default_rng(0)
 
     def kernel(r, x, w, s):
         return k.fp8_matmul_all_reduce(
@@ -204,28 +344,152 @@ def _worker():
 
     w_q = rng.integers(-2, 3, (N, K, N_OUT)).astype(F8)
     w_s = rng.uniform(2.0**-8, 2.0**-6, (N, N_OUT)).astype(np.float32)
-    w_uv = rng.integers(-3, 4, (N, HEADS, LATENT, K // HEADS)) * 2.0**-6
-    w_uv = w_uv.astype(jnp.bfloat16)
+    w_uv = (rng.integers(-3, 4, (N, HEADS, LATENT, K // HEADS)) * 2.0**-6).astype(
+        jnp.bfloat16
+    )
     result = {}
     for m in ROWS:
         x = _exact_activations(rng, m)
         out, races = run(kernel, x, w_q, w_s)
         partials = [_partial(x[r], w_q[r], w_s[r]) for r in range(N)]
         want = _all_reduce(partials)
-        result[f"oracle_{m}"] = dict(equal=all(same(o, want) for o in out), races=races)
+        result[f"oracle_{m}"] = dict(
+            equal=all(_same(o, want) for o in out), races=races
+        )
 
         x_lat = rng.integers(-3, 4, (N, m, HEADS * LATENT)).astype(jnp.bfloat16)
-        v = np.einsum(
+        v = (
+            np.einsum(
+                "nmhc,nhcv->nmhv",
+                np.asarray(x_lat, np.float32).reshape(N, m, HEADS, LATENT),
+                np.asarray(w_uv, np.float32),
+            )
+            .reshape(N, m, K)
+            .astype(jnp.bfloat16)
+        )
+        (fused, plain), races = run(uv_and_plain, x_lat, w_uv, w_q, w_s, v)
+        result[f"uv_{m}"] = dict(equal=_same(fused, plain), races=races)
+        print(m, result[f"oracle_{m}"], result[f"uv_{m}"], file=sys.stderr, flush=True)
+
+    # Pure bf16 fast-pairs at M=32/64 (waves=True) and M=32 (waves=False).
+    xs_by_m = {}
+    for m, waves in ((32, True), (64, True), (32, False)):
+        if m not in xs_by_m:
+            x = _exact_activations(rng, m)
+            partials = [_partial(x[r], w_q[r], w_s[r]) for r in range(N)]
+            xs_by_m[m] = (x, partials, sum(p.astype(np.float32) for p in partials))
+        x, partials, ref_f32 = xs_by_m[m]
+        fp_kw = dict(
+            num_cores=N,
+            axis=AXIS,
+            waves=waves,
+            max_m=k.LIMIT_M,
+            pair_rows=32,
+            fast_pairs=True,
+        )
+        out, races = run(
+            lambda r, xx, ww, ss, kw=fp_kw: k.fp8_matmul_all_reduce(
+                xx, ww, ss, r, **kw
+            ),
+            x,
+            w_q,
+            w_s,
+        )
+        want = _fast_pairs_oracle(partials)
+        max_rel = float(
+            np.max(np.abs(out[0].astype(np.float32) - ref_f32))
+            / (np.max(np.abs(ref_f32)) + 1e-6)
+        )
+        result[f"fp16_{m}_w{int(waves)}"] = dict(
+            equal=all(_same(o, want) for o in out),
+            races=races,
+            close=max_rel < 0.015,
+            max_rel=max_rel,
+        )
+
+    # UV + fast_pairs bit-identical to bmm + plain fast_pairs.
+    x_lat = rng.integers(-3, 4, (N, 32, HEADS * LATENT)).astype(jnp.bfloat16)
+    v = (
+        np.einsum(
             "nmhc,nhcv->nmhv",
-            np.asarray(x_lat, np.float32).reshape(N, m, HEADS, LATENT),
+            np.asarray(x_lat, np.float32).reshape(N, 32, HEADS, LATENT),
             np.asarray(w_uv, np.float32),
         )
-        v = v.reshape(N, m, K).astype(jnp.bfloat16)
-        (fused, plain), races = run(uv_and_plain, x_lat, w_uv, w_q, w_s, v)
-        result[f"uv_{m}"] = dict(equal=same(fused, plain), races=races)
-        print(m, result[f"oracle_{m}"], result[f"uv_{m}"], file=sys.stderr, flush=True)
+        .reshape(N, 32, K)
+        .astype(jnp.bfloat16)
+    )
+    fp_kw = dict(
+        num_cores=N,
+        axis=AXIS,
+        waves=True,
+        max_m=k.LIMIT_M,
+        pair_rows=32,
+        fast_pairs=True,
+    )
+    (fused_fp, plain_fp), races = run(
+        lambda r, xl, wuv, ww, ss, vv: (
+            k.fp8_uv_matmul_all_reduce(
+                xl, wuv, ww, ss, r, out_dtype=jnp.bfloat16, **fp_kw
+            ),
+            k.fp8_matmul_all_reduce(vv, ww, ss, r, **fp_kw),
+        ),
+        x_lat,
+        w_uv,
+        w_q,
+        w_s,
+        v,
+    )
+    result["fp16_uv_32"] = dict(equal=_same(fused_fp, plain_fp), races=races)
     print("RESULT " + json.dumps(result), flush=True)
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["worker"]:
-    _worker()
+def _worker8():
+    """8-device TP8 on reachable (1024, 6144) (own=768) verifying pure bf16
+    fast_pairs_halves with waves=True and waves=False."""
+    n8, m = 8, 48
+    run = _make_runner(n8)
+    rng = np.random.default_rng(7)
+    x = _exact_activations(rng, m, n_cores=n8, k_dim=K)
+    w_q = rng.integers(-2, 3, (n8, K, N_OUT)).astype(F8)
+    w_s = rng.uniform(2.0**-8, 2.0**-6, (n8, N_OUT)).astype(np.float32)
+    partials = [_partial(x[r], w_q[r], w_s[r]) for r in range(n8)]
+    want = _fast_pairs_oracle(partials)
+    result = {}
+    for waves in (True, False):
+        base_kw = dict(
+            num_cores=n8,
+            axis=AXIS,
+            waves=waves,
+            max_m=k.LIMIT_M,
+            pair_rows=32,
+            fast_pairs=True,
+        )
+        out_h1, r1 = run(
+            lambda r, xx, ww, ss, kw=base_kw: k.fp8_matmul_all_reduce(
+                xx, ww, ss, r, fast_pairs_halves=False, **kw
+            ),
+            x,
+            w_q,
+            w_s,
+        )
+        out_h2, r2 = run(
+            lambda r, xx, ww, ss, kw=base_kw: k.fp8_matmul_all_reduce(
+                xx, ww, ss, r, fast_pairs_halves=True, **kw
+            ),
+            x,
+            w_q,
+            w_s,
+        )
+        result[f"fp8_halves_w{int(waves)}"] = dict(
+            oracle_h1=all(_same(o, want) for o in out_h1),
+            halves_equal=_same(out_h1, out_h2),
+            races=r1 or r2,
+        )
+    print("RESULT " + json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["worker"]:
+        _worker()
+    elif sys.argv[1:] == ["worker8"]:
+        _worker8()

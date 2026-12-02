@@ -321,6 +321,8 @@ if TYPE_CHECKING:
     TPU_FUSED_OPROJ_AR: bool = True
     TPU_FUSED_OPROJ_AR_WAVES: bool = True
     TPU_FUSED_OPROJ_AR_MAX_ROWS: int = 16
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS: bool = False
+    TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES: bool = False
     TPU_FUSED_UV_OPROJ: bool = False
     TPU_FP8_SKINNY_SCALE_DMA: bool = False
     TPU_FP8_SKINNY_HBM_PIN_SITES: str = "self_attn.o_proj,q_b_proj"
@@ -2308,6 +2310,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # round there too. A power of 2 (a bucket edge), at most 64.
     "TPU_FUSED_OPROJ_AR_MAX_ROWS": env_nonnegative_int(
         "TPU_FUSED_OPROJ_AR_MAX_ROWS", 16
+    ),
+    # With TPU_FUSED_OPROJ_AR and TPU_SMALL_ALL_REDUCE_CHIP_PAIRS: run the
+    # pipelined 2-stage chip-paired bf16 reduce-scatter and direct-to-output
+    # all-gather inside fp8_matmul_all_reduce / fp8_uv_matmul_all_reduce from
+    # TPU_SMALL_ALL_REDUCE_CHIP_PAIRS rows up. Not bitwise identical to the
+    # plain two-call path (chip-pair summation rounds each chip's pair sum to
+    # bf16 before Stage-2 f32 accumulation).
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS", default=False
+    ),
+    # With TPU_FUSED_OPROJ_AR_FAST_PAIRS: split each rank's output chunk into
+    # two lane-aligned halves across Stage-2 RS and AllGather so Half-0 AG
+    # overlaps Half-1 RS on ICI. Requires per-rank chunk `own = n_out // cores`
+    # divisible by 256 (2 * 128 lanes, e.g. TP8 own=768); otherwise warns and
+    # falls back to single-chunk (e.g. TP16 own=384). Bit-identical (0 ULP)
+    # to single-chunk fast-pairs.
+    "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES": env_bool(
+        "TPU_FUSED_OPROJ_AR_FAST_PAIRS_HALVES", default=False
     ),
     # With TPU_FUSED_OPROJ_AR: attention's decode blocks that the fused kernel
     # takes also run the value up-projection (W_UV, bf16) in that kernel: the

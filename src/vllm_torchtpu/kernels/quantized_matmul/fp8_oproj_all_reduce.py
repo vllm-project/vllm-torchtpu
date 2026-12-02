@@ -23,7 +23,8 @@ finished tiles in the same call:
 
 Numerics are the two production kernels': the partial is fp8_skinny's expression and
 the f32 sum runs over the same slots in the same (rank) order as the two-shot kernel,
-so the output is bitwise the two-call path's. Every row moves (the two-shot full path).
+so the default two-shot path is bitwise the two-call path's (opt-in `fast_pairs` uses
+chip-pair bf16 summation order). Every row moves (the two-shot full path).
 
 Safety, as `small_collectives.common.barrier`: a rank writes into a peer only after the
 barrier of this call, which the peer signals at entry, i.e. after it finished the
@@ -40,6 +41,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 MESH = pl.DeviceIdType.MESH
 # The barrier group of the small all-reduce this kernel replaces
 # (small_collectives.all_reduce.COLLECTIVE_ID).
@@ -49,14 +54,14 @@ MAX_M = 16
 # The largest block any caller may allow (VMEM: the 6 MB weight ring plus 16 receive
 # slots and the output at 64 rows fit the scoped limit).
 LIMIT_M = 64
-# (k, n) -> (tile, nbuf): fp8_skinny's measured o_proj ring ("n", 2048, 3).
+# (k, n) -> (tile, nbuf): fp8_skinny.TUNED's measured o_proj ring.
 TUNED = {(1024, 6144): (2048, 3)}
 
 
 def supports(m: int, k: int, n: int, num_cores: int, max_m: int = MAX_M) -> bool:
     """Whether a [m, k] x [k, n] row-parallel block over num_cores ranks takes the
-    kernel: a measured (k, n), m <= max_m (16 unless the caller allows up to 64),
-    and owner chunks of whole lane groups."""
+    kernel: a measured (k, n), m <= min(max_m, LIMIT_M), and owner chunks of whole
+    lane groups."""
     return (
         m <= min(max_m, LIMIT_M)
         and (k, n) in TUNED
@@ -76,6 +81,215 @@ def owner_waves(num_cores: int, n: int, tile: int) -> list[list[int]]:
     return waves
 
 
+def _rs_schedule(
+    wave_of: list[list[int]] | None, n: int, n_tiles: int
+) -> tuple[list[list[list[int]]], list[list[int]], list[int]]:
+    """Map each parity's chip chunks to early (tile+1) or post-loop RS sends."""
+    chips = n // 2
+    early: list[list[list[int]]] = [[[] for _ in range(n_tiles)] for _ in range(2)]
+    late: list[list[int]] = [[], []]
+    last_early = [-1, -1]
+    if wave_of is None:
+        return early, [list(range(chips)), list(range(chips))], last_early
+    tile_of = [0] * n
+    for tile_j, owners in enumerate(wave_of):
+        for o in owners:
+            tile_of[o] = tile_j
+    for p in range(2):
+        for k in range(chips):
+            tj = tile_of[p * chips + k]
+            if tj + 1 < n_tiles:
+                early[p][tj + 1].append(k)
+                last_early[p] = max(last_early[p], tj + 1)
+            else:
+                late[p].append(k)
+    return early, late, last_early
+
+
+def _run_fast_pairs(
+    me,
+    n: int,
+    axis: str,
+    t: int,
+    n_tiles: int,
+    waves: bool,
+    halves: bool,
+    o_ref,
+    bsem,
+    ex_refs,
+    run_tiles,
+):
+    """Pipelined 2-stage chip-paired bf16 reduce-scatter + direct-to-o_ref
+    all-gather.
+
+    Stage-0 intra-chip mate copies stream as owner waves complete; remote Stage-2
+    inter-chip RS launches one tile later so mate DMAs hide under the next matmul
+    tile. Each chip pair sum (local and remote) is rounded once to bf16 before
+    Stage-2 f32 accumulation. With ``halves=True``, chunks split into two
+    lane-aligned halves so Half-0 AG overlaps Half-1 RS on ICI.
+    """
+    mates, chip_sums, send0, recv0, slices, red, rs_send, rs_recv, ag_send, ag_recv = (
+        ex_refs
+    )
+    own = o_ref.shape[1] // n
+    chips = n // 2
+    parity, chip, mate = (
+        jax.lax.rem(me, 2),
+        jax.lax.div(me, 2),
+        jax.lax.bitwise_xor(me, 1),
+    )
+    mine = parity * chips + chip
+    n_parts = 2 if halves else 1
+    part_w = own // n_parts
+
+    def part_slice(ref, h_idx):
+        return ref.at[..., pl.ds(h_idx * part_w, part_w)] if n_parts == 2 else ref
+
+    def send_remote(src, dst, s_sem, r_sem, to):
+        pltpu.make_async_remote_copy(
+            src, dst, s_sem, r_sem, {axis: jnp.int32(to)}, device_id_type=MESH
+        ).start()
+
+    def sem_part(sem, h_idx):
+        return sem.at[h_idx] if n_parts == 2 else sem
+
+    def o_slot(c_id, h_idx):
+        return o_ref.at[
+            :, pl.ds(pl.multiple_of(c_id * own + h_idx * part_w, LANES), part_w)
+        ]
+
+    def push_mate_chunk(o):
+        @pl.when(parity != jnp.int32(o // chips))
+        def _():
+            send_remote(
+                o_ref.at[:, pl.ds(o * own, own)],
+                mates.at[o % chips],
+                send0,
+                recv0.at[o % chips],
+                mate,
+            )
+
+    def send_rs_part(p, k, h_idx):
+        s_idx = jax.lax.rem(jnp.int32(k) - chip + chips, chips) - 1
+        send_remote(
+            part_slice(chip_sums.at[k], h_idx),
+            part_slice(slices.at[s_idx], h_idx),
+            sem_part(rs_send, h_idx),
+            sem_part(rs_recv, h_idx),
+            2 * k + p,
+        )
+
+    def pack_and_send_rs(p, k):
+        m_k = mates.at[k]
+        pltpu.make_async_copy(m_k, m_k, recv0.at[k]).wait()
+        pair_f32 = o_ref[:, pl.ds((p * chips + k) * own, own)].astype(
+            jnp.float32
+        ) + mates[k].astype(jnp.float32)
+        chip_sums[k] = pair_f32.astype(chip_sums.dtype)
+        send_rs_part(p, k, 0)
+
+    def pack_parity(p, ks, flush_half1=False):
+        @pl.when(parity == p)
+        def _():
+            for k in ks:
+
+                @pl.when(jnp.int32(k) != chip)
+                def _(k=k):
+                    pack_and_send_rs(p, k)
+
+            if flush_half1:
+                for k in range(chips):
+
+                    @pl.when(jnp.int32(k) != chip)
+                    def _(k=k):
+                        send_rs_part(p, k, 1)
+
+    wave_of = owner_waves(n, o_ref.shape[1], t) if waves else None
+    early_rs, late_rs, last_early = _rs_schedule(wave_of, n, n_tiles)
+
+    def on_tile(j):
+        assert wave_of is not None
+        if j == 0:
+            pl.semaphore_wait(bsem, n)
+        for o in wave_of[j]:
+            push_mate_chunk(o)
+        for p in range(2):
+            if early_rs[p][j]:
+                pack_parity(
+                    p,
+                    early_rs[p][j],
+                    flush_half1=halves and not late_rs[p] and j == last_early[p],
+                )
+
+    if wave_of is not None:
+        run_tiles(on_tile)
+    else:
+        run_tiles()
+        pl.semaphore_wait(bsem, n)
+        for o in range(n):
+            push_mate_chunk(o)
+
+    for p in range(2):
+        if late_rs[p]:
+            pack_parity(p, late_rs[p], flush_half1=halves)
+
+    # Local chip's pair sum rounded to bf16 to match remote Stage-2 payloads.
+    m_own = mates.at[chip]
+    pltpu.make_async_copy(m_own, m_own, recv0.at[chip]).wait()
+    own_o = o_ref.at[:, pl.ds(pl.multiple_of(mine * own, LANES), own)]
+    acc = (
+        (own_o[...].astype(jnp.float32) + mates[chip].astype(jnp.float32))
+        .astype(o_ref.dtype)
+        .astype(jnp.float32)
+    )
+    pltpu.make_async_copy(mates, mates, send0).wait()
+
+    def send_o_part(src, c_id, to, h_idx):
+        send_remote(
+            src,
+            o_slot(c_id, h_idx),
+            sem_part(ag_send, h_idx),
+            ag_recv.at[h_idx * n + c_id],
+            to,
+        )
+
+    def land_o_part(c_id, h_idx):
+        view = o_slot(c_id, h_idx)
+        pltpu.make_async_copy(view, view, ag_recv.at[h_idx * n + c_id]).wait()
+
+    for h_idx in range(n_parts):
+        col_off = h_idx * part_w
+        sl_h = part_slice(slices, h_idx)
+        pltpu.make_async_copy(sl_h, sl_h, sem_part(rs_recv, h_idx)).wait()
+        acc_p = acc[:, col_off : col_off + part_w]
+        for c_idx in range(chips - 1):
+            acc_p = acc_p + slices[c_idx, :, pl.ds(col_off, part_w)].astype(jnp.float32)
+        red_val = acc_p.astype(red.dtype)
+        red_h = part_slice(red, h_idx)
+        red_h[...] = red_val
+        o_slot(mine, h_idx)[...] = red_val
+        for step in range(1, chips):
+            send_o_part(
+                red_h, mine, 2 * jax.lax.rem(chip + step, chips) + parity, h_idx
+            )
+        send_o_part(red_h, mine, mate, h_idx)
+
+    for h_idx in range(n_parts):
+        for step in range(1, chips):
+            c_id = parity * chips + jax.lax.rem(chip + chips - step, chips)
+            land_o_part(c_id, h_idx)
+            send_o_part(o_slot(c_id, h_idx), c_id, mate, h_idx)
+    for h_idx in range(n_parts):
+        for i in range(chips):
+            land_o_part((1 - parity) * chips + i, h_idx)
+
+    ag_drain = o_ref.at[:, pl.ds(0, (n - 1) * part_w)]
+    for h_idx in range(n_parts):
+        sl_h = part_slice(slices, h_idx)
+        pltpu.make_async_copy(sl_h, sl_h, sem_part(rs_send, h_idx)).wait()
+        pltpu.make_async_copy(ag_drain, ag_drain, sem_part(ag_send, h_idx)).wait()
+
+
 def _kernel(
     idx_ref,
     rank_ref,
@@ -88,16 +302,23 @@ def _kernel(
     q_dtype,
     waves,
     uv_heads,
+    fast_pairs=False,
+    fast_pairs_halves=False,
 ):
     if uv_heads:
-        (x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem,
-         ws_sem, recv, red, rs_send, rs_recv, ag_send, ag_recv, loc, wuv_vmem,
-         wuv_sem, xv_ref) = refs  # fmt: skip
+        x_ref, wuv_hbm, ws_hbm, w_hbm, o_ref, *scratch = refs
+    else:
+        x_ref, ws_hbm, w_hbm, o_ref, *scratch = refs
+        wuv_hbm = None
+    xq_ref, xs_ref, wbuf, wsem, ws_vmem, ws_sem, *rest = scratch
+    if uv_heads:
+        ex_refs, (wuv_vmem, wuv_sem, xv_ref) = rest[:-3], rest[-3:]
         wuv_copy = pltpu.make_async_copy(wuv_hbm, wuv_vmem, wuv_sem)
         wuv_copy.start()
     else:
-        (x_ref, ws_hbm, w_hbm, o_ref, xq_ref, xs_ref, wbuf, wsem, ws_vmem, ws_sem,
-         recv, red, rs_send, rs_recv, ag_send, ag_recv, loc) = refs  # fmt: skip
+        ex_refs = rest
+        wuv_vmem = xv_ref = wuv_copy = None
+
     s = idx_ref[0]
     me = rank_ref[0]
     own = o_ref.shape[1] // n
@@ -120,6 +341,7 @@ def _kernel(
         )
 
     if uv_heads:
+        assert wuv_copy is not None and wuv_vmem is not None and xv_ref is not None
         # The value up-projection of each head, as the bmm it replaces: the
         # latent in its own dtype times W_UV, f32 accumulation, rounded to the
         # activation dtype.
@@ -150,6 +372,39 @@ def _kernel(
     xq_ref[...] = x_q.astype(xq_ref.dtype)
     xs_ref[...] = scale
 
+    def run_tiles(on_tile=None):
+        for j in range(n_tiles):
+            copy(j).wait()
+            y = jax.lax.dot_general(
+                xq_ref[...], wbuf[j % nbuf], dn, preferred_element_type=jnp.float32
+            )
+            if j == 0:
+                ws_copy.wait()
+            cols = slice(j * t, (j + 1) * t)
+            o_ref[:, cols] = (y * xs_ref[...] * ws_vmem[:, cols]).astype(o_ref.dtype)
+            if j + nbuf < n_tiles:
+                copy(j + nbuf).start()
+            if on_tile is not None:
+                on_tile(j)
+
+    if fast_pairs:
+        _run_fast_pairs(
+            me,
+            n,
+            axis,
+            t,
+            n_tiles,
+            waves,
+            fast_pairs_halves,
+            o_ref,
+            bsem,
+            ex_refs,
+            run_tiles,
+        )
+        return
+
+    recv, red, rs_send, rs_recv, ag_send, ag_recv, loc = ex_refs
+
     def chunk(j):
         return o_ref.at[:, pl.ds(j * own, own)]
 
@@ -170,23 +425,17 @@ def _kernel(
             pltpu.make_async_copy(chunk(j), recv.at[j], loc.at[0]).start()
 
     wave_of = owner_waves(n, o_ref.shape[1], t) if waves else None
-    for j in range(n_tiles):
-        copy(j).wait()
-        y = jax.lax.dot_general(
-            xq_ref[...], wbuf[j % nbuf], dn, preferred_element_type=jnp.float32
-        )
-        if j == 0:
-            ws_copy.wait()
-        cols = slice(j * t, (j + 1) * t)
-        o_ref[:, cols] = (y * xs_ref[...] * ws_vmem[:, cols]).astype(o_ref.dtype)
-        if j + nbuf < n_tiles:
-            copy(j + nbuf).start()
-        if wave_of is not None:
+    if wave_of is not None:
+
+        def on_tile(j):
             if j == 0:
                 pl.semaphore_wait(bsem, n)
             for o in wave_of[j]:
                 push_owner(o)
-    if wave_of is None:
+
+        run_tiles(on_tile)
+    else:
+        run_tiles()
         pl.semaphore_wait(bsem, n)
         for o in range(n):
             push_owner(o)
@@ -222,7 +471,20 @@ def _kernel(
 
 
 @functools.cache
-def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=None):
+def _build(
+    m,
+    k,
+    n_out,
+    n_stack,
+    w_dtype,
+    x_dtype,
+    num_cores,
+    axis,
+    waves,
+    uv=None,
+    fast_pairs=False,
+    fast_pairs_halves=False,
+):
     """`uv` = (heads, latent width, latent dtype, W_UV dtype): the kernel takes the
     latent [m, heads * latent width] and W_UV [heads, latent width, k / heads]
     and projects it first (x_dtype is then the activation dtype)."""
@@ -237,14 +499,40 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         pltpu.SemaphoreType.DMA((nbuf,)),
         pltpu.VMEM((1, n_out), jnp.float32),  # weight scale
         pltpu.SemaphoreType.DMA,
-        pltpu.VMEM((num_cores, m, own), x_dtype),  # receive slots, by sender rank
-        pltpu.VMEM((m, own), x_dtype),  # my summed chunk
-        pltpu.SemaphoreType.DMA,  # reduce-scatter send
-        pltpu.SemaphoreType.DMA,  # reduce-scatter receive
-        pltpu.SemaphoreType.DMA,  # all-gather send
-        pltpu.SemaphoreType.DMA,  # all-gather receive
-        pltpu.SemaphoreType.DMA((2,)),  # local copies
     ]
+    pairs_tag = ""
+    if fast_pairs:
+        chips = num_cores // 2
+        sem_p = (
+            pltpu.SemaphoreType.DMA((2,))
+            if fast_pairs_halves
+            else pltpu.SemaphoreType.DMA
+        )
+        scratch += [
+            pltpu.VMEM((chips, m, own), x_dtype),  # mate's chunks
+            pltpu.VMEM((chips, m, own), x_dtype),  # chip pair sums
+            pltpu.SemaphoreType.DMA,  # mate send
+            pltpu.SemaphoreType.DMA((chips,)),  # mate receive per chunk
+            pltpu.VMEM((chips - 1, m, own), x_dtype),  # remote RS slices
+            pltpu.VMEM((m, own), x_dtype),  # my summed chunk
+            sem_p,  # RS send
+            sem_p,  # RS receive
+            sem_p,  # AG send
+            pltpu.SemaphoreType.DMA(
+                (2 * num_cores if fast_pairs_halves else num_cores,)
+            ),
+        ]
+        pairs_tag = "_pairs_fp_h2" if fast_pairs_halves else "_pairs_fp"
+    else:
+        scratch += [
+            pltpu.VMEM((num_cores, m, own), x_dtype),  # receive slots, by sender rank
+            pltpu.VMEM((m, own), x_dtype),  # my summed chunk
+            pltpu.SemaphoreType.DMA,  # reduce-scatter send
+            pltpu.SemaphoreType.DMA,  # reduce-scatter receive
+            pltpu.SemaphoreType.DMA,  # all-gather send
+            pltpu.SemaphoreType.DMA,  # all-gather receive
+            pltpu.SemaphoreType.DMA((2,)),  # local copies
+        ]
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [vmem, hbm, hbm]
@@ -267,6 +555,8 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         q_dtype=w_dtype,
         waves=waves,
         uv_heads=heads,
+        fast_pairs=fast_pairs,
+        fast_pairs_halves=fast_pairs_halves,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=2,
@@ -280,8 +570,8 @@ def _build(m, k, n_out, n_stack, w_dtype, x_dtype, num_cores, axis, waves, uv=No
         grid_spec=grid_spec,
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
         name=(
-            f"fp8_{'uv_' if uv else ''}oproj_all_reduce{'_w' if waves else ''}"
-            f"_m{m}_k{k}_n{n_out}"
+            f"fp8_{'uv_' if uv else ''}oproj_all_reduce{pairs_tag}"
+            f"{'_w' if waves else ''}_m{m}_k{k}_n{n_out}"
         ),
     )
 
@@ -298,8 +588,46 @@ def _call_constrained(call, idx, rank, x, w_s2, w_stack):
     )
 
 
+def _resolve_fast_pairs(
+    m: int,
+    n_out: int,
+    num_cores: int,
+    pair_rows: int,
+    fast_pairs: bool,
+    fast_pairs_halves: bool,
+) -> tuple[bool, bool]:
+    if not (
+        fast_pairs and 0 < pair_rows <= m and num_cores >= 4 and num_cores % 2 == 0
+    ):
+        return (False, False)
+    own = n_out // num_cores
+    use_halves = bool(fast_pairs_halves and own % (2 * LANES) == 0)
+    if fast_pairs_halves and not use_halves:
+        logger.warning_once(
+            "fp8_oproj_all_reduce: fast_pairs_halves disabled because own=%d "
+            "(n_out=%d, num_cores=%d) is not divisible by %d; using single-chunk.",
+            own,
+            n_out,
+            num_cores,
+            2 * LANES,
+        )
+    return (True, use_halves)
+
+
 def fp8_matmul_all_reduce_stacked(
-    x, w_stack, idx, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M
+    x,
+    w_stack,
+    idx,
+    w_s,
+    rank,
+    *,
+    num_cores,
+    axis,
+    waves=False,
+    max_m=MAX_M,
+    pair_rows=0,
+    fast_pairs=False,
+    fast_pairs_halves=False,
 ):
     """sum over the num_cores ranks of mesh axis `axis` of
     fp8_skinny(x, w_stack[idx[0]], w_s), inside a shard_map over that axis.
@@ -313,16 +641,29 @@ def fp8_matmul_all_reduce_stacked(
         raise ValueError(
             f"[{m}, {k}] x [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
-    call = _build(m, k, n_out, n_stack, w_stack.dtype, x.dtype, num_cores, axis, waves)
+    use_fp, use_halves = _resolve_fast_pairs(
+        m, n_out, num_cores, pair_rows, fast_pairs, fast_pairs_halves
+    )
+    call = _build(
+        m,
+        k,
+        n_out,
+        n_stack,
+        w_stack.dtype,
+        x.dtype,
+        num_cores,
+        axis,
+        waves,
+        fast_pairs=use_fp,
+        fast_pairs_halves=use_halves,
+    )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     return _call_constrained(
         call, idx.astype(jnp.int32), rank.astype(jnp.int32), x, w_s2, w_stack
     )
 
 
-def fp8_matmul_all_reduce(
-    x, w_q, w_s, rank, *, num_cores, axis, waves=False, max_m=MAX_M
-):
+def fp8_matmul_all_reduce(x, w_q, w_s, rank, *, num_cores, axis, **kwargs):
     """`fp8_matmul_all_reduce_stacked` on one [k, n] weight."""
     return fp8_matmul_all_reduce_stacked(
         x,
@@ -332,8 +673,7 @@ def fp8_matmul_all_reduce(
         rank,
         num_cores=num_cores,
         axis=axis,
-        waves=waves,
-        max_m=max_m,
+        **kwargs,
     )
 
 
@@ -363,9 +703,21 @@ def _call_uv_constrained(call, idx, rank, x_lat, w_uv, w_s2, w_stack):
 
 
 def fp8_uv_matmul_all_reduce(
-    x_lat, w_uv, w_q, w_s, rank, *, num_cores, axis, out_dtype, waves=False,
+    x_lat,
+    w_uv,
+    w_q,
+    w_s,
+    rank,
+    *,
+    num_cores,
+    axis,
+    out_dtype,
+    waves=False,
     max_m=MAX_M,
-):  # fmt: skip
+    pair_rows=0,
+    fast_pairs=False,
+    fast_pairs_halves=False,
+):
     """The sum over the num_cores ranks of mesh axis `axis` of fp8_skinny(v, w_q, w_s)
     with v = the per-head bmm of x_lat [m, heads * latent] and w_uv [heads, latent,
     k / heads] rounded to out_dtype, inside a shard_map over that axis: the value
@@ -379,9 +731,23 @@ def fp8_uv_matmul_all_reduce(
         raise ValueError(
             f"[{m}, {width}] -> [{k}, {n_out}] over {num_cores} ranks: unsupported"
         )
+    use_fp, use_halves = _resolve_fast_pairs(
+        m, n_out, num_cores, pair_rows, fast_pairs, fast_pairs_halves
+    )
     uv = (heads, latent, jnp.dtype(x_lat.dtype).name, w_uv.dtype)
     call = _build(
-        m, k, n_out, 1, w_q.dtype, jnp.dtype(out_dtype), num_cores, axis, waves, uv
+        m,
+        k,
+        n_out,
+        1,
+        w_q.dtype,
+        jnp.dtype(out_dtype),
+        num_cores,
+        axis,
+        waves,
+        uv=uv,
+        fast_pairs=use_fp,
+        fast_pairs_halves=use_halves,
     )
     w_s2 = w_s.reshape(1, n_out).astype(jnp.float32)
     return _call_uv_constrained(
