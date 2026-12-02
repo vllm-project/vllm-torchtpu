@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_K29_GLUE levers on CPU: the head-major unrotation into
-token-major rows (interpret mode) and the cond-free decode-row merge, both
+token-major rows (interpret mode) and the token-major decode-row merge, both
 against the paths they replace, bit for bit."""
 
 import jax
