@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import T_VERIFY
 
@@ -70,7 +70,7 @@ def step(monkeypatch):
 
 
 def test_failed_whole_step_trace_raises_by_default(monkeypatch, step):
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", False)
+    set_features(monkeypatch, VLLM_TPU_MK_ALLOW_FALLBACK=False)
     d, (runner, draft) = _driver(_aot_failure), _runner()
     with pytest.raises(drv.MegakernelSetupError, match="megakernel failed") as info:
         d.try_forward(runner, torch.zeros(4, dtype=torch.int32), torch.zeros(4), None, None)
@@ -81,7 +81,7 @@ def test_failed_whole_step_trace_raises_by_default(monkeypatch, step):
 
 
 def test_fallback_only_with_explicit_opt_in(monkeypatch, step):
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", True)
+    set_features(monkeypatch, VLLM_TPU_MK_ALLOW_FALLBACK=True)
     d, (runner, draft) = _driver(_aot_failure), _runner()
     ok, out = d.try_forward(runner, torch.zeros(4, dtype=torch.int32), torch.zeros(4), None, None)
     assert (ok, out) == (False, None)
@@ -89,7 +89,7 @@ def test_fallback_only_with_explicit_opt_in(monkeypatch, step):
 
 
 def test_failed_whole_step_setup_raises_by_default(monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", False)
+    set_features(monkeypatch, VLLM_TPU_MK_ALLOW_FALLBACK=False)
     d = drv.Qwen38SegmentDriver.__new__(drv.Qwen38SegmentDriver)
     d.__dict__.update(segments=SimpleNamespace(layers=[]), whole_program=object())
     with pytest.raises(drv.MegakernelSetupError, match="whole-step: setup failed"):

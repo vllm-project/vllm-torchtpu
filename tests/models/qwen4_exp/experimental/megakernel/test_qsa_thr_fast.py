@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import indexer as ix
 
 I32, F32 = jnp.int32, jnp.float32
@@ -133,11 +134,12 @@ def test_kernel_thr_fast_bit_identical(monkeypatch, ctx, zero):
     ck_fn = (lambda ck: jnp.zeros_like(ck)) if zero else None
     run = lambda: _run_c(long=True, rank_ids=True, union=True, ctx=ctx,  # noqa: E731
                          max_groups=2048, ck_fn=ck_fn)
-    monkeypatch.setenv("VLLM_TPU_MK_QSA_THR_FAST", "0")
+    set_features(monkeypatch, VLLM_TPU_MK_QSA_THR_FAST='0')
     base = run()
     for fast, exit_ in (("1", "19,2"), ("ter", "30,1"), ("tec2", "19,2")):
-        monkeypatch.setenv("VLLM_TPU_MK_QSA_THR_FAST", fast)
-        monkeypatch.setenv("VLLM_TPU_MK_QSA_THR_EXIT", exit_)
+        set_features(
+            monkeypatch, VLLM_TPU_MK_QSA_THR_FAST=fast, VLLM_TPU_MK_QSA_THR_EXIT=exit_
+        )
         got = run()
         for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids")):
             np.testing.assert_array_equal(got[i], base[i], err_msg=f"{name} {fast} {exit_}")

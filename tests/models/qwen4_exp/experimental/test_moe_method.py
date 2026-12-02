@@ -18,6 +18,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 from vllm_torchtpu.models.qwen4_exp.experimental import moe_method
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.adaptive_fused_moe import (
@@ -33,9 +34,9 @@ def _shared_method():
 @pytest.mark.parametrize("sp", [False, True])
 def test_own_moe_layer_swaps_only_the_shared_fp8_method(sp, ag_lead, monkeypatch):
     if ag_lead:
-        monkeypatch.setenv("MOE_ADAPTIVE_AG_LEAD_AXIS", "1")
+        set_features(monkeypatch, MOE_ADAPTIVE_AG_LEAD_AXIS=True)
     else:
-        monkeypatch.delenv("MOE_ADAPTIVE_AG_LEAD_AXIS", raising=False)
+        set_features(monkeypatch, MOE_ADAPTIVE_AG_LEAD_AXIS=False)
     layer = torch.nn.Module()
     layer.quant_method = method = _shared_method()
     assert moe_method.own_moe_layer(layer, sequence_parallel_variant=sp)

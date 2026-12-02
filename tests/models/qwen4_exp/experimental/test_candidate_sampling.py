@@ -345,15 +345,22 @@ def test_gather_candidates_matches_one_gather_per_array():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("value,enabled", [(None, False), ("1", True), ("0", False)])
-def test_candidate_sampling_is_off_unless_switched_on(monkeypatch, value, enabled):
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+@pytest.mark.parametrize(
+    "profile,enabled", [(None, False), ("agentx-c16", True), ("agentx-c48", False)]
+)
+def test_candidate_sampling_is_off_unless_the_profile_serves_it(profile, enabled):
+    from types import SimpleNamespace
 
-    if value is None:
-        monkeypatch.delenv("VLLM_TPU_CANDIDATE_SAMPLING", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_TPU_CANDIDATE_SAMPLING", value)
-    assert envs.environment_variables["VLLM_TPU_CANDIDATE_SAMPLING"]() is enabled
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
+    try:
+        if profile is not None:
+            plan.bind(
+                SimpleNamespace(additional_config={"model_plan": {"profile": profile}})
+            )
+        assert plan.value("VLLM_TPU_CANDIDATE_SAMPLING") is enabled
+    finally:
+        plan.unbind()
 
 
 @pytest.mark.cpu_test
@@ -583,7 +590,7 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
     """The verify chunk hands the read offsets to the candidate program (and
     marks them applied) only with VLLM_TPU_CANDIDATE_VERIFY_RO, a device
     offset buffer and slot groups; otherwise the separate scatter runs."""
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
         Qwen38Runner as TPUModelRunner,
     )
@@ -602,9 +609,9 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
         (True, tpu_buffer, None, None),
         (True, tpu_buffer, groups_, (tpu_buffer, groups_, 2)),
     ]
-    monkeypatch.setattr(envs, "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", True, raising=False)
+    set_features(monkeypatch, VLLM_TPU_FUSED_READ_OFFSET_UPDATE=True)
     for flag, buffer, groups, expected in cases:
-        monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_VERIFY_RO", flag, raising=False)
+        set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_RO=flag)
         runner = types.SimpleNamespace(
             mamba_slot_read_offsets=buffer,
             _fused_read_offsets=(groups, 2),
@@ -667,12 +674,12 @@ def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
 def test_verify_projects_logits_only_on_verify_shaped_chunks(
     monkeypatch, flag, rows, device, expected
 ):
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
         Qwen38Runner as TPUModelRunner,
     )
 
-    monkeypatch.setattr(envs, "VLLM_TPU_CANDIDATE_VERIFY_LOGITS", flag, raising=False)
+    set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_LOGITS=flag)
     hidden = types.SimpleNamespace(
         shape=(rows, 2560), device=types.SimpleNamespace(type=device)
     )
@@ -796,16 +803,14 @@ def test_verify_seed_args_follow_the_drafter_seed_rules(
     `_prepare_draft_inputs` takes the fused seed: both seed flags on, and no
     partial-prefill row in the chunk unless VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
     supplies the override."""
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
     from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
         Eagle3Proposer,
     )
 
-    monkeypatch.setattr(envs, "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED", True, raising=False)
-    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SEED_FUSED", fused, raising=False)
-    monkeypatch.setattr(
-        envs, "VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL", partial_flag, raising=False
-    )
+    set_features(monkeypatch, VLLM_TPU_FUSED_ASYNC_DRAFT_SEED=True)
+    set_features(monkeypatch, VLLM_TPU_DRAFT_SEED_FUSED=fused)
+    set_features(monkeypatch, VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL=partial_flag)
     req = types.SimpleNamespace(num_computed_tokens=4, get_token_id=lambda n: 7)
     proposer = types.SimpleNamespace(
         runner=types.SimpleNamespace(
@@ -844,12 +849,12 @@ def test_ro_slot_group_shapes_cover_each_capacity(monkeypatch, stacked):
     """The read-offset fold is warmed at one [capacity] slot group per mamba
     KV group (deduplicated), for both request capacities, plus any recorded
     set; the stacked walk hands stacks instead, so only recorded sets."""
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
     from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
         Qwen38Runner as TPUModelRunner,
     )
 
-    monkeypatch.setattr(envs, "VLLM_TPU_STAGED_WALK_STACKED", stacked, raising=False)
+    # VLLM_TPU_STAGED_WALK_STACKED is not served (not ported): the runner
+    # always hands slot groups.
 
     def group(gid, mamba):
         builder = types.SimpleNamespace(kv_cache_group_id=gid, is_mamba_group=mamba)

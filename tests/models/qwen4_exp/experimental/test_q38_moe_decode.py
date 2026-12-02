@@ -27,6 +27,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMul
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 from vllm_torchtpu.models.qwen4_exp.experimental import moe_decode as bridge
@@ -37,7 +38,7 @@ H = 8
 def test_unarmed_forward_returns_none_and_no_moe_layer_arms_nothing(monkeypatch):
     """An unarmed method falls through to the caller's MoE path; a model with
     no MoE layer arms nothing."""
-    monkeypatch.delenv("FUSED_MOE_DECODE_KERNEL", raising=False)
+    set_features(monkeypatch, FUSED_MOE_DECODE_KERNEL=False)
     method = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     x = torch.zeros((4, H))
     assert not bridge.is_armed(method)
@@ -49,7 +50,7 @@ def test_unarmed_forward_returns_none_and_no_moe_layer_arms_nothing(monkeypatch)
 def test_arm_model_needs_the_switch(monkeypatch):
     """The served reference arms only under FUSED_MOE_DECODE_KERNEL: unset, the
     model is not walked."""
-    monkeypatch.delenv("FUSED_MOE_DECODE_KERNEL", raising=False)
+    set_features(monkeypatch, FUSED_MOE_DECODE_KERNEL=False)
 
     class Model(torch.nn.Module):
         def modules(self):

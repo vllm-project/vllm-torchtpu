@@ -22,6 +22,7 @@ import torch
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
@@ -99,7 +100,7 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
     draft_rows: bool, default_layout: bool, expected: int, monkeypatch
 ):
     # The served reference's VLLM_TPU_DRAFT_SEED_EXTRAS (on at c1-c32).
-    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_EXTRAS", "1")
+    set_features(monkeypatch, VLLM_TPU_DRAFT_SEED_EXTRAS=True)
     proposer = make_proposer(draft_tp=1, method="eagle3")
     proposer._draft_rows = draft_rows
     proposer.runner.num_reqs_max_model_len = 6

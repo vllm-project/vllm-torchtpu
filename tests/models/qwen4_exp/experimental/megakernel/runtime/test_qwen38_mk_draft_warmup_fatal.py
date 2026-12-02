@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import Qwen38Runner
@@ -34,7 +34,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3
 @pytest.fixture
 def fallback(monkeypatch):
     def set_(on):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_ALLOW_FALLBACK", on, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_ALLOW_FALLBACK=on)
 
     set_(False)
     return set_

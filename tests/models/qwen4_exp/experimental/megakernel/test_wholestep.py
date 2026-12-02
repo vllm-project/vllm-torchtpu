@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
@@ -438,7 +439,7 @@ def _cdcp_runs(monkeypatch, **kw):
     """(replicated-key DCP-2 run, compressed-key DCP-2 run) of `_run_c(long, union, shard)`."""
     from vllm_torchtpu.models.qwen4_exp.experimental import pool_layout
 
-    monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
+    set_features(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=2)
     base_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2)
     base_kw.update(kw)
     return _run_c(**base_kw), _run_c(**base_kw, cdcp=True)
@@ -497,7 +498,7 @@ def test_dcp2_union_attention_matches_replicated(monkeypatch):
         assert dd.max() < 1e-2 * scale, dd.max() / scale
         np.testing.assert_array_equal(run[7], base[7])  # selection untouched
 
-    monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, "2")
+    set_features(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=2)
     close(_run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2))
     with pytest.raises(AssertionError):
         close(_run_c(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, dcp=2,
@@ -562,7 +563,7 @@ def test_union_stacked_rows_bit_identical(monkeypatch, dcp):
 
     kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True)
     if dcp > 1:
-        monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
+        set_features(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=dcp)
         kw["dcp"] = dcp
     monkeypatch.setattr(ua, "STACK_ROWS", True)
     stacked = _run_c(**kw)
@@ -1410,7 +1411,7 @@ def _xreq_pair(monkeypatch, B: int, dcp: int = 1, skip_idle: bool = False, phys:
     kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=B, phys=phys,
               ctx=CTX_XREQ, skip_idle=skip_idle, async_dma=True)
     if dcp > 1:
-        monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
+        set_features(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=dcp)
         kw.update(dcp=dcp, shared_kv=True)
     return _run_c(**kw), _run_c(**kw, xreq=xreq)
 
@@ -1487,7 +1488,7 @@ def _main_run(monkeypatch, B: int, dcp: int = 1, **kw):
     run_kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, B=B,
                   ctx=CTX_MAIN[:nlive] + [0] * (4 - nlive), async_dma=True, xreq=3)
     if dcp > 1:
-        monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
+        set_features(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=dcp)
         run_kw.update(dcp=dcp, shared_kv=True)
     run_kw.update(kw)
     return _run_c(**run_kw)

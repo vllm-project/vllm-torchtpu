@@ -24,6 +24,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
@@ -48,8 +49,7 @@ SERVED_ENV = (
 
 @pytest.fixture(autouse=True)
 def _served_env(monkeypatch):
-    for name in SERVED_ENV:
-        monkeypatch.setenv(name, "1")
+    set_features(monkeypatch, **dict.fromkeys(SERVED_ENV, True))
 
 
 class TestStagedMetadataCopy:
@@ -181,8 +181,8 @@ class TestStagedMetadataCopy:
     def test_upload_reuse_off_repacks_every_walk(self, monkeypatch):
         """VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE off: every walk re-reads the CPU
         tables (the served c48 config)."""
-        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", "0")
-        monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_PACK_DELTA", "0")
+        set_features(monkeypatch, VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE=False)
+        set_features(monkeypatch, VLLM_TPU_BLOCK_TABLE_PACK_DELTA=False)
         runner = self._make_runner_mock(num_groups=2)
         runner._block_table_stage_cpu = None
         builders = [
@@ -214,7 +214,7 @@ class TestStagedMetadataCopy:
             steady_decode_metadata as steady_md,
         )
 
-        monkeypatch.setenv("VLLM_TPU_STEADY_METADATA_REUSE", "1")
+        set_features(monkeypatch, VLLM_TPU_STEADY_METADATA_REUSE=True)
         runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
         runner._unified_kv_layout = True
         runner._block_table_stage_cpu = None
@@ -435,7 +435,9 @@ class TestStagedMetadataCopy:
         VLLM_TPU_STAGED_WALK_CLASS_GATHER off) produce bit-identical results
         across multiple distinct (num_blocks, block_size) geometries compared
         to eager execution."""
-        monkeypatch.setenv("VLLM_TPU_STAGED_WALK_CLASS_GATHER", class_gather)
+        set_features(
+            monkeypatch, VLLM_TPU_STAGED_WALK_CLASS_GATHER=class_gather == "1"
+        )
         window = 3
         runner = self._make_runner_mock(num_groups=4, max_num_blocks_per_req=6)
         # Group 3 uses a distinct (num_blocks, block_size) class from groups 1 & 2.

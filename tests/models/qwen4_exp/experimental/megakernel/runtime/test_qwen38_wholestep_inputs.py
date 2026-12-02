@@ -163,7 +163,7 @@ def test_shared_addressing_is_the_former_inline_stock_formula():
 def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch):
     """VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: every output equals the per-layer loop's, for
     several layers with their own tables and slots, an idle request and a fresh one."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 
     def fake_read(pool, ids, n, m):  # ring rows that name the page they were read from
         rows = ids.astype(jnp.float32)[:, None] + jnp.arange(n, dtype=jnp.float32)[None] / n
@@ -194,9 +194,9 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
     )
     kw = dict(M=nreq * T, T=T, pages_per_seq=64, max_groups=max_groups,
               layer_major_tables=layer_major)
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", False, raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=False)
     want = qsa_step_inputs(*args, **kw)
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=True)
     got = qsa_step_inputs(*args, **kw)
     assert want.keys() == got.keys()
     for k in want:
@@ -210,7 +210,7 @@ def test_layer_batched_inputs_match_the_per_layer_loop(layer_major, monkeypatch)
 def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch):
     """VLLM_TPU_MK_WHOLE_BATCHED_INPUTS: gdn_blocks' vmapped pass equals the per-layer
     loop, padding / idle / negative / out-of-range ids included."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import gdn_blocks
 
     rng = np.random.default_rng(3)
@@ -226,9 +226,9 @@ def test_layer_batched_gdn_blocks_match_the_per_layer_loop(n_blocks, monkeypatch
             jnp.asarray(rng.integers(0, 9, size=n), jnp.int32),  # seq lens
         ]
     for write in (True, False):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", False, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=False)
         want = gdn_blocks(meta, NS, write, n_blocks)
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=True)
         got = gdn_blocks(meta, NS, write, n_blocks)
         for a, b in zip(want, got, strict=True):
             assert a.shape == b.shape and a.dtype == b.dtype
@@ -242,7 +242,7 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
     [N m, N m + N), and expanding it gives exactly the per-page table (512-token blocks, both
     compressed slots, two layers, a 100K and a short context, either table builder). N = 8
     spans two block columns, which are not adjacent: refused."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+    from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 
     monkeypatch.setattr(
         wsi, "read_ring_and_tags",
@@ -250,7 +250,7 @@ def test_manager_page_table_expands_to_the_per_page_table(mp, batched, monkeypat
             jnp.zeros((len(ids), n), jnp.bfloat16), jnp.zeros((len(ids), m), jnp.int32)
         ),
     )
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=batched)
     pool = jnp.zeros((4096, 512, 1, 4, 256), jnp.float8_e4m3fn)
     nreq, T, max_groups = 2, 4, 32768
     ctx = np.array([100_000, 3_000], np.int32)

@@ -124,12 +124,42 @@ def q4exp_text_config(**overrides):
 
 
 def pin_plan(monkeypatch, variants=None, **features):
-    """Pin `plan.value` to `plan.UNBOUND_PLAN` (every plan feature off; updated
-    by ``variants``), then ``features``. Returns the live feature dict; tests
-    may edit it."""
+    """Pin `plan.value` to the unbound features (`variants.DEFAULTS`; updated by
+    ``variants``, {slot: variant}), then ``features``. Returns the live feature
+    dict; tests may edit it."""
     from vllm_torchtpu.models.qwen4_exp.experimental import plan
 
-    values = plan.features({**plan.UNBOUND_PLAN, **(variants or {})}, plain=True)
+    values = plan.features(dict(variants or {}))
     values.update(features)
     monkeypatch.setattr(plan, "value", lambda name: values[name])
     return values
+
+
+def set_features(monkeypatch, **values):
+    """Serve these values for the test: plan features (`plan.value`, kernel and
+    megakernel options) and the module constants of names no served config
+    sets (on every imported experimental module that defines one)."""
+    import importlib
+    import sys
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
+    feats = {n: v for n, v in values.items() if n in plan._features}
+    for name, value in feats.items():
+        monkeypatch.setitem(plan._features, name, value)
+    for module, keys in plan.KERNEL_OPTIONS.items():
+        mod = importlib.import_module(module, plan.__package__)
+        for key, feature in keys.items():
+            if feature in feats:
+                monkeypatch.setitem(mod._OPTIONS, key, feats[feature])
+    consts = {n: v for n, v in values.items() if n not in feats}
+    found = set()
+    for name, mod in list(sys.modules.items()):
+        if not name.startswith(plan.__package__) or mod is None:
+            continue
+        for const, value in consts.items():
+            if const in vars(mod):
+                monkeypatch.setattr(mod, const, value)
+                found.add(const)
+    missing = set(consts) - found
+    assert not missing, f"no plan feature or module constant {sorted(missing)}"

@@ -275,33 +275,14 @@ def test_hc_tpu_negative_silu_preserves_mix_gate(compiled):
 
 
 @pytest.mark.parametrize(
-    ("libtpu_args", "expected"),
-    [
-        ("", (True, True)),
-        (
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
-            (True, True),
-        ),
-        (
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=true",
-            (False, False),
-        ),
-        # The last setting wins, as in libtpu (the recipe appends overrides).
-        (
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=true "
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
-            (True, True),
-        ),
-        (
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false "
-            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=true",
-            (False, False),
-        ),
-    ],
+    ("offload", "expected"), [(False, (True, True)), (True, (False, False))]
 )
 def test_hc_prefill_variants_off_with_sparse_core_all_gather(
-    monkeypatch, libtpu_args, expected
+    monkeypatch, offload, expected
 ):
-    monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
-    monkeypatch.setattr(plan, "value", lambda name: True)
+    monkeypatch.setattr(
+        plan,
+        "value",
+        lambda name: offload if name == "LIBTPU_SC_ALL_GATHER_OFFLOAD" else True,
+    )
     assert prefill_full_variant() == expected

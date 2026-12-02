@@ -19,6 +19,7 @@ import pytest
 import torch
 from vllm.v1.outputs import ModelRunnerOutput
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import async_output as ao
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -46,7 +47,7 @@ def test_valid_token_lists_matches_torch_split():
 def test_host_token_lists_output_matches_shared(monkeypatch, host_lists):
     """VLLM_TPU_HOST_TOKEN_LISTS: same sampled token lists as the shared
     output (discarded rows cleared)."""
-    monkeypatch.setenv("VLLM_TPU_HOST_TOKEN_LISTS", host_lists)
+    set_features(monkeypatch, VLLM_TPU_HOST_TOKEN_LISTS=host_lists == "1")
     t = _tokens()
 
     def output(cls):

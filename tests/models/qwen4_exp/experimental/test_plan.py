@@ -11,11 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The experimental model plan: profiles, variants, default snapshot, no switches."""
+"""The experimental model plan: profiles, variants, kernel options, no switches."""
 
-import json
+import importlib
 import pathlib
 import re
+import sys
+import types
 from types import SimpleNamespace as NS
 
 import pytest
@@ -25,161 +27,126 @@ from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
     DEFAULT_PROFILE,
     PROFILES,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.variants import VARIANTS
+from vllm_torchtpu.models.qwen4_exp.experimental.variants import DEFAULTS, VARIANTS
 
 E = pathlib.Path(plan.__file__).parent
-SNAPSHOT = E / "validation" / "plan_snapshot.json"
+POINTS = ("c1", "c4", "c8", "c16", "c32", "c48")
 
 
-def _config(profile=None, *, max_num_seqs=32, gpu_util=0.92):
-    additional = {} if profile is None else {"model_plan": {"profile": profile}}
-    return NS(
-        additional_config=additional,
-        scheduler_config=NS(max_num_seqs=max_num_seqs),
-        cache_config=NS(gpu_memory_utilization=gpu_util),
-    )
+def _config(profile=None, **additional):
+    if profile is not None:
+        additional["model_plan"] = {"profile": profile}
+    return NS(additional_config=additional)
+
+
+@pytest.fixture
+def unbound():
+    plan.unbind()
+    yield
+    plan.unbind()
 
 
 def test_every_profile_pins_every_slot_with_known_variants():
-    assert DEFAULT_PROFILE in PROFILES
+    assert DEFAULT_PROFILE == "agentx-c32"
+    assert set(PROFILES) == {f"agentx-{p}" for p in POINTS}
     for name, slots in PROFILES.items():
         assert set(slots) == set(VARIANTS), name
         for slot, choices in slots.items():
             assert choices and set(choices) <= set(VARIANTS[slot]), (name, slot)
 
 
-def test_unbound_plan_names_a_variant_of_every_slot():
-    assert set(plan.UNBOUND_PLAN) == set(VARIANTS)
-    assert plan.features()["QWEN4_EXP_PACK_MAIN_KV"] is False  # plain, unbound
-    for slot, name in plan.UNBOUND_PLAN.items():
-        assert name in VARIANTS[slot], slot
-
-
-def test_every_variant_feature_set_is_complete_per_slot():
+def test_variants_set_only_known_features():
     for slot, variants in VARIANTS.items():
-        keys = {frozenset(v.features) for v in variants.values()}
-        assert len(keys) == 1, slot
+        for name, variant in variants.items():
+            assert set(variant.features) <= set(DEFAULTS), (slot, name)
 
 
 @pytest.mark.parametrize("module", sorted(plan.KERNEL_OPTIONS))
-def test_every_kernel_option_module_imports_and_takes_its_features(module):
-    import importlib
-
-    try:
-        mod = importlib.import_module(module, plan.__package__)
-    except ModuleNotFoundError as e:
-        # The series adds the plan before the kernels and ops it names; an
-        # option whose own module is not in the tree yet is checked once it is.
-        full = importlib.util.resolve_name(module, plan.__package__)
-        if e.name is not None and full.startswith(e.name):
-            pytest.skip(f"{full} is not in this tree yet")
-        raise
-    feats = plan.features()
-    mod.configure(**{k: feats[f] for k, f in plan.KERNEL_OPTIONS[module].items()})
+def test_every_kernel_option_module_imports_and_takes_its_features(module, unbound):
+    mod = importlib.import_module(module, plan.__package__)
+    plan.unbind()
+    keys = plan.KERNEL_OPTIONS[module]
+    assert set(keys.values()) <= set(DEFAULTS), module
+    # Each module's own default is the feature's default (unbound behavior).
+    assert {k: mod._OPTIONS[k] for k in keys} == {
+        k: DEFAULTS[f] for k, f in keys.items()
+    }, module
+    mod.configure(**{k: DEFAULTS[f] for k, f in keys.items()})
 
 
-def test_default_plan_matches_snapshot():
-    snap = json.loads(SNAPSHOT.read_text())
-    c = snap["config"]
-    got = {
-        name: plan.resolve_plan(
-            _config(
-                name,
-                max_num_seqs=c["max_num_seqs"],
-                gpu_util=c["gpu_memory_utilization"],
-            )
-        )
-        for name in PROFILES
-    }
-    assert got == snap["plans"], "update validation/plan_snapshot.json with the PR"
-    assert plan.resolve_plan(_config()) == snap["plans"][DEFAULT_PROFILE]
-
-
-def test_profile_selection_and_eligibility():
-    small = plan.resolve_plan(_config(max_num_seqs=16, gpu_util=0.95))
-    assert small["decode_batch"] == "small"
-    assert small["pool_budget"] == "auto"
-    assert plan.resolve_plan(_config("agentx-c48"))["c48_stack"] == "on"
-    assert set(PROFILES) == {"agentx-mixed-256k", "agentx-c48"}
+def test_profile_selection(unbound):
+    for point in POINTS:
+        got = plan.resolve_plan(_config(f"agentx-{point}"))
+        assert got == {"agentx_point": point}
+    assert plan.resolve_plan(_config()) == {"agentx_point": "c32"}
     with pytest.raises(ValueError):
         plan.resolve_plan(_config("nope"))
     with pytest.raises(ValueError):
         plan.profile_name(NS(additional_config={"model_plan": {"x": 1}}))
 
 
-def test_bind_sets_value_and_kernel_options(monkeypatch):
-    configured = []
-    monkeypatch.setattr(plan, "configure_kernels", configured.append)
-    try:
-        small = plan.bind(_config(max_num_seqs=16))
-        assert configured == [small]
-        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
-        served = plan.bind(_config())
-        assert configured == [small, served]
-        # Served reference semantics: unset -> its default, set -> the value.
-        assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
-        monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
+def test_plans_match_snapshot(unbound):
+    import json
+
+    snap = json.loads((E / "validation" / "plan_snapshot.json").read_text())
+    got = {name: plan.resolve_plan(_config(name)) for name in PROFILES}
+    assert got == snap["plans"], "update validation/plan_snapshot.json with the PR"
+    assert snap["default"] == DEFAULT_PROFILE
+
+
+def test_unbound_features_are_the_defaults(unbound):
+    assert plan.bound_plan() is None
+    assert plan.features() == {**DEFAULTS, "PLE_CPU_OFFLOAD": False}
+    assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
+    with pytest.raises(KeyError):
+        plan.value("NO_SUCH_FEATURE")
+
+
+def test_bind_sets_value_and_kernel_options(monkeypatch, unbound):
+    calls = []
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: calls.append(kw))
+    assert plan.bind(_config("agentx-c16")) == {"agentx_point": "c16"}
+    assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
+    assert plan.value("VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK") == 1024
+    plan.bind(_config("agentx-c32"))
+    assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 2
+    assert calls == [{}, {}]
+    assert plan.compile_key_factors() == {
+        "model_plan": {"agentx_point": "c32"},
+        "model_plan_features": plan.features(),
+    }
+
+
+def test_override_is_scoped(monkeypatch, unbound):
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    with plan.override(VLLM_TPU_QSA_MAIN_KV_DCP=2):
         assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 2
-        assert plan.value("QWEN4_EXP_PACK_MAIN_KV") is True
-        assert plan.compile_key_factors() == {
-            "model_plan": served,
-            "model_plan_features": plan.features(served),
-        }
-    finally:
-        plan.unbind()
+    assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
+    with pytest.raises(KeyError):
+        with plan.override(NO_SUCH_FEATURE=1):
+            pass
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [(None, 256), ("", 256), ("1024", 1024)],
-)
-def test_reference_env_features_follow_its_parse(monkeypatch, raw, expected):
-    name = "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"
-    if raw is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, raw)
-    assert plan.features()[name] == expected
-    assert plan.features(plan.resolve_plan(_config()))[name] == expected
+def test_ple_cpu_offload_follows_the_engram_config(monkeypatch, unbound):
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    cfg = _config("agentx-c48")
+    plan.bind(cfg)
+    assert plan.value("PLE_CPU_OFFLOAD") is False
+    cfg.additional_config["qwen4_exp"] = {"engram_config": {"cpu_offload": True}}
+    plan.bind(cfg)
+    assert plan.value("PLE_CPU_OFFLOAD") is True
 
 
-def test_reference_env_bool_rejects_typos(monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_QSA_DECODE_FAST_FETCH", "maybe")
-    with pytest.raises(ValueError, match="VLLM_TPU_QSA_DECODE_FAST_FETCH"):
-        plan.features()
+def test_compile_key_tells_profiles_apart(monkeypatch, unbound):
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    keys = []
+    for point in POINTS:
+        plan.bind(_config(f"agentx-{point}"))
+        keys.append(repr(plan.compile_key_factors()))
+    assert len(set(keys)) == len(POINTS)
 
 
-def test_ple_cpu_offload_follows_the_engram_config(monkeypatch):
-    monkeypatch.setattr(plan, "configure_kernels", lambda p=None: None)
-    cfg = _config()
-    try:
-        plan.bind(cfg)
-        assert plan.value("PLE_CPU_OFFLOAD") is False
-        cfg.additional_config["qwen4_exp"] = {"engram_config": {"cpu_offload": True}}
-        plan.bind(cfg)
-        assert plan.value("PLE_CPU_OFFLOAD") is True
-    finally:
-        plan.unbind()
-
-
-def test_compile_key_tells_bound_from_unbound(monkeypatch):
-    """A bound plan whose variant names equal `UNBOUND_PLAN` still serves the
-    always-served features, so its compile key differs."""
-    monkeypatch.setattr(plan, "configure_kernels", lambda p=None: None)
-    unbound = plan.compile_key_factors()
-    try:
-        bound = plan.bind(_config(max_num_seqs=16, gpu_util=0.95))
-        assert bound == plan.UNBOUND_PLAN
-        assert plan.compile_key_factors()["model_plan"] == unbound["model_plan"]
-        assert plan.compile_key_factors() != unbound
-    finally:
-        plan.unbind()
-
-
-def test_configure_kernels_hands_each_module_its_features(monkeypatch):
-    import sys
-    import types
-
+def test_configure_kernels_hands_each_module_its_features(monkeypatch, unbound):
     received = {}
     module = types.ModuleType("fake_kernel")
     module.configure = lambda **options: received.update(options)  # type: ignore[attr-defined]
@@ -187,46 +154,28 @@ def test_configure_kernels_hands_each_module_its_features(monkeypatch):
     monkeypatch.setattr(
         plan,
         "KERNEL_OPTIONS",
-        {
-            ".fake_kernel": {
-                "DCP": "VLLM_TPU_QSA_MAIN_KV_DCP",
-                "PACK": "QWEN4_EXP_PACK_MAIN_KV",
-            }
-        },
+        {".fake_kernel": {"DCP": "VLLM_TPU_QSA_MAIN_KV_DCP"}},
     )
-    monkeypatch.setenv("VLLM_TPU_QSA_MAIN_KV_DCP", "2")
-    served = plan.resolve_plan(_config())
-    plan.configure_kernels(served)
-    feats = plan.features(served)
-    assert received == {
-        "DCP": feats["VLLM_TPU_QSA_MAIN_KV_DCP"],
-        "PACK": feats["QWEN4_EXP_PACK_MAIN_KV"],
-    }
-    assert received == {"DCP": 2, "PACK": True}
+    plan.bind(_config("agentx-c32"))
+    assert received == {"DCP": 2}
+    plan.unbind()
+    assert received == {"DCP": 0}
 
 
-# Reads that stay, each a deployment / platform fact, not an optimization switch.
+# Reads that stay: the served recipe's --additional-config keys (no
+# environment, no shared env module).
 _ALLOWED = {
-    "plan.py": "the model_plan profile and the served reference flags",
-    "envs.py": "the served reference flags, parsed as the reference does",
+    "plan.py": "the model_plan profile and qwen4_exp.engram_config",
     "config.py": "tpu_cpu_pinning / KV budget pin additional_config defaults",
-    "hyperconnection.py": "LIBTPU_INIT_ARGS SparseCore AG offload guard",
-    "sequence_parallel.py": "LIBTPU_INIT_ARGS SparseCore collective offload guard",
     "model.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
     "mtp.py": "qwen4_exp HC prefill tiles in additional_config (served recipe)",
     "attention.py": "qwen4_exp qsa_prefill_bound_stab in additional_config",
-    "moe_decode.py": "arms under the shared FUSED_MOE_DECODE_KERNEL switch",
-    "hooks.py": "registers envs.freeze_reads as a shared envs freeze hook",
-    "runner/runner.py": "OMP_NUM_THREADS as vLLM leaves it (WARM_SERVING_THREADS)",
-    "kernels/streamindex_topk/streamindex_topk.py": "Raiden GLM admission helper",
-    "spec_decode/eagle3.py": "MK draft fused loop needs MOE_FUSED_EP_SORTED_GATHER",
+    "megakernel/runtime/__init__.py": "additional_config megakernel options",
+    "megakernel/runtime/driver.py": "additional_config megakernel options",
+    "megakernel/runtime/qwen38_driver.py": "writes vllm.envs attributes (noaot)",
+    "megakernel/models/qwen35_candidate30.py": "docstring (megakernel profile key)",
+    "megakernel/runtime/qwen38_gdn_state.py": "docstring (import note)",
 }
-# The megakernel library and runtime keep the served reference's MK knob reads
-# (each marked `experimental-env-read`) and additional_config megakernel keys.
-_ALLOWED_DIRS = {"megakernel/": "the served reference's megakernel knobs"}
-# The served reference's own flags are read through this directory's `envs`
-# module (code moved into experimental keeps its env reads on this branch);
-# the shared env modules and raw environment reads stay out.
 _SWITCH = re.compile(
     r"os\.environ|os\.getenv|\bgetenv\(|vllm_torchtpu import envs\b"
     r"|vllm_torchtpu\.envs\b|vllm\.envs|additional_config"
@@ -237,7 +186,7 @@ def test_experimental_reads_no_global_switches():
     offenders = []
     for path in sorted(E.rglob("*.py")):
         rel = path.relative_to(E).as_posix()
-        if rel in _ALLOWED or rel.startswith(tuple(_ALLOWED_DIRS)):
+        if rel in _ALLOWED:
             continue
         for i, line in enumerate(path.read_text().splitlines(), 1):
             code = line.split("#", 1)[0]

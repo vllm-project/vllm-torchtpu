@@ -57,7 +57,7 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels import pooled_qsa
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import read_ring_and_tags
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_cache import (
@@ -275,13 +275,13 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
     the whole-step writer crops them (`num_requests`) and must still match stock.
     `stacked`: the layer-stacked writer (VLLM_TPU_MK_STACKED_QSA_WRITES); both paired
     layers name one main group."""
-    monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", fused)
+    set_features(monkeypatch, VLLM_TPU_QSA_FUSED_KV_WRITE=fused)
     if unique and not stacked:
         pytest.skip("the unique compressed writer runs under the stacked writes only")
     if reuse_ring and (fused or not batched):
         pytest.skip("only the batched / stacked writers take the kernel inputs' ring read")
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_STACKED_QSA_WRITES", stacked)
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", unique)
+    set_features(monkeypatch, VLLM_TPU_MK_STACKED_QSA_WRITES=stacked)
+    set_features(monkeypatch, VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE=unique)
     if stacked:
         monkeypatch.setattr(
             sys.modules[__name__],
@@ -329,7 +329,7 @@ def test_check_catches_a_swapped_main_slot(interpret, monkeypatch):
     """Positive control: the two layers' main head slots swapped must change the
     pool.
     """
-    monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", False)
+    set_features(monkeypatch, VLLM_TPU_QSA_FUSED_KV_WRITE=False)
     rng = np.random.default_rng(3)
     main, comp, rings = tables(rng, CONTEXTS, ACTIVE)
     pool0 = jnp.asarray(
@@ -354,7 +354,7 @@ def test_check_catches_swapped_ring_pages_in_the_batched_writer(interpret, monke
     """Positive control for the stacked ring read/write: layers' ring pages swapped must
     change the pool (a layer-major / request-major mix-up in the batch looks like this).
     """
-    monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", False)
+    set_features(monkeypatch, VLLM_TPU_QSA_FUSED_KV_WRITE=False)
     rng = np.random.default_rng(5)
     main, comp, rings = tables(rng, CONTEXTS, ACTIVE)
     pool0 = jnp.asarray(

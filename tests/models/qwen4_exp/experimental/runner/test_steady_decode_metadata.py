@@ -32,7 +32,7 @@ from tests.models.qwen4_exp.experimental.runner.steady_decode_fakes import (
     run_prepare,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
     steady_decode_metadata as steady_md,
 )
@@ -188,7 +188,7 @@ def test_metadata_reuse_matches_full_rebuild(num_reqs, monkeypatch):
 def test_flag_off_is_a_no_op():
     """Off (the default) the runner never consults or seeds the cache, the
     walk carries no steady-decode bounds and nothing caches walk products."""
-    assert envs.VLLM_TPU_STEADY_DECODE_METADATA is False
+    assert plan.value("VLLM_TPU_STEADY_DECODE_METADATA") is False
     wl = Workload(7, 2, max_model_len=8192)
     runner = make_runner(max_model_len=8192)
     for step in range(20):

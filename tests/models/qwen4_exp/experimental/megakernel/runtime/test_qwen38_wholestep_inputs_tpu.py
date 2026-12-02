@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_inputs import qsa_step_inputs
 
 pytestmark = pytest.mark.tpu_test
@@ -60,7 +60,7 @@ def _case(nreq, n_req, seed=0):
 
 
 def _run(batched, args, kw, monkeypatch):
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=batched)
     names = None
 
     kw = dict(kw)
@@ -117,7 +117,7 @@ def test_batched_gdn_blocks_bitwise_on_tpu(ns, monkeypatch):
         ]
     res = {}
     for batched in (False, True):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=batched)
         f = jax.jit(lambda *m: gdn_blocks(list(m), ns, True, 4096))
         out = jax.block_until_ready(f(*meta))
         for _ in range(5):
@@ -175,7 +175,7 @@ def test_gdn_blocks_shared_offsets_timing(monkeypatch):
 
     res = {}
     for batched in (False, True):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_WHOLE_BATCHED_INPUTS=batched)
         res[batched] = timed(lambda *a: sc.gdn_blocks(meta_of(*a), ns, True, slots))
     res["shared"] = timed(shared)
     print(f"\ngdn_blocks served-shape x{NL}: loop {res[False][1]:.1f}, vmapped {res[True][1]:.1f}, "

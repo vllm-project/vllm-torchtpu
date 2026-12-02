@@ -4,7 +4,7 @@
 import pytest
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_draft
 
 
@@ -16,7 +16,7 @@ def test_draft_kv_dcp_follows_the_draft_layer(monkeypatch, main_dcp, mtp_dcp, ex
     # qsa.py: the draft layer splits its main KV only with VLLM_TPU_QSA_MTP_KV_DCP.
     # main_kv_dcp() reads the model plan on this branch.
     pin_plan(monkeypatch, VLLM_TPU_QSA_MAIN_KV_DCP=main_dcp)
-    monkeypatch.setattr(envs, "VLLM_TPU_QSA_MTP_KV_DCP", mtp_dcp)
+    set_features(monkeypatch, VLLM_TPU_QSA_MTP_KV_DCP=mtp_dcp)
     assert qwen38_draft.draft_kv_dcp() == expected
 
 
@@ -30,7 +30,7 @@ def test_draft_head_follows_draft_lm_head_fp8(monkeypatch, fp8):
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import LM_SCALE
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import wholestep_tiles
 
-    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_LM_HEAD_FP8", fp8)
+    set_features(monkeypatch, VLLM_TPU_DRAFT_LM_HEAD_FP8=fp8)
     R, V = 8, 31040
     spec = qwen38_draft.draft_spec(
         qwen38.FULL, R, budget=2048, max_groups=1024, vocab_shard=V

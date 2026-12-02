@@ -28,6 +28,7 @@ from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
 from tests.models.qwen4_exp.experimental.megakernel.megakernel_helpers import TINY_TILES, FakeGeometry
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import comm, planner, stream, vmem
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import BF16, F32, I32, rnd
@@ -450,8 +451,8 @@ def test_ar_hier_small_toggle_picks_hier1_up_to_8_rows(monkeypatch):
     off leaves every bucket on hier=2."""
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_call as wc
 
-    monkeypatch.delenv("VLLM_TPU_MK_HIER", raising=False)
-    monkeypatch.delenv("VLLM_TPU_MK_AR_HIER_SMALL", raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_HIER='')
+    set_features(monkeypatch, VLLM_TPU_MK_AR_HIER_SMALL=False)
     assert {B: wc.wholestep_tiles(B).hier for B in (4, 8, 16, 32)} == {4: 2, 8: 2, 16: 2, 32: 2}
-    monkeypatch.setenv("VLLM_TPU_MK_AR_HIER_SMALL", "1")
+    set_features(monkeypatch, VLLM_TPU_MK_AR_HIER_SMALL=True)
     assert {B: wc.wholestep_tiles(B).hier for B in (4, 8, 16, 32)} == {4: 1, 8: 1, 16: 2, 32: 2}

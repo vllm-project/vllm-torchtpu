@@ -4,7 +4,7 @@ set the same model tag and vLLM config as `_contexts(runner, "model_mk_whole")`.
 
 from types import SimpleNamespace
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
 
 
@@ -24,11 +24,11 @@ def test_whole_contexts_match_per_step_contexts(monkeypatch):
     d.whole_cfg, d.cfg = whole_cfg, cfg
     runner = SimpleNamespace(vllm_config=VllmConfig())
     ref = _seen(d._contexts(runner, "model_mk_whole"))
-    monkeypatch.setattr(envs, "VLLM_TPU_PREFLAT_FWD_ARGS", True, raising=False)
+    set_features(monkeypatch, VLLM_TPU_PREFLAT_FWD_ARGS=True)
     first = d._whole_contexts(runner)
     assert isinstance(first, drv._StackedContexts)
     assert _seen(first) == ref
     assert _seen(d._whole_contexts(runner)) == ref  # reused factories
     assert ref[0] == "model_mk_whole" and ref[1] is whole_cfg
-    monkeypatch.setattr(envs, "VLLM_TPU_PREFLAT_FWD_ARGS", False, raising=False)
+    set_features(monkeypatch, VLLM_TPU_PREFLAT_FWD_ARGS=False)
     assert not isinstance(d._whole_contexts(runner), drv._StackedContexts)

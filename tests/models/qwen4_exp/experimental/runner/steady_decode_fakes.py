@@ -204,10 +204,16 @@ def make_runner(
 
 @contextmanager
 def env(steady: bool, extra: dict | None = None):
+    """Serve these switches: the model plan's features through `plan.override`,
+    the shared runner's own variables through the environment."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan
+
     values = dict(SERVED_ENV)
     values["VLLM_TPU_STEADY_DECODE_METADATA"] = "1" if steady else "0"
     values.update(extra or {})
-    with patch.dict(os.environ, values):
+    feats = {k: v == "1" for k, v in values.items() if k in plan.features()}
+    shared = {k: v for k, v in values.items() if k not in feats}
+    with patch.dict(os.environ, shared), plan.override(**feats):
         yield
 
 

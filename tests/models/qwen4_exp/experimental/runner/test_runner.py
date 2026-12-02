@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import runner as qr
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.runner import (
@@ -42,12 +43,12 @@ from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 def _served_runner_flags(monkeypatch):
     """The served reference's runner flags these overrides follow (on at
     c1-c32; off at c48, where the shared paths run)."""
-    for name in (
-        "VLLM_TPU_SAMPLING_PARAMS_REUSE",
-        "VLLM_TPU_SPEC_TAIL_COMPILED",
-        "VLLM_TPU_TOKEN_PADDING_REUSE",
-    ):
-        monkeypatch.setenv(name, "1")
+    set_features(
+        monkeypatch,
+        VLLM_TPU_SAMPLING_PARAMS_REUSE=True,
+        VLLM_TPU_SPEC_TAIL_COMPILED=True,
+        VLLM_TPU_TOKEN_PADDING_REUSE=True,
+    )
 
 
 # Methods Qwen38Runner adds; every other method it defines overrides one of
@@ -538,7 +539,7 @@ def test_load_model_swaps_in_the_skipping_padding_state(monkeypatch, with_state)
 
 
 def test_load_model_keeps_the_shared_padding_state_without_reuse(monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_TOKEN_PADDING_REUSE", "0")
+    set_features(monkeypatch, VLLM_TPU_TOKEN_PADDING_REUSE=False)
     mask = torch.zeros(8, dtype=torch.bool)
 
     def load(self):
@@ -596,8 +597,11 @@ def test_padding_state_switches_keep_the_shared_mask_values(
     """VLLM_TPU_PREFLAT_FWD_ARGS / TOKEN_PADDING_REUSE / the draft's
     update_from_device (VLLM_TPU_MTP_DRAFT_PADDING_MASK): after every write the
     mask holds what the shared state's write would hold."""
-    monkeypatch.setenv("VLLM_TPU_PREFLAT_FWD_ARGS", preflat)
-    monkeypatch.setenv("VLLM_TPU_TOKEN_PADDING_REUSE", reuse)
+    set_features(
+        monkeypatch,
+        VLLM_TPU_PREFLAT_FWD_ARGS=preflat == "1",
+        VLLM_TPU_TOKEN_PADDING_REUSE=reuse == "1",
+    )
     state = SkipUnchangedTokenPaddingState.create(128, "cpu")
     ref = token_padding.TokenPaddingState.create(128, "cpu")
     steps = [(3, 8), (3, 8), (2, 16), (100, 128), (3, 8), (5, 64), (5, 64)]

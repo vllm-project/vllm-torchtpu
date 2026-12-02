@@ -15,6 +15,7 @@
 
 import torch
 
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental import oneshot_all_reduce
 
 
@@ -28,12 +29,12 @@ class _FakeCommunicator:
 
 
 def test_off_without_the_env(monkeypatch):
-    monkeypatch.delenv("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", raising=False)
+    set_features(monkeypatch, VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS=0)
     assert oneshot_all_reduce.model_all_reduce() is None
 
 
 def test_small_bf16_rows_sum_in_f32(monkeypatch):
-    monkeypatch.setenv("VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", "4")
+    set_features(monkeypatch, VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS=4)
     impl = oneshot_all_reduce.model_all_reduce()
     assert impl is not None and impl.max_rows == 4
     impl._communicator = _FakeCommunicator(3)

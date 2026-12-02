@@ -24,6 +24,7 @@ from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
     pin_plan,
     q4exp_text_config,
 )
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.config import validate_config
 from vllm_torchtpu.models.qwen4_exp.experimental.parallel import PLEParallel
 
@@ -524,7 +525,7 @@ def test_tpu_upstream_moe_block128_checkpoint_accuracy(
     monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", "128")
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "float8_e4m3fn")
     monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
-    monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "0")
+    set_features(monkeypatch, TPU_MOE_SKIP_PADDED_TOKENS=False)
     # One rank exercises both ordinary routing and the EP interface without
     # bootstrapping a distributed deployment.
     block = upstream_moe(1, enable_ep, 0, world_size=1)

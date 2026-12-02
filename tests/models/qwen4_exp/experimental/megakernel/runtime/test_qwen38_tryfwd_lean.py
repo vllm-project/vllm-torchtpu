@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
 
 D = drv.Qwen38SegmentDriver
@@ -131,7 +131,7 @@ def _step(rng, runner):
 
 
 def _run(monkeypatch, lean, seed, **cfg):
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_TRYFWD_LEAN", lean, raising=False)
+    set_features(monkeypatch, VLLM_TPU_MK_TRYFWD_LEAN=lean)
     monkeypatch.setattr(drv.logger, "info", lambda *a, **k: None)
     log: list = []
     d, runner, rng = _driver(log, **cfg), _runner(), random.Random(seed)
@@ -188,9 +188,7 @@ def test_note_running_total_reseeds_after_flag_flip(monkeypatch):
     monkeypatch.setattr(drv.logger, "info", lambda *a, **k: logged.append(dict(a[1])))
     d = SimpleNamespace(stats={})
     for i in range(40):
-        monkeypatch.setattr(
-            envs, "VLLM_TPU_MK_TRYFWD_LEAN", (i // 7) % 2 == 1, raising=False
-        )
+        set_features(monkeypatch, VLLM_TPU_MK_TRYFWD_LEAN=(i // 7) % 2 == 1)
         D._note(d, f"k{i % 3}")
     assert [sum(s.values()) for s in logged] == [5, 10, 15, 20, 25, 30, 35, 40]
 
@@ -200,7 +198,7 @@ def test_lean_is_cheaper(monkeypatch):
     monkeypatch.setattr(drv.logger, "info", lambda *a, **k: None)
     res = {}
     for lean in (False, True):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_TRYFWD_LEAN", lean, raising=False)
+        set_features(monkeypatch, VLLM_TPU_MK_TRYFWD_LEAN=lean)
         d, runner = _driver([]), _runner()
         d.whole_program = lambda **kw: None
         runner._attn_metadata_builder_ctx.num_reqs = 4
