@@ -216,11 +216,13 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         self.assertIn("PREFIX_E2E_DIVERGENCE_BUG_CONFIRMED 1", out)
 
     def test_cache_miss_attempts_excluded_from_median(self) -> None:
+        # Including the two 0.5 cache misses would shift both median_high and
+        # max_logprob_absdiff from 0.004 to 0.5 and fail the 1e-2 gate.
         responses = _pairs_from_diffs(
-            [0.5, 0.002, 0.004], cached_tokens=[0, 3200, 3200]
+            [0.5, 0.5, 0.002, 0.004], cached_tokens=[0, 0, 3200, 3200]
         )
         rc, out, _ = self._run_main(
-            _gate_argv(3, "miss-excluded"),
+            _gate_argv(4, "miss-excluded"),
             responses,
         )
         self.assertEqual(rc, 0)
@@ -229,6 +231,7 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
         assert summary is not None
         self.assertEqual(summary["hit_attempts"], 2)
         self.assertAlmostEqual(summary["median_logprob_absdiff"], 0.004, places=6)
+        self.assertAlmostEqual(summary["max_logprob_absdiff"], 0.004, places=6)
 
     def test_no_local_hit_attempts_fails_with_median_atol(self) -> None:
         responses = _pairs_from_diffs([0.001, 0.001], cached_tokens=[0, 0])
@@ -270,17 +273,40 @@ class TestSmokePrefixCacheE2EDivergence(unittest.TestCase):
 
     def test_invalid_tolerance_arguments_rejected(self) -> None:
         invalid_cases = [
-            ["--logprob-atol", "-0.01"],
-            ["--logprob-atol", "nan"],
-            ["--logprob-atol", "inf"],
-            ["--logprob-atol", "0.03", "--logprob-median-atol", "-0.01"],
-            ["--logprob-atol", "0.03", "--logprob-median-atol", "nan"],
-            ["--logprob-atol", "0.03", "--logprob-median-atol", "inf"],
-            ["--logprob-atol", "0.01", "--logprob-median-atol", "0.02"],
+            (
+                ["--logprob-atol", "-0.01"],
+                "--logprob-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "nan"],
+                "--logprob-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "inf"],
+                "--logprob-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "0.03", "--logprob-median-atol", "-0.01"],
+                "--logprob-median-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "0.03", "--logprob-median-atol", "nan"],
+                "--logprob-median-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "0.03", "--logprob-median-atol", "inf"],
+                "--logprob-median-atol must be finite and non-negative",
+            ),
+            (
+                ["--logprob-atol", "0.01", "--logprob-median-atol", "0.02"],
+                "--logprob-median-atol must not exceed --logprob-atol",
+            ),
         ]
-        for argv in invalid_cases:
-            with self.subTest(argv=argv), self.assertRaises(SystemExit):
-                self._run_main(argv, [])
+        for argv, expected_msg in invalid_cases:
+            with self.subTest(argv=argv):
+                with self.assertRaises(SystemExit) as ctx:
+                    self._run_main(argv, [])
+                self.assertIn(expected_msg, str(ctx.exception))
 
 
 if __name__ == "__main__":

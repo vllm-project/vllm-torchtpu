@@ -71,8 +71,8 @@ done
 # saved checkpoint state. Across 203 cold/warm CI pairs, this chunking
 # difference gives p50 ~1.9e-3, p99 ~1.04e-2, and max ~1.36e-2 on confident
 # tokens (whereas a wrong state drifts by >0.1). Keep the 1e-2 bound on the
-# run median while allowing isolated tail spikes up to 3e-2, unless the caller
-# explicitly overrides PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL.
+# run high median while allowing up to 3 of 8 attempts up to 3e-2, unless the
+# caller explicitly overrides PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL.
 divergence_args=(--host localhost --port "$PORT" --model "$MODEL")
 if [ -n "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL:-}" ]; then
   divergence_args+=(--logprob-atol "$PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL")
