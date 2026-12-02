@@ -41,6 +41,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
 )
 from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttentionProvider
+from vllm_torchtpu.models.minimax_m3.experimental import draft_dcp
 from vllm_torchtpu.models.minimax_m3.experimental.attention import MiniMaxM3Cache
 from vllm_torchtpu.models.minimax_m3.experimental.dspark import (
     MiniMaxM3DSparkForCausalLM,
@@ -287,7 +288,7 @@ def _scaled_layer(k_scale: float, v_scale: float) -> torch.nn.Module:
 
 def test_drafter_is_a_draft_dcp_attention_provider():
     assert issubclass(MiniMaxM3DSparkForCausalLM, DraftDcpAttentionProvider)
-    assert not hasattr(MiniMaxM3DSparkForCausalLM, "shards_draft_kv_over_dcp")
+    assert MiniMaxM3DSparkForCausalLM.shards_draft_kv_over_dcp
 
 
 def _draft_impl(sliding_window, quantized: bool) -> SimpleNamespace:
@@ -299,48 +300,52 @@ def _draft_impl(sliding_window, quantized: bool) -> SimpleNamespace:
     )
 
 
+def _drafter(mode: str | None = None) -> SimpleNamespace:
+    """The draft model as `make_draft_dcp_attention` sees it: the config it was
+    built with. No global vLLM config is set: the async drafter sets its
+    attention up outside `set_current_vllm_config`."""
+    additional = {} if mode is None else {"draft_kv_over_dcp": mode}
+    return SimpleNamespace(_vllm_config=SimpleNamespace(additional_config=additional))
+
+
 def test_full_attention_layers_keep_their_kv_replicated():
     impl = _draft_impl(None, quantized=True)
     got = MiniMaxM3DSparkForCausalLM.make_draft_dcp_attention(
-        None, _scaled_layer(1.0, 1.0), impl, dcp=2, kv_head_replicas=8, max_query_len=K
+        _drafter(),
+        _scaled_layer(1.0, 1.0),
+        impl,
+        dcp=2,
+        kv_head_replicas=8,
+        max_query_len=K,
     )
     assert got is None
 
 
-@pytest.mark.parametrize("quantized", [False, True])
-def test_sliding_window_layers_get_the_sharded_attention(monkeypatch, quantized):
+@pytest.mark.parametrize("mode", [None, "auto", "sharded", "replicated"])
+def test_sliding_window_layers_get_the_sharded_attention(monkeypatch, mode):
     built = {}
 
-    def fake_build_ops(**kwargs):
-        built.update(kwargs)
-        return dict(write="w", attend="a", block="b")
+    def fake_attention(layer, attn_impl, **kwargs):
+        built.update(kwargs, layer=layer, attn_impl=attn_impl)
+        return "sharded"
 
-    monkeypatch.setattr(dda, "build_ops", fake_build_ops)
-    monkeypatch.setattr(dda, "_pack_op", lambda k, v: ("pack", k, v))
-    monkeypatch.setattr(dda, "_write_rows_op", lambda dcp: ("write_rows", dcp))
-    impl = _draft_impl(WINDOW, quantized)
+    monkeypatch.setattr(draft_dcp, "MiniMaxCpDraftAttention", fake_attention)
+    impl = _draft_impl(WINDOW, quantized=True)
     layer = _scaled_layer(0.5, 0.25)
     got = MiniMaxM3DSparkForCausalLM.make_draft_dcp_attention(
-        None, layer, impl, dcp=4, kv_head_replicas=2, max_query_len=K
+        _drafter(mode), layer, impl, dcp=2, kv_head_replicas=8, max_query_len=K
     )
-    assert isinstance(got, dda.MiniMaxDraftDcpAttention)
-    scales = (0.5, 0.25) if quantized else (None, None)
+    if mode == "replicated":
+        assert got is None and not built
+        return
+    assert got == "sharded"
     assert built == dict(
-        dcp=4,
-        kv_heads=2,
+        layer=layer,
+        attn_impl=impl,
+        dcp=2,
+        kv_head_replicas=8,
         max_query_len=K,
-        sliding_window=WINDOW,
-        sm_scale=HEAD_DIM**-0.5,
-        causal=False,
-        k_scale=scales[0],
-        v_scale=scales[1],
-    )
-    assert got.ops == dict(
-        write="w",
-        attend="a",
-        block="b",
-        pack=("pack", *scales),
-        write_rows=("write_rows", 4),
+        uniform_blocks=True,
     )
 
 

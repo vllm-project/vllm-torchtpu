@@ -438,12 +438,13 @@ class MiniMaxM3DSparkForCausalLM(
     ):
         """`DraftDcpAttentionProvider`: sliding-window layers keep their KV
         DCP-sharded (``additional_config.draft_kv_over_dcp``: auto / sharded
-        shard, replicated keeps it whole), as in the served reference."""
-        from vllm.config import get_current_vllm_config
+        shard, replicated keeps it whole), as in the served reference.
 
+        Reads the config this draft was built with, not the global one: the
+        async drafter sets its attention up outside `set_current_vllm_config`."""
         from vllm_torchtpu.models.minimax_m3.experimental import draft_dcp
 
-        mode = draft_dcp.draft_kv_mode(get_current_vllm_config())
+        mode = draft_dcp.draft_kv_mode(self._vllm_config)
         if attn_impl.sliding_window is None or dcp <= 1 or mode == "replicated":
             return None
         return draft_dcp.MiniMaxCpDraftAttention(
@@ -465,6 +466,8 @@ class MiniMaxM3DSparkForCausalLM(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
+        # `make_draft_dcp_attention` runs after load, outside the global config.
+        self._vllm_config = vllm_config
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
         self.draft_model_config = speculative_config.draft_model_config
