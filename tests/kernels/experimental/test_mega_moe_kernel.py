@@ -32,6 +32,7 @@ from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat  # noqa: E402
+from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier  # noqa: E402
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_rh as rh  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mega_moe import reference as ref  # noqa: E402
@@ -53,8 +54,10 @@ def interpret(monkeypatch):
     monkeypatch.setattr(mk, "SHARED_CN", 512)
     flat._call.cache_clear()
     rh._call.cache_clear()
+    hier._call.cache_clear()
     mk._build.cache_clear()
     yield
+    hier._call.cache_clear()
     rh._call.cache_clear()
     flat._call.cache_clear()
     mk._build.cache_clear()
@@ -96,7 +99,7 @@ def _rh_spec(min_rows=8, mode="bf16"):
     return (rh.layout_table(devs), mode, 2, min_rows)
 
 
-def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None):
+def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None, hier_spec=None):
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rng = np.random.default_rng(seed)
     xa = jnp.asarray(rng.standard_normal((N, t, H)) * 0.3, BF16)
@@ -119,12 +122,27 @@ def _run(t, wts, *, bd2=False, mask=None, mutate=None, seed=1, rh_spec=None):
         return [np.asarray(a.astype(F32)) for a in jax.jit(f)(xa, res, ranks, m, *[wts[nm] for nm in names])]
 
     got = per_rank(mk.mega_moe, mutate=mutate)
-    want = per_rank(ref.moe_block, rh=rh_spec)
+    want = per_rank(ref.moe_block, rh=rh_spec, hier=hier_spec)
     return got, want
 
 
 def _rel(a, b):
     return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
+
+
+def _near_tie_flips(g, w, tol=1e-2):
+    """Rows whose top-k id set differs between Kernel A (g) and the reference (w) routing tables [t, E]. Each
+    such row must be a near tie: the expert only one side picked carries, on that side, a weight within tol of
+    the weight of the expert only the other side picked (the router logits differ by MXU accumulation order, so
+    a pair of scores within an ulp can swap; at T=40, seed 0, row 21 swaps experts 3/4 at 0.4688 vs 0.4648).
+    Returns those rows; asserts each is a near tie."""
+    rows = np.where(((g != 0) != (w != 0)).any(-1))[0]
+    for r in rows:
+        only_g = (g[r] != 0) & (w[r] == 0)
+        only_w = (w[r] != 0) & (g[r] == 0)
+        assert only_g.sum() == only_w.sum() == 1, (r, g[r], w[r])
+        assert abs(g[r][only_g][0] - w[r][only_w][0]) <= tol, (r, g[r], w[r])
+    return rows
 
 
 STAGES = ("out", "residual", "normed", "routing", "shared", "routed")
@@ -140,7 +158,7 @@ def _report(got, want):
     return rec
 
 
-@pytest.mark.parametrize("t", [8, 5, 32])
+@pytest.mark.parametrize("t", [8, 5, 32, 40, 48])
 def test_matches_unfused(t):
     got, want = _run(t, _weights())
     rec = _report(got, want)
@@ -148,9 +166,11 @@ def test_matches_unfused(t):
     assert rec["residual"]["ndiff"] == 0
     # Every rank holds the same all-reduced output.
     assert all(np.array_equal(got[0][r], got[0][0]) for r in range(N))
-    assert rec["ids_equal"]
+    flips = _near_tie_flips(got[3][0], want[3][0])
+    assert len(flips) <= max(1, t // 16), flips
+    keep = np.setdiff1d(np.arange(t), flips)
     assert rec["normed"]["rel_l2"] < 1e-2
-    assert rec["routing"]["rel_l2"] < 1e-2
+    assert _rel(got[3][0][keep], want[3][0][keep]) < 1e-2
     assert rec["shared"]["rel_l2"] < 2e-2
     assert rec["out"]["rel_l2"] < 2e-2
     # Given the same normed rows and routing table, the routed experts are the tp_dense body: bitwise.
@@ -158,8 +178,9 @@ def test_matches_unfused(t):
         assert rec["routed"]["ndiff"] == 0
 
 
-def test_bd2_matches_unfused_bd2():
-    got, want = _run(16, _weights(seed=2), bd2=True)
+@pytest.mark.parametrize("t", [16, 48])
+def test_bd2_matches_unfused_bd2(t):
+    got, want = _run(t, _weights(seed=2), bd2=True)
     rec = _report(got, want)
     assert rec["residual"]["ndiff"] == 0 and rec["ids_equal"]
     assert rec["out"]["rel_l2"] < 2e-2
@@ -199,14 +220,43 @@ def test_matches_s5_rh_all_reduce():
     assert _report(got_f, want_f)["residual"]["ndiff"] == 0
 
 
+def test_matches_c16_hier_all_reduce():
+    """Against the c16 served composition at T=40, whose all-reduce takes the two-level kernel on 32..64 rows
+    (TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS=32, HIER_MODE=full, DIRECT_ROWS=16): pair sums are rounded twice
+    there, so the residual agrees with Kernel A's flat sum to about a bf16 ulp, not bitwise."""
+    devs = [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in range(N)]
+    got, want = _run(40, _weights(seed=7), hier_spec=(hier.layout_table(devs), "full", 32, 64))
+    rec = _report(got, want)
+    # The ulp-level residual difference moves the normed rows, so near-tie top-k swaps may appear.
+    flips = _near_tie_flips(got[3][0], want[3][0], tol=2e-2)
+    print("near-tie flips", flips.tolist())
+    assert len(flips) <= 40 // 8, flips
+    assert 0 < rec["residual"]["ndiff"] and rec["residual"]["rel_l2"] < 5e-3
+    assert rec["out"]["rel_l2"] < 2e-2
+
+
+@pytest.mark.parametrize("t", [8, 48])
 @pytest.mark.parametrize("mutate", ["tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale"])
-def test_mutation_is_caught(mutate):
+def test_mutation_is_caught(mutate, t):
     tie = mutate == "tie_high"
     mask = None
     if mutate == "no_mask":
-        mask = np.ones(8, np.float32)
-        mask[6:] = 0
-    got, want = _run(8, _weights(seed=5, tie=tie), mask=mask, mutate=mutate)
+        mask = np.ones(t, np.float32)
+        mask[t - 2:] = 0
+    got, want = _run(t, _weights(seed=5, tie=tie), mask=mask, mutate=mutate)
     rec = _report(got, want)
     caught = (not rec["ids_equal"]) or rec["routing"]["rel_l2"] > 1e-2 or rec["out"]["rel_l2"] > 2e-2
     assert caught, rec
+
+
+def test_c16_rows_supported_and_fit_vmem():
+    """The c16 decode buckets up to 48 rows are in range at the served MiniMax-M3.1-Flash TP8 shapes
+    (H=6144, E=128, Fs=Is=384) and fit VMEM with the kernel's 12 MiB headroom under its 60 MiB cap."""
+    h, e, n, fs, is2 = 6144, 128, 8, 384, 768
+    f2 = 2 * fs
+    rows, srows = h + (h // f2) * fs, h // 128 + (h // f2) * (fs // 128)
+    for t in (4, 8, 24, 40, 48):
+        assert mk.supported(t, h, n)
+        for bd2 in (False, True):
+            assert mk.vmem_bytes(mk.padded_rows(t), h, e, n, is2, rows, srows, f2, 3, bd2) + (12 << 20) <= 60 << 20
+    assert not mk.supported(49, h, n)

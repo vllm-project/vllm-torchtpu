@@ -14,7 +14,7 @@
 """TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: Kernel A on MiniMax-M3 decode steps.
 
 A MoE decoder layer whose routed experts carry the TP-dense copy
-(TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) runs, on steps of up to ``n`` (<= 32)
+(TPU_MOE_TP_DENSE_FP4_MAX_TOKENS) runs, on steps of up to ``n`` (<= 48)
 tokens, everything after its attention as one Pallas call per rank
 (kernels/experimental/mega_moe): the o_proj all-reduce, the residual add +
 post-attention RMSNorm, the router, the shared expert's TP slice, the routed
@@ -35,7 +35,8 @@ the kernel still computes the shared expert on bf16 activations: at least the
 split's precision, not its bits.
 
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
-all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS); the routed experts
+all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
+two-level one, whose pair sums round twice: TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS); the routed experts
 are the TP-dense body; the RMSNorm, router and shared expert follow the served
 math (f32 norm, f32 logits, top-k ties to the lowest id, bf16 weights,
 per-op bf16 rounding in the shared activation) but are not bit-identical to
@@ -55,7 +56,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 32)
+MAX_TOKENS: int = min(int(envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS), 48)  # kernel.MAX_ROWS
 OP_ATTR = "_mega_moe_op"
 _OPS: dict = {}
 _N_IN = 18

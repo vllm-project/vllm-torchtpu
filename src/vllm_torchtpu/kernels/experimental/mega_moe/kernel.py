@@ -13,7 +13,7 @@
 # limitations under the License.
 """Kernel A: the whole post-attention MoE block of a MiniMax-M3 decode layer in one Pallas call per rank.
 
-Per rank (call under shard_map over the 1-D TP mesh of n ranks), for T <= 32 rows:
+Per rank (call under shard_map over the 1-D TP mesh of n ranks), for T <= 48 rows:
 
   1. all-reduce of the o_proj partial (reduce-scatter of n column chunks + all-gather, f32 sum in rank order,
      one bf16 rounding: the bits of kernels/collectives/tp_all_reduce);
@@ -51,7 +51,9 @@ from vllm_torchtpu.kernels.experimental.moe_tp_dense_fp4.kernel import QB, _act
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
 ROW_ALIGN = 8
-MAX_ROWS = 32
+# 48 rows covers the c16 decode buckets (4, 8, 24, 40, 48). VMEM (vmem_bytes, MiniMax-M3.1-Flash TP8 shapes, 3
+# expert slots): 24.8 MiB at T=32, 25.9 at 40, 26.9 at 48 (bd2: 25.6 / 26.8 / 28.1); the limit is used + 12 MiB.
+MAX_ROWS = 48
 _MESH = pl.DeviceIdType.MESH
 # kernels/router_topk.NEG / layers/core/rowmax_topk.NEG
 _NEG = -3.0e38
