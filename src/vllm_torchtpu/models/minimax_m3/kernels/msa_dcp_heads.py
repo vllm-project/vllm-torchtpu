@@ -35,6 +35,7 @@ normalizes in one pass instead of merging bf16 partials.
 
 import functools
 import os
+import re
 
 import jax
 import jax.numpy as jnp
@@ -714,6 +715,16 @@ EXCHANGE_SC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_SC"
 _exchange_sc_logged = False
 
 
+def _exchange_sc_spec() -> tuple[int, bool]:
+    from vllm_torchtpu import envs
+
+    spec = str(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SC).strip().lower()
+    match = re.fullmatch(r"(\d*)(e?)", spec)
+    if match is None:
+        raise ValueError(f"{EXCHANGE_SC_ENV}={spec!r}: expected <cores>[e]")
+    return min(int(match[1] or 0), 2), bool(match[2])
+
+
 def exchange_sc(replicas: int, direct: bool) -> int:
     """TPU_MINIMAX_M3_DCP_EXCHANGE_SC, read at trace time via `envs`: the
     number of SparseCore scalar subcores that issue the asynchronous
@@ -721,22 +732,29 @@ def exchange_sc(replicas: int, direct: bool) -> int:
     direct, two or more replicas) with the scale rows riding; 0 otherwise
     (the TensorCore start / wait pair)."""
     global _exchange_sc_logged
-    from vllm_torchtpu import envs
-
-    cores = min(int(envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SC), 2)
+    cores, in_kernel = _exchange_sc_spec()
     if not cores or direct or replicas < 2 or not exchange_scales():
         return 0
     if not _exchange_sc_logged:
         _exchange_sc_logged = True
         init_logger(__name__).warning(
-            "%s=%d: the asynchronous head-parallel MSA page exchange is issued "
-            "by %d SparseCore scalar subcore(s); the TensorCore runs the work "
+            "%s=%d%s: the asynchronous head-parallel MSA page exchange is issued "
+            "by %d SparseCore scalar subcore(s)%s; the TensorCore runs the work "
             "in between.",
             EXCHANGE_SC_ENV,
             cores,
+            "e" if in_kernel else "",
             cores,
+            ", which build the page list from the block table" if in_kernel else "",
         )
     return cores
+
+
+def exchange_sc_in_kernel_pages() -> bool:
+    """TPU_MINIMAX_M3_DCP_EXCHANGE_SC ends in "e": the SparseCore kernel
+    builds the round's page list from the block table (no block-table
+    gather ahead of it)."""
+    return _exchange_sc_spec()[1]
 
 
 def exchange_head_pages_start(
@@ -1604,10 +1622,21 @@ def _head_parallel_attend(
         # The SparseCore issues the copies, as an asynchronous SparseCore
         # call that XLA retires at the first use of its buffers.
         sc_pages, row0 = msa_fp4.split_scales(scale_cache)
+        if exchange_sc_in_kernel_pages():
+            # The kernel reads the round's block-table rows itself: its
+            # operands are ready with the step, ahead of the indexer.
+            pages = jax.ShapeDtypeStruct((part * replicas,), jnp.int32)
+            table_kw = dict(
+                block_tables=block_tables_2d,
+                request_base=plan[2],
+                request_blocks=jnp.where(plan[1], blocks, 0),
+            )
+        else:
+            pages, table_kw = round_pages(plan), {}
         future = msa_exchange_sc.exchange_head_pages_sc(
             pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
             pltpu.with_memory_space_constraint(sc_pages, pltpu.HBM),
-            round_pages(plan),
+            pages,
             plan[3].reshape(1),
             axis=axis,
             dcp=dcp,
@@ -1615,6 +1644,7 @@ def _head_parallel_attend(
             head_width=head_width,
             scale_row0=row0,
             num_cores=sc_cores,
+            **table_kw,
         )
         if indexer is not None:
             candidates = indexer[0](*indexer[1])

@@ -30,6 +30,7 @@ the same worker on the peer chip, so a worker only waits for the traffic
 of its own index: no cross-worker synchronization."""
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -59,6 +60,9 @@ def exchange_head_pages_sc(
     scale_row0: int = 0,
     num_cores: int = 2,
     interpret: bool = False,
+    block_tables: jax.Array | None = None,
+    request_base: jax.Array | None = None,
+    request_blocks: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_dcp_heads.exchange_head_pages` (``direct=False``, scale rows
     riding) on the SparseCore: ``(out [replicas, dcp, part, S / 8, 4,
@@ -67,7 +71,16 @@ def exchange_head_pages_sc(
     ``2:`` and the dead slots are unset. Called inside a ``shard_map`` over
     `axis`; `kv_cache` / `scale_cache` are this rank's ``[pool, S / 8, 4,
     heads * head_width]`` u8 cache and ``[pool, SCALE_ROWS, 128]`` f32
-    scale pages, both in HBM."""
+    scale pages, both in HBM.
+
+    `block_tables` (``[max_num_seqs, width]``, with `request_base` /
+    `request_blocks` ``[max_num_seqs]``; then `pages` is only its shape's
+    carrier): the kernel builds the page list itself, logical block
+    ``request_base[q] + t`` = ``block_tables[q, t]`` for ``t <
+    request_blocks[q]`` (0 blocks: not in the round), buffer slot ``j *
+    part + i`` = logical block ``i * replicas + j`` (`round_pages`). Its
+    operands are then ready at the start of the step, ahead of any gather
+    of the block table."""
     _, rows, packing, width = kv_cache.shape
     heads = dcp // replicas
     if kv_cache.dtype != jnp.uint8 or width != heads * head_width:
@@ -79,13 +92,55 @@ def exchange_head_pages_sc(
     num_pages = pages.shape[0]
     part = num_pages // replicas
     num_workers = num_cores
-    # (live, pages...) in one SMEM copy.
-    meta = jnp.concatenate([live.reshape(1).astype(jnp.int32), pages.astype(jnp.int32)])
     mesh_t = pl.DeviceIdType.MESH
+    in_kernel = block_tables is not None
+    if in_kernel:
+        # (live, request_base..., request_blocks...) in one SMEM copy; the
+        # block table rows come in chunks of `chunk` entries.
+        max_num_seqs, bt_width = block_tables.shape
+        chunk = math.gcd(bt_width, 128)
+        meta = jnp.concatenate(
+            [live.reshape(1), request_base.reshape(-1), request_blocks.reshape(-1)]
+        ).astype(jnp.int32)
+        tables = block_tables.reshape(-1).astype(jnp.int32)
+    else:
+        # (live, pages...) in one SMEM copy.
+        meta = jnp.concatenate([live.reshape(1).astype(jnp.int32), pages.astype(jnp.int32)])
 
-    def kernel(meta_hbm, kv_hbm, sc_hbm, out_ref, sco_ref, meta_s, ready, send, recv, fwd, ssend, srecv, sfwd):
+    def kernel(meta_hbm, *refs):
+        if in_kernel:
+            bt_hbm, kv_hbm, sc_hbm, out_ref, sco_ref, meta_s, pages_s, stage = refs[:8]
+            ready, send, recv, fwd, ssend, srecv, sfwd = refs[8:]
+        else:
+            kv_hbm, sc_hbm, out_ref, sco_ref, meta_s, ready, send, recv, fwd, ssend, srecv, sfwd = refs
         w = lax.axis_index("core")
         pltpu.sync_copy(meta_hbm, meta_s)
+        if in_kernel:
+
+            def fill(q, carry):
+                base, n = meta_s[1 + q], meta_s[1 + max_num_seqs + q]
+
+                def copy_chunk(c, carry):
+                    pltpu.sync_copy(bt_hbm.at[pl.ds(q * bt_width + c * chunk, chunk)], stage)
+
+                    def put(t, carry):
+                        pages_s[base + c * chunk + t] = stage[t]
+                        return carry
+
+                    return lax.fori_loop(0, jnp.minimum(chunk, n - c * chunk), put, carry)
+
+                return lax.fori_loop(0, (n + chunk - 1) // chunk, copy_chunk, carry)
+
+            lax.fori_loop(0, max_num_seqs, fill, 0)
+
+            def page_of(j, i):
+                return pages_s[i * replicas + j]
+
+        else:
+
+            def page_of(j, i):
+                return meta_s[1 + j * part + i]
+
         me = lax.axis_index(axis)
         replica = me % replicas
         counts = [jnp.clip((meta_s[0] - j + replicas - 1) // replicas, 0, part) for j in range(replicas)]
@@ -119,7 +174,7 @@ def exchange_head_pages_sc(
 
             def first(t, carry, j=j):
                 i = w + t * num_workers
-                page = meta_s[1 + j * part + i]
+                page = page_of(j, i)
                 for head in range(heads):
                     d = head * replicas + j
                     columns = pl.ds(head * head_width, head_width)
@@ -158,7 +213,9 @@ def exchange_head_pages_sc(
             jax.ShapeDtypeStruct((replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32),
         ),
         mesh=_scalar_mesh(num_cores),
-        scratch_types=(pltpu.SMEM(meta.shape, jnp.int32), pltpu.SemaphoreType.REGULAR(()))
+        scratch_types=(pltpu.SMEM(meta.shape, jnp.int32),)
+        + ((pltpu.SMEM((num_pages,), jnp.int32), pltpu.SMEM((chunk,), jnp.int32)) if in_kernel else ())
+        + (pltpu.SemaphoreType.REGULAR(()),)
         + (dma,) * 6,
         # The caches keep the TensorCore tiling: no relayout copy of the cache.
         compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=True),
@@ -167,4 +224,4 @@ def exchange_head_pages_sc(
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_sc",
-    )(meta, kv_cache, scale_cache)
+    )(meta, *((tables,) if in_kernel else ()), kv_cache, scale_cache)

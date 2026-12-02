@@ -17,7 +17,8 @@ exchange issued by the SparseCore (`msa_exchange_sc`).
 - (host devices, interpret; the SparseCore mesh built for a tpu7x abstract
   device) one scalar subcore fills the live slots of both outputs with the
   same bits as `exchange_head_pages` (forwarding, scale rows riding): both
-  replicas, odd and even live counts, scale row offsets, nothing live.
+  replicas, odd and even live counts, scale row offsets, nothing live;
+  given the page list, or building it from the block table ("2e").
   Interpret mode keeps only the first SparseCore's remote writes (two
   cores: the second core's slots stay unset), so two cores are checked on
   TPU only.
@@ -58,22 +59,31 @@ _RUN = textwrap.dedent(
     rng = np.random.default_rng(0)
     kv = put(rng.integers(0, 256, (8, pool, S // 8, 4, heads * 2 * D)).astype(np.uint8))
     sc = put(rng.uniform(0.01, 0.03, (8, pool, msa_fp4.SCALE_ROWS, S)).astype(np.float32))
-    pages = rep(rng.permutation(pool)[: 2 * part].astype(np.int32))
+    # The round's logical blocks: request 0's 9, request 1 none, request 2's 15
+    # (block-table rows of width 16); buffer slot j * part + i = logical block
+    # i * R + j (`round_pages`).
+    logical = rng.permutation(pool)[: 2 * part].astype(np.int32)
+    bt = np.zeros((3, 16), np.int32); bt[0, :9] = logical[:9]; bt[2, :15] = logical[9:]
+    tables = (rep(bt), rep(np.array([0, 9, 9], np.int32)), rep(np.array([9, 0, 15], np.int32)))
+    slot = np.arange(2 * part)
+    pages = rep(logical[slot % part * R + slot // part])
     ranks = put(np.tile(np.arange(dcp, dtype=np.int32), 2)[:, None])
-    def run(cores, live, row0):
+    def run(cores, live, row0, in_kernel=False):
         @jax.jit
-        @functools.partial(jax.shard_map, mesh=mesh, in_specs=(SP, SP, SP, P(), P()),
+        @functools.partial(jax.shard_map, mesh=mesh, in_specs=(SP, SP, SP, P(), P(), P()),
                            out_specs=(SP, SP), check_vma=False)
-        def f(rank, kv, sc, pages, live):
+        def f(rank, kv, sc, pages, live, tables):
             kw = dict(axis="d", dcp=dcp, replicas=R, head_width=2 * D)
             if cores == 0:
                 o, s = H.exchange_head_pages(kv[0], pages, live, rank[0], scale_cache=sc[0],
                                              scale_row0=row0, direct=False, interpret=True, **kw)
             else:
+                tk = dict(zip(("block_tables", "request_base", "request_blocks"), tables))
                 o, s = X.exchange_head_pages_sc(kv[0], sc[0], pages, live, scale_row0=row0,
-                                                num_cores=cores, interpret=True, **kw)
+                                                num_cores=cores, interpret=True,
+                                                **(tk if in_kernel else {}), **kw)
             return o[None], s[None]
-        o, s = f(ranks, kv, sc, pages, rep(np.array([live], np.int32)))
+        o, s = f(ranks, kv, sc, pages, rep(np.array([live], np.int32)), tables)
         m = np.zeros((R, part), bool)
         for j in range(R):
             m[j, : int(np.clip((live - j + R - 1) // R, 0, part))] = True
@@ -82,8 +92,9 @@ _RUN = textwrap.dedent(
         return o, s
     for live, row0 in ((21, 0), (8, 2), (24, 0), (0, 0)):
         ref = run(0, live, row0)
-        got = run(1, live, row0)
-        assert all(np.array_equal(a, b) for a, b in zip(ref, got)), (live, row0)
+        for in_kernel in (False, True):
+            got = run(1, live, row0, in_kernel)
+            assert all(np.array_equal(a, b) for a, b in zip(ref, got)), (live, row0, in_kernel)
     print("EXCHANGE_SC_OK")
     """
 )
@@ -101,7 +112,7 @@ def test_exchange_sc_gating(monkeypatch):
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H
 
     monkeypatch.delenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", raising=False)
-    assert envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SC == 0
+    assert envs.TPU_MINIMAX_M3_DCP_EXCHANGE_SC == ""
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", "1")
     assert H.exchange_sc(2, False) == 0  # off by default
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2")
@@ -110,6 +121,13 @@ def test_exchange_sc_gating(monkeypatch):
     assert H.exchange_sc(2, False) == 2  # two SparseCores
     assert H.exchange_sc(2, True) == 0  # direct: no forwarding stage
     assert H.exchange_sc(1, False) == 0  # one replica: nothing to forward
+    assert not H.exchange_sc_in_kernel_pages()
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2e")
+    assert H.exchange_sc(2, False) == 2 and H.exchange_sc_in_kernel_pages()
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "x")
+    with pytest.raises(ValueError):
+        H.exchange_sc(2, False)
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2")
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", "0")
     assert H.exchange_sc(2, False) == 0  # scales by XLA collectives
 
@@ -206,7 +224,7 @@ def test_exchange_sc_keeps_placeholders(dcp_op, monkeypatch):
         flag="TPU_MINIMAX_M3_DCP_EXCHANGE_SC",
         monkeypatch=monkeypatch,
         num_tokens=NUM_TOKENS,
-        values=(0, 2),
+        values=("", "2e"),
     )
 
 
@@ -214,7 +232,7 @@ def test_exchange_sc_dynamo_fullgraph(dcp_op, monkeypatch):
     built, shape, ft = dcp_op
     for k, v in ENVS.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2")
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2e")
     fn, make_args = _op_call(dcp_op)
     num = NUM_TOKENS[0]
     torch._dynamo.reset()
