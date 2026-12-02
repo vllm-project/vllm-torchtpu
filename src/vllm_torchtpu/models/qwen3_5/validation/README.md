@@ -118,28 +118,41 @@ from the record jobs:
   TP1 prefill legs need 2304 tokens (2048 SSM + 256 conv), where the record
   ran 2176 (2048 + 128): the record's 2176 would run as 2304 here, or as 4352
   with the float32 SSM state; that size is the same in every KV cache
-  layout. p01's DP4 x TP2 decode leg passes 1280 (1024 + 256), where the
-  record passed 640 and ran 2304 with its bf16 conv state. The TP8 decode
-  legs keep the record's 640, which is larger than their state (320). These
-  decode sizes hold with the default KV cache layout, which an entry gets
-  because it cannot set vLLM's `VLLM_KV_CACHE_LAYOUT`. Under
-  `VLLM_KV_CACHE_LAYOUT=HND`, which the record runs set, a decode leg's page
-  holds half the bytes per token, so the platform raises p01's decode leg to
-  its state's size (2560 tokens in TPU runs of this leg on a tree based on
-  `main`), and the TP8 legs' 640 still holds their state.
+  layout. The entries run with `VLLM_KV_CACHE_LAYOUT=HND`
+  ([Launching an entry](#launching-an-entry)), where a decode leg's page
+  holds 512 bytes per token. p01's DP4 x TP2 decode leg passes 1280, which
+  the platform raises to its state's size, 2560 tokens (2048 SSM + 512 conv),
+  as in TPU runs of this leg on a tree based on `main`; the record passed
+  640 there and ran 2304 with its bf16 conv state. The TP8 decode legs keep
+  the record's 640, their state's size (512 + 128).
 
 ## Launching an entry
 
 A point entry is one P/D deployment, launched as in
-`docs/user_guide/disaggregated_serving.md` (Raiden controller, prefill and
-decode engines, proxy):
+`docs/user_guide/disaggregated_serving.md` (prefill and decode engines,
+proxy). Every leg sets `TPU_RAIDEN_RESHARD_IMPL=store`, so each engine hosts
+its reshard store in-process and does not use
+`TPU_RAIDEN_CONTROLLER_ADDRESS`:
 
 1. For each leg, start `replicas` engines, one per TPU7x host. For a derived
    entry, take its base point's leg and apply the entry's `replicas` and
    `serve_args_override`.
 2. In each engine's environment, export the leg's `env` without the values
-   `not_yet_supported` lists for that leg, plus the per-pod Raiden wiring
-   (controller address, engine id) the deployment assigns.
+   `not_yet_supported` lists for that leg, and:
+   - `VLLM_KV_CACHE_LAYOUT=HND`, as the record runs set on every leg. It is
+     vLLM's variable, so the `env` (which holds only variables `envs.py`
+     declares) does not list it. Without it, Raiden's Qwen3.5 admission
+     refuses each TP8 + DCP4 decode leg at engine start, and each prefill
+     leg, which sends head shards (`TPU_RAIDEN_DST_SHARDS` > 1), fails on
+     its first transfer.
+   - `TPU_RAIDEN_ADVERTISE_HOST`: the address the other engines reach this
+     engine's reshard store at, which store mode requires at startup.
+   - `TPU_RAIDEN_ENGINE_ID`, the engine id the deployment assigns.
+
+   With `HND`, this tree binds each prefill leg's TP1 MTP draft to the local
+   attention kernel, which cannot read the `HND` pages, so the prefill engine
+   refuses to start. The prefill legs need the change that keeps a tp=1 draft
+   on the target's kernel in that case (vllm-torchtpu #3975).
 3. Run `vllm serve` with the leg's `serve_args`, `$MODEL` and
    `$SERVED_MODEL` replaced, and, if the leg's `additional_config` is not
    empty, `--additional-config '<that mapping as JSON>'`. Drop the serve
