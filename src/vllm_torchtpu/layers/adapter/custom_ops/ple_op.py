@@ -45,7 +45,7 @@ def build_raw_lookup_op(
     on, as ``_lookup_ids`` masks them).
     """
 
-    def lookup(table, ids, vocab_start, first_head=None):
+    def rows(table, ids, vocab_start, first_head=None):
         return resident_lookup_raw(
             table,
             ids,
@@ -58,11 +58,21 @@ def build_raw_lookup_op(
             first_head=first_head,
         )
 
-    def hashed(table, input_ids, starts, context, vocab_start):
+    # jax_op reads the operand types from the annotations.
+    def lookup(table: jax.Array, ids: jax.Array, vocab_start: jax.Array) -> jax.Array:
+        return rows(table, ids, vocab_start)
+
+    def hashed(
+        table: jax.Array,
+        input_ids: jax.Array,
+        starts: jax.Array,
+        context: jax.Array,
+        vocab_start: jax.Array,
+    ) -> jax.Array:
         window = head_window(head_rows, local_rows)
         if window is None:
             ids = ngram_ids_kernel(input_ids, starts, context, **dict(ngram))
-            return lookup(table, ids, vocab_start)
+            return rows(table, ids, vocab_start)
         ids, first = ngram_ids_kernel(
             input_ids,
             starts,
@@ -71,7 +81,7 @@ def build_raw_lookup_op(
             vocab_start=vocab_start,
             window=window,
         )
-        return lookup(table, ids, vocab_start, first[0])
+        return rows(table, ids, vocab_start, first[0])
 
     suffix = "" if chunk_tokens == 8 else f"_c{chunk_tokens}"
     if owned_pct:
