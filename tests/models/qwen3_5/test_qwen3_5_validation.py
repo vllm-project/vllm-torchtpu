@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+from types import SimpleNamespace
 
 import pytest
 
@@ -306,3 +307,135 @@ def test_gates_run_the_bf16_ssm_state_as_a_trade_off(path):
     for arm in overrides.values():
         for leg in base["legs"].values():
             entries.override_serve_args(leg["serve_args"], arm)
+
+
+# Launching a point entry (README.md, step 2): every leg runs with
+# VLLM_KV_CACHE_LAYOUT=HND, as the record runs did, and with the per-pod
+# TPU_RAIDEN_ADVERTISE_HOST that store mode needs.
+
+
+def _raiden_view(leg: dict) -> SimpleNamespace:
+    """What Raiden's P/D config check reads from a leg's engine config."""
+    from vllm.config import KVTransferConfig
+
+    args = leg["serve_args"]
+    transfer = json.loads(_arg(args, "--kv-transfer-config"))
+    return SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(**transfer),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=int(_flag(args, "--tensor-parallel-size", "1")),
+            pipeline_parallel_size=int(_flag(args, "--pipeline-parallel-size", "1")),
+            data_parallel_size=int(_flag(args, "--data-parallel-size", "1")),
+            prefill_context_parallel_size=int(
+                _flag(args, "--prefill-context-parallel-size", "1")
+            ),
+            decode_context_parallel_size=int(
+                _flag(args, "--decode-context-parallel-size", "1")
+            ),
+        ),
+        model_config=SimpleNamespace(architecture="Qwen3_5MoeForConditionalGeneration"),
+    )
+
+
+def _leg_env(m, entry: dict, leg_name: str, layout: str | None) -> None:
+    """The leg's environment as README step 2 sets it, in monkeypatch m."""
+    skipped = entry.get("not_yet_supported", {}).get(leg_name, {})
+    for name, value in entry["legs"][leg_name]["env"].items():
+        if name in skipped:
+            m.delenv(name, raising=False)
+        else:
+            m.setenv(name, value)
+    if layout is None:
+        m.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+    else:
+        m.setenv("VLLM_KV_CACHE_LAYOUT", layout)
+    m.setenv("TPU_RAIDEN_ADVERTISE_HOST", "10.0.0.2")
+
+
+# Each point's legs and the Qwen3.5 admission topology Raiden names for them.
+TOPOLOGIES = {
+    1: {"prefill": "pp8_prefill", "decode": "dp4tp2_decode"},
+    8: {"prefill": "pp8_prefill", "decode": "tp8dcp4_decode"},
+}
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_raiden_admits_every_point_leg_with_the_hnd_layout(path, monkeypatch):
+    """With README step 2's environment, Raiden's P/D config check (the one
+    the platform and the connector run at engine start) admits every leg of
+    every point, rendered as launched, with the Qwen3.5 admission topology
+    of its layout."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        raiden_qwen35_admission_topology,
+        validate_raiden_pd_config,
+    )
+
+    entry = _load(path)
+    base = entry.get("base_point", entry["point"])
+    for leg_name, leg in entry["legs"].items():
+        with monkeypatch.context() as m:
+            _leg_env(m, entry, leg_name, "HND")
+            cfg = _raiden_view(leg)
+            try:
+                admission = validate_raiden_pd_config(cfg)
+            except ValueError as e:
+                pytest.fail(f"{leg_name}: Raiden refuses the leg at engine start: {e}")
+            assert admission == "TPU_RAIDEN_QWEN35_ADMISSION"
+            topology = raiden_qwen35_admission_topology(
+                cfg, is_producer=cfg.kv_transfer_config.is_kv_producer
+            )
+            assert topology == TOPOLOGIES[base][leg_name]
+
+
+def test_tp8_dcp4_decode_legs_need_the_hnd_layout(monkeypatch):
+    """Without VLLM_KV_CACHE_LAYOUT=HND the same check refuses the TP8 + DCP4
+    decode legs, so README step 2 sets it."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+        validate_raiden_pd_config,
+    )
+
+    entry = _load(entries.point_path(8))
+    with monkeypatch.context() as m:
+        _leg_env(m, entry, "decode", None)
+        with pytest.raises(ValueError, match="dp\\{N\\}_decode"):
+            validate_raiden_pd_config(_raiden_view(entry["legs"]["decode"]))
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
+    """Every leg sets TPU_RAIDEN_RESHARD_IMPL=store: the engine serves its
+    reshard store at TPU_RAIDEN_ADVERTISE_HOST, whatever
+    TPU_RAIDEN_CONTROLLER_ADDRESS says, and refuses to start without it."""
+    from vllm_torchtpu.distributed.kv_transfer import tpu_connector
+
+    entry = _load(path)
+    for leg_name in entry["legs"]:
+        with monkeypatch.context() as m:
+            _leg_env(m, entry, leg_name, "HND")
+            m.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "203.0.113.9:47000")
+            assert tpu_connector._reshard_store_mode(), leg_name
+            address = tpu_connector._resolved_reshard_controller_address(0)
+            assert address.startswith("10.0.0.2:"), (leg_name, address)
+            m.delenv("TPU_RAIDEN_ADVERTISE_HOST")
+            with pytest.raises(ValueError, match="TPU_RAIDEN_ADVERTISE_HOST"):
+                tpu_connector._resolved_reshard_controller_address(0)
+
+
+def test_decode_legs_run_their_state_size_under_hnd():
+    """README "Record tree and main": under HND a decode leg's page holds 512
+    bytes per token, so p01's decode leg runs 2560 tokens (its 1280 is
+    raised) and the TP8 decode legs run their 640."""
+    for point, expected in ((1, 2560), (8, 640)):
+        args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
+        block = platform_block_size(
+            tp=int(_arg(args, "--tensor-parallel-size")),
+            attention_backend=_arg(args, "--attention-backend"),
+            block_size=int(_arg(args, "--block-size")),
+            ssm_dtype=_arg(args, "--mamba-ssm-cache-dtype"),
+            kv_cache_dtype=_arg(args, "--kv-cache-dtype"),
+            num_speculative_tokens=json.loads(_arg(args, "--speculative-config"))[
+                "num_speculative_tokens"
+            ],
+            kv_cache_layout="LBHNC",
+        )
+        assert block == expected, (point, block)

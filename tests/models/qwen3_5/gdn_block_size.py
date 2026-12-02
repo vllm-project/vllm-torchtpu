@@ -42,10 +42,12 @@ def platform_block_size(
     ssm_dtype: str,
     kv_cache_dtype: str = "fp8",
     num_speculative_tokens: int = 1,
+    kv_cache_layout: str = "LBNHC",
 ) -> int:
-    """The block size of a leg without PCP or DCP; ``ssm_dtype`` is the SSM
-    cache dtype after vLLM's Qwen3.5 config step ("float32", the checkpoint's,
-    unless --mamba-ssm-cache-dtype sets another)."""
+    """The block size of a leg without PCP; ``ssm_dtype`` is the SSM cache
+    dtype after vLLM's Qwen3.5 config step ("float32", the checkpoint's, unless
+    --mamba-ssm-cache-dtype sets another). ``kv_cache_layout`` is the resolved
+    KV cache layout: "LBNHC" by default, "LBHNC" under VLLM_KV_CACHE_LAYOUT=HND."""
     import torch
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
     from vllm.model_executor.models import ModelRegistry
@@ -74,7 +76,7 @@ def platform_block_size(
     cache.mamba_cache_dtype = "auto"
     cache.mamba_ssm_cache_dtype = ssm_dtype
     cache.mamba_cache_mode = "align"
-    cache.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBNHC
+    cache.get_resolved_kv_cache_layout.return_value = KVCacheLayout[kv_cache_layout]
     parallel = cfg.parallel_config = MagicMock()
     parallel.tensor_parallel_size = tp
     parallel.prefill_context_parallel_size = 1
