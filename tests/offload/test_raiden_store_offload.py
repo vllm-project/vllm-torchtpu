@@ -5425,6 +5425,35 @@ class TestResolveDivergentLocalHit(unittest.TestCase):
         self.assertEqual(status.num_locally_computed_tokens, 6)
         self.assertIsNone(status.partial_tail_boundary)
 
+    def test_resolve_through_the_connector_facade(self):
+        """The pipeline chunk scheduler and the multi-connector hold the
+        TPURaidenOffloadingConnector facade: it is a DivergentHitResolver,
+        hands the request and the three counts to its scheduler side in
+        order, returns that side's answer, and answers None on a worker (no
+        scheduler side)."""
+        from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+            DivergentHitResolver,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+        )
+
+        connector = object.__new__(TPURaidenOffloadingConnector)
+        self.assertIsInstance(connector, DivergentHitResolver)
+        resolve = MagicMock(return_value=256)
+        connector.connector_scheduler = SimpleNamespace(
+            resolve_divergent_local_hit_tokens=resolve
+        )
+        request = object()
+        self.assertEqual(
+            connector.resolve_divergent_local_hit_tokens(request, 512, 128, 64), 256
+        )
+        resolve.assert_called_once_with(request, 512, 128, 64)
+        connector.connector_scheduler = None
+        self.assertIsNone(
+            connector.resolve_divergent_local_hit_tokens(request, 512, 128, 64)
+        )
+
     def test_a_request_with_a_transfer_in_flight_keeps_its_aligned_hit(self):
         sched, seen = self._sched({8: 4}, transfer_jobs=[3])
         self.assertEqual(self._resolve(sched, 10, 4), 8)
@@ -5601,6 +5630,16 @@ class TestPartialTailLookup(unittest.TestCase):
         self.assertEqual(sched._lookup(status), 4)
         self.assertEqual(status.partial_tail_boundary, 4)
         self.assertIn((0, 4), probed)
+
+    def test_the_local_hit_floor_counts_from_the_locally_computed_tokens(self):
+        """The block the floor applies in starts at the locally computed
+        tokens: from 8 computed tokens with a local hit of 12, boundary 12
+        (and 10) lie in that block at or below the hit and are not probed,
+        and 14 is."""
+        sched, status, probed = self._sched({}, local_hit=12)
+        status.num_locally_computed_tokens = 8
+        self.assertEqual(sched._lookup(status), 0)
+        self.assertEqual(probed, [(0, 14)])
 
     def test_the_local_hit_floor_applies_only_in_the_local_hits_block(self):
         hit = (LookupResult.HIT, LookupResult.HIT)
