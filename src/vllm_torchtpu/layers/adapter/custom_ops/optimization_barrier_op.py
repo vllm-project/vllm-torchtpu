@@ -40,3 +40,24 @@ def optimization_barrier_op() -> Any:
 def optimization_barrier(x: torch.Tensor) -> torch.Tensor:
     """Block XLA fusion passes from fusing across ``x``."""
     return optimization_barrier_op()(x)
+
+
+@run_once
+def optimization_barrier_pair_op() -> Any:
+    """Build ``pallas::optimization_barrier_pair`` for 2-tensor scheduling fences."""
+
+    def _optimization_barrier_pair(
+        a: jax.Array, b: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return jax.lax.optimization_barrier((a, b))
+
+    op = pallas.jax_op("pallas::optimization_barrier_pair", _optimization_barrier_pair)
+    op.register_fake(lambda a, b: (torch.empty_like(a), torch.empty_like(b)))
+    return op
+
+
+def optimization_barrier_pair(
+    a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Block XLA from combining or reordering ops across the ``(a, b)`` pair."""
+    return optimization_barrier_pair_op()(a, b)

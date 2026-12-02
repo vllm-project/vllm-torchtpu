@@ -53,6 +53,8 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
     TPU_FUSED_FP8_MLP: str = "off"
     TPU_FUSED_FP8_MLP_MIN_ROWS: int = 128
+    TPU_PREFILL_SPLIT_M_AR_OVERLAP: bool = False
+    TPU_PREFILL_SPLIT_M_MIN_ROWS: int = 14336
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -642,6 +644,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # during parity/quality validation).
     "TPU_FUSED_FP8_MLP_MIN_ROWS": env_nonnegative_int(
         "TPU_FUSED_FP8_MLP_MIN_ROWS", 128
+    ),
+    # Opt in to 2-wave split-M async SparseCore AllReduce overlap on large
+    # prefill chunks (requires TPU_FUSED_FP8_MLP=full and SparseCore AR offload
+    # threshold <= (M/2)*hidden*2 bytes, e.g. 64 MiB for M >= 14336).
+    "TPU_PREFILL_SPLIT_M_AR_OVERLAP": env_bool(
+        "TPU_PREFILL_SPLIT_M_AR_OVERLAP", default=False
+    ),
+    # Minimum 2-D batch size M (must be divisible by 1024) for split-M AR overlap.
+    "TPU_PREFILL_SPLIT_M_MIN_ROWS": env_nonnegative_int(
+        "TPU_PREFILL_SPLIT_M_MIN_ROWS", 14336
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
