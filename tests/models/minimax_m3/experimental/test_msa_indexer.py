@@ -28,6 +28,7 @@ from tests.models.minimax_m3.experimental.packing import (
     pack,
     rounded,
 )
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4, msa_indexer
 from vllm_torchtpu.models.minimax_m3.experimental.kernels.msa_indexer import (
     block_scores,
 )
@@ -96,6 +97,116 @@ def test_matches_reference(
                 np.testing.assert_allclose(scores[t, b], expected, rtol=1e-5, atol=1e-4)
 
 
+def _served_case(q_lens, ctx_lens, cache_kind, seed, *, pages_per_seq: int = 384):
+    """Batch metadata, cache and dequantized keys at the served page group:
+    384 pages per request by default, so the v3 ring runs several 128-page groups."""
+    rng = np.random.default_rng(seed)
+    num_pages = max(1200, len(q_lens) * pages_per_seq + 16)
+    num_seqs, max_seqs = len(q_lens), 4
+    num_real = sum(q_lens)
+    seq_lens = np.zeros(max_seqs, np.int32)
+    seq_lens[:num_seqs] = np.array(ctx_lens) + np.array(q_lens)
+    cu_q = np.full(max_seqs + 1, num_real, np.int32)
+    cu_q[: num_seqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
+    tables = np.zeros((max_seqs, pages_per_seq), np.int32)
+    tables[:num_seqs] = rng.permutation(np.arange(1, num_pages))[
+        : num_seqs * pages_per_seq
+    ].reshape(num_seqs, pages_per_seq)
+    raw = rng.standard_normal((num_pages, PAGE, HEAD_DIM))
+    if cache_kind == "fp4":
+        nib, scale = msa_fp4.quantize(jnp.asarray(raw, jnp.float32))
+        cache = msa_fp4.pack_rows(nib, scale)
+        keys = np.asarray(msa_fp4.dequantize(nib, scale))
+    else:
+        keys = rounded(raw, cache_kind)
+        cache = pack(keys, cache_kind)
+    index_q = jnp.asarray(rng.standard_normal((num_real + 5, 1, HEAD_DIM))).astype(
+        jnp.bfloat16
+    )
+    return index_q, cache, keys, seq_lens, tables, cu_q, num_seqs
+
+
+def _assert_served_matches(
+    index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+) -> None:
+    queries = np.asarray(index_q.astype(jnp.float32))[:, 0]
+    scores_np = np.asarray(scores)[:, 0]
+    tol = (
+        {"rtol": 2e-2, "atol": 5e-2}
+        if cache_kind == "fp4"
+        else {"rtol": 1e-4, "atol": 1e-3}
+    )
+    for r in range(num_seqs):
+        num_pages_r = -(-seq_lens[r] // PAGE)
+        q_r = queries[cu_q[r] : cu_q[r + 1]]
+        keys_r = keys[tables[r, :num_pages_r]]
+        expected = np.einsum("psd,td->tps", keys_r, q_r).max(-1)
+        got = scores_np[cu_q[r] : cu_q[r + 1], :num_pages_r]
+        np.testing.assert_allclose(got, expected, **tol)
+
+
+_SERVED_CASES = [
+    # Last groups of 44, 80 and 1 live pages: partial and full chunks.
+    ([8, 8, 3], [300 * PAGE - 8, 207 * PAGE + 5, 7]),
+    # A 100-row request over multiple small tiles, and a large request.
+    ([100, 8, 200], [290 * PAGE, 128 * PAGE + 3, 40 * PAGE]),
+    # A large request in a decode-sized step: the conditional's large path.
+    ([8, 150, 8], [200 * PAGE, 60 * PAGE, 3]),
+]
+
+
+@pytest.mark.parametrize(
+    "cache_kind,q_lens,ctx_lens",
+    [
+        ("fp4", *_SERVED_CASES[0]),
+        (jnp.float8_e4m3fn, *_SERVED_CASES[1]),
+        (jnp.bfloat16, *_SERVED_CASES[2]),
+    ],
+)
+def test_served_page_groups_match_reference(cache_kind, q_lens, ctx_lens):
+    """The default kernels at the served page group (128 pages per step),
+    paired across cache kinds and batch shapes to stay well under CPU CI limits
+    while `test_served_page_groups_match_reference_tpu` covers the full matrix."""
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, cache_kind, len(q_lens) + q_lens[0]
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        interpret=True,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("cache_kind", [*CACHE_DTYPES, "fp4"])
+@pytest.mark.parametrize("q_lens,ctx_lens", _SERVED_CASES)
+def test_served_page_groups_match_reference_tpu(cache_kind, q_lens, ctx_lens):
+    """Real TPU v7x execution of 3-group DMA ring at served 128-page groups."""
+    _require_tpu_v7()
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, cache_kind, len(q_lens) + q_lens[0]
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        interpret=False,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, cache_kind
+    )
+
+
 @pytest.mark.parametrize("kernel", ["v1", "v2", "v3"])
 @pytest.mark.parametrize("dtype", CACHE_DTYPES)
 def test_lowers_for_tpu(dtype, kernel):
@@ -133,8 +244,6 @@ def test_fp4_matches_dequantized_reference(
     """4-bit index cache: scores equal rotated queries against the dequantized
     rotated keys. "folded": the scales sit in each page's last word row (the
     served layout); "scale_page": a separate scale page row (NaN elsewhere)."""
-    from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_fp4
-
     rng = np.random.default_rng(7 + len(q_lens))
     num_seqs = len(q_lens)
     num_real = sum(q_lens)
@@ -265,11 +374,6 @@ def _run_fp8_mxu_keys_parity(
     pages_per_step: int = 4,
     small_pages_per_step: int = 4,
 ) -> None:
-    from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
-        msa_fp4,
-        msa_indexer,
-    )
-
     rng = np.random.default_rng(11)
     q_lens, ctx_lens = [4, 4, 2], [600, 250, 900]
     num_seqs, num_real = len(q_lens), sum(q_lens)
