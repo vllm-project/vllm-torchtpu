@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     TPU_HOST_SAMPLING_PARAMS_REUSE: bool = False
     TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: int = 0
     TPU_HOST_KEEP_INPUT_MUTATIONS: int = 0
+    VLLM_TPU_CPU_PIN: str = "off"
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
@@ -1851,6 +1852,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # both modes (caches_equal 0/120). Kept only for a future torch_tpu.
     "TPU_HOST_KEEP_INPUT_MUTATIONS": env_nonnegative_int(
         "TPU_HOST_KEEP_INPUT_MUTATIONS", 0
+    ),
+    # Pin each worker's host threads near its chip after warmup: "numa" (the
+    # CPUs of the chip's NUMA node) or "core" (the step thread alone on one
+    # physical core of that node). See worker/cpu_pinning.py.
+    "VLLM_TPU_CPU_PIN": env_with_choices(
+        "VLLM_TPU_CPU_PIN", "off", ["off", "numa", "core"]
     ),
     # Run the DSpark greedy Markov chain over the vocab-parallel draft logits
     # as one Pallas call (kernels/collectives/markov_argmax.py) instead of K
