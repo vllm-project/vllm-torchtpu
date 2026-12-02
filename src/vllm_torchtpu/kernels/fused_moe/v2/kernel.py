@@ -2431,7 +2431,7 @@ COMBINE_PARITIES = 4
 # more lead keeps descriptors in flight across it. Must divide the rotation:
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
 COMBINE_LEAD = 2
-# MOE_ADAPTIVE_COMBINE_LANDED=1 (default off): land the whole arrival buffer in
+# landed=True (build arg, default off): land the whole arrival buffer in
 # VMEM with a few contiguous DMAs and reduce from there (see landed_call),
 # where it fits in this share of VMEM.
 COMBINE_LAND_CHUNKS = 8
@@ -2496,7 +2496,9 @@ def combine_step_tokens(t_local):
     return 0
 
 
-def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype):
+def _build_combine_kernel(
+    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, landed=False
+):
     """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
@@ -2511,6 +2513,9 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     therefore runs in the ROW's layout and only its bf16 result is relaid out,
     so the sublane shuffle sees one bf16 token per group instead of topk
     packed-f8 rows, and the live accumulator is one token wide.
+
+    ``landed=True`` reduces from a VMEM copy of the whole arrival buffer where
+    it fits (`landed_call`); same output.
     """
     tb = combine_step_tokens(t_local)
     if not tb:
@@ -2639,7 +2644,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
     landed_calls = {}
 
     def landed_call(recv_rows):
-        """The landed variant (MOE_ADAPTIVE_COMBINE_LANDED=1), or None if it
+        """The landed variant (``landed=True``), or None if it
         does not fit.
 
         The whole arrival buffer lands in VMEM in COMBINE_LAND_CHUNKS contiguous
@@ -2766,7 +2771,7 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 f"{pos.shape} and coef {coef.shape}"
             )
         use = call
-        if envs.MOE_ADAPTIVE_COMBINE_LANDED:
+        if landed:
             use = landed_call(arrivals.shape[0]) or call
         return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 
