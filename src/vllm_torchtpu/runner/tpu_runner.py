@@ -5352,8 +5352,8 @@ class TPUModelRunner(GPUModelRunner):
                         # enqueue the gather once the forward is launched.
                         pending_extract = extract_args
                     else:
-                        spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                            *extract_args
+                        spec_decode_metadata.draft_token_ids = (
+                            compiled_extract_draft_token_ids(*extract_args)
                         )
             elif (
                 spec_decode_metadata is not None
@@ -10290,7 +10290,9 @@ class TPUModelRunner(GPUModelRunner):
                     self.take_draft_token_ids()
                     nct = [x + 1 for x in nct]
                     prev_ids = [e.req_id for e in extras]
-        except Exception:
+        except Exception as exc:
+            if model_hooks(self).warmup_failure_is_fatal(self, exc):
+                raise
             logger.exception("spec-decode warmup R=%d failed; continuing", R)
         finally:
             self._warmup_spec_decode_cleanup(rids + mix_ids)
@@ -10392,7 +10394,7 @@ class TPUModelRunner(GPUModelRunner):
                 if d and d.draft_token_ids:
                     cur = d.draft_token_ids[0]
         except Exception as exc:
-            if self._spec_warmup_failure_is_fatal(exc):
+            if model_hooks(self).warmup_failure_is_fatal(self, exc):
                 raise
             if quiet:
                 # First attempt: a SymInt from the draft forward's cold compile
@@ -10418,12 +10420,6 @@ class TPUModelRunner(GPUModelRunner):
         finally:
             self._warmup_spec_decode_cleanup(rid)
         return True
-
-    def _spec_warmup_failure_is_fatal(self, exc: Exception) -> bool:
-        """Hook: whether a synthetic spec-decode request's failure stops the
-        warmup instead of being logged and skipped. None by default; a model
-        runner subclass raises the failures it must not serve past."""
-        return False
 
     def _warmup_spec_decode_cleanup(self, rids) -> bool:
         """Tear down the synthetic warmup request(s) so serving starts clean."""
