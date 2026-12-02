@@ -11,8 +11,4 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen4Exp attention sublayer package."""
-
-from vllm_torchtpu.models.qwen4_exp.attention.attention import Qwen4ExpAttention
-
-__all__ = ["Qwen4ExpAttention"]
+"""PyTorch-to-JAX/Pallas custom-op adapters for Qwen4Exp."""
