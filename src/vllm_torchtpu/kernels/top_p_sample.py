@@ -24,6 +24,11 @@ threshold kept in a vreg: 18.5 us for one row, 43 us for 8 (kernel bench
 j-87640300).
 
 Same steps as the XLA path; the per-row sums run in another order.
+
+`top_p_rows_shards` (TPU_SAMPLER_SHARD_LAYOUT) reads a vocab-parallel head's
+all-gathered logits as they arrive, ``[tp, rows, padded shard]``, with the
+rows on sublanes: each pass sweeps the shards' ``[rows, shard]`` blocks, so
+up to 8 rows cost one row's passes and no ``[rows, vocab]`` relayout runs.
 """
 
 import functools
@@ -41,6 +46,11 @@ _EPS = float(jnp.finfo(jnp.float32).eps)
 _BIG = 2**31 - 1
 # Probabilities are below 2.0: bits 31 and 30 of the threshold are 0.
 _THRESHOLD_BITS = 30
+# A padding request's top_p under TPU_SAMPLER_TOP_P_SKIP_PAD (real top_p is
+# at most 1.0; any top_p >= 1 means no top-p, so the value is also harmless
+# to every other sampler path).
+PAD_TOP_P = 2.0
+_PAD_TEST = 1.5
 
 
 # Counter-based uniforms (`uniform_from_key`): a row's stream key mixed with
@@ -73,6 +83,39 @@ def _full(x: jax.Array, op) -> jax.Array:
     return op(op(x, axis=first, keepdims=True), axis=1 - first, keepdims=True)
 
 
+def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed):
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab."""
+    temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
+    x = logits_ref[r].astype(jnp.float32)
+    if valid is not None:
+        x = jnp.where(valid, x, -jnp.inf)
+    x_max = _full(x, jnp.max)
+    argmax = _full(jnp.where(x == x_max, ids, _BIG), jnp.min)
+    denom = temperature + TEMPERATURE_EPS
+    e = jnp.exp(x / denom - x_max / denom)
+    p = e / _full(e, jnp.sum)
+    # The largest float32 threshold whose mass at or above stays >= top_p.
+    bits = jnp.zeros((1, 1), jnp.int32)
+    for bit in reversed(range(_THRESHOLD_BITS)):
+        mid = bits | (1 << bit)
+        t = lax.bitcast_convert_type(mid, jnp.float32)
+        mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
+        bits = jnp.where(mass < top_p, bits, mid)
+    threshold = jnp.where(
+        top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
+    )
+    kept = jnp.where(p >= threshold, e, 0.0)
+    q = jnp.where(ids == draft, 0.0, kept / _full(kept, jnp.sum))
+    u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
+    u = jnp.clip(u, _TINY, 1.0 - _EPS)
+    score = q / (-jnp.log(u) + _TINY)
+    if valid is not None:
+        score = jnp.where(valid, score, 0.0)  # whatever the padding's u
+    token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
+    sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
+    return jnp.where(sampled, token, argmax)
+
+
 def _kernel(
     params_ref,
     draft_ref,
@@ -85,9 +128,14 @@ def _kernel(
     width,
     vocab,
     keyed,
+    skip_pad=False,
 ):
     """``u_ref``: the uniforms ``[rows, G, W]`` in VMEM, or with ``keyed``
-    each row's stream key in SMEM (`uniform_from_key` of the vocab ids)."""
+    each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
+
+    With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
+    `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
+    ops of the default path and store their token to their own sublane."""
     sub = lax.broadcasted_iota(jnp.int32, shape, 0)
     col = lax.broadcasted_iota(jnp.int32, shape, 1)
     ids = sub * width + col
@@ -97,38 +145,29 @@ def _kernel(
     valid = None
     if width != shape[1] or vocab != shape[0] * width:
         valid = (col < width) & (ids < vocab)
+    token = functools.partial(
+        _slab_token,
+        params_ref=params_ref,
+        draft_ref=draft_ref,
+        logits_ref=logits_ref,
+        u_ref=u_ref,
+        ids=ids,
+        valid=valid,
+        keyed=keyed,
+    )
+    if skip_pad:
+        out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
+        for r in range(rows):
+
+            @pl.when(params_ref[1, r] < _PAD_TEST)
+            def _(r=r):
+                out_ref[pl.ds(r, 1), :] = jnp.broadcast_to(token(r), (1, 128))
+
+        return
     sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
     out = jnp.zeros((ROWS, 128), jnp.int32)
     for r in range(rows):
-        temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
-        x = logits_ref[r].astype(jnp.float32)
-        if valid is not None:
-            x = jnp.where(valid, x, -jnp.inf)
-        x_max = _full(x, jnp.max)
-        argmax = _full(jnp.where(x == x_max, ids, _BIG), jnp.min)
-        denom = temperature + TEMPERATURE_EPS
-        e = jnp.exp(x / denom - x_max / denom)
-        p = e / _full(e, jnp.sum)
-        # The largest float32 threshold whose mass at or above stays >= top_p.
-        bits = jnp.zeros((1, 1), jnp.int32)
-        for bit in reversed(range(_THRESHOLD_BITS)):
-            mid = bits | (1 << bit)
-            t = lax.bitcast_convert_type(mid, jnp.float32)
-            mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
-            bits = jnp.where(mass < top_p, bits, mid)
-        threshold = jnp.where(
-            top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
-        )
-        kept = jnp.where(p >= threshold, e, 0.0)
-        q = jnp.where(ids == draft, 0.0, kept / _full(kept, jnp.sum))
-        u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
-        u = jnp.clip(u, _TINY, 1.0 - _EPS)
-        score = q / (-jnp.log(u) + _TINY)
-        if valid is not None:
-            score = jnp.where(valid, score, 0.0)  # whatever the padding's u
-        token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
-        sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
-        result = jnp.where(sampled, token, argmax)
+        result = token(r)
         out = jnp.where(sublane == r, jnp.broadcast_to(result, (ROWS, 128)), out)
     out_ref[...] = out
 
@@ -145,6 +184,7 @@ def top_p_rows(
     interpret: bool = False,
     row_width: int | None = None,
     vocab: int | None = None,
+    skip_pad: bool = False,
 ) -> jax.Array:
     """Token per row of ``logits`` ``[rows, G, W]`` (rows <= 8, W a multiple
     of 128), sampling with uniforms ``recover_u`` f32 ``[rows, G, W]``, or
@@ -154,7 +194,8 @@ def top_p_rows(
     a dense ``[vocab / 128, 128]`` slab, or a vocab-parallel shard's width
     for the shards side by side, columns past it padding; ids at or past
     ``vocab`` (default ``G * row_width``) are padding too. ``params`` f32
-    ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p);
+    ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
+    `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
     Returns int32 ``[8, 128]``, row r's token in sublane r."""
     rows, groups, lanes = logits.shape
@@ -172,10 +213,204 @@ def top_p_rows(
             width=width,
             vocab=groups * width if vocab is None else vocab,
             keyed=keyed,
+            skip_pad=skip_pad,
         ),
         in_specs=[smem, smem, vmem, smem if keyed else vmem],
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((ROWS, 128), jnp.int32),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
+        interpret=interpret,
+    )(params, draft, logits, recover_u)
+
+
+# ---------------------------------------------------------------------------
+# Shard layout (TPU_SAMPLER_SHARD_LAYOUT)
+# ---------------------------------------------------------------------------
+
+
+def _row_vector(ref, index, lo, n, dtype):
+    """``[n, 1]`` of ``ref[index, lo + i]`` (or ``ref[lo + i]``) from SMEM."""
+    sub = lax.broadcasted_iota(jnp.int32, (n, 1), 0)
+    out = jnp.zeros((n, 1), dtype)
+    for i in range(n):
+        value = ref[lo + i] if index is None else ref[index, lo + i]
+        out = jnp.where(sub == i, value.astype(dtype), out)
+    return out
+
+
+def _first_max(best, best_id, value, value_id):
+    """Fold a later block's (max, first id) into the running one: a block's
+    ids all exceed the earlier blocks', so a tie keeps the running id."""
+    take = value > best
+    return jnp.where(take, value, best), jnp.where(take, value_id, best_id)
+
+
+def _shard_kernel(
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    out_ref,
+    p_ref,
+    *,
+    rows,
+    tp,
+    lanes,
+    width,
+    vocab,
+    keyed,
+):
+    """`_kernel` on ``logits_ref [tp, rows, lanes]``: up to 8 rows at a time
+    on sublanes, each pass a sweep over the ``tp`` shard blocks with the
+    per-row values (max, sums, threshold) in ``[n, 1]`` vectors. ``p_ref``:
+    VMEM scratch ``[tp, 8, lanes]`` f32 holding the group's probabilities.
+    ``u_ref``: stream keys ``[rows]`` in SMEM (``keyed``) or uniforms
+    ``[tp, rows, lanes]`` in VMEM."""
+    for lo in range(0, rows, ROWS):
+        n = min(ROWS, rows - lo)
+        shape = (n, lanes)
+        col = lax.broadcasted_iota(jnp.int32, shape, 1)
+        temperature = _row_vector(params_ref, 0, lo, n, jnp.float32)
+        top_p = _row_vector(params_ref, 1, lo, n, jnp.float32)
+        draft = _row_vector(draft_ref, None, lo, n, jnp.int32)
+        key = _row_vector(u_ref, None, lo, n, jnp.int32) if keyed else None
+        denom = temperature + TEMPERATURE_EPS
+
+        def ids_of(g, col=col):
+            return g * width + col
+
+        def valid_of(g, col=col):
+            return (col < width) & (ids_of(g) < vocab)
+
+        def logits_of(g, lo=lo, n=n):
+            x = logits_ref[g, pl.ds(lo, n), :].astype(jnp.float32)
+            return jnp.where(valid_of(g), x, -jnp.inf)
+
+        def row_max(x):
+            return jnp.max(x, axis=1, keepdims=True)
+
+        def row_min(x):
+            return jnp.min(x, axis=1, keepdims=True)
+
+        def row_sum(x):
+            return jnp.sum(x, axis=1, keepdims=True)
+
+        neg = jnp.full((n, 1), -jnp.inf, jnp.float32)
+        big = jnp.full((n, 1), _BIG, jnp.int32)
+        zero = jnp.zeros((n, 1), jnp.float32)
+
+        def max_pass(g, carry):
+            best, best_id = carry
+            x = logits_of(g)
+            m = row_max(x)
+            first = row_min(jnp.where(x == m, ids_of(g), _BIG))
+            return _first_max(best, best_id, m, first)
+
+        x_max, argmax = lax.fori_loop(0, tp, max_pass, (neg, big))
+
+        def exp_pass(g, total, n=n):
+            e = jnp.exp(logits_of(g) / denom - x_max / denom)
+            p_ref[g, pl.ds(0, n), :] = e
+            return total + row_sum(e)
+
+        e_sum = lax.fori_loop(0, tp, exp_pass, zero)
+
+        def norm_pass(g, carry, n=n):
+            p_ref[g, pl.ds(0, n), :] = p_ref[g, pl.ds(0, n), :] / e_sum
+            return carry
+
+        lax.fori_loop(0, tp, norm_pass, 0)
+
+        def probs(g, n=n):
+            return p_ref[g, pl.ds(0, n), :]
+
+        bits = jnp.zeros((n, 1), jnp.int32)
+        for bit in reversed(range(_THRESHOLD_BITS)):
+            mid = bits | (1 << bit)
+            t = lax.bitcast_convert_type(mid, jnp.float32)
+
+            def mass_pass(g, total, t=t):
+                p = probs(g)
+                return total + row_sum(jnp.where(p >= t, p, 0.0))
+
+            mass = lax.fori_loop(0, tp, mass_pass, zero)
+            bits = jnp.where(mass < top_p, bits, mid)
+        threshold = jnp.where(
+            top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
+        )
+
+        def kept_pass(g, total):
+            p = probs(g)
+            return total + row_sum(jnp.where(p >= threshold, p, 0.0))
+
+        kept_sum = lax.fori_loop(0, tp, kept_pass, zero)
+
+        def score_pass(g, carry, lo=lo, n=n):
+            best, best_id, q_max = carry
+            p = probs(g)
+            ids = ids_of(g)
+            kept = jnp.where(p >= threshold, p, 0.0)
+            q = jnp.where(ids == draft, 0.0, kept / kept_sum)
+            if keyed:
+                u = uniform_from_key(ids, key)
+            else:
+                u = u_ref[g, pl.ds(lo, n), :]
+            u = jnp.clip(u, _TINY, 1.0 - _EPS)
+            score = jnp.where(valid_of(g), q / (-jnp.log(u) + _TINY), 0.0)
+            s = row_max(score)
+            first = row_min(jnp.where(score == s, ids, _BIG))
+            best, best_id = _first_max(best, best_id, s, first)
+            return best, best_id, jnp.maximum(q_max, row_max(q))
+
+        _, token, q_max = lax.fori_loop(
+            0, tp, score_pass, (neg, big, jnp.zeros((n, 1), jnp.float32))
+        )
+        sampled = (temperature != 0.0) & (q_max > 0.0)
+        result = jnp.where(sampled, token, argmax)
+        out_ref[pl.ds(lo, n), :] = jnp.broadcast_to(result, (n, 128))
+
+
+def supports_shards(logits_shape: tuple[int, ...]) -> bool:
+    _, rows, lanes = logits_shape
+    return rows > 0 and lanes % 128 == 0
+
+
+def top_p_rows_shards(
+    logits: jax.Array,
+    recover_u: jax.Array,
+    params: jax.Array,
+    draft: jax.Array,
+    row_width: int,
+    vocab: int,
+    interpret: bool = False,
+) -> jax.Array:
+    """`top_p_rows` on a vocab-parallel head's gathered logits ``[tp, rows,
+    lanes]`` (shard g, row r: vocab ids ``g * row_width + w`` for ``w <
+    row_width``, columns past it and ids at or past ``vocab`` padding; lanes
+    a multiple of 128), any row count. ``recover_u``: int32 ``[rows]`` stream
+    keys, or f32 uniforms laid out like ``logits``. Returns int32
+    ``[round_up(rows, 8), 128]``, row r's token in sublane r."""
+    tp, rows, lanes = logits.shape
+    if not supports_shards(logits.shape):
+        raise ValueError(f"top_p_rows_shards does not take logits {logits.shape}")
+    keyed = recover_u.ndim == 1
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    out_rows = -(-rows // ROWS) * ROWS
+    return pl.pallas_call(
+        functools.partial(
+            _shard_kernel,
+            rows=rows,
+            tp=tp,
+            lanes=lanes,
+            width=row_width,
+            vocab=vocab,
+            keyed=keyed,
+        ),
+        in_specs=[smem, smem, vmem, smem if keyed else vmem],
+        out_specs=vmem,
+        out_shape=jax.ShapeDtypeStruct((out_rows, 128), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((tp, min(rows, ROWS), lanes), jnp.float32)],
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
         interpret=interpret,
     )(params, draft, logits, recover_u)

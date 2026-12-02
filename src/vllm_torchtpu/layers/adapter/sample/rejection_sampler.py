@@ -494,6 +494,12 @@ def _target_probs(
     return torch.softmax(masked_logits, dim=-1)
 
 
+def _is_keys(recover_u: torch.Tensor) -> bool:
+    """Whether ``recover_u`` holds per-row stream keys (int32 ``[rows]``)
+    rather than uniforms (TPU_SAMPLER_KEYED_RNG)."""
+    return recover_u.dim() == 1 and not recover_u.is_floating_point()
+
+
 def _recover_tokens(
     target_logits: torch.Tensor,
     draft_token_ids: torch.Tensor,
@@ -512,7 +518,9 @@ def _recover_tokens(
 
     Every output row depends only on the same row of the inputs, so callers
     may pass any subset of rows. `target_probs` and `target_logits_argmax`
-    are recomputed from `target_logits` when not given.
+    are recomputed from `target_logits` when not given. ``recover_u`` is f32
+    ``[rows, vocab]`` uniforms, or int32 ``[rows]`` stream keys
+    (`keyed_uniform`, TPU_SAMPLER_KEYED_RNG).
     """
     if (
         draft_probs is None
@@ -529,7 +537,11 @@ def _recover_tokens(
             temperatures,
             top_p if apply_topk_topp else None,
             recover_u,
+            top_p_marks=top_p,
         )
+    if _is_keys(recover_u):
+        # TPU_SAMPLER_KEYED_RNG: the kernel's uniforms, made in-graph.
+        recover_u = keyed_uniform(recover_u, target_logits.shape[-1])
     if target_logits_argmax is None:
         target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
     if target_probs is None:
@@ -588,8 +600,7 @@ def _recover_tokens(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _random_rejection_sample_with_segment(
+def _random_rejection_sample_with_segment_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
     num_draft_tokens: torch.Tensor,
@@ -814,6 +825,11 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+_random_rejection_sample_with_segment = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_random_rejection_sample_with_segment_impl)
 
 
 # ---------------------------------------------------------------------------
@@ -1175,3 +1191,426 @@ synthetic_verify_rows_rng = torch.compile(
 synthetic_sample_and_assemble_rng = torch.compile(
     backend="tpu", fullgraph=True, dynamic=False
 )(_synthetic_sample_and_assemble_rng_impl)
+
+
+# ---------------------------------------------------------------------------
+# Keyed uniforms (TPU_SAMPLER_KEYED_RNG)
+#
+# Every sampler draw of a step from the device counter, made where it is
+# consumed: row r of draw `stream` gets the int32 key `stream_keys(counter,
+# ., stream)[r]`, and element (r, v) the uniform `keyed_uniform` of
+# (key, v) -- the top-p kernel's `uniform_from_key`, which makes the same
+# uniforms from the key in VMEM. No [rows, vocab] draw is written to HBM,
+# and a row's uniforms depend only on (counter, stream, global row), so a TP
+# row split draws exactly its rows' share of the gathered draw. Every TP
+# rank holds the same counter, so the ranks draw alike.
+# ---------------------------------------------------------------------------
+
+STREAM_ACCEPT = 0
+STREAM_RECOVER = 1
+STREAM_BONUS = 2
+_STREAM_SALT = 0x632BE5AB
+_ROW_MULT = 0x27D4EB2F
+
+
+def _hash32(x: torch.Tensor) -> torch.Tensor:
+    """`top_p_sample.hash32` (lowbias32) on int32 words in torch."""
+    from vllm_torchtpu.kernels.top_p_sample import HASH_MULTS
+
+    x = x ^ ((x >> 16) & 0xFFFF)
+    x = x * HASH_MULTS[0]
+    x = x ^ ((x >> 15) & 0x1FFFF)
+    x = x * HASH_MULTS[1]
+    return x ^ ((x >> 16) & 0xFFFF)
+
+
+def stream_keys(
+    counter: torch.Tensor,
+    num_rows: int,
+    stream: int,
+    row0: torch.Tensor | int = 0,
+) -> torch.Tensor:
+    """int32 ``[num_rows]`` keys of global rows ``row0 ..`` of one draw."""
+    base = _fmix32(counter * _GOLDEN + stream * _STREAM_SALT)
+    rows = torch.arange(num_rows, dtype=torch.int32, device=counter.device) + row0
+    return _fmix32(base ^ (rows * _ROW_MULT))
+
+
+def keyed_uniform(keys: torch.Tensor, vocab: int) -> torch.Tensor:
+    """f32 ``[rows, vocab]`` uniforms in [0, 1) on 24-bit steps:
+    `top_p_sample.uniform_from_key` of every vocab id for each row's key."""
+    from vllm_torchtpu.kernels.top_p_sample import ID_MULT
+
+    ids = torch.arange(vocab, dtype=torch.int32, device=keys.device)
+    bits = _hash32(ids.unsqueeze(0) * ID_MULT + keys.unsqueeze(1))
+    return ((bits >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
+
+
+def keyed_row_uniform(keys: torch.Tensor) -> torch.Tensor:
+    """f32 ``[rows]``: one uniform per row (vocab id 0 of `keyed_uniform`)."""
+    return keyed_uniform(keys, 1).view(-1)
+
+
+def counter_uniform_shards(
+    counter: torch.Tensor, tp: int, rows: int, lanes: int, row_width: int, vocab: int
+) -> torch.Tensor:
+    """`counter_uniform((rows, vocab), counter)` laid out like gathered vocab
+    shards ``[tp, rows, lanes]`` (id ``g * row_width + w``; columns past
+    ``row_width`` and ids past ``vocab`` get uniforms nobody reads): the same
+    uniform at every real (row, id), for TPU_SAMPLER_SHARD_LAYOUT."""
+    g = torch.arange(tp, dtype=torch.int32, device=counter.device).view(tp, 1, 1)
+    r = torch.arange(rows, dtype=torch.int32, device=counter.device).view(1, rows, 1)
+    w = torch.arange(lanes, dtype=torch.int32, device=counter.device).view(1, 1, lanes)
+    idx = r * vocab + g * row_width + w
+    k1 = _fmix32(counter * _GOLDEN)
+    k2 = _fmix32(counter ^ _KEY2_SALT)
+    h = _fmix32(_fmix32(idx ^ k1) + k2)
+    return ((h >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
+
+
+def _synthetic_sample_and_assemble_keyed_impl(
+    logits: torch.Tensor,
+    recover_draft: torch.Tensor,
+    accepted_count: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`synthetic_sample_and_assemble` on keyed uniforms (one key per
+    request row, `STREAM_RECOVER`); also returns the advanced counter."""
+    keys = stream_keys(rng_counter, logits.shape[0], STREAM_RECOVER)
+    out = _synthetic_sample_and_assemble_impl(
+        logits,
+        recover_draft,
+        accepted_count,
+        temperatures,
+        top_k,
+        top_p,
+        keys,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+    )
+    return out, rng_counter + 1
+
+
+synthetic_sample_and_assemble_keyed = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_synthetic_sample_and_assemble_keyed_impl)
+
+
+def _rank_rows(x: torch.Tensor, rank: torch.Tensor, per_rank: int) -> torch.Tensor:
+    """Block ``rank`` of ``per_rank`` rows of ``x`` (a block slice, not a row
+    gather; see `synthetic_sample_rows_and_assemble`)."""
+    blocks = x.reshape(-1, per_rank, *x.shape[1:])
+    return blocks.index_select(0, rank.view(-1)).view(per_rank, *x.shape[1:])
+
+
+def _gather_rank_tokens_and_assemble(
+    sampled_rows: torch.Tensor,
+    accepted_count: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """All-gather each rank's sampled block and lay out the whole batch, as
+    `synthetic_sample_rows_and_assemble` does."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
+
+    sampled = tp_all_gather(sampled_rows.float(), dim=0).to(torch.int32)
+    return _assemble_synthetic(
+        sampled,
+        accepted_count,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def synthetic_sample_rows_and_assemble_keyed(
+    logit_rows: torch.Tensor,
+    rank: torch.Tensor,
+    recover_draft: torch.Tensor,
+    accepted_count: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`synthetic_sample_rows_and_assemble` with this rank's keys drawn
+    in-graph (TPU_SAMPLER_KEYED_RNG): no eager ``[padded_reqs, vocab]`` draw,
+    no row slice of it. The keys are the gathered draw's keys of this rank's
+    rows, so the tokens equal `synthetic_sample_and_assemble_keyed`'s.
+    Also returns the advanced counter."""
+    per_rank = logit_rows.shape[0]
+    keys = stream_keys(rng_counter, per_rank, STREAM_RECOVER, rank * per_rank)
+    sampled_rows = _recover_tokens(
+        logit_rows,
+        _rank_rows(recover_draft, rank, per_rank),
+        _rank_rows(temperatures, rank, per_rank),
+        _rank_rows(top_k, rank, per_rank),
+        _rank_rows(top_p, rank, per_rank),
+        keys,
+        topk_candidates,
+        apply_topk_topp,
+        None,
+        apply_top_k=apply_top_k,
+    )
+    out = _gather_rank_tokens_and_assemble(
+        sampled_rows,
+        accepted_count,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+    return out, rng_counter + 1
+
+
+# ---------------------------------------------------------------------------
+# Shard layout (TPU_SAMPLER_SHARD_LAYOUT): the top-p kernel on the gathered
+# vocab shards ``[tp, rows, padded shard]``. Callers take these only when the
+# kernel serves the step (no top-k, no draft probabilities); the uniforms are
+# keyed (one key per row) or the in-graph counter draw laid out like the
+# shards (`counter_uniform_shards`, the same values as the dense draw).
+# ---------------------------------------------------------------------------
+
+
+def _shard_uniforms(
+    logits: torch.Tensor,
+    rng_counter: torch.Tensor,
+    keyed: bool,
+    row_width: int,
+    vocab: int,
+    row0: torch.Tensor | int = 0,
+) -> torch.Tensor:
+    tp, rows, lanes = logits.shape
+    if keyed:
+        return stream_keys(rng_counter, rows, STREAM_RECOVER, row0)
+    return counter_uniform_shards(rng_counter, tp, rows, lanes, row_width, vocab)
+
+
+def _synthetic_sample_shards_and_assemble_impl(
+    logits: torch.Tensor,
+    recover_draft: torch.Tensor,
+    accepted_count: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    row_width: int,
+    vocab: int,
+    keyed: bool,
+    apply_topk_topp: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`synthetic_sample_and_assemble_rng` (``keyed`` False: the same
+    uniforms) or `synthetic_sample_and_assemble_keyed` (``keyed``) on the
+    gathered shards; also returns the advanced counter."""
+    u = _shard_uniforms(logits, rng_counter, keyed, row_width, vocab)
+    sampled = top_p_sample.recover_shards(
+        logits,
+        recover_draft,
+        temperatures,
+        top_p if apply_topk_topp else None,
+        u,
+        row_width,
+        vocab,
+    )
+    out = _assemble_synthetic(
+        sampled,
+        accepted_count,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+    return out, rng_counter + 1
+
+
+synthetic_sample_shards_and_assemble = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_synthetic_sample_shards_and_assemble_impl)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def synthetic_sample_rows_shards_and_assemble(
+    logit_rows: torch.Tensor,
+    rank: torch.Tensor,
+    recover_draft: torch.Tensor,
+    accepted_count: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    row_width: int,
+    vocab: int,
+    apply_topk_topp: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`synthetic_sample_rows_and_assemble_keyed` on this rank's block as the
+    all-to-all delivers it, ``[tp, rows / tp, padded shard]`` (no relayout).
+    Keyed only; also returns the advanced counter."""
+    per_rank = logit_rows.shape[1]
+    u = _shard_uniforms(
+        logit_rows, rng_counter, True, row_width, vocab, rank * per_rank
+    )
+    sampled_rows = top_p_sample.recover_shards(
+        logit_rows,
+        _rank_rows(recover_draft, rank, per_rank),
+        _rank_rows(temperatures, rank, per_rank),
+        _rank_rows(top_p, rank, per_rank) if apply_topk_topp else None,
+        u,
+        row_width,
+        vocab,
+    )
+    out = _gather_rank_tokens_and_assemble(
+        sampled_rows,
+        accepted_count,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+    return out, rng_counter + 1
+
+
+# ---------------------------------------------------------------------------
+# Real (non-synthetic) verify on keyed uniforms (TPU_SAMPLER_KEYED_RNG)
+# ---------------------------------------------------------------------------
+
+
+def sample_bonus(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    u: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+) -> torch.Tensor:
+    """The runner's `sample_from_logits` (non-greedy), op for op: the bonus
+    token per row ``[rows, 1]``."""
+    sampling_eps = 1e-5  # tpu_runner.SAMPLING_EPS
+    is_greedy = temperatures <= sampling_eps
+    safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
+    scaled_logits = logits / safe_temperatures
+    if apply_topk_topp:
+        masked_logits = apply_top_k_top_p(
+            scaled_logits, top_k, top_p, topk_candidates, apply_top_k
+        )
+    else:
+        masked_logits = scaled_logits
+    u_clamped = torch.clamp(
+        u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
+    )
+    gumbel_noise = -torch.log(-torch.log(u_clamped))
+    noisy_logits = masked_logits + gumbel_noise
+    final_logits = torch.where(is_greedy, logits, noisy_logits)
+    return torch.argmax(final_logits, dim=-1, keepdim=True)
+
+
+def _random_rejection_sample_keyed_impl(
+    draft_token_ids: torch.Tensor,
+    target_logits: torch.Tensor,
+    bonus_logits: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+    topk_candidates: int = 0,
+    apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The non-greedy verify of `tpu_runner._sample_spec_verify_chunk` --
+    the bonus sample (`sample_bonus`) and `_random_rejection_sample_with_
+    segment` -- in one program, every uniform keyed from ``rng_counter``
+    (bonus, accept, recover streams) instead of three eager draws. The
+    per-request params are expanded to the verify rows in-graph. Also
+    returns the advanced counter."""
+    num_rows, vocab = target_logits.shape
+    bonus_u = keyed_uniform(
+        stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
+        bonus_logits.shape[-1],
+    )
+    bonus_token_ids = sample_bonus(
+        bonus_logits,
+        req_temperatures,
+        bonus_u,
+        req_top_k,
+        req_top_p,
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+    ).view(-1)
+    accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
+    recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
+    out = _random_rejection_sample_with_segment_impl(
+        draft_token_ids,
+        target_logits,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        req_temperatures[segment_ids],
+        req_top_k[segment_ids],
+        req_top_p[segment_ids],
+        accept_u,
+        recover_keys,
+        synthetic_conditional_rates,
+        synthetic_mode,
+        topk_candidates,
+        apply_topk_topp,
+        None,
+        apply_top_k,
+    )
+    return out, rng_counter + 1
+
+
+random_rejection_sample_keyed = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_random_rejection_sample_keyed_impl)

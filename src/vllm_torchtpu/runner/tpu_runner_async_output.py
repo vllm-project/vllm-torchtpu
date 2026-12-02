@@ -24,6 +24,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+import vllm_torchtpu.envs as envs
+
 INVALID_TOKEN_ID = -1
 
 
@@ -327,6 +329,21 @@ def assemble_spec_next_tokens(
     return src.reshape(-1)  # [num_reqs * (1 + K)]
 
 
+def _onehot_lookup(
+    table: torch.Tensor, indices: torch.Tensor, zero: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``table[indices]`` where ``indices >= 0``, else 0, as a masked sum over
+    a ``[len(indices), len(table)]`` one-hot (TPU_SPEC_SUBTRACT_REJECTED_ONEHOT):
+    the clamped gather lowers to an out-of-bounds-filling gather (24 us at
+    160 positions), this to one small vector reduce. Same integers: at most
+    one entry of each row is selected, the rest add 0."""
+    if zero is None:
+        zero = table.new_zeros(())
+    sources = torch.arange(table.shape[0], dtype=indices.dtype, device=indices.device)
+    hit = indices.unsqueeze(-1) == sources
+    return torch.where(hit, table.unsqueeze(0), zero).sum(dim=-1, dtype=table.dtype)
+
+
 def subtract_num_rejected_tokens(
     seq_lens: torch.Tensor,
     positions: torch.Tensor,
@@ -352,18 +369,27 @@ def subtract_num_rejected_tokens(
             for each position slot, ``-1`` to leave it unchanged.
     """
     zero = num_rejected.new_zeros(())
-    seq_subtract = torch.where(
-        seq_lens_subtract_indices >= 0,
-        num_rejected[seq_lens_subtract_indices.clamp(min=0)],
-        zero,
-    )
+    # Each lookup reads its inputs in the default path's order, so the
+    # compiled program's input list is the same with either.
+    onehot = envs.TPU_SPEC_SUBTRACT_REJECTED_ONEHOT
+    if onehot:
+        seq_subtract = _onehot_lookup(num_rejected, seq_lens_subtract_indices, zero)
+    else:
+        seq_subtract = torch.where(
+            seq_lens_subtract_indices >= 0,
+            num_rejected[seq_lens_subtract_indices.clamp(min=0)],
+            zero,
+        )
     seq_lens = seq_lens - seq_subtract
 
-    pos_subtract = torch.where(
-        positions_subtract_indices >= 0,
-        num_rejected[positions_subtract_indices.clamp(min=0)],
-        zero,
-    )
+    if onehot:
+        pos_subtract = _onehot_lookup(num_rejected, positions_subtract_indices, zero)
+    else:
+        pos_subtract = torch.where(
+            positions_subtract_indices >= 0,
+            num_rejected[positions_subtract_indices.clamp(min=0)],
+            zero,
+        )
     if positions.ndim == 2:  # mrope (out of text-MVP scope; kept for parity)
         pos_subtract = pos_subtract.unsqueeze(0)
     positions = positions - pos_subtract

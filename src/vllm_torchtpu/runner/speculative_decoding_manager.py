@@ -120,6 +120,10 @@ class SpecDecodeMetadata:
     # This rank's TP rank (int32 [1]) when the synthetic verify's logits hold
     # only this rank's block of the request rows (`_synthetic_verify_logits`).
     synthetic_row_rank: torch.Tensor | None = None
+    # TPU_SAMPLER_SHARD_LAYOUT: the head's (shard width, vocab) when the
+    # synthetic verify's logits are the gathered vocab shards ``[tp, rows,
+    # padded shard]`` rather than ``[rows, vocab]``.
+    synthetic_shards: tuple[int, int] | None = None
     # TPU_SPEC_SYNTHETIC_HEAD_FUSION: the chunk's rejection output, already
     # sampled by the fused verify head in execute_model.
     synthetic_output: torch.Tensor | None = None

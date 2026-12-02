@@ -135,9 +135,14 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     _synthetic_sample_and_assemble_rng_impl,
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
+    random_rejection_sample_keyed,
     synthetic_sample_and_assemble,
+    synthetic_sample_and_assemble_keyed,
     synthetic_sample_and_assemble_rng,
     synthetic_sample_rows_and_assemble,
+    synthetic_sample_rows_and_assemble_keyed,
+    synthetic_sample_rows_shards_and_assemble,
+    synthetic_sample_shards_and_assemble,
     synthetic_verify_rows,
     synthetic_verify_rows_rng,
 )
@@ -379,6 +384,12 @@ def _fit_verify_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
         return t[:rows]
     pad = [0, 0] * (t.dim() - 1) + [0, rows - n]
     return torch.nn.functional.pad(t, pad)
+
+
+def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
+    """``x [rows, w]`` zero-padded to a multiple of 128 columns."""
+    pad = -x.shape[-1] % 128
+    return torch.nn.functional.pad(x, (0, pad)) if pad else x
 
 
 def _verify_rows_uniform(
@@ -813,6 +824,9 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 # row), so splitting 8 or 16 rows lost (+24 / +19 us) and 48 or 64 won
 # (-450 / -630 us); 4 rows per rank sits between.
 _SYNTHETIC_ROW_SPLIT_MIN_ROWS = 4
+# top_p of a padding request under TPU_SAMPLER_TOP_P_SKIP_PAD
+# (kernels/top_p_sample.PAD_TOP_P).
+_PAD_TOP_P = 2.0
 
 
 # Recompilation-avoidance contract:
@@ -1311,6 +1325,9 @@ class TPUModelRunner(GPUModelRunner):
         # Device counter of the synthetic verify's in-graph uniforms
         # (TPU_SPEC_SYNTHETIC_INGRAPH_RNG); seeded like the generator.
         self._synthetic_rng_counter: torch.Tensor | None = None
+        # TPU_SAMPLER_SHARD_LAYOUT: the LM head's (shard width, vocab), set
+        # when the shard-layout top-p kernel is armed.
+        self._sampler_shard_geometry: tuple[int, int] | None = None
         self._spec_glue_logged: set[str] = set()
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
@@ -4745,7 +4762,10 @@ class TPUModelRunner(GPUModelRunner):
                             )
                         else:
                             logits = self._synthetic_verify_logits(
-                                hidden_states, spec_decode_metadata
+                                hidden_states,
+                                spec_decode_metadata,
+                                start_index,
+                                end_index,
                             )
                     elif fine_indices is not None:
                         # TPU_SPEC_VERIFY_COARSE_PAD: the LM head at the
@@ -5283,18 +5303,80 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     def _synthetic_verify_logits(
-        self, hidden_states: torch.Tensor, md: SpecDecodeMetadata
+        self,
+        hidden_states: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int | None = None,
+        cur_end_idx: int | None = None,
     ) -> torch.Tensor:
         """Plan the synthetic verify and compute its logits: one row per
         padded request (`compute_selected_logits`), or this rank's block of
         those rows when they split over the TP ranks
-        (`compute_selected_logit_rows`, marked on ``md``)."""
+        (`compute_selected_logit_rows`, marked on ``md``). Under
+        TPU_SAMPLER_SHARD_LAYOUT, when the top-p kernel samples the step, the
+        gathered vocab shards without the relayout (marked on ``md``)."""
         rows = self._plan_synthetic_verify(md)
-        if not self._synthetic_rows_split(rows.shape[0]):
+        split = self._synthetic_rows_split(rows.shape[0])
+        md.synthetic_shards = self._synthetic_shard_layout(
+            split, cur_start_idx, cur_end_idx
+        )
+        if not split:
             md.synthetic_row_rank = None
+            if md.synthetic_shards is not None:
+                return self.compute_selected_logits_shards(hidden_states, rows)
             return self.compute_selected_logits(hidden_states, rows)
         md.synthetic_row_rank = self._synthetic_row_rank
+        if md.synthetic_shards is not None:
+            return self.compute_selected_logit_rows_shards(hidden_states, rows)
         return self.compute_selected_logit_rows(hidden_states, rows)
+
+    def _synthetic_shard_layout(
+        self, split: bool, cur_start_idx: int | None, cur_end_idx: int | None
+    ) -> tuple[int, int] | None:
+        """The head's (shard width, vocab) when this synthetic verify's
+        sampler takes the gathered shards (TPU_SAMPLER_SHARD_LAYOUT): the
+        shard kernel is armed for the head and samples the step (no top-k,
+        so the dense kernel would too), and the uniforms can be made in the
+        shards' layout (keyed, or the in-graph counter draw unsplit)."""
+        if not envs.TPU_SAMPLER_SHARD_LAYOUT:
+            return None
+        geometry = self._sampler_shard_geometry
+        if geometry is None or cur_start_idx is None or cur_end_idx is None:
+            return None
+        from vllm_torchtpu.layers.adapter.sample import top_p_sample
+
+        if not top_p_sample.shards_armed(*geometry):
+            return None
+        if self._sampler_topk_candidates(cur_start_idx, cur_end_idx, None):
+            return None
+        if self._sampler_applies_topk_topp() and self._sampler_applies_top_k():
+            return None
+        if not envs.TPU_SAMPLER_KEYED_RNG and (
+            split or not envs.TPU_SPEC_SYNTHETIC_INGRAPH_RNG
+        ):
+            return None
+        return geometry
+
+    def _sampler_shard_geometry_of_model(self) -> tuple[int, int] | None:
+        """(vocab shard width, vocab) of the target's vocab-parallel LM head
+        for TPU_SAMPLER_SHARD_LAYOUT, or None when it has no shard path."""
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        tp = get_tensor_model_parallel_world_size()
+        lm_head = getattr(self.model, "lm_head", None)
+        processor = getattr(self.model, "logits_processor", None)
+        width = getattr(lm_head, "num_embeddings_per_partition", None)
+        vocab = getattr(processor, "org_vocab_size", None)
+        if (
+            tp <= 1
+            or not hasattr(self.model, "compute_logits_shard")
+            or width is None
+            or vocab is None
+            or width * tp < vocab
+            or vocab <= width * (tp - 1)
+        ):
+            return None
+        return int(width), int(vocab)
 
     def _synthetic_rows_split(self, padded_num_reqs: int) -> bool:
         """Whether a synthetic verify of ``padded_num_reqs`` rows splits them
@@ -5396,6 +5478,49 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = self._sampler_applies_topk_topp()
         apply_top_k = self._sampler_applies_top_k()
         self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
+        if getattr(md, "synthetic_shards", None) is not None:
+            return self._sample_synthetic_verify_shards(
+                logits,
+                md,
+                accepted_count,
+                recover_draft,
+                temperatures,
+                top_p,
+                apply_topk_topp,
+            )
+        if envs.TPU_SAMPLER_KEYED_RNG:
+            # Keyed in-graph uniforms, gathered or split alike: no eager
+            # [padded_reqs, vocab] draw and no row slice of it.
+            self._log_spec_glue_once("TPU_SAMPLER_KEYED_RNG")
+            common = (
+                recover_draft,
+                accepted_count,
+                temperatures,
+                top_k,
+                top_p,
+                self._get_synthetic_rng_counter(),
+                md.draft_token_ids,
+                md.draft_lengths,
+                md.segment_ids,
+                md.group_indices,
+                self.speculative_config.num_speculative_tokens,
+            )
+            options = dict(
+                topk_candidates=topk_candidates,
+                apply_topk_topp=apply_topk_topp,
+                apply_top_k=apply_top_k,
+            )
+            if md.synthetic_row_rank is None:
+                out, self._synthetic_rng_counter = synthetic_sample_and_assemble_keyed(
+                    logits, *common, **options
+                )
+            else:
+                out, self._synthetic_rng_counter = (
+                    synthetic_sample_rows_and_assemble_keyed(
+                        logits, md.synthetic_row_rank, *common, **options
+                    )
+                )
+            return out
         # The in-graph draw covers the gathered (unsplit) rows; a TP row
         # split keeps the generator's uniforms (synthetic_sample_rows_and_assemble).
         if envs.TPU_SPEC_SYNTHETIC_INGRAPH_RNG and md.synthetic_row_rank is None:
@@ -5447,6 +5572,47 @@ class TPUModelRunner(GPUModelRunner):
             apply_topk_topp=apply_topk_topp,
             apply_top_k=apply_top_k,
         )
+
+    def _sample_synthetic_verify_shards(
+        self,
+        logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        accepted_count: torch.Tensor,
+        recover_draft: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_p: torch.Tensor,
+        apply_topk_topp: bool,
+    ) -> torch.Tensor:
+        """`_sample_synthetic_verify` on gathered vocab shards
+        (TPU_SAMPLER_SHARD_LAYOUT, `_synthetic_shard_layout`)."""
+        assert md.synthetic_shards is not None and self.speculative_config
+        self._log_spec_glue_once("TPU_SAMPLER_SHARD_LAYOUT")
+        row_width, vocab = md.synthetic_shards
+        common = (
+            recover_draft,
+            accepted_count,
+            temperatures,
+            top_p,
+            self._get_synthetic_rng_counter(),
+            md.draft_token_ids,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.speculative_config.num_speculative_tokens,
+            row_width,
+            vocab,
+        )
+        if md.synthetic_row_rank is None:
+            out, self._synthetic_rng_counter = synthetic_sample_shards_and_assemble(
+                logits, *common, envs.TPU_SAMPLER_KEYED_RNG, apply_topk_topp
+            )
+        else:
+            out, self._synthetic_rng_counter = (
+                synthetic_sample_rows_shards_and_assemble(
+                    logits, md.synthetic_row_rank, *common, apply_topk_topp
+                )
+            )
+        return out
 
     def _sample_spec_verify_chunk(
         self,
@@ -5551,6 +5717,17 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_logits = self._mask_min_tokens(bonus_logits, bonus_rows, min_toks)
             if all_greedy:
                 bonus_token_ids = self._greedy_sample(bonus_logits).view(-1)
+            elif envs.TPU_SAMPLER_KEYED_RNG and self._keyed_real_verify():
+                # TPU_SAMPLER_KEYED_RNG: the bonus sample, accept and recover
+                # draws all run in one program on keyed uniforms.
+                return self._sample_real_verify_keyed(
+                    bonus_logits,
+                    target_logits,
+                    md,
+                    grammar_output,
+                    cur_start_idx,
+                    cur_end_idx,
+                )
             else:
                 req_temperatures, req_top_k, req_top_p = (
                     self._build_padded_sampling_params(
@@ -5625,6 +5802,51 @@ class TPUModelRunner(GPUModelRunner):
             apply_topk_topp=self._sampler_applies_topk_topp(),
             apply_top_k=self._sampler_applies_top_k(),
         )
+
+    def _keyed_real_verify(self) -> bool:
+        """TPU_SAMPLER_KEYED_RNG on a non-greedy real verify: no draft
+        probabilities (greedy drafting) and nothing else needs the eager
+        draws."""
+        return envs.TPU_SAMPLER_KEYED_RNG and self.rejection_sampler is not None
+
+    def _sample_real_verify_keyed(
+        self,
+        bonus_logits: torch.Tensor,
+        target_logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        grammar_output: "GrammarOutput | None",
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor:
+        """The non-greedy verify's bonus sample + rejection sampling as one
+        program on keyed in-graph uniforms (`random_rejection_sample_keyed`):
+        replaces the eager bonus, accept and recover draws and the separate
+        bonus-sampler program."""
+        assert self.rejection_sampler is not None and self.speculative_config
+        assert md.draft_token_ids is not None
+        self._log_spec_glue_once("TPU_SAMPLER_KEYED_RNG")
+        req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, bonus_logits
+        )
+        out, self._synthetic_rng_counter = random_rejection_sample_keyed(
+            md.draft_token_ids,
+            target_logits,
+            bonus_logits,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.speculative_config.num_speculative_tokens,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            self._get_synthetic_rng_counter(),
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.rejection_sampler.synthetic_mode,
+            self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
+            self._sampler_applies_topk_topp(),
+            self._sampler_applies_top_k(),
+        )
+        return out
 
     @_pp_step
     def sample_tokens(
@@ -6377,7 +6599,9 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_SAMPLER_TOP_P_KERNEL:
             from vllm_torchtpu.layers.adapter.sample import top_p_sample
 
-            top_p_sample.arm()
+            if envs.TPU_SAMPLER_SHARD_LAYOUT:
+                self._sampler_shard_geometry = self._sampler_shard_geometry_of_model()
+            top_p_sample.arm(self._sampler_shard_geometry)
 
         # After the drafter, which shares the target's LM head.
         if envs.TPU_LM_HEAD_E4M3:
@@ -7228,6 +7452,23 @@ class TPUModelRunner(GPUModelRunner):
                     if self._synthetic_rows_split(num_reqs):
                         out = self.compute_selected_logit_rows(dummy_hidden, indices)
                         synchronize_tensors(out)
+                    if (
+                        envs.TPU_SAMPLER_SHARD_LAYOUT
+                        and self._sampler_shard_geometry is not None
+                    ):
+                        # TPU_SAMPLER_SHARD_LAYOUT's heads, next to the ones
+                        # they replace (a step picks per sampler variant).
+                        if self._synthetic_rows_split(num_reqs):
+                            if envs.TPU_SAMPLER_KEYED_RNG:
+                                out = self.compute_selected_logit_rows_shards(
+                                    dummy_hidden, indices
+                                )
+                                synchronize_tensors(out)
+                        else:
+                            out = self.compute_selected_logits_shards(
+                                dummy_hidden, indices
+                            )
+                            synchronize_tensors(out)
                     logger.info(
                         "  -- num_tokens: %d, num_seqs: %d", num_tokens, num_reqs
                     )
@@ -7747,6 +7988,15 @@ class TPUModelRunner(GPUModelRunner):
                         topk_candidates=blocks,
                     )
                     synchronize_tensors(out)
+                if envs.TPU_SAMPLER_KEYED_RNG:
+                    self._precompile_real_verify_keyed(
+                        dummy_logits,
+                        target_logits_ng,
+                        draft_token_ids,
+                        segment_ids,
+                        group_indices,
+                        draft_lengths,
+                    )
                 if (
                     envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
                     and self.rejection_sampler.synthetic_mode
@@ -7766,6 +8016,54 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                 )
         self._precompile_synthetic_verify_heads(head_pairs)
+
+    def _precompile_real_verify_keyed(
+        self,
+        dummy_logits: torch.Tensor,
+        target_logits: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        draft_lengths: torch.Tensor,
+    ) -> None:
+        """`random_rejection_sample_keyed` (TPU_SAMPLER_KEYED_RNG's non-greedy
+        real verify) at one (padded_logits_length, padded_num_reqs) pair, in
+        every sampler variant it can take."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        num_reqs = draft_lengths.shape[0]
+        bonus_logits = torch.zeros(
+            (num_reqs, dummy_logits.shape[-1]), dtype=dummy_logits.dtype
+        ).to(self.device)
+        temps = torch.ones((num_reqs, 1), dtype=self._hidden_states_dtype).to(
+            self.device
+        )
+        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
+        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        counter = torch.zeros((), dtype=torch.int32).to(self.device)
+        variants = [(0, True, True), (0, False, True), (0, True, False)]
+        if blocks := self._topk_candidate_blocks():
+            variants.append((blocks, True, True))
+        for topk_candidates, apply_topk_topp, apply_top_k in variants:
+            out, _ = random_rejection_sample_keyed(
+                draft_token_ids,
+                target_logits,
+                bonus_logits,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                self.speculative_config.num_speculative_tokens,
+                temps,
+                top_k,
+                top_p,
+                counter,
+                self.rejection_sampler.synthetic_conditional_rates,
+                self.rejection_sampler.synthetic_mode,
+                topk_candidates,
+                apply_topk_topp,
+                apply_top_k,
+            )
+            synchronize_tensors(out)
 
     def _precompile_synthetic_verify(
         self,
@@ -7881,6 +8179,128 @@ class TPUModelRunner(GPUModelRunner):
                 self.speculative_config.num_speculative_tokens,
                 **variant,
             )
+            synchronize_tensors(out)
+        if envs.TPU_SAMPLER_KEYED_RNG or envs.TPU_SAMPLER_SHARD_LAYOUT:
+            self._precompile_synthetic_sampler_cuts(
+                logits,
+                recover_draft,
+                accepted_count,
+                temps,
+                top_k,
+                top_p,
+                draft_token_ids,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                variants,
+            )
+
+    def _precompile_synthetic_sampler_cuts(
+        self,
+        logits: torch.Tensor,
+        recover_draft: torch.Tensor,
+        accepted_count: torch.Tensor,
+        temps: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        variants: list[dict],
+    ) -> None:
+        """The synthetic samplers of TPU_SAMPLER_KEYED_RNG (gathered and row
+        split, every variant) and TPU_SAMPLER_SHARD_LAYOUT (the variants the
+        top-p kernel serves), at one padded_num_reqs."""
+        assert self.speculative_config is not None
+        if not (envs.TPU_SAMPLER_KEYED_RNG or self._sampler_shard_geometry):
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        k = self.speculative_config.num_speculative_tokens
+        num_reqs = draft_lengths.shape[0]
+        split = self._synthetic_rows_split(num_reqs)
+        tp = get_tensor_model_parallel_world_size()
+        counter = torch.zeros((), dtype=torch.int32).to(self.device)
+        tail = (draft_token_ids, draft_lengths, segment_ids, group_indices, k)
+        if envs.TPU_SAMPLER_KEYED_RNG:
+            for variant in variants:
+                if split:
+                    out, _ = synthetic_sample_rows_and_assemble_keyed(
+                        logits[: num_reqs // tp],
+                        self._synthetic_row_rank,
+                        recover_draft,
+                        accepted_count,
+                        temps,
+                        top_k,
+                        top_p,
+                        counter,
+                        *tail,
+                        **variant,
+                    )
+                else:
+                    out, _ = synthetic_sample_and_assemble_keyed(
+                        logits,
+                        recover_draft,
+                        accepted_count,
+                        temps,
+                        top_k,
+                        top_p,
+                        counter,
+                        *tail,
+                        **variant,
+                    )
+                synchronize_tensors(out)
+        geometry = self._sampler_shard_geometry
+        if geometry is None or (split and not envs.TPU_SAMPLER_KEYED_RNG):
+            return
+        if not split and not (
+            envs.TPU_SAMPLER_KEYED_RNG or envs.TPU_SPEC_SYNTHETIC_INGRAPH_RNG
+        ):
+            return
+        row_width, vocab = geometry
+        lanes = -(-row_width // 128) * 128
+        for variant in variants:
+            if variant.get("topk_candidates") or not (
+                variant.get("apply_topk_topp") is False
+                or variant.get("apply_top_k") is False
+            ):
+                continue  # the dense samplers above serve it
+            apply_topk_topp = variant.get("apply_topk_topp", True)
+            if split:
+                shards = torch.zeros(
+                    (tp, num_reqs // tp, lanes), dtype=logits.dtype
+                ).to(self.device)
+                out, _ = synthetic_sample_rows_shards_and_assemble(
+                    shards,
+                    self._synthetic_row_rank,
+                    recover_draft,
+                    accepted_count,
+                    temps,
+                    top_p,
+                    counter,
+                    *tail,
+                    row_width,
+                    vocab,
+                    apply_topk_topp,
+                )
+            else:
+                shards = torch.zeros((tp, num_reqs, lanes), dtype=logits.dtype).to(
+                    self.device
+                )
+                out, _ = synthetic_sample_shards_and_assemble(
+                    shards,
+                    recover_draft,
+                    accepted_count,
+                    temps,
+                    top_p,
+                    counter,
+                    *tail,
+                    row_width,
+                    vocab,
+                    envs.TPU_SAMPLER_KEYED_RNG,
+                    apply_topk_topp,
+                )
             synchronize_tensors(out)
 
     def _precompile_synthetic_verify_heads(
@@ -9665,7 +10085,13 @@ class TPUModelRunner(GPUModelRunner):
                 return prev[1]
         temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
-        top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+        # TPU_SAMPLER_TOP_P_SKIP_PAD marks the padding rows for the top-p
+        # kernel; any top_p >= 1 is no top-p on every sampler path.
+        top_p_cpu = torch.full(
+            (padded_num_reqs,),
+            _PAD_TOP_P if envs.TPU_SAMPLER_TOP_P_SKIP_PAD else 1.0,
+            dtype=torch.float32,
+        )
 
         temps_cpu[:num_active_reqs].copy_(
             self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
@@ -9869,6 +10295,46 @@ class TPUModelRunner(GPUModelRunner):
             recv = funcol.wait_tensor(recv)
         logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
         return logits[:, : self.model.logits_processor.org_vocab_size]
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_selected_logits_shards(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        """``compute_selected_logits`` without the relayout
+        (TPU_SAMPLER_SHARD_LAYOUT): the all-gathered vocab shards ``[tp, rows,
+        lanes]``, each rank's shard padded to a multiple of 128 lanes (the
+        pad columns are never read)."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        shard = _pad_lanes_128(self.model.compute_logits_shard(selected))
+        num_rows, lanes = shard.shape
+        return tensor_model_parallel_all_gather(shard, 0).view(-1, num_rows, lanes)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_selected_logit_rows_shards(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        """``compute_selected_logit_rows`` without the relayout
+        (TPU_SAMPLER_SHARD_LAYOUT): this rank's row block as the all-to-all
+        delivers it, ``[tp, rows / tp, lanes]`` (shards padded to 128 lanes)."""
+        from torch.distributed import _functional_collectives as funcol
+        from vllm.distributed import get_tp_group
+
+        selected = torch.index_select(hidden_states, 0, indices_do_sample)
+        shard = _pad_lanes_128(self.model.compute_logits_shard(selected))
+        tp_group = get_tp_group()
+        tp = tp_group.world_size
+        num_rows, lanes = shard.shape
+        recv = funcol.all_to_all_single(
+            shard.reshape(tp, num_rows // tp, lanes).contiguous(),
+            None,
+            None,
+            tp_group.device_group,
+        )
+        if isinstance(recv, funcol.AsyncCollectiveTensor):
+            recv = funcol.wait_tensor(recv)
+        return recv.view(tp, num_rows // tp, lanes)
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(

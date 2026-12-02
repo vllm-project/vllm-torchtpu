@@ -234,6 +234,12 @@ if TYPE_CHECKING:
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
     TPU_DSPARK_MARKOV_KERNEL_LANES: bool = False
+    TPU_SPEC_SUBTRACT_REJECTED_ONEHOT: bool = False
+    TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
+    TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
+    TPU_SAMPLER_KEYED_RNG: bool = False
+    TPU_SAMPLER_SHARD_LAYOUT: bool = False
+    TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -1892,6 +1898,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows at c48/c64 buckets). Same ids.
     "TPU_DSPARK_MARKOV_KERNEL_LANES": env_bool(
         "TPU_DSPARK_MARKOV_KERNEL_LANES", default=False
+    ),
+    # Async spec decode: subtract the previous step's rejected counts from
+    # seq_lens / positions with a one-hot reduce over the source requests
+    # instead of a clamped gather (24 us at c32 T160). Same integers.
+    "TPU_SPEC_SUBTRACT_REJECTED_ONEHOT": env_bool(
+        "TPU_SPEC_SUBTRACT_REJECTED_ONEHOT", default=False
+    ),
+    # Draft KV write (cp_draft_attention.write_kv): each token's page from a
+    # flat in-bounds gather of the block table instead of the clamped 2-D
+    # gather (14 fusions, 18 us at c4/c16, ~37 at c32). Same pages.
+    "TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS": env_bool(
+        "TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS", default=False
+    ),
+    # TPU_SAMPLER_TOP_P_KERNEL: padding request rows (top_p PAD_TOP_P = 2.0,
+    # set only for padding) skip the kernel's per-row work; their tokens
+    # are never read. Real rows unchanged bit for bit.
+    "TPU_SAMPLER_TOP_P_SKIP_PAD": env_bool(
+        "TPU_SAMPLER_TOP_P_SKIP_PAD", default=False
+    ),
+    # Every sampler uniform from a device counter, in-graph: one int32 stream
+    # key per (draw, row) hashed with the vocab id (the top-p kernel makes
+    # its own, no [rows, vocab] draw in HBM). Replaces the eager torch.rand
+    # draws of the real (non-synthetic) verify (bonus, accept, recover) and
+    # of the synthetic TP row split ([padded_reqs, vocab] + row slice).
+    # Distribution-exact, different random stream: needs an accuracy check.
+    "TPU_SAMPLER_KEYED_RNG": env_bool("TPU_SAMPLER_KEYED_RNG", default=False),
+    # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
+    # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
+    # relayout. Same steps; the per-row sums run in another order.
+    "TPU_SAMPLER_SHARD_LAYOUT": env_bool(
+        "TPU_SAMPLER_SHARD_LAYOUT", default=False
+    ),
+    # DSpark/DFlash decode: build the draft inputs (anchor, positions,
+    # seq_lens) inside the draft program instead of a program of their own,
+    # replacing it (same executables per draft bucket). Same drafts.
+    "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
+        "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.

@@ -127,6 +127,19 @@ def token_head_rows(key: jax.Array, value: jax.Array, halves: int, page_shape):
     return jnp.pad(kv, ((0, 0), (0, entries - 2), (0, width - head_dim)))
 
 
+def _token_pages(tables: jax.Array, seq: jax.Array, col: jax.Array) -> jax.Array:
+    """``tables[seq, col]`` per token. TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: one
+    flat gather with in-bounds indices (the clamped 2-D gather lowered to 14
+    fusions, 18 us at 8-40 tokens). ``seq`` is always a table row; ``col`` is
+    clamped to the row, which changes no token this rank writes (a real
+    token's block is inside its table row)."""
+    if not envs.TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS:
+        return tables[seq, col]
+    num_cols = tables.shape[1]
+    flat = seq * num_cols + jnp.clip(col, 0, num_cols - 1)
+    return tables.reshape(-1).at[flat].get(mode="promise_in_bounds")
+
+
 def _quantize(x: jax.Array, dtype, scale: float | None) -> jax.Array:
     if scale is not None:
         x = x.astype(jnp.float32) / scale
@@ -162,7 +175,8 @@ def write_kv(
     seq, pos, valid = _token_layout(seq_lens, cu_q_lens, num_tokens)
     holder, slot = _page_slot(pos, page_size=page_size, dcp=dcp, head_ranks=head_ranks)
     mine = valid & (holder == rank % head_ranks)
-    page = jnp.where(mine, tables[seq, pos // page_size // dcp], num_pages)
+    col = pos // page_size // dcp
+    page = jnp.where(mine, _token_pages(tables, seq, col), num_pages)
     halves = _halves(kv_cache.shape[1:], dcp // head_ranks)
     rows = token_head_rows(
         _quantize(key, kv_cache.dtype, k_scale),
