@@ -21,6 +21,7 @@ queries) are mocked at construction time so that all tests run without a real
 TPU.
 """
 
+import concurrent.futures
 import contextlib
 import sys
 import threading
@@ -70,6 +71,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnectorWorker,
     _KV_PARAMS_ADMITTED,
     _KV_PARAMS_REJECTED,
+    _STAGE3_REGISTRY_STATUS_CANCELLED,
     _CoordRecvEntry,
     _CoordSendEntry,
     _Stage3LoadMeta,
@@ -388,6 +390,8 @@ def _make_raiden_worker(
     kv_ports: Any = 9100,
     send_completion: bool = False,
     load_failure_policy: str = "recompute",
+    extra_config: dict[str, Any] | None = None,
+    kv_role: str | None = None,
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -403,6 +407,9 @@ def _make_raiden_worker(
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
     cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
+    cfg.kv_transfer_config.kv_connector_extra_config = dict(extra_config or {})
+    if kv_role is not None:
+        cfg.kv_transfer_config.kv_role = kv_role
     with (
         patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
         patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
@@ -8761,3 +8768,889 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestStage3AsyncRegister:
+    """_submit_stage3_registration runs the registration off the model-runner
+    thread with a thread-private client; get_finished waits for it only
+    when the request has finished."""
+
+    def _producer(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, pp_size=8)
+        worker._raiden_controller_facade = MagicMock(name="runner-facade")
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        return worker
+
+    def test_registration_waits_for_the_dispatch_gate(self):
+        worker = self._producer()
+        started = threading.Event()
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(
+                worker,
+                "_register_stage3_request_blocks",
+                lambda m, facade=None: started.set(),
+            ),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 5.0),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert not started.wait(0.1)
+            worker._stage3_register_gate.set()
+            assert started.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+
+    def test_registration_runs_on_the_side_thread(self):
+        worker = self._producer()
+        seen: list[tuple[str, Any]] = []
+        done = threading.Event()
+
+        def fake_register(metadata, facade=None):
+            seen.append((threading.current_thread().name, facade))
+            done.set()
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        side_facade = MagicMock(name="side-facade")
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", fake_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=side_facade
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            assert done.wait(5.0)
+            worker._reap_stage3_registrations({"r1"})
+        assert len(seen) == 1
+        assert seen[0][0].startswith("raiden-register")
+        assert seen[0][1] is side_facade
+        assert worker._stage3_register_futures == []
+
+    def test_reap_keeps_pending_registrations_of_other_requests(self):
+        worker = self._producer()
+        release = threading.Event()
+
+        def slow_register(metadata, facade=None):
+            release.wait(5.0)
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", slow_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._reap_stage3_registrations({"other"})
+            assert len(worker._stage3_register_futures) == 1
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_register_futures == []
+
+    def test_registration_error_surfaces_on_reap(self):
+        worker = self._producer()
+
+        def bad_register(metadata, facade=None):
+            raise RuntimeError("boom")
+
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_register_stage3_request_blocks", bad_register),
+            patch.object(
+                worker, "_new_raiden_controller_facade", return_value=MagicMock()
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            with pytest.raises(RuntimeError, match="boom"):
+                worker._reap_stage3_registrations({"r1"})
+
+
+class TestStage3ConnectorOptions:
+    """async_complete and async_register are opt-in
+    kv_connector_extra_config options: unset, the connector behaves as before."""
+
+    def test_options_default_off(self):
+        worker = _make_raiden_worker(is_producer=True)
+        assert not worker._async_complete
+        assert not worker._async_register
+
+    def test_options_follow_the_connector_extra_config(self):
+        producer = _make_raiden_worker(
+            is_producer=True, extra_config={"async_complete": True}
+        )
+        assert producer._async_complete
+        assert not producer._async_register
+
+    @pytest.mark.parametrize("option", ["async_complete", "async_register"])
+    def test_a_producer_option_is_refused_on_a_consumer(self, option):
+        """Both act on a producer's sends; a consumer would accept them and
+        do nothing (Knob hygiene: an explicit value that cannot work raises)."""
+        with pytest.raises(
+            ValueError,
+            match=rf"\['{option}'\] applies to a KV producer, not to kv_role "
+            "'kv_consumer'",
+        ):
+            _make_raiden_worker(is_producer=False, extra_config={option: True})
+        # Off, or on a producer (kv_both included), the same engines start.
+        _make_raiden_worker(is_producer=False, extra_config={option: False})
+        # The helper's config stands in for vLLM's KVTransferConfig, whose
+        # is_kv_producer is True for kv_both.
+        worker = _make_raiden_worker(
+            is_producer=True, kv_role="kv_both", extra_config={option: True}
+        )
+        assert getattr(worker, f"_{option}")
+
+    @pytest.mark.parametrize(
+        ("name", "remedy"),
+        [
+            (
+                "TPU_RAIDEN_ASYNC_COMPLETE",
+                r"set kv_connector_extra_config\['async_complete'\] on the "
+                r"TPURaidenConnector instead\.",
+            ),
+            (
+                "TPU_RAIDEN_COMPLETE_SLOW_MS",
+                "a complete_request_blocks call slower than 100 ms is always "
+                r"logged\. Unset it\.",
+            ),
+        ],
+    )
+    def test_a_removed_environment_variable_is_refused(self, name, remedy, monkeypatch):
+        """The async_complete option replaced these variables. Still set,
+        they would be ignored, and a producer would complete its sends on the
+        engine thread again; the worker refuses them, naming what to do."""
+        _make_raiden_worker(is_producer=True)
+        monkeypatch.setenv(name, "1")
+        with pytest.raises(ValueError, match=rf"{name} has been removed; {remedy}"):
+            _make_raiden_worker(is_producer=True)
+
+    @pytest.mark.parametrize("value", ["1", 1, "true", None])
+    def test_option_must_be_a_json_boolean(self, value):
+        with pytest.raises(ValueError, match="async_register"):
+            _make_raiden_worker(extra_config={"async_register": value})
+
+    @pytest.mark.parametrize("async_register", [False, True])
+    def test_producer_registration_runs_inline_unless_async_register(
+        self, async_register
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_register": async_register},
+        )
+        worker.vllm_config.speculative_config = None
+        meta = SimpleNamespace(reqs_to_send={"r1": object()}, reqs_to_release={})
+        with (
+            patch.object(worker, "_ensure_raiden_transfer_engine"),
+            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
+            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
+            patch(f"{_MOD}._uses_tp_stage3_source", return_value=False),
+            patch.object(worker, "_register_stage3_request_blocks") as inline,
+            patch.object(worker, "_submit_stage3_registration") as side,
+        ):
+            worker.process_send_load(meta)
+        assert side.called is async_register
+        assert inline.called is not async_register
+
+
+class TestStage3AsyncComplete:
+    """async_complete hands complete_request_blocks to one background thread
+    with its own controller client and retries a failed RPC."""
+
+    def _producer(self, facade):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            extra_config={"async_complete": True},
+        )
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        worker._raiden_work_unit = "unit"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        return worker
+
+    def test_complete_runs_on_the_side_thread_with_its_own_client(self):
+        threads: list[str] = []
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = lambda **kw: threads.append(
+            threading.current_thread().name
+        )
+        worker = self._producer(facade)
+        worker._submit_stage3_async_complete("r1", 7)
+        future, uuid = worker._stage3_complete_futures["r1"]
+        future.result(timeout=5)
+        assert uuid == 7
+        facade.complete_request_blocks.assert_called_once_with(
+            req_id="r1", uuid=7, unit="unit"
+        )
+        worker._new_raiden_controller_facade.assert_called_once_with("10.0.0.1:27000")
+        assert threads and threads[0].startswith("raiden-complete")
+        worker._reap_stage3_async_completes()
+        assert not worker._stage3_complete_futures
+
+    def test_failed_complete_is_retried_then_raised(self):
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = RuntimeError("rpc down")
+        worker = self._producer(facade)
+        with patch(f"{_MOD}._STAGE3_ASYNC_COMPLETE_RETRY_S", 0.0):
+            worker._submit_stage3_async_complete("r1", 7)
+            future, _ = worker._stage3_complete_futures["r1"]
+            concurrent.futures.wait([future], timeout=5)
+        assert facade.complete_request_blocks.call_count == 5
+        with pytest.raises(RuntimeError, match="rpc down"):
+            worker._reap_stage3_async_completes()
+        assert not worker._stage3_complete_futures
+
+    def test_a_failed_complete_is_retried_with_no_later_poll(self):
+        """The poll that submits the call has reported the send as done, so
+        no later poll may come; the background task retries by itself."""
+        facade = MagicMock()
+        facade.complete_request_blocks.side_effect = [
+            RuntimeError("rpc down"),
+            RuntimeError("rpc down"),
+            None,
+        ]
+        worker = self._producer(facade)
+        with patch(f"{_MOD}._STAGE3_ASYNC_COMPLETE_RETRY_S", 0.0):
+            worker._submit_stage3_async_complete("r1", 7)
+            future, _ = worker._stage3_complete_futures["r1"]
+            # No poll and no reap runs while the call is retried.
+            assert future.exception(timeout=5) is None
+        assert facade.complete_request_blocks.call_count == 3
+        assert {
+            (c.kwargs["req_id"], c.kwargs["uuid"])
+            for c in facade.complete_request_blocks.call_args_list
+        } == {("r1", 7)}
+
+
+def _stage3_option_producer(extra_config):
+    """A Stage-3 producer rank with the given connector options, a fake
+    engine, the runner's controller client and a separate side-thread
+    client (what _new_raiden_controller_facade hands the side threads)."""
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=1,
+        is_producer=True,
+        dp_size=1,
+        pcp_size=8,
+        block_size=4096,
+        extra_config=extra_config,
+    )
+    engine = _FakeRaidenEngine()
+    engine.poll_results = []
+    facade = _FakeRaidenControllerFacade()
+    side = _FakeRaidenControllerFacade()
+    worker._raiden_transfer_engine = engine
+    worker._raiden_controller_facade = facade
+    worker._raiden_controller_address = "prefill-controller.test:27000"
+    worker._raiden_work_unit = SimpleNamespace(
+        job_name="prefill",
+        job_replica_id="rank0",
+        data_name="kv.fa",
+        data_replica_idx=0,
+    )
+    worker._local_raiden_transfer_rank = MagicMock(return_value=0)
+    worker._new_raiden_controller_facade = MagicMock(return_value=side)
+    return worker, engine, facade, side
+
+
+def _stage3_send_meta(req_id, uuid):
+    meta = TPUConnectorMetadata()
+    meta.reqs_to_send[req_id] = MagicMock(
+        uuid=uuid, local_block_ids=[0, 1], num_tokens=65_023, expiration_time=1e20
+    )
+    return meta
+
+
+@contextlib.contextmanager
+def _stage3_option_env():
+    # The FA token bytes registration-time lowering reads from the admitted
+    # pools, as TestTPURaidenConnectorWorker gives its producers.
+    with (
+        _stage3_worker_env(),
+        patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=3600.0),
+        patch.object(
+            TPURaidenConnectorWorker, "_stage3_fa_token_bytes", return_value=1024
+        ),
+    ):
+        yield
+
+
+class TestStage3AsyncOptionsThroughGetFinished:
+    """async_register and async_complete driven through process_send_load and
+    get_finished, the calls the model runner makes."""
+
+    def test_get_finished_opens_the_gate_and_waits_for_a_finished_registration(
+        self,
+    ):
+        worker, engine, facade, side = _stage3_option_producer({"async_register": True})
+        release = threading.Event()
+        threads: list[str] = []
+
+        def slow_register(**kwargs):
+            threads.append(threading.current_thread().name)
+            release.wait(5.0)
+            side.register_request_blocks_calls.append(kwargs)
+
+        side.register_request_blocks = slow_register
+        with (
+            _stage3_option_env(),
+            # Only get_finished's gate starts the side thread in time.
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 30.0),
+        ):
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            assert "r1" not in worker._stage3_registered_sends
+            timer = threading.Timer(0.2, release.set)
+            timer.start()
+            assert worker.get_finished({"r1"}) == (set(), set())
+            timer.join()
+            # get_finished opened the gate and returned only once r1's
+            # registration had landed.
+            assert worker._stage3_register_gate.is_set()
+            assert "r1" in worker._stage3_registered_sends
+            assert worker._stage3_register_futures == []
+            engine.poll_results = [(["r1"], [], [])]
+            done_sending, _ = worker.get_finished()
+        assert done_sending == {"r1"}
+        assert threads and threads[0].startswith("raiden-register")
+        assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+        assert facade.register_request_blocks_calls == []
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["done", "failed"])
+    def test_a_terminal_before_the_registration_is_recorded_is_kept(self, failed):
+        """The controller can serve the consumer before the side thread's
+        RPC returns and the registration is recorded; the native terminal
+        that comes in meanwhile is kept, and the record applies it. The
+        step's settle drops what is left, so it cannot apply it instead."""
+        worker, engine, _, side = _stage3_option_producer({"async_register": True})
+        entered, release = threading.Event(), threading.Event()
+
+        def held_register(**kwargs):
+            entered.set()
+            release.wait(5.0)
+
+        side.register_request_blocks = held_register
+        with _stage3_option_env():
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            assert entered.wait(5.0)
+            engine.poll_results = [([], [], ["r1"]) if failed else (["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+            # get_finished reports a failed send in done_sending too, so the
+            # outcome itself shows which terminal was kept.
+            outcome = "failed" if failed else "done"
+            assert worker._stage3_send_outcomes == {"r1": outcome}
+            done_sending, _ = worker.get_finished()
+        assert done_sending == {"r1"}
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_registered_sends == {}
+
+    @staticmethod
+    def _lock_is_free_for_another_thread(worker):
+        got: list[bool] = []
+
+        def try_lock():
+            locked = worker._stage3_poll_lock.acquire(timeout=1.0)
+            if locked:
+                worker._stage3_poll_lock.release()
+            got.append(locked)
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join()
+        return got == [True]
+
+    def test_a_registration_recorded_during_the_poll_keeps_its_terminal(self):
+        """The poll records native terminals under the poll lock, so the side
+        thread cannot record a registration between the poll's two checks of
+        a terminal (is the request registered? is its step still pending?).
+        Without the lock, the record found no kept terminal, the poll then
+        kept it, and the step's settle dropped it: the send outcome was lost
+        and the blocks stayed held until the status probe or the TTL."""
+        worker, engine, _, side = _stage3_option_producer({"async_register": True})
+        rpc_entered, rpc_release = threading.Event(), threading.Event()
+        settle_release = threading.Event()
+
+        def held_register(**kwargs):
+            rpc_entered.set()
+            rpc_release.wait(5.0)
+
+        side.register_request_blocks = held_register
+        settle = worker._settle_stage3_early_send_terminals
+
+        def settle_after_the_poll(req_ids):
+            settle_release.wait(5.0)
+            settle(req_ids)
+
+        pending = worker._stage3_registration_pending
+
+        def pending_while_the_side_thread_records(req_id):
+            # Between the poll's two checks, let the side thread's RPC return
+            # and give it the time to record the registration.
+            rpc_release.set()
+            deadline = time.monotonic() + 0.5
+            while (
+                req_id not in worker._stage3_registered_sends
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            return pending(req_id)
+
+        with (
+            _stage3_option_env(),
+            patch.object(
+                worker, "_settle_stage3_early_send_terminals", settle_after_the_poll
+            ),
+            patch.object(
+                worker,
+                "_stage3_registration_pending",
+                pending_while_the_side_thread_records,
+            ),
+        ):
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            assert rpc_entered.wait(5.0)
+            engine.poll_results = [(["r1"], [], [])]
+            first, _ = worker.get_finished()
+            settle_release.set()
+            worker._reap_stage3_registrations({"r1"})
+            second, _ = worker.get_finished()
+        # The kept terminal is reported once, by this pass or the next,
+        # depending on when the side thread takes the lock back.
+        assert first | second == {"r1"} and not (first & second)
+        assert worker._stage3_early_send_terminals == {}
+
+    @pytest.mark.parametrize("probe", [False, True], ids=["expiry-scan", "probe-scan"])
+    def test_a_registration_recorded_during_a_poll_scan_waits_for_it(self, probe):
+        """The poll scans the registrations (the status probe's due list, the
+        expiry sweep) under the poll lock, where the side thread records
+        them, so a record cannot change the dict while the poll iterates it
+        ("dictionary changed size during iteration")."""
+        worker, _, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        recorders: list[threading.Thread] = []
+
+        def side_thread_record():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r2"] = _Stage3RegisteredSend(
+                    uuid=78,
+                    local_block_ids=(2,),
+                    num_tokens=4,
+                    expiration_time=now + 60,
+                )
+
+        class RecordedDuringTheScan(dict):
+            fired = False
+
+            def _record_now(self):
+                if not RecordedDuringTheScan.fired:
+                    RecordedDuringTheScan.fired = True
+                    thread = threading.Thread(target=side_thread_record)
+                    recorders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+            def __iter__(self):
+                for key in super().__iter__():
+                    self._record_now()
+                    yield key
+
+            def items(self):
+                for item in super().items():
+                    self._record_now()
+                    yield item
+
+        worker._stage3_registered_sends = RecordedDuringTheScan(
+            r1=_Stage3RegisteredSend(
+                uuid=77, local_block_ids=(1,), num_tokens=4, expiration_time=now + 60
+            )
+        )
+        if probe:
+            worker._stage3_status_probe_next["r1"] = now - 1
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if probe else 0.0,
+            ),
+        ):
+            worker.get_finished()
+        recorders[0].join(5.0)
+        assert set(worker._stage3_registered_sends) == {"r1", "r2"}
+        assert facade.get_request_block_status_calls == (
+            [[("r1", 77)]] if probe else []
+        )
+
+    def test_a_tombstone_send_added_during_the_swap_is_reported(self):
+        """get_finished reads and resets _done_sending under the poll lock,
+        where the side thread adds a cancelled registration's tombstone send,
+        so the send is reported by this pass or the next and never lost in
+        between."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        adders: list[threading.Thread] = []
+
+        def side_thread_tombstone():
+            with worker._stage3_poll_lock:
+                worker._done_sending.add("r-tomb")
+
+        class ReportedDuringTheSwap(set):
+            fired = False
+
+            def update(self, *others):
+                super().update(*others)
+                if not ReportedDuringTheSwap.fired:
+                    ReportedDuringTheSwap.fired = True
+                    thread = threading.Thread(target=side_thread_tombstone)
+                    adders.append(thread)
+                    thread.start()
+                    thread.join(0.3)
+
+        worker._stage3_reported_sends = ReportedDuringTheSwap()
+        with _stage3_option_env():
+            first, _ = worker.get_finished()
+            adders[0].join(5.0)
+            second, _ = worker.get_finished()
+        assert "r-tomb" in first | second
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_the_poll_runs_its_controller_rpcs_outside_the_poll_lock(self, rpc):
+        """While the poll waits on a controller RPC (the status probe, the
+        unclaimed cancel, a synchronous complete_request_blocks), the side
+        thread can take the poll lock, so a slow RPC does not hold up the
+        registrations async_register moves off the step."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        free: list[bool] = []
+        registration = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        worker._stage3_registered_sends["r1"] = registration
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return [2 for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                free.append(self._lock_is_free_for_another_thread(worker))
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert free == [True]
+        if rpc != "probe":
+            assert done_sending == {"r1"}
+            assert "r1" in worker._stage3_terminal_sends
+            assert "r1" not in worker._stage3_registered_sends
+
+    def test_a_replay_checks_one_snapshot_of_the_tombstones_and_registrations(
+        self,
+    ):
+        """A replayed send of a registered request is skipped. The side thread
+        reads the tombstones and the registrations under the poll lock
+        together, so the poll cannot retire the request (its tombstone, then
+        the delete, under the lock) between the two reads. Read one at a time,
+        the replay saw neither entry and registered a finished request again,
+        which then waited for the status probe or the TTL."""
+        worker, _, _, side = _stage3_option_producer({"async_register": True})
+        meta = _stage3_send_meta("r1", 77)
+        retirers: list[threading.Thread] = []
+        with _stage3_option_env():
+            worker._register_stage3_request_blocks(meta, side)
+            assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+            registration = worker._stage3_registered_sends["r1"]
+
+            def poll_retires_r1():
+                with worker._stage3_poll_lock:
+                    worker._stage3_terminal_sends["r1"] = registration
+                    del worker._stage3_registered_sends["r1"]
+
+            class RetiredAfterThisRead(dict):
+                def get(self, key, default=None):
+                    value = super().get(key, default)
+                    if key == "r1" and not retirers:
+                        thread = threading.Thread(target=poll_retires_r1)
+                        retirers.append(thread)
+                        thread.start()
+                        thread.join(0.3)
+                    return value
+
+            worker._stage3_terminal_sends = RetiredAfterThisRead(
+                worker._stage3_terminal_sends
+            )
+            worker._register_stage3_request_blocks(meta, side)
+            retirers[0].join(5.0)
+        assert [c["req_id"] for c in side.register_request_blocks_calls] == ["r1"]
+        assert "r1" in worker._stage3_terminal_sends
+        assert "r1" not in worker._stage3_registered_sends
+
+    @pytest.mark.parametrize("rpc", ["probe", "cancel", "complete"])
+    def test_a_registration_changed_during_an_rpc_keeps_it(self, rpc):
+        """The poll applies a controller RPC's result only to the registration
+        it was issued for. Here the side thread replaces r1's registration
+        (a new uuid) while the poll waits in the RPC: the stale result (a
+        cancelled status, a confirmed cancel, the old registration's
+        retirement) leaves the new registration alone."""
+        worker, engine, facade, _ = _stage3_option_producer({"async_register": True})
+        now = time.time()
+        worker._stage3_registered_sends["r1"] = _Stage3RegisteredSend(
+            uuid=77,
+            local_block_ids=(1,),
+            num_tokens=4,
+            expiration_time=now - 1 if rpc == "cancel" else now + 60,
+        )
+        newer = _Stage3RegisteredSend(
+            uuid=78, local_block_ids=(2,), num_tokens=4, expiration_time=now + 60
+        )
+
+        def register_again_during_the_rpc():
+            with worker._stage3_poll_lock:
+                worker._stage3_registered_sends["r1"] = newer
+
+        if rpc == "probe":
+            worker._stage3_status_probe_next["r1"] = now - 1
+
+            def get_request_block_status(keys):
+                register_again_during_the_rpc()
+                return [_STAGE3_REGISTRY_STATUS_CANCELLED for _ in keys]
+
+            facade.get_request_block_status = get_request_block_status
+        elif rpc == "cancel":
+
+            def cancel_request_blocks_if_unclaimed(**kwargs):
+                register_again_during_the_rpc()
+                return True
+
+            facade.cancel_request_blocks_if_unclaimed = (
+                cancel_request_blocks_if_unclaimed
+            )
+        else:
+            engine.poll_results = [(["r1"], [], [])]
+
+            def complete_request_blocks(**kwargs):
+                register_again_during_the_rpc()
+
+            facade.complete_request_blocks = complete_request_blocks
+        with (
+            _stage3_option_env(),
+            patch(
+                f"{_MOD}.dist_utils.get_stage3_status_probe_s",
+                return_value=1.0 if rpc == "probe" else 0.0,
+            ),
+        ):
+            done_sending, _ = worker.get_finished()
+        assert worker._stage3_registered_sends["r1"] is newer
+        if rpc == "complete":
+            # The old registration's own terminal is still reported.
+            assert done_sending == {"r1"}
+        else:
+            assert done_sending == set()
+            assert "r1" not in worker._stage3_send_outcomes
+
+    def test_a_kept_terminal_of_a_released_request_is_dropped(self):
+        """A terminal kept while a release-only step was pending matches no
+        registration once the step ends: it is dropped (as an unmatched
+        terminal always was), not left behind."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        entered, release = threading.Event(), threading.Event()
+
+        def held(metadata):
+            entered.set()
+            release.wait(5.0)
+
+        worker._maybe_delay_stage3_registration_for_test = held
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with _stage3_option_env():
+            worker._submit_stage3_registration(meta)
+            worker._stage3_register_gate.set()
+            assert entered.wait(5.0)
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_early_send_terminals == {"r1": False}
+            release.set()
+            worker._reap_stage3_registrations({"r1"})
+            assert worker.get_finished() == (set(), set())
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_send_outcomes == {}
+
+    def test_a_terminal_after_the_step_ended_is_not_kept(self):
+        """A step stops counting its requests as pending when it settles,
+        under the poll lock. A terminal polled after that, before the side
+        thread marks the step's future done, finds no pending step and is not
+        kept, so nothing is left behind for a request the step released."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        settled, finish = threading.Event(), threading.Event()
+        settle = worker._settle_stage3_early_send_terminals
+
+        def settle_then_hold(req_ids):
+            settle(req_ids)
+            # The side thread loses the GIL between the settle and the end
+            # of the step's future.
+            settled.set()
+            finish.wait(5.0)
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with (
+            _stage3_option_env(),
+            patch.object(
+                worker, "_settle_stage3_early_send_terminals", settle_then_hold
+            ),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._stage3_register_gate.set()
+            assert settled.wait(5.0)
+            ((future, _),) = worker._stage3_register_futures
+            assert not future.done()
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+            finish.set()
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_step_whose_client_fails_still_ends(self):
+        """Creating the side thread's controller client is part of the step:
+        when it fails, the step still ends (its requests stop counting as
+        pending and their kept terminals are dropped), and the error surfaces
+        when the runner reaps the step."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._new_raiden_controller_facade = MagicMock(
+            side_effect=RuntimeError("no controller")
+        )
+        worker._stage3_early_send_terminals["r1"] = False
+        with _stage3_option_env():
+            worker._submit_stage3_registration(_stage3_send_meta("r1", 77))
+            worker._stage3_register_gate.set()
+            with pytest.raises(RuntimeError, match="no controller"):
+                worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_early_send_terminals == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_step_the_executor_refuses_leaves_nothing_pending(self):
+        """A step whose submit raises (here: the executor is shut down)
+        never runs, so it never settles. Its requests must not count as
+        pending, or every later terminal for them would be kept for good."""
+        worker, engine, _, _ = _stage3_option_producer({"async_register": True})
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.shutdown()
+        worker._stage3_register_executor = executor
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with _stage3_option_env():
+            with pytest.raises(RuntimeError, match="shutdown"):
+                worker._submit_stage3_registration(meta)
+            assert worker._stage3_pending_registrations == {}
+            assert worker._stage3_register_futures == []
+            engine.poll_results = [(["r1"], [], [])]
+            assert worker.get_finished() == (set(), set())
+        assert worker._stage3_early_send_terminals == {}
+
+    def test_a_step_that_runs_at_once_settles_after_it_counts(self):
+        """The submit and the pending count share one poll-lock section, so
+        even a step the executor runs at once cannot settle (and end the
+        count) before its requests count as pending."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+
+        class EagerExecutor:
+            """Starts each step at once and lets it run inside submit, as a
+            fast side thread could."""
+
+            def submit(self, fn):
+                future: concurrent.futures.Future = concurrent.futures.Future()
+
+                def run():
+                    try:
+                        future.set_result(fn())
+                    except BaseException as exc:
+                        future.set_exception(exc)
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                thread.join(0.2)
+                return future
+
+        worker._stage3_register_executor = EagerExecutor()
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_release["r1"] = 77
+        with (
+            _stage3_option_env(),
+            patch(f"{_MOD}._STAGE3_ASYNC_REGISTER_DELAY_S", 0.0),
+        ):
+            worker._submit_stage3_registration(meta)
+            worker._reap_stage3_registrations({"r1"})
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_request_stays_pending_until_its_last_step_ends(self):
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._stage3_pending_registrations = {"r1": 2}
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert worker._stage3_registration_pending("r1")
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert not worker._stage3_registration_pending("r1")
+
+    def test_settling_drops_only_the_step_s_kept_terminals(self):
+        """At the end of a side-thread step, a terminal still kept for one of
+        its requests is dropped; the step's records already applied theirs."""
+        worker, _, _, _ = _stage3_option_producer({"async_register": True})
+        worker._stage3_pending_registrations = {"r1": 1}
+        worker._stage3_early_send_terminals = {"r1": True, "r2": False}
+        worker._settle_stage3_early_send_terminals(frozenset({"r1"}))
+        assert worker._stage3_early_send_terminals == {"r2": False}
+        assert worker._stage3_send_outcomes == {}
+        assert worker._stage3_pending_registrations == {}
+
+    def test_a_completed_send_completes_on_the_side_thread(self):
+        worker, engine, facade, side = _stage3_option_producer({"async_complete": True})
+        threads: list[str] = []
+
+        def complete(**kwargs):
+            threads.append(threading.current_thread().name)
+            side.complete_request_blocks_calls.append(kwargs)
+
+        side.complete_request_blocks = complete
+        with _stage3_option_env():
+            worker.process_send_load(_stage3_send_meta("r1", 77))
+            engine.poll_results = [(["r1"], [], [])]
+            done_sending, _ = worker.get_finished()
+            assert done_sending == {"r1"}
+            future, uuid = worker._stage3_complete_futures["r1"]
+            future.result(timeout=5)
+            # The next poll retires the finished background complete.
+            assert worker.get_finished() == (set(), set())
+        assert uuid == 77
+        assert worker._stage3_complete_futures == {}
+        assert side.complete_request_blocks_calls == [
+            {"req_id": "r1", "uuid": 77, "unit": worker._raiden_work_unit}
+        ]
+        assert threads and threads[0].startswith("raiden-complete")
+        assert facade.complete_request_blocks_calls == []
