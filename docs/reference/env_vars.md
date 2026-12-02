@@ -139,6 +139,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `VLLM_TPU_VISION_ATTN_BACKEND` | `"auto"` | Vision encoder attention backend for `TpuMMEncoderAttention` (`"auto"`, `"v2"`, or `"v1"`, case-insensitive). `"auto"` selects the Q-block pipelined varlen `flash_attention_v2` kernel on TPU v7x (BF16, `head_dim <= 256`, MHA/GQA) and falls back to the dense `v1` kernel / `forward_native` otherwise. |
 
 ### In-graph RoPE
 

@@ -84,3 +84,93 @@ def test_vision_attention_falls_back_for_cross_attention(monkeypatch):
     assert called["args"][0] is query
     assert called["args"][1] is key
     assert called["args"][2] is value
+
+
+def test_vision_attention_v2_routes_bf16_on_v7x_and_preserves_shape(monkeypatch):
+    from vllm_torchtpu.layers.adapter import vision_attention as va
+
+    calls = {}
+
+    def fake_v2_op(q, k, v, cu):
+        calls["q"] = q
+        calls["k"] = k
+        calls["v"] = v
+        calls["cu"] = cu
+        return q
+
+    monkeypatch.delenv("VLLM_TPU_VISION_ATTN_BACKEND", raising=False)
+    monkeypatch.setattr(va, "_is_tpu_v7x", lambda: True)
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fake_v2_op)
+
+    attn = make_attention(num_heads=16, head_size=64, scale=64**-0.5)
+    q = torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)
+    k = torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)
+    v = torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)
+    cu_seqlens = torch.tensor([0, 2, 5, 0], dtype=torch.int32)
+
+    out = attn.forward_oot(q, k, v, cu_seqlens=cu_seqlens)
+
+    assert out.shape == q.shape
+    assert calls["q"].shape == (5, 16, 64)
+    assert calls["k"].shape == (5, 16, 64)
+    assert calls["v"].shape == (5, 16, 64)
+    assert calls["cu"].tolist() == [0, 2, 5, 0]
+    assert torch.equal(calls["q"], q.reshape(5, 16, 64))
+
+
+def test_vision_attention_v2_supports_gqa_and_batched_no_cu_seqlens(monkeypatch):
+    from vllm_torchtpu.layers.adapter import vision_attention as va
+
+    calls = {}
+
+    def fake_v2_op(q, k, v, cu):
+        calls["q"] = q
+        calls["k"] = k
+        calls["cu"] = cu
+        return q
+
+    monkeypatch.delenv("VLLM_TPU_VISION_ATTN_BACKEND", raising=False)
+    monkeypatch.setattr(va, "_is_tpu_v7x", lambda: True)
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fake_v2_op)
+
+    attn = make_attention(num_heads=8, num_kv_heads=2, head_size=64, scale=0.25)
+    q = torch.ones((2, 4, 8, 64), dtype=torch.bfloat16)
+    k = torch.ones((2, 4, 2, 64), dtype=torch.bfloat16)
+    v = torch.ones((2, 4, 2, 64), dtype=torch.bfloat16)
+
+    out = attn.forward_oot(q, k, v)
+
+    assert out.shape == q.shape
+    assert calls["q"].shape == (8, 8, 64)
+    assert calls["k"].shape == (8, 2, 64)
+    assert calls["cu"].tolist() == [0, 4, 8]
+    # Non-default scale (0.25 vs 64**-0.5 = 0.125) folds ratio 2.0 into q.
+    assert torch.allclose(calls["q"].float(), torch.full((8, 8, 64), 2.0))
+
+
+def test_vision_attention_env_v1_overrides_v7x_v2(monkeypatch):
+    from vllm_torchtpu.layers.adapter import vision_attention as va
+
+    used = []
+
+    def fake_v1_op(q, k, v, q_seg, kv_seg):
+        used.append("v1")
+        return q
+
+    def fail_v2_op(*args, **kwargs):
+        raise AssertionError(
+            "v2 should be bypassed when VLLM_TPU_VISION_ATTN_BACKEND=v1"
+        )
+
+    monkeypatch.setenv("VLLM_TPU_VISION_ATTN_BACKEND", "v1")
+    monkeypatch.setattr(va, "_is_tpu_v7x", lambda: True)
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op", fake_v1_op)
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", fail_v2_op)
+
+    attn = make_attention(num_heads=16, head_size=64, scale=64**-0.5)
+    q = torch.ones((1, 5, 16, 64), dtype=torch.bfloat16)
+
+    out = attn.forward_oot(q, q, q)
+
+    assert out.shape == q.shape
+    assert used == ["v1"]
