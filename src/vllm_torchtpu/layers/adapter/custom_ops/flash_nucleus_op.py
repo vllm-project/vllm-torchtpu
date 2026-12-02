@@ -50,7 +50,7 @@ _tp_exact_ops: dict[tuple[Any, ...], Any] = {}
 def _fmt_float_tag(v: float | None) -> str:
     if v is None:
         return "none"
-    return f"{v:.6g}".replace("-", "m").replace(".", "p").replace("+", "")
+    return float(v).hex().replace("-", "m").replace("+", "p").replace(".", "_")
 
 
 def _op_tag(
@@ -89,10 +89,12 @@ def is_pallas_head_supported(
     has_bias: bool = False,
 ) -> bool:
     """Whether this LM-head shard satisfies the Pallas kernel envelope."""
+    if has_bias:
+        return False
     jax_dtype = _TORCH_TO_JAX_DTYPE.get(weight_dtype)
     if jax_dtype is None:
         return False
-    return is_pallas_supported(hidden_size, shard_vocab, jax_dtype, has_bias=has_bias)
+    return is_pallas_supported(hidden_size, shard_vocab, jax_dtype)
 
 
 def try_build_tp_mesh(tp_size: int) -> Any | None:
@@ -266,13 +268,16 @@ def prebuild_flash_nucleus_ops(
     use_pallas: bool = True,
     can_use_direct_weight: bool = True,
     vmem_spill_threshold_bytes: int = 0,
-) -> bool:
+) -> tuple[bool, str | None]:
     """Eagerly builds TorchTPU custom-op handles outside ``torch.compile`` tracing.
 
-    Returns ``True`` iff the single-op on-device exact path was registered.
+    Returns ``(True, None)`` when registered, or ``(False, reason)`` otherwise.
     """
     if not can_use_direct_weight:
-        return False
+        return (
+            False,
+            "lm_head must be unquantized, unbiased, and match hidden_dtype/head_dtype",
+        )
     from torch_tpu._internal import pallas  # noqa: PLC0415
 
     if tp_size == 1:
@@ -315,11 +320,14 @@ def prebuild_flash_nucleus_ops(
                 lambda x, _w, _t, _k, _p, _u, _s0, _s1, _np: _fake_outputs(x)
             )
             _single_shard_ops[s_key] = op
-        return True
+        return True, None
 
     tp_mesh = try_build_tp_mesh(tp_size)
     if tp_mesh is None:
-        return False
+        return (
+            False,
+            f"cannot build a rank-aligned 1D TP mesh for tp_size={tp_size}",
+        )
 
     w_spec = P(None, TP_AXIS_NAME) if weight_transposed else P(TP_AXIS_NAME, None)
     in_specs = (
@@ -384,7 +392,7 @@ def prebuild_flash_nucleus_ops(
             lambda x, _w, _t, _k, _p, _u, _s0, _s1, _vs, _np: _fake_outputs(x)
         )
         _tp_exact_ops[t_key] = op
-    return True
+    return True, None
 
 
 def flash_nucleus_single_shard_op(

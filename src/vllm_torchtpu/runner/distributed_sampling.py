@@ -54,6 +54,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+DistributedChunkMode = DistributedSamplingMode | FlashNucleusMode
+
 
 class VocabParallelSamplingConfig(StrEnum):
     OFF = "off"
@@ -206,6 +208,32 @@ def _ineligible_reason(
     return owner, None
 
 
+def _resolve_sampling_owner(
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    *,
+    config: VocabParallelSamplingConfig,
+    speculative: bool,
+    allow_single_shard: bool,
+) -> torch.nn.Module | None:
+    owner, reason = _ineligible_reason(
+        model,
+        dp_lockstep,
+        speculative=speculative,
+        allow_single_shard=allow_single_shard,
+    )
+    if reason is not None:
+        logger.warning_once(
+            "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
+            "full-logits sampling.",
+            VOCAB_PARALLEL_SAMPLING_KEY,
+            config.value,
+            reason,
+        )
+        return None
+    return owner
+
+
 def resolve_head_owner(
     model: torch.nn.Module,
     dp_lockstep: bool,
@@ -214,17 +242,13 @@ def resolve_head_owner(
 ) -> torch.nn.Module | None:
     """Returns the module holding ``lm_head`` and ``logits_processor``, or
     ``None`` (with one ``warning_once``) when the config is ineligible."""
-    owner, reason = _ineligible_reason(model, dp_lockstep, speculative=speculative)
-    if reason is not None:
-        logger.warning_once(
-            "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
-            "full-logits sampling.",
-            VOCAB_PARALLEL_SAMPLING_KEY,
-            VocabParallelSamplingConfig.ALL.value,
-            reason,
-        )
-        return None
-    return owner
+    return _resolve_sampling_owner(
+        model,
+        dp_lockstep,
+        config=VocabParallelSamplingConfig.ALL,
+        speculative=speculative,
+        allow_single_shard=False,
+    )
 
 
 def resolve_flash_nucleus_owner(
@@ -238,22 +262,13 @@ def resolve_flash_nucleus_owner(
     Unlike ``ALL``, FlashNucleus also supports ``TP=1`` and ``DP+EP`` with
     ``TP=1`` in addition to ``TP > 1``.
     """
-    owner, reason = _ineligible_reason(
+    return _resolve_sampling_owner(
         model,
         dp_lockstep,
+        config=VocabParallelSamplingConfig.FLASH_NUCLEUS,
         speculative=speculative,
         allow_single_shard=True,
     )
-    if reason is not None:
-        logger.warning_once(
-            "Ignoring %s=%s for non-greedy sampling: %s. Falling back to "
-            "full-logits sampling.",
-            VOCAB_PARALLEL_SAMPLING_KEY,
-            VocabParallelSamplingConfig.FLASH_NUCLEUS.value,
-            reason,
-        )
-        return None
-    return owner
 
 
 def resolve_greedy_head_owner(

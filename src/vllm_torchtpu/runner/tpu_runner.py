@@ -190,6 +190,9 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
     thinking_budget_tracker,
 )
+from vllm_torchtpu.runner import (
+    flash_nucleus as flash_nucleus_runner,
+)
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
@@ -283,9 +286,7 @@ class ExecuteModelState:
     # Per chunk, the distributed sampling mode when logits_list[i] holds
     # selected hidden states ([rows, hidden_size]), or None for full logits.
     distributed_sampling_modes: list[
-        distributed_sampling_ops.DistributedSamplingMode
-        | flash_nucleus_ops.FlashNucleusMode
-        | None
+        distributed_sampling.DistributedChunkMode | None
     ] = field(default_factory=list)
     kv_save_nan_check: KVSaveNanCheck | None = None
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
@@ -4659,9 +4660,7 @@ class TPUModelRunner(GPUModelRunner):
             not top_tokens and self._distributed_sampling_step_eligible()
         )
         distributed_sampling_modes: list[
-            distributed_sampling_ops.DistributedSamplingMode
-            | flash_nucleus_ops.FlashNucleusMode
-            | None
+            distributed_sampling.DistributedChunkMode | None
         ] = []
 
         # NOTE: setup current batch's metadata for kv connector.
@@ -4891,11 +4890,7 @@ class TPUModelRunner(GPUModelRunner):
             hidden_states = cast(torch.Tensor, hidden_states)
 
             layout_plan = self._last_sequence_layout_plan
-            chunk_dist_mode: (
-                distributed_sampling_ops.DistributedSamplingMode
-                | flash_nucleus_ops.FlashNucleusMode
-                | None
-            ) = None
+            chunk_dist_mode: distributed_sampling.DistributedChunkMode | None = None
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -5593,11 +5588,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         top_tokens: bool,
-        distributed_mode: (
-            distributed_sampling_ops.DistributedSamplingMode
-            | flash_nucleus_ops.FlashNucleusMode
-            | None
-        ) = None,
+        distributed_mode: distributed_sampling.DistributedChunkMode | None = None,
         all_greedy: bool,
         sampling_generator: torch.Generator | None,
         grammar_output: "GrammarOutput | None",
@@ -6562,34 +6553,7 @@ class TPUModelRunner(GPUModelRunner):
                 vp_sampling
                 is distributed_sampling.VocabParallelSamplingConfig.FLASH_NUCLEUS
             ):
-                fn_owner = distributed_sampling.resolve_flash_nucleus_owner(
-                    self.model,
-                    self._dp_lockstep_enabled(),
-                    speculative=self.speculative_config is not None,
-                )
-                if fn_owner is not None:
-                    fn_spec = flash_nucleus_ops.prebuild_for_owner(fn_owner)
-                    if not fn_spec.on_device_exact_fallback:
-                        logger.warning_once(
-                            "Ignoring %s=%s: requires an unquantized, unbiased LM "
-                            "head on TP=1 or a 1D TP mesh. Falling back to "
-                            "full-logits sampling.",
-                            distributed_sampling.VOCAB_PARALLEL_SAMPLING_KEY,
-                            vp_sampling.value,
-                        )
-                    else:
-                        self._distributed_sampling_owner = fn_owner
-                        self._flash_nucleus_spec = fn_spec
-                        logger.info(
-                            "FlashNucleus enabled: tp=%d shard_vocab=%d "
-                            "hidden=%d transposed=%s use_pallas=%s merged_cands=%d",
-                            fn_spec.tp_size,
-                            fn_spec.shard_vocab,
-                            fn_spec.hidden_size,
-                            fn_spec.weight_transposed,
-                            fn_spec.use_pallas,
-                            fn_spec.merged_candidates,
-                        )
+                flash_nucleus_runner.maybe_init_flash_nucleus(self)
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -7607,37 +7571,7 @@ class TPUModelRunner(GPUModelRunner):
                         if num_reqs >= min(num_tokens, self.max_num_reqs):
                             break
         if self._flash_nucleus_spec is not None:
-            fn_width = flash_nucleus_ops.rng_cand_width(self._flash_nucleus_spec) + 4
-            with self._precompile_timed("flash_nucleus_sampling"):
-                for num_reqs in self.num_reqs_paddings:
-                    dummy_hidden = torch.zeros(
-                        (num_reqs, hsize),
-                        dtype=self._hidden_states_dtype,
-                        device=self.device,
-                    )
-                    # Warm with temp=0.0 so all-zero dummy hidden states certify
-                    # on the fast path while still compiling the lax.cond graph.
-                    dummy_temps = torch.zeros(
-                        (num_reqs, 1), dtype=torch.float32, device=self.device
-                    )
-                    dummy_top_k = torch.zeros(
-                        (num_reqs, 1), dtype=torch.int32, device=self.device
-                    )
-                    dummy_top_p = torch.full(
-                        (num_reqs, 1), 0.95, dtype=torch.float32, device=self.device
-                    )
-                    dummy_u = torch.rand(
-                        (num_reqs, fn_width), dtype=torch.float32, device=self.device
-                    )
-                    out_fast = self.sample_flash_nucleus_fast(
-                        dummy_hidden, dummy_temps, dummy_top_k, dummy_top_p, dummy_u
-                    )
-                    synchronize_tensors(out_fast)
-                    out_pure = self.sample_flash_nucleus_pure(
-                        dummy_hidden, dummy_temps, dummy_top_k, dummy_top_p, dummy_u
-                    )
-                    synchronize_tensors(out_pure)
-                    logger.info("  -- num_seqs: %d", num_reqs)
+            flash_nucleus_runner.precompile_flash_nucleus(self, hsize)
             return
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
@@ -10013,18 +9947,6 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
 
-    @staticmethod
-    def _unpack_flash_nucleus_rng(
-        u_all: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Splits ``u_all [B, K + 4]`` into ``(u_cand, seed0, seed1)``."""
-        u_cand = u_all[:, :-4]
-        hi0 = (u_all[:, -4] * 65536.0).to(torch.int32) & 0xFFFF
-        lo0 = (u_all[:, -3] * 65536.0).to(torch.int32) & 0xFFFF
-        hi1 = (u_all[:, -2] * 65536.0).to(torch.int32) & 0xFFFF
-        lo1 = (u_all[:, -1] * 65536.0).to(torch.int32) & 0xFFFF
-        return u_cand, (hi0 << 16) | lo0, (hi1 << 16) | lo1
-
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def sample_flash_nucleus_fast(
         self,
@@ -10034,20 +9956,8 @@ class TPUModelRunner(GPUModelRunner):
         top_p: torch.Tensor,
         u_all: torch.Tensor,
     ) -> torch.Tensor:
-        if self._distributed_sampling_owner is None or self._flash_nucleus_spec is None:
-            raise RuntimeError("FlashNucleus path requires a resolved head owner")
-        u_cand, seed0, seed1 = self._unpack_flash_nucleus_rng(u_all)
-        return flash_nucleus_ops.sample_flash_nucleus(
-            self._distributed_sampling_owner,
-            self._flash_nucleus_spec,
-            hidden_states,
-            temperatures,
-            top_k,
-            top_p,
-            u_cand,
-            seed0,
-            seed1,
-            with_gumbel=False,
+        return flash_nucleus_runner.run_compiled_sample(
+            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=False
         )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -10059,63 +9969,14 @@ class TPUModelRunner(GPUModelRunner):
         top_p: torch.Tensor,
         u_all: torch.Tensor,
     ) -> torch.Tensor:
-        if self._distributed_sampling_owner is None or self._flash_nucleus_spec is None:
-            raise RuntimeError("FlashNucleus path requires a resolved head owner")
-        u_cand, seed0, seed1 = self._unpack_flash_nucleus_rng(u_all)
-        return flash_nucleus_ops.sample_flash_nucleus(
-            self._distributed_sampling_owner,
-            self._flash_nucleus_spec,
-            hidden_states,
-            temperatures,
-            top_k,
-            top_p,
-            u_cand,
-            seed0,
-            seed1,
-            with_gumbel=True,
-        )
-
-    def _sample_flash_nucleus(
-        self,
-        sample_hidden_states: torch.Tensor,
-        mode: flash_nucleus_ops.FlashNucleusMode,
-        cur_start_idx: int,
-        cur_end_idx: int,
-        sampling_generator: torch.Generator | None,
-    ) -> torch.Tensor:
-        assert self._flash_nucleus_spec is not None
-        # Pad inactive rows with temp=0.0 (greedy) so zero hidden states always
-        # certify and never trigger the exact fallback.
-        temperatures, top_k, top_p = self._build_padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            sample_hidden_states,
-            temp_dtype=torch.float32,
-            pad_temperature=0.0,
-        )
-        rows = sample_hidden_states.shape[0]
-        width = flash_nucleus_ops.rng_cand_width(self._flash_nucleus_spec) + 4
-        u_all = torch.rand(
-            (rows, width),
-            dtype=torch.float32,
-            device=sample_hidden_states.device,
-            generator=sampling_generator,
-        )
-        if mode is flash_nucleus_ops.FlashNucleusMode.PURE_TEMP:
-            return self.sample_flash_nucleus_pure(
-                sample_hidden_states, temperatures, top_k, top_p, u_all
-            )
-        return self.sample_flash_nucleus_fast(
-            sample_hidden_states, temperatures, top_k, top_p, u_all
+        return flash_nucleus_runner.run_compiled_sample(
+            self, hidden_states, temperatures, top_k, top_p, u_all, with_gumbel=True
         )
 
     def _sample_distributed(
         self,
         sample_hidden_states: torch.Tensor,
-        mode: (
-            distributed_sampling_ops.DistributedSamplingMode
-            | flash_nucleus_ops.FlashNucleusMode
-        ),
+        mode: distributed_sampling.DistributedChunkMode,
         cur_start_idx: int,
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
@@ -10123,7 +9984,8 @@ class TPUModelRunner(GPUModelRunner):
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
         if isinstance(mode, flash_nucleus_ops.FlashNucleusMode):
-            return self._sample_flash_nucleus(
+            return flash_nucleus_runner.sample_flash_nucleus_step(
+                self,
                 sample_hidden_states,
                 mode,
                 cur_start_idx,

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -31,7 +32,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+from vllm_torchtpu.runner import distributed_sampling
+from vllm_torchtpu.runner import flash_nucleus as flash_nucleus_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
@@ -78,13 +80,23 @@ class _HeadShard(torch.nn.Module):
 
 
 class _Owner(torch.nn.Module):
-    def __init__(self, head: torch.nn.Module, vocab_size: int, *, scale: float = 1.0):
+    def __init__(
+        self,
+        head: torch.nn.Module,
+        vocab_size: int,
+        *,
+        scale: float = 1.0,
+        head_dtype: torch.dtype | None = None,
+    ):
         super().__init__()
         self.lm_head = head
+        model_cfg = (
+            None if head_dtype is None else SimpleNamespace(head_dtype=head_dtype)
+        )
         with patch.object(
             lp_module,
             "get_current_vllm_config",
-            return_value=SimpleNamespace(model_config=None),
+            return_value=SimpleNamespace(model_config=model_cfg),
         ):
             self.logits_processor = LogitsProcessor(vocab_size, scale=scale)
 
@@ -96,7 +108,7 @@ def _make_batch(*params: SamplingParams, vocab_size: int = 100000):
         [p.top_k if p.top_k > 0 else vocab_size for p in params], dtype=torch.int32
     )
     top_p = torch.tensor([p.top_p for p in params], dtype=torch.float32)
-    ib = SimpleNamespace(
+    return SimpleNamespace(
         num_reqs=n,
         req_ids=[f"r{i}" for i in range(n)],
         all_greedy=all(p.temperature <= 1e-5 for p in params),
@@ -105,8 +117,6 @@ def _make_batch(*params: SamplingParams, vocab_size: int = 100000):
         top_k_cpu_tensor=top_k,
         top_p_cpu_tensor=top_p,
     )
-    reqs = {f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)}
-    return ib, reqs
 
 
 def test_config_and_eligibility():
@@ -120,7 +130,7 @@ def test_config_and_eligibility():
     tp1_owner = _Owner(_HeadShard(1024, 256, tp_size=1), 1024)
     tp4_owner = _Owner(_HeadShard(1024, 256, tp_size=4), 4096)
     # FlashNucleus admits TP=1, DP+EP with TP=1, and TP>1, but rejects DP+EP with TP>1
-    # and speculative decoding.
+    # and speculative decoding (for both TP=1 and TP>1).
     assert (
         distributed_sampling.resolve_flash_nucleus_owner(tp1_owner, dp_lockstep=False)
         is tp1_owner
@@ -139,15 +149,22 @@ def test_config_and_eligibility():
     )
     assert (
         distributed_sampling.resolve_flash_nucleus_owner(
+            tp1_owner, dp_lockstep=False, speculative=True
+        )
+        is None
+    )
+    assert (
+        distributed_sampling.resolve_flash_nucleus_owner(
             tp4_owner, dp_lockstep=False, speculative=True
         )
         is None
     )
 
 
-def test_inspect_head_spec_pallas_and_quantized_gating():
+def test_inspect_head_spec_pallas_head_dtype_and_quantized_gating():
     spec_ok = flash_nucleus_ops.inspect_head_spec(
-        _Owner(_HeadShard(2048, 256, tp_size=4, transposed=True), 8192, scale=0.8)
+        _Owner(_HeadShard(2048, 256, tp_size=4, transposed=True), 8192, scale=0.8),
+        hidden_dtype=torch.bfloat16,
     )
     assert spec_ok.can_use_direct_weight
     assert spec_ok.use_pallas
@@ -162,7 +179,8 @@ def test_inspect_head_spec_pallas_and_quantized_gating():
     assert spec_narrow.can_use_direct_weight
     assert not spec_narrow.use_pallas
 
-    # Quantized or biased LM heads disable direct weight path cleanly.
+    # Quantized, biased, or mismatched head_dtype/hidden_dtype heads disable
+    # the direct weight path.
     spec_quant = flash_nucleus_ops.inspect_head_spec(
         _Owner(_HeadShard(2048, 256, tp_size=2, quantized=True), 4096)
     )
@@ -175,9 +193,37 @@ def test_inspect_head_spec_pallas_and_quantized_gating():
     assert not spec_bias.can_use_direct_weight
     assert not spec_bias.use_pallas
 
+    spec_fp32_head = flash_nucleus_ops.inspect_head_spec(
+        _Owner(
+            _HeadShard(2048, 256, tp_size=1, dtype=torch.float32),
+            2048,
+            head_dtype=torch.float32,
+        ),
+        hidden_dtype=torch.bfloat16,
+    )
+    assert not spec_fp32_head.can_use_direct_weight
+    assert not spec_fp32_head.use_pallas
+
+
+def test_maybe_init_flash_nucleus_reports_prebuilt_reason(caplog):
+    owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
+    runner = SimpleNamespace(
+        model=owner,
+        _dp_lockstep_enabled=lambda: False,
+        speculative_config=None,
+        _hidden_states_dtype=torch.bfloat16,
+        _distributed_sampling_owner=None,
+        _flash_nucleus_spec=None,
+    )
+    with caplog.at_level(logging.WARNING):
+        flash_nucleus_runner.maybe_init_flash_nucleus(runner)
+    assert runner._distributed_sampling_owner is None
+    assert runner._flash_nucleus_spec is None
+    assert any("not TPU" in rec.getMessage() for rec in caplog.records)
+
 
 def test_select_flash_nucleus_chunk_mode_routing_and_cap():
-    ib_p, _ = _make_batch(SamplingParams(temperature=0.8, top_k=-1, top_p=0.95))
+    ib_p = _make_batch(SamplingParams(temperature=0.8, top_k=-1, top_p=0.95))
     assert (
         distributed_sampling.select_flash_nucleus_chunk_mode(
             ib_p, 0, 1, 100000, max_topk=512
@@ -185,7 +231,7 @@ def test_select_flash_nucleus_chunk_mode_routing_and_cap():
         is Mode.FAST
     )
 
-    ib_pure, _ = _make_batch(
+    ib_pure = _make_batch(
         SamplingParams(temperature=0.8, top_k=-1, top_p=0.95),
         SamplingParams(temperature=1.0, top_k=-1, top_p=1.0),
     )
@@ -196,7 +242,7 @@ def test_select_flash_nucleus_chunk_mode_routing_and_cap():
         is Mode.PURE_TEMP
     )
 
-    ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=600, top_p=0.95))
+    ib_wide = _make_batch(SamplingParams(temperature=1.0, top_k=600, top_p=0.95))
     assert (
         distributed_sampling.select_flash_nucleus_chunk_mode(
             ib_wide, 0, 1, 100000, max_topk=512
@@ -208,7 +254,7 @@ def test_select_flash_nucleus_chunk_mode_routing_and_cap():
 def test_unpack_flash_nucleus_rng_full_32bit_seeds():
     u_all = torch.zeros((2, 12), dtype=torch.float32)
     u_all[0, -4:] = torch.tensor([0.5, 0.25, 0.75, 0.125])
-    u_cand, s0, s1 = TPUModelRunner._unpack_flash_nucleus_rng(u_all)
+    u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_all)
     assert u_cand.shape == (2, 8)
     assert int(s0[0]) == ((0x8000 << 16) | 0x4000) - (1 << 32)
     assert int(s1[0]) == ((0xC000 << 16) | 0x2000) - (1 << 32)
@@ -218,7 +264,7 @@ def test_unpack_flash_nucleus_rng_full_32bit_seeds():
 def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     owner = _Owner(_HeadShard(1024, 16, tp_size=1), 1024)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
-    ib, _ = _make_batch(
+    ib = _make_batch(
         SamplingParams(temperature=0.8, top_k=-1, top_p=0.95), vocab_size=1024
     )
     ib.req_ids = ["__warmup_0__", None]
@@ -246,13 +292,15 @@ def test_runner_sample_flash_nucleus_pads_inactive_rows_as_greedy(mode):
     key = "pure" if mode is Mode.PURE_TEMP else "fast"
     temps, u_shape = seen[key]
     assert out.shape == (4, 1)
-    assert u_shape == (4, flash_nucleus_ops.rng_cand_width(spec) + 4)
+    assert u_shape == (4, flash_nucleus_runner.rng_width(spec))
     # Active row keeps 0.8; padded rows [1..3] are 0.0 (greedy) so they always certify.
     np.testing.assert_allclose(temps.squeeze(-1).numpy(), [0.8, 0.0, 0.0, 0.0])
 
 
 def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
-    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(
+        flash_nucleus_runner, "synchronize_tensors", lambda *a, **k: None
+    )
     owner = _Owner(_HeadShard(1024, 16, tp_size=2), 2048)
     spec = flash_nucleus_ops.inspect_head_spec(owner)
     calls: list[tuple[str, int, int]] = []
@@ -285,7 +333,7 @@ def test_precompile_flash_nucleus_warms_fast_and_pure(monkeypatch):
         ),
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
-    expected_w = flash_nucleus_ops.rng_cand_width(spec) + 4
+    expected_w = flash_nucleus_runner.rng_width(spec)
     assert calls == [
         ("fast", 4, expected_w),
         ("pure", 4, expected_w),
@@ -307,12 +355,12 @@ def test_sample_flash_nucleus_single_shard_compiled_on_tpu(with_gumbel):
     head.weight = torch.nn.Parameter(w, False)
     owner = _Owner(head, 1024).to(dev)
 
-    spec = flash_nucleus_ops.prebuild_for_owner(owner)
-    assert spec.on_device_exact_fallback
+    spec = flash_nucleus_ops.prebuild_for_owner(owner, hidden_dtype=torch.bfloat16)
+    assert spec.ops_prebuilt
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _run(h, t, k, p, u_all):
-        u_cand, s0, s1 = TPUModelRunner._unpack_flash_nucleus_rng(u_all)
+        u_cand, s0, s1 = flash_nucleus_runner.unpack_rng(u_all)
         return flash_nucleus_ops.sample_flash_nucleus(
             owner, spec, h, t, k, p, u_cand, s0, s1, with_gumbel=with_gumbel
         )
@@ -322,7 +370,7 @@ def test_sample_flash_nucleus_single_shard_compiled_on_tpu(with_gumbel):
     k = torch.zeros((8, 1), dtype=torch.int32, device=dev)
     p = torch.full((8, 1), 0.95, dtype=torch.float32, device=dev)
     u_all = torch.rand(
-        (8, flash_nucleus_ops.rng_cand_width(spec) + 4),
+        (8, flash_nucleus_runner.rng_width(spec)),
         dtype=torch.float32,
         device=dev,
     )

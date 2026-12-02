@@ -14,10 +14,13 @@
 """Device-side FlashNucleus sampling adapter for single- and multi-rank LM heads.
 
 Supports greedy, top-p-only (without top-k), top-k + top-p, pure-temperature,
-and mixed chunks in a single compiled TPU op without materializing
-full-vocabulary ``[B, V]`` logits in HBM. Uncertified rows execute an exact
-on-device micro-batched ``lax.scan`` + ``lax.cond`` fallback (<= 8 rows/chunk),
-preserving 100% exactness under async scheduling with zero host sync.
+and mixed chunks in a single compiled TPU op. On ``TP > 1``, logits stay
+sharded across TP without a full-vocab all-gather; when a shard's
+``[B, V_shard]`` float32 logits reach ``4x`` per-core VMEM and
+``V_shard % 512 == 0``, the fused Pallas kernel also avoids materializing
+``[B, V_shard]`` logits in HBM. Uncertified rows execute an exact on-device
+micro-batched ``lax.scan`` + ``lax.cond`` fallback (<= 8 rows/chunk),
+preserving exactness under async scheduling with zero host sync.
 """
 
 from __future__ import annotations
@@ -73,7 +76,8 @@ class FlashNucleusHeadSpec:
     soft_cap: float | None
     k_lane: int = DEFAULT_K_LANE
     vmem_spill_threshold_bytes: int = 0
-    on_device_exact_fallback: bool = False
+    ops_prebuilt: bool = False
+    ops_prebuilt_reason: str | None = None
 
     @property
     def local_candidates(self) -> int:
@@ -102,7 +106,10 @@ def _is_unquantized_head(head: VocabParallelEmbedding) -> bool:
 
 
 def inspect_head_spec(
-    owner: torch.nn.Module, *, k_lane: int = DEFAULT_K_LANE
+    owner: torch.nn.Module,
+    *,
+    k_lane: int = DEFAULT_K_LANE,
+    hidden_dtype: torch.dtype | None = None,
 ) -> FlashNucleusHeadSpec:
     """Derives the FlashNucleus execution contract from ``owner``'s weights."""
     processor = cast("LogitsProcessor", owner.logits_processor)
@@ -113,7 +120,10 @@ def inspect_head_spec(
     flipped = bool(getattr(head, WEIGHT_FLIPPED_ATTR, False))
     has_bias = getattr(head, "bias", None) is not None
     head_dtype = getattr(processor, "head_dtype", None)
-    same_head_dtype = head_dtype is None or head_dtype == weight.dtype
+    same_head_dtype = head_dtype is None or (
+        head_dtype == weight.dtype
+        and (hidden_dtype is None or head_dtype == hidden_dtype)
+    )
     can_use_direct_weight = (
         _is_unquantized_head(head) and not has_bias and same_head_dtype
     )
@@ -156,30 +166,38 @@ def inspect_head_spec(
         soft_cap=None if processor.soft_cap is None else float(processor.soft_cap),
         k_lane=k_lane,
         vmem_spill_threshold_bytes=vmem_spill_threshold,
-        on_device_exact_fallback=False,
+        ops_prebuilt=False,
+        ops_prebuilt_reason=None,
     )
 
 
 def prebuild_for_owner(
-    owner: torch.nn.Module, *, k_lane: int = DEFAULT_K_LANE
+    owner: torch.nn.Module,
+    *,
+    k_lane: int = DEFAULT_K_LANE,
+    hidden_dtype: torch.dtype | None = None,
 ) -> FlashNucleusHeadSpec:
     """Inspects ``owner`` and eagerly prebuilds its TPU custom-op handles."""
-    spec = inspect_head_spec(owner, k_lane=k_lane)
+    spec = inspect_head_spec(owner, k_lane=k_lane, hidden_dtype=hidden_dtype)
     weight = cast(torch.Tensor, cast("VocabParallelEmbedding", owner.lm_head).weight)
-    if weight.device.type == "tpu":
-        on_device_exact = flash_nucleus_op.prebuild_flash_nucleus_ops(
-            tp_size=spec.tp_size,
-            k_send=spec.send_candidates,
-            weight_transposed=spec.weight_transposed,
-            k_lane=spec.k_lane,
-            scale=spec.scale,
-            soft_cap=spec.soft_cap,
-            use_pallas=spec.use_pallas,
-            can_use_direct_weight=spec.can_use_direct_weight,
-            vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
+    if weight.device.type != "tpu":
+        return replace(
+            spec,
+            ops_prebuilt=False,
+            ops_prebuilt_reason=f"lm_head weight is on {weight.device.type}, not TPU",
         )
-        return replace(spec, on_device_exact_fallback=on_device_exact)
-    return spec
+    ops_prebuilt, reason = flash_nucleus_op.prebuild_flash_nucleus_ops(
+        tp_size=spec.tp_size,
+        k_send=spec.send_candidates,
+        weight_transposed=spec.weight_transposed,
+        k_lane=spec.k_lane,
+        scale=spec.scale,
+        soft_cap=spec.soft_cap,
+        use_pallas=spec.use_pallas,
+        can_use_direct_weight=spec.can_use_direct_weight,
+        vmem_spill_threshold_bytes=spec.vmem_spill_threshold_bytes,
+    )
+    return replace(spec, ops_prebuilt=ops_prebuilt, ops_prebuilt_reason=reason)
 
 
 def rng_cand_width(spec: FlashNucleusHeadSpec) -> int:
@@ -206,8 +224,8 @@ def sample_flash_nucleus(
 
     Returns ``selected_tokens [B, 1] int64``.
     """
-    assert spec.on_device_exact_fallback, (
-        "sample_flash_nucleus requires prebuilt on-device exact TPU custom ops"
+    assert spec.ops_prebuilt, (
+        "sample_flash_nucleus requires prebuilt FlashNucleus TPU custom ops"
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
     weight = cast(torch.Tensor, head.weight)
