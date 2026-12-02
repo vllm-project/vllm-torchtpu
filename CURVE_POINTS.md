@@ -6,6 +6,11 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 
 ## What the branch is
 
+- **Push 8a (docs only, on push 7): the two B6 hix 1P1D points listed for this sheet.** hix c28s4 (`j-4f7cc33d`, 57.69 @ 450.80,
+  TTFT p90 8.068 s, D2 0.0736; posted to the 1P1D sheet 2026-12-02 18:44Z) and hix c32s4-r2 (`j-85a59853`, 59.48 @ 449.59, TTFT p90
+  9.503 s, D2 0.0802) re-run here with `Q38_FORM=hixs` on both legs, exactly as on the 1P1D branch (this branch carries the same
+  `hixs` tree). They are listed under 'Points in flight' and post on this sheet only after `curve_postcheck.py` passes on this
+  pushed head. Exact-form cold 2-sigma gate pair `q38_jxv3gx28hx` (GSM8K + LongBench-v2, real AL, thinking ON, on GSC since Exos refuses EVAL): PASS on both legs (gsm 2026-12-01, lb r2 2026-12-02; LEAD 2026-12-02T18:30:46Z); c32s4-r2's server env is byte-identical to c28s4's (only client concurrency and salt differ), so the pair covers both. No code changes.
 - **Push 7 (on push 6): fix E for the posted b1 points, FIX-H, and the startup delta.** Every frozen form below is new; no
   existing frozen form changes, so every posted point keeps re-running on the form its row names.
   - Frozen forms `b1h0eh` / `b1feh` = `b1h0` / `b1f` + fix E's b1 half (the 12 `_forms/b1` files of P-E3 `42d5fd04c0`, with the
@@ -193,6 +198,14 @@ rows whose proxy is tree `cc23d50903` (cars 1 / 1b / 3 and C2, now posted above,
 | T37w `q38-b3pds16-2d144-r1` (1P2D c144, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1`, the C1 / C2 decode env with 16 seats and 48 extra token buckets (max-num-batched-tokens 128); car file of record sha256 `07a36ae0` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | T37w `q38-b3pds16-2d136-r1` (1P2D c136, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | as 2d144 at c136; car file of record sha256 `f67a9da9` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | C3 `q38-b3pdfp4-2d208-r1` (1P2D c208; filed 2026-12-01 03:45Z, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` (the C1 form at c208); car file of record sha256 `b6ead876` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
+| hix c28s4 `q38-jxexos2-sheet-hix-c28s4-h224` (`j-4f7cc33d-d6c7-4658-b620`, Exos 1P1D c28, 4 decode seats, 8 chips; a 1P1D point for this sheet too): **read, VALID; posted to the 1P1D sheet 2026-12-02 18:44Z, not yet on this sheet**: 57.69 Mtok/$ @ x 450.80 (TTFT p90 8.068 s); D2 0.0736 (< 0.10) | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix`; default proxy | same tree and form (FP8 decode; `VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`) | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) |
+| hix c32s4-r2 `q38-jxexos2-sheet-hix-c32s4-h224-r2` (`j-85a59853-3589-4602-99ba`, car `ea0a3f58`, Exos 1P1D c32, 4 decode seats, 8 chips; a 1P1D point for this sheet too): **read, VALID, not yet posted**: 59.48 Mtok/$ @ x 449.59 (TTFT p90 9.503 s); D2 0.0802 (< 0.10); same params as c28s4 except client concurrency 28 -> 32, salt and name | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix`; default proxy | same tree and form (as c28s4) | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) |
+
+The two hix rows above are Exos 1P1D points (8 chips) that also go on this PD sheet, as the FP4 B6 point `j-2cac7223` did; their
+rows on the 1P1D branch are the same. They ran Jiaxin's default proxy (`304fc5bd16`, this branch's default), so they need no
+proxy key. At post time each post package re-reads the live sheet and re-runs the visual guard; on the 2026-12-02 18:33Z sheet
+hix c28s4 strictly dominates `j-2cac7223` (56.71 @ 425.82) and the two HIX-o points `j-64d5ef35` (43.91 @ 426.27) and
+`j-52573012` (31.45 @ 437.66), which then move to 'Formerly posted' in the next docs push.
 
 Not a curve point: the MB8 microbench T37x `q38-mb8-wsb-dev` (`j-be1a56de-6d55-443e-8ef8`, Exos bench4, 4 chips, not for the dash)
 ran tree `8171214140` = the earlier PD docs commit `c1a9b04fc4` (same `src/` as M4) + the MB8 commits, which are not on this
