@@ -136,7 +136,7 @@ def _accumulators(chunks: int, block_pairs: int = 2):
     )
 
 
-def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None):
+def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None, rhs_ready=None):
     """lhs(rows, ks) @ rhs(ks, cols) over all row chunks.
 
     Every matmul is hand-scheduled, CSA2-style: with P block pairs
@@ -149,11 +149,15 @@ def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None):
     epilogue(p, mx, m, value) consumes each popped [QUANT_ROWS, 256] block.
     quant(c), c in [0, chunks), is one vector work item; the items are
     spread evenly over the K-tile pairs of every block pair.
+    rhs_ready(p, kb), if given, runs before K tile kb of block pair p is
+    pushed (to wait for its weights).
     """
     block_pairs, chunks = len(accs[0]), len(accs[0][0])
     pairs = k_tiles // 2
 
     def push(p, kb, stage):
+        if rhs_ready is not None:
+            rhs_ready(p, kb)
         for mx in range(2):
             block = pl.ds((block_pairs * mx + p) * MXU_TILE, MXU_TILE)
             pltpu.matmul_push_rhs(
@@ -599,6 +603,10 @@ PAIR_WINDOW = 512
 # wo_a step (the group's index in this core's half) at which each wo_b window
 # starts; the last index means just before the final group's matmul.
 PAIR_B_ISSUE = (1, 1, 2, 2, 3)
+# Each wo_b window streams as this many row (K) chunks, and its matmul waits
+# for each chunk just before pushing that chunk's K tiles, so the last
+# window's matmul runs behind its own copy instead of after it.
+PAIR_WINDOW_CHUNKS = 4
 # Barrier semaphore id; distinct from the MoE kernels' (0-2).
 PAIR_COLLECTIVE_ID = 3
 
@@ -638,7 +646,7 @@ def _pair_kernel(
     ob,  # [W, 2T, PAIR_WINDOW] bf16
     xsem,  # DMA [G]
     wsem,  # DMA [GROUP_DEPTH]
-    bsem,  # DMA [W]
+    bsem,  # DMA [W, PAIR_WINDOW_CHUNKS]
     osem,  # DMA
     ssem,  # DMA [2]
     xrecv,  # DMA [G]: the mate's rows of group g
@@ -684,9 +692,14 @@ def _pair_kernel(
             wa.at[:, _aligned((first + j) * width, width)], wab.at[slot], wsem.at[slot]
         )
 
-    def wb_copy(i):
+    chunk_rows = wbb.shape[1] // PAIR_WINDOW_CHUNKS
+
+    def wb_chunk(i, c):
+        rows = _aligned(c * chunk_rows, chunk_rows)
         return pltpu.make_async_copy(
-            wb.at[:, _aligned(col0 + i * window, window)], wbb.at[i], bsem.at[i]
+            wb.at[rows, _aligned(col0 + i * window, window)],
+            wbb.at[i, rows],
+            bsem.at[i, c],
         )
 
     def y_send(j):
@@ -748,7 +761,8 @@ def _pair_kernel(
     def issue_b(j):
         for i, at in enumerate(PAIR_B_ISSUE):
             if at == j:
-                wb_copy(i).start(priority=WEIGHT_PRIORITY)
+                for c in range(PAIR_WINDOW_CHUNKS):
+                    wb_chunk(i, c).start(priority=WEIGHT_PRIORITY)
 
     with jax.named_scope("op_start"):
         # Both cores must be inside this call before either writes to the
@@ -810,6 +824,7 @@ def _pair_kernel(
         y_send(last).start()
 
     block_pairs = window // (2 * MXU_TILE)
+    chunk_tiles = chunk_rows // MXU_TILE
 
     def project_b(i):
         def epilogue(p, mx, m, z):
@@ -818,12 +833,19 @@ def _pair_kernel(
             scale = sbv[_aligned(col0 + i * window + block, MXU_TILE)][None, :]
             ob[i, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(out.dtype)
 
+        def rhs_ready(p, kb):
+            # _mxu_matmul pushes all of block pair 0's K tiles, in order,
+            # before any later pair's: the first push of a chunk waits for it.
+            if p == 0 and kb % chunk_tiles == 0:
+                wb_chunk(i, kb // chunk_tiles).wait()
+
         _mxu_matmul(
             tuple(a[:block_pairs] for a in accs),
             lambda r, k: qb[r, k],
             lambda k, c: wbb[i, k, c],
             qb.shape[1] // MXU_TILE,
             epilogue,
+            rhs_ready=rhs_ready,
         )
 
     with jax.named_scope("op_b_quant"):
@@ -842,7 +864,6 @@ def _pair_kernel(
         # _tile's op_b_quant.
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
-        wb_copy(0).wait()
         sb_copy.wait()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
@@ -854,8 +875,6 @@ def _pair_kernel(
 
     for i in range(windows):
         with jax.named_scope("op_b_window"):
-            if i:
-                wb_copy(i).wait()
             project_b(i)
         out_copy(i).start()
         out_send(i).start()
@@ -897,6 +916,7 @@ def fused_output_projection_pair(
     assert rows % QUANT_ROWS == 0 and tokens % STORE_ROWS == 0
     assert n == 2 * windows * PAIR_WINDOW and PAIR_WINDOW % (2 * MXU_TILE) == 0
     assert len(PAIR_B_ISSUE) == windows and max(PAIR_B_ISSUE) < groups
+    assert k % (PAIR_WINDOW_CHUNKS * MXU_TILE) == 0
     assert groups > 1
     hbm = pltpu.HBM
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
@@ -925,7 +945,7 @@ def fused_output_projection_pair(
                 pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
                 dma((groups,)),
                 dma((group_depth,)),
-                dma((windows,)),
+                dma((windows, PAIR_WINDOW_CHUNKS)),
                 dma,
                 dma((2,)),
                 dma((groups,)),
