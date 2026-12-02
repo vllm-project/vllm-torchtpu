@@ -344,7 +344,7 @@ def _rs_body(axis: str, min_rows: int, tab: np.ndarray):
                 _QRS_TRACED.add(rows)
                 logger.warning("tp_reduce_scatter: qar_reduce_scatter lowered for [%d, %d]",
                                rows, hidden)
-            return qrs.reduce_scatter(x, rank, tab)
+            return qrs.reduce_scatter(x, rank, tab, parts=envs.TPU_MINIMAX_M3_SP_QRS_PARTS)
         return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
 
     return body

@@ -148,6 +148,26 @@ def test_fused_interpret_matches_reference_bitwise(tpu7x, rows, h):
     assert _rel(got, exact) < 1.2e-2
 
 
+@pytest.mark.parametrize("rows,h", [(8192, 256), (8192, 6144)])
+def test_fused_interpret_four_parts_bitwise(tpu7x, rows, h):
+    """parts=4 (chunk 1024: four 256-row parts) gives the reference's bits,
+    the same as the default two."""
+    tab = qrs.layout_table(_devices())
+    x, exact = _inputs(rows, h, seed=7)
+    ref = _run(_ref_body(tab), x)
+    ip = pltpu.InterpretParams()
+    got4 = _run(lambda x, r: qrs.reduce_scatter(x, r[0], tab, interpret=ip, parts=4), x)
+    np.testing.assert_array_equal(got4, ref)
+    assert _rel(got4, exact) < 1.2e-2
+
+
+def test_parts_geometry():
+    assert qrs.halves(1024, 4) == 4 and qrs.halves(1024, 2) == 2 and qrs.halves(1024, 1) == 1
+    assert qrs.halves(512, 4) == 2 and qrs.halves(256, 4) == 1 and qrs.halves(768, 4) == 1
+    with pytest.raises(ValueError):
+        qrs.halves(1024, 3)
+
+
 def test_chunk_geometry():
     assert qrs.chunk_rows(8192) == 1024 and qrs.chunk_rows(3072) == 512
     assert qrs.chunk_rows(1024) == 256 and qrs.chunk_rows(2048) == 256
@@ -167,15 +187,16 @@ def test_op_size_routing(monkeypatch, rows, min_rows, want):
     from vllm_torchtpu.distributed import pallas_all_reduce as par
 
     calls = []
-    monkeypatch.setattr(par.qrs, "reduce_scatter", lambda x, r, t: calls.append("qrs") or x[:8])
+    monkeypatch.setattr(par.qrs, "reduce_scatter",
+                        lambda x, r, t, **k: calls.append("qrs") or x[:8])
     monkeypatch.setattr(par.lax, "psum_scatter", lambda x, *a, **k: calls.append("psum") or x[:8])
     body = par._rs_body("x", min_rows, object())
     body(jnp.zeros((rows, 6144), jnp.bfloat16), jnp.zeros((1,), jnp.int32))
     assert calls == [want]
 
 
-@pytest.mark.parametrize("rows", [8192, 3072])
-def test_compiles_for_tpu7x(rows):
+@pytest.mark.parametrize("rows,parts", [(8192, 2), (3072, 2), (8192, 4)])
+def test_compiles_for_tpu7x(rows, parts):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
     2x2x1, the serving shard_map, hidden 6144)."""
     from jax.experimental import topologies
@@ -188,7 +209,7 @@ def test_compiles_for_tpu7x(rows):
     devs = topo.devices
     tab = qrs.layout_table(devs)
     mesh = Mesh(np.array(devs), ("x",))
-    f = jax.jit(jax.shard_map(lambda x, r: qrs.reduce_scatter(x, r[0], tab), mesh=mesh,
+    f = jax.jit(jax.shard_map(lambda x, r: qrs.reduce_scatter(x, r[0], tab, parts=parts), mesh=mesh,
                               in_specs=(P("x"), P("x")), out_specs=P("x"), check_vma=False))
     sh = NamedSharding(mesh, P("x"))
     x = jax.ShapeDtypeStruct((8 * rows, 6144), jnp.bfloat16, sharding=sh)
