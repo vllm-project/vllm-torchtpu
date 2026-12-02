@@ -59,12 +59,16 @@ def fused_step_inputs(
     """`{name: array}`: `mtab [layers, nreq, pages_per_seq]`, `cktab [layers, nreq,
     n_ck]` (column c's kernel pages `comp * physical + cslot * lp + j`), `ring
     [layers * nreq, ring_elements // 128, 128]` (zeros where the context is empty),
-    `ring_tags [layers * nreq, tag_elements]`, `nvis` / `tail` `[nreq * T]`, `ctx [nreq]`,
+    `ring_tags [layers * nreq, tag_elements]`, `nvis` / `tail` `[nreq * T]`,
+    `ctx [nreq]`,
     `rope_rows` (`trig` at the positions, then at each request's group start) as BF16
     and `rope` as F32. Tables: `tables[o]` = layer o's flat `(ring, main, compressed)`.
     """
     L, M, n_req, Bq = len(tables), nreq * T, len(context), len(positions)
     rows_avail = min(n_req, nreq)
+    assert all(
+        tuple(t.size for t in tab) == tuple(t.size for t in tables[0]) for tab in tables
+    ), "one table shape for every layer"
     ring_cols = tables[0][0].size // n_req
     widths = [t.size // n_req for t in tables[0][1:]]
     assert all(w % LANES == 0 for w in widths), widths
@@ -73,7 +77,9 @@ def fused_step_inputs(
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
     tag_tokens, _ = region_rows(pool, tag_elements, jnp.int32)
     assert ring_rows * pool.shape[-1] == ring_elements and tag_tokens == 1, (
-        ring_rows, tag_tokens)
+        ring_rows,
+        tag_tokens,
+    )
     lane_rows = pool.shape[-1] // LANES  # ring rows as [.., 128] lanes
     n_rope = M + nreq
     assert trig.shape[0] % TRIG_TILE == 0, trig.shape
@@ -81,29 +87,52 @@ def fused_step_inputs(
 
     def kernel(pos_ref, starts_ref, ctx_ref, pool_ref, trig_ref, *refs):
         ring_t, main_t, comp_t = refs[:L], refs[L : 2 * L], refs[2 * L : 3 * L]
-        (ck_out, mt_out, ring_out, rope_out, rows_out, tags_out, nvis_out, tail_out,
-         ctx_out, ids_s, main_v, comp_v, stage, trig_v, ck_v, mt_v, ring_v,
-         sems) = refs[3 * L :]
+        (
+            ck_out,
+            mt_out,
+            ring_out,
+            rope_out,
+            rows_out,
+            tags_out,
+            nvis_out,
+            tail_out,
+            ctx_out,
+            ids_s,
+            main_v,
+            comp_v,
+            stage,
+            trig_v,
+            ck_v,
+            mt_v,
+            ring_v,
+            sems,
+        ) = refs[3 * L :]
 
         def ring_tab_copy(o):
             n = rows_avail * ring_cols
             return pltpu.make_async_copy(
-                ring_t[o].at[pl.ds(0, n)], ids_s.at[pl.ds(o * nreq * ring_cols, n)],
-                sems.at[_RING_TABS])
+                ring_t[o].at[pl.ds(0, n)],
+                ids_s.at[pl.ds(o * nreq * ring_cols, n)],
+                sems.at[_RING_TABS],
+            )
 
         def table_copies(o):
             return [
-                pltpu.make_async_copy(src[o].at[pl.ds(0, rows_avail * w)],
-                                      dst.at[pl.ds(o * nreq * w, rows_avail * w)],
-                                      sems.at[_TABLES])
+                pltpu.make_async_copy(
+                    src[o].at[pl.ds(0, rows_avail * w)],
+                    dst.at[pl.ds(o * nreq * w, rows_avail * w)],
+                    sems.at[_TABLES],
+                )
                 for src, dst, w in ((main_t, main_v, main_w), (comp_t, comp_v, comp_w))
             ]
 
         def ctx(q):
             return ctx_ref[q] if q < n_req else jnp.int32(0)
 
-        def live(q):
-            return starts_ref[q + 1] - starts_ref[q] > 0 if q < n_req else False
+        def live(q):  # query rows past `starts` are padding
+            return (
+                starts_ref[q + 1] - starts_ref[q] > 0 if q < len(starts) - 1 else False
+            )
 
         def trig_row(i):  # jnp indexing: negative indices wrap, then the gather clamps
             i = jnp.where(i < 0, i + trig.shape[0], i)
@@ -113,19 +142,26 @@ def fused_step_inputs(
             if r < M:
                 return trig_row(pos_ref[r] if r < Bq else jnp.int32(0))
             c = ctx(r - M)
-            return trig_row(jnp.maximum(c + (group - 1 - c % group) % group - (group - 1), 0))
+            return trig_row(
+                jnp.maximum(c + (group - 1 - c % group) % group - (group - 1), 0)
+            )
 
-        def trig_copy(r):  # the tile-aligned rows around row r's: DMAs slice whole tiles
+        def trig_copy(
+            r,
+        ):  # the tile-aligned rows around row r's: DMAs slice whole tiles
             first = pl.multiple_of(rope_row(r) // TRIG_TILE * TRIG_TILE, TRIG_TILE)
-            return pltpu.make_async_copy(trig_ref.at[pl.ds(first, TRIG_TILE)], trig_v.at[r],
-                                         sems.at[_TRIG])
+            return pltpu.make_async_copy(
+                trig_ref.at[pl.ds(first, TRIG_TILE)], trig_v.at[r], sems.at[_TRIG]
+            )
 
-        def ring_copy(k, page=None):  # slot `count`: the null page, read once for idle rows
+        def ring_copy(
+            k, page=None
+        ):  # slot `count`: the null page, read once for idle rows
             src = pool_ref.at[0 if page is None else page, pl.ds(0, ring_tokens + 1)]
             return pltpu.make_async_copy(src, stage.at[k], sems.at[_RING])
 
         def when_live(q, fn):  # DMAs of idle requests' rows would all read page 0
-            if q < n_req:
+            if q < len(starts) - 1:
                 pl.when(live(q))(fn)
 
         for o in range(L):
@@ -149,7 +185,9 @@ def fused_step_inputs(
         for o in range(L):
             for q in range(rows_avail):
                 page = jnp.maximum(ids_s[(o * nreq + q) * ring_cols], 0)
-                when_live(q, lambda k=o * nreq + q, page=page: ring_copy(k, page).start())
+                when_live(
+                    q, lambda k=o * nreq + q, page=page: ring_copy(k, page).start()
+                )
 
         for o in range(L):
             for c in table_copies(o):
@@ -176,11 +214,14 @@ def fused_step_inputs(
                 first = jnp.where(row // nreq == o, cslot * lp + lane % lp, first)
         for b in range(n_ck // LANES):  # output lane i: column (128 b + i) // lp
             idx = (b % lp) * (LANES // lp) + lane // lp
-            x = jnp.take_along_axis(block(comp_v, comp_w, b // lp), idx, axis=1,
-                                    mode="promise_in_bounds")
+            x = jnp.take_along_axis(
+                block(comp_v, comp_w, b // lp), idx, axis=1, mode="promise_in_bounds"
+            )
             store(ck_v, b, x * physical + first)
-        outs = [pltpu.make_async_copy(ck_v, ck_out, sems.at[_OUT]),
-                pltpu.make_async_copy(mt_v, mt_out, sems.at[_OUT])]
+        outs = [
+            pltpu.make_async_copy(ck_v, ck_out, sems.at[_OUT]),
+            pltpu.make_async_copy(mt_v, mt_out, sems.at[_OUT]),
+        ]
         for c in outs:
             c.start()
 
@@ -200,20 +241,24 @@ def fused_step_inputs(
         for k in range(count):
             q = k % nreq
             slot = jnp.where(live(q), k, count) if q < rows_avail else count
-            x = typed_ldst.load_typed(stage.at[slot, pl.ds(0, ring_tokens)],
-                                      view_dtype=jnp.bfloat16).reshape(-1, LANES)
+            x = typed_ldst.load_typed(
+                stage.at[slot, pl.ds(0, ring_tokens)], view_dtype=jnp.bfloat16
+            ).reshape(-1, LANES)
             ring_v[k] = jnp.where(ctx(q) > 0, x, jnp.zeros_like(x))
-            tags = typed_ldst.load_typed(stage.at[slot, pl.ds(ring_tokens, 1)],
-                                         view_dtype=jnp.int32)
+            tags = typed_ldst.load_typed(
+                stage.at[slot, pl.ds(ring_tokens, 1)], view_dtype=jnp.int32
+            )
             tags_out[pl.ds(k, 1), :] = tags[:, :tag_elements]
         outs.append(pltpu.make_async_copy(ring_v, ring_out, sems.at[_OUT]))
         outs[-1].start()
         for c in outs:
             c.wait()
 
-    # Operands the kernel reads or writes by DMA are pinned to HBM: XLA otherwise may hand
-    # it small ones in VMEM, which an HBM-addressed DMA cannot read.
-    hbm, vmem, smem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM, pltpu.SMEM))
+    # Operands the kernel reads or writes by DMA are pinned to HBM: XLA otherwise may
+    # hand it small ones in VMEM, which an HBM-addressed DMA cannot read.
+    hbm, vmem, smem = (
+        pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM, pltpu.SMEM)
+    )
     i32 = jnp.int32
     ring_shape = (count, ring_rows * lane_rows, LANES)
     out_shape = (
@@ -250,9 +295,20 @@ def fused_step_inputs(
         ),
         out_shape=out_shape,
         name="qwen38_wholestep_qsa_inputs",
-    )(positions.astype(i32), starts.astype(i32), context.astype(i32),
-      *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in flat))
+    )(
+        positions.astype(i32),
+        starts.astype(i32),
+        context.astype(i32),
+        *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in flat),
+    )
     return {
-        "cktab": cktab, "mtab": mtab, "rope": rope, "rope_rows": rope_rows, "ring": ring,
-        "ring_tags": tags, "nvis": nvis, "tail": tail, "ctx": ctx,
+        "cktab": cktab,
+        "mtab": mtab,
+        "rope": rope,
+        "rope_rows": rope_rows,
+        "ring": ring,
+        "ring_tags": tags,
+        "nvis": nvis,
+        "tail": tail,
+        "ctx": ctx,
     }

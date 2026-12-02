@@ -172,7 +172,8 @@ def qsa_step_inputs(
     `manager_pages` = N > 0: `qsa_cktab` holds one entry per run of N consecutive kernel pages,
     `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's pages.
     `ring_ids`: these layers' `ring_page_ids(..., n_req, min(n_req, M // T))`, when the
-    caller shares one stack among several calls (batched inputs only).
+    caller shares one stack among several calls (batched inputs only; unused by
+    VLLM_TPU_MK_WHOLE_INPUTS_KERNEL, which reads the ring tables itself).
     `rope_rows` (not a kernel input): `trig[positions]` padded to M rows, `qsa_rope`
     before its widening, for the cache writer's key rope.
     `ring_tags` (not a kernel input): the tags read with `qsa_ring`'s rows, as
@@ -197,13 +198,15 @@ def qsa_step_inputs(
     # mapping.
     lp = pool.shape[1] // 128
     if envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL:
+        cslots = [cslot for _, cslot in slots]
         fused = fused_step_inputs(
-            pool, tables, [cslot for _, cslot in slots], trig, positions, starts, context,
-            T=T, nreq=nreq, pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
+            pool, tables, cslots, trig, positions, starts, context, T=T, nreq=nreq,
+            pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
             physical=carrier_pages_per_block(pool), group=GROUP,
             ring_elements=RING_ROWS * IDX_DIM, tag_elements=RING_ROWS * 2,
         )
-        mtab, cktab, ring, ring_tags = (fused[k] for k in ("mtab", "cktab", "ring", "ring_tags"))
+        mtab, cktab, ring, ring_tags = (
+            fused[k] for k in ("mtab", "cktab", "ring", "ring_tags"))
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
             cktab = cktab.reshape(-1, cktab.shape[-1])

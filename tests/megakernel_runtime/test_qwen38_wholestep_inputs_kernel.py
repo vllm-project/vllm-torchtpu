@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""VLLM_TPU_MK_WHOLE_INPUTS_KERNEL: `qsa_step_inputs` from one Pallas call is the batched
-XLA path bit for bit (CPU, Pallas interpret)."""
+"""VLLM_TPU_MK_WHOLE_INPUTS_KERNEL: `qsa_step_inputs` from one Pallas call is the
+batched XLA path bit for bit (CPU, Pallas interpret)."""
 
 import jax
 import jax.numpy as jnp
@@ -27,14 +27,31 @@ from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import qsa_step_in
     [
         (16, 4, 4, 512, 512, True, 12),  # served: one live request
         (16, 4, 16, 512, 512, True, 12),  # four
-        (16, 4, 8, 256, 512, False, 12),  # a narrower main table than the cap: zero columns
-        (3, 4, 12, 512, 256, True, 12),  # fewer runner requests than kernel rows; cropped
+        (
+            16,
+            4,
+            8,
+            256,
+            512,
+            False,
+            12,
+        ),  # a narrower main table than the cap: zero columns
+        (
+            3,
+            4,
+            12,
+            512,
+            256,
+            True,
+            12,
+        ),  # fewer runner requests than kernel rows; cropped
         (16, 4, 20, 512, 512, True, 12),  # more positions than kernel rows
         (16, 4, 8, 512, 2048, True, 1),  # one layer (the L47 tail, the MTP draft)
     ],
 )
-def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer_major, L,
-                                             monkeypatch):
+def test_fused_inputs_are_the_batched_inputs(
+    n_req, nreq, Bq, main_w, pps, layer_major, L, monkeypatch
+):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
@@ -47,14 +64,18 @@ def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer
         pl, "pallas_call", lambda *a, **k: original(*a, **{**k, "interpret": True})
     )
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", True, raising=False)
-    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT", True, raising=False)
+    monkeypatch.setattr(
+        envs, "VLLM_TPU_MK_WHOLE_RING_READ_CONCURRENT", True, raising=False
+    )
     rng = np.random.default_rng(n_req * 100 + Bq)
     pool = jnp.asarray(rng.normal(0, 1, (64, 512, 1, 4, 256)), jnp.float8_e4m3fn)
     T, max_groups = 4, 16384
     n_ck = max_groups // 32
     tables = [
-        tuple(jnp.asarray(rng.integers(-1, 64, size=n_req * c), jnp.int32)
-              for c in (32, main_w, n_ck // 4))
+        tuple(
+            jnp.asarray(rng.integers(-1, 64, size=n_req * c), jnp.int32)
+            for c in (32, main_w, n_ck // 4)
+        )
         for _ in range(L)
     ]
     live = rng.random(n_req) < 0.75
@@ -67,13 +88,26 @@ def test_fused_inputs_are_the_batched_inputs(n_req, nreq, Bq, main_w, pps, layer
     positions = rng.integers(0, trig_rows, Bq)
     positions[-2:] = [-3, trig_rows + 5]  # wrapped, then clamped, like jnp indexing
     slots = [(o % 2 if o % 3 else -1, o % 2) for o in range(L)]
-    args = (pool, tables, jnp.asarray(rng.standard_normal((trig_rows, 128)), jnp.bfloat16),
-            jnp.asarray(positions, jnp.int32), starts, jnp.asarray(context, jnp.int32))
-    kw = dict(M=nreq * T, T=T, pages_per_seq=pps, max_groups=max_groups,
-              layer_major_tables=layer_major)
+    args = (
+        pool,
+        tables,
+        jnp.asarray(rng.standard_normal((trig_rows, 128)), jnp.bfloat16),
+        jnp.asarray(positions, jnp.int32),
+        starts,
+        jnp.asarray(context, jnp.int32),
+    )
+    kw = dict(
+        M=nreq * T,
+        T=T,
+        pages_per_seq=pps,
+        max_groups=max_groups,
+        layer_major_tables=layer_major,
+    )
     outs = {}
     for flag in (False, True):
-        monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", flag, raising=False)
+        monkeypatch.setattr(
+            envs, "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", flag, raising=False
+        )
         fn = jax.jit(lambda p, tb, *a: qsa_step_inputs(p, tb, slots, *a, **kw))
         outs[flag] = fn(*args)
     want, got = outs[False], outs[True]

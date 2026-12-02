@@ -60,6 +60,7 @@ def _case(nreq, n_req, seed=0):
 
 
 def _run(batched, args, kw, monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", False, raising=False)
     monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS", batched, raising=False)
     names = None
 

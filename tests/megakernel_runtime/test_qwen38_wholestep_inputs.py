@@ -37,6 +37,15 @@ from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _xla_inputs(monkeypatch):
+    """These tests pin the XLA paths (the fused kernel is checked against them in
+    test_qwen38_wholestep_inputs_kernel.py)."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_WHOLE_INPUTS_KERNEL", False, raising=False)
+
+
 def _stock_pages(comp, pool, slot):
     """Stock expand_pages over a request's compressed columns."""
     physical = carrier_pages_per_block(pool)
