@@ -73,6 +73,10 @@ def _load(name: str, path: pathlib.Path):
 # sys.path. It stays there: parse_gke_results.py inserts it again for itself.
 sys.path.insert(0, str(_BENCHMARKING))
 upload_results = _load("upload_results", _BENCHMARKING / "upload_results.py")
+# Capture the check_regression module upload_results imported before any later
+# test file (e.g. test_check_regression.py under bktec sharding) re-executes
+# check_regression.py into sys.modules["check_regression"].
+check_regression = sys.modules["check_regression"]
 parse_gke_results = _load(
     "parse_gke_results", _REPO / ".buildkite" / "scripts" / "parse_gke_results.py"
 )
@@ -983,13 +987,17 @@ def test_agentx_point_with_non_ms_latency_unit_has_no_derived_element(
 
 
 def test_accuracy_loader_shares_acc_keys_and_discovery_with_check_regression(tmp_path):
-    import check_regression
-
+    assert check_regression.__file__ is not None
+    assert (
+        pathlib.Path(check_regression.__file__).resolve()
+        == (_BENCHMARKING / "check_regression.py").resolve()
+    )
     assert upload_results.ACC_KEYS is check_regression.ACC_KEYS
     assert (
         upload_results.find_eval_results_jsons
         is check_regression.find_eval_results_jsons
     )
+    assert upload_results.find_eval_results_jsons.__module__ == "check_regression"
     results_dir = tmp_path / "bool_eval"
     results_dir.mkdir()
     (results_dir / "results_bool.json").write_text(

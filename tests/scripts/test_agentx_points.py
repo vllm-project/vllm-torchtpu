@@ -27,10 +27,19 @@ _SCRIPT = (
     / "benchmarking"
     / "agentx_points.py"
 )
-_spec = importlib.util.spec_from_file_location("agentx_points", _SCRIPT)
-agentx_points = importlib.util.module_from_spec(_spec)
-sys.modules["agentx_points"] = agentx_points
-_spec.loader.exec_module(agentx_points)
+_existing = sys.modules.get("agentx_points")
+if (
+    _existing is not None
+    and getattr(_existing, "__file__", None) is not None
+    and pathlib.Path(_existing.__file__).resolve() == _SCRIPT.resolve()
+):
+    agentx_points = _existing
+else:
+    _spec = importlib.util.spec_from_file_location("agentx_points", _SCRIPT)
+    assert _spec is not None and _spec.loader is not None
+    agentx_points = importlib.util.module_from_spec(_spec)
+    sys.modules["agentx_points"] = agentx_points
+    _spec.loader.exec_module(agentx_points)
 
 
 def _write_export(
