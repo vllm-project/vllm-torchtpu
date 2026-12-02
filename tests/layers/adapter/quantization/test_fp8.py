@@ -1303,6 +1303,50 @@ class TestInt8MoERequantization:
         assert err_lsb.max().item() <= 0.5 + 1e-4
 
 
+def test_fp4_moe_tp_subblock_w2_clamps_block_size(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+    if not hasattr(torch, "float4_e2m1fn_x2"):
+        pytest.skip("torch.float4_e2m1fn_x2 not available")
+
+    seen = []
+
+    def fake_quantize(w_kmajor, block, pack=True):
+        seen.append((tuple(w_kmajor.shape), block, pack))
+        e, k, n = w_kmajor.shape
+        return (
+            torch.zeros((e, k // 2, n), dtype=torch.uint8),
+            torch.ones((e, k // block, 1, n), dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(fp8_mod, "quantize_native_fp4_kmajor", fake_quantize)
+    monkeypatch.setattr(fp8_mod.envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    # TP16 w2: [E, H=6144, I=128] -> clamps block_size 512 -> 128
+    w2 = torch.randn(4, 6144, 128, dtype=torch.float32)
+    w_q, w_s = fp8_mod._quantize_and_format_single_moe_weight(
+        w2,
+        name="w2",
+        quant_dtype=torch.float4_e2m1fn_x2,
+        block_size=512,
+        activation="silu",
+    )
+    assert seen == [((4, 128, 6144), 128, True)]
+    assert w_q.shape == (4, 64, 6144) and w_q.dtype == torch.uint8
+    assert w_s.shape == (4, 1, 1, 6144) and w_s.dtype == torch.float32
+
+    # A 128-aligned contracting dim that does not divide block_size (384 vs 512)
+    # still raises ValueError.
+    with pytest.raises(ValueError, match="not divisible by block_size"):
+        fp8_mod._quantize_and_format_single_moe_weight(
+            torch.randn(4, 6144, 384, dtype=torch.float32),
+            name="w2",
+            quant_dtype=torch.float4_e2m1fn_x2,
+            block_size=512,
+            activation="silu",
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 

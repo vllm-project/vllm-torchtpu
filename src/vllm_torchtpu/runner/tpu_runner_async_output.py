@@ -11,6 +11,8 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
+from vllm_torchtpu.runner import gc_at_waits
+
 INVALID_TOKEN_ID = -1
 
 
@@ -124,6 +126,8 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
+            gc_at_waits.collect_due()
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._spec_logprobs_tpu = None
@@ -199,6 +203,22 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         max_gen_len = selected_token_ids.shape[-1]
         if max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
+            for i in self.discard_sampled_tokens_req_indices:
+                valid_sampled_token_ids[i].clear()
+        elif selected_token_ids.dim() == 2:
+            invalid_id = INVALID_TOKEN_ID
+            rows = selected_token_ids.tolist()
+            valid_sampled_token_ids = [
+                row
+                if invalid_id not in row
+                else [tok for tok in row if tok != invalid_id]
+                for row in rows
+            ]
+            if self.copy_state.spec_logprobs:
+                gen_lens = [len(seq) for seq in valid_sampled_token_ids]
+                self._model_runner_output.logprobs = spec_logprobs_lists(
+                    self.copy_state.spec_logprobs, gen_lens
+                )
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()
         else:

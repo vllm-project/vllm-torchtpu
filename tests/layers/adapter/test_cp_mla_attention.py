@@ -938,6 +938,8 @@ def _rs_merge_whole(outputs, lses, monkeypatch, **env):
         "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS": 0,
         "TPU_DCP_MERGE_CHUNKED_LSE_AG": False,
         "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS": 0,
+        "TPU_DCP_MERGE_LSE_AG_BY_PIECE": 0,
+        "TPU_DCP_MERGE_LSE_ROW_PAIRS": False,
         "TPU_DCP_MERGE_RS_BF16": 0,
         # f32 reduce-scatter wire, the reference these checks compare against
         # (#1808 narrows it to bf16 by default; test_rs_out_precision_* below).
@@ -1836,3 +1838,268 @@ def test_rs_out_precision_chunked_merge_is_bitwise_the_unchunked_merge(
         # wire). Two ranks' terms round to the same bits on this data.
         f32 = _rs_merge_whole(outputs, lses, monkeypatch)
         assert not torch.equal(today.view(torch.int16), f32.view(torch.int16))
+
+
+def test_merge_chunked_small_max_tokens_preserves_large_bucket_chunks_and_bits(
+    monkeypatch,
+):
+    """TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS keeps the full chunk count above
+    its cap while still gathering lse once up to LSE_AG_MAX_TOKENS, bit-for-bit
+    equal to the unchunked merge."""
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED", 8)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS", 1024)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_LSE_AG", True)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", 4096)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL", 2)
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", 0)
+    assert cp_mla._merge_chunks(4096) == 2
+
+    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", 2048)
+    assert cp_mla._merge_chunks(1024) == 2
+    assert cp_mla._merge_chunks(2048) == 2
+    assert cp_mla._merge_chunks(4096) == 8
+    assert cp_mla._lse_gathered_once(4096) is True
+
+    outputs, lses = _hard_partials(np.random.default_rng(77), 4, tokens=64)
+    ref = _rs_merge_whole(outputs, lses, monkeypatch)
+    got = _rs_merge_whole(
+        outputs,
+        lses,
+        monkeypatch,
+        TPU_DCP_MERGE_CHUNKED=4,
+        TPU_DCP_MERGE_CHUNKED_MIN_TOKENS=16,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG=True,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS=64,
+        TPU_DCP_MERGE_CHUNKED_SMALL=2,
+        TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS=32,
+    )
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+
+
+# ===================================================================== #
+# Piece-aligned / chunk-grouped LSE all-gather (`TPU_DCP_MERGE_LSE_AG_BY_PIECE`).
+# ===================================================================== #
+
+
+@pytest.mark.parametrize(
+    "by_piece,merge_pieces,chunks,expect",
+    [
+        (0, 2, 8, 8),
+        (1, 0, 8, 1),
+        (1, 1, 8, 1),
+        (1, 2, 8, 2),
+        (1, 3, 8, 2),
+        (2, 1, 8, 2),
+        (4, 2, 8, 4),
+        (3, 2, 8, 8),  # non-divisor falls back to per-chunk gathers
+        (8, 2, 8, 8),
+        (16, 2, 8, 8),
+    ],
+)
+def test_lse_ag_groups_resolution(
+    by_piece, merge_pieces, chunks, expect, monkeypatch
+):
+    monkeypatch.setattr(
+        cp_mla.envs, "TPU_DCP_MERGE_LSE_AG_BY_PIECE", by_piece, raising=False
+    )
+    monkeypatch.setattr(
+        cp_mla.envs, "TPU_DCP_MLA_MERGE_PIECES", merge_pieces, raising=False
+    )
+    assert cp_mla._lse_ag_groups(chunks) == expect
+
+
+def test_lse_ag_by_piece_is_part_of_compile_cache_key():
+    from vllm_torchtpu import envs as tpu_envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    assert "TPU_DCP_MERGE_LSE_AG_BY_PIECE" in tpu_envs.environment_variables
+    assert tpu_envs.environment_variables["TPU_DCP_MERGE_LSE_AG_BY_PIECE"]() == 0
+    assert "TPU_DCP_MERGE_LSE_AG_BY_PIECE" not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+@pytest.mark.parametrize("tokens", [512, 2048, 4096])
+@pytest.mark.parametrize("merge_pieces", [1, 2])
+@pytest.mark.parametrize("by_piece", [1, 2, 4])
+def test_lse_ag_by_piece_latent_merge_is_bitwise_identical_across_buckets(
+    tokens, merge_pieces, by_piece, monkeypatch
+):
+    """Across served prefill buckets (`T=512, 2048, 4096`) and `MERGE_PIECES=1, 2`,
+    grouping LSE all-gathers under the production chunking config (`CHUNKED=8`,
+    `MIN_TOKENS=1024`, `LSE_AG=True` capped at `2048`, `SMALL=2` capped at `2048`)
+    matches `TPU_DCP_MERGE_LSE_AG_BY_PIECE=0` bit for bit and issues the expected
+    all-gather count."""
+    dcp_size = 4
+    local_heads = 2
+    vdim = 8
+    rng = np.random.default_rng(701 + tokens + 10 * merge_pieces + by_piece)
+    outputs, lses = _spread_partials(rng, dcp_size, tokens, local_heads, vdim, 3.5)
+    # Inject unowned `-inf` LSE entries and NaN zero-weight partials.
+    lses[0, 3::127, :] = float("-inf")
+    outputs[0, 3::127, :, :] = float("nan")
+    lses[:, 5::257, 0] = float("-inf")
+    outputs[:, 5::257, 0, :] = float("nan")
+
+    recipe_env = dict(
+        TPU_DCP_MERGE_CHUNKED=8,
+        TPU_DCP_MERGE_CHUNKED_MIN_TOKENS=1024,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG=True,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS=2048,
+        TPU_DCP_MERGE_CHUNKED_SMALL=2,
+        TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS=2048,
+        TPU_DCP_MLA_MERGE_PIECES=merge_pieces,
+        TPU_DCP_MERGE_RS_BF16=1,
+    )
+    ref_lse_slices: list[torch.Tensor] = []
+    got_lse_slices: list[torch.Tensor] = []
+    real_wrs = cp_mla._weighted_reduce_scatter
+
+    def record_ref(o, lse_f32, gathered_lses, group, *a, **kw):
+        if group.rank_in_group == 0:
+            ref_lse_slices.append(gathered_lses.clone())
+        return real_wrs(o, lse_f32, gathered_lses, group, *a, **kw)
+
+    monkeypatch.setattr(cp_mla, "_weighted_reduce_scatter", record_ref)
+    want = _rs_merge_whole(
+        outputs, lses, monkeypatch, TPU_DCP_MERGE_LSE_AG_BY_PIECE=0, **recipe_env
+    )
+
+    ag_rows_rank0: list[int] = []
+    real_gather = cp_mla._gather_lse
+
+    def count_gather(x, group):
+        if group.rank_in_group == 0:
+            ag_rows_rank0.append(x.shape[0])
+        return real_gather(x, group)
+
+    def record_got(o, lse_f32, gathered_lses, group, *a, **kw):
+        if group.rank_in_group == 0:
+            got_lse_slices.append(gathered_lses.clone())
+        return real_wrs(o, lse_f32, gathered_lses, group, *a, **kw)
+
+    monkeypatch.setattr(cp_mla, "_gather_lse", count_gather)
+    monkeypatch.setattr(cp_mla, "_weighted_reduce_scatter", record_got)
+    got = _rs_merge_whole(
+        outputs,
+        lses,
+        monkeypatch,
+        TPU_DCP_MERGE_LSE_AG_BY_PIECE=by_piece,
+        **recipe_env,
+    )
+
+    assert torch.isfinite(got.float()).all()
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert len(got_lse_slices) == len(ref_lse_slices)
+    for g_slice, r_slice in zip(got_lse_slices, ref_lse_slices):
+        assert g_slice.dtype == torch.float32
+        assert torch.equal(g_slice.view(torch.int32), r_slice.view(torch.int32))
+
+    if tokens == 512:
+        # Unchunked (`cp_lse_ag_out_rs` directly).
+        assert ag_rows_rank0 == []
+    elif tokens == 2048:
+        # Below LSE_AG_MAX_TOKENS=2048 (`_merge_chunked_lse_gathered`, chunks=2).
+        expect_rows = [1024, 1024] if merge_pieces >= 2 else [2048]
+        assert ag_rows_rank0 == expect_rows
+    else:
+        # T=4096: above LSE_AG_MAX_TOKENS=2048 (`chunks=8`), grouped by piece!
+        expect_groups = (2 if merge_pieces >= 2 else 1) if by_piece == 1 else by_piece
+        assert ag_rows_rank0 == [tokens // expect_groups] * expect_groups
+
+
+@pytest.mark.parametrize("row_pairs", [False, True])
+@pytest.mark.parametrize(
+    "by_piece,merge_pieces,expect_groups",
+    [(1, 1, 1), (1, 2, 2), (4, 2, 4)],
+)
+def test_lse_ag_by_piece_vspace_and_row_pairs_is_bitwise_identical(
+    row_pairs, by_piece, merge_pieces, expect_groups, monkeypatch
+):
+    """V-space fused chunked merge at `T=4096, chunks=8` with both `_gather_lse`
+    and `_gather_lse_row_pairs` matches the 8-gather merge bit for bit."""
+    dcp_size, tokens, chunks = 4, 4096, 8
+    heads, latent, vdim = 8, 16, 8
+    g = torch.Generator().manual_seed(909 + int(row_pairs) + 10 * expect_groups)
+    outputs = torch.randn(dcp_size, tokens, heads, latent, generator=g).to(
+        torch.bfloat16
+    )
+    lses = torch.randn(dcp_size, tokens, heads, generator=g) * 3.0 + 2.0
+    lses[0, 7::199, :] = float("-inf")
+    outputs[0, 7::199, :, :] = float("nan")
+    w_uv = (torch.randn(heads, latent, vdim, generator=g) * 0.1).to(torch.bfloat16)
+
+    base_env = {
+        "TPU_DCP_MERGE_VSPACE_FUSED": True,
+        "TPU_DCP_LSE_MERGE_A2A": False,
+        "TPU_DCP_MERGE_CHUNKED": chunks,
+        "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS": 1024,
+        "TPU_DCP_MERGE_CHUNKED_SMALL": 2,
+        "TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS": 2048,
+        "TPU_DCP_MERGE_CHUNKED_LSE_AG": True,
+        "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS": 2048,
+        "TPU_DCP_MLA_MERGE_PIECES": merge_pieces,
+        "TPU_DCP_MERGE_LSE_ROW_PAIRS": row_pairs,
+        "TPU_DCP_MERGE_RS_BF16": 1,
+        "TPU_DCP_RS_OUT_PRECISION": True,
+    }
+
+    def run_vspace(piece_cfg: int):
+        for k, v in {**base_env, "TPU_DCP_MERGE_LSE_AG_BY_PIECE": piece_cfg}.items():
+            monkeypatch.setattr(cp_mla.envs, k, v, raising=False)
+        hub = _ExchangeHub(dcp_size)
+        groups = [_CollectiveGroup(hub, r) for r in range(dcp_size)]
+        shard_shapes: list[tuple[int, ...]] = []
+        orig_ag = groups[0].all_gather
+
+        def tracked_ag(tensor, dim=0):
+            shard_shapes.append(tuple(tensor.shape))
+            return orig_ag(tensor, dim=dim)
+
+        groups[0].all_gather = tracked_ag
+        monkeypatch.setattr(
+            cp_mla,
+            "get_dcp_group",
+            lambda: groups[int(threading.current_thread().name.rsplit("_", 1)[-1])],
+        )
+
+        def worker(rank: int):
+            threading.current_thread().name = f"dcp_vspace_{rank}"
+            return cp_mla.merge_lse_partials_scatter_heads_vspace(
+                outputs[rank], lses[rank], w_uv, None
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(dcp_size) as pool:
+            parts = list(pool.map(worker, range(dcp_size)))
+        return torch.cat(parts, dim=1), shard_shapes
+
+    want, want_shards = run_vspace(0)
+    got, got_shards = run_vspace(by_piece)
+
+    assert len(want_shards) == chunks
+    assert len(got_shards) == expect_groups
+    expect_rows = tokens // expect_groups
+    expect_shape = (
+        (1, expect_rows // 2, 2 * heads) if row_pairs else (1, expect_rows, heads)
+    )
+    assert got_shards == [expect_shape] * expect_groups
+    assert torch.isfinite(got.float()).all()
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+def test_positive_control_lse_ag_by_piece_misaligned_slice_is_caught(monkeypatch):
+    """Shifting a grouped LSE gather's rows by 1 must fail the reference check."""
+    real = cp_mla._gather_lse
+    monkeypatch.setattr(
+        cp_mla, "_gather_lse", lambda x, g: torch.roll(real(x, g), 1, dims=1)
+    )
+    outputs, lses = _hard_partials(np.random.default_rng(83), 4, tokens=64)
+    got = _rs_merge_whole(
+        outputs,
+        lses,
+        monkeypatch,
+        TPU_DCP_MERGE_CHUNKED=8,
+        TPU_DCP_MERGE_CHUNKED_LSE_AG=False,
+        TPU_DCP_MLA_MERGE_PIECES=2,
+        TPU_DCP_MERGE_LSE_AG_BY_PIECE=1,
+    )
+    assert not _bf16_close(got, _reference_merge(outputs.float(), lses))
+

@@ -1049,3 +1049,161 @@ def test_write_caches_dcp_two_ranks_keep_their_own_rows(monkeypatch, rank_operan
     for cache in got[:2]:
         halves = np.split(np.asarray(cache).view(np.uint8), dcp)
         assert all(h.any() for h in halves)
+
+
+# ---------------------------------------------------------------------------
+# TurboQuant 4-bit Sparse MLA (`turboquant_4bit_nc`)
+# ---------------------------------------------------------------------------
+
+
+def test_kv_only_supported_for_turboquant_4bit_nc_and_rejects_other_tq():
+    mtp = _supported_mtp()
+    mtp.model.layers["78"].mtp_block.self_attn.mla_attn.mla_attn.kv_cache_dtype = (
+        "turboquant_4bit_nc"
+    )
+    assert mtp_kv_only.kv_only_unsupported_reason(mtp) is None
+
+    mtp.model.layers["78"].mtp_block.self_attn.mla_attn.mla_attn.kv_cache_dtype = (
+        "turboquant_3bit_nc"
+    )
+    reason = mtp_kv_only.kv_only_unsupported_reason(mtp)
+    assert reason is not None and "turboquant_3bit_nc" in reason
+
+
+def test_write_op_hands_the_writer_what_the_attention_impl_does_turboquant():
+    """Under `turboquant_4bit_nc`, `layer.kv_cache_quantized_dtype` is `uint8`
+    (from `TPU_STR_DTYPE_TO_TORCH_DTYPE`), yet `kv_c_normed` MUST stay
+    unquantized (`bfloat16[T, 512]`) so the JAX op packs 4-bit codes + bf16
+    norm, while `k_pe` is quantized to `float8_e4m3fn[T, 64]` with `k_scale`."""
+    from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
+
+    heads = 4
+    gen = torch.Generator().manual_seed(17)
+    op, calls = _write_op(quantized=True)
+    impl = PallasMLAttentionBackendImpl.__new__(PallasMLAttentionBackendImpl)
+    impl.dcp_size = 1
+    captured = []
+
+    def sparse_op(kv_cache, ql, qpe, kv_c, k_pe, topk, seq_lens, bt, qsl, rd):
+        captured.append((kv_c, k_pe, seq_lens, bt, qsl))
+        return torch.zeros(ql.shape[0], heads, KV_LORA, dtype=torch.bfloat16)
+
+    layer = SimpleNamespace(
+        layer_name="mtp.attn",
+        kv_cache_dtype="turboquant_4bit_nc",
+        kv_cache_quantized_dtype=torch.uint8,
+        _k_scale_float=0.41,
+        num_heads=heads,
+        kv_lora_rank=KV_LORA,
+        qk_rope_head_dim=ROPE,
+        v_head_dim=V_DIM,
+        W_UK_T=torch.randn(heads, NOPE, KV_LORA, generator=gen).bfloat16(),
+        W_UV=torch.randn(heads, KV_LORA, V_DIM, generator=gen).bfloat16(),
+        sparse_mla_op=sparse_op,
+    )
+    op.mla_layer = layer
+    op.impl = impl
+    hidden, positions = _inputs(32, seed=9)
+    md_mla, md_idx = _md(10), _md(20)
+    nope, rope = torch.zeros(3), torch.zeros(3)
+    with torch.no_grad():
+        kv_c, k_pe = _wrapper_latents(op.wrapper, hidden, positions)
+        q_nope = torch.randn(32, heads, NOPE, generator=gen).bfloat16()
+        q_pe = torch.randn(32, heads, ROPE, generator=gen).bfloat16()
+        PallasMLAttentionBackendImpl.forward(
+            impl,
+            layer,
+            (q_nope, q_pe),
+            kv_c,
+            k_pe,
+            (nope, rope),
+            md_mla,
+            topk_indices=torch.zeros(32, 8, dtype=torch.int32),
+        )
+        with _contexts((nope, rope), md_mla, md_idx):
+            op(positions, hidden)
+    ((want_kv, want_pe, w_seq, w_bt, w_qsl),) = captured
+    (args,) = calls
+    assert args[3].dtype == want_kv.dtype == torch.bfloat16
+    assert args[4].dtype == want_pe.dtype == torch.float8_e4m3fn
+    assert args[3].shape == want_kv.shape == (32, KV_LORA)
+    assert args[4].shape == want_pe.shape == (32, ROPE)
+    assert torch.equal(args[3].view(torch.uint16), want_kv.view(torch.uint16))
+    assert torch.equal(args[4].view(torch.uint8), want_pe.view(torch.uint8))
+    assert (args[6], args[7], args[8]) == (w_seq, w_bt, w_qsl)
+
+
+def test_write_caches_turboquant_4bit_nc_matches_sparse_mla(monkeypatch):
+    import jax
+
+    from vllm_torchtpu.kernels.mla import kv_cache_utils
+    from vllm_torchtpu.kernels.mla.kv_cache_utils import (
+        KVCacheLayout,
+        KVCacheType,
+        SparseMLAKVCacheSpec,
+    )
+    from vllm_torchtpu.layers.core import turboquant
+    from vllm_torchtpu.layers.core.attention_interface import (
+        _tq_pack_sparse_mla_latent,
+    )
+
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "update_sparse_mla_kv_cache",
+        kv_cache_utils.update_sparse_mla_kv_cache_jax,
+    )
+    nope_spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.NOPE,
+        KVCacheLayout.SPARSECORE,
+        PAGES,
+        PAGE,
+        turboquant.MLA_TQ_NOPE_BYTES,
+        4,
+    )
+    rope_spec = SparseMLAKVCacheSpec.create(
+        KVCacheType.ROPE,
+        KVCacheLayout.SPARSECORE,
+        PAGES,
+        PAGE,
+        ROPE,
+        4,
+    )
+    inp = _write_inputs()
+    rng = np.random.default_rng(23)
+    inp["nope"] = jnp.zeros(nope_spec.shape, nope_spec.jax_dtype)
+    inp["rope"] = jnp.zeros(rope_spec.shape, rope_spec.jax_dtype)
+    inp["kv_c"] = jnp.asarray(
+        rng.standard_normal((8, KV_LORA), dtype=np.float32), jnp.bfloat16
+    )
+    tq_tables = turboquant.make_mla_latent_tables()
+    mesh = jax.sharding.Mesh(np.asarray(jax.local_devices()[:1]), ("x",))
+    got = mtp_kv_only.write_caches(
+        *_ordered(inp),
+        mla_kv_spec=(nope_spec, rope_spec),
+        mesh=mesh,
+        kv_cache_mode="xla",
+        tq_tables=tq_tables,
+    )
+    kv_c_packed, k_pe_packed = _tq_pack_sparse_mla_latent(
+        inp["kv_c"], inp["k_pe"], tq_tables
+    )
+    want_nope, want_rope = kv_cache_utils.update_sparse_mla_kv_cache_jax(
+        inp["nope"],
+        inp["rope"],
+        kv_c_packed,
+        k_pe_packed,
+        inp["seq_lens"],
+        inp["block_tables"],
+        inp["qsl"],
+        nope_spec=nope_spec,
+        rope_spec=rope_spec,
+    )
+    want_idx = mtp_kv_only._indexer_k_append_local(
+        inp["idx_cache"],
+        inp["k_packed"],
+        inp["idx_seq_lens"],
+        inp["idx_pages"],
+        inp["idx_cu"],
+        "xla",
+    )
+    _assert_caches_equal(got, (want_nope, want_rope, want_idx))

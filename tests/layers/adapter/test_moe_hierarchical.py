@@ -609,7 +609,6 @@ def test_experts_start_follows_the_group_block() -> None:
 @pytest.mark.parametrize(
     "field, value, match",
     [
-        ("dp_size", 2, "DP=1"),
         ("pcp_size", 2, "PCP=1"),
         ("enable_eplb", True, "EPLB"),
         ("ep_size", 8, "flat EP config"),
@@ -639,4 +638,169 @@ def test_ep_tp_patch_refuses_where_partials_would_not_meet(
     with pytest.raises(ValueError, match=match):
         FusedMoEParallelConfig.make(
             tp_size_=16, pcp_size_=1, dp_size_=1, sp_size_=1, vllm_parallel_config=None
+        )
+
+
+# --- TPU_MOE_EP_TP_SIZE with data parallelism: the split spans DP x TP ---
+
+
+class _FakeGroup:
+    def __init__(self, world_size: int, rank_in_group: int) -> None:
+        self.world_size = world_size
+        self.rank_in_group = rank_in_group
+
+
+def _patch_groups(monkeypatch, *, tp, tp_rank, dp=None, ep=None) -> None:
+    """Fake vLLM's TP, DP and EP groups. ``dp``/``ep`` are ``(world, rank)``;
+    ``None`` means the group is not initialized (vLLM asserts)."""
+    import vllm.distributed as vd
+    from vllm.distributed import parallel_state
+
+    def _getter(spec):
+        def get():
+            if spec is None:
+                raise AssertionError("group is not initialized")
+            return _FakeGroup(*spec)
+
+        return get
+
+    monkeypatch.setattr(vd, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(vd, "get_tensor_model_parallel_rank", lambda: tp_rank)
+    monkeypatch.setattr(parallel_state, "get_dp_group", _getter(dp))
+    monkeypatch.setattr(parallel_state, "get_ep_group", _getter(ep))
+
+
+@pytest.mark.parametrize(
+    "tp, dp, ep_tp, ep_rank, expected",
+    [
+        # DP2 x TP8 attention on 2x2x2, MoE EP4 x TP4 over all 16 ranks:
+        # global EP rank 14 = DP rank 1, TP rank 6.
+        (8, 2, 4, 14, (4, 3, 4, 2)),
+        # DP2 x TP4 attention on 2x2x1, MoE EP2 x TP4 over all 8 ranks: each
+        # DP group is one MoE TP group holding half the experts.
+        (4, 2, 4, 5, (2, 1, 4, 1)),
+        # DP2 x TP8, EP2 x TP8: one expert half per DP group.
+        (8, 2, 8, 9, (2, 1, 8, 1)),
+    ],
+)
+def test_ep_tp_split_spans_the_dp_x_tp_ep_group(
+    monkeypatch, tp, dp, ep_tp, ep_rank, expected
+) -> None:
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", False)
+    monkeypatch.setattr(envs, "TPU_MOE_EP_TP_SIZE", ep_tp)
+    _patch_groups(
+        monkeypatch,
+        tp=tp,
+        tp_rank=ep_rank % tp,
+        dp=(dp, ep_rank // tp),
+        ep=(dp * tp, ep_rank),
+    )
+    assert moe_hierarchical.ep_tp_world_and_rank() == (dp * tp, ep_rank)
+    assert moe_hierarchical.hierarchical_split_or_none() == expected
+
+
+def test_ep_tp_split_tiles_every_dp_x_tp_rank_once(monkeypatch) -> None:
+    """Over DP2 x TP8, every (expert block, intermediate slice) cell has exactly
+    one owner, so the DP reduce-scatter plus the TP all-reduce sum each
+    partial exactly once."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", False)
+    monkeypatch.setattr(envs, "TPU_MOE_EP_TP_SIZE", 4)
+    cells = set()
+    for ep_rank in range(16):
+        _patch_groups(
+            monkeypatch,
+            tp=8,
+            tp_rank=ep_rank % 8,
+            dp=(2, ep_rank // 8),
+            ep=(16, ep_rank),
+        )
+        split = moe_hierarchical.hierarchical_split_or_none()
+        assert split is not None
+        cells.add((split[1], split[3]))
+    assert cells == {(e, t) for e in range(4) for t in range(4)}
+
+
+@pytest.mark.parametrize(
+    "dp, ep",
+    [
+        (None, None),  # no DP group: the TP group, as before
+        ((1, 0), (8, 6)),  # DP1
+        ((2, 0), (8, 6)),  # an EP group that does not span DP x TP
+        ((2, 0), None),  # no EP group
+    ],
+)
+def test_ep_tp_split_keeps_the_tp_group_otherwise(monkeypatch, dp, ep) -> None:
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    monkeypatch.setattr(envs, "TPU_MOE_HIERARCHICAL_EP", False)
+    monkeypatch.setattr(envs, "TPU_MOE_EP_TP_SIZE", 4)
+    _patch_groups(monkeypatch, tp=8, tp_rank=6, dp=dp, ep=ep)
+    assert moe_hierarchical.ep_tp_world_and_rank() == (8, 6)
+    assert moe_hierarchical.hierarchical_split_or_none() == (2, 1, 4, 2)
+
+
+def test_ep_tp_patch_admits_dp_when_the_split_covers_the_ep_group(
+    monkeypatch,
+) -> None:
+    """vLLM's flat config under DP2 x TP8: tp 1, ep 16, dp 2. An EP4 x TP4
+    split over the 16-rank EP group covers it, so it is applied (dp kept)."""
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    flat = dataclasses.replace(_flat_ep_config(16, 14), dp_size=2, dp_rank=1)
+    monkeypatch.setattr(envs, "TPU_MOE_EP_TP_SIZE", 4)
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: flat)
+    )
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "_tpu_ep_tp_split_patch", False, raising=False
+    )
+    monkeypatch.setattr(moe_hierarchical, "_filter_patched", True)
+    monkeypatch.setattr(
+        moe_hierarchical, "hierarchical_split_or_none", lambda: (4, 3, 4, 2)
+    )
+    moe_hierarchical.install_ep_tp_split_patch()
+    got = FusedMoEParallelConfig.make(
+        tp_size_=8, pcp_size_=1, dp_size_=2, sp_size_=1, vllm_parallel_config=None
+    )
+    assert (got.ep_size, got.ep_rank, got.tp_size, got.tp_rank) == (4, 3, 4, 2)
+    assert (got.dp_size, got.dp_rank) == (2, 1)
+    assert got.use_ep
+
+
+def test_ep_tp_patch_refuses_dp_when_the_split_covers_one_engine(
+    monkeypatch,
+) -> None:
+    """A split carved from one engine's TP group (8 ranks) under a 16-rank
+    flat EP config would leave the other DP group's partials unsummed."""
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter import moe_hierarchical
+
+    flat = dataclasses.replace(_flat_ep_config(16, 14), dp_size=2, dp_rank=1)
+    monkeypatch.setattr(envs, "TPU_MOE_EP_TP_SIZE", 4)
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "make", staticmethod(lambda *a, **k: flat)
+    )
+    monkeypatch.setattr(
+        FusedMoEParallelConfig, "_tpu_ep_tp_split_patch", False, raising=False
+    )
+    monkeypatch.setattr(moe_hierarchical, "_filter_patched", True)
+    monkeypatch.setattr(
+        moe_hierarchical, "hierarchical_split_or_none", lambda: (2, 1, 4, 2)
+    )
+    moe_hierarchical.install_ep_tp_split_patch()
+    with pytest.raises(ValueError, match="whole EP group"):
+        FusedMoEParallelConfig.make(
+            tp_size_=8, pcp_size_=1, dp_size_=2, sp_size_=1, vllm_parallel_config=None
         )

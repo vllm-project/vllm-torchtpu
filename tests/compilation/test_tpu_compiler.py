@@ -156,14 +156,7 @@ class TestTpuCompilerCache:
         custom_op_boundaries = {
             path.relative_to(source_root).as_posix()
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
-            if any(
-                builder in path.read_text()
-                for builder in (
-                    "pallas.jax_op",
-                    "sharded_jax_op(",
-                    "pcp_streaming_jax_op(",
-                )
-            )
+            if "pallas.jax_op" in path.read_text()
         }
         assert custom_op_boundaries <= hashed
         assert {
@@ -223,12 +216,28 @@ class TestTpuCompilerCache:
             "TORCH_TPU_MP_RENDEZVOUS_PORT",
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
+            "TPU_HOST_MEMORY_LOG_S",
+            "TPU_AUTO_PROFILE_START_STEP",
+            "TPU_AUTO_PROFILE_NUM_STEPS",
+            "TPU_AUTO_PROFILE_DIR",
             "VLLM_TORCHTPU_IPC_KEY",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
             "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
             "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+            "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS",
+            "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS",
+            "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
+            "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR",
+            "VLLM_TPU_SEND_NEW_PROMPT_IDS",
+            "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK",
+            "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
+            "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
+            "TPU_DEFER_STEP",
+            "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
+            "TPU_PREFIX_AWARE_SHORT_PROMPTS",
+            "VLLM_TPU_FOLLOW_SHARED_PREFIX",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

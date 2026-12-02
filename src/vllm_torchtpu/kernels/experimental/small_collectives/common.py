@@ -30,11 +30,13 @@ LANES = 128
 MESH = pl.DeviceIdType.MESH
 
 
-def peer(j, axis, dict_ids):
+def peer(j, axis, dict_ids, lane_axis=None, my_lane=None):
+    if lane_axis is not None:
+        return {lane_axis: my_lane, axis: jnp.int32(j)}
     return {axis: jnp.int32(j)} if dict_ids else (jnp.int32(j),)
 
 
-def barrier(num_cores, axis, dict_ids):
+def barrier(num_cores, axis, dict_ids, lane_axis=None, my_lane=None):
     """Every core signals every core once, itself included, and waits for all.
 
     One barrier per call is enough. A core finishes call k only after every
@@ -45,7 +47,10 @@ def barrier(num_cores, axis, dict_ids):
     sem = pltpu.get_barrier_semaphore()
     for j in range(num_cores):
         pl.semaphore_signal(
-            sem, 1, device_id=peer(j, axis, dict_ids), device_id_type=MESH
+            sem,
+            1,
+            device_id=peer(j, axis, dict_ids, lane_axis, my_lane),
+            device_id_type=MESH,
         )
     pl.semaphore_wait(sem, num_cores)
 
@@ -55,13 +60,13 @@ def wait_bytes_of(ref_slice, sem):
     pltpu.make_async_copy(ref_slice, ref_slice, sem).wait()
 
 
-def push(src, dst, send_sem, recv_sem, j, axis, dict_ids):
+def push(src, dst, send_sem, recv_sem, j, axis, dict_ids, lane_axis=None, my_lane=None):
     pltpu.make_async_remote_copy(
         src_ref=src,
         dst_ref=dst,
         send_sem=send_sem,
         recv_sem=recv_sem,
-        device_id=peer(j, axis, dict_ids),
+        device_id=peer(j, axis, dict_ids, lane_axis, my_lane),
         device_id_type=MESH,
     ).start()
 
@@ -74,6 +79,19 @@ def split_rank(refs, rank_operand, axis):
     return lax.axis_index(axis), refs
 
 
+def split_rank_and_lane(refs, rank_operand, axis, lane_axis=None, lane_operand=False):
+    """This core's index, optional lane index, and the remaining refs."""
+    me, refs = split_rank(refs, rank_operand, axis)
+    if lane_axis is None:
+        return me, None, refs
+    if lane_operand:
+        lane_ref, *refs = refs
+        return me, lane_ref[0], refs
+    if rank_operand:
+        return me, jnp.int32(0), refs
+    return me, lax.axis_index(lane_axis), refs
+
+
 def sum_slots(slots, n):
     """Float32 sum over the leading axis of a VMEM ref, rounded once."""
     acc = slots[0].astype(jnp.float32)
@@ -82,14 +100,15 @@ def sum_slots(slots, n):
     return acc
 
 
-def call(kernel, x, out_rows, rank, scratch, collective_id, name):
-    rank_specs = [pl.BlockSpec(memory_space=pltpu.SMEM)] if rank is not None else []
-    args = (() if rank is None else (rank.astype(jnp.int32),)) + (x,)
+def call(kernel, x, out_rows, rank, scratch, collective_id, name, lane=None):
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    scalars = tuple(a.astype(jnp.int32) for a in (rank, lane) if a is not None)
+    scalar_specs = [smem] * len(scalars)
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((out_rows, x.shape[1]), x.dtype),
-        in_specs=[*rank_specs, pl.BlockSpec()],
+        in_specs=[*scalar_specs, pl.BlockSpec()],
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(collective_id=collective_id),
         name=name,
-    )(*args)
+    )(*scalars, x)

@@ -4,14 +4,19 @@
 # especially torch_tpu which might read them at import time.
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
+import ctypes
+import gc
 import os
 import time
+import types
 from typing import Any, cast
 from urllib.parse import urlparse
 
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+from torch._dynamo.utils import counters as dynamo_counters
+from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -38,6 +43,7 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.worker import auto_profile, host_memory
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -66,7 +72,55 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
+def _release_free_host_heap() -> None:
+    """Return free allocator pages from model loading and compilation to the OS."""
+    process = ctypes.CDLL(None)
+    if hasattr(process, "MallocExtension_ReleaseFreeMemory"):
+        process.MallocExtension_ReleaseFreeMemory()
+        logger.info("Released free host heap via tcmalloc.")
+    elif hasattr(process, "malloc_trim"):
+        process.malloc_trim(0)
+        logger.info("Released free host heap via glibc malloc_trim.")
+
+
+# TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
+# _drop_traced_module_refs(), and its call in compile_or_warm_up_model() once
+# torch's aot_module_simplified stops attaching the traced module's zero_grad,
+# named_parameters and named_buffers to the forward it returns.
+_AOT_TRACED_MODULE_ATTRS = ("zero_grad", "named_parameters", "named_buffers")
+
+
+def _drop_traced_module_refs() -> None:
+    """Drop the traced modules that aot_autograd leaves on compiled forwards.
+
+    `aot_module_simplified` hangs the traced GraphModule's `zero_grad`,
+    `named_parameters` and `named_buffers` on the forward it returns, and
+    Dynamo's `disable()` wrapper copies them along with the forward's
+    `__qualname__`. Inference never calls them, but they keep every
+    compile-time graph, with its fake tensors and stack traces, in host memory
+    for the life of the worker.
+    """
+    if not dynamo_counters["aot_autograd"]["ok"]:
+        return
+    dropped = 0
+    for obj in gc.get_objects():
+        if type(obj) is not types.FunctionType or not obj.__qualname__.endswith(
+            "aot_module_simplified.<locals>.forward"
+        ):
+            continue
+        attrs = obj.__dict__
+        for name in _AOT_TRACED_MODULE_ATTRS:
+            if name in attrs:
+                del attrs[name]
+                dropped += 1
+    logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
+
+
 class TPUWorker(WorkerBase):
+    # Set in __init__ when TPU_AUTO_PROFILE_START_STEP is on; the class default
+    # keeps execute_model working on workers built without __init__.
+    _auto_profile: auto_profile.AutoProfileWindow | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -92,6 +146,10 @@ class TPUWorker(WorkerBase):
             distributed_init_method=distributed_init_method,
             is_driver_worker=is_driver_worker,
         )
+        # One worker per host logs the container's memory every
+        # TPU_HOST_MEMORY_LOG_S seconds (off by default): a host OOM during
+        # compile otherwise kills a worker without an error line.
+        host_memory.maybe_start(envs.TPU_HOST_MEMORY_LOG_S)
 
         # Multi-host object-storage serve: ranks on hosts other than the API
         # server's receive a model_config.model rewritten to a local aux-file
@@ -148,6 +206,27 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        # TPU_AUTO_PROFILE_START_STEP: trace a window of steps without a
+        # /start_profile call (worker/auto_profile.py).
+        if envs.TPU_AUTO_PROFILE_START_STEP > 0:
+            auto_dir = os.path.expandvars(envs.TPU_AUTO_PROFILE_DIR)
+            if self.profile_dir is None and auto_dir:
+                self.profile_dir = auto_dir
+            if self.profile_dir is None or envs.USE_PHASED_PROFILER:
+                logger.warning(
+                    "TPU_AUTO_PROFILE_START_STEP is set but %s; no auto profile.",
+                    "there is no trace directory (TPU_AUTO_PROFILE_DIR or "
+                    "--profiler-config.torch_profiler_dir)"
+                    if self.profile_dir is None
+                    else "USE_PHASED_PROFILER drives the profiler",
+                )
+            else:
+                self._auto_profile = auto_profile.AutoProfileWindow(
+                    envs.TPU_AUTO_PROFILE_START_STEP,
+                    envs.TPU_AUTO_PROFILE_NUM_STEPS,
+                    start=lambda: self.profile(is_start=True),
+                    stop=lambda: self.profile(is_start=False),
+                )
 
     def set_kv_cache_layout(self, kv_cache_layout: str) -> None:
         # TPU resolves before model load because layout determines its page
@@ -584,6 +663,8 @@ class TPUWorker(WorkerBase):
         )
 
     def execute_model(self, scheduler_output):
+        if self._auto_profile is not None:
+            self._auto_profile.before_step(scheduler_output.total_num_scheduled_tokens)
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):
@@ -747,6 +828,10 @@ class TPUWorker(WorkerBase):
 
         patch_registry.apply("model_load", model_config=self.model_config)
         self.model_runner.load_model()
+        # The host buffers the weights were staged in are freed, but the
+        # allocator keeps their pages. Return them before initialize_from_config,
+        # where a KV connector may allocate its host store.
+        _release_free_host_heap()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
@@ -754,11 +839,17 @@ class TPUWorker(WorkerBase):
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         set_torch_threads_for_runtime()
+        # torch records every compile artifact for save_cache_artifacts(), which
+        # vLLM never calls; drop the record so its memory can be freed.
+        CacheArtifactManager.clear()
+        # Before freeze_gc_heap(), whose collection then frees the graphs.
+        _drop_traced_module_refs()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
+        _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

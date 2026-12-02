@@ -68,15 +68,19 @@ class _MtpFusedLoop(nn.Module):
         mtp: MtpDraftModel,
         num_steps: int,
         topk_indices_buffer: torch.Tensor | None = None,
+        allow_fused_uv_oproj: bool = False,
+        include_step0_head: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        self.allow_fused_uv_oproj = allow_fused_uv_oproj
+        self.include_step0_head = include_step0_head
         # TPU_SAMPLER_VOCAB_PARALLEL: set (before the first call traces) when
         # the draft's compute_logits returns this rank's logit shard; the
-        # step's token is then `vocab_parallel_argmax` of it, as in
+        # step's token is then `draft_propose_token_vp` of it, as in
         # Eagle3Proposer._draft_propose_token. None: plain argmax.
         self.vocab_parallel_argmax = None
         # IndexShare only: the draft's top-k table -- the very tensor its MLA
@@ -92,6 +96,15 @@ class _MtpFusedLoop(nn.Module):
         assert self.topk_indices_buffer is not None
         self.topk_indices_buffer[: rows.shape[0]] = rows
 
+    def _propose_token(self, last_hidden: torch.Tensor) -> torch.Tensor:
+        if self.vocab_parallel_argmax is not None:
+            from vllm_torchtpu.spec_decode.utils import draft_propose_token_vp
+
+            return draft_propose_token_vp(
+                self.mtp, last_hidden, self.vocab_parallel_argmax
+            )
+        return self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -101,19 +114,29 @@ class _MtpFusedLoop(nn.Module):
         shared_topk_indices: torch.Tensor | None = None,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, ...]:
-        """`positions` and `seq_lens` are step 1's. `shared_topk_indices` is
-        the chunk's compacted step-0 top-k rows, [p, index_topk]; it is
-        required exactly when the program was built with a top-k buffer.
-        Returns the K-1 draft tokens, one [p] int32 tensor per step."""
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        """When `include_step0_head=False` (default): `input_ids` is step 0's
+        token, `positions` and `seq_lens` are step 1's; returns a tuple of K-1
+        `[p]` int32 draft token tensors.
+
+        When `include_step0_head=True`: `input_ids` carries step 0's pre-lm-head
+        `[p, H]` hidden state, `positions` and `seq_lens` are step 0's (each
+        advanced by +1 before every unrolled loop step 1..K-1); runs step 0's
+        lm-head + argmax and all K-1 loop steps in one program and returns the
+        stacked `[p, K]` int32 draft token tensor directly.
+        """
         if (shared_topk_indices is None) != (self.topk_indices_buffer is None):
             raise ValueError(
                 "shared_topk_indices must be passed exactly when the fused MTP "
                 "loop was built with a topk_indices_buffer (IndexShare)."
             )
-        tokens = []
+        include_step0 = bool(getattr(self, "include_step0_head", False))
+        tokens: list[torch.Tensor] = []
+        if include_step0:
+            input_ids = self._propose_token(input_ids).clone()
+            tokens.append(input_ids)
         for i in range(self.num_steps):
-            if i > 0:
+            if include_step0 or i > 0:
                 positions = positions + 1
                 seq_lens.add_(1)
             if shared_topk_indices is not None:
@@ -134,16 +157,10 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            logits = self.mtp.compute_logits(last_hidden)
-            if self.vocab_parallel_argmax is not None:
-                from vllm_torchtpu.spec_decode.utils import vocab_parallel_argmax
-
-                input_ids = vocab_parallel_argmax(
-                    logits, self.vocab_parallel_argmax
-                ).clone()
-            else:
-                input_ids = logits.argmax(dim=-1).to(torch.int32).clone()
+            input_ids = self._propose_token(last_hidden).clone()
             tokens.append(input_ids)
+        if include_step0:
+            return torch.stack(tokens, dim=1)
         return tuple(tokens)
 
 
@@ -155,6 +172,8 @@ def build_mtp_fused_loop(
     num_steps: int,
     dynamic_arg_dims: dict,
     topk_indices_buffer: torch.Tensor | None = None,
+    allow_fused_uv_oproj: bool = False,
+    include_step0_head: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -172,4 +191,6 @@ def build_mtp_fused_loop(
         mtp=mtp,
         num_steps=num_steps,
         topk_indices_buffer=topk_indices_buffer,
+        allow_fused_uv_oproj=allow_fused_uv_oproj,
+        include_step0_head=include_step0_head,
     )

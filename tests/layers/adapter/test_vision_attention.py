@@ -19,8 +19,6 @@ from vllm_torchtpu.layers.adapter.vision_attention import TpuMMEncoderAttention
 
 def make_attention(num_heads=2, head_size=4, scale=1.0, num_kv_heads=None):
     attn = TpuMMEncoderAttention.__new__(TpuMMEncoderAttention)
-    # Module state, so attribute patches go through nn.Module.__setattr__.
-    torch.nn.Module.__init__(attn)
     attn.num_heads = num_heads
     attn.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
     attn.head_size = head_size
@@ -77,8 +75,7 @@ def test_vision_attention_falls_back_for_cross_attention(monkeypatch):
         called["args"] = (query, key, value, cu_seqlens, max_seqlen, sequence_lengths)
         return torch.full_like(query, 7.0)
 
-    # A bare instance (no Module.__init__): monkeypatch's undo would delattr.
-    attn.forward_native = fake_native
+    monkeypatch.setattr(attn, "forward_native", fake_native)
 
     out = attn.forward_oot(query, key, value)
 

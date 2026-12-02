@@ -1245,14 +1245,16 @@ def build_glm_mla_pool_manifest(
     block_size_tokens: int,
     per_layer_tags: bool = False,
     indexer_seq_along_lane: bool = False,
+    nope_tokens_per_row: int = 1,
 ) -> PoolManifest:
     """Builds the Pool Manifest for GLM MLA models.
 
     Per-layer TP-replicated cache classes: the split sparse MLA latent
     (nope, rope) tensor pair plus the DSA indexer K cache  (TAG_DSA_IDX).
     The packed [blocks, rows, packing, width] layout is declared as
-    row-granular regions; a nope cache carries one row per token,
-    every other class packs `packing` tokens per row.
+    row-granular regions; a nope cache carries one row per token (or two
+    tokens per SparseCore row when ``nope_tokens_per_row == 2`` for 4-bit
+    TurboQuant), every other class packs `packing` tokens per row.
 
     ``per_layer_tags`` appends the layer index to every tag (``mla.nope.l3``)
     so a pipeline stage, which holds only some layers, sends each layer's
@@ -1266,6 +1268,10 @@ def build_glm_mla_pool_manifest(
     """
     if block_size_tokens <= 0:
         raise ManifestError("block_size_tokens must be positive")
+    if nope_tokens_per_row not in (1, 2):
+        raise ManifestError(
+            f"nope_tokens_per_row must be 1 or 2, got {nope_tokens_per_row}"
+        )
     flat: list[tuple[str, str, str, Any]] = []
     for layer_name in sorted(named_kv_caches):
         cache = named_kv_caches[layer_name]
@@ -1333,12 +1339,22 @@ def build_glm_mla_pool_manifest(
             )
         live_stride = nbytes // num_blocks
         seq_along_lane = indexer_seq_along_lane and class_tag(tag) == TAG_DSA_IDX
-        if class_tag(tag) == TAG_MLA_NOPE:
-            # One packed row per token in the nope layout.
+        if class_tag(tag) == TAG_MLA_NOPE and (
+            len(shape) == 4 or nope_tokens_per_row == 1
+        ):
+            # One packed row per token in 4D TensorCore or 1-token/row SparseCore nope.
             if rows != block_size_tokens:
                 raise ManifestError(
                     f"cache {layer_name} nope rows {rows} do not match the "
                     f"KV block size {block_size_tokens}"
+                )
+        elif class_tag(tag) == TAG_MLA_NOPE:
+            # SparseCore 3D uint32 nope with nope_tokens_per_row == 2 (TurboQuant 4-bit).
+            if rows * nope_tokens_per_row != block_size_tokens:
+                raise ManifestError(
+                    f"cache {layer_name} nope rows*{nope_tokens_per_row} "
+                    f"{rows}*{nope_tokens_per_row} does not match the KV block "
+                    f"size {block_size_tokens}"
                 )
         elif seq_along_lane:
             # One token per lane: the page width is the KV block size.

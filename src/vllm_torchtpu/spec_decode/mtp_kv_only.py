@@ -100,6 +100,16 @@ def kv_only_unsupported_reason(mtp: Any) -> str | None:
         return "the Kimi fused MLA preprocess is not mirrored"
     if getattr(wrapper.indexer, "indexer_op", None) is None:
         return "the MTP indexer has no indexer op"
+    mla_layer = getattr(wrapper, "mla_attn", None)
+    kv_dtype = getattr(mla_layer, "kv_cache_dtype", None)
+    if kv_dtype is not None:
+        from vllm_torchtpu.layers.core import turboquant
+
+        if (
+            turboquant.is_turboquant_kv_cache_dtype(kv_dtype)
+            and str(kv_dtype).strip().lower() not in turboquant.MLA_TURBOQUANT_PRESETS
+        ):
+            return f"unsupported TurboQuant MLA KV cache dtype {kv_dtype!r}"
     return _not_the_mirrored_classes(mtp, layer, wrapper)
 
 
@@ -250,7 +260,11 @@ def _indexer_k_append_local(
     block_size = block_size_per_kv_packing * kv_packing
     k_packed = jnp.pad(k_packed, ((0, 0), (0, lkv_dim - k_packed.shape[-1])))
     tok = jnp.arange(k_packed.shape[0], dtype=jnp.int32)
-    seq_id = jnp.searchsorted(cu_q_lens[1:], tok, side="right").astype(jnp.int32)
+    # `compare_all` avoids the while loop of gathers the default `scan` method
+    # lowers to (see `kv_cache_utils._row_positions`); same result.
+    seq_id = jnp.searchsorted(
+        cu_q_lens[1:], tok, side="right", method="compare_all"
+    ).astype(jnp.int32)
     q_len = cu_q_lens[seq_id + 1] - cu_q_lens[seq_id]
     pos = seq_lens[seq_id] - q_len + (tok - cu_q_lens[seq_id])
     page = jnp.where(
@@ -283,6 +297,7 @@ def write_caches_dcp(
     interleave_size: int,
     kv_cache_mode: str | None,
     k_write_compact: bool = False,
+    tq_tables: Any = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Write one step's MLA latents and indexer-K rows into DCP position-
     sharded caches (global arrays: caches sharded over the DCP axis, rows and
@@ -308,6 +323,12 @@ def write_caches_dcp(
     nope_spec, rope_spec = mla_kv_spec
 
     def _local(nope_, rope_, kv_c_, k_pe_, sl_, bt_, qsl_, *rank_):
+        if tq_tables is not None:
+            from vllm_torchtpu.layers.core.attention_interface import (
+                _tq_pack_sparse_mla_latent,
+            )
+
+            kv_c_, k_pe_ = _tq_pack_sparse_mla_latent(kv_c_, k_pe_, tq_tables)
         rank = rank_[0][0] if rank_ else cp_rank_as_data(ax, dcp_size)
         return kv_cache_utils.update_sparse_mla_kv_cache_dcp(
             nope_,
@@ -381,6 +402,7 @@ def write_caches(
     mla_kv_spec: tuple[Any, Any],
     mesh: Any,
     kv_cache_mode: str | None,
+    tq_tables: Any = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The unsharded twin of `write_caches_dcp`: the replicated shard_map
     `sparse_mla_attention` runs around `update_sparse_mla_kv_cache`, and the
@@ -390,6 +412,12 @@ def write_caches(
     nope_spec, rope_spec = mla_kv_spec
 
     def _local(nope_, rope_, kv_c_, k_pe_, sl_, bt_, qsl_):
+        if tq_tables is not None:
+            from vllm_torchtpu.layers.core.attention_interface import (
+                _tq_pack_sparse_mla_latent,
+            )
+
+            kv_c_, k_pe_ = _tq_pack_sparse_mla_latent(kv_c_, k_pe_, tq_tables)
         return kv_cache_utils.update_sparse_mla_kv_cache(
             nope_,
             rope_,
@@ -446,6 +474,7 @@ class _KvOnlyWriteOp:
         from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
             pcp_streaming_jax_op,
         )
+        from vllm_torchtpu.layers.core import turboquant
 
         self.wrapper = wrapper
         self.mla_layer = wrapper.mla_attn
@@ -461,6 +490,8 @@ class _KvOnlyWriteOp:
             )
         self.dcp_size = dcp_size
         mla_layer = self.mla_layer
+        self._is_tq = bool(impl._is_turboquant(mla_layer))
+        tq_tables = turboquant.make_mla_latent_tables() if self._is_tq else None
         kv_cache_mode = (
             envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
             if envs.is_indexer_kv_cache_mode_explicit()
@@ -494,6 +525,7 @@ class _KvOnlyWriteOp:
                     interleave_size=interleave,
                     kv_cache_mode=kv_cache_mode,
                     k_write_compact=k_write_compact,
+                    tq_tables=tq_tables,
                 )
 
             # Fixed arity: torch custom-op schemas take no varargs.
@@ -563,6 +595,8 @@ class _KvOnlyWriteOp:
             if envs.TPU_DCP_RANK_OPERAND:
                 self.rank_tensor = dcp_rank_operand()
             op_name = f"pallas::mtp_kv_only_write_dcp_{name}"
+            if self._is_tq:
+                op_name += "_tq"
             fn = _write_dcp_jax
             if self.rank_tensor is not None:
                 op_name += "_rank"
@@ -609,10 +643,14 @@ class _KvOnlyWriteOp:
                     mla_kv_spec=mla_layer.mla_kv_spec,
                     mesh=mesh,
                     kv_cache_mode=kv_cache_mode,
+                    tq_tables=tq_tables,
                 )
 
+            op_name = f"pallas::mtp_kv_only_write_{name}"
+            if self._is_tq:
+                op_name += "_tq"
             self.jax_op = pallas.jax_op(
-                f"pallas::mtp_kv_only_write_{name}",
+                op_name,
                 _write_jax,
                 donate_argnums=(0, 1, 2),
             )
@@ -651,8 +689,20 @@ class _KvOnlyWriteOp:
                 f"{layer.layer_name!r} or {idx_prefix!r}"
             )
 
+        is_tq = getattr(self, "_is_tq", None)
+        if is_tq is None:
+            is_tq_fn = getattr(self.impl, "_is_turboquant", None)
+            is_tq = bool(is_tq_fn(layer)) if is_tq_fn is not None else False
         _, k_scale, _ = self.impl._get_kv_scales(layer)
-        if layer.kv_cache_quantized_dtype is not None:
+        if is_tq:
+            # Mirror PallasMLAttentionBackendImpl.forward: kv_c_normed stays
+            # unquantized and is packed to 4-bit codes + bf16 norm inside the
+            # JAX op; only k_pe takes the fp8 cache format.
+            assert k_scale is not None
+            k_pe_q, _ = quantize_kv(
+                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
+            )
+        elif layer.kv_cache_quantized_dtype is not None:
             assert k_scale is not None
             kv_c_normed, _ = quantize_kv(
                 layer.kv_cache_quantized_dtype, kv_c_normed, value=None, k_scale=k_scale
@@ -689,6 +739,25 @@ class _KvOnlyWriteOp:
         return self.mla_layer.layer_name, self.indexer_op.k_cache.prefix
 
 
+def mtp_layer_hidden(
+    mtp: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+) -> tuple[nn.Module, torch.Tensor]:
+    """The MTP decoder layer and its pre-input-norm residual tensor (after
+    `embed_tokens`, `enorm`, `hnorm`, `eh_proj`), at draft step 0."""
+    layer = _single_mtp_layer(mtp)
+    assert layer is not None
+    inputs_embeds = mtp.model.embed_tokens(input_ids)
+    # masking inputs at position 0, as not needed by MTP
+    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+    inputs_embeds = layer.enorm(inputs_embeds)
+    previous_hidden_states = layer.hnorm(hidden_states)
+    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+    return layer, hidden
+
+
 def mtp_layer_input(
     mtp: Any,
     input_ids: torch.Tensor,
@@ -699,14 +768,7 @@ def mtp_layer_input(
     `DeepSeekMultiTokenPredictor.forward` -> `DeepSeekMultiTokenPredictorLayer
     .forward` -> `DeepseekV2DecoderLayer.forward` (residual None) up to the
     `self_attn` call, at draft step 0."""
-    layer = _single_mtp_layer(mtp)
-    assert layer is not None
-    inputs_embeds = mtp.model.embed_tokens(input_ids)
-    # masking inputs at position 0, as not needed by MTP
-    inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
-    inputs_embeds = layer.enorm(inputs_embeds)
-    previous_hidden_states = layer.hnorm(hidden_states)
-    hidden = layer.eh_proj(torch.cat([inputs_embeds, previous_hidden_states], dim=-1))
+    layer, hidden = mtp_layer_hidden(mtp, input_ids, positions, hidden_states)
     return layer, layer.mtp_block.input_layernorm(hidden)
 
 
@@ -730,6 +792,7 @@ class MtpKvOnlyModel(nn.Module):
         if reason is not None:
             raise ValueError(reason)
         self.mtp = mtp
+        self._return_hidden = False
         layer = _single_mtp_layer(mtp)
         assert layer is not None
         self._write = _KvOnlyWriteOp(layer.mtp_block.self_attn.mla_attn, mesh)
@@ -744,5 +807,110 @@ class MtpKvOnlyModel(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        _, attn_input = mtp_layer_input(self.mtp, input_ids, positions, hidden_states)
-        return self._write(positions, attn_input)
+        layer, eh_hidden = mtp_layer_hidden(
+            self.mtp, input_ids, positions, hidden_states
+        )
+        k_pe = self._write(positions, layer.mtp_block.input_layernorm(eh_hidden))
+        if getattr(self, "_return_hidden", False):
+            return eh_hidden
+        return k_pe
+
+
+class _Identity(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+
+class _TakeSecondHalf(nn.Module):
+    """Drop the concatenated `inputs_embeds` half and return the pre-computed
+    `eh_proj` hidden state passed in via `previous_hidden_states`."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        half = x.shape[-1] // 2
+        return x[..., half:]
+
+
+def _shallow_copy_module(mod: nn.Module) -> Any:
+    import copy
+
+    clone = copy.copy(mod)
+    clone._modules = dict(mod._modules)
+    return clone
+
+
+class _MtpPass2Module(nn.Module):
+    """Pass 2 of a two-pass MTP step 0 reusing Pass 1's `eh_proj` output.
+
+    Shallow-copies the MTP wrapper, predictor, and layer so `embed_tokens`,
+    `enorm`, `hnorm`, and `eh_proj` become no-ops while `mtp_block` and
+    `shared_head` share the exact original module objects and weights. Compiled
+    only at loop buckets (all `<= fused_max_rows()`), so it also unlocks fused
+    `W_UV + o_proj + AR` inside Pass 2.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        mtp: nn.Module,
+        allow_fused_uv_oproj: bool = False,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.allow_fused_uv_oproj = allow_fused_uv_oproj
+        layer = _single_mtp_layer(mtp)
+        if layer is None:
+            raise ValueError("MtpPass2Model requires a single-layer DeepSeek MTP")
+        start = str(mtp.model.mtp_start_layer_idx)
+        pass2_layer = _shallow_copy_module(layer)
+        pass2_layer._modules["enorm"] = _Identity()
+        pass2_layer._modules["hnorm"] = _Identity()
+        pass2_layer._modules["eh_proj"] = _TakeSecondHalf()
+        pass2_layers = _shallow_copy_module(mtp.model.layers)
+        pass2_layers._modules[start] = pass2_layer
+        pass2_predictor = _shallow_copy_module(mtp.model)
+        pass2_predictor._modules["embed_tokens"] = _Identity()
+        pass2_predictor._modules["layers"] = pass2_layers
+        pass2_mtp = _shallow_copy_module(mtp)
+        pass2_mtp._modules["model"] = pass2_predictor
+        self._pass2_mtp = pass2_mtp
+
+    def forward(
+        self,
+        eh_hidden: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Any:
+        # Passing `eh_hidden` as both `input_ids` and `previous_hidden_states`
+        # routes through `_Identity` -> `_TakeSecondHalf`, returning `eh_hidden`
+        # untouched even at position 0.
+        return type(self._pass2_mtp).forward(
+            self._pass2_mtp,
+            eh_hidden,
+            positions,
+            eh_hidden,
+            None,
+            None,
+            spec_step_idx=0,
+        )
+
+
+def build_mtp_pass2_model(
+    *,
+    vllm_config: VllmConfig,
+    prefix: str,
+    mtp: nn.Module,
+    allow_fused_uv_oproj: bool = False,
+) -> nn.Module:
+    """Compile `_MtpPass2Module` with dynamic token dim on `(eh_hidden, positions)`."""
+    draft_dims = getattr(mtp, "_dynamic_arg_dims", None) or {}
+    dims = {"eh_hidden": 0, "positions": draft_dims.get("positions", 0)}
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type("MtpPass2Model", (_MtpPass2Module,), {})
+    )
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        allow_fused_uv_oproj=allow_fused_uv_oproj,
+    )

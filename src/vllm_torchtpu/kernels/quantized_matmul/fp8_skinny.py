@@ -50,8 +50,11 @@ TUNED = {  # (k, n) -> (split, tile, nbuf)
         1024,
         4,
     ),  # q_b at half the heads (scaled microbenchmark twin), not tuned
-    (1024, 6144): ("n", 2048, 3),  # o_proj
-    (6144, 1536): ("k", 1536, 3),  # dense gate_up
+    (1024, 6144): ("n", 2048, 3),  # o_proj (TP16)
+    (2048, 6144): ("n", 1024, 3),  # o_proj (TP8)
+    (1536, 6144): ("n", 2048, 3),  # dense down_proj (TP8)
+    (6144, 1536): ("k", 1536, 3),  # dense gate_up (TP16)
+    (6144, 3072): ("k", 1024, 3),  # dense gate_up (TP8)
 }
 
 
@@ -306,7 +309,7 @@ def fp8_skinny_matmul_stacked(
 # multiple of 1024: the scale's [n] -> [1, n] reshape is then a bitcast of the f32
 # T(1024) layout and the HBM operand is the parameter itself (at gate_up's 1536 the
 # reshape is a real op whose output XLA would write to HBM).
-SCALE_DMA_SITES = {(1024, 6144)}  # o_proj
+SCALE_DMA_SITES = {(1024, 6144), (2048, 6144)}  # o_proj
 
 
 def scale_dma_applies(k: int, n: int) -> bool:
