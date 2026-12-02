@@ -100,25 +100,10 @@ class Fp8MatmulTest(parameterized.TestCase):
             fp8_matmul.pow2_scales_from_amax(
                 jnp.ones((1, 4), dtype=jnp.bfloat16), max_abs=-1.0
             )
-        for bad_max_abs in (float("nan"), float("inf"), float("-inf"), 1e-40):
+        for bad_max_abs in (float("nan"), float("inf"), float("-inf")):
             with self.assertRaisesRegex(ValueError, "max_abs"):
                 fp8_matmul.pow2_scales_from_amax(
                     jnp.ones((1, 4), dtype=jnp.bfloat16), max_abs=bad_max_abs
-                )
-        for bad_min, bad_max in (
-            (0.0, 1.0),
-            (2.0**-127, 1.0),
-            (1.0, 2.0**127),
-            (4.0, 2.0),
-            (float("nan"), 1.0),
-            (1.0, float("inf")),
-        ):
-            with self.assertRaisesRegex(ValueError, "min_scale and max_scale"):
-                fp8_matmul.pow2_scales_from_amax(
-                    jnp.ones((1, 4), dtype=jnp.bfloat16),
-                    max_abs=16.0,
-                    min_scale=bad_min,
-                    max_scale=bad_max,
                 )
 
     def test_pow2_scales_preserve_nan(self):

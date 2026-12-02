@@ -81,19 +81,8 @@ def pow2_scales_from_amax(
     """
     if amax_bf16.dtype != jnp.bfloat16:
         raise ValueError(f"amax_bf16 must be bfloat16; got {amax_bf16.dtype}.")
-    if not math.isfinite(max_abs) or max_abs <= 0 or 2.0 / max_abs > 2.0**126:
-        raise ValueError(f"max_abs must be finite and >= 2**-125; got {max_abs}.")
-    if (
-        not math.isfinite(min_scale)
-        or not math.isfinite(max_scale)
-        or min_scale < 2.0**-126
-        or max_scale > 2.0**126
-        or min_scale > max_scale
-    ):
-        raise ValueError(
-            "min_scale and max_scale must satisfy 2**-126 <= min_scale <="
-            f" max_scale <= 2**126; got ({min_scale}, {max_scale})."
-        )
+    if not math.isfinite(max_abs) or max_abs <= 0:
+        raise ValueError(f"max_abs must be finite and > 0; got {max_abs}.")
     # Rounding 2 / max_abs up in bfloat16 guarantees floor_pow2(amax * factor)
     # stays strictly above amax / max_abs even for non-power-of-two max_abs.
     target = jnp.clip(
