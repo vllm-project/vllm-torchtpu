@@ -22,13 +22,13 @@ import torch
 from torch import nn
 from vllm.models.muse_spark.common.layers import MulTanhSoftCap
 
-from tests.models.vllm.muse_spark_test_utils import text_config, text_vllm_config
-from vllm_torchtpu.models.vllm.muse_spark.layers import (
+from tests.models.muse_spark.muse_spark_test_utils import text_config, text_vllm_config
+from vllm_torchtpu.models.muse_spark.layers import (
     MuseRMSNormWithInputScale,
     attention_layout,
     selected_expert_outputs,
 )
-from vllm_torchtpu.models.vllm.muse_spark.weights import dequantize_nvfp4
+from vllm_torchtpu.models.muse_spark.weights import dequantize_nvfp4
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -90,17 +90,19 @@ def decode_expert_weight(parts: dict[str, torch.Tensor], name: str) -> torch.Ten
     ],
 )
 def test_architectures_register_the_tpu_models(arch, module):
-    """Both architectures load the TPU classes instead of upstream's."""
+    """The model directory's register() maps both architectures to the TPU
+    classes instead of upstream's."""
     from vllm.model_executor.models import ModelRegistry
 
-    from vllm_torchtpu.models.vllm import register_models
+    from vllm_torchtpu.models import MODEL_DIRECTORIES, muse_spark
 
+    assert "muse_spark" in MODEL_DIRECTORIES
     expected = getattr(
-        importlib.import_module(f"vllm_torchtpu.models.vllm.muse_spark.{module}"), arch
+        importlib.import_module(f"vllm_torchtpu.models.muse_spark.{module}"), arch
     )
     previous = ModelRegistry.models.get(arch)
     try:
-        register_models()
+        muse_spark.register()
         assert ModelRegistry.models[arch].load_model_cls() is expected
     finally:
         if previous is None:
@@ -140,7 +142,7 @@ def _packed_weights(num_experts=2, hidden=32, intermediate=64, seed=17):
 
 
 def test_packed_expert_execution_matches_bf16_decoder_with_repeated_routes():
-    from vllm_torchtpu.models.vllm.muse_spark.weights import (
+    from vllm_torchtpu.models.muse_spark.weights import (
         selected_packed_expert_outputs,
     )
 
@@ -212,7 +214,7 @@ def _build_experts(num_experts, hidden, intermediate, packed, tp, tp_rank, ep, e
     from vllm_torchtpu.layers.adapter.quantization.unquantized import (
         VllmUnquantizedConfig,
     )
-    from vllm_torchtpu.models.vllm.muse_spark.model import MuseRoutedExperts
+    from vllm_torchtpu.models.muse_spark.model import MuseRoutedExperts
 
     parallel = FusedMoEParallelConfig(
         tp_size=tp,
@@ -326,7 +328,7 @@ def test_shared_loader_keeps_each_tp_ranks_checkpoint_bytes(dist_ctx):
 
 
 def test_router_bias_affects_selection_but_not_contribution():
-    from vllm_torchtpu.models.vllm.muse_spark.model import MuseMoE
+    from vllm_torchtpu.models.muse_spark.model import MuseMoE
 
     class Gate(nn.Module):
         def __init__(self):
@@ -376,7 +378,7 @@ def test_native_nope_and_window_alignment():
 
 
 def _causal_lm():
-    from vllm_torchtpu.models.vllm.muse_spark.model import MuseSparkForCausalLM
+    from vllm_torchtpu.models.muse_spark.model import MuseSparkForCausalLM
 
     model = MuseSparkForCausalLM.__new__(MuseSparkForCausalLM)
     nn.Module.__init__(model)
@@ -460,7 +462,7 @@ def test_latent_projections_shard_and_preserve_full_vector(
     import vllm.model_executor.layers.linear as linear
     import vllm.model_executor.parameter as parameter
 
-    from vllm_torchtpu.models.vllm.muse_spark import model
+    from vllm_torchtpu.models.muse_spark import model
 
     # The routed experts are not under test here.
     monkeypatch.setattr(
@@ -569,8 +571,8 @@ def _routed_tokens(tokens, hidden, num_experts, top_k, seed):
 def test_tpu_grouped_experts_match_reference_decoder(dist_ctx, packed, use_ep):
     """Serving path (fused_moe_func rows -> gmm_v2) against the reference
     decoder, for NVFP4 and BF16 checkpoint experts."""
-    from vllm_torchtpu.models.vllm.muse_spark import model
-    from vllm_torchtpu.models.vllm.muse_spark.weights import (
+    from vllm_torchtpu.models.muse_spark import model
+    from vllm_torchtpu.models.muse_spark.weights import (
         selected_packed_expert_outputs,
     )
 
@@ -658,8 +660,8 @@ def test_tpu_experts_keep_block16_scales_under_fused_ep_settings(
 def test_tpu_one_hot_ep_permute_keeps_non_finite_row_local(dist_ctx, monkeypatch):
     """A NaN row must not reach other tokens through the one-hot EP permute."""
     from vllm_torchtpu.layers.adapter import fused_moe
-    from vllm_torchtpu.models.vllm.muse_spark import model
-    from vllm_torchtpu.models.vllm.muse_spark.weights import (
+    from vllm_torchtpu.models.muse_spark import model
+    from vllm_torchtpu.models.muse_spark.weights import (
         selected_packed_expert_outputs,
     )
 
@@ -702,7 +704,7 @@ def test_tpu_one_hot_ep_permute_keeps_non_finite_row_local(dist_ctx, monkeypatch
 @pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
 def test_ep_loader_and_local_expert_outputs(dist_ctx, packed):
-    from vllm_torchtpu.models.vllm.muse_spark import model
+    from vllm_torchtpu.models.muse_spark import model
 
     ep = 8
     parts = _packed_weights(32, 32, 64, seed=101)
@@ -760,7 +762,7 @@ def _rank_moe(model, monkeypatch, experts, router):
 
 @torch.inference_mode()
 def test_ep_normalizes_each_expert_before_weighted_reduction(dist_ctx, monkeypatch):
-    from vllm_torchtpu.models.vllm.muse_spark import model
+    from vllm_torchtpu.models.muse_spark import model
 
     ep = 8
     rng = torch.Generator().manual_seed(103)
@@ -814,7 +816,7 @@ def test_ep_normalizes_each_expert_before_weighted_reduction(dist_ctx, monkeypat
 
 @torch.inference_mode()
 def test_dp_attention_returns_only_local_tokens(dist_ctx, monkeypatch):
-    from vllm_torchtpu.models.vllm.muse_spark import model
+    from vllm_torchtpu.models.muse_spark import model
 
     """Distinct DP inputs, an idle engine, and owners outside the local TP group."""
     tp, dp = 2, 4
@@ -928,7 +930,7 @@ def text_stack(dist_ctx, monkeypatch):
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    from vllm_torchtpu.models.vllm.muse_spark import model as muse
+    from vllm_torchtpu.models.muse_spark import model as muse
 
     monkeypatch.setattr(muse, "Attention", _ReferenceAttention)
     monkeypatch.setattr(
