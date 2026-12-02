@@ -72,3 +72,52 @@ def test_merge_decode_rows_flat_matches_cond(case):
     np.testing.assert_array_equal(
         np.asarray(got).view(np.uint16), np.asarray(ref).view(np.uint16)
     )
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_class_candidates_nocat_matches(monkeypatch, dcp):
+    """"nocat": a prefill step's packed candidates (large and small tile
+    classes) equal the concatenate + gather form."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    page, d, topk = 128, 128, 16
+    rng = np.random.default_rng(dcp)
+    q_lens = np.array([300, 9, 140, 3])
+    ctx = np.array([5000, 9000, 700, 3000])
+    reqs, g = len(q_lens), dcp // 2
+    t = int(q_lens.sum())
+    seq_lens = ctx + q_lens
+    logical = -(-seq_lens // (dcp * page))
+    max_seqs = reqs + 1
+    pps = int(logical.max()) + 1
+    num_pages = int(logical.sum()) + 2
+    tables = np.zeros((max_seqs, pps), np.int32)
+    perm = rng.permutation(np.arange(1, num_pages))
+    at = 0
+    for j in range(reqs):
+        tables[j, : logical[j]] = perm[at : at + logical[j]]
+        at += logical[j]
+    sl = np.zeros(max_seqs, np.int32)
+    sl[:reqs] = seq_lens
+    cu = np.full(max_seqs + 1, t, np.int32)
+    cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
+    dist = np.array([0, 0, reqs], np.int32)
+    kv = jnp.asarray(rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8))
+    nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
+    scale = rng.uniform(0.05, 0.2, (num_pages, page)).astype(np.float32)
+    idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
+    sc = jnp.asarray(rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32)
+    iq = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((t, g, d)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((t, d)), jnp.bfloat16)
+    meta = [jnp.asarray(x) for x in (sl, tables.reshape(-1), cu, dist)]
+    outs = []
+    for spec in ("", "nocat"):
+        monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", spec)
+        out = msa_dcp.msa_write_and_candidates_dcp(
+            k, k, iq, ik, kv, idx, *meta, topk=topk, init_blocks=1, local_blocks=1,
+            rank=1, dcp=dcp, scale_cache=sc, interpret=True,
+        )  # fmt: skip
+        outs.append(np.asarray(out[-1]))
+    assert outs[0].shape == (t, g * 2 * topk)
+    np.testing.assert_array_equal(outs[1].view(np.uint32), outs[0].view(np.uint32))
