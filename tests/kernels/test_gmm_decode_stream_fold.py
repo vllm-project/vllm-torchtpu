@@ -96,7 +96,10 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (384, 4, 0.12, 3, 256, None, 300),  # 3 token blocks, cap < routed rows
     ],
 )
-def test_fold_matches_unfolded(num_tokens, topk, share, slots, rcap, hot, nan_row):
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_matches_unfolded(
+    num_tokens, topk, share, slots, rcap, hot, nan_row, overlap
+):
     wts = _weights()
     revert, gs, valid, w, order = _routing(num_tokens, topk, 7, share, hot)
     assert valid <= rcap
@@ -111,7 +114,7 @@ def test_fold_matches_unfolded(num_tokens, topk, share, slots, rcap, hot, nan_ro
         hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
         w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
         fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
-        interpret=True,
+        interpret=True, overlap=overlap,
     )
     out = np.asarray(out.astype(jnp.float32))
     if nan_row is not None:
