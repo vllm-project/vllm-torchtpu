@@ -103,6 +103,10 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
+        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
+        _ENGINE,
+    ),
+    Patch(
         "vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_hybrid_pcp_block_sizes",
@@ -146,6 +150,15 @@ PATCHES = (
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_retention",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
+        _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
