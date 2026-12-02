@@ -23,6 +23,7 @@ from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
     Qwen2VLImageProcessor,
 )
 
+from vllm_torchtpu import host_parallel
 from vllm_torchtpu import mm_resize_patch as patch_mod
 
 
@@ -39,7 +40,7 @@ def test_processor_pixels_unchanged(monkeypatch):
     """The patch installs over the installed transformers, and a
     torchvision-backend processor gives the same pixels through the strips."""
     tv = backends.TorchvisionBackend
-    monkeypatch.setattr(patch_mod, "host_threads", lambda: 8)  # strips on any host
+    monkeypatch.setattr(host_parallel, "threads", lambda cap: cap)  # strips on any host
     bounds, strips = patch_mod._bounds, []
     monkeypatch.setattr(
         patch_mod, "_bounds", lambda n, parts: strips.append(n) or bounds(n, parts)
@@ -81,7 +82,7 @@ def test_strips_match_torchvision(
     """Every output byte, and the layout, equal one tvF.resize call on the
     channels-last view a PIL image converts to, or on the contiguous tensor
     transformers 5.22 hands over."""
-    monkeypatch.setattr(patch_mod, "host_threads", lambda: 8)  # strips on any host
+    monkeypatch.setattr(host_parallel, "threads", lambda cap: cap)  # strips on any host
     hwc = np.random.default_rng(0).integers(0, 256, shape, dtype=np.uint8)
     image = torch.from_numpy(hwc).movedim(-1, -3)
     if contiguous:

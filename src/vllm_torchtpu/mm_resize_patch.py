@@ -31,6 +31,7 @@ TorchvisionBackend.resize`, whose last call it replaces.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 from typing import Any
@@ -46,8 +47,8 @@ from transformers.image_utils import (
     pil_torch_interpolation_mapping,
 )
 
+from vllm_torchtpu import host_parallel
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.mm_host_copy_patch import host_pool, host_threads
 
 logger = init_logger(__name__)
 
@@ -93,10 +94,12 @@ def resize_in_strips(
     antialias: bool,
 ) -> torch.Tensor:
     """`tvF.resize(image, size, interpolation=..., antialias=...)`, with large
-    uint8 resizes split into strips on the host pool."""
+    uint8 resizes split into strips on `host_parallel`'s pool."""
     h2, w2 = size
     *lead, c, h, w = image.shape
-    strips = min(host_threads(), h2 * w2 // MIN_STRIP_PIXELS)
+    strips = min(
+        host_parallel.threads(host_parallel.POOL_THREADS), h2 * w2 // MIN_STRIP_PIXELS
+    )
     if strips < 2 or (h, w) == (h2, w2) or not _native_uint8(image, interpolation):
         return tvF.resize(
             image, list(size), interpolation=interpolation, antialias=antialias
@@ -119,7 +122,7 @@ def resize_in_strips(
             np.copyto(mid[i, a:b], one(src[i, a:b], [b - a, w2]))
 
         tasks = [(i, a, b) for i in range(n) for a, b in _bounds(h, strips)]
-        list(host_pool().map(horizontal, tasks))
+        host_parallel.run_all(functools.partial(horizontal, t) for t in tasks)
     if h2 != h:
 
         def vertical(task: tuple[int, int, int]) -> None:
@@ -128,7 +131,7 @@ def resize_in_strips(
             np.copyto(out[i, :, a:b], one(col, [h2, b - a]))
 
         tasks = [(i, a, b) for i in range(n) for a, b in _bounds(w2, strips)]
-        list(host_pool().map(vertical, tasks))
+        host_parallel.run_all(functools.partial(vertical, t) for t in tasks)
     result = torch.from_numpy(out).permute(0, 3, 1, 2).reshape(*lead, c, h2, w2)
     # In the input's layout, as `tvF.resize` returns it.
     return result.contiguous() if image.is_contiguous() else result

@@ -34,7 +34,6 @@ hash), written to move there unchanged.
 
 from __future__ import annotations
 
-import os
 from io import BytesIO
 from typing import Any
 
@@ -45,6 +44,8 @@ from vllm.multimodal.video_decoders.base import (
     VideoTargetMetadata,
     check_frame_pixel_limit,
 )
+
+from vllm_torchtpu import host_parallel
 
 # TODO(syhuang22): upstream the one-pass decode and the capture thread count to
 # vLLM's video_decoders.opencv, then delete this module.
@@ -64,7 +65,7 @@ DECODE_THREADS = 16
 
 def decode_threads() -> int:
     """Decoder and converter threads: OpenCV's decoder cap, within our CPUs."""
-    return min(DECODE_THREADS, len(os.sched_getaffinity(0)))
+    return host_parallel.threads(DECODE_THREADS)
 
 
 def open_video_capture(cls: Any, data: bytes) -> Any:

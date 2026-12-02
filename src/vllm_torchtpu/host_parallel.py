@@ -1,0 +1,61 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Host-side fan-out: one thread count rule and one pool per process.
+
+`threads` sizes every fan-out within the CPUs this process may use: its
+scheduling affinity capped by its cgroup CPU quota (a pod limited to 16 CPUs
+on a 224-CPU host gets 16, where the affinity alone says 224).
+
+`run_all` runs byte work that releases the GIL on one pool of plain Python
+threads, not torch's OpenMP pool, whose threads would spin after every parallel
+region in the engine and worker loops (the reason vLLM keeps those processes at
+one torch thread).
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import functools
+import os
+from collections.abc import Callable, Iterable
+
+from vllm.utils import torch_utils
+
+# Knee of a 4/8/16-thread sweep with 8 concurrent readers: the 32 MB arena write
+# takes 1.81, 1.28 and 1.27 ms.
+POOL_THREADS = 8
+
+
+def threads(cap: int) -> int:
+    """`cap` threads, within the CPUs this process may use."""
+    return min(cap, torch_utils.available_cpu_count())
+
+
+@functools.cache
+def _pool() -> concurrent.futures.ThreadPoolExecutor:
+    return concurrent.futures.ThreadPoolExecutor(threads(POOL_THREADS), "host_parallel")
+
+
+# A forked child (EngineCore, TP workers) has none of its parent's pool threads.
+os.register_at_fork(after_in_child=_pool.cache_clear)
+
+
+def run_all(tasks: Iterable[Callable[[], object]]) -> None:
+    """Run `tasks` on the pool. Returns, or raises the first task's error, only
+    once every task has finished, so none still writes into the caller's
+    buffers."""
+    futures = [_pool().submit(task) for task in tasks]
+    concurrent.futures.wait(futures)
+    for future in futures:
+        future.result()

@@ -54,7 +54,7 @@ def test_patch_sets_the_renderer_default(monkeypatch):
     """The default call gets the processor's count; an explicit one passes."""
     name = "set_default_torch_num_threads"
     monkeypatch.setattr(base, name, getattr(base, name))
-    monkeypatch.setattr(patch_mod, "mm_processor_threads", lambda: 3)
+    monkeypatch.setattr(patch_mod.host_parallel, "threads", lambda cap: 3)
     patch_mod.patch_mm_processor_threads()
     before = torch.get_num_threads()
     with base.set_default_torch_num_threads():

@@ -24,11 +24,12 @@ output element on its own, so the pixels do not depend on the thread count.
 from __future__ import annotations
 
 import contextlib
-import os
 from collections.abc import Iterator
 
 from vllm.renderers import base
 from vllm.utils import torch_utils
+
+from vllm_torchtpu import host_parallel
 
 # The renderer code this patch relies on; the tests pin their sources.
 UPSTREAM_SET_DEFAULT_TORCH_NUM_THREADS = torch_utils.set_default_torch_num_threads
@@ -39,15 +40,10 @@ UPSTREAM_PROCESS_MULTIMODAL = base.BaseRenderer._process_multimodal
 MM_PROCESSOR_THREADS = 8
 
 
-def mm_processor_threads() -> int:
-    """The processor's threads: the knee, within this process's CPUs."""
-    return min(MM_PROCESSOR_THREADS, len(os.sched_getaffinity(0)))
-
-
 @contextlib.contextmanager
 def _set_default_torch_num_threads(num_threads: int | None = None) -> Iterator[None]:
     if num_threads is None:
-        num_threads = mm_processor_threads()
+        num_threads = host_parallel.threads(MM_PROCESSOR_THREADS)
     with UPSTREAM_SET_DEFAULT_TORCH_NUM_THREADS(num_threads):
         yield
 
