@@ -185,6 +185,7 @@ from vllm_torchtpu.runner import (
     greedy_top_tokens,
     prompt_logprobs,
     routed_experts,
+    sampling_copies,
     spec_boundary_state,
     thinking_budget_tracker,
 )
@@ -8370,6 +8371,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
             self._precompile_spec_boundary_copies()
+            self._precompile_sampling_copies()
 
             # Precompile multimodal vision encoder graphs
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
@@ -8832,6 +8834,20 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     _spec_seed_rows_compiled(offsets, packed, split, out_len)
                     out_len *= 4
+
+    def _precompile_sampling_copies(self) -> None:
+        """With `SharedFeatures.sampling_copies_whole`, run InputBatch's
+        whole-buffer sampling refresh once per buffer, so its single shape
+        compiles here and not on the first served batch change. It copies the
+        CPU buffers' current values, exactly what the next refresh copies."""
+        if not model_features.current().sampling_copies_whole:
+            return
+        pairs = sampling_copies.warm_pairs(self.input_batch)
+        with self._precompile_timed("whole sampling-buffer copies"):
+            for dev, cpu in pairs:
+                synchronize_tensors(
+                    sampling_copies.copy_slice_whole(cpu, dev, dev.shape[0])
+                )
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
