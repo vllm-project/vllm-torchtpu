@@ -109,7 +109,11 @@ from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import (
     GreedyTokenIds,
 )
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    MASK_FLAG_COMBINATIONS,
+    apply_top_k_top_p,
+    masks_in_use,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -167,6 +171,7 @@ from vllm_torchtpu.tracing.utils import (
 from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
 
@@ -189,6 +194,21 @@ class ExecuteModelState:
     mamba_state_indices_list: list[list[torch.Tensor] | None] = field(
         default_factory=list
     )
+
+
+@dataclass(frozen=True)
+class PaddedSamplingParams:
+    """A chunk's sampling parameters on the device, padded to its logits rows.
+
+    use_top_k and use_top_p say whether any row applies top-k or top-p; the
+    samplers take them as static arguments and leave out a search no row uses.
+    """
+
+    temperatures: torch.Tensor
+    top_k: torch.Tensor
+    top_p: torch.Tensor
+    use_top_k: bool
+    use_top_p: bool
 
 
 # Per-step mamba read-offset operations, consolidated into single cached
@@ -396,6 +416,39 @@ def _spec_warmup_block_plan(
             cursor += count
         plan.append(tuple(groups))
     return plan
+
+
+# A top-k and a top-p that a synthetic warmup request sets to turn on that
+# mask's search; any top_k in (0, vocab size) and top_p in (0, 1) would do.
+_SPEC_WARMUP_TOP_K = 8
+_SPEC_WARMUP_TOP_P = 0.9
+
+# The (greedy, (use_top_k, use_top_p)) sampling of the synthetic requests:
+# the greedy path, and the non-greedy path with each pair of mask flags, since
+# each pair is a distinct sampler program in the fused verify step.
+_SPEC_WARMUP_SAMPLING = ((True, (False, False)),) + tuple(
+    (False, flags) for flags in MASK_FLAG_COMBINATIONS
+)
+
+
+def _spec_warmup_sampling_params(
+    greedy: bool, mask_flags: tuple[bool, bool]
+) -> "SamplingParams":
+    """SamplingParams of a synthetic warmup request.
+
+    Non-greedy requests set a top-k and a top-p where mask_flags asks for that
+    search, so _build_padded_sampling_params gives the step those flags.
+    """
+    from vllm.sampling_params import SamplingParams
+
+    if greedy:
+        return SamplingParams(temperature=0.0)
+    use_top_k, use_top_p = mask_flags
+    return SamplingParams(
+        temperature=1.0,
+        top_k=_SPEC_WARMUP_TOP_K if use_top_k else 0,
+        top_p=_SPEC_WARMUP_TOP_P if use_top_p else 1.0,
+    )
 
 
 def _spec_warmup_group_num_blocks(runner: Any, group: Any, max_pos: int) -> int:
@@ -4554,7 +4607,7 @@ class TPUModelRunner(GPUModelRunner):
                 min_tokens_rows = min_tokens_mask.verify_rows(
                     min_toks, cur_start_idx, draft_lengths.tolist()
                 )
-        req_temperatures = req_top_k = req_top_p = None
+        params: PaddedSamplingParams | None = None
         if isinstance(logits, GreedyTokenIds):
             assert all_greedy and grammar_output is None
         if all_greedy and grammar_output is None:
@@ -4623,21 +4676,21 @@ class TPUModelRunner(GPUModelRunner):
             if all_greedy:
                 bonus_token_ids = self._greedy_sample(bonus_logits).view(-1)
             else:
-                req_temperatures, req_top_k, req_top_p = (
-                    self._build_padded_sampling_params(
-                        cur_start_idx, cur_end_idx, bonus_logits
-                    )
+                params = self._build_padded_sampling_params(
+                    cur_start_idx, cur_end_idx, bonus_logits
                 )
                 bonus_u = torch.rand_like(
                     bonus_logits, dtype=torch.float32, generator=sampling_generator
                 )
                 bonus_token_ids = self.sample_from_logits_func(
                     bonus_logits,
-                    req_temperatures,
+                    params.temperatures,
                     bonus_u,
-                    req_top_k,
-                    req_top_p,
+                    params.top_k,
+                    params.top_p,
                     all_greedy=False,
+                    use_top_k=params.use_top_k,
+                    use_top_p=params.use_top_p,
                 ).view(-1)
         accept_u = None
         assert self.rejection_sampler is not None
@@ -4661,9 +4714,7 @@ class TPUModelRunner(GPUModelRunner):
                 accept_u=accept_u,
             )
         assert accept_u is not None
-        assert req_temperatures is not None
-        assert req_top_k is not None
-        assert req_top_p is not None
+        assert params is not None
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
@@ -4675,12 +4726,14 @@ class TPUModelRunner(GPUModelRunner):
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
             max_draft_tokens=self.speculative_config.num_speculative_tokens,
-            temperatures=req_temperatures[md.segment_ids],
-            top_k=req_top_k[md.segment_ids],
-            top_p=req_top_p[md.segment_ids],
+            temperatures=params.temperatures[md.segment_ids],
+            top_k=params.top_k[md.segment_ids],
+            top_p=params.top_p[md.segment_ids],
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
+            use_top_k=params.use_top_k,
+            use_top_p=params.use_top_p,
         )
 
     def sample_tokens(
@@ -4821,10 +4874,8 @@ class TPUModelRunner(GPUModelRunner):
                         if all_greedy:
                             selected = self._greedy_sample(logits)
                         else:
-                            temperatures_tpu, top_k_tpu, top_p_tpu = (
-                                self._build_padded_sampling_params(
-                                    cur_start_idx, cur_end_idx, logits
-                                )
+                            params = self._build_padded_sampling_params(
+                                cur_start_idx, cur_end_idx, logits
                             )
                             u = torch.rand_like(
                                 logits,
@@ -4833,11 +4884,13 @@ class TPUModelRunner(GPUModelRunner):
                             )
                             selected = self.sample_from_logits_func(
                                 logits,
-                                temperatures_tpu,
+                                params.temperatures,
                                 u,
-                                top_k_tpu,
-                                top_p_tpu,
+                                params.top_k,
+                                params.top_p,
                                 all_greedy=False,
+                                use_top_k=params.use_top_k,
+                                use_top_p=params.use_top_p,
                             )
                     assert self.speculative_config is not None
                     padded = torch.full(
@@ -4897,21 +4950,21 @@ class TPUModelRunner(GPUModelRunner):
                     if all_greedy:
                         selected_token_ids = self._greedy_sample(logits)
                     else:
-                        temperatures_tpu, top_k_tpu, top_p_tpu = (
-                            self._build_padded_sampling_params(
-                                cur_start_idx, cur_end_idx, logits
-                            )
+                        params = self._build_padded_sampling_params(
+                            cur_start_idx, cur_end_idx, logits
                         )
                         u = torch.rand_like(
                             logits, dtype=torch.float32, generator=sampling_generator
                         )
                         selected_token_ids = self.sample_from_logits_func(
                             logits,
-                            temperatures_tpu,
+                            params.temperatures,
                             u,
-                            top_k_tpu,
-                            top_p_tpu,
+                            params.top_k,
+                            params.top_p,
                             all_greedy=all_greedy,
+                            use_top_k=params.use_top_k,
+                            use_top_p=params.use_top_p,
                         )
                 # NOTE (NickLucche) Use the original logits (before any penalties or
                 # temperature scaling) for the top-k logprobs. We can't enforce it
@@ -6161,7 +6214,11 @@ class TPUModelRunner(GPUModelRunner):
                 dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
                     self.device
                 )
-                for all_greedy in [False, True]:
+                variants = [(True, True, True)] + [
+                    (False, use_top_k, use_top_p)
+                    for use_top_k, use_top_p in MASK_FLAG_COMBINATIONS
+                ]
+                for all_greedy, use_top_k, use_top_p in variants:
                     out = self.sample_from_logits_func(
                         dummy_logits,
                         dummy_temperatures,
@@ -6169,6 +6226,8 @@ class TPUModelRunner(GPUModelRunner):
                         dummy_top_k,
                         dummy_top_p,
                         all_greedy=all_greedy,
+                        use_top_k=use_top_k,
+                        use_top_p=use_top_p,
                     )
                     synchronize_tensors(out)
                 logger.info("  -- num_seqs: %d", num_reqs)
@@ -6279,7 +6338,10 @@ class TPUModelRunner(GPUModelRunner):
         ``spec_gather_bonus_and_target_logits``). Which one runs is decided per
         step by ``input_batch.all_greedy`` and ``grammar_output``, so both are
         reachable and must be pre-compiled here; the greedy + structured-output
-        combination additionally warms the full-logits greedy sampler.
+        combination additionally warms the full-logits greedy sampler. The
+        non-greedy graph is warmed once per MASK_FLAG_COMBINATIONS entry, since
+        each step passes whether any row applies top-k and top-p as static
+        arguments.
         """
         if not (self._is_async_drafter):
             return
@@ -6419,6 +6481,18 @@ class TPUModelRunner(GPUModelRunner):
                         (num_tokens, self.vocab_size),
                         dtype=torch.float32,
                     ).to(self.device)
+                    warm_bonus_temps = torch.ones(
+                        (num_reqs, 1), dtype=self._hidden_states_dtype
+                    ).to(self.device)
+                    warm_bonus_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
+                        self.device
+                    )
+                    warm_bonus_top_p = torch.ones(
+                        (num_reqs, 1), dtype=torch.float32
+                    ).to(self.device)
+                    warm_bonus_u = torch.zeros(
+                        (num_reqs, self.vocab_size), dtype=torch.float32
+                    ).to(self.device)
                     # Grammar masks are applied before greedy reduction.
                     logger.info(
                         "Rejection warmup: stage=grammar_greedy rows=%d reqs=%d",
@@ -6440,27 +6514,46 @@ class TPUModelRunner(GPUModelRunner):
                         ),
                     )
                     synchronize_tensors(grammar_out)
-                    logger.info(
-                        "Rejection warmup: stage=random rows=%d reqs=%d",
-                        num_tokens,
-                        num_reqs,
-                    )
-                    out = self.rejection_sampler(
-                        draft_token_ids=draft_token_ids,
-                        num_draft_tokens=draft_lengths,
-                        target_logits=target_logits_ng,
-                        bonus_token_ids=bonus_token_ids,
-                        segment_ids=segment_ids,
-                        group_indices=group_indices,
-                        max_draft_tokens=k,
-                        temperatures=warm_temps,
-                        top_k=warm_top_k,
-                        top_p=warm_top_p,
-                        accept_u=warm_accept_u,
-                        recover_u=warm_recover_u,
-                        do_sampling=True,
-                    )
-                    synchronize_tensors(out)
+                    for use_top_k, use_top_p in MASK_FLAG_COMBINATIONS:
+                        logger.info(
+                            "Rejection warmup: stage=random rows=%d reqs=%d "
+                            "top_k=%s top_p=%s",
+                            num_tokens,
+                            num_reqs,
+                            use_top_k,
+                            use_top_p,
+                        )
+                        # The bonus token comes from sample_from_logits, as in
+                        # _sample_spec_verify_chunk: int64, unlike the greedy
+                        # prelude's int32 IDs.
+                        sampled_bonus_ids = self.sample_from_logits_func(
+                            bonus_logits_ng,
+                            warm_bonus_temps,
+                            warm_bonus_u,
+                            warm_bonus_top_k,
+                            warm_bonus_top_p,
+                            all_greedy=False,
+                            use_top_k=use_top_k,
+                            use_top_p=use_top_p,
+                        ).view(-1)
+                        out = self.rejection_sampler(
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            target_logits=target_logits_ng,
+                            bonus_token_ids=sampled_bonus_ids,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            temperatures=warm_temps,
+                            top_k=warm_top_k,
+                            top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            do_sampling=True,
+                            use_top_k=use_top_k,
+                            use_top_p=use_top_p,
+                        )
+                        synchronize_tensors(out)
                     logger.info(
                         "  -- padded_logits_length: %d, num_seqs: %d",
                         num_tokens,
@@ -6823,8 +6916,9 @@ class TPUModelRunner(GPUModelRunner):
         exact fused programs is to run the real two-phase execute path once. We
         do that here on synthetic requests -- both greedy and non-greedy
         (do_sampling=True), since the two verify+sample paths fuse into distinct
-        programs -- then fully tear each request down so serving starts from a
-        clean batch. execute_model / sample_tokens
+        programs, and the non-greedy one once per MASK_FLAG_COMBINATIONS entry,
+        whose sampler programs differ too -- then fully tear each request down
+        so serving starts from a clean batch. execute_model / sample_tokens
         branch internally on async_scheduling, so this same body warms whichever
         mode the process is configured for: in async it auto-routes through the
         real async dispatch (the unified device-seeded propose,
@@ -6870,10 +6964,11 @@ class TPUModelRunner(GPUModelRunner):
                 if int(P) > self.max_model_len:
                     continue
                 # Greedy and non-greedy (do_sampling=True) verify+sample are
-                # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for greedy in (True, False):
+                # DISTINCT fused programs, and so is each pair of top-k/top-p
+                # flags of the non-greedy one: sweep all at every prompt bucket.
+                for greedy, mask_flags in _SPEC_WARMUP_SAMPLING:
                     if not self._warmup_one_spec_request(
-                        int(P), idx=i, quiet=True, greedy=greedy
+                        int(P), idx=i, quiet=True, greedy=greedy, mask_flags=mask_flags
                     ):
                         # First attempt cold-compiles the draft forward; a
                         # SymInt from that cold compile can leak into the
@@ -6881,7 +6976,9 @@ class TPUModelRunner(GPUModelRunner):
                         # once now that the forward is compiled and returns
                         # concrete-shaped tensors (this attempt logs loudly if it
                         # also fails).
-                        self._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
+                        self._warmup_one_spec_request(
+                            int(P), idx=i, greedy=greedy, mask_flags=mask_flags
+                        )
             # (2) Batched spec steps. A bucketed-draft proposer depends on no
             # exact request count, so one count per program-bucket combination
             # (`_spec_warmup_bucket_grid`), each with a short decode run and a
@@ -6898,18 +6995,23 @@ class TPUModelRunner(GPUModelRunner):
                     sweep,
                 )
                 for R in sweep:
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=True, short=True, mixed=True
-                    )
-                    self._warmup_spec_batch(
-                        int(R), P_small, greedy=False, short=True, mixed=True
-                    )
+                    for greedy, mask_flags in _SPEC_WARMUP_SAMPLING:
+                        self._warmup_spec_batch(
+                            int(R),
+                            P_small,
+                            greedy=greedy,
+                            short=True,
+                            mixed=True,
+                            mask_flags=mask_flags,
+                        )
             elif self.scheduler_config.max_num_seqs > 1:
                 P_small = int(self.num_tokens_paddings[0])
                 for R in self.num_reqs_paddings:
                     if int(R) > 1:
-                        self._warmup_spec_batch(int(R), P_small, greedy=True)
-                        self._warmup_spec_batch(int(R), P_small, greedy=False)
+                        for greedy, mask_flags in _SPEC_WARMUP_SAMPLING:
+                            self._warmup_spec_batch(
+                                int(R), P_small, greedy=greedy, mask_flags=mask_flags
+                            )
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
@@ -6965,13 +7067,14 @@ class TPUModelRunner(GPUModelRunner):
         *,
         short: bool = False,
         mixed: bool = False,
+        mask_flags: tuple[bool, bool] = (False, False),
     ) -> None:
         """Warm an nr=R decode batch: prefill R synthetic requests then decode
         them together so the multi-request fused programs are compiled.
 
         greedy=False routes the non-greedy (do_sampling=True) verify+sample
-        fusion, which is a distinct set of programs from the greedy path."""
-        from vllm.sampling_params import SamplingParams
+        fusion, which is a distinct set of programs from the greedy path;
+        mask_flags picks its (use_top_k, use_top_p) variant."""
         from vllm.v1.core.sched.output import (
             CachedRequestData,
             NewRequestData,
@@ -6998,8 +7101,14 @@ class TPUModelRunner(GPUModelRunner):
         rids = [f"__spec_warmup_b{R}_{j}__" for j in range(R)]
         mix_rid = f"__spec_warmup_b{R}_mix"
         mix_ids: list[str] = []
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
-        logger.info("spec-decode warmup batch: R=%d P=%d greedy=%s", R, P, greedy)
+        sp = _spec_warmup_sampling_params(greedy, mask_flags)
+        logger.info(
+            "spec-decode warmup batch: R=%d P=%d greedy=%s top_k=%s top_p=%s",
+            R,
+            P,
+            greedy,
+            *mask_flags,
+        )
         try:
             # Match the low-block working set used by the LIFO BlockPool
             # workaround. High physical block ids can trigger the v7x SC2
@@ -7141,9 +7250,16 @@ class TPUModelRunner(GPUModelRunner):
             self._warmup_spec_decode_cleanup(rids + mix_ids)
 
     def _warmup_one_spec_request(
-        self, P: int, idx: int, quiet: bool = False, greedy: bool = True
+        self,
+        P: int,
+        idx: int,
+        quiet: bool = False,
+        greedy: bool = True,
+        mask_flags: tuple[bool, bool] = (False, False),
     ) -> bool:
         """Run one synthetic spec-decode request (prefill P + decodes).
+
+        A non-greedy request sets top-k and top-p as mask_flags says.
 
         Returns True on success, False if the warmup raised (and was caught).
         The caller retries a failed bucket once: the first attempt cold-compiles
@@ -7151,7 +7267,6 @@ class TPUModelRunner(GPUModelRunner):
         dynamic=False gather wrapper on the very first bucket; the retry runs with
         the forward already compiled (returning concrete-shaped tensors).
         """
-        from vllm.sampling_params import SamplingParams
         from vllm.v1.core.sched.output import (
             CachedRequestData,
             NewRequestData,
@@ -7190,7 +7305,7 @@ class TPUModelRunner(GPUModelRunner):
             logger.warning("skip spec-decode warmup P=%d: not enough kv blocks", P)
             return False
         block_ids = block_plan[0]
-        sp = SamplingParams(temperature=0.0 if greedy else 1.0)
+        sp = _spec_warmup_sampling_params(greedy, mask_flags)
         try:
             # ---- prefill ----
             new_req = NewRequestData(
@@ -7625,7 +7740,7 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> PaddedSamplingParams:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
@@ -7649,10 +7764,13 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
-        return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
-            top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+        use_top_k, use_top_p = masks_in_use(top_k_cpu, top_p_cpu)
+        return PaddedSamplingParams(
+            temperatures=temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            top_k=top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            top_p=top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            use_top_k=use_top_k,
+            use_top_p=use_top_p,
         )
 
     def _init_fused_greedy_head(self) -> None:
@@ -7800,16 +7918,21 @@ class TPUModelRunner(GPUModelRunner):
         top_k: torch.Tensor,
         top_p: torch.Tensor,
         all_greedy: bool = False,
+        use_top_k: bool = True,
+        use_top_p: bool = True,
     ) -> torch.Tensor:
         """
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
+        use_top_k and use_top_p are False when no row applies that mask.
         """
         if all_greedy:
             return torch.argmax(logits, dim=-1, keepdim=True)
         is_greedy = temperatures <= SAMPLING_EPS
         scaled_logits = self._apply_temperature(logits, temperatures)
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p)
+        masked_logits = apply_top_k_top_p(
+            scaled_logits, top_k, top_p, use_top_k=use_top_k, use_top_p=use_top_p
+        )
         u_clamped = torch.clamp(
             u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
         )

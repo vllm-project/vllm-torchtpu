@@ -28,7 +28,7 @@ from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.runner import min_tokens
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import PaddedSamplingParams, TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncPreResults,
     AsyncTPUCopyState,
@@ -681,10 +681,12 @@ def test_plain_step_masks_random_sampling_below_min_tokens(num_output, expected)
     logits[0, 3], logits[0, 5] = 10.0, 0.0
     runner = _plain_step_runner(num_output, logits)
     runner.input_batch.all_greedy = False
-    runner._build_padded_sampling_params = lambda *_args: (
+    runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(
         torch.ones((1, 1)),
         torch.zeros((1, 1), dtype=torch.int32),
         torch.ones((1, 1)),
+        use_top_k=False,
+        use_top_p=False,
     )
     runner._sampler_topk_candidates = lambda *_args: 0
     runner._get_sampling_generator = lambda: torch.Generator().manual_seed(0)
@@ -958,10 +960,12 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
     runner.speculative_config = spec_config
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits
-    runner._build_padded_sampling_params = lambda *_args: (
+    runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(
         torch.full((2, 1), 0.01),
         torch.zeros((2, 1), dtype=torch.int32),
         torch.ones((2, 1)),
+        use_top_k=False,
+        use_top_p=False,
     )
     runner._sampler_topk_candidates = lambda *_args: 0
     fused = MagicMock(wraps=runner.spec_bonus_and_target_token_ids)
