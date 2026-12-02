@@ -36,6 +36,7 @@ from vllm.model_executor.utils import replace_parameter
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.models.minimax_m3.kernels import sp_quant_rows
 
 # Set on the o_proj modules whose quant method prepares the SP operands, and
 # once prepared.
@@ -162,7 +163,18 @@ def all_to_all_rows(x: torch.Tensor) -> torch.Tensor:
 
 
 def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """e4m3 rows of bf16 ``x`` and their power-of-two f32 scales."""
+    """e4m3 rows of bf16 ``x`` and their power-of-two f32 scales.
+    TPU_MINIMAX_M3_SP_QUANT_PALLAS runs it as one Pallas pass (same bits)."""
+    if (
+        envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS
+        and x.ndim == 2
+        and sp_quant_rows.block_rows(x.shape[0]) is not None
+    ):
+        return sp_quant_rows.quantize_rows_pow2(x)
+    return _quantize_rows_pow2_xla(x)
+
+
+def _quantize_rows_pow2_xla(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     amax = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
     scale = jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(amax, 1e-30) / _FP8_MAX)))
     return (x.astype(jnp.float32) / scale).astype(jnp.float8_e4m3fn), scale

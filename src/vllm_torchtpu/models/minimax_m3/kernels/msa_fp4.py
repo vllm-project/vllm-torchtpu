@@ -115,6 +115,50 @@ def _hadamard_t_kernel(x_ref, h_ref, o_ref):
         o_ref[:, i, :] = (y * (1.0 / n)).astype(o_ref.dtype)
 
 
+def _hadamard_t2d_kernel(x_ref, h_ref, o_ref):
+    """Head-major ``x [Hl, rows, 128]`` -> token-major rows ``o [rows, Hl *
+    128]``, head ``i`` in lanes ``[128 i, 128 (i + 1))``: aligned stores, no
+    strided writes (TPU_MINIMAX_M3_K29_GLUE "unrot2d")."""
+    n = h_ref.shape[0]
+    h = h_ref[...]
+    for i in range(x_ref.shape[0]):
+        y = jnp.dot(x_ref[i], h, preferred_element_type=jnp.float32)
+        o_ref[:, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
+
+
+def k29_glue(lever: str) -> bool:
+    """TPU_MINIMAX_M3_K29_GLUE: "+"-separated prefill glue levers ("1" =
+    every lever), read at trace time."""
+    spec = os.environ.get("TPU_MINIMAX_M3_K29_GLUE", "").strip()
+    if spec in ("", "0"):
+        return False
+    return spec == "1" or lever in spec.split("+")
+
+
+def unrotate_head_major_rows(x: jax.Array) -> jax.Array | None:
+    """`unrotate_head_major` of a head-major ``x [Hl, T, D]`` as token-major
+    rows ``[T, Hl * D]`` (one Pallas pass, the same bits as the XLA dot),
+    or None where the kernel does not apply. A ``[T, Hl, D]`` array and its
+    ``[T, Hl * D]`` rows tile differently on TPU (each a relayout of the
+    other); the rows are what o_proj's input wants."""
+    if not (k29_glue("unrot2d") and _rot_rows_ok(x, x.shape[1])):
+        return None
+    heads, rows, n = x.shape
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    return pl.pallas_call(
+        _hadamard_t2d_kernel,
+        grid=(rows // _ROT_BLOCK,),
+        in_specs=[
+            pl.BlockSpec((heads, _ROT_BLOCK, n), lambda i: (0, i, 0)),
+            pl.BlockSpec((n, n), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((_ROT_BLOCK, heads * n), lambda i: (i, 0)),
+        out_shape=jax.ShapeDtypeStruct((rows, heads * n), x.dtype),
+        name="minimax_m3_hadamard_rows_t2d",
+        interpret=ROT_INTERPRET,
+    )(x, h)
+
+
 def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
     return (
         x.dtype == jnp.bfloat16
