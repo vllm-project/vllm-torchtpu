@@ -33,14 +33,14 @@ def test_unset_options_are_the_defaults(options_cls, extra_config):
 
 def test_set_options_are_read():
     assert read_options(
-        RaidenTransferOptions, {"async_complete": True, "async_register": True}
-    ) == RaidenTransferOptions(async_complete=True, async_register=True)
+        RaidenTransferOptions, {"async_complete": True, "late_poll": True}
+    ) == RaidenTransferOptions(async_complete=True, late_poll=True)
 
 
 @pytest.mark.parametrize("value", ["1", 1, "true", None, 0])
 def test_a_bool_option_must_be_true_or_false(value):
-    with pytest.raises(ValueError, match=r"'async_complete'\] must be true or false"):
-        read_options(RaidenTransferOptions, {"async_complete": value})
+    with pytest.raises(ValueError, match=r"'late_poll'\] must be true or false"):
+        read_options(RaidenTransferOptions, {"late_poll": value})
 
 
 @pytest.fixture
