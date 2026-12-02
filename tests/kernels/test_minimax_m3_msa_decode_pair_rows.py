@@ -173,3 +173,52 @@ def test_pair_rows_keeps_table_out_of_smem(served):
     _run(args, 16, served, "pair")
     _run(args, 16, served, "pair+rows")
     assert seen == [4, 3], seen
+
+
+@pytest.mark.parametrize(
+    "heads,hg,reqs,pages_per_seq,pool,pps,cap,nsem",
+    [
+        (2, 4, 8, 512, 12, 16, None, None),  # served sizes: all copies in flight
+        (2, 4, 8, 512, 24, 16, 32, 3),  # 2 groups of slots, 3 semaphores: wraps
+        (2, 16, 4, 640, 40, 32, 64, 2),  # served geometry, 2-group tiles
+        (2, 4, 5, 300, 6, 32, 64, 4),  # odd tile count (singles path)
+    ],
+)
+def test_pair_rows_bulk_same_bits(
+    served, heads, hg, reqs, pages_per_seq, pool, pps, cap, nsem
+):
+    """TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows+bulk (`_bulk_loop`) gives the
+    served unpaired call's bits, also when the flat slots or the semaphores
+    run out and wrap."""
+    if cap:
+        served.setattr(msa_attention_lse, "BULK_PAGES", cap)
+    if nsem:
+        served.setattr(msa_attention_lse, "BULK_SEMS", nsem)
+    args = _inputs(
+        np.random.default_rng(reqs * 100 + pool + 1), heads, hg, reqs, pages_per_seq, pool
+    )
+    ref = _run(args, pps, served, "")
+    got = _run(args, pps, served, "pair+rows+bulk")
+    _same(ref, got)
+
+
+def test_pair_rows_bulk_mutation_detected(served):
+    """The bulk calls run `_bulk_loop`: a wrong page through its row ring
+    changes the output."""
+    args = _inputs(np.random.default_rng(3), 2, 4, 8, 512, 12)
+    ref = _run(args, 16, served, "")
+    orig = msa_attention_lse._bulk_loop
+
+    def mutated(*a, rows=None, **k):
+        copy_rows, wait_rows, row_page, window_ref, row_slots = rows
+
+        def wrong(*x):
+            return jnp.maximum(row_page(*x) - 1, 0)
+
+        return orig(*a, rows=(copy_rows, wait_rows, wrong, window_ref, row_slots), **k)
+
+    served.setattr(msa_attention_lse, "_bulk_loop", mutated)
+    got = _run(args, 16, served, "pair+rows+bulk")
+    assert any(
+        not np.array_equal(np.asarray(a), np.asarray(b)) for a, b in zip(ref, got)
+    )

@@ -702,6 +702,7 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
+    bulk=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -1082,6 +1083,10 @@ def _kernel(
             def group_page(g):
                 """Key, page ref and scale page ref of the group's slot `g`."""
                 page = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
+                if bulk is not None:  # `_bulk_loop`: flat page slots
+                    at = (bulk[0][w] + g) % bulk[2]
+                    scale_ref = scale_buf_ref.at[0, at] if fp4 else None
+                    return page, buf_ref.at[0, at], scale_ref
                 scale_ref = scale_buf_ref.at[half, g] if fp4 else None
                 return page, buf_ref.at[half, g], scale_ref
 
@@ -1938,6 +1943,16 @@ def _kernel(
     if not pair:
         jax.lax.fori_loop(block_start_ref[b], block_start_ref[b + 1], loop, 0)
         return
+    if bulk is not None:
+        _bulk_loop(
+            group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
+            work_meta_ref, work_count_ref, kv_hbm_ref, buf_ref, sem_ref,
+            scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step,
+            step_widths, group_head, o_ref,
+            rows=(copy_rows, wait_rows, row_page, table_rows[2], row_slots),
+            bulk=bulk,
+        )
+        return
     _pair_loop(
         group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
         work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
@@ -1949,6 +1964,180 @@ def _kernel(
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
     )
+
+
+# `bulk` decode calls (TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows+bulk): flat
+# page slots (16 KB + a 4 KB scale page each at 4-bit), and the groups whose
+# copies may be in flight at once (one DMA semaphore each, reused modulo).
+BULK_PAGES = 256
+BULK_SEMS = 64
+# Table rows are copied this many groups ahead of a group's page copies.
+_BULK_ROWS_AHEAD = 6
+
+
+def _bulk_loop(
+    group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
+    work_meta_ref, work_count_ref, kv_hbm_ref, buf_ref, sem_ref,
+    scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
+    group_head, o_ref, *, rows, bulk,
+):
+    """`_pair_loop` with the page copies of as many groups as fit started
+    before the first wait: the call's groups copy, in order, into a flat
+    ring of `cap` page slots (group ``g``'s pages at slots ``offs[g] + j``
+    mod `cap`, ``offs`` running sums of the page counts); before a group
+    (or pair) runs, every later group whose pages fit in the slots the
+    running group and those before it no longer need is started, so the
+    copies of a whole call (or of `cap` pages of it) are in flight at once
+    instead of two groups ahead. A group waits on its own semaphore (group
+    ``g % nsem``; at most `nsem` groups in flight). The pages, slots read and
+    softmax are the pair loop's: the same bits.
+
+    ``bulk = (offs_ref SMEM [groups], state_ref SMEM [2] (next group to
+    start, its first slot), cap, nsem)``; `rows` is `_pair_loop`'s table-row
+    ring with ``row_slots >= _BULK_ROWS_AHEAD + 2``."""
+    offs_ref, state_ref, cap, nsem = bulk
+    copy_rows, wait_rows, row_page, window_ref, row_slots = rows
+    assert row_slots >= _BULK_ROWS_AHEAD + 2, row_slots
+    row_width = buf_ref.shape[-1]
+    fp4 = scale_hbm_ref is not None
+
+    def copies(group_id, at, page, kv_head, n=1):
+        src = kv_hbm_ref.at[pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)]
+        sem = group_id % nsem
+        out = [
+            pltpu.make_async_copy(src, buf_ref.at[0, pl.ds(at, n), 0], sem_ref.at[sem, 0])
+        ]
+        if fp4:
+            out.append(
+                pltpu.make_async_copy(
+                    scale_hbm_ref.at[pl.ds(page, n)],
+                    scale_buf_ref.at[0, pl.ds(at, n), 0],
+                    scale_sem_ref.at[sem, 0],
+                )
+            )
+        return out
+
+    def start(group_id):
+        base = msa_attention._slot(work_meta_ref[group_id], pages_per_step, 0)
+        kv_head = group_head(group_id)
+        row_slot = group_id % row_slots
+        fits = window_ref[2 * row_slot] != 0
+        row_start = window_ref[2 * row_slot + 1]
+        wait_rows(group_id, row_slot, fits)
+        first = state_ref[1]
+        offs_ref[group_id] = first
+
+        def one(g, carry):
+            key = work_page_ref[base + g]
+            page = row_page(row_slot, g, key, fits, row_start)
+            for i, copy in enumerate(copies(group_id, (first + g) % cap, page, kv_head)):
+                copy.start(priority=i % 2)
+            return carry
+
+        count = work_count_ref[group_id]
+        jax.lax.fori_loop(0, count, one, 0)
+        state_ref[0] = group_id + 1
+        state_ref[1] = first + count
+        ahead = group_id + _BULK_ROWS_AHEAD
+        pl.when(ahead < num_groups)(functools.partial(copy_rows, ahead))
+
+    def fill(oldest):
+        """Start every next group whose pages fit in the slots from the
+        oldest group still to run (`oldest`) on, and that keeps at most
+        `nsem` groups in flight."""
+        free_from = jnp.where(state_ref[0] > oldest, offs_ref[oldest], state_ref[1])
+
+        def more(carry):
+            g = state_ref[0]
+            return (
+                (g < num_groups)
+                & (g < oldest + nsem)
+                & (state_ref[1] + work_count_ref[jnp.minimum(g, num_groups - 1)]
+                   <= free_from + cap)
+            )
+
+        def body(carry):
+            start(state_ref[0])
+            return carry
+
+        jax.lax.while_loop(more, body, 0)
+
+    def wait(group_id):
+        count = work_count_ref[group_id]
+        n = 1
+        while n <= pages_per_step:
+            for copy in copies(group_id, 0, 0, 0, n):
+                pl.when((count & n) != 0)(copy.wait)
+            n *= 2
+
+    lo, hi = block_start_ref[b], block_start_ref[b + 1]
+
+    @pl.when(lo == 0)
+    def _first():
+        state_ref[0] = 0
+        state_ref[1] = 0
+        for d in range(_BULK_ROWS_AHEAD):
+            pl.when(d < num_groups)(functools.partial(copy_rows, d))
+
+    def one_by_one(w, carry):
+        fill(w)
+        wait(w)
+        g = group(w, mode="setup")
+        g.run_widths()
+        pl.when(g.count == 0)(g.empty)
+        return carry
+
+    widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
+
+    def two_at_a_time(i, carry):
+        w = lo + 2 * i
+        fill(w)
+        wait(w)
+        wait(w + 1)
+        outs = ([], [])
+        ga = group(w, mode="setup", sink=outs[0])
+        gb = group(w + 1, mode="setup", sink=outs[1])
+        count = jnp.maximum(ga.count, gb.count)
+        block_q = o_ref.shape[1] // tiles_per_step
+        rows_at = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
+
+        def store():
+            o_ref[:, rows_at, :] = jnp.concatenate(
+                [outs[0].pop(), outs[1].pop()], axis=1
+            ).astype(o_ref.dtype)
+
+        for k, width in enumerate(widths):
+            fits = count > (widths[k - 1] if k else 0)
+            if width < pages_per_step:
+                fits = fits & (count <= width)
+
+            def both(width=width):
+                ga.attend(width, True)
+                gb.attend(width, True)
+                store()
+
+            pl.when(fits)(both)
+
+        @pl.when(count == 0)
+        def _empty():
+            ga.empty()
+            gb.empty()
+            store()
+
+        return carry
+
+    if tiles_per_step % 2:
+        jax.lax.fori_loop(lo, hi, one_by_one, 0)
+        return
+    paired = hi - lo == tiles_per_step
+
+    @pl.when(paired)
+    def _pairs():
+        jax.lax.fori_loop(0, tiles_per_step // 2, two_at_a_time, 0)
+
+    @pl.when(jnp.logical_not(paired))
+    def _singles():
+        jax.lax.fori_loop(lo, hi, one_by_one, 0)
 
 
 def _pair_loop(
@@ -2179,6 +2368,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
+    pair_bulk=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2223,6 +2413,9 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if bulk:
+            *refs, offs_ref, state_ref = refs
+            kwargs["bulk"] = (offs_ref, state_ref, BULK_PAGES, BULK_SEMS)
         if table_rows:
             *refs, rows_ref, sems, window_ref = refs
             head_ref, offset_ref, *ins, table_ref = refs[:7]
@@ -2279,6 +2472,11 @@ def _attention_call(
         not cache_size and (not pair or bool(pair_rows)) and not packed_short
     )
     row_slots = ring
+    # `pair_bulk` (with streamed table rows): flat page slots, copies of as
+    # many groups as fit in flight (`_bulk_loop`).
+    bulk = bool(pair and pair_bulk and table_rows)
+    if bulk:
+        row_slots = _BULK_ROWS_AHEAD + 2
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
     # Page buffers: a ring of groups, or (page cache) one flat array of
@@ -2286,6 +2484,10 @@ def _attention_call(
     if cache_size:
         buffers = (max(cache_size, ring * pages_per_step),)
         semaphores = (ring + 1, pages_per_step)
+    elif bulk:
+        assert BULK_PAGES >= 2 * pages_per_step, (BULK_PAGES, pages_per_step)
+        buffers = (1, BULK_PAGES)
+        semaphores = (BULK_SEMS, 1)
     else:
         # Streaming only: one semaphore per ring slot (`page_copies`).
         buffers = (ring, pages_per_step)
@@ -2359,6 +2561,11 @@ def _attention_call(
                 if table_rows
                 else ()
             ),
+            *(
+                (pltpu.SMEM((max_groups,), jnp.int32), pltpu.SMEM((2,), jnp.int32))
+                if bulk
+                else ()
+            ),
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -2410,7 +2617,8 @@ def _attention_call(
                     msa_attention._VMEM_LIMIT_BYTES,
                     min(
                         63 * 1024 * 1024,
-                        buffers[0] * (rows_per_page * packing * row_width + (
+                        buffers[0] * (buffers[1] if bulk else 1)
+                        * (rows_per_page * packing * row_width + (
                             scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
                         )) + 16 * 1024 * 1024,
                     ),
@@ -3095,7 +3303,9 @@ def decode_opt() -> dict:
     the paired calls keep the page table out of SMEM and copy each group's
     table rows into an SMEM ring, as streamed unpaired calls do
     (`_pair_loop`), instead of scalar-prefetching the whole table (~8.5 us a
-    call at 512 KiB). Empty = off (the defaults)."""
+    call at 512 KiB); ``bulk`` (with ``pair+rows``): the page copies of as
+    many groups as fit in `BULK_PAGES` flat slots start before the first
+    wait (`_bulk_loop`), not two groups ahead. Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3108,6 +3318,8 @@ def decode_opt() -> dict:
             opt["pair"] = True
         elif key == "rows" and not val:
             opt["rows"] = True
+        elif key == "bulk" and not val:
+            opt["bulk"] = True
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
     if opt:
@@ -3128,6 +3340,12 @@ def decode_pair() -> bool:
 def decode_pair_rows() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
     return {"pair", "rows"} <= _decode_items()
+
+
+def decode_pair_bulk() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair``, ``rows`` and ``bulk``
+    (`_bulk_loop`)."""
+    return {"pair", "rows", "bulk"} <= _decode_items()
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -3369,12 +3587,14 @@ def _chunked_call(
         call = functools.partial(call, carry_full_width=True)
     if decode and decode_pair():
         rows = decode_pair_rows()
+        bulk = decode_pair_bulk()
         _proof(
             DECODE_OPT_ENV,
             "MSA decode tiles run two at a time (pair"
-            + (", table rows streamed)" if rows else ")"),
+            + (", table rows streamed" if rows else "")
+            + (", page copies started in bulk)" if bulk else ")"),
         )
-        call = functools.partial(call, pair=True, pair_rows=rows)
+        call = functools.partial(call, pair=True, pair_rows=rows, pair_bulk=bulk)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         return _one_call_heads(

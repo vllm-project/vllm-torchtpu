@@ -68,6 +68,7 @@ VARIANTS = {
     "nopd": {"K16": K16 + "+nopd", "OPT": ""},
     "pair": {"K16": K16, "OPT": "pair"},
     "pairrows": {"K16": K16, "OPT": "pair+rows"},
+    "bulk": {"K16": K16, "OPT": "pair+rows+bulk"},
 }
 
 
@@ -213,14 +214,14 @@ def main():
                 line[name + "_compile_s"] = round(cs, 1)
                 if name == "base":
                     ref = res
-                elif ref is not None and name in ("pair", "pairrows"):
+                elif ref is not None and name in ("pair", "pairrows", "bulk"):
                     a = jax.tree.leaves(ref)
                     b = jax.tree.leaves(res)
                     line[name + "_bitwise"] = all(
                         bool(jnp.array_equal(x, y)) for x, y in zip(a, b)
                     )
             if isinstance(line.get("base"), float):
-                for name in ("pair", "pairrows"):
+                for name in ("pair", "pairrows", "bulk"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3
