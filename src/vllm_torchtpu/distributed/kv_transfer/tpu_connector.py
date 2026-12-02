@@ -20,10 +20,17 @@ path, and workers report send-completion metadata back to the scheduler.
 ``TPUConnector`` is a compatibility alias of ``TPURaidenConnector``.
 """
 
+import contextlib
+import ctypes
 import dataclasses
 import importlib
 import json
+import mmap
+import os
 import queue
+import socket
+import struct
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -1996,6 +2003,285 @@ class TPURaidenConnectorScheduler:
         )
 
 
+_SHM_SYNC_MAGIC = b"RS3S"
+_SHM_SYNC_HEADER_BYTES = 256
+_SHM_SYNC_ACK_OFFSET = 64
+_SHM_SYNC_MAX_RANKS = (_SHM_SYNC_HEADER_BYTES - _SHM_SYNC_ACK_OFFSET) // 8
+_SHM_SYNC_NUM_SLOTS = 16
+_SHM_SYNC_SLOT_BYTES = 4096
+_SHM_SYNC_SLOT_HEADER_BYTES = 16
+_SHM_SYNC_MAX_PAYLOAD_BYTES = _SHM_SYNC_SLOT_BYTES - _SHM_SYNC_SLOT_HEADER_BYTES
+_SHM_SYNC_TOTAL_BYTES = (
+    _SHM_SYNC_HEADER_BYTES + _SHM_SYNC_NUM_SLOTS * _SHM_SYNC_SLOT_BYTES
+)
+_SHM_SYNC_FLAG_INLINE = 0
+_SHM_SYNC_FLAG_FALLBACK = 1
+_SHM_STATE_TO_CODE = {"accepted": 1, "failed": 2, "uncertain": 3}
+_SHM_CODE_TO_STATE = {code: state for state, code in _SHM_STATE_TO_CODE.items()}
+
+
+class _Stage3ShmSubmitSync:
+    """Same-host /dev/shm ring replacing per-step TP broadcast_object calls.
+
+    Established via a single one-time broadcast_object + all_gather_object
+    handshake, after which rank 0 immediately unlinks the backing /dev/shm file
+    so zero stale files remain even on SIGKILL. Steady-state fan-out of
+    {req_id: state} writes compact binary bytes into a 16-slot ring guarded by
+    per-rank uint64 ack counters, falling back to tp_group.broadcast_object for
+    any oversized or unrecognized payload.
+    """
+
+    def __init__(self, fd: int, mm: mmap.mmap, tp_rank: int, tp_size: int) -> None:
+        self._fd = fd
+        self._mm = mm
+        self._tp_rank = int(tp_rank)
+        self._tp_size = int(tp_size)
+        self._seq = 0
+        self._closed = False
+        self._ack_views = tuple(
+            ctypes.c_uint64.from_buffer(mm, _SHM_SYNC_ACK_OFFSET + 8 * rank)
+            for rank in range(self._tp_size)
+        )
+        self._seq_views = tuple(
+            ctypes.c_uint64.from_buffer(
+                mm, _SHM_SYNC_HEADER_BYTES + slot * _SHM_SYNC_SLOT_BYTES
+            )
+            for slot in range(_SHM_SYNC_NUM_SLOTS)
+        )
+
+    @classmethod
+    def _create_backing(
+        cls, tp_size: int, shm_dir: str = "/dev/shm"
+    ) -> tuple[str, int, mmap.mmap]:
+        fd, path = tempfile.mkstemp(prefix="raiden_s3_sync_", dir=shm_dir)
+        try:
+            os.ftruncate(fd, _SHM_SYNC_TOTAL_BYTES)
+            mm = mmap.mmap(fd, _SHM_SYNC_TOTAL_BYTES)
+        except Exception:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise
+        struct.pack_into(
+            "<4sIII",
+            mm,
+            0,
+            _SHM_SYNC_MAGIC,
+            int(tp_size),
+            _SHM_SYNC_NUM_SLOTS,
+            _SHM_SYNC_SLOT_BYTES,
+        )
+        return path, fd, mm
+
+    @classmethod
+    def from_path(cls, path: str, tp_rank: int, tp_size: int) -> "_Stage3ShmSubmitSync":
+        fd = os.open(path, os.O_RDWR)
+        try:
+            mm = mmap.mmap(fd, _SHM_SYNC_TOTAL_BYTES)
+        except Exception:
+            os.close(fd)
+            raise
+        magic, hdr_tp, hdr_slots, hdr_slot_bytes = struct.unpack_from("<4sIII", mm, 0)
+        if (
+            magic != _SHM_SYNC_MAGIC
+            or hdr_tp != int(tp_size)
+            or hdr_slots != _SHM_SYNC_NUM_SLOTS
+            or hdr_slot_bytes != _SHM_SYNC_SLOT_BYTES
+        ):
+            mm.close()
+            os.close(fd)
+            raise ValueError("invalid Stage-3 shm submit sync header")
+        return cls(fd, mm, tp_rank, tp_size)
+
+    @classmethod
+    def try_init(
+        cls,
+        *,
+        tp_rank: int,
+        tp_size: int,
+        tp_group: Any,
+        shm_dir: str = "/dev/shm",
+    ) -> "_Stage3ShmSubmitSync | None":
+        if tp_size <= 1 or tp_size > _SHM_SYNC_MAX_RANKS:
+            return None
+        cpu_group = getattr(tp_group, "cpu_group", None)
+        if cpu_group is None or not os.path.isdir(shm_dir):
+            return None
+        hostname = socket.gethostname()
+        path: str | None = None
+        instance: _Stage3ShmSubmitSync | None = None
+        descriptor: tuple[str, str] | None = None
+        if tp_rank == 0:
+            try:
+                path, fd, mm = cls._create_backing(tp_size, shm_dir=shm_dir)
+                instance = cls(fd, mm, tp_rank, tp_size)
+                descriptor = (path, hostname)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Stage-3 shm submit sync init failed on rank 0 (%s); "
+                    "keeping broadcast_object",
+                    exc,
+                )
+        try:
+            descriptor = cast(
+                tuple[str, str] | None,
+                tp_group.broadcast_object(descriptor, src=0),
+            )
+            if tp_rank != 0 and descriptor is not None:
+                peer_path, peer_host = descriptor
+                if peer_host == hostname and os.path.exists(peer_path):
+                    try:
+                        instance = cls.from_path(peer_path, tp_rank, tp_size)
+                    except Exception:  # pylint: disable=broad-except
+                        instance = None
+            ready: list[bool | None] = [None] * int(tp_size)
+            torch.distributed.all_gather_object(
+                ready, instance is not None, group=cpu_group
+            )
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(
+                "Stage-3 shm submit sync handshake failed (%s); "
+                "keeping broadcast_object",
+                exc,
+            )
+            if instance is not None:
+                instance.close()
+            return None
+        finally:
+            # Every rank has either mmap'd the fd or failed; unlink now so no
+            # stale file can remain in /dev/shm even after SIGKILL.
+            if tp_rank == 0 and path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        if not all(ready):
+            if instance is not None:
+                instance.close()
+            return None
+        logger.info(
+            "Stage-3 TP submit-state shm sync active (tp_rank=%d tp_size=%d "
+            "slots=%d slot_bytes=%d)",
+            tp_rank,
+            tp_size,
+            _SHM_SYNC_NUM_SLOTS,
+            _SHM_SYNC_SLOT_BYTES,
+        )
+        return instance
+
+    @staticmethod
+    def _encode_states(states: dict[str, str]) -> bytes | None:
+        buf = bytearray(struct.pack("<I", len(states)))
+        for req_id, state in states.items():
+            code = _SHM_STATE_TO_CODE.get(state)
+            if code is None:
+                return None
+            raw_id = req_id.encode("utf-8")
+            if len(raw_id) > 0xFFFF:
+                return None
+            if len(buf) + 3 + len(raw_id) > _SHM_SYNC_MAX_PAYLOAD_BYTES:
+                return None
+            buf.extend(struct.pack("<BH", code, len(raw_id)))
+            buf.extend(raw_id)
+        return bytes(buf)
+
+    @staticmethod
+    def _decode_states(payload: bytes) -> dict[str, str]:
+        (count,) = struct.unpack_from("<I", payload, 0)
+        offset = 4
+        result: dict[str, str] = {}
+        for _ in range(count):
+            code, id_len = struct.unpack_from("<BH", payload, offset)
+            offset += 3
+            req_id = payload[offset : offset + id_len].decode("utf-8")
+            offset += id_len
+            result[req_id] = _SHM_CODE_TO_STATE[code]
+        return result
+
+    @staticmethod
+    def _wait_until(predicate, label: str) -> None:
+        if predicate():
+            return
+        start = time.perf_counter()
+        next_warn = start + 30.0
+        while not predicate():
+            elapsed = time.perf_counter() - start
+            if elapsed < 0.0002:
+                continue
+            if elapsed < 0.005:
+                time.sleep(0.00005)
+            else:
+                time.sleep(0.0005)
+                now = time.perf_counter()
+                if now >= next_warn:
+                    logger.warning(
+                        "Stage-3 shm submit sync waiting %.1fs on %s",
+                        now - start,
+                        label,
+                    )
+                    next_warn = now + 30.0
+
+    def broadcast_states(self, states: dict[str, str], tp_group: Any) -> dict[str, str]:
+        next_seq = self._seq + 1
+        slot = (next_seq - 1) % _SHM_SYNC_NUM_SLOTS
+        slot_off = _SHM_SYNC_HEADER_BYTES + slot * _SHM_SYNC_SLOT_BYTES
+        seq_view = self._seq_views[slot]
+        if self._tp_rank == 0:
+            if next_seq > _SHM_SYNC_NUM_SLOTS:
+                min_ack = next_seq - _SHM_SYNC_NUM_SLOTS
+                self._wait_until(
+                    lambda: all(
+                        self._ack_views[r].value >= min_ack
+                        for r in range(1, self._tp_size)
+                    ),
+                    f"follower ack >= {min_ack}",
+                )
+            encoded = self._encode_states(states)
+            if encoded is None:
+                struct.pack_into(
+                    "<II", self._mm, slot_off + 8, _SHM_SYNC_FLAG_FALLBACK, 0
+                )
+                seq_view.value = next_seq
+                self._seq = next_seq
+                return cast(dict[str, str], tp_group.broadcast_object(states, src=0))
+            payload_start = slot_off + _SHM_SYNC_SLOT_HEADER_BYTES
+            self._mm[payload_start : payload_start + len(encoded)] = encoded
+            struct.pack_into(
+                "<II", self._mm, slot_off + 8, _SHM_SYNC_FLAG_INLINE, len(encoded)
+            )
+            seq_view.value = next_seq
+            self._seq = next_seq
+            return states
+
+        self._wait_until(
+            lambda: seq_view.value >= next_seq,
+            f"leader seq {next_seq} (rank {self._tp_rank})",
+        )
+        flags, payload_len = struct.unpack_from("<II", self._mm, slot_off + 8)
+        payload = b""
+        if flags == _SHM_SYNC_FLAG_INLINE:
+            payload_start = slot_off + _SHM_SYNC_SLOT_HEADER_BYTES
+            payload = self._mm[payload_start : payload_start + payload_len]
+        self._ack_views[self._tp_rank].value = next_seq
+        self._seq = next_seq
+        if flags == _SHM_SYNC_FLAG_FALLBACK:
+            return cast(dict[str, str], tp_group.broadcast_object(states, src=0))
+        return self._decode_states(payload)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._ack_views = ()
+        self._seq_views = ()
+        try:
+            self._mm.close()
+        finally:
+            os.close(self._fd)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+
 class TPURaidenConnectorWorker:
     """Worker-side integration for the Raiden Stage-3 transfer backend.
 
@@ -2106,6 +2392,8 @@ class TPURaidenConnectorWorker:
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
         self._stage3_tp_submits: set[str] = set()
+        self._stage3_shm_sync: _Stage3ShmSubmitSync | None = None
+        self._stage3_shm_sync_initialized: bool = False
         # Stage-3 coordination runs on background submit threads so the
         # multi-hop source-controller RPC never blocks a model-runner step.
         # The model-runner thread stages every scheduler-visible table before
@@ -5662,7 +5950,22 @@ class TPURaidenConnectorWorker:
                     states[req_id] = "uncertain"
                 elif req_id in self._stage3_controller_accepted:
                     states[req_id] = "accepted"
-        states = cast(dict[str, str], get_tp_group().broadcast_object(states, src=0))
+        tp_group = get_tp_group()
+        if tpu_envs.TPU_RAIDEN_STAGE3_SHM_SYNC:
+            if not getattr(self, "_stage3_shm_sync_initialized", False):
+                self._stage3_shm_sync_initialized = True
+                self._stage3_shm_sync = _Stage3ShmSubmitSync.try_init(
+                    tp_rank=int(self.tp_rank),
+                    tp_size=int(self.tp_size),
+                    tp_group=tp_group,
+                )
+            shm_sync = getattr(self, "_stage3_shm_sync", None)
+            if shm_sync is not None:
+                states = shm_sync.broadcast_states(states, tp_group)
+            else:
+                states = cast(dict[str, str], tp_group.broadcast_object(states, src=0))
+        else:
+            states = cast(dict[str, str], tp_group.broadcast_object(states, src=0))
         for req_id, state in states.items():
             self._stage3_tp_submits.remove(req_id)
             if self.tp_rank == 0:

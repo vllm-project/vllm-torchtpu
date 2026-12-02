@@ -183,6 +183,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS: int = 0
     TPU_RAIDEN_INLINE_LOAD: bool = False
     TPU_RAIDEN_COALESCE_POOLS: bool = False
+    TPU_RAIDEN_STAGE3_SHM_SYNC: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV_SPEC: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
@@ -1289,6 +1290,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all FA regions and each Mamba group across regions (113 -> 4 pools:
     # 1 fa + 3 gdn.state.g{0,1,2}). Must match on both peers.
     "TPU_RAIDEN_COALESCE_POOLS": env_bool("TPU_RAIDEN_COALESCE_POOLS", default=False),
+    # Opt in to a same-host POSIX /dev/shm ring buffer replacing per-step
+    # get_tp_group().broadcast_object in _sync_stage3_tp_submit_states on the
+    # model-runner thread. Automatically falls back to broadcast_object for
+    # multi-host TP, init failure, or oversized payloads.
+    "TPU_RAIDEN_STAGE3_SHM_SYNC": env_bool("TPU_RAIDEN_STAGE3_SHM_SYNC", default=False),
     # Opt in to speculative decoding (e.g. Qwen3.5/3.6 MTP) on the unified
     # block-major KV pool by indexing per-block GDN read offsets and replay
     # metadata with manager block IDs recovered from flat row indices.
