@@ -13,6 +13,7 @@
 # limitations under the License.
 """FP8 high/low pair matrix-unit helpers and power-of-two column scaling."""
 
+import math
 import struct
 import types
 from collections.abc import Mapping, Sequence
@@ -29,7 +30,6 @@ _PAIR_DOT_ORDERS: Mapping[tuple[int, int], tuple[tuple[int, int], ...]] = (
         {
             (1, 1): ((0, 0),),
             (1, 2): ((0, 0), (0, 1)),
-            (2, 1): ((0, 0), (1, 0)),
             (2, 2): ((0, 1), (0, 0), (1, 0)),
         }
     )
@@ -81,8 +81,19 @@ def pow2_scales_from_amax(
     """
     if amax_bf16.dtype != jnp.bfloat16:
         raise ValueError(f"amax_bf16 must be bfloat16; got {amax_bf16.dtype}.")
-    if max_abs <= 0:
-        raise ValueError(f"max_abs must be positive; got {max_abs}.")
+    if not math.isfinite(max_abs) or max_abs <= 0 or 2.0 / max_abs > 2.0**126:
+        raise ValueError(f"max_abs must be finite and >= 2**-125; got {max_abs}.")
+    if (
+        not math.isfinite(min_scale)
+        or not math.isfinite(max_scale)
+        or min_scale < 2.0**-126
+        or max_scale > 2.0**126
+        or min_scale > max_scale
+    ):
+        raise ValueError(
+            "min_scale and max_scale must satisfy 2**-126 <= min_scale <="
+            f" max_scale <= 2**126; got ({min_scale}, {max_scale})."
+        )
     # Rounding 2 / max_abs up in bfloat16 guarantees floor_pow2(amax * factor)
     # stays strictly above amax / max_abs even for non-power-of-two max_abs.
     target = jnp.clip(
@@ -98,6 +109,10 @@ def pow2_scales_from_amax(
     inv_bf16 = jax.lax.bitcast_convert_type(
         jnp.uint16(_BF16_TWICE_ONE_BITS) - exp_bits, jnp.bfloat16
     )
+    is_nan = jnp.isnan(amax_bf16)
+    nan_bf16 = jnp.bfloat16(float("nan"))
+    scale_bf16 = jnp.where(is_nan, nan_bf16, scale_bf16)
+    inv_bf16 = jnp.where(is_nan, nan_bf16, inv_bf16)
     return scale_bf16, inv_bf16
 
 
@@ -169,7 +184,7 @@ def dot_general(
     rhs: jax.Array | Sequence[jax.Array],
     dimension_numbers: jax.lax.DotDimensionNumbers,
 ) -> jax.Array:
-    """Sums matrix-unit (MXU) float32 dot products for 1- or 2-part operands.
+    """Sums float32 MXU dot products for `(1, 1)`, `(1, 2)`, or `(2, 2)` inputs.
 
     Args:
       lhs: Single array or `[high, low]` sequence from `split_high_low`.
@@ -185,8 +200,9 @@ def dot_general(
     pairs = _PAIR_DOT_ORDERS.get((len(lhs_parts), len(rhs_parts)))
     if pairs is None:
         raise ValueError(
-            "Expected 1 or 2 components per operand; got"
-            f" ({len(lhs_parts)}, {len(rhs_parts)})."
+            "Unsupported operand part counts"
+            f" ({len(lhs_parts)}, {len(rhs_parts)}); expected (1, 1), (1, 2),"
+            " or (2, 2)."
         )
     first_i, first_j = pairs[0]
     acc = jax.lax.dot_general(

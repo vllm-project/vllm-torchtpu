@@ -92,14 +92,48 @@ class Fp8MatmulTest(parameterized.TestCase):
             fp8_matmul.pow2_scales_from_amax(
                 jnp.ones((1, 4), dtype=jnp.float32), max_abs=16.0
             )
-        with self.assertRaisesRegex(ValueError, "positive"):
+        with self.assertRaisesRegex(ValueError, "max_abs"):
             fp8_matmul.compute_column_pow2_scales(
                 jnp.ones((4, 4), dtype=jnp.bfloat16), max_abs=0.0
             )
-        with self.assertRaisesRegex(ValueError, "positive"):
+        with self.assertRaisesRegex(ValueError, "max_abs"):
             fp8_matmul.pow2_scales_from_amax(
                 jnp.ones((1, 4), dtype=jnp.bfloat16), max_abs=-1.0
             )
+        for bad_max_abs in (float("nan"), float("inf"), float("-inf"), 1e-40):
+            with self.assertRaisesRegex(ValueError, "max_abs"):
+                fp8_matmul.pow2_scales_from_amax(
+                    jnp.ones((1, 4), dtype=jnp.bfloat16), max_abs=bad_max_abs
+                )
+        for bad_min, bad_max in (
+            (0.0, 1.0),
+            (2.0**-127, 1.0),
+            (1.0, 2.0**127),
+            (4.0, 2.0),
+            (float("nan"), 1.0),
+            (1.0, float("inf")),
+        ):
+            with self.assertRaisesRegex(ValueError, "min_scale and max_scale"):
+                fp8_matmul.pow2_scales_from_amax(
+                    jnp.ones((1, 4), dtype=jnp.bfloat16),
+                    max_abs=16.0,
+                    min_scale=bad_min,
+                    max_scale=bad_max,
+                )
+
+    def test_pow2_scales_preserve_nan(self):
+        amax = jnp.array([[1.0, float("nan"), 16.0]], dtype=jnp.bfloat16)
+        scale, inv_scale = fp8_matmul.pow2_scales_from_amax(amax, max_abs=16.0)
+        self.assertTrue(bool(jnp.isnan(scale[0, 1])))
+        self.assertTrue(bool(jnp.isnan(inv_scale[0, 1])))
+        self.assertEqual(float(scale[0, 0] * inv_scale[0, 0]), 1.0)
+        self.assertEqual(float(scale[0, 2] * inv_scale[0, 2]), 1.0)
+
+        x = jnp.array([[1.0, float("nan")], [2.0, 3.0]], dtype=jnp.bfloat16)
+        col_scale, col_inv = fp8_matmul.compute_column_pow2_scales(x, max_abs=16.0)
+        self.assertEqual(float(col_scale[0, 0] * col_inv[0, 0]), 1.0)
+        self.assertTrue(bool(jnp.isnan(col_scale[0, 1])))
+        self.assertTrue(bool(jnp.isnan(col_inv[0, 1])))
 
     @parameterized.parameters(
         (None, 5e-3),
@@ -163,9 +197,8 @@ class Fp8MatmulTest(parameterized.TestCase):
         self.assertEqual(got_12.dtype, jnp.float32)
         self.assertLessEqual(_rel_l2(ref, got_12), 6e-3)
 
-        got_21 = fp8_matmul.dot_general(lhs_fp8, rhs.astype(jnp.bfloat16), dims)
-        self.assertEqual(got_21.dtype, jnp.float32)
-        self.assertLessEqual(_rel_l2(ref, got_21), 6e-3)
+        with self.assertRaisesRegex(ValueError, "Unsupported operand part counts"):
+            fp8_matmul.dot_general(lhs_fp8, rhs.astype(jnp.bfloat16), dims)
 
         with self.assertRaises(ValueError):
             fp8_matmul.dot_general([], rhs_fp8, dims)
