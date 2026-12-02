@@ -1622,6 +1622,7 @@ def _ragged_paged_attention_kernel_loop(
                     use_causal_mask=use_causal_mask,
                     skip_kv_mask=skip_kv_mask,
                     mask_last_chunk=False,
+                    step_bkv_csz=bkv_csz,
                 ):
                     _run_attention_loop(
                         indices,
@@ -1634,6 +1635,7 @@ def _ragged_paged_attention_kernel_loop(
                         cur_bq_csz=actual_bq_csz,
                         use_causal_mask=use_causal_mask,
                         skip_kv_mask=skip_kv_mask,
+                        step_bkv_csz=step_bkv_csz,
                         active_bq_chunks=active_bq_chunks,
                         mask_last_chunk=mask_last_chunk,
                     )
@@ -1702,9 +1704,47 @@ def _ragged_paged_attention_kernel_loop(
                             (idx,), use_causal_mask=False, skip_kv_mask=True
                         )
                     )
-                    pl.loop(unmasked_loops, num_loops, unroll=False)(
-                        lambda idx: attention_loop((idx,))
+                    diag_step = (
+                        256
+                        if (
+                            use_causal_mask
+                            and sliding_window is None
+                            and bkv_csz >= 1280
+                            and bkv_csz % 256 == 0
+                        )
+                        else (
+                            128
+                            if (
+                                use_causal_mask
+                                and sliding_window is None
+                                and bkv_csz >= 1280
+                                and bkv_csz % 128 == 0
+                            )
+                            else bkv_csz
+                        )
                     )
+                    if diag_step < bkv_csz:
+                        sub_ratio = bkv_csz // diag_step
+                        sub_start = unmasked_loops * sub_ratio
+                        max_q_tok = processed_q_len + actual_bq_sz
+                        causal_kv_end = jnp.minimum(effective_kv_len, max_q_tok)
+                        sub_end = jnp.clip(
+                            cdiv(
+                                jnp.maximum(0, causal_kv_end - processed_kv_len),
+                                diag_step,
+                            ),
+                            sub_start,
+                            num_loops * sub_ratio,
+                        )
+                        pl.loop(sub_start, sub_end, unroll=False)(
+                            lambda s_idx: attention_loop(
+                                (s_idx,), step_bkv_csz=diag_step
+                            )
+                        )
+                    else:
+                        pl.loop(unmasked_loops, num_loops, unroll=False)(
+                            lambda idx: attention_loop((idx,))
+                        )
 
             bkv_idx_of_first_mask = (
                 (processed_q_len if use_causal_mask else effective_kv_len)
@@ -2526,6 +2566,19 @@ def get_default_block_sizes(
                         cand -= 128
                 else:
                     bkv_csz = min(page_size, bkv_sz)
+                    cand_bkv = 4 * page_size
+                    if (
+                        kv_packing >= 4
+                        and page_size > 128
+                        and cand_bkv <= max_kv
+                        and (cand_bkv * num_kv_heads_x2 * head_dim * 4 // kv_packing)
+                        <= 7 * 1024 * 1024
+                    ):
+                        for cand_csz in range(1536, 767, -128):
+                            if cand_bkv % cand_csz == 0 and cand_bkv // cand_csz <= 8:
+                                bkv_sz = cand_bkv
+                                bkv_csz = cand_csz
+                                break
                 q_budget = 2048 if (bkv_csz > 1024 or bkv_csz < 800) else 4096
                 bq_sz = min(q_budget // num_q_heads_per_kv_head, max_q // 2)
                 bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)

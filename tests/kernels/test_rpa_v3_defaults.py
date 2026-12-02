@@ -107,7 +107,7 @@ def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_
     [
         (jnp.bfloat16, 800, (1, 8000, 1, 800), (512, 1600, 128, 800)),
         (jnp.bfloat16, 1024, (1, 8192, 1, 1024), (512, 2048, 128, 1024)),
-        (jnp.float8_e4m3fn, 1600, (1, 12800, 1, 1600), (256, 3200, 128, 1600)),
+        (jnp.float8_e4m3fn, 1600, (1, 12800, 1, 1600), (256, 6400, 128, 1280)),
         (jnp.float8_e4m3fn, 1664, (1, 13312, 1, 1664), (256, 3328, 128, 1664)),
         (jnp.float8_e4m3fn, 1792, (1, 14336, 1, 1792), (256, 3584, 128, 512)),
     ],
@@ -610,3 +610,49 @@ def test_shared_prefix_static_verify_unpadded_odd_start_parity():
     )
     assert "bf16[2,64,3,2,256]" in hlo
     assert "bf16[2,64,4,2,256]" not in hlo
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("page_size", [1600, 1664])
+def test_prefill_diag_subchunk_unaligned_multiseq_parity(page_size):
+    """Verify causal diagonal sub-chunking and 6400/1280 tiling vs FP32 ref."""
+    import jax
+    import numpy as np
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("Requires TPU backend.")
+    qls = [317, 1024, 513]
+    kvls = [317, 7123, page_size * 4 + 1]
+    tot = sum(qls)
+    mnt = ((tot + 255) // 256) * 256
+    pps = max((kl + page_size - 1) // page_size for kl in kvls)
+    rng = np.random.default_rng(123)
+    bt_np = np.zeros(8 * pps, dtype=np.int32)
+    nxt = 0
+    for s, kl in enumerate(kvls):
+        n_p = (kl + page_size - 1) // page_size
+        bt_np[s * pps : s * pps + n_p] = np.arange(nxt, nxt + n_p)
+        nxt += n_p
+    c_shape = rpa_v3.get_kv_cache_shape(nxt + 2, page_size, 2, 256, jnp.float8_e4m3fn)
+    cache = jnp.asarray(rng.standard_normal(c_shape) * 1.5, jnp.float8_e4m3fn)
+    q = jnp.asarray(rng.standard_normal((mnt, 12, 256)) * 1.5, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 1.5, jnp.float8_e4m3fn)
+    v = jnp.asarray(rng.standard_normal((mnt, 2, 256)) * 0.5, jnp.float8_e4m3fn)
+    kvl = jnp.zeros((8,), jnp.int32).at[: len(kvls)].set(jnp.asarray(kvls, jnp.int32))
+    cu = (
+        jnp.full((9,), tot, jnp.int32)
+        .at[0]
+        .set(0)
+        .at[1 : len(kvls) + 1]
+        .set(jnp.asarray(np.cumsum(qls), jnp.int32))
+    )
+    dist = jnp.asarray([0, 0, len(kvls)], jnp.int32)
+    sm_scale = 256**-0.5
+    ref = _fp32_rpa_ref(q, k, v, cache, kvl, jnp.asarray(bt_np), cu, dist, sm_scale)
+    out, _ = rpa_v3.ragged_paged_attention(
+        q, k, v, cache, kvl, jnp.asarray(bt_np), cu, dist, sm_scale=sm_scale
+    )
+    out_f32 = np.asarray(out[:tot], np.float32)
+    assert not np.isnan(out_f32).any()
+    rel_l2 = np.linalg.norm(out_f32 - ref) / (np.linalg.norm(ref) + 1e-12)
+    assert rel_l2 < 0.025, f"page_size={page_size} rel_l2={rel_l2:.6f}"
