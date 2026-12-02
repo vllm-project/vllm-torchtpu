@@ -363,6 +363,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
     VLLM_TPU_STEP_MIX_LOG: int = 0
     VLLM_TPU_STEP_MIX_TAIL_TOKENS: int = 1024
+    VLLM_TPU_STEP_MIX_FILE: str = ""
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
@@ -2529,6 +2530,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STEP_MIX_TAIL_TOKENS": env_nonnegative_int(
         "VLLM_TPU_STEP_MIX_TAIL_TOKENS", 1024
     ),
+    # With VLLM_TPU_STEP_MIX_LOG: also append each step as a JSON line to this
+    # file (e.g. /cdk-outputs/outputs/step_mix.jsonl, which cdk uploads; a
+    # served job's console log keeps only its tail). Written in batches of
+    # 64 lines or every 30 s. "" (default) = log lines only.
+    "VLLM_TPU_STEP_MIX_FILE": lambda: os.getenv("VLLM_TPU_STEP_MIX_FILE", ""),
     # PrefixAwareScheduler (and PrefillSpacingScheduler): in-batch shared-prefix
     # dedupe. A fresh waiting request whose next uncached KV block is a prompt
     # block that a running request has still to prefill is held in the queue
