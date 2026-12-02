@@ -1553,15 +1553,18 @@ def _stream_fold_plan(
             "rows in VMEM %d (%s), stream %d:%d, overlap %r",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more take the unfolded path", chunk, slots,
-            _fold_overlap(),
+            _fold_overlap(num_tokens),
         )
     return chunk, slots, rcap
 
 
-def _fold_overlap() -> str:
-    """TPU_MOE_DECODE_STREAM_FOLD_OVERLAP as gmm_decode_stream_fold's items."""
+def _fold_overlap(num_tokens: int) -> str:
+    """TPU_MOE_DECODE_STREAM_FOLD_OVERLAP as gmm_decode_stream_fold's items,
+    for buckets of at least TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS."""
     raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_OVERLAP or "").strip().lower()
     if raw in ("", "0", "off", "false"):
+        return ""
+    if num_tokens < envs.TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS:
         return ""
     if raw in ("1", "on", "true"):
         return "comb+hid+mask"
@@ -1596,7 +1599,7 @@ def _stream_fold_moe(
             hidden_states, argsort_revert_indices, weights, valid_count,
             w1, w2, group_sizes, w1_scale, w2_scale, group_offset,
             fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
-            overlap=_fold_overlap(),
+            overlap=_fold_overlap(num_tokens),
         )
 
     def unfolded():

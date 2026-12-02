@@ -1531,6 +1531,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP", ""
     ),
+    # Smallest decode bucket TPU_MOE_DECODE_STREAM_FOLD_OVERLAP applies to
+    # (384 by default: it gains at T=384/512 and nothing at T=256).
+    "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS": env_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
+    ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
     # copies without a per-page live check or block-table clamp; "slots<N>" =
