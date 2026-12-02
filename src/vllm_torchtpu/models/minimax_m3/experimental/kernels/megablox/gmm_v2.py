@@ -132,7 +132,7 @@ def gate_up_act(acc_gate: jax.Array, acc_up: jax.Array, fuse_act: str) -> jax.Ar
         case "silu":
             return jax.nn.silu(acc_gate) * acc_up
         case "silu_bf16":
-            return silu_and_mul_bf16(acc_gate, acc_up).astype(acc.dtype)
+            return silu_and_mul_bf16(acc_gate, acc_up).astype(acc_gate.dtype)
         case "gelu":
             return jax.nn.gelu(acc_gate) * acc_up
         case "gelu_tanh":
@@ -2439,6 +2439,7 @@ def gmm_v2(
         rhs_global_scale=rhs_global_scale,
     )
     dims = cfgs.dims
+    tiles = cfgs.tiles
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = rhs_global_scale_spec = None
