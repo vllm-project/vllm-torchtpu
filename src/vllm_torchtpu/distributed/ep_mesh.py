@@ -56,6 +56,7 @@ EP_AXIS_NAME = "d"
 
 _MESH_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
 _TOKEN_GROUP_CACHE: dict[tuple, tuple[tuple[int, ...], ...]] = {}
+_EP_TP_LAYOUT_CACHE: dict[tuple, tuple[tuple[int, int], ...]] = {}
 _SORTED_GATHER_CACHE: dict[tuple, tuple[Any, tuple[int, ...]]] = {}
 # EP group ranks -> the device ids `ep_device_ids` gathered for them.
 _GATHERED_DEVICE_IDS: dict[tuple[int, ...], tuple[int, ...]] = {}
@@ -117,6 +118,40 @@ def ep_token_replica_groups(
     )
     _TOKEN_GROUP_CACHE[key] = groups
     return groups
+
+
+def ep_tp_mesh_layout(ep_rank: int, tp_rank: int) -> tuple[tuple[int, int], ...]:
+    """``(ep_rank, tp_rank)`` owned by each index of the EP mesh.
+
+    Gathered cluster-uniformly over the EP CPU group so every rank sees the
+    same placement and makes the same arm/refuse decision for TP-pair weight
+    streaming. Called during weight loading, never inside the compiled forward.
+    """
+    group = get_ep_group()
+    if group is None:
+        raise RuntimeError("EP TP layout requires an initialized EP group")
+    rank = _get_current_global_rank()
+    ranks = tuple(int(r) for r in group.ranks)
+    device_ids = ep_device_ids()
+    assert device_ids is not None
+    ep_r, tp_r = int(ep_rank), int(tp_rank)
+    key = (ranks, device_ids, ep_r, tp_r)
+    cached = _EP_TP_LAYOUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    gathered: list[Any] = [None] * len(ranks)
+    torch.distributed.all_gather_object(
+        gathered, (rank, ep_r, tp_r), group=group.cpu_group
+    )
+    if any(item is None for item in gathered):
+        raise RuntimeError("EP TP layout gather returned an empty entry")
+    reported = {int(r): (int(er), int(tr)) for r, er, tr in gathered}
+    if set(reported) != set(ranks):
+        raise RuntimeError("EP TP layout gather does not cover the EP ranks")
+    layout = tuple(reported[ranks[e]] for e in _ep_mesh_order(device_ids))
+    _EP_TP_LAYOUT_CACHE[key] = layout
+    return layout
 
 
 def get_ep_group() -> Any | None:
