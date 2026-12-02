@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
+from vllm.distributed.kv_transfer import has_kv_transfer_group
 
 
 @dataclass
@@ -87,3 +88,67 @@ class RunnerStageTiming:
             seconds = pending.start.elapsed_time(pending.end) / 1000
             device.append((self._rank, pending.stage, seconds))
         return cpu, device
+
+
+class SinkStageTiming(RunnerStageTiming):
+    """`RunnerStageTiming` that records only when a KV connector can report
+    the samples (`SharedFeatures.stage_timing_needs_sink`)."""
+
+    def __init__(self, rank: int):
+        super().__init__(rank)
+        # Whether a KV connector exists to report samples through.
+        self._sink = False
+
+    def _has_sink(self) -> bool:
+        """Samples only reach the metrics through a KV connector's stats
+        (`TPUModelRunner.get_finished_kv_transfers`); without one they are
+        discarded every step, so skip recording them -- each device timing
+        costs two TpuEvent records on the serving thread."""
+        if not self._sink:
+            # Re-checked until true: warmup can run before the connector exists.
+            self._sink = has_kv_transfer_group()
+        return self._sink
+
+    @contextlib.contextmanager
+    def host_stage(self, stage: str) -> Iterator[None]:
+        if not self._has_sink():
+            yield
+            return
+        with super().host_stage(stage):
+            yield
+
+    @contextlib.contextmanager
+    def stage(self, stage: str) -> Iterator[None]:
+        if not self._has_sink():
+            yield
+            return
+        with super().stage(stage):
+            yield
+
+
+class HostOnlyStageTiming(RunnerStageTiming):
+    """`stage` times the host only, with no TpuEvent pair per stage
+    (`SharedFeatures.stage_timing_host_only`)."""
+
+    def stage(self, stage: str):  # type: ignore[override]
+        return self.host_stage(stage)
+
+
+def make_stage_timing(
+    rank: int, *, needs_sink: bool = False, host_only: bool = False
+) -> RunnerStageTiming:
+    """The runner's stage timing for these shared features (both off: the
+    stock `RunnerStageTiming`). With both on, host-only timings are recorded
+    while a KV connector sink exists."""
+    if needs_sink and host_only:
+        return _SinkHostOnlyStageTiming(rank)
+    if needs_sink:
+        return SinkStageTiming(rank)
+    if host_only:
+        return HostOnlyStageTiming(rank)
+    return RunnerStageTiming(rank)
+
+
+class _SinkHostOnlyStageTiming(SinkStageTiming):
+    def stage(self, stage: str):  # type: ignore[override]
+        return self.host_stage(stage)

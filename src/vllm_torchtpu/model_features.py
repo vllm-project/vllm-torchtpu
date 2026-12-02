@@ -92,6 +92,26 @@ class SharedFeatures:
     subst_fresh_ids: bool = False
     subst_extract_fused: bool = False
 
+    # Runner: reuse a single-chunk steady-decode step's batch-shape host
+    # products and uploads while its key repeats
+    # (runner/steady_decode_metadata.py); every tensor is bitwise identical
+    # to the full rebuild.
+    steady_decode_metadata: bool = False
+
+    # Runner: zero the seq_lens of padded request slots each step, so a
+    # batch-wide maximum does not read an earlier, longer step's lengths.
+    zero_padded_seq_lens: bool = False
+
+    # Runner: reuse a metadata walk's previous packed block-table upload while
+    # its bytes repeat (_stage_block_tables).
+    block_table_upload_reuse: bool = False
+
+    # Runner stage timing (runner/stage_timing.py): record only while a KV
+    # connector can report the samples; time stages on the host only, with
+    # no TpuEvent pair per stage.
+    stage_timing_needs_sink: bool = False
+    stage_timing_host_only: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
