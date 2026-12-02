@@ -52,6 +52,12 @@ Modes (numerics):
         not bitwise with the other modes.
   i8rs  int8 on stages 2-3 only; the total is rounded to bf16 and
         all-gathered in bf16 (between bf16 and i8 in bytes and error).
+  e2m1  as i8, with fp4 e2m1 codes (grid 0, .5, 1, 1.5, 2, 3, 4, 6 and a
+        sign; round to nearest) and one bf16 scale (absmax / 6, rounded up)
+        per (F4_GROUP_ROWS rows, lane); two codes a byte (row r and row r +
+        m / 2): 0.75 bytes an element against i8's ~1.06 at 512 rows, at
+        ~10% rel L2 a call (i8: ~0.8%). Decode buckets only
+        (TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS); never the draft.
 
 Each chunk can be split in `parts` column parts so a part moves to the next
 stage while later parts are still in flight; chunks are sent in the order the
@@ -80,9 +86,10 @@ _MESH = pl.DeviceIdType.MESH
 _N = 8
 _CHIPS = 4
 _LANES = 128
-MODES = ("f32", "bf16", "i8", "i8rs")
-Q_MODES = ("i8", "i8rs")
+MODES = ("f32", "bf16", "i8", "i8rs", "e2m1")
+Q_MODES = ("i8", "i8rs", "e2m1")
 QSCALE_ROWS = 8  # int8 modes: scale rows per [rows, lanes] chunk part
+F4_GROUP_ROWS = 8  # e2m1: rows a bf16 scale covers (per lane)
 # Rows of the layout table (columns = mesh index).
 SIB, P2, P3, OWN, P3OWN = 0, 1, 2, 3, 4
 ORDER = 5  # 4 rows: this core's half, chunks in the order it consumes them
@@ -345,6 +352,72 @@ def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
     return (qf * s[:, None, :]).reshape(m, n)
 
 
+def f4_supported(rows: int) -> bool:
+    """Whether mode e2m1 tiles rows: packed rows (m / 2) of whole int8 row
+    tiles and bf16 scale rows (m / F4_GROUP_ROWS) of whole bf16 row tiles."""
+    return rows > 0 and rows % 64 == 0 and (rows // F4_GROUP_ROWS) % 16 == 0
+
+
+def _e2m1_codes(v: jax.Array) -> jax.Array:
+    """|v| (f32, scaled to [0, 6]) -> e2m1 magnitude index 0..7 (int32),
+    round to nearest (ties up)."""
+    idx = jnp.zeros(v.shape, jnp.int32)
+    for t in (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0):
+        idx = idx + (v >= t).astype(jnp.int32)
+    return idx
+
+
+def _e2m1_values(idx: jax.Array) -> jax.Array:
+    """e2m1 magnitude index 0..7 -> 0, .5, 1, 1.5, 2, 3, 4, 6 (f32)."""
+    f = idx.astype(F32)
+    return jnp.where(idx < 4, f * 0.5, jnp.where(idx < 7, f - 2.0, 6.0))
+
+
+def quantize_f4(v: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 [m, n] -> packed int8 [m / 2, n] (row r's code in the low nibble,
+    row r + m / 2's in the high one; a code is sign << 3 | magnitude index)
+    and bf16 scales [m / F4_GROUP_ROWS, n]: absmax / 6 per (F4_GROUP_ROWS
+    rows, lane), rounded up to bf16 so no element passes 6. The e2m1 mode's
+    payload rounding (also the host reference)."""
+    m, n = v.shape
+    g = F4_GROUP_ROWS
+    v3 = v.reshape(m // g, g, n)
+    amax = jnp.max(jnp.abs(v3), axis=1)
+    # x (1 + 2^-7), then round to nearest bf16: never below absmax / 6.
+    scale = (amax * F32((1.0 / 6.0) * (1.0 + 2.0**-7))).astype(BF16)
+    sf = scale.astype(F32)
+    inv = jnp.where(sf > 0, 1.0 / jnp.where(sf > 0, sf, 1.0), 0.0)
+    a = v3 * inv[:, None, :]
+    code = _e2m1_codes(jnp.abs(a)) | jnp.where(a < 0, 8, 0)
+    code = code.reshape(m, n)
+    b = code[: m // 2] | (code[m // 2 :] << 4)  # 0..255
+    b = jnp.where(b >= 128, b - 256, b)
+    return b.astype(jnp.int8), scale
+
+
+def dequantize_f4(q: jax.Array, s: jax.Array) -> jax.Array:
+    """packed int8 [m / 2, n], bf16 [m / F4_GROUP_ROWS, n] -> f32 [m, n]."""
+    half, n = q.shape
+    m = 2 * half
+    b = q.astype(jnp.int32) & 255
+    code = jnp.concatenate([b & 15, b >> 4], axis=0)  # [m, n]
+    mag = _e2m1_values(code & 7)
+    val = jnp.where((code & 8) != 0, -mag, mag)
+    g = F4_GROUP_ROWS
+    return (val.reshape(m // g, g, n) * s.astype(F32)[:, None, :]).reshape(m, n)
+
+
+def f4_vmem_bytes(m: int, h: int) -> int:
+    w = h // _N
+    total = 2 * m * h * 2  # x, y
+    total += 4 * m * w * 2  # stage-1 receive slots
+    qb = m * w // 2 + (m // F4_GROUP_ROWS) * w * 2  # one packed chunk + scales
+    total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
+    total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
+    total += 5 * qb  # red + 4 all-gather slots
+    return total
+
+
 def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
     w = h // _N
     total = 2 * m * h * 2  # x, y
@@ -357,7 +430,7 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool) -> int:
 
 
 @functools.cache
-def _call_q(m: int, h: int, parts: int, q_ag: bool):
+def _call_q(m: int, h: int, parts: int, q_ag: bool, f4: bool = False):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + per-(m/8 rows, lane) f32 scales
@@ -370,7 +443,11 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
     w = h // _N
     parts = parts_for(w, parts)
     wp = w // parts
-    S = QSCALE_ROWS
+    S = m // F4_GROUP_ROWS if f4 else QSCALE_ROWS
+    QR = m // 2 if f4 else m  # payload rows
+    enc, dec = (quantize_f4, dequantize_f4) if f4 else (quantize, dequantize)
+    if f4 and not q_ag:
+        raise ValueError("e2m1 runs with the quantized all-gather")
 
     def kernel(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src_q, s2_src_s, s2_keep,
                s2_in_q, s2_in_s, s3_src_q, s3_src_s, s3_keep, s3_in_q, s3_in_s, *rest):
@@ -408,12 +485,12 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
             pltpu.make_async_copy(ref, ref, sem).wait_recv()
 
         def put_q(v, qref, sref, p):
-            q, s = quantize(v)
+            q, s = enc(v)
             part(qref, p)[...] = q
             part(sref, p)[...] = s
 
         def get_q(qref, sref, p):
-            return dequantize(part(qref, p)[...], part(sref, p)[...])
+            return dec(part(qref, p)[...], part(sref, p)[...])
 
         sends = []
         for i in range(4):
@@ -516,18 +593,19 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     I8 = jnp.int8
+    SD = BF16 if f4 else F32  # scale dtype
     scratch = [
         pltpu.VMEM((4, m, w), BF16),  # s1_in
-        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
+        pltpu.VMEM((2, QR, w), I8), pltpu.VMEM((2, S, w), SD),  # s2_src
         pltpu.VMEM((2, m, w), F32),  # s2_keep
-        pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
-        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_src
+        pltpu.VMEM((2, QR, w), I8), pltpu.VMEM((2, S, w), SD),  # s2_in
+        pltpu.VMEM((QR, w), I8), pltpu.VMEM((S, w), SD),  # s3_src
         pltpu.VMEM((m, w), F32),  # s3_keep
-        pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # s3_in
+        pltpu.VMEM((QR, w), I8), pltpu.VMEM((S, w), SD),  # s3_in
     ]
     if q_ag:
-        scratch += [pltpu.VMEM((m, w), I8), pltpu.VMEM((S, w), F32),  # red
-                    pltpu.VMEM((4, m, w), I8), pltpu.VMEM((4, S, w), F32)]  # ag slots
+        scratch += [pltpu.VMEM((QR, w), I8), pltpu.VMEM((S, w), SD),  # red
+                    pltpu.VMEM((4, QR, w), I8), pltpu.VMEM((4, S, w), SD)]  # ag slots
     else:
         scratch += [pltpu.VMEM((m, w), BF16)]  # red
     scratch += [
@@ -552,9 +630,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag) + (4 << 20),
+            vmem_limit_bytes=(f4_vmem_bytes(m, h) if f4 else q_vmem_bytes(m, h, q_ag))
+            + (4 << 20),
         ),
-        name=f"tp_all_reduce_rh_{'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
+        name=f"tp_all_reduce_rh_{'e2m1' if f4 else 'i8' if q_ag else 'i8rs'}-m_{m}-h_{h}-p_{parts}",
     )
 
 
@@ -563,13 +642,18 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
-    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16."""
+    Modes i8 / i8rs need q_supported(rows) too; other rows run mode bf16.
+    Mode e2m1 needs f4_supported(rows); other rows run mode i8 (or bf16)."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
     args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
+    if mode == "e2m1":
+        if f4_supported(rows):
+            return _call_q(rows, hidden, parts, True, True)(*args)
+        mode = "i8"
     if mode in Q_MODES:
         if q_supported(rows):
             return _call_q(rows, hidden, parts, mode == "i8")(*args)
