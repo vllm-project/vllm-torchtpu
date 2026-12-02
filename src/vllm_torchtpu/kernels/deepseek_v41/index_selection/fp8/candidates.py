@@ -188,10 +188,9 @@ def prepare_candidate_metadata(
         start = jnp.where(member == 0, 0, counts[groups, 0])
         size = jnp.where(member == 0, counts[groups, 0], counts[groups, 2])
         size += counts[groups, 1]
-        slots = start[:, None] + jnp.arange(count)
         candidate_block_ids = jnp.where(
             jnp.arange(count) < size[:, None],
-            jnp.take_along_axis(candidate_block_ids[groups], slots, axis=1),
+            _row_windows(candidate_block_ids, groups, start, count),
             -1,
         )
 
@@ -222,6 +221,34 @@ def prepare_candidate_metadata(
         valid,
         spans,
     )
+
+
+# Decode buckets shift their windows on the TensorCore; larger batches gather.
+ROW_WINDOW_SHIFT_MAX_ROWS = 64
+
+
+def _row_windows(
+    values: jax.Array, rows: jax.Array, starts: jax.Array, width: int
+) -> jax.Array:
+    """``values[rows[q], starts[q]:starts[q] + width]`` for each query ``q``;
+    ``starts`` lie in ``[0, values.shape[1] - width]``.
+
+    XLA offloads the equivalent [queries, width] gather to the SparseCore,
+    where it queues ahead of the candidate-key gather that follows it. A
+    decode batch instead rotates each row left by its start, one select per
+    bit of the start: whole-array TensorCore ops that run while the
+    candidate-key gather does, and need no per-row scalar offsets (per-row
+    dynamic slices stall the TensorCore on moving each offset to a scalar).
+    """
+    picked = values[rows]
+    if rows.shape[0] > ROW_WINDOW_SHIFT_MAX_ROWS:
+        slots = starts[:, None] + jnp.arange(width)
+        return jnp.take_along_axis(picked, slots, axis=1)
+    for bit in range((values.shape[1] - width).bit_length()):
+        step = 1 << bit
+        rotated = jnp.concatenate((picked[:, step:], picked[:, :step]), axis=1)
+        picked = jnp.where((starts >> bit & 1)[:, None] == 1, rotated, picked)
+    return picked[:, :width]
 
 
 def _metadata_scratch_words(

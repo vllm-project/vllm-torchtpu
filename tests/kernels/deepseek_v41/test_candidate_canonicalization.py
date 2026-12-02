@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
+    ROW_WINDOW_SHIFT_MAX_ROWS,
     _canonical_candidate_blocks_ref,
+    _row_windows,
 )
 
 
@@ -71,3 +73,20 @@ def test_canonical_candidate_blocks(per_query, block, page_size):
     )
     for got, want in zip(result, _expected(candidates, table, *args)):
         np.testing.assert_array_equal(np.asarray(got), want)
+
+
+@pytest.mark.parametrize("queries", [1, 16, ROW_WINDOW_SHIFT_MAX_ROWS + 1])
+def test_row_windows_match_gather(queries):
+    """Windows start anywhere in [0, union width - width], as member B's
+    start (its A-only count) can reach ``per_query``."""
+    rng = np.random.default_rng(queries)
+    per_query = 64
+    values = jnp.asarray(rng.integers(-1, 1 << 17, (queries, 2 * per_query)), jnp.int32)
+    rows = jnp.asarray(np.sort(rng.integers(0, queries, queries)), jnp.int32)
+    starts = rng.integers(0, per_query + 1, queries)
+    starts[0] = per_query
+    starts = jnp.asarray(starts, jnp.int32)
+    expected = jnp.take_along_axis(
+        values[rows], starts[:, None] + jnp.arange(per_query), axis=1
+    )
+    assert (_row_windows(values, rows, starts, per_query) == expected).all()
