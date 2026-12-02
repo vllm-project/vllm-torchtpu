@@ -69,8 +69,8 @@ Key components and mechanisms:
   block: `read_remote` straight into HBM, no pin, no reserved capacity. Raiden
   also publishes a landed block into host DRAM, unpinned, so the next lookup
   finds it locally. A job's peer and storage blocks share one `read_remote`
-  call. Nothing deletes the files; the directory grows until an operator
-  prunes it.
+  call. For the `"posix"` backend, nothing deletes the files, so the directory
+  grows until an operator prunes it; other backends manage their own retention.
 
 See `raiden_connector.py` for connector wiring, device fencing, and echo channels.
 """
@@ -2384,7 +2384,7 @@ class RaidenStorageConfig:
     root_dir: str | None
     model_name: str
     # Reported to raiden as the tier's capacity; 0 leaves it unset. Raiden
-    # does not enforce it, and nothing deletes files from root_dir.
+    # does not enforce it; for `"posix"`, nothing deletes files from root_dir.
     capacity_bytes: int = 0
     # Further backend properties as (key, value) pairs sorted by key, passed
     # to the store and every worker unread, so a new backend tunable needs no
@@ -2511,13 +2511,15 @@ def resolve_storage_config(
     The tier is on when either `raiden_storage_path` (RAIDEN_STORAGE_PATH) or
     `raiden_storage_type` (RAIDEN_STORAGE_TYPE) is set; the other settings are
     read only then. When only a path is set, the type defaults to `"posix"`.
-    Every check raises ValueError, so a bad setting stops engine startup:
-    raiden itself would only log it, and every save would fail.
+    Connector-side checks raise ValueError so bad settings fail fast before
+    workers spawn (for example, an unwritable `"posix"` directory would
+    otherwise surface only on writes).
 
     For `"posix"`, `raiden_storage_path` must be an absolute writable directory
     (created if missing). Non-POSIX backends (including dynamically loaded
     out-of-tree plugins) do not require a local directory; Raiden validates
-    their backend type and pass-through properties when building the backend.
+    their backend type, plugin loading, and pass-through properties during
+    backend initialization, failing startup if any check fails.
 
     Pipeline parallelism is refused by default until end-to-end validation
     completes. For testing only,
