@@ -19,10 +19,11 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`, `before_capture`,
-`after_warmup`, `try_forward`, `on_kv_cache_config`, `sample_verify_chunk`,
-`verify_logits` and `precompile`. A factory may return a bare `ModelHooks`
-(the runner keeps its own inputs and cache; only the hooks apply) or a
-`ModelAdapter`, which subclasses it. `runner.model_hooks` is
+`after_warmup`, `try_forward`, `on_kv_cache_config`,
+`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits` and
+`precompile`. A factory may return a bare `ModelHooks` (the runner keeps its
+own inputs and cache; only the hooks apply) or a `ModelAdapter`, which
+subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
 A registration's ``setup(vllm_config)`` runs first thing in the runner's
 ``__init__``, for what the model needs registered before the runner builds
@@ -155,6 +156,23 @@ class ModelHooks:
         `compute_selected_logits`, so the result must come from the same TP
         collective."""
         return None
+
+    def warmup_failure_is_fatal(
+        self, runner: Any, exc: Exception, *, will_retry: bool = False
+    ) -> bool:
+        """Whether a synthetic spec-decode warmup failure (one request, or a
+        batched decode/mixed step) is re-raised, after its synthetic
+        requests are torn down, instead of logged and skipped. False: every
+        failure is skipped, as before.
+
+        ``will_retry`` is True on a one-request warmup's first attempt,
+        which `_warmup_spec_decode` retries once (the retry absorbs a
+        cold-compile failure), so a model can wait for the last attempt.
+        Called only when the spec warmup runs: not with `SPEC_WARMUP=0`,
+        `enforce_eager`, no async drafter or a non-empty batch, nor for a
+        request size the KV cache has too few blocks for (skipped, not
+        failed)."""
+        return False
 
     def precompile(self, runner: Any) -> None:
         """`capture_model`, after the stock spec-decode precompiles: warm the
