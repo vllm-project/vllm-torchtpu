@@ -25,7 +25,6 @@ import torch
 from vllm.v1.outputs import LogprobsTensors
 
 from tests.runner.precompile_sweep_checks import ops_outside_aten
-from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     SAMPLING_EPS,
@@ -213,24 +212,19 @@ def _assert_same_floats(got: np.ndarray, want: np.ndarray) -> None:
 
 def _untied_token_rows(runner, logits, num_reqs, got, want) -> list[int]:
     """Batch rows whose head token `got` differs from the stock token `want`
-    other than at a tie. A greedy row may differ only where both tokens'
-    logits equal the row max. A sampled row may differ only where both
-    tokens' tempered logits equal its top-k cut and more than top_k logits
-    reach the cut. `logits` are on CPU."""
-    temperatures, top_k, _ = runner._build_padded_sampling_params(0, num_reqs, logits)
-    tempered = apply_temperature(logits, temperatures)
+    other than at a greedy tie: a greedy row may differ only where both
+    tokens' logits equal the row max. A sampled row must match. Both samplers
+    keep every logit at the top-k and top-p cuts and add the same noise, so
+    equal tempered logits give the same token, and a sampled row that differs
+    had other tempered logits or other noise. `logits` are on CPU."""
+    temperatures, _, _ = runner._build_padded_sampling_params(0, num_reqs, logits)
     untied = []
     for row in torch.nonzero(got.view(-1) != want.view(-1)).view(-1).tolist():
-        if temperatures[row, 0] <= SAMPLING_EPS:
-            values = logits[row]
-            cut = values.max()
-        else:
-            values, k = tempered[row], int(top_k[row, 0])
-            cut = torch.topk(values, k).values[-1] if k > 0 else None
-            if cut is None or int((values >= cut).sum()) <= k:
-                untied.append(row)
-                continue
-        if not (values[int(got[row])] == cut and values[int(want[row])] == cut):
+        values = logits[row]
+        row_max = values.max()
+        greedy = bool(temperatures[row, 0] <= SAMPLING_EPS)
+        tied = values[int(got[row])] == row_max and values[int(want[row])] == row_max
+        if not (greedy and tied):
             untied.append(row)
     return untied
 
@@ -278,10 +272,10 @@ def _check_head_matches_stock(
     edit_slots=None,
 ):
     """The head against the stock sampler on the same logits and uniforms.
-    With `allow_ties`, a token or logprob id may differ at a tie
-    (`_untied_token_rows`, `_untied_logprob_rows`); everything else must be
-    equal. `edit_slots(slots, live)` may change the head's slot values first
-    (`live[i]` is batch row i's slot)."""
+    With `allow_ties`, a greedy row's token or a logprob id may differ at an
+    exact tie (`_untied_token_rows`, `_untied_logprob_rows`); everything else
+    must be equal. `edit_slots(slots, live)` may change the head's slot
+    values first (`live[i]` is batch row i's slot)."""
     device, null_slot = runner.device, runner.max_num_reqs
     gen = torch.Generator().manual_seed(seed)
     variant = SamplerVariant.for_batch(runner, num_reqs)
@@ -452,8 +446,8 @@ def test_head_matches_the_stock_sampler_on_tpu(device, num_reqs, num_rows, monke
     """Every head variant against the stock compiled sampler and logprobs
     programs on TPU: tokens, ranks and logprob bits equal. The head and the
     stock sampler are separate programs, which may break an exact tie
-    differently, so a token or a logprob id may differ at a tie and nowhere
-    else."""
+    differently, so a greedy row's token or a logprob id may differ at an
+    exact tie and nowhere else."""
     # Each (rows, variant) is its own dynamic=False head program: 12 per case,
     # past Dynamo's default limit of 8 per function, which fullgraph=True
     # turns into FailOnRecompileLimitHit. The runner raises the limits in
@@ -521,19 +515,51 @@ def test_tie_aware_check_takes_a_planted_tie(scenario, monkeypatch):
     _check_head_matches_stock(runner, 200, 256, monkeypatch, allow_ties=True, **kwargs)
 
 
-def test_tie_aware_token_check_takes_only_ties():
+@pytest.mark.parametrize("seed", [3038, 3042, 3058, 3082])
+def test_tie_aware_check_fails_float32_tempering(seed, monkeypatch):
+    """A head that tempers in float32 with InputBatch's unrounded
+    temperatures fails the TPU test's comparison. In these candidates cases
+    it differs from the stock sampler in a single top_k=1 row, where the
+    stock sampler's bfloat16 tempering makes two logits equal at the cut
+    (seed 3038: 7.46875 and 7.4375 both become 5.75 at 1.296875)."""
+    sample = head.sample_from_logits_impl
+    runner = _runner("candidates", 200, None, max_num_reqs=256)
+    batch = runner.input_batch.temperature_cpu_tensor
+
+    def float32_tempering(logits, temperatures, u, *args, **kwargs):
+        raw = torch.ones_like(temperatures, dtype=torch.float32)
+        raw[: batch.shape[0], 0] = batch
+        return sample(logits.float(), raw, u, *args, **kwargs)
+
+    monkeypatch.setattr(head, "sample_from_logits_impl", float32_tempering)
+    with pytest.raises(AssertionError, match="differ without a tie"):
+        _check_head_matches_stock(
+            runner,
+            200,
+            256,
+            monkeypatch,
+            seed=seed,
+            check_sampler_inputs=False,
+            allow_ties=True,
+        )
+
+
+def test_tie_aware_token_check_takes_only_greedy_ties():
     # Rows: temperature 0.7 with top_k 1; 1.0 with top_k 2; greedy; 1.3 with
-    # top_k 1. The stock sampler divides by 0.69921875 and 1.296875.
+    # top_k 1.
     runner = _runner("candidates", 4, None)
     logits = torch.zeros((8, VOCAB), dtype=torch.bfloat16)
     logits[0, [10, 20]] = 5.0  # a tie at the top-1 cut
     logits[1, [30, 31, 32]] = torch.tensor([4.0, 3.0, 3.0], dtype=torch.bfloat16)
     logits[2, [40, 41, 42]] = torch.tensor([6.0, 6.0, 5.0], dtype=torch.bfloat16)
-    # Tempered: 6.03125 and 6.0, no tie.
     logits[3, [50, 51]] = torch.tensor([7.8125, 7.78125], dtype=torch.bfloat16)
     want = torch.tensor([[10], [31], [40], [50]])
+    # The greedy row may take the other of its two maxima.
+    greedy_tie = torch.tensor([[10], [31], [41], [50]])
+    assert _untied_token_rows(runner, logits, 4, greedy_tie, want) == []
+    # A sampled row must match, at a tie of its tempered logits too.
     ties = torch.tensor([[20], [32], [41], [50]])
-    assert _untied_token_rows(runner, logits, 4, ties, want) == []
+    assert _untied_token_rows(runner, logits, 4, ties, want) == [0, 1]
     others = torch.tensor([[11], [30], [42], [51]])
     assert _untied_token_rows(runner, logits, 4, others, want) == [0, 1, 2, 3]
 
