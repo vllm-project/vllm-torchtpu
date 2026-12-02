@@ -579,8 +579,8 @@ def fused_qb_rope(
 
 # Chip-pair split (``fused_qb_rope_pair``): the two TensorCores of a chip each
 # project half of the heads for both cores' rows, so each streams half of the
-# weight. Rows per core: BF16 row-tile multiples whose two-core tile is at
-# most PAIR_MAX_ROWS * 2; at 16, both cores' rows fill the 32-row tile a
+# weight. Rows per core: multiples of 8 up to PAIR_MAX_ROWS, each core's in a
+# slot of BF16 row tiles; at 16, both cores' rows fill the 32-row tile a
 # single core's rows pad to.
 PAIR_MAX_ROWS = 64
 # Barrier semaphore id; distinct from the MoE kernels' (0-2) and the paired
@@ -592,10 +592,13 @@ def is_pair_supported(qr: jax.Array, weight: jax.Array, head_dim: int = 512) -> 
     """Whether ``fused_qb_rope_pair`` takes these per-core inputs."""
     tokens, rank = qr.shape
     heads = weight.shape[1] // head_dim
-    if not (0 < tokens <= PAIR_MAX_ROWS and tokens % _BF16_ROW_TILE == 0):
+    # Output rows are copied as whole (8, 128) u32 tiles.
+    if not (0 < tokens <= PAIR_MAX_ROWS and tokens % 8 == 0):
         return False
-    # Each core takes at least two of the single-core call's head windows.
-    hb = default_config(2 * tokens, rank, heads).head_block
+    # Each core takes at least two of the single-core call's head windows,
+    # which also bounds fused_qb_rope_pair's loops: pairs = heads / 4 >= 16 >
+    # output slots >= staged head pairs.
+    hb = default_config(2 * _pair_span(tokens), rank, heads).head_block
     return (
         heads % (2 * hb) == 0
         and heads // (2 * hb) >= 2
@@ -604,23 +607,28 @@ def is_pair_supported(qr: jax.Array, weight: jax.Array, head_dim: int = 512) -> 
     )
 
 
+def _pair_span(tokens: int) -> int:
+    """Rows of each core's slot in the paired kernel's row tile."""
+    return -(-tokens // _BF16_ROW_TILE) * _BF16_ROW_TILE
+
+
 def _qb_rope_pair_kernel(
     ids_ref,  # SMEM [2] i32: the chip-mate's mesh index, this core's half
-    qr_ref,  # VMEM [T, rank] bf16: this core's rows
+    qr_ref,  # VMEM [S, rank] bf16: this core's rows, zero past T
     weight_hbm,  # HBM [rank, heads * head_dim] fp8
     scale_ref,  # VMEM [heads * head_dim] f32
-    rope_ref,  # VMEM [T, rotary_dim] f32
+    rope_ref,  # VMEM [S, rotary_dim] f32
     head_ref,  # VMEM [rank, staged * 2 * head_dim] fp8: this half's first pairs
     out_hbm,  # HBM [T, heads, head_dim] bf16: this core's rows
-    # VMEM scratch. Rows are both cores' (2T), half h's at rows h * T.
-    encoded_ref,  # [2T, rank] fp8
-    row_scale_ref,  # [2T, 1] f32
-    coeff_ref,  # [2, 2T, 128] f32: RoPE cos and sign-folded sin lanes
-    products_ref,  # [2, 2, 2T, head_dim] f32: [parity, head of the pair]
-    obuf_ref,  # [slots, 2T, head_dim] u32: packed head pairs
+    # VMEM scratch. Rows are both cores' slots of S (2S), half h's at h * S.
+    encoded_ref,  # [2S, rank] fp8
+    row_scale_ref,  # [2S, 1] f32
+    coeff_ref,  # [2, 2S, 128] f32: RoPE cos and sign-folded sin lanes
+    products_ref,  # [2, 2, 2S, head_dim] f32: [parity, head of the pair]
+    obuf_ref,  # [slots, 2S, head_dim] u32: packed head pairs
     weight_ref,  # [pairs - staged, rank, 2 * head_dim] fp8: the streamed pairs
-    qr_pad,  # [2T, rank] bf16
-    rope_pad,  # [2T, rotary_dim] f32
+    qr_pad,  # [2S, rank] bf16
+    rope_pad,  # [2S, rotary_dim] f32
     weight_sems,  # DMA [pairs - staged]
     out_sems,  # DMA [slots]: output copies to this core's output
     row_sems,  # DMA [2]: local row copies
@@ -636,16 +644,17 @@ def _qb_rope_pair_kernel(
     and this core's half of the head pairs. Every pair's dots and the previous
     pair's epilogue share one branch-free loop body; the loops split where
     the weights' source and the output-slot reuse change."""
-    tokens = qr_ref.shape[0]
-    rows = 2 * tokens
+    span = qr_ref.shape[0]
+    tokens = out_hbm.shape[0]
+    rows = 2 * span
     pairs = weight_ref.shape[0] + head_ref.shape[1] // (2 * head_dim)
     staged = pairs - weight_ref.shape[0]
     slots = obuf_ref.shape[0]
     tail_start = head_dim - _LANE
     mate, half = ids_ref[0], ids_ref[1]
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
-    mine = pl.multiple_of(half * tokens, _BF16_ROW_TILE)
-    theirs = pl.multiple_of(tokens - mine, _BF16_ROW_TILE)
+    mine = pl.multiple_of(half * span, _BF16_ROW_TILE)
+    theirs = pl.multiple_of(span - mine, _BF16_ROW_TILE)
     first_pair = half * pairs  # this half's first head pair
     out_words = out_hbm.bitcast(jnp.uint32)  # [T, heads / 2, head_dim]
 
@@ -687,12 +696,12 @@ def _qb_rope_pair_kernel(
     # output; signal first, wait once the local copies run.
     sources = (qr_ref, rope_ref)
     local = [
-        pltpu.make_async_copy(src, pad.at[pl.ds(mine, tokens)], row_sems.at[i])
+        pltpu.make_async_copy(src, pad.at[pl.ds(mine, span)], row_sems.at[i])
         for i, (src, pad) in enumerate(zip(sources, (qr_pad, rope_pad)))
     ]
     remote = [
         pltpu.make_async_remote_copy(
-            src, pad.at[pl.ds(mine, tokens)], send_sem, row_recv.at[i], **peer
+            src, pad.at[pl.ds(mine, span)], send_sem, row_recv.at[i], **peer
         )
         for i, (src, pad) in enumerate(zip(sources, (qr_pad, rope_pad)))
     ]
@@ -816,7 +825,12 @@ def fused_qb_rope_pair(
     tokens, rank = qr.shape
     rope_gather.check_rope_rows(rope_rows, tokens, head_dim)
     heads = weight.shape[1] // head_dim
-    rows = 2 * tokens  # one token tile of both cores' rows
+    # Each core's rows fill a slot of BF16 row tiles (the DSpark draft's 40
+    # rows, 48), zero past its rows as the single-core call's pad makes them.
+    span = _pair_span(tokens)
+    qr = jnp.pad(qr, ((0, span - tokens), (0, 0)))
+    rope_rows = jnp.pad(rope_rows, ((0, span - tokens), (0, 0)))
+    rows = 2 * span  # one token tile of both cores' rows
     # The single-core call's configuration at the same tile, so every dot and
     # epilogue runs on the same shapes.
     config = default_config(rows, rank, heads)
@@ -895,7 +909,8 @@ def pair_head_columns(
     rank: int, heads: int, half: int, head_dim: int = 512
 ) -> tuple[int, int]:
     """(first, last) weight columns of ``fused_qb_rope_pair``'s ``head`` for
-    the core of ``half``: the first head pairs of its first window."""
+    the core of ``half``: the first head pairs of its half (at most
+    QB_RESIDENT_HEAD_PAIRS), the same for every row count."""
     window = default_config(2 * _BF16_ROW_TILE, rank, heads).head_block * head_dim
     first = half * heads * head_dim // 2
     return first, first + min(window, QB_RESIDENT_HEAD_PAIRS * 2 * head_dim)
