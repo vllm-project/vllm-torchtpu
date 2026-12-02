@@ -270,3 +270,36 @@ def test_static_validator_does_not_restrict_non_pcp_mtp_k3_consumer():
     )
 
     assert config.enabled is False
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_static_validator_accepts_pcp_dspark_on_kv_producer(async_scheduling):
+    config = PcpStaticSupportValidator.validate_platform_config(
+        _vllm_config(
+            pcp_size=8,
+            speculative_method="dspark",
+            num_speculative_tokens=5,
+            kv_role="kv_producer",
+            async_scheduling=async_scheduling,
+        ),
+        kv_cache_layout="NHD",
+    )
+
+    assert config.enabled is True
+    assert config.speculative_method == "dspark"
+    assert config.num_speculative_tokens == 5
+    assert config.is_kv_producer_only is True
+
+
+@pytest.mark.parametrize("kv_role", [None, "kv_consumer", "kv_both"])
+def test_static_validator_rejects_pcp_dspark_on_non_producer(kv_role):
+    with pytest.raises(NotImplementedError, match="kv_producer"):
+        PcpStaticSupportValidator.validate_platform_config(
+            _vllm_config(
+                pcp_size=8,
+                speculative_method="dspark",
+                num_speculative_tokens=5,
+                kv_role=kv_role,
+            ),
+            kv_cache_layout="NHD",
+        )

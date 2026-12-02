@@ -285,3 +285,124 @@ def test_lower_dsv4_row_spans_8way_pcp_partition_exact_coverage():
             assert start == cursor, f"{tag}: gap/overlap at {cursor} vs {start}"
             cursor = end
         assert cursor == num_tokens * row_bytes
+
+
+def test_pcp8_dsv41_58_pool_dspark_handoff_registration_and_coverage():
+    """58-pool DSv4.1 + DSpark (55 target + 3 draft SWA) under pcp8_prefill."""
+    # 55 target pools (e.g. 40 SWA + 10 main/index + 5 ring) + 3 draft SWA pools
+    plan = []
+    group_blocks = []
+    # Group 0: 5 circular state ring pools (1 page each)
+    for i in range(5):
+        plan.append(
+            SimpleNamespace(
+                tag=f"dsv4.state.g{i}",
+                plan_position=i,
+                page_tokens=8,
+                live_bytes_per_block=4096,
+                row_bytes=512,
+            )
+        )
+        group_blocks.append(SimpleNamespace(num_tokens=8, pages=(100 + i,)))
+    # Group 5..14: 10 compressed main/indexer pools (block_size=256, 2 pages = 400 toks)
+    for i in range(5, 15):
+        plan.append(
+            SimpleNamespace(
+                tag=f"dsv4.main.g{i}",
+                plan_position=i,
+                page_tokens=256,
+                live_bytes_per_block=65536,
+                row_bytes=256,
+            )
+        )
+        group_blocks.append(SimpleNamespace(num_tokens=400, pages=(200 + i, 300 + i)))
+    # Group 15..54: 40 target SWA pools (block_size=64, 7 pages = 400 toks)
+    for i in range(15, 55):
+        plan.append(
+            SimpleNamespace(
+                tag=f"dsv4.swa.g{i}",
+                plan_position=i,
+                page_tokens=64,
+                live_bytes_per_block=32768,
+                row_bytes=512,
+            )
+        )
+        group_blocks.append(
+            SimpleNamespace(
+                num_tokens=400, pages=tuple(range(400 + i * 7, 400 + (i + 1) * 7))
+            )
+        )
+    # Group 55..57: 3 draft SWA pools (layers 40..42 swa_cache, block_size=64)
+    for i in range(55, 58):
+        plan.append(
+            SimpleNamespace(
+                tag=f"dsv4.swa.g{i}",
+                plan_position=i,
+                page_tokens=64,
+                live_bytes_per_block=32768,
+                row_bytes=512,
+            )
+        )
+        group_blocks.append(
+            SimpleNamespace(
+                num_tokens=400, pages=tuple(range(1000 + i * 7, 1000 + (i + 1) * 7))
+            )
+        )
+    assert len(plan) == 58
+
+    all_regs_by_tag: dict[str, list] = {}
+    for rank in range(8):
+        worker = object.__new__(mod.TPURaidenConnectorWorker)
+        worker.vllm_config = _make_cfg(is_producer=True, pcp=8)
+        worker.is_producer = True
+        worker.tp_size = 1
+        worker.tp_rank = 0
+        worker._stage3_dsv4_plan = tuple(plan)
+        worker._stage3_dsv4_group_blocks = lambda req_meta, num_tokens: tuple(
+            group_blocks
+        )
+        worker._stage3_dsv4_debug_enabled = lambda: False
+        worker._stage3_registered_sends = {}
+        worker._stage3_terminal_sends = {}
+        worker._stage3_reported_sends = set()
+        worker._stage3_send_outcomes = {}
+        worker._stage3_last_sync_ms = 0.0
+        worker._raiden_transfer_parallelism = lambda: 8
+        worker._local_raiden_transfer_rank = lambda r=rank: r
+        worker._raiden_work_unit = f"wu-{rank}"
+        worker._raiden_controller_address = "10.0.0.1:27000"
+        facade = MagicMock()
+        worker._require_stage3_controller = lambda f=facade: (f, "10.0.0.1:27000")
+
+        req_meta = SimpleNamespace(
+            uuid=99,
+            num_tokens=400,
+            expiration_time=9999999999,
+            local_block_ids=(205, 305),
+            group_block_ids=tuple(gb.pages for gb in group_blocks),
+        )
+        metadata = SimpleNamespace(reqs_to_send={"req-dspark": req_meta})
+        with patch(f"{_MOD}._register_request_blocks_prelowered") as mock_reg:
+            worker._register_stage3_request_blocks_dsv4(metadata)
+        if mock_reg.called:
+            for reg in mock_reg.call_args.kwargs["pool_spans"]:
+                assert len(reg.spans) > 0
+                all_regs_by_tag.setdefault(reg.tag, []).append(reg)
+
+    # Every one of the 58 pools (including all 3 draft SWA pools) must be covered.
+    assert len(all_regs_by_tag) == 58
+    for draft_idx in (55, 56, 57):
+        tag = f"dsv4.swa.g{draft_idx}"
+        intervals: list[tuple[int, int]] = []
+        for reg in all_regs_by_tag[tag]:
+            for span in reg.spans:
+                base = span.dst_block_index * 32768 + span.dst_offset_bytes
+                for k in range(span.count):
+                    start = base + k * span.dst_stride_bytes
+                    intervals.append((start, start + span.size_bytes))
+        intervals.sort()
+        cursor = 0
+        for start, end in intervals:
+            assert start == cursor, f"{tag}: gap/overlap at {cursor} vs {start}"
+            cursor = end
+        assert cursor == 400 * 512

@@ -17,10 +17,16 @@ class PcpStaticConfig:
     is_moe: bool
     expert_parallel: bool
     uses_contiguous_pcp_layout: bool = False
+    is_kv_producer: bool = False
+    is_kv_consumer: bool = False
 
     @property
     def enabled(self) -> bool:
         return self.pcp_size > 1
+
+    @property
+    def is_kv_producer_only(self) -> bool:
+        return self.is_kv_producer and not self.is_kv_consumer
 
 
 class PcpStaticSupportValidator:
@@ -44,12 +50,26 @@ class PcpStaticSupportValidator:
         scheduler_config = vllm_config.scheduler_config
         speculative_config = vllm_config.speculative_config
         model_config = getattr(vllm_config, "model_config", None)
+        kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
 
         speculative_method = None
         num_speculative_tokens = 0
         if speculative_config is not None:
             speculative_method = speculative_config.method
             num_speculative_tokens = speculative_config.num_speculative_tokens
+
+        is_kv_producer = bool(
+            kv_transfer_config is not None
+            and getattr(kv_transfer_config, "is_kv_producer", False)
+        )
+        is_kv_consumer = bool(
+            kv_transfer_config is not None
+            and (
+                getattr(kv_transfer_config, "is_kv_consumer", False)
+                or getattr(kv_transfer_config, "kv_role", None)
+                in ("kv_consumer", "kv_both")
+            )
+        )
 
         return PcpStaticConfig(
             pcp_size=parallel_config.prefill_context_parallel_size,
@@ -65,6 +85,8 @@ class PcpStaticSupportValidator:
             uses_contiguous_pcp_layout=bool(
                 getattr(model_config, "uses_contiguous_pcp_layout", False)
             ),
+            is_kv_producer=is_kv_producer,
+            is_kv_consumer=is_kv_consumer,
         )
 
     @staticmethod
@@ -103,14 +125,24 @@ class PcpStaticSupportValidator:
                 "--prefill-context-parallel-size."
             )
         if config.speculative_enabled:
-            if config.speculative_method != "mtp":
-                raise NotImplementedError(
-                    "PCP speculative decoding currently requires method=mtp."
-                )
-            if config.num_speculative_tokens != 1:
-                raise NotImplementedError(
-                    "PCP MTP currently requires num_speculative_tokens=1."
-                )
+            if config.speculative_method == "dspark":
+                if not config.is_kv_producer_only:
+                    raise NotImplementedError(
+                        "PCP DSpark is only supported on prefill kv_producer "
+                        "nodes for draft context KV handoff."
+                    )
+                if config.num_speculative_tokens < 1:
+                    raise ValueError("PCP DSpark requires num_speculative_tokens >= 1.")
+            else:
+                if config.speculative_method != "mtp":
+                    raise NotImplementedError(
+                        "PCP speculative decoding currently requires method=mtp "
+                        "(or method=dspark on a kv_producer)."
+                    )
+                if config.num_speculative_tokens != 1:
+                    raise NotImplementedError(
+                        "PCP MTP currently requires num_speculative_tokens=1."
+                    )
         if config.interleave_size <= 0:
             raise ValueError(
                 "PCP runner path requires cp_kv_cache_interleave_size > 0."

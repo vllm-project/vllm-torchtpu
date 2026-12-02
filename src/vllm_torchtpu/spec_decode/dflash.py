@@ -20,6 +20,10 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
+from vllm_torchtpu.layers.core.sequence_layout import (
+    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+    SequenceLayoutDescriptor,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -114,6 +118,7 @@ class DFlashProposer:
         self._dummy_kv_input_cache: dict[
             tuple, tuple[list[torch.Tensor], AttentionMetadata]
         ] = {}
+        self._dummy_kv_md_cache: dict[tuple, tuple[AttentionMetadata, ...]] = {}
         # Keyed by (num_tokens, use_max_model_len); lockstep replay shapes,
         # see `_dummy_draft_forward`.
         self._dummy_draft_input_cache: dict[
@@ -127,6 +132,22 @@ class DFlashProposer:
     def block_size(self) -> int:
         """Tokens per request in a draft forward (see _query_block_size)."""
         return self._query_block_size(self.speculative_config.num_speculative_tokens)
+
+    @property
+    def _pcp_size(self) -> int:
+        parallel_config = getattr(self.vllm_config, "parallel_config", None)
+        return int(getattr(parallel_config, "prefill_context_parallel_size", 1) or 1)
+
+    def _is_pcp_context_only_producer(self) -> bool:
+        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
+        return bool(
+            self._pcp_size > 1
+            and kv_transfer_config is not None
+            and getattr(kv_transfer_config, "is_kv_producer", False)
+            and not getattr(kv_transfer_config, "is_kv_consumer", False)
+            and getattr(kv_transfer_config, "kv_role", None)
+            not in ("kv_consumer", "kv_both")
+        )
 
     bucketed_drafts = True
 
@@ -284,6 +305,9 @@ class DFlashProposer:
         request_distribution: torch.Tensor,
         position_ids_override: torch.Tensor | None,
         padded_num_reqs: int,
+        sequence_layout_descriptor: SequenceLayoutDescriptor = (
+            DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+        ),
     ) -> dict:
         """Build the draft layers' attention metadata. The real path and
         the dummies share this so they dispatch the identical programs.
@@ -301,6 +325,7 @@ class DFlashProposer:
             query_start_loc=query_start_loc,
             request_distribution=request_distribution,
             position_ids_override=position_ids_override,
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         try:
             # Only the draft layers' KV cache groups. The full build walks
@@ -560,6 +585,12 @@ class DFlashProposer:
         `SpeculativeDecodingManager` calls `propose` polymorphically across
         this and `Eagle3Proposer`, which does read them.
         """
+        if self._pcp_size > 1:
+            raise RuntimeError(
+                "DFlash/DSpark propose() is not supported when "
+                "prefill_context_parallel_size > 1; PCP producers only "
+                "support prepare_prefill_handoff()."
+            )
         runner = self.runner
         num_reqs = runner.input_batch.num_reqs
         if num_reqs == 0:
@@ -665,6 +696,12 @@ class DFlashProposer:
                         sync=True,
                     )
 
+            if self._is_pcp_context_only_producer():
+                logger.info(
+                    "Skipping draft-forward precompile on PCP context-only producer."
+                )
+                return
+
             # Context-KV consumes target hidden rows; query forwards consume
             # one draft block per request. Warm each on its own shape ladder.
             for num_tokens in self._draft_token_paddings():
@@ -727,6 +764,56 @@ class DFlashProposer:
         self._dummy_kv_input_cache[key] = entry
         return entry
 
+    def _dummy_kv_update_metadata(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        num_blocks: int,
+        dummy_attn_metadata: AttentionMetadata,
+    ) -> tuple[AttentionMetadata, ...]:
+        """Metadata tuple matching the draft layers' real block-table shape."""
+        assert self.draft_model is not None
+        num_layers = len(self.draft_model.model.layers)
+        runner = self.runner
+        draft_layer_names = getattr(self, "_draft_attn_layer_names", None)
+        if draft_layer_names and getattr(runner, "attn_groups", None):
+            cache = getattr(self, "_dummy_kv_md_cache", None)
+            if cache is None:
+                cache = {}
+                self._dummy_kv_md_cache = cache
+            key = (num_tokens, num_reqs, num_blocks)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            use_max_model_len = num_reqs == getattr(
+                runner, "num_reqs_max_model_len", num_reqs
+            ) and num_blocks == getattr(runner, "max_num_blocks_per_req", num_blocks)
+            layout_descriptor = getattr(
+                getattr(runner, "sequence_layout_planner", None),
+                "descriptor",
+                DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+            )
+            draft_md_dict = self._build_attn_metadata_for_draft(
+                num_reqs=0,
+                start_index=0,
+                use_max_model_len=use_max_model_len,
+                seq_lens=cast(torch.Tensor, dummy_attn_metadata.seq_lens),
+                query_start_loc=cast(torch.Tensor, dummy_attn_metadata.query_start_loc),
+                request_distribution=cast(
+                    torch.Tensor, dummy_attn_metadata.request_distribution
+                ),
+                position_ids_override=cast(
+                    torch.Tensor, dummy_attn_metadata.input_positions
+                ),
+                padded_num_reqs=num_reqs,
+                sequence_layout_descriptor=layout_descriptor,
+            )
+            if draft_md_dict:
+                draft_md_tuple = self._build_draft_layer_metadata(draft_md_dict)
+                cache[key] = draft_md_tuple
+                return draft_md_tuple
+        return tuple([dummy_attn_metadata] * num_layers)
+
     def _dummy_precompute_and_update_kv_cache(
         self,
         num_tokens: int,
@@ -742,6 +829,9 @@ class DFlashProposer:
         )
         dummy_positions = cast(torch.Tensor, dummy_attn_metadata.input_positions)
         assert self.draft_model is not None
+        draft_md_tuple = self._dummy_kv_update_metadata(
+            num_tokens, num_reqs, num_blocks, dummy_attn_metadata
+        )
 
         with set_vllm_model_wrapper_context(
             mesh=runner.mesh, vllm_config=self.vllm_config
@@ -749,7 +839,7 @@ class DFlashProposer:
             out = self._tpu_precompute_and_update_kv_cache(
                 dummy_hidden,
                 dummy_positions,
-                tuple([dummy_attn_metadata] * len(self.draft_model.model.layers)),
+                draft_md_tuple,
             )
             synchronize_tensors(out, wait=sync)
 

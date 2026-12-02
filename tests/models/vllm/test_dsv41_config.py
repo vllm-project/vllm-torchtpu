@@ -274,6 +274,48 @@ def test_pcp_accepts_full_tp1_dp1_ep_and_rejects_ced_and_speculative():
         verify_and_update_config(spec_cfg)
 
 
+def test_pcp_allows_dspark_only_on_pure_kv_producer():
+    base = config(execution="full", moe="fused_ep_w4a8")
+    base.parallel_config = SimpleNamespace(
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=8,
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        decode_context_parallel_size=1,
+    )
+    base.model_config.hf_config.n_routed_experts = 384
+
+    producer_dspark = copy.deepcopy(base)
+    producer_dspark.speculative_config = SimpleNamespace(method="dspark")
+    producer_dspark.kv_transfer_config = SimpleNamespace(
+        kv_role="kv_producer", is_kv_producer=True, is_kv_consumer=False
+    )
+    verify_and_update_config(producer_dspark)
+
+    # Consumer and kv_both nodes must still be rejected with DSpark under PCP.
+    for kv_cfg in (
+        None,
+        SimpleNamespace(
+            kv_role="kv_consumer", is_kv_producer=False, is_kv_consumer=True
+        ),
+        SimpleNamespace(kv_role="kv_both", is_kv_producer=True, is_kv_consumer=True),
+        SimpleNamespace(kv_role="kv_both", is_kv_producer=True),
+    ):
+        bad = copy.deepcopy(base)
+        bad.speculative_config = SimpleNamespace(method="dspark")
+        bad.kv_transfer_config = kv_cfg
+        with pytest.raises(ValueError, match="speculative decoding"):
+            verify_and_update_config(bad)
+
+    # Non-DSpark speculative methods remain rejected even on a pure kv_producer.
+    for method in ("mtp", "eagle3", "ngram", "dflash"):
+        bad = copy.deepcopy(producer_dspark)
+        bad.speculative_config = SimpleNamespace(method=method)
+        with pytest.raises(ValueError, match="speculative decoding"):
+            verify_and_update_config(bad)
+
+
 @pytest.mark.parametrize(
     "field,value,match",
     [

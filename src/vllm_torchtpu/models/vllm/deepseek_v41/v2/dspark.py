@@ -41,6 +41,7 @@ from ..common.mhc import (
     pack_mix_weights,
     post,
 )
+from . import pcp
 from .attention import (
     DeepseekV41Attention,
     _cache_slots,
@@ -154,6 +155,10 @@ class DSparkDeepseekV41Model(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.num_hidden_layers = config.num_hidden_layers
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
+        self._pcp_size = int(
+            getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)
+            or 1
+        )
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
             or getattr(config, "num_nextn_predict_layers", None)
@@ -285,12 +290,91 @@ class DSparkDeepseekV41Model(nn.Module):
             main_x = self.combine_hidden_states(target_hidden_states)
         else:
             main_x = target_hidden_states
-        for i, layer in enumerate(cast(Iterable[DeepseekV41DecoderLayer], self.layers)):
-            attn = layer.attn
-            layer_md = None if metadata is None else metadata[i]
-            _insert_context_kv(
-                attn, _context_kv(attn, main_x, positions), positions, layer_md
+        layers = list(cast(Iterable[DeepseekV41DecoderLayer], self.layers))
+        if getattr(self, "_pcp_size", 1) > 1:
+            return self._pcp_precompute_and_store_context_kv(
+                main_x, positions, metadata, layers
             )
+        with stage_attention_cache_scope():
+            for i, layer in enumerate(layers):
+                attn = cast(DeepseekV41Attention, layer.attn)
+                layer_md = None if metadata is None else metadata[i]
+                _insert_context_kv(
+                    attn, _context_kv(attn, main_x, positions), positions, layer_md
+                )
+        return main_x
+
+    def _pcp_precompute_and_store_context_kv(
+        self,
+        main_x: torch.Tensor,
+        positions: torch.Tensor,
+        metadata: tuple | list | None,
+        layers: list[DeepseekV41DecoderLayer],
+    ) -> torch.Tensor:
+        """Project draft KV locally, all-gather across PCP, and write globally.
+
+        Every PCP rank holds the contiguous request-major slice of target aux
+        hidden states and positions. Projecting ``main_x`` and each draft
+        layer's rotated SWA KV locally keeps compute sharded 1/P and shrinks
+        the all-gather payload to the compact rotated KV rows, after which
+        every rank writes the identical global context KV into its replicated
+        draft SWA caches.
+        """
+        if metadata is None or not layers:
+            return main_x
+        first_md = next((md for md in metadata if md is not None), None)
+        if first_md is None:
+            return main_x
+        if isinstance(first_md, torch.Tensor):
+            raise ValueError(
+                "PCP DSpark context-KV update requires AttentionMetadata, "
+                "not precomputed slot tensors."
+            )
+        qsl = cast(torch.Tensor, first_md.query_start_loc).to(torch.long)
+        req_dist = getattr(first_md, "request_distribution", None)
+        if req_dist is not None:
+            seq_lens = cast(torch.Tensor, first_md.seq_lens)
+            n_reqs = (
+                cast(torch.Tensor, req_dist)[2]
+                .to(torch.long)
+                .clamp(0, seq_lens.shape[0])
+            )
+            total_tokens = torch.gather(qsl, 0, n_reqs.view(1)).squeeze(0)
+        else:
+            total_tokens = qsl[-1]
+        local_tokens = positions.shape[0]
+        packed_to_req_index, req_valid_mask = pcp.request_major_index(
+            total_tokens, local_tokens, self._pcp_size
+        )
+        global_positions = pcp.gather_request_major(
+            positions, packed_to_req_index, req_valid_mask
+        )
+        with stage_attention_cache_scope():
+            attns = [cast(DeepseekV41Attention, layer.attn) for layer in layers]
+            local_kvs = [_context_kv(attn, main_x, positions) for attn in attns]
+            if len(local_kvs) == 1:
+                global_kvs = [
+                    pcp.gather_request_major(
+                        local_kvs[0], packed_to_req_index, req_valid_mask
+                    )
+                ]
+            elif all(kv.dtype == local_kvs[0].dtype for kv in local_kvs[1:]):
+                widths = tuple(kv.shape[-1] for kv in local_kvs)
+                packed_kv = pcp.gather_request_major(
+                    torch.cat(local_kvs, dim=-1),
+                    packed_to_req_index,
+                    req_valid_mask,
+                )
+                global_kvs = [
+                    part.contiguous() for part in packed_kv.split(widths, dim=-1)
+                ]
+            else:
+                global_kvs = [
+                    pcp.gather_request_major(kv, packed_to_req_index, req_valid_mask)
+                    for kv in local_kvs
+                ]
+            for i, attn in enumerate(attns):
+                _insert_context_kv(attn, global_kvs[i], global_positions, metadata[i])
         return main_x
 
     def forward(

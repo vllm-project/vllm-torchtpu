@@ -260,11 +260,32 @@ def verify_and_update_config(config: "VllmConfig") -> None:
                 f"got decode_context_parallel_size={dcp_size} with "
                 f"prefill_context_parallel_size={pcp_size}."
             )
-        if getattr(config, "speculative_config", None) is not None:
-            raise ValueError(
-                "DeepSeek-V4.1 PCP does not support speculative decoding "
-                "(DSpark/MTP); disable speculative decoding on PCP-enabled nodes."
+        spec_cfg = getattr(config, "speculative_config", None)
+        if spec_cfg is not None:
+            kv_transfer_cfg = getattr(config, "kv_transfer_config", None)
+            is_kv_producer = bool(
+                kv_transfer_cfg is not None
+                and getattr(kv_transfer_cfg, "is_kv_producer", False)
             )
+            is_kv_consumer = bool(
+                kv_transfer_cfg is not None
+                and (
+                    getattr(kv_transfer_cfg, "is_kv_consumer", False)
+                    or getattr(kv_transfer_cfg, "kv_role", None)
+                    in ("kv_consumer", "kv_both")
+                )
+            )
+            if not (
+                getattr(spec_cfg, "method", None) == "dspark"
+                and is_kv_producer
+                and not is_kv_consumer
+            ):
+                raise ValueError(
+                    "DeepSeek-V4.1 PCP only supports speculative decoding with "
+                    "method='dspark' on pure kv_producer prefill nodes (for "
+                    "draft context KV handoff); disable speculative decoding "
+                    "on standalone/consumer PCP nodes."
+                )
         model_cfg = getattr(config, "model_config", None)
         hf_cfg = getattr(model_cfg, "hf_config", None)
         if getattr(hf_cfg, "n_routed_experts", 0) > 0 and not getattr(
