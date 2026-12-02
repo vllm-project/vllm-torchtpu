@@ -1101,33 +1101,55 @@ def _rec_step_per_seq(
     rlen_scalar: jax.Array | None = None,
     return_state: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None]:
-    """Bit-exact recurrent GDN over one seq, streamed in VREG-sized head chunks."""
+    """1-pass MXU readout + VPU intra-chunk WY + MXU rank-k delta_S over one seq."""
     chunk = k_seq.shape[1]
     n_v = gdn_cfg.num_v_heads
     v_per_kq = gdn_cfg.v_per_kq_head
     assert n_v % head_chunk == 0, f"n_v ({n_v}) must be divisible by {head_chunk}"
 
-    g_v = compute_gdn.fused_transpose_broadcast(
-        jnp.exp(g_log_seq), src_dim=2, dst_dim=0
+    g_log_list = [g_log_seq[:, :1]]
+    for t in range(1, chunk):
+        g_log_list.append(g_log_list[-1] + g_log_seq[:, t : t + 1])
+    g_cum = compute_gdn.fused_transpose_broadcast(
+        jnp.concat(g_log_list, axis=1), src_dim=2, dst_dim=0
     )[:n_v]  # [n_v, chunk, 1]
+    g_fwd = jnp.exp(g_cum)
+    g_last = g_fwd[:, -1:, :]
+    g_bwd = jnp.exp(g_cum[:, -1:, :] - g_cum)
+
+    g_cum_t = compute_gdn.fused_transpose_broadcast(g_cum, src_dim=1, dst_dim=2)
+    g_diff = g_cum - g_cum_t
+    mask_dt = compute_gdn.get_mask_dtype(jnp.float32)
+    ir = jax.lax.broadcasted_iota(mask_dt, g_diff.shape, 1)
+    ic = jax.lax.broadcasted_iota(mask_dt, g_diff.shape, 2)
+    g_map = jnp.exp(jnp.where(ir >= ic, g_diff, 0.0))  # [n_v, chunk, chunk]
+
     beta_v = compute_gdn.fused_transpose_broadcast(beta_seq, src_dim=2, dst_dim=0)[
         :n_v
     ]  # [n_v, chunk, 1]
-    k_t_kq = compute_gdn.fused_transpose_broadcast(
-        k_seq[:, :, None, :], src_dim=3, dst_dim=2
-    )  # [n_kq, chunk, d_k, 1]
+
+    kk_mat_kq = jax.lax.dot_general(
+        k_seq,
+        k_seq,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    kk_mat = jnp.repeat(kk_mat_kq, v_per_kq, axis=0) * g_map
 
     k_rep = jnp.repeat(k_seq, v_per_kq, axis=0)
-    k_t_rep = jnp.repeat(k_t_kq, v_per_kq, axis=0)
     if compute_out:
         assert q_seq is not None
         q_rep = jnp.repeat(q_seq, v_per_kq, axis=0)
-        qk_rep = jnp.repeat(
-            jnp.sum(q_seq * k_seq, axis=-1, keepdims=True), v_per_kq, axis=0
+        qk_mat_kq = jax.lax.dot_general(
+            q_seq,
+            k_seq,
+            dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
         )
+        qk_mat = jnp.repeat(qk_mat_kq, v_per_kq, axis=0) * g_map
     else:
         q_rep = None
-        qk_rep = None
+        qk_mat = None
 
     def _read_chunk(h_start: int, h_end: int) -> jax.Array:
         raw = (
@@ -1144,44 +1166,71 @@ def _rec_step_per_seq(
     state_chunks = []
     for h_start in range(0, n_v, head_chunk):
         h_end = h_start + head_chunk
-        s_init = _read_chunk(h_start, h_end)
-        s_h = s_init
         k_h = k_rep[h_start:h_end]
-        kt_h = k_t_rep[h_start:h_end]
         v_h = v_seq[h_start:h_end]
-        g_h = g_v[h_start:h_end]
+        gf_h = g_fwd[h_start:h_end]
+        gl_h = g_last[h_start:h_end]
+        gb_h = g_bwd[h_start:h_end]
         b_h = beta_v[h_start:h_end]
-        if compute_out:
-            assert q_rep is not None and qk_rep is not None
-            q_h = q_rep[h_start:h_end]
-            qk_h = qk_rep[h_start:h_end]
+        kk_h = kk_mat[h_start:h_end]
 
+        s_init = _read_chunk(h_start, h_end)
+        if compute_out:
+            assert q_rep is not None and qk_mat is not None
+            q_h = q_rep[h_start:h_end]
+            qk_h = qk_mat[h_start:h_end]
+            kq_proj = jax.lax.dot_general(
+                jnp.concat([k_h, q_h], axis=1),
+                s_init,
+                dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            p_all = kq_proj[:, :chunk, :] * gf_h
+            o_all = kq_proj[:, chunk:, :] * gf_h
+        else:
+            p_all = (
+                jax.lax.dot_general(
+                    k_h,
+                    s_init,
+                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                )
+                * gf_h
+            )
+            qk_h = None
+            o_all = None
+
+        # Decay s_init immediately when no conditional rollback is needed so
+        # s_init does not stay live across the intra-chunk loop.
+        s_base = s_init * gl_h if rlen_scalar is None else None
+
+        v_news = []
         c_outs = []
-        for c_idx in range(chunk):
-            s_upd = s_h * g_h[:, c_idx : c_idx + 1, :]
+        for t in range(chunk):
+            vupd = p_all[:, t : t + 1, :]
             if compute_out:
-                kq_step = jnp.concat(
-                    [k_h[:, c_idx : c_idx + 1], q_h[:, c_idx : c_idx + 1]], axis=1
-                )
-                kq_proj = jax.lax.dot_general(
-                    kq_step,
-                    s_upd,
-                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                    preferred_element_type=jnp.float32,
-                )
-                v_upd = kq_proj[:, :1, :]
-                o_dec = kq_proj[:, 1:, :]
-                v_new = b_h[:, c_idx : c_idx + 1] * (v_h[:, c_idx : c_idx + 1] - v_upd)
-                c_outs.append(o_dec + qk_h[:, c_idx : c_idx + 1] * v_new)
-            else:
-                v_upd = jax.lax.dot_general(
-                    k_h[:, c_idx : c_idx + 1],
-                    s_upd,
-                    dimension_numbers=(((2,), (1,)), ((0,), (0,))),
-                    preferred_element_type=jnp.float32,
-                )
-                v_new = b_h[:, c_idx : c_idx + 1] * (v_h[:, c_idx : c_idx + 1] - v_upd)
-            s_h = s_upd + kt_h[:, c_idx] * v_new
+                assert o_all is not None and qk_h is not None
+                odec = o_all[:, t : t + 1, :]
+            for j in range(t):
+                vupd = vupd + kk_h[:, t : t + 1, j : j + 1] * v_news[j]
+                if compute_out:
+                    assert qk_h is not None
+                    odec = odec + qk_h[:, t : t + 1, j : j + 1] * v_news[j]
+            v_new_t = b_h[:, t : t + 1, :] * (v_h[:, t : t + 1, :] - vupd)
+            v_news.append(v_new_t)
+            if compute_out:
+                assert qk_h is not None
+                c_outs.append(odec + qk_h[:, t : t + 1, t : t + 1] * v_new_t)
+
+        v_scaled = jnp.concatenate(v_news, axis=1) * gb_h
+        s_h = (s_init * gl_h) if s_base is None else s_base
+        delta_s = jax.lax.dot_general(
+            k_h,
+            v_scaled,
+            dimension_numbers=(((1,), (1,)), ((0,), (0,))),
+            preferred_element_type=jnp.float32,
+        )
+        s_h = s_h + delta_s
 
         if rlen_scalar is not None:
             s_h = jnp.where(rlen_scalar > 0, s_h, s_init)
