@@ -45,6 +45,7 @@ def _sampling_runner():
         "_upload_keyed",
         "_upload_unless_unchanged",
         "_padded_sampling_params",
+        "_padded_sampling_params_uncached",
         "_build_padded_sampling_params",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

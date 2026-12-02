@@ -184,6 +184,7 @@ from vllm_torchtpu.runner import (
     greedy_top_tokens,
     prompt_logprobs,
     routed_experts,
+    sampling_copies,
     spec_boundary_state,
     thinking_budget_tracker,
 )
@@ -3081,8 +3082,31 @@ class TPUModelRunner(GPUModelRunner):
         # the rejected-token subtraction.
         pre.req_id_to_index_copy.clear()
 
+    def _skip_device_sampling_metadata(self) -> None:
+        """Stop the InputBatch from rebuilding ``sampling_metadata`` on every
+        batch change (`SharedFeatures.skip_device_sampling_metadata`). The TPU
+        samplers read the CPU sampling tensors (`_build_padded_sampling_params`)
+        and min_tokens has its own tracker, so nothing here reads the
+        metadata, but each rebuild uploads temperature/top_p/top_k into their
+        device copies (`copy_slice`, f32[num_reqs] into f32[max_num_reqs]):
+        one program per distinct num_reqs compiled online, and host-to-device
+        copies that queue behind KV-offload loads."""
+        input_batch = self.input_batch
+        if input_batch.is_pooling_model or getattr(
+            input_batch, "_tpu_skips_sampling_metadata", False
+        ):
+            return
+        input_batch._make_sampling_metadata = lambda: input_batch.sampling_metadata
+        # pyrefly: ignore[missing-attribute]
+        input_batch._tpu_skips_sampling_metadata = True
+
     def _install_spec_token_room_guard(self) -> None:
         """Wrap InputBatch.update_req_spec_token_ids to clamp its *write*.
+
+        `_update_states` calls this once per step; with
+        `SharedFeatures.skip_device_sampling_metadata` it also stops the
+        InputBatch's per-batch-change sampling metadata rebuild
+        (`_skip_device_sampling_metadata`).
 
         Upstream stages the scheduled drafts at num_tokens_no_spec[req_index].
         Under async scheduling that position is optimistic -- every in-flight
@@ -3105,6 +3129,8 @@ class TPUModelRunner(GPUModelRunner):
         scheduled slot from the device [bonus, draft_1..K] source, and
         draft_token_ids is re-extracted from the post-substitution input_ids.
         """
+        if model_features.current().skip_device_sampling_metadata:
+            self._skip_device_sampling_metadata()
         input_batch = self.input_batch
         if getattr(input_batch, "_tpu_spec_room_guard", False):
             return
@@ -8358,6 +8384,7 @@ class TPUModelRunner(GPUModelRunner):
             self._precompile_pooler_subgraphs()
             self._precompile_mamba_rollback_helpers()
             self._precompile_spec_boundary_copies()
+            self._precompile_sampling_copies()
 
             # Precompile multimodal vision encoder graphs
             self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
@@ -8820,6 +8847,20 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     _spec_seed_rows_compiled(offsets, packed, split, out_len)
                     out_len *= 4
+
+    def _precompile_sampling_copies(self) -> None:
+        """With `SharedFeatures.sampling_copies_whole`, run InputBatch's
+        whole-buffer sampling refresh once per buffer, so its single shape
+        compiles here and not on the first served batch change. It copies the
+        CPU buffers' current values, exactly what the next refresh copies."""
+        if not model_features.current().sampling_copies_whole:
+            return
+        pairs = sampling_copies.warm_pairs(self.input_batch)
+        with self._precompile_timed("whole sampling-buffer copies"):
+            for dev, cpu in pairs:
+                synchronize_tensors(
+                    sampling_copies.copy_slice_whole(cpu, dev, dev.shape[0])
+                )
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
@@ -9964,6 +10005,44 @@ class TPUModelRunner(GPUModelRunner):
         Padding rows get temperature 1, top_p 1 and top_k `pad_top_k` (0: no
         cutoff; a caller that needs a cutoff on every row passes its width).
         """
+        if model_features.current().sampling_params_memo:
+            # The result is a function of these arguments and the requests'
+            # host sampling values only: while those bytes repeat (steady
+            # decode), hand back the previous step's device tensors without
+            # the ~10 CPU tensor ops and three uploads below.
+            ib = self.input_batch
+            s, e = cur_start_idx, cur_end_idx
+            slot = (s, e, padded_num_reqs, dtype, str(device), pad_top_k)
+            values = (
+                ib.temperature_cpu[s:e].tobytes(),
+                ib.top_k_cpu[s:e].tobytes(),
+                ib.top_p_cpu[s:e].tobytes(),
+            )
+            memo = self.__dict__.setdefault("_sampling_params_memo", {})
+            hit = memo.get(slot)
+            if hit is not None and hit[0] == values:
+                return hit[1]
+            out = self._padded_sampling_params_uncached(
+                cur_start_idx, cur_end_idx, padded_num_reqs, dtype, device, pad_top_k
+            )
+            if len(memo) > 16:
+                memo.clear()
+            memo[slot] = (values, out)
+            return out
+        return self._padded_sampling_params_uncached(
+            cur_start_idx, cur_end_idx, padded_num_reqs, dtype, device, pad_top_k
+        )
+
+    def _padded_sampling_params_uncached(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        pad_top_k: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`_padded_sampling_params` without the memo."""
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         num_active_reqs = cur_end_idx - cur_start_idx
@@ -10027,7 +10106,31 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         grammar_output: object | None,
     ) -> int:
-        """`select_topk_candidates` for this chunk's requests."""
+        """`select_topk_candidates` for this chunk's requests; with
+        `SharedFeatures.sampling_params_memo`, its result memoized on the
+        bytes of the requests' top-k."""
+        if model_features.current().sampling_params_memo and grammar_output is None:
+            num_blocks = self._topk_candidate_blocks()
+            if num_blocks == 0:
+                return 0
+            raw = self.input_batch.top_k_cpu[cur_start_idx:cur_end_idx]
+            key = (num_blocks, raw.tobytes())
+            hit = self.__dict__.get("_topk_candidates_memo")
+            if hit is not None and hit[0] == key:
+                return hit[1]
+            result = select_topk_candidates(
+                self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
+                num_blocks,
+                False,
+            )
+            self._topk_candidates_memo = (key, result)
+            if result:
+                logger.info_once(
+                    "Sampler top-k filters vocab to %d candidate blocks of %d logits.",
+                    num_blocks,
+                    CANDIDATE_BLOCK,
+                )
+            return result
         num_blocks = select_topk_candidates(
             self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx],
             self._topk_candidate_blocks(),
