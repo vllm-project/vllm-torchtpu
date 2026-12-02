@@ -110,7 +110,7 @@ def real_cache_config(cfg):
 def connector_config(k=1, tp=1, pp=8, producer=True, method="mtp"):
     """The connector's view: the TPU connector tests' engine config with an MTP
     speculative config (by default the PP8 x TP1 producer)."""
-    from tests.distributed.test_tpu_connector import _make_vllm_config
+    from tests.distributed.q38_connector_test_config import _make_vllm_config
 
     cfg = _make_vllm_config(is_producer=producer, tp_size=tp, pp_size=pp)
     cfg.speculative_config = NS(method=method, num_speculative_tokens=k)

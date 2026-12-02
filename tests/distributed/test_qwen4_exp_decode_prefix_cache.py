@@ -158,7 +158,7 @@ class Decode:
         from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
         from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-        from tests.distributed.test_tpu_connector import _make_vllm_config
+        from tests.distributed.q38_connector_test_config import _make_vllm_config
         from vllm_torchtpu.models.qwen4_exp import pd_staging
         from vllm_torchtpu.models.qwen4_exp.pd import build_transfer_groups
         from vllm_torchtpu.models.qwen4_exp.pd_connector import (
