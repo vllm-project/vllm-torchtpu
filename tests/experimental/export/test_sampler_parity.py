@@ -52,3 +52,39 @@ def test_exporter_sampler_matches_the_tpu_runner(all_greedy, apply_topk_topp):
 
 def test_exporter_greedy_threshold_matches_the_tpu_runner():
     assert random_sample.SAMPLING_EPS == tpu_runner.SAMPLING_EPS
+
+
+def test_exporter_candidate_blocks_match_the_tpu_runner():
+    """The exporter's candidate path (blocks by sort) samples as the runner's
+    (blocks by `torch.topk`), on mixed rows of a vocabulary of whole blocks."""
+    generator = torch.Generator().manual_seed(1)
+    rows, vocab, blocks = 8, 128 * 80, 16
+    logits = torch.randn(rows, vocab, generator=generator) * 3
+    temperatures = torch.tensor(
+        [[0.0], [0.5], [1.0], [1.5], [0.7], [0.8], [1.2], [0.9]]
+    )
+    u = torch.rand(rows, vocab, generator=generator)
+    top_k = torch.tensor([[0], [1], [3], [8], [5], [2], [8], [0]]).to(torch.int32)
+    top_p = torch.tensor([[1.0], [0.9], [0.5], [1.0], [0.95], [1.0], [0.7], [1.0]])
+    kwargs = {"all_greedy": False, "topk_candidates": blocks}
+
+    expected = _runner_sample(logits, temperatures, u, top_k, top_p, **kwargs)
+    actual = random_sample.sample_from_logits(
+        logits, temperatures, u, top_k, top_p, **kwargs
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_exporter_candidate_mask_matches_the_layer(seed):
+    from vllm_torchtpu.layers.adapter.sample import top_k_top_p
+
+    generator = torch.Generator().manual_seed(seed)
+    rows, vocab, blocks = 16, 128 * 96, 64
+    logits = torch.randn(rows, vocab, generator=generator) * 3
+    top_k = torch.randint(1, blocks // 2 + 1, (rows, 1), generator=generator)
+    top_p = torch.where(torch.rand(rows, 1, generator=generator) < 0.5, 0.9, 1.0)
+    torch.testing.assert_close(
+        random_sample.apply_top_k_top_p_candidates(logits, top_k, top_p, blocks),
+        top_k_top_p.apply_top_k_top_p_candidates(logits, top_k, top_p, blocks),
+    )
