@@ -87,14 +87,31 @@ def _kernel(
         k_out[:, h * dim : (h + 1) * dim] = k.astype(k_out.dtype)
 
 
-# The largest q output block (tile x heads x dim elements) one grid step takes.
-# The step's q-side blocks (the q_gate input, twice this, and the q and gate
-# outputs) then hold 4 x 2**20 elements, 8 MiB in bf16 or 16 MiB double
-# buffered; the k and rope blocks add at most 3 MiB at the served geometries.
-# With 16 heads of 256 (TP2), a 1024-row tile needed 73.6M of VMEM against
-# 63.9M available; the cap gives it 256 rows (TP1: 128, TP8: the 1024-row
-# default).
-MAX_Q_BLOCK_ELEMENTS = 1 << 20
+# The largest q output block (tile x heads x dim x itemsize bytes) one grid
+# step takes, 2 MiB (2**20 bf16 elements). The step's q-side blocks (the q_gate
+# input, twice this, and the q and gate outputs) then hold 8 MiB, 16 MiB double
+# buffered. With 16 heads of 256 in bf16 (TP2), a 1024-row tile needed 73.6M of
+# VMEM against 63.9M available; this bound gives it 256 rows (TP1: 128, TP8:
+# the 1024-row default). An f32 step gets half the rows.
+MAX_Q_BLOCK_BYTES = 2 << 20
+
+# VMEM all of one grid step's double-buffered blocks may take: q_gate, k and
+# the f32 rope rows in; q, k and gate out (the two norm weights are one row
+# each). The kernel sets no vmem_limit_bytes, so it runs under the 32 MiB
+# default scoped limit; this leaves 8 MiB of it for the kernel's own f32
+# temporaries. At the served bf16 geometries the q-side bound above is the
+# smaller one.
+TILE_VMEM_BUDGET_BYTES = 24 << 20
+
+
+def row_cap(heads: int, kv_heads: int, dim: int, rot: int, itemsize: int) -> int:
+    """The most rows one grid step may take: the q output block within
+    ``MAX_Q_BLOCK_BYTES`` and all the step's double-buffered blocks within
+    ``TILE_VMEM_BUDGET_BYTES``, for activations of ``itemsize`` bytes; at
+    least 8."""
+    q_rows = MAX_Q_BLOCK_BYTES // (max(heads * dim, 1) * itemsize)
+    row_bytes = 2 * (itemsize * (4 * heads + 2 * kv_heads) * dim + 4 * rot)
+    return max(8, min(q_rows, TILE_VMEM_BUDGET_BYTES // row_bytes))
 
 
 @functools.partial(
@@ -117,7 +134,7 @@ def qk_norm_rope_gate(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     tokens = q_gate.shape[0]
-    vmem_tile_cap = max(8, MAX_Q_BLOCK_ELEMENTS // max(heads * dim, 1))
+    vmem_tile_cap = row_cap(heads, kv_heads, dim, rot, jnp.dtype(q_gate.dtype).itemsize)
     tile, rows = row_tile(tokens, min(tile, vmem_tile_cap))
     q_gate, k, cos_sin = pad_rows(rows, q_gate, k, cos_sin)
     kernel = functools.partial(

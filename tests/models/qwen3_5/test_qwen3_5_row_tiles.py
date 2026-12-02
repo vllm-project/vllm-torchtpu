@@ -78,7 +78,7 @@ def test_the_served_row_counts_keep_their_tiles():
     are the q/k kernel's at the 397B heads of TP1, TP2 and TP8."""
     counts = _served_row_counts()
     assert 8192 in counts and 4 in counts
-    caps = [qk.MAX_Q_BLOCK_ELEMENTS // (heads * 256) for heads in (32, 16, 4)]
+    caps = [qk.row_cap(h, kv, 256, 64, 2) for h, kv in ((32, 2), (16, 1), (4, 1))]
     assert caps == [128, 256, 1024]
     for cap in caps:
         for rows in counts:
@@ -159,3 +159,29 @@ def test_qk_kernel_pads_a_row_count_without_a_multiple_of_8_divisor():
         np.testing.assert_array_equal(
             np.asarray(a, np.float32), np.asarray(b, np.float32)
         )
+
+
+def test_an_f32_step_keeps_its_blocks_within_the_vmem_budget():
+    """f32 activations at the 397B TP8 heads: the q/k kernel's row cap counts
+    the itemsize, the kv heads and the rope rows, so a 4096-row step runs as
+    eight 512-row blocks whose double-buffered blocks take 18.25 MiB, within
+    the 24 MiB budget (an element cap gave it 1024 rows, 36.5 MiB). bf16 at
+    the same heads keeps its 1024-row cap."""
+    heads, kv_heads, dim, rot, tokens = 4, 1, 256, 64, 4096
+    cap = qk.row_cap(heads, kv_heads, dim, rot, 4)
+    row_bytes = 2 * (4 * (4 * heads + 2 * kv_heads) * dim + 4 * rot)
+    assert cap == 512
+    assert cap * row_bytes <= qk.TILE_VMEM_BUDGET_BYTES < 1024 * row_bytes
+    assert qk.row_cap(heads, kv_heads, dim, rot, 2) == 1024
+    shapes = (
+        jax.ShapeDtypeStruct((tokens, heads * 2 * dim), jnp.float32),
+        jax.ShapeDtypeStruct((tokens, kv_heads * dim), jnp.float32),
+        jax.ShapeDtypeStruct((dim,), jnp.float32),
+        jax.ShapeDtypeStruct((dim,), jnp.float32),
+        jax.ShapeDtypeStruct((tokens, rot), jnp.float32),
+    )
+    kw = dict(heads=heads, kv_heads=kv_heads, dim=dim, rot=rot, eps=1e-6)
+    with jax.default_device(jax.devices("cpu")[0]):
+        assert _grid_and_rows(
+            lambda *a: qk.qk_norm_rope_gate(*a, **kw, interpret=True), *shapes
+        ) == ((8,), {4096})
