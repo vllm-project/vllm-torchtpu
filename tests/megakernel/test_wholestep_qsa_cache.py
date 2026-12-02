@@ -296,7 +296,7 @@ def test_wholestep_qsa_writes_match_stock_over_two_steps(
     layers name one main group. `one_call`: its writes in one call
     (VLLM_TPU_MK_ONE_CALL_QSA_WRITE, taken with the kernel inputs' ring read)."""
     if one_call and not (stacked and reuse_ring):
-        pytest.skip("the one-call writer runs under the stacked writes with a ring read")
+        pytest.skip("the one-call writer: stacked writes with the inputs' ring read")
     monkeypatch.setattr(envs, "VLLM_TPU_MK_ONE_CALL_QSA_WRITE", one_call)
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_FUSED_KV_WRITE", fused)
     if unique and not stacked:

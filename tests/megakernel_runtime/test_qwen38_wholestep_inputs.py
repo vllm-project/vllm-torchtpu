@@ -267,8 +267,8 @@ def test_concurrent_ring_read_is_the_batched_read(n_req, nreq, monkeypatch):
     ]
     q_len = np.where(rng.random(n_req) < 0.25, 0, T)
     starts = jnp.asarray(np.concatenate([[0], np.cumsum(q_len)]), jnp.int32)
-    context = jnp.asarray(np.where(rng.random(n_req) < 0.25, 0, rng.integers(1, 5000, n_req)),
-                          jnp.int32)
+    fresh = rng.random(n_req) < 0.25
+    context = jnp.asarray(np.where(fresh, 0, rng.integers(1, 5000, n_req)), jnp.int32)
     args = (pool, tables, [(o % 2, o % 6) for o in range(L)],
             jnp.asarray(rng.standard_normal((8192, 128)), jnp.bfloat16),
             jnp.arange(nreq * T, dtype=jnp.int32), starts, context)
@@ -279,7 +279,8 @@ def test_concurrent_ring_read_is_the_batched_read(n_req, nreq, monkeypatch):
         d = qsa_step_inputs(*args, **kw)
         outs[flag] = (d["qsa_ring"], d["ring_tags"])
     assert np.asarray(outs[False][1]).any(), "nothing read"
-    fresh = np.tile(np.pad(np.asarray(context), (0, max(0, nreq - n_req)))[:nreq] == 0, L)
+    fresh = np.pad(np.asarray(context), (0, max(0, nreq - n_req)))[:nreq] == 0
+    fresh = np.tile(fresh, L)
     assert fresh.any() and (~fresh).any()
     ring = np.asarray(outs[True][0]).reshape(L * nreq, -1)
     assert not ring[fresh].any() and ring[~fresh].any()

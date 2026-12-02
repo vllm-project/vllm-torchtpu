@@ -296,6 +296,30 @@ def _write_main_cache_paired(pool, rows, page, logical, valid, slot):
     )
 
 
+def main_row_copies(source_ref, target_ref, pages_ref, offsets_ref, semaphore):
+    """In-kernel row DMAs of ``write_main_rows``: ``each(action)`` applies ``action``
+    to the copy of every source row with ``pages_ref[row] < len(target_ref)``."""
+    count, pages = source_ref.shape[0], target_ref.shape[0]
+
+    def each(action):
+        def body(row, carry):
+            @pl.when(pages_ref[row] < pages)
+            def run():
+                action(
+                    pltpu.make_async_copy(
+                        source_ref.at[pl.ds(row, 1)],
+                        target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
+                        semaphore,
+                    )
+                )
+
+            return carry
+
+        jax.lax.fori_loop(0, count, body, 0)
+
+    return each
+
+
 def write_main_rows(pool, rows, page, offsets):
     """``pool.at[page, offsets].set(rows, mode="drop")`` for distinct (page, offset)
     pairs: one row DMA per row with ``page < len(pool)``, all in flight together.
@@ -304,28 +328,13 @@ def write_main_rows(pool, rows, page, offsets):
     """
     if rows.shape[1:] != pool.shape[2:] or rows.dtype != pool.dtype:
         raise ValueError("main KV rows must be whole pool rows")
-    count, pages = len(rows), len(pool)
 
     def kernel(pages_ref, offsets_ref, source_ref, _old_ref, target_ref, semaphore):
-        def row_copy(row):
-            return pltpu.make_async_copy(
-                source_ref.at[pl.ds(row, 1)],
-                target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
-                semaphore,
-            )
-
-        def each_written(action):
-            def body(row, carry):
-                @pl.when(pages_ref[row] < pages)
-                def run():
-                    action(row)
-
-                return carry
-
-            jax.lax.fori_loop(0, count, body, 0)
-
-        each_written(lambda row: row_copy(row).start())
-        each_written(lambda row: row_copy(row).wait())
+        each = main_row_copies(
+            source_ref, target_ref, pages_ref, offsets_ref, semaphore
+        )
+        each(lambda copy: copy.start())
+        each(lambda copy: copy.wait())
 
     return pl.pallas_call(
         kernel,
@@ -694,6 +703,84 @@ def write_compressed_pairs(pool, pair, write, mask, values):
     return view.reshape(pool.shape)
 
 
+def pair_writers_unique(pair, write):
+    """int32 ``[1]``: 1 when no two rows with ``write`` set share a ``pair``."""
+    write = write.astype(jnp.bool_)
+    dup = (pair[:, None] == pair[None, :]) & write[:, None] & write[None, :]
+    unique = ~jnp.any(dup & ~jnp.eye(len(pair), dtype=jnp.bool_))
+    return unique.astype(jnp.int32).reshape(1)
+
+
+def list_pair_writers(write_ref, order):
+    """In-kernel: the rows ``i`` with ``write_ref[i] != 0``, in order, into SMEM
+    ``order``; returns their count."""
+
+    def listed(i, count):
+        order[count] = i  # kept only if row i writes
+        return count + (write_ref[i] != 0).astype(jnp.int32)
+
+    return jax.lax.fori_loop(0, write_ref.shape[0], listed, jnp.int32(0))
+
+
+def write_listed_pairs(unique_ref, order, count, smask_ref, vmask_ref, values_ref, buf,
+                       target, semaphore):
+    """In-kernel pair writes of ``write_compressed_pairs_unique`` for the ``count``
+    writers ``list_pair_writers`` put in ``order``; ``target(i)`` is writer ``i``'s
+    packed pair in the pool, ``buf[i]`` its VMEM staging pair."""
+    width = buf.shape[-1]
+    bf = buf.bitcast(jnp.bfloat16) if buf.dtype != jnp.bfloat16 else buf
+
+    def partial(i):
+        return (smask_ref[i, 0] == 0) | (smask_ref[i, 1] == 0)
+
+    def copy(i, read):
+        src, dst = target(i), buf.at[i]
+        # Equal-sized copies share one semaphore: each wait retires one copy.
+        return pltpu.make_async_copy(*((src, dst) if read else (dst, src)), semaphore)
+
+    def each(fn):
+        def body(k, c):
+            fn(order[k])
+            return c
+
+        jax.lax.fori_loop(0, count, body, 0)
+
+    def if_partial(fn):
+        def run(i):
+            @pl.when(partial(i))
+            def _():
+                fn(i)
+
+        return run
+
+    def merge_row(i):
+        rows = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
+        keep = jnp.where(rows == 0, vmask_ref[i, 0], vmask_ref[i, 1]) != 0
+        bf[i] = jnp.where(keep, values_ref[i], bf[i])
+
+    @pl.when(unique_ref[0] != 0)
+    def concurrent():
+        each(if_partial(lambda i: copy(i, True).start()))
+        each(if_partial(lambda i: copy(i, True).wait()))
+        each(merge_row)
+        each(lambda i: copy(i, False).start())
+        each(lambda i: copy(i, False).wait())
+
+    @pl.when(unique_ref[0] == 0)
+    def ordered():
+        def row(i):
+            @pl.when(partial(i))
+            def _():
+                copy(i, True).start()
+                copy(i, True).wait()
+
+            merge_row(i)
+            copy(i, False).start()
+            copy(i, False).wait()
+
+        each(row)
+
+
 def write_compressed_pairs_unique(pool, pair, write, mask, values):
     """``write_compressed_pairs`` for steps whose writers hit distinct pairs.
 
@@ -707,72 +794,17 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
     n = len(pair)
-    write = write.astype(jnp.bool_)
     pair = pair.astype(jnp.int32)
     mask = mask.astype(jnp.int32)
-    dup = (pair[:, None] == pair[None, :]) & write[:, None] & write[None, :]
-    unique = ~jnp.any(dup & ~jnp.eye(n, dtype=jnp.bool_))
     view = pool.reshape(-1, packing, width)
 
     def kernel(unique_ref, write_ref, pair_ref, smask_ref, vmask_ref, values_ref, _old,
                out, buf, order, sem):
-        bf = buf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else buf
-
-        def listed(i, count):
-            order[count] = i  # kept only if row i writes
-            return count + (write_ref[i] != 0).astype(jnp.int32)
-
-        count = jax.lax.fori_loop(0, n, listed, jnp.int32(0))
-
-        def partial(i):
-            return (smask_ref[i, 0] == 0) | (smask_ref[i, 1] == 0)
-
-        def copy(i, read):
-            src, dst = out.at[pair_ref[i]], buf.at[i]
-            # Equal-sized copies share one semaphore: each wait retires one copy.
-            return pltpu.make_async_copy(*((src, dst) if read else (dst, src)), sem)
-
-        def each(fn):
-            def body(k, c):
-                fn(order[k])
-                return c
-
-            jax.lax.fori_loop(0, count, body, 0)
-
-        def if_partial(fn):
-            def run(i):
-                @pl.when(partial(i))
-                def _():
-                    fn(i)
-
-            return run
-
-        def merge_row(i):
-            rows = jnp.broadcast_to(jnp.arange(2)[:, None], (2, width))
-            keep = jnp.where(rows == 0, vmask_ref[i, 0], vmask_ref[i, 1]) != 0
-            bf[i] = jnp.where(keep, values_ref[i], bf[i])
-
-        @pl.when(unique_ref[0] != 0)
-        def concurrent():
-            each(if_partial(lambda i: copy(i, True).start()))
-            each(if_partial(lambda i: copy(i, True).wait()))
-            each(merge_row)
-            each(lambda i: copy(i, False).start())
-            each(lambda i: copy(i, False).wait())
-
-        @pl.when(unique_ref[0] == 0)
-        def ordered():
-            def row(i):
-                @pl.when(partial(i))
-                def _():
-                    copy(i, True).start()
-                    copy(i, True).wait()
-
-                merge_row(i)
-                copy(i, False).start()
-                copy(i, False).wait()
-
-            each(row)
+        count = list_pair_writers(write_ref, order)
+        write_listed_pairs(
+            unique_ref, order, count, smask_ref, vmask_ref, values_ref, buf,
+            lambda i: out.at[pair_ref[i]], sem,
+        )
 
     view = pl.pallas_call(
         kernel,
@@ -794,7 +826,7 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
         out_shape=jax.ShapeDtypeStruct(view.shape, view.dtype),
         input_output_aliases={6: 0},
         name="qwen4_exp_compressed_kv_unique_pairs",
-    )(unique.astype(jnp.int32).reshape(1), write.astype(jnp.int32), pair, mask, mask,
+    )(pair_writers_unique(pair, write), write.astype(jnp.int32), pair, mask, mask,
       values, view)
     return view.reshape(pool.shape)
 

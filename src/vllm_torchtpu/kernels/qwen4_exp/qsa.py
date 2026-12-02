@@ -157,7 +157,7 @@ def uniform_token_meta(count, T: int, starts, context) -> TokenMeta:
     own row's (`req = min(q, n - 1)`), not the last row's: every consumer
     (`_indexer_updates`, `compressed_pairs`, the stacked writer) writes only valid
     tokens and clips or masks what it reads for the others."""
-    n, rows = len(context), count // T
+    n = len(context)
     assert count % T == 0 and len(starts) == n + 1, (count, T, n, len(starts))
     t = np.arange(count, dtype=np.int32)
     q = t // T
