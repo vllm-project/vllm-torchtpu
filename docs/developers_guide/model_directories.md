@@ -288,6 +288,16 @@ of it:
 - `apply_owner_combine(runner, *args, **kwargs)`: runs such a layer in place
   of `MoERunner._apply_quant_method`, with that method's arguments.
 
+### Runner warm-up features
+
+These `SharedFeatures` fields change warm-up steps of `TPUModelRunner`. Each is
+off by default; with a field off the runner takes the path it takes without the
+field.
+
+| Field | What it does | Limits |
+|---|---|---|
+| `warm_spec_logits_lengths` | Spec-decode warm-up also compiles `compute_selected_logits` at every verify logits length (`_verify_logits_paddings()`, token buckets up to `max_num_reqs * (1 + K)`). | More warmed programs (startup time and HBM); with a pinned KV size they load after the KV allocation. Not on a prefill-only MTP worker. |
+
 ## Two-slot GDN checkpoints
 
 With the shared feature `gdn_two_slot_ckpts` and at least two draft tokens, a

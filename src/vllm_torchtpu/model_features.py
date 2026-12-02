@@ -165,6 +165,14 @@ class SharedFeatures:
         default="off", metadata=GRAPH_NEUTRAL
     )
 
+    # Runner (spec decode): also warm compute_selected_logits at every verify
+    # logits length (token buckets up to max_num_reqs * (1 + K)).
+    # Off by default: it warms more programs (startup time and HBM).
+    # TODO(DRZDONG): make it the default and remove this field once a TPU run
+    # of a second spec-decode model shows that the serve-time compiles it
+    # removes are worth that startup time and HBM.
+    warm_spec_logits_lengths: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
