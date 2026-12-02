@@ -36,3 +36,38 @@ def test_fused_gate_dot_matches_reference(tokens, streams, hidden):
     np.testing.assert_allclose(
         np.asarray(out, np.float32), np.asarray(ref, np.float32), rtol=1e-2, atol=1e-2
     )
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 7])
+def test_short_step_tile_matches_padded_tile(tokens):
+    """Fewer than 8 tokens run as one tile of their own size: the same rows as
+    the 8-row tile those tokens were padded to."""
+    rng = np.random.default_rng(tokens)
+    streams, hidden = 4, 1024
+    padded = 8
+
+    def operand(*shape, scale=1.0):
+        return jnp.asarray(rng.normal(size=shape) * scale, jnp.float32)
+
+    key, query = operand(padded, streams * hidden), operand(padded, streams * hidden)
+    key_inv, query_inv = operand(padded, streams), operand(padded, streams)
+    kw = operand(streams * hidden, scale=0.1).astype(jnp.bfloat16)
+    qw = operand(streams * hidden, scale=0.1).astype(jnp.bfloat16)
+    key, query = key.astype(jnp.bfloat16), query.astype(jnp.bfloat16)
+
+    def dot(rows):
+        return normalized_gate_dot(
+            key[:rows],
+            query[:rows],
+            key_inv[:rows],
+            query_inv[:rows],
+            kw,
+            qw,
+            streams=streams,
+            interpret=True,
+        )
+
+    np.testing.assert_array_equal(
+        np.asarray(dot(tokens)).view(np.uint16),
+        np.asarray(dot(padded))[:tokens].view(np.uint16),
+    )

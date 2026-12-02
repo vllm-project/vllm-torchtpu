@@ -9,6 +9,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 # Eight-row tiles bound live operands; neutral padding handles partial tiles.
+# Steps of fewer tokens take one tile of their own size (no padding copies).
 _TOKEN_TILE = 8
 _VECTOR_WIDTH = 128
 # Accumulate four 128-lane vectors, reduce the lanes, then add the blocks
@@ -19,8 +20,9 @@ _REDUCTION_BLOCK = 4 * _VECTOR_WIDTH
 def _gate_dot_kernel(
     key, query, key_inv, query_inv, key_weight, query_weight, out, *, streams, hidden
 ):
+    tile = out.shape[0]
     # Stream slices use a two-dimensional VMEM layout.
-    result = jnp.zeros((_TOKEN_TILE, streams), jnp.bfloat16)
+    result = jnp.zeros((tile, streams), jnp.bfloat16)
     column = jnp.arange(streams)[None, :]
     for stream in range(streams):
         start = stream * hidden
@@ -37,7 +39,7 @@ def _gate_dot_kernel(
         ).astype(jnp.bfloat16)
         product_f32 = product_bf16.astype(jnp.float32)
 
-        dot_f32 = jnp.zeros((_TOKEN_TILE, 1), jnp.float32)
+        dot_f32 = jnp.zeros((tile, 1), jnp.float32)
         for block in range(hidden // _REDUCTION_BLOCK):
             start = block * _REDUCTION_BLOCK
             values = product_f32[:, start : start + _REDUCTION_BLOCK]
@@ -87,7 +89,8 @@ def normalized_gate_dot(
         raise ValueError("PLE gate norm weights must cover all stream channels")
     if tokens == 0:
         return jnp.empty((0, streams), jnp.bfloat16)
-    padded_tokens = pl.cdiv(tokens, _TOKEN_TILE) * _TOKEN_TILE
+    tile = min(tokens, _TOKEN_TILE)
+    padded_tokens = pl.cdiv(tokens, tile) * tile
     padded_hidden = pl.cdiv(hidden, _REDUCTION_BLOCK) * _REDUCTION_BLOCK
 
     def raw(x):
@@ -103,13 +106,13 @@ def normalized_gate_dot(
 
     key_inv = jnp.pad(key_inv, ((0, padded_tokens - tokens), (0, 0)))
     query_inv = jnp.pad(query_inv, ((0, padded_tokens - tokens), (0, 0)))
-    wide = pl.BlockSpec((_TOKEN_TILE, streams * padded_hidden), lambda row: (row, 0))
-    narrow = pl.BlockSpec((_TOKEN_TILE, streams), lambda row: (row, 0))
+    wide = pl.BlockSpec((tile, streams * padded_hidden), lambda row: (row, 0))
+    narrow = pl.BlockSpec((tile, streams), lambda row: (row, 0))
     weights = pl.BlockSpec((streams * padded_hidden,), lambda row: (0,))
     dot = pl.pallas_call(
         functools.partial(_gate_dot_kernel, streams=streams, hidden=padded_hidden),
         out_shape=jax.ShapeDtypeStruct((padded_tokens, streams), jnp.bfloat16),
-        grid=(padded_tokens // _TOKEN_TILE,),
+        grid=(padded_tokens // tile,),
         in_specs=(wide, wide, narrow, narrow, weights, weights),
         out_specs=narrow,
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
