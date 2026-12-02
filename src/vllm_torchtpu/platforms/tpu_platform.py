@@ -958,6 +958,9 @@ class TpuPlatform(Platform):
     @classmethod
     def _get_tpu_topology(cls, world_size: int) -> str:
         """Return the torch_tpu-reported topology for the requested world size."""
+        # TODO: Drop the private `hardware` import once a topology query public
+        # API is available or when `_prepare_singlehost_tpu_env()` switches to
+        # `torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=...)`.
         topology = hardware.get_tpu_topology(world_size)
         if topology is None:
             raise ValueError("No TPU devices found.")
