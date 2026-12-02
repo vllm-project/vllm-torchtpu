@@ -103,6 +103,7 @@ def _kernel(
     window: int,
     has_lanes: bool,
     stage=None,
+    values_row0=None,
 ):
     """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
     slot width (8 bits for 4-bit slots), the lane values ``[T, 128]`` (if
@@ -118,7 +119,10 @@ def _kernel(
 
     With `stage` there are no row inputs and the batch is one window:
     ``stage(staging, lane_window)`` fills slot 0 of both once, before the
-    first merge, and runs copy only their pages."""
+    first merge, and runs copy only their pages.
+
+    `values_row0` (an SMEM ``[1]`` ref) is the run-time first row of the
+    `SlotValues` target, in place of its spec's static row."""
     num_rows = sum(isinstance(s, _RowsSpec) for s in specs)
     staged = stage is not None
     it = iter(refs)
@@ -186,9 +190,10 @@ def _kernel(
                 rows, lanes = page.shape
                 row = jax.lax.broadcasted_iota(jnp.int32, page.shape, 0)
                 lane = jax.lax.broadcasted_iota(jnp.int32, page.shape, 1)
-                take = (row < spec.row0 + spec.num_values) & (lane >= lo) & (lane < hi)
-                if spec.row0:
-                    take &= row >= spec.row0
+                first = spec.row0 if values_row0 is None else values_row0[0]
+                take = (row < first + spec.num_values) & (lane >= lo) & (lane < hi)
+                if values_row0 is not None or spec.row0:
+                    take &= row >= first
                 values = pltpu.bitcast(by_slot[:rows], jnp.float32)
                 out_buf[slot] = jnp.where(take, values, page)
                 continue
@@ -506,13 +511,17 @@ def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (q.astype(jnp.int32) & 0xF).astype(jnp.uint32), scale
 
 
-def _fp4_kernel(*refs, row0: int, **kw):
+def _fp4_kernel(*refs, **kw):
     """`_kernel` over `write_fp4`'s three caches, rotating and quantizing
     the step's keys in the kernel (`stage`) instead of in XLA: K/V nibbles of
     head ``g`` into folds ``2g`` / ``2g + 1``, their scales into lanes
     ``row0 + 2g`` / ``row0 + 2g + 1``, index-key nibbles into the index
-    staging and its scale into lane 127 (`write_fp4`'s targets)."""
-    run_tables, (k_hbm, v_hbm, ik_hbm), refs = refs[:5], refs[5:8], refs[8:]
+    staging and its scale into lane 127 (`write_fp4`'s targets). ``row0``
+    is the sixth scalar-prefetch input, not a static: the layers sharing a
+    scale page (TPU_MINIMAX_M3_KV4_SHARED_SCALES) all run one compiled
+    kernel."""
+    run_tables, row0_ref = refs[:5], refs[5]
+    (k_hbm, v_hbm, ik_hbm), refs = refs[6:9], refs[9:]
     caches = refs[:6]  # aliased inputs, then outputs
     k_buf, v_buf, ik_buf, sem = refs[6:10]
     page_size = kw["page_size"]
@@ -527,6 +536,7 @@ def _fp4_kernel(*refs, row0: int, **kw):
         for c in copies:
             c.wait()
         num_tokens, width = ik_buf.shape
+        row0 = row0_ref[0]
         h = _hadamard(width)
         rows = pl.ds(page_size, num_tokens)
         lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, _LANES), 1)
@@ -546,7 +556,7 @@ def _fp4_kernel(*refs, row0: int, **kw):
         lanes = jnp.where(lane == _LANES - 1, pltpu.bitcast(scale, jnp.uint32), lanes)
         lane_window[0, rows, :] = lanes
 
-    _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
+    _kernel(*run_tables, *caches, *refs[10:], stage=stage, values_row0=row0_ref, **kw)
 
 
 def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
@@ -616,7 +626,6 @@ def write_fp4_runs(
     vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
     kernel = functools.partial(
         _fp4_kernel,
-        row0=row0,
         specs=specs,
         page_size=page_size,
         num_tokens=staged_tokens,
@@ -627,11 +636,11 @@ def write_fp4_runs(
     # (the same pages), and the kernel starts its page copies on entry.
     num_runs, *run_tables = token_runs(pages, slots, num_pages, max_runs)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    first_cache = 5 + len(inputs)
+    first_cache = 6 + len(inputs)
     return tight_vmem.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=5,
+            num_scalar_prefetch=6,
             grid=(1,),
             in_specs=[any_spec] * (len(inputs) + len(caches)),
             out_specs=[any_spec] * len(caches),
@@ -645,7 +654,7 @@ def write_fp4_runs(
         ),
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
-    )(num_runs[None], *run_tables, *inputs, *caches)
+    )(num_runs[None], *run_tables, jnp.full((1,), row0, jnp.int32), *inputs, *caches)
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):

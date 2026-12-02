@@ -670,7 +670,9 @@ def _kernel(
     # page buffers, semaphores, [scale buffers, semaphores (4-bit)]
     sm_scale: float,
     aliased: bool = False,
-    fp4_rows: tuple[int, int] | str | None = None,
+    fp4_rows: (
+        tuple[int | jax.Array, int | jax.Array] | tuple[str, int] | str | None
+    ) = None,
     block_start_ref=None,
     tiles_per_step: int = 1,
     groups_per_tile: int = 1,
@@ -704,10 +706,10 @@ def _kernel(
     keeps nothing in the m / l / acc scratch, and a tile with no page only
     writes its zero output.
 
-    A 4-bit cache (`fp4_rows`: static K / V scale-page rows, or ``"head"``
-    for rows ``2k, 2k + 1`` of the cache-row KV head ``k``, or ``("head",
-    row0)`` for rows ``row0 + 2k, row0 + 2k + 1``) copies each page's scale
-    page beside it.
+    A 4-bit cache (`fp4_rows`: K / V scale-page rows, static or run-time
+    scalars, or ``"head"`` for rows ``2k, 2k + 1`` of the cache-row KV head
+    ``k``, or ``("head", row0)`` for rows ``row0 + 2k, row0 + 2k + 1``)
+    copies each page's scale page beside it.
 
     Grid step ``b`` runs the groups ``block_start_ref[b] ..
     block_start_ref[b + 1] - 1`` of its `tiles_per_step` tiles in a loop
@@ -1416,7 +1418,7 @@ def _kernel(
                     if fp4_rows == "head":
                         k_row = 2 * group_head(w)
                         v_row = k_row + 1
-                    elif isinstance(fp4_rows, tuple) and fp4_rows[0] == "head":
+                    elif isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
                         # ("head", row0): a shared scale page's rows from row0.
                         k_row = fp4_rows[1] + 2 * group_head(w)
                         v_row = k_row + 1
@@ -1647,7 +1649,7 @@ def _kernel(
             if fp4_rows == "head":
                 k_row = 2 * group_head(w)
                 v_row = k_row + 1
-            elif isinstance(fp4_rows, tuple) and fp4_rows[0] == "head":
+            elif isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
                 k_row = fp4_rows[1] + 2 * group_head(w)
                 v_row = k_row + 1
             else:

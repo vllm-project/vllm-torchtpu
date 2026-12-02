@@ -145,7 +145,7 @@ def _kernel(*refs, fp4: bool, **kwargs):
     buffers) absent for 8/16-bit caches."""
     if fp4:
         return _body(*refs, **kwargs)
-    prefetch, inputs, out, scratch = refs[:3], refs[3:10], refs[10], refs[11:]
+    prefetch, inputs, out, scratch = refs[:4], refs[4:11], refs[11], refs[12:]
     return _body(
         *prefetch,
         *inputs,
@@ -165,6 +165,7 @@ def _body(
     rank_ref,  # [1] this rank
     head_ref,  # [2] zeros: cache-row KV head 0, query-head block 0
     tile_offset_ref,  # [1] zero (read by no index map here)
+    scale_row_ref,  # [1] 4-bit: this layer's first K/V scale row (`SharedScales`)
     # in
     q_ref,  # [Hl, T, D] this rank's query heads (rotated for a 4-bit cache)
     cand_ref,  # [T, 2 * topk] f32 this rank's packed candidates
@@ -205,7 +206,6 @@ def _body(
     sm_scale: float,
     topk: int,
     interpret: bool,
-    scale_row0: int = 0,
 ):
     num_heads, num_tokens, head_dim = q_ref.shape
     tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk)
@@ -286,7 +286,10 @@ def _body(
     fp4 = scale_hbm_ref is not None
     fp4_in = (scale_hbm_ref,) if fp4 else ()
     fp4_scratch = (scale_buf_ref, scale_sem_ref) if fp4 else ()
-    fp4_rows = {"fp4_rows": (scale_row0, scale_row0 + 1)} if fp4 else {}
+    fp4_rows = {}
+    if fp4:  # a run-time row: the layers sharing a scale page run one kernel
+        scale_row = scale_row_ref[0]
+        fp4_rows = {"fp4_rows": (scale_row, scale_row + 1)}
     msa_attention_lse._kernel(
         work.at[pl.ds(offsets[0], union_len)],
         work.at[pl.ds(offsets[1], max_groups)],
@@ -450,7 +453,7 @@ def fused_attend_and_merge(
     )
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3,
+        num_scalar_prefetch=4,
         grid=(1,),
         in_specs=[vmem] * 5 + [hbm] + ([hbm, hbm, vmem] if fp4 else [hbm]),
         out_specs=vmem,
@@ -493,7 +496,6 @@ def fused_attend_and_merge(
             sm_scale=sm_scale,
             topk=topk,
             interpret=interpret,
-            **({"scale_row0": scale_row0} if scale_row0 else {}),
         ),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype),
@@ -508,6 +510,7 @@ def fused_attend_and_merge(
         rank,
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
+        jnp.full((1,), scale_row0, jnp.int32),
         q,
         candidates.astype(jnp.float32),
         local_page[:, None],
