@@ -28,7 +28,8 @@ the loaded FP8 tensors and scales (aliased, no copy), attention / HC / shared ex
 router the loaded BF16 tensors; the HC mix weights follow VLLM_TPU_MK_DRAFT_HC_FP8, not
 the target's VLLM_TPU_MK_HC_FP8.
 The lm_head follows VLLM_TPU_DRAFT_LM_HEAD_FP8 as the stock greedy draft token and the
-MTP greedy tail do: FP8 blocks with per-column scales (BF16 activations) when set.
+MTP greedy tail do: FP8 blocks with per-column scales (BF16 activations) when set, and
+scores the VLLM_TPU_DRAFT_VOCAB draft vocabulary when that is set.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
 from vllm_torchtpu.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
 from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
+from .qwen38_draft_vocab import draft_vocab_ids
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_call import (
     LONG_CONTEXT,
@@ -116,7 +118,8 @@ def draft_spec(
             skip_idle=SKIP_IDLE and bool(opts.get("loop_requests")),
             **opts,
         ),
-        tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
+        tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8,
+                  ids=bool(envs.VLLM_TPU_DRAFT_VOCAB)),
         hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
         tail_hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
     )
@@ -326,6 +329,9 @@ class MkDraft(nn.Module):
         vocab = int(getattr(lm, "org_vocab_size", V * R) or V * R)
         if V * R != vocab:
             raise ValueError(f"draft lm_head shards {V} x {R} != vocab {vocab}")
+        vocab_ids = draft_vocab_ids(vocab, envs.VLLM_TPU_DRAFT_VOCAB, R)
+        if vocab_ids is not None:
+            V = len(vocab_ids) // R  # the kernel's head columns per rank
         self.attn_prefix = attn.prefix
         self.raw_ring_name = attn.prefix + ".raw_ring"
         self.main_name, self.comp_name = attn.main_cache_name, attn.compressed_cache_name
@@ -337,8 +343,10 @@ class MkDraft(nn.Module):
         })
         spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V)
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
+        tail = (mtp_model.hyper_connection_mixer, lm, V)
         ops = pack_wholestep_operands(
-            draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V),
+            draft, g, spec, ex, [0],
+            tail=tail if vocab_ids is None else (*tail, vocab_ids),
             flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
         )
         self.n_w = len(ops)

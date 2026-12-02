@@ -29,6 +29,10 @@ are unused here), so the block is an HC sublayer whose inner block returns no pa
 
 `fp8=True`: the `lm_head` blocks stream as FP8 E4M3 with per-column (vocab entry) f32
 scales (`tail_lm_s`), applied to the f32 block logits: half the bytes of the BF16 head.
+
+`ids=True`: the head's columns are a subset of the vocabulary (a draft vocabulary,
+VLLM_TPU_DRAFT_VOCAB) and `tail_lm_id` holds each column's token id (f32, exact below
+2^24); lane 1 then carries the winning column's id.
 """
 
 from __future__ import annotations
@@ -59,6 +63,7 @@ from ..spec import (
 TOP = "tail_top"
 LM_HEAD = "lm_head"
 LM_SCALE = "tail_lm_s"
+LM_ID = "tail_lm_id"
 # Widest lm_head column block (one 128-row BF16 tile of a block must fit the bank).
 VOCAB_CHUNK = 8192
 
@@ -88,9 +93,12 @@ class GreedyHead(Block):
     reduction = "none"
     input_norm = None
 
-    def __init__(self, *, vocab_shard: int, fp8: bool = False) -> None:
+    def __init__(
+        self, *, vocab_shard: int, fp8: bool = False, ids: bool = False
+    ) -> None:
         self.vocab_shard = vocab_shard
         self.fp8 = fp8
+        self.ids = ids
 
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
         dt = FP8 if self.fp8 else BF16
@@ -100,10 +108,12 @@ class GreedyHead(Block):
         ]
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        if not self.fp8:
-            return []
         chunks = vocab_chunks(self.vocab_shard, vocab_chunk_width(ex))
-        return [SmallField(LM_SCALE, sum(w for _, _, w in chunks))]
+        width = sum(w for _, _, w in chunks)
+        names = [LM_SCALE] if self.fp8 else []
+        if self.ids:
+            names.append(LM_ID)
+        return [SmallField(name, width) for name in names]
 
     def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
         # The dense accumulator holds one lm_head column block's logits.
@@ -123,7 +133,7 @@ class GreedyHead(Block):
 
     def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
         ex, scr = ctx.ex, ctx.scr
-        m = idx = None
+        m = idx = gid = None
         for name, c0, width in vocab_chunks(self.vocab_shard, vocab_chunk_width(ex)):
             with ctx.stream.segment(lazy=False):
                 logits = ctx.stream.dmatmul(name, scr["xb"], width)  # [MB, width] f32
@@ -139,13 +149,20 @@ class GreedyHead(Block):
             i_c = jnp.min(
                 jnp.where(logits == m_c, col, self.vocab_shard), axis=-1, keepdims=True
             )
+            if self.ids:  # the winning column's token id (one lane matches)
+                ids = ctx.sm(slot, LM_ID)[:, c0 : c0 + width]
+                g_c = jnp.sum(jnp.where(col == i_c, ids, 0.0), axis=-1, keepdims=True)
+            else:
+                g_c = None
             if m is None:
-                m, idx = m_c, i_c
+                m, idx, gid = m_c, i_c, g_c
             else:  # the first maximum: a later block wins only when strictly larger
                 better = m_c > m
                 m, idx = jnp.where(better, m_c, m), jnp.where(better, i_c, idx)
-        rank = ctx.me
-        gidx = (idx + rank * self.vocab_shard).astype(F32)  # < 2^24: exact in f32
+                if self.ids:
+                    gid = jnp.where(better, g_c, gid)
+        # Token ids < 2^24: exact in f32.
+        gidx = gid if self.ids else (idx + ctx.me * self.vocab_shard).astype(F32)
         lane = jax.lax.broadcasted_iota(I32, (ex.MB, 128), 1)
         scr["tl_top"][...] = jnp.where(lane == 0, m, jnp.where(lane == 1, gidx, 0.0))
         cp = pltpu.make_async_copy(
@@ -157,12 +174,12 @@ class GreedyHead(Block):
 
 
 def tail_spec(
-    g: Qwen38Geometry, R: int, *, vocab_shard: int, fp8: bool = False
+    g: Qwen38Geometry, R: int, *, vocab_shard: int, fp8: bool = False, ids: bool = False
 ) -> ModelSpec:
     """One-layer kernel: the final HC mixer (no combine) feeding `GreedyHead`."""
     gi = g.inner(R, 1)
     head = HCSublayer(
-        GreedyHead(vocab_shard=vocab_shard, fp8=fp8),
+        GreedyHead(vocab_shard=vocab_shard, fp8=fp8, ids=ids),
         inner_geometry=gi,
         nhc=g.NHC,
         lowrank=g.LOWRANK,

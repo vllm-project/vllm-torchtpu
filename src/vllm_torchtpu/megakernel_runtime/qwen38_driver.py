@@ -53,6 +53,7 @@ from .driver import (
 )
 from .exported_bridge import make_typed_step_wrapper, sharded_jax_callable
 from .operand_hold import hbm_summary
+from .qwen38_draft_vocab import draft_vocab_ids
 from .qwen38_mtp_tail import MtpTailKind
 from .qwen38_segment_call import (
     GDN_META,
@@ -804,14 +805,17 @@ class MtpTail(nn.Module):
         self.n_gw = 0
         if greedy_kind is not None:
             assert greedy_kind.tail is not None
+            tail = (draft.model.hyper_connection_mixer, draft.lm_head,
+                    greedy_kind.tail["vocab_shard"])
+            if greedy_kind.vocab_ids is not None:
+                tail = (*tail, greedy_kind.vocab_ids)
             gops = pack_segment_operands(
                 draft, g, -1,
                 qwen38.segment_spec(g, R, L=1, tail=greedy_kind.tail, hc_fp8=hc_fp8),
                 ex,
                 layer_ids=[0],
                 boundary=boundary,
-                tail=(draft.model.hyper_connection_mixer, draft.lm_head,
-                      greedy_kind.tail["vocab_shard"]),
+                tail=tail,
             )
             gops = Qwen38Segments._own(gops, "MTP greedy tail")
             self.n_gw = len(gops)
@@ -2260,9 +2264,11 @@ class Qwen38SegmentDriver:
         logger.info(
             "Qwen3.8 MK draft attached: draft layer + mixer + lm_head + greedy pick per "
             "step (draft weights at checkpoint precision: FP8 routed experts with their "
-            "scales, BF16 attention / HC / shared expert / router; %s lm_head; %d "
-            "operands)",
+            "scales, BF16 attention / HC / shared expert / router; %s lm_head over %s; "
+            "%d operands)",
             "FP8" if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
+            f"a {envs.VLLM_TPU_DRAFT_VOCAB}-id draft vocabulary"
+            if envs.VLLM_TPU_DRAFT_VOCAB else "the full vocabulary",
             mk.n_w,
         )
 
@@ -2326,10 +2332,17 @@ class Qwen38SegmentDriver:
                     )
                 if lp.soft_cap is not None or lp.scale != 1.0:
                     raise ValueError("the greedy tail picks unscaled, uncapped logits")
+                vocab_ids = draft_vocab_ids(
+                    V * self.mesh.size, envs.VLLM_TPU_DRAFT_VOCAB, self.mesh.size
+                )
+                if vocab_ids is not None:
+                    V = len(vocab_ids) // self.mesh.size
                 greedy_kind = MtpTailKind(
                     self.mesh, self.g, self.segments.layout, self.segments.write_ckpts,
                     chunk,
-                    tail=dict(vocab_shard=V, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
+                    tail=dict(vocab_shard=V, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8,
+                              ids=vocab_ids is not None),
+                    vocab_ids=vocab_ids,
                 )
             tail = MtpTail(draft, self.g, self.mesh, kind, self.buckets, greedy_kind)
         except Exception as exc:

@@ -102,7 +102,8 @@ class MtpTailKind:
 
     Like the main model's `(1, False)` segment kind, but its own op, so a rows
     count past the buckets never builds a kernel at that count. `tail`
-    (`GreedyHead` options): the op also returns the greedy tokens.
+    (`GreedyHead` options): the op also returns the greedy tokens; `vocab_ids`: the
+    draft vocabulary its head scores (VLLM_TPU_DRAFT_VOCAB).
     """
 
     def __init__(
@@ -113,6 +114,7 @@ class MtpTailKind:
         write: bool,
         chunk: int,
         tail: dict[str, Any] | None = None,
+        vocab_ids: Any = None,
     ) -> None:
         self.mesh, self.g, self.layout, self.write, self.chunk = (
             mesh,
@@ -122,6 +124,7 @@ class MtpTailKind:
             chunk,
         )
         self.tail = tail
+        self.vocab_ids = vocab_ids  # the draft vocabulary of `tail`'s head (ids=True)
         self._calls: dict[int, Any] = {}
         self.tag = "mtp_tail" + ("_greedy" if tail is not None else "")
         self.tag += "" if write else "_shadow"

@@ -470,6 +470,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SHARD_ARGMAX: bool = False
     VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX: bool = False
     VLLM_TPU_DRAFT_LM_HEAD_FP8: bool = False
+    VLLM_TPU_DRAFT_VOCAB: int = 0
     VLLM_TPU_MTP_REPLICATED_EMBED: bool = False
     VLLM_TPU_MTP_EMBED_FC_TABLE: bool = False
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
@@ -2990,6 +2991,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step (VLLM_TPU_MK_DRAFT) follow this flag for their in-kernel heads: FP8 weights
     # with per-column scales, BF16 activations.
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": env_bool("VLLM_TPU_DRAFT_LM_HEAD_FP8", default=False),
+    # N > 0: the in-kernel draft heads (VLLM_TPU_MK_DRAFT step and the MTP greedy tail)
+    # score only N token ids, N / TP per rank (`qwen38_draft_vocab.draft_vocab_ids`),
+    # and stream that many lm_head columns instead of the whole vocabulary. The target
+    # still verifies over the full vocabulary: a token outside the N is never drafted
+    # (acceptance only). 0: the full vocabulary.
+    "VLLM_TPU_DRAFT_VOCAB": env_int("VLLM_TPU_DRAFT_VOCAB", 0),
     # Qwen4Exp MTP draft: look the draft's input tokens up in a full-vocabulary copy
     # of the shared embedding held on every TP rank (one all-gather after load,
     # vocab x hidden BF16 of HBM per rank) instead of the vocab-parallel lookup and

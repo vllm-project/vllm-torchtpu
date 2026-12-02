@@ -134,13 +134,41 @@ def _dense_fp8(
         row(scale, j, s[i])
 
 
+def pack_tail(tail: tuple, p: Any, g: Qwen38Geometry, ex: ExecSpec, row: Any) -> dict:
+    """A packer's greedy-tail weights for `tail` = `(final HC mixer, lm_head, vocab
+    shard[, draft vocab ids])`, its smalls rows written with `row` (`tail_hcn`, and
+    per `GreedyHead` `tail_lm_s` / `tail_lm_id`) into the last layer's slot."""
+    from vllm_torchtpu.megakernel.wholestep.tail import LM_ID, LM_SCALE
+
+    hc, lm, V, *ids = tail
+    vocab_ids = ids[0] if ids else None
+    assert (vocab_ids is not None) == (LM_ID in p.smalls_layout), "draft vocab vs spec"
+    w, hcn, lm_s = pack_tail_operands(
+        hc, lm, V, g, ex, fp8=LM_SCALE in p.smalls_layout, vocab_ids=vocab_ids
+    )
+    row("tail_hcn", hcn)
+    if lm_s is not None:
+        row(LM_SCALE, lm_s)
+    if vocab_ids is not None:
+        row(LM_ID, draft_vocab_row(vocab_ids, ex.R).to(lm.weight.device))
+    return w
+
+
 def pack_tail_operands(
-    hc: Any, lm: Any, V: int, g: Qwen38Geometry, ex: ExecSpec, fp8: bool = False
+    hc: Any,
+    lm: Any,
+    V: int,
+    g: Qwen38Geometry,
+    ex: ExecSpec,
+    fp8: bool = False,
+    vocab_ids: np.ndarray | None = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor | None]:
     """The greedy tail's weights (`wholestep_spec(tail=...)`): the final HC mixer
     (`GatedResidual(use_combine=False)`: no injection, zero columns) and `lm_head` in
     bank-sized column blocks (`tail.vocab_chunks`, the last padded), both BF16 as
-    loaded; `fp8`: `lm_head` as FP8 with per-column scales. Returns `(weights,
+    loaded; `fp8`: `lm_head` as FP8 with per-column scales. `vocab_ids`: the draft
+    vocabulary (`qwen38_draft_vocab.draft_vocab_ids`); this rank's `V` columns are
+    then its slice of those ids (`_draft_vocab_columns`). Returns `(weights,
     tail_hcn row, tail_lm_s row or None)`."""
     from vllm_torchtpu.megakernel.wholestep.tail import vocab_chunk_width, vocab_chunks
 
@@ -148,7 +176,11 @@ def pack_tail_operands(
     w = {"tail_hdn": hdn[None]}
     for b in range(g.NHC):
         w[f"tail_hup{b}"] = ups[b][None]
-    lm_kn = kn(lm, g.H, V)
+    if vocab_ids is None:
+        lm_kn = kn(lm, g.H, V)
+    else:
+        lm_kn = _draft_vocab_columns(lm, g.H, vocab_ids, ex.R)
+        assert lm_kn.shape[1] == V, (lm_kn.shape, V)
     scales = []
     for name, c0, width in vocab_chunks(V, vocab_chunk_width(ex)):
         blk = lm_kn[:, c0 : c0 + width]
@@ -158,6 +190,37 @@ def pack_tail_operands(
             scales.append(s)
         w[name] = blk[None]
     return w, hc.hc_norm.weight.data, torch.cat(scales) if fp8 else None
+
+
+def draft_vocab_row(vocab_ids: np.ndarray, R: int) -> torch.Tensor:
+    """This rank's `tail_lm_id` row: the token ids of its draft-vocabulary columns."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    mine = vocab_ids.reshape(R, -1)[get_tp_group().rank_in_group]
+    return torch.from_numpy(mine.astype(np.float32))
+
+
+def _draft_vocab_columns(lm: Any, H: int, vocab_ids: np.ndarray, R: int,
+                         piece: int = 4096) -> torch.Tensor:
+    """`[H, n]` BF16 lm_head columns of this rank's draft-vocabulary slice (`n =
+    len(vocab_ids) // R`), gathered from the vocab-parallel shards `piece` rows at a
+    time, not the whole head at once. Every rank runs the same device ops at the same
+    shapes (only index values differ): the ranks' eager programs must not diverge."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    shard = int(lm.weight.shape[0])  # vocab rows per rank (contiguous, rank order)
+    rows = kn(lm, H, shard).t()  # [shard, H]
+    mine = vocab_ids.reshape(R, -1)[get_tp_group().rank_in_group].astype(np.int64)
+    owner, local = mine // shard, mine % shard
+    out = rows.new_zeros((len(mine), H))
+    for p0 in range(0, shard, piece):
+        p1 = min(shard, p0 + piece)
+        got = _gather_ranks(rows[p0:p1])  # rank r's rows p0..p1 at r * (p1 - p0)
+        inside = (local >= p0) & (local < p1)
+        src = np.where(inside, owner * (p1 - p0) + local - p0, 0)
+        pick = got[torch.from_numpy(src).to(out.device)]
+        out = torch.where(torch.from_numpy(inside).to(out.device)[:, None], pick, out)
+    return out.t()
 
 
 def _gather_ranks(t: torch.Tensor) -> torch.Tensor:
@@ -207,13 +270,14 @@ def pack_wholestep_operands(
     spec: ModelSpec,
     ex: ExecSpec,
     layer_ids: list[int],
-    tail: tuple[Any, Any, int] | None = None,
+    tail: tuple | None = None,
     flat_smalls: bool = False,
 ) -> list[torch.Tensor]:
     """This rank's whole-step operands, flattened in `plan.w_names` order.
 
-    `tail` = `(final HC mixer, lm_head, vocab shard)` for a spec with the greedy tail
-    (`wholestep_spec(tail=...)`, the MTP draft step): its mixer and `lm_head` weights.
+    `tail` = `(final HC mixer, lm_head, vocab shard[, draft vocab ids])` for a spec
+    with the greedy tail (`wholestep_spec(tail=...)`, the MTP draft step): its mixer
+    and `lm_head` weights.
     `flat_smalls`: "smalls" as `[L * S / 128, 128]` with no write history, as
     `pack_segment_operands(boundary=True)`: torch_tpu re-lays an `[L, 1, S]` buffer
     with in-place writes out per call (the MK draft's `L = 1`); the call reshapes
@@ -321,14 +385,7 @@ def pack_wholestep_operands(
         row("sh2_s", j, torch.ones(g.H, device=dev))
 
     if tail is not None:  # final HC mixer (last layer's slot) + lm_head [H, V shard]
-        from vllm_torchtpu.megakernel.wholestep.tail import LM_SCALE
-
-        fp8_head = LM_SCALE in p.smalls_layout  # GreedyHead(fp8=True)
-        tw, hcn, lm_s = pack_tail_operands(*tail, g, ex, fp8=fp8_head)
-        w.update(tw)
-        row("tail_hcn", L - 1, hcn)
-        if lm_s is not None:
-            row(LM_SCALE, L - 1, lm_s)
+        w.update(pack_tail(tail, p, g, ex, lambda name, val: row(name, L - 1, val)))
 
     # VLLM_TPU_MK_DENSE_FP8 (spec dense_fp8): every dense weight the spec declares FP8.
     dense = [(n, f"{n}_s", att) for n in ("qkvg", "idx_w", "o_proj")]

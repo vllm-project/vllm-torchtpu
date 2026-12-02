@@ -1080,6 +1080,77 @@ def test_tail_greedy_tokens_match_reference(V, fp8):
     assert (ref[np.arange(ex.B), got] >= top2[:, 1] - ulp).all()
 
 
+@pytest.mark.parametrize("fp8", [False, True])
+def test_tail_draft_vocab_picks_the_subset_argmax(fp8):
+    """`GreedyHead(ids=True)` (VLLM_TPU_DRAFT_VOCAB): each rank's head holds the
+    columns of its slice of a draft vocabulary and `tail_lm_id` their token ids; the
+    token is the argmax of the full logits restricted to those ids, as a target id.
+    Two column blocks per rank (the second partial), ids spread over every vocab
+    shard so a rank's columns come from other ranks' shards."""
+    from vllm_torchtpu.megakernel.models.qwen38_inputs import (
+        _hc_params,
+        hc_weight_arrays,
+    )
+    from vllm_torchtpu.megakernel.models.qwen38_pack import pack_weights
+    from vllm_torchtpu.megakernel.wholestep.tail import (
+        LM_ID,
+        LM_SCALE,
+        TOP,
+        greedy_tokens,
+        tail_reference,
+        tail_spec,
+        vocab_chunk_width,
+        vocab_chunks,
+    )
+
+    R, T, V, n = 2, 4, 4608, 4224  # n: draft columns per rank
+    ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
+    k = jax.random.split(jax.random.PRNGKey(7), 4)
+    hc = _hc_params(k[0], G, 1)
+    lm = (jax.random.normal(k[1], (R, G.H, V), F32) * 0.5).astype(BF16)
+    x = jax.random.normal(k[2], (ex.B, G.NHC * G.H), F32).astype(BF16)
+    if fp8:
+        amax = jnp.abs(lm.astype(F32)).max(axis=-2, keepdims=True)
+        scale = jnp.where(amax > 0, amax / 448.0, 1.0)
+        lm = (lm.astype(F32) / scale).astype(FP8)
+        ref_lm = lm.astype(F32) * scale
+    else:
+        ref_lm = lm
+    _, logits = tail_reference(
+        x, {n_: v[0] for n_, v in hc.items()}, ref_lm, nhc=G.NHC, eps=G.eps
+    )
+    ids = np.sort(np.asarray(jax.random.choice(k[3], R * V, (R * n,), replace=False)))
+    full = jnp.concatenate([lm[r] for r in range(R)], axis=-1)  # [H, R * V]
+    cols = full[:, ids].reshape(G.H, R, n).transpose(1, 0, 2)  # rank r: its n ids
+    spec = tail_spec(G, R, vocab_shard=n, fp8=fp8, ids=True)
+    w = {**hc_weight_arrays("tail", hc, G, R, mix=True)}
+    chunks = vocab_chunks(n, vocab_chunk_width(ex))
+    assert len(chunks) >= 2 and chunks[-1][2] < chunks[0][2]
+    for name, c0, width in chunks:
+        w[name] = cols[:, :, c0 : c0 + width][:, None]
+    sm = {"tail_hcn": jnp.broadcast_to(hc["norm"][None], (R, 1, hc["norm"].shape[-1]))}
+    if fp8:
+        all_scales = jnp.concatenate([scale[r, 0] for r in range(R)])
+        sm[LM_SCALE] = all_scales[ids].reshape(R, 1, n)
+    sm[LM_ID] = jnp.asarray(ids, F32).reshape(R, 1, n)
+    w_mk = pack_weights(spec, ex, w, sm)
+    mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+    pos = jnp.zeros((ex.M,), jnp.int32)
+    pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(mesh, ex, pos, x, w_mk, {})
+    step, _ = kernel.make_step(mesh, spec, ex)
+    _, outs = step(pos_mk, hid_mk, w_mk, st_mk)
+    got = np.asarray(greedy_tokens(outs[TOP], R, ex.M))[: ex.B]
+    sub = np.asarray(logits)[:, ids]
+    want = ids[np.argmax(sub, axis=-1)]
+    top2 = np.sort(sub, axis=-1)[:, -2:]
+    ulp = 2.0 ** (np.floor(np.log2(np.abs(top2[:, 1]))) - 7)
+    clear = (top2[:, 1] - top2[:, 0]) > ulp
+    assert clear.sum() >= ex.B // 2
+    assert np.isin(got, ids).all()
+    np.testing.assert_array_equal(got[clear], want[clear])
+    assert (np.asarray(logits)[np.arange(ex.B), got] >= top2[:, 1] - ulp).all()
+
+
 def test_last_layer_with_tail_in_one_call():
     """Model layer 47 (QSA + MoE) and the decode tail (final HC mixer, lm_head, per-rank
     top
