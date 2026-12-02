@@ -165,12 +165,9 @@ def all_to_all_rows(x: torch.Tensor) -> torch.Tensor:
 def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their power-of-two f32 scales.
     TPU_MINIMAX_M3_SP_QUANT_PALLAS runs it as one Pallas pass (same bits)."""
-    if (
-        envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS
-        and x.ndim == 2
-        and sp_quant_rows.block_rows(x.shape[0]) is not None
-    ):
-        return sp_quant_rows.quantize_rows_pow2(x)
+    mode = envs.TPU_MINIMAX_M3_SP_QUANT_PALLAS
+    if mode != "off" and x.ndim == 2 and sp_quant_rows.block_rows(x.shape[0]) is not None:
+        return sp_quant_rows.quantize_rows_pow2(x, mode=mode)
     return _quantize_rows_pow2_xla(x)
 
 

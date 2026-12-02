@@ -1270,8 +1270,22 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     selected-page union (the pages are the tile's tokens' selections,
     whatever the heads). Queries and outputs move by an all-to-all inside
     the replica group; each (row, head) is attended over the same pages in
-    the same order, so the outputs match the head split bit for bit."""
+    the same order, so the outputs match the head split bit for bit.
+
+    TPU_MINIMAX_M3_K29_GLUE "rs8": the replicas take runs of 8 rows (two
+    4-row tiles) in turn, so splitting the rows into runs is a bitcast of
+    the (8, 128)-tiled outputs (4-row runs relaid out every output before
+    its all-to-all: bf16[2, 8, 1024, 4, 128], 25 us a layer at 8K tokens).
+    The same tiles, each over its own pages; which replica runs a tile
+    changes."""
     num_tokens, num_q_heads, head_dim = q.shape
+    if (
+        block_q < 8
+        and 8 % block_q == 0
+        and num_tokens % (replicas * 8) == 0
+        and msa_fp4.k29_glue("rs8")
+    ):
+        block_q = 8
     tiles = num_tokens // (replicas * block_q)
     groups = [list(range(h * replicas, (h + 1) * replicas))
               for h in range(dcp // replicas)]

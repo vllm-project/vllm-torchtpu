@@ -11,19 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""One pass per-row e4m3 quantization with power-of-two scales
+"""Per-row e4m3 quantization with power-of-two scales
 (TPU_MINIMAX_M3_SP_QUANT_PALLAS), the Pallas form of
 sp_o_proj._quantize_rows_pow2.
 
 XLA splits the chain into an abs-max reduce, an f32 relayout and a divide +
 convert (~94 us per bf16 [8192, 1024] on tpu7x, against ~10 us for one read
-of x and one e4m3 write). Here one block of rows is read once.
+of x and one e4m3 write).
 
-Same bits as the XLA chain: the scale ``2 ** ceil(log2(max(amax, 1e-30) /
-448))`` is built from amax's exponent and mantissa bits (448 = 1.75 * 2**8,
-so the ceil steps up exactly when amax's mantissa exceeds 1.75; amax is a
-bf16 value or 1e-30, never within an f32 ulp of a step), and ``x / scale``
-is ``x * 2 ** -k``, exact for a power of two.
+Modes: "2k" reads x twice (amax pass; XLA's own scale expression on the
+[T, 1] amax; divide-and-convert pass) and keeps the XLA chain's bits. "jnp"
+evaluates the expression in the kernel (Mosaic's log2 / exp2 / divide). In
+"exact" the scale ``2 ** ceil(log2(max(amax, 1e-30) / 448))`` comes from
+amax's exponent and mantissa bits (448 = 1.75 * 2**8: the ceil steps up when
+amax's mantissa exceeds 1.75) and ``x / scale`` is ``x * 2 ** -k``: exact,
+but XLA on TPU evaluates ``log2(amax / 448)`` a hair above k at amax = 448 *
+2**k (about one row in 128) and doubles that row's scale.
 """
 
 import functools
@@ -35,6 +38,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 FP8 = jnp.float8_e4m3fn
+FP8_MAX = 448.0
 MAX_BLOCK_ROWS = 512
 # Mantissa bits of 1.75 (448 = 1.75 * 2**8).
 _M175 = 0x600000
@@ -77,6 +81,30 @@ def _kernel_heads(x_ref, q_ref, s_ref):
     s_ref[...] = _pow2(k)
 
 
+def _xla_scale(amax: jax.Array) -> jax.Array:
+    """sp_o_proj._quantize_rows_pow2's scale expression."""
+    return jnp.exp2(jnp.ceil(jnp.log2(jnp.maximum(amax, 1e-30) / FP8_MAX)))
+
+
+def _kernel_jnp(x_ref, q_ref, s_ref):
+    xf = x_ref[...].astype(jnp.float32)
+    scale = _xla_scale(jnp.max(jnp.abs(xf), axis=-1, keepdims=True))
+    q_ref[...] = (xf / scale).astype(FP8)
+    s_ref[...] = scale
+
+
+def _amax_kernel(x_ref, a_ref):
+    a_ref[...] = jnp.max(jnp.abs(x_ref[...].astype(jnp.float32)), axis=-1, keepdims=True)
+
+
+def _div_kernel(x_ref, s_ref, q_ref):
+    q_ref[...] = (x_ref[...].astype(jnp.float32) / s_ref[...]).astype(FP8)
+
+
+def _mul_kernel(x_ref, s_ref, q_ref):
+    q_ref[...] = (x_ref[...].astype(jnp.float32) * s_ref[...]).astype(FP8)
+
+
 def block_rows(rows: int) -> int | None:
     """Row block for ``rows``, or None if the kernel cannot tile them (the
     caller then keeps the XLA chain)."""
@@ -88,20 +116,54 @@ def block_rows(rows: int) -> int | None:
     return None
 
 
-@functools.partial(jax.jit, static_argnames=("interpret",))
-def quantize_rows_pow2(x: jax.Array, *, interpret: bool = False) -> tuple[jax.Array, jax.Array]:
+@functools.partial(jax.jit, static_argnames=("mode", "interpret"))
+def quantize_rows_pow2(
+    x: jax.Array, *, mode: str = "2k", interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
     """(e4m3 rows of bf16 x [T, K], their power-of-two f32 scales [T, 1]).
-    A token-major ``x [T, H, D]`` is read in that layout (rows [T, H * D])."""
+    A token-major ``x [T, H, D]`` is read in that layout (rows [T, H * D];
+    "exact" only). `mode` (TPU_MINIMAX_M3_SP_QUANT_PALLAS): "2k" / "2ki" an
+    amax pass, XLA's scale expression on [T, 1], then a pass dividing by
+    the scale ("2ki": multiplying by XLA's reciprocal); "jnp" one pass with
+    the expression in the kernel; "exact" one pass, scale from amax's bits."""
     rows, k = x.shape[0], math.prod(x.shape[1:])
     tm = block_rows(rows)
     assert tm is not None, rows
     row = pl.BlockSpec((tm, k), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
+    params = pltpu.CompilerParams(
+        dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
+    )
+    if mode in ("2k", "2ki", "jnp"):
+        assert x.ndim == 2, x.shape
+    if mode in ("2k", "2ki"):
+        amax = pl.pallas_call(
+            _amax_kernel,
+            grid=(rows // tm,),
+            in_specs=[row],
+            out_specs=col,
+            out_shape=jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+            compiler_params=params,
+            interpret=interpret,
+            name="minimax_m3_sp_rows_amax",
+        )(x)
+        scale = _xla_scale(amax)
+        q = pl.pallas_call(
+            _div_kernel if mode == "2k" else _mul_kernel,
+            grid=(rows // tm,),
+            in_specs=[row, col],
+            out_specs=row,
+            out_shape=jax.ShapeDtypeStruct((rows, k), FP8),
+            compiler_params=params,
+            interpret=interpret,
+            name="minimax_m3_sp_rows_quant",
+        )(x, scale if mode == "2k" else 1.0 / scale)
+        return q, scale
     if x.ndim == 3:
         kernel = _kernel_heads
         in_spec = pl.BlockSpec((tm, *x.shape[1:]), lambda i: (i, 0, 0))
     else:
-        kernel = _kernel
+        kernel = _kernel_jnp if mode == "jnp" else _kernel
         in_spec = row
     return pl.pallas_call(
         kernel,
@@ -112,8 +174,7 @@ def quantize_rows_pow2(x: jax.Array, *, interpret: bool = False) -> tuple[jax.Ar
             jax.ShapeDtypeStruct((rows, k), FP8),
             jax.ShapeDtypeStruct((rows, 1), jnp.float32),
         ],
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=32 << 20
-        ),
+        compiler_params=params,
         interpret=interpret,
+        name="minimax_m3_sp_rows_quant1",
     )(x)
