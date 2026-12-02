@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
-from vllm_torchtpu.kernels.flash_attention_v2 import flash_attention
+from vllm_torchtpu.kernels.flash_attention_v2 import TuningConfig, flash_attention
 
 
 def _reference(
@@ -32,6 +32,10 @@ def _reference(
     causal,
     window_size=(-1, -1),
     logits_soft_cap=0.0,
+    mask_value=-jnp.inf,
+    q_scale=None,
+    k_scale=None,
+    v_scale=None,
     attention_sink=None,
 ):
     outputs = []
@@ -42,7 +46,12 @@ def _reference(
         repeats = q.shape[1] // k.shape[1]
         ks, vs = (jnp.repeat(x, repeats, axis=1) for x in (ks, vs))
         scores = jnp.einsum("qhd,khd->hqk", qs, ks, precision=jax.lax.Precision.HIGHEST)
-        scores *= q.shape[-1] ** -0.5
+        scale = q.shape[-1] ** -0.5
+        if q_scale is not None:
+            scale = scale * q_scale
+        if k_scale is not None:
+            scale = scale * k_scale
+        scores = scores * scale
         if logits_soft_cap:
             scores = logits_soft_cap * jnp.tanh(scores / logits_soft_cap)
         qi, ki = jnp.arange(length)[:, None], jnp.arange(length)[None, :]
@@ -53,7 +62,7 @@ def _reference(
             valid &= ki >= qi - window_size[0]
         if window_size[1] >= 0:
             valid &= ki <= qi + window_size[1]
-        scores = jnp.where(valid, scores, -jnp.inf)
+        scores = jnp.where(valid, scores, mask_value)
         if attention_sink is not None:
             sink = jnp.full((*scores.shape[:-1], 1), attention_sink, jnp.float32)
             probabilities = jax.nn.softmax(
@@ -61,11 +70,12 @@ def _reference(
             )[..., :-1]
         else:
             probabilities = jax.nn.softmax(scores, axis=-1)
-        outputs.append(
-            jnp.einsum(
-                "hqk,khd->qhd", probabilities, vs, precision=jax.lax.Precision.HIGHEST
-            )
+        out = jnp.einsum(
+            "hqk,khd->qhd", probabilities, vs, precision=jax.lax.Precision.HIGHEST
         )
+        if v_scale is not None:
+            out = out * v_scale
+        outputs.append(out)
         start = stop
     return jnp.concatenate(outputs)
 
@@ -76,6 +86,7 @@ def _require_tpu_v7x() -> None:
         pytest.skip("Flash Attention v2 requires TPU v7x")
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "dim,heads,kv_heads,lengths,mode,options",
     [
@@ -87,10 +98,39 @@ def _require_tpu_v7x() -> None:
         (80, 16, 16, (256, 1024), "normal", {"causal": False}),
         # Kimi-K3 ViT (12 heads, head_dim=128, non-causal)
         (128, 12, 12, (512, 1536), "normal", {"causal": False}),
+        # Native IO folds==2 (128 < head_dim < 256) + q/k/v scales + finite mask_value
+        (
+            192,
+            16,
+            16,
+            (129, 383),
+            "normal",
+            {
+                "causal": True,
+                "q_scale": 0.9,
+                "k_scale": 1.1,
+                "v_scale": 0.85,
+                "mask_value": -1e4,
+            },
+        ),
         # Causal + fixed-anchor recovery paths (D256)
         (256, 32, 32, (2048,), "normal", {"causal": True}),
         (256, 32, 32, (2048,), "forced", {"causal": True}),
         (256, 32, 32, (2048,), "mixed", {"causal": True}),
+        # q_residency=1024 + ring-buffered KV wrap-around (8 tiles > 5 ring slots)
+        (
+            256,
+            16,
+            16,
+            (2048,),
+            "normal",
+            {
+                "causal": True,
+                "tuning": TuningConfig(
+                    q_residency=1024, kv_ring_buffers=5, kv_cache_tiles=0
+                ),
+            },
+        ),
         # GQA + window + soft_cap + sink
         (
             128,
@@ -124,7 +164,8 @@ def test_full_output(dim, heads, kv_heads, lengths, mode, options):
             q, k, v, cu, cu, force_recovery=force, **options
         )
     )(q, k, v, cu)
-    expected = _reference(q, k, v, lengths, **options)
+    ref_options = {key: val for key, val in options.items() if key != "tuning"}
+    expected = _reference(q, k, v, lengths, **ref_options)
     np.testing.assert_allclose(
         np.asarray(actual, np.float32),
         np.asarray(expected, np.float32),
@@ -133,6 +174,7 @@ def test_full_output(dim, heads, kv_heads, lengths, mode, options):
     )
 
 
+@pytest.mark.tpu_test
 def test_multi_image_order_invariance_and_padding_isolation():
     """Packed D64 multi-image outputs must match across order and tail pad."""
     _require_tpu_v7x()

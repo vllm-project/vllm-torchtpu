@@ -12,9 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
 import torch
 
-from vllm_torchtpu.layers.adapter.vision_attention import TpuMMEncoderAttention
+from vllm_torchtpu.layers.adapter.vision_attention import (
+    TpuMMEncoderAttention,
+    _vision_flash_v2_core,
+)
 
 
 def make_attention(num_heads=2, head_size=4, scale=1.0, num_kv_heads=None):
@@ -174,3 +181,65 @@ def test_vision_attention_env_v1_overrides_v7x_v2(monkeypatch):
 
     assert out.shape == q.shape
     assert used == ["v1"]
+
+
+def test_vision_attention_env_v2_raises_on_incompatible_input(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_VISION_ATTN_BACKEND", "v2")
+    monkeypatch.setattr(TpuMMEncoderAttention, "_vision_op_v2", lambda *a, **kw: a[0])
+
+    attn = make_attention(num_heads=16, head_size=64, scale=64**-0.5)
+    q_f32 = torch.ones((1, 5, 16, 64), dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="VLLM_TPU_VISION_ATTN_BACKEND=v2"):
+        attn.forward_oot(q_f32, q_f32, q_f32)
+
+
+@pytest.mark.tpu_test
+def test_vision_flash_v2_core_normalizes_zero_padded_cu_seqlens():
+    devices = jax.local_devices()
+    if not any(d.platform == "tpu" and d.device_kind == "TPU7x" for d in devices):
+        pytest.skip("Flash Attention v2 requires TPU v7x")
+
+    lengths = (63, 129)
+    valid_tokens = sum(lengths)
+    total_tokens = 256
+    heads, dim = 16, 64
+    keys = jax.random.split(jax.random.key(11), 3)
+    q = jax.random.normal(keys[0], (total_tokens, heads, dim), jnp.bfloat16)
+    k = jax.random.normal(keys[1], (total_tokens, heads, dim), jnp.bfloat16)
+    v = jax.random.normal(keys[2], (total_tokens, heads, dim), jnp.bfloat16)
+    # Fill trailing bucket padding with large non-zero sentinels.
+    q = q.at[valid_tokens:].set(jnp.bfloat16(5.0))
+    k = k.at[valid_tokens:].set(jnp.bfloat16(-5.0))
+    v = v.at[valid_tokens:].set(jnp.bfloat16(7.0))
+    # Zero-padded cu_seqlens matching compiled MMEncoderManager buckets.
+    cu_seqlens = jnp.asarray([0, lengths[0], valid_tokens, 0, 0], jnp.int32)
+
+    out = jax.jit(_vision_flash_v2_core)(q, k, v, cu_seqlens)
+
+    # Trailing pad rows must be zeroed out.
+    np.testing.assert_array_equal(
+        np.asarray(out[valid_tokens:], np.float32),
+        np.zeros((total_tokens - valid_tokens, heads, dim), np.float32),
+    )
+    # Real image rows must match independent per-image FP32 attention.
+    expected_parts = []
+    start = 0
+    for length in lengths:
+        stop = start + length
+        qs, ks, vs = (x[start:stop].astype(jnp.float32) for x in (q, k, v))
+        scores = jnp.einsum(
+            "qhd,khd->hqk", qs, ks, precision=jax.lax.Precision.HIGHEST
+        ) * (dim**-0.5)
+        probs = jax.nn.softmax(scores, axis=-1)
+        expected_parts.append(
+            jnp.einsum("hqk,khd->qhd", probs, vs, precision=jax.lax.Precision.HIGHEST)
+        )
+        start = stop
+    expected = jnp.concatenate(expected_parts, axis=0)
+    np.testing.assert_allclose(
+        np.asarray(out[:valid_tokens], np.float32),
+        np.asarray(expected, np.float32),
+        atol=0.01,
+        rtol=0.01,
+    )
