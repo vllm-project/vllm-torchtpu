@@ -7826,9 +7826,8 @@ class TPUModelRunner(GPUModelRunner):
         """
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        max_logits_len = distributed_spec_verify.max_verify_logits_len(
+            self.num_tokens_paddings, self.max_num_reqs, k
         )
         with self._precompile_timed("spec_logprobs"):
             for num_tokens in self.num_tokens_paddings:
@@ -7927,28 +7926,12 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
         # The (padded_logits_length, padded_num_reqs) shapes, in the order
         # the runtime buckets follow.
-        pairs = []
-        for num_tokens in self.num_tokens_paddings:
-            if num_tokens > max_logits_len:
-                break
-            for num_reqs in self.num_reqs_paddings:
-                if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
-                    continue
-                pairs.append((num_tokens, num_reqs))
-                if num_reqs >= min(num_tokens, self.max_num_reqs):
-                    break
-        pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        pairs = _rotate_precompile_sweep(
+            distributed_spec_verify.spec_verify_bucket_pairs(self),
+            "rejection_sampler",
+        )
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is

@@ -56,6 +56,27 @@ def max_verify_logits_len(
     )
 
 
+def spec_verify_bucket_pairs(runner: TPUModelRunner) -> list[tuple[int, int]]:
+    """Reachable ``(padded_logits_length, padded_num_reqs)`` verify pairs."""
+    assert runner.speculative_config is not None
+    max_logits_len = max_verify_logits_len(
+        runner.num_tokens_paddings,
+        runner.max_num_reqs,
+        runner.speculative_config.num_speculative_tokens,
+    )
+    pairs: list[tuple[int, int]] = []
+    for num_tokens in runner.num_tokens_paddings:
+        if num_tokens > max_logits_len:
+            break
+        for num_reqs in runner.num_reqs_paddings:
+            if not runner._spec_verify_bucket_reachable(num_tokens, num_reqs):
+                continue
+            pairs.append((num_tokens, num_reqs))
+            if num_reqs >= min(num_tokens, runner.max_num_reqs):
+                break
+    return pairs
+
+
 def precompile_select_verify_hidden_states(
     runner: TPUModelRunner,
     dummy_hidden: torch.Tensor,
@@ -91,19 +112,7 @@ def precompile(runner: TPUModelRunner) -> None:
         return
     assert runner.rejection_sampler is not None
     max_draft_tokens = runner.speculative_config.num_speculative_tokens
-    max_logits_len = max_verify_logits_len(
-        runner.num_tokens_paddings, runner.max_num_reqs, max_draft_tokens
-    )
-    pairs: list[tuple[int, int]] = []
-    for num_tokens in runner.num_tokens_paddings:
-        if num_tokens > max_logits_len:
-            break
-        for num_reqs in runner.num_reqs_paddings:
-            if not runner._spec_verify_bucket_reachable(num_tokens, num_reqs):
-                continue
-            pairs.append((num_tokens, num_reqs))
-            if num_reqs >= min(num_tokens, runner.max_num_reqs):
-                break
+    pairs = spec_verify_bucket_pairs(runner)
 
     hsize = runner.model_config.get_hidden_size()
     tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(

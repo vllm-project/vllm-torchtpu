@@ -2436,3 +2436,63 @@ def test_runner_spec_verify_and_plain_chunks_dispatch_distributed(monkeypatch):
     assert calls == [("spec", Mode.TOPP_ONLY, 0, 2), ("plain", Mode.PURE_TEMP, 2, 3)]
     assert spec_out.shape == (2, 3)
     assert plain_out.shape == (1, 1)
+
+
+def test_spec_verify_bucket_pairs_shared_across_precompile_callers(monkeypatch):
+    """distributed_spec_verify.precompile and _precompile_rejection_sampler
+    derive their bucket sweep from spec_verify_bucket_pairs."""
+    expected = [(32, 8), (64, 16)]
+    pair_calls = 0
+
+    def fake_pairs(runner):
+        nonlocal pair_calls
+        pair_calls += 1
+        return list(expected)
+
+    monkeypatch.setattr(distributed_spec_verify, "spec_verify_bucket_pairs", fake_pairs)
+    monkeypatch.setattr(distributed_spec_verify, "synchronize_tensors", lambda _o: None)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda _o: None)
+    monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
+
+    dist_seen: list[tuple[int, int]] = []
+    rej_seen: list[tuple[int, int]] = []
+
+    class _RecSampler:
+        synthetic_conditional_rates = None
+        synthetic_mode = False
+
+        def __call__(self, *, draft_token_ids, num_draft_tokens, **_kw):
+            rej_seen.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
+            return draft_token_ids
+
+    owner = SimpleNamespace(
+        lm_head=SimpleNamespace(tp_size=2, num_embeddings_per_partition=16)
+    )
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        _distributed_sampling_owner=owner,
+        _greedy_head_owner=None,
+        _mtp_prefill_only=False,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        rejection_sampler=_RecSampler(),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
+        vocab_size=32,
+        _hidden_states_dtype=torch.bfloat16,
+        device="cpu",
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        _topk_candidate_blocks=lambda: 0,
+        spec_bonus_and_target_logits=lambda logits, b_idx, _t_idx: (b_idx, logits),
+        spec_gather_bonus_and_target_logits=lambda logits, b_idx, _t_idx: (
+            b_idx,
+            logits,
+        ),
+        verify_distributed_spec=lambda h, _d, dl, *_a, **_kw: (
+            dist_seen.append((h.shape[0], dl.shape[0]))
+            or torch.zeros((dl.shape[0], 4), dtype=torch.int32)
+        ),
+    )
+    distributed_spec_verify.precompile(runner)  # type: ignore[arg-type]
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    assert pair_calls == 2
+    assert dist_seen[:: len(distributed_sampling_ops.SPEC_VERIFY_MODES)] == expected
+    assert rej_seen[::3] == expected

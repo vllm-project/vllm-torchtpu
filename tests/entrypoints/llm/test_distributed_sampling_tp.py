@@ -16,6 +16,7 @@
 Run with: pytest tests/entrypoints/llm/test_distributed_sampling_tp.py -v
 """
 
+import inspect
 import os
 
 import pytest
@@ -172,51 +173,66 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
 def _install_spec_verify_counters(worker):
     runner = worker.model_runner
     orig = runner._sample_spec_verify_chunk
+    orig_sig = inspect.signature(orig)
+    orig_greedy = runner._greedy_top_tokens_this_step
     runner.spec_verify_mode_counts = {}
+    runner.greedy_fast_steps = 0
 
     def counted(*args, **kwargs):
-        mode = kwargs.get("distributed_mode")
-        if mode is None and len(args) >= 12:
-            mode = args[11]
+        bound = orig_sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+        mode = bound.arguments["distributed_mode"]
         if mode is not None:
             runner.spec_verify_mode_counts[mode.value] = (
                 runner.spec_verify_mode_counts.get(mode.value, 0) + 1
             )
         return orig(*args, **kwargs)
 
+    def counted_greedy():
+        took = orig_greedy()
+        runner.greedy_fast_steps += int(took)
+        return took
+
     runner._sample_spec_verify_chunk = counted
+    runner._greedy_top_tokens_this_step = counted_greedy
 
 
-def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
+def _run_spec_verify_tp_modes(
+    monkeypatch,
+    *,
+    model: str,
+    speculative_config: dict[str, object],
+    async_scheduling: bool,
+    prompt: str,
+    max_model_len: int,
+    max_num_batched_tokens: int = 128,
+    gpu_memory_utilization: float = 0.6,
+) -> None:
     num_chips = _get_local_tpu_chip_count()
     if num_chips < 2:
         pytest.skip(
             f"Distributed spec-verify TP test needs >= 2 chips, found {num_chips}"
         )
-    tp_size = 4 if num_chips >= 4 else 2
+    # Use the full local chip count (capped at 8, matching both test models'
+    # num_kv_heads=8) so 8-chip v6e hosts avoid 2x2 sub-slice initialization.
+    tp_size = min(num_chips, 8)
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
     llm = None
-    prompt = " ".join(["alpha beta gamma delta"] * 12) + " alpha beta"
     try:
         for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
             os.environ.pop(k, None)
         llm = LLM(
-            model=MODEL_NAME,
-            max_num_batched_tokens=128,
+            model=model,
+            max_num_batched_tokens=max_num_batched_tokens,
             max_num_seqs=8,
-            max_model_len=128,
+            max_model_len=max_model_len,
             tensor_parallel_size=tp_size,
-            async_scheduling=False,
-            gpu_memory_utilization=0.6,
+            async_scheduling=async_scheduling,
+            gpu_memory_utilization=gpu_memory_utilization,
             enforce_eager=False,
-            speculative_config={
-                "method": "ngram",
-                "prompt_lookup_max": 5,
-                "prompt_lookup_min": 3,
-                "num_speculative_tokens": 3,
-            },
+            speculative_config=speculative_config,
             additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
         )
         llm.collective_rpc(_install_spec_verify_counters)
@@ -224,32 +240,32 @@ def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
             llm.generate(
                 [prompt],
                 sampling_params=SamplingParams(
-                    temperature=0.8, top_k=64, top_p=0.95, max_tokens=12
+                    temperature=0.8, top_k=64, top_p=0.95, max_tokens=16
                 ),
             ),
             llm.generate(
                 [prompt],
-                sampling_params=SamplingParams(temperature=1.0, max_tokens=12),
+                sampling_params=SamplingParams(temperature=1.0, max_tokens=16),
             ),
             llm.generate(
                 [prompt],
                 sampling_params=SamplingParams(
-                    temperature=0.8, top_p=0.95, max_tokens=12
+                    temperature=0.8, top_p=0.95, max_tokens=16
                 ),
             ),
             llm.generate(
                 [prompt],
                 sampling_params=SamplingParams(
-                    temperature=0.8, top_k=200, top_p=0.95, max_tokens=12
+                    temperature=0.8, top_k=200, top_p=0.95, max_tokens=16
                 ),
             ),
             llm.generate(
                 [prompt, prompt],
                 sampling_params=[
                     SamplingParams(
-                        temperature=0.8, top_k=32, top_p=0.95, max_tokens=12
+                        temperature=0.8, top_k=32, top_p=0.95, max_tokens=16
                     ),
-                    SamplingParams(temperature=1.0, max_tokens=12),
+                    SamplingParams(temperature=1.0, max_tokens=16),
                 ],
             ),
             llm.generate(
@@ -259,6 +275,9 @@ def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
         ]
         spec_counts = llm.collective_rpc(
             lambda worker: worker.model_runner.spec_verify_mode_counts
+        )
+        greedy_steps = llm.collective_rpc(
+            lambda worker: worker.model_runner.greedy_fast_steps
         )
     finally:
         if llm is not None:
@@ -282,3 +301,43 @@ def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
         DistributedSamplingMode.MIXED,
     ):
         assert rank0.get(mode.value, 0) > 0, f"missing spec verify mode {mode}: {rank0}"
+    assert greedy_steps[0] > 0
+
+
+def test_distributed_sampling_tp_spec_verify_ngram(monkeypatch):
+    # Ending with a repeated 3-gram guarantees ngram drafts on the first decode
+    # step regardless of sampled tokens.
+    prompt = " ".join(["alpha beta gamma delta"] * 12) + " alpha beta"
+    _run_spec_verify_tp_modes(
+        monkeypatch,
+        model=MODEL_NAME,
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 3,
+            "num_speculative_tokens": 3,
+        },
+        async_scheduling=False,
+        prompt=prompt,
+        max_model_len=128,
+    )
+
+
+@pytest.mark.timeout(1800)
+def test_distributed_sampling_tp_spec_verify_eagle3_async(monkeypatch):
+    _run_spec_verify_tp_modes(
+        monkeypatch,
+        model="NousResearch/Meta-Llama-3.1-8B-Instruct",
+        speculative_config={
+            "method": "eagle3",
+            "model": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+            "num_speculative_tokens": 3,
+            "draft_tensor_parallel_size": 1,
+        },
+        async_scheduling=True,
+        prompt=(
+            "Explain how speculative decoding verifies drafted tokens in one paragraph."
+        ),
+        max_model_len=256,
+        gpu_memory_utilization=0.75,
+    )
