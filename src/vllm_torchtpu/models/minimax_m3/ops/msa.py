@@ -965,12 +965,14 @@ def _index_reuse_env() -> str:
 
 
 def _get_msa_dcp_write_op(
-    dcp: int, suffix: str, fp4: bool, scale_row0: int = 0
+    dcp: int, suffix: str, fp4: bool, scale_row0: int = 0, head_major: bool = False
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
     and updates the scale cache and rotates this rank's queries, as the
-    4-bit score op does."""
+    4-bit score op does. `head_major` (fp4; TPU_MINIMAX_M3_K29_GLUE "kvhm"):
+    it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
+    ``k`` and ``v``."""
 
     def _write_jax(
         k: jax.Array,
@@ -1029,7 +1031,48 @@ def _get_msa_dcp_write_op(
             msa_fp4.rotate_queries(q),
         )
 
-    if fp4:
+    def _write_fp4_hm_jax(
+        kvq: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        k, v, _ = split_head_major_kv(kvq)
+        return _write_fp4_jax(
+            k,
+            v,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            q,
+        )
+
+    if fp4 and head_major:
+        op = pallas.jax_op(
+            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}",
+            _write_fp4_hm_jax,
+            donate_argnums=(2, 3, 4),
+        )
+        op.register_fake(
+            lambda kvq, index_k, kv_cache, index_cache, scale_cache, *args: (
+                torch.empty_like(kv_cache),
+                torch.empty_like(index_cache),
+                torch.empty_like(scale_cache),
+                torch.empty_like(args[-1]),
+            )
+        )
+    elif fp4:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_{suffix}",
             _write_fp4_jax,
@@ -1381,6 +1424,27 @@ def _get_msa_dcp_fp4_op(
         write_op = _get_msa_dcp_write_op(
             dcp, suffix, True, **({"scale_row0": scale_row0} if scale_row0 else {})
         )
+    # TPU_MINIMAX_M3_K29_GLUE "kvhm": that path's group K/V and index
+    # queries cross one lane-dense head-major all-gather
+    # (`gather_group_kv_head_major`) instead of three token-major copies of a
+    # padded [T, 3, 128] gather; the same values.
+    write_hm_op = indexed_hm_op = None
+    if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
+        write_hm_op = _get_msa_dcp_write_op(
+            dcp, suffix, True, scale_row0=scale_row0, head_major=True
+        )
+        indexed_hm_op = _get_msa_dcp_heads_indexed_op(
+            sm_scale,
+            topk,
+            init_blocks,
+            local_blocks,
+            dcp,
+            kv_head_replicas,
+            decode_rows,
+            suffix,
+            scale_row0=scale_row0,
+            head_major=True,
+        )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = None
     if split_max:
@@ -1581,6 +1645,39 @@ def _get_msa_dcp_fp4_op(
             # Head-parallel step: the writes alone, then the indexer inside
             # the attention op (under the page exchange). The same caches,
             # candidates and output bits as the scoring op's path.
+            kvq = None
+            if write_hm_op is not None:
+                kvq = gather_group_kv_head_major(
+                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
+                )
+            if kvq is not None:
+                new_kv_cache, new_index_cache, new_scale_cache, q = write_hm_op(
+                    kvq,
+                    index_k,
+                    kv_cache,
+                    index_cache,
+                    scale_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    dcp_rank,
+                    q.contiguous(),
+                )
+                kv_cache.copy_(new_kv_cache)
+                index_cache.copy_(new_index_cache)
+                scale_cache.copy_(new_scale_cache)
+                return indexed_hm_op(
+                    dcp_rank,
+                    q,
+                    kv_cache,
+                    scale_cache,
+                    kvq,
+                    index_cache,
+                    metadata.seq_lens,
+                    metadata.block_tables,
+                    metadata.query_start_loc,
+                    metadata.request_distribution,
+                )
             k, v, index_q = gather_group_kv(
                 k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
             )
@@ -2207,12 +2304,15 @@ def _get_msa_dcp_heads_indexed_op(
     decode_rows: int,
     suffix: str,
     scale_row0: int = 0,
+    head_major: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER): it takes the group's index
     queries and the index cache in place of the candidates, after the
-    write-only scoring op."""
+    write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
+    the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
+    D]`` (split here, where XLA fuses the split into its consumers)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2220,9 +2320,17 @@ def _get_msa_dcp_heads_indexed_op(
     mesh = get_or_create_dcp_mesh()
     sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
     specs = (sharded,) * 6 + (replicated,) * 4
+    fn = msa_dcp_heads.attend_and_merge_indexed
+    if head_major:
+
+        def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
+            return msa_dcp_heads.attend_and_merge_indexed(
+                rank, q, kv_cache, scale_cache, split_head_major_kv(kvq)[2], *args, **kwargs
+            )
+
     body = jax.shard_map(
         functools.partial(
-            _at_scale_row(msa_dcp_heads.attend_and_merge_indexed, 3, scale_row0),
+            _at_scale_row(fn, 3, scale_row0),
             axis=DCP_AXIS_NAME,
             dcp=dcp,
             kv_head_replicas=kv_head_replicas,
@@ -2270,7 +2378,8 @@ def _get_msa_dcp_heads_indexed_op(
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}",
+        f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
+        + ("_hm" if head_major else ""),
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
