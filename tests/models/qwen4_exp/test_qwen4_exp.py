@@ -346,7 +346,7 @@ _MTP_HEAD: dict[str, object] = dict(
 
 def _mtp_spec_config(
     *,
-    draft_tp: int = 1,
+    draft_tp: int | None = 1,
     draft_quantization: str | None = None,
     index_share: bool = False,
     draft_model: str = _CHECKPOINT,
@@ -367,15 +367,23 @@ def _mtp_spec_config(
 
 
 @pytest.mark.parametrize(
-    "text_overrides",
-    [_MTP_HEAD, {"mtp_num_hidden_layers": 1}],
-    ids=["released_fields", "layer_count_only"],
+    ("text_overrides", "spec_overrides"),
+    [
+        (_MTP_HEAD, {}),
+        ({"mtp_num_hidden_layers": 1}, {}),
+        # vLLM's own name for the layer count.
+        ({"num_nextn_predict_layers": 1}, {}),
+        # An unset draft TP means the target's.
+        (_MTP_HEAD, {"draft_tp": None}),
+    ],
+    ids=["released_fields", "layer_count_only", "nextn_layer_count", "unset_draft_tp"],
 )
 def test_config_accepts_the_checkpoint_mtp_head(
-    text_overrides: dict[str, object],
+    text_overrides: dict[str, object], spec_overrides: dict[str, object]
 ) -> None:
     vllm_config = _vllm_config_for_checks(
-        _text_config(**text_overrides), speculative_config=_mtp_spec_config()
+        _text_config(**text_overrides),
+        speculative_config=_mtp_spec_config(**spec_overrides),
     )
     TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
@@ -519,6 +527,24 @@ def test_config_rejects_block_major_pool(
         speculative_config=speculative_config,
     )
     with pytest.raises(NotImplementedError, match="block-major"):
+        TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
+
+
+def test_config_reports_the_method_before_the_block_major_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an MTP head adds a QSA layer, so another method gets its own error."""
+    monkeypatch.setattr(
+        "vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True, raising=False
+    )
+    speculative_config = _mtp_spec_config()
+    speculative_config.method = "ngram"
+    vllm_config = _vllm_config_for_checks(
+        _text_config(**{**_QSA, **_MTP_HEAD, "layer_types": ["linear_attention"] * 2}),
+        max_model_len=4096,
+        speculative_config=speculative_config,
+    )
+    with pytest.raises(NotImplementedError, match="method='mtp'"):
         TPUQwen4ExpConfig.verify_and_update_config(vllm_config)
 
 
@@ -1828,6 +1854,10 @@ def test_mtp_draft_loads_only_the_mtp_subtree(
     )
     assert all(draft.is_unused_checkpoint_weight(name) for name in target_names)
     assert not any(draft.is_unused_checkpoint_weight(name) for name in mtp_weights)
+    # At most one wrapper prefix is stripped.
+    assert draft.is_unused_checkpoint_weight(
+        "language_model.model.mtp.fc_hidden.weight"
+    )
 
     loaded = draft.load_weights(iter(mtp_weights.items()))
 
