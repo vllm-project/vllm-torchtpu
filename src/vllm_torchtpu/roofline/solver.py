@@ -386,6 +386,19 @@ def _decode_steps_per_req(osl: int, effective_accept_len: float) -> float:
     return float(_decode_tokens(osl)) / max(1.0, effective_accept_len)
 
 
+def _tpot_slo_applies(scenario: TrafficScenario) -> bool:
+    """Return whether TPOT SLO applies (requires at least one decode token)."""
+    return scenario.tpot_slo_ms is not None and _decode_tokens(scenario.osl) > 0
+
+
+def _tpot_slo_satisfied(scenario: TrafficScenario, tpot_ms: float) -> bool:
+    """Return whether tpot_ms satisfies scenario.tpot_slo_ms when applicable."""
+    if not _tpot_slo_applies(scenario):
+        return True
+    tpot_slo_ms = scenario.tpot_slo_ms
+    return tpot_slo_ms is None or tpot_ms <= tpot_slo_ms
+
+
 def _is_sp_residual_legal(geometry: ModelGeometry, parallel: Parallel) -> bool:
     """Return whether sequence-parallel residual sharding is legal for this pool."""
     return (
@@ -700,17 +713,24 @@ def _order_and_mark_pool_records(
     ordered: list[PoolFloorRecord] = []
     for concurrency in sorted(by_conc):
         group = by_conc[concurrency]
-        ys = [
-            (
-                record_item.interactivity_tok_s
-                if record_item.interactivity_tok_s is not None
-                else UNIT_MILLIS_PER_SECOND / max(1e-6, record_item.ttft_ms or 1e-6)
-            )
-            for record_item in group
+        eligible_idx = [
+            idx for idx, record_item in enumerate(group) if record_item.slo_met
         ]
-        flags = _pareto_flags_2d(
-            [record_item.output_throughput_per_chip for record_item in group], ys
-        )
+        flags = [False] * len(group)
+        if eligible_idx:
+            ys: list[float] = [
+                (
+                    inter
+                    if (inter := group[idx].interactivity_tok_s) is not None
+                    else UNIT_MILLIS_PER_SECOND / max(1e-6, group[idx].ttft_ms or 1e-6)
+                )
+                for idx in eligible_idx
+            ]
+            eligible_flags = _pareto_flags_2d(
+                [group[idx].output_throughput_per_chip for idx in eligible_idx], ys
+            )
+            for idx, flag in zip(eligible_idx, eligible_flags, strict=True):
+                flags[idx] = flag
         marked = [
             replace(record_item, is_pareto=flag)
             if flag != record_item.is_pareto
@@ -1761,10 +1781,7 @@ def _evaluate_mixed_point(
     slo_ok = (
         eval_context.scenario.ttft_slo_ms is None
         or est_ttft_ms <= eval_context.scenario.ttft_slo_ms
-    ) and (
-        eval_context.scenario.tpot_slo_ms is None
-        or est_tpot_ms <= eval_context.scenario.tpot_slo_ms
-    )
+    ) and _tpot_slo_satisfied(eval_context.scenario, est_tpot_ms)
     pool = _build_pool_mesh_plan(
         _PoolPlanInput(
             role="mixed",
@@ -2155,10 +2172,7 @@ def _eval_single_decode_pool_record(
     out_slice = rate_d * float(eval_context.scenario.osl)
     out_tput = out_slice / float(dec.topology.num_chips)
     tok_tput = rate_d * tot_tokens / float(dec.topology.num_chips)
-    slo_ok = (
-        eval_context.scenario.tpot_slo_ms is None
-        or tpot_ms <= eval_context.scenario.tpot_slo_ms
-    )
+    slo_ok = _tpot_slo_satisfied(eval_context.scenario, tpot_ms)
     pool = _build_pool_mesh_plan(
         _PoolPlanInput(
             role="decode",
@@ -2668,10 +2682,7 @@ def _evaluate_single_disagg_pair(
     slo_ok = (
         eval_context.scenario.ttft_slo_ms is None
         or est_ttft_d_ms <= eval_context.scenario.ttft_slo_ms
-    ) and (
-        eval_context.scenario.tpot_slo_ms is None
-        or est_tpot_ms <= eval_context.scenario.tpot_slo_ms
-    )
+    ) and _tpot_slo_satisfied(eval_context.scenario, est_tpot_ms)
     p_pool, d_pool = _cached_disagg_pools(
         eval_context, (dec, resident_batch, hbm_d), pref, target, caches
     )
@@ -2916,7 +2927,8 @@ def _collect_warnings(
             f"max_position_embeddings={geometry.max_position_embeddings}"
         )
     if (
-        scenario.tpot_slo_ms is not None
+        _tpot_slo_applies(scenario)
+        and scenario.tpot_slo_ms is not None
         and math.isfinite(min_c1_tpot_ms)
         and scenario.tpot_slo_ms < min_c1_tpot_ms
     ):

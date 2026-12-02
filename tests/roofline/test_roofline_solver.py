@@ -3407,3 +3407,122 @@ def test_disagg_pair_uses_dp_buckets_and_matches_decode_pool_parity() -> None:
         ordered_c = sorted(rates_by_c)
         for prev_c, next_c in pairwise(ordered_c):
             assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+
+def test_pool_pareto_excludes_slo_violating_records() -> None:
+    """Verify pool Pareto frontier excludes records that fail scenario SLOs."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    base_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(concurrencies=(16,)),
+    )
+    baseline_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        base_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    assert baseline_plan.decode_pools
+    assert baseline_plan.prefill_pools
+    tpot_values = sorted(
+        rec.tpot_ms for rec in baseline_plan.decode_pools if rec.tpot_ms is not None
+    )
+    ttft_values = sorted(
+        rec.ttft_ms for rec in baseline_plan.prefill_pools if rec.ttft_ms is not None
+    )
+    min_pool_count = 2
+    assert len(tpot_values) >= min_pool_count
+    assert len(ttft_values) >= min_pool_count
+    tight_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(
+            concurrencies=(16,),
+            tpot_slo_ms=tpot_values[0] * 0.5,
+            ttft_slo_ms=ttft_values[0] * 0.5,
+        ),
+    )
+    tight_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        tight_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    assert tight_plan.decode_pools
+    assert tight_plan.prefill_pools
+    assert all(not rec.slo_met for rec in tight_plan.decode_pools)
+    assert all(not rec.is_pareto for rec in tight_plan.decode_pools)
+    assert all(not rec.slo_met for rec in tight_plan.prefill_pools)
+    assert all(not rec.is_pareto for rec in tight_plan.prefill_pools)
+
+    mixed_scenario = rf.build_example_scenario(
+        "chat-8k1k",
+        overrides=ScenarioOverrides(
+            concurrencies=(16,),
+            tpot_slo_ms=0.5 * (tpot_values[0] + tpot_values[-1]),
+            ttft_slo_ms=0.5 * (ttft_values[0] + ttft_values[-1]),
+        ),
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        mixed_scenario,
+        SolveOptions(mode="disagg", include_pairs=False, topologies=(topo,)),
+    )
+    for pool_records in (mixed_plan.decode_pools, mixed_plan.prefill_pools):
+        assert pool_records
+        assert any(rec.slo_met for rec in pool_records)
+        assert any(not rec.slo_met for rec in pool_records)
+        assert all(not rec.is_pareto for rec in pool_records if not rec.slo_met)
+        assert any(rec.is_pareto for rec in pool_records if rec.slo_met)
+
+
+def test_prefill_only_osl_one_ignores_tpot_slo() -> None:
+    """Verify OSL=1 workloads ignore tpot_slo_ms in verdicts and warnings."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="prefill-only-osl1",
+        isl=2048,
+        osl=1,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=60_000.0,
+        tpot_slo_ms=0.001,
+    )
+    mixed_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    assert mixed_plan.candidates
+    assert any(pt.slo_met for pt in mixed_plan.candidates)
+    assert not any("tpot_slo_ms" in w for w in mixed_plan.warnings)
+
+    disagg_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert disagg_plan.prefill_pools
+    assert not disagg_plan.decode_pools
+    assert disagg_plan.candidates
+    assert any(pt.slo_met for pt in disagg_plan.candidates)
+    assert not any("tpot_slo_ms" in w for w in disagg_plan.warnings)
