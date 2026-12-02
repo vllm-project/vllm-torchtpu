@@ -16,7 +16,7 @@
 | Dimension | CLI Flag | Primary Use Case | Mesh / Collective Behavior |
 | :--- | :--- | :--- | :--- |
 | **Tensor Parallelism (TP)** | `--tensor-parallel-size N` | Shard attention heads and dense MLP projections within a high-bandwidth ICI domain. | All-reduce / Reduce-scatter across `TP` ranks per layer. |
-| **Data Parallelism (DP)** | `--data-parallel-size N` | Replicate attention layers across independent engines while sharing a global Expert Parallel MoE mesh (`TP * DP` experts). | Zero attention collective overhead when `TP=1`; All-to-All across `TP * DP` for MoE layers when `--enable-expert-parallel` is enabled. |
+| **Data Parallelism (DP)** | `--data-parallel-size N` | Replicate models across independent engines (dense models without EP, or MoE attention layers with a shared `TP * DP` Expert Parallel mesh). | Zero attention collective overhead when `TP=1`; All-to-All across `TP * DP` for MoE layers when `--enable-expert-parallel` is enabled. |
 | **Expert Parallelism (EP)** | `--enable-expert-parallel` | Shard Mixture-of-Experts (MoE) routed experts across the `TP * DP` device mesh instead of slicing each expert's weights. | Uses Pallas SparseCore / GMM ragged dispatch and combine collectives across the EP mesh (`src/vllm_torchtpu/distributed/ep_mesh.py`). |
 | **Pipeline Parallelism (PP)** | `--pipeline-parallel-size N` | Partition transformer layers sequentially across stages (`PP` stages). | Point-to-point activation transfers with dynamic microbatch chunking (`TPU_PP_LONE_PROMPT_CHUNKS`, `TPU_PP_EQUAL_COST_CHUNKS`). |
 | **Prefill Context Parallelism (PCP)** | `--prefill-context-parallel-size N` | Split long prefill sequences across `PCP` ranks to parallelize prefill compute and reduce time-to-first-token (TTFT). | Topology-aware ring/mesh assignment (`TPU_PCP_TOPOLOGY_AWARE_MESH=1`) minimizing ICI hop count between consecutive PCP ranks. |
@@ -70,7 +70,32 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ---
 
-## 3. Hierarchical Expert Parallelism & MoE Kernel Tuning
+## 3. Dense Data Parallelism (`DP` without `EP`)
+
+Dense models that fit on a single logical TPU core (or a small `TP` group) can replicate across independent engines using `--data-parallel-size N` without `--enable-expert-parallel`.
+
+When each engine's `world_size` has a standalone TPU topology (for example, `TP=1` on single-core TPU v6e, or `TP=2` on dual-core TPU v7x), each engine bootstraps its own isolated `torch_tpu` sub-slice.
+
+On dual-core chips such as **TPU v7x (Ironwood)**, a single-device (`TP=1`) sub-slice has no standalone TPU topology. When you run dense `TP=1, DP=N` without `--enable-expert-parallel`, `vllm-torchtpu` automatically bootstraps all `DP * TP` workers on one shared TPU slice so `libtpu` assigns one core per engine, while keeping engines independently scheduled (no cross-replica lockstep step sync):
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+  --tensor-parallel-size 1 \
+  --data-parallel-size 8 \
+  --max-model-len 8192 \
+  --max-num-batched-tokens 2048 \
+  --gpu-memory-utilization 0.90
+```
+
+Limits of the shared-slice dense DP fallback:
+
+- **Dense models only**: MoE models with `--data-parallel-size > 1` and `--enable-expert-parallel` off are rejected at startup (`NotImplementedError`) whenever the per-engine `world_size` falls back to a shared TPU slice, because uncoupled DP engines do not pad to matching token buckets for DP-wide MoE collectives. Pass `--enable-expert-parallel` for MoE DP, or use a `--tensor-parallel-size` that has a standalone TPU topology.
+- **Per-engine peer precompile scope**: With `TPU_PRECOMPILE_PEER_REPLAY=1`, compile buckets are split only across ranks within the same engine (so `TP=1` engines compile independently) because uncoupled engines can size their KV caches independently and produce different compile hashes.
+- **Shared slice lifecycle**: All DP engines in the shared slice bootstrap together at startup and share slice-level teardown.
+
+---
+
+## 4. Hierarchical Expert Parallelism & MoE Kernel Tuning
 
 On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE execution paths controlled via environment variables:
 
@@ -88,7 +113,7 @@ For dense tensor-parallel models, pass `--additional-config '{"tpu_dense_sequenc
 
 ---
 
-## 4. Pipeline Parallelism (`--pipeline-parallel-size`)
+## 5. Pipeline Parallelism (`--pipeline-parallel-size`)
 
 Pipeline Parallelism partitions model layers across `PP` stages and is composable with `TP`:
 
@@ -107,7 +132,7 @@ A pipeline stage may also span a prefill context-parallel group (`--prefill-cont
 
 ---
 
-## 5. Context Parallelism (`PCP` and `DCP`)
+## 6. Context Parallelism (`PCP` and `DCP`)
 
 For long-context workloads (32K–256K+ tokens) or Prefill/Decode disaggregated serving:
 

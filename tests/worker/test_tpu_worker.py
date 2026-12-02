@@ -1016,6 +1016,289 @@ def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
     assert calls == [0]
 
 
+def test_init_device_dense_dp_unified_slice_without_standalone_topology(monkeypatch):
+    """Dense TP=1 DP workers on dual-core TPU bootstrap on the shared slice
+    without calling _get_tpu_topology(1) or enabling EP lockstep sync."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.worker import tpu_worker
+
+    sb_addrs = ",".join(f"localhost:{20000 + i}" for i in range(8))
+    monkeypatch.setattr(
+        TpuPlatform, "_has_tpu_topology", classmethod(lambda cls, ws: ws != 1)
+    )
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_get_tpu_topology",
+        classmethod(
+            lambda cls, ws: (_ for _ in ()).throw(
+                AssertionError(f"unexpected _get_tpu_topology({ws}) call")
+            )
+        ),
+    )
+
+    pc = SimpleNamespace(
+        world_size=1,
+        local_world_size=1,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        data_parallel_size=8,
+        data_parallel_size_local=8,
+        data_parallel_index=3,
+        data_parallel_rank=3,
+        data_parallel_rank_local=3,
+        data_parallel_master_ip="127.0.0.1",
+        enable_expert_parallel=False,
+    )
+    cfg = _make_vllm_config()
+    cfg.parallel_config = pc
+    worker = _build_worker(cfg, rank=0)
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.is_driver_worker = True
+    worker.devices = [torch.device("cpu")]
+    worker.model_runner_cls = MagicMock()
+
+    mock_platform = MagicMock()
+    mock_platform.get_worker_distributed_backend.return_value = "gloo"
+    mock_pp = MagicMock(is_first_rank=True, is_last_rank=True)
+
+    with (
+        patch.dict(
+            os.environ,
+            {
+                "TORCH_TPU_DP_SIZE": "8",
+                "TORCH_TPU_DP_MASTER_ADDR": "127.0.0.1",
+                "TORCH_TPU_DP_MASTER_PORT": "29501",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": sb_addrs,
+                "TORCH_TPU_TOPOLOGY": "2,2,1,2",
+            },
+        ),
+        patch("vllm.platforms.current_platform", mock_platform),
+        patch.object(tpu_worker, "set_current_vllm_config"),
+        patch.object(tpu_worker, "init_distributed_environment") as init_dist,
+        patch.object(tpu_worker, "ensure_model_parallel_initialized"),
+        patch.object(tpu_worker, "pcp_topology_order"),
+        patch.object(tpu_worker, "get_pp_group", return_value=mock_pp),
+        patch.object(tpu_worker.dist_utils, "get_node_id", return_value="0"),
+        patch.object(tpu_worker.vllm_utils, "report_usage_stats"),
+    ):
+        os.environ.pop("ALLOW_MULTIPLE_LIBTPU_LOAD", None)
+        worker.init_device()
+
+        assert pc.data_parallel_size == 8
+        assert pc.data_parallel_rank == 3
+        assert utils.dp_engines_in_lockstep(pc) is False
+        assert os.environ["RANK"] == "3"
+        assert os.environ["LOCAL_RANK"] == "3"
+        assert os.environ["WORLD_SIZE"] == "8"
+        assert os.environ["LOCAL_WORLD_SIZE"] == "8"
+        assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == sb_addrs
+        assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
+        assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in os.environ
+
+    init_dist.assert_called_once_with(
+        world_size=1,
+        rank=0,
+        local_rank=3,
+        distributed_init_method="tcp://127.0.0.1:29500",
+        backend="gloo",
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+@pytest.mark.timeout(1200)
+def test_dense_dp_tp1_unified_slice_serves_requests():
+    """Serve a small dense model with TP=1, DP=2 (EP off) on a dual-core TPU.
+
+    Exercises the real unified-slice bootstrap path on a 2-device single-chip
+    v7x host without mocking distributed initialization.
+    """
+    import contextlib
+    import json
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    import urllib.error
+    import urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.tpu_release import wait_for_tpu_release
+    from vllm_torchtpu.platforms import tpu_platform
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    device_count = tpu_platform.hardware.get_tpu_device_count()
+    if device_count < 2:
+        pytest.skip(f"Dense DP TP=1 test needs >= 2 devices, found {device_count}")
+    if TpuPlatform._has_tpu_topology(1):
+        pytest.skip(
+            "Host supports standalone world_size=1 topology; "
+            "unified-slice fallback not exercised"
+        )
+
+    model_name = "Qwen/Qwen3-0.6B"
+    tpu_init_race = "PjRtClient is not initialized"
+    worker_start_failed = ("WorkerProc failed to start", "EngineCore failed to start")
+    max_start_attempts = 2
+    env = dict(
+        os.environ,
+        VLLM_ENGINE_READY_TIMEOUT_S="420",
+        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="300",
+    )
+
+    class _ServeStartupError(RuntimeError):
+        def __init__(self, message: str, retryable: bool):
+            super().__init__(message)
+            self.retryable = retryable
+
+    def _stop_server(proc: subprocess.Popen) -> None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=60)
+        wait_for_tpu_release()
+
+    def _start_once() -> tuple[subprocess.Popen, str, str]:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        base_url = f"http://127.0.0.1:{port}"
+        cmd = [
+            sys.executable,
+            "-m",
+            "vllm.entrypoints.cli.main",
+            "serve",
+            model_name,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--tensor-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "2",
+            "--max-model-len",
+            "128",
+            "--max-num-batched-tokens",
+            "32",
+            "--max-num-seqs",
+            "8",
+            "--gpu-memory-utilization",
+            "0.6",
+        ]
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".log", prefix="vllm_serve_dense_dp_", delete=False
+        ) as log_file:
+            log_path = log_file.name
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                env=env,
+                text=True,
+                start_new_session=True,
+            )
+
+        def _fail(reason: str) -> _ServeStartupError:
+            _stop_server(proc)
+            with open(log_path, errors="replace") as fh:
+                text = fh.read()
+            with contextlib.suppress(OSError):
+                os.unlink(log_path)
+            tail = "\n".join(text.splitlines()[-60:])
+            return _ServeStartupError(
+                f"{reason}:\n{tail}", retryable=tpu_init_race in text
+            )
+
+        try:
+            deadline = time.monotonic() + 480.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise _fail(
+                        f"vllm serve exited with {proc.returncode} during startup"
+                    )
+                with (
+                    contextlib.suppress(urllib.error.URLError, OSError),
+                    urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp,
+                ):
+                    if resp.status == 200:
+                        return proc, base_url, log_path
+                with open(log_path, errors="replace") as fh:
+                    log_text = fh.read()
+                if any(marker in log_text for marker in worker_start_failed):
+                    raise _fail("vllm serve worker failed to start")
+                time.sleep(5)
+            raise _fail("vllm serve did not become healthy")
+        except _ServeStartupError:
+            raise
+        except BaseException:
+            _stop_server(proc)
+            with contextlib.suppress(OSError):
+                os.unlink(log_path)
+            raise
+
+    server = None
+    base_url = ""
+    log_path = ""
+    for attempt in range(1, max_start_attempts + 1):
+        try:
+            server, base_url, log_path = _start_once()
+            break
+        except _ServeStartupError as exc:
+            if not exc.retryable or attempt == max_start_attempts:
+                pytest.fail(str(exc))
+    assert server is not None
+
+    try:
+        prompts = [
+            "The capital of France is",
+            "2 + 2 equals",
+            "Water freezes at",
+            "The largest planet in the solar system is",
+        ]
+
+        def _complete(prompt: str) -> str:
+            payload = json.dumps(
+                {
+                    "model": model_name,
+                    "prompt": prompt,
+                    "max_tokens": 8,
+                    "temperature": 0.0,
+                }
+            ).encode()
+            req = urllib.request.Request(
+                f"{base_url}/v1/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                body = json.loads(resp.read().decode())
+            return body["choices"][0]["text"]
+
+        with ThreadPoolExecutor(max_workers=len(prompts)) as pool:
+            outputs = list(pool.map(_complete, prompts))
+
+        assert len(outputs) == len(prompts)
+        assert all(text.strip() for text in outputs), outputs
+
+        with urllib.request.urlopen(f"{base_url}/metrics", timeout=30) as resp:
+            metrics = resp.read().decode()
+        assert 'engine="0"' in metrics
+        assert 'engine="1"' in metrics
+    finally:
+        _stop_server(server)
+        with contextlib.suppress(OSError):
+            os.unlink(log_path)
+
+
 if __name__ == "__mp_main__":
     # The constructor is the boundary preceding executor and TPU initialization.
     EngineCoreProc.__init__ = _engine_init

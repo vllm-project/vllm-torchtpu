@@ -49,10 +49,6 @@ the PCP group's rank order, not here.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from vllm_torchtpu.logger import init_logger
-
-logger = init_logger(__name__)
-
 # Multihost DP: the Ray executor owns the placement group, so it is the only
 # component that knows which host each slice-global rank landed on. It hands
 # every worker its own placement through these env vars instead of letting the
@@ -91,6 +87,7 @@ class TpuWorkerBinding:
     dp_rank: int = 0
     dp_size: int = 1
     local_rank_offset: int = 0
+    unified_dp_slice: bool = False
 
     def as_env(self) -> dict[str, str]:
         return {
@@ -206,6 +203,7 @@ def _slice_binding_from_env(
         dp_rank=dp_rank,
         dp_size=dp_size,
         local_rank_offset=local_rank_offset,
+        unified_dp_slice=True,
     )
 
 
@@ -216,6 +214,7 @@ def get_tpu_worker_binding(
     *,
     env: Mapping[str, str],
     use_spawned_pcp_local_rank: bool = False,
+    unified_dp_slice: bool | None = None,
 ) -> TpuWorkerBinding:
     world_size = parallel_config.world_size
     pcp_size = parallel_config.prefill_context_parallel_size
@@ -226,7 +225,12 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
-    if dp_size > 1 and parallel_config.enable_expert_parallel:
+    use_unified_slice = (
+        bool(parallel_config.enable_expert_parallel)
+        if unified_dp_slice is None
+        else bool(unified_dp_slice)
+    )
+    if dp_size > 1 and use_unified_slice:
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (
             "ParallelConfig.data_parallel_index must be resolved when "
@@ -288,6 +292,7 @@ def get_tpu_worker_binding(
             dp_rank=dp_rank,
             dp_size=dp_size,
             local_rank_offset=local_rank_offset,
+            unified_dp_slice=True,
         )
 
     dp_rank = parallel_config.data_parallel_index or 0
