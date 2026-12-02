@@ -1349,8 +1349,31 @@ def hp_row_split() -> bool:
     return on
 
 
+HP_PAIRS_MAX_CTX_ENV = "TPU_MINIMAX_M3_DCP_HP_PAIRS_MAX_CTX"
+
+
+def hp_pairs_max_ctx() -> int:
+    """TPU_MINIMAX_M3_DCP_HP_PAIRS_MAX_CTX (read when the program is traced;
+    0 = off): head-parallel rounds whose longest prefill request holds more
+    tokens run the tile kernel whatever the selections' union inflation.
+    With block_q 4 tiles over a page cache, the tile kernel beats the
+    page-major one on every long-context KV head of the served selections
+    (v2dump run2, 186K-344K: 0.60-0.85x, most on the scattered heads that
+    the inflation sends to the page-major kernel and that set the slowest
+    chip); at 21K the page-major one still wins by ~12% on scattered heads."""
+    value = int(os.environ.get(HP_PAIRS_MAX_CTX_ENV, "0") or 0)
+    if value:
+        msa_attention_lse._proof(
+            HP_PAIRS_MAX_CTX_ENV,
+            "head-parallel MSA prefill attention runs tiles in rounds whose "
+            f"longest prefill request holds more than {value} tokens",
+        )
+    return value
+
+
 def pairs_or_tiles(
-    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret
+    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret,
+    tiles=None,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
@@ -1368,10 +1391,13 @@ def pairs_or_tiles(
             *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
         )
 
+    use_pairs = msa_attention_lse.union_inflation(
+        keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
+    )
+    if tiles is not None:  # TPU_MINIMAX_M3_DCP_HP_PAIRS_MAX_CTX
+        use_pairs = use_pairs & ~tiles
     return jax.lax.cond(
-        msa_attention_lse.union_inflation(
-            keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
-        ),
+        use_pairs,
         pairs,
         lambda ops: attend(*ops),
         (q, kv, keys, local, limit, page_table),
@@ -1564,12 +1590,18 @@ def _head_parallel_attend(
         )
         block_q = attend.keywords["block_q"]
         if msa_prefill_pairs.threshold():
+            max_ctx = hp_pairs_max_ctx()
             attend = functools.partial(
                 pairs_or_tiles,
                 attend,
                 sm_scale=sm_scale,
                 scale_cache=sc,
                 interpret=interpret,
+                tiles=(
+                    jnp.max(jnp.where(in_round, seq_lens, 0)) > max_ctx
+                    if max_ctx
+                    else None
+                ),
             )
         split = replicas > 1 and hp_row_split()
 
