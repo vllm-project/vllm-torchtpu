@@ -1066,7 +1066,7 @@ def test_kda_defers_spec_commit_on_the_unified_pool(
     )
     built = []
 
-    def build_verify_commit(prefix, **kwargs):
+    def build_verify_commit(**kwargs):
         built.append(kwargs["num_spec_tokens"])
         return (lambda *args: None), (lambda *args: None)
 
@@ -1506,6 +1506,68 @@ def test_core_attention_pooled_forwards_speculative_verify_metadata(
         metadata.mamba_request_distribution,
         metadata.mamba_slot_read_offsets,
         metadata.mamba_ckpt_indices,
+    )
+    assert len(calls[0]) == len(expected_args)
+    assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+
+def test_core_attention_pooled_dispatches_to_verify_op_when_deferring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred spec commit routes pooled verify to `pooled_kda_verify_op`."""
+    layer = _make_bare_kda_layer()
+    layer.defers_spec_state_commit = True
+    layer.verify_cache_qkv = torch.zeros(8, 12)
+    layer.verify_cache_gate = torch.zeros(8, 4)
+    layer.verify_cache_beta = torch.zeros(8, 2)
+    monkeypatch.setattr(
+        kimi_attention, "is_pcp_streaming_attention_metadata", lambda md: False
+    )
+    mixed_qkv = torch.zeros(6, 12)
+    raw_gate = torch.zeros(6, 4)
+    beta = torch.zeros(6, 2)
+    output_gate = torch.zeros(6, 4)
+    pool = torch.empty(12, 1, 1, 1)
+    expected_output = torch.ones(6, 2, 2)
+    calls = []
+
+    def pooled_kda_verify_op(*args):
+        calls.append(args)
+        return expected_output
+
+    layer.pooled_kda_verify_op = pooled_kda_verify_op
+    req_dist = torch.tensor([1, 1, 1], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        mamba_state_indices=torch.tensor([1], dtype=torch.int32),
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        request_distribution=req_dist,
+        mamba_request_distribution=None,
+        mamba_slot_read_offsets=None,
+        mamba_ckpt_indices=None,
+    )
+    output = layer._core_attention_pooled(
+        mixed_qkv, raw_gate, beta, output_gate, pool, metadata
+    )
+    assert output is expected_output
+    assert len(calls) == 1
+    expected_args = (
+        mixed_qkv,
+        raw_gate,
+        beta,
+        output_gate,
+        pool,
+        layer.conv_weight_fused,
+        layer.A_log,
+        layer.dt_bias,
+        layer.o_norm.weight,
+        metadata.query_start_loc,
+        metadata.mamba_state_indices,
+        metadata.seq_lens,
+        req_dist,
+        layer.verify_cache_qkv,
+        layer.verify_cache_gate,
+        layer.verify_cache_beta,
     )
     assert len(calls[0]) == len(expected_args)
     assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
@@ -3045,3 +3107,53 @@ def test_kda_layer_conforms_to_the_spec_state_commit_protocol() -> None:
     layer.defers_spec_state_commit = True
 
     assert isinstance(layer, SpecStateCommitLayer)
+
+
+def test_kda_commit_spec_forwards_operands_and_requires_singleton_pool() -> None:
+    layer = _make_bare_kda_layer()
+    layer.defers_spec_state_commit = True
+    layer.verify_cache_qkv = torch.zeros(8, 12)
+    layer.verify_cache_gate = torch.zeros(8, 4)
+    layer.verify_cache_beta = torch.zeros(8, 2)
+    calls = []
+    layer.pooled_kda_commit_op = lambda *args: calls.append(args)
+
+    query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
+    state_indices = torch.tensor([1], dtype=torch.int32)
+    seq_lens = torch.tensor([10], dtype=torch.int32)
+    window_distribution = torch.tensor([1, 1, 1], dtype=torch.int32)
+    accepted_lens = torch.tensor([3], dtype=torch.int32)
+
+    pool = torch.empty(4, 2, 1, 1)
+    layer.kv_cache = [pool]
+    layer.commit_spec(
+        query_start_loc, state_indices, seq_lens, window_distribution, accepted_lens
+    )
+    assert len(calls) == 1
+    expected_args = (
+        pool,
+        layer.verify_cache_qkv,
+        layer.verify_cache_gate,
+        layer.verify_cache_beta,
+        layer.conv_weight_fused,
+        layer.A_log,
+        layer.dt_bias,
+        query_start_loc,
+        state_indices,
+        seq_lens,
+        window_distribution,
+        accepted_lens,
+    )
+    assert len(calls[0]) == len(expected_args)
+    assert all(actual is expected for actual, expected in zip(calls[0], expected_args))
+
+    for bad_cache in (None, [pool, pool]):
+        layer.kv_cache = bad_cache
+        with pytest.raises(NotImplementedError, match="unified KV pool"):
+            layer.commit_spec(
+                query_start_loc,
+                state_indices,
+                seq_lens,
+                window_distribution,
+                accepted_lens,
+            )

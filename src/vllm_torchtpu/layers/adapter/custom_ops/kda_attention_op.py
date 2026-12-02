@@ -14,6 +14,7 @@
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
 import dataclasses
+import itertools
 import math
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -154,13 +155,6 @@ def _check_kda_abi(
     return num_tokens, num_sequences, num_heads, head_dim, head_v_dim
 
 
-def _kernel_conv_weight(conv_weight: jax.Array) -> jax.Array:
-    """[kernel_size, ...] conv weight -> the kernel's [dim, 1, kernel_size]."""
-    kernel_size = conv_weight.shape[0]
-    conv_weight_flat = conv_weight.reshape(kernel_size, -1)
-    return jnp.transpose(conv_weight_flat, (1, 0))[:, None]
-
-
 def _build_fused_core(
     lower_bound: float | None,
     eps: float,
@@ -221,7 +215,8 @@ def _build_fused_core(
         # (K - 1, 1, dim) slot layout so it is read in place; the pooled path
         # hands in its gathered slots flat.
         # The kernel wants the weight transposed to [dim, 1, kernel_size].
-        conv_weight_flat = _kernel_conv_weight(conv_weight)
+        conv_weight_flat = conv_weight.reshape(kernel_size, -1)
+        conv_weight_flat = jnp.transpose(conv_weight_flat, (1, 0))[:, None]
         read_offsets = None
         if num_spec_tokens > 0:
             if slot_read_offsets is None:
@@ -592,22 +587,6 @@ def _pooled_kda_core(
     return output, pool
 
 
-def _pooled_conv_shard_heads(vllm_config: VllmConfig) -> int | None:
-    """Heads per stored conv-state shard, or None for an unsharded conv state."""
-    if not (
-        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
-        and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
-    ):
-        return None
-    total_heads = int(
-        vllm_config.model_config.hf_text_config.linear_attn_config["num_heads"]
-    )
-    source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
-    if source_tp <= 0 or total_heads % source_tp:
-        raise ValueError("KDA conv source TP must divide num_heads")
-    return total_heads // source_tp
-
-
 def build_kimi_pooled_kda_op(
     prefix: str,
     *,
@@ -643,7 +622,18 @@ def build_kimi_pooled_kda_op(
             "dispatched op (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0)."
         )
 
-    conv_shard_heads = _pooled_conv_shard_heads(vllm_config)
+    conv_shard_heads = None
+    if (
+        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
+    ):
+        total_heads = int(
+            vllm_config.model_config.hf_text_config.linear_attn_config["num_heads"]
+        )
+        source_tp = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+        if source_tp <= 0 or total_heads % source_tp:
+            raise ValueError("KDA conv source TP must divide num_heads")
+        conv_shard_heads = total_heads // source_tp
 
     def pooled_core(
         mixed_qkv: jax.Array,
@@ -867,6 +857,11 @@ def _run_kda_window_kernel(
     num_heads = a_log.shape[0]
     head_dim = dt_bias.shape[0] // num_heads
     kernel_size = conv_weight.shape[0]
+    if geom.split > 1 and pool.shape[0] % geom.split != 0:
+        raise ValueError(
+            f"Pool block count ({pool.shape[0]}) is not divisible by manager "
+            f"block split ({geom.split})"
+        )
     logical_pool = (
         pool.reshape(
             pool.shape[0] // geom.split,
@@ -876,12 +871,15 @@ def _run_kda_window_kernel(
         if geom.split > 1
         else pool
     )
+    conv_weight_flat = jnp.transpose(conv_weight.reshape(kernel_size, -1), (1, 0))[
+        :, None
+    ]
     new_logical_pool, out = gdn_wrapper.fused_conv1d_gdn(
         qkv=mixed_qkv,
         b=beta,
         a=raw_gate,
         states=logical_pool,
-        conv_weight=_kernel_conv_weight(conv_weight),
+        conv_weight=conv_weight_flat,
         conv_bias=None,
         a_log=a_log,
         dt_bias=dt_bias.reshape(num_heads, head_dim),
@@ -914,11 +912,15 @@ def _run_kda_window_kernel(
 
 def supports_deferred_spec_commit(vllm_config: VllmConfig) -> bool:
     """Whether pooled KDA can verify without state writes and commit afterwards."""
-    if not (
-        unified_kv_layout_enabled_for_architecture(
-            vllm_config.model_config.architecture
-        )
-        and _pooled_conv_shard_heads(vllm_config) is None
+    if not unified_kv_layout_enabled_for_architecture(
+        vllm_config.model_config.architecture
+    ):
+        return False
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        return False
+    if (
+        tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER
+        and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
     ):
         return False
     cache_config = vllm_config.cache_config
@@ -956,8 +958,8 @@ def pooled_kda_verify(
     pool_block_tokens: int,
     num_spec_tokens: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Side-effect-free speculative KDA verify over uniform `W = 1 + K` windows."""
-    if not num_spec_tokens:
+    """Speculative KDA verify over uniform `W = 1 + K` windows (`StateWrite.NONE`)."""
+    if num_spec_tokens <= 0:
         raise ValueError("Pooled KDA speculative verify requires num_spec_tokens > 0")
     num_tokens = mixed_qkv.shape[0]
     num_heads = a_log.shape[0]
@@ -1030,6 +1032,8 @@ def pooled_kda_commit(
     num_spec_tokens: int,
 ) -> jax.Array:
     """Masked commit of the accepted prefix of each verify window."""
+    if num_spec_tokens <= 0:
+        raise ValueError("Pooled KDA speculative commit requires num_spec_tokens > 0")
     num_heads = a_log.shape[0]
     head_dim = dt_bias.shape[0] // num_heads
     if cache_qkv.shape[1] != 3 * dt_bias.shape[0]:
@@ -1081,10 +1085,10 @@ def pooled_kda_commit(
 
 
 _POOLED_KDA_VERIFY_COMMIT_OPS: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+_POOLED_KDA_VERIFY_COMMIT_OP_IDS = itertools.count()
 
 
 def build_pooled_kda_verify_commit_ops(
-    prefix: str,
     *,
     lower_bound: float | None,
     eps: float,
@@ -1093,7 +1097,6 @@ def build_pooled_kda_verify_commit_ops(
     beta_scale: float = 1.0,
 ):
     """Build the speculative verify and masked-commit pooled KDA ops."""
-    del prefix
     if num_spec_tokens <= 0:
         raise ValueError("Pooled KDA verify/commit ops require num_spec_tokens > 0")
     if beta_scale != 1.0:
@@ -1115,9 +1118,7 @@ def build_pooled_kda_verify_commit_ops(
         lower_bound,
         eps,
         num_spec_tokens,
-        beta_scale,
         conv_tag,
-        pallas.jax_op,
     )
     cached_ops = _POOLED_KDA_VERIFY_COMMIT_OPS.get(cache_key)
     if cached_ops is None:
@@ -1195,8 +1196,18 @@ def build_pooled_kda_verify_commit_ops(
                 num_spec_tokens=num_spec_tokens,
             )
 
-        verify_name = f"pallas::kda_pooled_verify_w{window}_conv_{conv_tag}_direct_pool"
-        commit_name = f"pallas::kda_pooled_commit_w{window}_conv_{conv_tag}_direct_pool"
+        op_id = next(_POOLED_KDA_VERIFY_COMMIT_OP_IDS)
+        lb_tag = (
+            "none"
+            if lower_bound is None
+            else f"{lower_bound:g}".replace("-", "m").replace(".", "p")
+        )
+        eps_tag = f"{eps:g}".replace("-", "m").replace(".", "p")
+        op_suffix = (
+            f"w{window}_conv_{conv_tag}_lb{lb_tag}_eps{eps_tag}_direct_pool_{op_id}"
+        )
+        verify_name = f"pallas::kda_pooled_verify_{op_suffix}"
+        commit_name = f"pallas::kda_pooled_commit_{op_suffix}"
         verify_op = pallas.jax_op(
             verify_name, verify_core, donate_argnums=(4, 13, 14, 15)
         )
