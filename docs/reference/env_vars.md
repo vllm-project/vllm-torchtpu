@@ -150,6 +150,39 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+| `RAIDEN_SHM_KEY` | `""` | Raiden shared-memory host-pool key. `TPURaidenOffloadingConnector` does not support shm-backed host pools and fails startup if this variable is set. |
+| `RAIDEN_STORAGE_PATH` | `""` | Directory (for `"posix"`) or optional root path/URI for `TPURaidenOffloadingConnector`'s storage tier behind host DRAM. Setting this variable (or `raiden_storage_path` / `raiden_storage_type` in `kv_connector_extra_config`) enables the storage tier; `raiden_storage_path` in `kv_connector_extra_config` wins over it. |
+| `RAIDEN_STORAGE_TYPE` | `""` | Storage backend type for `TPURaidenOffloadingConnector` (e.g., `"posix"` or an out-of-tree plugin type). Defaults to `"posix"` when only a storage path is set. Setting this environment variable alone without a storage path does not turn the tier on; use `raiden_storage_type` in `kv_connector_extra_config` to enable a pathless plugin. |
+| `RAIDEN_STORAGE_CAPACITY_GB` | `""` | Reported storage tier capacity in GiB (`""` leaves it unset; Raiden does not enforce it). `raiden_storage_capacity_gb` in `kv_connector_extra_config` wins over it. |
+| `RAIDEN_STORAGE_PROPERTIES` | `""` | Comma-separated `key=value` backend properties forwarded to Raiden (e.g., `"direct_io=true,metadata_cache_max_entries=4096"`). Merges key by key with `raiden_storage_properties` in `kv_connector_extra_config`, where extra config wins. |
+| `EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK` | `False` | Testing only: turns the storage tier's default refusal of pipeline parallelism (`pp_size > 1`) into a warning. `experimental_raiden_storage_skip_parallelism_check` in `kv_connector_extra_config` wins over it. |
+
+### Storage tier and out-of-tree plugins
+
+`TPURaidenOffloadingConnector` supports an optional storage tier behind the worker host DRAM pool. Set `raiden_storage_path` (or `RAIDEN_STORAGE_PATH`) for the built-in `"posix"` backend, or set `raiden_storage_type` in `kv_connector_extra_config` for a dynamically loaded out-of-tree TPU Raiden storage plugin. All engines sharing the storage tier must set `PYTHONHASHSEED` to the same integer value, and pipeline parallelism (`pp_size > 1`) is rejected by default.
+
+Out-of-tree storage plugins require `tpu-sync-torch>=0.1.1.dev20261130082033` (which includes TPU Raiden's C ABI v1 dynamic plugin loader). Every non-`"posix"` backend must provide an absolute, existing shared-library path in `raiden_storage_properties.dynamically_loaded_backend_path` (or via `RAIDEN_STORAGE_PROPERTIES`); `raiden_storage_path` is optional and is forwarded as `root_dir` only when set:
+
+```bash
+export PYTHONHASHSEED=0
+
+vllm serve <MODEL> \
+  --kv-transfer-config '{
+    "kv_connector": "TPURaidenOffloadingConnector",
+    "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "cpu_bytes_to_use": 17179869184,
+      "raiden_storage_type": "custom_plugin",
+      "raiden_storage_properties": {
+        "dynamically_loaded_backend_path": "/opt/plugins/libcustom_storage_plugin.so",
+        "socket_path": "/var/run/storage/daemon.sock"
+      }
+    }
+  }'
+```
+
+**Shared-memory arena limitation:** `TPURaidenOffloadingConnector` refuses `RAIDEN_SHM_KEY` and never passes `enable_shm` to `KVCacheManager`, so the worker host DRAM pool has no backing file descriptor. `tpu-sync` therefore skips `register_shm_arena` during plugin initialization and passes `fd = -1` in every `RaidenHostSlice`. A plugin that requires a Raiden-managed shared-memory arena cannot work in this connector; plugins must transfer data using each slice's host `ptr` and `size` (for example, through their own staging buffer).
 
 ---
 

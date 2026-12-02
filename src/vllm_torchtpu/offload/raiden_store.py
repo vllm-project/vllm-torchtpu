@@ -2351,6 +2351,8 @@ _STORAGE_SKIP_PARALLELISM_CHECK_KEY = (
 
 # Default storage backend type when only raiden_storage_path is set.
 _POSIX_STORAGE_TYPE = "posix"
+# Pass-through property pointing to the shared library for out-of-tree plugins.
+_STORAGE_PLUGIN_PATH_PROPERTY = "dynamically_loaded_backend_path"
 
 # Backend properties the connector sets itself, mapped to where each comes
 # from. The pass-through properties may not set them, so each has one source.
@@ -2508,18 +2510,24 @@ def resolve_storage_config(
 ) -> RaidenStorageConfig | None:
     """Read and check the storage-tier settings. None means the tier is off.
 
-    The tier is on when either `raiden_storage_path` (RAIDEN_STORAGE_PATH) or
-    `raiden_storage_type` (RAIDEN_STORAGE_TYPE) is set; the other settings are
-    read only then. When only a path is set, the type defaults to `"posix"`.
-    Connector-side checks raise ValueError so bad settings fail fast before
-    workers spawn (for example, an unwritable `"posix"` directory would
-    otherwise surface only on writes).
+    The tier is on when `raiden_storage_path` (RAIDEN_STORAGE_PATH) is set, or
+    when `raiden_storage_type` is set in `kv_connector_extra_config`; the other
+    settings are read only then. `RAIDEN_STORAGE_TYPE` alone does not turn the
+    tier on without a path, so engines exporting `RAIDEN_STORAGE_TYPE=posix`
+    for DRAM-only runs stay unaffected. When only a path is set, the type
+    defaults to `"posix"`.
+
+    Connector-side checks raise ValueError so bad settings stop engine startup
+    before workers spawn: in `tpu-sync`, `PosixKVBackend` ignores directory
+    creation errors (so saves would fail later), while unknown backend types or
+    bad plugin configs stop worker initialization with a fatal error.
 
     For `"posix"`, `raiden_storage_path` must be an absolute writable directory
-    (created if missing). Non-POSIX backends (including dynamically loaded
-    out-of-tree plugins) do not require a local directory; Raiden validates
-    their backend type, plugin loading, and pass-through properties during
-    backend initialization, failing startup if any check fails.
+    (created if missing). Non-POSIX backends (dynamically loaded out-of-tree
+    plugins) do not require a local directory, but must provide an absolute,
+    existing `dynamically_loaded_backend_path` in `raiden_storage_properties`;
+    Raiden validates the plugin ABI and pass-through properties when building
+    the backend.
 
     Pipeline parallelism is refused by default until end-to-end validation
     completes. For testing only,
@@ -2530,11 +2538,10 @@ def resolve_storage_config(
     raw_root_dir = _storage_setting(
         extra_config, _STORAGE_PATH_KEY, envs.RAIDEN_STORAGE_PATH
     )
-    raw_storage_type = _storage_setting(
-        extra_config, _STORAGE_TYPE_KEY, envs.RAIDEN_STORAGE_TYPE
-    )
-    if not raw_root_dir and not raw_storage_type:
+    extra_storage_type = _storage_setting(extra_config, _STORAGE_TYPE_KEY, "")
+    if not raw_root_dir and not extra_storage_type:
         return None
+    raw_storage_type = extra_storage_type or envs.RAIDEN_STORAGE_TYPE
     storage_type = (raw_storage_type or _POSIX_STORAGE_TYPE).lower()
     is_posix = storage_type == _POSIX_STORAGE_TYPE
     if is_posix:
@@ -2596,6 +2603,26 @@ def resolve_storage_config(
         root_dir = os.path.normpath(raw_root_dir)
         _ensure_writable_dir(root_dir)
     else:
+        plugin_path = properties.get(_STORAGE_PLUGIN_PATH_PROPERTY, "")
+        if not plugin_path:
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: non-POSIX storage type "
+                f"{storage_type!r} requires "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY!r} in "
+                f"{_STORAGE_PROPERTIES_KEY} / RAIDEN_STORAGE_PROPERTIES"
+            )
+        if not os.path.isabs(plugin_path):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY} {plugin_path!r} must be "
+                "absolute"
+            )
+        if not os.path.isfile(plugin_path):
+            raise ValueError(
+                f"TPURaidenOffloadingConnector: "
+                f"{_STORAGE_PLUGIN_PATH_PROPERTY} {plugin_path!r} does not "
+                "exist or is not a file"
+            )
         root_dir = raw_root_dir or None
     return RaidenStorageConfig(
         storage_type=storage_type,
@@ -2700,6 +2727,10 @@ def _new_storage_backend_config(impl: Any, storage: RaidenStorageConfig) -> Any:
     cfg.type = storage.storage_type
     for key, value in storage.properties:
         cfg.set_property(key, value)
+        if key == _STORAGE_PLUGIN_PATH_PROPERTY and hasattr(
+            cfg, _STORAGE_PLUGIN_PATH_PROPERTY
+        ):
+            cfg.dynamically_loaded_backend_path = value
     if storage.root_dir is not None:
         cfg.set_property("root_dir", storage.root_dir)
     cfg.set_property("model_name", storage.model_name)
