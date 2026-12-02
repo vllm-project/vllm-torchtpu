@@ -681,3 +681,111 @@ def test_attn_work_cap_holds_chunk_with_most_attention_work(shared_model_config)
     scheduler._other_rank_decoding = True
     scheduler.add_request(_make_real_request("wait", 64, hasher, seed=3))
     assert scheduler.schedule().num_scheduled_tokens == {"fresh": 64, "wait": 64}
+
+
+@pytest.mark.parametrize(
+    ("env_tile", "block_size", "need_mamba", "expected"),
+    [
+        (32, 1664, False, 32),
+        (32, 1664, True, 1664),
+        (1664, 1664, True, 1664),
+        (2000, 1664, True, 3328),
+        (3328, 1664, True, 3328),
+    ],
+)
+def test_hybrid_mamba_aligns_attn_tile_tokens(
+    monkeypatch, env_tile, block_size, need_mamba, expected
+):
+    monkeypatch.setenv("VLLM_TPU_SRPT_ATTN_TILE_TOKENS", str(env_tile))
+
+    def _fake_init(self, *args, **kwargs):
+        self.need_mamba_block_aligned_split = need_mamba
+        self.block_size = block_size
+
+    monkeypatch.setattr(AsyncScheduler, "__init__", _fake_init)
+    sched = SrptPrefillScheduler()
+    assert sched.attn_tile_tokens == expected
+
+
+def test_hybrid_mamba_split_caps_before_super_and_counts_work_once(monkeypatch):
+    super_calls = []
+
+    def _fake_super_split(self, request, num_new_tokens, num_local=0, num_ext=0) -> int:
+        super_calls.append((request.request_id, num_new_tokens, num_local, num_ext))
+        # Simulate an early Mamba stop boundary clipping p0 from 3328 to 1664.
+        if request.request_id == "p_early" and num_new_tokens > 1664:
+            return 1664
+        return num_new_tokens
+
+    def _fake_super_lookahead(self, request, num_computed, num_new) -> int:
+        return num_new
+
+    monkeypatch.setattr(AsyncScheduler, "_mamba_block_aligned_split", _fake_super_split)
+    monkeypatch.setattr(
+        AsyncScheduler, "_reserve_prefill_lookahead", _fake_super_lookahead
+    )
+
+    sched = SrptPrefillScheduler.__new__(SrptPrefillScheduler)
+    sched.need_mamba_block_aligned_split = True
+    sched.block_size = 1664
+    sched.attn_tile_tokens = 1664
+    sched.attn_work_cap = 200_000_000
+    sched._in_schedule = True
+    sched._attn_cap_on = True
+    sched._attn_work = 0.0
+    sched._attn_prefill_scheduled = False
+    sched._attn_capped = set()
+
+    # Decode request passes through _mamba_block_aligned_split untouched.
+    dec = SimpleNamespace(
+        request_id="dec", num_computed_tokens=100_000, num_prompt_tokens=100_000
+    )
+    n_dec = sched._mamba_block_aligned_split(dec, 4)
+    n_dec = sched._reserve_prefill_lookahead(dec, 100_000, n_dec)
+    assert n_dec == 4
+    exp_work = 4 * (100_000 + 2.0)
+    assert sched._attn_work == pytest.approx(exp_work)
+    assert sched._attn_prefill_scheduled is False
+
+    # Deep prefill at 94,848 (57*1664): room ~199.6M fits 2081 -> rounded to 1664.
+    p0 = SimpleNamespace(
+        request_id="p0", num_computed_tokens=94_848, num_prompt_tokens=100_000
+    )
+    n0 = sched._mamba_block_aligned_split(p0, 5152)
+    assert n0 == 1664
+    assert "p0" in sched._attn_capped
+    assert sched._attn_work == pytest.approx(exp_work)
+    n0 = sched._reserve_prefill_lookahead(p0, 94_848, n0)
+    assert n0 == 1664
+    exp_work += 1664 * (94_848 + 832.0)
+    assert sched._attn_work == pytest.approx(exp_work)
+    assert sched._attn_prefill_scheduled is True
+
+    # Second deep prefill fits < 1 block; returns 0 with no super call or work.
+    p1 = SimpleNamespace(
+        request_id="p1", num_computed_tokens=94_848, num_prompt_tokens=100_000
+    )
+    n1 = sched._mamba_block_aligned_split(p1, 5152)
+    assert n1 == 0
+    assert all(cid != "p1" for cid, *_ in super_calls)
+    assert sched._attn_work == pytest.approx(exp_work)
+
+    # Early-stop clip inside super() is what gets accounted into _attn_work.
+    sched._attn_work = 0.0
+    sched._attn_prefill_scheduled = False
+    sched._attn_capped.clear()
+    pe = SimpleNamespace(
+        request_id="p_early", num_computed_tokens=0, num_prompt_tokens=100_000
+    )
+    ne = sched._mamba_block_aligned_split(pe, 3328)
+    assert ne == 1664
+    ne = sched._reserve_prefill_lookahead(pe, 0, ne)
+    assert ne == 1664
+    assert sched._attn_work == pytest.approx(1664 * 832.0)
+
+    # When cap is off (e.g. B_dec == 0), prefill passes through unshrunk.
+    sched._attn_cap_on = False
+    pu = SimpleNamespace(
+        request_id="p_uncapped", num_computed_tokens=94_848, num_prompt_tokens=100_000
+    )
+    assert sched._mamba_block_aligned_split(pu, 16_640) == 16_640

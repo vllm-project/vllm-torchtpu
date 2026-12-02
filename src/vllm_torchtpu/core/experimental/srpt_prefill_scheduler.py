@@ -99,7 +99,26 @@ class SrptPrefillScheduler(AsyncScheduler):
         # Target request id -> (failed holds, first step a hold may retry).
         self._hold_backoff: dict[str, tuple[int, int]] = {}
         self.attn_work_cap = envs.VLLM_TPU_SRPT_ATTN_WORK_CAP
-        self.attn_tile_tokens = max(envs.VLLM_TPU_SRPT_ATTN_TILE_TOKENS, 1)
+        tile = max(envs.VLLM_TPU_SRPT_ATTN_TILE_TOKENS, 1)
+        if (
+            self.need_mamba_block_aligned_split
+            and self.block_size > 0
+            and tile % self.block_size != 0
+        ):
+            # Hybrid mamba_cache_mode=align requires non-final prefill splits
+            # on Scheduler.block_size boundaries; round up unaligned tiles.
+            aligned = (
+                (tile + self.block_size - 1) // self.block_size
+            ) * self.block_size
+            logger.info(
+                "SrptPrefillScheduler: aligning attn_tile_tokens %d -> %d "
+                "to match Mamba scheduler block_size=%d",
+                tile,
+                aligned,
+                self.block_size,
+            )
+            tile = aligned
+        self.attn_tile_tokens = tile
         # Whether another DP rank decoded in the last step the runner reported,
         # and whether the cap applies to the step being scheduled.
         self._other_rank_decoding = False
@@ -224,18 +243,56 @@ class SrptPrefillScheduler(AsyncScheduler):
         """Tokens from ``context`` to the next multiple of the attention tile."""
         return self.attn_tile_tokens - context % self.attn_tile_tokens
 
+    def _mamba_block_aligned_split(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_local_computed_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+    ) -> int:
+        # On hybrid models with mamba_cache_mode="align", Scheduler.schedule()
+        # runs this hook before _reserve_prefill_lookahead(). Apply the cap
+        # here so Mamba alignment and early-stop boundaries run on the capped
+        # chunk, and defer _attn_work accounting to _reserve_prefill_lookahead()
+        # so each scheduled chunk is counted exactly once.
+        if self._in_schedule and self._attn_cap_on and num_new_tokens > 0:
+            start = (
+                request.num_computed_tokens
+                + num_new_local_computed_tokens
+                + num_external_computed_tokens
+            )
+            if start < request.num_prompt_tokens:
+                capped = self._attn_cap_tokens(
+                    start,
+                    num_new_tokens,
+                    self._attn_work,
+                    self._attn_prefill_scheduled,
+                )
+                if capped < num_new_tokens:
+                    self._attn_capped.add(request.request_id)
+                    num_new_tokens = capped
+                if num_new_tokens == 0:
+                    return 0
+        return super()._mamba_block_aligned_split(
+            request,
+            num_new_tokens,
+            num_new_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+
     def _reserve_prefill_lookahead(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
         # Scheduler.schedule() calls this on every request it is about to
         # schedule, in both queues, after its token budget limits, so it is
-        # where the step's attention work is tracked and capped.
+        # where the step's attention work is tracked and capped (for hybrid
+        # Mamba models, capping already ran in _mamba_block_aligned_split()).
         if not (self._in_schedule and self._attn_cap_on):
             return super()._reserve_prefill_lookahead(
                 request, num_computed_tokens, num_new_tokens
             )
         prefill = num_computed_tokens < request.num_prompt_tokens
-        if prefill and num_new_tokens > 0:
+        if not self.need_mamba_block_aligned_split and prefill and num_new_tokens > 0:
             capped = self._attn_cap_tokens(
                 num_computed_tokens,
                 num_new_tokens,
@@ -449,8 +506,10 @@ class SrptPrefillScheduler(AsyncScheduler):
             candidate = (
                 max(
                     candidates,
-                    key=lambda r: alloc[r.request_id]
-                    * (r.num_computed_tokens + alloc[r.request_id] / 2),
+                    key=lambda r: (
+                        alloc[r.request_id]
+                        * (r.num_computed_tokens + alloc[r.request_id] / 2)
+                    ),
                 )
                 if left >= need
                 else candidates[0]
