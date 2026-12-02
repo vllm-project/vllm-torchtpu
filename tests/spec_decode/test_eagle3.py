@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import functools
 from types import SimpleNamespace
 from unittest import mock
 
@@ -759,13 +760,35 @@ def test_unwrap_model_out_gives_both_carry_gather_forms(out, aliased):
     assert (last_hidden is hidden) is aliased
 
 
-def test_prepare_draft_inputs_device_seed_padded_matches_exact():
+def test_precompile_runs_the_carry_gather_precompile():
+    """precompile() warms step 0's carry gather along with the other draft
+    programs; without that call the carry gather compiles after warm-up."""
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(enforce_eager=False)
+    called = []
+    for name in (
+        "_precompile_combine_hidden_states",
+        "_precompile_draft_seed",
+        "_precompile_compute_logits",
+        "_precompile_topk_restore",
+        "_precompile_draft_gather_rows",
+        "_precompile_draft_gather_carries",
+    ):
+        setattr(proposer, name, functools.partial(called.append, name))
+    proposer.precompile()
+    assert "_precompile_draft_gather_carries" in called
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_prepare_draft_inputs_device_seed_padded_matches_exact(start):
     """The runner may hand the drafter the sampler's padded output whole as
     the bootstrap device seed (one chunk). The drafter reads only its
     requests' rows, so the seeds equal those from an exact-length seed,
-    including a request in partial prefill in the middle of the chunk."""
+    including a request in partial prefill in the middle of the chunk. A
+    chunk that starts past the batch's first request reads its own rows of
+    the batch-wide seed."""
     device = torch.device("cpu")
-    req_ids = ["r0", "r1", "r2"]
+    req_ids = [f"x{i}" for i in range(start)] + ["r0", "r1", "r2"]
     proposer = _make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
         input_batch=SimpleNamespace(req_ids=req_ids),
@@ -790,14 +813,15 @@ def test_prepare_draft_inputs_device_seed_padded_matches_exact():
             input_ids=torch.arange(16, dtype=torch.int32),
             position_ids=torch.arange(16, dtype=torch.int32),
             query_start_loc_np=np.array([0, 2, 5, 7], dtype=np.int32),
-            start_index=0,
+            start_index=start,
             num_reqs=3,
             device=device,
         )
         proposer._prepare_draft_inputs(
             chunk,
             sampled_token_ids=None,
-            discard_sampled_tokens_req_indices=[1],
+            # Discard indices are batch-level: r1 is the chunk's second row.
+            discard_sampled_tokens_req_indices=[start + 1],
             num_rejected_tokens_np=None,
             # r1's next prompt token is the one at 0 computed + 3 scheduled.
             scheduler_output=SimpleNamespace(num_scheduled_tokens={"r1": 3}),
@@ -805,11 +829,92 @@ def test_prepare_draft_inputs_device_seed_padded_matches_exact():
         )
         return seeds.pop()
 
-    exact = run(torch.tensor([101, 999, 103], dtype=torch.int32))
-    padded = run(torch.tensor([101, 999, 103, -7, -7, -7, -7, -7], dtype=torch.int32))
+    # The rows before the chunk belong to other requests; a gather that
+    # ignored the chunk's start would read them.
+    lead = [-5] * start
+    exact = run(torch.tensor(lead + [101, 999, 103], dtype=torch.int32))
+    padded = run(
+        torch.tensor(lead + [101, 999, 103, -7, -7, -7, -7, -7], dtype=torch.int32)
+    )
     assert exact == padded
     assert exact[:3] == [101, 303, 103]
     assert set(exact[3:]) == {103}
+
+
+def _async_width8_proposer(num_tokens_paddings):
+    proposer = _make_proposer(draft_tp=1)
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        device=torch.device("cpu"),
+        requests={},
+        num_tokens_paddings=num_tokens_paddings,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    # These tests check the gather index and rejected counts; the compiled
+    # scatter has its own tests.
+    proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
+    return proposer
+
+
+def _async_width8_inputs(qsl_upload):
+    """Two real requests (qsl [0, 4, 8]) at a sampler width of 8."""
+    chunk = _make_chunk(
+        input_ids=torch.arange(16, dtype=torch.int32),
+        position_ids=torch.arange(16, dtype=torch.int32),
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        device=torch.device("cpu"),
+        draft_lengths=torch.full((8,), 3, dtype=torch.int32),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor(qsl_upload, dtype=torch.int32)
+        ),
+    )
+    next_tokens = torch.full((8, 4), -1, dtype=torch.int32)
+    next_tokens[0, :3] = torch.tensor([91, 92, 201], dtype=torch.int32)
+    next_tokens[1, 0] = 202
+    kwargs = dict(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+        next_tokens_device=next_tokens,
+    )
+    return chunk, kwargs
+
+
+def test_async_gather_index_is_cut_to_a_loop_bucket_below_the_width():
+    """With a loop bucket p smaller than the sampler width, the async path
+    returns a gather index of p rows: the real requests' seed positions, then
+    the last one repeated."""
+    proposer = _async_width8_proposer([4, 8, 16])
+    assert proposer._loop_bucket(2) == 4
+    chunk, kwargs = _async_width8_inputs([0, 4, 8] + [8] * 6)
+    _, _, last, rej = proposer._prepare_draft_inputs(chunk, **kwargs)
+    # r0 accepted 2 of 3 drafts (1 rejected): seed at 4 - 1 - 1; r1 accepted
+    # none (3 rejected): seed at 8 - 1 - 3.
+    assert last.shape == (4,)
+    assert last.tolist() == [2, 4, 4, 4]
+    assert rej.tolist() == [1, 3, 0, 0, 0, 0, 0, 0]
+
+
+def test_async_seed_takes_a_query_start_loc_upload_shorter_than_the_width():
+    """The chunk's query_start_loc upload is sized by its kernel request cap,
+    which can sit below the sampler width. The rows past it take the last
+    end, so the seeds, gather index and rejected counts equal those from a
+    full-width upload."""
+    proposer = _async_width8_proposer([16, 32])
+    full = proposer._prepare_draft_inputs(
+        *_async_width8_inputs([0, 4, 8] + [8] * 6)[:1],
+        **_async_width8_inputs([0, 4, 8] + [8] * 6)[1],
+    )
+    # A kernel request cap of 4: 5 entries, below width + 1 = 9.
+    short = proposer._prepare_draft_inputs(
+        *_async_width8_inputs([0, 4, 8, 8, 8])[:1],
+        **_async_width8_inputs([0, 4, 8, 8, 8])[1],
+    )
+    for a, b in zip(full, short):
+        assert torch.equal(torch.as_tensor(a), torch.as_tensor(b))
 
 
 def test_propose_delegates_carry_aggregation_after_gather():
@@ -872,6 +977,80 @@ def test_propose_delegates_carry_aggregation_after_gather():
     )
 
     assert events == ["gather", "aggregate", "propose_token"]
+
+
+def test_async_propose_cuts_the_loop_rejected_count_to_the_kernel_width(monkeypatch):
+    """In an async step the rejected count arrives at the sampler's padded
+    width (8 here), which can sit above the chunk's kernel request cap (4).
+    The loop steps subtract it from the chunk's kernel-width seq_lens, so
+    propose hands them the first kernel-width rows."""
+    # The stub runner has no upload cache (TPU_H2D_REUSE_STEADY, on by default).
+    monkeypatch.setenv("TPU_H2D_REUSE_STEADY", "0")
+    device = torch.device("cpu")
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[16, 32],
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(16, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2], dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((16, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    rejected = torch.tensor([1, 2, 0, 0, 0, 0, 0, 0], dtype=torch.int32)
+    proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
+        torch.zeros(16, dtype=torch.int32, device=device),
+        chunk.position_ids,
+        torch.tensor([0, 1] + [1] * 14, dtype=torch.int64, device=device),
+        rejected,
+    )
+    seen = {}
+
+    def forward(**kwargs):
+        if kwargs["step_idx"] > 0:
+            seen["num_rejected_dev"] = kwargs["num_rejected_dev"]
+        rows = kwargs["input_ids"].shape[0]
+        return torch.zeros((rows, 1), device=device), torch.zeros(
+            (rows, 1), device=device
+        )
+
+    proposer._forward_draft = forward
+    proposer._draft_gather_carries = lambda hidden, positions, last_hidden, idx: (
+        hidden[idx],
+        positions[idx],
+        last_hidden[idx],
+    )
+    proposer._draft_propose_token = lambda last_hidden: torch.zeros(
+        last_hidden.shape[0], dtype=torch.int32
+    )
+    proposer.propose(
+        sampled_token_ids=None,
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(
+            num_scheduled_tokens={}, scheduled_spec_decode_tokens={}
+        ),
+        return_device=True,
+        next_tokens_per_chunk=[torch.zeros((8, 3), dtype=torch.int32)],
+    )
+    assert seen["num_rejected_dev"].tolist() == [1, 2, 0, 0]
 
 
 @pytest.mark.tpu_test
