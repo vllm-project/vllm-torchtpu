@@ -704,9 +704,10 @@ class _StubRoutedExperts(torch.nn.Module):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.quant_method.apply_monolithic(
-            self, x, router_logits, input_ids=input_ids
+            self, x, router_logits, input_ids=input_ids, x_scale=x_scale
         )
 
 
