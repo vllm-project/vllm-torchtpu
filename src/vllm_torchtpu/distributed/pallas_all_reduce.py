@@ -50,6 +50,7 @@ from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
+from vllm_torchtpu.kernels.collectives import pair_reduce_scatter
 from vllm_torchtpu.kernels.collectives import qar_all_reduce as qar
 from vllm_torchtpu.kernels.collectives import qar_reduce_scatter as qrs
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel
@@ -72,7 +73,8 @@ class _Armed:
     # Every rank's mesh index equals its group rank (decided once, from all
     # ranks' indices, so the answer is the same on every rank).
     rank_ordered: bool = False
-    # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS), or None.
+    # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
+    # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
     # Small 32-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
@@ -398,14 +400,40 @@ def _hier_rs_body(axis: str, min_rows: int, chip_perm):
     return body
 
 
-def _make_rs_op(mesh, min_rows: int, hier: bool = False):
+def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
+    """TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: the chip-pairs-first kernel (its
+    `wire`) from min_bytes of x where it takes the shape, else psum_scatter."""
+
+    def body(x, rank):
+        rows, hidden = x.shape
+        # Static per bucket: decided at trace time inside the op.
+        chunk = pair_reduce_scatter.chunk_rows(rows, hidden, n, wire)
+        if chunk is not None and x.size * x.dtype.itemsize >= min_bytes:
+            if rows not in _QRS_TRACED:
+                _QRS_TRACED.add(rows)
+                logger.warning("tp_reduce_scatter: pair_reduce_scatter (%s) lowered for"
+                               " [%d, %d]", wire, rows, hidden)
+            return pair_reduce_scatter.reduce_scatter(x, rank, table, chunk, wire)
+        return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
+
+    return body
+
+
+def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None):
+    """The row reduce-scatter op: qar_reduce_scatter, hierrs_tc (`hier`), or
+    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
-    devices = _qar_devices(mesh)
-    if hier:
-        body = _hier_rs_body(axis, min_rows, _chip_perm(devices))
+    if pair_wire is not None:
+        table = pair_reduce_scatter.topology_table(d.id for d in mesh.devices.flat)
+        body = _pair_rs_body(n, min_rows, axis, table, pair_wire)
+        name = f"pallas::tp_pair_reduce_scatter_{pair_wire}"
+    elif hier:
+        body = _hier_rs_body(axis, min_rows, _chip_perm(_qar_devices(mesh)))
+        name = "pallas::tp_hier_reduce_scatter"
     else:
-        body = _rs_body(axis, min_rows, qrs.layout_table(devices))
+        body = _rs_body(axis, min_rows, qrs.layout_table(_qar_devices(mesh)))
+        name = "pallas::tp_qar_reduce_scatter"
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         body,
@@ -423,7 +451,7 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::tp_hier_reduce_scatter" if hier else "pallas::tp_qar_reduce_scatter",
+        name,
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -431,6 +459,22 @@ def _make_rs_op(mesh, min_rows: int, hier: bool = False):
     )
     op.register_fake(lambda x, rank: x.new_empty((x.shape[0] // n, x.shape[1])))
     return op
+
+
+def _pair_rs_selftest(op, rank, mesh_index: int, n: int, rows: int, hidden: int,
+                      device, tol: float) -> bool:
+    """Whether the pair reduce-scatter op gives this rank the sum of its rows
+    block within tol (the sums are integers: a misplaced chunk is off by more)."""
+    x = _selftest_inputs(n, rows, hidden)
+    block = rows // n
+    want = x.sum(0)[mesh_index * block : (mesh_index + 1) * block]
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        mine = torch.from_numpy(x[mesh_index]).to(torch.bfloat16).to(device)
+        got = op(mine, rank).to(torch.float32).cpu().numpy()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    return bool(np.max(np.abs(got - want)) <= tol)
 
 
 def _qrs_selftest(op, rank, n: int, hidden: int, device, rows: int) -> dict:
@@ -748,6 +792,33 @@ def arm(hidden: int, device: torch.device) -> bool:
                 " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS);"
                 " self-test passed: %s", rs_min, [round(r["rel"], 5) for r in seen],
             )
+    rs_min_bytes = envs.TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES
+    if rs_min_bytes > 0:
+        if rs_op is not None:
+            raise ValueError("TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES is exclusive with"
+                             " TPU_MINIMAX_M3_SP_QRS and TPU_MINIMAX_M3_SP_HIER_RS")
+        # The kernel gives mesh index i rows block i; the group's
+        # reduce-scatter gives it to group rank i.
+        if not rank_ordered:
+            raise RuntimeError("TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES needs a rank-ordered"
+                               " mesh (mesh index == TP rank)")
+        wire = envs.TPU_TP_PAIR_REDUCE_SCATTER_WIRE
+        # Raises on a mesh that is not a tpu7x 2x2x1 (the flag asks for it).
+        rs_op = _make_rs_op(mesh, rs_min_bytes, pair_wire=wire)
+        # The smallest kernel shape at the byte floor (whole chunks).
+        unit = n * pair_reduce_scatter.CHUNK_ROWS
+        test_rows = unit * max(1, -(-rs_min_bytes // (unit * hidden * 2)))
+        # int8: each hop's sums (|s| <= 20) are off by up to 20 / 254, and the
+        # bf16 partial and output sums (|s| <= 40) by up to 1/8.
+        tol = 0.0 if wire == "bf16" else 0.75
+        ok = _pair_rs_selftest(rs_op, rank, mesh_index, n, test_rows, hidden, device, tol)
+        if not all(_gather(ok)):
+            raise RuntimeError(f"tp_reduce_scatter: pair self-test failed at {test_rows} rows")
+        logger.info(
+            "tp_reduce_scatter: pair_reduce_scatter (wire %s) on TP reduce-scatters of"
+            " >= %d B (TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES); self-test at %d rows passed",
+            wire, rs_min_bytes, test_rows,
+        )
     gather_op = None
     if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
         if not rank_ordered:
@@ -807,7 +878,8 @@ def all_reduce(ranks, x: torch.Tensor) -> torch.Tensor | None:
 
 def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     """Row reduce-scatter of x over the group of `ranks` with the armed
-    qar_reduce_scatter op (rank r gets rows [r T/n, (r + 1) T/n) of the sum),
+    row reduce-scatter op (qar_reduce_scatter, hierrs_tc or
+    pair_reduce_scatter; rank r gets rows [r T/n, (r + 1) T/n) of the sum),
     or None when it is not armed for this group or tensor (the caller takes
     its usual path). Sizes below the op's minimum take a psum_scatter inside
     the op, so every bucket traces the same graph."""

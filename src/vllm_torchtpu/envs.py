@@ -128,6 +128,8 @@ if TYPE_CHECKING:
     USE_MOE_TP_DECODE_KERNEL: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
+    TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
+    TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
     TPU_TP_AR_QDQ_ROWS: int = 0
     TPU_TP_QAR_MIN_TOKENS: int = 0
@@ -1279,6 +1281,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instead of XLA's TensorCore all-gather. Same bits.
     "TPU_TP_PALLAS_SMALL_ALL_GATHER": env_bool(
         "TPU_TP_PALLAS_SMALL_ALL_GATHER", default=False
+    ),
+    # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
+    # [rows, hidden] tensors of at least this many bytes per rank take the
+    # chip-pairs-first reduce-scatter (kernels/collectives/
+    # pair_reduce_scatter.py) instead of XLA's, on a tpu7x 2x2x1 at TP8 with a
+    # rank-ordered mesh (arming refuses others); smaller ones a psum_scatter
+    # inside the same op. Exclusive with TPU_MINIMAX_M3_SP_QRS and
+    # TPU_MINIMAX_M3_SP_HIER_RS. 0 (default): off.
+    "TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES": env_int(
+        "TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES", 0
+    ),
+    # How that reduce-scatter's chip sums cross chips: "bf16", or "int8" with
+    # an f32 scale per row and 128 columns (half the cross-chip bytes; lossy).
+    "TPU_TP_PAIR_REDUCE_SCATTER_WIRE": env_with_choices(
+        "TPU_TP_PAIR_REDUCE_SCATTER_WIRE", "bf16", ["bf16", "int8"]
     ),
     # Pallas TP all-reduce on the activation's own [rows, hidden] layout when
     # rows is a multiple of this value (0, default: off). Off, the kernel runs
