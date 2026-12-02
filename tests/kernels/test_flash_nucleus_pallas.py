@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.test_flash_nucleus_kernel import exact_support_mask
 from vllm_torchtpu.kernels.flash_nucleus import (
     DEFAULT_K_LANE,
     LANE_WIDTH,
@@ -29,53 +30,35 @@ from vllm_torchtpu.kernels.flash_nucleus import (
     is_pallas_supported,
     select_block_sizes,
 )
+from vllm_torchtpu.kernels.flash_nucleus import kernel as kernel_mod
+from vllm_torchtpu.kernels.flash_nucleus import pallas_kernel as pallas_mod
 from vllm_torchtpu.kernels.flash_nucleus.kernel import _apply_logit_postprocess
-
-
-def _exact_support_mask(
-    logits: np.ndarray,
-    temperatures: np.ndarray,
-    top_k: np.ndarray,
-    top_p: np.ndarray,
-) -> np.ndarray:
-    """Reference per-row boolean support mask matching top-k then top-p."""
-    rows, vocab = logits.shape
-    mask = np.zeros((rows, vocab), dtype=bool)
-    for b in range(rows):
-        if temperatures[b] <= 1e-5:
-            mask[b, int(np.argmax(logits[b]))] = True
-            continue
-        z = logits[b].astype(np.float64) / float(temperatures[b])
-        keep = np.isfinite(z)
-        k = int(top_k[b])
-        if 0 < k < vocab:
-            kth = np.partition(z[keep], -k)[-k]
-            keep = keep & (z >= kth)
-        p = float(top_p[b])
-        if p < 1.0:
-            z_k = np.where(keep, z, -np.inf)
-            z_k = z_k - np.max(z_k)
-            probs = np.exp(z_k)
-            probs /= np.sum(probs)
-            order = np.argsort(-probs, kind="stable")
-            cs = np.cumsum(probs[order])
-            cut_idx = min(int(np.searchsorted(cs, p, side="left")), len(order) - 1)
-            keep = keep & (probs >= probs[order[cut_idx]] - 1e-6)
-        mask[b] = keep
-    return mask
+from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import (
+    _VMEM_BUDGET_FRACTION,
+    _est_vmem_bytes,
+)
 
 
 def test_pallas_envelope_and_vmem_block_sizes():
     assert is_pallas_supported(256, 512, jnp.bfloat16)
-    assert is_pallas_supported(128, 128, jnp.float32)
-    assert not is_pallas_supported(256, 512, jnp.bfloat16, has_bias=True)
+    assert is_pallas_supported(256, 512, jnp.bfloat16, x_dtype=jnp.bfloat16)
+    assert not is_pallas_supported(256, 512, jnp.bfloat16, x_dtype=jnp.float32)
+    assert not is_pallas_supported(128, 128, jnp.float32)
+    assert not is_pallas_supported(256, 512, jnp.float16)
     assert not is_pallas_supported(256, 512, jnp.int8)
     assert not is_pallas_supported(192, 512, jnp.bfloat16)
     assert not is_pallas_supported(256, 300, jnp.bfloat16)
     assert not is_pallas_supported(4096, 18992, jnp.bfloat16)
 
+    # Pin the 64 MiB VMEM tile choice cited for B=512, H=4096, V=32768.
+    assert select_block_sizes(
+        512, 4096, 32768, weight_itemsize=2, vmem_capacity_bytes=64 * 1024 * 1024
+    ) == (512, 1024, 2048)
+
+    bm_by_vmem: dict[tuple[int, int], int] = {}
     for vmem_mib in (32, 64, 128):
         vmem_bytes = vmem_mib * 1024 * 1024
+        budget = int(vmem_bytes * _VMEM_BUDGET_FRACTION)
         for batch in (1, 16, 256, 512, 640):
             b_m, b_v, b_k = select_block_sizes(
                 batch, 4096, 32768, weight_itemsize=2, vmem_capacity_bytes=vmem_bytes
@@ -83,15 +66,51 @@ def test_pallas_envelope_and_vmem_block_sizes():
             assert b_m >= 8 and b_m % 8 == 0
             assert 32768 % b_v == 0 and b_v % LANE_WIDTH == 0
             assert 4096 % b_k == 0 and b_k % LANE_WIDTH == 0
+            assert (
+                _est_vmem_bytes(b_m, b_v, b_k, hidden_size=4096, weight_itemsize=2)
+                <= budget
+            )
+            # Must cover small/medium batches rather than collapsing to b_m=8.
+            rounded_batch = max(8, ((batch + 7) // 8) * 8)
+            if rounded_batch <= 128:
+                assert b_m == rounded_batch
+            bm_by_vmem[(vmem_mib, batch)] = b_m
+
+    for batch in (512, 640):
+        assert bm_by_vmem[(32, batch)] <= bm_by_vmem[(64, batch)]
+        assert bm_by_vmem[(64, batch)] <= bm_by_vmem[(128, batch)]
 
 
-def test_use_pallas_falls_back_cleanly_on_cpu_and_unaligned_shapes():
-    """use_pallas=True must route unsupported shapes and CPU execution cleanly
-    to the XLA monoid instead of crashing in Pallas admission or get_tpu_info."""
+@pytest.mark.parametrize(
+    ("hidden", "shard_v", "num_pad", "dtype"),
+    [
+        # Aligned bf16: is_pallas_supported is True, so only the backend gate
+        # keeps CPU runs off the Pallas path.
+        (256, 512, 12, jnp.bfloat16),
+        # Unaligned fp32: rejected by is_pallas_supported as well.
+        (192, 300, 12, jnp.float32),
+    ],
+)
+def test_use_pallas_falls_back_cleanly_on_cpu_and_unaligned_shapes(
+    monkeypatch, hidden, shard_v, num_pad, dtype
+):
+    """use_pallas=True must route both aligned CPU inputs and unsupported shapes
+    cleanly to the XLA monoid without calling flash_nucleus_shard_pallas."""
+    calls = [0]
+    orig_pallas = pallas_mod.flash_nucleus_shard_pallas
+
+    def _spy(*args, **kwargs):
+        calls[0] += 1
+        return orig_pallas(*args, **kwargs)
+
+    monkeypatch.setattr(pallas_mod, "flash_nucleus_shard_pallas", _spy)
+    if jax.default_backend() == "cpu" and dtype == jnp.bfloat16:
+        assert is_pallas_supported(hidden, shard_v, dtype, x_dtype=dtype)
+
     rng = np.random.default_rng(13)
-    batch, hidden, shard_v, num_pad = 4, 192, 300, 12
-    x = jnp.asarray(rng.normal(0.0, 0.5, size=(batch, hidden)), dtype=jnp.float32)
-    w = jnp.asarray(rng.normal(0.0, 0.5, size=(shard_v, hidden)), dtype=jnp.float32)
+    batch = 4
+    x = jnp.asarray(rng.normal(0.0, 0.5, size=(batch, hidden)), dtype=dtype)
+    w = jnp.asarray(rng.normal(0.0, 0.5, size=(shard_v, hidden)), dtype=dtype)
     temps = jnp.array([0.0, 0.8, 1.0, 0.9], dtype=jnp.float32)
     top_k = jnp.array([0, 16, 0, 0], dtype=jnp.int32)
     top_p = jnp.array([1.0, 0.95, 0.9, 1.0], dtype=jnp.float32)
@@ -116,12 +135,21 @@ def test_use_pallas_falls_back_cleanly_on_cpu_and_unaligned_shapes():
         vmem_spill_threshold_bytes=0,
         with_gumbel=True,
     )
+    if jax.default_backend() != "tpu":
+        assert calls[0] == 0
     valid_v = shard_v - num_pad
     toks_np = np.asarray(toks)
     assert bool(np.asarray(cert)[0])
     assert np.all((toks_np >= 0) & (toks_np < valid_v))
-    ref_logits = np.asarray(x) @ np.asarray(w)[:valid_v].T
-    support = _exact_support_mask(
+    ref_raw = (
+        np.asarray(x, dtype=np.float32) @ np.asarray(w, dtype=np.float32)[:valid_v].T
+    )
+    ref_logits = np.asarray(
+        _apply_logit_postprocess(
+            jnp.asarray(ref_raw), out_dtype=dtype, scale=1.0, soft_cap=None
+        )
+    )
+    support = exact_support_mask(
         ref_logits, np.asarray(temps), np.asarray(top_k), np.asarray(top_p)
     )
     for b in range(batch):
@@ -138,6 +166,7 @@ def test_pallas_matches_xla_monoid_multitile_rowpad_and_3k_on_tpu(
     gumbel_val) between Pallas and XLA across:
     - multi-tile unpadded + final padded vocab (shard_v=1024, b_v=256, num_pad=37)
     - row padding and multiple row blocks (batch=13, b_m=8 -> pad_m=3, num_m=2)
+    - distinct per-row inverse temperatures (including greedy inv_t=1.0)
     - both 2D (b_k=384) and 3-step 3D (b_k=128 -> num_k=3 hitting _za) grids
     - non-zero vstart=2048.
     """
@@ -146,7 +175,9 @@ def test_pallas_matches_xla_monoid_multitile_rowpad_and_3k_on_tpu(
     x = jnp.asarray(rng.normal(0.0, 0.5, size=(batch, hidden)), dtype=jnp.bfloat16)
     w_vh = jnp.asarray(rng.normal(0.0, 0.5, size=(shard_v, hidden)), dtype=jnp.bfloat16)
     w = w_vh.T if weight_transposed else w_vh
-    inv_t = jnp.full((batch,), 1.0 / 0.8, dtype=jnp.float32)
+    inv_t_np = (1.0 / rng.uniform(0.5, 1.5, size=(batch,))).astype(np.float32)
+    inv_t_np[0] = 1.0  # greedy row
+    inv_t = jnp.asarray(inv_t_np, dtype=jnp.float32)
     vstart = jnp.int32(2048)
     npad = jnp.int32(num_pad)
     s0 = jnp.asarray(rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32))
@@ -235,11 +266,24 @@ def test_pallas_matches_xla_monoid_multitile_rowpad_and_3k_on_tpu(
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("weight_transposed", [False, True])
-def test_pallas_exact_sampler_and_unaligned_fallback_on_tpu(weight_transposed):
-    """End-to-end single-shard Pallas exact sampler + unaligned shape fallback."""
+def test_pallas_exact_sampler_dispatch_threshold_and_fallback_on_tpu(
+    monkeypatch, weight_transposed
+):
+    """End-to-end single-shard Pallas exact sampler proving Pallas dispatch,
+    spill-threshold gating (below vs above logit_bytes), and unaligned fallback."""
+    calls = [0]
+    orig_pallas = pallas_mod.flash_nucleus_shard_pallas
+
+    def _spy(*args, **kwargs):
+        calls[0] += 1
+        return orig_pallas(*args, **kwargs)
+
+    monkeypatch.setattr(pallas_mod, "flash_nucleus_shard_pallas", _spy)
+
     rng = np.random.default_rng(77)
     batch, hidden, shard_v, num_pad = 13, 384, 1024, 37
     valid_v = shard_v - num_pad
+    logit_bytes = batch * shard_v * 4
     x_np = rng.normal(0.0, 0.4, size=(batch, hidden)).astype(np.float32)
     w_np = rng.normal(0.0, 0.4, size=(shard_v, hidden)).astype(np.float32)
     x_np[:, :2] = 0.0
@@ -270,6 +314,7 @@ def test_pallas_exact_sampler_and_unaligned_fallback_on_tpu(weight_transposed):
     s0 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
     s1 = rng.integers(1, 1 << 30, size=(batch,), dtype=np.uint32)
 
+    # Threshold below logit_bytes -> must dispatch to Pallas.
     toks, cert = flash_nucleus_single_shard_exact(
         x,
         w,
@@ -282,11 +327,12 @@ def test_pallas_exact_sampler_and_unaligned_fallback_on_tpu(weight_transposed):
         jnp.int32(num_pad),
         weight_transposed=weight_transposed,
         use_pallas=True,
-        vmem_spill_threshold_bytes=0,
+        vmem_spill_threshold_bytes=logit_bytes - 1,
         scale=0.9,
         soft_cap=30.0,
         with_gumbel=True,
     )
+    assert calls[0] == 1
     toks_np = np.asarray(toks)
     cert_np = np.asarray(cert)
     assert int(toks_np[0]) == 12
@@ -300,11 +346,38 @@ def test_pallas_exact_sampler_and_unaligned_fallback_on_tpu(weight_transposed):
             jnp.asarray(ref_raw), out_dtype=jnp.bfloat16, scale=0.9, soft_cap=30.0
         )
     )
-    support = _exact_support_mask(ref_logits, temps, top_k, top_p)
+    support = exact_support_mask(ref_logits, temps, top_k, top_p)
     for b in range(batch):
         assert support[b, int(toks_np[b])], f"row {b} tok {toks_np[b]} outside support"
 
-    # Unaligned shard_vocab=300 with use_pallas=True falls back to XLA on TPU.
+    # Threshold above logit_bytes -> stays on XLA without calling Pallas again.
+    toks_xla, cert_xla = flash_nucleus_single_shard_exact(
+        x,
+        w,
+        jnp.asarray(temps),
+        jnp.asarray(top_k),
+        jnp.asarray(top_p),
+        jnp.asarray(u),
+        jnp.asarray(s0),
+        jnp.asarray(s1),
+        jnp.int32(num_pad),
+        weight_transposed=weight_transposed,
+        use_pallas=True,
+        vmem_spill_threshold_bytes=logit_bytes + 1,
+        scale=0.9,
+        soft_cap=30.0,
+        with_gumbel=True,
+    )
+    assert calls[0] == 1
+    assert int(np.asarray(toks_xla)[0]) == 12
+    assert bool(np.asarray(cert_xla)[0])
+
+    # Unaligned shard_vocab=300 with use_pallas=True falls back to XLA on TPU
+    # without calling Pallas and emits a warning_once diagnostic.
+    warnings: list[tuple] = []
+    monkeypatch.setattr(
+        kernel_mod.logger, "warning_once", lambda *args, **kw: warnings.append(args)
+    )
     w_unaligned = jnp.asarray(
         rng.normal(0.0, 0.4, size=(300, hidden)), dtype=jnp.bfloat16
     )
@@ -323,5 +396,7 @@ def test_pallas_exact_sampler_and_unaligned_fallback_on_tpu(weight_transposed):
         vmem_spill_threshold_bytes=0,
         with_gumbel=True,
     )
+    assert calls[0] == 1
+    assert len(warnings) == 1
     assert bool(np.asarray(cert_u)[0])
     assert np.all((np.asarray(toks_u) >= 0) & (np.asarray(toks_u) < 300))
