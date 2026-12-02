@@ -275,18 +275,21 @@ def test_raiden_accepts_stages_of_sparse_attention_layers(monkeypatch):
 
 
 def test_the_handoff_accepts_pcp_stages_and_raiden(monkeypatch, stage_meshes):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.delenv("TPU_PP_HANDOFF_DEPTH", raising=False)
     validate_pipeline_parallel_config(_config(pp=4, pcp=8, kv_transfer=RAIDEN))
     validate_pipeline_parallel_config(_config(pp=8, kv_transfer=OFFLOAD))
 
 
 def test_the_handoff_needs_a_depth_of_at_least_one(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "0")
     with pytest.raises(ValueError, match="TPU_PP_HANDOFF_DEPTH must be at least 1"):
         validate_pipeline_parallel_config(_config(pp=2))
 
 
 def test_the_handoff_depth_stays_within_the_receive_flags(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "6")
     validate_pipeline_parallel_config(_config(pp=8))
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "7")
@@ -298,6 +301,7 @@ def test_the_handoff_depth_stays_within_the_receive_flags(monkeypatch):
 
 
 def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
     monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
     validate_pipeline_parallel_config(_config(pp=4))
     with pytest.raises(ValueError, match="2 per forward"):
@@ -309,8 +313,6 @@ def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch
 @pytest.mark.parametrize(
     "name,remedy",
     [
-        ("TPU_PP_HANDOFF", "Unset it"),
-        ("TPU_PP_RING_DEPTH", "set TPU_PP_HANDOFF_DEPTH instead"),
         ("TPU_PP_LAZY_PUSH", "Unset it"),
         (
             "TPU_PP_DYNAMIC_CHUNKS",
