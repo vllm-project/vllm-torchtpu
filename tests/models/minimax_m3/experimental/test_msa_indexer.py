@@ -262,6 +262,56 @@ def test_transposed_partial_chunks_match_reference_tpu(cache_kind):
     )
 
 
+def test_smem_window_unaligned_block_table_matches_reference():
+    """HBM->SMEM block-table windows handle `pages_per_seq` not aligned to
+    `_TABLE_ALIGN` (128), including windows crossing a 128-entry boundary."""
+    q_lens = [8, 8, 8]
+    ctx_lens = [20 * PAGE - 8, 16 * PAGE - 8, 16 * PAGE - 8]
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, "fp4", 23, pages_per_seq=124
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        folded_tile_q=8,
+        small_pages_per_step=16,
+        interpret=True,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, "fp4"
+    )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("pages_per_seq", [300, 512])
+def test_smem_window_block_table_matches_reference_tpu(pages_per_seq):
+    """Real TPU v7x execution of HBM->SMEM block-table window ring for both
+    unaligned (300) and aligned (512) per-sequence table widths."""
+    _require_tpu_v7()
+    q_lens = [8, 8, 8]
+    ctx_lens = [290 * PAGE - 8, 200 * PAGE, 130 * PAGE]
+    index_q, cache, keys, seq_lens, tables, cu_q, num_seqs = _served_case(
+        q_lens, ctx_lens, "fp4", 29 + pages_per_seq, pages_per_seq=pages_per_seq
+    )
+    scores = block_scores(
+        index_q,
+        cache,
+        jnp.asarray(seq_lens),
+        jnp.asarray(tables.reshape(-1)),
+        jnp.asarray(cu_q),
+        jnp.int32(num_seqs),
+        folded_tile_q=8,
+        interpret=False,
+    )
+    _assert_served_matches(
+        index_q, scores, keys, seq_lens, tables, cu_q, num_seqs, "fp4"
+    )
+
+
 @pytest.mark.parametrize("kernel", ["v1", "v2", "v3"])
 @pytest.mark.parametrize("dtype", CACHE_DTYPES)
 def test_lowers_for_tpu(dtype, kernel):
