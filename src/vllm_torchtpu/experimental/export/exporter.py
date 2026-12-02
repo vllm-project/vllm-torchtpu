@@ -27,7 +27,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from vllm_torchtpu import env_override
+from vllm_torchtpu import env_override, envs
 from vllm_torchtpu.experimental.export import (
     api,
     case_compose,
@@ -1055,6 +1055,7 @@ def _export_text_only_llm_functions(
             logits_dtype_str,
             cfg.max_model_len,
             subdir=subdir,
+            topk_candidates=envs.TPU_SAMPLER_TOPK_CANDIDATES,
         )
         for function, variant in samplers.items():
             sampler_variants.setdefault(function, {})[str(req_size)] = variant

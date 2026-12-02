@@ -21,12 +21,16 @@ step's requests with `stablehlo.case`. The merged `@main` keeps the signature of
 the largest variant, argument and result attributes (sharding, donation,
 aliasing) included, so the artifact contract is unchanged: a runtime sees one
 `draft_bucket{B}` with the inputs and outputs it always had.
+
+`compose_by_selector` merges variants the same way, choosing between them by
+the index a small selector module computes from the same arguments; the
+samplers use it for their candidate-block top-k path.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 _SYMBOL = re.compile(r"(?:func\.func|sdy\.mesh)\s+(?:public\s+|private\s+)?@([\w.$-]+)")
 _MAIN_START = "func.func public @main("
@@ -133,7 +137,7 @@ class _Main:
         self.ret_types = [_type_of(r) for r in self.rets]
 
 
-def _branch_functions(text: str, n: int) -> str:
+def _branch_functions(text: str, n: int | str) -> str:
     """The module's top-level ops with `@main` renamed `@branch_{n}` (private,
     without argument or result attributes) and every other symbol prefixed."""
     main = _Main(text)
@@ -156,6 +160,49 @@ def _branch_functions(text: str, n: int) -> str:
     return text[start : text.rindex("}")].strip("\n") + "\n"
 
 
+def _merge(
+    variants: Sequence[tuple[int | str, str]],
+    index_lines: Callable[[list[str], list[str]], list[str]],
+    extra_bodies: str = "",
+) -> str:
+    """Merges `variants` (`(tag, MLIR text)`, all with one `@main` signature)
+    into one module whose `@main` runs, through `stablehlo.case`, the variant
+    at the i32 index `%idx` that `index_lines(names, types)` computes from the
+    arguments. The merged `@main` keeps the last variant's signature."""
+    largest_text = variants[-1][1]
+    largest = _Main(largest_text)
+    for tag, text in variants[:-1]:
+        other = _Main(text)
+        if (other.arg_types, other.ret_types) != (largest.arg_types, largest.ret_types):
+            raise ValueError(f"variant {tag} has another @main signature")
+    names, types = largest.names, largest.arg_types
+    rets = largest.ret_types
+    rt = ", ".join(rets)
+    call = f"{', '.join(names)}) : ({', '.join(types)}) -> ({rt})"
+    results = ", ".join(f"%r#{i}" for i in range(len(rets)))
+    regions = "    }, {\n".join(
+        f"      %r:{len(rets)} = func.call @branch_{tag}({call}\n"
+        f"      stablehlo.return {results} : {rt}\n"
+        for tag, _ in variants
+    )
+    head = largest_text[largest.start : largest.header_end]
+    attrs = largest.attrs_and_body[: largest.attrs_and_body.index("{")]
+    outs = ", ".join(f"%out#{i}" for i in range(len(rets)))
+    lines = [
+        f"  {head}{attrs}{{",
+        *index_lines(names, types),
+        f'    %out:{len(rets)} = "stablehlo.case"(%idx) ({{',
+        f"{regions}    }}) : (tensor<i32>) -> ({rt})",
+        f"    return {outs} : {rt}",
+        "  }",
+    ]
+    main = "\n".join(lines) + "\n"
+    module_start, body_start = _module_open(largest_text)
+    module_head = largest_text[module_start:body_start]
+    bodies = "".join(_branch_functions(text, tag) for tag, text in variants)
+    return f"{module_head}\n{bodies}{extra_bodies}{main}}}\n"
+
+
 def compose_by_request_count(
     variants: Mapping[int, str],
     *,
@@ -169,54 +216,66 @@ def compose_by_request_count(
     `@main` argument and result types; the largest `N` must hold every step.
     """
     ns = sorted(variants)
-    largest_text = variants[ns[-1]]
-    largest = _Main(largest_text)
-    for n in ns[:-1]:
-        other = _Main(variants[n])
-        if (other.arg_types, other.ret_types) != (largest.arg_types, largest.ret_types):
-            raise ValueError(f"variant {n} has another @main signature")
-    names, types = largest.names, largest.arg_types
-    rets = largest.ret_types
-    rt = ", ".join(rets)
     k = len(ns)
-    rd = names[req_dist_arg]
-    rd_type = types[req_dist_arg]
     ki, k1 = f"tensor<{k}xi32>", f"tensor<{k}xi1>"
     i32 = "tensor<i32>"
-    call = f"{', '.join(names)}) : ({', '.join(types)}) -> ({rt})"
-    results = ", ".join(f"%r#{i}" for i in range(len(rets)))
-    regions = "    }, {\n".join(
-        f"      %r:{len(rets)} = func.call @branch_{n}({call}\n"
-        f"      stablehlo.return {results} : {rt}\n"
-        for n in ns
-    )
-    head = largest_text[largest.start : largest.header_end]
-    attrs = largest.attrs_and_body[: largest.attrs_and_body.index("{")]
     lo = num_seqs_index
-    outs = ", ".join(f"%out#{i}" for i in range(len(rets)))
-    lines = [
-        f"  {head}{attrs}{{",
-        f"    %s1 = stablehlo.slice {rd} [{lo}:{lo + 1}]"
-        f" : ({rd_type}) -> tensor<1xi32>",
-        f"    %s = stablehlo.reshape %s1 : (tensor<1xi32>) -> {i32}",
-        f"    %ns = stablehlo.constant dense<[{', '.join(map(str, ns))}]> : {ki}",
-        f"    %sb = stablehlo.broadcast_in_dim %s, dims = [] : ({i32}) -> {ki}",
-        f"    %lt = stablehlo.compare LT, %ns, %sb : ({ki}, {ki}) -> {k1}",
-        f"    %one = stablehlo.constant dense<1> : {ki}",
-        f"    %zero = stablehlo.constant dense<0> : {ki}",
-        f"    %below = stablehlo.select %lt, %one, %zero : {k1}, {ki}",
-        f"    %z = stablehlo.constant dense<0> : {i32}",
-        "    %count = stablehlo.reduce(%below init: %z) applies stablehlo.add"
-        f" across dimensions = [0] : ({ki}, {i32}) -> {i32}",
-        f"    %last = stablehlo.constant dense<{k - 1}> : {i32}",
-        f"    %idx = stablehlo.minimum %count, %last : {i32}",
-        f'    %out:{len(rets)} = "stablehlo.case"(%idx) ({{',
-        f"{regions}    }}) : ({i32}) -> ({rt})",
-        f"    return {outs} : {rt}",
-        "  }",
-    ]
-    main = "\n".join(lines) + "\n"
-    module_start, body_start = _module_open(largest_text)
-    module_head = largest_text[module_start:body_start]
-    bodies = "".join(_branch_functions(variants[n], n) for n in ns)
-    return f"{module_head}\n{bodies}{main}}}\n"
+
+    def index_lines(names: list[str], types: list[str]) -> list[str]:
+        rd, rd_type = names[req_dist_arg], types[req_dist_arg]
+        return [
+            f"    %s1 = stablehlo.slice {rd} [{lo}:{lo + 1}]"
+            f" : ({rd_type}) -> tensor<1xi32>",
+            f"    %s = stablehlo.reshape %s1 : (tensor<1xi32>) -> {i32}",
+            f"    %ns = stablehlo.constant dense<[{', '.join(map(str, ns))}]> : {ki}",
+            f"    %sb = stablehlo.broadcast_in_dim %s, dims = [] : ({i32}) -> {ki}",
+            f"    %lt = stablehlo.compare LT, %ns, %sb : ({ki}, {ki}) -> {k1}",
+            f"    %one = stablehlo.constant dense<1> : {ki}",
+            f"    %zero = stablehlo.constant dense<0> : {ki}",
+            f"    %below = stablehlo.select %lt, %one, %zero : {k1}, {ki}",
+            f"    %z = stablehlo.constant dense<0> : {i32}",
+            "    %count = stablehlo.reduce(%below init: %z) applies stablehlo.add"
+            f" across dimensions = [0] : ({ki}, {i32}) -> {i32}",
+            f"    %last = stablehlo.constant dense<{k - 1}> : {i32}",
+            f"    %idx = stablehlo.minimum %count, %last : {i32}",
+        ]
+
+    return _merge([(n, variants[n]) for n in ns], index_lines)
+
+
+def compose_by_selector(variants: Sequence[str], selector: str) -> str:
+    """Merges `variants` (MLIR texts whose `@main` share one signature) into
+    one module whose `@main` runs variant `i`, where `i` is the i32 scalar that
+    `selector`'s `@main` returns for the same arguments, clamped to the
+    variants. TorchTPU cannot lower `torch.cond`, so a sampler with a cheaper
+    path for some batches is lowered once per path and chosen here."""
+    sel = _Main(selector)
+    if sel.arg_types != _Main(variants[-1]).arg_types:
+        raise ValueError("selector has another @main argument list")
+    if len(sel.ret_types) != 1:
+        raise ValueError("selector must return one i32 scalar")
+    sel_type = sel.ret_types[0]
+    i32 = "tensor<i32>"
+
+    def index_lines(names: list[str], types: list[str]) -> list[str]:
+        call = f"({', '.join(names)}) : ({', '.join(types)}) -> ({sel_type})"
+        if sel_type == i32:
+            lines = [f"    %sel = func.call @branch_sel{call}"]
+        else:
+            lines = [
+                f"    %sel0 = func.call @branch_sel{call}",
+                f"    %sel = stablehlo.reshape %sel0 : ({sel_type}) -> {i32}",
+            ]
+        return [
+            f"    %zero = stablehlo.constant dense<0> : {i32}",
+            *lines,
+            f"    %last = stablehlo.constant dense<{len(variants) - 1}> : {i32}",
+            f"    %low = stablehlo.maximum %sel, %zero : {i32}",
+            f"    %idx = stablehlo.minimum %low, %last : {i32}",
+        ]
+
+    return _merge(
+        list(enumerate(variants)),
+        index_lines,
+        extra_bodies=_branch_functions(selector, "sel"),
+    )
