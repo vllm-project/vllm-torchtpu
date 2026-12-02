@@ -238,7 +238,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_INLINE_LOAD",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
+    # Stage-3 load submit after the forward dispatch (same submits).
+    "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
+    # New-request prompt arrays (core/prompt_token_array.py).
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
+    # Garbage collections at waits (runner/gc_at_waits.py).
+    "VLLM_TPU_GC_AT_WAITS",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S",
     "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
@@ -273,12 +279,24 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TORCH_TPU_MP_RENDEZVOUS_PORT",
     "TPU_LOCAL_RANK_OFFSET",
     "TPU_SHARDED_LOAD_SYNC_EVERY",
+    # A host memory log line every N seconds from a side thread.
+    "TPU_HOST_MEMORY_LOG_S",
+    # A profiler window over serving steps; the programs are the same.
+    "TPU_AUTO_PROFILE_START_STEP",
+    "TPU_AUTO_PROFILE_NUM_STEPS",
+    "TPU_AUTO_PROFILE_DIR",
     "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
+    # Offloading tier entries and hit length only.
+    "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
+    # Order of the scheduler's waiting queue only.
+    "TPU_PREFIX_AWARE_RANK_WITH_TIER",
+    # Offloading tier LRU order only.
+    "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
@@ -286,6 +304,20 @@ _TPU_COMPILE_ENV_IGNORED = {
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS",
+    # Host-side prompt path only: API-server tokenization and prompt checks,
+    # and the prompt ids and block hashes the engine core receives.
+    "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR",
+    "VLLM_TPU_SEND_NEW_PROMPT_IDS",
+    "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK",
+    # Engine-core step timing and scheduling order only; every step keeps a
+    # compiled step size.
+    "TPU_DEFER_STEP",
+    "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
+    "TPU_PREFIX_AWARE_SHORT_PROMPTS",
+    "VLLM_TPU_FOLLOW_SHARED_PREFIX",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -303,6 +335,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
     "vllm_torchtpu/layers/adapter/cp_mla_attention.py",
+    "vllm_torchtpu/layers/adapter/turboquant_attention.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
@@ -312,12 +345,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/fused_moe_ep.py",
     # Same for the TP decode MoE op, whose body this module builds.
     "vllm_torchtpu/layers/adapter/moe_tp_decode.py",
+    "vllm_torchtpu/layers/adapter/moe_tp_decode_nvfp4.py",
     # The HBM-streaming LM head op.
     "vllm_torchtpu/layers/adapter/lm_head_hbm.py",
     # The V-space DCP merge operand op (TPU_DCP_MERGE_VSPACE_FUSED).
     "vllm_torchtpu/layers/adapter/dcp_vspace.py",
-    # The token split's lane all-to-all op (TPU_DCP_MLA_TOKEN_SPLIT).
-    "vllm_torchtpu/layers/adapter/dcp_token_split.py",
     # The small collectives and the fused o_proj all-reduce ops, and the
     # prefill token split's rotated collectives and fused projection ops.
     "vllm_torchtpu/layers/adapter/small_all_reduce_op.py",

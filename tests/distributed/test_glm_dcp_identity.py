@@ -500,6 +500,67 @@ def test_identity_decode_must_be_tp_dcp():
         _topology(_dcp_worker(is_producer=False, dcp=32, dst_dcp=16))
 
 
+def _dp_decode_worker(*, dp_rank, dp_size=2, tp_rank=3, tp_size=8, dcp=8):
+    worker = _make_raiden_worker(
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        is_producer=False,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+    )
+    parallel = worker.vllm_config.parallel_config
+    parallel.decode_context_parallel_size = dcp
+    parallel.cp_kv_cache_interleave_size = 4
+    return worker
+
+
+def test_identity_dp_decode_needs_the_dp_opt_in(monkeypatch):
+    """A DP2 x TP8/DCP8 decode is refused unless each DP replica is declared
+    an identity destination of its own."""
+    monkeypatch.delenv("TPU_RAIDEN_GLM_DCP_IDENTITY_DP", raising=False)
+    with pytest.raises(ValueError, match="TPU_RAIDEN_GLM_DCP_IDENTITY_DP=1"):
+        _topology(_dp_decode_worker(dp_rank=1), dst_shards=8)
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+def test_identity_dp_decode_admits_each_replica(monkeypatch, dp_rank):
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY_DP", "1")
+    worker = _dp_decode_worker(dp_rank=dp_rank)
+    assert _topology(worker, dst_shards=8) == "dp2tp8dcp8_decode"
+    # The identity rank -> shard pin still holds inside each replica.
+    with pytest.raises(ValueError, match="dcp_rank == tp_rank % dcp_size"):
+        _topology(_dp_decode_worker(dp_rank=dp_rank), dcp_rank=4, dst_shards=8)
+
+
+def test_identity_dp_decode_still_needs_tp_dcp(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY_DP", "1")
+    with pytest.raises(ValueError, match="needs a decode with"):
+        _topology(_dp_decode_worker(dp_rank=1, tp_rank=0, tp_size=1, dcp=1))
+
+
+def test_identity_dp_replicas_own_distinct_destination_units(monkeypatch):
+    """Every (DP replica, TP rank) is one destination unit, and each replica's
+    sibling units carry its own data_replica_idx, so the coordinator never
+    sees duplicates across replicas."""
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY_DP", "1")
+    units = set()
+    for dp_rank in range(2):
+        for tp_rank in range(8):
+            worker = _dp_decode_worker(dp_rank=dp_rank, tp_rank=tp_rank)
+            assert worker.dp_rank == dp_rank
+            worker._new_raiden_id = MagicMock(
+                side_effect=lambda fields: SimpleNamespace(**fields)
+            )
+            fields = worker._raiden_work_unit_fields(tp_rank)
+            assert fields["data_replica_idx"] == dp_rank
+            units.add(tuple(sorted(fields.items())))
+            siblings = worker._raiden_destination_work_units()
+            assert len(siblings) == 8
+            assert all(unit.data_replica_idx == dp_rank for unit in siblings)
+            assert len({unit.job_replica_id for unit in siblings}) == 8
+    assert len(units) == 16
+
+
 # ---------------------------------------------------------------------------
 # Producer send metadata and the decode's check.
 # ---------------------------------------------------------------------------
@@ -631,6 +692,40 @@ def test_decode_requires_matching_identity_producer(identity, overrides, accepte
         assert error is None
     else:
         assert "DCP identity" in error
+
+
+@pytest.mark.parametrize("dp_rank", [0, 1])
+@pytest.mark.parametrize(
+    ("overrides", "accepted"),
+    [
+        ({}, True),
+        # The producer must have been told this replica's TP/DCP, not the
+        # whole decode leg's.
+        (dict(dst_tp_size=16), False),
+        (dict(src_dcp_size=16, dst_dcp_size=16), False),
+    ],
+)
+def test_dp_replica_accepts_a_matching_identity_producer(dp_rank, overrides, accepted):
+    """Each replica of a DP2 x TP8/DCP8 decode validates the TP8/DCP8
+    producer's geometry against its own engine, exactly as a DP1 decode."""
+    decode = _make_raiden_scheduler(
+        is_producer=False, tp_size=8, dp_rank=dp_rank, dp_size=2
+    )
+    parallel = decode.vllm_config.parallel_config
+    parallel.decode_context_parallel_size = 8
+    parallel.cp_kv_cache_interleave_size = 4
+    request = SimpleNamespace(request_id=f"dst-req-{dp_rank}", num_prompt_tokens=10_000)
+    params = _load_params(
+        src_parallelism=8, dst_tp_size=8, dst_dcp_size=8, src_dcp_size=8
+    )
+    params.update(overrides)
+    with (
+        patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
+        patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+        patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=True),
+    ):
+        error = decode._validate_load_params(request, params)
+    assert (error is None) == accepted
 
 
 @pytest.mark.parametrize(

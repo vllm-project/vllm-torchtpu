@@ -32,6 +32,242 @@ import torch
 from torch_tpu._internal import pallas
 
 
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu import envs
+
+HEAD_BLOCK = 8
+LANE_ALIGN = 128
+MAX_TOKEN_BLOCK = 256
+
+
+def _choose_vspace_token_block(tokens: int) -> int:
+    """Largest multiple of ``LANE_ALIGN`` up to ``MAX_TOKEN_BLOCK`` that
+    divides ``tokens``."""
+    upper = min(tokens, MAX_TOKEN_BLOCK)
+    for blk in range((upper // LANE_ALIGN) * LANE_ALIGN, 0, -LANE_ALIGN):
+        if tokens % blk == 0:
+            return blk
+    return 0
+
+
+def can_use_fused_vspace_weighted_hm(
+    tokens: int,
+    heads: int,
+    latent_dim: int,
+    v_head_dim: int,
+) -> bool:
+    """Whether ``o [T, H, C]``, ``w [T, H]``, ``w_uv [H, C, V]`` can run on the
+    heads-major Pallas kernel without padding."""
+    if (
+        tokens < LANE_ALIGN
+        or tokens % LANE_ALIGN != 0
+        or heads < HEAD_BLOCK
+        or heads % HEAD_BLOCK != 0
+        or latent_dim < LANE_ALIGN
+        or latent_dim % LANE_ALIGN != 0
+        or v_head_dim < LANE_ALIGN
+        or v_head_dim % LANE_ALIGN != 0
+    ):
+        return False
+    return _choose_vspace_token_block(tokens) > 0
+
+
+def fused_vspace_weighted_hm(
+    o: jax.Array,
+    w: jax.Array,
+    w_uv: jax.Array,
+    w_uv_scale: jax.Array | None = None,
+    *,
+    out_dtype=jnp.bfloat16,
+    fast_mode: int = 0,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> jax.Array:
+    """Pallas ``[H, T, V]`` heads-major ``where(w > 0, (o_h @ W_UV_h) * w, 0)``.
+
+    Tiles ``(block_h=8, block_t<=256)`` with ``W_UV`` pinned across token blocks
+    and writes heads-major ``[H, T, V]`` directly with no output transpose.
+
+    ``fast_mode`` (bit-identical):
+      * 0: baseline (stage all ``HEAD_BLOCK`` outputs then stack).
+      * 1: write ``out_ref[sub]`` directly per head and use a scalar zero
+        operand in ``jnp.where`` (eliminates the ``outs`` VREG stack/spill).
+      * 2: like 1, plus sub-tile ``o_ref`` transpose and matmul in 128-token
+        slices when ``block_t > 128`` to cut ``o_htc`` and accumulator VREG
+        pressure in half.
+    """
+    out_dtype = jnp.dtype(out_dtype)
+    tokens, heads, latent_dim = o.shape
+    v_head_dim = w_uv.shape[-1]
+    block_t = _choose_vspace_token_block(tokens)
+    if not can_use_fused_vspace_weighted_hm(
+        tokens, heads, latent_dim, v_head_dim
+    ):
+        raise ValueError(
+            f"Unsupported fused_vspace_weighted_hm shape: o={o.shape}, "
+            f"w_uv={w_uv.shape}"
+        )
+    o_bf16 = o if o.dtype == jnp.bfloat16 else o.astype(jnp.bfloat16)
+    w_hm = jnp.swapaxes(w.astype(jnp.float32), 0, 1)
+    try:
+        vmem_limit = (
+            None
+            if interpret
+            else pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4
+        )
+    except ValueError:
+        vmem_limit = None
+    grid = (heads // HEAD_BLOCK, tokens // block_t)
+    t_sub = 128 if (fast_mode == 2 and block_t > 128 and block_t % 128 == 0) else block_t
+    tag = f"_f{fast_mode}" if fast_mode in (1, 2) else ""
+
+    if w_uv_scale is not None:
+        scale_hv = w_uv_scale.astype(jnp.float32).reshape(heads, v_head_dim)
+
+        def _scaled_kernel(o_ref, whm_ref, wuv_ref, s_ref, out_ref):
+            w_hb_t = whm_ref[...]
+            sc_hv = s_ref[...]
+            if fast_mode in (1, 2):
+                for t0 in range(0, block_t, t_sub):
+                    o_htc = (
+                        jnp.swapaxes(o_ref[...], 0, 1)
+                        if t_sub == block_t
+                        else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
+                    )
+                    for sub in range(HEAD_BLOCK):
+                        ws = (
+                            w_hb_t[sub][:, None]
+                            if t_sub == block_t
+                            else w_hb_t[sub, t0 : t0 + t_sub][:, None]
+                        )
+                        acc = (
+                            jnp.dot(
+                                o_htc[sub],
+                                wuv_ref[sub],
+                                preferred_element_type=jnp.float32,
+                            )
+                            * sc_hv[sub : sub + 1]
+                        )
+                        res = jnp.where(ws > 0, acc * ws, 0.0).astype(out_dtype)
+                        if t_sub == block_t:
+                            out_ref[sub] = res
+                        else:
+                            out_ref[sub, pl.ds(t0, t_sub), :] = res
+                return
+            o_htc = jnp.swapaxes(o_ref[...], 0, 1)
+            outs = []
+            for sub in range(HEAD_BLOCK):
+                ws = w_hb_t[sub][:, None]
+                acc = (
+                    jnp.dot(
+                        o_htc[sub],
+                        wuv_ref[sub],
+                        preferred_element_type=jnp.float32,
+                    )
+                    * sc_hv[sub : sub + 1]
+                )
+                outs.append(
+                    jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(
+                        out_dtype
+                    )
+                )
+            out_ref[...] = jnp.stack(outs, axis=0)
+
+        return pl.pallas_call(
+            _scaled_kernel,
+            out_shape=jax.ShapeDtypeStruct(
+                (heads, tokens, v_head_dim), out_dtype
+            ),
+            grid=grid,
+            in_specs=[
+                pl.BlockSpec(
+                    (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+                ),
+                pl.BlockSpec((HEAD_BLOCK, block_t), lambda h, t: (h, t)),
+                pl.BlockSpec(
+                    (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
+                ),
+                pl.BlockSpec((HEAD_BLOCK, v_head_dim), lambda h, t: (h, 0)),
+            ],
+            out_specs=pl.BlockSpec(
+                (HEAD_BLOCK, block_t, v_head_dim), lambda h, t: (h, t, 0)
+            ),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel"),
+                vmem_limit_bytes=vmem_limit,
+            ),
+            interpret=interpret,
+            name=f"fused_vspace_hm_scaled_t{tokens}_h{heads}_v{v_head_dim}{tag}",
+        )(o_bf16, w_hm, w_uv, scale_hv)
+
+    def _unscaled_kernel(o_ref, whm_ref, wuv_ref, out_ref):
+        w_hb_t = whm_ref[...]
+        if fast_mode in (1, 2):
+            for t0 in range(0, block_t, t_sub):
+                o_htc = (
+                    jnp.swapaxes(o_ref[...], 0, 1)
+                    if t_sub == block_t
+                    else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
+                )
+                for sub in range(HEAD_BLOCK):
+                    ws = (
+                        w_hb_t[sub][:, None]
+                        if t_sub == block_t
+                        else w_hb_t[sub, t0 : t0 + t_sub][:, None]
+                    )
+                    acc = jnp.dot(
+                        o_htc[sub],
+                        wuv_ref[sub],
+                        preferred_element_type=jnp.float32,
+                    )
+                    res = jnp.where(ws > 0, acc * ws, 0.0).astype(out_dtype)
+                    if t_sub == block_t:
+                        out_ref[sub] = res
+                    else:
+                        out_ref[sub, pl.ds(t0, t_sub), :] = res
+            return
+        o_htc = jnp.swapaxes(o_ref[...], 0, 1)
+        outs = []
+        for sub in range(HEAD_BLOCK):
+            ws = w_hb_t[sub][:, None]
+            acc = jnp.dot(
+                o_htc[sub],
+                wuv_ref[sub],
+                preferred_element_type=jnp.float32,
+            )
+            outs.append(
+                jnp.where(ws > 0, acc * ws, jnp.zeros_like(acc)).astype(
+                    out_dtype
+                )
+            )
+        out_ref[...] = jnp.stack(outs, axis=0)
+
+    return pl.pallas_call(
+        _unscaled_kernel,
+        out_shape=jax.ShapeDtypeStruct((heads, tokens, v_head_dim), out_dtype),
+        grid=grid,
+        in_specs=[
+            pl.BlockSpec(
+                (block_t, HEAD_BLOCK, latent_dim), lambda h, t: (t, h, 0)
+            ),
+            pl.BlockSpec((HEAD_BLOCK, block_t), lambda h, t: (h, t)),
+            pl.BlockSpec(
+                (HEAD_BLOCK, latent_dim, v_head_dim), lambda h, t: (h, 0, 0)
+            ),
+        ],
+        out_specs=pl.BlockSpec(
+            (HEAD_BLOCK, block_t, v_head_dim), lambda h, t: (h, t, 0)
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel"),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        interpret=interpret,
+        name=f"fused_vspace_hm_t{tokens}_h{heads}_v{v_head_dim}{tag}",
+    )(o_bf16, w_hm, w_uv)
+
+
 @functools.partial(jax.jit, static_argnames=("out_dtype",))
 def vspace_weighted_heads_major_jax(
     o: jax.Array,
@@ -57,6 +293,21 @@ def vspace_weighted_heads_major_jax(
         raise ValueError(f"w {w.shape} must be [{t}, {h}]")
     if w_uv.shape[:2] != (h, c):
         raise ValueError(f"w_uv {w_uv.shape} must be [{h}, {c}, V]")
+    if (
+        envs.TPU_FUSED_VSPACE_WEIGHTED_HM
+        and o.dtype == jnp.bfloat16
+        and w_uv.dtype in (jnp.bfloat16, jnp.float8_e4m3fn)
+        and out_dtype in (jnp.bfloat16, jnp.float32)
+        and can_use_fused_vspace_weighted_hm(t, h, c, w_uv.shape[2])
+    ):
+        return fused_vspace_weighted_hm(
+            o,
+            w,
+            w_uv,
+            w_uv_scale,
+            out_dtype=out_dtype,
+            fast_mode=int(envs.TPU_FUSED_VSPACE_FAST),
+        )
     v = jax.lax.dot_general(
         o,
         w_uv.astype(o.dtype),

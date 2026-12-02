@@ -294,6 +294,7 @@ class MergePiecesMinTokensTest(parameterized.TestCase):
         return mock.patch.dict(os.environ, env, clear=True)
 
     SERVED = dict(
+        TPU_DCP_MLA_MERGE_PIECES_VSPACE="1",
         TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS="2048",
         TPU_DCP_MLA_UV_BEFORE_MERGE="1",
         TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS="1024",
@@ -346,6 +347,15 @@ class MergePiecesMinTokensTest(parameterized.TestCase):
             TPU_DCP_MERGE_VSPACE_FUSED="1", TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS="0"
         )
         self.assertEqual(edge, 0)
+
+    @parameterized.parameters("0", None)
+    def test_gate_off_keeps_the_latent_gate(self, gate):
+        """TPU_DCP_MLA_MERGE_PIECES_VSPACE off (or unset, the default): the
+        V-space merge's buckets keep TPU_DCP_MLA_MERGE_PIECES_MIN_TOKENS."""
+        edge = self._edge(
+            TPU_DCP_MLA_MERGE_PIECES_VSPACE=gate, TPU_DCP_MERGE_VSPACE_FUSED="1"
+        )
+        self.assertEqual(edge, envs.bucket_gate_edge(2048))
 
 
 class DcpMlaTopkCapTest(parameterized.TestCase):

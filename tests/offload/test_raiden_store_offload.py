@@ -478,6 +478,45 @@ def seed_storage_entries(store, key: bytes, device_block_size_factor: int = 4) -
     store.storage_entries.update(sub_hashes(key, device_block_size_factor))
 
 
+class LruFakeKVCacheStore(FakeKVCacheStore):
+    """FakeKVCacheStore with the host pool's LRU order and a capacity.
+
+    Mirrors Raiden: an insert lands at the Most Recently Used end, releasing a
+    pin puts the entry back at that end, a probe (`pin_found=False`) leaves
+    the order alone, and an insert past capacity displaces the least recently
+    used unpinned entries to the eviction-candidate list.
+    """
+
+    def __init__(self, capacity: int):
+        super().__init__()
+        self.capacity = capacity
+        # Sub-hashes in LRU order: first = least recently used.
+        self.order: dict[bytes, None] = {}
+
+    def release(self, block_hashes) -> None:
+        super().release(block_hashes)
+        for h in block_hashes:
+            if h in self.order:
+                del self.order[h]
+                self.order[h] = None
+
+    def insert(self, block_hashes, slices, on_host) -> bool:
+        if not super().insert(block_hashes, slices, on_host):
+            return False
+        for h in block_hashes:
+            self.order.pop(h, None)
+            self.order[h] = None
+        while len(self.order) > self.capacity:
+            victim = next(
+                (h for h in self.order if self.entries[h].pin_count == 0), None
+            )
+            if victim is None:
+                break
+            del self.order[victim]
+            self.entries[victim].is_candidate = True
+        return True
+
+
 class TestConstructionGuards(unittest.TestCase):
     def test_spec_allows_kv_cache_events(self):
         # The manager now emits offloading events via take_events(), so
@@ -638,6 +677,28 @@ class TestEvictionEvents(unittest.TestCase):
         self.assertFalse(manager._supports_eviction_callback)
         self.assertEqual(manager.take_events(), [])
         manager.shutdown()
+
+    def test_shutdown_tolerates_non_optional_eviction_callback_binding(self):
+        # pybind11 bindings typed as non-optional std::function<void(...)>
+        # reject None with TypeError; shutdown must fall back to a stateless
+        # no-op callback so manager teardown succeeds and late evictions drop.
+        class _StrictCallableStore(FakeKVCacheStore):
+            def set_eviction_callback(self, callback) -> None:
+                if callback is None:
+                    raise TypeError(
+                        "set_eviction_callback(): incompatible function arguments"
+                    )
+                super().set_eviction_callback(callback)
+
+        store = _StrictCallableStore()
+        manager = make_manager(store, device_block_size_factor=4)
+        key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
+        sh = manager._sub_hashes(key)
+        manager.shutdown()
+        self.assertTrue(callable(store.eviction_callback))
+        self.assertIsNot(store.eviction_callback, manager._on_eviction)
+        store.simulate_evict(sh)
+        self.assertEqual(manager.take_events(), [])
 
 
 class TestLookup(unittest.TestCase):
@@ -965,6 +1026,56 @@ class TestTouchAndMisc(unittest.TestCase):
         self.manager.touch([_key(0)], _ctx())
         self.assertEqual(len(self.store.calls_named("lookup")), 1)
         self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_refresh_resident_releases_whole_keys_in_the_given_order(self):
+        # Eviction order in, eviction order out: unlike touch (which releases
+        # a request's keys tail first), the last key given ends up most recent.
+        for n in (0, 1, 2):
+            seed_host_entries(self.store, _key(n))
+        self.store.calls.clear()
+
+        refreshed = self.manager.refresh_resident([_key(0), _key(1), _key(2)])
+
+        self.assertEqual(refreshed, 3)
+        released = [call.args[0] for call in self.store.calls_named("release")]
+        self.assertEqual(released, [sub_hashes(_key(n)) for n in (0, 1, 2)])
+        # A refresh is a pinned lookup handed straight back: nothing stays pinned.
+        self.assertTrue(all(call.args[2] for call in self.store.calls_named("lookup")))
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_refresh_resident_counts_whole_keys_and_skips_saves_in_flight(self):
+        seed_host_entries(self.store, _key(0))
+        # _key(1): only its first two sub-hashes are resident.
+        for sub_hash in sub_hashes(_key(1))[:2]:
+            self.store.entries[sub_hash] = _Entry(status=FakeBlockStatus.HOST)
+        # _key(2): absent. _key(3): a save in flight.
+        out = self.manager.prepare_evicting_store([_key(3)])
+        self.assertEqual(out.keys_to_store, [_key(3)])
+        self.store.calls.clear()
+
+        refreshed = self.manager.refresh_resident([_key(0), _key(1), _key(2), _key(3)])
+
+        self.assertEqual(refreshed, 1)
+        looked_up = [call.args[0] for call in self.store.calls_named("lookup")]
+        self.assertEqual(
+            looked_up, [sub_hashes(_key(0)), sub_hashes(_key(1)), sub_hashes(_key(2))]
+        )
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_refresh_resident_moves_entries_to_the_mru_end(self):
+        store = LruFakeKVCacheStore(capacity=8)
+        manager = make_manager(store)
+        for job_id, n in enumerate((0, 1)):
+            out = manager.prepare_evicting_store([_key(n)])
+            manager.submit_store_job(job_id, out.keys_to_store, [job_id + 1])
+            store.complete_save(sub_hashes(_key(n)))
+            manager.poll_finished_jobs()
+        self.assertEqual(list(store.order), sub_hashes(_key(0)) + sub_hashes(_key(1)))
+
+        manager.refresh_resident([_key(0)])
+
+        self.assertEqual(list(store.order), sub_hashes(_key(1)) + sub_hashes(_key(0)))
+        self.assertEqual(store.pinned_hashes(), {})
 
     def test_drain_jobs_blocks_until_terminal(self):
         out = self.manager.prepare_store([_key(0)], _ctx())
@@ -3563,7 +3674,7 @@ class TestLazyOffload(unittest.TestCase):
             supports_partial_tail=False,
         )
 
-    def _make(self, num_blocks=8, window=4, config=None):
+    def _make(self, num_blocks=8, window=4, config=None, store=None):
         """A lazy scheduler over a real free queue of `num_blocks` blocks
         (block 0 is the null block, as in vLLM's BlockPool)."""
         from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
@@ -3573,7 +3684,7 @@ class TestLazyOffload(unittest.TestCase):
             _LazyOffload,
         )
 
-        self.store = FakeKVCacheStore()
+        self.store = store if store is not None else FakeKVCacheStore()
         self.manager = make_manager(self.store, num_blocks=64)
         self.manager.disable_request_stores()
         sched = object.__new__(TPURaidenOffloadingScheduler)
@@ -3991,6 +4102,110 @@ class TestLazyOffload(unittest.TestCase):
         connector.bind_gpu_block_pool(pool)
         connector.connector_scheduler.bind_gpu_block_pool.assert_called_once_with(pool)
 
+    def test_resident_block_is_not_refreshed_by_default(self):
+        sched = self._make()
+        self._cache(1, b"h1", self.TPC)
+        seed_host_entries(self.store, self._okey(b"h1"))
+        self.store.calls.clear()
+
+        self._step(sched)
+
+        self.assertEqual(sched._fence_pending, {})
+        self.assertEqual(self.store.calls_named("release"), [])
+        self.assertEqual(sched._lazy.stats["refreshed"], 0)
+
+    def test_refresh_resident_follows_eviction_order_once_per_window_visit(self):
+        # The window covers the whole free queue, so a re-freed block (appended
+        # at the back) is back in the window.
+        sched = self._make(num_blocks=5, window=8)
+        sched._lazy.refresh_resident = True
+        names = (b"h1", b"h2", b"h3")
+        for block_id, name in enumerate(names, start=1):
+            self._cache(block_id, name, self.TPC)
+            seed_host_entries(self.store, self._okey(name))
+        self.store.calls.clear()
+
+        self._step(sched)
+
+        # Nothing to store; every resident block is refreshed in scan order,
+        # so the block HBM drops last is the tier's most recent.
+        self.assertEqual(sched._fence_pending, {})
+        self.assertEqual(
+            self._refreshed(), [sub_hashes(self._okey(name)) for name in names]
+        )
+        self.assertEqual(sched._lazy.stats["refreshed"], 3)
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+        # Blocks still waiting in the window are not refreshed again.
+        self.store.calls.clear()
+        self._step(sched)
+        self.assertEqual(self._refreshed(), [])
+
+        # A block HBM serves again leaves the window; when it comes back near
+        # eviction it is a new visit, refreshed once more.
+        self._allocate(sched, 2)
+        self._step(sched)
+        self.assertEqual(self._refreshed(), [])
+        self.blocks[2].ref_cnt = 0
+        self.queue.append(self.blocks[2])
+        self._step(sched)
+        self.assertEqual(self._refreshed(), [sub_hashes(self._okey(b"h2"))])
+        self.assertEqual(sched._lazy.stats["refreshed"], 4)
+
+    def test_enable_refresh_resident_needs_lazy_offload(self):
+        sched = self._make()
+        sched._enable_refresh_resident()
+        self.assertTrue(sched._lazy.refresh_resident)
+
+        # Without lazy offload the flag is a logged no-op, not an error: it is
+        # often exported to every role of a deployment.
+        sched._lazy = None
+        sched._enable_refresh_resident()
+        self.assertIsNone(sched._lazy)
+
+    def _head_after_tier_churn(self, refresh: bool) -> LookupResult:
+        """A long-lived conversation's head: the tier stores it once, HBM
+        serves it for a long time while the tier stores other blocks, then HBM
+        drops it again and the tier stores one more block. Returns what the
+        tier answers when the conversation comes back."""
+        store = LruFakeKVCacheStore(capacity=3 * 4)  # three keys
+        sched = self._make(num_blocks=8, window=2, store=store)
+        sched._lazy.refresh_resident = refresh
+        job_ids = iter(range(100, 200))
+
+        def tier_store(key, device_block_id):
+            out = self.manager.prepare_evicting_store([key])
+            self.assertEqual(out.keys_to_store, [key])
+            self.manager.submit_store_job(next(job_ids), [key], [device_block_id])
+            store.complete_save(sub_hashes(key))
+            self.manager.poll_finished_jobs()
+
+        head = self._okey(b"head")
+        # HBM dropped the head once: the tier stored it.
+        tier_store(head, 5)
+        # The conversation came back; HBM serves its head from then on, while
+        # the tier stores other conversations' blocks and fills up.
+        tier_store(self._okey(b"other1"), 6)
+        tier_store(self._okey(b"other2"), 7)
+        # HBM is about to drop the head again: its block nears eviction.
+        self._cache(1, b"head", self.TPC)
+        self._step(sched)
+        self.assertEqual(sched._fence_pending, {})  # the tier holds it already
+        # The allocator takes the block, and the tier stores one more block.
+        self._allocate(sched, 1)
+        self._step(sched)
+        tier_store(self._okey(b"other3"), 6)
+        self.assertEqual(store.pinned_hashes(), {})
+        return self.manager.lookup(head, _ctx("returning"))
+
+    def test_long_lived_head_is_evicted_from_the_tier_without_refresh(self):
+        # The head's copy kept the age of its first store, so the next store
+        # displaced it right after HBM dropped its own: the chain is lost.
+        self.assertEqual(self._head_after_tier_churn(refresh=False), LookupResult.MISS)
+
+    def test_long_lived_head_survives_in_the_tier_with_refresh(self):
+        self.assertEqual(self._head_after_tier_churn(refresh=True), LookupResult.HIT)
+
     def test_touch_releases_tail_first(self):
         manager = make_manager(FakeKVCacheStore())
         store = manager._store
@@ -4002,6 +4217,280 @@ class TestLazyOffload(unittest.TestCase):
         self.assertEqual(
             released, [sub_hashes(_key(2)), sub_hashes(_key(1)), sub_hashes(_key(0))]
         )
+
+
+class TestLazyPartialBlocks(unittest.TestCase):
+    """Partly filled last blocks in the lazy tier: the scan stores them under
+    the hash of their valid tokens, and vLLM's partial-tail lookup and load
+    serve them, on a request whose prompt continues the stored one."""
+
+    TPC = 4  # tokens per block; one hash per token, so 4 hash boundaries
+
+    def _make(self, partial=True, hashes_per_chunk=4):
+        helper = TestLazyOffload()
+        helper.TPC = self.TPC
+        sched = helper._make(
+            num_blocks=8,
+            window=8,
+            config=helper._config(
+                tokens_per_chunk=self.TPC, hashes_per_chunk=hashes_per_chunk
+            ),
+        )
+        self.helper, self.store, self.manager = helper, helper.store, helper.manager
+        if partial:
+            sched._enable_partial_blocks()
+        return sched
+
+    def _okey(self, name):
+        return self.helper._okey(name)
+
+    def _hashes(self, num_tokens):
+        return [b"t%03d" % i for i in range(num_tokens)]
+
+    def _cache_previous_turn(self):
+        """HBM's free queue after a 10-token turn finished: its two whole
+        blocks and its partly filled last block (2 of 4 tokens)."""
+        hashes = self._hashes(10)
+        self.helper._cache(1, hashes[3], 4)
+        self.helper._cache(2, hashes[7], 8)
+        self.helper._cache(3, hashes[9], 10)
+
+    def _parked(self, sched):
+        return {p.device_block_ids[0]: p.keys[0] for p in sched._fence_pending.values()}
+
+    def _request(self, sched, num_tokens):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            RequestOffloadState,
+        )
+        from vllm.v1.kv_offload.base import RequestOffloadingContext
+
+        req = SimpleNamespace(
+            request_id="next",
+            block_hashes=self._hashes(num_tokens),
+            kv_transfer_params=None,
+            num_tokens=num_tokens,
+            num_prompt_tokens=num_tokens,
+            skip_reading_prefix_cache=False,
+        )
+        sched._req_status["next"] = RequestOffloadState(
+            config=sched.config,
+            req=req,
+            req_context=_ctx("next"),
+            offloading_context=RequestOffloadingContext(),
+        )
+        return req
+
+    def _store_previous_turn(self):
+        """The tier after the scan's three stores of the previous turn landed."""
+        hashes = self._hashes(10)
+        for name in (hashes[3], hashes[7], hashes[9]):
+            seed_host_entries(self.store, self._okey(name))
+        self.store.calls.clear()
+
+    def test_scan_stores_the_partial_block_under_its_valid_tokens_hash(self):
+        sched = self._make()
+        self._cache_previous_turn()
+
+        self.helper._step(sched)
+
+        hashes = self._hashes(10)
+        self.assertEqual(
+            self._parked(sched),
+            {
+                1: self._okey(hashes[3]),
+                2: self._okey(hashes[7]),
+                3: self._okey(hashes[9]),
+            },
+        )
+        self.assertEqual(sched._lazy.stats["stored"], 3)
+        self.assertEqual(sched._lazy.stats["partial"], 1)
+
+    def test_switch_off_scan_skips_the_partial_block(self):
+        sched = self._make(partial=False)
+        self._cache_previous_turn()
+
+        self.helper._step(sched)
+
+        self.assertEqual(sorted(self._parked(sched)), [1, 2])
+        self.assertEqual(sched._lazy.stats["partial"], 0)
+
+    def test_scan_skips_a_partial_block_off_the_hash_boundaries(self):
+        sched = self._make(hashes_per_chunk=2)
+        self.helper._cache(1, b"odd", 5)
+        self.helper._cache(2, b"even", 6)
+
+        self.helper._step(sched)
+
+        self.assertEqual(self._parked(sched), {2: self._okey(b"even")})
+
+    def test_next_turn_loads_the_partial_block_as_its_tail(self):
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+        sched = self._make()
+        self._store_previous_turn()
+        req = self._request(sched, 20)
+
+        hit, load_async = sched.get_num_new_matched_tokens(req, 0)
+
+        self.assertEqual((hit, load_async), (10, True))
+        fresh = [KVCacheBlock(block_id=i) for i in (5, 6, 7)]
+        sched.update_state_after_alloc(req, SimpleNamespace(blocks=(fresh,)), hit)
+        ((job_id, job),) = sched._current_batch_load_jobs.items()
+        hashes = self._hashes(10)
+        self.assertEqual(
+            list(job.src_spec.keys),
+            [self._okey(hashes[3]), self._okey(hashes[7]), self._okey(hashes[9])],
+        )
+        self.assertEqual(job.dst_spec.block_ids.tolist(), [5, 6, 7])
+        self.assertIsNone(sched._req_status["next"].partial_tail_boundary)
+
+    def test_switch_off_next_turn_recomputes_the_partial_block(self):
+        sched = self._make(partial=False)
+        self._store_previous_turn()
+        req = self._request(sched, 20)
+
+        hit, _ = sched.get_num_new_matched_tokens(req, 0)
+
+        self.assertEqual(hit, 8)
+
+    def test_partial_tail_after_a_whole_hbm_hit_refreshes_only_its_key(self):
+        sched = self._make()
+        self._store_previous_turn()
+        req = self._request(sched, 20)
+
+        hit, _ = sched.get_num_new_matched_tokens(req, 8)
+
+        self.assertEqual(hit, 2)
+        released = [list(c.args[0]) for c in self.store.calls_named("release")]
+        self.assertEqual(released, [sub_hashes(self._okey(self._hashes(10)[9]))])
+
+    def test_partial_hit_never_covers_the_last_prompt_token(self):
+        sched = self._make()
+        self._store_previous_turn()
+        req = self._request(sched, 10)
+
+        hit, _ = sched.get_num_new_matched_tokens(req, 0)
+
+        self.assertEqual(hit, 8)
+
+    def test_enable_refuses_without_lazy_offload_or_with_draft_groups(self):
+        sched = self._make(partial=False)
+        draft = sched.config._replace(
+            kv_group_configs=tuple(
+                g._replace(is_eagle_group=True) for g in sched.config.kv_group_configs
+            )
+        )
+        sched.config = draft
+        with self.assertRaises(ValueError):
+            sched._enable_partial_blocks()
+        sched.config = draft._replace(
+            kv_group_configs=tuple(
+                g._replace(is_eagle_group=False) for g in draft.kv_group_configs
+            )
+        )
+        sched._lazy = None
+        with self.assertRaises(ValueError):
+            sched._enable_partial_blocks()
+        self.assertFalse(sched.config.supports_partial_tail)
+
+    def test_enable_refuses_mixed_block_sizes(self):
+        sched = self._make(partial=False)
+        (group,) = sched.config.kv_group_configs
+        sched.config = sched.config._replace(
+            kv_group_configs=(
+                group,
+                group._replace(group_idx=1, tokens_per_block=2 * self.TPC),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "one block size"):
+            sched._enable_partial_blocks()
+        self.assertFalse(sched.config.supports_partial_tail)
+
+    def test_enable_turns_on_the_partial_tail_lookup(self):
+        sched = self._make()
+        self.assertTrue(sched.config.supports_partial_tail)
+        self.assertEqual(sched._partial_tail_block_size, self.TPC)
+        self.assertTrue(sched._lazy.partial_blocks)
+
+    def test_enable_warns_when_every_hash_boundary_ends_a_block(self):
+        from vllm_torchtpu.offload import raiden_connector
+
+        with patch.object(raiden_connector.logger, "warning") as warning:
+            self._make(hashes_per_chunk=4)
+        warning.assert_not_called()
+        with patch.object(raiden_connector.logger, "warning") as warning:
+            sched = self._make(hashes_per_chunk=1)
+        self.assertEqual(sched.config.tokens_per_hash, self.TPC)
+        warning.assert_called_once()
+        self.assertIn("no partial block can be stored", warning.call_args.args[0])
+
+    def _init_scheduler(self, env):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
+            OffloadingConnectorScheduler,
+        )
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingScheduler,
+        )
+
+        helper = TestLazyOffload()
+
+        def base_init(self, spec, vllm_config, kv_cache_config):
+            self.config = helper._config(tokens_per_chunk=4096, hashes_per_chunk=16)
+            self.config = self.config._replace(
+                kv_group_configs=tuple(
+                    g._replace(is_eagle_group=True)
+                    for g in self.config.kv_group_configs
+                )
+            )
+            self.manager = make_manager(FakeKVCacheStore())
+            self._partial_tail_block_size = 0
+
+        with (
+            patch.dict(os.environ, env),
+            patch.object(OffloadingConnectorScheduler, "__init__", base_init),
+        ):
+            return TPURaidenOffloadingScheduler(
+                SimpleNamespace(extra_config={"lazy_offload": True}),
+                SimpleNamespace(
+                    parallel_config=SimpleNamespace(
+                        decode_context_parallel_size=16,
+                        prefill_context_parallel_size=1,
+                    )
+                ),
+                SimpleNamespace(
+                    kv_cache_groups=[
+                        SimpleNamespace(
+                            kv_cache_spec=SimpleNamespace(block_size=256),
+                            is_eagle_group=False,
+                        )
+                    ]
+                ),
+            )
+
+    def test_switches_at_init(self):
+        both = {
+            "TPU_OFFLOAD_KEEP_EAGLE_TAIL": "1",
+            "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS": "1",
+        }
+        sched = self._init_scheduler(both)
+        self.assertTrue(sched.config.supports_partial_tail)
+        self.assertEqual(sched._partial_tail_block_size, 4096)
+
+        off = dict(both, VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS="0")
+        sched = self._init_scheduler(off)
+        self.assertFalse(sched.config.supports_partial_tail)
+        self.assertFalse(sched._lazy.partial_blocks)
+
+        with self.assertRaises(ValueError):
+            self._init_scheduler(dict(both, TPU_OFFLOAD_KEEP_EAGLE_TAIL="0"))
+
+    def test_switch_is_off_by_default(self):
+        from vllm_torchtpu import envs
+
+        with patch.dict(os.environ):
+            os.environ.pop("VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS", None)
+            self.assertIs(envs.VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS, False)
 
 
 if __name__ == "__main__":

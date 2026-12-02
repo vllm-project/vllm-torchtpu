@@ -70,6 +70,7 @@ def small_all_gather(
     lane=None,
     collective_id=COLLECTIVE_ID,
     hbm_operand=False,
+    mode="oneshot",
 ):
     """``lax.all_gather(x, axis, tiled=True)`` of a 1-D block, inside a
     shard_map over a mesh whose ``axis`` has ``num_cores`` cores.
@@ -84,10 +85,17 @@ def small_all_gather(
         read it from the axis. Ignored without ``lane_axis``.
       hbm_operand: constrain the block to HBM (``pltpu.with_memory_space_constraint``)
         so XLA does not stage it into VMEM right before the call.
+      mode: ``"oneshot"`` (default) or ``"pairs"`` (2-stage chip-paired HBM
+        exchange when adjacent ranks ``(2i, 2i + 1)`` share a chip, halving
+        inter-chip ICI bytes with zero VMEM scratch).
     """
     if x.ndim != 1:
         raise ValueError(f"small_all_gather takes a flat block, got {x.shape}")
+    if mode not in ("oneshot", "pairs"):
+        raise ValueError(f"small_all_gather mode must be 'oneshot' or 'pairs', got {mode!r}")
     n = num_cores
+    if mode == "pairs" and (n < 4 or n % 2 != 0):
+        raise ValueError(f"small_all_gather mode='pairs' needs even num_cores >= 4, got {n}")
     size = x.shape[0]
     if size % (8 * LANES):
         raise ValueError(f"small_all_gather needs a multiple of {8 * LANES} words")
@@ -101,6 +109,7 @@ def small_all_gather(
     rows = size // LANES
     data_rank = rank is not None
     data_lane = lane_axis is not None and lane is not None
+    use_pairs = mode == "pairs"
 
     def kernel(*refs):
         refs = list(refs)
@@ -125,6 +134,54 @@ def small_all_gather(
         pl.semaphore_wait(sem, n)
 
         mine = o_ref.at[pl.ds(pl.multiple_of(me * rows, rows), rows)]
+        if use_pairs:
+            chips = n // 2
+            parity = lax.rem(me, 2)
+            chip = lax.div(me, 2)
+            mate = lax.bitwise_xor(me, 1)
+
+            local = pltpu.make_async_copy(x_ref, mine, local_sem)
+            local.start()
+            for step in range(1, chips):
+                to = 2 * lax.rem(chip + step, chips) + parity
+                pltpu.make_async_remote_copy(
+                    src_ref=x_ref,
+                    dst_ref=mine,
+                    send_sem=send_sem,
+                    recv_sem=recv_sem.at[me],
+                    device_id=peer(to),
+                    device_id_type=MESH,
+                ).start()
+            pltpu.make_async_remote_copy(
+                src_ref=x_ref,
+                dst_ref=mine,
+                send_sem=send_sem,
+                recv_sem=recv_sem.at[me],
+                device_id=peer(mate),
+                device_id_type=MESH,
+            ).start()
+            local.wait()
+
+            for step in range(1, chips):
+                slot = 2 * lax.rem(chip + chips - step, chips) + parity
+                slot_view = o_ref.at[pl.ds(pl.multiple_of(slot * rows, rows), rows)]
+                wait_bytes_of(x_ref, recv_sem.at[slot])
+                pltpu.make_async_remote_copy(
+                    src_ref=slot_view,
+                    dst_ref=slot_view,
+                    send_sem=send_sem,
+                    recv_sem=recv_sem.at[slot],
+                    device_id=peer(mate),
+                    device_id_type=MESH,
+                ).start()
+
+            for c_idx in range(chips):
+                opp_slot = 2 * c_idx + (1 - parity)
+                wait_bytes_of(x_ref, recv_sem.at[opp_slot])
+            others = o_ref.at[pl.ds(0, (n - 1) * rows)]
+            wait_bytes_of(others, send_sem)
+            return
+
         for j in range(n):  # my block into slot `me` of every other core
 
             @pl.when(jnp.int32(j) != me)
@@ -158,13 +215,23 @@ def small_all_gather(
     block = x.reshape(rows, LANES)
     if hbm_operand:
         block = pltpu.with_memory_space_constraint(block, pltpu.HBM)
+    scratch = (
+        [
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((n,)),
+            pltpu.SemaphoreType.DMA,
+        ]
+        if use_pairs
+        else [pltpu.SemaphoreType.DMA] * 3
+    )
+    pairs_tag = "_pairs" if use_pairs else ""
     out = pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n * rows, LANES), x.dtype),
         in_specs=[smem] * len(scalars) + [hbm if hbm_operand else any_],
         out_specs=hbm,
-        scratch_shapes=[pltpu.SemaphoreType.DMA] * 3,
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(collective_id=collective_id),
-        name=f"small_all_gather_n{n}_l{size}",
+        name=f"small_all_gather{pairs_tag}_n{n}_l{size}",
     )(*scalars, block)
     return out.reshape(n * size)

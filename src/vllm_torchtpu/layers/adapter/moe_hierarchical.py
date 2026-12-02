@@ -10,7 +10,9 @@ Two ways to ask for it:
 - ``TPU_MOE_EP_TP_SIZE=N``: EP between groups of N consecutive ranks, TP
   inside a group. Applied to every ``FusedMoE`` the process builds by
   ``install_ep_tp_split_patch`` (a registry patch), so upstream models such as
-  DeepSeek-V2/V3 and GLM-5 take it without model code.
+  DeepSeek-V2/V3 and GLM-5 take it without model code. With data parallelism
+  the groups are carved from the expert-parallel group, which spans every
+  DP x TP rank, rather than from one engine's TP group.
 """
 
 from __future__ import annotations
@@ -86,6 +88,12 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
     if ep_tp <= 1 and not envs.TPU_MOE_HIERARCHICAL_EP:
         return None
 
+    if ep_tp > 1:
+        world_size, rank = ep_tp_world_and_rank()
+        if world_size <= 1:
+            return None
+        return ep_tp_split(world_size, rank, ep_tp)
+
     from vllm.distributed import (
         get_tensor_model_parallel_rank,
         get_tensor_model_parallel_world_size,
@@ -96,9 +104,6 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
     if world_size <= 1:
         return None
 
-    if ep_tp > 1:
-        return ep_tp_split(world_size, rank, ep_tp)
-
     split = hierarchical_moe_split(world_size, rank)
     if split is None:
         logger.warning_once(
@@ -108,6 +113,45 @@ def hierarchical_split_or_none() -> tuple[int, int, int, int] | None:
         return None
 
     return split
+
+
+def _group_size_and_rank(getter) -> tuple[int, int] | None:
+    """``(world_size, rank_in_group)`` of a vLLM group, or ``None`` when the
+    group is not initialized."""
+    try:
+        group = getter()
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
+    if group is None:
+        return None
+    return int(group.world_size), int(group.rank_in_group)
+
+
+def ep_tp_world_and_rank() -> tuple[int, int]:
+    """``(world_size, rank)`` that ``TPU_MOE_EP_TP_SIZE`` splits.
+
+    Without data parallelism that is the TP group, which is also the EP group.
+    With data parallelism vLLM's flat EP config spans every DP x TP rank (EP
+    rank ``dp_rank * tp_size + tp_rank``), and the routed partials meet in the
+    DP reduce-scatter followed by the TP all-reduce, so the split is carved
+    from that EP group instead. Any other shape keeps the TP group, and
+    `check_ep_tp_config` then refuses the mismatch.
+    """
+    from vllm.distributed import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+        parallel_state,
+    )
+
+    tp_world = get_tensor_model_parallel_world_size()
+    tp_rank = get_tensor_model_parallel_rank()
+    dp = _group_size_and_rank(parallel_state.get_dp_group)
+    if dp is None or dp[0] <= 1:
+        return tp_world, tp_rank
+    ep = _group_size_and_rank(parallel_state.get_ep_group)
+    if ep is None or ep[0] != dp[0] * tp_world:
+        return tp_world, tp_rank
+    return ep
 
 
 def ep_tp_split(
@@ -211,24 +255,29 @@ def hierarchical_moe_parallel_config():
 def check_ep_tp_config(config, split) -> None:
     """Refuse a deployment where the EP x TP partial sums would not meet.
 
-    The split is computed over the TP group, and the only reduction of the
-    routed output is the all-reduce over that group. With DP, PCP or
-    sequence-parallel MoE the flat EP group spans ranks that all-reduce does
-    not; with EPLB the expert map is not the linear block the split assumes.
+    Without DP the split is computed over the TP group, and the only reduction
+    of the routed output is the all-reduce over that group. With DP it is
+    computed over the EP group (`ep_tp_world_and_rank`), whose partials meet in
+    the DP reduce-scatter and then the TP all-reduce; the ``ep_size`` check
+    below refuses a split that does not cover that whole group. With PCP or
+    sequence-parallel MoE the flat EP group spans ranks neither reduction
+    reaches; with EPLB the expert map is not the linear block the split
+    assumes.
     """
-    if config.dp_size != 1 or config.pcp_size != 1 or config.is_sequence_parallel:
+    if config.pcp_size != 1 or config.is_sequence_parallel:
         raise ValueError(
-            "TPU_MOE_EP_TP_SIZE supports DP=1, PCP=1 and no sequence-parallel "
-            f"MoE only; got dp={config.dp_size}, pcp={config.pcp_size}, "
+            "TPU_MOE_EP_TP_SIZE supports PCP=1 and no sequence-parallel MoE "
+            f"only; got dp={config.dp_size}, pcp={config.pcp_size}, "
             f"sp={config.sp_size}."
         )
     if config.enable_eplb:
         raise ValueError("TPU_MOE_EP_TP_SIZE does not support EPLB.")
     if config.tp_size != 1 or config.ep_size != split[0] * split[2]:
         raise ValueError(
-            "TPU_MOE_EP_TP_SIZE expects vLLM's flat EP config over the whole TP "
-            f"group (tp_size=1, ep_size={split[0] * split[2]}); got "
-            f"tp_size={config.tp_size}, ep_size={config.ep_size}."
+            "TPU_MOE_EP_TP_SIZE expects vLLM's flat EP config over the whole "
+            f"EP group (tp_size=1, ep_size={split[0] * split[2]}); got "
+            f"tp_size={config.tp_size}, ep_size={config.ep_size}, "
+            f"dp={config.dp_size}."
         )
 
 

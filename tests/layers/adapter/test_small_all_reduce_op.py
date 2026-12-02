@@ -658,3 +658,476 @@ def test_fused_flag_defaults_on(monkeypatch):
     monkeypatch.delenv("TPU_FUSED_OPROJ_AR_WAVES", raising=False)
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR"]() is True
     assert envs.environment_variables["TPU_FUSED_OPROJ_AR_WAVES"]() is True
+
+
+@pytest.mark.parametrize("k_tp8", [2048, 1536])
+def test_tp8_shapes_take_the_fused_kernel(fused, k_tp8):
+    layer = _RowParallel(k=k_tp8, n=N_OPROJ)
+    x = _block(16, hidden=k_tp8)
+    assert op.row_parallel_or(x, layer) is fused.return_value
+    (block, w, w_s, rank), _ = fused.call_args
+    torch.testing.assert_close(block, x, rtol=0, atol=0)
+    assert w is layer.weight and w_s is layer.weight_scale and rank is op._RANK
+    assert layer.calls == 0
+
+
+def test_uv_oproj_supports_unscaled_bf16_and_scaled_fp8_w_uv(armed, monkeypatch):
+    from types import SimpleNamespace
+
+    uv_unscaled = Mock(name="uv_mm_ar_op")
+    uv_scaled = Mock(name="uv_scaled_mm_ar_op")
+    monkeypatch.setattr(op, "_UV_MM_AR_OP", uv_unscaled)
+    monkeypatch.setattr(op, "_UV_SCALED_MM_AR_OP", uv_scaled)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_MAX_ROWS", 96)
+
+    layer = _RowParallel(k=2048, n=N_OPROJ)
+    x_lat = _block(64, hidden=8 * 512)
+
+    # 1. Unscaled bfloat16 W_UV -> _UV_MM_AR_OP (5 operands)
+    attn_bf16 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256, dtype=torch.bfloat16),
+        W_UV_scale=None,
+    )
+    assert op.uv_oproj_fits(64, attn_bf16, layer)
+    assert op.uv_row_parallel(x_lat, attn_bf16, layer) is uv_unscaled.return_value
+    (lat_arg, wuv_arg, w_arg, ws_arg, rank_arg), _ = uv_unscaled.call_args
+    torch.testing.assert_close(lat_arg, x_lat, rtol=0, atol=0)
+    assert wuv_arg is attn_bf16.W_UV and w_arg is layer.weight
+    assert ws_arg is layer.weight_scale and rank_arg is op._RANK
+    uv_scaled.assert_not_called()
+
+    # 2. Scaled fp8 W_UV + [8, 1, 256] bf16 scale -> _UV_SCALED_MM_AR_OP (6 args)
+    attn_fp8_3d = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 1, 256, dtype=torch.bfloat16),
+    )
+    assert op.uv_oproj_fits(64, attn_fp8_3d, layer)
+    assert op.uv_row_parallel(x_lat, attn_fp8_3d, layer) is uv_scaled.return_value
+    (lat_s, wuv_s, scale_s, w_s_arg, ws_s_arg, rank_s), _ = uv_scaled.call_args
+    torch.testing.assert_close(lat_s, x_lat, rtol=0, atol=0)
+    assert wuv_s is attn_fp8_3d.W_UV and scale_s is attn_fp8_3d.W_UV_scale
+    assert w_s_arg is layer.weight and ws_s_arg is layer.weight_scale
+    assert rank_s is op._RANK
+
+    # 3. Scaled float8_e4m3fn W_UV + [8, 256] f32 scale -> also supported
+    attn_fp8_2d = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 256, dtype=torch.float32),
+    )
+    assert op.uv_oproj_fits(64, attn_fp8_2d, layer)
+
+    # 4. Reject mismatched W_UV_scale shape or unscaled fp8 W_UV
+    bad_shape = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 2, 256, dtype=torch.bfloat16),
+    )
+    assert not op.uv_oproj_fits(64, bad_shape, layer)
+    unscaled_fp8 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=None,
+    )
+    assert not op.uv_oproj_fits(64, unscaled_fp8, layer)
+
+
+def test_prebuild_builds_both_unscaled_and_scaled_uv_ops(monkeypatch):
+    import types
+
+    import vllm.distributed.parallel_state as ps
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE", True)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DRAFT", False)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", 0)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_VALID_ROWS", False)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR", True)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_UV_OPROJ", True)
+    for name in (
+        "_AR_OP",
+        "_RS_OP",
+        "_MM_AR_OP",
+        "_UV_MM_AR_OP",
+        "_UV_SCALED_MM_AR_OP",
+    ):
+        monkeypatch.setattr(op, name, None)
+    monkeypatch.setattr(
+        op,
+        "build_ep_mesh",
+        lambda: types.SimpleNamespace(shape={op.EP_AXIS_NAME: CORES}),
+    )
+    group = types.SimpleNamespace(ranks=list(MESH))
+    monkeypatch.setattr(op, "get_ep_group", lambda: group)
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: 0)
+    monkeypatch.setattr(op.torch, "tensor", lambda *a, **k: "rank")
+    monkeypatch.setattr(op, "_build_all_reduce", lambda *a, **k: "ar")
+    monkeypatch.setattr(op, "_build_reduce_scatter", lambda *a, **k: "rs")
+    monkeypatch.setattr(op, "_build_matmul_all_reduce", lambda *a, **k: "mm_ar")
+    built_uv = []
+    monkeypatch.setattr(
+        op,
+        "_build_uv_matmul_all_reduce",
+        lambda mesh, waves, max_m, scaled=False, **kw: (
+            built_uv.append((scaled, kw.get("fast_pairs", False)))
+            or ("uv_scaled" if scaled else "uv_unscaled")
+        ),
+    )
+    monkeypatch.setattr(ps, "get_dp_group", lambda: group)
+    monkeypatch.setattr(ps, "get_tp_group", lambda: group)
+    op.prebuild(HIDDEN)
+    assert built_uv == [(False, False), (True, False)]
+    assert op._UV_MM_AR_OP == "uv_unscaled"
+    assert op._UV_SCALED_MM_AR_OP == "uv_scaled"
+
+
+# --- TPU_SMALL_ALL_REDUCE_DP_TP (intra-DP-replica 2-D mesh) ------------------
+
+
+def _setup_dp2_tp8_prebuild(
+    monkeypatch,
+    *,
+    dp_tp_flag: bool,
+    mesh_index: int = 11,
+    gather_rows: list[dict] | None = None,
+    pairs: int = 0,
+    valid_rows: bool = True,
+    draft: bool = True,
+    uv: bool = True,
+):
+    import types
+
+    import numpy as np
+    import vllm.distributed.parallel_state as ps
+
+    dp_size, tp_size = 2, 8
+    ep_ranks = list(range(dp_size * tp_size))
+    dp_replica = mesh_index // tp_size
+    tp_ranks = list(range(dp_replica * tp_size, (dp_replica + 1) * tp_size))
+    dp_ranks = [mesh_index % tp_size, tp_size + (mesh_index % tp_size)]
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE", True)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DP_TP", dp_tp_flag)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DRAFT", draft)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", pairs)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_VALID_ROWS", valid_rows)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 64)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR", True)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_UV_OPROJ", uv)
+    monkeypatch.setattr(op.envs, "TPU_FUSED_OPROJ_AR_MAX_ROWS", 64)
+
+    for attr in (
+        "_AR_OP",
+        "_AR_SIZED_OP",
+        "_RS_OP",
+        "_AR_VALID_OP",
+        "_MM_AR_OP",
+        "_UV_MM_AR_OP",
+        "_UV_SCALED_MM_AR_OP",
+        "_RANK",
+        "_TP_RANK",
+        "_DP_LANE",
+    ):
+        monkeypatch.setattr(op, attr, None)
+    monkeypatch.setattr(op, "_TP_GROUP_RANKS", ())
+    monkeypatch.setattr(op, "_PAIR_ROWS", 0)
+
+    fake_devs = np.asarray(
+        [types.SimpleNamespace(id=i) for i in range(dp_size * tp_size)],
+        dtype=object,
+    )
+    fake_ep_mesh = types.SimpleNamespace(
+        shape={op.EP_AXIS_NAME: dp_size * tp_size},
+        size=dp_size * tp_size,
+        devices=fake_devs,
+        axis_names=(op.EP_AXIS_NAME,),
+    )
+    monkeypatch.setattr(op, "build_ep_mesh", lambda: fake_ep_mesh)
+    monkeypatch.setattr(
+        op, "get_ep_group", lambda: types.SimpleNamespace(ranks=ep_ranks)
+    )
+    monkeypatch.setattr(op, "ep_mesh_index", lambda: mesh_index)
+    monkeypatch.setattr(
+        ps, "get_dp_group", lambda: types.SimpleNamespace(ranks=dp_ranks)
+    )
+    monkeypatch.setattr(
+        ps, "get_tp_group", lambda: types.SimpleNamespace(ranks=tp_ranks)
+    )
+
+    # Build CPU tensors even when device="tpu" is passed.
+    orig_tensor = torch.tensor
+    monkeypatch.setattr(
+        op.torch,
+        "tensor",
+        lambda data, dtype=None, device=None: orig_tensor(data, dtype=dtype),
+    )
+
+    monkeypatch.setattr(
+        op.jax.sharding,
+        "Mesh",
+        lambda devices, axis_names: types.SimpleNamespace(
+            devices=devices,
+            axis_names=tuple(axis_names),
+            shape=dict(zip(axis_names, devices.shape)),
+            size=int(devices.size),
+        ),
+    )
+
+    if gather_rows is None:
+        gather_rows = [
+            dict(
+                mesh_index=i,
+                tp_ranks=tuple(
+                    range((i // tp_size) * tp_size, ((i // tp_size) + 1) * tp_size)
+                ),
+            )
+            for i in range(dp_size * tp_size)
+        ]
+    monkeypatch.setattr(op, "_gather", lambda _obj: list(gather_rows))
+
+    if valid_rows:
+        from jax.experimental.pallas import tpu as pltpu
+
+        monkeypatch.setattr(
+            pltpu,
+            "get_tpu_info",
+            lambda: types.SimpleNamespace(get_sublane_tiling=lambda _dt: 16),
+        )
+
+    recorded: dict[str, list] = {
+        "ar": [],
+        "rs": [],
+        "valid": [],
+        "mm": [],
+        "uv": [],
+        "pairs": [],
+    }
+    monkeypatch.setattr(
+        op,
+        "_arm_chip_pairs",
+        lambda mesh, idx, hidden, lane_axis=None: (
+            recorded["pairs"].append((mesh.shape, idx, hidden, lane_axis)) or pairs
+        ),
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_all_reduce",
+        lambda mesh, psum_above=None, pair_rows=0, lane_axis=None: (
+            recorded["ar"].append((mesh.shape, psum_above, pair_rows, lane_axis))
+            or Mock(name=f"ar_{psum_above}_{lane_axis}")
+        ),
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_reduce_scatter",
+        lambda mesh: recorded["rs"].append(mesh.shape) or Mock(name="rs"),
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_valid_rows_all_reduce",
+        lambda mesh, tile_rows, lane_axis=None: (
+            recorded["valid"].append((mesh.shape, tile_rows, lane_axis))
+            or Mock(name="valid_ar")
+        ),
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_matmul_all_reduce",
+        lambda mesh, waves, max_m, lane_axis=None, **_kw: (
+            recorded["mm"].append((mesh.shape, waves, max_m, lane_axis))
+            or Mock(name="mm_ar")
+        ),
+    )
+    monkeypatch.setattr(
+        op,
+        "_build_uv_matmul_all_reduce",
+        lambda mesh, waves, max_m, scaled=False, lane_axis=None, **_kw: (
+            recorded["uv"].append((mesh.shape, waves, max_m, scaled, lane_axis))
+            or Mock(name=f"uv_{scaled}")
+        ),
+    )
+    return recorded, tuple(tp_ranks)
+
+
+def test_dp2_tp8_flag_off_keeps_legacy_1d_behavior(monkeypatch):
+    """With TPU_SMALL_ALL_REDUCE_DP_TP=False (default), DP2xTP8 leaves
+    tp_all_reduce=False, builds no fused o_proj ops, and falls back on TP8."""
+    recorded, tp_ranks = _setup_dp2_tp8_prebuild(monkeypatch, dp_tp_flag=False)
+    op.prebuild(6144)
+
+    assert op._CORES == 16
+    assert op._DP_LANE is None
+    assert op._TP_RANK is None
+    assert op._TP_GROUP_RANKS == ()
+    assert op._MM_AR_OP is None
+    assert op._UV_MM_AR_OP is None
+    assert op._UV_SCALED_MM_AR_OP is None
+    assert recorded["mm"] == []
+    assert recorded["uv"] == []
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(op.shape_variants, "in_warmup", lambda: True)
+    fallback = Mock(return_value="xla_ar")
+    assert op.all_reduce_or(_block(16, hidden=6144), tp_ranks, fallback) == "xla_ar"
+    fallback.assert_called_once()
+
+
+def test_dp2_tp8_flag_on_arms_2d_mesh_and_dispatches_per_replica(monkeypatch):
+    """With TPU_SMALL_ALL_REDUCE_DP_TP=True on rank 11 (DP replica 1, TP rank 3),
+    prebuild builds the 2-D (dp_lane=2, d=8) mesh, sets _TP_RANK=[3] and
+    _DP_LANE=[1], and dispatches TP8 all_reduce_or, row_parallel_or, and
+    uv_row_parallel with both (_RANK, _DP_LANE)."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    recorded, tp_ranks = _setup_dp2_tp8_prebuild(
+        monkeypatch, dp_tp_flag=True, mesh_index=11, pairs=64
+    )
+    op.prebuild(6144)
+
+    expected_shape = {op.DP_LANE_AXIS_NAME: 2, op.EP_AXIS_NAME: 8}
+    assert op._CORES == 8
+    assert op._TP_GROUP_RANKS == (8, 9, 10, 11, 12, 13, 14, 15)
+    assert tp_ranks == op._TP_GROUP_RANKS
+    assert op._RANK.tolist() == [3]
+    assert op._TP_RANK is op._RANK
+    assert op._DP_LANE.tolist() == [1]
+    assert op._DP_COMBINE is False
+    assert op._RS_OP is None
+    assert recorded["rs"] == []
+    assert recorded["pairs"] == [(expected_shape, 11, 6144, op.DP_LANE_AXIS_NAME)]
+    assert recorded["ar"] == [
+        (expected_shape, None, 64, op.DP_LANE_AXIS_NAME),
+        (expected_shape, 64, 64, op.DP_LANE_AXIS_NAME),
+    ]
+    assert recorded["valid"] == [(expected_shape, 16, op.DP_LANE_AXIS_NAME)]
+    assert len(recorded["mm"]) == 1
+    assert recorded["mm"][0][0] == expected_shape
+    assert recorded["mm"][0][3] == op.DP_LANE_AXIS_NAME
+    assert len(recorded["uv"]) == 2
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(op.shape_variants, "in_warmup", lambda: True)
+    state = token_padding.TokenPaddingState.create(128, "cpu")
+    state.update(2, 128)
+    monkeypatch.setattr(token_padding, "_padding_state", state)
+
+    # 1. Valid-rows path (< pair_rows=64): passes (x, n_valid, _RANK, _DP_LANE).
+    x16 = _block(16, hidden=6144)
+    assert op.all_reduce_or(x16, tp_ranks, _fallback) is op._AR_VALID_OP.return_value
+    (blk_arg, nv_arg, r_arg, l_arg), _ = op._AR_VALID_OP.call_args
+    assert blk_arg is x16 and nv_arg.tolist() == [2]
+    assert r_arg is op._RANK and l_arg is op._DP_LANE
+
+    # 2. Chip-pairs path (64 >= pair_rows=64): passes (retain(x), _RANK, _DP_LANE).
+    x64 = _block(64, hidden=6144)
+    assert op.all_reduce_or(x64, tp_ranks, _fallback) is op._AR_OP.return_value
+    (blk64, r64, l64), _ = op._AR_OP.call_args
+    torch.testing.assert_close(blk64, x64, rtol=0, atol=0)
+    assert r64 is op._RANK and l64 is op._DP_LANE
+
+    # 3. Other groups (EP16, DP2, DP0's TP8) fall back untouched.
+    fb = Mock(return_value="fb")
+    assert op.all_reduce_or(x16, tuple(range(16)), fb) == "fb"
+    assert op.all_reduce_or(x16, (3, 11), fb) == "fb"
+    assert op.all_reduce_or(x16, tuple(range(8)), fb) == "fb"
+    assert fb.call_count == 3
+
+    # 4. row_parallel_or and uv_row_parallel pass (_RANK, _DP_LANE).
+    layer = _RowParallel(k=2048, n=6144, tp_size=8)
+    x_in = _block(16, hidden=2048)
+    assert op.row_parallel_or(x_in, layer) is op._MM_AR_OP.return_value
+    (_, _, _, r_mm, l_mm), _ = op._MM_AR_OP.call_args
+    assert r_mm is op._RANK and l_mm is op._DP_LANE
+
+    attn_fp8 = SimpleNamespace(
+        W_UV=torch.zeros(8, 512, 256).to(torch.float8_e4m3fn),
+        W_UV_scale=torch.ones(8, 1, 256, dtype=torch.bfloat16),
+    )
+    x_lat = _block(16, hidden=8 * 512)
+    assert op.uv_oproj_fits(16, attn_fp8, layer)
+    assert (
+        op.uv_row_parallel(x_lat, attn_fp8, layer)
+        is op._UV_SCALED_MM_AR_OP.return_value
+    )
+    (*_, r_uv, l_uv), _ = op._UV_SCALED_MM_AR_OP.call_args
+    assert r_uv is op._RANK and l_uv is op._DP_LANE
+
+    # 5. retain() depends on _DP_LANE as well as _RANK so large-bucket fallback
+    # lifts identical buffers during shape_variants warmup.
+    monkeypatch.setattr(op, "_DP_LANE", torch.tensor([float("nan")]))
+    out_large = op.all_reduce_or(_block(128, hidden=6144), tp_ranks, _fallback)
+    assert torch.isnan(out_large).all()
+
+
+def test_dp2_tp8_noncontiguous_tp_groups_decline_cleanly(monkeypatch):
+    """If _gather reports TP groups that do not match contiguous (dp, tp) rows
+    of ep_group.ranks, prebuild logs a warning and stays on the 1-D EP mesh."""
+    interleaved = [
+        dict(mesh_index=i, tp_ranks=tuple(range(i % 2, 16, 2))) for i in range(16)
+    ]
+    recorded, _ = _setup_dp2_tp8_prebuild(
+        monkeypatch, dp_tp_flag=True, mesh_index=0, gather_rows=interleaved
+    )
+    op.prebuild(6144)
+    assert op._CORES == 16
+    assert op._DP_LANE is None
+    assert op._TP_GROUP_RANKS == ()
+    assert op._MM_AR_OP is None
+    assert recorded["mm"] == []
+
+
+def test_arm_chip_pairs_checks_each_dp_lane_slice(monkeypatch):
+    """_arm_chip_pairs validates chip pairing per tp_size slice on a 2-D mesh."""
+    import types
+
+    import numpy as np
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_CHIP_PAIRS", 64)
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_MAX_ROWS", 64)
+    monkeypatch.setattr(op, "_CORES", 8)
+    devs = np.asarray([types.SimpleNamespace(id=i) for i in range(16)], dtype=object)
+    tp_mesh = types.SimpleNamespace(
+        devices=devs.reshape(2, 8),
+        shape={op.DP_LANE_AXIS_NAME: 2, op.EP_AXIS_NAME: 8},
+    )
+    # Two valid 4-chip slices (each pairing 2i and 2i+1 onto distinct chips).
+    places = [((d, c // 2, 0), c % 2) for d in range(2) for c in range(8)]
+    monkeypatch.setattr(op, "_chip_places", lambda mesh, idx: places)
+    monkeypatch.setattr(op, "_selftest_pairs", lambda *a, **k: True)
+    monkeypatch.setattr(
+        op, "_gather", lambda _obj: [dict(mesh_index=i, ok=True) for i in range(16)]
+    )
+    assert op._arm_chip_pairs(tp_mesh, 0, 6144, lane_axis=op.DP_LANE_AXIS_NAME) == 64
+
+    # Corrupting slice 1's pairing raises ValueError.
+    bad_places = list(places)
+    bad_places[8], bad_places[10] = bad_places[10], bad_places[8]
+    monkeypatch.setattr(op, "_chip_places", lambda mesh, idx: bad_places)
+    with pytest.raises(ValueError, match="chip-pair"):
+        op._arm_chip_pairs(tp_mesh, 0, 6144, lane_axis=op.DP_LANE_AXIS_NAME)
+
+
+def test_ep_mesh_order_stays_rank_ordered_for_dp_tp_flag(monkeypatch):
+    """Even when DCP=1 and PCP=1, TPU_SMALL_ALL_REDUCE_DP_TP=1 keeps _ep_mesh_order
+    in rank order so reshaping (dp, tp) aligns with DP replicas across hosts."""
+    import types
+
+    from vllm_torchtpu.distributed import ep_mesh
+
+    device_ids = (0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15)
+    monkeypatch.setattr(ep_mesh, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(ep_mesh, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(
+        ep_mesh.parallel_state,
+        "get_dp_group",
+        lambda: types.SimpleNamespace(world_size=2),
+    )
+    monkeypatch.setattr(
+        ep_mesh.parallel_state,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(world_size=8),
+    )
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DP_TP", False)
+    assert ep_mesh._ep_mesh_order(device_ids) != tuple(range(16))
+
+    monkeypatch.setattr(op.envs, "TPU_SMALL_ALL_REDUCE_DP_TP", True)
+    assert ep_mesh._ep_mesh_order(device_ids) == tuple(range(16))

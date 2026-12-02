@@ -92,11 +92,18 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_block_pool_lifo_free", _ACTIVE),
     Patch("vllm_torchtpu:_patch_raiden_identity_keeps_cp_interleave", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
+    Patch("vllm_torchtpu.core.deferred_step:patch_engine_core_deferred_step", _ENGINE),
     Patch(
         "vllm_torchtpu.core.eagle_block_drop:patch_disable_eagle_block_drop",
         _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
+    # Host admission costs (inert unless their flags are on).
+    Patch(
+        "vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array",
+        ("engine_core",),
+    ),
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_force_v1_runner_tpu", _ACTIVE),
@@ -134,8 +141,17 @@ PATCHES = (
     ),
     # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
-    # API-server detokenizer priming (VLLM_TPU_DETOK_PRIME_TOKENS).
-    Patch("vllm_torchtpu.detok_prime:patch_detokenizer_prime_tail", _ACTIVE),
+    # API-server output detokenization (VLLM_TPU_DETOK_SUFFIX_PRIME).
+    Patch("vllm_torchtpu.detokenizer_suffix:patch_detokenizer_suffix_prime", _ACTIVE),
+    # Engine-core prompt block hashing (VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS).
+    Patch("vllm_torchtpu.core.block_hash_reuse:patch_block_hash_reuse", _ENGINE),
+    # API-server prompt id range check (VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK).
+    Patch(
+        "vllm_torchtpu.input_range_check:patch_skip_tokenizer_id_range_check", _ACTIVE
+    ),
+    # Prompt ids sent from the API server to the engine core
+    # (VLLM_TPU_SEND_NEW_PROMPT_IDS).
+    Patch("vllm_torchtpu.core.send_new_prompt_ids:patch_send_new_prompt_ids", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

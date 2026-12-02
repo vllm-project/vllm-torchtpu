@@ -54,7 +54,21 @@ Core mechanisms:
   are stored as the HBM prefix cache holds them, so a tier hit serves what an
   HBM hit on the same block would. A lookup refreshes only the tier's copies
   past the request's HBM hit, so the tier's LRU order follows what HBM
-  dropped.
+  dropped. A block the tier already holds is skipped by the scan, so its copy
+  keeps the age of its first store; with
+  `TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE=1` the scan moves that copy to the
+  Most Recently Used end instead, as HBM is about to drop its own.
+
+- Partial blocks (`VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS=1`, lazy offload
+  only): a finished request frees its blocks last block first, so its partly
+  filled last block is the first to leave HBM. The lazy scan also stores such
+  a block, under the hash of its valid tokens, which is the key vLLM's
+  partial-tail lookup probes. A lookup past its last whole-block hit then
+  probes those keys at each hash boundary of the next block, and a hit is
+  loaded into a fresh block with only its valid tokens counted as computed;
+  the request computes the rest of the block. It needs
+  `TPU_OFFLOAD_KEEP_EAGLE_TAIL=1` and no annotated drafter group, because a
+  lookup that drops its last hit chunk would drop the partial entry too.
 """
 
 from __future__ import annotations
@@ -100,6 +114,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    PrepareStoreOutput,
     make_offload_key,
 )
 from vllm.v1.outputs import KVConnectorOutput
@@ -236,14 +251,23 @@ class _LazyOffload:
     window_blocks: int
     # Tokens per offload chunk (one HBM block) by KV cache group id.
     chunk_tokens: dict[int, int]
+    # Also store partly filled blocks, keyed by the hash of their valid tokens.
+    partial_blocks: bool = False
     gpu_block_pool: BlockPool | None = None
     # In-flight lazy store jobs; they belong to no request.
     jobs: set[int] = field(default_factory=set)
     # Keys whose store failed, not offered again while their block waits in
     # the window (a retry would most likely fail the same way).
     failed_keys: set[OffloadKey] = field(default_factory=set)
+    # TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: a scanned block whose key the
+    # tier already holds has its tier copy moved to the Most Recently Used end.
+    refresh_resident: bool = False
+    # Block id -> key of every block the previous scan saw, so a block that
+    # waits in the window across steps is refreshed once, not every step.
+    refreshed: dict[int, OffloadKey] = field(default_factory=dict)
     # stored: jobs created; cancelled: flushed before launch (the block was
-    # reused first); drained: flushed in flight (waited for); failed.
+    # reused first); drained: flushed in flight (waited for); failed;
+    # refreshed: tier-resident keys moved to the Most Recently Used end.
     stats: Counter = field(default_factory=Counter)
     logged_stats: Counter = field(default_factory=Counter)
     last_log: float = 0.0
@@ -328,6 +352,85 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._fence_pending: dict[int, _ParkedStore] = {}
         if _as_bool(spec.extra_config.get("lazy_offload", False)):
             self._lazy = self._init_lazy_offload(spec, vllm_config, kv_cache_config)
+        if tpu_envs.VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS:
+            self._enable_partial_blocks()
+        if tpu_envs.TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE:
+            self._enable_refresh_resident()
+
+    def _enable_refresh_resident(self) -> None:
+        """Refresh the tier's copy of a block HBM is about to evict.
+
+        The lazy scan skips a block the tier already holds, and a lookup
+        refreshes only the chunks past the HBM hit, so the tier's copy of a
+        prefix HBM keeps serving ages from its first store. When HBM finally
+        drops the block, that stale copy is among the tier's next victims; for
+        a conversation's head that strands the whole chain. With the refresh,
+        the tier's LRU order follows HBM's eviction order for every block it
+        holds, not only for the blocks it stores anew.
+        """
+        if self._lazy is None:
+            logger.warning(
+                "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE has no effect without "
+                "lazy_offload: only the lazy scan sees blocks leave HBM"
+            )
+            return
+        self._lazy.refresh_resident = True
+        logger.info(
+            "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: blocks nearing HBM eviction "
+            "that the tier already holds are moved to the tier's Most Recently "
+            "Used end."
+        )
+
+    def _enable_partial_blocks(self) -> None:
+        """Turn on vLLM's partial-tail lookup and load for lazily stored
+        partial blocks.
+
+        vLLM enables partial tails only for hybrid recurrent models, whose
+        copy-on-write hand-off supplies the partial entries. Here the lazy
+        scan supplies them from whole cached HBM blocks, so the lookup and the
+        load need only uniform full-attention groups, one block per chunk
+        (both checked by lazy offload), and no group dropping its last hit.
+        Context parallelism needs no hand-off either: a lazy entry copies the
+        whole scheduler block, every rank's interleaved share of it, so a load
+        restores the block as HBM held it, and the request writes its
+        remaining tokens into it as into any partly filled block.
+        """
+        if self._lazy is None:
+            raise ValueError(
+                "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS needs lazy_offload: only "
+                "the lazy scan stores partial blocks"
+            )
+        groups = self.config.kv_group_configs
+        if any(group.is_eagle_group for group in groups):
+            raise ValueError(
+                "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS needs "
+                "TPU_OFFLOAD_KEEP_EAGLE_TAIL and no annotated drafter group: a "
+                "lookup that drops its last hit chunk drops the partial entry too"
+            )
+        block_tokens = {group.tokens_per_block for group in groups}
+        if len(block_tokens) != 1:
+            raise ValueError(
+                "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS needs one block size "
+                f"across KV cache groups, got {sorted(block_tokens)}"
+            )
+        self.config = self.config._replace(supports_partial_tail=True)
+        self._partial_tail_block_size = block_tokens.pop()
+        self._lazy.partial_blocks = True
+        if self.config.tokens_per_hash % self._partial_tail_block_size == 0:
+            logger.warning(
+                "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: no partial block can be "
+                "stored: every %d-token hash boundary is a %d-token block end.",
+                self.config.tokens_per_hash,
+                self._partial_tail_block_size,
+            )
+            return
+        logger.info(
+            "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: the tier stores partly "
+            "filled HBM blocks and loads them as partial tails (%d-token hash "
+            "boundaries in %d-token blocks).",
+            self.config.tokens_per_hash,
+            self._partial_tail_block_size,
+        )
 
     def _init_lazy_offload(
         self,
@@ -390,8 +493,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         included. A lazy tier holds what HBM dropped, so refreshing its copies
         of blocks HBM still serves would keep them at the Most Recently Used
         end, and the tier would evict the blocks HBM actually dropped first.
-        The tier holds no partial-tail entries in lazy mode (request stores
-        are off), so there is no boundary key to refresh either.
+        A partial entry the lookup hit lies past the HBM hit, so it is
+        refreshed too.
         """
         if self._lazy is None:
             super()._touch(req_status)
@@ -405,16 +508,26 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self.manager.touch(
                 group_state.offload_keys[served:], req_status.req_context
             )
+        boundary = req_status.partial_tail_boundary
+        if boundary is not None:
+            self.manager.touch(
+                tuple(
+                    self._make_boundary_key(req_status.req, group.group_idx, boundary)
+                    for group in self.config.kv_group_configs
+                ),
+                req_status.req_context,
+            )
 
     def _schedule_lazy_stores(self) -> set[int]:
         """Park store jobs for the cached HBM blocks the allocator takes next.
 
         Scans the first `window_blocks` blocks of the free queue in eviction
         order and parks one store job per whole cached block the tier does
-        not hold yet. The block is left in place: a store job is watched
-        through `_block_id_to_pending_jobs`, so when the allocator takes the
-        block, `build_connector_meta` cancels the job if it has not launched
-        and drains it if it has, before the block is written.
+        not hold yet, and per partly filled one when partial blocks are on.
+        The block is left in place: a store job is watched through
+        `_block_id_to_pending_jobs`, so when the allocator takes the block,
+        `build_connector_meta` cancels the job if it has not launched and
+        drains it if it has, before the block is written.
         """
         lazy = self._lazy
         assert lazy is not None
@@ -424,6 +537,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         keys: list[OffloadKey] = []
         block_ids: list[int] = []
         seen: set[OffloadKey] = set()
+        partial_keys: set[OffloadKey] = set()
         for position, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
             if position >= lazy.window_blocks:
                 break
@@ -436,9 +550,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 continue
             chunk_tokens = lazy.chunk_tokens.get(get_group_id(block_hash))
             num_tokens = block.block_hash_num_tokens
-            # A partial entry (a fine prefix hit ending inside the block) is
-            # no whole chunk; neither the lookup nor a load can use it.
-            if chunk_tokens is None or not num_tokens or num_tokens % chunk_tokens:
+            if chunk_tokens is None or not num_tokens:
+                continue
+            is_partial = bool(num_tokens % chunk_tokens)
+            if is_partial and not (
+                lazy.partial_blocks and num_tokens % self.config.tokens_per_hash == 0
+            ):
                 continue
             key = make_offload_key(get_block_hash(block_hash), get_group_id(block_hash))
             if key in lazy.failed_keys or key in seen:
@@ -446,9 +563,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             seen.add(key)
             keys.append(key)
             block_ids.append(block.block_id)
+            if is_partial:
+                partial_keys.add(key)
         if not keys:
+            lazy.refreshed = {}
             return set()
         store_output = self._raiden_manager.prepare_evicting_store(keys)
+        if lazy.refresh_resident:
+            self._refresh_resident_keys(keys, block_ids, store_output)
         if store_output is None or not store_output.keys_to_store:
             return set()
         accepted = set(store_output.keys_to_store)
@@ -456,6 +578,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         for key, block_id in zip(keys, block_ids):
             if key not in accepted:
                 continue
+            if key in partial_keys:
+                lazy.stats["partial"] += 1
             job_id = self._generate_job_id()
             self._jobs[job_id] = TransferJobStatus(
                 req_id=_LAZY_JOB_OWNER,
@@ -472,6 +596,34 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             job_ids.add(job_id)
         lazy.stats["stored"] += len(job_ids)
         return job_ids
+
+    def _refresh_resident_keys(
+        self,
+        keys: list[OffloadKey],
+        block_ids: list[int],
+        store_output: PrepareStoreOutput | None,
+    ) -> None:
+        """Move the tier's copies of scanned blocks it already holds to its
+        Most Recently Used end (TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE).
+
+        `prepare_evicting_store` skips a key the tier holds or is saving; the
+        keys it skips are refreshed here, in scan order, which is eviction
+        order, so the block HBM drops last ends up most recent in the tier. A
+        block that sat in the window at the previous scan under the same key
+        was refreshed then; it is not refreshed again on every step.
+        """
+        lazy = self._lazy
+        assert lazy is not None
+        accepted = set(store_output.keys_to_store) if store_output else set()
+        previous = lazy.refreshed
+        lazy.refreshed = dict(zip(block_ids, keys))
+        candidates = [
+            key
+            for key, block_id in zip(keys, block_ids)
+            if key not in accepted and previous.get(block_id) != key
+        ]
+        if candidates:
+            lazy.stats["refreshed"] += self._raiden_manager.refresh_resident(candidates)
 
     def _complete_lazy_jobs(
         self, connector_output: KVConnectorOutput, meta: OffloadingWorkerMetadata
@@ -516,12 +668,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         lazy.logged_stats = Counter(lazy.stats)
         logger.info(
             "TPURaidenOffloadingConnector: lazy offload totals: stored=%d "
-            "cancelled=%d drained=%d failed=%d in_flight=%d",
+            "partial=%d cancelled=%d drained=%d failed=%d in_flight=%d "
+            "refreshed=%d",
             lazy.stats["stored"],
+            lazy.stats["partial"],
             lazy.stats["cancelled"],
             lazy.stats["drained"],
             lazy.stats["failed"],
             len(lazy.jobs),
+            lazy.stats["refreshed"],
         )
 
     def build_connector_meta(

@@ -1222,14 +1222,22 @@ def _one_subcore_when_rows_fit(
 
 
 # (b, n, p) shapes on which TPU_SC_TOPK_COOP_V2 is proven bitwise on hardware:
-# the DCP8 decode buckets T = 4 / 8 / 16 of the local top-k (n = 1M / 8), and
-# the a2a merge's stage 2 at T = 64 / 128 (b = T / 8 rows of n = 8 * 2048).
+# the DCP8 single-wave local top-k buckets (b <= 16, n = 1M / 8), and the a2a
+# merge's stage 2 across 16-aligned buckets T = 48..128 (b = T / 8, n = 8 * 2048).
 COOP_V2_TESTED_SHAPES = frozenset(
     {
         (4, 131072, 8),
+        (6, 131072, 4),
         (8, 131072, 4),
+        (10, 131072, 2),
+        (12, 131072, 2),
+        (14, 131072, 2),
         (16, 131072, 2),
+        (6, 16384, 4),
         (8, 16384, 4),
+        (10, 16384, 2),
+        (12, 16384, 2),
+        (14, 16384, 2),
         (16, 16384, 2),
     }
 )

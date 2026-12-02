@@ -152,12 +152,20 @@ def _problem(rng, query_tokens, seq_q, topk=2048):
     )
 
 
-def _kernel(p, *, candidate, fault=None, q_pe=None):
+def _kernel(p, *, candidate, fault=None, q_pe=None, tail=False, flat_q_pe=False):
     cache = _cos_sin_cache()
     kw = {}
     if candidate:
+        if flat_q_pe:
+            raw_q_pe = p["q_raw"].reshape(p["q_raw"].shape[0], -1)
+        elif tail:
+            # tail: only the raw head's last 128 lanes, as absorb_q_full
+            # writes them (TPU_MLA_ABSORB_FULL_Q).
+            raw_q_pe = p["q_raw"][..., RAW_HEAD - 128 :]
+        else:
+            raw_q_pe = p["q_raw"]
         kw = dict(
-            q_pe=p["q_raw"],
+            q_pe=raw_q_pe,
             q_rope_table=rope_table(p["positions"], cache),
             lse_in_kernel=True,
             prologue_fault=fault,
@@ -218,6 +226,15 @@ class DecodePrologueKernelTest(parameterized.TestCase):
         out, lse = _kernel(p, candidate=True)
         np.testing.assert_array_equal(_bits16(out), _bits16(ref))
         np.testing.assert_array_equal(_bits32(lse), _bits32(ref_lse))
+
+    @parameterized.parameters(*CELLS)
+    def test_flat_2d_q_pe_bit_identical(self, query_tokens, seq_q):
+        _require_tpu()
+        p = _problem(np.random.default_rng(2024 + query_tokens), query_tokens, seq_q)
+        ref, ref_lse = _kernel(p, candidate=False)
+        out, lse = _kernel(p, candidate=True, flat_q_pe=True)
+        np.testing.assert_array_equal(_bits16(out), _bits16(ref))
+        np.testing.assert_array_equal(_bits32(lse), _bits32(ref_lse))
         real = int(sum(seq_q))
         # Non-vacuous: real rows attend (not the aliased q), empty rows are
         # -inf, padding rows keep the sentinel.
@@ -228,6 +245,18 @@ class DecodePrologueKernelTest(parameterized.TestCase):
         # at most 16) keep the sentinel the kernel itself laid down.
         rup = -(-real // 16) * 16
         assert np.all(np.asarray(lse)[rup:] == -np.inf)
+
+    @parameterized.parameters((16, (4, 4, 4, 1)), (512, (4, 4, 492)))
+    def test_tail_lanes_bit_identical(self, query_tokens, seq_q):
+        """TPU_MLA_ABSORB_FULL_Q: q_pe as the raw head's last 128 lanes
+        ([T, H, 128]) gives the same bits as the raw head [T, H, 256]."""
+        _require_tpu()
+        p = _problem(np.random.default_rng(2024 + query_tokens), query_tokens, seq_q)
+        ref, ref_lse = _kernel(p, candidate=True)
+        out, lse = _kernel(p, candidate=True, tail=True)
+        np.testing.assert_array_equal(_bits16(out), _bits16(ref))
+        np.testing.assert_array_equal(_bits32(lse), _bits32(ref_lse))
+        assert np.isfinite(np.asarray(out, np.float32)).all()
 
     def test_zero_real_tokens(self):
         """A bucket with no live row: the grid's one step only lays down the

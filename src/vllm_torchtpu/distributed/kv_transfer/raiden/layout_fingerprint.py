@@ -47,9 +47,6 @@ ROW_CACHE_MINOR_TO_MAJOR = _row_major_minor_to_major(4)
 EXPECTED_FA_TILES = ((4, 128), (4, 1))
 FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
-# Declared rope channel order of the cached k_pe / indexer key (absent: the
-# checkpoint's interleaved order). See measured_glm_layout_fingerprint.
-GLM_ROPE_ORDER_HALF_SPLIT = "half_split"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 
@@ -198,7 +195,6 @@ __all__ = [
     "EXPECTED_FA_TILES",
     "FA_LAYOUT_FINGERPRINT_SCHEMA",
     "GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA",
-    "GLM_ROPE_ORDER_HALF_SPLIT",
     "KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA",
     "canonical_layout_fingerprint",
     "expected_fa_minor_to_major",
@@ -275,8 +271,7 @@ def measured_glm_layout_fingerprint(
     package_version: Callable[[str], str] | None = None,
     hash_indexer: bool = True,
     indexer_seq_along_lane: bool = False,
-    mla_rope_half_split: bool = False,
-    indexer_rope_half_split: bool = False,
+    nope_tokens_per_row: int = 1,
 ) -> tuple[str, dict[str, Any]]:
     """Fingerprint of the admitted GLM cache layout, compared across peers.
 
@@ -291,15 +286,6 @@ def measured_glm_layout_fingerprint(
     ``indexer_seq_along_lane`` checks the indexer page by its lane width (one
     token per lane). Its page shape differs from the packed-row one, so the
     two layouts never fingerprint alike.
-
-    ``mla_rope_half_split`` / ``indexer_rope_half_split``: this engine caches
-    k_pe (the indexer key's rope channels) in half-split order, because its q
-    and k projections were permuted after load (TPU_MLA_ROPE_NEOX_PERMUTE /
-    TPU_INDEXER_ROPE_NEOX_PERMUTE). The page geometry is the same either way,
-    so no measured layout can see it, yet a peer that caches the interleaved
-    order computes wrong rope scores from these bytes (and vice versa). The
-    payload declares the half-split order; the interleaved order declares
-    nothing, so its fingerprint stays as before.
     """
     layouts = _measure_packed_row_layouts(
         manifest,
@@ -307,6 +293,7 @@ def measured_glm_layout_fingerprint(
         layout_getter=layout_getter,
         include_page_shape=True,
         seq_along_lane_tag=TAG_DSA_IDX if indexer_seq_along_lane else None,
+        nope_tokens_per_row=nope_tokens_per_row,
     )
     if not hash_indexer:
         layouts.pop(TAG_DSA_IDX, None)
@@ -318,10 +305,6 @@ def measured_glm_layout_fingerprint(
         "page_tokens": int(page_tokens),
         "layouts": layouts,
     }
-    if mla_rope_half_split:
-        payload["mla_rope_order"] = GLM_ROPE_ORDER_HALF_SPLIT
-    if indexer_rope_half_split:
-        payload["indexer_rope_order"] = GLM_ROPE_ORDER_HALF_SPLIT
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -356,6 +339,7 @@ def _measure_packed_row_layouts(
     layout_getter: Callable[[Any], Any] | None,
     include_page_shape: bool,
     seq_along_lane_tag: str | None = None,
+    nope_tokens_per_row: int = 1,
 ) -> dict[str, Any]:
     """Validate live packed-row storage for the model-specific fingerprints.
 
@@ -372,6 +356,10 @@ def _measure_packed_row_layouts(
         raise TypeError("manifest must be a PoolManifest")
     if page_tokens is not None and page_tokens <= 0:
         raise ValueError("page_tokens must be positive")
+    if nope_tokens_per_row not in (1, 2):
+        raise ValueError(
+            f"nope_tokens_per_row must be 1 or 2, got {nope_tokens_per_row}"
+        )
     getter = layout_getter or _default_layout_getter
 
     # Keyed by class tag: per-layer tags describe the same physical layout
@@ -407,8 +395,10 @@ def _measure_packed_row_layouts(
         rows, width = shape[1], shape[-1]
         packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
-            if tag == TAG_MLA_NOPE:
+            if tag == TAG_MLA_NOPE and not word_rows:
                 page_rows_tokens = rows
+            elif word_rows and tag == TAG_MLA_NOPE:
+                page_rows_tokens = rows * nope_tokens_per_row
             elif word_rows and tag == TAG_MLA_ROPE:
                 page_rows_tokens = rows * (page_tokens // rows) if rows else 0
             elif tag == seq_along_lane_tag:
