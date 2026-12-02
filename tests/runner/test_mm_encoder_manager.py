@@ -640,25 +640,32 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
         )
 
 
+@pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])
 @pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])
 @pytest.mark.parametrize(
     "enabled, supported", [(False, True), (True, False), (True, True)]
 )
 def test_factory_requires_enabled_and_supported(
-    monkeypatch, enabled, supported, capture_axes
+    monkeypatch, enabled, supported, capture_axes, image_limit
 ):
+    """A manager is built only for an enabled, supported model without capture
+    axes and with one of its replayed modalities enabled."""
+    limits = {"image": image_limit, "video": 0}
+    mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits[m])
     config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled)
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=enabled),
+        model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config),
     )
     model = Mock()
     model.get_encoder_cudagraph_config.return_value.capture_axes = capture_axes
+    model.get_encoder_cudagraph_config.return_value.modalities = ["image"]
     device = torch.device("cpu")
     supports = Mock(return_value=supported)
     constructor = Mock()
     monkeypatch.setattr(mm, "supports_encoder_cudagraph", supports)
     monkeypatch.setattr(mm, "MMEncoderManager", constructor)
     result = mm.maybe_create_mm_encoder_manager(config, device, model)
-    if enabled and supported and not capture_axes:
+    if enabled and supported and not capture_axes and image_limit:
         assert result is constructor.return_value
         constructor.assert_called_once_with(config, device, model)
     else:
