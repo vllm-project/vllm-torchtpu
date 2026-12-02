@@ -104,9 +104,26 @@ def _check_mixed_prefill_dp2(chip: rf.ChipSpec) -> None:
         and p.decode_pool.pp == 1
         and p.decode_pool.pcp == 1
     )
-    # 1 seq/replica * 2 prefill chunks amortized over osl - 1 = 511 decode steps.
-    exp_p_mix = min(1.0, float(1 * 2) / _decode_steps_per_req(dp2_scen.osl, 1.0))
-    assert dp8_pt.p_mixed == pytest.approx(exp_p_mix, rel=1e-5)
+    # At b=1 per replica, a request never overlaps with another request's chunks.
+    assert dp8_pt.p_mixed == 0.0
+    dp2_b2_scen = make_scenario("custom", isl=4096, osl=512, concurrencies=(16,))
+    dp2_b2_plan = rf.solve_serving_plan(
+        dp2_geom,
+        rf.Dtypes(kv=1.0),
+        chip,
+        dp2_b2_scen,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    dp8_b2_pt = next(
+        p
+        for p in dp2_b2_plan.candidates
+        if p.decode_pool.dp == expected_dp_2x2x1
+        and p.decode_pool.pp == 1
+        and p.decode_pool.pcp == 1
+    )
+    # At b=2 per replica with 2 chunks and 511 decode steps: (2 * 2) / (2 + 511).
+    exp_p_mix_b2 = float(2 * 2) / (2.0 + _decode_steps_per_req(dp2_b2_scen.osl, 1.0))
+    assert dp8_b2_pt.p_mixed == pytest.approx(exp_p_mix_b2, rel=1e-5)
 
 
 def _check_cli_solve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -868,7 +885,7 @@ def test_solver_think_time_preserves_working_set_and_resident_cap() -> None:
         concurrencies=(512,),
         kv_working_set_turns=1.0,
     )
-    think_scen = dc_replace(base_scen, think_time_s=60.0)
+    think_scen = dc_replace(base_scen, think_time_s=150.0)
     plan_tt0 = rf.solve_serving_plan(
         geometry, dtypes, chip, base_scen, SolveOptions(mode="mixed", max_chips=4)
     )
@@ -2037,6 +2054,7 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         think_time_s=0.0,
         concurrencies=(_DISAGG_RATIO_CONC,),
         kv_working_set_turns=1.0,
+        ttft_slo_ms=500_000.0,
         tpot_slo_ms=_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS,
     )
     mixed_plan = rf.solve_serving_plan(
@@ -2264,12 +2282,13 @@ def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
     )
     mixed_span = avg_prior_tokens + float(chunk_tokens)
     shared_prefix_tokens = round(effective_hit_rate * scenario.isl)
+    decode_rows = resident_batch - 1
     mix_verify_serial_s, _ = _eval_pp_step_serial(
         eval_context,
         topology,
         parallel,
         rf.StepShape(
-            batch=resident_batch,
+            batch=decode_rows,
             rows_per_seq=1,
             context=eval_context.ctx_mid,
             state_writes=1,
@@ -2279,11 +2298,15 @@ def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
             ),
             shared_prefix_tokens=shared_prefix_tokens,
         ),
-        resident_batch,
+        decode_rows,
     )
-    expected_ttft_ms = (
-        prefill_floor.serial_estimate_s * expected_pp_factor + mix_verify_serial_s
-    ) * 1000.0
+    clamped_own_s = max(
+        prefill_floor.serial_estimate_s * expected_pp_factor,
+        float(clamped_chunks) * mix_verify_serial_s,
+    )
+    expected_ttft_ms = clamped_own_s * 1000.0
+    unclamped_ttft_ms = float(unclamped_chunks) * mix_verify_serial_s * 1000.0
+    assert expected_ttft_ms > unclamped_ttft_ms
     assert candidate.est_ttft_ms == pytest.approx(expected_ttft_ms, rel=1e-6)
 
 
@@ -2605,7 +2628,7 @@ def test_open_budget_disagg_ratio_search_is_superset_of_budgeted() -> None:
         SolveOptions(
             mode="disagg",
             include_pairs=True,
-            max_chips=topo.num_chips * max_instances,
+            max_chips=topo.num_chips * (max_instances // 2),
             max_instances=max_instances,
             topologies=(topo,),
         ),
@@ -3076,3 +3099,311 @@ def test_solve_output_throughput_and_qps_headline(
     assert "out_tok_slice" in out_pools
     assert "qps_inst" in out_pools
     assert "tok_tput_chip" not in out_pools
+
+
+def test_mixed_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
+    """Verify mixed think-time uses clamped hit rate without fake queue spikes."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=ScenarioOverrides(think_time_s=60.0, concurrencies=(128,)),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4),
+    )
+    assert plan.candidates
+    target_tp = 8
+    target_ep = 2
+    target_kv_split = 8
+    target_candidates = [
+        candidate
+        for candidate in plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.kv_split == target_kv_split
+    ]
+    assert target_candidates
+    max_non_spiked_ttft_ms = 5000.0
+    for candidate in target_candidates:
+        assert candidate.est_ttft_ms < max_non_spiked_ttft_ms
+    _assert_closed_loop_littles_law(plan.candidates, scenario)
+
+
+def test_disagg_think_time_clamped_hit_rate_avoids_queue_ttft_spike() -> None:
+    """Verify disagg think-time loop converges monotonically with clamped KV hit."""
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    mono_scenario = rf.TrafficScenario(
+        name="disagg-think-mono",
+        isl=8192,
+        osl=1024,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=10.0,
+        concurrencies=(1, 2, 4, 8, 12, 16),
+        kv_working_set_turns=1.0,
+    )
+    mono_plan = rf.solve_serving_plan(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        tpu_chip,
+        mono_scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert mono_plan.candidates
+    _assert_closed_loop_littles_law(mono_plan.candidates, mono_scenario)
+    by_pair: dict[tuple[object, ...], dict[int, float]] = {}
+    for candidate in mono_plan.candidates:
+        if candidate.prefill_pool is None:
+            continue
+        key = (
+            _pool_identity(candidate.prefill_pool),
+            _pool_identity(candidate.decode_pool),
+        )
+        by_pair.setdefault(key, {})[candidate.concurrency] = candidate.request_rate_qps
+    assert by_pair
+    mono_rel_tol = 1e-6
+    for rates_by_c in by_pair.values():
+        ordered_c = sorted(rates_by_c)
+        for prev_c, next_c in pairwise(ordered_c):
+            assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    clamped_scenario = rf.build_example_scenario(
+        "coding-agent",
+        overrides=ScenarioOverrides(think_time_s=60.0, concurrencies=(128,)),
+    )
+    clamped_plan = rf.solve_serving_plan(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        tpu_chip,
+        clamped_scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    assert clamped_plan.candidates
+    _assert_closed_loop_littles_law(clamped_plan.candidates, clamped_scenario)
+    target_prefill_ep = 8
+    target_decode_tp = 8
+    target_decode_ep = 2
+    target_decode_kv_split = 8
+    target_pairs = [
+        candidate
+        for candidate in clamped_plan.candidates
+        if candidate.prefill_pool is not None
+        and candidate.prefill_pool.ep == target_prefill_ep
+        and candidate.decode_pool.tp == target_decode_tp
+        and candidate.decode_pool.ep == target_decode_ep
+        and candidate.decode_pool.kv_split == target_decode_kv_split
+    ]
+    assert target_pairs
+    max_non_spiked_ttft_ms = 1000.0
+    for candidate in target_pairs:
+        assert candidate.est_ttft_ms < max_non_spiked_ttft_ms
+
+
+def test_mixed_c1_excludes_own_chunks_from_decode_and_tpot() -> None:
+    """Verify c=1 mixed decode excludes the request's own prefill chunks."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    chunked_scenario = rf.TrafficScenario(
+        name="mixed-c1-32k128",
+        isl=32768,
+        osl=128,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+        prefill_chunk=2048,
+    )
+    chunked_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        chunked_scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    target_tp = 8
+    target_ep = 8
+    tp8_candidates = [
+        candidate
+        for candidate in chunked_plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.dp == 1
+        and candidate.decode_pool.pp == 1
+    ]
+    assert tp8_candidates
+    dec_steps = _decode_steps_per_req(chunked_scenario.osl, chunked_scenario.accept_len)
+    min_expected_chunked_qps = 1.35
+    max_pure_decode_tpot_ms = 2.0
+    for candidate in tp8_candidates:
+        assert candidate.p_mixed == 0.0
+        assert candidate.est_tpot_ms < max_pure_decode_tpot_ms
+        assert candidate.request_rate_qps > min_expected_chunked_qps
+        cycle_s = (
+            candidate.est_ttft_ms / UNIT_MILLIS_PER_SECOND
+            + dec_steps * candidate.est_tpot_ms / UNIT_MILLIS_PER_SECOND
+        )
+        assert candidate.request_rate_qps * cycle_s == pytest.approx(1.0, rel=1e-9)
+
+    unchunked_scenario = dc_replace(chunked_scenario, prefill_chunk=32768)
+    unchunked_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        unchunked_scenario,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    unchunked_tp8 = [
+        candidate
+        for candidate in unchunked_plan.candidates
+        if candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.ep == target_ep
+        and candidate.decode_pool.dp == 1
+        and candidate.decode_pool.pp == 1
+    ]
+    assert unchunked_tp8
+    min_expected_unchunked_qps = 1.75
+    assert max(c.request_rate_qps for c in unchunked_tp8) > min_expected_unchunked_qps
+
+
+def test_mixed_pp_tail_overflow_stays_monotonic_in_concurrency() -> None:
+    """Verify mixed request rate stays monotonic across c=1..12 for PP=1 and PP=4."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    concurrencies = tuple(range(1, 13))
+    cases = (
+        (
+            rf.TOPOLOGIES["2x2x1"],
+            rf.TrafficScenario(
+                name="mono-pp1-32k128",
+                isl=32768,
+                osl=128,
+                prefix_hit_rate=0.0,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=concurrencies,
+                kv_working_set_turns=1.0,
+            ),
+        ),
+        (
+            rf.TOPOLOGIES["2x2x2"],
+            rf.TrafficScenario(
+                name="mono-pp4-4k16",
+                isl=4096,
+                osl=16,
+                prefix_hit_rate=0.0,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=concurrencies,
+                kv_working_set_turns=1.0,
+            ),
+        ),
+    )
+    mono_rel_tol = 1e-6
+    for topo, scenario in cases:
+        plan = rf.solve_serving_plan(
+            bundle.geometry,
+            bundle.dtypes,
+            tpu_chip,
+            scenario,
+            SolveOptions(mode="mixed", topologies=(topo,)),
+        )
+        by_layout: dict[tuple[object, ...], dict[int, float]] = {}
+        for candidate in plan.candidates:
+            key = _pool_identity(candidate.decode_pool)
+            by_layout.setdefault(key, {})[candidate.concurrency] = (
+                candidate.request_rate_qps
+            )
+        assert by_layout
+        for rates_by_c in by_layout.values():
+            ordered_c = sorted(rates_by_c)
+            for prev_c, next_c in pairwise(ordered_c):
+                assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)
+
+
+def test_disagg_pair_uses_dp_buckets_and_matches_decode_pool_parity() -> None:
+    """Verify disagg pairs split DP replicas into buckets and stay monotonic."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    concurrencies = tuple(range(1, 9))
+    scenario = rf.build_example_scenario(
+        "chat-8k1k", overrides=ScenarioOverrides(concurrencies=concurrencies)
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    target_conc = 5
+    target_tp = 2
+    target_dp = 4
+    target_ep = 8
+    decode_pool_c5 = next(
+        record
+        for record in plan.decode_pools
+        if record.concurrency == target_conc
+        and record.pool.tp == target_tp
+        and record.pool.dp == target_dp
+        and record.pool.ep == target_ep
+    )
+    assert decode_pool_c5.tpot_ms is not None
+
+    pairs_dp4_c5 = [
+        candidate
+        for candidate in plan.candidates
+        if candidate.concurrency == target_conc
+        and candidate.prefill_pool is not None
+        and candidate.prefill_pool.instances == 1
+        and candidate.decode_pool.instances == 1
+        and candidate.decode_pool.tp == target_tp
+        and candidate.decode_pool.dp == target_dp
+        and candidate.decode_pool.ep == target_ep
+    ]
+    assert pairs_dp4_c5
+    assert any(
+        candidate.est_tpot_ms == pytest.approx(decode_pool_c5.tpot_ms, rel=1e-4)
+        for candidate in pairs_dp4_c5
+    )
+
+    by_pair: dict[tuple[object, ...], dict[int, float]] = {}
+    for candidate in plan.candidates:
+        if candidate.prefill_pool is None:
+            continue
+        key = (
+            _pool_identity(candidate.prefill_pool),
+            _pool_identity(candidate.decode_pool),
+        )
+        by_pair.setdefault(key, {})[candidate.concurrency] = candidate.request_rate_qps
+    assert by_pair
+    mono_rel_tol = 1e-6
+    for rates_by_c in by_pair.values():
+        ordered_c = sorted(rates_by_c)
+        for prev_c, next_c in pairwise(ordered_c):
+            assert rates_by_c[next_c] >= rates_by_c[prev_c] * (1.0 - mono_rel_tol)

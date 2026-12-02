@@ -519,40 +519,48 @@ _LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|\*|$)")
 _ROUTER_GATE_RE = re.compile(r"(?:^|\.)(?:shared_expert_)?gate(?:\.|$|\*)")
 
 
-def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
-    """Return whether one ignore pattern skips whole MTP or MTP routed experts."""
+def _mtp_ignore_scope(
+    entry: str,
+    num_layers: int,
+) -> Literal["whole", "experts", "none"]:
+    """Classify whether an ignore pattern skips whole MTP or only MTP experts."""
     norm = entry.strip().lower()
-    if (
-        norm in ("mtp", "mtp*", "mtp.*", "mtp.layers*")
-        or _MTP_WHOLE_RE.fullmatch(norm)
-        or _MTP_MLP_WHOLE_RE.fullmatch(norm)
-    ):
-        return True
+    if norm in ("mtp", "mtp*", "mtp.*", "mtp.layers*") or _MTP_WHOLE_RE.fullmatch(norm):
+        return "whole"
     if num_layers > 0:
         whole_match = _LAYER_WHOLE_RE.fullmatch(norm)
         if whole_match is not None and int(whole_match.group(1)) >= num_layers:
-            return True
+            return "whole"
+    if _MTP_MLP_WHOLE_RE.fullmatch(norm):
+        return "experts"
+    if num_layers > 0:
         mlp_match = _LAYER_MLP_WHOLE_RE.fullmatch(norm)
         if mlp_match is not None and int(mlp_match.group(1)) >= num_layers:
-            return True
+            return "experts"
     idx_match = _LAYER_INDEX_RE.search(norm) if num_layers > 0 else None
     in_mtp_scope = "mtp" in norm or (
         idx_match is not None and int(idx_match.group(1)) >= num_layers
     )
-    return (
+    is_experts_only = (
         in_mtp_scope
         and "experts" in norm
         and "shared_expert" not in norm
         and _ROUTER_GATE_RE.search(norm) is None
         and "norm" not in norm
     )
+    return "experts" if is_experts_only else "none"
+
+
+def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
+    """Return whether one ignore pattern skips whole MTP or MTP routed experts."""
+    return _mtp_ignore_scope(entry, num_layers) != "none"
 
 
 def _extract_ignored_modules(
     qcfg: Mapping[str, object],
     *,
     num_layers: int = 0,
-) -> tuple[bool, bool, bool, bool]:
+) -> tuple[bool, bool, bool, Literal["whole", "experts", "none"]]:
     """Detect whether attention, lm_head, aux, and MTP layers skip quantization."""
     ign_raw = (
         qcfg.get("modules_to_not_convert")
@@ -607,8 +615,13 @@ def _extract_ignored_modules(
         if has_ign_list
         else not bool(qcfg.get("quantize_aux", False))
     )
-    mtp_ignored = any(_is_mtp_ignored_entry(x, num_layers) for x in ignored)
-    return attn_ignored, lm_ignored, aux_ignored, mtp_ignored
+    mtp_scopes = {_mtp_ignore_scope(x, num_layers) for x in ignored}
+    mtp_scope: Literal["whole", "experts", "none"] = (
+        "whole"
+        if "whole" in mtp_scopes
+        else ("experts" if "experts" in mtp_scopes else "none")
+    )
+    return attn_ignored, lm_ignored, aux_ignored, mtp_scope
 
 
 def _derive_nvfp4_dense(
@@ -1080,8 +1093,10 @@ class _RawRoleDtypes:
     w_expert_src: Literal["quantization_config", "flag", "default"]
     w_dense_dt: str
     w_expert_dt: str
+    w_aux_dt: str = "bfloat16"
     w_mtp: float | None = None
     w_mtp_dtype: str | None = None
+    w_mtp_scope: Literal["whole", "experts"] | None = None
 
 
 def _extract_raw_role_dtypes(
@@ -1109,11 +1124,12 @@ def _extract_raw_role_dtypes(
             w_expert_src="default",
             w_dense_dt=base_name,
             w_expert_dt=base_name,
+            w_aux_dt=base_name,
             w_mtp=None,
             w_mtp_dtype=None,
         )
     dense_qp, expert_qp = _extract_role_quant_params(qcfg)
-    attn_ignored, lm_ignored, aux_ignored, mtp_ignored = _extract_ignored_modules(
+    attn_ignored, lm_ignored, aux_ignored, mtp_scope = _extract_ignored_modules(
         qcfg, num_layers=num_layers
     )
     fp8_b_dense = _fp8_block_bytes(qcfg, dense_qp)
@@ -1130,6 +1146,9 @@ def _extract_raw_role_dtypes(
     quant_router = bool(qcfg.get("quantize_router", False)) or (
         bool(qcfg.get("quantize_aux", False)) and not aux_ignored
     )
+    w_dense_dt = _derive_dense_dtype_name(
+        dense_qp, qcfg, (w_dense, fp8_b_dense), base_name, attn_ignored=attn_ignored
+    )
     return _RawRoleDtypes(
         w_dense=w_dense,
         w_expert=w_expert,
@@ -1143,14 +1162,14 @@ def _extract_raw_role_dtypes(
         act_mode=_derive_activation_mode(dense_qp, expert_qp, qcfg),
         w_dense_src="quantization_config",
         w_expert_src="quantization_config",
-        w_dense_dt=_derive_dense_dtype_name(
-            dense_qp, qcfg, (w_dense, fp8_b_dense), base_name, attn_ignored=attn_ignored
-        ),
+        w_dense_dt=w_dense_dt,
         w_expert_dt=_derive_expert_dtype_name(
             expert_qp, qcfg, w_expert, fp8_b_expert, base_name
         ),
-        w_mtp=base_b if mtp_ignored else None,
-        w_mtp_dtype=base_name if mtp_ignored else None,
+        w_aux_dt=base_name if aux_ignored else w_dense_dt,
+        w_mtp=base_b if mtp_scope != "none" else None,
+        w_mtp_dtype=base_name if mtp_scope != "none" else None,
+        w_mtp_scope=None if mtp_scope == "none" else mtp_scope,
     )
 
 
@@ -1284,10 +1303,12 @@ def dtypes_from_hf_config(
         kv_source=kv_src,
         w_dense_dtype=raw_roles.w_dense_dt,
         w_expert_dtype=raw_roles.w_expert_dt,
+        w_aux_dtype=raw_roles.w_aux_dt,
         kv_dtype=kv_dt,
         state_source=state_src,
         state_dtype=state_dt,
         hf_config_diffs=diffs,
         w_mtp=raw_roles.w_mtp,
         w_mtp_dtype=raw_roles.w_mtp_dtype,
+        w_mtp_scope=raw_roles.w_mtp_scope,
     )

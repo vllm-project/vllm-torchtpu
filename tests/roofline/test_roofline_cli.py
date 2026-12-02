@@ -38,7 +38,9 @@ from vllm_torchtpu.roofline import (
     plan,
     solve_serving_plan,
 )
-from vllm_torchtpu.roofline.constants import BF16_BYTES, UNIT_GIGA
+from vllm_torchtpu.roofline.constants import BF16_BYTES, FP8_BYTES, UNIT_GIGA
+from vllm_torchtpu.roofline.memory import _compute_w_mtp, compute_w_ffn
+from vllm_torchtpu.roofline.modules import resolve_mtp_dtypes
 
 
 def _iter_subcommand_options(
@@ -1044,3 +1046,261 @@ def test_solve_hbm_utilization_flag_and_mutual_exclusion(
     )
     assert rc_conflict != 0
     assert "hbm" in capsys.readouterr().err.lower()
+
+
+def test_weight_dtype_flag_preserves_nvfp4_mtp_experts_and_recomputes_act() -> None:
+    """Verify --weight-dtype isolates MTP experts and recomputes stale activation."""
+    tpu_chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, moe="ep")
+    expected_fp8_bytes = FP8_BYTES
+    expected_bf16_bytes = BF16_BYTES
+
+    for fixture_name in ("qwen3_5_397b_nvfp4.json", "glm_5_2_nvfp4.json"):
+        config = load_locked_config(fixture_name)
+        geometry = from_hf_config(config)
+        raw_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype=None,
+                expert_weight_dtype=None,
+                aux_dtype=None,
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        dense_fp8_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype="fp8",
+                expert_weight_dtype=None,
+                aux_dtype=None,
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        resolved_mtp = resolve_mtp_dtypes(dense_fp8_dtypes)
+        assert resolved_mtp.w_dense == pytest.approx(expected_fp8_bytes)
+        assert resolved_mtp.w_expert == pytest.approx(expected_bf16_bytes)
+        assert resolved_mtp.w_aux == pytest.approx(expected_bf16_bytes)
+
+        raw_mtp = _compute_w_mtp(
+            geometry,
+            raw_dtypes,
+            parallel,
+            compute_w_ffn(geometry, raw_dtypes, parallel),
+        )
+        dense_fp8_mtp = _compute_w_mtp(
+            geometry,
+            dense_fp8_dtypes,
+            parallel,
+            compute_w_ffn(geometry, dense_fp8_dtypes, parallel),
+        )
+        # Retaining BF16 MTP routed experts preserves > 90% of MTP weights.
+        min_preserved_ratio = 0.90
+        assert dense_fp8_mtp >= raw_mtp * min_preserved_ratio
+
+        all_fp8_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype="fp8",
+                expert_weight_dtype="fp8",
+                aux_dtype=None,
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        assert all_fp8_dtypes.act == "a8"
+        all_bf16_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype="bf16",
+                expert_weight_dtype="bf16",
+                aux_dtype=None,
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        assert all_bf16_dtypes.act == "a16"
+
+
+def test_aux_dtype_flag_halves_nvfp4_mtp_fc_and_records_diff() -> None:
+    """Verify --aux-dtype updates MTP fc bytes on NVFP4 configs and logs a diff."""
+    tpu_chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, moe="ep")
+    mtp_fc_matrices = 2
+
+    for fixture_name in ("qwen3_5_397b_nvfp4.json", "glm_5_2_nvfp4.json"):
+        config = load_locked_config(fixture_name)
+        geometry = from_hf_config(config)
+        baseline_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype=None,
+                expert_weight_dtype=None,
+                aux_dtype=None,
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        aux_fp8_dtypes = cli.resolve_dtypes_from_args(
+            argparse.Namespace(
+                weight_dtype=None,
+                expert_weight_dtype=None,
+                aux_dtype="fp8",
+                kv_dtype=None,
+                state_dtype=None,
+                act=None,
+            ),
+            config,
+            chip=tpu_chip,
+        )
+        resolved_mtp = resolve_mtp_dtypes(aux_fp8_dtypes)
+        assert resolved_mtp.w_aux == pytest.approx(FP8_BYTES)
+        assert resolved_mtp.w_expert == pytest.approx(BF16_BYTES)
+
+        base_mtp = _compute_w_mtp(
+            geometry,
+            baseline_dtypes,
+            parallel,
+            compute_w_ffn(geometry, baseline_dtypes, parallel),
+        )
+        aux_mtp = _compute_w_mtp(
+            geometry,
+            aux_fp8_dtypes,
+            parallel,
+            compute_w_ffn(geometry, aux_fp8_dtypes, parallel),
+        )
+        expected_fc_delta = (
+            float(
+                mtp_fc_matrices
+                * geometry.hidden
+                * geometry.hidden
+                * geometry.mtp_layers
+            )
+            * (BF16_BYTES - FP8_BYTES)
+            / float(parallel.tp)
+        )
+        assert base_mtp - aux_mtp == pytest.approx(expected_fc_delta, rel=1e-6)
+        aux_diffs = [
+            diff
+            for diff in aux_fp8_dtypes.hf_config_diffs
+            if diff.field == "w_aux_dtype"
+        ]
+        assert len(aux_diffs) == 1
+        assert aux_diffs[0].effective == "fp8"
+        assert "--aux-dtype" in aux_diffs[0].reason
+
+
+def test_disagg_max_instances_one_rejected_and_underbudget_warns(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --max-instances 1 and empty --concurrency fail, and under-budget warns."""
+    config_path = locked_config_path("qwen3_5_397b_fp8.json")
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "solve",
+                "--model",
+                str(config_path),
+                "--chip",
+                "tpu7x",
+                "--example-scenario",
+                "chat-8k1k",
+                "--mode",
+                "disagg",
+                "--pairs",
+                "--max-chips",
+                "4",
+                "--max-instances",
+                "1",
+                "--concurrency",
+                "8",
+            ]
+        )
+    capsys.readouterr()
+
+    empty_conc_rc = cli.main(
+        [
+            "solve",
+            "--model",
+            str(config_path),
+            "--chip",
+            "tpu7x",
+            "--example-scenario",
+            "chat-8k1k",
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--concurrency",
+            "",
+        ]
+    )
+    assert empty_conc_rc != 0
+    assert "--concurrency must contain positive integers" in capsys.readouterr().err
+
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = CHIPS["tpu7x"]
+    topo_4chip = TOPOLOGIES["2x2x1"]
+    scenario = TrafficScenario(
+        name="under-budget-pair",
+        isl=4096,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+    )
+    under_budget_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo_4chip.num_chips,
+            topologies=(topo_4chip,),
+        ),
+    )
+    assert under_budget_plan.prefill_pools
+    assert under_budget_plan.decode_pools
+    assert not under_budget_plan.candidates
+    assert any(
+        warning.startswith("NO_DISAGG_PAIR_FITS_BUDGET")
+        for warning in under_budget_plan.warnings
+    )
+
+    max_total_instances = 3
+    capped_plan = solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        tpu_chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=None,
+            max_instances=max_total_instances,
+            topologies=(topo_4chip,),
+        ),
+    )
+    assert capped_plan.candidates
+    for candidate in capped_plan.candidates:
+        assert candidate.prefill_pool is not None
+        total_instances = (
+            candidate.prefill_pool.instances + candidate.decode_pool.instances
+        )
+        assert total_instances <= max_total_instances

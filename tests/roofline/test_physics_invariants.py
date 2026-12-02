@@ -45,6 +45,9 @@ from vllm_torchtpu.roofline.solver import (
     SolveOptions,
     _candidate_decode_parallels,
     _candidate_prefill_parallels,
+    _decode_steps_per_req,
+    _eval_pp_decode_cycle,
+    _SolveContext,
 )
 
 if TYPE_CHECKING:
@@ -357,3 +360,43 @@ def test_kv_bytes_per_core_parts_matches_hbm_breakdown_across_pp(
     assert per_tok * float(ctx_tokens) + fixed_seq == pytest.approx(
         breakdown.kv, rel=1e-9
     )
+
+
+def test_pp_decode_cycle_microbatch_split_is_monotonic() -> None:
+    """Verify uneven PP > 1 decode batches split into exact microbatch buckets."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tpu_chip = CHIPS["tpu7x"]
+    topo = TOPOLOGIES["2x2x2"]
+    scenario = make_scenario("pp-mb-split", isl=4096, osl=512, concurrencies=(1,))
+    eval_context = _SolveContext(
+        geometry=bundle.geometry,
+        dtypes=bundle.dtypes,
+        chip=tpu_chip,
+        scenario=scenario,
+        mode="disagg",
+        max_chips=None,
+        max_instances=None,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=float(tpu_chip.hbm_bytes),
+        hbm_limit_gb=float(tpu_chip.hbm_bytes) / _ONE_GIGA,
+        effective_accept_len=1.0,
+        spec_k=0,
+        ctx_full=scenario.isl + scenario.osl,
+        ctx_mid=scenario.isl + scenario.osl // 2,
+        eff_isl=scenario.isl,
+        n_chunks=2,
+        c_max=16,
+        shared_prefix_tokens=0,
+    )
+    parallel = Parallel(tp=1, dp=4, ep=4, pp=4, moe="ep", moe_dispatch="a2a_push")
+    dec_steps = _decode_steps_per_req(scenario.osl, 1.0)
+    serial_by_batch: dict[int, float] = {}
+    rate_by_batch: dict[int, float] = {}
+    for batch in range(4, 13):
+        serial_s, _ = _eval_pp_decode_cycle(eval_context, topo, parallel, batch, 0)
+        serial_by_batch[batch] = serial_s
+        rate_by_batch[batch] = float(batch) / (dec_steps * serial_s)
+
+    assert serial_by_batch[5] < serial_by_batch[8]
+    for prev_batch in range(4, 12):
+        assert rate_by_batch[prev_batch + 1] >= rate_by_batch[prev_batch] * (1.0 - 1e-6)

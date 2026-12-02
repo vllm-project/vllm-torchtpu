@@ -20,6 +20,7 @@ import json
 import math
 import sys
 from dataclasses import asdict, replace
+from typing import Literal
 
 from .chips import (
     CHIPS,
@@ -29,11 +30,13 @@ from .chips import (
     override_chip_ici_bw,
 )
 from .constants import (
+    BF16_BYTES,
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     EXAMPLE_CONCURRENCIES,
     EXAMPLE_SLO_TIERS,
     EXPERT_DTYPE_BYTES,
+    FP8_BYTES,
     KV_DTYPE_BYTES,
     STATE_DTYPE_BYTES,
     UNIT_GIGA,
@@ -495,7 +498,9 @@ def _resolve_scenario(
     if args.example_scenario is None and args.example_slo_tier != "none":
         msg = "--example-slo-tier requires --example-scenario"
         raise ValueError(msg)
-    concurrencies = _parse_concurrencies(args.concurrency) if args.concurrency else None
+    concurrencies = (
+        _parse_concurrencies(args.concurrency) if args.concurrency is not None else None
+    )
     if args.example_scenario is not None:
         return build_example_scenario(
             args.example_scenario,
@@ -667,6 +672,13 @@ def _dispatch_solve(
         )
     _require_positive_int("--max-chips", args.max_chips)
     _require_positive_int("--max-instances", args.max_instances)
+    if (
+        args.mode == "disagg"
+        and args.pairs
+        and args.max_instances is not None
+        and args.max_instances < _MIN_DISAGG_PAIR_INSTANCES
+    ):
+        parser.error("--max-instances must be >= 2 when running --mode disagg --pairs.")
     _require_positive_int("--top-k", args.top_k)
     _require_non_negative_finite("--hbm-reserve-gb", args.hbm_reserve_gb)
     chip, custom_topos = _resolve_chip_and_topos(args)
@@ -729,6 +741,8 @@ def _parse_hf_overrides(raw: str | None) -> dict[str, object] | None:
     return parsed
 
 
+_MIN_DISAGG_PAIR_INSTANCES = 2
+
 _DTYPE_LABEL_ALIASES: dict[str, str] = {
     "bfloat16": "bf16",
     "float16": "fp16",
@@ -771,6 +785,84 @@ def _update_cli_diff_for_role(
     return changed
 
 
+def _clear_mtp_role(
+    dtypes: Dtypes,
+    role: Literal["dense", "expert", "aux"],
+) -> Dtypes:
+    """Split uniform w_mtp by role if needed and clear only the targeted MTP role."""
+    if dtypes.w_mtp is not None:
+        if dtypes.w_mtp_scope == "experts":
+            dtypes = replace(
+                dtypes,
+                w_mtp=None,
+                w_mtp_dtype=None,
+                w_mtp_scope=None,
+                w_mtp_expert=(
+                    dtypes.w_mtp if dtypes.w_mtp_expert is None else dtypes.w_mtp_expert
+                ),
+                w_mtp_expert_dtype=(
+                    dtypes.w_mtp_dtype
+                    if dtypes.w_mtp_expert_dtype is None
+                    else dtypes.w_mtp_expert_dtype
+                ),
+            )
+        else:
+            dtypes = replace(
+                dtypes,
+                w_mtp=None,
+                w_mtp_dtype=None,
+                w_mtp_scope=None,
+                w_mtp_dense=(
+                    dtypes.w_mtp if dtypes.w_mtp_dense is None else dtypes.w_mtp_dense
+                ),
+                w_mtp_dense_dtype=(
+                    dtypes.w_mtp_dtype
+                    if dtypes.w_mtp_dense_dtype is None
+                    else dtypes.w_mtp_dense_dtype
+                ),
+                w_mtp_expert=(
+                    dtypes.w_mtp if dtypes.w_mtp_expert is None else dtypes.w_mtp_expert
+                ),
+                w_mtp_expert_dtype=(
+                    dtypes.w_mtp_dtype
+                    if dtypes.w_mtp_expert_dtype is None
+                    else dtypes.w_mtp_expert_dtype
+                ),
+                w_mtp_aux=(
+                    dtypes.w_mtp if dtypes.w_mtp_aux is None else dtypes.w_mtp_aux
+                ),
+            )
+    if role == "dense":
+        return replace(dtypes, w_mtp_dense=None, w_mtp_dense_dtype=None)
+    if role == "expert":
+        return replace(dtypes, w_mtp_expert=None, w_mtp_expert_dtype=None)
+    return replace(dtypes, w_mtp_aux=None)
+
+
+def _apply_act_override_or_infer(dtypes: Dtypes, args: argparse.Namespace) -> Dtypes:
+    """Apply explicit --act or recompute activation mode after weight overrides."""
+    if args.act is not None:
+        if args.act in ("a4", "fp4", "nvfp4"):
+            return replace(dtypes, act="a4")
+        if args.act in ("a8", "fp8"):
+            return replace(dtypes, act="a8")
+        return replace(dtypes, act="a16")
+    if args.weight_dtype is None and args.expert_weight_dtype is None:
+        return dtypes
+    min_weight = min(dtypes.w_dense, dtypes.w_expert)
+    explicit_fp4 = args.weight_dtype in ("nvfp4", "mxfp4") or (
+        args.expert_weight_dtype in ("nvfp4", "mxfp4")
+    )
+    inferred_act: Literal["a4", "a8", "a16"] = (
+        "a16"
+        if min_weight >= BF16_BYTES
+        else (
+            "a8" if min_weight >= FP8_BYTES else ("a4" if explicit_fp4 else dtypes.act)
+        )
+    )
+    return replace(dtypes, act=inferred_act)
+
+
 def resolve_dtypes_from_args(
     args: argparse.Namespace,
     config: dict[str, object] | None = None,
@@ -802,7 +894,7 @@ def resolve_dtypes_from_args(
             (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
             (w_bytes, args.weight_dtype),
         ):
-            dtypes = replace(dtypes, w_mtp=None, w_mtp_dtype=None)
+            dtypes = _clear_mtp_role(dtypes, "dense")
     if args.expert_weight_dtype is not None:
         exp_bytes = EXPERT_DTYPE_BYTES[args.expert_weight_dtype]
         dtypes = replace(
@@ -818,9 +910,18 @@ def resolve_dtypes_from_args(
             (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
             (exp_bytes, args.expert_weight_dtype),
         ):
-            dtypes = replace(dtypes, w_mtp=None, w_mtp_dtype=None)
+            dtypes = _clear_mtp_role(dtypes, "expert")
     if args.aux_dtype is not None:
-        dtypes = replace(dtypes, w_aux=WEIGHT_DTYPE_BYTES[args.aux_dtype])
+        aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
+        dtypes = replace(dtypes, w_aux=aux_bytes, w_aux_dtype=args.aux_dtype)
+        if _update_cli_diff_for_role(
+            diffs,
+            "w_aux_dtype",
+            "--aux-dtype",
+            (raw_dtypes.w_aux, raw_dtypes.w_aux_dtype),
+            (aux_bytes, args.aux_dtype),
+        ):
+            dtypes = _clear_mtp_role(dtypes, "aux")
     if args.kv_dtype is not None:
         kv_bytes = KV_DTYPE_BYTES[args.kv_dtype]
         dtypes = replace(
@@ -852,13 +953,7 @@ def resolve_dtypes_from_args(
             (raw_dtypes.state, raw_dtypes.state_dtype),
             (st_bytes, st_label),
         )
-    if args.act is not None:
-        if args.act in ("a4", "fp4", "nvfp4"):
-            dtypes = replace(dtypes, act="a4")
-        elif args.act in ("a8", "fp8"):
-            dtypes = replace(dtypes, act="a8")
-        else:
-            dtypes = replace(dtypes, act="a16")
+    dtypes = _apply_act_override_or_infer(dtypes, args)
     return replace(dtypes, hf_config_diffs=tuple(diffs))
 
 

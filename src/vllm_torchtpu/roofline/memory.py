@@ -357,16 +357,10 @@ def _compute_mtp_ffn_bytes(
             * mtp_dtypes.w_dense
             / tp
         )
-    dense_scale = (
-        mtp_dtypes.w_dense / dtypes.w_dense
-        if dtypes.w_mtp is not None and dtypes.w_dense > 0.0
-        else 1.0
-    )
+    dense_scale = mtp_dtypes.w_dense / dtypes.w_dense if dtypes.w_dense > 0.0 else 1.0
     mtp_ffn = 0.0
     if geometry.num_experts > 0:
-        if n_moe_ffn > 0 and dtypes.w_mtp is None:
-            mtp_ffn = ((w_ffn - w_dense_ffn) / float(n_moe_ffn)) * unscale
-        elif geometry.moe_inter > 0 or n_moe_ffn > 0:
+        if geometry.moe_inter > 0 or n_moe_ffn > 0:
             draft_moe_geom = replace(
                 geometry,
                 num_layers=1,

@@ -56,7 +56,11 @@ from vllm_torchtpu.roofline.memory import (
     compute_w_rec,
     hbm_breakdown_per_core_bytes,
 )
-from vllm_torchtpu.roofline.modules import StepShape, kv_bytes_per_token_per_layer
+from vllm_torchtpu.roofline.modules import (
+    StepShape,
+    kv_bytes_per_token_per_layer,
+    resolve_mtp_dtypes,
+)
 from vllm_torchtpu.roofline.solver import is_valid_gdn_degree
 
 _KDA_EXPECTED_LAYERS = 6
@@ -610,3 +614,23 @@ def test_is_mtp_ignored_entry_handles_whole_mlp_and_router_gates() -> None:
     dt_non_mtp = dtypes_from_hf_config(cfg_non_mtp)
     assert dt_non_mtp.w_mtp is None
     assert dt_non_mtp.w_mtp_dtype is None
+
+
+def test_mtp_ignore_scope_isolates_experts_only_entries() -> None:
+    """Verify experts-only MTP ignore keeps MTP dense/aux quantized and keeps act."""
+    tpu_chip = CHIPS["tpu7x"]
+    config = copy.deepcopy(load_locked_config("qwen3_5_397b_nvfp4.json"))
+    qcfg = config["quantization_config"]
+    assert isinstance(qcfg, dict)
+    qcfg["ignore"] = ["mtp.layers.0.mlp.experts.*"]
+    config["quantization_config"] = qcfg
+
+    parsed_dtypes = dtypes_from_hf_config(config, chip=tpu_chip)
+    resolved_mtp = resolve_mtp_dtypes(parsed_dtypes)
+    assert resolved_mtp.w_expert == pytest.approx(BF16_BYTES)
+    assert resolved_mtp.w_dense == pytest.approx(parsed_dtypes.w_dense)
+    assert resolved_mtp.w_aux == pytest.approx(parsed_dtypes.w_aux)
+
+    w4a8_dtypes = dc_replace(parsed_dtypes, act="a8")
+    w4a8_mtp = resolve_mtp_dtypes(w4a8_dtypes)
+    assert w4a8_mtp.act == "a8"

@@ -92,6 +92,7 @@ class Dtypes:
     ] = "default"
     w_dense_dtype: str = "bfloat16"
     w_expert_dtype: str = "bfloat16"
+    w_aux_dtype: str = "bfloat16"
     kv_dtype: str = "bfloat16"
     state_source: Literal[
         "quantization_config", "config", "tpu_serving_bound", "flag", "default"
@@ -100,29 +101,97 @@ class Dtypes:
     hf_config_diffs: tuple[HfConfigDiff, ...] = ()
     w_mtp: float | None = None
     w_mtp_dtype: str | None = None
+    w_mtp_scope: Literal["whole", "experts"] | None = None
+    w_mtp_dense: float | None = None
+    w_mtp_dense_dtype: str | None = None
+    w_mtp_expert: float | None = None
+    w_mtp_expert_dtype: str | None = None
+    w_mtp_aux: float | None = None
+
+
+def _infer_mtp_role_label(
+    width_bytes: float,
+    explicit_label: str | None,
+    fallback_label: str,
+) -> str:
+    """Return explicit or width-inferred dtype label for an MTP role."""
+    if explicit_label:
+        return explicit_label
+    if width_bytes >= BF16_BYTES:
+        return "bfloat16"
+    if width_bytes >= FP8_BYTES:
+        return "fp8"
+    return fallback_label
 
 
 def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
     """Resolve effective role weights, labels, and activations for MTP draft passes."""
-    if dtypes.w_mtp is None:
+    if dtypes.w_mtp is not None:
+        mtp_label = _infer_mtp_role_label(
+            dtypes.w_mtp, dtypes.w_mtp_dtype, dtypes.w_expert_dtype
+        )
+        if dtypes.w_mtp_scope == "experts":
+            eff_dense = dtypes.w_dense
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_aux
+            dense_label = dtypes.w_dense_dtype
+            expert_label = mtp_label
+            aux_label = dtypes.w_aux_dtype
+        else:
+            eff_dense = dtypes.w_mtp
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_mtp
+            dense_label = mtp_label
+            expert_label = mtp_label
+            aux_label = mtp_label
+    elif (
+        dtypes.w_mtp_dense is not None
+        or dtypes.w_mtp_expert is not None
+        or dtypes.w_mtp_aux is not None
+    ):
+        eff_dense = (
+            dtypes.w_mtp_dense if dtypes.w_mtp_dense is not None else dtypes.w_dense
+        )
+        eff_expert = (
+            dtypes.w_mtp_expert if dtypes.w_mtp_expert is not None else dtypes.w_expert
+        )
+        eff_aux = dtypes.w_mtp_aux if dtypes.w_mtp_aux is not None else dtypes.w_aux
+        dense_label = (
+            _infer_mtp_role_label(
+                eff_dense, dtypes.w_mtp_dense_dtype, dtypes.w_dense_dtype
+            )
+            if dtypes.w_mtp_dense is not None
+            else dtypes.w_dense_dtype
+        )
+        expert_label = (
+            _infer_mtp_role_label(
+                eff_expert, dtypes.w_mtp_expert_dtype, dtypes.w_expert_dtype
+            )
+            if dtypes.w_mtp_expert is not None
+            else dtypes.w_expert_dtype
+        )
+        aux_label = (
+            _infer_mtp_role_label(eff_aux, None, dtypes.w_aux_dtype)
+            if dtypes.w_mtp_aux is not None
+            else dtypes.w_aux_dtype
+        )
+    else:
         return dtypes
-    mtp_label = dtypes.w_mtp_dtype or (
-        "bfloat16"
-        if dtypes.w_mtp >= BF16_BYTES
-        else ("fp8" if dtypes.w_mtp >= FP8_BYTES else dtypes.w_expert_dtype)
-    )
+
+    min_mtp_weight = min(eff_dense, eff_expert)
     mtp_act: Literal["a4", "a8", "a16"] = (
         "a16"
-        if dtypes.w_mtp >= BF16_BYTES
-        else ("a8" if dtypes.w_mtp >= FP8_BYTES else dtypes.act)
+        if min_mtp_weight >= BF16_BYTES
+        else ("a8" if min_mtp_weight >= FP8_BYTES else dtypes.act)
     )
     return replace(
         dtypes,
-        w_dense=dtypes.w_mtp,
-        w_expert=dtypes.w_mtp,
-        w_aux=dtypes.w_mtp,
-        w_dense_dtype=mtp_label,
-        w_expert_dtype=mtp_label,
+        w_dense=eff_dense,
+        w_expert=eff_expert,
+        w_aux=eff_aux,
+        w_dense_dtype=dense_label,
+        w_expert_dtype=expert_label,
+        w_aux_dtype=aux_label,
         act=mtp_act,
     )
 
