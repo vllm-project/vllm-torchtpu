@@ -1359,8 +1359,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Vision encoder attention backend for TpuMMEncoderAttention.
     # "auto" (default) uses pipelined varlen flash_attention_v2 on TPU v7x
-    # (BF16, head_dim <= 256) and falls back to dense v1 / forward_native
-    # otherwise; "v1" or "v2" forces that backend for benchmarking/debugging.
+    # (BF16, head_dim <= 256, MHA/GQA) and falls back to dense v1 /
+    # forward_native otherwise; "v1" forces the legacy dense path; "v2"
+    # requires flash_attention_v2 and raises ValueError on incompatible
+    # dtype, head_dim, batched cu_seqlens, or non-v7x targets.
     "VLLM_TPU_VISION_ATTN_BACKEND": env_with_choices(
         "VLLM_TPU_VISION_ATTN_BACKEND",
         "auto",

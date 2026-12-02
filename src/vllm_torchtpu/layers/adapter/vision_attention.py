@@ -36,6 +36,7 @@ Set ``VLLM_TPU_VISION_ATTN_BACKEND`` to ``v1``, ``v2``, or ``auto`` (default)
 to override backend selection for benchmarking or debugging.
 """
 
+import functools
 import math
 
 import jax
@@ -62,13 +63,19 @@ _BLOCK_SIZE = 128
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
+@functools.lru_cache(maxsize=1)
 def _is_tpu_v7x() -> bool:
     try:
         return (
             pltpu.is_tpu_device()
             and pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning_once(
+            "Failed to probe TPU chip version for vision flash_attention_v2; "
+            "falling back to v1: %s",
+            exc,
+        )
         return False
 
 
@@ -141,22 +148,39 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         bsz: int,
         cu_seqlens: torch.Tensor | None,
     ) -> bool:
-        mode = (envs.VLLM_TPU_VISION_ATTN_BACKEND or "auto").strip().lower()
+        mode = envs.VLLM_TPU_VISION_ATTN_BACKEND.lower()
         if mode == "v1":
             return False
+
+        reason: str | None = None
         if TpuMMEncoderAttention._vision_op_v2 is None:
-            return False
-        if not (
+            # Guard for tests that instantiate via __new__ without __init__.
+            reason = "vision_flash_attention_v2 op is not initialized"
+        elif not (
             query.dtype == torch.bfloat16
             and key.dtype == torch.bfloat16
             and value.dtype == torch.bfloat16
         ):
-            return False
-        if not (0 < self.head_size <= MAX_HEAD_DIM):
-            return False
-        if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads != 0:
-            return False
-        if cu_seqlens is not None and bsz != 1:
+            reason = (
+                "requires bfloat16 Q/K/V "
+                f"(got {query.dtype}, {key.dtype}, {value.dtype})"
+            )
+        elif not (0 < self.head_size <= MAX_HEAD_DIM):
+            reason = f"requires 0 < head_size <= {MAX_HEAD_DIM} (got {self.head_size})"
+        elif self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads != 0:
+            reason = (
+                f"requires num_heads ({self.num_heads}) divisible by "
+                f"num_kv_heads ({self.num_kv_heads})"
+            )
+        elif cu_seqlens is not None and bsz != 1:
+            # flash_attention_v2 expects 1D cu_seqlens indexing a single packed stream.
+            reason = f"cu_seqlens requires batch size 1 (got bsz={bsz})"
+
+        if reason is not None:
+            if mode == "v2":
+                raise ValueError(
+                    f"VLLM_TPU_VISION_ATTN_BACKEND=v2 is unsupported: {reason}"
+                )
             return False
         if mode == "v2":
             return True
