@@ -319,6 +319,7 @@ def test_patch_falls_back_when_filter_inactive():
 
     class FakeLoader:
         _get_weights_iterator = original
+        load_weights = MagicMock(name="original_load_weights")
 
     with patch.object(rsl, "RunaiModelStreamerLoader", FakeLoader):
         mlp.patch_runai_sharded_expert_streaming()
