@@ -87,9 +87,6 @@ REFINE: int = int(envs.TPU_MOE_REPLICA_ASSIGN_REFINE) if ENABLED else 0
 FAST: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_FAST) if ENABLED else False
 # Moves from the native assignment, walked over the experts, not the routes.
 MOVES: bool = bool(envs.TPU_MOE_REPLICA_ASSIGN_MOVES) if ENABLED else False
-# Expert ids handed to the loader for replica writes. Distinct from every
-# real id so the expert-write staging tracker counts each slot once.
-_REPLICA_ID_BASE = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -522,6 +519,30 @@ def wrap_weight_loaders(layer: Any) -> None:
     replicas = plan.local_replicas(rank)
     loaded: dict[str, set[int]] = {}
     layer._rx_loaded = loaded
+    proxy_ids: dict[int, int] = {}
+
+    def proxy_id(slot: int) -> int:
+        # Expert id handed to the loader for a replica write. The slot
+        # override decides where the write lands; the id only has to be a
+        # real one (vLLM >= 0.34 asserts id < num_experts) that no other
+        # write to this rank's parameters uses, so the expert-write staging
+        # tracker counts each slot once. Non-local ids are never written
+        # here otherwise: give each replica slot its own.
+        if not proxy_ids:
+            free = [
+                g
+                for g in range(plan.num_logical)
+                if layer._map_global_expert_id_to_local_expert_id(g) == -1
+            ]
+            slots = range(plan.local_native, plan.slots_total)
+            if len(free) < plan.slots:
+                raise RuntimeError(
+                    f"[moe-redundant] {plan.slots} replica slots but only "
+                    f"{len(free)} non-local expert ids on rank {rank}"
+                )
+            proxy_ids.update(zip(slots, free))
+        return proxy_ids[slot]
+
     for pname, param in list(layer.named_parameters(recurse=False)):
         if not pname.startswith(("w13_", "w2_")):
             continue
@@ -548,13 +569,14 @@ def wrap_weight_loaders(layer: Any) -> None:
                 return_success=True,
             )
             for slot in replicas.get(int(expert_id), ()):
+                pid = proxy_id(slot)
                 with _local_slot_override(layer, slot):
                     done = _orig(
                         param,
                         loaded_weight,
                         weight_name,
                         shard_id,
-                        _REPLICA_ID_BASE + slot,
+                        pid,
                         return_success=True,
                     )
                 if done:

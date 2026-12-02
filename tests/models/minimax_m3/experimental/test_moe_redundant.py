@@ -524,6 +524,140 @@ def test_weight_loader_fills_replica_slots(monkeypatch):
         assert {1, 2, 9} <= set(plan.rep_logical)
 
 
+def _vllm_routed_experts(num_logical, ep, rank, name):
+    """A bare vLLM RoutedExperts running its own ``weight_loader``.
+
+    vLLM 0.34's loader asserts ``expert_id < num_experts``, so replica writes
+    must carry a real expert id (an out-of-range id failed the load).
+    """
+    from unittest.mock import MagicMock
+
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    layer = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    local = num_logical // ep
+    layer.layer_name = name
+    layer.global_num_experts = num_logical
+    layer.expert_placement_strategy = "linear"
+    layer.quant_config = None
+    layer.quant_method = object()
+    layer.shared_expert_online_loader = None
+    layer.moe_config = MagicMock()
+    layer.moe_config.num_experts = num_logical
+    layer.moe_config.tp_rank = 0
+    layer.moe_config.tp_size = 1
+    layer.moe_config.is_act_and_mul = True
+    layer.moe_config.tp_shard_with_padding = False
+    layer.moe_config.ep_size = ep
+    layer.moe_config.ep_rank = rank
+    layer.moe_config.moe_parallel_config.use_ep = True
+    layer.moe_config.moe_parallel_config.tp_size = 1
+    layer.expert_map_manager = SimpleNamespace(
+        num_fused_shared_experts=0,
+        map_global_to_local=lambda g: (
+            g - rank * local if rank * local <= g < (rank + 1) * local else -1
+        ),
+    )
+    return layer
+
+
+@pytest.mark.parametrize("slots", [2, 8])
+def test_vllm_loader_fills_every_replica_with_its_native_expert(monkeypatch, slots):
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    from vllm_torchtpu.model_loader_patches import ExpertWriteTracker
+
+    monkeypatch.setattr(rx, "ENABLED", True)
+    monkeypatch.setattr(rx, "SLOTS_PER_RANK", slots)
+    monkeypatch.setattr(rx, "_placement_cache", {"L5": [1, 2, 9]})
+    # slots=8 uses every expert id: a replica of each, 8 per rank.
+    num_logical, ep, hidden, inter = 32, 4, 6, 4
+    gen = torch.Generator().manual_seed(0)
+    w1 = torch.randn(num_logical, inter, hidden, generator=gen, dtype=torch.bfloat16)
+    w3 = torch.randn(num_logical, inter, hidden, generator=gen, dtype=torch.bfloat16)
+    w2 = torch.randn(num_logical, hidden, inter, generator=gen, dtype=torch.bfloat16)
+
+    # Expert ids reaching vLLM's loader with a successful write, per param.
+    writes: dict[str, list[tuple[int, str]]] = {}
+    orig = RoutedExperts.weight_loader
+
+    def recording(
+        self,
+        param,
+        loaded_weight,
+        weight_name,
+        shard_id,
+        expert_id,
+        return_success=False,
+    ):
+        ok = orig(
+            self,
+            param,
+            loaded_weight,
+            weight_name,
+            shard_id,
+            expert_id,
+            return_success=True,
+        )
+        if ok:
+            writes.setdefault(weight_name, []).append((int(expert_id), shard_id))
+        return ok if return_success else None
+
+    for rank in range(ep):
+        writes.clear()
+        layer = _vllm_routed_experts(
+            num_logical, ep, rank, "model.layers.5.mlp.experts"
+        )
+        assert rx.prepare(layer) == slots
+        s = num_logical // ep + slots
+        layer.w13_weight = torch.nn.Parameter(
+            torch.zeros(s, 2 * inter, hidden, dtype=torch.bfloat16), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.zeros(s, hidden, inter, dtype=torch.bfloat16), requires_grad=False
+        )
+        loader = recording.__get__(layer)
+        layer.w13_weight.weight_loader = loader
+        layer.w2_weight.weight_loader = loader
+        rx.wrap_weight_loaders(layer)
+        for gid in range(num_logical):
+            for pname, shard, w in (
+                ("w13_weight", "w1", w1),
+                ("w13_weight", "w3", w3),
+                ("w2_weight", "w2", w2),
+            ):
+                p = getattr(layer, pname)
+                p.weight_loader(p, w[gid], f"experts.{gid}.{pname}", shard, gid)
+        assert "_map_global_expert_id_to_local_expert_id" not in layer.__dict__
+
+        plan = layer._rx_plan
+        p2l = plan.physical_to_logical()[rank * s : (rank + 1) * s]
+        for slot, logical in enumerate(p2l):
+            want13 = torch.cat([w1[logical], w3[logical]], dim=0)
+            assert torch.equal(layer.w13_weight.data[slot], want13), (rank, slot)
+            assert torch.equal(layer.w2_weight.data[slot], w2[logical]), (rank, slot)
+        # Every replica slot equals its native expert's rows (bit-identical).
+        for logical, rslots in plan.local_replicas(rank).items():
+            native = torch.cat([w1[logical], w3[logical]], dim=0)
+            for slot in rslots:
+                assert torch.equal(layer.w13_weight.data[slot], native)
+                assert torch.equal(layer.w2_weight.data[slot], w2[logical])
+        # Each local slot is written under its own in-range id, so the
+        # staging tracker completes each parameter exactly at its last write.
+        for pname, param in (
+            ("w13_weight", layer.w13_weight),
+            ("w2_weight", layer.w2_weight),
+        ):
+            seen = [w for k, v in writes.items() if k.endswith(pname) for w in v]
+            assert all(0 <= e < num_logical for e, _ in seen)
+            assert len(set(seen)) == len(seen)
+            tracker = ExpertWriteTracker()
+            done = [tracker.record(param, e, sh) for e, sh in seen]
+            assert done[-1] and not any(done[:-1])
+        rx.install(layer)
+
+
 def test_prepare_off_or_unsupported(monkeypatch):
     layer = _FakeExperts(16, 4, 0, "model.layers.0.mlp.experts")
     monkeypatch.setattr(rx, "ENABLED", False)
