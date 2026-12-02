@@ -94,6 +94,20 @@ def test_fold_o_proj_matches_merged_o_proj():
     # e4m3 activations quantized per rank before the sum vs once after it.
     assert np.abs(folded - want).max() <= 0.1 * ref
 
+    # TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bf16 rows, no activation rounding to
+    # add up over the ranks: closer to the exact product than the e4m3 fold.
+    def o_proj_bf16(x):
+        heads = jnp.asarray(x, jnp.bfloat16).reshape(tokens, dcp, k_tp).transpose(1, 0, 2)
+        return np.asarray(sp_o_proj._o_proj_bf16(heads, w, s).astype(jnp.float32))
+
+    exact = np.einsum(
+        "tei,ein->tn", merged.reshape(tokens, dcp, k_tp), np.asarray(w.astype(jnp.float32))
+    ) * 0.5
+    folded_bf16 = sum(o_proj_bf16(parts[r]) for r in range(dcp))
+    err_bf16 = np.abs(folded_bf16 - exact).max()
+    assert err_bf16 <= 0.02 * np.abs(exact).max()
+    assert err_bf16 < np.abs(folded - exact).max()
+
 
 def test_fold_applies_rule(monkeypatch):
     from vllm_torchtpu import envs

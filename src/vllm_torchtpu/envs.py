@@ -400,6 +400,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_PT16: bool = False
@@ -2836,6 +2837,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (the DCP sum moves after o_proj). 0 = off.
     "TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS", 0
+    ),
+    # With TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: the folded o_proj takes
+    # each rank's bf16 partials as they are (bf16 x e4m3 weights, f32
+    # accumulate) instead of quantizing them to e4m3 rows, so the DCP ranks'
+    # activation rounding does not add up in the sum. Default off.
+    "TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16": env_bool(
+        "TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16", default=False
     ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0

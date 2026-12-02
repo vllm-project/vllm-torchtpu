@@ -147,13 +147,18 @@ def fold_o_proj(o_proj: nn.Module, attn: torch.Tensor, dcp: int) -> torch.Tensor
     dcp * K/TP] is this rank's weighted partials of every head of its DCP group
     (the group's query heads in member order); contracts them with the group's
     o_proj blocks as e4m3 rows (power-of-two row scales, the SP e4m3 path), then
-    the TP all-reduce sums the DCP ranks' partials and the TP ranks' heads."""
+    the TP all-reduce sums the DCP ranks' partials and the TP ranks' heads.
+    TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bf16 rows, no activation quantization."""
     from vllm.distributed import tensor_model_parallel_all_reduce
 
     rows, width = attn.shape
     heads = attn.view(rows, dcp, width // dcp).transpose(0, 1).contiguous()
-    q, r = _quantize_op(heads)
-    out = _o_proj_e4m3_op(q, r, getattr(o_proj, FOLD_WEIGHT_ATTR), o_proj.weight_scale)
+    weight = getattr(o_proj, FOLD_WEIGHT_ATTR)
+    if envs.TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16:
+        out = _o_proj_bf16_op(heads, weight, o_proj.weight_scale)
+    else:
+        q, r = _quantize_op(heads)
+        out = _o_proj_e4m3_op(q, r, weight, o_proj.weight_scale)
     return tensor_model_parallel_all_reduce(out)
 
 
@@ -245,6 +250,17 @@ def _o_proj_e4m3(q: jax.Array, r: jax.Array, w: jax.Array, s: jax.Array) -> jax.
     return (acc * top * s.astype(jnp.float32)[None, :]).astype(jnp.bfloat16)
 
 
+def _o_proj_bf16(x: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
+    """x bf16 [E, T, I], every rank's heads of T rows; w e4m3 [E, I, N] with
+    s [N]: bf16 [T, N] by one bf16 dot over (E, I), f32 accumulate
+    (TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16)."""
+    acc = jax.lax.dot_general(
+        x.astype(jnp.bfloat16), w.astype(jnp.bfloat16), (((0, 2), (0, 1)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return (acc * s.astype(jnp.float32)[None, :]).astype(jnp.bfloat16)
+
+
 # Built at import: torch_tpu cannot create a jax_op inside a traced forward.
 _quantize_op = pallas.jax_op(
     "pallas::minimax_m3_sp_quantize_rows_pow2", _quantize_rows_pow2
@@ -256,6 +272,10 @@ _quantize_op.register_fake(
     )
 )
 _o_proj_e4m3_op = pallas.jax_op("pallas::minimax_m3_sp_o_proj_e4m3", _o_proj_e4m3)
+_o_proj_bf16_op = pallas.jax_op("pallas::minimax_m3_sp_o_proj_bf16", _o_proj_bf16)
+_o_proj_bf16_op.register_fake(
+    lambda x, w, s: x.new_empty((x.shape[1], w.shape[2]), dtype=torch.bfloat16)
+)
 _o_proj_e4m3_op.register_fake(
     lambda q, r, w, s: q.new_empty((q.shape[1], w.shape[2]), dtype=torch.bfloat16)
 )
