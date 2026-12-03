@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
+    TPU_MINIMAX_M3_SP_NORM_V2: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
@@ -1250,6 +1251,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "full" SP: the residual add, norm and e4m3 quantization before each
     # e4m3 all-gather run as one Pallas pass over the shard
     # (models/minimax_m3/kernels/sp_norm.py) instead of three XLA fusions.
+    # TPU_MINIMAX_M3_SP_FUSED_NORM kernel v2 (b48a5dd7b5): bf16 residual add
+    # and amax before the bf16 rounding (same bits as the f32 chain), blocks
+    # of whole 32-row e4m3 tiles dividing the shard (a 480-row SP piece takes
+    # the fused kernel), and the fallback row reduce-scatter over a leading
+    # TP axis. Default off (the earlier kernel and gates).
+    "TPU_MINIMAX_M3_SP_NORM_V2": env_bool("TPU_MINIMAX_M3_SP_NORM_V2", default=False),
     "TPU_MINIMAX_M3_SP_FUSED_NORM": env_bool(
         "TPU_MINIMAX_M3_SP_FUSED_NORM", default=False
     ),

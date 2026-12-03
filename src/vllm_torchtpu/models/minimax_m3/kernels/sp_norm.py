@@ -35,9 +35,24 @@ from jax.experimental.pallas import tpu as pltpu
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = 448.0
 BLOCK_ROWS = 128
+# Rows of one e4m3 output tile: a block shorter than the shard keeps whole ones.
+_ROW_TILE = 32
 
 
-def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
+def step_rows(rows: int, max_rows: int = BLOCK_ROWS) -> int | None:
+    """Rows of one grid step over a ``rows``-row shard: all of them up to
+    ``max_rows``, else the largest divisor of ``rows`` up to ``max_rows`` in
+    whole e4m3 tiles (a 480-row SP piece: 96); None when none divides."""
+    if rows <= max_rows:
+        return rows
+    for tm in range(max_rows - max_rows % _ROW_TILE, 0, -_ROW_TILE):
+        if rows % tm == 0:
+            return tm
+    return None
+
+
+def _kernel_v1(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
+    """The kernel without TPU_MINIMAX_M3_SP_NORM_V2 (default)."""
     r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
     r = r.astype(jnp.bfloat16)
     res_ref[...] = r
@@ -50,7 +65,24 @@ def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
     scale_ref[...] = scale
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret"))
+def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
+    # bf16(f32 sum) rounds twice, which equals one rounding when the wider
+    # format has at least 2 * 8 + 2 significand bits (f32: 24): a bf16 add.
+    r = shard_ref[...] + upd_ref[...]
+    res_ref[...] = r
+    rf = r.astype(jnp.float32)
+    var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+    normed = rf * jax.lax.rsqrt(var + eps) * w_ref[...]
+    nf = normed.astype(jnp.bfloat16).astype(jnp.float32)
+    # Rounding is monotonic: the bf16 of the f32 amax is the amax of the bf16 rows.
+    amax = jnp.max(jnp.abs(normed), axis=-1, keepdims=True)
+    amax = amax.astype(jnp.bfloat16).astype(jnp.float32)
+    scale = jnp.maximum(amax, 1e-12) / FP8_MAX
+    normed_ref[...] = (nf * (1.0 / scale)).astype(FP8)
+    scale_ref[...] = scale
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "block_rows", "interpret", "v2"))
 def add_norm_quant(
     shard: jax.Array,
     update: jax.Array,
@@ -59,17 +91,26 @@ def add_norm_quant(
     eps: float,
     block_rows: int = BLOCK_ROWS,
     interpret: bool = False,
+    v2: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
-    f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``."""
+    f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
+
+    ``v2`` (the served op: TPU_MINIMAX_M3_SP_NORM_V2): the bf16 add / amax
+    form and `step_rows` blocks; else the earlier kernel, whose block is
+    min(block_rows, rows) and must divide the rows."""
     rows, hidden = shard.shape
-    tm = min(block_rows, rows)
-    assert rows % tm == 0, (rows, tm)
+    if v2:
+        tm = step_rows(rows, block_rows)
+        assert tm is not None, (rows, block_rows)
+    else:
+        tm = min(block_rows, rows)
+        assert rows % tm == 0, (rows, tm)
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
     return pl.pallas_call(
-        functools.partial(_kernel, eps),
+        functools.partial(_kernel if v2 else _kernel_v1, eps),
         grid=(rows // tm,),
         in_specs=[row, row, w_spec],
         out_specs=[row, row, col],

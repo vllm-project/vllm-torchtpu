@@ -20,6 +20,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.models.minimax_m3.kernels import sp_norm
 
 
@@ -41,9 +42,10 @@ def get_add_norm_quant_op(
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return sp_norm.add_norm_quant(shard, update, weight, eps=eps)
+        return sp_norm.add_norm_quant(shard, update, weight, eps=eps, v2=v2)
 
-    name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
+    v2 = envs.TPU_MINIMAX_M3_SP_NORM_V2
+    name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}" + ("_v2" if v2 else "")
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
     op.register_fake(_fake)
     return op
