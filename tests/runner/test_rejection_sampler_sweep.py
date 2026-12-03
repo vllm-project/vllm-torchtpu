@@ -79,6 +79,9 @@ def _runner():
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._spec_verify_warm_pairs = functools.partial(
+        TPUModelRunner._spec_verify_warm_pairs, runner
+    )
     return runner, runner.rejection_sampler.calls
 
 
@@ -225,6 +228,9 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
+    runner._spec_verify_warm_pairs = functools.partial(
+        TPUModelRunner._spec_verify_warm_pairs, runner
+    )
     candidate_calls = []
 
     def topk_candidate_blocks():
@@ -250,6 +256,10 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
             cache_size_limit=1024, accumulated_recompile_limit=1024
         ):
             TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+            # _precompile_verify runs this sweep after the stock one when
+            # TPU_GREEDY_TOP_TOKENS resolved a greedy head owner.
+            if runner._greedy_head_owner is not None:
+                TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
     finally:
         # Drop the recording backend's entries so later tests compile afresh.
         torch._dynamo.reset()
