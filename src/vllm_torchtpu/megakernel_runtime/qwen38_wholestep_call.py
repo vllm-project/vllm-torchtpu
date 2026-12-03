@@ -248,6 +248,11 @@ def mk_options_line(B: int, spec: Any, tiles: Any, label: str = "MK") -> str:
     gdn = _find_block(spec, "state_prefetch")
     if gdn is not None and gdn.state_prefetch:
         parts.append("gdn_state_prefetch=1")
+    try:
+        if tiles.block("moe").topk_lanes:
+            parts.append("moe_topk_lanes=1")
+    except (AttributeError, KeyError, TypeError):
+        pass
     return f"qwen38 {label} options b{B}: " + " ".join(parts)
 
 
@@ -383,11 +388,21 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
     24: {"rel_fetch": True},
     32: {"rel_fetch": True},
 }
+# VLLM_TPU_MK_MOE_TOPK_LANES=1 (default off; exact, T10 port): moe.topk_lanes (Batcher
+# odd-even top-k on lanes instead of ten dependent cross-lane max reductions; the packed
+# keys carry the lane id, so they are distinct and both forms pick the same experts in the
+# same order) at b4..b48. T10: -16/-19/-18/-18/-15/-14 us at b4/b8/b16/b24/b32/b48, b64
+# within noise, output hashes identical.
+MOE_TOPK_LANES_BUCKETS = (4, 8, 16, 24, 32, 48)
+if os.environ.get("VLLM_TPU_MK_MOE_TOPK_LANES", "0") == "1":
+    for _b in MOE_TOPK_LANES_BUCKETS:
+        BUCKET_TUNE.setdefault(_b, {})["moe.topk_lanes"] = True
 # VLLM_TPU_MK_BUCKET_TUNE_WIDE=1 (default off): rel_fetch at b48/b64 too (the L45 partial-cycle
 # hang is fixed; exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
 # output hash identical, ~/q38f/mkc32/mk_c32_budget.md section 8).
 if os.environ.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", "0") == "1":
-    BUCKET_TUNE.update({48: {"rel_fetch": True}, 64: {"rel_fetch": True}})
+    for _b in (48, 64):
+        BUCKET_TUNE.setdefault(_b, {})["rel_fetch"] = True
 
 
 def _tile_value(v: Any) -> Any:
