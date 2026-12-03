@@ -231,7 +231,13 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )[0]
                 hidden = hidden[rows.clamp_min(0)]
             else:
-                attention = layer.self_attn.attend(block, pos, qsa_md)
+                # A fused-loop step (VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): main K/V only.
+                main_kv_only = (
+                    step > 0 and vllm_torchtpu_envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY
+                )
+                attention = layer.self_attn.attend(
+                    block, pos, qsa_md, main_kv_only=main_kv_only
+                )
             hidden = tail(hidden, attention)
             return self.hyper_connection_mixer.mix(hidden)[0], hidden
         if rows is not None:

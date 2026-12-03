@@ -187,6 +187,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_ROW_BUCKET: bool = False
     VLLM_TPU_MK_DRAFT: bool = False
     VLLM_TPU_MK_DRAFT_LOOP: bool = False
+    VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY: bool = False
     VLLM_TPU_MK_DRAFT_ROWS_FRESH: bool = False
     VLLM_TPU_MK_DRAFT_STEP0_LOOP_PROGRAM: bool = False
     VLLM_TPU_MK_QSEL_ASYNC: bool = False
@@ -1383,6 +1384,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # too (else only draft step 0). Off: at T=1 the call is slower than stock
     # (16 request slots per kernel tile; j-1767564a).
     "VLLM_TPU_MK_DRAFT_LOOP": env_bool("VLLM_TPU_MK_DRAFT_LOOP"),
+    # With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and the MTP tail kernel
+    # (VLLM_TPU_MEGAKERNEL=...,mtp=1; T10 port, default off): the draft's fused-loop
+    # steps write main K/V only, not the indexer's ring rows, tags and compressed keys.
+    # Those steps attend the carried selection, and every position they write is a
+    # verify row of the next step, whose draft step 0 rewrites it before any indexer
+    # reads it.
+    "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     # With VLLM_TPU_MK_DRAFT: no eager programs between MK draft step 0 and the fused
     # loop. Step 0's draft_rows is the seed program's (DRAFT_SEED_EXTRAS) or
     # last_token_indices itself at full length, step 0 also returns positions + 1,

@@ -1147,7 +1147,9 @@ class Qwen38SegmentDriver:
             self._attach_whole(runner)
         if envs.VLLM_TPU_MK_DRAFT:
             self._attach_mk_draft(runner)
-        elif self.mtp:
+        # MK draft step 0 never reaches the tail; the stock loop steps of the
+        # fused draft loop (and stock step 0) do, unless VLLM_TPU_MK_DRAFT_LOOP.
+        if self.mtp and not (envs.VLLM_TPU_MK_DRAFT and envs.VLLM_TPU_MK_DRAFT_LOOP):
             self._attach_mtp_tail(runner)
         if self.check_left > 0:
             shadow_seg = Qwen38Segments(
@@ -2157,6 +2159,16 @@ class Qwen38SegmentDriver:
                 tuple(o_proj.shape),
             )
             return
+        if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY and (
+            getattr(draft_attn, "_selection_source", None) is None
+            or getattr(draft_attn, "main_kv_dcp", 1) > 1
+        ):
+            _mk_fail(
+                "Qwen3.8 MTP tail: VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY needs the draft "
+                "bound to the target's selection (VLLM_TPU_QSA_DRAFT_SHARED_SELECTION) "
+                "and whole-page main KV (no VLLM_TPU_QSA_MTP_KV_DCP)"
+            )
+            return
         try:
             kind = MtpTailKind(
                 self.mesh,
@@ -2171,7 +2183,10 @@ class Qwen38SegmentDriver:
             return
         draft.model.mk_tail = tail
         logger.info(
-            "Qwen3.8 MTP draft tail kernel attached, rows buckets %s", self.buckets
+            "Qwen3.8 MTP draft tail kernel attached, rows buckets %s, loop steps "
+            "main K/V only (VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY)=%s",
+            self.buckets,
+            bool(envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY),
         )
 
     def _shadow_step(self, runner: Any, input_ids: Any, positions: Any, kw: dict,

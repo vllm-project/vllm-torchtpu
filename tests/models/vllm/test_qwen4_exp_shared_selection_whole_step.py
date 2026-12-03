@@ -204,3 +204,49 @@ def test_sink_reader_is_shared_blocks_only():
     assert reads == ["    groups = shared[:, :token_topk:compress_ratio]"], reads
     uses = re.findall(r"\w+\(shared\b", src)
     assert set(uses) <= {"shared_blocks(shared"}, uses
+
+
+def _routing_layer(attention, calls):
+    """A stand-in QSA layer whose ops record which one ran (`attend_with_indices`)."""
+
+    def op(name):
+        def run(*args, **kwargs):
+            calls.append((name, args[-1] if name != "op" else None))
+            return torch.zeros(args[0].shape[0], 2), torch.zeros(args[0].shape[0], WIDTH)
+
+        return run
+
+    ident = nn.Identity()
+    layer = Qwen4ExpQSA.__new__(Qwen4ExpQSA)
+    nn.Module.__init__(layer)
+    for name in ("_selection_source", "_selection_rows"):
+        setattr(layer, name, getattr(attention, name))
+    layer.cache_owners = [torch.zeros(1)] * 4
+    layer.pooled = False
+    layer.fp8_kv = False
+    layer._op, layer._rows_op = op("op"), op("rows")
+    layer._shared_ops = (op("shared"), op("shared_rows"))
+    layer._shared_main_kv_op = op("shared_main_kv")
+    layer.q_proj = layer.k_proj = layer.v_proj = ident
+    norm = SimpleNamespace(weight=torch.ones(1))
+    layer.indexer = SimpleNamespace(index_qk_proj=ident, q_layernorm=norm, k_layernorm=norm)
+    layer.q_norm = layer.k_norm = norm
+    layer.rope_cache = torch.zeros(1)
+    return layer
+
+
+def test_main_kv_only_loop_step_takes_the_main_kv_op_on_the_carried_rows(bound):
+    """VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY: a loop step's `attend(main_kv_only=True)` runs
+    `_shared_main_kv_op` on the same carried selection rows the shared op gets."""
+    sink_layer, draft = bound
+    attention = draft.model.layers[0].self_attn
+    _stock_step(sink_layer, attention, 1)
+    calls = []
+    layer = _routing_layer(attention, calls)
+    md = qsa.QSAMetadata(*(torch.zeros(REQS + 1, dtype=torch.int32),) * 5)
+    hidden, pos = torch.zeros(REQS, 8), torch.zeros(REQS, dtype=torch.int64)
+    layer.attend(hidden, pos, md)
+    layer.attend(hidden, pos, md, main_kv_only=True)
+    assert [c[0] for c in calls] == ["shared", "shared_main_kv"]
+    torch.testing.assert_close(calls[0][1], calls[1][1], rtol=0, atol=0)
+    torch.testing.assert_close(calls[1][1], _selection(1)[_last_rows()], rtol=0, atol=0)
