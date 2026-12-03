@@ -51,6 +51,7 @@ PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY = (
 PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
     "phased_profiler_prefill_only_kv_len_threshold"
 )
+HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
 PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
 PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
 RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
@@ -61,7 +62,7 @@ VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
 # TpuCompilerAdaptor._store_path), not what is compiled.
 TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
-# Keys that steer profiling, scheduling, telemetry, standalone sampling
+# Keys that steer profiling, caching, scheduling, telemetry, standalone sampling
 # subgraphs, or startup host-side loading and do not directly change the compiled
 # backbone graph (any downstream KV block-count shift is hashed through
 # cache_config.num_gpu_blocks), so
@@ -71,6 +72,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+        HELPER_COMPILE_CACHE_KEY,
         PEER_REPLAY_SCHEDULER_KEY,
         PEER_REPLAY_RUN_ID_KEY,
         RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,

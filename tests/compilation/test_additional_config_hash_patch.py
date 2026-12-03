@@ -29,6 +29,7 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
+    HELPER_COMPILE_CACHE_KEY,
     PEER_REPLAY_RUN_ID_KEY,
     PEER_REPLAY_SCHEDULER_KEY,
     PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
@@ -41,6 +42,7 @@ from vllm_torchtpu.runner.utils import (
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
 PREFILL_KEY = PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY
+HELPER_KEY = HELPER_COMPILE_CACHE_KEY
 SCHEDULER_KEY = PEER_REPLAY_SCHEDULER_KEY
 RUN_ID_KEY = PEER_REPLAY_RUN_ID_KEY
 RAIDEN_TELEMETRY_KEY = RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY
@@ -205,6 +207,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     assert {
         KEY,
         PREFILL_KEY,
+        HELPER_KEY,
         SCHEDULER_KEY,
         RUN_ID_KEY,
         RAIDEN_TELEMETRY_KEY,
