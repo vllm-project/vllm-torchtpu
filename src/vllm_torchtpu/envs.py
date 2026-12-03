@@ -613,7 +613,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_DCP_LSE_SMALL_AG: the largest backbone step (tokens) whose
     # reduce-scatter merge takes the Pallas lse gather. 64 covers the 48 / 64
     # buckets; 96 adds the 80 / 96 buckets. A cap, not a list: the gate is
-    # `tokens <= cap` on the symbolic token dim. 0 = no step takes it.
+    # `tokens <= cap` on the symbolic token dim. 0 = no step takes it. The
+    # default stays 64, the steps the gather was measured faster at; 96 was
+    # served only together with other changes, with TPOT slightly worse and
+    # unexplained. A serving A/B that shows 96 faster against a control makes it
+    # the default; once the default covers every step where the gather wins, the
+    # setting goes.
     "TPU_DCP_LSE_SMALL_AG_MAX_TOKENS": env_nonnegative_int(
         "TPU_DCP_LSE_SMALL_AG_MAX_TOKENS", 64
     ),
