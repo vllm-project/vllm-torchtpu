@@ -175,6 +175,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_MOE_EPLB_WINDOW_STEPS",
     "TPU_MOE_EPLB_MIN_GAIN",
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB",
+    # Wire format of prompt ids between the API server and the engine core;
+    # the engine receives the same ids.
+    "VLLM_TPU_PACKED_PROMPT_IDS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

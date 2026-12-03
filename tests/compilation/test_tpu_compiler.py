@@ -227,6 +227,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN",
             "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
             "VLLM_TPU_DETOK_PRIME_SUFFIX",
+            "VLLM_TPU_PACKED_PROMPT_IDS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
