@@ -118,3 +118,48 @@ def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     os.environ.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
     monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, opt)
     assert "minimax_m3_msa_dcp_fused_decode" in _compile(tokens, seqs)
+
+
+def test_es_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
+    """``es`` is read from the environment when the JAX body traces: the
+    fused op's torch-level inputs (placeholder lists, tests/utils/
+    placeholder_signature.py) are the same with it on and off, at two decode
+    buckets, and the op traces under Dynamo ``fullgraph=True`` with it on."""
+    pytest.importorskip("torch_tpu")
+    import torch
+
+    from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
+    from tests.utils.placeholder_signature import compare, trace_placeholders
+
+    op = ft._keep(
+        ("fused_es", True),
+        lambda: ft._ops()._get_msa_dcp_attend_merge_op(
+            ft.SCALE * 2.125, ft.TOPK, 2, True, "fake_dattn_es", fused=True
+        ),
+    )
+
+    def make_args(t):
+        return [a.to("meta") for a in ft._args(t, True)]
+
+    # The query arg is head-major [Hl, T, D] (token dim 1, which the helper
+    # does not mark dynamic), so buckets are compared flag-off vs flag-on at
+    # the same token count.
+    traces = {}
+    for value in ("rows+mt", SERVED):
+        monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, value)
+        traces[value] = trace_placeholders(
+            lambda *xs: op(*xs) + 1, make_args, (16, 24), label=value
+        )
+    problems = [
+        p
+        for a, b in zip(traces["rows+mt"], traces[SERVED])
+        if (p := compare(a, b))
+    ]
+    assert not problems, "\n".join(problems)
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, SERVED)
+    meta = make_args(ft.TOKENS)
+    torch._dynamo.mark_dynamic(meta[1], 1)
+    torch._dynamo.mark_dynamic(meta[3], 0)
+    torch._dynamo.reset()
+    out = torch.compile(lambda *xs: op(*xs) + 1, backend="eager", fullgraph=True)(*meta)
+    assert out.shape == (ft.TOKENS, ft.HEADS * ft.HEAD_DIM)
