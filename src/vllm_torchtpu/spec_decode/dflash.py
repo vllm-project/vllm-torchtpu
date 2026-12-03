@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import torch
@@ -28,10 +28,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu.layers.adapter import token_padding
-from vllm_torchtpu.layers.adapter.attention import (
-    PallasAttentionBackendImpl,
-    PallasBatchedRPAAttentionBackendImpl,
-)
+from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     static_verify_q_len,
 )
@@ -194,18 +191,19 @@ class DFlashProposer:
             self._static_attn_tensors_cache[padded_num_reqs] = (qsl, rd)
         return self._static_attn_tensors_cache[padded_num_reqs]
 
-    def _draft_prefill_stage_size(self) -> int | None:
+    def _draft_prefill_stage_size(self) -> int:
         """chunk_prefill_size to request for the draft's RPA v3 kernels.
 
-        Every draft request holds exactly one block of queries, so RPA v3 can
-        run them in its fixed-length PREFILL stage. The same kernels also run
-        the context-KV update on the target's verify metadata, whose PREFILL
-        segment holds the 1 + K token static verify windows when the target has
-        them (DeepSeek-V4); the stage must then be exactly that long, or it
-        would misread them.
+        The same kernels run the context-KV update on the target's verify
+        metadata, whose PREFILL segment holds the 1 + K token static verify
+        windows when the target has them (DeepSeek-V4). RPA v3 skips that
+        segment without a stage of exactly that length, and the verify windows
+        would never reach the draft KV cache, so their length wins. Otherwise
+        every draft request holds exactly one block of queries, so the stage
+        is one block long and the draft forward can use it too.
         """
         verify_len = static_verify_q_len(self.vllm_config)
-        return self.block_size if verify_len in (None, self.block_size) else None
+        return self.block_size if verify_len is None else verify_len
 
     def _draft_request_distribution(self, num_reqs: int) -> list[int]:
         """[decode_end, prefill_end, mixed_end] for a draft forward.
@@ -215,9 +213,10 @@ class DFlashProposer:
         prefill-sized query tile. Batched RPA's DECODE stage and RPA v3's
         PREFILL stage are both that fixed-length stage.
         """
-        if self._draft_uses_decode_stage():
+        stage_name = self._draft_fixed_length_stage()
+        if stage_name == "decode":
             stage, dist = "DECODE (batched RPA)", [num_reqs, num_reqs, num_reqs]
-        elif self._draft_uses_prefill_stage():
+        elif stage_name == "prefill":
             stage, dist = "PREFILL (RPA v3)", [0, num_reqs, num_reqs]
         else:
             stage, dist = "MIXED", [0, 0, num_reqs]
@@ -229,22 +228,23 @@ class DFlashProposer:
         )
         return dist
 
-    def _draft_uses_prefill_stage(self) -> bool:
-        """Whether every draft layer's RPA v3 kernel has a PREFILL stage one
-        draft block long.
+    def _draft_fixed_length_stage(self) -> Literal["decode", "prefill"] | None:
+        """The fixed-length stage ("decode" or "prefill") that every draft
+        layer's kernel has for one-block requests, or None to use MIXED.
 
-        Checks what each layer-major kernel was actually built with: only RPA
-        v3 entries take chunk_prefill_size (not batched RPA, hd64, PCP), and a
-        request routed to a stage the kernel lacks is silently skipped. Block-
-        major pools run the bundled kernel, which has no PREFILL stage.
+        A request routed to a stage the kernel lacks is skipped silently, so
+        every layer must agree. The kernels report what they were built with
+        (`PallasAttentionBackendImpl.fixed_length_stage`). A replicated draft is
+        rebound by the runner to the local RPA v3 kernel after this proposer
+        initializes its kernels, so this is checked at first use. Dense-layout
+        DSpark's block (K) is narrower than batched RPA's K + 1 DECODE tile, so
+        it gets no DECODE stage; speculators-format DSpark keeps the K + 1 block.
         """
-        impls = self._draft_attn_impls()
-        return bool(impls) and all(
-            impl.rpa_kernel is not None
-            and impl._rpa_kernel_chunk_prefill_size == self.block_size
-            and not impl._bm_kernel
-            for impl in impls
-        )
+        stages = {
+            impl.fixed_length_stage(self.block_size)
+            for impl in self._draft_attn_impls()
+        }
+        return stages.pop() if len(stages) == 1 else None
 
     def _draft_attn_layers(self) -> list[tuple[int, Any, PallasAttentionBackendImpl]]:
         """(layer index, attention layer, Pallas impl) for each draft layer
@@ -263,30 +263,6 @@ class DFlashProposer:
 
     def _draft_attn_impls(self) -> list[PallasAttentionBackendImpl]:
         return [impl for _, _, impl in self._draft_attn_layers()]
-
-    def _draft_uses_decode_stage(self) -> bool:
-        """Whether the draft forward can route its requests to the DECODE stage.
-
-        Batched RPA's DECODE stage takes exactly `decode_query_size` queries per
-        request; for these short requests it is much faster than the MIXED
-        stage, which pads each request to a prefill-sized query tile. Only every
-        draft layer running the batched kernel with a DECODE tile one draft
-        block wide qualifies. RPA v3's DECODE stage takes one query, hd64 layers
-        reroute to RPA v3, and dense-layout DSpark's block (K) is narrower than
-        the K + 1 tile; speculators-format DSpark keeps the K + 1 block and
-        qualifies. A replicated draft also fails the check: the runner moves it to
-        the local RPA v3 kernel and sets its decode_query_size to 1, after this
-        proposer initializes its kernels, so it is checked here, at first use.
-        """
-        impls = self._draft_attn_impls()
-        batched_entry = PallasBatchedRPAAttentionBackendImpl._kernel_entry
-        return bool(impls) and all(
-            isinstance(impl, PallasBatchedRPAAttentionBackendImpl)
-            and impl._kernel_entry is batched_entry
-            and impl.rpa_kernel is not None
-            and impl.decode_query_size == self.block_size
-            for impl in impls
-        )
 
     bucketed_drafts = True
 

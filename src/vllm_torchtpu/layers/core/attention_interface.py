@@ -471,8 +471,10 @@ def sharded_ragged_paged_attention(
 
     if use_hd64:
         if chunk_prefill_size is not None:
+            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
+            # chunk_prefill_size through to it.
             raise NotImplementedError(
-                "chunk_prefill_size is not supported by the hd64 RPA kernel"
+                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
             )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
@@ -526,7 +528,8 @@ def sharded_ragged_paged_attention(
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
         block_kwargs["m_block_sizes"] = _capped(rpa_default.RpaCase.MIXED)
-        if attention_chunk_size is not None or chunk_prefill_size is not None:
+        # RPA v3 reads p_block_sizes only when chunk_prefill_size is set.
+        if chunk_prefill_size is not None:
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size

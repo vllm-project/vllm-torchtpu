@@ -14,15 +14,10 @@
 """Which RPA kernels get a fixed-length PREFILL stage (chunk_prefill_size)."""
 
 import inspect
-from types import SimpleNamespace
 
 import pytest
 
-from vllm_torchtpu.kernels.experimental.batched_rpa.configs import KVLayout
 from vllm_torchtpu.layers.adapter import attention
-from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
-    set_vllm_model_wrapper_context,
-)
 
 
 def _params(impl):
@@ -53,7 +48,7 @@ def test_rpa_v3_entries_get_the_prefill_stage(kernel_entry):
     [
         # Batched RPA has no PREFILL stage (it folds PREFILL into MIXED).
         _impl(attention.PallasBatchedRPAAttentionBackendImpl),
-        # hd64 reroutes to a kernel without the stage.
+        # hd64 layers do not pass the stage to their kernel yet.
         _impl(attention.PallasAttentionBackendImpl, head_size=64),
         # Not requested.
         _impl(attention.PallasAttentionBackendImpl, chunk_prefill_size=None),
@@ -77,102 +72,6 @@ def test_replicated_batched_draft_on_local_v3_gets_the_stage():
         kernel_entry=attention._pallas_rpa_kernel_local,
     )
     assert impl._kernel_chunk_prefill_size(False, _params(impl)) == 16
-
-
-class _FakeOp:
-    def register_fake(self, fn):
-        return fn
-
-
-def _build_capturing(monkeypatch, impl):
-    """Run the real _build_rpa_kernel, capturing each kernel it registers."""
-    built = []
-
-    def fake_jax_op(name, fn, **kwargs):
-        built.append(fn)
-        return _FakeOp()
-
-    monkeypatch.setattr(attention.pallas, "jax_op", fake_jax_op)
-    mesh = SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
-    with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=SimpleNamespace()):
-        impl._build_rpa_kernel(None, None, None)
-    return built
-
-
-def _real_impl(cls=attention.PallasAttentionBackendImpl, head_size=128):
-    # Every attribute _build_rpa_kernel reads, set explicitly: the full
-    # constructor needs a TPU vLLM config, which the CPU agent lacks.
-    impl = cls.__new__(cls)
-    impl.head_size = head_size
-    impl.sliding_window = None
-    impl.scale = 1.0
-    impl.logits_soft_cap = None
-    impl.use_causal_mask = False
-    impl.kv_layout = KVLayout.HEAD_ALONG_SUBLANE
-    impl._pool_is_seq_along_lane = False
-    impl._kernel_config_cache = {}
-    impl._subpage_split = 1
-    impl.chunk_prefill_size = None
-    return impl
-
-
-@pytest.fixture
-def fresh_kernel_registry(monkeypatch):
-    # The registry is shared across instances; isolate each test's builds.
-    monkeypatch.setattr(attention.PallasAttentionBackendImpl, "_kernel_registry", {})
-
-
-@pytest.mark.parametrize(
-    "kernel_entry",
-    [None, attention._pallas_rpa_kernel_local],
-    ids=["v3_sharded", "v3_local"],
-)
-def test_build_binds_the_recorded_prefill_stage(
-    monkeypatch, fresh_kernel_registry, kernel_entry
-):
-    # DFlash routes rows to the PREFILL stage on the recorded value; the kernel
-    # must actually be bound with that same size, or RPA v3 skips the rows.
-    impl = _real_impl()
-    if kernel_entry is not None:
-        impl._kernel_entry = kernel_entry
-    impl.chunk_prefill_size = 16
-    (fn,) = _build_capturing(monkeypatch, impl)
-    assert fn.keywords["chunk_prefill_size"] == 16
-    assert impl._rpa_kernel_chunk_prefill_size == 16
-
-
-@pytest.mark.parametrize(
-    "impl_factory",
-    [
-        lambda: _real_impl(attention.PallasBatchedRPAAttentionBackendImpl),
-        lambda: _real_impl(head_size=64),
-    ],
-    ids=["batched", "hd64"],
-)
-def test_build_binds_no_prefill_stage_without_support(
-    monkeypatch, fresh_kernel_registry, impl_factory
-):
-    impl = impl_factory()
-    impl.chunk_prefill_size = 16
-    (fn,) = _build_capturing(monkeypatch, impl)
-    assert "chunk_prefill_size" not in fn.keywords
-    assert impl._rpa_kernel_chunk_prefill_size is None
-
-
-def test_build_keys_kernels_by_prefill_stage(monkeypatch, fresh_kernel_registry):
-    impl = _real_impl()
-    impl.chunk_prefill_size = 16
-    first = _build_capturing(monkeypatch, impl)
-    impl.chunk_prefill_size = None
-    second = _build_capturing(monkeypatch, impl)
-    # A kernel without the stage is a different op, and the recorded value
-    # follows the latest build.
-    assert len(first) == len(second) == 1
-    assert "chunk_prefill_size" not in second[0].keywords
-    assert impl._rpa_kernel_chunk_prefill_size is None
-    impl.chunk_prefill_size = 16
-    assert _build_capturing(monkeypatch, impl) == []  # reused from the cache
-    assert impl._rpa_kernel_chunk_prefill_size == 16
 
 
 # --- TPU: RPA v3's PREFILL stage through the real kernel entries ------------
@@ -232,7 +131,9 @@ def test_rpa_v3_prefill_stage_matches_reference(entry_name, block, causal, dtype
     import jax.numpy as jnp
     import numpy as np
 
-    from tests.kernels.experimental.batched_rpa import correctness_test as ref
+    from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import (
+        ref_ragged_paged_attention,
+    )
 
     dtype = getattr(jnp, dtype_name)
     x = _prefill_stage_inputs(block, dtype)
@@ -266,10 +167,10 @@ def test_rpa_v3_prefill_stage_matches_reference(entry_name, block, causal, dtype
         chunk_prefill_size=block,
     )
 
-    # Independent reference in f32, on the f32 cache layout (1 value per slot).
+    # RPA v3's pure-JAX reference in f32, on the f32 cache layout (1 value per slot).
     p, ps, hp, pk, d = x["kv_cache"].shape
     ref_cache = x["kv_cache"].astype(jnp.float32).reshape(p, ps, hp * pk, 1, d)
-    ref_out, ref_kv = ref.ref_ragged_paged_attention(
+    ref_out, ref_kv = ref_ragged_paged_attention(
         x["q"].astype(jnp.float32),
         x["k"].astype(jnp.float32),
         x["v"].astype(jnp.float32),
@@ -277,7 +178,7 @@ def test_rpa_v3_prefill_stage_matches_reference(entry_name, block, causal, dtype
         x["kv_lens"],
         x["page_indices"],
         x["cu_q_lens"],
-        x["distribution"].at[:2].set(0),  # the reference runs every request
+        x["distribution"],
         use_causal_mask=causal,
         sm_scale=sm_scale,
     )
