@@ -23,6 +23,7 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental import moe_dense_expert_fp4 as k
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
 
 _INFO = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
@@ -182,3 +183,23 @@ def test_admission():
     assert not k.can_use_dense_expert_fp4(xh, w1h, w2h, s1h, s2h, **ok)
     xs = jax.ShapeDtypeStruct((128, 3072), jnp.bfloat16)
     assert k.can_use_dense_expert_fp4(xs, w1h, w2h, s1h, s2h, **ok)
+
+
+@pytest.mark.parametrize("sparse_rows", [False, True])
+def test_bf16_scale_pairs_match_f32(sparse_rows):
+    """Scales stored as bf16 pairs give the f32 kernel's output bit for bit
+    when the f32 scales are bf16 values."""
+    m, h, i, e, topk = 24, 256, 512, 8, 4
+    w1, w2, s1, s2 = _experts(e, h, i)
+    s1 = s1.astype(jnp.bfloat16).astype(jnp.float32)
+    s2 = s2.astype(jnp.bfloat16).astype(jnp.float32)
+    p1, p2 = scale_pairs.pack(s1), scale_pairs.pack(s2)
+    ids, tw = _routing(m, e, topk)
+    x = _tokens(m, h)
+    assert k.can_use_dense_expert_fp4(
+        x, w1, w2, p1, p2, activation="swigluoai", sparse_rows=sparse_rows
+    )
+    np.testing.assert_array_equal(
+        _run(x, w1, w2, p1, p2, tw, ids, sparse_rows=sparse_rows),
+        _run(x, w1, w2, s1, s2, tw, ids, sparse_rows=sparse_rows),
+    )

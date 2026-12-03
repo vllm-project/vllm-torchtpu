@@ -23,6 +23,7 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
@@ -1431,3 +1432,30 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+def test_requant_unpack_kmajor_bf16_scale_pairs():
+    """MOE_REQUANTIZE_SCALE_DTYPE=bfloat16: the scales come back as bf16 pairs,
+    and the fp4 values, quantized against the bf16 scale, dequantize as close
+    to the checkpoint weight as with f32 scales."""
+    rng = np.random.default_rng(0)
+    e, n, k = 2, 256, 512
+    w = jnp.asarray(rng.integers(0, 256, (e, n, k // 2), dtype=np.uint8))
+    sf = jnp.asarray(rng.uniform(1e-4, 1e-2, (e, n, k // 16)), jnp.float32)
+    w32, s32 = fused_moe_gmm.requant_unpack_kmajor(w, sf, 128)
+    wb, sb = fused_moe_gmm.requant_unpack_kmajor(w, sf, 128, jnp.bfloat16)
+    assert s32.dtype == jnp.float32 and s32.shape == (e, k // 128, 1, n)
+    assert scale_pairs.is_packed(sb) and sb.shape == (e, k // 128, 1, n // 2)
+    s16 = scale_pairs.unpack(sb)
+    np.testing.assert_array_equal(s16, s16.astype(jnp.bfloat16).astype(jnp.float32))
+    np.testing.assert_allclose(s16, s32, rtol=2**-8)
+
+    fp4 = jax.lax.bitcast_convert_type(w, jnp.float4_e2m1fn).reshape(e, n, k)
+    exact = fp4.astype(jnp.float32).reshape(e, n, k // 16, 16) * sf[..., None]
+    exact = jnp.swapaxes(exact.reshape(e, n, k), -1, -2).reshape(e, k // 128, 128, n)
+
+    def rms_error(wq, scale):
+        deq = wq.astype(jnp.float32).reshape(e, k // 128, 128, n) * scale
+        return float(jnp.sqrt(jnp.mean((deq - exact) ** 2)))
+
+    assert rms_error(wb, s16) <= 1.01 * rms_error(w32, s32)
