@@ -6,6 +6,27 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 
 ## What the branch is
 
+- **Push 8b (on push 8a): three test-scaffold fixes, and the sheet moves since push 8a.** Tests only: `src/` is unchanged
+  (SRC `969b8dc2af`), so no form and no posted point's code changes. The numbers below are those of push 7's defects list.
+  - (1) fixed: `tests/conftest.py` guards the `_reset_ep_device_placement` reset with
+    `hasattr(ep_mesh, "_GATHERED_DEVICE_IDS")` (one line). At top level the name exists and both resets run as before.
+  - (2) fixed: the new `tests/models/qwen4_exp_test_utils.py` re-exports `q4exp_text_config` from
+    `tests/models/vllm/qwen4_exp_test_utils.py`, so the 14 import lines in 11 modules resolve, at top level too. Its import
+    line is J10 v4-v5's shim; only the comment differs.
+  - (3) fixed for the two P/D modules that need only `_make_vllm_config`: the new
+    `tests/distributed/q38_connector_test_config.py` holds a byte copy of that function (stdlib imports only), and
+    `test_qwen4_exp_pd_draft_kv.py` / `test_qwen4_exp_decode_prefix_cache.py` import it from there, so P-E3's G2 row runs
+    under a form. `test_qwen4_exp_pd_connector.py` still imports `test_tpu_connector.py` and stays form-bound.
+  - (4) standing, by choice: the qwen4_exp test modules keep importing `vllm_torchtpu.models.qwen4_exp`, which no form
+    carries; the forms go away when the branch folds into main. Form runs of those modules map 3 dotted prefixes in a proof
+    copy (`models.qwen4_exp.exp.kernels` -> `kernels.qwen4_exp`, `models.qwen4_exp.exp.layers` -> `layers`,
+    `models.qwen4_exp` -> `models.vllm.qwen4_exp`), as J10 v6 does.
+  - Sheet moves since push 8a: hix c28s4 (`j-4f7cc33d`) and hix c32s4-r2 (`j-85a59853`) were posted to this sheet on
+    2026-12-02 (19:04Z and 19:08Z); c28s4 untagged `j-2cac7223`, `j-64d5ef35` and `j-52573012`, which it strictly
+    dominates. They moved to 'Formerly posted' and still re-run from this branch.
+  - Proof: J10 v6 `q38-cpu-cb24-j10v6-b1eh` j-c8cf3a6a-9e08-4a78-ae89 J10 SUMMARY PASS rows=114/114 flagoff=48/48 base=118/118 mutants=94/94 l3b=12/12 s4d=8/8 gate=ok regfail=0.
+    It ran on this push's code head. Each of (1)-(3) is shown by a control pair (the error on the push-8a test tree, gone on
+    this head), and the 6 G2 checks gate again.
 - **Push 8a (docs only, on push 7): the two B6 hix 1P1D points listed for this sheet.** hix c28s4 (`j-4f7cc33d`, 57.69 @ 450.80,
   TTFT p90 8.068 s, D2 0.0736; posted to the 1P1D sheet 2026-12-02 18:44Z) and hix c32s4-r2 (`j-85a59853`, 59.48 @ 449.59, TTFT p90
   9.503 s, D2 0.0802) re-run here with `Q38_FORM=hixs` on both legs, exactly as on the 1P1D branch (this branch carries the same
@@ -49,7 +70,7 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
     only in their import statements), all in its working copies only, each after a control run without it showed the error;
     the 6 G2 checks were reported descriptively (the (4) overlay does not clear (3)), so G2 is not proven at this head. The
     earlier runs failed on exactly these: J10 v2 `j-51d02dc2` on (1), J10 v3 `j-fe6a68be` on (2) and (3), J10 v4 `j-e974ba23`
-    on (4).
+    on (4). Push 8b fixes (1)-(3); see its bullet.
   - STARTUP-4 delta v2 (Silky's revised helper compile cache #3425 and artifact store #3207) in the living `b1` / `b3` /
     `hix` / `q38f` (4 files each) + 5 test files, merged (merge commit on top of the stack; STARTUP-4's proven commits stay ancestors).
   - Proofs: J10 v5 `q38-cpu-cb22-j10v5-b1eh` j-1ed95493-3c81-48a7-9959 J10 SUMMARY PASS rows=112/112 flagoff=48/48 base=116/116 mutants=92/92 l3b=12/12 s4d=8/8 gate=ok regfail=0; FIX-H `q38-cpu-dkve7-fixh` j-94213374 (FIXH SUMMARY PASS rows=60/60 base=5/5 mutants=12/12);
@@ -137,14 +158,15 @@ point ran, which form key re-runs it here, and whether that form's code is byte-
 `Q38_OXPD_FORM=1` runs `_forms/oxpd` (Jiaxin's). Frozen forms never change; living forms (`b1`, `b3`, `d1121`, `hix`, `q38f`) take new
 levers env-keyed and default off.
 
-## Posted points (18 jobs, membership as of 2026-12-01 19:48Z: B3PDFP4 car C2 posted and its FP8 twin W1-1 untagged at 19:48Z; at 03:44Z cars 1b / 1 / 3 were posted and 7 dominated points untagged)
+## Posted points (17 jobs, membership as of 2026-12-02 19:08Z: hix c28s4 `j-4f7cc33d` and hix c32s4-r2 `j-85a59853` posted, `j-2cac7223` / `j-64d5ef35` / `j-52573012` untagged at 19:04Z; before that 2026-12-01 19:48Z: B3PDFP4 car C2 posted and its FP8 twin W1-1 untagged at 19:48Z; at 03:44Z cars 1b / 1 / 3 were posted and 7 dominated points untagged)
 
 | Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
 |---|---|---|---|---|---|---|
 | `j-c275c999-8aa3-4c62-8a58` | 323.72 @ 98.28 (TTFT 5.47) | 1P1D c212, d128 k2 / p14, FP4 decode | b7261403bd, Q38_FORM=b1 | `Q38_FORM=b1h0` | exact: _forms/b1h0 == b7261403bd's _forms/b1 (tree 37473cc677) | stored render |
 | `j-0e5adfa9-c8bc-4a08-82fe` | 284.01 @ 123.77 (TTFT 7.01) | 1P1D c184, d64 k3 / p14 (C2 form) | 99b8276fa8, Q38_FORM=b1 | `Q38_FORM=b1f` | exact: _forms/b1f == 99b8276fa8's _forms/b1 (tree 8a51b239c5) | stored render |
 | `j-23d6b74d-e32c-4529-b83d` | 278.46 @ 123.97 (TTFT 5.05) | 1P1D c176, d64 k3 / p14 (C2 form) | 99b8276fa8 (I: same tarball bytes as c184-f), Q38_FORM=b1 | `Q38_FORM=b1f` | exact (as c184-f) | stored render |
-| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97) | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
+| `j-4f7cc33d-d6c7-4658-b620` | 57.69 @ 450.80 (TTFT 8.07) | Exos 1P1D c28, d4 k3 / p8, hix form, FP8 decode (`VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`) | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix` | `Q38_FORM=hixs` | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (J6 `j-2c187f4c-a276-4617-841d`) | stored render (Exos) |
+| `j-85a59853-3589-4602-99ba` | 59.48 @ 449.59 (TTFT 9.50) | Exos 1P1D c32, d4 k3 / p8, hix form, FP8 decode (`VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`); car `ea0a3f58`, as c28s4 except client concurrency 28 -> 32, salt and name | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix` | `Q38_FORM=hixs` | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) | stored render (Exos) |
 | `j-44062d3f-7b32-42db-998e` | 238.17 @ 158.26 (TTFT 9.77) | 1P2D c224, d32 k3 / p14 | 99b8276fa8, Q38_FORM=b3 | `Q38_FORM=b3f` | exact: _forms/b3f == 99b8276fa8's _forms/b3 (tree 97d3b886fa) | stored render |
 | `j-9c7a0e4c-698c-4b59-ab92` | 205.82 @ 167.23 (TTFT 3.19) | 1P2D c176, d32 / p14 | 99b8276fa8 (I), Q38_FORM=b3 | `Q38_FORM=b3f` | as j-44062d3f | stored render |
 | `j-9d4d616e-2cf1-413f-80c8` | 185.05 @ 189.07 (TTFT 4.49) | 1P3D c208, d32 / p14 | 99b8276fa8 (I), Q38_FORM=b3 | `Q38_FORM=b3f` | as j-44062d3f | stored render |
@@ -153,17 +175,18 @@ levers env-keyed and default off.
 | `j-06309a47-ab89-44ad-91e6` | 215.40 @ 162.06 (TTFT 5.40) | 1P2D c192, d32 / p14 | 9f0c924d16 main package | `Q38_FORM=k_pkg Q38_PROXY_FORM=k Q38_STD=legacy` | exact (as j-57e28d43) | REPRODUCE.md row B4 c192 T54f |
 | `j-3e719845-9fe9-4de1-9039` | 228.72 @ 158.46 (TTFT 7.46) | 1P2D c208, d32 / p14 | 139d15a14e main package | `Q38_FORM=k_pkg Q38_PROXY_FORM=opener` | exact: k_pkg 28f4c88f40 == 139d15a14e:src/vllm_torchtpu | REPRODUCE.md row B3 c208 cache -i2 |
 | `j-ae47c037-ffd6-4876-b7f1` | 219.00 @ 160.28 (TTFT 4.74) | 1P2D c192, d32 / p14 | 139d15a14e main package | `Q38_FORM=k_pkg Q38_PROXY_FORM=opener` | exact (as j-3e719845) | REPRODUCE.md row B4 c192 cache T51k |
-| `j-52573012-2db0-4287-971a` | 31.45 @ 437.66 (TTFT 1.45) | 1P4D c40, d3 / p8 (HIX-o) | 859e11f16e with Q38_OXPD_FORM=1 | `Q38_FORM=oxk Q38_PROXY_FORM=opener, remove Q38_OXPD_FORM` | exact: oxk 033a46e02a == 859e11f16e:_forms/oxpd/vllm_torchtpu | REPRODUCE.md row B6 HIX-o p4c40m |
-| `j-64d5ef35-5b97-4125-8b6c` | 43.91 @ 426.27 (TTFT 2.55) | 1P4D c56, d3 / p8 (HIX-o) | 859e11f16e with Q38_OXPD_FORM=1 | `Q38_FORM=oxk Q38_PROXY_FORM=opener, remove Q38_OXPD_FORM` | exact (as j-52573012) | REPRODUCE.md row B6 HIX-o p4c56m r3 |
 | `j-1e2374fb-1961-42b6-a742` | 146.03 @ 319.03 (TTFT 9.18) | car 1b T37l `q38-s8pk-p4d-c208s8`: 1P4D c208, 8 decode seats | `5626375c76`: prefill Q38_FORM=b3, decode Q38_FORM=q38f + `QWEN4_EXP_PACK_MAIN_KV=1`, proxy tree `cc23d50903` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72`, opener == blob `0532c97577` | stored render |
 | `j-420f9399-7171-497c-9a23` | 140.99 @ 322.78 (TTFT 6.67) | car 1 T36x `q38-s8pk-p4d-c192s8`: 1P4D c192, 8 decode seats | `5626375c76`: prefill Q38_FORM=b3, decode Q38_FORM=q38f + `QWEN4_EXP_PACK_MAIN_KV=1`, proxy tree `cc23d50903` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72`, opener == blob `0532c97577` | stored render |
 | `j-7fe3907d-f585-45bb-a3f5` | 88.31 @ 413.46 (TTFT 6.52) | car 3 T37j `q38-s4pk-p6d-c168s4`: 1P6D c168, 4 decode seats | `5626375c76`: prefill Q38_FORM=b3, decode Q38_FORM=q38f + `QWEN4_EXP_PACK_MAIN_KV=1`, proxy tree `cc23d50903` | prefill `Q38_FORM=b3f`, decode `Q38_FORM=q38fpk`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3f` == `97d3b886fa`, `q38fpk` == `6057773e72`, opener == blob `0532c97577` | stored render |
 | `j-3e2d3d20-f94b-4425-8c82` | 175.92 @ 208.94 (TTFT 3.34) | B3PDFP4 car C2 `q38-b3pdfp4-3d192-r1`: 1P3D c192, d32 / p14, FP4 decode (W1-1's render plus decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`) | M3 `4f6d9fd52b`: Q38_FORM=b3 (dir `fb68add9e6`) on both legs, decode `VLLM_TPU_FP4_DECODE_EXPERTS=1`, proxy tree `cc23d50903` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` (same env otherwise) | exact: `b3fa` == `fb68add9e6`, opener == blob `0532c97577` | stored render |
 
-## Formerly posted (untagged as dominated: W1-1 on 2026-12-01 19:48Z, the other 7 on 2026-12-01 03:40Z; they still re-run from this branch)
+## Formerly posted (untagged as dominated: FP4 B6 and the two HIX-o x > 400 points on 2026-12-02 19:04Z, W1-1 on 2026-12-01 19:48Z, the other 7 on 2026-12-01 03:40Z; they still re-run from this branch)
 
 | Job | Point (Mtok/$ @ x, TTFT p90 s) | Topology, c, seats | Ran (tree, selector) | Re-run here with | Code equality | Recipe / params of record |
 |---|---|---|---|---|---|---|
+| `j-2cac7223-f494-44fe-9944` | 56.71 @ 425.82 (TTFT 8.97); D2 0.0748; untagged 2026-12-02 19:04Z, dominated by hix c28s4 `j-4f7cc33d` | Exos 1P1D c28, d4 k3 / p8, FP4 decode | Exos tree `tree_475cf570b2_fp4mkasfix12`, Q38_FORM=q38f (that q38f = `3b578d14ad` + the 7 Exos `q38fpp1` pre-patched files) | `Q38_FORM=q38fx` | exact: _forms/q38fx (tree 8db034be2e) == that tree's _forms/q38f, file by file (blob ids measured on the VM) | stored render (Exos) |
+| `j-64d5ef35-5b97-4125-8b6c` | 43.91 @ 426.27 (TTFT 2.55); untagged 2026-12-02 19:04Z, dominated by hix c28s4 `j-4f7cc33d` | 1P4D c56, d3 / p8 (HIX-o) | 859e11f16e with Q38_OXPD_FORM=1 | `Q38_FORM=oxk Q38_PROXY_FORM=opener, remove Q38_OXPD_FORM` | exact (as j-52573012) | REPRODUCE.md row B6 HIX-o p4c56m r3 |
+| `j-52573012-2db0-4287-971a` | 31.45 @ 437.66 (TTFT 1.45); untagged 2026-12-02 19:04Z, dominated by hix c28s4 `j-4f7cc33d` | 1P4D c40, d3 / p8 (HIX-o) | 859e11f16e with Q38_OXPD_FORM=1 | `Q38_FORM=oxk Q38_PROXY_FORM=opener, remove Q38_OXPD_FORM` | exact: oxk 033a46e02a == 859e11f16e:_forms/oxpd/vllm_torchtpu | REPRODUCE.md row B6 HIX-o p4c40m |
 | `j-d2c09973-0e8a-4033-a84d` | 173.29 @ 193.13 (TTFT 3.24); untagged 2026-12-01 19:48Z, dominated by its FP4 twin C2 `j-3e2d3d20` | 1P3D c192, d32 / p14 | 99b8276fa8 (I), Q38_FORM=b3 | `Q38_FORM=b3f` | as j-44062d3f | stored render |
 | `j-8f66f71f-2e30-483f-b58c` | 117.62 @ 238.97 (TTFT 9.85) | Exos 1P2D c104, d12 / p8 | w3 2bc75911f5 main package, no form key | `Q38_FORM=w3 Q38_PROXY_FORM=w3` | exact: _forms/w3 package 69b1b47835 == 2bc75911f5:src/vllm_torchtpu | REPRODUCE.md row B5 Exos p2c104 (Add Q38_FORM=w3, not Q38_OXPD_FORM=1) |
 | `j-c325b23f-5785-454b-bee8` | 109.61 @ 240.61 (TTFT 7.19) | Exos 1P2D c96, d12 / p8 | 2bc75911f5 main package | `Q38_FORM=w3 Q38_PROXY_FORM=w3` | exact (as j-8f66f71f) | REPRODUCE.md row B5 Exos p2c96 (Q38_FORM=w3) |
@@ -198,14 +221,11 @@ rows whose proxy is tree `cc23d50903` (cars 1 / 1b / 3 and C2, now posted above,
 | T37w `q38-b3pds16-2d144-r1` (1P2D c144, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1`, the C1 / C2 decode env with 16 seats and 48 extra token buckets (max-num-batched-tokens 128); car file of record sha256 `07a36ae0` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | T37w `q38-b3pds16-2d136-r1` (1P2D c136, 16 decode seats; filed, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | as 2d144 at c136; car file of record sha256 `f67a9da9` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
 | C3 `q38-b3pdfp4-2d208-r1` (1P2D c208; filed 2026-12-01 03:45Z, job id added when created) | `Q38_FORM=b3` at M3 `4f6d9fd52b` (dir `fb68add9e6`) | same form, `VLLM_TPU_FP4_DECODE_EXPERTS=1` (the C1 form at c208); car file of record sha256 `b6ead876` | `Q38_FORM=b3fa`, proxy `Q38_PROXY_FORM=opener` | exact: `b3fa` == `fb68add9e6` |
-| hix c28s4 `q38-jxexos2-sheet-hix-c28s4-h224` (`j-4f7cc33d-d6c7-4658-b620`, Exos 1P1D c28, 4 decode seats, 8 chips; a 1P1D point for this sheet too): **read, VALID; posted to the 1P1D sheet 2026-12-02 18:44Z, not yet on this sheet**: 57.69 Mtok/$ @ x 450.80 (TTFT p90 8.068 s); D2 0.0736 (< 0.10) | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix`; default proxy | same tree and form (FP8 decode; `VLLM_TPU_MK_L47_FOLD=1`, `VLLM_TPU_HXS_LEAN_DRAFT=1`) | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) |
-| hix c32s4-r2 `q38-jxexos2-sheet-hix-c32s4-h224-r2` (`j-85a59853-3589-4602-99ba`, car `ea0a3f58`, Exos 1P1D c32, 4 decode seats, 8 chips; a 1P1D point for this sheet too): **read, VALID, not yet posted**: 59.48 Mtok/$ @ x 449.59 (TTFT p90 9.503 s); D2 0.0802 (< 0.10); same params as c28s4 except client concurrency 28 -> 32, salt and name | Exos pre-patched tree `tree_494381f2c_pp` (`494381f2cf` + the Exos pre-patch of HIX-BUNDLE-5 `j-19bbebf6`; served SRC `6516b80aad`, TREE `511247c0b21e90ca`), `Q38_FORM=hix`; default proxy | same tree and form (as c28s4) | `Q38_FORM=hixs` on both legs | exact: `hixs` (form tree `aab7812c37`) == the served `_forms/hix`, file by file (measured on the VM by J6 `j-2c187f4c-a276-4617-841d`; c32s4-r2 ran the same map-dir tree, render-time TREE pin equal) |
 
-The two hix rows above are Exos 1P1D points (8 chips) that also go on this PD sheet, as the FP4 B6 point `j-2cac7223` did; their
-rows on the 1P1D branch are the same. They ran Jiaxin's default proxy (`304fc5bd16`, this branch's default), so they need no
-proxy key. At post time each post package re-reads the live sheet and re-runs the visual guard; on the 2026-12-02 18:33Z sheet
-hix c28s4 strictly dominates `j-2cac7223` (56.71 @ 425.82) and the two HIX-o points `j-64d5ef35` (43.91 @ 426.27) and
-`j-52573012` (31.45 @ 437.66), which then move to 'Formerly posted' in the next docs push.
+The two hix 1P1D points that push 8a listed here (hix c28s4 `j-4f7cc33d`, hix c32s4-r2 `j-85a59853`; Exos, 8 chips) were
+posted to this sheet on 2026-12-02 (19:04Z and 19:08Z) and are now in 'Posted points'. They ran Jiaxin's default proxy
+(`304fc5bd16`, this branch's default), so they need no proxy key. c28s4 untagged `j-2cac7223` (56.71 @ 425.82) and the two
+HIX-o points `j-64d5ef35` (43.91 @ 426.27) and `j-52573012` (31.45 @ 437.66), which it strictly dominates.
 
 Not a curve point: the MB8 microbench T37x `q38-mb8-wsb-dev` (`j-be1a56de-6d55-443e-8ef8`, Exos bench4, 4 chips, not for the dash)
 ran tree `8171214140` = the earlier PD docs commit `c1a9b04fc4` (same `src/` as M4) + the MB8 commits, which are not on this
@@ -246,14 +266,17 @@ and are replaced as re-runs with the zeroing fix land.
 | `j-420f9399` (car 1) | 0.0751 | post package 2026-12-01 03:40Z |
 | `j-7fe3907d` (car 3) | 0.0877 | post package 2026-12-01 03:40Z |
 | `j-3e2d3d20` (B3PDFP4 car C2, FP4 decode) | 0.0758 / 0.0732 / 0.0669 (per decode) | post package 2026-12-01 19:48Z (`post_c2fp4_1118_v1.sh`) |
-| `j-2cac7223` (FP4 B6, Exos) | 0.0748 | FILLRD-3 audit 2026-12-01 |
+| `j-4f7cc33d` (hix c28s4, Exos) | 0.0736 | `q38-cpu-d2rd-b6q8hix1` `j-14c7fca6` PASS of record (B6HIX-CLIMB-6, 2026-12-01 09:17Z; 122 D2 lines) |
+| `j-85a59853` (hix c32s4-r2, Exos) | 0.0802 | in-pod reader `j-48be4711` PASS (B6HIX-CLIMB-13, 2026-12-02 00:20Z; 122 D2 lines) |
 | `j-c275c999` (h0) | **0.5948** (over the bar, disclosed) | FILLRD-3 audit 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-0e5adfa9` (C2-f c184) | **0.3028** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-23d6b74d` (C2-f c176) | **0.2872** (over the bar, disclosed) | B1-CLIMB 2026-12-01 (M; in-pod reader `j-4e2d1860`) |
 | `j-4af87005` (T35v) | 0.072-0.082 | XPD-4 audit 2026-11-29 |
 | `j-44062d3f` (B3 238.17) | **0.37 / 0.40** (over the bar, disclosed) | XPD-4 audit 2026-11-29 |
 | `j-3e719845`, `j-ae47c037`, `j-57e28d43`, `j-06309a47`, `j-9c7a0e4c` (the B4 1P2D points) | **0.19-0.32** (range over the five; over the bar, disclosed) | XPD-4 audit 2026-11-29 |
-| the HIX x > 400 points (`j-52573012`, `j-64d5ef35`; decode cap 4) | **0.31-1.14** (the audit gives only the range over its 5 HIX x > 400 points; that these two are among them is inferred; over the bar, disclosed) | XPD-4 audit 2026-11-29 |
+
+Left this table when untagged on 2026-12-02 19:04Z: `j-2cac7223` (0.0748) and the HIX-o points `j-52573012` / `j-64d5ef35`
+(0.31-1.14, the audit range; inferred).
 
 The values marked 'in-pod reader `j-4e2d1860`' were re-read inside a CDK CPU pod by `q38-cpu-d2rd-r1` =
 `j-4e2d1860-8d43-4f47-9571` (FILLRD-4, 2026-12-01 04:32Z) from each job's own decode logs; each one equals the earlier
