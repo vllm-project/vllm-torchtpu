@@ -42,6 +42,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import pp_last_async_drafter
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -1207,7 +1208,7 @@ class Eagle3Proposer:
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
         device_seed: torch.Tensor | None = None,
-    ) -> list[list[int]] | torch.Tensor:
+    ) -> list[list[int]] | torch.Tensor | list[torch.Tensor]:
         """Generate K draft tokens per request via the eagle3 draft model.
 
         Args:
@@ -1502,6 +1503,16 @@ class Eagle3Proposer:
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
         if return_device:
+            if pp_last_async_drafter.enabled() and getattr(
+                runner, "_pp_last_async_output", False
+            ):
+                # Under VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, the
+                # prefill-only producer's device drafts only root the copy-gate
+                # fence; nothing reads them. Keep them at the bucketed [p, K]
+                # shapes the synchronous .cpu() below materializes (the real
+                # num_reqs stays on the host), so no slice / cat program of a
+                # new shape is compiled at serving time.
+                return per_chunk_stacked
             return torch.cat(
                 [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
             )
