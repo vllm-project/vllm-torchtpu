@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
     calculate_tiling,
+    get_m_buckets,
     gmm_v2,
     interleave_lane,
     silu_and_mul_bf16,
@@ -874,3 +875,18 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+@pytest.mark.parametrize(
+    ("tile_m", "size_lhs_sublane", "num_k_tiles", "expected"),
+    [
+        (512, 16, 1, [32, 64, 128, 256, 512]),
+        (1024, 16, 1, [64, 128, 256, 512, 1024]),
+        (192, 32, 1, [96, 192]),
+        (100, 16, 1, [100]),
+        (512, 16, 2, [512]),
+    ],
+    ids=["halve_to_min", "cap_bucket_count", "sublane_aligned", "odd", "split_k"],
+)
+def test_get_m_buckets(tile_m, size_lhs_sublane, num_k_tiles, expected):
+    assert get_m_buckets(tile_m, size_lhs_sublane, num_k_tiles) == expected
