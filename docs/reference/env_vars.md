@@ -77,6 +77,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PP_WARM_FIRST_TIER` | `False` | With `TPU_PP_WARM_FIRST`, also counts host-tier hits reported by an offload KV connector's `host_tier_hit_tokens` as cached. |
 | `TPU_PP_WARM_FIRST_WINDOW` | `128` | Maximum number of waiting requests reordered by `TPU_PP_WARM_FIRST` each step (`-1` scans the full waiting queue). |
 | `VLLM_TPU_PP_LAST_ASYNC_OUTPUT` | `False` | With Pipeline Parallelism and sync scheduling, returns the last stage's `AsyncTPUModelRunnerOutput` unwaited and replies from the worker's output thread, overlapping host work with device execution. |
+| `VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER` | `False` | With `VLLM_TPU_PP_LAST_ASYNC_OUTPUT`, admits a prefill-only MTP pipeline producer, keeps its drafts on device as bucketed per-chunk tensors, and fences deferred drafter/KV writes behind the sampled-token copy gate before returning. |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
 | `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
 | `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
