@@ -268,8 +268,19 @@ def test_fp4_requant_rejects_indivisible_block(monkeypatch):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("block", [None, 128, 256])
-def test_fp4_requant_gmm_matches_dequantized_reference(device, block):
-    """Real quantizer + gmm_v2 W4A16 against bf16 GMM on dequantized weights."""
+@pytest.mark.parametrize("chunked", [False, True])
+def test_fp4_requant_gmm_matches_dequantized_reference(
+    device, monkeypatch, block, chunked
+):
+    """Real quantizer + gmm_v2 W4A16 against bf16 GMM on dequantized weights.
+
+    `chunked` goes through the load path (`_quantize_bf16_moe_weights` ->
+    `_requantize_expert_chunks`) with `TPU_MOE_REQUANT_CHUNK_BYTES` below one
+    expert, so every expert is its own chunk and the packed chunks are joined
+    and unpacked on the device.
+    """
+    from types import SimpleNamespace
+
     from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
     from vllm_torchtpu.layers.core.quantization import (
         fp4_indices_to_float,
@@ -278,8 +289,11 @@ def test_fp4_requant_gmm_matches_dequantized_reference(device, block):
 
     e, inter, hidden, tokens, topk = 4, 256, 512, 16, 2
     gen = torch.Generator().manual_seed(0)
-    w13 = torch.randn(e, 2 * inter, hidden, generator=gen) / hidden**0.5
-    w2 = torch.randn(e, hidden, inter, generator=gen) / inter**0.5
+    # bf16-exact values, so the load path (bf16 weights) and the reference
+    # quantize the same numbers.
+    w13 = (torch.randn(e, 2 * inter, hidden, generator=gen) / hidden**0.5).bfloat16()
+    w2 = (torch.randn(e, hidden, inter, generator=gen) / inter**0.5).bfloat16()
+    w13, w2 = w13.float(), w2.float()
     x = torch.randn(tokens, hidden, generator=gen).to(torch.bfloat16)
     topk_ids = torch.randint(0, e, (tokens, topk), generator=gen, dtype=torch.int32)
     topk_weights = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1)
@@ -292,12 +306,30 @@ def test_fp4_requant_gmm_matches_dequantized_reference(device, block):
         deq = (deq * scale.unsqueeze(-1)).reshape(w.shape)
         return deq.transpose(1, 2).contiguous().to(torch.bfloat16)
 
-    w13_q, w13_s = fp8_mod._quantize_and_format_single_moe_weight(
-        w13.to(device), name="w13", quant_dtype=FP4, block_size=block
-    )
-    w2_q, w2_s = fp8_mod._quantize_and_format_single_moe_weight(
-        w2.to(device), name="w2", quant_dtype=FP4, block_size=block
-    )
+    if chunked:
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+        if block is None:
+            monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        else:
+            monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
+        monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", "1")
+        layer = SimpleNamespace(
+            w13_weight=torch.nn.Parameter(
+                w13.bfloat16().to(device), requires_grad=False
+            ),
+            w2_weight=torch.nn.Parameter(w2.bfloat16().to(device), requires_grad=False),
+        )
+        w13_q, w13_s, w2_q, w2_s, name, _ = fp8_mod._quantize_bf16_moe_weights(
+            layer, activation="silu"
+        )
+        assert name == "float4_e2m1fn"
+    else:
+        w13_q, w13_s = fp8_mod._quantize_and_format_single_moe_weight(
+            w13.to(device), name="w13", quant_dtype=FP4, block_size=block
+        )
+        w2_q, w2_s = fp8_mod._quantize_and_format_single_moe_weight(
+            w2.to(device), name="w2", quant_dtype=FP4, block_size=block
+        )
     assert w13_q.dtype == FP4 and w2_q.dtype == FP4
 
     common = dict(
