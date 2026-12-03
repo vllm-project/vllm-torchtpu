@@ -765,6 +765,9 @@ def moe_gmm(
     # TPU_MOE_DECODE_STREAM_ZERO_TAIL: the streamed kernel zeroes the rows
     # past the computed prefix, so the one-hot combine below needs no row mask.
     zero_tail = False
+    # TPU_MOE_DECODE_STREAM_ROW_MASK: the streamed kernel also returns the
+    # combine's row mask (int32 [M, 1] in VMEM).
+    row_mask = None
 
     if (
         _is_fp4_weight(w1)
@@ -774,9 +777,9 @@ def moe_gmm(
         and w1_bias is None
         and w2_bias is None
     ):
-        zero_tail = envs.TPU_MOE_DECODE_STREAM_ZERO_TAIL and decode_stream_applies(
-            x, w1, w2, w1_scale, w2_scale, activation
-        )
+        stream = decode_stream_applies(x, w1, w2, w1_scale, w2_scale, activation)
+        zero_tail = envs.TPU_MOE_DECODE_STREAM_ZERO_TAIL and stream
+        want_mask = envs.TPU_MOE_DECODE_STREAM_ROW_MASK and stream and not zero_tail
         # One kernel for both gmms (gmm_v2_mlp): down's first weight block
         # loads under gate_up's last step instead of after it. Packing
         # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
@@ -793,7 +796,10 @@ def moe_gmm(
             maybe_quantize_lhs=False,
             max_group_size=num_tokens,
             zero_tail=zero_tail,
+            row_mask=want_mask,
         )
+        if want_mask:
+            gmm2_res, row_mask = gmm2_res
     else:
         gmm1_res = gmm_wrapper(
             x,
@@ -962,7 +968,10 @@ def moe_gmm(
             # With zero_tail the kernel wrote those zeros itself: the mask (a
             # scalar valid count and a row mask XLA keeps in HBM across the
             # GMM, ~1.8 us per MoE layer at c16 decode) would change nothing.
-            if not zero_tail:
+            if row_mask is not None:
+                # The kernel's mask: the same rows as the iota below.
+                gmm2_res = jnp.where(row_mask != 0, gmm2_res, 0)
+            elif not zero_tail:
                 computed = (
                     jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < valid_count[0]
                 )
