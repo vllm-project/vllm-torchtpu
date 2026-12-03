@@ -123,6 +123,24 @@ def test_flag_starts_each_local_rank_at_its_share_of_the_sweep(monkeypatch, rank
     assert _sweep(monkeypatch, "1", rank=rank) == PAIRS[start:] + PAIRS[:start]
 
 
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_full_verify_row_split_keeps_one_order(monkeypatch, rank):
+    """TPU_SPEC_FULL_VERIFY_ROW_SPLIT: the non-greedy sampler all-gathers
+    across the TP ranks, so the sweep stays in bucket order on every rank."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setenv("LOCAL_RANK", str(rank))
+    monkeypatch.setenv(FLAG, "1")
+    runner, calls = _runner()
+    runner.rejection_sampler.full_verify_rank = torch.tensor([rank])
+    runner.rejection_sampler.synthetic_mode = False
+    # Stubs the base runner stub lacks (the synthetic warmups are off here).
+    runner._precompile_synthetic_verify_heads = lambda *a, **k: None
+    runner._precompile_synthetic_verify = lambda *a, **k: None
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    order = [c for i, c in enumerate(calls) if i == 0 or calls[i - 1] != c]
+    assert order == PAIRS
+
+
 def _recording(fn, graphs, also=None):
     def record(gm, example_inputs):
         graphs.append(gm)

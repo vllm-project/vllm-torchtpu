@@ -7886,7 +7886,17 @@ class TPUModelRunner(GPUModelRunner):
                 if num_reqs >= min(num_tokens, self.max_num_reqs):
                     break
         head_pairs = list(pairs)
-        pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        if getattr(self.rejection_sampler, "full_verify_rank", None) is None:
+            pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        else:
+            # TPU_SPEC_FULL_VERIFY_ROW_SPLIT: the non-greedy sampler graphs
+            # all-gather across the TP ranks, so every rank must warm the
+            # shapes in the same order (a rotated sweep deadlocks).
+            logger.info(
+                "TPU_SPEC_FULL_VERIFY_ROW_SPLIT: rejection_sampler precompile "
+                "sweep not rotated (%d shapes, same order on every rank).",
+                len(pairs),
+            )
         # Steps that can take the synthetic one-row verify never reach the
         # full rejection sampler, so with TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
         # only the synthetic verify programs are warmed. A step that falls
