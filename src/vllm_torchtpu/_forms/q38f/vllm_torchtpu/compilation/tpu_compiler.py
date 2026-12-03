@@ -726,6 +726,12 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # q38 PAIRKV (QWEN4_EXP_PACK_MAIN_KV): the paired staged-repack ops (generic, v2 and L2 landing) are built in
     # pd_paired.py with the same wrapper as pd_staging.py above.
     "vllm_torchtpu/models/vllm/qwen4_exp/pd_paired.py",
+    # q38 P1b, port of d2abcd3f2 (L1-CKEY): the megakernel packages, whole (every
+    # *.py below them). Their Pallas kernels are built inside custom-op bodies that
+    # Dynamo never traces, so without these a warm compile cache can replay an
+    # executable built from older megakernel sources.
+    "vllm_torchtpu/megakernel",
+    "vllm_torchtpu/megakernel_runtime",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
