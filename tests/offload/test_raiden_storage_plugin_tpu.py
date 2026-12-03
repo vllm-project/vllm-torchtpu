@@ -596,6 +596,11 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
         )
         writer_manager = writer_spec.get_manager()
         try:
+            # KVCacheStore unblocks on RegisterWorker before the worker's
+            # register_kv_backends() finishes loading the storage plugin.
+            assert isinstance(writer_worker, rs.RaidenStoreOffloadingWorker)
+            writer_worker._register_thread.join(timeout=30.0)
+            assert not writer_worker._register_thread.is_alive()
             ctx = ReqContext(req_id="req-write")
             writer_manager.on_new_request(ctx)
             prepared = writer_manager.prepare_store([key], ctx)
@@ -631,6 +636,11 @@ def _run_plugin_save_and_reload_on_tpu() -> None:
         )
         reader_manager = reader_spec.get_manager()
         try:
+            # KVCacheStore unblocks on RegisterWorker before the worker's
+            # register_kv_backends() finishes loading the storage plugin.
+            assert isinstance(reader_worker, rs.RaidenStoreOffloadingWorker)
+            reader_worker._register_thread.join(timeout=30.0)
+            assert not reader_worker._register_thread.is_alive()
             ctx = ReqContext(req_id="req-read")
             reader_manager.on_new_request(ctx)
             assert reader_manager.lookup(key, ctx) == LookupResult.HIT
