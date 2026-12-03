@@ -21,6 +21,8 @@ bridge; the TPU tests run ``fused_moe_func``, ``gmm_v2``, ``gmm_mlp_v2``, and
 (512 experts, top-10, hidden 2560, intermediate 640, per-channel FP8 weights).
 """
 
+import types
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -703,6 +705,67 @@ def test_nonep_chunked_mlp_matches_unchunked_and_falls_back(
     np.testing.assert_array_equal(_bits(fallback), _bits(ref))
 
 
+def test_chunk_row_align_and_padded_gather_rows_derive_from_tpu_info(monkeypatch):
+    fake_sc = types.SimpleNamespace(num_lanes=16, num_cores=2, num_subcores=16)
+    fake_tpu = types.SimpleNamespace(
+        get_sublane_tiling=lambda dt: 32 if jnp.dtype(dt) == jnp.bfloat16 else 16
+    )
+    monkeypatch.setattr(fused_moe_gmm.pltpu, "get_tpu_info", lambda: fake_tpu)
+    monkeypatch.setattr(ragged_gather_v2, "get_sparse_core_info", lambda: fake_sc)
+
+    assert fused_moe_gmm._chunk_row_align(jnp.bfloat16) == 32
+    assert ragged_gather_v2.padded_gather_rows(100) == 512
+    assert ragged_gather_v2.padded_gather_rows(2050) == 4096
+
+    # nonep_chunked_mlp aligns out_row_offset to the derived sublane block (32).
+    seen_offsets: list[int] = []
+
+    def fake_gather(src, indices, start, end, trim_rows=True, copy_mode="vector"):
+        del start, end, trim_rows, copy_mode
+        return src[indices]
+
+    def fake_mlp(
+        x_k,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        sizes_k,
+        *,
+        out_buffer=None,
+        out_row_offset=None,
+        **kw,
+    ):
+        del w1, w1_scale, w2, w2_scale, sizes_k, kw
+        if out_row_offset is not None:
+            seen_offsets.append(int(out_row_offset))
+        return x_k if out_buffer is None else out_buffer
+
+    monkeypatch.setattr(fused_moe_gmm, "ragged_gather_v2", fake_gather)
+    monkeypatch.setattr(fused_moe_gmm, "mlp_wrapper", fake_mlp)
+
+    src = jnp.zeros((16, 16), jnp.bfloat16)
+    token_indices_sorted = jnp.zeros((35,), jnp.int32)
+    # Chunk 0 has 17 rows -> padded to 32 (not 16) under 32-row sublane tiling.
+    group_sizes = jnp.array([17, 0, 18, 0], jnp.int32)
+    revert = jnp.arange(35, dtype=jnp.int32)
+    w = jnp.zeros((4, 16, 16), jnp.bfloat16)
+    fused_moe_gmm.nonep_chunked_mlp(
+        src,
+        token_indices_sorted,
+        group_sizes,
+        revert,
+        w,
+        None,
+        w,
+        None,
+        chunks=2,
+        copy_mode="vector",
+        mlp_kw=dict(fuse_act="silu"),
+    )
+    assert seen_offsets == [32]
+
+
 # ------------------------------------ Tiling, EPV, Fused MLP, Pack Halves
 
 
@@ -1150,11 +1213,11 @@ def test_dense_runs_reproduce_the_all_valid_route_to_token_map(topk):
 
 
 def test_dense_combine_mode_and_presorted_validation():
-    assert ragged_gather_reduce_v3._dense_mode() == ""
-    assert ragged_gather_reduce_v3._dense_mode(" reg ") == "reg"
+    assert ragged_gather_reduce_v3.normalize_dense_mode() == ""
+    assert ragged_gather_reduce_v3.normalize_dense_mode(" reg ") == "reg"
     for bad in ("addupdate", "registers"):
         with pytest.raises(ValueError):
-            ragged_gather_reduce_v3._dense_mode(bad)
+            ragged_gather_reduce_v3.normalize_dense_mode(bad)
 
     x = jnp.zeros((8, 128), jnp.bfloat16)
     idx = jnp.arange(8, dtype=jnp.int32)
@@ -1571,7 +1634,11 @@ def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens, monkeypatch):
         before = mlp_succeeded
         np.testing.assert_array_equal(_bits(run(**kw)), ref, err_msg=str(kw))
         if kw.get("nonep_fused_mlp"):
-            assert mlp_succeeded > before, f"fused_mlp fell back for {kw}"
+            expected = kw.get("nonep_dispatch_chunks", 1)
+            assert mlp_succeeded - before == expected, (
+                f"fused_mlp expected {expected} calls, got {mlp_succeeded - before} "
+                f"for {kw}"
+            )
 
     unused = int(np.setdiff1d(np.arange(EXPERTS), np.asarray(ids[0]))[0])
     assert (_bits(run(route_ids=ids.at[0, 0].set(unused))) != ref).any()
@@ -1580,8 +1647,8 @@ def test_fused_moe_func_nonep_choices_bitwise_on_tpu(tokens, monkeypatch):
 @pytest.mark.tpu_test
 def test_gmm_v2_and_gmm_mlp_v2_features_bitwise_on_tpu():
     """gmm_v2 (epv=2, pack_out, packed fp8 lhs) and gmm_mlp_v2 (epv in 1/2,
-    pack_out, packed fp8 lhs, out_buffer/out_row_offset) match plain two-call
-    gmm_v2 bitwise at the served Qwen3.8 shape."""
+    pack_out, packed fp8 lhs) match plain two-call gmm_v2 bitwise at the served
+    Qwen3.8 shape."""
     _require_tpu()
     tokens = 3200
     rows = tokens * TOPK

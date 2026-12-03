@@ -47,7 +47,7 @@ _ROUTE_INDEX_BITS = 20
 _ROUTE_INDEX_MASK = (1 << _ROUTE_INDEX_BITS) - 1
 
 
-def _dense_mode(mode: str = "") -> str:
+def normalize_dense_mode(mode: str = "") -> str:
     """``dense_mode``: accumulate all-valid blocks with a static run table
     instead of indexed scatter-adds ("reg" sums consecutive routes per
     destination in registers; "" uses indexed scatter-add for every block)."""
@@ -647,7 +647,7 @@ def ragged_gather_reduce(
     presorted: skip the per-block stable partition sort when every destination
     block's valid routes already form a prefix ("check" verifies at runtime via
     lax.cond; "static" assumes it; "" always sorts)."""
-    dense_mode = _dense_mode(dense_mode)
+    dense_mode = normalize_dense_mode(dense_mode)
     if presorted not in ("", "check", "static"):
         raise ValueError(f"presorted={presorted!r}: expected '', 'static', or 'check'")
     sc_info = get_sparse_core_info()

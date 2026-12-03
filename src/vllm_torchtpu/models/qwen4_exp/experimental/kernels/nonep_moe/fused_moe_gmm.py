@@ -54,7 +54,7 @@ from .ragged_gather_reduce_v3 import (
 from .ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
 )
-from .ragged_gather_v2 import ragged_gather_v2
+from .ragged_gather_v2 import padded_gather_rows, ragged_gather_v2
 
 logger = init_logger(__name__)
 
@@ -92,9 +92,15 @@ _COUNTING_SORT_BLOCK = 512
 # Ragged permute keeps the packed sort so SparseCore gather overlap is
 # unchanged, and past one block the scatter costs more than that sort.
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
-# Row alignment of each dispatch chunk's output rows (the activation dtype's
-# sublane block): a chunk never shares a sublane group with the next one.
-_CHUNK_ROW_ALIGN = 16
+
+
+def _chunk_row_align(dtype: jnp.dtype) -> int:
+    """Row alignment of each dispatch chunk's output rows (the activation
+    dtype's sublane block) so consecutive chunks never share a sublane group."""
+    try:
+        return pltpu.get_tpu_info().get_sublane_tiling(jnp.dtype(dtype))
+    except ValueError:
+        return 16
 
 
 def resolve_onehot_permute_threshold(explicit: int | None = None) -> int:
@@ -337,12 +343,14 @@ def nonep_chunked_mlp(
     SparseCore gathers chunk k+1 while TensorCore runs chunk k's GMMs.
 
     Chunk k covers experts ``[k * E // chunks, (k + 1) * E // chunks)``. Output
-    rows land at ``R_k = sum_{j < k} align16(n_j)`` inside one aliased output
-    buffer, and ``argsort_revert_indices`` is shifted by ``R_k - start_k`` so
-    every route reads the exact same output row.
+    rows land at ``R_k = sum_{j < k} align(n_j, sublane)`` inside one aliased
+    output buffer, and ``argsort_revert_indices`` is shifted by ``R_k - start_k``
+    so every route reads the exact same output row.
     """
     e = group_sizes.shape[0]
-    a = _CHUNK_ROW_ALIGN
+    lhs_packed_dtype = mlp_kw.get("lhs_packed_dtype")
+    act_dtype = src.dtype if lhs_packed_dtype is None else jnp.dtype(lhs_packed_dtype)
+    a = _chunk_row_align(act_dtype)
     bounds = [k * e // chunks for k in range(chunks + 1)]
     csum = jnp.cumsum(group_sizes, dtype=jnp.int32)
     zero = jnp.zeros((), jnp.int32)
@@ -861,11 +869,13 @@ def moe_gmm(
     group_offset = jnp.array([0], dtype=jnp.int32)
     if x is None:
         assert chunk_src is not None and nonep_chunks > 1
-        num_rows = token_indices_sorted.shape[0] + _CHUNK_ROW_ALIGN * nonep_chunks
         act_dtype = (
             chunk_src.dtype
             if nonep_lhs_packed_dtype is None
             else jnp.dtype(nonep_lhs_packed_dtype)
+        )
+        num_rows = padded_gather_rows(
+            token_indices_sorted.shape[0] + _chunk_row_align(act_dtype) * nonep_chunks
         )
     else:
         num_rows = x.shape[0]

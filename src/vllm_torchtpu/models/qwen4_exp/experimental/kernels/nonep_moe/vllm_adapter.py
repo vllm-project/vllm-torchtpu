@@ -30,7 +30,7 @@ import torch
 from torch_tpu._internal import pallas
 
 from .fused_moe_gmm import fused_moe_func, resolve_onehot_permute_threshold
-from .ragged_gather_reduce_v3 import _dense_mode
+from .ragged_gather_reduce_v3 import normalize_dense_mode
 
 
 @dataclasses.dataclass(frozen=True)
@@ -57,7 +57,7 @@ class NonepMoEConfig:
     def __post_init__(self) -> None:
         permute = self.permute.lower()
         gather = self.gather.lower()
-        sc_combine_dense = _dense_mode(self.sc_combine_dense)
+        sc_combine_dense = normalize_dense_mode(self.sc_combine_dense)
         object.__setattr__(self, "permute", permute)
         object.__setattr__(self, "gather", gather)
         object.__setattr__(self, "sc_combine_dense", sc_combine_dense)
