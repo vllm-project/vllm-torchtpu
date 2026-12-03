@@ -4179,11 +4179,12 @@ def sparse_ragged_paged_attention(
         SEND_LAYOUT_VMEM_HEADROOM_BYTES) instead of the default, and its array
         operands and send buffer are pinned to HBM. Same results; placement
         only. Ignored on other calls.
-      decode_vmem_cap: TPU_MLA_DECODE_VMEM_CAP. On the plain decode call
-        (without `send_world`, `send_exchange` or `out_vmem`) of exactly
-        DECODE_VMEM_CAP_TOKENS query tokens: the same capped scoped VMEM limit
-        as `send_vmem_cap`, and its array operands pinned to HBM. Same results;
-        placement only. Ignored on other calls.
+      decode_vmem_cap: TPU_MLA_DECODE_VMEM_CAP (the DCP attention path
+        passes it). On the plain decode call (without `send_world`,
+        `send_exchange` or `out_vmem`) of exactly DECODE_VMEM_CAP_TOKENS query
+        tokens: the same capped scoped VMEM limit as `send_vmem_cap`, and its
+        array operands pinned to HBM. Same results; placement only. Ignored on
+        other calls.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.

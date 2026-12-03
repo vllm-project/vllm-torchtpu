@@ -372,3 +372,151 @@ def test_attention_layer_passes_the_flag(monkeypatch):
     assert envs.TPU_MLA_DECODE_VMEM_CAP is True
     monkeypatch.setenv(FLAG, "0")
     assert envs.TPU_MLA_DECODE_VMEM_CAP is False
+
+
+# On a TPU: the capped 80-token call compiles and returns the same bits.
+_TPU_TOKENS, _TPU_TOPK, _TPU_CAP, _TPU_BATCH = 80, 1024, 256, 16
+_PAGE_SIZE, _CACHE_TOKENS, _K_SCALE, _SM_SCALE = 256, 8192, 0.75, 0.125
+
+
+def _require_tpu():
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("SparseCore-layout sparse MLA needs a TPU")
+
+
+def _tpu_problem(seed):
+    """One DCP rank's plain 80-token decode call (4 tokens per request), with
+    an empty row and an overflowing row among the top-k counts."""
+    import numpy as np
+
+    from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout
+
+    rng = np.random.default_rng(seed)
+    pages = _CACHE_TOKENS // _PAGE_SIZE
+
+    def quantized(dim):
+        values = rng.random((pages, _PAGE_SIZE, dim), dtype=np.float32) * 2 - 1
+        fp8 = jnp.asarray(values / _K_SCALE).astype(jnp.float8_e4m3fn)
+        return np.asarray(jax.lax.bitcast_convert_type(fp8, jnp.uint8))
+
+    nope = quantized(512).reshape(pages, _PAGE_SIZE, 4, 128)
+    rope = np.pad(quantized(64), ((0, 0), (0, 0), (0, 64)))
+    rope = rope.reshape(pages, _PAGE_SIZE // 4, 4, 128)
+    counts = np.clip(
+        rng.normal(_TPU_CAP // 2, _TPU_CAP // 6, size=_TPU_TOKENS), 0, _TPU_CAP
+    ).astype(int)
+    counts[3], counts[5] = 0, _TPU_CAP + 188
+    physical = np.stack(
+        [
+            rng.choice(_CACHE_TOKENS, size=_TPU_TOPK, replace=False)
+            for _ in range(_TPU_TOKENS)
+        ]
+    )
+    page_table = rng.permutation(pages).astype(np.int32)
+    inverse = np.argsort(page_table)
+    logical = inverse[physical // _PAGE_SIZE] * _PAGE_SIZE + physical % _PAGE_SIZE
+    live = np.arange(_TPU_TOPK)[None, :] < counts[:, None]
+    seqs = _TPU_TOKENS // 4
+    angle = rng.uniform(0, 2 * np.pi, size=(_TPU_TOKENS, 32)).astype(np.float32)
+    cos, sin = np.cos(angle), np.sin(angle)
+    table = np.stack([np.tile(cos, 4), np.concatenate([-sin, sin, -sin, sin], 1)], 1)
+    return (
+        jnp.asarray(rng.normal(size=(_TPU_TOKENS, HEADS, 512)), jnp.bfloat16),
+        jnp.asarray(native_sc_cache_layout.pack_nope(nope)),
+        jnp.asarray(native_sc_cache_layout.pack_rope_banded(rope)),
+        jnp.asarray(np.where(live, logical, -1).astype(np.int32)),
+        jnp.asarray(np.tile(page_table, seqs)),
+        jnp.asarray(np.arange(seqs + 1) * 4, jnp.int32),
+        jnp.array([seqs, seqs, seqs], jnp.int32),
+        jnp.asarray(
+            rng.normal(size=(_TPU_TOKENS, HEADS, sparse_mla.Q_ROPE_HEAD_DIM)),
+            jnp.bfloat16,
+        ),
+        jnp.asarray(table, jnp.float32),
+    )
+
+
+def _tpu_attention(*arrays, decode_vmem_cap):
+    ql_nope, nope, rope, topk, block_tables, cu_q_lens, distribution, q_pe, table = (
+        arrays
+    )
+    return sparse_mla.sparse_ragged_paged_attention(
+        ql_nope,
+        nope,
+        rope,
+        topk,
+        block_tables,
+        cu_q_lens,
+        distribution,
+        sm_scale=_SM_SCALE,
+        k_scale=_K_SCALE,
+        return_lse=True,
+        cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+        attention_kernel_batch_size=_TPU_BATCH,
+        gather_and_attention_chunk_size=128,
+        topk_cap=_TPU_CAP,
+        q_pe=q_pe,
+        q_rope_table=table,
+        lse_lane_dense=True,
+        lse_mask_empty=True,
+        lse_in_kernel=True,
+        is_dcp_mode=True,
+        decode_body_levers=sparse_mla.DECODE_BODY_DEFAULT,
+        decode_vmem_cap=decode_vmem_cap,
+    )
+
+
+def _tpu_bits(decode_vmem_cap, arrays):
+    import numpy as np
+
+    out = jax.block_until_ready(
+        _tpu_attention(*arrays, decode_vmem_cap=decode_vmem_cap)
+    )
+    return [np.asarray(x).view(np.uint8) for x in jax.tree.leaves(out)]
+
+
+@pytest.mark.tpu_test
+def test_capped_80_token_call_bit_identical_on_tpu():
+    import numpy as np
+
+    _require_tpu()
+    arrays = _tpu_problem(seed=80)
+    off = _tpu_bits(False, arrays)
+    off_again = _tpu_bits(False, arrays)
+    on = _tpu_bits(True, arrays)
+    assert len(on) == len(off) == len(off_again) == 2  # output and lse
+    for a, b in zip(off_again, off):
+        assert np.array_equal(a, b), "two cap-off runs differ: no baseline"
+    for a, b in zip(on, off):
+        assert np.array_equal(a, b)
+
+
+@pytest.mark.tpu_test
+def test_switch_pins_the_80_token_call_and_sets_its_limit_on_tpu():
+    _require_tpu()
+    arrays = _tpu_problem(seed=81)
+
+    def config(decode_vmem_cap):
+        text = (
+            jax.jit(_tpu_attention, static_argnames=("decode_vmem_cap",))
+            .lower(*arrays, decode_vmem_cap=decode_vmem_cap)
+            .as_text()
+        )
+        configs = [
+            json.loads(m.group(1).replace("\\22", '"'))
+            for line in text.splitlines()
+            if (m := re.search(r'backend_config = "(.*?)".*kernel_name = "MLA-', line))
+        ]
+        assert len(configs) == 1, len(configs)
+        return configs[0]
+
+    on, off = config(True), config(False)
+    assert "input_memory_space_colors" in on["custom_call_config"]
+    assert "input_memory_space_colors" not in off["custom_call_config"]
+    assert (
+        off["scoped_memory_configs"][0]["size"] == sparse_mla.DEFAULT_VMEM_LIMIT_BYTES
+    )
+    assert (
+        on["scoped_memory_configs"][0]["size"]
+        == sparse_mla.SEND_LAYOUT_VMEM_LIMIT_BYTES
+    )
