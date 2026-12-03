@@ -44,18 +44,21 @@ from jax.experimental.pallas import tpu as pltpu
 
 # Slots live on one vreg's lanes (local slots + the invalid bucket).
 _LANES = 128
-# Decode buckets: the [T, M] outputs and the [T, T] prefix matmul stay small.
+# Decode buckets: the whole-array kernel holds a few f32 [T, T * K] values
+# (1 MiB each at the cap), well inside the default scoped VMEM.
 MAX_TOKENS = 256
+MAX_ROUTES = 1024
 
 
 def supported(num_tokens: int, topk: int, local_num_experts: int) -> bool:
     """Shapes the kernel lays out: token counts in whole bf16 sublane tiles
     (the prefix matmul's operand), every slot plus the invalid bucket on
-    lanes."""
+    lanes, and at most MAX_ROUTES routes."""
     return (
         0 < num_tokens <= MAX_TOKENS
         and num_tokens % 16 == 0
-        and topk >= 1
+        and 1 <= topk
+        and num_tokens * topk <= MAX_ROUTES
         and local_num_experts + 1 <= _LANES
     )
 
