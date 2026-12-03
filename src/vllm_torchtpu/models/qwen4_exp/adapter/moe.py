@@ -53,7 +53,6 @@ def _scale_shapes(
             )
 
 
-@functools.cache
 def build_moe(
     *,
     mesh: Mesh,
@@ -62,7 +61,8 @@ def build_moe(
     activation: str,
     sequence_parallel: bool,
     scale_ndim: int | None,
-    moe_plan: plan.RoutingMoEPlan | None,
+    moe_plan: plan.RoutingMoEPlan | None = None,
+    remote_scatter: bool = False,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Builds the routed experts of a model as a function of torch tensors.
 
@@ -75,6 +75,9 @@ def build_moe(
       scale_ndim: Scale tensor rank (3 for block-scaled, 4 for subchannel), or
         None for unquantized weights.
       moe_plan: Routing MoE's plan. None fields, or None, use its defaults.
+      remote_scatter: Opt-in token-owner scatter
+        (`RoutingMoEPlan(remote_scatter=True)`). Mutually exclusive with
+        passing a non-None moe_plan.
 
     Returns:
       A ``(moe, reduce_output)`` pair where ``reduce_output`` reports whether
@@ -93,6 +96,33 @@ def build_moe(
           set.
       Returns [tokens, hidden].
     """
+    if remote_scatter:
+        if moe_plan is not None:
+            raise ValueError("Pass moe_plan or remote_scatter, not both.")
+        moe_plan = plan.RoutingMoEPlan(remote_scatter=True)
+    return _build_moe_cached(
+        mesh=mesh,
+        ep_axis=ep_axis,
+        tp_axis=tp_axis,
+        activation=activation,
+        sequence_parallel=sequence_parallel,
+        scale_ndim=scale_ndim,
+        moe_plan=moe_plan,
+    )
+
+
+@functools.cache
+def _build_moe_cached(
+    *,
+    mesh: Mesh,
+    ep_axis: str | None,
+    tp_axis: str | None,
+    activation: str,
+    sequence_parallel: bool,
+    scale_ndim: int | None,
+    moe_plan: plan.RoutingMoEPlan | None,
+) -> tuple[Callable[..., torch.Tensor], bool]:
+    """Caches op registration per resolved routing-MoE plan."""
     # A bit of workaround to fetch sharding information.
     resolved_plan = plan.ResolvedMoEPlan.create(moe_plan, x_dtype=jnp.bfloat16)
     has_reduction = ep_axis is not None or tp_axis is not None

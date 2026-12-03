@@ -23,6 +23,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from tokamax._src.ops.experimental.routing_moe.layer.plan import RoutingMoEPlan
 from torch import nn
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
@@ -108,6 +109,7 @@ def _make_stub_block(
     moe_fn: Callable[..., torch.Tensor] | None = None,
     moe_output_complete: bool = True,
     gate_logits: torch.Tensor | None = None,
+    additional_config: dict[str, object] | None = None,
 ) -> tuple[moe_layer.Qwen4ExpSparseMoeBlock, list[dict[str, object]]]:
     """Constructs Qwen4ExpSparseMoeBlock with stubbed parent init and bridge."""
     resolved_quant = _StubUnquantMethod() if quant_method is None else quant_method
@@ -214,6 +216,7 @@ def _make_stub_block(
             )
         ),
         quant_config=None,
+        additional_config={} if additional_config is None else additional_config,
     )
     block = moe_layer.Qwen4ExpSparseMoeBlock(
         vllm_config,
@@ -506,6 +509,138 @@ def test_moe_block_output_reduction_branches(
         torch.testing.assert_close(out, routed_val + shared_val * 10.0)
     else:
         torch.testing.assert_close(out, routed_val + shared_val, rtol=0, atol=0)
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    (
+        "additional_config",
+        "tp_size",
+        "ep_size",
+        "use_ep",
+        "sequence_parallel",
+        "expected_remote_scatter",
+    ),
+    [
+        ({}, 1, 2, True, True, False),
+        ({"tpu_moe_remote_scatter": False}, 1, 2, True, True, False),
+        ({"tpu_moe_remote_scatter": False}, 4, 1, False, False, False),
+        ({"tpu_moe_remote_scatter": True}, 1, 2, True, True, True),
+    ],
+    ids=["unset", "false_ep_sp", "false_tp", "true_ep_sp"],
+)
+def test_moe_block_forwards_remote_scatter_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    additional_config: dict[str, object],
+    tp_size: int,
+    ep_size: int,
+    use_ep: bool,
+    sequence_parallel: bool,
+    expected_remote_scatter: bool,
+) -> None:
+    _, build_calls = _make_stub_block(
+        monkeypatch,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        use_ep=use_ep,
+        sequence_parallel=sequence_parallel,
+        additional_config=additional_config,
+    )
+    assert len(build_calls) == 1
+    assert build_calls[0]["remote_scatter"] is expected_remote_scatter
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    ("tp_size", "ep_size", "use_ep", "sequence_parallel"),
+    [
+        (1, 2, True, False),
+        (4, 1, False, True),
+        (1, 1, False, False),
+    ],
+    ids=["ep_no_sp", "pure_tp", "single_chip"],
+)
+def test_moe_block_rejects_remote_scatter_without_pure_ep_sp(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    ep_size: int,
+    use_ep: bool,
+    sequence_parallel: bool,
+) -> None:
+    with pytest.raises(NotImplementedError, match="tpu_moe_remote_scatter"):
+        _make_stub_block(
+            monkeypatch,
+            tp_size=tp_size,
+            ep_size=ep_size,
+            use_ep=use_ep,
+            sequence_parallel=sequence_parallel,
+            additional_config={"tpu_moe_remote_scatter": True},
+        )
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_remote_scatter_plan_and_validation() -> None:
+    mesh = jax.sharding.Mesh(np.array([jax.devices()[0]]), ("ep",))
+    fn_default, reduce_default = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=False,
+        scale_ndim=None,
+    )
+    fn_false, reduce_false = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=False,
+        scale_ndim=None,
+        remote_scatter=False,
+    )
+    fn_sp_default, _ = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=True,
+        scale_ndim=None,
+    )
+    fn_true, reduce_true = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=True,
+        scale_ndim=None,
+        remote_scatter=True,
+    )
+    fn_true_plan, _ = moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=True,
+        scale_ndim=None,
+        moe_plan=RoutingMoEPlan(remote_scatter=True),
+    )
+    assert reduce_default is False
+    assert reduce_false is False
+    assert reduce_true is True
+    assert fn_false is fn_default
+    assert fn_true is fn_true_plan
+    assert fn_true is not fn_sp_default
+    with pytest.raises(ValueError, match="Pass moe_plan or remote_scatter"):
+        moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=True,
+            scale_ndim=None,
+            moe_plan=RoutingMoEPlan(),
+            remote_scatter=True,
+        )
 
 
 # ---------------------------------------------------------------------------
