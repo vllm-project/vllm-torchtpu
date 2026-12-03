@@ -21,9 +21,10 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`,
 `warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
-`precompile` and `accepts_substitution`. A factory may return a bare
-`ModelHooks` (the runner keeps its own inputs and cache; only the hooks
-apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
+`sample_from_logits`, `precompile_verify`, `precompile` and
+`accepts_substitution`. A factory may return a bare `ModelHooks` (the runner
+keeps its own inputs and cache; only the hooks apply) or a `ModelAdapter`,
+which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
 A registration's ``setup(vllm_config)`` runs first thing in the runner's
 ``__init__``, for what the model needs registered before the runner builds
@@ -152,13 +153,55 @@ class ModelHooks:
         scheduler_output: Any,
         hidden_states: torch.Tensor,
         logits_indices: torch.Tensor,
+        md: Any = None,
+        cur_start_idx: int = 0,
+        cur_end_idx: int = 0,
     ) -> Any | None:
         """A spec-verify chunk's logits (any object `sample_verify_chunk`
         understands) when the model computes them, else None (the stock
-        `compute_logits`). Not called for top-tokens or distributed-sampling
-        chunks, nor in a step where a request asks for logprobs
-        (`gather_logprobs` reads the stock logits)."""
+        `compute_logits`). ``md`` is the chunk's spec-decode metadata and
+        [cur_start_idx, cur_end_idx) its input-batch rows. Not called for
+        top-tokens or distributed-sampling chunks, nor in a step where a
+        request asks for logprobs (`gather_logprobs` reads the stock
+        logits)."""
         return None
+
+    def sample_from_logits(
+        self,
+        runner: Any,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        u: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        *,
+        all_greedy: bool = False,
+        topk_candidates: int = 0,
+        apply_topk_topp: bool = True,
+        precompile: bool = False,
+    ) -> torch.Tensor | None:
+        """`TPUModelRunner.sample_from_logits_func`'s default: the [rows, 1]
+        sampled token ids when the model samples ``logits`` itself, else None
+        (the stock `sample_from_logits`). ``precompile`` is True on the stock
+        `_precompile_sample_from_logits` sweep, where a model may also warm
+        its own variants at that shape. That sweep is rotated per local rank
+        under `TPU_PARALLEL_PRECOMPILE` (`_rotate_precompile_sweep`), so the
+        programs this hook runs must hold no collective."""
+        return None
+
+    def precompile_verify(self, runner: Any) -> bool:
+        """`capture_model`, in place of the stock rejection-sampler
+        precompile sweep: True when the model warmed its verify programs
+        itself (it may run the stock sweep, `_precompile_rejection_sampler`,
+        from here), so the runner skips that sweep; False (the default) runs
+        it.
+
+        Runs after the KV cache is sized (`determine_available_memory`):
+        every program warmed here keeps an HBM reservation that
+        `profile_run` and `post_profile_hbm_reserves` do not subtract, so a
+        model that adds verify programs here must measure HBM after
+        `capture_model`."""
+        return False
 
     def warmup_failure_is_fatal(
         self, runner: Any, exc: Exception, *, will_retry: bool = False
