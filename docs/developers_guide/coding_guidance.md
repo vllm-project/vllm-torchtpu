@@ -215,7 +215,10 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   `@tpu_compile` (or `tpu_compile(fn)`) from `compilation/decorators.py`.
   It passes exactly those arguments and lets the `tpu_compile` options of
   `--additional-config` act on the function
-  ([Compilation cache](../user_guide/compilation_cache.md)). Exceptions:
+  ([Compilation cache](../user_guide/compilation_cache.md)). A runner helper
+  whose graphs the helper cache keeps uses `@helper_compile(name)` from
+  `compilation/helper_cache.py`, which calls `tpu_compile` with its caching
+  backend. Exceptions:
   `kernels/` (R-2.1 keeps it free of `compilation/`), a compile of a bound
   method or module (the decorator takes plain functions), and a call that
   needs more arguments, such as backend `options=`; name such a call in
