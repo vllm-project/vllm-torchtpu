@@ -287,9 +287,10 @@ def widen_message_rings(vllm_config: Any) -> None:
     steps the engine keeps in flight (``ring_extra_steps``), and the
     worker's config counts them as the engine's does.
     """
-    if vllm_config is None:
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None:
         return
-    stages = int(vllm_config.parallel_config.pipeline_parallel_size)
+    stages = int(parallel_config.pipeline_parallel_size)
     if stages > 1:
         extra = extra_steps_in_flight(stages)
         _widen_rpc_ring(stages, extra)
@@ -401,9 +402,10 @@ def patch_executor_for_pp_ring(vllm_config: Any) -> None:
     Does nothing without a pipeline; safe to call more than once per
     process.
     """
-    if vllm_config is None:
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None:
         return
-    stages = int(vllm_config.parallel_config.pipeline_parallel_size)
+    stages = int(parallel_config.pipeline_parallel_size)
     if stages <= 1:
         return
     extra = extra_steps_in_flight(stages)
@@ -434,9 +436,10 @@ def patch_executor_for_pp_wave(vllm_config: Any) -> None:
     Does nothing without a pipeline; safe to call more than once per
     process, and a later call for a deeper pipeline widens the rings.
     """
-    if vllm_config is None:
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    if parallel_config is None:
         return
-    stages = int(vllm_config.parallel_config.pipeline_parallel_size)
+    stages = int(parallel_config.pipeline_parallel_size)
     if stages <= 1:
         return
     # TPU_PP_EXTRA_STEPS_IN_FLIGHT (default 0 here): the pushes a wait sends
