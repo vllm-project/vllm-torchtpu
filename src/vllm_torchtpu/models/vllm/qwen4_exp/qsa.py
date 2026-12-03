@@ -940,11 +940,13 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             output = tensor_model_parallel_all_reduce(output)
         return output, selected
 
-    def attend(self, hidden, positions, metadata: QSAMetadata, main_kv_only=False):
+    def attend(
+        self, hidden, positions, metadata: QSAMetadata, main_kv_only=False, shared=None
+    ):
         """Gated attention output before ``o_proj`` (this rank's heads).
-        ``main_kv_only``: see ``attend_with_indices``."""
+        ``main_kv_only`` / ``shared``: see ``attend_with_indices``."""
         return self.attend_with_indices(
-            hidden, positions, metadata, main_kv_only=main_kv_only
+            hidden, positions, metadata, main_kv_only=main_kv_only, shared=shared
         )[0]
 
     def attend_with_indices(

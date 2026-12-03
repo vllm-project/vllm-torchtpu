@@ -75,6 +75,10 @@ UNION_STATS = (
 # ShapeSpecializationError 's72 <= 4' at bucket 32).
 UNION_STATS_REQS = 16
 IR_NEW = "qsa_ir_new"
+# `sel_out`: [requests, 1, 2 * union width] int32 per QSA layer, request q's ascending
+# union ids then their row codes (bit t: verify row t selected the group; 0 past the
+# union).
+SEL_OUT = "qsa_sel_out"
 # `xreq_prefetch`: SMEM banks of staged union ids (this request, the next, the one after).
 XREQ_BANKS = 3
 FP8_MAX = 448.0
@@ -152,6 +156,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 if self.union_stats
                 else []
             )
+            + (
+                [StateDecl(SEL_OUT, (nreq, 1, 2 * self._union_width(ex)), I32, "w")]
+                if self.sel_out
+                else []
+            )
         )
 
     def host_update_states(self, g, ex, pos, states, raw_outputs):  # noqa: ANN001
@@ -159,6 +168,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         out.update({k: raw_outputs[k] for k in (CK_NEW, RING_NEW, KR_NEW, IR_NEW)})
         if self.union_stats:
             out[UNION_STATS] = raw_outputs[UNION_STATS]
+        if self.sel_out:
+            out[SEL_OUT] = raw_outputs[SEL_OUT]
         return out
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
@@ -1520,6 +1531,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         """Every request's rows over the union of their selections (`union_attn`)."""
         ex, scr, g, T = ctx.ex, ctx.scr, ctx.g, ctx.ex.T
         nh, KU, nreq = self.nh(g, ex), self._union_width(ex), ex.MB // ex.T
+        if self.sel_out:
+            self._store_unions(ctx, l)
         rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
         srow = jax.lax.broadcasted_iota(I32, (1, 8), 1)
         scol = jax.lax.broadcasted_iota(I32, (8, 1), 0)
@@ -1747,6 +1760,21 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         outs, _ = jax.lax.fori_loop(0, n_loop, req, (zeros, jnp.int32(0)))
         return list(outs)
+
+    def _store_unions(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """`sel_out`: every request's union ids and codes, as attended, to `SEL_OUT`."""
+        scr, KU, nreq = ctx.scr, self._union_width(ctx.ex), ctx.ex.MB // ctx.ex.T
+        dst = ctx.O[SEL_OUT].at[ctx.stream.sp.block_ord(l, self.name), pl.ds(0, nreq)]
+        copies = [
+            pltpu.make_async_copy(
+                scr[src], dst.at[:, :, pl.ds(i * KU, KU)], scr["qu_sem"].at[2]
+            )
+            for i, src in enumerate(("qu_id", "qu_cd"))
+        ]
+        for c in copies:
+            c.start()
+        for c in copies:
+            c.wait()
 
     def _tab_copy(self, ctx: Any, l: Any, q: Any) -> Any:  # noqa: E741
         """`union_phys`: request `q`'s main-table row of this layer into `qu_tab[q]`."""

@@ -101,6 +101,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         nvis_rows: tuple = (32, 64),
         xmerge: bool = False,
         union_split: int = 1,
+        sel_out: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -243,6 +244,13 @@ class QSAFullIndexedBlock(QSAFullBlock):
             self.slots = min(self.slots, UNION_SLOTS)
         self.union_stats = union_stats
         assert not union_stats or union_attn, "the stats count the union"
+        # `sel_out` (needs `union_attn`, no main-KV DCP): output every request's union
+        # ids and row codes (`qsa_sel_out`), the selection the MK draft's loop steps
+        # carry.
+        self.sel_out = bool(sel_out)
+        assert not sel_out or (union_attn and self.dcp == 1), (
+            "sel_out: one union per request"
+        )
         self.union_phys = union_phys
         assert not union_phys or (union_attn and hbm_tables), (
             "phys ids: union over HBM tables"

@@ -70,9 +70,9 @@ class _StubMtp(torch.nn.Module):
         self.model = _inner({4: 32, 1: 16})
         self.mk_calls = 0
 
-    def mk_draft_step(self, input_ids, positions, hidden, rows_per_request):
+    def mk_draft_step(self, input_ids, positions, hidden, rows_per_request, **kw):
         self.mk_calls += 1
-        return hidden + 1, input_ids
+        return hidden + 1, input_ids, None
 
     def forward(self, input_ids, positions, hidden, intermediate_tensors, inputs_embeds,
                 spec_step_idx=0):
@@ -127,9 +127,9 @@ def test_loop_advances_step0_positions(use_mk, monkeypatch):
     seen = []
     mk_step, fwd = loop.mtp.mk_draft_step, type(loop.mtp).forward
 
-    def record_mk(input_ids, positions, hidden, rows_per_request):
+    def record_mk(input_ids, positions, hidden, rows_per_request, **kw):
         seen.append(positions.clone())
-        return mk_step(input_ids, positions, hidden, rows_per_request)
+        return mk_step(input_ids, positions, hidden, rows_per_request, **kw)
 
     def record_fwd(self, input_ids, positions, *rest, **kw):
         seen.append(positions.clone())
@@ -153,9 +153,9 @@ def test_step0_loop_program_matches_two_programs(monkeypatch):
 
     class _Mtp(_StubMtp):
         def mk_draft_step(self, input_ids, positions, hidden, rows_per_request,
-                          starts=None, seq_lens=None):
+                          starts=None, seq_lens=None, **kw):
             seen["step0"] = (rows_per_request, starts, seq_lens)
-            return hidden + 1, input_ids + 7
+            return hidden + 1, input_ids + 7, None
 
     monkeypatch.setattr(fl, "greedy_draft_token", lambda model, h: h[:, 0].to(torch.int32))
     mtp = _Mtp()

@@ -65,10 +65,13 @@ class _MtpFusedLoop(nn.Module):
         seq_lens: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        shared: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """`positions` are step 0's (each step advances them, step 1 too, so
         the caller launches no eager add) and `seq_lens` step 1's. Returns the
-        K-1 draft tokens, one [p] int32 tensor per step."""
+        K-1 draft tokens, one [p] int32 tensor per step. `shared`: the selection
+        the greedy-tail steps attend, from draft step 0 in the same program
+        (VLLM_TPU_MK_DRAFT_FRESH_SELECTION), instead of the draft's carried rows."""
         tokens = []
         # VLLM_TPU_MK_DRAFT: each step is one kernel call returning the carry and the
         # greedy token (attached before the first trace, so a static choice here).
@@ -91,12 +94,15 @@ class _MtpFusedLoop(nn.Module):
             if i > 0:
                 seq_lens.add_(1)
             if mk_step is not None:
-                hidden_states, input_ids = mk_step(input_ids, positions, hidden_states, 1)
+                hidden_states, input_ids, _ = mk_step(
+                    input_ids, positions, hidden_states, 1
+                )
                 tokens.append(input_ids)
                 continue
             if greedy_step is not None:
                 hidden_states, input_ids = greedy_step(
-                    input_ids, positions, hidden_states, i + 1
+                    input_ids, positions, hidden_states, i + 1,
+                    **({} if shared is None else {"shared": shared}),
                 )
                 tokens.append(input_ids)
                 continue
@@ -207,8 +213,9 @@ class _MkDraftStep0(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        carry, tokens = self.mtp.mk_draft_step(  # type: ignore[attr-defined]
-            input_ids, positions, hidden_states, self.rows_per_request
+        carry, tokens, _ = self.mtp.mk_draft_step(  # type: ignore[attr-defined]
+            input_ids, positions, hidden_states, self.rows_per_request,
+            carry_rows=draft_rows,
         )
         rows = draft_rows.clamp_min(0)
         return (
@@ -269,9 +276,14 @@ class _MkDraftStep0Loop(_MtpFusedLoop):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        carry, tokens = self.mtp.mk_draft_step(  # type: ignore[attr-defined]
+        # The fresh selection (VLLM_TPU_MK_DRAFT_FRESH_SELECTION) goes straight to the
+        # greedy-tail loop steps of this program; the stock loop steps read the draft's
+        # carried rows.
+        has_greedy = getattr(self.mtp, "has_mk_tail_greedy", None)
+        carry, tokens, shared = self.mtp.mk_draft_step(  # type: ignore[attr-defined]
             input_ids, positions, hidden_states, self.rows_per_request,
-            starts=step0_starts, seq_lens=step0_seq_lens,
+            starts=step0_starts, seq_lens=step0_seq_lens, carry_rows=draft_rows,
+            write_carried=not (has_greedy is not None and has_greedy()),
         )
         rows = draft_rows.clamp_min(0)
         token0 = torch.index_select(tokens, 0, rows)
@@ -281,6 +293,7 @@ class _MkDraftStep0Loop(_MtpFusedLoop):
             torch.index_select(positions, positions.ndim - 1, rows),
             torch.index_select(carry, 0, rows),
             seq_lens,
+            shared=shared,
         )
         return (token0, *loop)
 

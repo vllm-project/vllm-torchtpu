@@ -44,16 +44,23 @@ from jax.sharding import PartitionSpec as P
 from torch import nn
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel import kernel
 from vllm_torchtpu.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
 from vllm_torchtpu.megakernel.models.qwen38_step import make_flat_segment_step
 from vllm_torchtpu.megakernel.wholestep.qsa_full import KV_NEW
-from vllm_torchtpu.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW
+from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
+    IR_NEW,
+    KR_NEW,
+    SEL_OUT,
+)
 from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
 from vllm_torchtpu.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
 from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
+from . import qwen38_wholestep_call
+from .qwen38_draft_selection import carried_selection
 from .qwen38_draft_vocab import draft_vocab_ids
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_call import (
@@ -83,7 +90,7 @@ def draft_kv_dcp() -> int:
 
 def draft_spec(
     g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int,
-    B: int | None = None,
+    B: int | None = None, sel_out: bool = False,
 ) -> Any:
     """The one-layer draft-step kernel spec (HC mix weights per
     VLLM_TPU_MK_DRAFT_HC_FP8, the lm_head per VLLM_TPU_DRAFT_LM_HEAD_FP8). With the
@@ -122,6 +129,7 @@ def draft_spec(
             carrier="fp8",
             n_layers=1,
             skip_idle=SKIP_IDLE and bool(opts.get("loop_requests")),
+            sel_out=sel_out,
             **opts,
         ),
         tail=dict(vocab_shard=vocab_shard, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8,
@@ -147,10 +155,13 @@ def build_draft_call(
     write: bool = True,
     interpret: bool = False,
     tiles: Tiles | None = None,
+    carry: tuple[int, int] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`call(hidden, *weights, pool, ring, main, comp, positions, starts, context, trig,
-    k_norm, index_k_norm[, dcp_rank]) -> (residual [B, hc*H], tokens [B] int32, pool)`
-    at `B` rows (`B // T` requests of `T` rows each), the pool donated."""
+    k_norm, index_k_norm[, dcp_rank][, carry_rows]) -> (residual [B, hc*H], tokens [B]
+    int32, pool[, carried])` at `B` rows (`B // T` requests of `T` rows each), the pool
+    donated. `carry = (ratio, width)`: also the loop steps' carried selection
+    (`carried_selection` of the kernel's `SEL_OUT` at `carry_rows`)."""
     del layout  # the draft layer has no GDN state; kept for the whole-step signature
     R = mesh.size
     assert B % T == 0, (B, T)
@@ -162,10 +173,12 @@ def build_draft_call(
         debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),
     )
     spec = draft_spec(
-        g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard, B=B
+        g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard, B=B,
+        sel_out=carry is not None,
     )
     fn, k_specs, _, n_w = make_flat_segment_step(
-        mesh, spec, ex, extra_outs=(KV_NEW, KR_NEW, IR_NEW, TOP)
+        mesh, spec, ex,
+        extra_outs=(KV_NEW, KR_NEW, IR_NEW, TOP) + ((SEL_OUT,) if carry else ()),
     )
     M = ex.M
     tp, rep = P("tp"), P()
@@ -238,6 +251,17 @@ def build_draft_call(
     )
 
     greedy = mesh_greedy_tokens(mesh, envs.VLLM_TPU_MK_GREEDY_ONESHOT_GATHER)
+    if carry is not None:
+        assert ex.MB == M, "SEL_OUT holds the kernel tile's MB // T requests"
+        # Every rank holds every request's union after the in-kernel exchange: each
+        # rank's copy is the replicated value.
+        carried = jax.shard_map(
+            lambda sel, rows, positions, context: carried_selection(
+                sel.reshape(M // T, -1), rows, positions, context, T=T, ratio=carry[0],
+                budget=budget, width=carry[1],
+            ),
+            mesh=mesh, in_specs=(tp, rep, rep, rep), out_specs=rep, check_vma=False,
+        )
 
     def call(*args):
         hidden = args[0]
@@ -250,7 +274,7 @@ def build_draft_call(
         ring, main, comp, positions, starts, context, trig, k_norm, ik_norm = args[
             i + 1 : i + 10
         ]
-        rank = args[i + 10 :]
+        rank = args[i + 10 : i + 10 + int(dcp_size > 1)]
         *extras, tags, rope_rows = inputs(
             pool, ring, main, comp, positions, starts, context, trig
         )
@@ -260,22 +284,27 @@ def build_draft_call(
         pool = writes(pool, kv, kr, ir, ring, main, comp, positions, starts, context, trig,
                       k_norm, ik_norm, xs["qsa_ring"], tags, rope_rows, *rank)
         tokens = greedy(top)[:B]
-        return unpad(res), tokens, pool
+        if carry is None:
+            return unpad(res), tokens, pool
+        return unpad(res), tokens, pool, carried(outs[5], args[-1], positions, context)
 
     in_specs = (
         (tp,) + (tp,) * n_w + (tp,) + (rep,) * 9 + ((tp,) if dcp_size > 1 else ())
+        + ((rep,) if carry else ())
     )
-    return call, in_specs, (tp, rep, tp), (1 + n_w,)
+    return call, in_specs, (tp, rep, tp) + ((rep,) if carry else ()), (1 + n_w,)
 
 
 class DraftKind:
-    """The draft-step torch op for one `T`; resolves the rows count on the input."""
+    """The draft-step torch op for one `T`; resolves the rows count on the input.
+    `carry` (`build_draft_call`): the op also returns the loop's carried selection."""
 
     def __init__(self, mesh: Any, g: Any, layout: Any, layer: QSALayerCache, T: int,
-                 **kw: Any) -> None:
+                 carry: tuple[int, int] | None = None, **kw: Any) -> None:
         self.mesh, self.g, self.layout, self.layer, self.T, self.kw = (
             mesh, g, layout, layer, T, kw,
         )
+        self.carry = carry
         self._calls: dict[int, Any] = {}
         self.pool_index = -1
         tag = f"draft_t{T}"
@@ -287,11 +316,15 @@ class DraftKind:
 
         @op.register_fake
         def _(hidden, args):
-            return [
+            out = [
                 torch.empty_like(hidden),
                 hidden.new_empty((hidden.shape[0],), dtype=torch.int32),
                 torch.empty_like(args[self.pool_index]),
             ]
+            if self.carry is not None:
+                out.append(hidden.new_empty((args[-1].shape[0], self.carry[1]),
+                                            dtype=torch.int32))
+            return out
 
         self.op = op
 
@@ -301,7 +334,8 @@ class DraftKind:
 
             full, in_specs, outs, donate = build_draft_call(
                 self.mesh, self.g, B, self.T, self.layout, self.layer,
-                tiles=wholestep_tiles(B, self.kw["max_groups"]), **self.kw,
+                tiles=wholestep_tiles(B, self.kw["max_groups"]), carry=self.carry,
+                **self.kw,
             )
             typed = make_typed_step_wrapper(
                 f"qwen38_mk_{self.tag}_b{B}", full, len(in_specs), len(outs)
@@ -347,8 +381,27 @@ class MkDraft(nn.Module):
         cache = qsa_layer_cache(attn)
         kw = dict(budget=budget, max_groups=max_groups, norm_eps=norm_eps,
                   rotary_dim=rotary_dim, vocab_shard=V)
+        # VLLM_TPU_MK_DRAFT_FRESH_SELECTION: step 0 refreshes the selection the loop
+        # steps attend (`_selection_rows`, bound by Qwen4ExpMTP.bind_shared_selection).
+        object.__setattr__(self, "carried", getattr(attn, "_selection_rows", None))
+        carry = None
+        if envs.VLLM_TPU_MK_DRAFT_FRESH_SELECTION:
+            union = qwen38_wholestep_call.UNION_ATTN  # set from the MK options at parse
+            # max_groups: carried_selection keeps group ids exact below 2**16.
+            if (self.carried is None or not union or draft_kv_dcp() > 1
+                    or max_groups > 1 << 16):
+                raise ValueError(
+                    "VLLM_TPU_MK_DRAFT_FRESH_SELECTION needs the draft bound to a "
+                    "shared selection (VLLM_TPU_QSA_DRAFT_SHARED_SELECTION), union "
+                    "attention (wholeunion=1), whole-page draft main KV (one union "
+                    "per request) and at most 2**16 groups per request"
+                )
+            carry = (attn.compress_ratio, int(self.carried.shape[1]))
         object.__setattr__(self, "kinds", {
-            t: DraftKind(mesh, g, layout, cache, t, **kw) for t in (STEP0_T, LOOP_T)
+            t: DraftKind(
+                mesh, g, layout, cache, t, carry=carry if t == STEP0_T else None, **kw
+            )
+            for t in (STEP0_T, LOOP_T)
         })
         spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V)
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
@@ -374,11 +427,17 @@ class MkDraft(nn.Module):
 
     def step(self, hidden: torch.Tensor, positions: torch.Tensor, T: int,
              metadata: dict, starts: torch.Tensor | None = None,
-             seq_lens: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(residual, tokens)` of one draft step on the fused input `hidden`
+             seq_lens: torch.Tensor | None = None,
+             carry_rows: torch.Tensor | None = None, write_carried: bool = True,
+             ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`(residual, tokens, carried)` of one draft step on the fused input `hidden`
         `[rows, hc*H]` (`Qwen4ExpMTP.fuse_inputs`), `T` rows per request.
         `starts` / `seq_lens` replace the metadata's query_start_loc / seq_lens
-        (a program whose forward context holds another step's metadata)."""
+        (a program whose forward context holds another step's metadata).
+        `carry_rows`: each request slot's last verified row (the step's `draft_rows`),
+        whose selection the loop steps then attend when the kind carries one: written
+        to the draft's carried rows (`write_carried`), else returned as `carried` for
+        a loop in the same program to take directly (None otherwise)."""
         md = metadata[self.attn_prefix]
         starts = (md.query_start_loc if starts is None else starts).to(torch.int32)
         seq = (md.seq_lens if seq_lens is None else seq_lens).to(torch.int32)
@@ -397,6 +456,13 @@ class MkDraft(nn.Module):
         ]
         if self.dcp_rank is not None:
             args.append(self.dcp_rank)  # main-KV DCP pair rank
-        res, tokens, pool = self.kinds[T].op(hidden, args)
+        kind = self.kinds[T]
+        if kind.carry is not None:
+            assert carry_rows is not None, "a carrying draft step needs its draft rows"
+            args.append(carry_rows.to(torch.int32))
+        res, tokens, pool, *carried = kind.op(hidden, args)
         self.pool.copy_(pool)  # as Qwen38WholeStep: the donated pool aliases in place
-        return res, tokens
+        if carried and write_carried:
+            update_rows_(self.carried, carried[0])
+            return res, tokens, None
+        return res, tokens, carried[0] if carried else None

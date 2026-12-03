@@ -84,9 +84,9 @@ class _StubMtp(nn.Module):
         self.model = NS(mk_draft=NS(max_rows=max_rows))
         self.traced_rows: list = []
 
-    def mk_draft_step(self, input_ids, positions, hidden, rows_per_request):
+    def mk_draft_step(self, input_ids, positions, hidden, rows_per_request, **kw):
         self.traced_rows.append(hidden.shape[0])
-        return hidden + 1, input_ids
+        return hidden + 1, input_ids, None
 
     def forward(self, input_ids, positions, hidden, *a, **k):
         return hidden * 2

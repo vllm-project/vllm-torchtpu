@@ -260,10 +260,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
     @staticmethod
     def _tail_attention(hidden, positions, layer, starts, seq_lens, context, tables,
-                        rows=None, loop_step=False):
+                        rows=None, loop_step=False, shared=None):
         """Stock attention (caches written for every token) before the tail kernel:
         `(hidden at the attended rows, attention)`. `loop_step` (a fused-loop step,
-        VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): main K/V only."""
+        VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): main K/V only. `shared`: the selection a loop
+        step attends, in place of the draft's carried rows."""
         block, _ = layer.attn_hyper_connection.mix(hidden)
         qsa_md = QSAMetadata(
             starts,
@@ -281,14 +282,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             return hidden[rows.clamp_min(0)], attention
         main_kv_only = loop_step and vllm_torchtpu_envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY
         return hidden, layer.self_attn.attend(
-            block, pos, qsa_md, main_kv_only=main_kv_only
+            block, pos, qsa_md, main_kv_only=main_kv_only, shared=shared
         )
 
-    def forward_greedy(self, input_ids, positions, hidden_states, step):
+    def forward_greedy(self, input_ids, positions, hidden_states, step, shared=None):
         """`(next hidden carry, greedy tokens int32)` of a fused-loop step through the
         tail kernel that also runs the final mixer, lm_head and greedy pick
         (`VLLM_TPU_MEGAKERNEL=...,mtpgreedy=1`): `forward` followed by the draft's
-        `compute_logits(...).argmax(-1)`, in one kernel call after attention."""
+        `compute_logits(...).argmax(-1)`, in one kernel call after attention.
+        `shared`: see `_tail_attention`."""
         tail = self.mk_tail
         assert tail is not None and tail.greedy_kind is not None
         hidden, layer, starts, seq_lens, context, tables = self._step_inputs(
@@ -296,7 +298,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         )
         hidden, attention = self._tail_attention(
             hidden, positions, layer, starts, seq_lens, context, tables,
-            loop_step=step > 0,
+            loop_step=step > 0, shared=shared,
         )
         return tail.greedy(hidden, attention)
 
@@ -461,10 +463,11 @@ class Qwen4ExpMTP(nn.Module):
         return True
 
     def mk_draft_step(self, input_ids, positions, hidden_states, rows_per_request: int,
-                      starts=None, seq_lens=None):
-        """VLLM_TPU_MK_DRAFT: `(next hidden carry, greedy tokens int32)` of one draft
-        step: `forward(...)` then `compute_logits(...).argmax(-1)` as one kernel call
-        (the input fusion stays here). `starts` / `seq_lens`: see `MkDraft.step`."""
+                      starts=None, seq_lens=None, carry_rows=None, write_carried=True):
+        """VLLM_TPU_MK_DRAFT: `(next hidden carry, greedy tokens int32, carried)` of one
+        draft step: `forward(...)` then `compute_logits(...).argmax(-1)` as one kernel
+        call (the input fusion stays here). `starts` / `seq_lens` / `carry_rows` /
+        `write_carried` and `carried`: see `MkDraft.step`."""
         mk = self.model.mk_draft
         assert mk is not None
         # The MK program is compiled only up to the kernel's rows
@@ -474,12 +477,16 @@ class Qwen4ExpMTP(nn.Module):
         hidden = self.model.fuse_inputs(input_ids, hidden_states, None)
         metadata = get_forward_context().attn_metadata
         return mk.step(hidden, positions, rows_per_request, metadata,
-                       starts=starts, seq_lens=seq_lens)
+                       starts=starts, seq_lens=seq_lens, carry_rows=carry_rows,
+                       write_carried=write_carried)
 
-    def mk_tail_greedy_step(self, input_ids, positions, hidden_states, step: int):
+    def mk_tail_greedy_step(self, input_ids, positions, hidden_states, step: int,
+                            shared=None):
         """`(next hidden carry, greedy tokens int32)` of one fused-loop step with the
         greedy tail kernel attached (`Qwen4ExpMultiTokenPredictor.forward_greedy`)."""
-        return self.model.forward_greedy(input_ids, positions, hidden_states, step)
+        return self.model.forward_greedy(
+            input_ids, positions, hidden_states, step, shared=shared
+        )
 
     def has_mk_tail_greedy(self) -> bool:
         tail = self.model.mk_tail

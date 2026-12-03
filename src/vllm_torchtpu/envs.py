@@ -192,6 +192,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_DRAFT_FUSED_LOOP: bool = False
     VLLM_TPU_MK_DRAFT_LOOP: bool = False
     VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY: bool = False
+    VLLM_TPU_MK_DRAFT_FRESH_SELECTION: bool = False
     VLLM_TPU_MK_QSEL_ASYNC: bool = False
     VLLM_TPU_MK_QSA_XREQ_PREFETCH: int = 0
     VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS: int = 16
@@ -1381,6 +1382,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the carried selection, and every position they write is a verify row of the
     # next step, whose draft step 0 rewrites it before any indexer reads it.
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
+    # With VLLM_TPU_MK_DRAFT and VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: MK draft step 0
+    # hands its own selection to the loop steps (each request's groups of its last
+    # verified row, from the kernel's union ids and row codes) instead of leaving the
+    # rows the last stock draft step 0 carried. Draft tokens change; the target
+    # verifies every one.
+    "VLLM_TPU_MK_DRAFT_FRESH_SELECTION": env_bool("VLLM_TPU_MK_DRAFT_FRESH_SELECTION"),
     # Whole-step QSA selection: the per-row id copies into SMEM and the new group's
     # loads / stores are issued together and waited once instead of in start-wait
     # pairs (distinct destinations; same bytes).

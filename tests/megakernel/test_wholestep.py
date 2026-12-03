@@ -312,7 +312,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            async_dma: bool = False, B: int | None = None, xreq: int = 0,
            skip_idle: bool = False, xmerge: bool = False, key_mp: int = 0, key_slots: int = 2,
            union_split: int = 0, R: int = 2, geom=None, early_loads: bool = False,
-           pair_score: bool = False, row_io: bool = False, block_tokens: int = 128):
+           pair_score: bool = False, row_io: bool = False, block_tokens: int = 128,
+           sel_out: bool = False):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -361,7 +362,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
                    **(dict(xmerge=True) if xmerge else {}),
                    **(dict(union_split=union_split) if union_split else {}),
                    **(dict(early_loads=True) if early_loads else {}),
-                   **(dict(pair_score=True) if pair_score else {}))
+                   **(dict(pair_score=True) if pair_score else {}),
+                   **(dict(sel_out=True) if sel_out else {}))
     spec = wholestep_spec(
         g_,
         R,
@@ -415,6 +417,10 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
         d["_stats"] = np.asarray(outs[UNION_STATS]).reshape(
             R, n_att, UNION_STATS_REQS, -1
         )[:, :, :nreq]
+    if sel_out:
+        from vllm_torchtpu.megakernel.wholestep.qsa_full_c import SEL_OUT
+
+        d["_sel"] = np.asarray(outs[SEL_OUT]).reshape(R, n_att, nreq, -1)
     return res, np.asarray(ref, np.float32), x0, ck, ring, steps, iq, ids, d
 
 
@@ -747,6 +753,43 @@ def test_union_physical_ids_bit_identical():
         run = _run_c(long=True, rank_ids=True, union=True, phys=True, **kw)
         for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids")):
             np.testing.assert_array_equal(run[i], base[i], err_msg=f"{name} {kw}")
+
+
+@pytest.mark.parametrize("kw", [
+    dict(),
+    dict(xmerge=True),
+    # Union tiles split over the ranks sharing one KV head (each still holds the union).
+    dict(xmerge=True, union_split=2, shared_kv=True,
+         geom=dataclasses.replace(G, NKV=1)),
+    # The served draft form: paired scoring, early loads, idle request slots skipped.
+    dict(ctx=[6000, 100], max_groups=2048, xreq=2, skip_idle=True, xmerge=True,
+         key_slots=3, R=8, B=8, geom=dataclasses.replace(G, NH=8, KH=8, VH=24),
+         early_loads=True, pair_score=True),
+])
+def test_sel_out_holds_each_rows_selection(kw):
+    """`sel_out`: per QSA layer and request, the ascending union ids and row codes;
+    row t's groups (code bit t) are exactly its pool-path ids, on every rank, and the
+    residual is unchanged by the extra output."""
+    kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True, **kw)
+    base = _run_c(**kw)
+    run = _run_c(sel_out=True, **kw)
+    np.testing.assert_array_equal(run[0], base[0])
+    ids, d = run[7][0], run[8]
+    sel = d["_sel"]
+    KU = sel.shape[-1] // 2
+    for o in range(ids.shape[0]):
+        for q in range(len(kw.get("ctx", CTX_C))):
+            ga = int(d["ctxq"][q]) // 4
+            for rk in range(sel.shape[0]):
+                u_ids, codes = sel[rk, o, q, :KU], sel[rk, o, q, KU:]
+                live = codes != 0
+                assert np.all(np.diff(u_ids[live]) > 0), (rk, o, q)
+                for t in range(4):
+                    r = q * 4 + t
+                    n = min(int(d["nvis"][r]), BUDGET)
+                    want = {int(x) for x in ids[o, r, :n] if x < ga}
+                    got = {int(x) for x in u_ids[(codes >> t) & 1 == 1]}
+                    assert got == want, (rk, o, q, t, sorted(got ^ want)[:8])
 
 
 def test_union_stats_count_the_rows_selections():
