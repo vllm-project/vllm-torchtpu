@@ -131,6 +131,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         union_phys_mxu: int = 0,
         union_phys_one: bool = False,
         union_split: int = 0,
+        skip_row_ids: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -263,6 +264,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
             "the sharded indexer selects per request"
         )
         self.union_attn = union_attn
+        # `skip_row_ids` (VLLM_TPU_MK_QSA_SKIP_ROW_IDS, main call; T10): under union attention
+        # the step reads per selection row only its count (`qi_kvl`), its g_a flag (`qc_sga`)
+        # and the request's union, so the selecting core skips each row's pool-path id
+        # compaction, its `qi_id` / SMEM `qi_ids` copies, and the selection exchange carries
+        # count and flag only. Kept with `export_ids` (which reads `qi_id`). Exact.
+        self.skip_row_ids = bool(skip_row_ids) and bool(union_attn) and not self.export_ids
+        if self.skip_row_ids:
+            _log_once("MK QSA skip row ids active: union attention without per-row id lists")
         assert not union_attn or per_request_scores, "the union is built per request"
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp

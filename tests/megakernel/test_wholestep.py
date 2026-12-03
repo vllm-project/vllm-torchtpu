@@ -296,7 +296,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            req_async: int = 0, nvis_balance: bool = False, uattn_lite: bool = False,
            key_lanes: int = 0, export: bool = False, select_nvis: int = 0,
            nvis_rows: tuple | None = None, phys_mxu: int = 0, union_split: int = 0,
-           R: int = 2, geom=None):
+           R: int = 2, geom=None, **blk_kw):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -347,7 +347,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
                    **(dict(nvis_rows=nvis_rows) if nvis_rows else {}),
                    **(dict(union_phys_mxu=pps) if phys_mxu else {}),
                    **(dict(union_phys_one=True) if phys_mxu == 2 else {}),
-                   **(dict(union_split=union_split) if union_split else {}))
+                   **(dict(union_split=union_split) if union_split else {}),
+                   **blk_kw)
     spec = wholestep_spec(
         g_,
         R,
@@ -2101,3 +2102,113 @@ def test_union_split_unshared_kv_is_caught(monkeypatch):
     kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=False, R=2, geom=geom)
     with pytest.raises(AssertionError):
         _assert_split_close(_run_c(**kw), _run_c(**kw, union_split=2))
+
+
+# VLLM_TPU_MK_QSA_SKIP_ROW_IDS (T10): the union attention reads no per-row id list. Served
+# main-call forms: merged exchange with the ranged / full row selection (NVIS cut), the
+# two-exchange path, main-KV DCP-2 with the lane pack, the union split, the unrolled path.
+SKIP_ROW_IDS_CASES = [
+    ("xmerge_ranged", dict(B=16, xmerge=True, req_async=1, select_nvis=3, nvis_rows=(16, 16),
+                           max_groups=8192, ctx=[30001, 9000, 777, 0]), "16384", 1),
+    ("xmerge_full", dict(B=16, xmerge=True, req_async=1, select_nvis=3, nvis_rows=(16, 16),
+                         max_groups=8192, ctx=[30001, 9000, 777, 0]), "1024", 1),
+    ("two_exchanges", dict(B=8, ctx=[3001, 100, 0, 0]), "16384", 1),
+    ("dcp2_lanepack", dict(B=16, xmerge=True, req_async=1, select_nvis=3, nvis_rows=(16, 16),
+                           max_groups=8192, ctx=[30001, 9000, 777, 0], phys_mxu=2), "16384", 2),
+]
+
+
+def _skip_ids_kw(monkeypatch, kw: dict, cut: str, dcp: int) -> dict:
+    from vllm_torchtpu.models.vllm.qwen4_exp import pool_layout
+
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT", "1")
+    monkeypatch.setenv("VLLM_TPU_MK_FP8_DENSE_READ", "1")
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_THR_FAST", "1" if dcp == 1 else "te")
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_NVIS_CUT", cut)
+    run_kw = dict(long=True, rank_ids=True, union=True, shard=True, loop=True,
+                  async_dma=True, xreq=2, shared_kv=True)
+    if dcp > 1:
+        monkeypatch.setenv(pool_layout.MAIN_KV_DCP_ENV, str(dcp))
+        monkeypatch.setenv("VLLM_TPU_MK_QSA_UNION_LANEPACK", "1")
+        run_kw.update(dcp=dcp)
+    run_kw.update(kw)
+    return run_kw
+
+
+def _assert_skip_ids_identical(base: tuple, run: tuple) -> None:
+    """Every output the step produces (residual, compressed keys, ring, kr / ir rows)
+    byte-identical; the debug id output is not written under the skip."""
+    assert np.isfinite(base[0]).all()
+    for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new")):
+        np.testing.assert_array_equal(run[i], base[i], err_msg=name)
+    for k in ("_kr_new", "_ir_new"):
+        np.testing.assert_array_equal(run[8][k], base[8][k], err_msg=k)
+
+
+@pytest.mark.parametrize("name,kw,cut,dcp", SKIP_ROW_IDS_CASES, ids=[c[0] for c in SKIP_ROW_IDS_CASES])
+def test_skip_row_ids_bit_identical(monkeypatch, name, kw, cut, dcp):
+    """VLLM_TPU_MK_QSA_SKIP_ROW_IDS: no per-row compaction, SMEM id copies or exchanged id
+    lanes; every step output byte-identical, and no row id copy is issued."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+
+    run_kw = _skip_ids_kw(monkeypatch, kw, cut, dcp)
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    calls = []
+    orig = qc.QSAFullStepBlock._start_ids_copies
+
+    def spy(self, ctx, r):  # noqa: ANN001
+        calls.append(1)
+        return orig(self, ctx, r)
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_start_ids_copies", spy)
+    run = _run_c(**run_kw, skip_row_ids=True)
+    assert not calls
+    _assert_skip_ids_identical(base, run)
+
+
+def test_skip_row_ids_union_split_bit_identical(monkeypatch):
+    """The same under the union split (4 ranks sharing one KV head, the c16 form)."""
+    import gc
+
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT", "1")
+    monkeypatch.setenv("VLLM_TPU_MK_FP8_DENSE_READ", "1")
+    geom = dataclasses.replace(G, NH=8, NKV=1)
+    kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, R=4, geom=geom,
+              loop=True, B=16, ctx=[3001, 100, 3, 2000], async_dma=True, xreq=2, req_async=1,
+              phys_mxu=2, max_groups=4096, xmerge=True, uattn_lite=True, union_split=4)
+    base = _run_c(**kw)
+    jax.clear_caches()
+    gc.collect()
+    run = _run_c(**kw, skip_row_ids=True)
+    _assert_skip_ids_identical(base, run)
+
+
+def test_skip_row_ids_wrong_count_is_caught(monkeypatch):
+    """Mutation: under the skip, one row's exchanged count arrives 4 keys short (the count
+    is all the union attention reads of a row); the comparison must fail."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+
+    run_kw = _skip_ids_kw(monkeypatch, SKIP_ROW_IDS_CASES[0][1], "16384", 1)
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    orig = qc.QSAFullStepBlock._exchange_merged
+
+    def wrong(self, ctx):  # noqa: ANN001
+        orig(self, ctx)
+        ctx.scr["qi_kvl"][1] = jnp.maximum(ctx.scr["qi_kvl"][1] - 4, 0)
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_exchange_merged", wrong)
+    run = _run_c(**run_kw, skip_row_ids=True)
+    with pytest.raises(AssertionError):
+        _assert_skip_ids_identical(base, run)
+
+
+def test_skip_row_ids_option_and_export(monkeypatch):
+    """The env reaches the main call's options; `export_ids` keeps the ids."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+
+    monkeypatch.delenv("VLLM_TPU_MK_QSA_SKIP_ROW_IDS", raising=False)
+    assert "skip_row_ids" not in wc.main_call_options(16)
+    monkeypatch.setenv("VLLM_TPU_MK_QSA_SKIP_ROW_IDS", "1")
+    assert wc.main_call_options(16).get("skip_row_ids") is True

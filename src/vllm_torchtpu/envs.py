@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_SELECT_NVIS: int = 0
     VLLM_TPU_MK_AR_HIER_SMALL: bool = False
     VLLM_TPU_MK_QSA_XMERGE: bool = False
+    VLLM_TPU_MK_QSA_SKIP_ROW_IDS: bool = False
     VLLM_TPU_MK_QSA_UNION_LANEPACK: bool = False
     VLLM_TPU_MK_FP8_DENSE_READ: bool = False
     VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT: bool = False
@@ -1441,6 +1442,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DCP): the selection exchange and the union exchange of each QSA layer go out as one
     # all-gather (`QSAFullIndexedBlock.xmerge`). Exact: same int32 payloads, one transfer.
     "VLLM_TPU_MK_QSA_XMERGE": env_bool("VLLM_TPU_MK_QSA_XMERGE"),
+    # Whole-step megakernel QSA, main call, union attention (T10 port, default off, exact):
+    # the selecting core skips each row's pool-path id compaction and its SMEM copies, and
+    # the selection exchange carries only each row's count and g_a flag
+    # (`QSAFullIndexedBlock.skip_row_ids`). Ignored with VLLM_TPU_MK_WHOLE_EXPORT_SELECTION.
+    "VLLM_TPU_MK_QSA_SKIP_ROW_IDS": env_bool("VLLM_TPU_MK_QSA_SKIP_ROW_IDS"),
     # Whole-step megakernel QSA ranged union (`select_nvis` >= 2) under main-KV DCP2 without
     # compressed-key DCP: each pair rank's union packs the lanes it owns from two adjacent code
     # rows into one (`_nvis_union`), scanning half the rows instead of all of them under an

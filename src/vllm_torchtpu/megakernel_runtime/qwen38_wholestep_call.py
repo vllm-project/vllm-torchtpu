@@ -199,6 +199,7 @@ _MK_BLOCK_FIELDS = (
     ("phys_mxu", "union_phys_mxu"),  # wholephysmxu: copied table columns (0 = off)
     ("phys_one", "union_phys_one"),  # wholephysmxu=2: one matmul per 128 ids
     ("union_split", "union_split"),  # VLLM_TPU_MK_QSA_UNION_SPLIT (0 = off)
+    ("skip_row_ids", "skip_row_ids"),  # VLLM_TPU_MK_QSA_SKIP_ROW_IDS (T10)
 )
 _MK_TILE_FIELDS = ("hier", "rel_fetch", "nbe", "nbd", "vmem_mib")
 
@@ -369,6 +370,8 @@ def main_call_options(B: int | None = None) -> dict:
     out: dict = {}
     if envs.VLLM_TPU_MK_QSA_XMERGE:
         out["xmerge"] = True
+    if envs.VLLM_TPU_MK_QSA_SKIP_ROW_IDS:
+        out["skip_row_ids"] = True
     if skip_idle_on(B) and LOOP_REQUESTS:
         out["skip_idle"] = True
     ways = union_split_for(B)

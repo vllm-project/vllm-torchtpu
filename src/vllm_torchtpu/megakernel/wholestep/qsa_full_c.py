@@ -323,12 +323,23 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             ]
         return out
 
+    @property
+    def _row_ids(self) -> bool:
+        """Each row's compacted pool-path ids (`qi_id` / `qi_ids`) are built and exchanged
+        (not `skip_row_ids`)."""
+        return not self.skip_row_ids
+
+    def _sel_meta_lane(self) -> int:
+        """Lane of a selection exchange row holding `qi_kvl` (`qc_sga` is the next): after
+        the row's `K` ids, or first when the ids are not exchanged (`_row_ids`)."""
+        return self.budget if self._row_ids else 0
+
     def _shard_rows(self, ex: ExecSpec) -> tuple[int, int, int]:
         """(requests per rank, rows per rank, exchange row width) of the sharded
         indexer."""
         nreq = ex.MB // ex.T
         npr = -(-nreq // self._runs(ex))
-        return npr, npr * ex.T, -(-(self.budget + 2) // 128) * 128
+        return npr, npr * ex.T, -(-(self._sel_meta_lane() + 2) // 128) * 128
 
     def _runs(self, ex: ExecSpec) -> int:
         """Request runs of the sharded indexer: one per rank, or per pair (`compressed_dcp`:
@@ -548,11 +559,12 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             digit=self.nvis_digit,
         )
 
-    def _nvis_row(self, ctx: Any, r: Any, lo: Any, s0: Any, ga: Any, consts: tuple) -> tuple:
+    def _nvis_row(self, ctx: Any, r: Any, lo: Any, s0: Any, ga: Any, consts: tuple,
+                  ids: bool = True) -> tuple:
         """`row`'s selection and compaction of row `r` over the score rows holding its
         visible groups, two `CM`-row halves per compaction chunk (under `compressed_dcp` the
         two halves may sit in the two ranks' score halves). Returns (ids `[1, K]` int32
-        positions, g_a selected, kept)."""
+        positions, g_a selected, kept); `ids=False` (`skip_row_ids`): no compaction, ids None."""
         scr, K, CM = ctx.scr, self.budget, self.nvis_rows[1]
         rs = self.max_groups // 128 // self.n_chunks
         nvs = ctx.extra[NVIS][r]
@@ -585,6 +597,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 sels.append(s2 & (b >= 0))
                 bases.append(base)
 
+            if not ids:
+                return acc, tot, sga, kept
+
             def row_of(rj: Any) -> Any:
                 return jnp.where(rj < CM, bases[0] + rj, bases[1] + rj - CM)
 
@@ -596,7 +611,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             0, (m + 1) // 2, it,
             (jnp.zeros((1, K), F32), jnp.zeros((1, 1), F32), z, z),
         )
-        return acc.astype(I32), jnp.sum(sga), jnp.sum(kept)
+        return (acc.astype(I32) if ids else None), jnp.sum(sga), jnp.sum(kept)
 
     def _nvis_union(self, ctx: Any, lo: Any, r: Any, KU: int, D: int, gpp: int,
                     nv_max: Any) -> None:
@@ -1071,7 +1086,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     ga = ctx.extra[CTXQ][r // T] // 4
 
                     def ranged() -> Any:
-                        pos, sga, kept = self._nvis_row(ctx, r, lo, s0, ga, nconsts)
+                        pos, sga, kept = self._nvis_row(ctx, r, lo, s0, ga, nconsts,
+                                                        ids=self._row_ids)
                         scr["qc_sga"][r] = sga
                         return pos, kept
 
@@ -1119,6 +1135,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     scr["qu_code"][rows] = scr["qu_code"][rows] | jnp.where(
                         sel & (lid < ga), jnp.left_shift(1, r - lo), 0
                     )
+                if not self._row_ids:  # `skip_row_ids`: only the count is read
+                    return None, kept
                 if lm:  # the pool-path set compacted whole (at most K groups)
                     pos = ix.compact_sel(sel & (lid < ga), jnp.zeros((1, 1), I32) + kept, K,
                                          consts)
@@ -1130,19 +1148,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 return pos, kept
 
             def tail(r: Any, pos: Any, kept: Any, carry: Any) -> Any:
-                scr["qi_id"][r] = self._cdcp_gid(ctx, pos) if cdcp else pos
-                cs = self._ids_copies(ctx, r)
-                for c in cs:
-                    c.start()
-                if not self.async_dma:
-                    for c in cs:
-                        c.wait()
+                if self._row_ids:
+                    scr["qi_id"][r] = self._cdcp_gid(ctx, pos) if cdcp else pos
+                    self._start_ids_copies(ctx, r)
                 scr["qi_kvl"][r] = 4 * kept
                 return carry
 
             with ctx.stream.sc("qsa_rowsel", 2):
                 jax.lax.fori_loop(lo, lo + n, row, 0)
-                if self.async_dma:
+                if self.async_dma and self._row_ids:
                     self._wait_ids_copies(ctx, n)
             if self.union_attn:  # per-request call: rows [lo, lo + T) are request lo // T
                 KU, D = self._union_width(ex), max(self.dcp, 1)
@@ -1369,6 +1383,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             ),
         ]
 
+    def _start_ids_copies(self, ctx: Any, r: Any) -> None:
+        """Start row `r`'s `_ids_copies` (and wait them unless `async_dma`)."""
+        cs = self._ids_copies(ctx, r)
+        for c in cs:
+            c.start()
+        if not self.async_dma:
+            for c in cs:
+                c.wait()
+
     def _wait_ids_copies(self, ctx: Any, n: Any) -> None:
         """`async_dma`: retire `n` rows' `_ids_copies` (equal-sized copies per semaphore; the
         rows' destinations are distinct, so their order is unobservable)."""
@@ -1398,15 +1421,17 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         lane = jax.lax.broadcasted_iota(I32, (1, W), 1)
         lo = self._run(ctx) * rows
         scr["qi_z"][...] = jnp.zeros((1, 128), I32)  # set by select_rows only on owners
+        K0 = self._sel_meta_lane()
 
         def pack(i: Any, carry: Any) -> Any:
             r = jnp.minimum(lo + i, MB - 1)  # past the last request: never read
-            scr["qg_send"][i, :, pl.ds(0, K)] = scr["qi_id"][r]
-            head = jnp.where(lane == K, scr["qi_kvl"][r], 0)
+            if self._row_ids:
+                scr["qg_send"][i, :, pl.ds(0, K)] = scr["qi_id"][r]
+            head = jnp.where(lane == K0, scr["qi_kvl"][r], 0)
             scr["qg_send"][i] = jnp.where(
-                lane < K,
+                lane < K0,
                 scr["qg_send"][i],
-                jnp.where(lane == K + 1, scr["qc_sga"][r], head),
+                jnp.where(lane == K0 + 1, scr["qc_sga"][r], head),
             )
             return carry
 
@@ -1416,19 +1441,15 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         def unpack(r: Any, carry: Any) -> Any:
             o = r // T // npr
             row = scr["qg_recv"][o, r - o * rows]
-            scr["qi_id"][r] = row[:, :K]
-            scr["qi_kvl"][r] = jnp.sum(jnp.where(lane == K, row, 0))
-            scr["qc_sga"][r] = jnp.sum(jnp.where(lane == K + 1, row, 0))
-            cs = self._ids_copies(ctx, r)
-            for c in cs:
-                c.start()
-            if not self.async_dma:
-                for c in cs:
-                    c.wait()
+            scr["qi_kvl"][r] = jnp.sum(jnp.where(lane == K0, row, 0))
+            scr["qc_sga"][r] = jnp.sum(jnp.where(lane == K0 + 1, row, 0))
+            if self._row_ids:
+                scr["qi_id"][r] = row[:, :K]
+                self._start_ids_copies(ctx, r)
             return carry
 
         jax.lax.fori_loop(0, MB, unpack, 0)
-        if self.async_dma:
+        if self.async_dma and self._row_ids:
             self._wait_ids_copies(ctx, MB)
         if self.union_attn:
             self._exchange_unions(ctx)
@@ -1451,6 +1472,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         scr["qi_z"][...] = jnp.zeros((1, 128), I32)  # set by select_rows only on owners
 
         bal = self._balanced(ex)
+        K0 = self._sel_meta_lane()
 
         def pack(i: Any, carry: Any) -> Any:
             if bal:  # `nvis_balance`: the run's i-th request (an empty slot: never read)
@@ -1461,12 +1483,13 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                     else jnp.minimum(run * rows + i * T + t, MB - 1)  # past the last request: never read
                 )
                 at = t * WS
-                send[i, :, pl.ds(at, K)] = scr["qi_id"][r]
-                head = jnp.where(lane == K, scr["qi_kvl"][r], 0)
+                if self._row_ids:
+                    send[i, :, pl.ds(at, K)] = scr["qi_id"][r]
+                head = jnp.where(lane == K0, scr["qi_kvl"][r], 0)
                 send[i, :, pl.ds(at, WS)] = jnp.where(
-                    lane < K,
+                    lane < K0,
                     send[i, :, pl.ds(at, WS)],
-                    jnp.where(lane == K + 1, scr["qc_sga"][r], head),
+                    jnp.where(lane == K0 + 1, scr["qc_sga"][r], head),
                 )
             q = qb if bal else jnp.minimum(run * npr + i, nreq - 1)  # past the last: never read
             send[i, :, pl.ds(u0, W)] = scr["qu_id"][q]
@@ -1484,15 +1507,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             for t in range(T):
                 r = q * T + t
                 row = recv[o, j, :, pl.ds(t * WS, WS)]
-                scr["qi_id"][r] = row[:, :K]
-                scr["qi_kvl"][r] = jnp.sum(jnp.where(lane == K, row, 0))
-                scr["qc_sga"][r] = jnp.sum(jnp.where(lane == K + 1, row, 0))
-                cs = self._ids_copies(ctx, r)
-                for c in cs:
-                    c.start()
-                if not self.async_dma:
-                    for c in cs:
-                        c.wait()
+                scr["qi_kvl"][r] = jnp.sum(jnp.where(lane == K0, row, 0))
+                scr["qc_sga"][r] = jnp.sum(jnp.where(lane == K0 + 1, row, 0))
+                if self._row_ids:
+                    scr["qi_id"][r] = row[:, :K]
+                    self._start_ids_copies(ctx, r)
             urow = recv[o, j, :, pl.ds(u0, 2 * W + 128)]
             scr["qu_id"][q] = urow[:, :W]
             scr["qu_cd"][q] = urow[:, W : 2 * W]
@@ -1514,7 +1533,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             jax.lax.fori_loop(0, self._runs(ex) * npr, unpack_bal, 0)
         else:
             jax.lax.fori_loop(0, nreq, unpack, 0)
-        if self.async_dma:
+        if self.async_dma and self._row_ids:
             self._wait_ids_copies(ctx, MB)
 
     @_scoped("qsa_ux")
