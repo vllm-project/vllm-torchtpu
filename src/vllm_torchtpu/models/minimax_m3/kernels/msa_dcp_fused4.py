@@ -54,6 +54,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -567,6 +568,7 @@ def fused_attend_and_merge(
             disable_bounds_checks=True,
         ),
         interpret=msa_dcp_fused._INTERPRET if interpret else False,
+        cost_estimate=cost_hint.estimate("fused4", num_tokens),
         name="minimax_m3_msa_dcp4_fused_decode",
     )(
         rank,

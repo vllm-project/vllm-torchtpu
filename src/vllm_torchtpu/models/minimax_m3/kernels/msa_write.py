@@ -33,6 +33,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
@@ -480,6 +481,7 @@ def write_runs(
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("write_runs", pages.shape[0]),
         name="minimax_m3_msa_write_runs",
     )(*scalars, *inputs, *caches)
 
@@ -639,6 +641,7 @@ def write_fp4_runs(
             vmem_limit_bytes=max(32 << 20, vmem_bytes + (16 << 20)),
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("write_runs", num_tokens),
         name="minimax_m3_msa_write_runs",
     )(num_runs[None], *run_tables, *inputs, *caches)
 
