@@ -220,16 +220,42 @@ def test_pool_page_override_respects_upstream_prefix_validation(monkeypatch, pre
     assert {spec.page_size_bytes for spec in specs.values()} == {layout.page_bytes}
 
 
-@pytest.mark.parametrize(
-    "connector", ["Qwen4ExpRaidenConnector", "TPURaidenOffloadingConnector"]
-)
-def test_rejects_any_kv_connector(connector):
+def test_verify_and_update_config_promotes_mamba_cache_mode_for_prefix_caching(
+    monkeypatch,
+):
+    from vllm.config import CacheConfig
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.config import (
+        Qwen4ExpForCausalLMConfig,
+        TPUQwen4ExpConfig,
+    )
+
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "1")
+    monkeypatch.setattr(
+        Qwen4ExpForCausalLMConfig,
+        "verify_and_update_config",
+        staticmethod(lambda cfg: None),
+    )
+    cfg = config()
+    cfg.cache_config = CacheConfig(
+        block_size=128,
+        cache_dtype="fp8_e4m3",
+        enable_prefix_caching=True,
+        mamba_cache_mode="none",
+        mamba_ssm_cache_dtype="bfloat16",
+    )
+    TPUQwen4ExpConfig.verify_and_update_config(cfg)
+    assert cfg.cache_config.mamba_cache_mode == "align"
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "UnsupportedConnector"])
+def test_rejects_unsupported_kv_connector(connector):
     from types import SimpleNamespace
 
     cfg = config()
     validate_config(cfg)
     cfg.kv_transfer_config = SimpleNamespace(kv_connector=connector)
-    with pytest.raises(ValueError, match="no KV connector"):
+    with pytest.raises(ValueError, match="Qwen4Exp PD requires"):
         validate_config(cfg)
 
 

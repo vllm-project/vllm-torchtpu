@@ -121,6 +121,15 @@ def env_strict_bool(env_name: str) -> Callable[[], bool]:
         raise ValueError(f"{env_name} must be 0 or 1, got {value!r}")
 
     return _get_strict_bool_env
+def env_exact_one(env_name: str) -> Callable[[], bool]:
+    """True only when the env var is literally ``"1"``; otherwise False."""
+
+    def _get_exact_one_env() -> bool:
+        return (
+            os.getenv(env_name) == "1"  # experimental-env-read: served reference flags
+        )
+
+    return _get_exact_one_env
 
 
 def env_int(env_name: str, default: int) -> Callable[[], int]:
@@ -280,7 +289,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_ADAPTIVE_SC_SLAB_SCATTER": env_bool("MOE_ADAPTIVE_SC_SLAB_SCATTER"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
+    "QWEN4_EXP_MAX_POOL_BYTES": env_optional_int("QWEN4_EXP_MAX_POOL_BYTES"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
+    "QWEN4_EXP_PACK_COMPRESSED_K": env_optional_bool("QWEN4_EXP_PACK_COMPRESSED_K"),
+    "QWEN4_EXP_PACK_MAIN_KV": env_optional_bool("QWEN4_EXP_PACK_MAIN_KV"),
+    "QWEN4_EXP_PD_BATCHED_ADMISSION": env_bool("QWEN4_EXP_PD_BATCHED_ADMISSION"),
+    "QWEN4_EXP_PD_DEFER_LOAD_SUBMIT": env_bool("QWEN4_EXP_PD_DEFER_LOAD_SUBMIT"),
+    "QWEN4_EXP_PD_DRAFT_KV": env_bool("QWEN4_EXP_PD_DRAFT_KV"),
+    "QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS": env_bool("QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS"),
+    "QWEN4_EXP_PD_EARLY_POLL": env_bool("QWEN4_EXP_PD_EARLY_POLL"),
+    "QWEN4_EXP_PD_FAST_ADMIT": env_bool("QWEN4_EXP_PD_FAST_ADMIT"),
+    "QWEN4_EXP_PD_LANDX_DEFER_REPACK": env_bool("QWEN4_EXP_PD_LANDX_DEFER_REPACK"),
+    "QWEN4_EXP_PD_REPACK_SHAPE": env_str("QWEN4_EXP_PD_REPACK_SHAPE", ""),
+    "QWEN4_EXP_PD_ROUTED_DST": env_str("QWEN4_EXP_PD_ROUTED_DST", ""),
+    "QWEN4_EXP_PD_STAGING_BYTES": env_int("QWEN4_EXP_PD_STAGING_BYTES", 8 << 30),
+    "QWEN4_EXP_PD_STAGING_LEASES": env_nonnegative_int(
+        "QWEN4_EXP_PD_STAGING_LEASES", 0
+    ),
+    "QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS": env_nonnegative_int(
+        "QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS", 3
+    ),
+    "QWEN4_EXP_PD_SYNC_REPACK": env_bool("QWEN4_EXP_PD_SYNC_REPACK"),
+    "QWEN4_EXP_PD_VERIFY_SPLIT_KEYS": env_bool("QWEN4_EXP_PD_VERIFY_SPLIT_KEYS"),
+    "QWEN4_EXP_POOL_GRAPH_COPIES": env_nonnegative_int(
+        "QWEN4_EXP_POOL_GRAPH_COPIES", 0
+    ),
+    "QWEN4_EXP_POOL_HEADROOM_BYTES": env_optional_int("QWEN4_EXP_POOL_HEADROOM_BYTES"),
+    "QWEN4_EXP_POOL_SIZING": env_str("QWEN4_EXP_POOL_SIZING", "hbm"),
+    "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
+        "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
+    ),
+    "QWEN4_EXP_STATIC_POOL_FILL": env_int("QWEN4_EXP_STATIC_POOL_FILL", 0),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
         "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
     ),
@@ -323,6 +362,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         case_sensitive=False,
     ),
     "TPU_MOE_NONEP_RFORM_PORT": env_bool("TPU_MOE_NONEP_RFORM_PORT"),
+    "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
+        "TPU_KV_CACHE_GROUP_SIZE_RULE", None, ["gcd", "min"]
+    ),
     "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
     "TPU_QWEN4_HC_DECODE_COMPARE": env_bool("TPU_QWEN4_HC_DECODE_COMPARE"),
     "TPU_QWEN4_HC_DECODE_FOLD": env_bool("TPU_QWEN4_HC_DECODE_FOLD"),
@@ -444,6 +486,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES"
     ),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
+    "VLLM_TPU_PD_GATHER_BULK": env_exact_one("VLLM_TPU_PD_GATHER_BULK"),
+    "VLLM_TPU_PD_STAGING_FOLD": env_exact_one("VLLM_TPU_PD_STAGING_FOLD"),
     "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
     "VLLM_TPU_PLE_CHANNEL_SHARD": env_with_choices(
         "VLLM_TPU_PLE_CHANNEL_SHARD", "0", ["0", "4"]
