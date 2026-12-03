@@ -221,3 +221,24 @@ if _libtpu_extra_args:
     if _existing_libtpu_args:
         _assembled = _assembled + " " + _existing_libtpu_args
     os.environ["LIBTPU_INIT_ARGS"] = _assembled
+
+
+def _patch_fast_compiled_call() -> None:
+    """Hook torch.compile for direct cache dispatch / GLOBAL_STATE filter."""
+    from vllm_torchtpu import envs
+
+    if not (
+        envs.VLLM_TPU_FAST_COMPILED_CALL or envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE
+    ):
+        return
+    from vllm_torchtpu.compilation import fast_compiled_call
+
+    fast_compiled_call.install(
+        fast=envs.VLLM_TPU_FAST_COMPILED_CALL,
+        drop_global_state=envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE,
+        memo=envs.VLLM_TPU_FAST_CALL_GUARD_MEMO,
+        log_every=envs.VLLM_TPU_FAST_CALL_LOG_EVERY,
+    )
+
+
+_patch_fast_compiled_call()
