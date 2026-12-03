@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
+    VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
@@ -1321,6 +1322,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Offload connector: period in seconds for cumulative host-tier telemetry
     # logs (<= 0 disables). Host-only.
     "VLLM_TPU_OFFLOAD_TELEMETRY_S": env_float("VLLM_TPU_OFFLOAD_TELEMETRY_S", 60.0),
+    # Offload connector: one line per request at its first lookup with the HBM
+    # and tier hits and what each level held of its blocks
+    # (offload/lookup_log.py). Host-only.
+    "VLLM_TPU_PREFIX_LOOKUP_LOG": env_bool("VLLM_TPU_PREFIX_LOOKUP_LOG", default=False),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
