@@ -818,6 +818,11 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             mask = (jnp.arange(mp) < t).astype(F32).reshape(mp, 1)
         else:
             mask = jnp.pad((row_mask.reshape(-1) != 0).astype(F32), (0, mp - t)).reshape(mp, 1)
+        if wdma:
+            # The BlockSpec memory space is only the kernel's view: without a constraint on the operand XLA still
+            # copies these weights into VMEM ahead of the call (serial copy-start/done, measured c1 j-d05e4aa8) and
+            # the in-kernel DMA is then VMEM -> VMEM. Pin them in HBM so the kernel's DMA is the only copy.
+            gate_w, sh_w1, sh_w2 = (pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in (gate_w, sh_w1, sh_w2))
         return (xa, res, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
                 sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
     hier_mode = None

@@ -40,9 +40,11 @@ the first / second all-reduce as one round (measured slower, j-bc81d93d); hier
 runs both all-reduces in-kernel with the served two-level protocol on the
 served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
 bits as the served two-level kernel there, not the flat one); wdma fetches the router and
-shared-expert weights in-kernel at entry (measured slower, j-5ac21e88), wdma_bar /
-wdma_ar1 start those DMAs after the barrier / under the first all-reduce's first
-round instead (each waited right before its use);
+shared-expert weights in-kernel at entry from HBM-pinned operands, under the
+barrier and the first all-reduce, instead of XLA's serial VMEM operand copies
+(c4 microbench j-7bc6a784: -1.4 / -2.3 / -2.0 us/layer at T8 / T16 / T24),
+wdma_bar / wdma_ar1 start those DMAs after the barrier / under the first
+all-reduce's first round instead (each waited right before its use);
 gate_bf16 registers a bf16 copy of the router weight on each armed layer that
 both the served router and the kernel read (persist_bf16_router). Call-overhead
 options (M1, same bits): norank takes the rank from the device id (no rank
