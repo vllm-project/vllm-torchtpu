@@ -56,7 +56,9 @@ def launch_config(monkeypatch, instance, *, offload=True, overlap=False):
         instance_id=instance,
         parallel_config=NS(data_parallel_size=8, tensor_parallel_size=1),
         scheduler_config=NS(max_num_seqs=8),
-        compilation_config=NS(splitting_ops=None),
+        compilation_config=NS(
+            splitting_ops=None, pass_config=NS(fuse_rope_kvcache_cat_mla=None)
+        ),
         cache_config=CacheConfig(
             block_size=128, enable_prefix_caching=False, mamba_cache_mode="none"
         ),
@@ -147,6 +149,10 @@ def test_model_declares_host_boundary_only_for_offload(monkeypatch, offload):
     assert cfg.compilation_config.splitting_ops == (
         ["qwen4_exp::host_lookup"] if offload else None
     )
+    # vLLM would otherwise default the CUDA-only MLA RoPE + KV-cache fusion
+    # on for a split graph, which fails in its pass manager on TPU.
+    fusion = cfg.compilation_config.pass_config.fuse_rope_kvcache_cat_mla
+    assert fusion is (False if offload else None)
 
 
 def test_overlap_adds_its_split_points_only_when_enabled(monkeypatch):

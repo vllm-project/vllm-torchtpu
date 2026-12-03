@@ -374,6 +374,14 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             for op in ops:
                 if op not in compilation.splitting_ops:
                     compilation.splitting_ops.append(op)
+            # vLLM 0.34 turns the CUDA-only MLA RoPE + KV-cache fusion pass on
+            # by default once splitting_ops is set without a KV-cache update
+            # op, and its pass manager then fails on TPU (the pass class is
+            # imported only on CUDA). This hook runs before those defaults,
+            # so pin it off here.
+            pass_config = getattr(compilation, "pass_config", None)
+            if pass_config is not None:
+                pass_config.fuse_rope_kvcache_cat_mla = False
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
         if use_unified_pool():
             from .pool_layout import pooled_cache_specs
