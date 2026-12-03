@@ -36,6 +36,7 @@ from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.greedy_top_tokens import find_passthrough_head_owner
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
 if TYPE_CHECKING:
@@ -84,78 +85,6 @@ def get_vocab_parallel_sampling_config(
         ) from None
 
 
-class _LogitsProbe(torch.nn.Module):
-    """Sentinel logits_processor used to verify passthrough ``compute_logits``."""
-
-    def __init__(self, expected_head: torch.nn.Module) -> None:
-        super().__init__()
-        self.expected_head = expected_head
-        self.sentinel_in = object()
-        self.sentinel_out = object()
-        self.matched = False
-
-    def forward(
-        self,
-        lm_head: torch.nn.Module,
-        hidden_states: object,
-        embedding_bias: torch.Tensor | None = None,
-    ) -> object:
-        expected_bias = getattr(self.expected_head, "bias", None)
-        self.matched = (
-            lm_head is self.expected_head
-            and hidden_states is self.sentinel_in
-            and embedding_bias is expected_bias
-        )
-        return self.sentinel_out
-
-
-def _verify_passthrough_compute_logits(
-    model: torch.nn.Module, owner: torch.nn.Module
-) -> bool:
-    """True when ``model.compute_logits`` is absent or passes straight through
-    ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``."""
-    compute_logits = getattr(model, "compute_logits", None)
-    if not callable(compute_logits):
-        return True
-    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head))
-    orig_processor = owner.logits_processor
-    owner.logits_processor = probe
-    try:
-        out = compute_logits(probe.sentinel_in)
-    except (AttributeError, TypeError):
-        out = None
-    finally:
-        owner.logits_processor = orig_processor
-    return probe.matched and out is probe.sentinel_out
-
-
-def _find_passthrough_head_owner(
-    model: torch.nn.Module,
-) -> tuple[torch.nn.Module | None, str | None]:
-    for module in model.modules():
-        processor = getattr(module, "logits_processor", None)
-        head = getattr(module, "lm_head", None)
-        has_top_tokens = isinstance(processor, LogitsProcessorWithLoRA) or hasattr(
-            type(processor), "get_top_tokens"
-        )
-        if has_top_tokens and hasattr(head, "shard_indices"):
-            break
-    else:
-        return None, (
-            f"{type(model).__name__} has no module with an lm_head and a "
-            "supported logits_processor"
-        )
-    assert processor is not None and head is not None
-    if processor.scale <= 0.0:
-        return None, f"non-positive logit scale {processor.scale}"
-    if not _verify_passthrough_compute_logits(model, module):
-        return None, (
-            f"{type(model).__name__}.compute_logits performs custom pre- or "
-            "post-processing beyond logits_processor(lm_head, hidden_states)"
-        )
-    return module, None
-
-
 def _ineligible_reason(
     model: torch.nn.Module,
     dp_lockstep: bool,
@@ -164,7 +93,7 @@ def _ineligible_reason(
 ) -> tuple[torch.nn.Module | None, str | None]:
     if speculative:
         return None, "speculative decoding uses the full-logits rejection sampler"
-    owner, reason = _find_passthrough_head_owner(model)
+    owner, reason = find_passthrough_head_owner(model)
     if owner is None:
         return None, reason
     processor = owner.logits_processor
@@ -227,7 +156,7 @@ def resolve_greedy_head_owner(
     """Resolves the greedy vocab-parallel owner for ``additional_config``
     (``"greedy"`` or ``"all"``), returning ``None`` with one ``warning_once``
     when ineligible."""
-    owner, reason = _find_passthrough_head_owner(model)
+    owner, reason = find_passthrough_head_owner(model)
     if owner is not None:
         head = cast("VocabParallelEmbedding", owner.lm_head)
         if getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False):
@@ -237,8 +166,6 @@ def resolve_greedy_head_owner(
                 None,
                 "expert-parallel data parallelism with TP > 1 is enabled",
             )
-        elif getattr(head, "bias", None) is not None:
-            owner, reason = None, "greedy top-tokens does not forward lm_head.bias"
     if reason is not None:
         logger.warning_once(
             "Ignoring %s=%s for greedy sampling: %s. Falling back to "
