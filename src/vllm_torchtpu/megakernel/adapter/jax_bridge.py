@@ -231,9 +231,15 @@ def _out_structs(
     structs = []
     for i, t in enumerate(operands):
         shape = tuple(t.shape)
+        if t.dtype == torch.float4_e2m1fn_x2:
+            # torch packs two e2m1 values per element along the last dim; JAX
+            # (and the kernel) see the float4 array itself.
+            shape, dtype = (*shape[:-1], 2 * shape[-1]), jnp.float4_e2m1fn
+        else:
+            dtype = _TORCH_TO_JAX_DTYPE[t.dtype]
         if mesh is not None:
             shape = get_global_shape(shape, mesh, in_specs[i])
-        structs.append(jax.ShapeDtypeStruct(shape, _TORCH_TO_JAX_DTYPE[t.dtype]))
+        structs.append(jax.ShapeDtypeStruct(shape, dtype))
     outs = jax.tree.leaves(jax.eval_shape(fn, *structs))
     if len(outs) != n_out:
         raise ValueError(f"step returned {len(outs)} outputs, out_specs has {n_out}")

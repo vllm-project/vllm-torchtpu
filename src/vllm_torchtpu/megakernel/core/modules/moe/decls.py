@@ -34,6 +34,8 @@ from ...ops import BF16, F32, FP8
 from .params import validate_moe_geometry
 
 MOE_WEIGHT_NAMES: tuple[str, ...] = ("sh13", "sh2", "e13", "e2")
+# Routed experts may also be block-128 scaled float4_e2m1fn ("fp4").
+MOE_FP4_WEIGHT_NAMES: tuple[str, ...] = ("e13", "e2")
 
 MOE_PARAM_NAMES: frozenset[str] = frozenset(
     {
@@ -136,6 +138,7 @@ def validate_moe_options(options: Mapping[str, Any]) -> None:
         MOE_WEIGHT_NAMES,
         "MoEModule",
         MegakernelConfigError,
+        fp4_allowed=MOE_FP4_WEIGHT_NAMES,
     )
     if w_dt["e13"] != w_dt["e2"]:
         raise MegakernelConfigError(
@@ -161,6 +164,7 @@ def resolve_moe_binding(
             MOE_WEIGHT_NAMES,
             "MoEModule",
             MegakernelConfigError,
+            fp4_allowed=MOE_FP4_WEIGHT_NAMES,
         )
     vals.update(
         {
@@ -208,8 +212,17 @@ def moe_hf_params(
     )
     validate_moe_options({"shared_gate": shared_gate, "weight_dtypes": raw_wd})
     w_dt = normalize_weight_dtypes(
-        raw_wd, MOE_WEIGHT_NAMES, "MoEModule", MegakernelConfigError
+        raw_wd,
+        MOE_WEIGHT_NAMES,
+        "MoEModule",
+        MegakernelConfigError,
+        fp4_allowed=MOE_FP4_WEIGHT_NAMES,
     )
+    if w_dt["e13"] == "fp4":
+        raise MegakernelConfigError(
+            "MoEModule fp4 experts have no HF parameter declarations; the "
+            "runtime packs them from the requantized vLLM layer"
+        )
     sh13_fp8 = w_dt["sh13"] == "fp8"
     sh2_fp8 = w_dt["sh2"] == "fp8"
     e13_fp8 = w_dt["e13"] == "fp8"

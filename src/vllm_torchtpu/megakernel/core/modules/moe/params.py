@@ -74,6 +74,8 @@ class MoEParams:
     skip_pad: bool = False
     exact_width: bool = False
     local_wn: bool = False
+    # Routed experts are FP4 uint32 carriers with block-128 scales (`es13` / `es2`).
+    fp4: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +206,7 @@ def derive_moe_params(
     module_name: str = "moe",
     sh13_scaled: bool = True,
     sh2_scaled: bool = True,
+    fp4: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -341,4 +344,5 @@ def derive_moe_params(
         skip_pad=bool(tt.skip_pad),
         exact_width=bool(tt.exact_width),
         local_wn=local_wn,
+        fp4=bool(fp4),
     )

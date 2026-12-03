@@ -40,6 +40,15 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import
 )
 
 
+def _need_fp4_plan(p: Any) -> None:
+    """The layer's experts are fp4: the plan must declare them so too."""
+    if "es13" not in p.w_names:
+        raise RuntimeError(
+            "fp4 routed experts but the megakernel plan expects fp8 ones: "
+            "build the MoE spec with weight_dtypes e13/e2 = fp4 (QWEN4_EXP_MOE_FP4)"
+        )
+
+
 def kn(proj: Any, k: int, n: int) -> torch.Tensor:
     """`[k, n]` BF16 view of a linear weight stored `[k, n]` (flipped) or `[n, k]`."""
     w = proj.weight.data if hasattr(proj, "weight") else proj.data
@@ -236,7 +245,13 @@ def pack_segment_operands(
         e13.append(a)
         e2.append(b_)
         es.append(c)
-    w["e13"], w["e2"], w["es"] = tuple(e13), tuple(e2), torch.stack(es)
+    w["e13"], w["e2"] = tuple(e13), tuple(e2)
+    if isinstance(es[0], tuple):  # fp4: block scales (QWEN4_EXP_MOE_FP4)
+        _need_fp4_plan(p)
+        w["es13"] = torch.stack([c[0] for c in es])
+        w["es2"] = torch.stack([c[1] for c in es])
+    else:
+        w["es"] = torch.stack(es)
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
@@ -271,7 +286,7 @@ def pack_segment_operands(
             out.append(torch.zeros((1, W), dtype=torch.float32, device=dev))
         elif name in ("e13", "e2"):
             out.extend(w[name])
-        elif name == "es":
+        elif name in ("es", "es13", "es2"):
             # [L, EW, 1, X] -> [L, EW, X]: no rank-4 operand at the torch boundary
             # (see below); unpack_local_weight restores the singleton under jit.
             t = w[name]

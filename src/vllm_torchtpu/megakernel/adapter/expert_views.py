@@ -48,8 +48,13 @@ def pack_expert_views_layer(
     ex: ExecSpec,
     tk_e13: int,
     tk_e2: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Extract per-layer routed expert weights (`e13`, `e2`) and scales (`es_mk`).
+
+    FP4 experts (`torch.float4_e2m1fn_x2`, K-major, block-128 fp32 scales
+    `[EW, K/128, 1, N]` from QWEN4_EXP_MOE_FP4) come back as the weights
+    themselves and an `(es13 [EW, H/128, 2*IR], es2 [EW, IR/128, H])` pair in
+    place of `es_mk`; the kernel bitcasts the weights to uint32 carriers.
 
     When `ex.stack_e` is `False`, returns the base 3D `Parameter` tensors
     `[EW, H, 2*IR]` and `[EW, IR, H]` directly without `.view(...)`, preserving
@@ -69,6 +74,10 @@ def pack_expert_views_layer(
         "expert weights must be contiguous for zero-copy views",
     )
 
+    fp4 = w13.dtype == torch.float4_e2m1fn_x2
+    _need(
+        not (fp4 and ex.stack_e), "fp4 experts need per-layer (stack_e=False) operands"
+    )
     if not ex.stack_e:
         e13_view = w13
         e2_view = w2
@@ -88,6 +97,15 @@ def pack_expert_views_layer(
     s2_raw = getattr(experts, "w2_weight_scale_inv", None)
     if s2_raw is None:
         s2_raw = experts.w2_weight_scale
+
+    if fp4:
+        _need(
+            w2.dtype == w13.dtype and s13_raw.dtype == torch.float32,
+            "fp4 experts need fp4 w2 and fp32 block scales",
+        )
+        es13 = s13_raw.data.reshape(ew, g.H // 128, 2 * ir)
+        es2 = s2_raw.data.reshape(ew, ir // 128, g.H)
+        return e13_view, e2_view, (es13, es2)
 
     s13 = s13_raw.data.float().reshape(ew, 2 * ir)
     s2 = s2_raw.data.float().reshape(ew, g.H)

@@ -324,6 +324,31 @@ def test_moe_module_declarations_and_emit_in_pallas_interpret(fake_ex: ExecSpec)
     assert jnp.all(jnp.isfinite(hid_out))
 
 
+FP4 = jnp.float4_e2m1fn
+
+
+def _fp4_block_quant(w: jax.Array, block: int = 128):
+    """K-major `[..., K, N]` -> (fp4 `[..., K, N]`, fp32 scales `[..., K/block, N]`,
+    the dequantized f32 weight), as `quantize_to_native_fp4_kmajor` does."""
+    *lead, k, n = w.shape
+    blk = w.astype(F32).reshape(*lead, k // block, block, n)
+    fp4_max = float(jnp.finfo(FP4).max)
+    scale = jnp.max(jnp.abs(blk), axis=-2, keepdims=True) / fp4_max
+    inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
+    q = jnp.clip(blk * inv, -fp4_max, fp4_max).astype(FP4)
+    deq = (q.astype(F32) * scale).reshape(*lead, k, n)
+    return q.reshape(*lead, k, n), scale[..., 0, :], deq
+
+
+def _fp4_carrier(q: jax.Array) -> jax.Array:
+    """fp4 `[..., K, N]` -> uint32 `[..., K/8, N]`, nibble j of row r = row 8r+j
+    (`pltpu.bitcast`'s packing, `WeightDecl.packed4`)."""
+    *lead, k, n = q.shape
+    u4 = lax.bitcast_convert_type(q, jnp.uint4).astype(jnp.uint32)
+    u4 = u4.reshape(*lead, k // 8, 8, n)
+    return sum(u4[..., j, :] << (4 * j) for j in range(8)).astype(jnp.uint32)
+
+
 def _run_moe_numerical_parity_case(
     *,
     moe_tp: bool,
@@ -384,6 +409,7 @@ def _run_moe_numerical_parity_case(
     sh13_fp8 = moe.weight_dtypes["sh13"] == "fp8"
     sh2_fp8 = moe.weight_dtypes["sh2"] == "fp8"
     e_fp8 = moe.weight_dtypes["e13"] == "fp8"
+    e_fp4 = moe.weight_dtypes["e13"] == "fp4"
     ms = ModelSpec("moe_num", config=g, layer_type=LayerType("lt", slots=(moe,)))
     cp, scratch = _build_moe_test_scratch(ms, ex)
     mp = cp.module("moe")
@@ -393,7 +419,8 @@ def _run_moe_numerical_parity_case(
     assert mp.stack_e is stack_e
     assert mp.unroll is bool(moe_unroll or pipe_ep)
     assert mp.group_rel is (moe_group_rows >= ex.B)
-    if H == 512 and IR == 256 and ebank == (64 << 10):
+    assert mp.fp4 is e_fp4
+    if H == 512 and IR == 256 and ebank == (64 << 10) and not e_fp4:
         assert mp.T13 > 1 and mp.T2 > 1
     if pipe_ep:
         assert mp.T13 == 2 * mp.T2
@@ -441,6 +468,24 @@ def _run_moe_numerical_parity_case(
         e2_s = jax.random.uniform(
             keys[11], (R, L, EW, H), dtype=F32, minval=0.15, maxval=0.35
         )
+        if e_fp4:
+            # Block-128 fp4 experts: the kernel takes the uint32 carriers and
+            # block scales; both references take the dequantized weights.
+            # Per 128-row block and column gains (0.25x .. 4x) make every block's
+            # scale row distinct, so a scale applied to the wrong block shows.
+            def _blocky(key, shape):
+                *lead, k, n = shape
+                kw, kg = jax.random.split(key)
+                gain = jnp.exp2(
+                    jax.random.randint(kg, (*lead, k // 128, 1, n), -2, 3).astype(F32)
+                )
+                w = jax.random.normal(kw, (*lead, k // 128, 128, n), dtype=F32)
+                return (w * gain * 0.05).reshape(shape)
+
+            e13_q, e13_bs, e13 = _fp4_block_quant(
+                _blocky(keys[8], (R, L, EW, H, 2 * IR))
+            )
+            e2_q, e2_bs, e2 = _fp4_block_quant(_blocky(keys[10], (R, L, EW, IR, H)))
 
         # Construct per-layer router weights (and replica weights + `ecopy` table
         # when `ecopy=True`). When `ecopy=True`, both tokens pick from rank 0's
@@ -600,14 +645,18 @@ def _run_moe_numerical_parity_case(
             ),
             "sh13": sh13.reshape(R, *wsh["sh13"][0]),
             "sh2": sh2.reshape(R, *wsh["sh2"][0]),
-            "e13": (
+            "e13": None
+            if e_fp4
+            else (
                 e13.reshape(R, *wsh["e13"][0])
                 if stack_e
                 else tuple(
                     e13[:, lyr].reshape(R, *wsh["e13"][lyr].shape) for lyr in range(L)
                 )
             ),
-            "e2": (
+            "e2": None
+            if e_fp4
+            else (
                 e2.reshape(R, *wsh["e2"][0])
                 if stack_e
                 else tuple(
@@ -621,6 +670,19 @@ def _run_moe_numerical_parity_case(
             w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(
                 R, *wsh["es"][0]
             )
+        if e_fp4:
+            for name, q in (("e13", e13_q), ("e2", e2_q)):
+                c = _fp4_carrier(q)
+                w_by_name[name] = (
+                    c.reshape(R, *wsh[name][0])
+                    if stack_e
+                    else tuple(
+                        c[:, lyr].reshape(R, *wsh[name][lyr].shape)
+                        for lyr in range(L)
+                    )
+                )
+            w_by_name["es13"] = e13_bs.reshape(R, *wsh["es13"][0])
+            w_by_name["es2"] = e2_bs.reshape(R, *wsh["es2"][0])
 
     def pallas_body(pos_ref, hid_ref, *rest):
         n_w, n_o = len(p.w_names), len(p.o_names)
@@ -825,6 +887,67 @@ def test_moe_module_numerical_parity(
         nbe=nbe,
         e_slots=e_slots,
         L=L,
+        interpret=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("R", "pipe", "pipe_ep", "moe_unroll", "moe_group_rows", "H", "IR", "ebank", "nbe"),
+    [
+        (1, False, False, False, 40, 128, 128, 256 << 10, 4),
+        (1, True, False, False, 40, 128, 128, 256 << 10, 4),
+        (2, True, False, False, 40, 128, 128, 256 << 10, 4),
+        (1, False, True, True, 40, 256, 128, 16 << 10, 6),
+        (1, False, False, False, 40, 512, 256, 32 << 10, 8),
+        (1, False, False, True, 40, 512, 256, 32 << 10, 8),
+        (1, False, False, True, 0, 512, 256, 32 << 10, 8),
+        # Several scale blocks per tile, as served (1280-row e13 tiles):
+        (1, False, False, False, 40, 512, 256, 256 << 10, 4),
+        (1, True, False, False, 40, 512, 256, 256 << 10, 4),
+        (1, False, True, True, 40, 512, 128, 32 << 10, 6),
+        (1, False, False, False, 40, 1024, 256, 64 << 10, 8),
+        (1, False, False, True, 40, 1024, 256, 64 << 10, 8),
+    ],
+    ids=[
+        "ep_r1_unpiped_1t",
+        "ep_r1_pipe",
+        "ep_r2_pipe",
+        "ep_r1_pipe_ep",
+        "ep_r1_multitile_rolled",
+        "ep_r1_multitile_unroll_group_rel",
+        "ep_r1_multitile_unroll_no_group_rel",
+        "ep_r1_unpiped_1t_multiblock",
+        "ep_r1_pipe_multiblock",
+        "ep_r1_pipe_ep_multiblock",
+        "ep_r1_multitile_rolled_multiblock",
+        "ep_r1_multitile_unroll_multiblock",
+    ],
+)
+def test_moe_module_numerical_parity_fp4(
+    R: int,
+    pipe: bool,
+    pipe_ep: bool,
+    moe_unroll: bool,
+    moe_group_rows: int,
+    H: int,
+    IR: int,
+    ebank: int,
+    nbe: int,
+):
+    """fp4 routed experts (uint32 carriers + block-128 scales) against the f32
+    references on the dequantized weights."""
+    _run_moe_numerical_parity_case(
+        moe_tp=False,
+        R=R,
+        pipe=pipe,
+        pipe_ep=pipe_ep,
+        moe_unroll=moe_unroll,
+        moe_group_rows=moe_group_rows,
+        H=H,
+        IR=IR,
+        ebank=ebank,
+        nbe=nbe,
+        weight_dtypes={"e13": "fp4", "e2": "fp4"},
         interpret=True,
     )
 

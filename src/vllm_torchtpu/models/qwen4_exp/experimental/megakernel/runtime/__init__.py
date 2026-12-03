@@ -68,16 +68,6 @@ def maybe_create(runner: Any) -> Any:
     """Create a megakernel driver for `runner` if enabled, importing lazily."""
     if not _is_megakernel_requested(runner):
         return None
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs as q_envs
-
-    if q_envs.QWEN4_EXP_MOE_FP4:
-        # The segment and whole-step programs pack the routed experts as FP8
-        # (or BF16) with per-channel scales; FP4 block-scaled experts have no
-        # megakernel form yet. Refuse up front rather than at pack time.
-        raise RuntimeError(
-            "QWEN4_EXP_MOE_FP4=1: the Qwen3.8 megakernel has no FP4 expert "
-            "form; unset VLLM_TPU_MEGAKERNEL (and VLLM_TPU_MK_DRAFT) for FP4 runs"
-        )
     try:
         from . import qwen38_driver  # noqa: F401  (registers Qwen4ExpForCausalLM)
     except Exception:  # fail closed: a broken optional driver must not stop serving
