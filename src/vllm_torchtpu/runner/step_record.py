@@ -21,7 +21,7 @@ import collections
 import time
 from typing import Any
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)

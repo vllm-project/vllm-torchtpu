@@ -46,7 +46,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -247,7 +247,7 @@ def plan_taps(
     top_k = int(getattr(config, "num_experts_per_tok", 0) or 0)
     specs: list[TapSpec] = []
     layers = list(backbone.layers)
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
 
     want: set[int] | None = None
     if envs.TPU_MK_CAPTURE_LAYERS.strip():

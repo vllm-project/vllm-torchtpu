@@ -16,7 +16,7 @@ import os
 import time
 from typing import Any
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.runner import mk_capture, mk_replay
 
 

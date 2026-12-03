@@ -76,7 +76,7 @@ from typing import Any
 
 import torch
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import mk_tables as MT
 from vllm_torchtpu.runner import step_record

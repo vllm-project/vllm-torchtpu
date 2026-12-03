@@ -548,7 +548,7 @@ def test_a_cap_other_than_the_bound_never_binds(monkeypatch, req_cap, cap):
 
 
 def flags_bind(monkeypatch, op, own_env=True, names=OWN):
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
 
     monkeypatch.setattr(envs, "TPU_MK_CUT_OWN_FLAGS", own_env)
     op.own_rb = {"flags": list(names), "flag_layers": OWN_LAYERS, "slots": []}
@@ -744,7 +744,7 @@ def test_the_guard_names_the_request_by_batch_index_and_wins_over_the_union():
 def guard_bind(monkeypatch, op, guards=GUARDS, roles=None, own_out=True):
     """_flags_bind on a build whose step returns the own-token rows and the
     guards' in its flags output."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
 
     monkeypatch.setattr(envs, "TPU_MK_CUT_OWN_FLAGS", True)
     op.own_rb = {"flags": list(OWN), "flag_layers": OWN_LAYERS, "slots": []}

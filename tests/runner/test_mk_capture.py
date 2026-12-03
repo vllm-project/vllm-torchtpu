@@ -9,7 +9,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.runner import mk_capture
 
 H, E, K, SEL, ROWS = 16, 8, 2, 4, 12

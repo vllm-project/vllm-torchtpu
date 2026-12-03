@@ -1090,7 +1090,7 @@ def test_derived_buckets_with_three_row_counts():
 def test_cut_op_a_bucket_from_one_config_template(monkeypatch):
     """With several buckets the cut op is one op a bucket, each with the
     config its row count names; a config path without {rows} is refused."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
     from vllm_torchtpu.runner.mk_program import CutOp
 
     monkeypatch.setattr(envs, "TPU_MK_PROGRAM_CONFIG", "/m/engine-config-r{rows}.json")
@@ -1352,7 +1352,7 @@ def test_one_step_takes_every_entry_it_meets():
 def test_readback_at_parses_counts_and_bounds(monkeypatch):
     """TPU_MK_CUT_READBACK_AT lists counts and "<n" bounds, distinct, counts
     first; a count below 1 or a bound below 2 is refused."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
 
     monkeypatch.setenv("TPU_MK_CUT_READBACK_AT", "12, 11,<11,12")
     assert envs.TPU_MK_CUT_READBACK_AT == ["11", "12", "<11"]
@@ -1486,7 +1486,7 @@ def test_bind_check_fails_on_a_corrupted_operand(tmp_path, monkeypatch):
     on its own."""
     import json
 
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
     from vllm_torchtpu.runner import mk_program as MP
 
     roles, args, host = _bind_case()
@@ -1525,7 +1525,7 @@ def test_cut_digests_switch_keeps_every_compile_key(monkeypatch):
     """TPU_MK_CUT_DIGESTS: on by default, and hashed at its default whatever
     the env sets, so a layout that never sets it keeps its compile key and
     turning it moves none."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
     from vllm_torchtpu.compilation import tpu_compiler as TC
 
     monkeypatch.delenv("TPU_MK_CUT_DIGESTS", raising=False)
@@ -1542,7 +1542,7 @@ def test_readback_switches_keep_every_compile_key(monkeypatch):
     """The read-back switches are hashed at their defaults whatever the env
     sets: a layout that never sets them keeps its key, and a leg that sets
     them compiles under the key of the same layout without them."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
     from vllm_torchtpu.compilation import tpu_compiler as TC
 
     names = (
@@ -2613,7 +2613,7 @@ def test_tap_reads_entry_operands_and_scratch():
 def test_table_check_switch(monkeypatch):
     """TPU_MK_CUT_TABLE_CHECK: on by default; 0 leaves the per-step table
     check out of the megakernel step."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
 
     monkeypatch.delenv("TPU_MK_CUT_TABLE_CHECK", raising=False)
     assert envs.TPU_MK_CUT_TABLE_CHECK is True
@@ -3174,7 +3174,7 @@ def test_units_table_equals_the_builders():
 def test_share_order_switch_is_off_and_outside_the_compile_key(monkeypatch):
     """TPU_MK_CUT_SHARE_ORDER: off by default, and out of the compile key (it
     changes only the step program's graph, whose folder carries it)."""
-    from vllm_torchtpu import envs
+    from vllm_torchtpu import mk_envs as envs
     from vllm_torchtpu.compilation import tpu_compiler as TC
 
     monkeypatch.delenv("TPU_MK_CUT_SHARE_ORDER", raising=False)
