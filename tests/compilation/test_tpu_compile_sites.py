@@ -18,7 +18,9 @@ fullgraph=True, dynamic=False)`` silently loses the ``tpu_compile`` options,
 so these tests read the package's source: no such call is left outside the
 places that may not use the decorator, and every function the decorator is
 applied to at import is the fast-dispatch wrapper, with direct dispatch
-available, once its module is imported.
+available, once its module is imported. ``helper_cache.helper_compile``
+compiles the runner helpers it caches with ``tpu_compile``, so its sites
+count as the decorator's.
 """
 
 import ast
@@ -109,7 +111,6 @@ def _compiles_a_bound_method(call: ast.Call) -> bool:
 # Sites outside PLAIN_TORCH_COMPILE that stay on plain torch.compile, by (file
 # under the package, enclosing function), with the reason.
 NAMED_EXCEPTIONS = {
-    ("compilation/decorators.py", "tpu_compile"): "the decorator itself",
     ("megakernel/adapter/driver.py", "ProgramDriver._compile"): (
         "passes backend options (the step's name, the program's compiled-IR "
         "check, serializable=False) that tpu_compile does not take; it "
@@ -237,13 +238,19 @@ def test_only_the_decorator_and_the_options_import_fast_dispatch():
     assert importers == FAST_DISPATCH_IMPORTERS, importers ^ FAST_DISPATCH_IMPORTERS
 
 
+# The decorators that compile with tpu_compile: the decorator, and
+# helper_cache.helper_compile(name), which passes its caching backend.
+TPU_COMPILE_DECORATORS = {"tpu_compile", "helper_compile"}
+
+
 def _uses_tpu_compile(node: ast.expr) -> bool:
-    """``tpu_compile`` or ``<module>.tpu_compile``, applied or called."""
+    """``tpu_compile`` or ``helper_compile``, bare or as ``<module>.<name>``,
+    applied or called."""
     if isinstance(node, ast.Call):
         node = node.func
     if isinstance(node, ast.Attribute):
-        return node.attr == "tpu_compile"
-    return isinstance(node, ast.Name) and node.id == "tpu_compile"
+        return node.attr in TPU_COMPILE_DECORATORS
+    return isinstance(node, ast.Name) and node.id in TPU_COMPILE_DECORATORS
 
 
 def _decorated_at_import(body, prefix=()):
@@ -297,6 +304,12 @@ def through_the_module(x): ...
 assigned = tpu_compile(f)
 annotated: Callable = decorators.tpu_compile(f)
 
+@helper_compile("helper")
+def cached(x): ...
+
+@helper_cache.helper_compile("helper")
+def cached_through_the_module(x): ...
+
 class Holder:
     @tpu_compile
     def method(self, x): ...
@@ -317,6 +330,8 @@ def test_the_source_checks_recognize_each_spelling():
         ("through_the_module",),
         ("assigned",),
         ("annotated",),
+        ("cached",),
+        ("cached_through_the_module",),
         ("Holder", "method"),
     ]
 

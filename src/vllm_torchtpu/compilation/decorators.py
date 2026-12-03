@@ -31,7 +31,9 @@ import torch
 from vllm_torchtpu.compilation import fast_dispatch
 
 
-def tpu_compile[F: Callable[..., Any]](fn: F) -> F:
+def tpu_compile[F: Callable[..., Any]](
+    fn: F, *, backend: str | Callable[..., Any] = "tpu"
+) -> F:
     """Compile ``fn`` for TPU with ``torch.compile(fn, backend="tpu",
     fullgraph=True, dynamic=False)`` and wrap the result for fast dispatch.
     Use it as a decorator, or call it on a function.
@@ -39,14 +41,17 @@ def tpu_compile[F: Callable[..., Any]](fn: F) -> F:
     The compile call is main's, so the compiled programs and their guards
     are those of the plain ``torch.compile`` call. Disarmed (the default) the
     wrapper calls the compiled function and nothing else. The option is read
-    on every call, never at decoration.
+    on every call, never at decoration. ``backend`` replaces ``"tpu"`` for a
+    function whose graphs another backend compiles, as
+    ``helper_cache.helper_compile``'s backend does to cache the runner
+    helpers' graphs across starts.
     """
     if not isinstance(fn, types.FunctionType):
         raise TypeError(
             f"tpu_compile takes a plain function, got {type(fn).__name__}; "
             "compile a bound method or a module with torch.compile"
         )
-    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
     if compiled is fn:
         # Dynamo is disabled (TORCHDYNAMO_DISABLE=1): torch.compile hands back
         # the function itself, which has no cache entries to dispatch.

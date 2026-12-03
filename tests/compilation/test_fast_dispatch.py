@@ -151,6 +151,26 @@ def test_tpu_compile_compiles_as_main_does_and_wraps(monkeypatch):
     assert _calls(wrapped, 3) == [2, 1]
 
 
+def test_tpu_compile_passes_a_given_backend(monkeypatch):
+    """``backend`` replaces "tpu" and nothing else, as helper_compile passes
+    its caching backend; the result is the same fast-dispatch wrapper."""
+    calls = _stand_in_compile(monkeypatch)
+    graphs = []
+
+    def recording_backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    def f(x):
+        return x * 2 + 1
+
+    wrapped = decorators.tpu_compile(f, backend=recording_backend)
+    assert calls == [{**TPU_COMPILE_KWARGS, "backend": recording_backend}]
+    fast_dispatch.configure(fast=True)
+    assert _calls(wrapped, 3) == [2, 1]
+    assert len(graphs) == 1
+
+
 def test_tpu_compile_returns_the_function_when_dynamo_is_disabled(monkeypatch):
     """With TORCHDYNAMO_DISABLE=1, torch.compile returns the function itself."""
     _stand_in_compile(monkeypatch, result=lambda model: model)
