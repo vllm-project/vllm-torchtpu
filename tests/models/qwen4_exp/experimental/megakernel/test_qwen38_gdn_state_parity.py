@@ -50,19 +50,26 @@ import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E402
-    pool_regions as pool_adapters,  # reference region helpers (interpret flag)
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import REC
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (
+from vllm_torchtpu.megakernel.core.ops import BF16 as REC
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (  # noqa: E501
     HAS_STATE,
     POOL,
     READ_BLOCKS,
     Qwen38PoolGDN,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import Qwen38GdnPoolLayout
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import scatter_gdn_ckpts_fast
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import T_VERIFY, gdn_blocks
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    pool_regions as pool_adapters,  # reference region helpers (interpret flag)
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (  # noqa: E501
+    Qwen38GdnPoolLayout,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import (  # noqa: E501
+    scatter_gdn_ckpts_fast,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (  # noqa: E501
+    T_VERIFY,
+    gdn_blocks,
+)
 
 T = T_VERIFY
 NB = 24  # manager blocks
@@ -173,7 +180,8 @@ def stock_addressing(meta):
 def mk_gather(pool, rb, hi, direct=False):
     """`Qwen38PoolGDN._gather` for one layer, in a grid-less interpret pallas_call.
 
-    `direct`: gather into a verify-layout `recb` and return each request's first rows."""
+    `direct`: gather into a verify-layout `recb` and return each request's first rows.
+    """
     blk = Qwen38PoolGDN.__new__(Qwen38PoolGDN)
     blk.lin_in_layout = lambda g, ex: types.SimpleNamespace(
         vh=VH, KD=KD, VD=VD, QKV=QKV
@@ -183,9 +191,13 @@ def mk_gather(pool, rb, hi, direct=False):
 
     def kernel(rb_ref, hi_ref, pool_ref, rec_out, conv_out, *scr_refs):
         names = [f"pg_raw{b}{j}" for b in range(2) for j in range(3)] + [
-            "pg_craw0", "pg_craw1", "pg_sem", "recb" if direct else "pg_rec", "pg_conv",
+            "pg_craw0",
+            "pg_craw1",
+            "pg_sem",
+            "recb" if direct else "pg_rec",
+            "pg_conv",
         ]
-        scr = dict(zip(names, scr_refs))
+        scr = dict(zip(names, scr_refs, strict=False))
         ctx = types.SimpleNamespace(
             extra={POOL: pool_ref, READ_BLOCKS: rb_ref, HAS_STATE: hi_ref},
             scr=scr,
@@ -196,7 +208,9 @@ def mk_gather(pool, rb, hi, direct=False):
         blk._gather(ctx, 0, direct)
         if direct:
             for s in range(NS):
-                rec_out[s * VH : (s + 1) * VH] = scr["recb"][s * T * VH : s * T * VH + VH]
+                rec_out[s * VH : (s + 1) * VH] = scr["recb"][
+                    s * T * VH : s * T * VH + VH
+                ]
         else:
             rec_out[...] = scr["pg_rec"][...]
         conv_out[...] = scr["pg_conv"][...]
@@ -317,7 +331,8 @@ def test_shadow_call_leaves_the_pool_untouched(pool_and_states):
 
 @pytest.mark.parametrize("direct", [False, True])
 def test_read_check_catches_a_misaddressed_block(pool_and_states, direct):
-    """Positive control: reading each request's neighbouring block must fail the check."""
+    """Positive control: reading each request's neighbouring block must fail the
+    check."""
     pool, _, _ = pool_and_states
     meta = _metadata()
     rb, _, hi = gdn_blocks(meta, NS, True)
