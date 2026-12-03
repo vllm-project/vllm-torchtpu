@@ -98,6 +98,7 @@ _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
+_RH_PAD_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -115,8 +116,24 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0):
+          rh_max_rows: int = 0, rh_pad64_min_rows: int = 0):
     def body(x, rank):
+        rows, hidden = x.shape
+        if (0 < rh_pad64_min_rows <= rows and rh_tab is not None
+                and not 0 < qdq_min_rows <= rows):
+            padded = rh_pad64_rows(rows, hidden, n, rh_min_rows, rh_max_rows, rh_mode)
+            if padded:
+                if rows not in _RH_PAD_TRACED:
+                    _RH_PAD_TRACED.add(rows)
+                    logger.warning("tp_all_reduce: tp_all_reduce_rh %s lowered for [%d, %d]"
+                                   " padded to %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_"
+                                   "MIN_ROWS)",
+                                   rh_mode, rows, hidden, padded)
+                xp = jnp.pad(x, ((0, padded - rows), (0, 0)))
+                return _route(xp, rank)[:rows]
+        return _route(x, rank)
+
+    def _route(x, rank):
         rows, hidden = x.shape
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
@@ -196,6 +213,23 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
         return False
     return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
             and rh_ar.supported(rows, hidden) and vmem + (4 << 20) <= RH_EXT_VMEM_BYTES)
+
+
+def rh_pad64_rows(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int,
+                  rh_mode: str) -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS: the next multiple of 64 above rows
+    when [rows, hidden] would not run the int8 RH kernel (rows not a multiple
+    of 64) and [that, hidden] is an int8 RH bucket (`rh_extended`), else 0.
+    Zero rows do not change any (rows / QSCALE_ROWS, lane) absmax scale of
+    the real rows' groups beyond the regrouping, and sum to zero."""
+    if rh_mode not in rh_ar.Q_MODES or rows <= 0 or rh_ar.q_supported(rows):
+        return 0
+    if rows % 8 or rows < rh_min_rows:
+        return 0
+    padded = -(-rows // 64) * 64
+    if not rh_extended(padded, hidden, n, rh_min_rows, rh_max_rows, rh_mode):
+        return 0
+    return padded
 
 
 def _rh_table(mesh, n: int) -> np.ndarray | None:
@@ -311,7 +345,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0))
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0),
+                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS, 0))
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
@@ -348,6 +383,9 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + ("_qar" if qar_min_rows else "")
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
+        + (f"_pad64m{envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS}"
+           if (envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS > 0 and rh_tab is not None
+               and rh_mode in rh_ar.Q_MODES) else "")
         + tag,
         fn,
         mesh=mesh,
@@ -754,6 +792,25 @@ def arm(hidden: int, device: torch.device) -> bool:
                     "RH_MAX_ROWS, above the byte cap too), ahead of qar; self-test"
                     " at %d rows passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, ext,
                     ext, [round(r["rel"], 5) for r in seen])
+                pad_min = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS
+                pad_rows = ext - 32
+                padded = rh_pad64_rows(pad_rows, hidden, n, rh_rows, ext,
+                                       envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE)
+                if 0 < pad_min <= pad_rows and padded:
+                    seen = _gather(_qar_selftest(op, rank, n, hidden, device, pad_rows))
+                    if (len({r["digest"] for r in seen}) != 1
+                            or max(r["rel"] for r in seen) >= ext_bound):
+                        raise RuntimeError(f"tp_all_reduce_rh: pad64 self-test failed: {seen}")
+                    logger.warning(
+                        "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS=%d: mode %s"
+                        " on buckets of %d..%d rows, rows %% 64 != 0 padded to the next multiple"
+                        " of 64; self-test at %d -> %d rows passed: rel %s", pad_min,
+                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, pad_min, ext, pad_rows, padded,
+                        [round(r["rel"], 5) for r in seen])
+                elif pad_min > 0:
+                    logger.warning("tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS=%d"
+                                   " unused (needs mode i8/i8rs and RH_MAX_ROWS >= it + 32)",
+                                   pad_min)
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,

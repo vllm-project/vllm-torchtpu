@@ -496,3 +496,82 @@ def test_flag_default_off(monkeypatch):
     assert par._rh_table(None, 8) is None
     monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", raising=False)
     assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS == 0
+
+
+@pytest.mark.parametrize(
+    "rows,mode,pad_min,want",
+    [
+        (288, "i8", 0, ("rh", 288)),  # off: unchanged (RH bf16 inside the kernel)
+        (352, "i8", 0, ("qar", 352)),
+        (96, "i8", 160, ("rh", 96)),  # below the pad minimum
+        (160, "i8", 160, ("rh", 192)),
+        (224, "i8", 160, ("rh", 256)),
+        (288, "i8", 160, ("rh", 320)),
+        (352, "i8", 160, ("rh", 384)),  # ahead of qar
+        (480, "i8rs", 160, ("rh", 512)),
+        (256, "i8", 160, ("rh", 256)),  # already a multiple of 64
+        (520, "i8", 160, ("qar", 520)),  # padded size above RH_MAX_ROWS
+        (100, "i8", 64, ("psum", 100)),  # rows not a multiple of 8
+        (288, "bf16", 160, ("rh", 288)),  # bf16 (the draft op's mode): no padding
+    ],
+)
+def test_rh_pad64_routing(monkeypatch, rows, mode, pad_min, want):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    calls = []
+    monkeypatch.setattr(par.rh_ar, "all_reduce",
+                        lambda x, r, t, m="f32", p=1: calls.append(("rh", x.shape[0])) or x)
+    monkeypatch.setattr(par.qar, "all_reduce_v2",
+                        lambda x, r, t: calls.append(("qar", x.shape[0])) or x)
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum", x.shape[0])) or x)
+    devs = _devices(range(N))
+    body = par._body(N, 589824, "x", direct_rows=16, qar_min_rows=320, qar_tab=object(),
+                     rh_tab=rh.layout_table(devs), rh_min_rows=64, rh_mode=mode,
+                     rh_max_rows=512, rh_pad64_min_rows=pad_min)
+    out = body(jnp.ones((rows, H), jnp.bfloat16), None)
+    assert calls == [want]
+    assert out.shape == (rows, H)
+
+
+def test_rh_pad64_rows():
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    assert par.rh_pad64_rows(288, H, N, 64, 512, "i8") == 320
+    assert par.rh_pad64_rows(480, H, N, 64, 512, "i8rs") == 512
+    assert par.rh_pad64_rows(320, H, N, 64, 512, "i8") == 0  # no padding needed
+    assert par.rh_pad64_rows(480, H, N, 64, 448, "i8") == 0  # 512 above RH_MAX_ROWS
+    assert par.rh_pad64_rows(288, H, N, 64, 512, "bf16") == 0
+    assert par.rh_pad64_rows(288, H, N, 0, 512, "i8") == 0  # RH off
+    assert par.rh_pad64_rows(32, H, N, 64, 512, "i8") == 0  # below RH_MIN_ROWS
+
+
+def test_rh_pad64_flag_default_off(monkeypatch):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS", raising=False)
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PAD64_MIN_ROWS == 0
+
+
+@pytest.mark.parametrize("mode", rh.Q_MODES)
+@pytest.mark.parametrize("rows", [160, 288])
+def test_rh_pad64_bits(interpret, mode, rows):
+    """The padded route returns, on every core, the bits of the int8 kernel on
+    the zero-padded input sliced back (== the host q-tree model of the
+    padded input), and the pad rows do not leak into the real rows."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    padded = -(-rows // 64) * 64
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    body = par._body(N, 589824, "x", direct_rows=16, rh_tab=tab, rh_min_rows=64,
+                     rh_mode=mode, rh_parts=2, rh_max_rows=512, rh_pad64_min_rows=160)
+    parts = np.array(_random_parts(rows, H, seed=rows + 3))
+    parts[:, : rows // 3, :128] *= 32.0  # rows of very different scale (bf16-exact)
+    out = _shard(body, 2)(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
+    got = np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
+    pparts = np.zeros((N, padded, H), np.float32)
+    pparts[:, :rows] = parts
+    ref_kernel = _run_rh(pparts, ORDERS[1], mode, 2)[:, :rows]
+    want = _q_tree_ref(pparts, ORDERS[1], mode)[:rows]
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], ref_kernel[i])
+        np.testing.assert_array_equal(got[i], want)
+    # Lossy vs mode bf16 on the unpadded rows, in the int8 class.
+    exact = parts.astype(np.float64).sum(0)
+    rel = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+    assert rel < 0.012, rel
