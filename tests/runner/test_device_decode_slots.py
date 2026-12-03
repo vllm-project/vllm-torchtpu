@@ -722,17 +722,18 @@ def test_entries_past_the_last_bucket_go_as_whole_rows(monkeypatch):
     assert runner.num_reqs_paddings == [8]
     sync(slots, runner, sched.step(new={r: SamplingParams() for r in "abc"}))
     spy = Spy(monkeypatch, runner)
-    # 9 appended ids do not fit 8 entries: the row with the most (the first
-    # by group and slot on a tie) is written whole instead.
-    sync(slots, runner, sched.step(run="abc", grow={r: 3 for r in "abc"}))
+    # 9 appended ids do not fit 8 entries: the slot with the most (the lowest
+    # slot on a tie) is written whole instead, which leaves the fewest whole
+    # rows.
+    sync(slots, runner, sched.step(run="abc", grow={"a": 1, "b": 4, "c": 4}))
     assert spy.programs == [
         ("_append_block_entries_impl", (8 * 3,)),
         ("_write_block_rows_impl", (8 * (1 + 8),)),
     ]
     a, b, c = (slots.slot_of(r) for r in "abc")
     null = slots.config.null_slot
-    assert spy.staged[0].view(8, 3)[:, 0].tolist() == [b] * 3 + [c] * 3 + [null] * 2
-    assert spy.staged[1].view(8, 9)[:, 0].tolist() == [a] + [null] * 7
+    assert spy.staged[0].view(8, 3)[:, 0].tolist() == [a] + [c] * 4 + [null] * 3
+    assert spy.staged[1].view(8, 9)[:, 0].tolist() == [b] + [null] * 7
     assert_block_rows_match(slots, runner)
 
 
