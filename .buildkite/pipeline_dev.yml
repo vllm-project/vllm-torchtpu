@@ -86,35 +86,59 @@ steps:
           limit: 2
 
   # -----------------------------------------------------------------
-  # v6e perf baseline calibration (throwaway branch, never merged)
-  # Three runs of each perf-lane config that is not v7x-only, on a v6e 2x4
-  # slice (8 chips, one host), each a fresh server boot, with the perf lane's
-  # settings (BENCHMARK_WARMUP_RUNS=1, VLLM_ENGINE_READY_TIMEOUT_S=7200).
-  # --skip-perf-check reports without the gate (no v6e baseline yet), and
-  # --eval-suites none keeps the runs to perf. Each job's
-  # perf_eval_results/<config>/ artifacts are one --calibrate input.
-  # qwen3-0.6b-tp1 (one chip) is already calibrated.
+  # v6e TP4 on the 8-chip host, with the ranks on one tray (throwaway branch,
+  # never merged)
+  # The two v6e cases that start a TP4 server on ct6e-standard-8t (2x4), which
+  # aborted at startup in libtpu: "Check failed: client_devices.size() >=
+  # num_addressable_devices (1 vs. 2)". A rank takes the chip of its local
+  # rank, so TP4 takes libtpu's chips 0..3 and calls them a 2,2,1 slice, and
+  # on this host those numbers can be interleaved across its two 4-chip trays
+  # (tpu-inference #4000). Both steps run their command under
+  # tpu_tray_order.py, which sorts the chips by (NUMA node, PCI address),
+  # prints each chip's PCI address and NUMA node, and sets
+  # VLLM_TPU_DEVICE_ORDER to the first four. The printed order says what a run
+  # tested: one that reads "the index order" changed nothing.
   # -----------------------------------------------------------------
-  # Job A: qwen3.5-35b-fp8-tp4-ep with torch_tpu's Tier-2/Tier-3 compilation
-  # cache off. Builds 2836 (1 of 3) and 3680 (3 of 3) aborted in libtpu while
-  # compiling the profile graph: "Check failed: client_devices.size() >=
-  # num_addressable_devices (1 vs. 2)" under torch_tpu::GetFromTier2Cache /
-  # GetFromTier3OrCompile. A pass here points at the shared cache, and is a
-  # usable third calibration run: the cache only shortens startup, and
-  # VLLM_TPU_RELOAD_COMPILED_EXECUTABLE (the one setting that recompiles while
-  # serving without it) is off by default. The variables are exported inside
-  # the pod because common.sh's FORWARD does not carry TORCH_TPU_*.
-  - label: ":stopwatch: Calibrate {{matrix.config}} on v6e (run {{matrix.run}}, Tier-2 cache off)"
-    key: calibrate_v6e
+  # The integration lane's qwen35-apc-correctness step, as
+  # pipeline_integration.yml runs it on v6e.
+  - label: ":test_tube: v6e Integration: qwen35-apc-correctness (run {{matrix.run}}, 4 chips of one tray)"
+    key: v6e_integration_qwen35_apc_correctness_tray_order
+    if: 'build.env("K3_PD_CONFIG") == null'
+    depends_on: build_docker
+    matrix:
+      setup:
+        # Passing once says little of a failure that came and went with the
+        # node: three pods are three chances of an interleaved one.
+        run: ["1", "2", "3"]
+    timeout_in_minutes: 1440
+    agents:
+      queue: "kube"
+    plugins:
+      - kubernetes:
+          podTemplate: tpu-launcher
+    env:
+      SHAPE: "ct6e-standard-8t/2x4"
+      # Relative: a pod has no writable /perf_eval_results, and only what is
+      # under ARTIFACTS_DIR is uploaded before the pod is deleted.
+      RUN_ROOT: "perf_eval_results/qwen35_apc_ci"
+      ARTIFACTS_DIR: "perf_eval_results"
+    commands:
+      - .buildkite/kubernetes/run.sh python3 .buildkite/kubernetes/tpu_tray_order.py --count 4 -- bash ./scripts/vllm/integration/run_qwen35_apc_correctness.sh
+
+  # The perf lane's qwen3.5-35b-fp8-tp4-ep, three runs, each a fresh server
+  # boot, with the perf lane's settings (BENCHMARK_WARMUP_RUNS=1,
+  # VLLM_ENGINE_READY_TIMEOUT_S=7200). --skip-perf-check reports without the
+  # gate (no v6e baseline yet), and --eval-suites none keeps the runs to perf.
+  # Each job's perf_eval_results/<config>/ artifacts are one --calibrate input
+  # for the config's v6e baseline.
+  - label: ":stopwatch: Calibrate {{matrix.config}} on v6e (run {{matrix.run}}, 4 chips of one tray)"
+    key: calibrate_v6e_tray_order
     if: 'build.env("K3_PD_CONFIG") == null'
     depends_on: build_docker
     matrix:
       setup:
         config:
-          # General suite (every perf build)
           - "qwen3.5-35b-fp8-tp4-ep"
-        # Job A (one run) passed with the cache off; three runs from one
-        # build are the --calibrate inputs.
         run: ["1", "2", "3"]
     timeout_in_minutes: 1440
     agents:
@@ -129,11 +153,7 @@ steps:
       BENCHMARK_WARMUP_RUNS: "1"
       ARTIFACTS_DIR: "perf_eval_results"
     commands:
-      - |
-        .buildkite/kubernetes/run.sh bash -c '
-          export TORCH_TPU_TIER2_COMPILATION_CACHE=disabled
-          export TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=disabled
-          bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check'
+      - .buildkite/kubernetes/run.sh python3 .buildkite/kubernetes/tpu_tray_order.py --count 4 -- bash ./scripts/vllm/benchmarking/run_eval_flow.sh --config {{matrix.config}} --perf-suites bench_serve --eval-suites none --skip-perf-check
 
   # -----------------------------------------------------------------
   # Kimi-K3 megakernel AgentX, on a build that sets K3_PD_CONFIG
