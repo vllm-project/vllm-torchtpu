@@ -459,14 +459,22 @@ class MooncakeOffloadingManager(OffloadingManager):
         del req_context
         candidates = [k for k in keys if k not in self._inflight_stores]
         if not candidates:
-            return None
+            return PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=MooncakeLoadStoreSpec([]),
+                evicted_keys=[],
+            )
 
         # Probe all worker ranks in one batched RPC so a block is skipped only
         # when every rank's shard is already present in Mooncake Store.
         present_by_key = self._all_ranks_exist_batch(candidates)
         to_store = [k for k in candidates if not present_by_key.get(k, False)]
         if not to_store:
-            return None
+            return PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=MooncakeLoadStoreSpec([]),
+                evicted_keys=[],
+            )
 
         self._inflight_stores.update(to_store)
         self._store_prepared_keys += len(to_store)

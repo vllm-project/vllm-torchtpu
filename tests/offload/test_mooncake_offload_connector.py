@@ -235,12 +235,17 @@ def test_manager_lookup_requires_all_ranks_and_dedups_stores():
     # Empty store -> MISS.
     assert mgr.lookup(k0, ctx) == LookupResult.MISS
 
-    # Prepare store marks keys in-flight -> HIT_PENDING.
+    # Prepare store marks keys in-flight -> HIT_PENDING, and duplicate offers
+    # return an empty PrepareStoreOutput (not None, which signals alloc failure).
     prep = mgr.prepare_store([k0, k1], ctx)
     assert prep is not None
     assert prep.keys_to_store == [k0, k1]
     assert mgr.lookup(k0, ctx) == LookupResult.HIT_PENDING
-    assert mgr.prepare_store([k0, k1], ctx) is None
+    inflight_prep = mgr.prepare_store([k0, k1], ctx)
+    assert inflight_prep is not None
+    assert inflight_prep.keys_to_store == []
+    assert isinstance(inflight_prep.store_spec, MooncakeLoadStoreSpec)
+    assert inflight_prep.store_spec.keys == []
 
     # Only rank 0 persisted -> still MISS and prepare_store MUST re-offer k0.
     store.objects[format_mooncake_block_key("mc_test", 0, k0)] = [(0, 64)]
@@ -272,6 +277,21 @@ def test_manager_lookup_requires_all_ranks_and_dedups_stores():
     assert len(events) == 3
     assert events[0].keys == [k0, k1]
     assert events[0].removed is False
+
+    # All candidate keys already present on all ranks -> empty PrepareStoreOutput
+    # (non-None so OffloadingConnectorScheduler advances stored idx cleanly
+    # without recording false kv_offload_allocation_failure_total).
+    store.objects[format_mooncake_block_key("mc_test", 0, k1)] = [(0, 64)]
+    store.objects[format_mooncake_block_key("mc_test", 1, k1)] = [(0, 64)]
+    prepared_before = mgr.get_lookup_stats()["store_prepared_keys"]
+    prep_existing = mgr.prepare_store([k0, k1], ctx)
+    assert prep_existing is not None
+    assert prep_existing.keys_to_store == []
+    assert isinstance(prep_existing.store_spec, MooncakeLoadStoreSpec)
+    assert prep_existing.store_spec.keys == []
+    assert prep_existing.evicted_keys == []
+    assert mgr.get_lookup_stats()["store_prepared_keys"] == prepared_before
+    assert list(mgr.take_events()) == []
 
     # Degrades safely to MISS if master is temporarily unreachable.
     store.fail_exist = True
