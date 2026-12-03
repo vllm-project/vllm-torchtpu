@@ -334,6 +334,7 @@ class AllReduceRing:
         qw, zw = cp.AR_C // 8, cp.CW
         chip = lax.rem(me // 2, 4)
         c_lo = pl.multiple_of(chip * qw, qw)
+        xy_ag_rnd = 2 if nh == 1 else (3 if nh == 2 else 4)
         recv = scr["recv"]
         ag_send, ag_recv = scr["ag_send"], scr["ag_recv"]
         s2_send, s2_recv = scr["s2_send"], scr["s2_recv"]
@@ -349,12 +350,6 @@ class AllReduceRing:
                 s2_send[slot, :, pl.ds(c_lo, qw)] = jnp.sum(
                     ag_recv[slot].astype(F32), axis=0
                 ).astype(BF16)
-            with sc("ar_comm"):
-                self.ar_round(slot, 2)
-            with sc("ar_sum"):
-                s2_recv[slot, c_idx] = s2_send[slot]
-            with sc("ar_comm"):
-                self.ar_round(slot, 3)
         elif nh == 2:
             hi = me // 8
             z_send, z_recv = scr["z_send"], scr["z_recv"]
@@ -367,12 +362,6 @@ class AllReduceRing:
                 s2_send[slot, :, pl.ds(c_lo, qw)] = jnp.sum(
                     z_recv[slot].astype(F32), axis=0
                 ).astype(BF16)
-            with sc("ar_comm"):
-                self.ar_round(slot, 3)
-            with sc("ar_sum"):
-                s2_recv[slot, c_idx] = s2_send[slot]
-            with sc("ar_comm"):
-                self.ar_round(slot, 4)
         else:
             hi = me // 8
             z_lo = pl.multiple_of(hi * zw, zw)
@@ -390,12 +379,12 @@ class AllReduceRing:
                 self.ar_round(slot, 3)
             with sc("ar_sum"):
                 s2_send[slot, :, pl.ds(c_lo, qw)] = z_out[slot]
-            with sc("ar_comm"):
-                self.ar_round(slot, 4)
-            with sc("ar_sum"):
-                s2_recv[slot, c_idx] = s2_send[slot]
-            with sc("ar_comm"):
-                self.ar_round(slot, 5)
+        with sc("ar_comm"):
+            self.ar_round(slot, xy_ag_rnd)
+        with sc("ar_sum"):
+            s2_recv[slot, c_idx] = s2_send[slot]
+        with sc("ar_comm"):
+            self.ar_round(slot, xy_ag_rnd + 1)
         with sc("ar_sum"):
             return jnp.concatenate(
                 [s2_recv[slot, 0], s2_recv[slot, 1]], axis=-1

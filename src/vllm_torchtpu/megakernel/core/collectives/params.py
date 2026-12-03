@@ -38,9 +38,10 @@ class CommParams:
     - `HIER == 3`: `N_HIER3 = log2(R)`-round full-payload recursive-doubling
       butterfly, accepted for any power-of-two `R >= 2`.
     - `HIER == 4`: 3-level TPU7x torus-factored RS+AG (`2` intra-chip x `4`
-      XY-plane x `NH = R // 8` Z-axis hosts), accepted for power-of-two
-      `R >= 8` (`4` rounds at `R == 8`, `5` at `R == 16`, `6` at `R >= 32`;
-      requires `(AR_C // 8) % 128 == 0`, and `CW % 128 == 0` for `R >= 32`).
+      XY-plane x `NH = R // 8` Z-axis hosts), accepted for `R in (8, 16, 32)`
+      (`4` rounds at `R == 8`, `5` at `R == 16`, `6` at `R == 32`; requires
+      `AR_C` to be a positive multiple of `8 * 128` for `R <= 16` and `32 * 128`
+      for `R == 32`).
     """
 
     R: int  # Number of tensor-parallel ranks in the mesh.
@@ -56,8 +57,10 @@ class CommParams:
     AR_R: int  # All-reduce buffer row count (`MR` if `WAR` else `PR`, in rows).
     AR_C: int  # All-reduce buffer column width (`H` if `WAR` else `PC`, in columns).
     CW: int  # Per-rank column slice width (`AR_C // R`) for `RSAG` / `HIER == 4`.
-    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER == 2`.
-    AR_ROUNDS: tuple[int, ...]  # Active round indices (`(0,)` .. `(0..5)`).
+    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 4)`.
+    AR_ROUNDS: tuple[
+        int, ...
+    ]  # Active round indices (`(0,)` .. `tuple(range(N_HIER3))`).
     AR_PEERS: int  # Remote peer DMA descriptors per round per slot.
     N_HIER3: int  # Butterfly depth (`max(1, log2(R))`) for `HIER == 3`.
 
@@ -88,12 +91,13 @@ def comm_params(
     HIER = tiles.hier if R > 1 else 0
     RSAG = tiles.rsag and R > 1 and HIER == 0
     hier4_div = 8 if R <= 16 else R
+    hier4_align = hier4_div * 128
     WAR = (
         (
             ex.WIDE
             or MR * H <= PR * PC
             or (RSAG and (PC // R) % 128 != 0)
-            or (HIER == 4 and (PC // hier4_div) % 128 != 0)
+            or (HIER == 4 and (PC <= 0 or PC % hier4_align != 0))
         )
         if tiles.war < 0
         else bool(tiles.war)
@@ -108,7 +112,7 @@ def comm_params(
         (HIER == 0 and pow2_r)
         or (HIER in (1, 2) and R == 8)
         or (HIER == 3 and R >= 2 and pow2_r)
-        or (HIER == 4 and R >= 8 and pow2_r)
+        or (HIER == 4 and R in (8, 16, 32))
     )
     if not valid_mode:
         raise MegakernelConfigError(f"unsupported all-reduce mode: hier={HIER}, R={R}")
@@ -117,13 +121,11 @@ def comm_params(
             f"all-reduce slice width CW={CW} (AR_C={AR_C}, R={R}) "
             "must be a multiple of 128"
         )
-    if HIER == 4:
-        min_slice = AR_C // hier4_div
-        if min_slice % 128 != 0:
-            raise MegakernelConfigError(
-                f"hier=4 slice width {min_slice} (AR_C={AR_C}, R={R}) "
-                "must be a multiple of 128"
-            )
+    if HIER == 4 and (AR_C <= 0 or AR_C % hier4_align != 0):
+        raise MegakernelConfigError(
+            f"hier=4 requires AR_C={AR_C} (R={R}) to be a positive multiple of "
+            f"{hier4_align}"
+        )
     if HIER == 2 and HC2 % 128 != 0:
         raise MegakernelConfigError(f"hier=2 requires HC2={HC2} divisible by 128")
     nh = R // 8
@@ -135,13 +137,7 @@ def comm_params(
         if HIER == 3
         else ((0, 1, 2) if HIER == 2 else ((0, 1) if (RSAG or HIER == 1) else (0,)))
     )
-    AR_PEERS = (
-        max(3, nh - 1)
-        if HIER == 4
-        else 1
-        if HIER == 3
-        else (3 if HIER in (1, 2) else max(R - 1, 1))
-    )
+    AR_PEERS = 1 if HIER == 3 else (3 if HIER in (1, 2, 4) else max(R - 1, 1))
     return CommParams(
         R=R,
         B=B,

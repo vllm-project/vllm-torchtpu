@@ -28,7 +28,7 @@ from jax import lax
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from jax.sharding import Mesh
+from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.megakernel.core import AllReduceRing, collectives
@@ -125,15 +125,19 @@ def _execute_2layer_2slot_ring(
     heavy_tail: bool = False,
     traced_slot: bool = False,
     detect_races: bool = False,
+    interpret: bool = True,
     skip: frozenset[str] = frozenset(),
     ring_cls: type[AllReduceRing] = AllReduceRing,
 ):
     """Run a 2-layer, 2-slot alternating schedule and drain all sends."""
-    devs = jax.devices("cpu")
-    assert len(devs) >= R, f"Expected >= {R} CPU devices, found {len(devs)}"
+    backend = "cpu" if interpret else "tpu"
+    devs = jax.devices(backend)
+    assert len(devs) >= R, (
+        f"Expected >= {R} {backend.upper()} devices, found {len(devs)}"
+    )
 
     tiles = dataclasses.replace(_TINY_TILES, hier=hier, rsag=rsag, war=war, mb8=2)
-    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=interpret)
     pc = H // 2 if war == 0 else None
     cp = collectives.comm_params(ex, tiles, H=H, PC=pc)
     scratch = {
@@ -193,10 +197,13 @@ def _execute_2layer_2slot_ring(
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[scratch[k] for k in s_names],
         compiler_params=pltpu.CompilerParams(collective_id=0),
-        interpret=pltpu.InterpretParams(detect_races=detect_races),
+        interpret=(
+            pltpu.InterpretParams(detect_races=detect_races) if interpret else False
+        ),
     )
 
-    mesh = Mesh(devs[:R], ("tp",))
+    mesh = Mesh(np.array(devs[:R]), ("tp",))
+    sharding = NamedSharding(mesh, P("tp"))
     step = jax.jit(
         jax.shard_map(
             lambda x0, x1: call(x0[0], x1[0])[None],
@@ -217,10 +224,13 @@ def _execute_2layer_2slot_ring(
         if ex.B < ex.MB:
             x0 = x0.at[:, ex.B :].set(F32(77.0))
             x1 = x1.at[:, ex.B :].set(F32(-55.0))
-    out = np.asarray(step(x0, x1), dtype=np.float64)
+    if not interpret:
+        x0 = jax.device_put(x0, sharding)
+        x1 = jax.device_put(x1, sharding)
+    out = np.asarray(jax.device_get(step(x0, x1)), dtype=np.float64)
     return (
-        np.asarray(x0[:, : ex.B], dtype=np.float64),
-        np.asarray(x1[:, : ex.B], dtype=np.float64),
+        np.asarray(jax.device_get(x0[:, : ex.B]), dtype=np.float64),
+        np.asarray(jax.device_get(x1[:, : ex.B]), dtype=np.float64),
         out[:, : ex.B],
         ex,
         cp,
@@ -480,6 +490,35 @@ def test_allreduce_ring_hier4_multihost_vs_float64():
     _check_r16_r32_hier4_in_process()
 
 
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_allreduce_ring_hier4_r8_on_tpu():
+    """Compile and execute `hier=4` via Mosaic (`interpret=False`) on 8 TPU devices."""
+    devs = jax.devices("tpu")
+    if len(devs) < 8:
+        pytest.skip(f"Requires >= 8 TPU devices, found {len(devs)}")
+    for war, H, B in ((1, 1024, 4), (0, 2048, 5)):
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            8,
+            hier=4,
+            rsag=False,
+            war=war,
+            H=H,
+            B=B,
+            seed=29,
+            heavy_tail=True,
+            interpret=False,
+        )
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(8):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"TPU R=8 hier=4 war={war} H={H} B={B} rank={r}: "
+                f"max_abs={max_abs:.4e} > bound={bound:.4e}"
+            )
+
+
 def test_allreduce_ring_wrong_peer_offset_negative_control():
     """Verify a wrong peer offset in `AllReduceRing` fails the `float64` bound."""
     if len(jax.devices("cpu")) < 8:
@@ -522,15 +561,41 @@ def test_comm_module_import_preserves_host_xla_flags():
 
 
 @pytest.mark.parametrize(
+    "R,H,B,PC,want_war",
+    [
+        (32, 4096, 4, None, True),
+        (32, 4096, 4, 16, True),
+        (16, 4096, 4, None, False),
+        (8, 4096, 4, None, False),
+        (8, 4096, 4, 512, True),
+        (8, 4096, 20, None, True),
+        (8, 2048, 4, None, True),
+    ],
+)
+def test_comm_params_hier4_auto_war(
+    R: int, H: int, B: int, PC: int | None, want_war: bool
+) -> None:
+    """Verify automatic `WAR` selection (`war=-1`) for `hier=4` across R=8/16/32."""
+    tiles = dataclasses.replace(_TINY_TILES, hier=4, rsag=False, war=-1, mb8=2)
+    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    cp = collectives.comm_params(ex, tiles, H=H, PC=PC)
+    assert cp.WAR is want_war
+
+
+@pytest.mark.parametrize(
     "R,hier,rsag,war,H,PR,PC,match",
     [
         (8, 0, True, 1, 512, 4, 512, "multiple of 128"),
         (8, 0, True, 0, 512, None, None, "multiple of 128"),
-        (8, 4, False, 1, 512, 4, 512, "multiple of 128"),
-        (8, 4, False, 0, 512, None, None, "multiple of 128"),
-        (32, 4, False, 1, 2048, None, None, "multiple of 128"),
+        (8, 4, False, 1, 512, 4, 512, "positive multiple of 1024"),
+        (8, 4, False, 0, 512, None, None, "positive multiple of 1024"),
+        (8, 4, False, 1, 1028, None, 1028, "positive multiple of 1024"),
+        (32, 4, False, 1, 2048, None, None, "positive multiple of 4096"),
+        (32, 4, False, 1, 16, None, 16, "positive multiple of 4096"),
+        (32, 4, False, 1, 4100, None, 4100, "positive multiple of 4096"),
         (4, 4, False, 1, 1024, None, None, "unsupported all-reduce"),
         (6, 4, False, 1, 768, None, None, "unsupported all-reduce"),
+        (64, 4, False, 1, 8192, None, None, "unsupported all-reduce"),
         (3, 0, False, 1, 768, None, None, "unsupported all-reduce"),
         (3, 0, True, 1, 768, None, None, "unsupported all-reduce"),
         (6, 0, False, 1, 768, None, None, "unsupported all-reduce"),
