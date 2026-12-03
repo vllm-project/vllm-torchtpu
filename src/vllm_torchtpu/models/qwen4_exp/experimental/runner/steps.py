@@ -1016,7 +1016,9 @@ class RunnerSteps(ModelHooks):
         sample_tokens), or None to leave the seed to the drafter. Folded only
         with the in-program LM head projection, so the verify warmup's keys
         cover it."""
-        chunk = self.runner.__dict__.get("_verify_seed_chunk")
+        # Set on these steps (the adapter) by sample_verify_chunk, not on the
+        # runner.
+        chunk = self._verify_seed_chunk
         if not plan.value("VLLM_TPU_CANDIDATE_VERIFY_SEED") or chunk is None:
             return None
         if not self.runner._is_async_drafter:

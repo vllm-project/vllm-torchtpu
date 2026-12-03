@@ -157,6 +157,38 @@ def test_verify_chunk_hands_back_the_offsets_its_program_scattered():
     assert s.sample_verify_chunk(s.runner, _chunk(VocabShardLogits("L"))) == "tokens"
 
 
+def test_candidate_seed_args_read_the_chunk_sample_verify_chunk_set(monkeypatch):
+    """VLLM_TPU_CANDIDATE_VERIFY_SEED: the drafter chunk sample_verify_chunk
+    names lives on the steps (the adapter), so the verify program gets the
+    drafter's seed arguments for it instead of leaving the seed to a program
+    of its own in the drafter."""
+    set_features(monkeypatch, VLLM_TPU_CANDIDATE_VERIFY_SEED=True)
+    calls = []
+    drafter = SimpleNamespace(
+        verify_seed_args=lambda chunk, width, partial, so: (
+            calls.append((chunk, width, partial, so)) or ("seed", chunk)
+        )
+    )
+    s = _steps(_is_async_drafter=True, _async_drafter=drafter)
+    s._partial_request_indices = lambda so: []
+    md = SimpleNamespace(bonus_logits_indices=torch.zeros(3))
+    seen = []
+
+    def candidate(logits, md_, so, start, end, gen):
+        seen.append(s._candidate_seed_args(md, so))
+        return "tokens"
+
+    s._sample_spec_verify_candidate_chunk = candidate
+    assert (
+        s.sample_verify_chunk(s.runner, _chunk(VocabShardLogits("L"), draft_chunk="d"))
+        == "tokens"
+    )
+    assert seen == [("seed", "d")]
+    assert calls == [("d", 3, [], None)]
+    # Outside a verify chunk there is no drafter chunk to seed.
+    assert s._candidate_seed_args(md, None) is None
+
+
 def test_verify_chunk_leaves_cpu_and_greedy_chunks_to_the_runner(monkeypatch):
     set_features(monkeypatch, VLLM_TPU_VERIFY_FUSED=True)
     s = _steps()
