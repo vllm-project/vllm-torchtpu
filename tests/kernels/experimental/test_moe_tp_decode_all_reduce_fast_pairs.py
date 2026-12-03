@@ -1,5 +1,16 @@
 # Copyright 2026 Google LLC
-# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Tests for pipelined 2-stage chip-paired bf16 MoE decode all-reduce
 (`fast_pairs`) and 2-half pipelined RS/AG overlap (`fast_pairs_halves`).
 
@@ -77,7 +88,13 @@ def test_make_spec_and_kernel_name_fast_pairs_halves(monkeypatch):
     assert all_reduce.kernel_name(s_h2).endswith("-rspairs_96_fp_h2-pairs_96")
 
     # Odd lane groups per chunk (n=16, h=6144 -> chunk=384 = 3 lane groups) falls
-    # back cleanly to single-chunk fast_pairs (_fp).
+    # back cleanly to single-chunk fast_pairs (_fp) and logs a warning_once.
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        all_reduce.logger,
+        "warning_once",
+        lambda fmt, *args: warnings.append(fmt % args if args else fmt),
+    )
     s_odd = all_reduce.make_spec(
         16,
         96,
@@ -88,6 +105,9 @@ def test_make_spec_and_kernel_name_fast_pairs_halves(monkeypatch):
     )
     assert s_odd.fast_pairs and not s_odd.fast_pairs_halves
     assert all_reduce.kernel_name(s_odd).endswith("-rspairs_96_fp")
+    assert len(warnings) == 1
+    assert "fast_pairs_halves disabled" in warnings[0]
+    assert "lane_groups=3" in warnings[0]
 
     # Kernel make_spec does not read env vars (self-contained kernel).
     monkeypatch.setenv("TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES", "1")
@@ -198,7 +218,7 @@ def test_moe_tp_decode_fast_pairs_halves_on_tpu():
     sw2 = put(rng.normal(0.0, 0.1, (n_ranks, shared_i, h)), sh_tp, jnp.float8_e4m3fn)
     ss2 = put(np.ones((n_ranks, h)), sh_tp, jnp.float32)
 
-    def run_mode(halves: bool):
+    def run_mode(*, ar_fast_pairs: bool, halves: bool):
         fn = jax.jit(
             jax.shard_map(
                 lambda x_,
@@ -232,8 +252,8 @@ def test_moe_tp_decode_fast_pairs_halves_on_tpu():
                     n_ranks=n_ranks,
                     fast=True,
                     ag_pairs=32,
-                    rs_pairs=32,
-                    ar_fast_pairs=True,
+                    rs_pairs=32 if ar_fast_pairs else 0,
+                    ar_fast_pairs=ar_fast_pairs,
                     ar_fast_pairs_halves=halves,
                 )[None, ...],
                 mesh=mesh,
@@ -263,10 +283,13 @@ def test_moe_tp_decode_fast_pairs_halves_on_tpu():
             dtype=np.float32,
         )
 
-    out_fp = run_mode(False)
-    out_h2 = run_mode(True)
+    out_ref = run_mode(ar_fast_pairs=False, halves=False)
+    out_fp = run_mode(ar_fast_pairs=True, halves=False)
+    out_h2 = run_mode(ar_fast_pairs=True, halves=True)
     assert np.array_equal(out_fp, out_h2)
     assert all(np.array_equal(out_h2[r], out_h2[0]) for r in range(n_ranks))
+    np.testing.assert_allclose(out_fp, out_ref, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(out_h2, out_ref, rtol=2e-2, atol=2e-2)
 
 
 def _run_standalone(mesh, spec, x_np, nv: int):

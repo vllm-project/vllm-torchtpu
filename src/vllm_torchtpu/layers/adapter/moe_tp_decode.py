@@ -1134,8 +1134,24 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         if plan or not envs.is_set("USE_MOE_TP_DECODE_KERNEL")
         else logger.warning
     )
+    effective_halves = halves
+    if plan and fast_pairs and halves:
+        assert not isinstance(topo, str)
+        effective_halves = any(
+            all_reduce.make_spec(
+                int(topo.mesh.size),
+                m,
+                h,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                fast_pairs,
+                halves,
+            ).fast_pairs_halves
+            for m, h in buckets
+        )
     fp_desc = (
-        f"from {rs_pairs} rows (halves={'on' if halves else 'off'})"
+        f"from {rs_pairs} rows (halves={'on' if effective_halves else 'off'})"
         if fast_pairs
         else "off"
     )

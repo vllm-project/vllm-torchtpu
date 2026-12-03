@@ -78,6 +78,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
 VMEM_FRACTION = 0.75
@@ -207,6 +211,15 @@ def make_spec(
         and lane_groups >= 2
         and lane_groups % 2 == 0
     )
+    if use_fast_pairs and bool(fast_pairs_halves) and not use_fast_pairs_halves:
+        logger.warning_once(
+            "moe_tp_decode all_reduce: fast_pairs_halves disabled for h=%d, "
+            "n=%d (lane_groups=%d; requires even lane_groups >= 2); falling "
+            "back to single-chunk fast_pairs.",
+            h,
+            n,
+            lane_groups,
+        )
     if not 0 < piece_rows <= m or lane_groups < 2:
         piece_rows = 0
     else:
