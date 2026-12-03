@@ -11,11 +11,11 @@ import sys
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cached_property
 from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import pytest
 import torch
 from torch.utils._pytree import tree_leaves
@@ -102,8 +102,7 @@ def transport():
             ctypes=ctypes,
             math=math,
             Any=Any,
-            dataclass=dataclass,
-            cached_property=cached_property,
+            np=np,
             sync=sync,
             tpu_torch_compile=layout,
             raw_transfer=types.SimpleNamespace(
