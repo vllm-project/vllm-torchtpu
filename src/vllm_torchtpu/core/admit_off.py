@@ -113,9 +113,7 @@ def enabled() -> bool:
 
 def starts_remote_load(request: Any) -> bool:
     """Whether the waiting scan would query the connector for a remote load."""
-    if request.num_computed_tokens or request.skip_reading_prefix_cache:
-        return False
-    if getattr(request, "skip_reading_external_kv", False):
+    if request.num_computed_tokens or request.skip_reading_external_kv:
         return False
     params = request.kv_transfer_params
     return (
@@ -187,11 +185,7 @@ def ineligible(sched: Any, request: Any) -> str | None:
         or request.pooling_params is not None
     ):
         return "kind"
-    if (
-        request.num_stale_output_tokens
-        or request.skip_reading_prefix_cache
-        or getattr(request, "skip_reading_external_kv", False)
-    ):
+    if request.num_stale_output_tokens or request.skip_reading_external_kv:
         return "stale_or_skip"
     if not starts_remote_load(request):
         return "no_remote_load"
