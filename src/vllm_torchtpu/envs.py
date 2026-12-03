@@ -214,6 +214,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 2
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = False
+    VLLM_TPU_ENGRAM_GATHER_THREADS: int = 2
 
 
 def env_with_choices(
@@ -1365,6 +1366,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # them and skips the replay (core/prefix_swa_tail.py). Off by default until a
     # per-change eval and A/B validate it.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool("VLLM_TPU_PREFIX_KEEP_SWA_TAIL"),
+    # Copy threads per host Engram row gather, the caller included
+    # (deepseek_v41/common/host_gather.py). Must be > 0; the default 2 keeps
+    # the previous split, the caller plus 1 pool thread.
+    "VLLM_TPU_ENGRAM_GATHER_THREADS": env_positive_int_or_none(
+        "VLLM_TPU_ENGRAM_GATHER_THREADS", 2
+    ),
 }
 
 

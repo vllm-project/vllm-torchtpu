@@ -178,6 +178,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Engine-core prefix caching only: an adopted tail changes which tokens a
     # step computes, not the compiled programs.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+    # Threads of a host-side row copy into the upload buffer; the bytes and the
+    # compiled programs are unchanged.
+    "VLLM_TPU_ENGRAM_GATHER_THREADS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

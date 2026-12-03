@@ -175,6 +175,7 @@ steps:
           - >-
             .buildkite/kubernetes/run.sh python -m pytest
             tests/models/vllm/test_dsv41_config.py
+            tests/models/vllm/test_dsv41_host_gather.py
             tests/models/vllm/test_dsv41_v2_model_full.py
             tests/models/vllm/test_dsv41_v2_model_sp.py
             tests/models/vllm/test_dsv41_v2_prefix_replay.py
