@@ -59,6 +59,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from torch_tpu._internal import pallas as torch_pallas
 
+from vllm_torchtpu.compilation.helper_cache import helper_compile
+
 
 def _blockspec_kernel(_sidx_ref, vals_ref, _pool_in_ref, pool_out_ref):
     """One slot per grid step.
@@ -218,7 +220,7 @@ def _fake_scatter_op(
 _pallas_scatter_torch_op.register_fake(_fake_scatter_op)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("pallas_index_copy")
 def pallas_index_copy_(
     cache: torch.Tensor, indices: torch.Tensor, updates: torch.Tensor
 ) -> torch.Tensor:
