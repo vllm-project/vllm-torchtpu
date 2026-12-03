@@ -380,6 +380,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     hier = envs.VLLM_TPU_MK_HIER
     if hier:
         t = dataclasses.replace(t, hier=int(hier))
+    if envs.VLLM_TPU_MK_ROW_BUCKET:
+        t = with_moe_tunables(t, row_bucket=True)
+    if envs.VLLM_TPU_MK_HC_MOE_FUSED:
+        t = with_moe_tunables(t, rb_hoist=True)
     if envs.VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC and B >= 8:
         t = with_moe_tunables(t, dedup_vec=True)
     rings = envs.VLLM_TPU_MK_RINGS or _ring_s1(B)

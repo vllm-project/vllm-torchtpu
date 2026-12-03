@@ -268,6 +268,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC": env_bool("VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC"),
     "VLLM_TPU_MK_MOE_TOPK_LANES": env_bool("VLLM_TPU_MK_MOE_TOPK_LANES"),
     "VLLM_TPU_MK_MOE_LOCAL_WN": env_bool("VLLM_TPU_MK_MOE_LOCAL_WN"),
+    # Whole-step megakernel MoE routed-row bucketing (PIPE_EP, >16 rows): each
+    # expert runs its matmuls on gathered routed rows via aligned [8, 128]
+    # `rbpreT` tile loads.
+    "VLLM_TPU_MK_ROW_BUCKET": env_bool("VLLM_TPU_MK_ROW_BUCKET"),
     "VLLM_TPU_MK_GDN_HM": env_bool("VLLM_TPU_MK_GDN_HM", default=True),
     "VLLM_TPU_MK_HIER": env_str("VLLM_TPU_MK_HIER", ""),
     "VLLM_TPU_MK_RINGS": env_str("VLLM_TPU_MK_RINGS", ""),
