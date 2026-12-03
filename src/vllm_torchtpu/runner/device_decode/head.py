@@ -211,7 +211,7 @@ def decode_head_impl(
     slots = idx.long()
     num_computed.index_put_((slots,), torch.where(valid, pos + 1, pos))
     last_token.index_put_((slots,), torch.where(valid, sampled, prev_tokens))
-    return sampled, packed
+    return tokens, packed
 
 
 _decode_head_compiled = torch.compile(
@@ -241,8 +241,11 @@ def decode_head(
     num_computed, last_token, top_k (0 = off), seed_lo and seed_hi; float32
     temperature and top_p. Each live row samples at position
     num_computed[slot]; then num_computed[slot] += 1 and last_token[slot] is
-    the sampled token. Returns the sampled tokens int32 [rows] and the
-    `PackedLayout(rows, variant.num_logprobs)` buffer.
+    the sampled token. Returns the sampled tokens as int64 [rows, 1], the
+    dtype and shape of the stock sampler's tokens, so the next step's token
+    substitution reads them as it reads a stock step's; and the
+    `PackedLayout(rows, variant.num_logprobs)` buffer. The buffer and
+    last_token hold the tokens as int32.
     """
     if logits.shape[0] > idx_mapping.shape[0]:
         raise ValueError(
