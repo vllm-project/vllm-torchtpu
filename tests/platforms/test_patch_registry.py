@@ -280,6 +280,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_engine_core_gc",
         "patch_kv_load_pacing",
         "patch_kv_decode_fast_path",
+        "patch_block_pool_victims",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_zero_schedule_diag",
         "patch_kv_coord",
