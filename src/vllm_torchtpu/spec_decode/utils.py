@@ -79,6 +79,24 @@ def dp_lockstep_num_reqs(dp_step_max_reqs: int, local_num_reqs: int) -> int:
     return num_reqs
 
 
+@dataclass(frozen=True)
+class DraftColumns:
+    """One chunk's device drafts as their K per-position token columns
+    (``[rows]`` each, ``rows >= num_reqs``), for a consumer that stacks them
+    inside its own compiled program (the runner's compiled async spec tail,
+    `SharedFeatures.spec_tail_compiled`). A drafter that sets
+    ``returns_draft_columns`` returns them from ``propose`` with
+    ``return_columns=True``."""
+
+    columns: tuple[torch.Tensor, ...]
+    num_reqs: int
+
+    def stacked(self) -> torch.Tensor:
+        """The ``[num_reqs, K]`` tensor ``propose`` returns with
+        ``return_device`` (same ops)."""
+        return torch.cat([torch.stack(self.columns, dim=1)[: self.num_reqs]], dim=0)
+
+
 @dataclass
 class DraftChunkInputs:
     # Full padded request-major token ids for this draft chunk, captured before a
