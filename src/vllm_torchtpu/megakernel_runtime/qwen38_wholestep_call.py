@@ -203,6 +203,7 @@ _MK_BLOCK_FIELDS = (
     ("rowsel_unroll", "rowsel_unroll"),  # VLLM_TPU_MK_QSA_ROWSEL_UNROLL (T10)
     ("pair_score", "pair_score"),  # VLLM_TPU_MK_QSA_PAIR_SCORE (T10; b <= 4R/2 only, see log)
     ("head_major", "head_major"),  # VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE (T10)
+    ("early_loads", "early_loads"),  # VLLM_TPU_MK_QSA_EARLY_LOADS (T10)
 )
 _MK_TILE_FIELDS = ("hier", "rel_fetch", "nbe", "nbd", "vmem_mib")
 
@@ -381,6 +382,8 @@ def main_call_options(B: int | None = None) -> dict:
         out["pair_score"] = True
     if envs.VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE:
         out["head_major"] = True
+    if envs.VLLM_TPU_MK_QSA_EARLY_LOADS:
+        out["early_loads"] = True
     if skip_idle_on(B) and LOOP_REQUESTS:
         out["skip_idle"] = True
     ways = union_split_for(B)

@@ -200,6 +200,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_ROWSEL_UNROLL: bool = False
     VLLM_TPU_MK_QSA_PAIR_SCORE: bool = False
     VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE: bool = False
+    VLLM_TPU_MK_QSA_EARLY_LOADS: bool = False
     VLLM_TPU_MK_QSA_UNION_LANEPACK: bool = False
     VLLM_TPU_MK_FP8_DENSE_READ: bool = False
     VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT: bool = False
@@ -1460,6 +1461,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel QSA, main call (T10 port, default off, exact): union-split /
     # main-KV DCP partials head-major, combined per head (`QSAFullIndexedBlock.head_major`).
     "VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE": env_bool("VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE"),
+    # Whole-step megakernel QSA, main call (T10 port, default off, exact): each QSA layer's
+    # table rows copied before the HC mix, the request loop's first loads issued before the
+    # projection (`QSAFullIndexedBlock.early_loads`).
+    "VLLM_TPU_MK_QSA_EARLY_LOADS": env_bool("VLLM_TPU_MK_QSA_EARLY_LOADS"),
     # Whole-step megakernel QSA ranged union (`select_nvis` >= 2) under main-KV DCP2 without
     # compressed-key DCP: each pair rank's union packs the lanes it owns from two adjacent code
     # rows into one (`_nvis_union`), scanning half the rows instead of all of them under an

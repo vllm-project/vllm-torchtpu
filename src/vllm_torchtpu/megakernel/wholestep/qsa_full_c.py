@@ -1292,7 +1292,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                             )
                             continue
                         full_union(r)
-        self.load_tables(ctx, l)
+        if not self._early_now:  # else waited at the start of `emit` (`_early_loads`)
+            self.load_tables(ctx, l)
         npr = self._shard_rows(ex)[0] if self.shard_index else nreq
         paired = self._paired(ex)
         c_off = jax.lax.rem(ctx.me, self.dcp) * (NC // self.dcp) if cdcp else 0
@@ -1303,7 +1304,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 self._cdcp_credit(ctx)
 
         def score_merge(
-            q: Any, qr: Any, ck: Any, gc: Any, first: Any, last: Any, nxt: Any = None
+            q: Any, qr: Any, ck: Any, gc: Any, first: Any, last: Any, nxt: Any = None,
+            issued: Any = False,
         ) -> None:
             """Request `q`'s scores (this rank's groups, then the pair's under `compressed_dcp`)
             with the completed group's fresh key in its stale cached column; then selected.
@@ -1320,7 +1322,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 # cross-request prefetch.
                 self._score_request(
                     ctx, q, qr, self.tab_base(ctx, l), row0=0, first=True, last=True,
-                    rng=(c_lo, n), after=send,
+                    rng=(c_lo, n), after=send, issued=issued,
                 )
 
                 def each(fn: Any, k: Any) -> None:  # one column copy's wait per sent column
@@ -1331,7 +1333,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             else:
                 self._score_request(
                     ctx, q, qr, self.tab_base(ctx, l), row0=0, first=first, last=last,
-                    c_off=c_off, nxt=nxt,
+                    c_off=c_off, nxt=nxt, issued=issued,
                 )
             if cdcp:
                 self._cdcp_swap(ctx, q)
@@ -1395,6 +1397,8 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         # The last request of a run stops the key prefetch (`n_loop`: the
                         # last live one under `skip_idle`).
                         (jax.lax.rem(q, npr) == npr - 1) | (q == n_loop - 1),
+                        # Its first chunks went out in `_early_loads`.
+                        issued=self._early_now & (q == self._run(ctx) * npr),
                     )
 
                 if bal:
@@ -1406,7 +1410,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 self._recent_tile(ctx, l, q, bank)
                 return carry
 
-            if xl:
+            if xl and not self._early_now:  # else issued in `_early_loads`
 
                 @pl.when(n_loop > 0)
                 def _():
@@ -1750,11 +1754,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             """`union_phys_mxu`: request `q`'s main-table row (first `union_phys_mxu`
             columns) -> `qu_tab[q]` (started before the request loop, waited in
             `stage_ids`)."""
-            o = ctx.stream.sp.block_ord(l, self.name) if self.n_layers else 0
-            return pltpu.make_async_copy(
-                ctx.extra[MTAB].at[o, pl.ds(q, 1), pl.ds(0, pmxu)], scr["qu_tab"].at[q],
-                scr["qu_tab_sem"].at[q],
-            )
+            return self._tab_copy(ctx, l, q)
 
         def stage_ids(q: Any, bank: Any, wait: bool = True) -> None:
             """Request `q`'s union ids (physical with `union_phys`) into `qu_row[bank]`.
@@ -2006,7 +2006,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             return sbase + (n_u * ua.MICRO + ua.TILE - 1) // ua.TILE
 
         n_loop = self._n_live(ctx) if self.skip_idle else nreq
-        if pmxu:  # the table rows of the requests the loop visits, each waited in `stage_ids`
+        # The table rows of the requests the loop visits, each waited in `stage_ids`
+        # (`_early_loads` issued them already).
+        if pmxu and not self._early_now:
             for q in range(nreq):
                 pl.when(q < n_loop)(lambda q=q: tab_copy(q).start())
         if rasync:
@@ -2023,6 +2025,75 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
 
         outs, _ = jax.lax.fori_loop(0, n_loop, req, (zeros, jnp.int32(0)))
         return list(outs)
+
+    def _tab_copy(self, ctx: Any, l: Any, q: Any) -> Any:  # noqa: E741
+        """`union_phys_mxu`: request `q`'s main-table row (first `union_phys_mxu` columns) of
+        this layer -> `qu_tab[q]`."""
+        o = ctx.stream.sp.block_ord(l, self.name) if self.n_layers else 0
+        return pltpu.make_async_copy(
+            ctx.extra[MTAB].at[o, pl.ds(q, 1), pl.ds(0, self.union_phys_mxu)],
+            ctx.scr["qu_tab"].at[q], ctx.scr["qu_tab_sem"].at[q],
+        )
+
+    # Trace time: `prefetch` started this layer's table copies (`_tables_inflight`, taken by
+    # the next `emit`), and the `emit` being traced issued the early loads (`_early_now`).
+    _tables_inflight = False
+    _early_now = False
+
+    def _early(self, ex: ExecSpec) -> bool:
+        """`early_loads` applies: HBM tables, the sharded request loop with its loads issued
+        ahead (`xreq_loads`) and the deep key ring, no compressed-key DCP, no `nvis_balance`
+        run tables in this bucket (they pick the first owned request later)."""
+        return bool(
+            self.early_loads and self.hbm_tables and self.loop_requests and self.xreq_loads
+            and self.shard_index and self.carrier and self.bounded_chunks
+            and self.key_slots > 2 and not self.compressed_dcp and not self._balanced(ex)
+        )
+
+    def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
+        if self._early(ctx.ex):
+            _log_once("MK QSA early loads active: table rows before the HC mix")
+            for c in self._table_copies(ctx, l):
+                c.start()
+            self._tables_inflight = True
+
+    @_scoped("qsa_early")
+    def _early_loads(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """Wait for the table rows `prefetch` copied, then issue the request loop's first
+        loads: request 0's `xreq_loads` (bank 0), the union attention's main-table rows
+        (`union_phys_mxu`) and this rank's first owned request's key chunks 0..KS-2 (ring
+        slots 0..KS-2: its stream starts the layer; under `_paired` this core's half), as the
+        loop, `_attend_unions` and `_score_deep` would have issued them."""
+        ex, T, KS = ctx.ex, ctx.ex.T, self.key_slots
+        nreq = ex.MB // T
+        for c in self._table_copies(ctx, l):
+            c.wait()
+        n_loop = self._n_live(ctx) if self.skip_idle else nreq
+
+        @pl.when(n_loop > 0)
+        def _():
+            for cp in self._xreq_loads(ctx, l, 0, 0):
+                cp.start()
+
+        if self.union_phys_mxu:  # the union attention's table rows (`_attend_unions`)
+            for q in range(nreq):
+                pl.when(q < n_loop)(lambda q=q: self._tab_copy(ctx, l, q).start())
+
+        q0 = self._run(ctx) * self._shard_rows(ex)[0]
+        qc = jnp.minimum(q0, nreq - 1)
+        qb = self.tab_base(ctx, l) + qc
+        if self._paired(ex):  # this core's half (`_half`)
+            c_lo, n_q, _ = self._half(ctx, qc)
+        else:
+            CG = self.chunk_pages * GPK
+            nv = ctx.extra[NVIS][qc * T + T - 1]
+            c_lo, n_q = 0, jnp.clip((nv + CG - 1) // CG, 1, self.n_chunks)
+        for k in range(KS - 1):
+
+            @pl.when((q0 < n_loop) & (k < n_q))
+            def _(k=k):
+                for cp in self._key_copies(ctx, qb, c_lo + k, k):
+                    cp.start()
 
     def _dcp_pair(self, ctx: Any, src: Any, dst: Any, i: int) -> None:
         """`src` -> the pair rank's `dst` (and its `src` -> ours), waited on both sides."""
@@ -2172,6 +2243,9 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         ex, scr, g = ctx.ex, ctx.scr, ctx.g
         nh, T = self.nh(g, ex), ex.T
         sc = ctx.stream.sc
+        self._early_now, self._tables_inflight = self._tables_inflight, False
+        if self._early_now:
+            self._early_loads(ctx, l)
         with sc("qsa_proj"):
             kv = self._project(ctx, l, slot)
         qx = []

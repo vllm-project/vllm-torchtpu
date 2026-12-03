@@ -2372,3 +2372,64 @@ def test_head_major_wrong_head_is_caught(monkeypatch):
     run = _run_c(**run_kw, head_major=True)
     with pytest.raises(AssertionError):
         _assert_skip_ids_identical(base, run)
+
+
+# VLLM_TPU_MK_QSA_EARLY_LOADS (T10): served main-call forms with the loop's banked loads
+# (XREQ bit 1), the deep key ring and `wholephysmxu=2` table rows: two requests per run, the
+# core-pair scoring, main-KV DCP-2.
+EARLY_CASES = [
+    ("runs2", dict(R=2, B=16, ctx=[30001, 9000, 777, 0]), dict(), 1),
+    ("pair", dict(R=2, B=4, ctx=[30001]), dict(pair_score=True), 1),
+    ("dcp2", dict(R=2, B=16, ctx=[30001, 9000, 777, 0]), dict(), 2),
+]
+
+
+@pytest.mark.parametrize("name,kw,extra,dcp", EARLY_CASES, ids=[c[0] for c in EARLY_CASES])
+def test_early_loads_bit_identical(monkeypatch, name, kw, extra, dcp):
+    """VLLM_TPU_MK_QSA_EARLY_LOADS: table rows before the HC mix, the loop's first loads
+    before the projection; every output byte-identical, and the early path ran."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+
+    run_kw = _skip_ids_kw(monkeypatch, dict(xmerge=True, req_async=1, select_nvis=3,
+                                            nvis_rows=(16, 16), max_groups=8192, key_slots=4,
+                                            phys_mxu=2), "16384", dcp)
+    run_kw.update(kw)
+    run_kw.update(extra)
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    seen = []
+    orig = qc.QSAFullStepBlock._early_loads
+
+    def spy(self, ctx, l):  # noqa: ANN001
+        seen.append(1)
+        return orig(self, ctx, l)
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_early_loads", spy)
+    run = _run_c(**run_kw, early_loads=True)
+    assert seen
+    _assert_skip_ids_identical(base, run)
+    np.testing.assert_array_equal(run[7], base[7])
+
+
+def test_early_loads_wrong_chunk_is_caught(monkeypatch):
+    """Mutation: the early key copies fetch the next chunk instead of chunk k; must fail."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_b as qb
+
+    run_kw = _skip_ids_kw(monkeypatch, dict(xmerge=True, req_async=1, select_nvis=3,
+                                            nvis_rows=(16, 16), max_groups=8192, key_slots=4,
+                                            phys_mxu=2), "16384", 1)
+    run_kw.update(EARLY_CASES[0][1])
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    orig = qb.QSAFullIndexedBlock._key_copies
+    import inspect
+
+    def wrong(self, ctx, qbase, c, s):  # noqa: ANN001
+        early = any(f.function == "_early_loads" for f in inspect.stack()[1:4])
+        return orig(self, ctx, qbase, c + 1 if early else c, s)
+
+    monkeypatch.setattr(qb.QSAFullIndexedBlock, "_key_copies", wrong)
+    run = _run_c(**run_kw, early_loads=True)
+    with pytest.raises(AssertionError):
+        _assert_skip_ids_identical(base, run)
+        np.testing.assert_array_equal(run[7], base[7])

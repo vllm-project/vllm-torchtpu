@@ -135,6 +135,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         rowsel_unroll: bool = False,
         pair_score: bool = False,
         head_major: bool = False,
+        early_loads: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -285,6 +286,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # (`QSAFullStepBlock._paired` says where it applies). Same scores as long as both
         # cores hold the same index queries and compressed keys (the replicated indexer).
         self.pair_score = bool(pair_score)
+        # `early_loads` (VLLM_TPU_MK_QSA_EARLY_LOADS, main call; T10): the layer's table rows
+        # are copied before the wrapping HC mix (`prefetch`), and the request loop's first loads
+        # (request 0's `xreq_loads`, the union attention's table rows, the first owned request's
+        # first key chunks) are issued before the projection (`QSAFullStepBlock._early`). Same
+        # copies, slots and semaphores: scheduling only.
+        self.early_loads = bool(early_loads)
         if self.rowsel_unroll:
             _log_once("MK QSA row-selection unroll active: one request's rows unrolled")
         assert not union_attn or per_request_scores, "the union is built per request"
@@ -525,16 +532,20 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # block (a
         # row offset `o * requests` into a 2-D table is not tile-aligned for 12
         # requests).
-        o = ctx.stream.sp.block_ord(l, self.name) if self.n_layers else 0
-        scr = ctx.scr
-        cps = [
-            pltpu.make_async_copy(ctx.extra[src].at[o], scr[dst], scr["qi_tsem"].at[i])
-            for i, (src, dst) in enumerate(((CKTAB, "qi_ckw"), (MTAB, "qi_mtw")))
-        ]
+        cps = self._table_copies(ctx, l)
         for c in cps:
             c.start()
         for c in cps:
             c.wait()
+
+    def _table_copies(self, ctx: Any, l: Any) -> list[Any]:  # noqa: E741
+        """`load_tables`' copies of this layer's table rows into the SMEM windows."""
+        o = ctx.stream.sp.block_ord(l, self.name) if self.n_layers else 0
+        scr = ctx.scr
+        return [
+            pltpu.make_async_copy(ctx.extra[src].at[o], scr[dst], scr["qi_tsem"].at[i])
+            for i, (src, dst) in enumerate(((CKTAB, "qi_ckw"), (MTAB, "qi_mtw")))
+        ]
 
     def offset(self, ctx: Any, l: Any) -> Any:  # noqa: E741
         if not self.n_layers:
@@ -655,7 +666,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
     def _score_request(
         self, ctx: Any, q: int, qr: jax.Array, base: Any = 0, last: bool = True, row0: Any = None,
         first: bool | None = None, c_off: Any = 0, nxt: Any = None, rng: Any = None,
-        after: Any = None,
+        after: Any = None, issued: Any = False,
     ) -> None:
         """Scores of request `q`'s `T` rows into `qi_s[q*T : (q+1)*T]` (chunk-major).
 
@@ -668,7 +679,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
         `c_off` on. `nxt` (default q + 1): the request whose first chunk this request's last
         chunk prefetches (`nvis_balance`: the run's next request). Deep ring only:
         `rng = (c_lo, n)` scores only chunks `[c_lo, c_lo + n)` of the request (one request
-        per run: `last`); `after(col)` runs once score column `col` is written."""
+        per run: `last`); `after(col)` runs once score column `col` is written; `issued`: the
+        request's first `key_slots - 1` chunks were already issued (`early_loads`)."""
         scr, T = ctx.scr, ctx.ex.T
         nxt = q + 1 if nxt is None else nxt
         r0 = q * T if row0 is None else row0
@@ -688,34 +700,15 @@ class QSAFullIndexedBlock(QSAFullBlock):
         lanes = pl.ds(0, W)
 
         def copies(c: Any, s: Any, qq: int = q) -> list[Any]:
-            if SCORE_ARM == "compute":  # timing arm: no key copies
-                return []
-            tab, qb = self.tables(ctx)[0], base + qq
-            if MP:  # one DMA per manager page of MP contiguous kernel pages
-                return [
-                    pltpu.make_async_copy(
-                        ctx.extra[CK].at[
-                            pl.ds(tab[qb, c * (CH // MP) + m] * MP, MP), :, :, lanes
-                        ],
-                        ring.at[s, pl.ds(m * MP, MP)],
-                        sems.at[s],
-                    )
-                    for m in range(CH // MP)
-                ]
-            return [
-                pltpu.make_async_copy(
-                    ctx.extra[CK].at[tab[qb, c * CH + p], :, :, lanes],
-                    ring.at[s, p],
-                    sems.at[s],
-                )
-                for p in range(CH)
-            ]
+            return self._key_copies(ctx, base + qq, c, s)
 
         first = (q == 0) if first is None else first
         if self.key_slots > 2:
-            self._score_deep(ctx, q, qr, copies, rows, first, last, c_off, nxt, rng, after)
+            self._score_deep(ctx, q, qr, copies, rows, first, last, c_off, nxt, rng, after,
+                             issued)
             return
-        assert rng is None and after is None, "chunk ranges need the deep key ring"
+        assert rng is None and after is None and issued is False, (
+            "chunk ranges / early chunks need the deep key ring")
 
         def issue_first() -> None:
             for cp in copies(0, 0):
@@ -765,6 +758,29 @@ class QSAFullIndexedBlock(QSAFullBlock):
         if self.bounded_chunks:
             scr["qi_cc"][0] = c0 + n_q
 
+    def _key_copies(self, ctx: Any, qb: Any, c: Any, s: Any) -> list[Any]:
+        """Copies of key chunk `c` of table row `qb` into key-ring slot `s`."""
+        if SCORE_ARM == "compute":  # timing arm: no key copies
+            return []
+        CH, W, MP = self.chunk_pages, self.ck_lanes, self.mp
+        ring, sems, tab = ctx.scr["qi_ring"], ctx.scr["qi_ring_sem"], self.tables(ctx)[0]
+        lanes = pl.ds(0, W)
+        if MP:  # one DMA per manager page of MP contiguous kernel pages
+            return [
+                pltpu.make_async_copy(
+                    ctx.extra[CK].at[pl.ds(tab[qb, c * (CH // MP) + m] * MP, MP), :, :, lanes],
+                    ring.at[s, pl.ds(m * MP, MP)],
+                    sems.at[s],
+                )
+                for m in range(CH // MP)
+            ]
+        return [
+            pltpu.make_async_copy(
+                ctx.extra[CK].at[tab[qb, c * CH + p], :, :, lanes], ring.at[s, p], sems.at[s]
+            )
+            for p in range(CH)
+        ]
+
     def _consume(self, ctx: Any, qr: jax.Array, s: Any, rows: slice, col: Any) -> None:
         """Wait for ring slot `s` and score its chunk into score column `col` of `rows`."""
         scr, T = ctx.scr, ctx.ex.T
@@ -793,7 +809,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
 
     def _score_deep(
         self, ctx: Any, q: Any, qr: jax.Array, copies: Any, rows: slice, first: Any, last: Any,
-        c_off: Any, nxt: Any = None, rng: Any = None, after: Any = None,
+        c_off: Any, nxt: Any = None, rng: Any = None, after: Any = None, issued: Any = False,
     ) -> None:
         """`_score_request`'s key stream through a `key_slots`-slot ring (bounded chunks):
         `key_slots - 1` chunks are in flight while one is scored. Chunk `c` of the rank's
@@ -820,7 +836,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
                 cp.start()
 
         for k in range(KS - 1):  # chunks 0..KS-2 (chunk 0 came with the previous request)
-            cond = k < n_q
+            cond = (k < n_q) & jnp.logical_not(issued)
             if k == 0:
                 if isinstance(first, bool):
                     if not first:
