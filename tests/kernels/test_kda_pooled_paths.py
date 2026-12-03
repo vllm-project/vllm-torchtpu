@@ -142,12 +142,19 @@ class TestPooledCorePathSelection:
         b = _batch(np.random.default_rng(1), [1, 1, 1, 9], pad_rows=2, num_tokens=16)
         return b, jnp.asarray([3, 4, 4], jnp.int32)
 
-    @pytest.mark.parametrize("conv_shard_heads", [None, H])
-    def test_single_conv_shard_streams_from_the_pool(self, kernel, conv_shard_heads):
+    @pytest.mark.parametrize(
+        ("pool_dtype", "pack"),
+        [(jnp.bfloat16, 2), (jnp.float8_e4m3fn, 4)],
+        ids=["bf16", "fp8"],
+    )
+    def test_unsharded_pool_streams_directly(self, kernel, pool_dtype, pack):
         b, dist = self._decode_batch()
-        out, pool = _core(b, distribution=dist, conv_shard_heads=conv_shard_heads)
+        num_blocks, rows, _, lanes = b["pool"].shape
+        pool_in = jnp.zeros((num_blocks, rows, pack, lanes), pool_dtype)
+        b = {**b, "pool": pool_in, "pool_block_tokens": rows * pack}
+        out, pool = _core(b, distribution=dist, conv_shard_heads=None)
         (call,) = kernel.calls
-        assert call["states"] is b["pool"]
+        assert call["states"] is pool_in
         assert call["shared_conv_granule_offset"] == b["layout"].ssm_tokens * 5
         assert call["recurrent_dtype"] == jnp.dtype(jnp.float32)
         assert call["conv_dtype"] == jnp.dtype(jnp.float32)
@@ -156,46 +163,87 @@ class TestPooledCorePathSelection:
         assert call["batched_state_write"] == gdn_config.StateWrite.ALL
         assert call["conv_weight"].shape == (3 * H * D, 1, KS)
         assert out.shape == (16, H, D)
-        assert pool is b["pool"]
+        assert pool is pool_in
 
-    def test_sharded_conv_state_gathers_and_scatters(self, kernel, monkeypatch):
+    def test_direct_path_supports_split_pool_and_window_distribution(self, kernel):
         b, dist = self._decode_batch()
-        seen = {}
+        num_blocks, rows, pack, lanes = b["pool"].shape
+        assert rows % 2 == 0
+        split_pool = b["pool"].reshape(num_blocks * 2, rows // 2, pack, lanes)
+        b = {**b, "pool": split_pool}
+        wdist = jnp.asarray([2, 4, 4], jnp.int32)
+        _, new_pool = _core(b, distribution=dist, window_distribution=wdist)
+        (call,) = kernel.calls
+        assert call["states"].shape == (num_blocks, rows, pack, lanes)
+        assert call["distribution"] is wdist
+        assert new_pool.shape == split_pool.shape
 
-        def fake_gather_scatter(*args, **kwargs):
-            seen["conv_shard_heads"] = kwargs["conv_shard_heads"]
-            seen["num_spec_tokens"] = kwargs["num_spec_tokens"]
-            return "gathered"
+    @pytest.mark.parametrize("conv_shard_heads", [1, H])
+    def test_sharded_conv_state_gathers_and_scatters(
+        self, kernel, monkeypatch, conv_shard_heads
+    ):
+        b, dist = self._decode_batch()
+        gather_calls = []
 
-        monkeypatch.setattr(kop, "_pooled_kda_gather_scatter", fake_gather_scatter)
-        assert _core(b, distribution=dist, conv_shard_heads=1) == "gathered"
+        def stop_at_gather(*args, **kwargs):
+            gather_calls.append((args, kwargs))
+            raise StopIteration
+
+        monkeypatch.setattr(kop.pool_adapters, "gather_region", stop_at_gather)
+        with pytest.raises(StopIteration):
+            _core(b, distribution=dist, conv_shard_heads=conv_shard_heads)
+        assert len(gather_calls) == 1
         assert not kernel.calls
-        assert seen == {"conv_shard_heads": 1, "num_spec_tokens": 0}
 
     def test_speculative_window_gathers_and_scatters(self, kernel, monkeypatch):
         b, dist = self._decode_batch()
-        seen = {}
+        gather_calls = []
 
-        def fake_gather_scatter(*args, **kwargs):
-            seen["num_spec_tokens"] = kwargs["num_spec_tokens"]
-            return "gathered_spec"
+        def stop_at_gather(*args, **kwargs):
+            gather_calls.append((args, kwargs))
+            raise StopIteration
 
-        monkeypatch.setattr(kop, "_pooled_kda_gather_scatter", fake_gather_scatter)
-        assert _core(b, distribution=dist, num_spec_tokens=K_SPEC) == "gathered_spec"
+        monkeypatch.setattr(kop.pool_adapters, "gather_region", stop_at_gather)
+        num_reqs = b["state_indices"].shape[0]
+        with pytest.raises(StopIteration):
+            _core(
+                b,
+                distribution=dist,
+                num_spec_tokens=K_SPEC,
+                slot_read_offsets=jnp.zeros((num_reqs + 2,), jnp.int32),
+                ckpt_indices=jnp.zeros((num_reqs, W), jnp.int32),
+            )
+        assert len(gather_calls) == 1
         assert not kernel.calls
-        assert seen["num_spec_tokens"] == K_SPEC
 
-    def test_non_compact_3d_pool_gathers_and_scatters(self, kernel, monkeypatch):
+    @pytest.mark.parametrize(
+        ("pool_shape", "pool_block_tokens"),
+        [
+            ((5, 60, PACK * LANES), 60),
+            ((5, 60, 1, PACK * LANES), 60),
+            ((5, 60, 2, PACK, LANES), 120),
+        ],
+        ids=["3d", "4d-noncompact", "5d"],
+    )
+    def test_non_compact_or_non_4d_pool_gathers_and_scatters(
+        self, kernel, monkeypatch, pool_shape, pool_block_tokens
+    ):
         b, dist = self._decode_batch()
         b = {
             **b,
-            "pool": jnp.zeros((5, 60, PACK * LANES), jnp.bfloat16),
-            "pool_block_tokens": 60,
+            "pool": jnp.zeros(pool_shape, jnp.bfloat16),
+            "pool_block_tokens": pool_block_tokens,
         }
-        monkeypatch.setattr(
-            kop, "_pooled_kda_gather_scatter", lambda *a, **kw: "gathered_3d"
-        )
-        assert _core(b, distribution=dist) == "gathered_3d"
+        gather_calls = []
+
+        def stop_at_gather(*args, **kwargs):
+            gather_calls.append((args, kwargs))
+            raise StopIteration
+
+        monkeypatch.setattr(kop.pool_adapters, "gather_region", stop_at_gather)
+        with pytest.raises(StopIteration):
+            _core(b, distribution=dist)
+        assert len(gather_calls) == 1
         assert not kernel.calls
 
     def test_jit_traces_the_direct_path(self, kernel):
@@ -203,6 +251,81 @@ class TestPooledCorePathSelection:
         dist = jnp.asarray([2, 2, 2], jnp.int32)
         out, _ = jax.jit(lambda: _core(b, distribution=dist))()
         assert out.shape == (2, H, D)
+
+    def test_rejects_unequal_head_widths(self):
+        b, dist = self._decode_batch()
+        b = {**b, "norm_weight": jnp.ones((2 * D,), jnp.bfloat16)}
+        with pytest.raises(NotImplementedError, match="equal key and value head"):
+            _core(b, distribution=dist)
+
+    @pytest.mark.parametrize(
+        ("raiden_admission", "transfer_tp", "conv_shard_heads", "expect_direct_suffix"),
+        [
+            (False, 4, None, True),
+            (True, 4, 2, False),
+            (True, 1, 8, False),
+        ],
+    )
+    def test_build_pooled_op_derives_conv_sharding(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        raiden_admission: bool,
+        transfer_tp: int,
+        conv_shard_heads: int | None,
+        expect_direct_suffix: bool,
+    ) -> None:
+        monkeypatch.setattr(
+            kop.tpu_envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", raiden_admission
+        )
+        monkeypatch.setattr(
+            kop.tpu_envs, "TPU_RAIDEN_KIMIK3_ADMISSION", raiden_admission
+        )
+        monkeypatch.setattr(
+            kop.tpu_envs, "TPU_RAIDEN_TRANSFER_PARALLELISM", transfer_tp
+        )
+        registered: dict[str, object] = {}
+
+        class _FakeOp:
+            def register_fake(self, _fake):
+                pass
+
+        def fake_jax_op(name, fn, donate_argnums=()):
+            del donate_argnums
+            registered["name"] = name
+            registered["fn"] = fn
+            return _FakeOp()
+
+        seen: dict[str, object] = {}
+
+        def fake_core(*args, **kwargs):
+            del args
+            seen.update(kwargs)
+            return "out", "pool"
+
+        monkeypatch.setattr(kop.pallas, "jax_op", fake_jax_op)
+        monkeypatch.setattr(kop, "_pooled_kda_core", fake_core)
+        vllm_cfg = SimpleNamespace(
+            cache_config=SimpleNamespace(block_size=128),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(linear_attn_config={"num_heads": 8})
+            ),
+        )
+        kop.build_kimi_pooled_kda_op(
+            "model.layers.0.self_attn",
+            lower_bound=LOWER_BOUND,
+            eps=EPS,
+            vllm_config=vllm_cfg,
+            num_spec_tokens=0,
+        )
+        op_name = str(registered["name"])
+        assert op_name.endswith("_direct_pool") is expect_direct_suffix
+        if conv_shard_heads is not None:
+            assert f"_conv_rank_blocks_v1_h{conv_shard_heads}" in op_name
+        fn = registered["fn"]
+        assert callable(fn)
+        fn(*([None] * 13))
+        assert seen["conv_shard_heads"] == conv_shard_heads
+        assert seen["pool_block_tokens"] == 128
 
 
 class TestVerifyAndCommit:
@@ -696,24 +819,4 @@ class TestVerifyCommitBuilder:
                 lower_bound=LOWER_BOUND,
                 pool_block_tokens=340,
                 num_spec_tokens=K_SPEC,
-            )
-        with pytest.raises(NotImplementedError, match="equal key and value head"):
-            kop._pooled_kda_core(
-                jnp.zeros((2, H * 4 * D), jnp.bfloat16),
-                jnp.zeros((2, H * D), jnp.bfloat16),
-                jnp.zeros((2, H), jnp.bfloat16),
-                jnp.zeros((2, H * 2 * D), jnp.bfloat16),
-                pool,
-                jnp.zeros((KS, 1, H * 4 * D), jnp.float32),
-                jnp.zeros((H,), jnp.float32),
-                jnp.zeros((H * D,), jnp.float32),
-                jnp.ones((2 * D,), jnp.float32),
-                jnp.array([0, 1, 2], jnp.int32),
-                jnp.array([0, 1], jnp.int32),
-                jnp.array([1, 1], jnp.int32),
-                jnp.array([2, 2, 2], jnp.int32),
-                lower_bound=LOWER_BOUND,
-                eps=EPS,
-                pool_block_tokens=340,
-                num_spec_tokens=0,
             )
