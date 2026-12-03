@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
     TPU_MOE_DECODE_STREAM_ZERO_TAIL: bool = False
+    TPU_MOE_DECODE_STREAM_ROW_MASK: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1298,6 +1299,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # across the GMM (two small ops, ~1.8 us per MoE layer at c16 decode).
     # Same values. Default off.
     "TPU_MOE_DECODE_STREAM_ZERO_TAIL": env_bool("TPU_MOE_DECODE_STREAM_ZERO_TAIL"),
+    # As TPU_MOE_DECODE_STREAM_ZERO_TAIL, without its zero writes (which cost
+    # the HBM-bound kernel ~1.6 us at 160 rows): the streamed kernel returns
+    # the row mask as a second, VMEM output, and the combine masks with it.
+    # Same values. TPU_MOE_DECODE_STREAM_ZERO_TAIL takes precedence. Default off.
+    "TPU_MOE_DECODE_STREAM_ROW_MASK": env_bool("TPU_MOE_DECODE_STREAM_ROW_MASK"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane

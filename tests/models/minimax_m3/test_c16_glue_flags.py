@@ -62,7 +62,10 @@ def test_ar_cost_min_rows_keeps_placeholders(monkeypatch):
     )
 
 
-def test_zero_tail_keeps_placeholders(monkeypatch):
+@pytest.mark.parametrize(
+    "flag", ["TPU_MOE_DECODE_STREAM_ZERO_TAIL", "TPU_MOE_DECODE_STREAM_ROW_MASK"]
+)
+def test_zero_tail_keeps_placeholders(monkeypatch, flag):
     from vllm_torchtpu.layers.adapter import fused_moe as A
 
     g, k, f = 16, 256, 128
@@ -79,7 +82,7 @@ def test_zero_tail_keeps_placeholders(monkeypatch):
             torch.empty((t, 4), **META),
             torch.empty((t, 4), dtype=torch.int32, device="meta"),
         ),
-        flag="TPU_MOE_DECODE_STREAM_ZERO_TAIL",
+        flag=flag,
         monkeypatch=monkeypatch,
         num_tokens=(24, 40),
     )
