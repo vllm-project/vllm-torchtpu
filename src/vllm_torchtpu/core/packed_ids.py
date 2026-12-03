@@ -21,10 +21,15 @@ whose pickle is a single inline ``bytes`` object; workers rebuild a plain
 read-only int32 ndarray with ``np.frombuffer`` (no per-element work), which
 ``token_ids_cpu[row, :n] = ids`` copies with one memcpy.
 
+vLLM 0.34 also ships ``NewRequestData.prefill_token_ids``, which is the
+prompt list object itself while the request has no output tokens, so that
+the pickle carries the ids once. Packing replaces both attributes with the
+same array to keep that.
+
 Worker-side consumers on our path only need ``len()``, slicing/indexing and
 array assignment (``CachedRequestState.num_prompt_tokens`` / ``get_token_id``,
-``InputBatch.add_request``, M-RoPE ``len(input_tokens)``), which ndarrays
-support.
+``InputBatch.add_request``, M-RoPE ``len(input_tokens)``, and the output
+tokens after the prompt in ``prefill_token_ids``), which ndarrays support.
 """
 
 from array import array
@@ -84,8 +89,9 @@ def _safe_to_pack(new_req) -> bool:
 
 def pack_new_request_prompt_ids(scheduler_output, min_len: int = 1024) -> int:
     """Replace list prompt ids of ``scheduled_new_reqs`` (len >= min_len) by
-    ``PackedPromptIds``. Only the NewRequestData attribute is replaced; the
-    engine's Request keeps its own list. Returns the number of tokens packed."""
+    ``PackedPromptIds``, and ``prefill_token_ids`` too where it is the same
+    list. Only the NewRequestData attributes are replaced; the engine's Request
+    keeps its own list. Returns the number of tokens packed."""
     packed = 0
     for new_req in getattr(scheduler_output, "scheduled_new_reqs", None) or ():
         ids = getattr(new_req, "prompt_token_ids", None)
@@ -94,6 +100,8 @@ def pack_new_request_prompt_ids(scheduler_output, min_len: int = 1024) -> int:
         arr = pack_prompt_ids(ids)
         if arr is None:
             continue
+        if getattr(new_req, "prefill_token_ids", None) is ids:
+            new_req.prefill_token_ids = arr
         new_req.prompt_token_ids = arr
         packed += len(arr)
     return packed

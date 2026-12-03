@@ -33,16 +33,27 @@ def _make_request(
     num_preemptions: int = 0,
     num_computed_tokens: int = 0,
     skip_reading_prefix_cache: bool = False,
+    prefix_cache_hit_limit: int | None = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    request = SimpleNamespace(
         request_id=request_id,
         num_tokens=num_tokens,
         arrival_time=arrival_time,
         num_preemptions=num_preemptions,
         num_computed_tokens=num_computed_tokens,
-        skip_reading_prefix_cache=skip_reading_prefix_cache,
+        prefix_cache_hit_limit=0
+        if skip_reading_prefix_cache
+        else prefix_cache_hit_limit,
         block_hashes=[object()],
     )
+
+    def get_max_cache_hit_length(bound: int | None = None) -> int:
+        # Same as vllm.v1.request.Request.get_max_cache_hit_length.
+        limits = (request.num_tokens - 1, request.prefix_cache_hit_limit, bound)
+        return min(limit for limit in limits if limit is not None)
+
+    request.get_max_cache_hit_length = get_max_cache_hit_length
+    return request
 
 
 def _make_scheduler(
@@ -74,7 +85,8 @@ def _make_scheduler(
             raise RuntimeError("simulated coordinator failure")
         for r in requests:
             if r.block_hashes is block_hashes:
-                return ({}, warmth_map.get(r.request_id, 0), 0)
+                # Like the real coordinator, a hit never exceeds max_len.
+                return ({}, min(warmth_map.get(r.request_id, 0), max_len), 0)
         return ({}, 0, 0)
 
     coordinator.find_longest_cache_hit.side_effect = find_hit
@@ -215,6 +227,24 @@ def test_skip_reading_prefix_cache_or_caching_disabled():
     q_disabled = s_disabled._select_waiting_queue_for_scheduling()
     assert q_disabled is not None
     assert [r.request_id for r in q_disabled] == ["r1", "r3"]
+
+
+def test_positive_prefix_cache_hit_limit_caps_warmth():
+    now = time.time()
+    r1 = _make_request("r1", num_tokens=1000, arrival_time=now - 10)
+    # 900 tokens are cached, but only the first 100 may be read (as for a
+    # prompt-scoring request), so 900 tokens are uncached against r1's 700.
+    r2 = _make_request(
+        "r2", num_tokens=1000, arrival_time=now - 5, prefix_cache_hit_limit=100
+    )
+    s = _make_scheduler([r1, r2], {"r1": 300, "r2": 900})
+
+    q = s._select_waiting_queue_for_scheduling()
+    assert q is not None
+    assert [r.request_id for r in q] == ["r1", "r2"]
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_any_call(
+        r2.block_hashes, 100
+    )
 
 
 def test_coordinator_failure_falls_back_to_fcfs():
@@ -449,6 +479,37 @@ def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     assert seen == [500]
 
 
+def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
+    """vLLM 0.34 bounds a request's prefix cache hit by its
+    ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
+    first scored row). The memoised warmth lookup takes that bound, and the
+    admission lookup never returns a longer hit from the memo."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    def base_hit(self, request, max_cache_hit_length=None):
+        # vLLM's own lookup applies the request's limit.
+        hit = request.get_max_cache_hit_length(max_cache_hit_length)
+        return "blocks", hit, 0, False
+
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
+    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    r = _make_request("r", num_tokens=1000, prefix_cache_hit_limit=100)
+    s = _make_scheduler([r], {"r": 900})
+    s.connector = None
+    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
+    s.kv_cache_manager.block_pool = pool
+    s.kv_cache_manager.enable_kv_cache_events = False
+    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
+    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
+
+    assert s._prefix_warmth(r) == 100
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
+        r.block_hashes, 100
+    )
+    assert s._get_local_prefix_cache_hit(r)[1] <= 100
+    assert s._get_local_prefix_cache_hit(r, 500)[1] <= 100
+
+
 def _init_with(monkeypatch, kv_transfer_config, calls=None):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
@@ -487,10 +548,8 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
 def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, role):
-    """No decoders first, only the first non-empty waiting queue promoted, no
-    packed prompt ids and no resend trim."""
-    from vllm.v1.core.sched.output import CachedRequestData
-
+    """No decoders first, only the first non-empty waiting queue promoted and
+    no packed prompt ids."""
     s = _init_with(monkeypatch, _kv_transfer_config(role))
     now = time.time()
     queued = [
@@ -532,23 +591,9 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
         seen["running"] = [r.request_id for r in self.running]
         return out
 
-    def fake_cached(self, *args, **kwargs):
-        return CachedRequestData(
-            req_ids=["a"],
-            resumed_req_ids=set(),
-            new_token_ids=[],
-            all_token_ids={"a": [1, 2, 3, 4, 5]},
-            new_block_ids=[None],
-            num_computed_tokens=[3],
-            num_output_tokens=[2],
-        )
-
     monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
-    monkeypatch.setattr(AsyncScheduler, "_make_cached_request_data", fake_cached)
     assert s.schedule() is out
     assert seen["running"] == ["p1", "d1"]
     assert [r.request_id for r in s.kv_holding_waiting] == ["hold_warm", "hold_cold"]
     assert [r.request_id for r in s.waiting] == ["cold", "warm"]
     assert new_req.prompt_token_ids is prompt
-    cached = s._make_cached_request_data([], [], {}, {}, {})
-    assert cached.all_token_ids == {"a": [1, 2, 3, 4, 5]}

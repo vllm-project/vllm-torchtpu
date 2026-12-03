@@ -122,10 +122,15 @@ def parse(raw: Any) -> Qwen35Settings:
 
 
 def is_qwen3_5(model_config: ModelConfig | None) -> bool:
-    """Whether the engine's target model is a Qwen3.5 architecture."""
+    """Whether the engine's target model is a Qwen3.5 architecture.
+
+    Reads the architecture vLLM resolved from the checkpoint's declared list,
+    the one its config hooks dispatch on, so this agrees with whether the
+    Qwen3.5 hook ran. A list that names a Qwen3.5 architecture after one
+    vLLM resolves first is not Qwen3.5 here."""
     if model_config is None:
         return False
-    return not ARCHITECTURES.isdisjoint(model_config.architectures or ())
+    return model_config.architecture in ARCHITECTURES
 
 
 def _section(vllm_config: VllmConfig) -> Any:
@@ -146,13 +151,13 @@ def get(vllm_config: VllmConfig) -> Qwen35Settings:
     if is_qwen3_5(vllm_config.model_config):
         return parse(raw)
     if raw is not None:
-        archs = (
-            list(vllm_config.model_config.architectures or ())
+        arch = (
+            vllm_config.model_config.architecture
             if vllm_config.model_config is not None
-            else []
+            else None
         )
         raise ValueError(
             f"additional_config[{SECTION!r}] is set, but the model "
-            f"architectures {archs} are not Qwen3.5 ({sorted(ARCHITECTURES)})"
+            f"architecture {arch!r} is not Qwen3.5 ({sorted(ARCHITECTURES)})"
         )
     return Qwen35Settings()
