@@ -217,6 +217,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Producer handoff prompt alignment runs in the scheduler before forward;
     # compiled graphs see the same bucketed inputs regardless of its value.
     "TPU_RAIDEN_HANDOFF_ALIGN_TOKENS",
+    # Scheduler Mamba prefix-cache checkpoint retention (host-only).
+    "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
+    "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
