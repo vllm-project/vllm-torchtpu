@@ -1070,7 +1070,10 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock())
+    runner = SimpleNamespace(
+        _stage_timing=MagicMock(),
+        _submit_deferred_kv_loads=lambda: None,
+    )
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -5001,3 +5004,58 @@ def test_sample_tokens_parks_two_plain_chunks_at_a_warmed_row_count(monkeypatch)
     assert (tuple(parked.shape), parked.dtype) in warmed
     expected = torch.cat([lg.argmax(dim=-1) for lg in logits_list])
     assert torch.equal(parked[:64, 0], expected) and not parked[64:].any()
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+    """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
+    does not hold the host source of an async copy, so the padded host mask
+    stays registered until the next input-staging fence."""
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._unfenced_h2d_sources = []
+    seen = {}
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        seen["mask"] = is_multimodal
+        return torch.zeros(input_ids.shape[0], 4)
+
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+    mask = torch.tensor([False, True, True, False, False])
+    input_ids = torch.zeros(8, dtype=torch.int32)
+    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+
+    assert seen["mask"].device.type == "cpu"
+    assert seen["mask"].tolist() == [False, True, True] + [False] * 5
+    [(source, _)] = runner._unfenced_h2d_sources
+    assert source is seen["mask"]
+
+
+def test_submit_deferred_kv_loads_calls_connector_hook_and_ordering(monkeypatch):
+    """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
+    active KV connector provides it, stays a no-op otherwise, and runs before
+    `_modify_prev_results` / `get_finished_kv_transfers` in `sample_tokens`."""
+    runner = object.__new__(TPUModelRunner)
+    calls: list[str] = []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: SimpleNamespace())
+    runner._submit_deferred_kv_loads()
+    assert calls == []
+
+    connector = SimpleNamespace(submit_deferred_loads=lambda: calls.append("submitted"))
+    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
+    runner._submit_deferred_kv_loads()
+    assert calls == ["submitted"]
+
+    sample_src = inspect.getsource(TPUModelRunner.sample_tokens)
+    submit = sample_src.index("self._submit_deferred_kv_loads()")
+    wait = sample_src.index("self._modify_prev_results()", submit)
+    poll = sample_src.index("self._build_kv_connector_output(scheduler_output)", submit)
+    assert submit < wait < poll
+
+    finished_src = inspect.getsource(TPUModelRunner.get_finished_kv_transfers)
+    assert finished_src.index("self._submit_deferred_kv_loads()") < finished_src.index(
+        "kv_connector.clear_connector_metadata()"
+    )
