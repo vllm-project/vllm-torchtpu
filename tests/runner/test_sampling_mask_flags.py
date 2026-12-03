@@ -444,9 +444,11 @@ def test_spec_warmup_requests_set_the_masks_they_warm(monkeypatch, mask_flags):
         assert _flags_of_request(sampling_params) == mask_flags
 
 
-def test_spec_warmup_runs_every_flag_combination(monkeypatch):
+@pytest.mark.parametrize("bucketed_drafts", [False, True])
+def test_spec_warmup_runs_every_flag_combination(monkeypatch, bucketed_drafts):
     """The real spec-decode warmup runs the greedy path and the non-greedy path
-    once per flag combination, for single requests and for batches."""
+    once per flag combination, for single requests and for batches: over the
+    request paddings, or over the bucket grid for a bucketed-draft proposer."""
     monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True, raising=False)
     single, batched = [], []
 
@@ -454,7 +456,7 @@ def test_spec_warmup_runs_every_flag_combination(monkeypatch):
         single.append((P, greedy, mask_flags))
         return True
 
-    def warmup_spec_batch(R, P, greedy=True, mask_flags=None):
+    def warmup_spec_batch(R, P, greedy=True, mask_flags=None, **kwargs):
         batched.append((R, greedy, mask_flags))
 
     runner = SimpleNamespace(
@@ -467,14 +469,16 @@ def test_spec_warmup_runs_every_flag_combination(monkeypatch):
         num_reqs_paddings=[1, 2, 4],
         max_model_len=64,
         scheduler_config=SimpleNamespace(max_num_seqs=4),
-        drafter=SimpleNamespace(),
+        drafter=SimpleNamespace(bucketed_drafts=bucketed_drafts),
+        _spec_warmup_bucket_grid=lambda mixed: [3, 5],
         _warmup_one_spec_request=warmup_one_spec_request,
         _warmup_spec_batch=warmup_spec_batch,
     )
     TPUModelRunner._warmup_spec_decode(runner)
     variants = [(True, (False, False))] + [(False, f) for f in MASK_FLAG_COMBINATIONS]
     assert single == [(P, *v) for P in (8, 16) for v in variants]
-    assert batched == [(R, *v) for R in (2, 4) for v in variants]
+    counts = (3, 5) if bucketed_drafts else (2, 4)
+    assert batched == [(R, *v) for R in counts for v in variants]
 
 
 class _Event:
