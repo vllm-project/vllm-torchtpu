@@ -62,7 +62,6 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
-from vllm_torchtpu import stall_watchdog
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
@@ -1676,7 +1675,8 @@ class Qwen38Runner(TPUModelRunner):
         min_toks: "min_tokens_mask.MinTokensState | None" = None,
         processors: "Sequence[chunk_processors.SpecChunkProcessor]" = (),
         candidates: bool = False,
-        check_logits: torch.Tensor | None = None,
+        vps: bool = False,
+        vps_fallback: int = 0,
     ) -> torch.Tensor:
         """VLLM_TPU_VERIFY_FUSED: a non-greedy chunk without a grammar verifies
         in one program (`_sample_spec_verify_fused`), as in the served
@@ -1698,6 +1698,7 @@ class Qwen38Runner(TPUModelRunner):
             envs.VLLM_TPU_VERIFY_FUSED
             and not top_tokens
             and not candidates
+            and not vps
             and not all_greedy
             and grammar_output is None
             and logits.device.type == "tpu"
@@ -1723,7 +1724,8 @@ class Qwen38Runner(TPUModelRunner):
             min_toks,
             processors,
             candidates=candidates,
-            check_logits=check_logits,
+            vps=vps,
+            vps_fallback=vps_fallback,
         )
 
     def _sample_spec_verify_fused(
@@ -2091,6 +2093,10 @@ class Qwen38Runner(TPUModelRunner):
     def compute_selected_local_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
+        if self._candidate_head is None:
+            return super().compute_selected_local_logits(
+                hidden_states, indices_do_sample
+            )
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return self._local_logits(selected)
 
@@ -3199,12 +3205,6 @@ class Qwen38Runner(TPUModelRunner):
             scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
-        # Zero-token steps do not count as progress: an engine that keeps
-        # sending empty schedules while requests are live is stalled too.
-        if scheduler_output.total_num_scheduled_tokens > 0:
-            stall_watchdog.note_step(self.input_batch.num_reqs)
-        else:
-            stall_watchdog.note_live(self.input_batch.num_reqs)
         if self._routed_experts is not None:
             # Before the zero-token return below: a step that schedules no
             # tokens can still be the only one that reports some requests as

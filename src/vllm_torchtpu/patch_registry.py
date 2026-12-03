@@ -233,9 +233,6 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
-    # Engine core: log the scheduler's state on a zero-token schedule streak
-    # with running requests (VLLM_TPU_STALL_WATCHDOG_S > 0, off by default).
-    Patch("vllm_torchtpu.core.zero_schedule_diag:patch_zero_schedule_diag", _ENGINE),
     # Hybrid coordinator speedups (inert unless their flags are set); after
     # the Mamba manager patches, whose methods they call.
     Patch("vllm_torchtpu.core.kv_coord_replay:patch_kv_coord", _ENGINE),

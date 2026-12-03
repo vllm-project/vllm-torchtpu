@@ -258,17 +258,18 @@ def test_grouped_worker_replay_checks_secondary_pages(terminal, monkeypatch):
         expiration_time=time.perf_counter() + 300,
         local_block_ids=[10],
         group_block_ids=tables,
+        registered_ahead=False,
     )
-    worker._register_stage3_request_blocks_dsv4(meta)
+    worker._register_stage3_request_blocks_grouped(meta)
     if terminal:
         worker._poll_finished(engine)
         assert "request" not in worker._stage3_registered_sends
         assert worker._stage3_terminal_sends["request"].group_block_ids[1] == (20,)
-    worker._register_stage3_request_blocks_dsv4(meta)
+    worker._register_stage3_request_blocks_grouped(meta)
     assert len(facade.register_request_blocks_calls) == 1
     tables[1] = [21]
     with pytest.raises(ValueError, match="Conflicting"):
-        worker._register_stage3_request_blocks_dsv4(meta)
+        worker._register_stage3_request_blocks_grouped(meta)
     assert len(facade.register_request_blocks_calls) == 1
 
 
@@ -359,6 +360,7 @@ def send_pages(num_tokens=129):
             [141],
             [142],
         ],
+        registered_ahead=False,
     )
 
 
@@ -511,7 +513,7 @@ def test_qwen_loaded_requires_controller_and_native_completion(
 ):
     from tests.distributed.test_tpu_connector import _flush_stage3_submits
 
-    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3LoadMeta
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import LoadMeta
 
     worker = qwen_worker(monkeypatch, producer=False)
     engine = worker._raiden_transfer_engine
@@ -533,7 +535,7 @@ def test_qwen_loaded_requires_controller_and_native_completion(
     )
     pages = send_pages()
     meta = TPUConnectorMetadata()
-    meta.reqs_to_load["dst"] = _Stage3LoadMeta(
+    meta.reqs_to_load["dst"] = LoadMeta(
         uuid=7,
         source_req_id="src",
         local_block_ids=pages.local_block_ids,

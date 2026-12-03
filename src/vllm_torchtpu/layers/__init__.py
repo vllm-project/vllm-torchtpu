@@ -33,10 +33,6 @@ def register_layers() -> None:
     register_models()
     register_model_directories()
     register_tokenizers()
-    # Loaded in every vLLM process: lets the stall watchdog dump their stacks.
-    from vllm_torchtpu.stall_watchdog import install_signal_dump
-
-    install_signal_dump()
     # Process configuration, set here because every vLLM process loads this
     # plugin (engine core and workers alike).
     if envs.VLLM_TPU_GIL_SWITCH_INTERVAL_US:

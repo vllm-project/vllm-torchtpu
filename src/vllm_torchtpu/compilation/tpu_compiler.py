@@ -352,10 +352,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
     # Logging only.
     "VLLM_TPU_LOG_POST_WARMUP_COMPILES",
-    # Stall diagnostics only (stall_watchdog.py, freeze_spy.py).
-    "VLLM_TPU_STALL_WATCHDOG_S",
-    "VLLM_TPU_LOOP_LAG_WATCHDOG_S",
-    "VLLM_TPU_FREEZE_PYSPY_S",
     # Host-side call path into the same compiled graphs.
     "VLLM_TPU_SPLIT_DIRECT_CALL",
     # Picks between two nearly equal KV budgets; the KV block count it yields

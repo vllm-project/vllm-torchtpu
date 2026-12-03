@@ -35,12 +35,13 @@ from tests.offload.test_tier_classes import (
     MAIN,
     PAGE,
     PLE,
-    SERVED_BUDGET,
-    SERVED_PARTITION,
-    GiB,
 )
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
 from vllm.v1.kv_offload.base import make_offload_key
+
+GiB = 1024**3
+SERVED_PARTITION = "6,6,6,6,6,6,7,5"
+SERVED_BUDGET = 498_216_206_336
 
 # --------------------------------------------------------------
 
@@ -908,7 +909,9 @@ def test_class_ports_stay_out_of_the_ephemeral_range(monkeypatch):
     from vllm_torchtpu.offload import raiden_store
 
     cfg, _, stages, kvc = _served(monkeypatch)
-    monkeypatch.setattr(raiden_store, "ephemeral_port_range", lambda: (32768, 60999))
+    monkeypatch.setattr(
+        raiden_store, "_get_ephemeral_port_range", lambda: (32768, 60999)
+    )
     spec = _spec(monkeypatch, cfg, stages, kvc)
     base = raiden_store._DEFAULT_CONTROLLER_PORT
     assert [spec.tier_controller_port(c) for c in spec.tier_plan.classes] == list(
@@ -923,7 +926,9 @@ def test_single_store_port_stays_out_of_the_ephemeral_range(monkeypatch):
     from vllm_torchtpu.offload import raiden_store
 
     cfg, _, stages, kvc = _served(monkeypatch, classes=False)
-    monkeypatch.setattr(raiden_store, "ephemeral_port_range", lambda: (32768, 60999))
+    monkeypatch.setattr(
+        raiden_store, "_get_ephemeral_port_range", lambda: (32768, 60999)
+    )
     from unittest.mock import MagicMock
 
     monkeypatch.setattr(raiden_store, "RaidenOffloadingManager", MagicMock())
@@ -933,11 +938,8 @@ def test_single_store_port_stays_out_of_the_ephemeral_range(monkeypatch):
     assert spec.raiden_controller_port == raiden_store._DEFAULT_CONTROLLER_PORT
     spec.get_manager()
     _spec(monkeypatch, cfg, stages, kvc, raiden_controller_port=31515).get_manager()
-    inside = _spec(monkeypatch, cfg, stages, kvc, raiden_controller_port=51515)
     with pytest.raises(ValueError, match=r"controller ports \[51515\]"):
-        inside.get_manager()
-    with pytest.raises(ValueError, match=r"controller ports \[51515\]"):
-        inside.get_worker(None)
+        _spec(monkeypatch, cfg, stages, kvc, raiden_controller_port=51515)
 
 
 @pytest.mark.parametrize("classes", [True, False])
