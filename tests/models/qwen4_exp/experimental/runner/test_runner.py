@@ -78,6 +78,7 @@ NEW_METHODS = {
 # parameters (e.g. pad_top_k extension).
 EXTENDED_OVERRIDES = {
     "_padded_sampling_params",
+    "_upload_keyed",
 }
 
 

@@ -917,7 +917,11 @@ class Qwen38Runner(TPUModelRunner):
         return t
 
     def _upload_keyed(
-        self, slot: str, host: torch.Tensor, values: bytes
+        self,
+        slot: str,
+        host: torch.Tensor,
+        values: bytes,
+        non_blocking: bool = True,
     ) -> torch.Tensor:
         """`_upload_unless_unchanged` with the caller's value key (for dtypes
         numpy cannot view)."""
@@ -925,7 +929,7 @@ class Qwen38Runner(TPUModelRunner):
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
-        dev = host.to(self.device, non_blocking=True)
+        dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
 
@@ -1018,20 +1022,25 @@ class Qwen38Runner(TPUModelRunner):
         if device == self.device and envs.VLLM_TPU_SAMPLING_PARAMS_REUSE:
             # Requests' sampling parameters rarely change between steps: reuse
             # the previous uploads while the values match (keyed in float32,
-            # as numpy has no bfloat16).
+            # as numpy has no bfloat16). Blocking copies because sample_tokens()
+            # runs after the input-staging fence.
             return (
                 self._upload_keyed(
                     "sampling_temps",
                     temps_cpu.unsqueeze(1),
                     temps_cpu.float().numpy().tobytes(),
+                    non_blocking=False,
                 ),
                 self._upload_unless_unchanged(
                     "sampling_top_k"
                     if not pad_top_k
                     else f"sampling_top_k_p{pad_top_k}",
                     top_k_cpu.unsqueeze(1),
+                    non_blocking=False,
                 ),
-                self._upload_unless_unchanged("sampling_top_p", top_p_cpu.unsqueeze(1)),
+                self._upload_unless_unchanged(
+                    "sampling_top_p", top_p_cpu.unsqueeze(1), non_blocking=False
+                ),
             )
         return (
             temps_cpu.unsqueeze(1).to(device, non_blocking=True),
@@ -3110,7 +3119,7 @@ class Qwen38Runner(TPUModelRunner):
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         if self._mtp_prefill_only:
-            self._strip_prefill_only_padding(scheduler_output)
+            scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         # Zero-token steps do not count as progress: an engine that keeps
