@@ -1324,7 +1324,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"),
     # Whole-step stacked QSA writer: the main K/V rows, the compressed-key pairs (the
     # unique-pair writer's logic) and the ring rows + tags go out in one Pallas call
-    # (`step_cache_write.write_step_cache`), phase after phase. Same pool bytes.
+    # (`step_cache_write.write_step_cache`), phase after phase. On a uniform verify
+    # step with T == compress ratio it selects `_verify_writes` /
+    # `write_verify_step_cache` (per-request addressing, phases at once when they
+    # share no page). Same pool bytes.
     "VLLM_TPU_MK_ONE_CALL_QSA_WRITE": env_bool("VLLM_TPU_MK_ONE_CALL_QSA_WRITE"),
     # Whole-step batched QSA inputs: every layer's ring + tag rows are read with all
     # DMAs in flight in one kernel step (`read_ring_and_tags_concurrent`) instead of

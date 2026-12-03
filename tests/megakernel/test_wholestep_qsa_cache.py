@@ -511,3 +511,116 @@ def test_main_rows_equal_the_per_group_merge(layout):
     want = wc._merged_main_rows(*args)
     got = wc._main_rows(*args)
     np.testing.assert_array_equal(raw(got), raw(want))
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["none", "shared_pair", "cross_pair", "pair_on_main", "ring_on_pair", "dropped"],
+)
+@pytest.mark.parametrize("live", [1, 3])
+def test_verify_writes_match_the_stacked_writer(
+    interpret, monkeypatch, conflict, live, bucket=(4, 6, 12)
+):
+    """`_verify_writes` (a uniform verify step of one compression group per request)
+    leaves the bytes of the stacked one-call writer it replaces: three main groups of
+    paired layers with their own tables, `live` requests of a 4-request kernel bucket
+    (the rest idle, one row past the step's tokens), contexts on every group phase, a
+    page crossing and a live request with no context. `conflict`: regions the phases
+    share (the writer then runs them in order, pairs one after another), or a main
+    page past the pool (dropped). `bucket`: the kernel's requests, the runner's rows
+    and the step's token rows."""
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_cache as wc
+
+    for flag, value in (("VLLM_TPU_QSA_FUSED_KV_WRITE", False),
+                        ("VLLM_TPU_MK_STACKED_QSA_WRITES", True),
+                        ("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE", True),
+                        ("VLLM_TPU_MK_ONE_CALL_QSA_WRITE", True)):
+        monkeypatch.setattr(envs, flag, value)
+    layers = [QSALayerCache(compressed_slot=o % 2, main_slot=o % 2,
+                            k_scale=0.375 + o / 8, v_scale=2.5 - o / 8,
+                            main_group=f"g{o // 2}") for o in range(6)]
+    rng = np.random.default_rng(17 + live)
+    nreq, n, count = bucket
+    contexts = rng.integers(0, 1000, n).astype(np.int32)
+    contexts[:4] = [509, 0, 1022, 37]  # request 1: live with no context (fresh ring)
+    contexts[live:] = rng.integers(0, 600, n - live)
+    starts = np.array([T * min(q, live) for q in range(n + 1)], np.int32)
+    cols, pages = 4, max(2 * PAGES, 3 * live * 4 * 2 + 6 * (live + 1) + 8)
+    free = iter(rng.permutation(np.arange(1, pages)))
+    tabs = []
+    for o, lay in enumerate(layers):
+        main = rng.integers(1, pages, (n, cols)).astype(np.int32)
+        comp = rng.integers(1, pages, (n, cols)).astype(np.int32)
+        ring = rng.integers(1, pages, (n, 8)).astype(np.int32)
+        if o % 2:
+            main, comp = tabs[-1][1], tabs[-1][2]
+        else:
+            for q in range(live):
+                for c in range(cols):
+                    main[q, c], comp[q, c] = next(free), next(free)
+        for q in range(live):
+            ring[q, 0] = next(free)
+        tabs.append((ring, main, comp))
+    # Overlapping bytes: request 1 (context 0) puts layer 0's pair in row 0 of its page,
+    # request 2 (context 1022) main rows 0, 1 of its third page, a ring page rows 0-2.
+    if conflict == "shared_pair":  # requests 0, 2: the two halves of one pair row
+        contexts[2] = contexts[0] + PAGE_ROWS - 4
+        for _, _, comp in tabs:
+            comp[2, contexts[2] // PAGE_ROWS] = comp[0, contexts[0] // PAGE_ROWS]
+    elif conflict == "cross_pair":  # layers 2 / 0 of requests 0 / 2: one half
+        tabs[2][2][0, 0] = tabs[0][2][2, 1]
+    elif conflict == "pair_on_main":
+        tabs[0][2][1, 0] = tabs[2][1][2, 2]
+    elif conflict == "ring_on_pair":
+        tabs[3][0][0, 0] = tabs[0][2][1, 0]
+    elif conflict == "dropped":
+        tabs[2][1][0, (contexts[0] + T - 1) // PAGE_ROWS] = pages + 3
+    pool = jnp.asarray(
+        rng.normal(0, 1, (pages, PAGE_ROWS, 1, 4, WIDTH)), jnp.float8_e4m3fn
+    )
+    trig = jnp.pad(
+        jnp.asarray(rng.normal(0, 1, (4096, ROTARY)), jnp.bfloat16),
+        ((0, 0), (0, 128 - ROTARY)),
+    )
+    positions = np.zeros(count, np.int32)
+    for q in range(live):
+        positions[q * T : q * T + T] = contexts[q] + np.arange(T)
+
+    def normal(*shape):
+        return jnp.asarray(rng.normal(0, 1, shape), jnp.bfloat16)
+
+    rows = [(normal(count, HEAD_DIM), normal(count, HEAD_DIM), normal(count, INDEX_DIM))
+            for _ in layers]
+    norms = [(normal(HEAD_DIM), normal(INDEX_DIM)) for _ in layers]
+    flat = [tuple(jnp.asarray(t.reshape(-1)) for t in tab) for tab in tabs]
+    ids = jnp.asarray(np.concatenate(
+        [np.where(np.arange(nreq) < live, r[:nreq, 0], 0) for r, _, _ in tabs]))
+    ring, tags = read_ring_and_tags(pool, ids, 8 * INDEX_DIM, 8 * 2)
+    empty = jnp.asarray(np.tile(contexts[:nreq] == 0, len(layers)))[:, None]
+    ring_tags = (jnp.where(empty, 0, ring).astype(ring.dtype), tags)
+
+    def write(pool):
+        return jax.jit(lambda pool: wholestep_qsa_writes(
+            pool, rows, norms, flat, layers, jnp.asarray(positions), trig,
+            jnp.asarray(starts), jnp.asarray(contexts), compress_ratio=RATIO,
+            norm_eps=1e-6, rotary_dim=ROTARY, max_query_len=T, num_requests=nreq,
+            ring_tags=ring_tags,
+            ring_ids=ring_page_ids([t[0] for t in flat], n, nreq),
+            trig_rows=jnp.pad(trig[jnp.asarray(positions)], ((0, nreq), (0, 0))),
+            uniform_rows=T))(pool)
+
+    got = write(pool)
+    monkeypatch.setattr(wc, "_verify_ok", lambda *a: False)
+    want = write(pool)
+    assert not np.array_equal(raw(want), raw(pool)), "nothing written"
+    np.testing.assert_array_equal(raw(got), raw(want))
+
+
+@pytest.mark.parametrize("bucket,live", [((8, 10, 24), 6), ((16, 18, 64), 16),
+                                         ((16, 18, 64), 11)])
+def test_verify_writes_large_buckets(interpret, monkeypatch, bucket, live):
+    """The verify writer at the larger served buckets (M = 32 / 64: 8 / 16 kernel
+    requests, 24 / 64 token rows), full and partly filled."""
+    test_verify_writes_match_the_stacked_writer(
+        interpret, monkeypatch, "none", live, bucket=bucket
+    )

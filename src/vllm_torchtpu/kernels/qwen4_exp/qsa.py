@@ -65,9 +65,10 @@ def main_rope(x, positions, cache, rotary_dim, rows=None):
     )
 
 
-def index_rope(x, positions, cache, rotary_dim):
-    """Frozen Triton3.8 contract B(a*c-B(b*s)), B(a*s+B(b*c))."""
-    a, b, c, s = _rope_parts(x, positions, cache, rotary_dim)
+def index_rope(x, positions, cache, rotary_dim, rows=None):
+    """Frozen Triton3.8 contract B(a*c-B(b*s)), B(a*s+B(b*c)).
+    ``rows``: ``cache[positions]``, when the caller has gathered it already."""
+    a, b, c, s = _rope_parts(x, positions, cache, rotary_dim, rows)
     return jnp.concatenate(
         [
             _fma(a, c, -bf16(b * s)),
@@ -240,11 +241,18 @@ def _indexer_updates(
     rotary_dim,
     rows_are_slots=False,
     meta=None,
+    key_rows=None,
+    members=None,
 ):
     """``rows_are_slots``: request row ``r`` owns ring row ``r`` (``ring`` and
     ``tags`` hold one row per request and ``slots`` is ``r`` or -1, as in the
     pooled layer), so the whole-row ring gathers and the final scatter
     become selects. ``meta``: the step's ``TokenMeta`` when the caller has it.
+    ``key_rows``: each token's ``trig[max(first_position, 0)]`` (its group's first
+    member's RoPE row), when the caller has it, behind an optimization barrier as
+    the gather here is. ``members``: ``(current, previous)``, each token's group
+    members from the step's rows and from the ring (``[count, ratio, D]``, before
+    the empty-context mask), likewise.
     """
     count = len(raw)
     if meta is None:
@@ -263,6 +271,7 @@ def _indexer_updates(
     # the next step re-reads (see config.max_qsa_speculative_tokens).
     rows = ring.shape[1]
     group_start = logical // ratio * ratio
+    given_members = members
     members = group_start[:, None] + jnp.arange(ratio)[None]
     # `safe_slots[req]`: with rows_are_slots that is `req` itself.
     req_slot = req if rows_are_slots else safe_slots[req]
@@ -290,6 +299,8 @@ def _indexer_updates(
         previous = ring[req_slot[:, None], members % rows]
         old_position = tags[req_slot, group_start % rows, 0]
         first_current = positions[jnp.clip(first_index, 0, count - 1)]
+    if given_members is not None:
+        current, previous = given_members
     previous = jnp.where((meta.context > 0)[:, None, None], previous, 0)
     joined = jnp.where(
         (chunk_indices >= meta.start[:, None])[..., None], current, previous
@@ -301,6 +312,7 @@ def _indexer_updates(
         jnp.maximum(first_position, 0),
         trig,
         rotary_dim,
+        key_rows,
     )
     complete = valid & (logical % ratio == ratio - 1)
 
