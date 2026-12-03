@@ -422,7 +422,7 @@ def test_mla_wrapper_process_weights_after_loading_tracks_tpu_device(
             mscale_all_dim=0,
         )
 
-    wrapper.process_weights_after_loading(torch.bfloat16)
+    wrapper.process_weights_after_loading()
 
     if in_graph:
         cache = wrapper.rotary_emb.cos_sin_cache

@@ -17,6 +17,7 @@
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
+    check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
 
 from __future__ import annotations
@@ -31,6 +32,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import baseline_policy  # noqa: E402
 
 
 class Metric(NamedTuple):
@@ -484,23 +491,72 @@ def calibrate_eval(
     return baseline
 
 
+UPDATE_MODE_ARGS = frozenset({"mode", "baseline", "previous_baseline"})
+
+
+def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    if args.baseline is None and args.previous_baseline is None:
+        parser.error("--baseline or --previous-baseline is required in update mode")
+    try:
+        old = None
+        old_label = ""
+        if args.previous_baseline is not None:
+            old_label = f"--previous-baseline {args.previous_baseline}"
+            old = baseline_policy.load_json_object(
+                args.previous_baseline, label="--previous-baseline"
+            )
+        new = None
+        new_label = ""
+        if args.baseline is not None:
+            new_label = f"--baseline {args.baseline}"
+            new = baseline_policy.load_json_object(args.baseline, label="--baseline")
+        violation = baseline_policy.check_baseline_update(
+            old,
+            new,
+            old_label=old_label,
+            new_label=new_label,
+        )
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    target_path = args.baseline if args.baseline is not None else args.previous_baseline
+    assert target_path is not None
+    message = baseline_policy.format_update_result(target_path, violation)
+    if violation:
+        print(message, file=sys.stderr)
+        return 1
+    print(message)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["perf", "eval"],
+        choices=["perf", "eval", "update"],
         required=True,
-        help="Mode of operation: perf or eval.",
+        help="perf or eval gate results against a baseline; update checks "
+        "that a baseline file change follows its freeze policy.",
     )
     parser.add_argument(
         "--results-dir",
         type=Path,
         action="append",
-        required=True,
+        default=[],
         help="Directory containing result files. Repeat for calibrate.",
     )
     parser.add_argument(
-        "--baseline", type=Path, help="Baseline JSON to compare against."
+        "--baseline",
+        type=Path,
+        help="Baseline JSON to compare against. In update mode, omit for a "
+        "deleted baseline file.",
+    )
+    parser.add_argument(
+        "--previous-baseline",
+        type=Path,
+        help="Update mode: the baseline file before the change. Omit for a "
+        "new baseline file; pass without --baseline for a deleted baseline "
+        "file.",
     )
     parser.add_argument(
         "--tolerance",
@@ -526,6 +582,27 @@ def main() -> int:
         "0 ungates TTFT for every cell.",
     )
     args = parser.parse_args()
+
+    if args.mode == "update":
+        # A flag whose value equals its default counts as not given.
+        rejected = sorted(
+            dest
+            for dest, value in vars(args).items()
+            if dest not in UPDATE_MODE_ARGS and value != parser.get_default(dest)
+        )
+        if rejected:
+            flags = ", ".join("--" + dest.replace("_", "-") for dest in rejected)
+            parser.error(f"{flags}: not valid with --mode update")
+        return _run_update(parser, args)
+
+    if args.previous_baseline is not None:
+        selected = f"--mode {args.mode}"
+        if args.calibrate:
+            selected += " --calibrate"
+        parser.error(f"--previous-baseline: not valid with {selected}")
+
+    if not args.results_dir:
+        parser.error("--results-dir is required in perf and eval modes")
 
     tolerance = args.tolerance
     if tolerance is None:
@@ -576,7 +653,7 @@ def main() -> int:
 
     with args.baseline.open() as fh:
         baseline = json.load(fh)
-    baseline = {k: v for k, v in baseline.items() if not k.startswith("_")}
+    baseline = baseline_policy.gated_entries(baseline)
 
     if args.mode == "perf":
         failed = check_perf(results, baseline, tolerance)

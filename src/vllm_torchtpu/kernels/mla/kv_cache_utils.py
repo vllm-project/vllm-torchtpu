@@ -178,7 +178,7 @@ class SparseMLAKVCacheSpec:
         )
 
     @property
-    def jax_dtype(self) -> jnp.dtype:
+    def jax_dtype(self) -> jax.typing.DTypeLike:
         return _LAYOUT_DTYPES[self.layout]
 
     @property

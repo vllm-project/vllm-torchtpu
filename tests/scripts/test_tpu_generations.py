@@ -160,17 +160,23 @@ class TestTpuGenerations(unittest.TestCase):
         self.assertEqual(unknown.returncode, 1)
         self.assertIn("unknown TPU generation 'v5e'", unknown.stderr)
 
-    def test_tests_lane_defaults_are_v7x_shapes(self) -> None:
-        # pipeline_tests.yml's shapes for an upload of the file on its own.
-        yml = (_SCRIPTS_DIR.parent / "pipeline_tests.yml").read_text(encoding="utf-8")
-        v7x = self.gens.TPU_V7X
-        self.assertEqual(
-            dict(re.findall(r"\$\{(KUBE_SHAPE_\w+):-([^}]+)\}", yml)),
-            {
-                "KUBE_SHAPE_SINGLE": v7x.shape_single,
-                "KUBE_SHAPE_MULTI": v7x.shape_multi,
-            },
-        )
+    def test_lane_defaults_are_v7x(self) -> None:
+        # What a per-generation lane file falls back to, for an upload of the
+        # file on its own: v7x's value of every variable upload_env passes.
+        v7x = self.gens.TPU_V7X.upload_env()
+        for path in self.gens.TPU_GENERATION_FILES:
+            with self.subTest(path=path):
+                yml = (_SCRIPTS_DIR.parents[1] / path).read_text(encoding="utf-8")
+                defaults: dict[str, set[str]] = {}
+                for name, default in re.findall(r"\$\{(\w+):-([^}]*)\}", yml):
+                    if name in v7x:
+                        defaults.setdefault(name, set()).add(default)
+                self.assertEqual(defaults, {name: {v7x[name]} for name in defaults})
+                # Every such file reads both shapes and the generation's name.
+                self.assertLessEqual(
+                    {"KUBE_SHAPE_SINGLE", "KUBE_SHAPE_MULTI", "TPU_GENERATION"},
+                    defaults.keys(),
+                )
 
 
 if __name__ == "__main__":
