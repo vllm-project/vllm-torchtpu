@@ -26,7 +26,7 @@ from __future__ import annotations
 import torch
 from vllm.config import VllmConfig
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 
@@ -146,7 +146,7 @@ class DFlash2Proposer(DFlashProposer):
             + 2 * drafts * top_k * rank * fp32_bytes  # FP32 codebook gathers
         )
 
-    @tpu_compile
+    @helper_compile("dflash2_forward_and_sample")
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,

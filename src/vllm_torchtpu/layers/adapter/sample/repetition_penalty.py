@@ -19,11 +19,11 @@ The seen tokens of each row come as a packed bitmask (``token_bitmask``).
 
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
 
 
-@tpu_compile
+@helper_compile("apply_repetition_penalty")
 def apply_repetition_penalty(
     logits: torch.Tensor,
     seen_bitmask: torch.Tensor,

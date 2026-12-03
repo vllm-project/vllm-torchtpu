@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -77,7 +77,7 @@ def chunk_forced_ids(
     return forced if any_forced else None
 
 
-@tpu_compile
+@helper_compile("force_trace_rows")
 def force_trace_rows(logits: torch.Tensor, forced_ids: torch.Tensor) -> torch.Tensor:
     """Mask each row with ``forced_ids >= 0`` to one-hot ``0.0`` at that ID.
 
@@ -96,7 +96,7 @@ def force_trace_rows(logits: torch.Tensor, forced_ids: torch.Tensor) -> torch.Te
     return masked.scatter(-1, safe_ids, forced_val)
 
 
-@tpu_compile
+@helper_compile("override_top_tokens")
 def override_top_tokens(
     token_ids: torch.Tensor, forced_ids: torch.Tensor
 ) -> torch.Tensor:
