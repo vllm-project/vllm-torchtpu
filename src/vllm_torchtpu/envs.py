@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
+    TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1288,6 +1289,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # base contraction (the sentinel bucket's base) instead of a separate
     # sum over group_sizes; the one-hot combine's row mask uses it. Exact.
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    # EP one-hot decode MoE (dense one-hot permute and combine, up to 256
+    # tokens): one Pallas kernel (kernels/megablox/moe_route_plan.py) builds
+    # the group sizes, the dispatch and combine matrices and the computed-row
+    # mask from the physical routed ids and weights, in place of the EP remap,
+    # counting sort, valid count and one-hot builds as separate XLA ops. Same
+    # values. Default off.
+    "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane
