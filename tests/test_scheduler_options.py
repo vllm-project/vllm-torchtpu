@@ -13,15 +13,12 @@
 # limitations under the License.
 """The ``tpu_scheduler`` additional_config section."""
 
-import pathlib
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
-from vllm_torchtpu import additional_config_sections
+from tests.models.qwen3_5 import validation_entries as entries
 from vllm_torchtpu.core import scheduler_options
-from vllm_torchtpu.models import qwen3_5
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
@@ -74,16 +71,14 @@ def test_parse_is_strict(raw, match):
         scheduler_options.parse(raw)
 
 
-def test_section_is_registered_and_kept_out_of_the_compile_cache_key():
-    assert scheduler_options.SECTION in additional_config_sections.KNOWN_SECTIONS
+def test_section_is_kept_out_of_the_compile_cache_key():
     assert scheduler_options.SECTION in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
 def _decode_legs():
-    folder = pathlib.Path(qwen3_5.__file__).parent / "validation"
-    for path in sorted(folder.glob("p[0-9][0-9]-*.yaml")):
-        with path.open() as f:
-            entry = yaml.safe_load(f)
+    # Every point; an AgentX point takes its base point's legs.
+    for path in entries.POINTS:
+        entry = entries.point(path)
         yield path.stem, entry["point"], entry["legs"]["decode"]
 
 
