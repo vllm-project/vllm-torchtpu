@@ -801,9 +801,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run the DCP indexer's small_all_gather in 2-stage chip-paired mode on
     # meshes of >= 4 even cores (adjacent rank pairs on the same chip), halving
     # inter-chip ICI bytes with bitwise-identical output.
-    "TPU_SMALL_ALL_GATHER_CHIP_PAIRS": env_bool(
-        "TPU_SMALL_ALL_GATHER_CHIP_PAIRS", default=False
-    ),
+    "TPU_SMALL_ALL_GATHER_CHIP_PAIRS": env_bool("TPU_SMALL_ALL_GATHER_CHIP_PAIRS"),
     # The reduce-scatter merge of a backbone bucket of at least
     # TPU_DCP_MERGE_CHUNKED_MIN_TOKENS tokens, split into this many equal token
     # chunks (0/1 = unsplit; a bucket that does not split into multiples of 8

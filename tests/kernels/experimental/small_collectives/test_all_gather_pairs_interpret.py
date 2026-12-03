@@ -14,6 +14,8 @@
 """CPU Pallas TPU interpreter + race detector and TPU7x export tests for
 2-stage chip-paired ``small_all_gather(..., mode="pairs")``."""
 
+import importlib
+import inspect
 import json
 import os
 import subprocess
@@ -24,7 +26,10 @@ import jax.export
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import lax
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import AbstractMesh, Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.small_collectives import all_gather as ag
@@ -48,6 +53,243 @@ def test_pairs_mode_validation_and_env(monkeypatch):
         ag.small_all_gather(x, num_cores=3, axis=AXIS, mode="pairs")
     with pytest.raises(ValueError, match="even num_cores >= 4"):
         ag.small_all_gather(x, num_cores=5, axis=AXIS, mode="pairs")
+
+
+def test_mla_attention_op_resolve_small_ag_mode_and_warning(monkeypatch):
+    """Op builder reads TPU_SMALL_ALL_GATHER_CHIP_PAIRS and warns once when
+    dcp_size cannot run chip-paired mode."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mla_op
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        mla_op.logger,
+        "warning_once",
+        lambda fmt, *args: warnings.append(fmt % args if args else fmt),
+    )
+
+    monkeypatch.delenv("TPU_SMALL_ALL_GATHER_CHIP_PAIRS", raising=False)
+    assert mla_op._resolve_indexer_small_ag_mode(True, 8) == "oneshot"
+    assert warnings == []
+
+    monkeypatch.setenv("TPU_SMALL_ALL_GATHER_CHIP_PAIRS", "1")
+    assert mla_op._resolve_indexer_small_ag_mode(False, 8) == "oneshot"
+    assert mla_op._resolve_indexer_small_ag_mode(True, 8) == "pairs"
+    assert mla_op._resolve_indexer_small_ag_mode(True, 4) == "pairs"
+    assert warnings == []
+
+    assert mla_op._resolve_indexer_small_ag_mode(True, 2) == "oneshot"
+    assert mla_op._resolve_indexer_small_ag_mode(True, 3) == "oneshot"
+    assert len(warnings) == 2
+    assert "dcp_size=2" in warnings[0]
+    assert "dcp_size=3" in warnings[1]
+
+
+def test_streamindex_topk_dcp_small_ag_mode_static_and_warning(monkeypatch):
+    """streamindex_topk_dcp takes static small_ag_mode (no kernel env read),
+    rejects invalid modes, and warns once when falling back on unsupported
+    dcp_size."""
+    st_mod = importlib.import_module(
+        "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    )
+    fn_raw = inspect.unwrap(st_mod.streamindex_topk_dcp)
+    sig = inspect.signature(fn_raw)
+    assert sig.parameters["small_ag_mode"].default == "oneshot"
+    src = inspect.getsource(fn_raw)
+    assert "TPU_SMALL_ALL_GATHER_CHIP_PAIRS" not in src
+
+    mesh2 = AbstractMesh((2,), ("dcp",))
+    q = jax.ShapeDtypeStruct((8, 64, 128), jnp.float8_e4m3fn)
+    w = jax.ShapeDtypeStruct((8, 64), jnp.float32)
+    kv = jax.ShapeDtypeStruct((2, 16, 128), jnp.uint8)
+    sl = jax.ShapeDtypeStruct((4,), jnp.int32)
+    pi = jax.ShapeDtypeStruct((16,), jnp.int32)
+    cu = jax.ShapeDtypeStruct((5,), jnp.int32)
+    dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+
+    with pytest.raises(ValueError, match="small_ag_mode"):
+        jax.eval_shape(
+            lambda *args: st_mod.streamindex_topk_dcp(
+                *args,
+                mesh=mesh2,
+                k=2048,
+                compression_ratio=1,
+                dcp_size=2,
+                interleave_size=128,
+                flat_merge=True,
+                small_all_gather=True,
+                small_ag_mode="ring",
+            ),
+            q,
+            w,
+            kv,
+            sl,
+            pi,
+            cu,
+            dist,
+        )
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        st_mod.logger,
+        "warning_once",
+        lambda fmt, *args: warnings.append(fmt % args if args else fmt),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        st_mod.logger,
+        "warning",
+        lambda fmt, *args: warnings.append(fmt % args if args else fmt),
+    )
+
+    captured_modes: list[str] = []
+
+    class _StopAfterCheck(Exception):
+        pass
+
+    def _capture(fn, *_a, **_kw):
+        captured_modes.append(inspect.getclosurevars(fn).nonlocals["small_ag_mode"])
+        raise _StopAfterCheck
+
+    monkeypatch.setattr(st_mod.jax, "shard_map", _capture)
+
+    # 1) Unsupported dcp_size=2 warns once and falls back to "oneshot".
+    with pytest.raises(_StopAfterCheck):
+        jax.eval_shape(
+            lambda *args: st_mod.streamindex_topk_dcp(
+                *args,
+                mesh=mesh2,
+                k=2048,
+                compression_ratio=1,
+                dcp_size=2,
+                interleave_size=128,
+                flat_merge=True,
+                small_all_gather=True,
+                small_ag_mode="pairs",
+            ),
+            q,
+            w,
+            kv,
+            sl,
+            pi,
+            cu,
+            dist,
+        )
+    assert captured_modes == ["oneshot"]
+    assert len(warnings) == 1
+    assert "dcp_size=2" in warnings[0]
+
+    # 2) Supported dcp_size=4 threads "pairs" without warning.
+    captured_modes.clear()
+    warnings.clear()
+    mesh4 = AbstractMesh((4,), ("dcp",))
+    kv4 = jax.ShapeDtypeStruct((4, 16, 128), jnp.uint8)
+    with pytest.raises(_StopAfterCheck):
+        jax.eval_shape(
+            lambda *args: st_mod.streamindex_topk_dcp(
+                *args,
+                mesh=mesh4,
+                k=2048,
+                compression_ratio=1,
+                dcp_size=4,
+                interleave_size=128,
+                flat_merge=True,
+                small_all_gather=True,
+                small_ag_mode="pairs",
+            ),
+            q,
+            w,
+            kv4,
+            sl,
+            pi,
+            cu,
+            dist,
+        )
+    assert captured_modes == ["pairs"]
+    assert warnings == []
+
+    # 3) Kernel does not read TPU_SMALL_ALL_GATHER_CHIP_PAIRS from env directly.
+    captured_modes.clear()
+    monkeypatch.setenv("TPU_SMALL_ALL_GATHER_CHIP_PAIRS", "1")
+    with pytest.raises(_StopAfterCheck):
+        jax.eval_shape(
+            lambda *args: st_mod.streamindex_topk_dcp(
+                *args,
+                mesh=mesh4,
+                k=2048,
+                compression_ratio=1,
+                dcp_size=4,
+                interleave_size=128,
+                flat_merge=True,
+                small_all_gather=True,
+            ),
+            q,
+            w,
+            kv4,
+            sl,
+            pi,
+            cu,
+            dist,
+        )
+    assert captured_modes == ["oneshot"]
+
+
+def test_build_streamidx_dcp_op_threads_small_ag_mode():
+    """Verify _build_streamidx_dcp_op resolves and passes small_ag_mode."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op as mla_op
+
+    src = inspect.getsource(mla_op.VllmTPUSparseAttnIndexer._build_streamidx_dcp_op)
+    assert "_resolve_indexer_small_ag_mode(" in src
+    assert "small_ag_mode=small_ag_mode" in src
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_small_all_gather_pairs_on_tpu():
+    """Verify small_all_gather(mode='pairs') matches mode='oneshot' and
+    lax.all_gather(tiled=True) bit-for-bit on a real >= 4-device TPU mesh."""
+    try:
+        devices = sorted(jax.devices("tpu"), key=lambda d: d.id)
+    except RuntimeError:
+        pytest.skip("TPU backend unavailable")
+    n = min(8, len(devices) - (len(devices) % 2))
+    if n < 4:
+        pytest.skip("requires at least 4 TPU devices for chip-paired all-gather")
+
+    mesh = Mesh(np.asarray(devices[:n]), (AXIS,))
+    sh = NamedSharding(mesh, P(AXIS))
+    size = 16384
+    rng = np.random.default_rng(29)
+    blocks = rng.integers(-(2**31), 2**31 - 1, size=(n, size), dtype=np.int64).astype(
+        np.int32
+    )
+    x_dev = jax.device_put(jnp.asarray(blocks.reshape(-1)), sh)
+    r_dev = jax.device_put(jnp.arange(n, dtype=jnp.int32), sh)
+
+    def body(x_s, r_s):
+        out_pairs = ag.small_all_gather(
+            x_s, num_cores=n, axis=AXIS, rank=r_s, hbm_operand=True, mode="pairs"
+        )
+        out_oneshot = ag.small_all_gather(
+            x_s, num_cores=n, axis=AXIS, rank=r_s, hbm_operand=True, mode="oneshot"
+        )
+        out_xla = lax.all_gather(x_s, AXIS, axis=0, tiled=True)
+        return out_pairs, out_oneshot, out_xla
+
+    fn = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(P(AXIS), P(AXIS)),
+            out_specs=P(AXIS),
+            check_vma=False,
+        )
+    )
+    got_pairs, got_oneshot, got_xla = jax.tree.map(
+        lambda a: np.asarray(a).reshape(n, -1),
+        jax.block_until_ready(fn(x_dev, r_dev)),
+    )
+    assert np.array_equal(got_pairs, got_oneshot)
+    assert np.array_equal(got_pairs, got_xla)
 
 
 def test_pairs_mode_interpret_race_free_and_tpu7x_export():

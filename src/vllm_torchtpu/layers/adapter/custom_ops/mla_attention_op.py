@@ -319,6 +319,22 @@ def _resolve_indexer_kv_cache_mode(
     return "pallas", kv_layout
 
 
+def _resolve_indexer_small_ag_mode(small_ag: bool, dcp_size: int) -> str:
+    """Resolve the DCP indexer ``small_all_gather`` mode from
+    ``TPU_SMALL_ALL_GATHER_CHIP_PAIRS``, logging once on unsupported
+    ``dcp_size``."""
+    if not (small_ag and envs.TPU_SMALL_ALL_GATHER_CHIP_PAIRS):
+        return "oneshot"
+    if dcp_size < 4 or dcp_size % 2 != 0:
+        logger.warning_once(
+            "TPU_SMALL_ALL_GATHER_CHIP_PAIRS=1 requires even dcp_size >= 4, "
+            "got dcp_size=%d; falling back to 'oneshot'.",
+            dcp_size,
+        )
+        return "oneshot"
+    return "pairs"
+
+
 def _indexer_lane_split_takes(
     num_tokens: int,
     num_lanes: int,
@@ -926,6 +942,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             and envs.TPU_SC_TOPK_DCP_MERGE_FLAT
             and rank_operand
         )
+        small_ag_mode = _resolve_indexer_small_ag_mode(small_ag, dcp_size)
         # TPU_DCP_INDEXER_LANE_SPLIT slices each lane's tokens by the same operand.
         pass_lane = small_ag or bool(lane_split_env and rank_operand)
         lane_tensor = dcp_lane_operand() if pass_lane else None
@@ -1041,6 +1058,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_rank_ids=rank_ids_arg,
                 dcp_lane_ids=lane_ids_arg,
                 small_all_gather=small_ag,
+                small_ag_mode=small_ag_mode,
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
