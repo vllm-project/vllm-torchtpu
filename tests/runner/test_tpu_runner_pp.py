@@ -24,6 +24,11 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm_torchtpu.core.pp_chunk_scheduler import SCHEDULER_CLS
 from vllm_torchtpu.core.pp_chunks import chunk_buckets, chunk_granularity
 from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserve_bytes
+from vllm_torchtpu.distributed.pp_ring import PPRing
+from vllm_torchtpu.distributed.pp_ring import (
+    hbm_reserve_bytes as ring_hbm_reserve_bytes,
+)
+from vllm_torchtpu.distributed.pp_wave import PPWave
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
 )
@@ -283,6 +288,7 @@ class TestHandOffConstruction:
             _add_pipeline_chunk_buckets=lambda: None,
             parallel_config=SimpleNamespace(pipeline_parallel_size=4),
             _pp_handoff=None,
+            _pp_wave=None,
             _pp_intermediate_template=None,
             _pp_topk_buffer=None,
             max_num_tokens=64,
@@ -311,9 +317,12 @@ class TestHandOffConstruction:
                 built.append("warmup")
 
         monkeypatch.setattr(tpu_runner, "PPBuffered", type("PPBuffered", (Fake,), {}))
+        monkeypatch.setattr(tpu_runner, "PPRing", type("PPRing", (Fake,), {}))
+        monkeypatch.setattr(tpu_runner, "PPWave", type("PPWave", (Fake,), {}))
         return built
 
     def test_the_handoff_is_built_with_its_depth(self, monkeypatch, built):
+        monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
         monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
         runner = self._runner()
 
@@ -323,7 +332,29 @@ class TestHandOffConstruction:
         assert built == [("PPBuffered", (device, 64, TEMPLATE), {"depth": 3}), "warmup"]
         assert type(runner._pp_handoff).__name__ == "PPBuffered"
 
+    def test_the_ring_flag_builds_the_ring_with_its_depth(self, monkeypatch, built):
+        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+        monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+        runner = self._runner()
+
+        TPUModelRunner.capture_model(runner)
+
+        device = torch.device("cpu")
+        assert built == [("PPRing", (device, 64, TEMPLATE), {"depth": 3}), "warmup"]
+        assert type(runner._pp_wave).__name__ == "PPRing"
+
+    def test_the_default_builds_the_wave(self, monkeypatch, built):
+        monkeypatch.delenv("TPU_PP_HANDOFF", raising=False)
+        runner = self._runner()
+
+        TPUModelRunner.capture_model(runner)
+
+        device = torch.device("cpu")
+        assert built == [("PPWave", (device, 64, TEMPLATE), {}), "warmup"]
+        assert type(runner._pp_wave).__name__ == "PPWave"
+
     def test_a_pipeline_reserves_the_handoff_memory(self, monkeypatch):
+        monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
         monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
         runner = self._runner()
 
@@ -344,6 +375,21 @@ class TestHandOffConstruction:
             hbm_reserve_bytes(64, TEMPLATE, 3, 8 + 16 + 32 + 64 + chunk_rows)
         )
         runner.vllm_config = None
+        runner.parallel_config.pipeline_parallel_size = 1
+        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
+
+    def test_ring_reserves_memory_and_wave_reserves_none(self, monkeypatch):
+        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+        monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+        runner = self._runner()
+
+        reserve = TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
+
+        assert runner._pp_intermediate_template is TEMPLATE
+        assert reserve == ring_hbm_reserve_bytes(64, TEMPLATE, 3, 8 + 16 + 32 + 64) > 0
+        monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
+        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
         runner.parallel_config.pipeline_parallel_size = 1
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
 
@@ -451,3 +497,83 @@ class TestBufferedStepPosting:
         handoff = MagicMock(spec=PPBuffered)
         assert self._run(handoff, tokens=0) is EMPTY_MODEL_RUNNER_OUTPUT
         handoff.begin_step.assert_not_called()
+
+    def _run_wave(self, wave, *, first=False, tokens=37):
+        def stop():
+            raise _Stop
+
+        runner = SimpleNamespace(
+            execute_model_state=None,
+            input_batch=SimpleNamespace(num_reqs=1 if tokens else 0),
+            _update_states=lambda _so: None,
+            scheduler_config=SimpleNamespace(async_scheduling=False),
+            _mtp_prefill_only=False,
+            _reorder_batch_for_rpa=lambda _so: (0, 0),
+            _count_input_chunks=lambda _so: (2, 1),
+            _any_decode=lambda _so: False,
+            _dp_local_prompt_logprob_rows=lambda _so: 0,
+            _dp_coordinated_step=lambda *_a, **_kw: (None, 2),
+            _adaptive_verification=None,
+            _routed_experts=None,
+            _readmit_trimmed_drafts=lambda *_a: None,
+            _pp_handoff=None,
+            _pp_wave=wave,
+            _pp_is_first=first,
+            _pp_forward_rows=lambda _so: [32, 16],
+            supports_mm_inputs=False,
+            phase_based_profiler=None,
+            _is_async_drafter=False,
+            model_adapter=None,
+            _greedy_top_tokens_this_step=stop,
+        )
+        scheduler_output = SimpleNamespace(
+            total_num_scheduled_tokens=tokens, scheduled_encoder_inputs={}
+        )
+        with patch.object(tpu_runner, "has_kv_transfer_group", return_value=False):
+            if tokens == 0:
+                return TPUModelRunner.execute_model(runner, scheduler_output)
+            with pytest.raises(_Stop):
+                TPUModelRunner.execute_model(runner, scheduler_output)
+        return None
+
+    def test_ring_later_stage_posts_every_forward_of_the_step(self):
+        ring = MagicMock(spec=PPRing)
+        self._run_wave(ring)
+        ring.begin_step.assert_called_once_with([32, 16])
+
+    def test_ring_first_stage_posts_nothing(self):
+        ring = MagicMock(spec=PPRing)
+        self._run_wave(ring, first=True)
+        ring.begin_step.assert_not_called()
+
+    def test_ring_step_without_tokens_posts_nothing(self):
+        ring = MagicMock(spec=PPRing)
+        assert self._run_wave(ring, tokens=0) is EMPTY_MODEL_RUNNER_OUTPUT
+        ring.begin_step.assert_not_called()
+
+    def test_the_wave_has_no_step_to_begin(self):
+        # The wave has no begin_step: reaching for it would raise.
+        wave = MagicMock(spec=PPWave)
+        self._run_wave(wave)
+        assert wave.step.call_count == 1
+
+
+class TestRingPushAndSettle:
+    def test_push_and_settle_hand_nothing_on(self, monkeypatch):
+        from vllm.distributed import parallel_state
+
+        def no_transfer(*args, **kwargs):
+            raise AssertionError("the ring transferred something")
+
+        monkeypatch.setattr(torch.distributed, "isend", no_transfer)
+        monkeypatch.setattr(torch.distributed, "irecv", no_transfer)
+        monkeypatch.setattr(
+            parallel_state,
+            "get_pp_group",
+            lambda: SimpleNamespace(rank_in_group=1, world_size=4, ranks=[0, 1, 2, 3]),
+        )
+        ring = PPRing(torch.device("cpu"), 64, TEMPLATE)
+        runner = _runner(_pp_wave=ring)
+        for name in ("pp_push", "pp_settle"):
+            getattr(TPUModelRunner, name)(runner)
+        assert ring.transfers == 0 and not ring._sends

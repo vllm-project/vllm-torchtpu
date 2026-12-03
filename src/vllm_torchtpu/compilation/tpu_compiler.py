@@ -257,8 +257,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_LONE_PROMPT_CHUNKS",
     "TPU_PP_EQUAL_COST_CHUNKS",
     "TPU_PP_CHUNK_SLACK",
-    # The depth of the hand-off between pipeline stages: it runs outside the
-    # compiled forwards, which take the same inputs at any depth.
+    # The depth and transport of the hand-off between pipeline stages: it runs
+    # outside the compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
     # Producer handoff prompt alignment runs in the scheduler before forward;
     # compiled graphs see the same bucketed inputs regardless of its value.
@@ -266,6 +266,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler Mamba prefix-cache checkpoint retention (host-only).
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    "TPU_PP_HANDOFF",
+    "TPU_PP_RING_DEPTH",
+    "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
     # The chunk scheduler's waiting order (engine side): it changes which
     # requests/buckets a step carries, not the compiled programs.
     "TPU_PP_WARM_FIRST",
