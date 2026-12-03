@@ -288,3 +288,38 @@ def test_acquire_and_release_shared_tpu_kv_pools_refcount():
     # Final release unregisters the shared shards.
     mc_utils.release_tpu_kv_pools(shards_b, mc_tpu_module=fake_tpu)
     assert fake_tpu.unregistered == shards_a
+
+
+def test_canonicalize_preserves_base_shape_when_physical_blocks_exceed_num_blocks():
+    # Exact Qwen3.5 UBP geometry: 512 physical sub-blocks (4 per scheduler block),
+    # num_blocks=128 -> page_size_bytes=524,288, total=64 MiB.
+    base_ubp = torch.empty((512, 2, 64, 4, 256), dtype=torch.int8)
+    reshaped_view = base_ubp.view(128, 524288)
+    pools = mc_utils.canonicalize_tpu_kv_pools(
+        {"layers.0.attn": base_ubp, "layers.1.mamba": reshaped_view},
+        num_blocks=128,
+    )
+    assert len(pools) == 1
+    assert pools[0].page_size_bytes == 524288
+    assert pools[0].tensor.shape == (128, 524288)
+    assert pools[0].export_tensor is base_ubp
+    assert pools[0].export_tensor.shape == (512, 2, 64, 4, 256)
+
+    # Even if kv_caches only holds a reshaped view, _base recovers the base shape.
+    pools_from_view = mc_utils.canonicalize_tpu_kv_pools(
+        {"layers.0.view": reshaped_view},
+        num_blocks=128,
+    )
+    assert pools_from_view[0].export_tensor is base_ubp
+    assert pools_from_view[0].export_tensor.shape == (512, 2, 64, 4, 256)
+
+    # Fallback when storage has no full-storage contiguous tensor (partial slice only).
+    raw_storage = torch.UntypedStorage(4 * 64)
+    partial_a = torch.empty(0, dtype=torch.int8).set_(raw_storage, 0, (2, 64))
+    partial_b = torch.empty(0, dtype=torch.int8).set_(raw_storage, 2 * 64, (2, 64))
+    pools_fallback = mc_utils.canonicalize_tpu_kv_pools(
+        {"layers.0.split": [partial_a, partial_b]},
+        num_blocks=4,
+    )
+    assert pools_fallback[0].export_tensor.shape == (4, 64)
+    assert pools_fallback[0].page_size_bytes == 64

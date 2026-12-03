@@ -995,7 +995,7 @@ class TPUMooncakeConnectorWorker:
     ) -> None:
         num_blocks = int(self.kv_cache_config.num_blocks)
         pools = mc_utils.canonicalize_tpu_kv_pools(kv_caches, num_blocks)
-        self._pool_tensors = [p.tensor for p in pools]
+        self._pool_tensors = [p.export_tensor for p in pools]
         self._page_sizes = [p.page_size_bytes for p in pools]
         self._group_pool_indices = mc_utils.build_group_pool_indices(
             kv_caches, self.kv_cache_config, pools

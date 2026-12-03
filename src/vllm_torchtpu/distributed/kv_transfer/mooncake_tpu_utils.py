@@ -66,10 +66,49 @@ def resolve_local_host_ip(explicit_host: str = "") -> str:
 
 @dataclass(frozen=True)
 class TpuKvPool:
-    """One deduplicated TPU KV pool storage as a block-indexed `int8` byte view."""
+    """One deduplicated TPU KV pool storage.
+
+    - `tensor`: `(num_blocks, page_size_bytes)` `int8` byte view aliasing the
+      underlying storage.
+    - `export_tensor`: layout-preserving full-storage contiguous tensor
+      starting at offset 0 whose leading dimension matches the base TPU XLA
+      buffer (required by `tpu_sync`'s `mooncake_provider.export_tensor` when
+      physical kernel blocks outnumber logical scheduler blocks, e.g. Qwen3.5
+      UBP `(512, 2, 64, 4, 256)` with `num_blocks=128`).
+    """
 
     tensor: torch.Tensor
     page_size_bytes: int
+    export_tensor: torch.Tensor
+
+
+def _is_full_storage_contiguous(tensor: torch.Tensor, storage_bytes: int) -> bool:
+    return (
+        tensor.dim() > 0
+        and tensor.size(0) > 0
+        and tensor.storage_offset() == 0
+        and tensor.is_contiguous()
+        and tensor.numel() * tensor.element_size() == storage_bytes
+    )
+
+
+def _resolve_full_storage_tensor(
+    tensor: torch.Tensor, storage_bytes: int
+) -> torch.Tensor | None:
+    """Return a layout-preserving full-storage contiguous tensor backing `tensor`.
+
+    Prefers `tensor._base` when available so even reshaped or sliced views
+    recover the exact base XLA allocation shape whose leading dimension
+    matches `tpu_sync`'s `UnpackTorchTensor` check.
+    """
+    base = getattr(tensor, "_base", None)
+    if isinstance(base, torch.Tensor) and _is_full_storage_contiguous(
+        base, storage_bytes
+    ):
+        return base
+    if _is_full_storage_contiguous(tensor, storage_bytes):
+        return tensor
+    return None
 
 
 def canonicalize_tpu_kv_pools(
@@ -79,7 +118,8 @@ def canonicalize_tpu_kv_pools(
     align_bytes: int = TPU_DMA_ALIGN_BYTES,
 ) -> list[TpuKvPool]:
     """Deduplicate TPU KV cache storages into zero-copy `(num_blocks, page_bytes)`
-    `int8` views starting at storage offset 0.
+    `int8` views while preserving each storage's layout-preserving base tensor
+    for `mooncake_provider` export.
 
     Supports both single-tensor attention layers and list/tuple state views
     (hybrid Mamba / DSv4 layouts) sharing unified block pool storages.
@@ -89,7 +129,9 @@ def canonicalize_tpu_kv_pools(
     if align_bytes <= 0:
         raise ValueError(f"align_bytes must be positive, got {align_bytes}")
 
-    pool_storages: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
+    pool_storages: dict[
+        int, tuple[torch.UntypedStorage, torch.device, torch.Tensor | None]
+    ] = {}
     for layer_kv_cache in kv_caches.values():
         state_tensors = (
             [layer_kv_cache]
@@ -98,13 +140,24 @@ def canonicalize_tpu_kv_pools(
         )
         for tensor in state_tensors:
             storage = tensor.untyped_storage()
-            pool_storages.setdefault(storage.data_ptr(), (storage, tensor.device))
+            ptr = storage.data_ptr()
+            candidate = _resolve_full_storage_tensor(tensor, storage.nbytes())
+            existing = pool_storages.get(ptr)
+            if existing is None:
+                pool_storages[ptr] = (storage, tensor.device, candidate)
+            elif candidate is not None:
+                cur_export = existing[2]
+                if cur_export is None or (
+                    getattr(cur_export, "_base", None) is not None
+                    and getattr(candidate, "_base", None) is None
+                ):
+                    pool_storages[ptr] = (existing[0], existing[1], candidate)
 
     if not pool_storages:
         raise ValueError("kv_caches contains no backing storages to register")
 
     pools: list[TpuKvPool] = []
-    for storage, device in pool_storages.values():
+    for storage, device, backing_tensor in pool_storages.values():
         storage_bytes = storage.nbytes()
         if storage_bytes == 0 or storage_bytes % num_blocks != 0:
             raise ValueError(
@@ -122,7 +175,14 @@ def canonicalize_tpu_kv_pools(
             .set_(storage)
             .view(num_blocks, page_size_bytes)
         )
-        pools.append(TpuKvPool(tensor=int8_view, page_size_bytes=page_size_bytes))
+        export_tensor = backing_tensor if backing_tensor is not None else int8_view
+        pools.append(
+            TpuKvPool(
+                tensor=int8_view,
+                page_size_bytes=page_size_bytes,
+                export_tensor=export_tensor,
+            )
+        )
 
     return pools
 

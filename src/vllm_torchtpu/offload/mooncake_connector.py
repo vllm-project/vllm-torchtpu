@@ -178,7 +178,7 @@ class TPUMooncakeOffloadingConnector(OffloadingConnector):
 
         pool_tensors = [
             CanonicalKVCacheTensor(
-                tensor=pool.tensor, page_size_bytes=pool.page_size_bytes
+                tensor=pool.export_tensor, page_size_bytes=pool.page_size_bytes
             )
             for pool in tpu_pools
         ]

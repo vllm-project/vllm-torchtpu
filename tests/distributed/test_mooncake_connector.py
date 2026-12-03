@@ -918,3 +918,268 @@ def test_tpu_multi_connector_composes_mooncake_p2p_and_offload(monkeypatch):
         assert multi.has_pending_push_work() is True
     finally:
         multi.shutdown()
+
+
+def test_qwen35_four_group_ubp_base_shape_p2p_and_offload(monkeypatch):
+    """Exact live Qwen3.5 UBP layout: 3 MambaSpec groups (0..2) + 1 FullAttention
+    group (3) sharing 10 raw pools of shape (4*num_blocks, 2, 4, 4, 8)."""
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+    from vllm.v1.kv_offload.base import CanonicalKVCaches
+
+    from vllm_torchtpu.offload.mooncake_connector import TPUMooncakeOffloadingConnector
+    from vllm_torchtpu.offload.mooncake_store import (
+        MooncakeOffloadConfig,
+        MooncakeStoreOffloadingWorker,
+    )
+
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    num_blocks = 16
+    block_size = 16
+    raw_shape = (num_blocks * 4, 2, 4, 4, 8)  # 4 physical sub-blocks/logical block
+    page_size_bytes = 4 * 2 * 4 * 4 * 8  # 1024 B/logical block
+
+    fa_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((3, 32), (2, 16, 16)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_cache_mode="align",
+        num_speculative_blocks=0,
+    )
+    kv_cfg = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=[f"mamba.g0.{i}" for i in range(10)],
+                kv_cache_spec=mamba_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=[f"mamba.g1.{i}" for i in range(10)],
+                kv_cache_spec=mamba_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=[f"mamba.g2.{i}" for i in range(10)],
+                kv_cache_spec=mamba_spec,
+            ),
+            KVCacheGroupSpec(
+                layer_names=[f"attn.{i}" for i in range(10)],
+                kv_cache_spec=fa_spec,
+            ),
+        ],
+        prefix_cacheable_group_ids=(0, 1, 2, 3),
+        hisparse_host_num_blocks=None,
+    )
+
+    def _make_ubp_kv_caches():
+        raws = [torch.zeros(raw_shape, dtype=torch.int8) for _ in range(10)]
+        kv: dict[str, torch.Tensor] = {}
+        for g in range(3):
+            for i in range(10):
+                kv[f"mamba.g{g}.{i}"] = raws[i]
+        for i in range(10):
+            kv[f"attn.{i}"] = raws[i]
+        return raws, kv
+
+    class _ShapeCheckingMooncakeTpu(_FakeMooncakeTpu):
+        def __init__(self, base_addr: int):
+            super().__init__(base_addr=base_addr)
+            self.prepared_shapes: list[tuple[int, ...]] = []
+            self.prepare_calls = 0
+
+        def prepare(self, tensors, *, provider):
+            self.prepare_calls += 1
+            for t in tensors:
+                assert t.shape == raw_shape, (
+                    f"Expected layout-preserving base shape {raw_shape}, got {t.shape}"
+                )
+                self.prepared_shapes.append(tuple(t.shape))
+            return super().prepare(tensors, provider=provider)
+
+    class _MinimalStore:
+        def __init__(self):
+            self.registered: dict[int, int] = {}
+
+        def register_buffer(self, addr: int, size: int) -> int:
+            self.registered[addr] = size
+            return 0
+
+        def unregister_buffer(self, addr: int) -> int:
+            return 0
+
+        def close(self) -> None:
+            pass
+
+    p_vllm_cfg = _make_vllm_config(is_producer=True, tp_size=1, block_size=block_size)
+    d_vllm_cfg = _make_vllm_config(is_producer=False, tp_size=1, block_size=block_size)
+    p_sched = TPUMooncakeConnectorScheduler(
+        p_vllm_cfg,
+        parse_mooncake_p2p_config(
+            p_vllm_cfg, {"local_hostname": "127.0.0.1", "ctrl_port": 27600}
+        ),
+        kv_cache_config=kv_cfg,
+    )
+    d_sched = TPUMooncakeConnectorScheduler(
+        d_vllm_cfg,
+        parse_mooncake_p2p_config(d_vllm_cfg, {"local_hostname": "127.0.0.1"}),
+        kv_cache_config=kv_cfg,
+    )
+
+    p_req = SimpleNamespace(
+        request_id="req-qwen35",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        prompt_token_ids=list(range(35)),
+        _all_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        num_computed_tokens=34,
+        kv_transfer_params=None,
+    )
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == 34
+
+    # Block tables ordered as (mamba0, mamba1, mamba2, full_attn).
+    delay_free, params = p_sched.request_finished_all_groups(
+        p_req, ([1], [2], [3], [4, 5, 6])
+    )
+    assert delay_free is True
+    assert params is not None
+    assert params["num_tokens"] == 34
+    assert params["remote_block_ids"] == [4, 5, 6]
+    assert params["remote_group_block_ids"] == {
+        "0": [1],
+        "1": [2],
+        "2": [3],
+        "3": [4, 5, 6],
+    }
+
+    d_req = SimpleNamespace(
+        request_id="req-qwen35",
+        prompt_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        kv_transfer_params=dict(params),
+    )
+    assert d_sched.get_num_new_matched_tokens(d_req, 0) == (34, True)
+    d_sched.update_state_after_alloc(
+        d_req,
+        SimpleNamespace(get_block_ids=lambda: ([10], [11], [12], [7, 8, 9])),
+        34,
+    )
+    d_meta = d_sched.build_connector_meta()
+    assert d_meta.reqs_to_load["req-qwen35"].group_transfers == [
+        (3, [7, 8, 9], [4, 5, 6]),
+        (0, [10], [1]),
+        (1, [11], [2]),
+        (2, [12], [3]),
+    ]
+
+    p_tpu = _ShapeCheckingMooncakeTpu(0x1000_0000)
+    d_tpu = _ShapeCheckingMooncakeTpu(0x5000_0000)
+    p_provider = object()
+    p_engine = _FakeTransferEngine(rpc_port=15201)
+    d_engine = _FakeTransferEngine(rpc_port=15202)
+    p_worker = TPUMooncakeConnectorWorker(
+        p_vllm_cfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: p_engine,
+        provider=p_provider,
+        mc_tpu_module=p_tpu,
+    )
+    d_worker = TPUMooncakeConnectorWorker(
+        d_vllm_cfg,
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: d_engine,
+        provider=object(),
+        mc_tpu_module=d_tpu,
+    )
+
+    _, p_kv = _make_ubp_kv_caches()
+    _, d_kv = _make_ubp_kv_caches()
+    offload_worker = None
+    try:
+        p_worker.register_kv_caches(p_kv)
+        d_worker.register_kv_caches(d_kv)
+        assert p_tpu.prepare_calls == 1
+        assert len(p_tpu.prepared_shapes) == 10
+        assert len(d_tpu.prepared_shapes) == 10
+
+        # Coexisting TPUMooncakeOffloadingConnector exports the exact same
+        # base-shaped tensors and shares p_tpu's export without re-preparing.
+        captured: list[CanonicalKVCaches] = []
+        offload_store = _MinimalStore()
+
+        def _init_offload(canonical: CanonicalKVCaches) -> None:
+            nonlocal offload_worker
+            captured.append(canonical)
+            offload_worker = MooncakeStoreOffloadingWorker(
+                canonical,
+                config=MooncakeOffloadConfig(
+                    master_server_address="127.0.0.1:50051",
+                    metadata_server="http://127.0.0.1:8080/metadata",
+                    protocol="hp_tcp",
+                    device_name="",
+                    global_segment_size=64 * 1024 * 1024,
+                    local_buffer_size=16 * 1024 * 1024,
+                    tent_connections=0,
+                    transfer_threads=1,
+                    namespace="",
+                    host_ip="127.0.0.1",
+                ),
+                key_prefix="mc_qwen35",
+                rank=0,
+                group_ids=(0, 1, 2, 3),
+                store=offload_store,
+                provider=p_provider,
+                mc_tpu_module=p_tpu,
+            )
+
+        offload_conn = object.__new__(TPUMooncakeOffloadingConnector)
+        offload_conn.connector_worker = SimpleNamespace(  # type: ignore[assignment]
+            kv_cache_config=kv_cfg,
+            _init_worker=_init_offload,
+        )
+        offload_conn.register_kv_caches(p_kv)
+        assert p_tpu.prepare_calls == 1
+        assert all(t.tensor.shape == raw_shape for t in captured[0].tensors)
+        assert all(t.page_size_bytes == page_size_bytes for t in captured[0].tensors)
+
+        # Execute end-to-end 4-group P2P pull using scheduler-built load meta.
+        hs = p_worker.get_handshake_metadata()
+        assert hs is not None
+        p_meta = p_sched.build_connector_meta()
+        p_worker.process_send_load(p_meta)
+        load_meta = d_meta.reqs_to_load["req-qwen35"]
+        load_meta.remote_ctrl_endpoints = [hs.ctrl_endpoint]
+        d_worker.process_send_load(d_meta, wait_for_completion=True)
+        assert d_worker.get_transfer_results(set()).finished_recving == {"req-qwen35"}
+        assert p_worker.get_transfer_results(set()).finished_sending == {"req-qwen35"}
+
+        # 1 batched read across 10 pools x (1 coalesced FA span of 3 blocks +
+        # 3 Mamba 1-block spans) = 40 spans, 6 blocks x 10 pools x 1024 B = 61,440 B.
+        assert len(d_engine.read_calls) == 1
+        _, local_ptrs, remote_ptrs, lengths = d_engine.read_calls[0]
+        assert len(local_ptrs) == 40
+        assert sum(lengths) == 6 * 10 * page_size_bytes
+    finally:
+        d_worker.shutdown()
+        p_worker.shutdown()
+        if offload_worker is not None:
+            offload_worker.shutdown()
