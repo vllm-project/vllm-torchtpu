@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
+    TPU_MOE_RAGGED_A2A: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
@@ -451,6 +452,14 @@ def env_positive_int_or_none(env_name: str) -> Callable[[], int | None]:
         return value
 
     return _get_positive_int_or_none_env
+
+
+def _env_skip_padded_tokens() -> bool:
+    """Resolve ``TPU_MOE_SKIP_PADDED_TOKENS``, defaulting to ``TPU_MOE_RAGGED_A2A``."""
+    raw = os.getenv("TPU_MOE_SKIP_PADDED_TOKENS")
+    if raw is not None and raw.strip() != "":
+        return env_bool("TPU_MOE_SKIP_PADDED_TOKENS")()
+    return env_bool("TPU_MOE_RAGGED_A2A")()
 
 
 environment_variables: dict[str, Callable[[], Any]] = {
@@ -868,7 +877,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     else None,
     # Skip padded tokens from MoE, otherwise they will route like
     # real tokens and activate experts whose output is thrown away.
-    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # Defaults to TPU_MOE_RAGGED_A2A when unset so ragged A2A exchanges drop
+    # padded rows unless explicitly disabled.
+    "TPU_MOE_SKIP_PADDED_TOKENS": _env_skip_padded_tokens,
+    # Run expert-parallel MoE dispatch and combine via the canonical ragged
+    # all-to-all exchange and owner-combine path instead of full-step
+    # all-gather / reduce-scatter.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is

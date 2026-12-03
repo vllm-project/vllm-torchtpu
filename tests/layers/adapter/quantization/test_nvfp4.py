@@ -19,18 +19,31 @@ process_weights_after_loading, apply), and VllmNvfp4MoEMethod (create_weights,
 process_weights_after_loading across W4A16 and W4A8 paths, apply_monolithic).
 """
 
+from dataclasses import dataclass
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
     RoutedExperts,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
 from vllm.model_executor.layers.linear import LinearBase
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import (
+    expert_placement,
+    moe_skip_policy,
+    ragged_a2a_moe,
+)
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
     VllmNvfp4Config,
     VllmNvfp4LinearMethod,
@@ -42,6 +55,16 @@ from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
     VllmUnquantizedLinearMethod,
+)
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    MAX_RAGGED_A2A_TOPK,
+    OWNER_COMBINE_ATTR,
+    OWNER_FACTS_ATTR,
+    RAGGED_A2A_OP_SPEC_ATTR,
+    OwnerCombineFacts,
+    RaggedA2AOpSpec,
+    is_owner_combine_armed,
+    ragged_a2a_supported,
 )
 from vllm_torchtpu.utils import fresh_buffer
 
@@ -763,3 +786,380 @@ class TestNvfp4MoEMethod:
             out = method.apply_monolithic(layer, x, router_logits)
             assert torch.equal(out, torch.ones(4, 64))
             mock_pipe.assert_called_once()
+
+
+@dataclass(frozen=True, slots=True)
+class _Nvfp4LayerSpec:
+    """Geometry and admission flags for a real CPU NVFP4 ``RoutedExperts`` test."""
+
+    use_ep: bool
+    experts_per_token: int
+    facts: OwnerCombineFacts | None
+    allow_fused_ep: bool = True
+    num_experts: int = 20
+    ep_size: int = 2
+    moe_tp_size: int = 1
+
+
+def _build_real_nvfp4_moe_layer(
+    spec: _Nvfp4LayerSpec,
+) -> tuple[VllmNvfp4MoEMethod, RoutedExperts]:
+    """Build a real ``VllmNvfp4MoEMethod`` and ``RoutedExperts`` on CPU."""
+    hidden_dim = 32
+    intermediate_size = 32
+    group_size = 16
+    effective_ep = spec.ep_size if spec.use_ep else 1
+    parallel_config = FusedMoEParallelConfig(
+        tp_size=spec.moe_tp_size,
+        pcp_size=1,
+        dp_size=effective_ep,
+        ep_size=effective_ep,
+        tp_rank=0,
+        pcp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=spec.use_ep,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    local_e = max(1, spec.num_experts // effective_ep)
+    moe_config = FusedMoEConfig(
+        num_experts=spec.num_experts,
+        experts_per_token=spec.experts_per_token,
+        hidden_dim=hidden_dim,
+        intermediate_size=intermediate_size,
+        num_local_experts=local_e,
+        num_logical_experts=spec.num_experts,
+        activation=MoEActivation.SILU,
+        device=torch.device("cpu"),
+        routing_method=RoutingMethodType.Default,
+        moe_parallel_config=parallel_config,
+        in_dtype=torch.bfloat16,
+    )
+    quant_config = VllmNvfp4Config.from_config({"quant_algo": "NVFP4"})
+    method = VllmNvfp4MoEMethod(quant_config, moe_config)
+    method.allow_fused_ep = spec.allow_fused_ep
+
+    layer = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(layer)
+    layer.moe_config = moe_config
+    layer.global_num_experts = spec.num_experts
+    layer.expert_placement_strategy = "linear"
+    layer.activation = MoEActivation.SILU
+    layer.custom_routing_function = None
+    layer.renormalize = True
+    layer.scoring_func = "softmax"
+    layer.use_grouped_topk = False
+    layer.e_score_correction_bias = None
+    layer.routed_scaling_factor = 1.0
+    layer.__dict__["capture_fn"] = None
+    layer.w13_weight = torch.nn.Parameter(
+        torch.full(
+            (local_e, 2 * intermediate_size, hidden_dim // 2), 0x11, dtype=torch.uint8
+        ),
+        requires_grad=False,
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        torch.full(
+            (local_e, hidden_dim, intermediate_size // 2), 0x11, dtype=torch.uint8
+        ),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(
+        torch.ones(
+            (local_e, 2 * intermediate_size, hidden_dim // group_size),
+            dtype=torch.float8_e4m3fn,
+        ),
+        requires_grad=False,
+    )
+    layer.w2_weight_scale = torch.nn.Parameter(
+        torch.ones(
+            (local_e, hidden_dim, intermediate_size // group_size),
+            dtype=torch.float8_e4m3fn,
+        ),
+        requires_grad=False,
+    )
+    layer.w13_weight_scale_2 = torch.nn.Parameter(
+        torch.ones((local_e, 2), dtype=torch.float32), requires_grad=False
+    )
+    layer.w2_weight_scale_2 = torch.nn.Parameter(
+        torch.ones((local_e,), dtype=torch.float32), requires_grad=False
+    )
+    if spec.facts is not None:
+        setattr(layer, OWNER_FACTS_ATTR, spec.facts)
+    return method, layer
+
+
+def _assert_unquantized_arm_refusals(
+    monkeypatch: pytest.MonkeyPatch,
+    valid_facts: OwnerCombineFacts,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify ``VllmUnquantizedFusedMoEMethod._arm_ragged_a2a`` refusals."""
+    arm_fn = VllmUnquantizedFusedMoEMethod.__dict__["_arm_ragged_a2a"]
+    _, uneven_layer = _build_real_nvfp4_moe_layer(
+        _Nvfp4LayerSpec(
+            use_ep=True,
+            experts_per_token=2,
+            facts=valid_facts,
+            num_experts=10,
+            ep_size=4,
+        )
+    )
+    method = VllmUnquantizedFusedMoEMethod(uneven_layer.moe_config)
+    initial_skip = method.__dict__["_skip_padded_tokens"]
+    setattr(
+        method,
+        RAGGED_A2A_OP_SPEC_ATTR,
+        RaggedA2AOpSpec(topk=2, activation="silu", scaled=False),
+    )
+    setattr(uneven_layer, OWNER_COMBINE_ATTR, True)
+    arm_fn(method, uneven_layer, "silu")
+    assert ragged_a2a_supported(method) is False
+    assert is_owner_combine_armed(uneven_layer) is False
+    assert method.__dict__["_skip_padded_tokens"] == initial_skip
+
+    monkeypatch.setenv("TPU_MOE_HIERARCHICAL_EP", "1")
+    _, hier_layer = _build_real_nvfp4_moe_layer(
+        _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+    )
+    hier_method = VllmUnquantizedFusedMoEMethod(hier_layer.moe_config)
+    setattr(hier_layer, OWNER_COMBINE_ATTR, True)
+    arm_fn(hier_method, hier_layer, "silu")
+    assert ragged_a2a_supported(hier_method) is False
+    assert is_owner_combine_armed(hier_layer) is False
+    monkeypatch.setenv("TPU_MOE_HIERARCHICAL_EP", "0")
+
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+    _, off_layer = _build_real_nvfp4_moe_layer(
+        _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+    )
+    off_method = VllmUnquantizedFusedMoEMethod(off_layer.moe_config)
+    setattr(
+        off_method,
+        RAGGED_A2A_OP_SPEC_ATTR,
+        RaggedA2AOpSpec(topk=2, activation="silu", scaled=False),
+    )
+    setattr(off_layer, OWNER_COMBINE_ATTR, True)
+    arm_fn(off_method, off_layer, "silu")
+    assert ragged_a2a_supported(off_method) is False
+    assert is_owner_combine_armed(off_layer) is False
+
+    # Defer BF16 EP fallback warning at init while TPU_MOE_RAGGED_A2A=1, and
+    # emit both the refusal reason and fallback warning once _arm_ragged_a2a refuses.
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    uneven_layer.layer_name = "model.layers.unquant_refused"
+    caplog.clear()
+    policy = moe_skip_policy.Bf16MoeSkipPolicy(
+        enabled=False, fallback_reason="expert parallelism"
+    )
+    with moe_skip_policy.bf16_policy_scope(policy):
+        refused_method = VllmUnquantizedFusedMoEMethod(uneven_layer.moe_config)
+    assert "TPU_MOE_SKIP_PADDED_TOKENS is not applied" not in caplog.text
+    arm_fn(refused_method, uneven_layer, "silu")
+    assert ragged_a2a_supported(refused_method) is False
+    assert "Ragged A2A not armed" in caplog.text
+    assert "TPU_MOE_SKIP_PADDED_TOKENS is not applied" in caplog.text
+
+    # Pipelined collection chunking conflicts with unquantized Ragged A2A too.
+    monkeypatch.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "1")
+    _, chunk_layer = _build_real_nvfp4_moe_layer(
+        _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+    )
+    chunk_method = VllmUnquantizedFusedMoEMethod(chunk_layer.moe_config)
+    setattr(chunk_layer, OWNER_COMBINE_ATTR, True)
+    with pytest.raises(NotImplementedError, match="TPU_MOE_COLLECTION_CHUNK_SIZE"):
+        arm_fn(chunk_method, chunk_layer, "silu")
+    assert ragged_a2a_supported(chunk_method) is False
+    assert is_owner_combine_armed(chunk_layer) is False
+    monkeypatch.delenv("TPU_MOE_COLLECTION_CHUNK_SIZE", raising=False)
+
+
+def _assert_layer_placement_flag_for_spec(
+    monkeypatch: pytest.MonkeyPatch,
+    valid_facts: OwnerCombineFacts,
+) -> None:
+    """Verify real ``_arm_ragged_a2a`` arms per-layer ``placed`` from placement."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/nonexistent/placement.json")
+    monkeypatch.setattr(ragged_a2a_moe, "_get_op", lambda _spec: None)
+
+    nvfp4_arm_fn = VllmNvfp4MoEMethod.__dict__["_arm_ragged_a2a"]
+    unquant_arm_fn = VllmUnquantizedFusedMoEMethod.__dict__["_arm_ragged_a2a"]
+
+    for arm_kind in ("nvfp4", "unquantized"):
+        nvfp4_method, layer = _build_real_nvfp4_moe_layer(
+            _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+        )
+        method: object
+        if arm_kind == "nvfp4":
+            method = nvfp4_method
+            nvfp4_arm_fn(method, layer, "silu", served_by_other_kernel=False)
+        else:
+            method = VllmUnquantizedFusedMoEMethod(layer.moe_config)
+            unquant_arm_fn(method, layer, "silu")
+        assert ragged_a2a_supported(method) is True
+        assert is_owner_combine_armed(layer) is True
+        unlisted_spec = getattr(method, RAGGED_A2A_OP_SPEC_ATTR)
+        assert isinstance(unlisted_spec, RaggedA2AOpSpec)
+        assert unlisted_spec.placed is False
+
+        setattr(layer, expert_placement.EXPERT_ORDER_ATTR, tuple(range(20)))
+        if arm_kind == "nvfp4":
+            nvfp4_arm_fn(method, layer, "silu", served_by_other_kernel=False)
+        else:
+            unquant_arm_fn(method, layer, "silu")
+        assert ragged_a2a_supported(method) is True
+        assert is_owner_combine_armed(layer) is True
+        placed_spec = getattr(method, RAGGED_A2A_OP_SPEC_ATTR)
+        assert isinstance(placed_spec, RaggedA2AOpSpec)
+        assert placed_spec.placed is True
+
+    monkeypatch.delenv("TPU_EXPERT_PLACEMENT", raising=False)
+
+
+def test_nvfp4_ragged_a2a_admission_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify NVFP4 and unquantized Ragged A2A guards and placement without mocks."""
+    assert not hasattr(VllmNvfp4MoEMethod, "use_ragged_a2a")
+    assert not hasattr(VllmUnquantizedFusedMoEMethod, "use_ragged_a2a")
+
+    fget = VllmNvfp4MoEMethod.supports_internal_mk.fget
+    assert fget is not None
+    nvfp4_arm_fn = VllmNvfp4MoEMethod.__dict__["_arm_ragged_a2a"]
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.delenv("TPU_MOE_COLLECTION_CHUNK_SIZE", raising=False)
+    monkeypatch.delenv("TPU_MOE_HIERARCHICAL_EP", raising=False)
+    monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+    assert fget(None) is False
+
+    valid_facts = OwnerCombineFacts(
+        sequence_parallel=False,
+        pcp_size=1,
+        skip_final_all_reduce=False,
+        has_output_transform=False,
+        scaling_factor=1.0,
+        zero_expert_router=False,
+    )
+    bad_facts = OwnerCombineFacts(
+        sequence_parallel=False,
+        pcp_size=2,
+        skip_final_all_reduce=False,
+        has_output_transform=False,
+        scaling_factor=1.0,
+        zero_expert_router=False,
+    )
+
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        unarmed_method, unarmed_layer = _build_real_nvfp4_moe_layer(
+            _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+        )
+        assert unarmed_method.supports_internal_mk is False
+
+        # Default-off flag disarms stale state immediately without reading config.
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0")
+        setattr(
+            unarmed_method,
+            RAGGED_A2A_OP_SPEC_ATTR,
+            RaggedA2AOpSpec(topk=2, activation="silu"),
+        )
+        setattr(unarmed_layer, OWNER_COMBINE_ATTR, True)
+        nvfp4_arm_fn(
+            unarmed_method, unarmed_layer, "silu", served_by_other_kernel=False
+        )
+        assert ragged_a2a_supported(unarmed_method) is False
+        assert is_owner_combine_armed(unarmed_layer) is False
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+
+        refusal_specs: tuple[tuple[_Nvfp4LayerSpec, bool], ...] = (
+            (
+                _Nvfp4LayerSpec(use_ep=False, experts_per_token=2, facts=valid_facts),
+                False,
+            ),
+            (
+                _Nvfp4LayerSpec(
+                    use_ep=True,
+                    experts_per_token=MAX_RAGGED_A2A_TOPK + 1,
+                    facts=valid_facts,
+                ),
+                False,
+            ),
+            (_Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=bad_facts), False),
+            (_Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=None), False),
+            (
+                _Nvfp4LayerSpec(
+                    use_ep=True,
+                    experts_per_token=2,
+                    facts=valid_facts,
+                    allow_fused_ep=False,
+                ),
+                False,
+            ),
+            (
+                _Nvfp4LayerSpec(
+                    use_ep=True,
+                    experts_per_token=2,
+                    facts=valid_facts,
+                    num_experts=10,
+                    ep_size=4,
+                ),
+                False,
+            ),
+            (
+                _Nvfp4LayerSpec(
+                    use_ep=True,
+                    experts_per_token=2,
+                    facts=valid_facts,
+                    moe_tp_size=2,
+                ),
+                False,
+            ),
+            (
+                _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts),
+                True,
+            ),
+        )
+        for spec, served_by_other in refusal_specs:
+            method, layer = _build_real_nvfp4_moe_layer(spec)
+            # Pre-seed stale state to verify refusal clears both attributes.
+            setattr(
+                method,
+                RAGGED_A2A_OP_SPEC_ATTR,
+                RaggedA2AOpSpec(topk=2, activation="silu"),
+            )
+            setattr(layer, OWNER_COMBINE_ATTR, True)
+            nvfp4_arm_fn(method, layer, "silu", served_by_other_kernel=served_by_other)
+            assert ragged_a2a_supported(method) is False
+            assert method.supports_internal_mk is False
+            assert is_owner_combine_armed(layer) is False
+
+        monkeypatch.setenv("TPU_MOE_HIERARCHICAL_EP", "1")
+        hier_method, hier_layer = _build_real_nvfp4_moe_layer(
+            _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+        )
+        setattr(hier_layer, OWNER_COMBINE_ATTR, True)
+        nvfp4_arm_fn(hier_method, hier_layer, "silu", served_by_other_kernel=False)
+        assert ragged_a2a_supported(hier_method) is False
+        assert is_owner_combine_armed(hier_layer) is False
+        monkeypatch.setenv("TPU_MOE_HIERARCHICAL_EP", "0")
+
+        monkeypatch.setenv("TPU_MOE_COLLECTION_CHUNK_SIZE", "1")
+        conflict_method, conflict_layer = _build_real_nvfp4_moe_layer(
+            _Nvfp4LayerSpec(use_ep=True, experts_per_token=2, facts=valid_facts)
+        )
+        setattr(conflict_layer, OWNER_COMBINE_ATTR, True)
+        with pytest.raises(NotImplementedError, match="TPU_MOE_COLLECTION_CHUNK_SIZE"):
+            nvfp4_arm_fn(
+                conflict_method, conflict_layer, "silu", served_by_other_kernel=False
+            )
+        assert ragged_a2a_supported(conflict_method) is False
+        assert is_owner_combine_armed(conflict_layer) is False
+        monkeypatch.delenv("TPU_MOE_COLLECTION_CHUNK_SIZE", raising=False)
+
+        _assert_unquantized_arm_refusals(monkeypatch, valid_facts, caplog)
+        _assert_layer_placement_flag_for_spec(monkeypatch, valid_facts)

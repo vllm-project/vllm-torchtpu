@@ -74,7 +74,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -93,6 +93,16 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    RaggedA2AArmOptions,
+    RaggedA2ALayerInput,
+    admission_from_layer,
+    arm_ragged_a2a,
+    disarm_ragged_a2a,
+    ragged_a2a_enabled,
+    ragged_a2a_supported,
+    run_ragged_a2a_layer,
+)
 from vllm_torchtpu.layers.core.quant_methods import NVFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
     dequantize_tensor,
@@ -347,6 +357,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         return (
             enable_pipelined_collective_and_compute()
+            or ragged_a2a_supported(self)
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
         )
@@ -505,14 +516,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
-        if not self._use_adaptive_fused_moe:
-            prebuild_fused_moe_kernel(
-                topk_weights_float32=self._tpu_topk_weights_float32,
-                topk=layer.moe_config.experts_per_token,
-                activation=activation_str,
-                use_ep=layer.moe_config.moe_parallel_config.use_ep,
-            )
-
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
         else:
@@ -525,6 +528,46 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             logger.info_once(
                 "NVFP4 GMM W4A16 enabled: block-%d", requant_block or self.group_size
             )
+        self._arm_ragged_a2a(
+            layer,
+            activation_str,
+            served_by_other_kernel=(
+                op is not None or adaptive_moe.adaptive_fused_moe_supported(self)
+            ),
+        )
+        if not self._use_adaptive_fused_moe and not ragged_a2a_supported(self):
+            prebuild_fused_moe_kernel(
+                topk_weights_float32=self._tpu_topk_weights_float32,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            )
+
+    def _arm_ragged_a2a(
+        self,
+        layer: TpuRoutedExperts,
+        activation_str: str,
+        *,
+        served_by_other_kernel: bool,
+    ) -> None:
+        """Arm Ragged A2A and owner combine for ``layer`` when all guards pass."""
+        if not ragged_a2a_enabled():
+            disarm_ragged_a2a(self, layer)
+            return
+        admission = admission_from_layer(
+            layer,
+            has_bias=self.moe.has_bias,
+            topk_weights_float32=self._tpu_topk_weights_float32,
+            allow_fused_ep=self.allow_fused_ep,
+            served_by_other_kernel=served_by_other_kernel,
+        )
+        arm_ragged_a2a(
+            self,
+            layer,
+            activation_str,
+            admission,
+            RaggedA2AArmOptions(scaled=True),
+        )
 
     def apply_monolithic(
         self,
@@ -584,6 +627,25 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if ragged_a2a_supported(self):
+            if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+                topk_ids, topk_weights = token_padding.drop_padded_routes(
+                    topk_ids,
+                    topk_weights,
+                    is_local_tensor=True,
+                    is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+                )
+            return run_ragged_a2a_layer(
+                self,
+                layer,
+                RaggedA2ALayerInput(
+                    hidden_states=x,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    activation=activation_str,
+                    scaled=True,
+                ),
+            )
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,
