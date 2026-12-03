@@ -136,10 +136,11 @@ def wholestep_qsa_writes(
         (ring_ids[o], m.reshape(n, -1)[:nreq], c.reshape(n, -1)[:nreq])
         for o, (_, m, c) in enumerate(tables)
     ]
-    if (batched and not envs.VLLM_TPU_QSA_FUSED_KV_WRITE) or _kvw_unbatched(
-        kernel_values
-    ):
-        if kernel_values is not None or envs.VLLM_TPU_MK_QSA_WRITE_ALL:
+    use_kvw = kernel_values is not None or envs.VLLM_TPU_MK_QSA_WRITE_ALL
+    if (
+        batched and (use_kvw or not envs.VLLM_TPU_QSA_FUSED_KV_WRITE)
+    ) or _kvw_unbatched(kernel_values):
+        if use_kvw:
             return _kvw_writer(nreq, kernel_values, _batched_writes)(
                 pool,
                 rows,
