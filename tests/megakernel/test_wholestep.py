@@ -2236,3 +2236,89 @@ def test_rowsel_unroll_bit_identical(monkeypatch, skip):
     monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_ROWSEL_UNROLL", True, raising=False)
     assert wc.main_call_options(16).get("rowsel_unroll") is True
 
+
+# VLLM_TPU_MK_QSA_PAIR_SCORE (T10): at most R / 2 request slots, each request scored by a core
+# pair (half its key chunks each). R = 2 with one request slot, R = 4 with two; deep key ring.
+PAIR_SCORE_CASES = [
+    ("r2_b4", dict(R=2, B=4, ctx=[30001]), False),
+    ("r2_b4_skip", dict(R=2, B=4, ctx=[30001]), True),
+    ("r4_b8", dict(R=4, B=8, ctx=[30001, 9000]), True),
+]
+
+
+def _pair_kw(monkeypatch, kw: dict) -> dict:
+    run_kw = _skip_ids_kw(monkeypatch, dict(xmerge=True, req_async=1, select_nvis=3,
+                                            nvis_rows=(16, 16), max_groups=8192, key_slots=4),
+                          "16384", 1)
+    if kw["R"] == 4:
+        run_kw["geom"] = dataclasses.replace(G, NH=8, NKV=1)
+    run_kw.update(kw)
+    return run_kw
+
+
+@pytest.mark.parametrize("name,kw,skip", PAIR_SCORE_CASES, ids=[c[0] for c in PAIR_SCORE_CASES])
+def test_pair_score_bit_identical(monkeypatch, name, kw, skip):
+    """VLLM_TPU_MK_QSA_PAIR_SCORE: each request's chunks scored half by each core of a pair,
+    the odd core's columns sent to the even core, which selects and sends the run; every step
+    output byte-identical (selection ids too unless the row ids are skipped)."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+
+    run_kw = _pair_kw(monkeypatch, kw)
+    if skip:
+        run_kw["skip_row_ids"] = True
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    seen = []
+    orig = qc.QSAFullStepBlock._pair_col
+
+    def spy(self, ctx, col):  # noqa: ANN001
+        seen.append(1)
+        return orig(self, ctx, col)
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_pair_col", spy)
+    run = _run_c(**run_kw, pair_score=True)
+    assert seen
+    _assert_skip_ids_identical(base, run)
+    if not skip:
+        np.testing.assert_array_equal(run[7], base[7])
+
+
+def test_pair_score_odd_core_early_is_caught(monkeypatch):
+    """Mutation: the odd core scores one chunk earlier than its half (overlapping the even
+    core's last chunk, missing its own last); the comparison must fail."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+
+    run_kw = _pair_kw(monkeypatch, PAIR_SCORE_CASES[0][1])
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    orig = qc.QSAFullStepBlock._half
+
+    def wrong(self, ctx, q):  # noqa: ANN001
+        c_lo, n, n_odd = orig(self, ctx, q)
+        odd = jax.lax.rem(ctx.me, 2) == 1
+        return jnp.where(odd, jnp.maximum(c_lo - 1, 0), c_lo), n, n_odd
+
+    monkeypatch.setattr(qc.QSAFullStepBlock, "_half", wrong)
+    run = _run_c(**run_kw, pair_score=True)
+    with pytest.raises(AssertionError):
+        _assert_skip_ids_identical(base, run)
+        np.testing.assert_array_equal(run[7], base[7])
+
+
+def test_pair_score_where_it_applies(monkeypatch):
+    """`_paired` only with at most R / 2 request slots and no DCP; the env reaches the main
+    call's options."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+
+    blk = qc.QSAFullStepBlock.__new__(qc.QSAFullStepBlock)
+    blk.__dict__.update(pair_score=True, shard_index=True, loop_requests=True, xmerge=True,
+                        carrier="fp8", bounded_chunks=True, key_slots=8, compressed_dcp=False,
+                        dcp=1, nvis_balance=False)
+    mk = lambda R, B: ExecSpec(R=R, B=B, T=4, ctx=128, interpret=True, tiles=_TILES)  # noqa: E731
+    assert blk._paired(mk(8, 16)) and blk._paired(mk(8, 4)) and not blk._paired(mk(8, 24))
+    blk.dcp = 2
+    assert not blk._paired(mk(8, 16))
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_PAIR_SCORE", True, raising=False)
+    assert wc.main_call_options(16).get("pair_score") is True

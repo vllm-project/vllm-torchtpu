@@ -133,6 +133,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         union_split: int = 0,
         skip_row_ids: bool = False,
         rowsel_unroll: bool = False,
+        pair_score: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -277,6 +278,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # core's per-request row loop (n <= T rows) is unrolled, so the rows' cross-lane
         # reductions (count, g_a flag) overlap. Same operations in the same order per row.
         self.rowsel_unroll = bool(rowsel_unroll)
+        # `pair_score` (VLLM_TPU_MK_QSA_PAIR_SCORE, main call; T10): with at most R / 2
+        # request slots each request is scored by a core pair (`me`, `me ^ 1`), half its key
+        # chunks each; the odd core sends every score column to the even core, which selects
+        # (`QSAFullStepBlock._paired` says where it applies). Same scores as long as both
+        # cores hold the same index queries and compressed keys (the replicated indexer).
+        self.pair_score = bool(pair_score)
         if self.rowsel_unroll:
             _log_once("MK QSA row-selection unroll active: one request's rows unrolled")
         assert not union_attn or per_request_scores, "the union is built per request"
@@ -638,7 +645,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
     # ------------------------------------------------------------ in kernel
     def _score_request(
         self, ctx: Any, q: int, qr: jax.Array, base: Any = 0, last: bool = True, row0: Any = None,
-        first: bool | None = None, c_off: Any = 0, nxt: Any = None,
+        first: bool | None = None, c_off: Any = 0, nxt: Any = None, rng: Any = None,
+        after: Any = None,
     ) -> None:
         """Scores of request `q`'s `T` rows into `qi_s[q*T : (q+1)*T]` (chunk-major).
 
@@ -649,7 +657,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
         rank's run when the indexer is sharded by request (`shard_index`). `compressed_dcp`:
         only this rank's own groups (`qsa_cktab` lists its pages), scored into chunks from
         `c_off` on. `nxt` (default q + 1): the request whose first chunk this request's last
-        chunk prefetches (`nvis_balance`: the run's next request)."""
+        chunk prefetches (`nvis_balance`: the run's next request). Deep ring only:
+        `rng = (c_lo, n)` scores only chunks `[c_lo, c_lo + n)` of the request (one request
+        per run: `last`); `after(col)` runs once score column `col` is written."""
         scr, T = ctx.scr, ctx.ex.T
         nxt = q + 1 if nxt is None else nxt
         r0 = q * T if row0 is None else row0
@@ -694,8 +704,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
 
         first = (q == 0) if first is None else first
         if self.key_slots > 2:
-            self._score_deep(ctx, q, qr, copies, rows, first, last, c_off, nxt)
+            self._score_deep(ctx, q, qr, copies, rows, first, last, c_off, nxt, rng, after)
             return
+        assert rng is None and after is None, "chunk ranges need the deep key ring"
 
         def issue_first() -> None:
             for cp in copies(0, 0):
@@ -773,7 +784,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
 
     def _score_deep(
         self, ctx: Any, q: Any, qr: jax.Array, copies: Any, rows: slice, first: Any, last: Any,
-        c_off: Any, nxt: Any = None,
+        c_off: Any, nxt: Any = None, rng: Any = None, after: Any = None,
     ) -> None:
         """`_score_request`'s key stream through a `key_slots`-slot ring (bounded chunks):
         `key_slots - 1` chunks are in flight while one is scored. Chunk `c` of the rank's
@@ -785,13 +796,18 @@ class QSAFullIndexedBlock(QSAFullBlock):
         scr, T, KS = ctx.scr, ctx.ex.T, self.key_slots
         nxt = q + 1 if nxt is None else nxt
         CG, NC = self.chunk_pages * GPK, self.n_chunks
-        nv = ctx.extra[NVIS][q * T + T - 1]
-        n_q = jnp.clip((nv + CG - 1) // CG, 1, NC)
+        if rng is None:
+            nv = ctx.extra[NVIS][q * T + T - 1]
+            c_lo, n_q = 0, jnp.clip((nv + CG - 1) // CG, 1, NC)
+        else:
+            assert last is True, "a chunk range has no next request to prefetch"
+            c_lo, n_q = rng
         c0 = jnp.where(first, 0, scr["qi_cc"][0])
 
         def start(c: Any, pos: Any = None, qq: Any = q) -> None:
-            """Copy chunk `c` of request `qq` into the slot of stream position c0 + pos."""
-            for cp in copies(c, jax.lax.rem(c0 + (c if pos is None else pos), KS), qq):
+            """Copy chunk `c_lo + c` of request `qq` into the slot of stream position
+            c0 + pos (the next request's chunk 0: `c_lo` is 0 there, no range)."""
+            for cp in copies(c_lo + c, jax.lax.rem(c0 + (c if pos is None else pos), KS), qq):
                 cp.start()
 
         for k in range(KS - 1):  # chunks 0..KS-2 (chunk 0 came with the previous request)
@@ -809,7 +825,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
             if last is not True:
                 # The next request's first chunk, into the slot after this request's last.
                 pl.when((c + 1 == n_q) & jnp.logical_not(last))(lambda: start(0, n_q, nxt))
-            self._consume(ctx, qr, jax.lax.rem(c0 + c, KS), rows, c_off + c)
+            self._consume(ctx, qr, jax.lax.rem(c0 + c, KS), rows, c_off + c_lo + c)
+            if after is not None:
+                after(c_off + c_lo + c)
             return carry
 
         jax.lax.fori_loop(0, n_q, chunk, 0)

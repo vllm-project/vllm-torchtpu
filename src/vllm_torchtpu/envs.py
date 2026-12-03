@@ -198,6 +198,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_XMERGE: bool = False
     VLLM_TPU_MK_QSA_SKIP_ROW_IDS: bool = False
     VLLM_TPU_MK_QSA_ROWSEL_UNROLL: bool = False
+    VLLM_TPU_MK_QSA_PAIR_SCORE: bool = False
     VLLM_TPU_MK_QSA_UNION_LANEPACK: bool = False
     VLLM_TPU_MK_FP8_DENSE_READ: bool = False
     VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT: bool = False
@@ -1451,6 +1452,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel QSA, main call (T10 port, default off, exact): the selecting
     # core's row loop over one request is unrolled (`QSAFullIndexedBlock.rowsel_unroll`).
     "VLLM_TPU_MK_QSA_ROWSEL_UNROLL": env_bool("VLLM_TPU_MK_QSA_ROWSEL_UNROLL"),
+    # Whole-step megakernel QSA, main call (T10 port, default off, exact given the replicated
+    # indexer): with at most R / 2 request slots (b4..b16 on 8 cores), no main-KV DCP, each
+    # request is scored by a core pair, half its key chunks each (`QSAFullStepBlock._paired`).
+    "VLLM_TPU_MK_QSA_PAIR_SCORE": env_bool("VLLM_TPU_MK_QSA_PAIR_SCORE"),
     # Whole-step megakernel QSA ranged union (`select_nvis` >= 2) under main-KV DCP2 without
     # compressed-key DCP: each pair rank's union packs the lanes it owns from two adjacent code
     # rows into one (`_nvis_union`), scanning half the rows instead of all of them under an
