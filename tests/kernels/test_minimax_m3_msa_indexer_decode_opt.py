@@ -1,7 +1,7 @@
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes: the decode (token-major, transposed) block_scores tiles give
-the same bits as the default kernel on a folded 4-bit index cache (Pallas
-interpret mode)."""
+defer / lanes / ds / spread / pages<N> / even: the decode (token-major,
+transposed) block_scores tiles give the same bits as the default kernel on a
+folded 4-bit index cache (Pallas interpret mode)."""
 
 import functools
 
@@ -104,6 +104,7 @@ def test_decode_opt_same_bits(monkeypatch, spec):
         "noclamp,defer,lanes,ds,spread,pages256",
         "noclamp,defer,lanes,ds,spread,pages512,counts",
         "noclamp,lanes,ds,spread,pages256",
+        "noclamp,defer,lanes,ds,spread,pages256,even",
     ],
 )
 def test_decode_opt_wide_groups_same_bits(monkeypatch, spec):
@@ -132,9 +133,9 @@ def test_decode_opt_parse(monkeypatch):
     )
     o = msa_indexer.decode_opt()
     assert (o.noclamp, o.full, o.every_count, o.tail) == (True, True, True, 16)
-    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256")
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "ds+spread+pages256+even")
     o = msa_indexer.decode_opt()
-    assert (o.dyn_slot, o.spread, o.pages) == (True, True, 256)
+    assert (o.dyn_slot, o.spread, o.pages, o.even_counts) == (True, True, 256, True)
     for bad in ("tail5", "pages192"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):

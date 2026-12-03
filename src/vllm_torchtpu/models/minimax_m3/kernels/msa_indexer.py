@@ -283,6 +283,9 @@ class DecodeOpt(NamedTuple):
     # One body per count of scored chunks (1 .. all), not per power of two:
     # a group's partial last chunks are not scored.
     every_count: bool = False
+    # One body per even count of scored chunks (2, 4, 6, ...): half of
+    # `every_count`'s bodies, at most one chunk scored past the live pages.
+    even_counts: bool = False
     # Score token-major with the query tile as the stationary MXU operand
     # (pushed once per chunk) and the pages' keys streamed through it,
     # instead of pushing every page's keys as MXU weights; slot scales are
@@ -412,7 +415,7 @@ def decode_k21() -> frozenset:
 
 def decode_opt() -> DecodeOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_DECODE_OPT` (read through envs, at trace
-    time): comma-separated ``issue``, ``slots<N>``, ``quad``."""
+    time): comma- or ``+``-separated items, one per `DecodeOpt` field."""
     global _DECODE_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -430,6 +433,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(full=True)
         elif item == "counts":
             opt = opt._replace(every_count=True)
+        elif item == "even":
+            opt = opt._replace(even_counts=True)
         elif item == "defer":
             opt = opt._replace(defer=True)
         elif item == "lanes":
@@ -455,7 +460,7 @@ def decode_opt() -> DecodeOpt:
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
-            "defer=%s lanes=%s ds=%s spread=%s pages=%d.",
+            "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -470,6 +475,7 @@ def decode_opt() -> DecodeOpt:
             opt.dyn_slot,
             opt.spread,
             opt.pages,
+            opt.even_counts,
         )
     return opt
 
@@ -775,6 +781,7 @@ def _kernel_v3(
     full_bodies=False,
     tail=0,
     every_count=False,
+    even_counts=False,
     token_scores=0,
     lane_maxima=False,
     unpaired=False,
@@ -1159,6 +1166,8 @@ def _kernel_v3(
     counts = sorted({num_chunks} | {2**k for k in range(1, 8) if 2**k < num_chunks})
     if every_count:
         counts = list(range(1, num_chunks + 1))
+    elif even_counts:
+        counts = sorted({num_chunks} | set(range(2, num_chunks, 2)))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
     if dyn_slot:
@@ -1543,6 +1552,7 @@ def _class_scores(
             full_bodies=dopt.full,
             tail=dopt.tail,
             every_count=dopt.every_count,
+            even_counts=dopt.even_counts,
             token_scores=dopt.token_scores,
             defer=dopt.defer,
             lane_maxima=dopt.lanes
@@ -1682,6 +1692,17 @@ def kv4_large_block_q(index_cache: jax.Array, num_rows: int, default: int) -> in
 _KV4_LARGE_LOGGED = False
 
 
+@functools.cache
+def _log_pages_fallback(wide: int, pages_per_seq: int, pages: int) -> None:
+    logger.warning(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT pages%d: %d pages per block-table row "
+        "is not a multiple; the decode tiles keep %d-page groups.",
+        wide,
+        pages_per_seq,
+        pages,
+    )
+
+
 def class_plan(
     index_q: jax.Array,
     index_cache: jax.Array,
@@ -1779,6 +1800,8 @@ def class_plan(
         wide = decode_opt().pages
         if wide and pages_per_seq % wide == 0:
             small_pages_per_step = wide
+        elif wide:
+            _log_pages_fallback(wide, pages_per_seq, small_pages_per_step)
     # Aligned tile starts add up to _ROW_ALIGN - 1 rows per request.
     tiles_per_request = -(-(block_q + _ROW_ALIGN - 1) // tile)
     small = functools.partial(
