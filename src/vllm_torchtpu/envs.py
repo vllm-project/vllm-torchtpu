@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
+    TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS: str = ""
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1277,6 +1278,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # base contraction (the sentinel bucket's base) instead of a separate
     # sum over group_sizes; the one-hot combine's row mask uses it. Exact.
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    # Comma list of decode token counts T (e.g. "16") at which the EP one-hot
+    # permute's hidden rows (the post-attention RMSNorm output) are first
+    # materialized in the standard bf16 T(8,128)(2,1) tiling (layout
+    # constraint + optimization barrier), instead of being recomputed inside
+    # the one-hot convolution fusion. At T16 the residual stream carries the
+    # direct Pallas all-reduce's T(16,128)(2,1) tiling and the fused
+    # convolution then takes ~4.2 us instead of ~0.4 (served c16 xprof).
+    # Same values (same ops, only a fusion boundary). Empty: off.
+    "TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS": env_str(
+        "TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS", ""
+    ),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane

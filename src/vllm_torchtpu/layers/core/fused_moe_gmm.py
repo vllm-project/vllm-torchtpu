@@ -17,6 +17,7 @@ from typing import NamedTuple
 
 import jax
 from jax import numpy as jnp
+from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
@@ -146,6 +147,13 @@ if _VALID_COUNT_FROM_SORT:
         "TPU_MOE_VALID_COUNT_FROM_SORT=1 on: the MoE combine's computed-row "
         "count comes from the counting sort's bucket bases"
     )
+# Fixed at import: token counts whose one-hot permute reads materialized
+# hidden rows (TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS).
+_GATHER_MATERIALIZE_TOKENS = frozenset(
+    int(t) for t in envs.TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS.split(",") if t.strip()
+)
+# The standard bf16 tiling the one-hot convolution reads fastest.
+_BF16_ROW_LAYOUT = Layout(major_to_minor=(0, 1), tiling=((8, 128), (2, 1)))
 # Routed-row cap for the one-hot EP permute and non-EP paths. Up to here the
 # counting sort (or, where it declines, the packed single sort) replaces the
 # three-sort form; above it the three sorts stay. Past this point the single
@@ -474,6 +482,28 @@ def _zero_non_finite(x: jax.Array) -> jax.Array:
     return jnp.where(jnp.isfinite(x), x, 0)
 
 
+def _onehot_gather_rows(hidden_states: jax.Array) -> jax.Array:
+    """The one-hot permute's right operand: hidden rows with non-finite
+    values zeroed. At TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS token counts,
+    materialized in the standard bf16 tiling first (same values): left
+    fused, XLA recomputes the norm from the residual stream inside the
+    convolution, and at T16 that stream has the direct all-reduce's
+    T(16,128)(2,1) tiling (served: 4.2 us against 0.4)."""
+    rows = _zero_non_finite(hidden_states)
+    if hidden_states.shape[0] in _GATHER_MATERIALIZE_TOKENS and rows.ndim == 2:
+        logger.info_once(
+            "TPU_MOE_ONEHOT_GATHER_MATERIALIZE_TOKENS: one-hot permute reads "
+            "materialized T(8,128)(2,1) hidden rows at T=%d (hidden %d)",
+            hidden_states.shape[0],
+            hidden_states.shape[1],
+        )
+        # Tiled layouts are TPU-only (XLA:CPU's dot emitter rejects them).
+        if jax.default_backend() == "tpu":
+            rows = with_layout_constraint(rows, _BF16_ROW_LAYOUT)
+        rows = jax.lax.optimization_barrier(rows)
+    return rows
+
+
 def _use_bounded_onehot(num_tokens: int, num_slots: int, rows: jax.Array) -> bool:
     return (
         _BOUNDED_ONEHOT
@@ -650,14 +680,14 @@ def prepare_routed_gmm_inputs(
                     .sum(axis=1)
                     .T
                 )
-                x = onehot @ _zero_non_finite(hidden_states_local)
+                x = onehot @ _onehot_gather_rows(hidden_states_local)
             else:
                 onehot = jax.nn.one_hot(
                     token_indices_sorted,
                     num_tokens_local,
                     dtype=hidden_states_local.dtype,
                 )
-                x = onehot @ _zero_non_finite(hidden_states_local)
+                x = onehot @ _onehot_gather_rows(hidden_states_local)
         else:
             # Match uLLM/reference EP routing: materialize the valid local
             # expert prefix through SparseCore ragged_gather. Invalid
