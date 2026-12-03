@@ -54,15 +54,12 @@ def _check_storage_dtype(dtype: jnp.dtype) -> jnp.dtype:
 
 
 def _admission_tile_rows(tpu_info: pltpu.TpuInfo) -> int:
-    """Rows of the taller of the two storage tiles (FP8 or bfloat16).
+    """Rows of the tallest vector tile among the supported storage dtypes.
 
-    Chunk admission uses this for both modes, so a chunk that is accepted in
-    one mode is accepted in the other.
+    Chunk admission uses this for every dtype, so a chunk that is accepted in
+    one mode is accepted in the others.
     """
-    return max(
-        tpu_info.get_sublane_tiling(jnp.dtype(dtype))
-        for dtype in (jnp.bfloat16, jnp.float8_e4m3fn)
-    )
+    return max(tpu_info.get_sublane_tiling(dtype) for dtype in _SUPPORTED_DTYPES)
 
 
 def _block_doubling_geometry_error(
@@ -704,7 +701,7 @@ class BlockDoublingSolver:
         rhs_bf16_map: dict[int, jax.Array],
         heads: Sequence[int],
         *,
-        num_heads: int,
+        pad_second_block: bool,
     ) -> DoubledSolveState:
         """Solves two `[tb, tb]` diagonal blocks with one coupling subtraction."""
         tb, fp8_dtype = self.tb, self.fp8_dtype
@@ -729,21 +726,15 @@ class BlockDoublingSolver:
             assert lw is not None
             ly0_map[v] = fp8_matmul.dot_general(lw, u0_l, _MM_DIMS)
         du1_map: dict[int, jax.Array] = {}
-        # Tuned on TPU v7x: slicing d_inv[:, tb:] halves matmul width at small
-        # head counts (<= 16) and avoids padding registers at high BF16 head
-        # counts (>= 64), whereas mid head counts (17..63) and high-head FP8
-        # run faster by zero-padding y1 to full chunk width to avoid sub-tile
-        # column slicing on the matrix-unit path.
-        slice_d1 = num_heads <= 16 or (fp8_dtype is None and num_heads >= 64)
         for v in heads:
             y1_l = _residual_high_low(rhs_tail_map.pop(v), ly0_map.pop(v), fp8_dtype)
             d_inv = d_inv_map.pop(v)
-            if slice_d1:
-                du1_map[v] = fp8_matmul.dot_general(d_inv[:, tb:], y1_l, _MM_DIMS)
-            else:
+            if pad_second_block:
                 du1_map[v] = fp8_matmul.dot_general(
                     d_inv, _pad_block_rows(y1_l, 1, 2, tb), _MM_DIMS
                 )
+            else:
+                du1_map[v] = fp8_matmul.dot_general(d_inv[:, tb:], y1_l, _MM_DIMS)
         return DoubledSolveState(fp8_dtype, du1_map, prefix_u_map)
 
     def _solve_multi_block(
@@ -754,21 +745,19 @@ class BlockDoublingSolver:
         heads: Sequence[int],
         *,
         num_tb: int,
-        v_dim: int,
     ) -> DoubledSolveState:
         """Steps block-by-block when `chunk > 2 * tb`, subtracting prior coupling."""
-        tb, fp8_dtype = self.tb, self.fp8_dtype
+        tb, fp8_dtype, lm_dtype = self.tb, self.fp8_dtype, self.lm_dtype
         prefix_u_map: dict[int, list[list[jax.Array]]] = {v: [] for v in heads}
         rhs_rem = {v: rhs_bf16_map.pop(v) for v in heads}
+        v_dim = rhs_rem[heads[0]].shape[1]
         last_du_map: dict[int, jax.Array] = {}
         for bi in range(num_tb):
             ly_map: dict[int, jax.Array] = {}
             if bi > 0:
+                z_tail = jnp.zeros(((num_tb - bi) * tb, v_dim), dtype=lm_dtype)
                 for v in heads:
                     u_prev = prefix_u_map[v]
-                    z_tail = jnp.zeros(
-                        ((num_tb - bi) * tb, v_dim), dtype=u_prev[0][0].dtype
-                    )
                     rhs_u = [
                         jnp.concat([ub[t] for ub in u_prev] + [z_tail], axis=0)
                         for t in range(len(u_prev[0]))
@@ -814,8 +803,7 @@ class BlockDoublingSolver:
         rhs_bf16_map: dict[int, jax.Array],
         heads: Sequence[int],
         *,
-        num_heads: int,
-        v_dim: int,
+        pad_second_block: bool,
     ) -> DoubledSolveState:
         """Solves `(I + L) @ u = rhs` across `heads` using doubled block inverses.
 
@@ -828,9 +816,14 @@ class BlockDoublingSolver:
           lw_map: Per-head lower-block coupling matrix from `slice_coupling`.
           rhs_bf16_map: Per-head `[chunk, v_dim]` bfloat16 right-hand sides.
           heads: Head indices to solve stage-major.
-          num_heads: Total value heads per core (selects slicing vs zero-padding on
-            the 2-block second-half multiply).
-          v_dim: Right-hand side column dimension (`v_head_dim`).
+          pad_second_block: How the second block is multiplied when the chunk
+            holds exactly two blocks. `True` multiplies the full inverse strip
+            against the residual zero-padded to chunk rows, which doubles the
+            matmul work but needs no cut. `False` multiplies only the right half
+            of the strip, `d_inv[:, tb:]`, which halves the matmul work but cuts
+            a lane tile in the middle and costs lane shuffles. Which is faster
+            depends on the chip and the number of heads, so the caller decides.
+            Ignored for one- or more-than-two-block chunks.
 
         Returns:
           `DoubledSolveState` yielding per-head `S_D * u` high/low operands via
@@ -841,8 +834,12 @@ class BlockDoublingSolver:
             return self._solve_single_block(d_inv_map, rhs_bf16_map, heads)
         if num_tb == 2:
             return self._solve_two_blocks(
-                d_inv_map, lw_map, rhs_bf16_map, heads, num_heads=num_heads
+                d_inv_map,
+                lw_map,
+                rhs_bf16_map,
+                heads,
+                pad_second_block=pad_second_block,
             )
         return self._solve_multi_block(
-            d_inv_map, lw_map, rhs_bf16_map, heads, num_tb=num_tb, v_dim=v_dim
+            d_inv_map, lw_map, rhs_bf16_map, heads, num_tb=num_tb
         )

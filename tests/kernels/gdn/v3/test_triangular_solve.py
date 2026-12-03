@@ -70,7 +70,7 @@ class TriangularSolveTest(parameterized.TestCase):
         dtype,
         num_sublanes: int = 8,
         target_block_size: int = 64,
-        num_heads: int = 2,
+        pad_second_block: bool = False,
         seed: int = 31,
         check_zero_lw_fails: bool = False,
     ) -> None:
@@ -124,8 +124,7 @@ class TriangularSolveTest(parameterized.TestCase):
                 lw_zero,
                 dict(rhs_bf16_map),
                 heads,
-                num_heads=num_heads,
-                v_dim=v_dim,
+                pad_second_block=pad_second_block,
             )
             for v in heads:
                 u_zero = sum(
@@ -138,8 +137,7 @@ class TriangularSolveTest(parameterized.TestCase):
             lw_map,
             rhs_bf16_map,
             heads,
-            num_heads=num_heads,
-            v_dim=v_dim,
+            pad_second_block=pad_second_block,
         )
         for v in heads:
             u_limbs = solved.pop_u_limbs(v)
@@ -159,21 +157,21 @@ class TriangularSolveTest(parameterized.TestCase):
         )
 
     @parameterized.parameters(
-        (128, 64, 32, jnp.bfloat16),
-        (128, 64, 32, jnp.float8_e4m3fn),
-        (64, 32, 2, jnp.bfloat16),
-        (64, 32, 2, jnp.float8_e4m3fn),
-        (128, 128, 2, jnp.bfloat16),
-        (128, 128, 2, jnp.float8_e4m3fn),
+        (128, 64, True, jnp.bfloat16),
+        (128, 64, True, jnp.float8_e4m3fn),
+        (64, 32, False, jnp.bfloat16),
+        (64, 32, False, jnp.float8_e4m3fn),
+        (128, 128, False, jnp.bfloat16),
+        (128, 128, False, jnp.float8_e4m3fn),
     )
     def test_block_doubling_non_default_block_and_padded_paths(
-        self, chunk: int, target_block_size: int, num_heads: int, dtype
+        self, chunk: int, target_block_size: int, pad_second_block: bool, dtype
     ):
         self._run_block_doubling_case(
             chunk=chunk,
             dtype=dtype,
             target_block_size=target_block_size,
-            num_heads=num_heads,
+            pad_second_block=pad_second_block,
             seed=73,
             check_zero_lw_fails=(chunk == 2 * target_block_size),
         )
@@ -254,7 +252,9 @@ class TriangularSolveTest(parameterized.TestCase):
             self.assertEqual(solver.base_block_size, info.num_sublanes)
             self.assertEqual(solver.tile_rows, info.get_sublane_tiling(dt))
 
-    @parameterized.parameters(jnp.float32, jnp.float16, jnp.int8, jnp.uint8)
+    @parameterized.parameters(
+        jnp.float32, jnp.float16, jnp.float8_e8m0fnu, jnp.int8, jnp.uint8
+    )
     def test_block_doubling_invalid_dtype_raises(self, bad_dtype):
         with self.assertRaisesRegex(ValueError, "dtype must be"):
             triangular_solve.BlockDoublingSolver(
