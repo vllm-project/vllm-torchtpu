@@ -19,18 +19,13 @@ from typing import Any
 
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental.pallas import tpu as pltpu
 
 from ...ops import BF16, F32, I32
 from .context import MoEEmit
+from .params import DEDUP_BIG
 
 NT = (((1,), (1,)), ((), ()))
 TOPK_NL = 16
-# `mark_first`: a pick's id carries this bit when it is the first appearance of
-# an expert this rank routes to (expert ids are < 512).
-FIRST_BIT = 16
-# `place_copies`: packed as `expert | slot << SLOT_BIT | first << FIRST_BIT`.
-SLOT_BIT = 9
 
 
 def _batcher_net(n: int) -> list[tuple[int, int]]:
@@ -91,99 +86,46 @@ def topk_rows_on_lanes(
     return ids, sel
 
 
-def mark_first(m: MoEEmit, ids: Any, sel: Any) -> Any:
-    """Mark first row-major appearances of experts this rank routes to (`FIRST_BIT`)."""
-    ex, mp = m.ex, m.mp
-    row = lax.broadcasted_iota(I32, sel.shape, 0)
-    live = sel & (row < ex.B)
-    first = live & (row == jnp.min(jnp.where(live, row, ex.MR), axis=0, keepdims=True))
-    if not mp.moe_tp:
-        first = first & (m.lane_e8 // mp.ER == m.me)
-    flags = jnp.zeros(ids.shape, I32)
-    for k in range(mp.TOPK):
-        hit = jnp.max(
-            jnp.where(first & (m.lane_e8 == ids[:, k : k + 1]), 1, 0),
-            axis=1,
-            keepdims=True,
-        )
-        flags = jnp.where(m.lane128 == k, hit, flags)
-    return ids | jnp.left_shift(flags, FIRST_BIT)
+def dedup_rows_vec(ids: Any, B: Any, TOPK: int, base: Any, ER: int) -> Any:
+    """Vectorized `dedup_local` (EP, no redundant copies): `[8, 128]` int32 rows.
 
-
-def place_copies(m: MoEEmit, ids: Any, sel: Any, cpi: Any) -> Any:
-    """Vector-round redundant copy placement; returns `ids` packed with slot + flag.
-
-    `cpi` `[1, E]` holds `1 + r1 * EXTRA + k` for an expert with a copy in slot
-    `ER + k` of rank `r1` (else 0). Round `s = (r1 - r0) % R` (`1 .. R - 1`)
-    moves `floor((load[r0] - load[r0 + s]) / 2)` hit copies per owner using
-    sublane rolls so every rank computes the identical placement.
+    `ids[b, k]` (`b < B`, `k < TOPK`) is row `b`'s k-th expert. Row 0 lane `r`
+    is the `r`-th distinct local expert (`base <= e < base + ER`) in the
+    first-appearance order of the scalar loop (`b` major, `k` minor); row 1
+    holds the count `n_hit`. Lanes `r >= n_hit` are 0 (never read).
     """
-    ex, mp = m.ex, m.mp
-    B, R = ex.B, ex.R
-    E, ER, EXTRA = mp.E, mp.ER, mp.EXTRA
-    # Keep [1, E] masks as int32 0/1 (Mosaic has no layout for i1 selects of one row).
-    lane_e = lax.broadcasted_iota(I32, (1, E), 1)
-    r0 = lane_e // ER
-    row = lax.broadcasted_iota(I32, sel.shape, 0)
-    live = sel & (row < B)
-    hit = jnp.max(jnp.where(live, 1, 0), axis=0, keepdims=True)
-    c0 = jnp.maximum(cpi - 1, 0)
-    r1 = c0 // EXTRA
-    kk = c0 - r1 * EXTRA
-    cand = hit * jnp.where(cpi > 0, 1, 0)
-    shift = cand * ((r1 - r0 + R) % R)
-    # Per owner `o`, a column `[8, 1]`: row 0 = hits, row s = hit copies of round s.
-    row8 = lax.broadcasted_iota(I32, (8, E), 0)
-    lhs = jnp.where(row8 == 0, hit, jnp.where(row8 == shift, cand, 0)).astype(F32)
-    cols = [
-        jnp.sum(jnp.where(r0 == o, lhs, 0.0), axis=1, keepdims=True) for o in range(R)
-    ]
-    # cnt[s] `[8, 128]`: row i holds owner i % R's row-s count on every lane.
-    sub_r = lax.broadcasted_iota(I32, (8, 128), 0) % R
-    cnt = [jnp.zeros((8, 128), F32) for _ in range(R)]
-    for o, col in enumerate(cols):
-        for s_ in range(R):
-            cnt[s_] = jnp.where(sub_r == o, col[s_ : s_ + 1, :], cnt[s_])
-    load = cnt[0]
-    moved: dict[int, Any] = {}
-    for s_ in range(1, R):
-        part = pltpu.roll(load, 8 - s_, 0)  # load of rank o + s at row o
-        mv = jnp.floor((load - part) * 0.5)
-        mv = jnp.minimum(jnp.maximum(mv, 0.0), cnt[s_])
-        load = load - mv + pltpu.roll(mv, s_, 0)
-        moved[s_] = mv
-    # Per expert (lanes): its owner's moves and hit copies in the expert's round.
-    row_col = lax.broadcasted_iota(I32, (8, 1), 0)
-    mv_o = jnp.zeros((8, E), F32)
-    n_o = jnp.zeros((8, E), F32)
-    for o, col in enumerate(cols):
-        mv_col = jnp.zeros((8, 1), F32)
-        for s_, mv in moved.items():
-            mv_col = jnp.where(row_col == s_, mv[o : o + 1, 0:1], mv_col)
-        mv_o = jnp.where(r0 == o, mv_col, mv_o)
-        n_o = jnp.where(r0 == o, col, n_o)
-    at_s = row8 == shift
-    mv_e = jnp.sum(jnp.where(at_s, mv_o, 0.0), axis=0, keepdims=True).astype(I32)
-    n_e = jnp.sum(jnp.where(at_s, n_o, 0.0), axis=0, keepdims=True).astype(I32)
-    # A round's copies sit in `k // (R - 1)` order; hit copies move first.
-    per_pair = -(-EXTRA // (R - 1))
-    rank_est = jnp.maximum(kk // (R - 1) - (per_pair - n_e), 0)
-    move = cand * jnp.where(rank_est < mv_e, 1, 0)
-    on_me = move * jnp.where(r1 == m.me, 1, 0) + (1 - move) * jnp.where(
-        r0 == m.me, 1, 0
+    mr = ids.shape[0]
+    row = lax.broadcasted_iota(I32, (mr, 128), 0)
+    tgt = lax.broadcasted_iota(I32, (mr, 128), 1) + base
+    big = jnp.int32(DEDUP_BIG)
+    first_k = jnp.full((mr, 128), big, I32)
+    for k in reversed(range(TOPK)):
+        first_k = jnp.where(ids[:, k : k + 1] == tgt, k, first_k)
+    pos = jnp.where(
+        jnp.logical_and(first_k < big, row < B), row * TOPK + first_k, big
+    ).astype(F32)
+    fp = jnp.min(pos, axis=0, keepdims=True)  # [1, 128] first pick per slot
+    lane1 = lax.broadcasted_iota(I32, (1, 128), 1)
+    fp = jnp.where(lane1 < ER, fp, float(DEDUP_BIG))
+    f_t = jnp.broadcast_to(fp, (128, 128))  # [s, t] = fp[t]
+    f_s = f_t.T  # [s, t] = fp[s]
+    hit_s = f_s[:, 0:1] < float(DEDUP_BIG)
+    rank_s = jnp.sum(jnp.where(f_t < f_s, 1.0, 0.0), axis=1, keepdims=True)
+    sub = lax.broadcasted_iota(I32, (128, 128), 0)
+    lane = lax.broadcasted_iota(I32, (128, 128), 1)
+    elist = jnp.sum(
+        jnp.where(
+            jnp.logical_and(hit_s, rank_s == lane.astype(F32)),
+            (sub + base).astype(F32),
+            0.0,
+        ),
+        axis=0,
+        keepdims=True,
     )
-    slot = move * (ER + kk) + (1 - move) * (lane_e - r0 * ER)
-    # 1 + slot on the first live appearance of an expert this rank streams, else 0.
-    top = jnp.min(jnp.where(live, row, ex.MR), axis=0, keepdims=True)
-    val = jnp.where(live & (row == top), 1, 0) * (hit * on_me) * (1 + slot)
-    flags = jnp.zeros(ids.shape, I32)
-    slots = jnp.zeros(ids.shape, I32)
-    for k in range(mp.TOPK):
-        pick_k = m.lane_e8 == ids[:, k : k + 1]
-        v_k = jnp.max(jnp.where(pick_k, val, 0), axis=1, keepdims=True)
-        flags = jnp.where(m.lane128 == k, jnp.minimum(v_k, 1), flags)
-        slots = jnp.where(m.lane128 == k, jnp.maximum(v_k - 1, 0), slots)
-    return ids | jnp.left_shift(slots, SLOT_BIT) | jnp.left_shift(flags, FIRST_BIT)
+    n_hit = jnp.sum(jnp.where(fp < float(DEDUP_BIG), 1.0, 0.0), axis=1, keepdims=True)
+    r8 = lax.broadcasted_iota(I32, (8, 128), 0)
+    out = jnp.where(r8 == 0, elist, jnp.where(r8 == 1, n_hit, 0.0))
+    return out.astype(I32)
 
 
 def route_topk(
@@ -194,7 +136,6 @@ def route_topk(
     slot_ec: Any,
     NCP: int,
     MROW: int,
-    first: bool = False,
 ) -> None:
     """Pick each row's top-k experts; write `hitv` and normalized weights `wn`."""
     ctx, ex, mp, stream, scr = m.ctx, m.ex, m.mp, m.stream, m.scr
@@ -230,9 +171,10 @@ def route_topk(
             hit = lane_e8 == am_
             sel = jnp.logical_or(sel, hit)
             choice = jnp.where(hit, -jnp.inf, choice)
+    n_valid = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
     if VEC:
         hitf = jnp.max(
-            jnp.where(jnp.logical_and(sel, row8 < B), 1, 0).astype(I32),
+            jnp.where(jnp.logical_and(sel, row8 < n_valid), 1, 0).astype(I32),
             axis=0,
             keepdims=True,
         )
@@ -271,13 +213,23 @@ def route_topk(
         lane_r = lax.broadcasted_iota(I32, (1, 128), 1)
         meta = jnp.where(lane_r < NCP, res[0:1] * 32.0 + res[1:2], res[2:3])
         scr["hitv"][MROW : MROW + 1, :] = meta.astype(I32)
-    elif mp.copy_rounds:
-        scr["hitv"][...] = place_copies(
-            m, ids, sel, ctx.sm(slot_ec, "ecopy").astype(I32)
-        )
+    elif mp.dedup_vec:
+        scr["hitv"][0:8, :] = dedup_rows_vec(ids, n_valid, TOPK, m.me * ER, ER)
     else:
-        scr["hitv"][...] = mark_first(m, ids, sel) if first else ids
+        scr["hitv"][...] = ids
     wsel = jnp.where(sel, p8, 0.0)
-    scr["wn"][...] = jnp.where(
-        row8 < B, wsel / jnp.sum(wsel, axis=-1, keepdims=True), 0.0
+    wn_full = jnp.where(
+        row8 < n_valid, wsel / jnp.sum(wsel, axis=-1, keepdims=True), 0.0
     )
+    if mp.local_wn:
+        blk = lax.shift_right_logical(m.me * ER, 7)
+        wn_loc = wn_full[:, 0:128]
+        for j in range(1, E // 128):
+            wn_loc = jnp.where(
+                jnp.broadcast_to(blk == j, (MR, 128)),
+                wn_full[:, j * 128 : (j + 1) * 128],
+                wn_loc,
+            )
+        scr["wn"][...] = wn_loc
+    else:
+        scr["wn"][...] = wn_full

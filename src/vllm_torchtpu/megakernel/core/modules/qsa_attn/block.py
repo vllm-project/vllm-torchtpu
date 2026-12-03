@@ -11,18 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""`QSASparseAttnBlock`: QSA sparse decode attention + gate, then `o_proj`, in-kernel.
+"""QSA sparse decode attention helpers (`attend_row`, `_unpack_kv`, `reference_rows`).
 
-Replaces the external attention input of `QSAOutBlock`. Per verify row it reads
-the row's selected tokens straight from the model's paged FP8 main-KV pool
-(`qsa_pool`, per rank `[pages, 128, 1, 4, 256]`: each 1 KiB token row packs
-`[K0, V0, K1, V1]` of a layer pair), one 4-token micro-page per DMA, through a
-2-slot ring of `TILE`-token buffers, and runs an online softmax over them.
+Per verify row `attend_row` reads the row's selected tokens straight from the
+model's paged FP8 main-KV pool (`qsa_pool`, per rank `[pages, 128, 1, 4, 256]`:
+each 1 KiB token row packs `[K0, V0, K1, V1]` of a layer pair), one 4-token
+micro-page per DMA, through a ring of `TILE`-token buffers, and runs an online
+softmax over them.
 
-`qsa_pages [M, budget + 1]` holds each row's micro-page ids and `qsa_kvlen [M]`
-its visible token count, both computed outside the kernel exactly as the
-fused sparse decode path does (`virtual_page_metadata`); rows with zero length
-output zero. The gated output follows the stock contract:
+The gated output follows the stock contract:
 `bf16(bf16(attn) * bf16(sigmoid(gate)))`.
 """
 
@@ -35,10 +32,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ...exec_spec import ExecSpec
 from ...ops import BF16, F32, I32
-from ...spec import ExtraInput, ScratchReq
-from ..qsa_out.block import QSAOutBlock
 
 POOL = "qsa_pool"
 QUERY = "qsa_q"
@@ -283,104 +277,6 @@ def attend_row(
 
 def lax_rem(a: Any, b: int) -> Any:
     return jax.lax.rem(a, b)
-
-
-class QSASparseAttnBlock(QSAOutBlock):
-    """In-kernel QSA sparse attention + gate for the verify rows, then `o_proj`.
-
-    Keeps `QSAOutBlock`'s name: it owns the same weights (`o_proj` and the
-    wrapping hyper-connection's `qsa_out_*`), so packers need no change.
-    """
-
-    def __init__(
-        self,
-        *,
-        budget: int = 512,
-        fold: bool = False,
-        ablate: str = "",
-        slots: int = SLOTS,
-        prefix: str = "self_attn",
-    ) -> None:
-        super().__init__(prefix=prefix)
-        self.fold, self.ablate, self.slots = fold, ablate, slots
-        self.budget = budget
-
-    def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
-        nh = g.NH // ex.R
-        return [
-            ExtraInput(POOL, "hbm"),
-            ExtraInput(QUERY, "hbm", (ex.M, nh, g.HD), BF16),
-            ExtraInput(GATE, "hbm", (ex.M, nh, g.HD), BF16),
-            ExtraInput(PAGES, "smem", (ex.M, self.budget + 1), I32),
-            ExtraInput(KV_LEN, "smem", (ex.M,), I32),
-            ExtraInput(OFFSET, "smem", (1,), I32),
-            ExtraInput(SCALES, "smem", (2,), F32),
-        ]
-
-    def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
-        nh = g.NH // ex.R
-        f8 = jnp.float8_e4m3fn
-        return [
-            ScratchReq("qa_ring", pltpu.VMEM((self.slots, TILE, 1, 4, 256), f8)),
-            ScratchReq("qa_ring_sem", pltpu.SemaphoreType.DMA((self.slots,))),
-            ScratchReq("qa_q", pltpu.VMEM((ex.MB, nh, g.HD), BF16)),
-            ScratchReq("qa_g", pltpu.VMEM((ex.MB, nh, g.HD), BF16)),
-            ScratchReq("qa_qg_sem", pltpu.SemaphoreType.DMA((2,))),
-        ]
-
-    def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
-        ex, scr, g = ctx.ex, ctx.scr, ctx.g
-        nh = g.NH // ex.R
-        qg = [
-            pltpu.make_async_copy(
-                ctx.extra[name].at[pl.ds(0, ex.MB)], scr[dst], scr["qa_qg_sem"].at[i]
-            )
-            for i, (name, dst) in enumerate(((QUERY, "qa_q"), (GATE, "qa_g")))
-        ]
-        for c in qg:
-            c.start()
-        for c in qg:
-            c.wait()
-
-        rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
-
-        def row(r: Any, carry: Any) -> Any:
-            *outs, g0, pre = carry
-            out, g0, pre = attend_row(
-                r,
-                g0,
-                pre,
-                nrows=ex.MB,
-                pool=ctx.extra[POOL],
-                ring=scr["qa_ring"],
-                sems=scr["qa_ring_sem"],
-                pages=ctx.extra[PAGES],
-                kv_len=ctx.extra[KV_LEN],
-                q=scr["qa_q"][r],
-                gate=scr["qa_g"][r],
-                off=ctx.extra[OFFSET][0],
-                scale_k=ctx.extra[SCALES][0],
-                scale_v=ctx.extra[SCALES][1],
-                sm_scale=g.HD**-0.5,
-                interpret=ex.interpret,
-                fold=self.fold,
-                ablate=self.ablate,
-            )
-            # Row r of each head's [MB, HD] output by a mask, not a store at a
-            # dynamic row (a bf16 row store must be 16-row aligned in Mosaic).
-            return (
-                *(jnp.where(rows == r, out[h : h + 1], o) for h, o in enumerate(outs)),
-                g0,
-                pre,
-            )
-
-        zeros = tuple(jnp.zeros((ex.MB, g.HD), F32) for _ in range(nh))
-        init_carry = (*zeros, jnp.int32(0), jnp.int32(0))
-        *outs, _, _ = jax.lax.fori_loop(0, ex.MB, row, init_carry)
-        for h, o in enumerate(outs):
-            scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
-        with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
 
 
 def reference_rows(

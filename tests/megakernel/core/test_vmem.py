@@ -367,3 +367,65 @@ def test_vmem_scratch_req_packed_flag(fake_ex: ExecSpec):
     cp_packed = _build(True)
     cp_unpacked = _build(False)
     assert cp_unpacked.vmem_bytes - cp_packed.vmem_bytes == (16 << 20) - (2 << 20)
+
+
+def test_vmem_switchslot_scratch_alias_reduces_vmem(fake_ex: ExecSpec):
+    """`Tiles.scratch_alias=True` aliases disjoint SwitchSlot VMEM onto `gq_pool`."""
+    from vllm_torchtpu.megakernel.core.spec import SwitchSlot
+
+    class _GDNBranch(Module):
+        name = "gdn_br"
+        reduction = "custom"
+        owns_part = True
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq("pg_conv", pltpu.VMEM((32, 256), F32)),  # 32 KiB
+                ScratchReq("sbuf", pltpu.VMEM((64, 256), F32)),  # 64 KiB
+            ]
+
+    class _QSABranch(Module):
+        name = "qsa_br"
+        reduction = "custom"
+        owns_part = True
+
+        def scratch(self, g: FakeGeometry, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [
+                ScratchReq("qi_s", pltpu.VMEM((64, 256), F32)),  # 64 KiB
+                ScratchReq("qi_q", pltpu.VMEM((32, 256), F32)),  # 32 KiB
+            ]
+
+    ms = ModelSpec(
+        "gq_alias",
+        config=FakeGeometry(L=4, att_every=4, H=256),
+        layer_type=LayerType(
+            "lt",
+            slots=(
+                SwitchSlot(
+                    "mix", branches=(_GDNBranch(), _QSABranch()), branch_counts=(3, 1)
+                ),
+            ),
+        ),
+    )
+    ex_off = dataclasses.replace(
+        fake_ex,
+        interpret=False,
+        tiles=dataclasses.replace(TINY_TILES, scratch_alias=False),
+    )
+    ex_on = dataclasses.replace(
+        fake_ex,
+        interpret=False,
+        tiles=dataclasses.replace(TINY_TILES, scratch_alias=True),
+    )
+    cp_off, scr_off = vmem.build_scratch(ms, ex_off)
+    cp_on, scr_on = vmem.build_scratch(ms, ex_on)
+    assert not cp_off.scratch_aliases and "gq_pool" not in scr_off
+    assert cp_on.scratch_aliases and "gq_pool" in scr_on
+    assert cp_off.vmem_bytes - cp_on.vmem_bytes == 96 * 1024
+    # In interpret mode (typed=True), scratch aliasing is disabled.
+    cp_interp, scr_interp = vmem.build_scratch(
+        ms, dataclasses.replace(ex_on, interpret=True)
+    )
+    assert not cp_interp.scratch_aliases and "gq_pool" not in scr_interp

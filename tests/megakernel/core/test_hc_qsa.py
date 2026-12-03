@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for `modules/{hc,qsa_attn,qsa_out}` declarations and math."""
+"""Unit tests for `modules/{hc,qsa_attn}` declarations, math, and core hooks."""
 
 from __future__ import annotations
 
 import dataclasses
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -23,6 +24,7 @@ import numpy as np
 import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
 
 from tests.megakernel.core.megakernel_fakes import (
     TINY_TILES,
@@ -30,7 +32,8 @@ from tests.megakernel.core.megakernel_fakes import (
     FakeGeometry,
     FakeMixerModule,
 )
-from vllm_torchtpu.megakernel.core import planner, vmem
+from vllm_torchtpu.megakernel.core import kernel, planner, vmem
+from vllm_torchtpu.megakernel.core.collectives import HIER_AR2D, HIER_EXACT_WIDTH
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.modules.hc import (
     RESIDUAL_OUT,
@@ -47,13 +50,11 @@ from vllm_torchtpu.megakernel.core.modules.hc.comm import (
 from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
     MICRO,
     TILE,
-    QSASparseAttnBlock,
     attend_row,
     reference_rows,
 )
-from vllm_torchtpu.megakernel.core.modules.qsa_out import ATTN_INPUT, QSAOutBlock
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, round_bf16
-from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec
+from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, Module, ScratchReq
 
 
 def test_hc_reference_math_identities_and_sublayer_composition():
@@ -178,32 +179,122 @@ def test_hc_fold_comm_params_and_vmem_skips_core_ring():
     assert "hc_send" in scr and "hc_recv" in scr and "hc_part" in scr
 
 
-def test_qsa_out_and_sparse_attn_declarations_and_vmem():
-    """`QSAOutBlock` and `QSASparseAttnBlock` declare shapes and packed `qa_ring`."""
-    g = FakeGeometry(L=1, att_every=1, H=256, NH=4, NKV=1, HD=256)
-    ex = ExecSpec(B=4, T=1, R=2, tiles=dataclasses.replace(TINY_TILES, vmem_mib=62))
-
-    qsa_out = QSAOutBlock()
-    assert qsa_out.k_dim(g, ex) == 512
-    assert qsa_out.extra_inputs(g, ex)[0].name == ATTN_INPUT
-    attn = jax.random.normal(jax.random.PRNGKey(3), (2, 4, 512), dtype=BF16)
-    w_o = jax.random.normal(jax.random.PRNGKey(4), (2, 512, 256), dtype=BF16)
-    y_ref, st = qsa_out.reference({"attn": attn, "o_proj": w_o}, None)
-    assert st is None and y_ref.shape == (4, 256)
-    expected = jnp.einsum("rtk,rkn->tn", attn.astype(F32), w_o.astype(F32))
-    np.testing.assert_allclose(y_ref, expected, rtol=1e-5, atol=1e-5)
-
-    qsa_sparse = QSASparseAttnBlock(budget=64, slots=8)
-    ms = ModelSpec(
-        "qsa_sparse",
-        config=g,
-        layer_type=LayerType("qsa_lt", slots=(qsa_sparse,)),
+def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
+    """Verify HC E7 comm (`hier=5/6`, `ar2d_any16`), paired FP8 up, xlayer_prefetch."""
+    # HIER_EXACT_WIDTH=5: uneven tile ownership [384x4, 256x4] for h=2560, R=8.
+    ex_h5 = ExecSpec(
+        B=16, T=1, R=8, tiles=dataclasses.replace(TINY_TILES, hier=HIER_EXACT_WIDTH)
     )
-    cp, scr = vmem.build_scratch(ms, ex)
-    assert "qa_ring" in scr
-    assert cp.vmem_shapes["qa_ring"] == ((8, TILE, 1, 4, 256), FP8)
-    # Packed FP8 page buffer: 8 * 256 * 1 * 4 * 256 * 1 B = 2.00 MiB (not 16.00 MiB).
+    cp_h5 = hc_comm_params(ex_h5, 2560)
+    assert cp_h5.HIER == HIER_EXACT_WIDTH and cp_h5.CW == 384 and cp_h5.AR_PEERS == 8
+    req_h5 = {r.name for r in hc_comm_scratch(ex_h5, 2560)}
+    assert {"hc_send", "hc_recv", "hc_ag_send", "hc_ag_recv"} <= req_h5
+
+    # HIER_AR2D=6: B=48 falls back to hier=5 unless ar2d_any16=True.
+    ex_48_off = ExecSpec(
+        B=48,
+        T=1,
+        R=8,
+        tiles=dataclasses.replace(TINY_TILES, hier=HIER_AR2D, ar2d_any16=False),
+    )
+    assert hc_comm_params(ex_48_off, 2560).HIER == HIER_EXACT_WIDTH
+    ex_48_on = ExecSpec(
+        B=48,
+        T=1,
+        R=8,
+        tiles=dataclasses.replace(TINY_TILES, hier=HIER_AR2D, ar2d_any16=True),
+    )
+    cp_48 = hc_comm_params(ex_48_on, 2560)
+    assert cp_48.HIER == HIER_AR2D and len(cp_48.AR_ROUNDS) == 10
+    req_h6 = {r.name for r in hc_comm_scratch(ex_48_on, 2560)}
+    assert {"hc_s2_send", "hc_s2_recv", "hc_ar2d_bf"} <= req_h6
+
+    # HCSublayer paired FP8 up-projections (HC_MOE_FUSED): declares 2 paired streams.
+    gi = FakeGeometry(L=2, att_every=1, H=256, NH=8, NKV=2, HD=128, I=1024, IS=1024)
+    g_outer = FakeGeometry(
+        L=2, att_every=1, H=1024, NH=8, NKV=2, HD=128, I=1024, IS=1024
+    )
+    hc_fused = HCSublayer(
+        FakeFFNModule(),
+        inner_geometry=gi,
+        nhc=4,
+        lowrank=64,
+        fp8_weights=True,
+        fused_up=True,
+        ar_slot=1,
+    )
+    ex_big_bank = ExecSpec(
+        B=8, T=1, R=1, tiles=dataclasses.replace(TINY_TILES, bank=2 << 20, vmem_mib=62)
+    )
+    assert hc_fused.paired_fp8_up_for(ex_big_bank)
+    w_names = [w.name for w in hc_fused.weights(g_outer, ex_big_bank)]
+    assert "fake_moe_hup_p0" in w_names and "fake_moe_hup_p1" in w_names
+    assert "fake_moe_hup0" not in w_names
+
+    # Packed `qa_ring` VMEM sizing (2 MiB packed vs 16 MiB unpacked).
     assert vmem._vmem_buffer_bytes("qa_ring", (8, TILE, 1, 4, 256), FP8) == 2 << 20
+
+    # `Tiles.xlayer_prefetch=True` dispatches `slot0.prefetch_next` on l < L - 1.
+    class _PrefetchProbeSlot0(Module):
+        name = "probe_s0"
+        reduction = "custom"
+        owns_part = True
+
+        def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [ScratchReq("pf_cnt", pltpu.SMEM((1,), I32))]
+
+        def init_buffers(self, ctx: Any) -> None:
+            ctx.scr["pf_cnt"][0] = jnp.int32(0)
+
+        def prefetch_next(self, ctx: Any, l: Any) -> None:  # noqa: E741
+            ctx.scr["pf_cnt"][0] = ctx.scr["pf_cnt"][0] + (l + 10)
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del l, slot
+            v = ctx.scr["pf_cnt"][0].astype(F32)
+            row = jnp.zeros((1, 128), F32).at[0, 0].set(v).at[0, 1].set(1.0)
+            ctx.scr["res"][0:1, :] = row
+            return None
+
+    class _TriggerSlot1(Module):
+        name = "probe_s1"
+        reduction = "custom"
+        owns_part = True
+        ar_slot = 1
+        _emits_xlayer_prefetch = True
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del slot
+            if ctx.xlayer_prefetch is not None:
+                ctx.xlayer_prefetch(ctx, l)
+            return None
+
+    g_pf = FakeGeometry(L=3, att_every=1, H=128, NH=2, NKV=1, HD=128, I=128, IS=128)
+    ms_pf = ModelSpec(
+        "xlayer_pf",
+        config=g_pf,
+        layer_type=LayerType("pf_lt", slots=(_PrefetchProbeSlot0(), _TriggerSlot1())),
+    )
+    mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("tp",))
+    for enabled, expected in ((False, 0.0), (True, 23.0)):
+        # L=3: prefetch_next fires for l+1 in {1, 2} -> (1+10) + (2+10) = 23;
+        # slot0 writes pf_cnt at layer l=2 before l=2's trigger skips l+1==3.
+        ex_pf = ExecSpec(
+            B=1,
+            T=1,
+            R=1,
+            tiles=dataclasses.replace(TINY_TILES, xlayer_prefetch=enabled),
+            interpret=True,
+        )
+        step_fn, info = kernel.make_step(mesh, ms_pf, ex_pf, donate_states=False)
+        pos = jnp.zeros((1,), I32)
+        hid = jnp.zeros((ex_pf.M, g_pf.H), BF16)
+        weights = {k: jnp.zeros((1, *sh), dt) for k, (sh, dt) in info["wshape"].items()}
+        out_hid, _ = step_fn(pos, hid, weights, {})
+        # RMSNorm preserves column ratios, so col 0 / col 1 recovers exact `pf_cnt`.
+        ratio = float(out_hid[0, 0]) / float(out_hid[0, 1])
+        assert ratio == pytest.approx(expected, rel=1e-2, abs=1e-2)
 
 
 @pytest.mark.parametrize("fold", [False, True], ids=["unfolded", "folded"])

@@ -60,7 +60,6 @@ from .params import (
 )
 from .reference import moe_reference
 from .routing import route
-from .rowbucket import experts_piped_ep_rb, rb_scratch
 
 _SEEN_ROWS = MAX_SEEN_EXPERTS // 128
 
@@ -98,7 +97,6 @@ class MoEModule(Module):
         moe_tp: bool | None = None,
         e_slots: int | None = None,
         weight_dtypes: Mapping[str, str] | None = None,
-        split_copies: bool = False,
     ) -> None:
         self._validate_options(
             {
@@ -111,7 +109,6 @@ class MoEModule(Module):
         self.geometry = geometry
         self.prefix = prefix
         self.shared_gate = bool(shared_gate)
-        self.split_copies = bool(split_copies)
         self._explicit_moe_tp = None if moe_tp is None else bool(moe_tp)
         self._explicit_e_slots = None if e_slots is None else int(e_slots)
         g_slots_val = _check_geom_e_slots(
@@ -201,14 +198,18 @@ class MoEModule(Module):
         )
 
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
-        """Debug routing inputs: `rbias` (HBM, `forced_routing`) and `moe_rows`
-        (SMEM `[B]` int32 row mask, `row_mask`)."""
+        """Routing inputs: `rbias` (HBM, `forced_routing`), `moe_rows`
+        (SMEM `[B]` int32 row mask, `row_mask`), and `moe_valid_rows`
+        (SMEM `[1]` int32 active token count, `skip_pad`)."""
         dbg: MoEDebug = self.debug_flags(ex)
+        tt: MoETunables = self.tunables(ex)
         out = []
         if dbg.forced_routing:
             out.append(ExtraInput("rbias", "hbm"))
         if dbg.row_mask:
             out.append(ExtraInput("moe_rows", "smem", (ex.B,), I32))
+        if tt.skip_pad:
+            out.append(ExtraInput("moe_valid_rows", "smem", (1,), I32))
         return out
 
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
@@ -218,41 +219,6 @@ class MoEModule(Module):
         sh2_dt = FP8 if self.weight_dtypes["sh2"] == "fp8" else BF16
         e13_dt = FP8 if self.weight_dtypes["e13"] == "fp8" else BF16
         e2_dt = FP8 if self.weight_dtypes["e2"] == "fp8" else BF16
-        copies: list[WeightDecl] = []
-        if self.split_copies and not moe_tp and ew > er:
-            x = ew - er
-            copies = [
-                WeightDecl(
-                    "e13x",
-                    K=g.H,
-                    N=2 * ir,
-                    dtype=e13_dt,
-                    stream_ring="hbm",
-                    layout=layout_e,
-                    lead_dims=(x,),
-                ),
-                WeightDecl(
-                    "e2x",
-                    K=ir,
-                    N=g.H,
-                    dtype=e2_dt,
-                    stream_ring="hbm",
-                    layout=layout_e,
-                    lead_dims=(x,),
-                ),
-            ]
-            if self.weight_dtypes["e13"] == "fp8":
-                copies.append(
-                    WeightDecl(
-                        "esx",
-                        K=1,
-                        N=2 * ir + g.H,
-                        dtype=F32,
-                        stream_ring="hbm",
-                        lead_dims=(x,),
-                    )
-                )
-            ew = er
         w_list = [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=sh13_dt, stream_ring="static"),
@@ -288,7 +254,7 @@ class MoEModule(Module):
                     fuse_from=("e13_s", "e2_s"),
                 )
             )
-        return w_list + copies
+        return w_list
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
         moe_tp, er, isr, _, ew = self._validated_dims(g, ex)
@@ -319,14 +285,14 @@ class MoEModule(Module):
             module_name=self.name,
             sh13_scaled=(self.weight_dtypes["sh13"] == "fp8"),
             sh2_scaled=(self.weight_dtypes["sh2"] == "fp8"),
-            split_copies=self.split_copies,
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
         mp: MoEParams = plan.module_params[self.name]
         nb_picks = round_up(ex.B * mp.TOPK, 128)
+        wn_cols = 128 if mp.local_wn else mp.E
         scr: dict[str, Any] = {
-            "wn": pltpu.VMEM((ex.MR, mp.E), F32),
+            "wn": pltpu.VMEM((ex.MR, wn_cols), F32),
             "sg": pltpu.VMEM((ex.MB, 128), F32),
             "hitv": pltpu.VMEM((ex.MR, 128), I32),
             "hits": pltpu.SMEM((ex.MR, 128), I32),
@@ -340,8 +306,6 @@ class MoEModule(Module):
             scr["es_sem"] = pltpu.SemaphoreType.DMA((mp.NSS,))
         if mp.PIPE_EP:
             scr["acc13"] = pltpu.VMEM((ex.MB, 2 * mp.IR), F32)
-        if mp.RB:
-            scr.update(rb_scratch(ex, mp))
         if mp.ECOPY:
             scr.update(
                 {
@@ -425,7 +389,12 @@ class MoEModule(Module):
                 x = ctx.norm_x
                 logits = stream.dmatmul("router", scr["xb"], E)[0:MR]
                 glog = jnp.sum(x * ctx.sm(slot, "sh_gate"), axis=-1, keepdims=True)
-                scr["sg"][...] = jnp.broadcast_to(jax.nn.sigmoid(glog), (MB, 128))
+                sg_val = jax.nn.sigmoid(glog)
+                if mp.skip_pad:
+                    n_valid = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, ex.B)
+                    row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
+                    sg_val = jnp.where(row_mb < n_valid, sg_val, 0.0)
+                scr["sg"][...] = jnp.broadcast_to(sg_val, (MB, 128))
                 mx = jnp.max(logits, axis=-1, keepdims=True)
                 pexp = jnp.exp(logits - mx)
             with sc("moe_route"):
@@ -442,8 +411,6 @@ class MoEModule(Module):
             with sc("moe_experts"):
                 if PIPE:
                     experts_piped(m, l, n_hit)
-                elif PIPE_EP and mp.RB:
-                    experts_piped_ep_rb(m, l, n_hit)
                 elif PIPE_EP:
                     experts_piped_ep(m, l, n_hit)
                 else:

@@ -66,7 +66,9 @@ class Tiles:
     lazy: bool = True  # Refill module dense slots after their streams
     inplace: bool = False  # Alias state inputs to outputs where supported
     rsag: bool = False  # Two-round reduce-scatter + all-gather
-    hier: int = 0  # Hierarchical all-reduce on v7x-8 (0, 1, 2, 3)
+    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly, 4: reserved #4021,
+    # 5: exact-width uneven RS+AG, 6: 2D-torus AR2D for R=8)
+    hier: int = 0
     war: int = -1  # Unfolded [MR, H] all-reduce payload (-1: auto, 0: off, 1: on)
     mb8: int = 0  # Internal activation row count MB (0: M, 1: max(16, MR), 2: MR)
     # Per-bucket schedule threshold (rows). Modules never compare `B` to a
@@ -88,6 +90,12 @@ class Tiles:
     acc_fit: bool = False
     # Skip scratch a build never touches (GDN `pg_raw*` staging under the chunk gather).
     lean_scratch: bool = False
+    # Share disjoint SwitchSlot exact-tiled local VMEM scratch onto a single uint8 slab.
+    scratch_alias: bool = False
+    # Generalize HIER=6 AR2D from MR%64==0 to MR>=32 and MR%16==0.
+    ar2d_any16: bool = False
+    # Issue next-layer input DMAs during preceding layer all-reduce tail (exact).
+    xlayer_prefetch: bool = False
     # Per-module tunables (registered `Tunables` instances keyed by module name).
     modules: Mapping[str, Any] = TunablesMap()
 
@@ -155,6 +163,9 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "io_chunk": "exact",  # row chunking of row-independent ops
     "acc_fit": "exact",  # `acc` buffer width (same values)
     "lean_scratch": "exact",  # unused scratch not allocated
+    "scratch_alias": "exact",  # disjoint SwitchSlot VMEM scratch sharing
+    "ar2d_any16": "approx",  # selects HIER=6 AR2D for MR>=32, MR%16==0 (MR%64!=0)
+    "xlayer_prefetch": "exact",  # cross-layer DMA prefetch schedule only
 }
 
 

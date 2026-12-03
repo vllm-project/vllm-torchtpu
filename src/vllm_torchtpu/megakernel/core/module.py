@@ -174,6 +174,9 @@ class Module:
     def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
         """Optional hook run before a wrapper's pre-mix (e.g. HCSublayer)."""
 
+    def prefetch_next(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """Optionally prefetch layer `l` inputs during layer `l - 1`'s AR tail."""
+
     @classmethod
     def _validate_options(cls, options: Mapping[str, Any]) -> None:
         """Hook for subclasses to reject unsupported option values."""

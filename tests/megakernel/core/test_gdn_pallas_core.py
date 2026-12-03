@@ -185,6 +185,7 @@ def _run_gdn_pallas_case(
     gdn_bufs: int,
     gpr: bool = False,
     conv_dtype: Any = F32,
+    vec_rec: bool = False,
     interpret: bool = True,
 ) -> None:
     tiles = dataclasses.replace(
@@ -264,11 +265,17 @@ def _run_gdn_pallas_case(
         gdn_rows=8 if chunked else 0,
         gdn_bufs=gdn_bufs if chunked else 1,
         gdn_head_major=head_major,
+        vec_rec=vec_rec,
     )
     gp = derive_params(
         g, ex, p, tt, "fake_gqa", gate="silu", in_scaled=False, out_scaled=False
     )
-    assert gp.GCH is chunked and gp.head_major is head_major and gp.GPR is gpr
+    assert (
+        gp.GCH is chunked
+        and gp.head_major is head_major
+        and gp.GPR is gpr
+        and gp.vec_rec is vec_rec
+    )
 
     cp = SimpleNamespace(plan=p, stream=SimpleNamespace(lay=p.smalls_layout), comm=None)
     scratch = _gdn_core_scratch(gp, ex, p.smalls_width)
@@ -1068,6 +1075,36 @@ def test_gdn_rec_in_recb_multilayer_no_deadlock():
             rtol=2e-2,
             atol=2e-2,
         )
+
+
+@pytest.mark.parametrize(
+    ("T", "B", "chunked", "head_major", "gdn_bufs"),
+    [
+        (1, 8, False, False, 1),
+        (4, 8, False, False, 1),
+        (4, 16, True, False, 2),
+        (4, 16, True, True, 2),
+    ],
+    ids=[
+        "vec_rec_t1_whole",
+        "vec_rec_t4_whole",
+        "vec_rec_t4_chunked",
+        "vec_rec_t4_chunked_head_major",
+    ],
+)
+def test_gdn_vec_rec_matches_reference(
+    T: int, B: int, chunked: bool, head_major: bool, gdn_bufs: int
+):
+    """Verify `GDNTunables.vec_rec=True` matches `gdn_reference` across paths."""
+    _run_gdn_pallas_case(
+        T=T,
+        B=B,
+        chunked=chunked,
+        head_major=head_major,
+        gdn_bufs=gdn_bufs,
+        vec_rec=True,
+        interpret=True,
+    )
 
 
 @pytest.mark.tpu_test

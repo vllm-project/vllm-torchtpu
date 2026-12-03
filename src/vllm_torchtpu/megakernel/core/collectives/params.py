@@ -24,6 +24,23 @@ from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec, Tiles
 from ..ops import BF16, col_chunk, round_up
 
+# Collective mode numbers for E7 modes (hier=4 is reserved for 3-level torus RS+AG).
+HIER_EXACT_WIDTH: int = 5
+HIER_AR2D: int = 6
+AR2D_TILE_ROWS: int = 16  # bf16 packed tile height required by Mosaic TPU v7x DMA
+
+
+def ar2d_row_dims(ar_r: int) -> tuple[int, int, int, int]:
+    """Return `(rh, ar_r_p, rq, rh_p)` row-split sizes aligned to `AR2D_TILE_ROWS`."""
+    rh = round_up((ar_r + 1) // 2, AR2D_TILE_ROWS)
+    rq = round_up((rh + 1) // 2, AR2D_TILE_ROWS)
+    return rh, 2 * rh, rq, 2 * rq
+
+
+def ar2d_rows_ok(ar_r: int, ar2d_any16: bool) -> bool:
+    """True when `ar_r` satisfies HIER_AR2D row alignment (`%64` or `>=32, %16`)."""
+    return (ar_r >= 32 and ar_r % 16 == 0) if ar2d_any16 else (ar_r % 64 == 0)
+
 
 @dataclass(frozen=True)
 class CommParams:
@@ -37,6 +54,12 @@ class CommParams:
       pair all-gather (`R == 8`, requires `HC2 % 128 == 0`).
     - `HIER == 3`: `N_HIER3 = log2(R)`-round recursive halving/doubling butterfly,
       accepted for any power-of-two `R >= 2`.
+    - `HIER == 4`: reserved for 3-level torus-factored RS+AG (#4021).
+    - `HIER == 5` (`HIER_EXACT_WIDTH`): uneven 2-round RS+AG splitting
+      `AR_C // 128` tiles across `R >= 2` ranks with zero column padding.
+    - `HIER == 6` (`HIER_AR2D`): 2D-torus AR2D all-reduce (`R == 8`,
+      `AR_C % 512 == 0`, `AR_R % 64 == 0` or `AR_R >= 32, AR_R % 16 == 0` with
+      `ar2d_any16`).
     """
 
     R: int  # Number of tensor-parallel ranks in the mesh.
@@ -46,16 +69,14 @@ class CommParams:
     PR: int  # Folded payload rows (`round_up(B * HPC, 16)`) when `WAR=False`.
     PC: int  # Folded payload column chunk width (`H // HPC`) when `WAR=False`.
     HPC: int  # Number of column chunks (`H // PC`) folded into rows when `WAR=False`.
-    HIER: int  # Collective topology mode (`0`, `1`, `2`, or `3`).
+    HIER: int  # Collective topology mode (`0`, `1`, `2`, `3`, `5`, or `6`).
     RSAG: bool  # True when `HIER == 0` uses 2-round reduce-scatter + all-gather.
     WAR: bool  # True when payload stays wide `[MR, H]` instead of folded `[PR, PC]`.
     AR_R: int  # All-reduce buffer row count (`MR` if `WAR` else `PR`, in rows).
     AR_C: int  # All-reduce buffer column width (`H` if `WAR` else `PC`, in columns).
-    CW: int  # Per-rank column slice width (`AR_C // R`, in columns) for `RSAG`.
-    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER == 2`.
-    AR_ROUNDS: tuple[
-        int, ...
-    ]  # Active round indices (`(0,)` .. `tuple(range(N_HIER3))`).
+    CW: int  # Per-rank column slice width (`AR_C // R`, or ceil width for `HIER == 5`).
+    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 6)`.
+    AR_ROUNDS: tuple[int, ...]  # Active round indices (`(0,)` .. `tuple(range(10))`).
     AR_PEERS: int  # Remote peer DMA descriptors per round per slot.
     N_HIER3: int  # Number of butterfly rounds (`max(1, log2(R))`) for `HIER == 3`.
 
@@ -85,37 +106,72 @@ def comm_params(
         )
     HIER = tiles.hier if R > 1 else 0
     RSAG = tiles.rsag and R > 1 and HIER == 0
+    ar2d_any16 = bool(tiles.ar2d_any16)
     WAR = (
-        (ex.WIDE or MR * H <= PR * PC or (RSAG and (PC // R) % 128 != 0))
+        (
+            ex.WIDE
+            or MR * H <= PR * PC
+            or (RSAG and (PC // R) % 128 != 0)
+            or (
+                HIER == HIER_AR2D
+                and (PC % 512 != 0 or not ar2d_rows_ok(PR, ar2d_any16))
+            )
+            or (HIER == HIER_EXACT_WIDTH and (PC % 128 != 0 or PC // 128 < R))
+        )
         if tiles.war < 0
         else bool(tiles.war)
     )
     AR_R = MR if WAR else PR
     AR_C = H if WAR else PC
-    CW = AR_C // R
     HC2 = AR_C // 2
     N_HIER3 = max(1, R.bit_length() - 1)
+    pow2_r = R >= 1 and (R & (R - 1)) == 0
+    valid_mode = HIER in (0, 1, 2, 3, HIER_EXACT_WIDTH, HIER_AR2D) and (
+        (HIER == 0 and pow2_r)
+        or (HIER in (1, 2, HIER_AR2D) and R == 8)
+        or (HIER == 3 and R >= 2 and pow2_r)
+        or (HIER == HIER_EXACT_WIDTH and R >= 2)
+    )
+    if not valid_mode:
+        raise MegakernelConfigError(f"unsupported all-reduce mode: hier={HIER}, R={R}")
+    if HIER == HIER_EXACT_WIDTH:
+        if AR_C % 128 != 0 or AR_C // 128 < R:
+            raise MegakernelConfigError(
+                f"hier={HIER_EXACT_WIDTH} requires AR_C={AR_C} divisible by 128 "
+                f"and AR_C // 128 >= R={R}"
+            )
+        base, extra = divmod(AR_C // 128, R)
+        CW = 128 * (base + int(extra > 0))
+    else:
+        CW = AR_C // R
     if RSAG and CW % 128 != 0:
         raise MegakernelConfigError(
             f"all-reduce slice width CW={CW} (AR_C={AR_C}, R={R}) "
             "must be a multiple of 128"
         )
-    pow2_r = R >= 1 and (R & (R - 1)) == 0
-    valid_mode = HIER in (0, 1, 2, 3) and (
-        (HIER == 0 and pow2_r)
-        or (HIER in (1, 2) and R == 8)
-        or (HIER == 3 and R >= 2 and pow2_r)
-    )
-    if not valid_mode:
-        raise MegakernelConfigError(f"unsupported all-reduce mode: hier={HIER}, R={R}")
     if HIER == 2 and HC2 % 128 != 0:
         raise MegakernelConfigError(f"hier=2 requires HC2={HC2} divisible by 128")
+    if HIER == HIER_AR2D and (AR_C % 512 != 0 or not ar2d_rows_ok(AR_R, ar2d_any16)):
+        raise MegakernelConfigError(
+            f"hier={HIER_AR2D} requires R=8, AR_C={AR_C} % 512 == 0, and "
+            f"AR_R={AR_R} aligned (ar2d_any16={ar2d_any16})"
+        )
     AR_ROUNDS = (
-        tuple(range(N_HIER3))
+        tuple(range(10))
+        if HIER == HIER_AR2D
+        else (0, 1)
+        if HIER == HIER_EXACT_WIDTH
+        else tuple(range(N_HIER3))
         if HIER == 3
         else ((0, 1, 2) if HIER == 2 else ((0, 1) if (RSAG or HIER == 1) else (0,)))
     )
-    AR_PEERS = 1 if HIER == 3 else (3 if HIER in (1, 2) else max(R - 1, 1))
+    AR_PEERS = (
+        1
+        if HIER in (3, HIER_AR2D)
+        else R
+        if HIER == HIER_EXACT_WIDTH
+        else (3 if HIER in (1, 2) else max(R - 1, 1))
+    )
     return CommParams(
         R=R,
         B=B,
@@ -141,12 +197,17 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
     """Send/recv buffers and DMA semaphores every all-reduce mode allocates."""
     R, HIER, RSAG, AR_R, AR_C = cp.R, cp.HIER, cp.RSAG, cp.AR_R, cp.AR_C
     CW, HC2, N_HIER3 = cp.CW, cp.HC2, cp.N_HIER3
+    _, ar2d_arp, _, _ = ar2d_row_dims(AR_R) if HIER == HIER_AR2D else (0, AR_R, 0, 0)
     return {
         "send": pltpu.VMEM(
             (N_HIER3, 2, AR_R, AR_C)
             if HIER == 3
+            else (2, 2, ar2d_arp, HC2)
+            if HIER == HIER_AR2D
             else (2, 2, AR_R, HC2)
             if HIER == 2
+            else (2, AR_R, AR_C)
+            if HIER == HIER_EXACT_WIDTH
             else (2, R, AR_R, CW)
             if RSAG
             else (2, AR_R, AR_C),
@@ -155,6 +216,10 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
         "recv": pltpu.VMEM(
             (N_HIER3, 2, 2, AR_R, AR_C)
             if HIER == 3
+            else (2, AR_R, HC2)
+            if HIER == HIER_AR2D
+            else (2, R, AR_R, CW)
+            if HIER == HIER_EXACT_WIDTH
             else (2, 2, AR_R, HC2)
             if HIER == 2
             else (2, 2, AR_R, AR_C)
@@ -170,12 +235,27 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
 
 
 def stage_scratch(cp: CommParams) -> dict[str, Any]:
-    """Extra all-gather and second-stage buffers of the RS+AG and hier=1/2 modes."""
+    """Extra all-gather and second-stage buffers of the RS+AG and hier modes."""
     R, AR_R, AR_C, CW, HC2 = cp.R, cp.AR_R, cp.AR_C, cp.CW, cp.HC2
     if cp.RSAG:
         return {
             "ag_send": pltpu.VMEM((2, AR_R, CW), BF16),
             "ag_recv": pltpu.VMEM((2, R, AR_R, CW), BF16),
+        }
+    if cp.HIER == HIER_EXACT_WIDTH:
+        return {
+            "ag_send": pltpu.VMEM((2, AR_R, CW), BF16),
+            "ag_recv": pltpu.VMEM((2, AR_R, AR_C), BF16),
+        }
+    if cp.HIER == HIER_AR2D:
+        part = AR_C // 4
+        _, ar_r_p, rq, rh_p = ar2d_row_dims(AR_R)
+        return {
+            "ag_send": pltpu.VMEM((2, ar_r_p, HC2), BF16),
+            "ag_recv": pltpu.VMEM((2, 2, AR_R, HC2), BF16),
+            "s2_send": pltpu.VMEM((2, 4, rh_p, part), BF16),
+            "s2_recv": pltpu.VMEM((2, 2, rq, part), BF16),
+            "ar2d_bf": pltpu.VMEM((2, 2, rh_p, part), BF16),
         }
     if cp.HIER == 1:
         return {

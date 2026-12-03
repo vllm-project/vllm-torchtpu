@@ -24,7 +24,6 @@ from jax.experimental import pallas as pl
 
 from ...ops import I32
 from .context import MoEEmit
-from .topk import FIRST_BIT, SLOT_BIT
 
 
 def dedup_vec(m: MoEEmit, NCP: int, MROW: int, nb_picks: int) -> tuple[Any, Any, Any]:
@@ -75,9 +74,10 @@ def dedup_ecopy(
     n_cp: Any,
 ) -> Any:
     """Hit lists with redundant expert copies; returns this rank's hit count."""
-    ex, mp, scr, sc, me = m.ex, m.mp, m.scr, m.sc, m.me
+    ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, R, WIDE = ex.B, ex.R, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
+    n_rows = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
     if not VEC:
         for r in range(R):
             scr["rload"][r] = jnp.int32(0)
@@ -113,7 +113,7 @@ def dedup_ecopy(
 
         n_tot = jnp.int32(0)
         with sc("route_dedup", 3):
-            if WIDE:
+            if mp.skip_pad or WIDE:
 
                 def row_uniq(b, nt_in):
                     return lax.fori_loop(
@@ -124,7 +124,9 @@ def dedup_ecopy(
                         unroll=True,
                     )
 
-                n_tot = lax.fori_loop(0, B, row_uniq, n_tot, unroll=2)
+                n_tot = lax.fori_loop(
+                    0, n_rows, row_uniq, n_tot, unroll=1 if mp.skip_pad else 2
+                )
             else:
                 for b in range(B):
                     n_tot = lax.fori_loop(
@@ -164,7 +166,7 @@ def dedup_ecopy(
 
         carry = (jnp.int32(0), jnp.int32(0), jnp.int32(0))
         with sc("route_dedup", 3):
-            if WIDE:
+            if mp.skip_pad or WIDE:
 
                 def row_ecopy(b, c_in):
                     return lax.fori_loop(
@@ -175,7 +177,9 @@ def dedup_ecopy(
                         unroll=True,
                     )
 
-                n_hit, n_cp, n_tot = lax.fori_loop(0, B, row_ecopy, carry, unroll=2)
+                n_hit, n_cp, n_tot = lax.fori_loop(
+                    0, n_rows, row_ecopy, carry, unroll=1 if mp.skip_pad else 2
+                )
             else:
                 for b in range(B):
                     carry = lax.fori_loop(
@@ -255,28 +259,11 @@ def po2c(m: MoEEmit, slot_ec: Any, n_tot: Any, n_hit: Any, n_cp: Any) -> Any:
     return n_hit
 
 
-def dedup_local(
-    m: MoEEmit, stamp: Any, marked: bool = False, slots: bool = False
-) -> Any:
-    """Hit list without redundant copies, or from vector-marked picks (`copy_rounds`).
-
-    When `marked=True`, picks carry `FIRST_BIT` so no `seen` stamps are needed;
-    when `slots=True` as well, picks also carry their weight slot at `SLOT_BIT`
-    and the walk populates `wlist` alongside `elist`.
-    """
+def dedup_local(m: MoEEmit, stamp: Any) -> Any:
+    """Hit list without redundant copies (TP: all experts; EP: this rank's)."""
     ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, WIDE = ex.B, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
-
-    def pick_marked(b, k, n):
-        v = scr["hits"][b, k]
-        if slots:
-            scr["elist"][n] = lax.bitwise_and(v, (1 << SLOT_BIT) - 1)
-            w = lax.shift_right_logical(v, SLOT_BIT)
-            scr["wlist"][n] = lax.bitwise_and(w, (1 << (FIRST_BIT - SLOT_BIT)) - 1)
-        else:
-            scr["elist"][n] = lax.bitwise_and(v, (1 << FIRST_BIT) - 1)
-        return n + lax.shift_right_logical(v, FIRST_BIT)
 
     def pick(b, k, n):
         e = scr["hits"][b, k]
@@ -294,20 +281,35 @@ def dedup_local(
         scr["elist"][n] = e
         return n + jnp.where(new, 1, 0).astype(I32)
 
-    walk = pick_marked if marked else pick
     n_hit = jnp.int32(0)
+    n_rows = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
     with sc("route_dedup", 3):
-        if WIDE:
+        if mp.skip_pad or WIDE:
 
             def row(b, n):
                 return lax.fori_loop(
-                    0, TOPK, functools.partial(walk, b), n, unroll=True
+                    0, TOPK, functools.partial(pick, b), n, unroll=True
                 )
 
-            n_hit = lax.fori_loop(0, B, row, n_hit, unroll=2)
+            n_hit = lax.fori_loop(0, n_rows, row, n_hit, unroll=1 if mp.skip_pad else 2)
         else:
             for b in range(B):
                 n_hit = lax.fori_loop(
-                    0, TOPK, functools.partial(walk, b), n_hit, unroll=True
+                    0, TOPK, functools.partial(pick, b), n_hit, unroll=True
                 )
+    return n_hit
+
+
+def dedup_local_vec(m: MoEEmit) -> Any:
+    """`dedup_local` from `dedup_rows_vec`: copy first-appearance hits to `elist`.
+
+    `hits` row 0 holds the first-appearance hit list, row 1 lane 0 the count.
+    Only `elist[0:n_hit]` is ever read (every consumer is under `n_hit > 0`).
+    """
+    scr, sc = m.scr, m.sc
+    n_copy = min(m.mp.ER, m.ex.B * m.mp.TOPK)
+    with sc("route_dedup", 3):
+        n_hit = scr["hits"][1, 0]
+        for i in range(n_copy):
+            scr["elist"][i] = scr["hits"][0, i]
     return n_hit
