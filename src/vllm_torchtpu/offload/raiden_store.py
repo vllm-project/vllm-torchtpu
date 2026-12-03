@@ -165,6 +165,20 @@ def _get_ephemeral_port_range(
     return _DEFAULT_EPHEMERAL_PORT_RANGE
 
 
+def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
+    """Fail startup when a controller port lies in the ephemeral range, where a
+    listener bound to port 0 can hold it and take its workers' registrations."""
+    lo, hi = _get_ephemeral_port_range()
+    inside = [port for port in ports if lo <= port <= hi]
+    if inside:
+        raise ValueError(
+            f"TPURaidenOffloadingConnector: controller ports {inside} fall in the "
+            f"ephemeral range {lo}-{hi}, where a listener bound to port 0 can hold "
+            "one and take its workers' registrations; set raiden_controller_port "
+            f"below {lo}"
+        )
+
+
 # Host bytes behind one offloaded block, summed over every worker rank, as
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
@@ -310,6 +324,10 @@ def has_multi_shapes_kv_caches() -> bool:
         if isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec))
     }
     return len(geometries) > 1
+
+
+def _ignore_evictions(evicted_hashes: list[bytes]) -> None:
+    """Eviction callback left registered after the manager shuts down."""
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -1052,9 +1070,12 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
-        # must not fire into a half-torn-down manager while jobs drain.
+        # must not fire into a half-torn-down manager while jobs drain. The
+        # binding takes a callable only (`set_eviction_callback(self,
+        # callback: object)` rejects None with a TypeError, which aborted the
+        # connector's shutdown before the drain), so swap in a no-op.
         if self._supports_eviction_callback:
-            self._store.set_eviction_callback(None)
+            self._store.set_eviction_callback(_ignore_evictions)
         if self._admissions:
             self.drain_jobs(set(self._admissions.keys()))
 
@@ -2809,8 +2830,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Verify CP scaling invariant: scheduler chunks at the logical all-CP-rank
         # block span, whereas KV cache specs are rank-local. Ensure tokens_per_block
         # scales by pcp_size * dcp_size so OffloadKey spans match scheduler blocks.
-        # config.groups holds only the offloaded groups (vLLM leaves out groups
-        # that are not prefix-cacheable), so pair them by group id.
+        # `config.groups` lists only the offloaded (prefix-cacheable) groups, so
+        # each is matched to its KV cache group by id, not by position: a
+        # non-cacheable group (e.g. a per-request circular buffer) ahead of an
+        # offloaded one would otherwise pair specs of different groups.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
             if isinstance(group.kv_cache_spec, AttentionSpec):
@@ -2933,29 +2956,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         if dp_rank_local is None:
             dp_rank_local = dp_rank
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
-        base_controller_port = int(
+        self._dp_rank_local = dp_rank_local
+        self._controller_port_base = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
-        self.raiden_controller_port = dp_rank_local + base_controller_port
+        self.raiden_controller_port = dp_rank_local + self._controller_port_base
         if isinstance(self.raiden_controller_port, int):
-            ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
-            if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
-                logger.warning(
-                    "TPURaidenOffloadingConnector: raiden_controller_port %d "
-                    "(base=%d + dp_rank_local=%d) falls inside the host "
-                    "ephemeral port range %d..%d (%s); a client socket on this "
-                    "host may claim the port before KVCacheStore binds it. Set "
-                    "'raiden_controller_port' in kv_connector_extra_config "
-                    "outside ip_local_port_range (for example, < %d such as %d).",
-                    self.raiden_controller_port,
-                    base_controller_port,
-                    dp_rank_local,
-                    ephemeral_low,
-                    ephemeral_high,
-                    _IP_LOCAL_PORT_RANGE_PATH,
-                    ephemeral_low,
-                    _DEFAULT_CONTROLLER_PORT,
-                )
+            refuse_ephemeral_ports([self.raiden_controller_port])
         self.raiden_job_name = str(
             self.extra_config.get("raiden_job_name", f"vllm-offload-{config.engine_id}")
         )
