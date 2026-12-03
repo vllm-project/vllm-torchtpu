@@ -57,8 +57,12 @@ Checkpoint names (HF safetensors), per layer `model.layers.{i}.`:
         experts.{e}.{gate_proj,up_proj,down_proj}.weight
 
 plus `model.embed_tokens.weight`, `model.embedding_norm.weight`,
-`model.norm.weight` and `lm_head.weight`. Ai2 has not published the release
-format; the loader will follow it once it is.
+`model.norm.weight` and `lm_head.weight`.
+
+Ai2's release checkpoints (`model_type: olmo3moe`, `Olmo3MoeForCausalLM`) name
+the same tensors after their HF reference implementation; `load_weights`
+renames them with `_AI2_TO_OLMO35` (e.g. `self_attn.` -> `mixer.`,
+`pre_attention_layernorm` -> `attn_in_norm`, `mlp.router.gate` -> `moe.gate`).
 """
 
 from __future__ import annotations
@@ -97,6 +101,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    WeightsMapper,
     extract_layer_index,
     maybe_prefix,
 )
@@ -112,14 +117,41 @@ from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
 
 from .config import Olmo35Config
 
+# Ai2's release names -> the names above. None of the patterns occurs in the
+# names above, so both layouts load.
+_AI2_TO_OLMO35 = WeightsMapper(
+    orig_to_new_substr={
+        "model.embed_norm.": "model.embedding_norm.",
+        ".pre_attention_layernorm.": ".attn_in_norm.",
+        ".post_attention_layernorm.": ".attn_out_norm.",
+        ".pre_feedforward_layernorm.": ".ffn_in_norm.",
+        ".post_feedforward_layernorm.": ".ffn_out_norm.",
+        ".self_attn.": ".mixer.",
+        # KDA layers.
+        ".beta_proj.": ".b_proj.",
+        ".f_proj_1.": ".f_a_proj.",
+        ".f_proj_2.": ".f_b_proj.",
+        ".g_proj_1.": ".g_a_proj.",
+        ".g_proj_2.": ".g_b_proj.",
+        # MoE layers; the dense layers' `mlp.` names already match.
+        ".mlp.router.gate.": ".moe.gate.",
+        ".mlp.latent_down_proj.": ".moe.latent_down.",
+        ".mlp.latent_up_proj.": ".moe.latent_up.",
+        ".mlp.shared_expert.": ".moe.shared_experts.",
+        ".mlp.experts.": ".moe.experts.",
+    },
+    # Attention layers: the per-head QK-norm gains are bare parameters here.
+    orig_to_new_suffix={".q_norm.weight": ".q_norm", ".k_norm.weight": ".k_norm"},
+)
+
 
 def _config(vllm_config: VllmConfig) -> Olmo35Config:
     config = vllm_config.model_config.hf_text_config
     if not isinstance(config, Olmo35Config):
         raise TypeError(
             f"OLMo 3.5 needs the TPU Olmo35Config; got {type(config).__qualname__}. "
-            "Another class may own model_type 'olmo35' (see the warning from "
-            "register_olmo35_config)."
+            "Another class may own model_type 'olmo35' or 'olmo3moe' (see the "
+            "warning from register_olmo35_config)."
         )
     return config
 
@@ -524,7 +556,7 @@ class Olmo35ForCausalLM(nn.Module, HasInnerState, IsHybrid):
         routed_scale = self.config.routed_scaling_factor
 
         def _ordinary_weights():
-            for name, loaded_weight in weights:
+            for name, loaded_weight in _AI2_TO_OLMO35.apply(weights):
                 if ".moe.latent_up." in name and routed_scale != 1.0:
                     # See olmo35_moe: the top-k rescale is linear, so it is
                     # folded into the latent up-projection.
