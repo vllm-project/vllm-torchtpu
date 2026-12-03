@@ -120,16 +120,19 @@ EPILOGUES = (None, "add_norm", "add_norm_e4m3")
 def _add_norm_block(sum_v, res_v, nw_v, eps, outs, quant):
     """fused_add_rms_norm (residual_ar `_add_norm`) of one row block of the
     reduced sum: the new residual and the normed rows (or with `quant` their
-    e4m3 rows and amax / 448 scales, residual_ar `_quantize`) into outs."""
+    e4m3 rows and amax / 448 scales, residual_ar `_quantize` of the unrounded
+    rows) into outs."""
     r = (sum_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
     outs[-1][...] = r
     rf = r.astype(F32)
     var = jnp.mean(rf * rf, axis=1, keepdims=True)
-    normed = (rf * lax.rsqrt(var + eps) * nw_v[...]).astype(BF16)
+    nf = rf * lax.rsqrt(var + eps) * nw_v[...]
     if not quant:
-        outs[0][...] = normed
+        outs[0][...] = nf.astype(BF16)
         return
-    nf = normed.astype(F32)
+    # The e4m3 rows quantize the f32 normed rows, as XLA's add + norm and
+    # quantize fusions do on TPU (XLA folds the bf16 round trip between them
+    # away: their normed rows are within 1e-4 of float64, j-b23d21d7).
     scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
     outs[0][...] = (nf * (1.0 / scale)).astype(FP8)
     outs[1][...] = scale
