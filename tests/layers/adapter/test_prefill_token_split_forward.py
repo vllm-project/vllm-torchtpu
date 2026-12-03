@@ -338,10 +338,17 @@ def test_chunked_projection_needs_the_flag_and_no_rotated_collectives(
 ):
     """TokenSplit builds the chunked o_proj op only with
     TPU_PREFILL_OPROJ_PER_CHUNK on and the rotated collectives off; flag off,
-    it builds nothing beyond today's ops."""
+    it builds nothing beyond today's ops. Flag on with the rotated collectives,
+    it warns that the flag cannot act."""
     from vllm_torchtpu import envs
 
     built = []
+    warned = []
+    monkeypatch.setattr(
+        prefill_token_split.logger,
+        "warning_once",
+        lambda msg, *a, **k: warned.append(msg),
+    )
     monkeypatch.setattr(envs, "TPU_PREFILL_OPROJ_PER_CHUNK", flag)
     monkeypatch.setattr(envs, "TPU_PREFILL_FUSED_OPROJ_RS", False)
     monkeypatch.setattr(envs, "TPU_PREFILL_LATENT_GATHER_FP8", False)
@@ -366,6 +373,27 @@ def test_chunked_projection_needs_the_flag_and_no_rotated_collectives(
     assert split.chunked_projection is on
     assert built == (["projection"] if on else [])
     assert hasattr(split, "_projection_scatter") is on
+    assert bool(warned) is (flag and rotated), warned
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_flag_without_seq_parallel_warns_and_patches_nothing(monkeypatch, flag):
+    """TPU_PREFILL_OPROJ_PER_CHUNK cannot act without TPU_PREFILL_SEQ_PARALLEL:
+    the patch entry says so once and installs nothing."""
+    from vllm_torchtpu import envs
+
+    warned = []
+    monkeypatch.setattr(envs, "TPU_PREFILL_SEQ_PARALLEL", False)
+    monkeypatch.setattr(envs, "TPU_PREFILL_OPROJ_PER_CHUNK", flag)
+    monkeypatch.setattr(
+        prefill_token_split.logger,
+        "warning_once",
+        lambda msg, *a, **k: warned.append(msg),
+    )
+    before = prefill_token_split._UPSTREAM_MODEL_FORWARD
+    assert prefill_token_split.maybe_patch_deepseek_v2() is None
+    assert prefill_token_split._UPSTREAM_MODEL_FORWARD is before
+    assert bool(warned) is flag, warned
 
 
 def test_small_buckets_keep_todays_forward(upstream):

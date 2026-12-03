@@ -2505,7 +2505,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step's rows once and projects and reduce-scatters each chunk as soon as
     # it exists, so the reduce-scatter runs under the next chunk's matmul and
     # no chunk is sliced out of a whole-step product. Same bits as the
-    # whole-step projection; off keeps today's o_proj path.
+    # whole-step projection; off keeps today's o_proj path. A selector between
+    # the two o_proj implementations while the per-chunk op is new: it is off
+    # until it has run on TPU at this code in CI and in serving on a
+    # non-rotated configuration. Then it becomes the default and the flag goes;
+    # if the rotated per-chunk path comes to cover those meshes, the flag and
+    # the op go instead.
     "TPU_PREFILL_OPROJ_PER_CHUNK": env_bool("TPU_PREFILL_OPROJ_PER_CHUNK"),
     # RMSNorm (and fused add + RMSNorm) on >= MIN_TOKENS rows of a >= MIN_HIDDEN
     # residual stream runs as one Pallas pass (layers/adapter/rmsnorm.py) instead of

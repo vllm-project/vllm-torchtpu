@@ -562,6 +562,12 @@ class TokenSplit:
         self._scatter = _token_op(mesh, "scatter")
         self.rotated = places is not None
         self.chunked_projection = not self.rotated and envs.TPU_PREFILL_OPROJ_PER_CHUNK
+        if envs.TPU_PREFILL_OPROJ_PER_CHUNK and self.rotated:
+            logger.warning_once(
+                "TPU_PREFILL_OPROJ_PER_CHUNK has no effect: the rotated collectives "
+                "(TPU_PREFILL_ROTATED_COLLECTIVES) run o_proj's reduce-scatter on "
+                "this mesh"
+            )
         if self.rotated:
             self._rotated_scatter = _rotated_op(mesh, "scatter", places)
             self._rotated_gather = _rotated_op(mesh, "gather", places)
@@ -736,7 +742,14 @@ def maybe_patch_deepseek_v2(*args: object, **kwargs: object) -> None:
     """Install the split-aware DeepseekV2Model.forward under
     TPU_PREFILL_SEQ_PARALLEL; it is today's forward until `arm` runs."""
     global _UPSTREAM_MODEL_FORWARD
-    if not envs.TPU_PREFILL_SEQ_PARALLEL or _UPSTREAM_MODEL_FORWARD is not None:
+    if not envs.TPU_PREFILL_SEQ_PARALLEL:
+        if envs.TPU_PREFILL_OPROJ_PER_CHUNK:
+            logger.warning_once(
+                "TPU_PREFILL_OPROJ_PER_CHUNK has no effect without "
+                "TPU_PREFILL_SEQ_PARALLEL"
+            )
+        return None
+    if _UPSTREAM_MODEL_FORWARD is not None:
         return None
     from vllm.model_executor.models import deepseek_v2
 
