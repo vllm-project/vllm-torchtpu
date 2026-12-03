@@ -214,7 +214,9 @@ class RejectionSampler:
                 apply_topk_topp,
                 draft_probs,
                 apply_top_k,
-                *self._row_split_args(target_logits, draft_probs),
+                *self._row_split_args(
+                    target_logits, draft_probs, num_draft_tokens, max_draft_tokens
+                ),
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -256,7 +258,11 @@ class RejectionSampler:
 
 
     def _row_split_args(
-        self, target_logits: torch.Tensor, draft_probs: torch.Tensor | None
+        self,
+        target_logits: torch.Tensor,
+        draft_probs: torch.Tensor | None,
+        num_draft_tokens: torch.Tensor | None = None,
+        max_draft_tokens: int = 0,
     ) -> tuple[torch.Tensor, int] | tuple[()]:
         """``(rank, tp)`` for `_random_rejection_sample_with_segment` when
         TPU_SPEC_VERIFY_ROW_SPLIT splits this verify's rows over the TP
@@ -272,8 +278,38 @@ class RejectionSampler:
             or target_logits.shape[0] % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
         ):
+            self._log_verify_rows(target_logits, num_draft_tokens, max_draft_tokens, None)
             return ()
+        self._log_verify_rows(target_logits, num_draft_tokens, max_draft_tokens, split[1])
         return split
+
+    def _log_verify_rows(
+        self,
+        target_logits: torch.Tensor,
+        num_draft_tokens: torch.Tensor | None,
+        max_draft_tokens: int,
+        tp: int | None,
+    ) -> None:
+        """Host-side shape log, once per verify program shape: the rows the
+        non-greedy verify runs its vocabulary-wide work on, and how the
+        TPU_SPEC_VERIFY_ROW_SPLIT splits them (static shapes only)."""
+        reqs = -1 if num_draft_tokens is None else int(num_draft_tokens.shape[0])
+        key = (tuple(target_logits.shape), reqs, tp)
+        seen = self.__dict__.setdefault("_verify_rows_logged", set())
+        if key in seen:
+            return
+        seen.add(key)
+        rows = int(target_logits.shape[0])
+        logger.info(
+            "Spec verify rows: %d logits rows x vocab %d (padded reqs %d, K %d, "
+            "reqs x (K+1) = %d); row split %s.",
+            rows,
+            int(target_logits.shape[-1]),
+            reqs,
+            max_draft_tokens,
+            reqs * (max_draft_tokens + 1),
+            "off" if tp is None else f"{tp} ranks x {rows // tp} rows = {rows}",
+        )
 
 
 def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
