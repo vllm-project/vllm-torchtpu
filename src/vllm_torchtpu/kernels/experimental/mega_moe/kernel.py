@@ -193,7 +193,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
-            act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None):
+            act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
+            rank_axis=None):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -225,16 +226,17 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             c.start()
     else:
         (ar1_sems, ar2_sems, hsem, esem) = rest
-    me = rank_ref[0]
+    # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
+    me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
     cw = h // n
     f2 = 2 * fs
 
-    if "nobarrier" not in probe:
-        barrier = pltpu.get_barrier_semaphore()
+    if barrier and "nobarrier" not in probe:
+        bsem = pltpu.get_barrier_semaphore()
         for d in range(n):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, n)
+            pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(bsem, n)
     if "empty" in probe:
         if probe & {"inany", "outany", "nobarrier"} and probe - {"empty", "inany", "outany", "nobarrier", "wany"}:
             raise ValueError(probe)
@@ -610,16 +612,39 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         c.wait_send()
 
 
-def _no_tab(kern, rank_ref, *refs, **kw):
-    """The kernel without the layout-table operand (hier off): tab_ref is never read on the flat path."""
-    return kern(rank_ref, None, *refs, **kw)
+def _scalars(kern, has_rank, has_tab, *refs, **kw):
+    """The kernel with only the scalar-prefetch operands the call has: no layout table with hier off (tab_ref is
+    never read on the flat path), no rank operand with rank_axis (the rank comes from the device id)."""
+    rank_ref = refs[0] if has_rank else None
+    tab_ref = refs[int(has_rank)] if has_tab else None
+    return kern(rank_ref, tab_ref, *refs[int(has_rank) + int(has_tab):], **kw)
+
+
+_N_OPS = 12  # operands per layer after the scalar prefetch
+
+
+def _kernel_x2(rank_ref, tab_ref, *refs, **kw):
+    """x2 (timing probe, M1): two consecutive MoE tails in one call, with no attention between them. Layer 2's
+    o_proj partial and residual operands get + bf16(layer-1 output * 1e-30) first (the microbench chain's glue),
+    so its first all-reduce cannot start before layer 1 has finished. One barrier per call: layer 2 skips it, as
+    its first all-reduce only writes buffers (recv1 / y1, the AR1 semaphores) every peer finished reading in
+    layer 1 before it sent anything for layer 2, and the two all-reduces of a layer use disjoint buffers."""
+    a, b = refs[:_N_OPS], refs[_N_OPS:2 * _N_OPS]
+    out_ref, resout_ref = refs[2 * _N_OPS:2 * _N_OPS + 2]
+    mid_out, mid_res, xa2v, res2v, *scr = refs[2 * _N_OPS + 2:]
+    _kernel(rank_ref, tab_ref, *a, mid_out, mid_res, *scr, **kw)
+    d = mid_out[...] * jnp.asarray(1e-30, BF16)
+    xa2v[...] = b[0][...] + d
+    res2v[...] = b[1][...] + d
+    _kernel(rank_ref, tab_ref, xa2v, res2v, *b[2:], out_ref, resout_ref, *scr, barrier=False, **kw)
 
 
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
-           ar_shot=0, gate_pre=False, ar2l=None):
+           ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset()):
     fs = f2 // 2
+    assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     k = h
     nch = (rows - k) // fs
     assert nch * f2 == h, (rows, k, fs, h)
@@ -627,14 +652,16 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     kern = functools.partial(
-        _kernel, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
+        _kernel if layers == 1 else _kernel_x2, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
-        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l)
+        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis)
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
                  jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
-    scratch = [
+    # x2: layer 1's (out, residual) and layer 2's glued (o_proj partial, residual), ahead of the shared scratch.
+    scratch = [pltpu.VMEM((mp, h), BF16)] * (4 if layers == 2 else 0)
+    scratch += [
         pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),  # AR1
         pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),  # AR2 (+ src)
         pltpu.VMEM((mp, h), BF16),  # normed rows
@@ -668,32 +695,39 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
                       hier=bool(hier))
     used += ((ar_shot & 1) + (ar_shot >> 1 & 1)) * _nbytes((n, mp, h), BF16)
     used += _nbytes((e, h), BF16) if gate_pre else 0
+    used += (layers - 1) * (4 * _nbytes((mp, h), BF16) + 2 * _nbytes((mp, h), BF16))  # x2 scratch + 2nd inputs
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
-    if not hier:
-        kern = functools.partial(_no_tab, kern)
+    kern = functools.partial(_scalars, kern, rank_axis is None, bool(hier))
     return pl.pallas_call(
         kern, **extra,
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             # The layout table is a second scalar-prefetch operand only with hier: without it the call has the
             # flat kernel's operand list (an extra SMEM operand per call measured ~+1.4 us/layer, L1 twin c4).
-            num_scalar_prefetch=2 if hier else 1,
+            num_scalar_prefetch=int(bool(hier)) + int(rank_axis is None),
             in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
-                      [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2),
+                      [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2)
+            * layers,
             out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=None if "nobarrier" in parse_probe(probe)[0] else COLLECTIVE_ID,
-            vmem_limit_bytes=min(max(used + (12 << 20), 32 << 20), 60 << 20)),
-        name=f"mega_moe{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}{f'_ar2l{ar2l}' if ar2l else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
+            vmem_limit_bytes=min(max(used + (12 << 20), 32 << 20), 60 << 20),
+            # copts (M1 call-overhead arms): sdb = no default device barrier ahead of the call (the kernel's
+            # own barrier-semaphore round still orders the ranks); dsc / dbc = no semaphore / bounds checks.
+            **({"skip_device_barrier": True} if "sdb" in copts else {}),
+            **({"disable_semaphore_checks": True} if "dsc" in copts else {}),
+            **({"disable_bounds_checks": True} if "dbc" in copts else {})),
+        name=f"mega_moe{'_x2' if layers == 2 else ''}{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}{f'_ar2l{ar2l}' if ar2l else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
     )
 
 
 def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
-             wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None):
+             wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
+             copts=()):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -718,7 +752,12 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     hier = (layout table, mode, min_rows, max_rows) (tp_all_reduce_hier.layout_table, "ag" | "full";
     TPU_TP_PALLAS_ALL_REDUCE_HIER_{MODE,MIN_ROWS,ROWS}) or None: when the padded rows are in [min_rows, max_rows]
     and n == 8, both all-reduces run the two-level protocol in-kernel, with the bits of the served two-level
-    kernel (full: not the flat kernel's); otherwise the flat protocol."""
+    kernel (full: not the flat kernel's); otherwise the flat protocol.
+
+    second (timing probe, M1): a second layer's (x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
+    tw, ts, row_mask) run in the same call after this one (_kernel_x2); returns that layer's two outputs only.
+    rank_axis: the shard_map mesh axis; the kernel takes its rank from lax.axis_index (rank is then unused, and
+    the call has no rank scalar-prefetch operand). copts: call-level compiler options (sdb / dsc / dbc)."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -731,12 +770,16 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
         bd2 = mp >= AUTO_BD2_MIN_ROWS and mp % ROW_PACK != 0
     bd2 = bool(bd2) and bd2_ok
     pad = ((0, mp - t), (0, 0))
-    xa = jnp.pad(x_attn, pad) if mp != t else x_attn
-    res = jnp.pad(residual, pad) if mp != t else residual
-    if row_mask is None:
-        mask = (jnp.arange(mp) < t).astype(F32).reshape(mp, 1)
-    else:
-        mask = jnp.pad((row_mask.reshape(-1) != 0).astype(F32), (0, mp - t)).reshape(mp, 1)
+
+    def operands(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, row_mask):
+        xa = jnp.pad(x_attn, pad) if mp != t else x_attn
+        res = jnp.pad(residual, pad) if mp != t else residual
+        if row_mask is None:
+            mask = (jnp.arange(mp) < t).astype(F32).reshape(mp, 1)
+        else:
+            mask = jnp.pad((row_mask.reshape(-1) != 0).astype(F32), (0, mp - t)).reshape(mp, 1)
+        return (xa, res, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
+                sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
     hier_mode = None
     tab = None
     if hier is not None:
@@ -749,11 +792,15 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
-                  None if ar2l is None or hier_mode is not None else int(ar2l))
-    pre = (rank.reshape(1).astype(jnp.int32),) + ((tab,) if hier_mode else ())
-    outs = call(*pre, xa, res, norm_w.reshape(1, h).astype(F32),
-                bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
-                sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
+                  None if ar2l is None or hier_mode is not None else int(ar2l), 1 if second is None else 2,
+                  rank_axis, frozenset(copts))
+    if set(copts) - {"sdb", "dsc", "dbc"}:
+        raise ValueError(copts)
+    pre = (() if rank_axis is not None else (rank.reshape(1).astype(jnp.int32),)) + ((tab,) if hier_mode else ())
+    ops = operands(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, row_mask)
+    if second is not None:
+        ops += operands(*second)
+    outs = call(*pre, *ops)
     outs = [o[:t] for o in outs]
     if debug:
         return outs[0], outs[1], tuple(outs[2:])

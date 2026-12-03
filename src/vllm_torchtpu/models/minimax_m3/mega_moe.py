@@ -42,7 +42,12 @@ served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
 bits as the served two-level kernel there, not the flat one); wdma fetches the router and
 shared-expert weights in-kernel at entry (measured slower, j-5ac21e88);
 gate_bf16 registers a bf16 copy of the router weight on each armed layer that
-both the served router and the kernel read (persist_bf16_router).
+both the served router and the kernel read (persist_bf16_router). Call-overhead
+options (M1, same bits): norank takes the rank from the device id (no rank
+scalar-prefetch operand; the rank tensor stays in the op's operand list); sdb
+skips the default device barrier ahead of the call (the kernel's own barrier
+round still orders the ranks); dsc / dbc drop Mosaic's semaphore / bounds
+checks.
 
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
 all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
@@ -118,12 +123,14 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
     return None
 
 
-def _jax_body(n, statics, hier=None):
+def _jax_body(n, statics, hier=None, axis=None):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
     kw = dict(wdma="wdma" in opts, gate_pre="gate_pre" in opts,
-              ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0))
+              ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
+              rank_axis=axis if "norank" in opts else None,
+              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
              rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
@@ -152,7 +159,7 @@ def _build_op(mesh, n: int, statics: tuple, hier=None):
     # Every operand is this rank's tensor (sharded on axis 0) except the EP
     # start, a 0-d per-rank value the kernel never reads.
     specs = tuple(P() if i == _START else spec for i in range(_N_IN + 1))
-    body = _jax_body(n, statics, hier)
+    body = _jax_body(n, statics, hier, axis)
     sharded = jax.shard_map(body, mesh=mesh, in_specs=specs, out_specs=(spec, spec), check_vma=False)
 
     # torch_tpu reads the operand types from these annotations.
@@ -171,7 +178,7 @@ def _build_op(mesh, n: int, statics: tuple, hier=None):
     return op
 
 
-OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier", "gate_bf16")
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier", "gate_bf16", "norank", "sdb", "dsc", "dbc")
 
 
 def persist_bf16_router(moe: Any) -> None:
