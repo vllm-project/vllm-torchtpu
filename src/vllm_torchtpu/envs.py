@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PACKED_PROMPT_IDS: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
     VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
+    TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY: bool = False
 
 
 def env_with_choices(
@@ -1391,6 +1392,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default off until each of the 2 parts has its own A/B data
     # (deepseek_v41/common/host_gather.py, host_transfer.py).
     "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
+    # The runner records device events around its stages only when a KV
+    # connector exists: its stats are the timings' only reader. Default off
+    # (every step records them, runner/tpu_runner.py) until A/B data beyond
+    # DeepSeek-V4.1-Flash on v7x-8.
+    "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY": env_bool(
+        "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY"
+    ),
 }
 
 

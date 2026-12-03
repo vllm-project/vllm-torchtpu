@@ -203,6 +203,7 @@ class TestTpuCompilerCache:
             "TPU_SIDE_CHANNEL_PORT",
             "TPU_USE_RAIDEN_CONNECTOR",
             "DEBUG_TPU_LOCAL_RANK_OFFSET",
+            "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY",
             "RAIDEN_DISABLE_SINGLETON_WORKER",
             "RAIDEN_SHM_KEY",
             "SPEC_WARMUP",

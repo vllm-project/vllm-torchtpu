@@ -139,7 +139,7 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
 )
-from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
+from vllm_torchtpu.runner.stage_timing import RunnerStageTiming, UnreadStageTiming
 from vllm_torchtpu.runner.structured_decoding_manager import StructuredDecodingManager
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
@@ -1011,7 +1011,16 @@ class TPUModelRunner(GPUModelRunner):
         self._token_padding_state: token_padding.TokenPaddingState | None = None
 
         self._init_phased_profiling()
-        self._stage_timing = RunnerStageTiming(profiler_rank)
+        self._init_stage_timing(profiler_rank)
+
+    def _init_stage_timing(self, profiler_rank: int) -> None:
+        # Only a KV connector's stats read the stage timings; whether one
+        # exists is known in initialize_kv_cache.
+        self._stage_timing: RunnerStageTiming | UnreadStageTiming = (
+            UnreadStageTiming()
+            if envs.TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY
+            else RunnerStageTiming(profiler_rank)
+        )
 
     def _init_num_reqs_caps(self) -> None:
         # Pallas SMEM-aware num_reqs caps. DeepSeek-V4.1 v2
@@ -1630,6 +1639,9 @@ class TPUModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with set_current_vllm_config(self.vllm_config):
             self.kv_cache_manager.initialize_kv_cache(kv_cache_config)
+        # The worker sets up the KV connector just before this call.
+        if envs.TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY and has_kv_transfer_group():
+            self._stage_timing = RunnerStageTiming(self._profiler_rank)
 
     def get_kv_prewarm_shapes(self) -> list[int]:
         return self.kv_cache_manager.get_kv_prewarm_shapes()
