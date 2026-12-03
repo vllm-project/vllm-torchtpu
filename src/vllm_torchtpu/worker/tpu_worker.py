@@ -361,32 +361,85 @@ class TPUWorker(WorkerBase):
                 # every worker in this replica, since it's sliced
                 # deterministically out of the same parent-established list
                 # every sibling worker also inherited.
+                from torch_tpu._internal.utils import hardware as _tpu_hw
+
+                from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
                 full_sb_addresses = os.environ.get(
                     "TORCH_TPU_SLICEBUILDER_ADDRESSES", ""
                 )
                 sb_addresses = full_sb_addresses.split(",") if full_sb_addresses else []
-                start = dp_rank * per_engine_world
-                my_sb_addresses = sb_addresses[start : start + per_engine_world]
-                if len(my_sb_addresses) == per_engine_world:
-                    os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
-                        my_sb_addresses
+                _v7_pair_tp1 = (
+                    per_engine_world == 1
+                    and dp_size >= 2
+                    and dp_size % 2 == 0
+                    and (_tpu_hw.get_devices_per_chip() or 1) == 2
+                )
+                if _v7_pair_tp1:
+                    pair_idx = dp_rank // 2
+                    sub_rank = dp_rank % 2
+                    pair_start = pair_idx * 2
+                    my_sb_addresses = sb_addresses[pair_start : pair_start + 2]
+                    if len(my_sb_addresses) == 2:
+                        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
+                            my_sb_addresses
+                        )
+                    os.environ["TORCH_TPU_TOPOLOGY"] = TpuPlatform._get_tpu_topology(2)
+                    os.environ["WORLD_SIZE"] = "2"
+                    os.environ["LOCAL_WORLD_SIZE"] = "2"
+                    os.environ["RANK"] = str(sub_rank)
+                    os.environ["LOCAL_RANK"] = str(sub_rank)
+                    pair_ports = [
+                        p
+                        for p in os.environ.get(
+                            "TORCH_TPU_V7_PAIR_MASTER_PORTS", ""
+                        ).split(",")
+                        if p
+                    ]
+                    pair_master_addr = None
+                    pair_master_port = None
+                    if len(pair_ports) > pair_idx:
+                        pair_master_addr = "127.0.0.1"
+                        pair_master_port = pair_ports[pair_idx]
+                        os.environ["MASTER_ADDR"] = pair_master_addr
+                        os.environ["MASTER_PORT"] = pair_master_port
+                    if self.profile_rank == 0 and dp_rank > 0:
+                        self.profile_rank = dp_rank
+                    logger.info(
+                        "TPU v7x TP=1xDP=%d paired PjRt bootstrap: dp_rank=%d "
+                        "pair=%d sub_rank=%d chip_dev=%d topology=%s "
+                        "master=%s:%s sb=%s",
+                        dp_size,
+                        dp_rank,
+                        pair_idx,
+                        sub_rank,
+                        binding.native_local_rank,
+                        os.environ["TORCH_TPU_TOPOLOGY"],
+                        pair_master_addr,
+                        pair_master_port,
+                        os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"),
                     )
                 else:
-                    logger.warning(
-                        "Expected %d slicebuilder addresses for dp_rank=%d "
-                        "at offset %d, found %d in inherited list %r; "
-                        "leaving TORCH_TPU_SLICEBUILDER_ADDRESSES as-is.",
-                        per_engine_world,
-                        dp_rank,
-                        start,
-                        len(my_sb_addresses),
-                        full_sb_addresses,
+                    start = dp_rank * per_engine_world
+                    my_sb_addresses = sb_addresses[start : start + per_engine_world]
+                    if len(my_sb_addresses) == per_engine_world:
+                        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
+                            my_sb_addresses
+                        )
+                    else:
+                        logger.warning(
+                            "Expected %d slicebuilder addresses for dp_rank=%d "
+                            "at offset %d, found %d in inherited list %r; "
+                            "leaving TORCH_TPU_SLICEBUILDER_ADDRESSES as-is.",
+                            per_engine_world,
+                            dp_rank,
+                            start,
+                            len(my_sb_addresses),
+                            full_sb_addresses,
+                        )
+                    os.environ["TORCH_TPU_TOPOLOGY"] = TpuPlatform._get_tpu_topology(
+                        per_engine_world
                     )
-                from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
-                os.environ["TORCH_TPU_TOPOLOGY"] = TpuPlatform._get_tpu_topology(
-                    per_engine_world
-                )
                 # Request this worker's own physical chip explicitly,
                 # instead of relying on the flattened-rank chip binding EP
                 # uses, so independent replicas don't contend for the same

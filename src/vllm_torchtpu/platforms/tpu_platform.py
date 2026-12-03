@@ -1434,6 +1434,19 @@ class TpuPlatform(Platform):
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_PORT", str(portpicker.pick_unused_port())
                 )
+                if (
+                    parallel_config.world_size == 1
+                    and dp_size >= 2
+                    and dp_size % 2 == 0
+                    and (hardware.get_devices_per_chip() or 1) == 2
+                ):
+                    os.environ.setdefault(
+                        "TORCH_TPU_V7_PAIR_MASTER_PORTS",
+                        ",".join(
+                            str(portpicker.pick_unused_port())
+                            for _ in range(dp_size // 2)
+                        ),
+                    )
                 if parallel_config.enable_expert_parallel:
                     # EP's expert-combine collective genuinely spans every
                     # DP*TP worker, so torch_tpu needs one shared slice
