@@ -1485,6 +1485,9 @@ IDENTITY_KINDS = {
     "the KV fold, its wire, the DCP identity, the recompute warm-up and the step "
     "record, which leave the graph as is",
     "executable_fp": "not readable in the process",
+    "aliases": "every buffer the bucket's first call passed as more than one "
+    "operand, each operand's name, role and write status (mk_alias.first_call; "
+    "a written one is refused); null before the op's first call",
     "flags_at_release": "TPU_MK_CUT_FLAGS_AT_RELEASE: the step flags are checked "
     "where the step's tokens are released (off: at the copy's first wait)",
     "libtpu": "argv libtpu logged for this process (its log under TPU_LOG_DIR), "
@@ -1539,6 +1542,7 @@ def identity(
                 "rows": rows,
                 "prefix": prefix,
                 "export_key": op.info.get("export_key"),
+                "aliases": op.info.get("aliases"),
                 "mk_fp": fps[0] if len(fps) == 1 else (fps or None),
                 "registered": op.info.get("registered"),
                 "front_key": front,

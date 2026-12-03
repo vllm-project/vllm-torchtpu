@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Buffers the cut step's module takes under more than one operand
+(Ruling 292.2).
+
+A listing gate identifies a buffer by its operand slot, so two slots that are
+one tensor look like two buffers to it: a kernel that writes through one slot
+and reads through the other passes the gate. The wrapper refuses a bind or a
+call that passes one buffer as several operands when the module may write any
+of them, and records every buffer it passes as several operands, each
+read-only.
+
+Host code at bind and at the op's first call. It stays out of the sources an
+armed start's compile key hashes (tpu_compiler._MK_RUNTIME_CACHE_KEY_PATHS),
+so editing it moves no key.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Operand roles the module only reads: the experts, the laid weights, tables
+# and plans and the run-time zero (CutOp.RO_ROLES, Ruling 244.4), and the
+# step's rotary trig and grid page table, which the engine fills on the device
+# each step for the kernels to read (serving-roofline
+# bottomup/compose/mk_serve.py Serve.role).
+READ_ONLY_ROLES = frozenset(
+    {"expert", "weight", "table", "lane_table", "plan", "zero", "trig", "gptab"}
+)
+# Operand roles the module writes (Serve.role, CutServe.role; design F4): the
+# latent pools in place, the index pools through their page writers, the
+# step's rows, scratch, a part's staged index records and the caller's gather
+# slots. A role in neither set counts as written.
+WRITTEN_ROLES = frozenset({"pool", "index", "rows", "scratch", "staging", "slots"})
+READ_ONLY = "read-only"
+
+
+def operand_writes(roles, side: dict | None) -> dict[str, str]:
+    """Gives, by operand name, why the module may write each operand it may
+    write; an operand left out is read-only. `roles`: the op's (name, role,
+    ...) per operand; `side`: the export's sidecar (mk_export.save's record).
+
+    Written: what the sidecar records (an output named for the operand, bare
+    or with "@", a donated position, an own-token or guard flag row), a role
+    in WRITTEN_ROLES, and a role in neither role set. Without a sidecar that
+    records the operand order, or with one whose order is not `roles`', every
+    operand counts as written."""
+    names = [r[0] for r in roles]
+    inputs = (side or {}).get("inputs") or {}
+    order = inputs.get("order")
+    if order is None:
+        return dict.fromkeys(names, "no export sidecar with the operand order")
+    if list(order) != names:
+        return dict.fromkeys(
+            names, "the export sidecar's operand order is not the bind's"
+        )
+    have = set(names)
+    out: dict[str, str] = {}
+    for o in inputs.get("outs") or ():
+        base = o[:-1] if o.endswith("@") else o
+        if base in have:
+            out.setdefault(base, f"the sidecar's output {o!r}")
+    for i in inputs.get("donate") or ():
+        if not 0 <= int(i) < len(names):
+            return dict.fromkeys(
+                names, f"the export sidecar donates position {i}, past the operands"
+            )
+        out.setdefault(names[int(i)], f"the sidecar's donated position {int(i)}")
+    flags = (side or {}).get("flag_rows") or {}
+    for kind in ("own", "guard"):
+        for n in flags.get(kind) or ():
+            if n in have:
+                out.setdefault(n, f"the sidecar's {kind} flag row")
+    for n, role, *_ in roles:
+        if n in out:
+            continue
+        if role in WRITTEN_ROLES:
+            out[n] = f"role {role}"
+        elif role not in READ_ONLY_ROLES:
+            out[n] = f"role {role}, whose write status nothing states"
+    return out
+
+
+def buffer_groups(xs) -> list[list[int]]:
+    """Gives the positions of the operands that share one buffer (the same
+    storage on the same device, the storage's address as torch_tpu hands the
+    op its buffer), each group of two or more in position order. A tensor of
+    no bytes shares nothing."""
+    by: dict[tuple[str, int], list[int]] = {}
+    for i, x in enumerate(xs):
+        if x is None:
+            continue
+        st = x.untyped_storage()
+        if st.nbytes() == 0:
+            continue
+        by.setdefault((str(x.device), int(st.data_ptr())), []).append(i)
+    return [g for g in by.values() if len(g) > 1]
+
+
+def aliases(roles, xs, writes: dict[str, str]) -> list[dict[str, Any]]:
+    """Gives every buffer `xs` passes as more than one operand: its shape and
+    dtype and each operand's name, role and write status (READ_ONLY, or why
+    the module may write it, `writes`)."""
+    recs = []
+    for g in buffer_groups(xs):
+        x = xs[g[0]]
+        recs.append(
+            {
+                "shape": [int(s) for s in x.shape],
+                "dtype": str(x.dtype).removeprefix("torch."),
+                "operands": [
+                    {
+                        "name": roles[i][0],
+                        "role": roles[i][1],
+                        "write": writes.get(roles[i][0], READ_ONLY),
+                    }
+                    for i in g
+                ],
+            }
+        )
+    return recs
+
+
+def check(roles, xs, writes: dict[str, str], what: str) -> list[dict[str, Any]]:
+    """Returns `aliases` of `xs`, refused (ValueError) where the module may
+    write any operand of a buffer passed as more than one."""
+    recs = aliases(roles, xs, writes)
+    bad = []
+    for r in recs:
+        ops = r["operands"]
+        written = [o for o in ops if o["write"] != READ_ONLY]
+        if not written:
+            continue
+        listed = ", ".join(f"{o['name']} ({o['role']})" for o in ops)
+        why = "; ".join(f"{o['name']}: {o['write']}" for o in written)
+        bad.append(
+            f"one {r['dtype']} {r['shape']} buffer is passed as {len(ops)} "
+            f"operands, {listed}, and the module may write {why}"
+        )
+    if bad:
+        raise ValueError(
+            f"{what}: {'; '.join(bad)}. A write through one of those operands "
+            "would be read through another, which a gate that identifies "
+            "buffers by operand slot does not see (Ruling 292.2)."
+        )
+    return recs
+
+
+def bind_check(op, args) -> None:
+    """The bound operands against the module's writes (`check`), once the
+    export's sidecar is known; keeps the writes for the first call."""
+    op.alias_writes = operand_writes(op.roles, op.export_side)
+    rows = op.spec["rows"]
+    recs = check(
+        op.roles, args, op.alias_writes, f"cut step b{rows} rank {op.rank}: bind"
+    )
+    op.info["bind_aliases"] = len(recs)
+
+
+def first_call(op, xs) -> None:
+    """The first call's operands against the module's writes (`check`): its
+    buffers passed as more than one operand logged as one MK_ALIASES line and
+    kept in op.info["aliases"] for MK_IDENTITY."""
+    writes = op.alias_writes
+    if writes is None:
+        writes = operand_writes(op.roles, op.export_side)
+    rows = op.spec["rows"]
+    recs = check(op.roles, xs, writes, f"cut step b{rows} rank {op.rank}: call")
+    op.info["aliases"] = recs
+    logger.info(
+        "MK_ALIASES %s",
+        json.dumps({"rank": op.rank, "rows": rows, "tensors": recs}, sort_keys=True),
+    )

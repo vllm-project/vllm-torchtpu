@@ -43,6 +43,7 @@ import torch
 
 from vllm_torchtpu import mk_envs as envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import mk_alias
 from vllm_torchtpu.runner import mk_tables as MT
 
 logger = init_logger(__name__)
@@ -1370,6 +1371,10 @@ class CutOp(ProgramOp):
     guard_flag_rows: tuple[str, ...] = ()
     guard_pos: tuple[int, ...] = ()
     export_meta: dict | None = None
+    # The export's sidecar as loaded, or the record the lowering stores; the
+    # operands the module may write by it (mk_alias.operand_writes).
+    export_side: dict | None = None
+    alias_writes: dict | None = None
 
     def __init__(self, rows: int | None = None) -> None:
         """`rows`: the bucket this op serves, one op a bucket (design 23.5),
@@ -1642,6 +1647,7 @@ class CutOp(ProgramOp):
         if envs.TPU_MK_CUT_DIGESTS:
             self.info["digests"] = self._digests(weights_host)
         self._build_cut_op(sv)
+        mk_alias.bind_check(self, args)
         self.info.update(
             bind_s=round(time.monotonic() - t0, 1),
             operands=len(sv.order),
@@ -2069,9 +2075,13 @@ class CutOp(ProgramOp):
             self.out_kept = kept
             self.writes_back = []
             logged: list[bool] = []
+            alias_checked: list[bool] = []
 
             @torch.library.custom_op(op_name, mutates_args=("xs",))
             def op(xs: list[torch.Tensor]) -> list[torch.Tensor]:
+                if not alias_checked:
+                    alias_checked.append(True)
+                    mk_alias.first_call(me, xs)
                 # The pools are registered with tpu-raiden by HBM address: the
                 # donated pool's output must be the pool's own buffer (the
                 # module's alias entries), so set_ only refreshes the handle.
@@ -2125,9 +2135,13 @@ class CutOp(ProgramOp):
         fresh_layers = set(envs.TPU_MK_CUT_FRESH_LAYERS)
         metered: list[bool] = []
         moe_timed: list[bool] = []
+        alias_checked: list[bool] = []
 
         @torch.library.custom_op(op_name, mutates_args=())
         def op(xs: list[torch.Tensor]) -> list[torch.Tensor]:
+            if not alias_checked:
+                alias_checked.append(True)
+                mk_alias.first_call(me, xs)
             if envs.TPU_MK_CUT_ADDR_LOG and not spans_logged:
                 spans_logged.append(True)
                 me._log_spans(xs)
@@ -2864,7 +2878,7 @@ class CutOp(ProgramOp):
             )
         if taken:
             assert got is not None
-            self.export_meta = got[1]
+            self.export_meta = self.export_side = got[1]
             # The rule the stored step was lowered under, as its sidecar has it.
             side_rule = got[1].get("inputs", {}).get("share_rule")
             if side_rule != rule:
@@ -2895,19 +2909,15 @@ class CutOp(ProgramOp):
         if side_off:
             self.info["side_effects"] = "off, checked"
         self.info["export"] = "lowered"
+        self.export_side = dict(
+            times,
+            inputs=inputs,
+            side_effects="checked" if side_off else "on",
+            flag_rows=self._flag_rows(),
+        )
         if folder and self.rank == 0:
             try:
-                kept = not mk_export.save(
-                    folder,
-                    name,
-                    stored,
-                    dict(
-                        times,
-                        inputs=inputs,
-                        side_effects="checked" if side_off else "on",
-                        flag_rows=self._flag_rows(),
-                    ),
-                )
+                kept = not mk_export.save(folder, name, stored, self.export_side)
                 self.info["export"] = (
                     "lowered, the stored one kept" if kept else "lowered, stored"
                 )
