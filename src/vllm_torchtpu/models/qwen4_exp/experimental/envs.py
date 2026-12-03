@@ -299,6 +299,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
     "TPU_MOE_NONEP_COMBINE_PACKED": env_bool("TPU_MOE_NONEP_COMBINE_PACKED"),
+    "TPU_MOE_NONEP_COMBINE_PRESORTED": env_bool("TPU_MOE_NONEP_COMBINE_PRESORTED"),
     "TPU_MOE_NONEP_DISPATCH_CHUNKS": env_with_choices(
         "TPU_MOE_NONEP_DISPATCH_CHUNKS", "1", ["1", "2", "4"], case_sensitive=False
     ),

@@ -60,14 +60,16 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         permute = envs.TPU_MOE_NONEP_PERMUTE
         gather = envs.TPU_MOE_NONEP_GATHER
         dispatch_chunks = int(envs.TPU_MOE_NONEP_DISPATCH_CHUNKS)
-        combine_presorted = envs.TPU_MOE_COMBINE_PRESORTED
+        combine_presorted = (
+            envs.TPU_MOE_COMBINE_PRESORTED or envs.TPU_MOE_NONEP_COMBINE_PRESORTED
+        )
     kwargs: dict[str, Any] = dict(
         permute=permute,
         gather=gather,
+        gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
         gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
         fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
         combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
-        gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
         sc_combine_dense=envs.TPU_SC_COMBINE_DENSE,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
