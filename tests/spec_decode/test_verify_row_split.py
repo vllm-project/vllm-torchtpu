@@ -79,7 +79,7 @@ def _batch(seed=0, synthetic=True, vocab=256):
     return batch
 
 
-def _split_run(batch, tp, fault=None):
+def _split_run(batch, tp, fault=None, presplit=False):
     """Every rank's output under the split, the all-gather emulated: a first
     pass records each rank's per-row words, a second hands every rank their
     concatenation in rank order. ``fault``: "rank" makes each rank compute
@@ -102,9 +102,17 @@ def _split_run(batch, tp, fault=None):
             for r in range(tp):
                 current["rank"] = r
                 block = (r + 1) % tp if fault == "rank" else r
+                args = dict(batch)
+                if presplit:
+                    # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: the head delivers only
+                    # this rank's block of the target rows.
+                    per = batch["target_logits"].shape[0] // tp
+                    args["target_logits"] = batch["target_logits"][
+                        block * per : (block + 1) * per
+                    ]
                 outs.append(
                     rs._random_rejection_sample_with_segment_impl(
-                        **batch,
+                        **args,
                         row_split_rank=torch.tensor([block], dtype=torch.int32),
                         row_split_tp=tp,
                     )
@@ -393,6 +401,106 @@ def test_row_block_slice_unarmed_is_reshape(monkeypatch):
     x = torch.arange(96 * 5, dtype=torch.float32).view(96, 5)
     rank = torch.tensor([5], dtype=torch.int32)
     assert torch.equal(rs._rank_vocab_rows(x, rank, 12), rs._rank_rows(x, rank, 12))
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_presplit_block_matches_unsplit(monkeypatch, synthetic, seed):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: target_logits holding only the rank's
+    block gives the unsplit tokens too."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(seed, synthetic)
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    outs, _ = _split_run(batch, 4, presplit=True)
+    for out in outs:
+        assert torch.equal(out, expected)
+
+
+def test_presplit_without_split_raises():
+    """A rank's block without the row split would sample the wrong rows."""
+    sampler = rs.RejectionSampler()
+    with pytest.raises(ValueError, match="block"):
+        sampler._row_split_args(torch.zeros(3, 8), None, 12)
+
+
+def _head_emulation(tp, rows, num_reqs, hidden=16, vocab=40, fault=None):
+    """compute_verify_logits_split's body on CPU, the TP collectives
+    emulated from every rank's LM head shard; returns each rank's
+    (bonus, target_block) and the unsplit gathered head's rows."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    g = torch.Generator().manual_seed(rows)
+    shard_vocab = -(-vocab // tp)
+    weight = torch.randn(tp * shard_vocab, hidden, generator=g).to(torch.bfloat16)
+    states = torch.randn(rows + 5, hidden, generator=g).to(torch.bfloat16)
+    final_idx = torch.randperm(rows + 5, generator=g)[:rows].to(torch.int32)
+    target_idx = torch.randint(0, rows, (rows,), generator=g, dtype=torch.int32)
+    bonus_idx = torch.randint(0, rows, (num_reqs,), generator=g, dtype=torch.int32)
+
+    def shard_of(r, x):
+        return x @ weight[r * shard_vocab : (r + 1) * shard_vocab].T
+
+    selected = states[final_idx.long()]
+    full = (selected @ weight.T)[:, :vocab]
+    fn = tpu_runner.TPUModelRunner.compute_verify_logits_split
+    fn = getattr(fn, "_torchdynamo_orig_callable", fn)
+    results = []
+    for r in range(tp):
+        model = SimpleNamespace(
+            compute_logits_shard=lambda x, r=r: shard_of(r, x),
+            logits_processor=SimpleNamespace(org_vocab_size=vocab),
+        )
+        group = SimpleNamespace(world_size=tp, device_group=None)
+
+        def a2a(x, out_split, in_split, grp, r=r):
+            sends = [
+                shard_of(src, selected)[target_idx.long()].reshape(
+                    tp, rows // tp, shard_vocab
+                )
+                for src in range(tp)
+            ]
+            order = list(range(tp))
+            if fault == "a2a":
+                order = order[::-1]
+            return torch.stack([sends[src][r] for src in order])
+
+        def gather(x, dim):
+            return torch.cat(
+                [shard_of(src, selected)[bonus_idx.long()] for src in range(tp)],
+                dim=dim,
+            )
+
+        with mock.patch(
+            "torch.distributed._functional_collectives.all_to_all_single", a2a
+        ), mock.patch("vllm.distributed.get_tp_group", lambda: group), mock.patch(
+            "vllm.distributed.tensor_model_parallel_all_gather", gather
+        ):
+            results.append(
+                fn(SimpleNamespace(model=model), states, final_idx, bonus_idx, target_idx)
+            )
+    return results, full[target_idx.long()], full[bonus_idx.long()]
+
+
+@pytest.mark.parametrize("tp,rows,num_reqs", [(2, 8, 2), (4, 16, 4), (4, 32, 8)])
+def test_split_head_matches_gathered_head(tp, rows, num_reqs):
+    """Each rank's target block and the bonus rows equal the gathered head's
+    rows bit for bit (the head math is the same matmul; the rest is data
+    movement)."""
+    results, target, bonus = _head_emulation(tp, rows, num_reqs)
+    per = rows // tp
+    for r, (b, block) in enumerate(results):
+        assert torch.equal(b, bonus)
+        assert torch.equal(block, target[r * per : (r + 1) * per])
+
+
+def test_split_head_fault_is_caught():
+    results, target, _ = _head_emulation(4, 16, 4, fault="a2a")
+    assert not all(
+        torch.equal(block, target[r * 4 : (r + 1) * 4])
+        for r, (_, block) in enumerate(results)
+    )
+
+
 @pytest.mark.parametrize("per_rank", [6, 16, 36])
 def test_verify_block_rows_matches_block_slice(per_rank):
     """The row gather (blocks that are not whole 16-row tiles) and the block
