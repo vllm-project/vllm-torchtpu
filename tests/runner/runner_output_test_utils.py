@@ -256,6 +256,8 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         empty = torch.empty(0, dtype=torch.int32)
         logits_indices = torch.tensor(np.cumsum(counts) - 1)
         end_index = start_index + len(chunk)
+        # The real `_prepare_inputs` leaves each chunk's host input ids here.
+        runner._step_input_ids_cpu = torch.zeros(bucket, dtype=torch.int32)
         return (None, logits_indices, len(chunk), len(chunk), end_index, empty,
                 empty, None, None, None)  # fmt: skip
 
@@ -320,6 +322,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
         _flush_mamba_state_seed_copies=lambda: None,
         _reset_read_offsets_for_new_requests=lambda *_args: None,
         input_ids=torch.zeros(bucket, dtype=torch.int32),
+        _step_input_ids_cpu=torch.zeros(bucket, dtype=torch.int32),
         _apply_async_token_substitution=lambda ids, *_args: ids,
         _record_input_staging_fence=lambda: None,
         _get_model_inputs=lambda ids, _mm: (ids, None),
