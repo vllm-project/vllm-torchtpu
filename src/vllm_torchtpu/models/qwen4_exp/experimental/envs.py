@@ -305,10 +305,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=True
     ),
     "VLLM_TPU_GDN_DIRECT_SOLVE": env_bool("VLLM_TPU_GDN_DIRECT_SOLVE", default=False),
+    "VLLM_TPU_GDN_G1_BODY": env_bool("VLLM_TPU_GDN_G1_BODY"),
     "VLLM_TPU_GDN_LEAN_GLUE": env_bool("VLLM_TPU_GDN_LEAN_GLUE"),
+    "VLLM_TPU_GDN_LEAN_GLUE3": env_bool("VLLM_TPU_GDN_LEAN_GLUE3"),
     "VLLM_TPU_GDN_MIXED_TILE_POW2": env_bool("VLLM_TPU_GDN_MIXED_TILE_POW2"),
     "VLLM_TPU_GDN_PREFILL_BF16_QKV_2D": env_bool("VLLM_TPU_GDN_PREFILL_BF16_QKV_2D"),
-    "VLLM_TPU_GDN_PREFILL_DENSE_CONV": env_bool("VLLM_TPU_GDN_PREFILL_DENSE_CONV"),
     "VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT": env_bool("VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT"),
     "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ": env_bool(
         "VLLM_TPU_GDN_PREFILL_QKV_FROM_PROJ"
@@ -319,16 +320,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_V3_WINDOW_VERIFY": env_bool("VLLM_TPU_GDN_V3_WINDOW_VERIFY"),
     "VLLM_TPU_GDN_WINDOW_FACTORED": env_bool("VLLM_TPU_GDN_WINDOW_FACTORED"),
     "VLLM_TPU_GDN_WINDOW_LOG": env_bool("VLLM_TPU_GDN_WINDOW_LOG"),
+    "VLLM_TPU_GDN_WINDOW_TILE": env_bool("VLLM_TPU_GDN_WINDOW_TILE"),
     "VLLM_TPU_HC_PREFILL_COMBINE_MIX": env_bool("VLLM_TPU_HC_PREFILL_COMBINE_MIX"),
     "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
     "VLLM_TPU_HC_PREFILL_TILE": lambda: (
         None
         if not (
-            os.getenv("VLLM_TPU_HC_PREFILL_TILE") or ""  # experimental-env-read: served reference flags  # noqa: E501
-        ).strip()  # experimental-env-read: served reference flags
+            os.getenv(  # experimental-env-read: served reference flags
+                "VLLM_TPU_HC_PREFILL_TILE"
+            )
+            or ""
+        ).strip()
         else "auto"
-        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
-        == "auto"  # experimental-env-read: served reference flags
+        if (
+            os.getenv(  # experimental-env-read: served reference flags
+                "VLLM_TPU_HC_PREFILL_TILE", ""
+            )
+            .strip()
+            .lower()
+            == "auto"
+        )
         else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
     ),
     "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),

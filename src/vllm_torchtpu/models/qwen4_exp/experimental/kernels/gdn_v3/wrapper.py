@@ -42,12 +42,13 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
     compute_conv1d,
+    compute_g1,
     compute_gdn,
     compute_kda,
     config,
+    g1_select,
     memory_ref,
     metadata,
-    tiling,
     vmem_ldst,
     window_tile,
 )
@@ -190,6 +191,7 @@ def inner_kernel(
     raw_scratch_ref: dict[str, jax.Ref] | None = None,
     window_scratch_refs: tuple[jax.Ref, ...] | None = None,
     act_scratch_ref: jax.Ref | None = None,
+    g1_scratch_refs: dict[str, jax.Ref] | None = None,
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
@@ -222,6 +224,7 @@ def inner_kernel(
             conv inputs, conv weights) when `cfg.per_head_windows`.
         act_scratch_ref: With `cfg.qkv_2d`, the f32 VMEM scratch the 2D bf16
             qkv rows are cast into; it then stands in for `qkv_slot_ref`.
+        g1_scratch_refs: With `cfg.g1_body`, `compute_g1`'s VMEM scratches.
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
             pass their global compute-tile index because their surrounding
@@ -236,46 +239,32 @@ def inner_kernel(
     if p_id is None:
         p_id = pl.program_id(0)
 
-    if cfg.dense_conv:
-        assert carry_conv_scratch_ref is not None
-        assert carry_recurrent_scratch_ref is not None
-        assert act_scratch_ref is not None
-        if cfg.raw_ba:
-            assert raw_scratch_ref is not None
-            for name, raw_ref in (("b", b_slot_ref), ("a", a_slot_ref)):
-                raw_scratch_ref[f"{name}_act"][...] = _load_raw_rows(
-                    raw_ref,
-                    raw_scratch_ref[f"{name}_stage"],
-                    metadata_ref,
-                    p_id,
-                    cfg,
-                    cfg.raw_ba_align,
-                )
-            b_slot_ref = raw_scratch_ref["b_act"]
-            a_slot_ref = raw_scratch_ref["a_act"]
-        _dense_inner_kernel(
-            qkv_slot_ref=qkv_slot_ref,
-            b_slot_ref=b_slot_ref,
-            a_slot_ref=a_slot_ref,
-            conv_state_in_slot_ref=conv_state_in_slot_ref,
-            recurrent_in_slot_ref=recurrent_in_slot_ref,
-            out_slot_ref=out_slot_ref,
-            conv_state_out_slot_ref=conv_state_out_slot_ref,
-            recurrent_out_slot_ref=recurrent_out_slot_ref,
-            metadata_ref=metadata_ref,
-            weights_ref=weights_ref,
-            carry_conv_scratch_ref=carry_conv_scratch_ref,
-            carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
-            dense_ref=act_scratch_ref,
+    if cfg.g1_body:
+        assert log_in_slot_refs is not None and log_out_slot_refs is not None
+        assert g1_scratch_refs is not None
+        compute_g1.g1_factored_tile(
             cfg=cfg,
+            metadata_ref=metadata_ref,
             p_id=p_id,
+            qkv_ref=qkv_slot_ref,
+            b_ref=b_slot_ref,
+            a_ref=a_slot_ref,
+            conv_in_ref=conv_state_in_slot_ref,
+            rec_in_ref=recurrent_in_slot_ref,
+            log_in_refs=log_in_slot_refs,
+            out_ref=out_slot_ref,
+            conv_out_ref=conv_state_out_slot_ref,
+            rec_out_ref=recurrent_out_slot_ref,
+            log_out_refs=log_out_slot_refs,
+            weights_ref=weights_ref,
+            scr=g1_scratch_refs,
         )
         return
 
     if cfg.per_head_windows:
         # Verify-window tile, one position and one value head at a time
-        # (VLLM_TPU_GDN_V3_WINDOW_VERIFY). Raw inputs are staged to the
-        # FP32 tiles inner_kernel would read.
+        # (VLLM_TPU_GDN_WINDOW_TILE / VLLM_TPU_GDN_V3_WINDOW_VERIFY). Raw
+        # inputs are staged to the FP32 tiles inner_kernel would read.
         assert window_scratch_refs is not None
         if cfg.raw_qkv:
             assert raw_scratch_ref is not None
@@ -574,152 +563,6 @@ def inner_kernel(
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
 
-def _dense_inner_kernel(
-    *,
-    qkv_slot_ref: jax.Ref,  # [1, aligned_chunk + 16, dim] bf16
-    b_slot_ref: jax.Ref,
-    a_slot_ref: jax.Ref,
-    conv_state_in_slot_ref: jax.Ref,
-    recurrent_in_slot_ref: jax.Ref,
-    out_slot_ref: jax.Ref,
-    conv_state_out_slot_ref: jax.Ref,
-    recurrent_out_slot_ref: jax.Ref,
-    metadata_ref: memory_ref.MetadataRef,
-    weights_ref: memory_ref.WeightRefs,
-    carry_conv_scratch_ref: jax.Ref,
-    carry_recurrent_scratch_ref: jax.Ref,
-    dense_ref: jax.Ref,  # [8 + aligned_chunk, dim] f32
-    cfg: config.GDNConfig,
-    p_id: jax.Array,
-) -> None:
-    """PER_SEQ chunked tile over 2D bf16 rows on token-dense rows
-    (VLLM_TPU_GDN_PREFILL_DENSE_CONV; Qwen3.5's TPU_GDN_PREFILL_DENSE_CONV).
-
-    The compact path keeps one token row per vreg (one of eight sublanes in
-    use), so each conv tap is a whole-vreg op per 128 lanes per token, and it
-    stages the activations through VMEM for strided head loads. Here the
-    tile's rows are unpacked dense, a tap is a sublane shift of one load, and
-    each head is a lane range of the activated rows. The arithmetic is the
-    compact path's, op for op: the conv accumulates from zero in tap order,
-    then the bias, then SiLU; the conv state is the same masked row pick.
-    """
-    chunk, kprev, dim = cfg.chunk_size, cfg.prev_kernel_size, cfg.dim_size
-    align = config.QKV_2D_ROW_ALIGN
-    aligned_chunk = cfg.qkv_2d_aligned_chunk
-
-    # Unpack the tile's rows out of their 16-row aligned DMA window (before the
-    # states are selected, as the compact 2D path does, to keep the VMEM peak).
-    r_prefix = jax.lax.rem(metadata_ref.p_id_to_r_base[p_id, 0], align)
-    for prefix in range(align):
-
-        @pl.when(r_prefix == prefix)
-        def _unpack(prefix=prefix):
-            load_rows = pl.cdiv(prefix + aligned_chunk, align) * align
-            rows = qkv_slot_ref[0, :load_rows, :]
-            dense_ref[8 : 8 + aligned_chunk, :] = rows[
-                prefix : prefix + aligned_chunk, :
-            ].astype(jnp.float32)
-
-    real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
-        metadata_ref=metadata_ref,
-        p_id=p_id,
-        conv_state_in_slot_ref=conv_state_in_slot_ref,
-        recurrent_in_slot_ref=recurrent_in_slot_ref,
-        carry_conv_scratch_ref=carry_conv_scratch_ref,
-        carry_recurrent_scratch_ref=carry_recurrent_scratch_ref,
-        cfg=cfg,
-    )
-    for k in range(kprev):
-        dense_ref[8 - kprev + k : 9 - kprev + k, :] = prev_conv[0, k]
-
-    conv_weight = weights_ref.conv.weight[...].astype(jnp.float32)
-    conv_bias = None
-    if weights_ref.conv.bias is not None:
-        conv_bias = weights_ref.conv.bias[...].astype(jnp.float32)
-
-    # x row `base + t` is row t of the compact path's concat(prev_conv, chunk).
-    x = dense_ref[0 : 8 + chunk, :]
-    base = 8 - kprev
-    y = jnp.zeros((chunk, dim), jnp.float32)
-    for k in range(cfg.kernel_size):
-        y += x[base + k : base + k + chunk] * conv_weight[k]
-    if conv_bias is not None:
-        y += conv_bias.reshape(1, dim)
-
-    # Conv state: the compact path's checkpoint (window 1), the
-    # prev_kernel_size rows ending at the tile's last real token.
-    rs = real_sizes[0]
-    state = x[base + chunk : base + chunk + kprev]
-    for c in range(1, chunk):
-        state = jnp.where(c == rs, x[base + c : base + c + kprev], state)
-    state3 = state.reshape(kprev, 1, dim)
-    if cfg.state_plan is None:
-        conv_state_out_slot_ref[0, 0] = state3.astype(conv_state_out_slot_ref.dtype)
-    else:
-        pl.when(metadata_ref.p_id_is_last_tile[p_id, 0])(
-            functools.partial(
-                vmem_ldst.store_state_region,
-                conv_state_out_slot_ref.at[0, 0],
-                cfg.state_plan.conv,
-                state3,
-            )
-        )
-    carry_conv_scratch_ref[0] = state3
-
-    act = jax.nn.silu(y)
-
-    padding_size = cfg.aligned_num_v_heads - cfg.num_v_heads
-    a_log = jnp.pad(weights_ref.gdn.a_log[...], ((0, padding_size)))
-    dt_bias = jnp.pad(weights_ref.gdn.dt_bias[...], ((0, padding_size)))
-
-    # Heads are lane ranges of the activated rows, q | k | v as
-    # load_activation_as_large reads them.
-    dk, dv = cfg.kq_head_dim, cfg.v_head_dim
-    k_off = cfg.num_kq_heads * dk
-    v_off = 2 * k_off
-
-    def heads(offset, num, width):
-        return jnp.stack(
-            [act[:, offset + h * width : offset + (h + 1) * width] for h in range(num)],
-            axis=0,
-        )[None]
-
-    q_large = heads(0, cfg.num_kq_heads, dk)
-    k_large = heads(k_off, cfg.num_kq_heads, dk)
-    v_large = heads(v_off, cfg.num_v_heads, dv)
-    b_large = jnp.expand_dims(vmem_ldst.load_compact_to_large(b_slot_ref), axis=1)
-    a_large = jnp.expand_dims(vmem_ldst.load_compact_to_large(a_slot_ref), axis=1)
-
-    out, new_recurrent_state = compute_gdn.chunked_gdn(
-        q_large=q_large,
-        k_large=k_large,
-        v_large=v_large,
-        b_large=b_large,
-        a_large=a_large,
-        state_prev=prev_recurrent,
-        a_log=a_log,
-        dt_bias=dt_bias,
-        cfg=cfg,
-        real_sizes=real_sizes,
-    )
-
-    out_slot_ref[...] = out.astype(out_slot_ref.dtype)
-    if cfg.state_plan is None:
-        recurrent_out_slot_ref[...] = new_recurrent_state.astype(
-            recurrent_out_slot_ref.dtype
-        )
-    else:
-        pl.when(metadata_ref.p_id_is_last_tile[p_id, 0])(
-            functools.partial(
-                vmem_ldst.store_state_region,
-                recurrent_out_slot_ref.at[0, 0],
-                cfg.state_plan.recurrent,
-                new_recurrent_state[0, 0],
-            )
-        )
-    carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
-
-
 def outer_kernel(
     # Inputs.
     metadata_ref: memory_ref.MetadataRef,
@@ -744,6 +587,7 @@ def outer_kernel(
     act_scratch_ref: jax.Array | None = None,
     zero_scratch_ref: jax.Array | None = None,
     zero_sem_ref: jax.Array | None = None,
+    g1_scratch_refs: dict[str, jax.Array] | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -838,6 +682,7 @@ def outer_kernel(
         raw_scratch_ref,
         window_scratch_refs,
         act_scratch_ref,
+        g1_scratch_refs,
     )
 
     @pl.with_scoped(
@@ -1163,8 +1008,9 @@ def unpack_kernel_metadata(
         "metadata_only",
         "packed_size",
         "bf16_qkv_2d",
-        "dense_conv",
         "factored_window",
+        "g1_body",
+        "window_tile_mode",
         "lean_glue",
     ),
 )
@@ -1212,8 +1058,9 @@ def fused_conv1d_gdn(
     metadata_only: bool = False,
     packed_size: int = 0,
     bf16_qkv_2d: bool | None = None,
-    dense_conv: bool | None = None,
     factored_window: bool = False,
+    g1_body: bool | None = None,
+    window_tile_mode: bool | None = None,
     lean_glue: bool | tuple[str, ...] | None = None,
     slot_rows: metadata.GdnSlotRows | None = None,
 ) -> (
@@ -1358,7 +1205,7 @@ def fused_conv1d_gdn(
     # CheckpointMode.LOG runs exactly when the plan carries the draft log.
     window_log = pooled and state_plan.log is not None
     if lean_glue is None:
-        lean_glue = envs.VLLM_TPU_GDN_LEAN_GLUE
+        lean_glue = bool(envs.VLLM_TPU_GDN_LEAN_GLUE or envs.VLLM_TPU_GDN_LEAN_GLUE3)
     pieces = (
         frozenset(LEAN_GLUE_PIECES if lean_glue is True else ())
         if isinstance(lean_glue, bool)
@@ -1395,8 +1242,6 @@ def fused_conv1d_gdn(
         assert state_source is not None and state_plan is not None
         if attention_mode != config.AttentionMode.GDN:
             raise NotImplementedError("the draft log is GDN only")
-        if dense_conv or (dense_conv is None and envs.VLLM_TPU_GDN_PREFILL_DENSE_CONV):
-            raise NotImplementedError("the draft log does not support dense_conv")
         config.validate_log_plan(
             state_plan,
             log_positions=num_spec_tokens,
@@ -1414,9 +1259,12 @@ def fused_conv1d_gdn(
     # 2D bf16 rows skip the HBM f32 cast; see `bf16_qkv_2d_eligible`.
     if bf16_qkv_2d is None:
         bf16_qkv_2d = envs.VLLM_TPU_GDN_PREFILL_BF16_QKV_2D
-    # Token-dense conv of the PER_SEQ tile over those rows; see `_dense_inner_kernel`.
-    if dense_conv is None:
-        dense_conv = envs.VLLM_TPU_GDN_PREFILL_DENSE_CONV
+    if g1_body is None:
+        g1_body = envs.VLLM_TPU_GDN_G1_BODY
+    if window_tile_mode is None:
+        window_tile_mode = bool(
+            envs.VLLM_TPU_GDN_WINDOW_TILE or envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
+        )
 
     # Step 1: Validate inputs.
     is_kda = attention_mode == config.AttentionMode.KDA
@@ -1483,7 +1331,7 @@ def fused_conv1d_gdn(
     decode_capacity = num_seqs * (num_spec_tokens + 1)
     qkv_2d_shape = qkv.shape if qkv_cols is None else (qkv.shape[0], qkv_cols)
     qkv_2d = not prepared_qkv and bf16_qkv_2d_eligible(
-        enabled=bf16_qkv_2d,
+        enabled=bool(bf16_qkv_2d),
         shape=qkv_2d_shape,
         dtype=qkv.dtype,
         decode_capacity=decode_capacity,
@@ -1509,7 +1357,7 @@ def fused_conv1d_gdn(
         and not qkv_2d
         and not prepared_qkv
         and raw_eligible(qkv)
-        and (qkv_cols is None or qkv_cols % tiling._DEFAULT_NUM_LANES == 0)
+        and (qkv_cols is None or qkv_cols % num_lanes == 0)
     )
     if qkv_cols is not None and not (qkv_2d or use_raw_qkv):
         qkv = qkv[:, :qkv_cols]
@@ -1546,38 +1394,32 @@ def fused_conv1d_gdn(
     # 2D bf16 rows DMA whole 16-row tiles, so pad the tokens to one.
     packing = config.QKV_2D_ROW_ALIGN if qkv_2d else 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
-    decode_tile_size = min(decode_tile_size, batch_size)
-    # Round the static clip down to a power of two so a non-power-of-two
-    # token bucket (24, 40 rows) stays divisible by the triangular solver's
-    # block size (port of PR #2821 / PR #2438). Dynamic tiling also clips to a
-    # power of two via tiling.clip_mixed_tile_size.
-    mixed_tile_size = tiling.clip_mixed_tile_size(mixed_tile_size, batch_size)
     aligned_num_v_heads = pl.cdiv(n_v, num_lanes) * num_lanes
     window_size = num_spec_tokens + 1
-    decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
-    # KDA stays on static tiles until the VMEM estimate models its gate.
-    if envs.TPU_ENABLE_GDN_DYNAMIC_TILING and not is_kda:
-        decode_tile_size, mixed_tile_size = tiling.get_tile_sizes(
-            batch_size=batch_size,
-            num_seqs=num_seqs,
-            padded_batch_size=padded_batch_size,
-            n_kq=n_kq,
-            n_v=n_v,
-            d_k=d_k,
-            d_v=d_v,
-            kernel_size=kernel_size,
-            conv_state_dim_size=dim if conv_state is None else conv_state.shape[-1],
-            act_out_dtype=act_out_dtype,
-            recurrent_state_dtype=(
-                jnp.float32 if recurrent_state is None else recurrent_state.dtype
-            ),
-            num_lanes=num_lanes,
-            decode_vmem_limit_bytes=decode_vmem_limit_bytes,
-            mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
-            window_size=window_size,
-            qkv_2d=qkv_2d,
-        )
+    decode_tile_size, mixed_tile_size, dynamic_tiling = g1_select.tile_sizes(
+        batch_size=batch_size,
+        num_seqs=num_seqs,
+        padded_batch_size=padded_batch_size,
+        n_kq=n_kq,
+        n_v=n_v,
+        d_k=d_k,
+        d_v=d_v,
+        kernel_size=kernel_size,
+        dim=dim,
+        conv_state_dim_size=dim if conv_state is None else conv_state.shape[-1],
+        act_out_dtype=act_out_dtype,
+        recurrent_state_dtype=(
+            jnp.float32 if recurrent_state is None else recurrent_state.dtype
+        ),
+        num_lanes=num_lanes,
+        num_spec_tokens=num_spec_tokens,
+        is_kda=is_kda,
+        qkv_2d=qkv_2d,
+        decode_tile_size=decode_tile_size,
+        mixed_tile_size=mixed_tile_size,
+    )
+    if dynamic_tiling:
         if qkv_2d and mixed_tile_size % 8:
             # The VMEM fit can cap the chunk below a multiple of 8, which 2D
             # rows do not take; the 16-padded tokens still suit f32 rows.
@@ -1591,31 +1433,6 @@ def fused_conv1d_gdn(
             decode_tile_size,
             mixed_tile_size,
         )
-    else:
-        # Each sequence holds 1 input state slot plus `window` output
-        # checkpoint slots per buffer in VMEM. Shrink the tile so the
-        # double-buffered windows fit in roughly half the scoped-VMEM budget.
-        window = num_spec_tokens + 1
-        num_buffers = config.GDNConfig.__dataclass_fields__["num_buffers"].default
-        state_positions = 1 + window
-        recurrent_bytes_per_seq = state_positions * n_v * d_k * d_v * 4
-        bytes_per_seq = (
-            # Recurrent checkpoints (fp32) — the dominant term.
-            recurrent_bytes_per_seq
-            # Conv checkpoints (fp32).
-            + state_positions * (kernel_size - 1) * dim * 4
-            # qkv (fp32), b/a (fp32), out (act_out).
-            + window * (dim * 4 + 2 * aligned_num_v_heads * 4 + n_v * d_v * 2)
-        )
-        spec_tile_budget = (decode_vmem_limit_bytes // 2) // num_buffers
-        decode_tile_size = max(
-            1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
-        )
-
-    if num_spec_tokens > 0 and is_kda:
-        # KDA verify keeps one sequence per tile until multi-sequence KDA
-        # verify tiles are sized by a KDA-aware VMEM estimate.
-        decode_tile_size = 1
 
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
@@ -1766,17 +1583,21 @@ def fused_conv1d_gdn(
             factored_window=factored_window and mode == config.GDNMode.BATCHED,
             ba_packed=ba_packed,
         )
-        if (
-            dense_conv
-            and cfg.qkv_2d
-            and mode == config.GDNMode.PER_SEQ
-            and not cfg.use_recurrent
-            and not cfg.is_kda
-            and cfg.seq_tile_size == 1
-            and cfg.window_size == 1
-            and cfg.chunk_size % 8 == 0
-        ):
-            cfg = dataclasses.replace(cfg, dense_conv=True)
+        if mode != config.GDNMode.PER_SEQ and g1_body:
+            if g1_select.g1_reason(cfg) is None:
+                cfg = dataclasses.replace(cfg, g1_body=True)
+            g1_select.record_trace(
+                rows=batch_size,
+                num_seqs=num_seqs,
+                window=window_size,
+                seq_tile_size=cfg.seq_tile_size,
+                kernel=cfg.get_kernel_name(),
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                dim=dim,
+            )
         if (
             "zero_fill" in pieces
             and in_act is None
@@ -1786,7 +1607,7 @@ def fused_conv1d_gdn(
         ):
             cfg = dataclasses.replace(cfg, zero_fill_rows=True)
         if (
-            envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
+            window_tile_mode
             and pooled
             and mode == config.GDNMode.BATCHED
             and window_size > 1

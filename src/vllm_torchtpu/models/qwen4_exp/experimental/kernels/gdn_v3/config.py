@@ -280,10 +280,10 @@ class GDNConfig:
     # kernel of the call writes, instead of an XLA zero-initialized buffer.
     # -1 = off.
     zero_out_from: int = -1
-    # VLLM_TPU_GDN_V3_WINDOW_VERIFY: verify-window tiles (BATCHED, window_size
-    # > 1, GDN) run window_tile, one window position and one value head at a
-    # time, instead of inner_kernel. The wrapper sets it only where
-    # window_tile.supported holds for the pool.
+    # VLLM_TPU_GDN_WINDOW_TILE / VLLM_TPU_GDN_V3_WINDOW_VERIFY: verify-window
+    # tiles (BATCHED, window_size > 1, GDN) run window_tile, one window
+    # position and one value head at a time, instead of inner_kernel. The
+    # wrapper sets it only where window_tile.supported holds for the pool.
     window_verify: bool = False
     # CheckpointMode.LOG: the state lives in checkpoint block 0 plus the draft
     # log of `log_positions` (= num_speculative_tokens) positions, in every
@@ -296,10 +296,10 @@ class GDNConfig:
     # vector work, and one update pass for the state stored to checkpoint 0.
     # Left out of the kernel metadata while False.
     factored_window: bool = False
-    # Token-dense conv path of a PER_SEQ chunked tile over 2D bf16 rows
-    # (VLLM_TPU_GDN_PREFILL_DENSE_CONV); resolved by the wrapper. Left out of
-    # the kernel metadata while False, so other kernels' metadata is unchanged.
-    dense_conv: bool = False
+    # VLLM_TPU_GDN_G1_BODY: the factored BATCHED tile runs the issue-lean body
+    # of `compute_g1` (sequences in sublanes, served per-sequence MXU products
+    # unchanged). Left out of the kernel metadata while False.
+    g1_body: bool = False
     # BATCHED: the kernel itself writes zeros to output rows
     # [zero_from, batch_size) (zero_from from SMEM), the rows no sequence of
     # the call owns, instead of reading a zero-filled output buffer. Left out
@@ -495,6 +495,8 @@ class GDNConfig:
             suffix += "_log"
         if self.uses_factored_window:
             suffix += "_fact"
+        if self.g1_body:
+            suffix += "_g1"
         if (
             envs.VLLM_TPU_GDN_DIRECT_SOLVE
             and not self.is_kda
@@ -511,8 +513,6 @@ class GDNConfig:
         if not self.window_verify:
             # Off: the kernel metadata stays what it was before the switch.
             del cfgs_dict["window_verify"]
-        if not cfgs_dict.get("dense_conv"):
-            cfgs_dict.pop("dense_conv", None)
         # Defaults stay out of the metadata, so other kernels' metadata is
         # unchanged.
         if not self.is_window_log:
@@ -520,6 +520,8 @@ class GDNConfig:
             cfgs_dict.pop("log_positions", None)
         if not self.factored_window:
             cfgs_dict.pop("factored_window", None)
+        if not self.g1_body:
+            cfgs_dict.pop("g1_body", None)
         if not self.zero_fill_rows:
             cfgs_dict.pop("zero_fill_rows", None)
         if not self.ba_packed:
@@ -611,9 +613,10 @@ class GDNConfig:
         if self.per_head_windows:
             # window_tile: FP32 head states, dense conv inputs (the previous
             # taps, then the window's tokens) and dense conv weights (taps,
-            # then the bias).
+            # then the bias). Each dense block is padded to whole 8-row f32
+            # tiles (TP8 Flash: 10 -> 16).
             num_lanes = pltpu.get_tpu_info().num_lanes
-            rows = pl.cdiv(self.dim_size, num_lanes)
+            rows = self.window_tile_rows
             scratches["window_scratch_refs"] = (
                 pltpu.VMEM(recurrent_shape, jnp.float32),
                 pltpu.VMEM(
@@ -627,20 +630,19 @@ class GDNConfig:
                 ),
                 pltpu.VMEM((self.kernel_size + 1, rows, num_lanes), jnp.float32),
             )
-        if self.dense_conv:
-            # Token-dense f32 rows of the tile: rows [8 - prev_kernel_size, 8)
-            # hold the carried conv rows, rows [8, 8 + chunk) the chunk, so
-            # every tap is a sublane shift of one 8-row-aligned load.
-            scratches["act_scratch_ref"] = pltpu.VMEM(
-                (8 + self.qkv_2d_aligned_chunk, self.dim_size), jnp.float32
-            )
-        elif self.qkv_2d:
+        if self.qkv_2d:
             # f32 rows of the chunk, cast from the 2D bf16 tile; also where
             # the post-conv activations are staged for the head loads.
             scratches["act_scratch_ref"] = pltpu.VMEM(
                 (self.seq_tile_size, self.qkv_2d_aligned_chunk, 1, self.dim_size),
                 jnp.float32,
             )
+        if self.g1_body:
+            from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
+                compute_g1,
+            )
+
+            scratches["g1_scratch_refs"] = compute_g1.g1_scratch_shapes(self)
         if self.zero_fill_rows:
             scratches["zero_scratch_ref"] = pltpu.VMEM(
                 (ZERO_FILL_ROWS, self.num_v_heads, self.v_head_dim),
@@ -648,3 +650,10 @@ class GDNConfig:
             )
             scratches["zero_sem_ref"] = pltpu.SemaphoreType.DMA(())
         return scratches
+
+    @property
+    def window_tile_rows(self) -> int:
+        """Rows of one dense [rows, 128] activation block in window_tile:
+        dim_size / 128 rounded up to whole 8-row f32 tiles."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return pl.cdiv(pl.cdiv(self.dim_size, num_lanes), 8) * 8

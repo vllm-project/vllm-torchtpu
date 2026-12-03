@@ -365,3 +365,17 @@ def test_stack_rows_follow_the_forward_layers():
     finally:
         op._POOLED_GDN_PREFIXES.clear()
         op._POOLED_GDN_PREFIXES.update(saved)
+
+
+def test_lean_glue3_env_alias_matches_lean_glue(monkeypatch):
+    """VLLM_TPU_GDN_LEAN_GLUE3=1 enables the same lean glue pieces as
+    VLLM_TPU_GDN_LEAN_GLUE=1 (oxpd conc-4..64 alias)."""
+    monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE", "0")
+    monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE3", "1")
+    jax.clear_caches()
+    got = _run_dense(None, [1] * 6, 6, 9)
+    monkeypatch.setenv("VLLM_TPU_GDN_LEAN_GLUE3", "0")
+    jax.clear_caches()
+    ref = _run_dense(True, [1] * 6, 6, 9)
+    for name, x, y in zip(("conv", "recurrent", "out"), got, ref):
+        assert np.array_equal(x.view(np.uint8), y.view(np.uint8)), name

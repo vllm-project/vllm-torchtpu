@@ -526,8 +526,14 @@ def _half_step(
     )
 
 
+def _lean_glue_enabled() -> bool:
+    """Whether lean GDN glue is enabled (VLLM_TPU_GDN_LEAN_GLUE or
+    VLLM_TPU_GDN_LEAN_GLUE3)."""
+    return bool(envs.VLLM_TPU_GDN_LEAN_GLUE or envs.VLLM_TPU_GDN_LEAN_GLUE3)
+
+
 # Prefixes of every GDN layer built with the pooled op, the rows of the stacks
-# VLLM_TPU_GDN_LEAN_GLUE passes to each layer's kernels.
+# VLLM_TPU_GDN_LEAN_GLUE / VLLM_TPU_GDN_LEAN_GLUE3 passes to each layer.
 _POOLED_GDN_PREFIXES: set[str] = set()
 
 
@@ -588,7 +594,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         _POOLED_GDN_PREFIXES.add(self.prefix)
         self.gdn_pooled_stacked_op = (
             self._build_pooled_gdn_op(stacked=True)
-            if envs.VLLM_TPU_GDN_LEAN_GLUE and not self._bm_kernel
+            if _lean_glue_enabled() and not self._bm_kernel
             else None
         )
         self._pooled_pass_qkvz = bool(
@@ -675,11 +681,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         speculative decoding, or with the block-major pool, whose per-layer
         id mapping the stack does not apply.
         """
-        if (
-            not envs.VLLM_TPU_GDN_LEAN_GLUE
-            or slot_read_offsets is None
-            or self._bm_kernel
-        ):
+        if not _lean_glue_enabled() or slot_read_offsets is None or self._bm_kernel:
             return None, None
         attn_metadata = get_forward_context().attn_metadata
         prefixes = stacked_gdn_prefixes(attn_metadata)
@@ -1498,10 +1500,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 conv_weight_kmajor,
                 window_log,
                 window_factored,
-                bool(envs.VLLM_TPU_GDN_LEAN_GLUE),
+                _lean_glue_enabled(),
                 bool(envs.VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT),
                 bool(envs.VLLM_TPU_GDN_DIRECT_SOLVE),
-                bool(envs.VLLM_TPU_GDN_PREFILL_DENSE_CONV),
+                bool(envs.VLLM_TPU_GDN_G1_BODY),
+                bool(
+                    envs.VLLM_TPU_GDN_WINDOW_TILE or envs.VLLM_TPU_GDN_V3_WINDOW_VERIFY
+                ),
             ),
             build_step_kmeta_op if kernel_metadata == "step" else build_op,
         )
