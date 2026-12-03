@@ -16,7 +16,7 @@ import os
 import socket
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -212,6 +212,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_dp",
+        check_host_ips=ANY,
     )
     topology.assert_called_once_with(8)
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
@@ -282,9 +283,20 @@ def test_dp_bootstrap_takes_the_ports_from_the_helper(monkeypatch, bootstrap):
         (["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.2"], "['10.0.0.2']"),
     ],
 )
-def test_dp_refuses_two_slices_on_one_host(bootstrap, host_ips, repeated):
-    rendezvous, topology = bootstrap
-    rendezvous.return_value = (host_ips, host_ips, "session")
+def test_dp_refuses_two_slices_on_one_host(monkeypatch, host_ips, repeated):
+    """Through the real rendezvous: an IPv4 peer publishes its IP as its
+    slicebuilder host, so repeated IPs are repeated slicebuilder hosts too, and
+    this error, which names the option, must come before that check's."""
+    published = {"tpu_mp_dp_xprof_session_id": b"session"}
+    for i, ip in enumerate(host_ips):
+        published[f"tpu_mp_dp_ip_{i}"] = ip.encode()
+        published[f"tpu_mp_dp_sb_host_{i}"] = ip.encode()
+    store = Mock()
+    store.get.side_effect = published.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: host_ips[2])
+    topology = Mock(return_value="1,2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
     config = SimpleNamespace(
         data_parallel_size=4,
         data_parallel_size_local=1,

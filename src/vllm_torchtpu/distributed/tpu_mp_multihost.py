@@ -64,6 +64,7 @@ instantiating.
 import json
 import os
 import time
+from collections.abc import Callable
 from datetime import timedelta
 
 import torch.distributed as dist
@@ -104,11 +105,20 @@ def _rendezvous_port(base_port: int) -> int:
 
 
 def _rendezvous_hosts(
-    *, num_peers: int, peer_index: int, master_addr: str, port: int, key_prefix: str
+    *,
+    num_peers: int,
+    peer_index: int,
+    master_addr: str,
+    port: int,
+    key_prefix: str,
+    check_host_ips: Callable[[list[str]], None] | None = None,
 ) -> tuple[list[str], list[str], str]:
     """Exchange each peer's IP, slicebuilder host, and xprof session id via TCPStore.
 
     Returns (host_ips, sb_hosts, xprof_session_id) ordered by peer_index.
+    ``check_host_ips``, when given, sees host_ips before the slicebuilder
+    hosts are validated, so a caller can refuse a layout in its own terms
+    before the generic duplicate-host error.
     """
     is_master = peer_index == 0
     store = dist.TCPStore(
@@ -134,6 +144,8 @@ def _rendezvous_hosts(
     wait_keys = ip_keys + sb_host_keys + [f"{key_prefix}_xprof_session_id"]
     store.wait(wait_keys, timedelta(seconds=_RENDEZVOUS_TIMEOUT_S))
     host_ips = [store.get(key).decode() for key in ip_keys]
+    if check_host_ips is not None:
+        check_host_ips(host_ips)
     sb_hosts = validate_slicebuilder_hosts(
         host_ips, [store.get(key).decode() for key in sb_host_keys]
     )
@@ -290,28 +302,32 @@ def prepare_mp_multihost_dp_env(parallel_config, total_chips: int) -> bool:
         rendezvous_port,
     )
 
+    def refuse_repeated_hosts(host_ips: list[str]) -> None:
+        # Every peer of this rendezvous must be its own host, or the address
+        # list below names the same ip:port for more than one device. The ranks
+        # of a --data-parallel-multi-port-external-lb server reach this function
+        # as one-rank peers on one host when the multi-port option is off.
+        # Checked inside the rendezvous, before its slicebuilder-host check,
+        # which refuses the same layout without naming the option.
+        repeated = sorted({ip for ip in host_ips if host_ips.count(ip) > 1})
+        if repeated:
+            option = json.dumps({tpu_multiport_dp.SECTION: {"enabled": True}})
+            raise ValueError(
+                f"Multi-host DP needs each of its {num_hosts} DP slices "
+                f"(--data-parallel-size-local {dp_size_local}) on its own host, "
+                f"but the hosts reported {host_ips}, with {repeated} more than "
+                "once. For the DP ranks of a --data-parallel-multi-port-external-lb "
+                f"server on one host, pass --additional-config '{option}'."
+            )
+
     host_ips, sb_hosts, xprof_session_id = _rendezvous_hosts(
         num_peers=num_hosts,
         peer_index=node_index,
         master_addr=master_addr,
         port=rendezvous_port,
         key_prefix="tpu_mp_dp",
+        check_host_ips=refuse_repeated_hosts,
     )
-
-    # Every peer of this rendezvous must be its own host, or the address list
-    # below names the same ip:port for more than one device. The ranks of a
-    # --data-parallel-multi-port-external-lb server reach this function as
-    # one-rank peers on one host when the multi-port option is off.
-    repeated = sorted({ip for ip in host_ips if host_ips.count(ip) > 1})
-    if repeated:
-        option = json.dumps({tpu_multiport_dp.SECTION: {"enabled": True}})
-        raise ValueError(
-            f"Multi-host DP needs each of its {num_hosts} DP slices "
-            f"(--data-parallel-size-local {dp_size_local}) on its own host, but "
-            f"the hosts reported {host_ips}, with {repeated} more than once. "
-            "For the DP ranks of a --data-parallel-multi-port-external-lb "
-            f"server on one host, pass --additional-config '{option}'."
-        )
 
     # One address per local chip on each host (world_size per DP replica x
     # data_parallel_size_local replicas here), ordered by (host, local
