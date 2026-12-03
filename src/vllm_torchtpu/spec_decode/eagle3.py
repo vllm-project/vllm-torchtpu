@@ -1365,6 +1365,101 @@ class Eagle3Proposer:
         ).argmax(dim=-1)
         return (draft_id + d2t[draft_id]).to(torch.int32)
 
+    def vfy_seed_static(self) -> bool:
+        """Whether this proposer's async seed block runs the fused seed program."""
+        return bool(envs.VLLM_TPU_DRAFT_SEED_FUSED)
+
+    def _vfy_seed_args(
+        self,
+        num_draft: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        num_reqs: int,
+        input_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """The fused seed's arguments after next_tokens."""
+        return (
+            num_draft,
+            query_start_loc,
+            self._device_constant(
+                ("num_reqs", num_reqs),
+                lambda: torch.tensor(num_reqs, dtype=torch.int64),
+            ),
+            input_ids,
+            self._loop_bucket(num_reqs),
+        )
+
+    def vfy_seed_spec(self, chunk: DraftChunkInputs, num_reqs: int) -> Any:
+        """This chunk's fused seed (runner/vfy_one.VfySeedSpec), or None."""
+        from vllm_torchtpu.runner.vfy_one import VfySeedSpec
+
+        if not self.vfy_seed_static() or chunk.draft_lengths is None:
+            return None
+        args = self._vfy_seed_args(
+            chunk.draft_lengths,
+            chunk.attn_ctx.query_start_loc,
+            num_reqs,
+            chunk.input_ids,
+        )
+        return VfySeedSpec(_async_seed_inputs_impl, args, args)
+
+    def vfy_seed_warm_spec(
+        self,
+        num_tokens: int,
+        num_reqs_padded: int,
+        capacity: int,
+        num_reqs: int,
+    ) -> Any:
+        """Steady decode seed spec with zero tensors for VFY-ONE warm-up."""
+        from vllm_torchtpu.runner.vfy_one import VfySeedSpec
+
+        if not self.vfy_seed_static():
+            return None
+        dev = self.runner.device
+        args = self._vfy_seed_args(
+            torch.zeros(num_reqs_padded, dtype=torch.int32).to(dev),
+            torch.zeros(capacity + 1, dtype=torch.int32).to(dev),
+            num_reqs,
+            torch.zeros(num_tokens, dtype=torch.int32).to(dev),
+        )
+        return VfySeedSpec(_async_seed_inputs_impl, args, args)
+
+    def _vfy_seed_take(self, nt: torch.Tensor, fn: Any, args: tuple[Any, ...]) -> Any:
+        """Return stashed VFY-ONE seed outputs if tokens/args/versions match."""
+        from vllm_torchtpu.runner import vfy_one
+
+        runner = self.runner
+        stash = runner.__dict__.get("_vfy_seed")
+        if stash is None:
+            return None
+        spec, tokens, outs, vers = stash
+        ok = tokens is nt and (
+            (fn is spec.fn and vfy_one.same_args(args, spec.args))
+            or (
+                fn is _async_seed_inputs_impl
+                and vfy_one.same_args(args, spec.base_args)
+            )
+        )
+        if not ok:
+            if runner._vfy is not None:
+                runner._vfy.note("seed_miss")
+            return None
+        if (
+            vers is None
+            or vfy_one.versions((tokens, *spec.args, *spec.base_args)) != vers
+        ):
+            if runner._vfy is not None:
+                runner._vfy.note("seed_written")
+            return None
+        runner.__dict__.pop("_vfy_seed")
+        if runner._vfy is not None:
+            runner._vfy.note("seed_taken")
+        return outs
+
+    def _vfy_seed_or_run(self, nt: torch.Tensor, args: tuple[Any, ...]) -> Any:
+        """Consume matching VFY-ONE seed stash or run _async_seed_inputs_compiled."""
+        out = self._vfy_seed_take(nt, _async_seed_inputs_impl, args)
+        return out if out is not None else _async_seed_inputs_compiled(nt, *args)
+
     def _device_constant(self, key, build) -> torch.Tensor:
         """A small read-only device tensor that depends only on `key` (e.g.
         the request count), uploaded once instead of every step."""
@@ -1901,19 +1996,24 @@ class Eagle3Proposer:
                 num_draft_full = torch.from_numpy(num_draft_np).to(runner.device)
             if not ov_i and envs.VLLM_TPU_DRAFT_SEED_FUSED and nt.device.type == "tpu":
                 # Seed, input shift/scatter and gather pad in one program.
-                draft_input_ids, gather_indices, num_rejected_out = (
-                    _async_seed_inputs_compiled(
-                        nt,
-                        num_draft_full,
-                        chunk.attn_ctx.query_start_loc,
-                        self._device_constant(
-                            ("num_reqs", num_reqs),
-                            lambda: torch.tensor(num_reqs, dtype=torch.int64),
-                        ),
-                        chunk.input_ids,
-                        p,
-                    )
+                seed_args = (
+                    num_draft_full,
+                    chunk.attn_ctx.query_start_loc,
+                    self._device_constant(
+                        ("num_reqs", num_reqs),
+                        lambda: torch.tensor(num_reqs, dtype=torch.int64),
+                    ),
+                    chunk.input_ids,
+                    p,
                 )
+                if self.runner.__dict__.get("_vfy_seed") is not None:
+                    draft_input_ids, gather_indices, num_rejected_out = (
+                        self._vfy_seed_or_run(nt, seed_args)
+                    )
+                else:
+                    draft_input_ids, gather_indices, num_rejected_out = (
+                        _async_seed_inputs_compiled(nt, *seed_args)
+                    )
                 draft_input_ids, gather_indices = (
                     chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
                         draft_input_ids,
