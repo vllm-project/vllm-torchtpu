@@ -936,6 +936,43 @@ def _split_verify_rows(
     buffers."""
     from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
 
+    words = _verify_rows_block(
+        target_logits,
+        draft_token_ids,
+        temperatures,
+        top_k,
+        top_p,
+        recover_u,
+        rank,
+        tp,
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+    )
+    gathered = tp_all_gather(words, dim=0)  # [rows, 3], rows in rank order
+    return (
+        gathered[:, 0],
+        gathered[:, 1],
+        gathered[:, 2].contiguous().view(torch.float32),
+    )
+
+
+def _verify_rows_block(
+    target_logits: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    recover_u: torch.Tensor,
+    rank: torch.Tensor,
+    tp: int,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> torch.Tensor:
+    """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
+    token, draft probability bits), the rank-local half of
+    `_split_verify_rows`."""
     per_rank = target_logits.shape[0] // tp
     logits = _rank_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
@@ -962,14 +999,8 @@ def _split_verify_rows(
         target_probs=probs,
         target_logits_argmax=argmax,
     )
-    words = torch.stack(
+    return torch.stack(
         [argmax, recovered.to(torch.int32), draft_probs.view(torch.int32)], dim=1
-    )
-    gathered = tp_all_gather(words, dim=0)  # [rows, 3], rows in rank order
-    return (
-        gathered[:, 0],
-        gathered[:, 1],
-        gathered[:, 2].contiguous().view(torch.float32),
     )
 
 
