@@ -70,7 +70,6 @@ class TriangularSolveTest(parameterized.TestCase):
         dtype,
         num_sublanes: int = 8,
         target_block_size: int = 64,
-        pad_second_block: bool = False,
         seed: int = 31,
         check_zero_lw_fails: bool = False,
     ) -> None:
@@ -124,7 +123,6 @@ class TriangularSolveTest(parameterized.TestCase):
                 lw_zero,
                 dict(rhs_bf16_map),
                 heads,
-                pad_second_block=pad_second_block,
             )
             for v in heads:
                 u_zero = sum(
@@ -137,7 +135,6 @@ class TriangularSolveTest(parameterized.TestCase):
             lw_map,
             rhs_bf16_map,
             heads,
-            pad_second_block=pad_second_block,
         )
         for v in heads:
             u_limbs = solved.pop_u_limbs(v)
@@ -157,21 +154,18 @@ class TriangularSolveTest(parameterized.TestCase):
         )
 
     @parameterized.parameters(
-        (128, 64, True, jnp.bfloat16),
-        (128, 64, True, jnp.float8_e4m3fn),
-        (64, 32, False, jnp.bfloat16),
-        (64, 32, False, jnp.float8_e4m3fn),
-        (128, 128, False, jnp.bfloat16),
-        (128, 128, False, jnp.float8_e4m3fn),
+        (64, 32, jnp.bfloat16),
+        (64, 32, jnp.float8_e4m3fn),
+        (128, 128, jnp.bfloat16),
+        (128, 128, jnp.float8_e4m3fn),
     )
-    def test_block_doubling_non_default_block_and_padded_paths(
-        self, chunk: int, target_block_size: int, pad_second_block: bool, dtype
+    def test_block_doubling_non_default_block_size(
+        self, chunk: int, target_block_size: int, dtype
     ):
         self._run_block_doubling_case(
             chunk=chunk,
             dtype=dtype,
             target_block_size=target_block_size,
-            pad_second_block=pad_second_block,
             seed=73,
             check_zero_lw_fails=(chunk == 2 * target_block_size),
         )

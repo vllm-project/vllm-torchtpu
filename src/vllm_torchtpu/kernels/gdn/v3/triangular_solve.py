@@ -700,8 +700,6 @@ class BlockDoublingSolver:
         lw_map: dict[int, jax.Array | None],
         rhs_bf16_map: dict[int, jax.Array],
         heads: Sequence[int],
-        *,
-        pad_second_block: bool,
     ) -> DoubledSolveState:
         """Solves two `[tb, tb]` diagonal blocks with one coupling subtraction."""
         tb, fp8_dtype = self.tb, self.fp8_dtype
@@ -726,15 +724,15 @@ class BlockDoublingSolver:
             assert lw is not None
             ly0_map[v] = fp8_matmul.dot_general(lw, u0_l, _MM_DIMS)
         du1_map: dict[int, jax.Array] = {}
+        # Multiply only the right half of the inverse strip. Cutting the strip
+        # mid-tile costs lane shuffles, but zero-padding the residual instead
+        # spills more registers and measured slower or equal on every chip and
+        # head count tried.
         for v in heads:
             y1_l = _residual_high_low(rhs_tail_map.pop(v), ly0_map.pop(v), fp8_dtype)
-            d_inv = d_inv_map.pop(v)
-            if pad_second_block:
-                du1_map[v] = fp8_matmul.dot_general(
-                    d_inv, _pad_block_rows(y1_l, 1, 2, tb), _MM_DIMS
-                )
-            else:
-                du1_map[v] = fp8_matmul.dot_general(d_inv[:, tb:], y1_l, _MM_DIMS)
+            du1_map[v] = fp8_matmul.dot_general(
+                d_inv_map.pop(v)[:, tb:], y1_l, _MM_DIMS
+            )
         return DoubledSolveState(fp8_dtype, du1_map, prefix_u_map)
 
     def _solve_multi_block(
@@ -802,8 +800,6 @@ class BlockDoublingSolver:
         lw_map: dict[int, jax.Array | None],
         rhs_bf16_map: dict[int, jax.Array],
         heads: Sequence[int],
-        *,
-        pad_second_block: bool,
     ) -> DoubledSolveState:
         """Solves `(I + L) @ u = rhs` across `heads` using doubled block inverses.
 
@@ -816,14 +812,6 @@ class BlockDoublingSolver:
           lw_map: Per-head lower-block coupling matrix from `slice_coupling`.
           rhs_bf16_map: Per-head `[chunk, v_dim]` bfloat16 right-hand sides.
           heads: Head indices to solve stage-major.
-          pad_second_block: How the second block is multiplied when the chunk
-            holds exactly two blocks. `True` multiplies the full inverse strip
-            against the residual zero-padded to chunk rows, which doubles the
-            matmul work but needs no cut. `False` multiplies only the right half
-            of the strip, `d_inv[:, tb:]`, which halves the matmul work but cuts
-            a lane tile in the middle and costs lane shuffles. Which is faster
-            depends on the chip and the number of heads, so the caller decides.
-            Ignored for one- or more-than-two-block chunks.
 
         Returns:
           `DoubledSolveState` yielding per-head `S_D * u` high/low operands via
@@ -833,13 +821,7 @@ class BlockDoublingSolver:
         if num_tb == 1:
             return self._solve_single_block(d_inv_map, rhs_bf16_map, heads)
         if num_tb == 2:
-            return self._solve_two_blocks(
-                d_inv_map,
-                lw_map,
-                rhs_bf16_map,
-                heads,
-                pad_second_block=pad_second_block,
-            )
+            return self._solve_two_blocks(d_inv_map, lw_map, rhs_bf16_map, heads)
         return self._solve_multi_block(
             d_inv_map, lw_map, rhs_bf16_map, heads, num_tb=num_tb
         )
