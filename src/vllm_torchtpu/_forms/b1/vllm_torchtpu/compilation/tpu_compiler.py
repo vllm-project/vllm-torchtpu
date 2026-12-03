@@ -585,6 +585,12 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # Model-owned pooled cache geometry changes graph argument extents.
     "vllm_torchtpu/models/vllm/qwen4_exp/pool_layout.py",
+    # q38 P1b, port of d2abcd3f2 (L1-CKEY): the megakernel packages, whole (every
+    # *.py below them). Their Pallas kernels are built inside custom-op bodies that
+    # Dynamo never traces, so without these a warm compile cache can replay an
+    # executable built from older megakernel sources.
+    "vllm_torchtpu/megakernel",
+    "vllm_torchtpu/megakernel_runtime",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion

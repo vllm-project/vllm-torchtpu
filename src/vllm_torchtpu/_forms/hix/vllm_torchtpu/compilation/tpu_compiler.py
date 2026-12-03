@@ -721,6 +721,12 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # boundary Dynamo cannot see through, so their source must move the runtime cache key (wrapper name kept out of
     # this file, as above).
     "vllm_torchtpu/megakernel_runtime/qwen38_gdn_commit.py",
+    # q38 P1b, port of d2abcd3f2 (L1-CKEY): the megakernel packages, whole (every
+    # *.py below them). Their Pallas kernels are built inside custom-op bodies that
+    # Dynamo never traces, so without these a warm compile cache can replay an
+    # executable built from older megakernel sources.
+    "vllm_torchtpu/megakernel",
+    "vllm_torchtpu/megakernel_runtime",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
