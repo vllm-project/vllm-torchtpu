@@ -80,6 +80,33 @@ class PcpDraftLayout:
     local_start: int
     local_end: int
 
+    @classmethod
+    def from_mappings(
+        cls,
+        *,
+        local_to_request_major: np.ndarray,
+        request_to_packed: np.ndarray,
+        local_start: int,
+        local_end: int,
+        global_padded_num_tokens: int,
+    ) -> PcpDraftLayout:
+        """Build an immutable chunk draft layout with bucketed gather mapping."""
+        num_tokens = request_to_packed.size
+        assert num_tokens <= global_padded_num_tokens, (
+            "Request-major mapping exceeds the PCP global token capacity: "
+            f"{num_tokens=} {global_padded_num_tokens=}"
+        )
+        padded_request_to_packed = np.full(
+            global_padded_num_tokens, -1, dtype=request_to_packed.dtype
+        )
+        padded_request_to_packed[:num_tokens] = request_to_packed
+        return cls(
+            local_to_request_major=local_to_request_major.copy(),
+            padded_request_to_packed=padded_request_to_packed,
+            local_start=int(local_start),
+            local_end=int(local_end),
+        )
+
     def localize_token_tensor_and_gather_indices(
         self,
         request_major_token_tensor: torch.Tensor,
@@ -156,12 +183,12 @@ class PcpShardingPlan(ABC):
 
     plan_name: PcpShardingPlanName
     local_reqs_per_req: int = 1
-    requires_backend_preinit: bool = False
-    local_compile_token_multiple: int = 1
-    uses_pcp_metadata: bool = False
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    requires_backend_preinit: bool = False
+    local_compile_token_multiple: int = 1
+    uses_pcp_metadata: bool = False
 
     def __init__(self, pcp_size: int, pcp_rank: int, dcp_size: int) -> None:
         self.pcp_size = int(pcp_size)

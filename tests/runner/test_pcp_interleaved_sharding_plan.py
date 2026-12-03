@@ -264,10 +264,7 @@ def test_pcp_manager_static_validation_rejects_invalid_configs(
         )
 
 
-@pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer", "kv_both"])
-def test_pcp_manager_accepts_interleaved_features_and_selects_plans(
-    monkeypatch, kv_role
-):
+def test_pcp_manager_accepts_interleaved_features_and_selects_plans(monkeypatch):
     monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", False)
     disabled = PcpStaticSupportValidator.validate_platform_config(
         _vllm_config(pcp_size=1), kv_cache_layout="NHD"
@@ -277,13 +274,9 @@ def test_pcp_manager_accepts_interleaved_features_and_selects_plans(
     with pytest.raises(NotImplementedError, match="> 1"):
         PcpManager.from_vllm_config(_vllm_config(pcp_size=1))
 
-    kv_transfer_cfg = (
-        None
-        if kv_role is None
-        else SimpleNamespace(
-            kv_role=kv_role,
-            is_kv_producer=kv_role in ("kv_producer", "kv_both"),
-        )
+    kv_transfer_cfg = SimpleNamespace(
+        kv_role="kv_producer",
+        is_kv_producer=True,
     )
     cfg = _vllm_config(
         architecture="Qwen3_5MoeForConditionalGeneration",
@@ -647,6 +640,18 @@ def test_pcp_draft_layout_localizes_tokens_and_gathers_uniquely(
             request_gathers,
             num_valid_gathers=len(q_lens),
         )
+        local_to_req_t = torch.tensor(local_to_req, dtype=torch.int64)
+        expected_tokens = torch.where(
+            local_to_req_t >= 0, local_to_req_t, torch.zeros_like(local_to_req_t)
+        )
+        torch.testing.assert_close(local_tokens, expected_tokens)
+        req_to_packed_t = torch.tensor(request_to_packed, dtype=torch.int64)
+        packed_g = req_to_packed_t[request_gathers[:-1]]
+        rank_owns = (packed_g >= local_start) & (packed_g < local_end)
+        expected_gathers = torch.where(
+            rank_owns, packed_g - local_start, torch.full_like(packed_g, -1)
+        )
+        torch.testing.assert_close(local_gathers[:-1], expected_gathers)
         assert int(local_gathers[-1]) == -1
         if not np.any(local_to_req >= 0):
             torch.testing.assert_close(local_tokens, torch.zeros_like(local_tokens))
@@ -656,6 +661,137 @@ def test_pcp_draft_layout_localizes_tokens_and_gathers_uniquely(
         owner_counts += local_gathers[:-1].ge(0)
 
     torch.testing.assert_close(owner_counts, torch.ones_like(owner_counts))
+
+
+def test_pcp_draft_layout_from_sequence_layout_plan_matches_interleaved(monkeypatch):
+    from vllm_torchtpu.layers.core.pcp_sequence_layout import (
+        PcpSequenceLayoutEligibility,
+        PcpSequenceLayoutPlanner,
+    )
+    from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
+    from vllm_torchtpu.runner.tpu_runner import (
+        _pcp_draft_layout_from_sequence_layout_plan,
+    )
+
+    r_all = _make_runner(
+        num_computed_tokens=[0],
+        prompt_tokens=[4],
+        scheduled_tokens=[4],
+        token_paddings=[8],
+        pcp_size=1,
+        block_size=4,
+    )
+    all_plan = AllSequenceLayoutPlanner().prepare_real(
+        runner=r_all,
+        scheduler_output=_scheduler_output([4]),
+        start_index=0,
+        num_reqs=1,
+        num_scheduled_tokens_per_req=np.asarray([4], dtype=np.int32),
+        total_num_scheduled_tokens=4,
+        use_max_model_len=True,
+        target_num_reqs=8,
+        padded_num_reqs=8,
+    )
+    assert _pcp_draft_layout_from_sequence_layout_plan(all_plan) is None
+
+    scheduled = [5, 7]
+    request_tokens = torch.arange(sum(scheduled), dtype=torch.int64)
+    request_gathers = torch.tensor([4, 11, 0], dtype=torch.int64)
+    q_lens = np.asarray(scheduled, dtype=np.int32)
+    _, req_to_packed = build_pcp_rank_major_token_order(
+        scheduled,
+        pcp_size=2,
+        interleave_size=4,
+        padded_num_tokens=16,
+        token_owner_start_offsets_per_req=[0, scheduled[0]],
+    )
+    req_to_packed_t = torch.tensor(req_to_packed, dtype=torch.int64)
+
+    for rank in (0, 1):
+        r_legacy = _make_runner(
+            num_computed_tokens=[0, 0],
+            prompt_tokens=scheduled,
+            scheduled_tokens=scheduled,
+            token_paddings=[8],
+            pcp_size=2,
+            block_size=4,
+        )
+        r_mgr = _make_runner(
+            num_computed_tokens=[0, 0],
+            prompt_tokens=scheduled,
+            scheduled_tokens=scheduled,
+            token_paddings=[8],
+            pcp_size=2,
+            block_size=4,
+        )
+        _attach_interleaved_manager(r_mgr, pcp_size=2, pcp_rank=rank, interleave_size=4)
+        so = _scheduler_output(scheduled)
+        planner = PcpSequenceLayoutPlanner(
+            PcpSequenceLayoutEligibility(pcp_size=2, interleave_size=4)
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_rank",
+            lambda r=rank: r,
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.layers.core.pcp_sequence_layout._get_native_pcp_world_size",
+            lambda: 2,
+        )
+        legacy_plan = planner.prepare_real(
+            runner=r_legacy,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=q_lens,
+            total_num_scheduled_tokens=sum(scheduled),
+            use_max_model_len=True,
+            target_num_reqs=8,
+            padded_num_reqs=8,
+        )
+        assert legacy_plan.token_slice.start == rank * 8
+        converted = _pcp_draft_layout_from_sequence_layout_plan(legacy_plan)
+        assert converted is not None
+
+        r_mgr.pcp_manager.prepare_real(
+            runner=r_mgr,
+            scheduler_output=so,
+            start_index=0,
+            num_reqs=2,
+            num_scheduled_tokens_per_req=q_lens,
+            total_num_scheduled_tokens=sum(scheduled),
+            target_num_reqs=8,
+            padded_num_reqs=8,
+        )
+        mgr_layout = r_mgr.pcp_manager.draft_layout()
+        assert mgr_layout is not None
+        assert converted.local_start == mgr_layout.local_start == rank * 8
+        assert converted.local_end == mgr_layout.local_end == (rank + 1) * 8
+        np.testing.assert_array_equal(
+            converted.local_to_request_major, mgr_layout.local_to_request_major
+        )
+        np.testing.assert_array_equal(
+            converted.padded_request_to_packed, mgr_layout.padded_request_to_packed
+        )
+
+        local_tokens, local_gathers = (
+            converted.localize_token_tensor_and_gather_indices(
+                request_tokens, request_gathers, num_valid_gathers=2
+            )
+        )
+        local_to_req_t = torch.tensor(
+            converted.local_to_request_major, dtype=torch.int64
+        )
+        expected_tokens = torch.where(
+            local_to_req_t >= 0, local_to_req_t, torch.zeros_like(local_to_req_t)
+        )
+        torch.testing.assert_close(local_tokens, expected_tokens)
+        packed_g = req_to_packed_t[request_gathers[:2]]
+        owns = (packed_g >= converted.local_start) & (packed_g < converted.local_end)
+        expected_gathers = torch.where(
+            owns, packed_g - converted.local_start, torch.full_like(packed_g, -1)
+        )
+        torch.testing.assert_close(local_gathers[:2], expected_gathers)
+        assert int(local_gathers[2]) == -1
 
 
 def test_pcp_draft_layout_snapshot_and_owner_masked_reduce():

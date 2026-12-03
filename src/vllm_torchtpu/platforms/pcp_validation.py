@@ -97,6 +97,20 @@ def select_pcp_sharding_plan(model_config: Any) -> PcpShardingPlanName:
     return PcpShardingPlanName.INTERLEAVED
 
 
+def _validate_pcp_speculative_decoding(
+    method: str | None,
+    num_speculative_tokens: int,
+) -> None:
+    if method != "mtp":
+        raise NotImplementedError(
+            "PCP speculative decoding currently requires method=mtp."
+        )
+    if num_speculative_tokens != 1:
+        raise NotImplementedError(
+            "PCP MTP currently requires num_speculative_tokens=1."
+        )
+
+
 def _validate_hnd_interleave(kv_cache_layout: str, interleave_size: int) -> None:
     if kv_cache_layout == "HND" and interleave_size % 128 != 0:
         raise ValueError(
@@ -216,14 +230,9 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
         validate_interleaved_pcp_params(pcp_size, dcp_size, interleave_size)
         spec_cfg = vllm_config.speculative_config
         if spec_cfg is not None:
-            if spec_cfg.method != "mtp":
-                raise NotImplementedError(
-                    "PCP speculative decoding currently requires method=mtp."
-                )
-            if spec_cfg.num_speculative_tokens != 1:
-                raise NotImplementedError(
-                    "PCP MTP currently requires num_speculative_tokens=1."
-                )
+            _validate_pcp_speculative_decoding(
+                spec_cfg.method, spec_cfg.num_speculative_tokens
+            )
 
     if model_config.is_multimodal_model and not (
         plan is PcpShardingPlanName.INTERLEAVED
@@ -339,12 +348,7 @@ class PcpStaticSupportValidator:
             config.is_moe, config.expert_parallel, config.pcp_size
         )
         if config.speculative_enabled:
-            if config.speculative_method != "mtp":
-                raise NotImplementedError(
-                    "PCP speculative decoding currently requires method=mtp."
-                )
-            if config.num_speculative_tokens != 1:
-                raise NotImplementedError(
-                    "PCP MTP currently requires num_speculative_tokens=1."
-                )
+            _validate_pcp_speculative_decoding(
+                config.speculative_method, config.num_speculative_tokens
+            )
         return config

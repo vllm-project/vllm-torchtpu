@@ -4295,8 +4295,6 @@ class TPUModelRunner(GPUModelRunner):
         """The padded token count of each forward this step runs, in order,
         as _prepare_inputs sizes them, without staging any tensors."""
         planner = self.sequence_layout_planner
-        if self.pcp_manager is None:
-            assert planner is not None
         num_reqs = self.input_batch.num_reqs
         rows: list[int] = []
         all_counts = [
@@ -10251,22 +10249,14 @@ def _pcp_draft_layout_from_sequence_layout_plan(
     request_to_packed = plan._request_major_to_packed_token_indices
     if packed_to_request is None or request_to_packed is None:
         return None
-    num_tokens = request_to_packed.size
-    assert num_tokens <= plan.global_padded_num_tokens, (
-        "Request-major mapping exceeds the PCP global token capacity: "
-        f"{num_tokens=} {plan.global_padded_num_tokens=}"
-    )
-    padded_request_to_packed = np.full(
-        plan.global_padded_num_tokens, -1, dtype=request_to_packed.dtype
-    )
-    padded_request_to_packed[:num_tokens] = request_to_packed
     local_start = int(plan.token_slice.start or 0)
     local_end = int(plan.token_slice.stop)
-    return PcpDraftLayout(
-        local_to_request_major=packed_to_request[local_start:local_end].copy(),
-        padded_request_to_packed=padded_request_to_packed,
+    return PcpDraftLayout.from_mappings(
+        local_to_request_major=packed_to_request[local_start:local_end],
+        request_to_packed=request_to_packed,
         local_start=local_start,
         local_end=local_end,
+        global_padded_num_tokens=plan.global_padded_num_tokens,
     )
 
 

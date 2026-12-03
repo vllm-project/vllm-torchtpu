@@ -709,7 +709,6 @@ def test_propose_delegates_carry_aggregation_after_gather():
         return last_hidden[:, 0].to(torch.int32)
 
     proposer._draft_propose_token = record_token
-
     proposer.propose(
         sampled_token_ids=[[101], [202]],
         discard_sampled_tokens_req_indices=[],
@@ -1576,6 +1575,50 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
         else DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
     assert first["chunk"].attn_ctx.sequence_layout_descriptor == expected_desc
+
+
+@pytest.mark.parametrize("kv_cache_config", [None, object()])
+def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_config):
+    proposer = _make_proposer(draft_tp=1, method="mtp")
+    prepare_calls = []
+
+    def fake_prepare_dummy(*, num_tokens, num_reqs, kv_cache_initialized):
+        prepare_calls.append((num_tokens, num_reqs, kv_cache_initialized))
+        return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
+
+    proposer.runner = SimpleNamespace(
+        _dp_target_bucket=64,
+        _dp_step_max_reqs=16,
+        num_reqs_max_model_len=16,
+        max_num_reqs=16,
+        num_tokens_paddings=[16, 32, 64],
+        device=torch.device("cpu"),
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=kv_cache_config,
+        sequence_layout_planner=SimpleNamespace(prepare_dummy=fake_prepare_dummy),
+        _dp_lockstep_enabled=lambda: True,
+    )
+    proposer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=8),
+        model=SimpleNamespace(use_aux_hidden_state=False),
+    )
+
+    dummy = proposer._build_dp_dummy_draft()
+
+    assert prepare_calls == [(64, 16, kv_cache_config is not None)]
+    assert (
+        dummy.chunk.attn_ctx.sequence_layout_descriptor
+        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
+
+    del proposer.runner.sequence_layout_planner
+    fallback_dummy = proposer._build_dp_dummy_draft()
+    assert (
+        fallback_dummy.chunk.attn_ctx.sequence_layout_descriptor
+        == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+    )
 
 
 @pytest.mark.tpu_test

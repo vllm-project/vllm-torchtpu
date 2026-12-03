@@ -2017,7 +2017,7 @@ class Eagle3Proposer:
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
             position_ids_override=chunk.attn_ctx.position_ids_override,
-            sequence_layout_descriptor=chunk.attn_ctx.sequence_layout_descriptor,
+            sequence_layout_descriptor=(chunk.attn_ctx.sequence_layout_descriptor),
         )
         try:
             slot_mappings = runner.empty_slot_mappings
@@ -2399,6 +2399,20 @@ class Eagle3Proposer:
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
+        if runner.pcp_manager is not None:
+            sequence_layout_descriptor = runner.pcp_manager.sequence_layout_descriptor
+        else:
+            planner = getattr(runner, "sequence_layout_planner", None)
+            if planner is not None:
+                sequence_layout_descriptor = planner.prepare_dummy(
+                    num_tokens=bucket,
+                    num_reqs=num_reqs,
+                    kv_cache_initialized=(
+                        getattr(runner, "kv_cache_config", None) is not None
+                    ),
+                ).descriptor
+            else:
+                sequence_layout_descriptor = DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -2415,11 +2429,7 @@ class Eagle3Proposer:
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
-            sequence_layout_descriptor=(
-                runner.pcp_manager.sequence_layout_descriptor
-                if runner.pcp_manager is not None
-                else DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-            ),
+            sequence_layout_descriptor=sequence_layout_descriptor,
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

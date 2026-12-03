@@ -214,7 +214,7 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
     ]
     pcp_manager = (
         SimpleNamespace(
-            local_to_request_major_token_indices=np.array([0, 1]),
+            local_to_request_major_token_indices=None,
             maybe_select_logits_hidden_states=lambda hs: hs[:1],
             finalize_hidden_states=lambda hs: hs,
         )
@@ -241,8 +241,10 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         res = orig_prepare_inputs(so, start_index, num_decode, num_windowed)
         if runner.pcp_manager is not None:
             valid = int(runner.query_start_loc_np[1])
+            # Swap NaN row 1 away from r0's token in chunk 0 and onto r1 in chunk 1
+            # so dropping local_to_request_major (falling back to arange) fails.
             runner.pcp_manager.local_to_request_major_token_indices = np.array(
-                [0, 1 if valid == 2 else -1]
+                [0, -1] if valid == 2 else [-1, 0]
             )
         return res
 
@@ -284,7 +286,8 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
     assert len(events) == 2
     for event in events:
         event.ready = True
-    assert connector.snapshot.bad_request_ids() == {"r0"}
+    expected_bad = {"r1"} if use_pcp_manager else {"r0"}
+    assert connector.snapshot.bad_request_ids() == expected_bad
     assert output.kv_connector_output.finished_sending == {"r0"}
 
 
