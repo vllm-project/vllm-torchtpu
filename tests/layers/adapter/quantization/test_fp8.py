@@ -1518,6 +1518,8 @@ class TestFp4MoERequantization:
         monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
         with pytest.raises(ValueError, match="adaptive"):
             _get_moe_quant_config("[test]")
+        with pytest.raises(ValueError, match="adaptive"):
+            _get_moe_quant_config("[test]", force_fp8=True)
 
     def test_multichunk_unpacked_fp4_uses_concat_op_bit_identical(self, monkeypatch):
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod

@@ -316,18 +316,10 @@ def _get_moe_quant_config(
     force_fp8: bool = False,
 ) -> tuple[str, torch.dtype, int | None]:
     """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
-    if force_fp8:
-        return "float8_e4m3fn", torch.float8_e4m3fn, None
     if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
         desired_quant_dtype = desired_quant_dtype_from_env
     else:
         desired_quant_dtype = "float8_e4m3fn"
-
-    requant_block_size = None
-    if requant_block_size_from_env := envs.MOE_REQUANTIZE_BLOCK_SIZE:
-        requant_block_size = (
-            int(requant_block_size_from_env) if requant_block_size_from_env else None
-        )
 
     requant_dtype = _MOE_REQUANT_WEIGHT_DTYPES.get(desired_quant_dtype)
     if requant_dtype is None:
@@ -345,6 +337,14 @@ def _get_moe_quant_config(
             "Unsupported MoE configuration: MOE_REQUANTIZE_WEIGHT_DTYPE="
             f"{desired_quant_dtype!r} cannot be combined with "
             "MOE_FUSED_EP_KERNEL_IMPL='adaptive'."
+        )
+    if force_fp8:
+        return "float8_e4m3fn", torch.float8_e4m3fn, None
+
+    requant_block_size = None
+    if requant_block_size_from_env := envs.MOE_REQUANTIZE_BLOCK_SIZE:
+        requant_block_size = (
+            int(requant_block_size_from_env) if requant_block_size_from_env else None
         )
 
     msg = f"{log_prefix} to {desired_quant_dtype}"
@@ -1257,10 +1257,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         layer = cast("TpuRoutedExperts", layer)
         assert not self.moe.has_bias, "TPU FP8 MoE path does not support bias."
 
-        self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        force_fp8 = _mtp_moe_keeps_fp8(self.prefix, self._num_hidden_layers)
+        self._use_adaptive_fused_moe = (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive" and not force_fp8
+        )
         activation_str = self._set_tpu_activation(layer)
 
-        force_fp8 = _mtp_moe_keeps_fp8(self.prefix, self._num_hidden_layers)
         if force_fp8:
             logger.info(
                 "MTP MoE layer %s stays FP8 while routed experts are requantized "
@@ -1356,16 +1358,18 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
         self.requantize_moe_layer_weights(layer)
-        self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         activation_str = self._tpu_activation_str
         assert activation_str is not None
         _, requant_block_size, scale_desc, force_fp8 = getattr(
             layer, MOE_REQUANT_RECORD_ATTR
         )
+        self._use_adaptive_fused_moe = (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive" and not force_fp8
+        )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
-        if self._use_adaptive_fused_moe and not force_fp8:
+        if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,
                 topk=layer.moe_config.experts_per_token,
