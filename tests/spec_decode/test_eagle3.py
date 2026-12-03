@@ -682,8 +682,11 @@ def test_propose_delegates_carry_aggregation_after_gather():
 
     def record_gather(hidden, positions, last_hidden, gather_indices):
         events.append("gather")
-        assert gather_indices.cpu().tolist() == [0, 2]
-        return (hidden[:2], positions[:2], last_hidden[gather_indices])
+        # _draft_gather_carries clamps negative (unowned PCP) indices inside
+        # its compiled region rather than expecting an eager pre-clamp.
+        assert gather_indices.cpu().tolist() == [-1, 2]
+        clamped = gather_indices.clamp_min(0)
+        return (hidden[:2], positions[:2], last_hidden[clamped])
 
     proposer._draft_gather_rows = record_gather
 
