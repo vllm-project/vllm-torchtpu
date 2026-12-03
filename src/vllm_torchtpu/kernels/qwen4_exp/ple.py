@@ -432,10 +432,10 @@ def head_embed_rows(
     a copy of one table element or zero. ``table`` is the UINT8 [rows, 128] PLE
     table, ``embedding`` the shard's BF16 [V, H] rows, ``context`` int32
     [ngram_size - 1, R] (the step's ``ngram_context`` transposed, the layout it
-    arrives in) and ``bounds`` int32 [BOUND_COUNT] (``BOUND_*``). The scalars
-    are copied to SMEM, the embedding rows (whole packed row pairs) are fetched
-    while the ids hash, then one DMA per windowed id fetches the 8-row group
-    holding its two segments.
+    arrives in) and ``bounds`` BOUND_COUNT int32 scalars or [1] arrays
+    (``BOUND_*``). The scalars are copied to SMEM, the embedding rows (whole
+    packed row pairs) are fetched while the ids hash, then one DMA per windowed
+    id fetches the 8-row group holding its two segments.
     """
     (token_count,) = input_ids.shape
     context_len, requests = context.shape
@@ -461,44 +461,47 @@ def head_embed_rows(
     slots = token_count * span
     window_lanes = pl.cdiv(segment - alignment + span * head_dim, segment) * segment
 
-    # One operand for every scalar: XLA stages each small HBM operand of a call
-    # in VMEM with a copy of its own, a DMA latency each at the step's start.
-    starts_at = token_count
-    bounds_at = starts_at + requests + 1
-    scalars = jnp.concatenate(
-        [x.reshape(-1).astype(jnp.int32) for x in (input_ids, starts, bounds)]
-    )
+    assert len(bounds) == BOUND_COUNT, len(bounds)
+    # The ids, starts and context stay in HBM and are DMA'd to SMEM here, all at
+    # once, and the bounds are SMEM operands: XLA would otherwise stage each small
+    # operand in VMEM (or concatenate them) ahead of the call.
+    operands = [
+        pltpu.with_memory_space_constraint(x.astype(jnp.int32), pltpu.HBM)
+        for x in (input_ids, starts, context)
+    ] + [table, embedding] + [b.reshape(1).astype(jnp.int32) for b in bounds]
 
-    def kernel(
-        scalars_h,
-        context_h,
-        table_h,
-        embedding_h,
-        part_ref,
-        raw_ref,
-        scalars_r,
-        context_r,
-        place_v,
-        place_r,
-        tokens_ref,
-        rows_v,
-        groups_v,
-        words_v,
-        window_v,
-        wide_ref,
-        sems,
-    ):
+    def kernel(*refs):
+        ids_h, starts_h, context_h, table_h, embedding_h = refs[:5]
+        bounds_s = refs[5 : len(operands)]
+        (
+            part_ref,
+            raw_ref,
+            ids_r,
+            starts_r,
+            context_r,
+            place_v,
+            place_r,
+            tokens_ref,
+            rows_v,
+            groups_v,
+            words_v,
+            window_v,
+            wide_ref,
+            sems,
+        ) = refs[len(operands) :]
         copies = [
-            pltpu.make_async_copy(scalars_h, scalars_r, sems.at[0]),
-            pltpu.make_async_copy(context_h, context_r, sems.at[0]),
+            pltpu.make_async_copy(src, dst, sems.at[0])
+            for src, dst in (
+                (ids_h, ids_r),
+                (starts_h, starts_r),
+                (context_h, context_r),
+            )
         ]
         for copy in copies:
             copy.start()
         for copy in copies:
             copy.wait()
-        ids_r = scalars_r.at[pl.ds(0, token_count)]
-        starts_r = scalars_r.at[pl.ds(starts_at, requests + 1)]
-        bounds_r = scalars_r.at[pl.ds(bounds_at, BOUND_COUNT)]
+        bounds_r = [b[0] for b in bounds_s]
         # get_masked_input_and_mask, then the gather's index clamp.
         org_start, org_end = bounds_r[BOUND_ORG_START], bounds_r[BOUND_ORG_END]
         added_start = bounds_r[BOUND_ADDED_START]
@@ -600,16 +603,18 @@ def head_embed_rows(
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     return pl.pallas_call(
         kernel,
-        in_specs=[hbm] * 4,
+        in_specs=[hbm] * 5 + [smem] * BOUND_COUNT,
         out_specs=(vmem, vmem),
         out_shape=(
             jax.ShapeDtypeStruct((token_count, hidden), jnp.bfloat16),
             jax.ShapeDtypeStruct((token_count, heads * head_dim), jnp.int8),
         ),
         scratch_shapes=[
-            pltpu.SMEM(scalars.shape, jnp.int32),
+            pltpu.SMEM((token_count,), jnp.int32),
+            pltpu.SMEM((requests + 1,), jnp.int32),
             pltpu.SMEM(context.shape, jnp.int32),
             pltpu.VMEM((3, token_count, heads), jnp.int32),
             pltpu.SMEM((3, token_count, heads), jnp.int32),
@@ -622,7 +627,7 @@ def head_embed_rows(
             pltpu.SemaphoreType.DMA((3,)),
         ],
         name="ple_head_embed_rows",
-    )(scalars, context.astype(jnp.int32), table, embedding)
+    )(*operands)
 
 
 def decode_embeddings(raw_embeddings, scale):

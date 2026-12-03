@@ -399,7 +399,7 @@ def test_head_embed_rows_matches_embedding_and_lookup(
             jnp.asarray(tokens, jnp.int32),
             jnp.asarray(starts, jnp.int32),
             jnp.asarray(context.T, jnp.int32),
-            jnp.asarray(bounds, jnp.int32),
+            [jnp.asarray(b, jnp.int32) for b in bounds],
         )
         in_org = (tokens >= org_start) & (tokens < org_start + org)
         in_added = (tokens >= added_start) & (tokens < added_start + added)

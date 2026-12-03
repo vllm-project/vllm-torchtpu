@@ -154,7 +154,7 @@ def build_head_embed_rows_op(
             input_ids,
             starts,
             context.T,
-            jax.numpy.concatenate([b.reshape(1) for b in bounds]),
+            bounds,
             **dict(ngram),
             local_rows=local_rows,
             head_dim=head_dim,
