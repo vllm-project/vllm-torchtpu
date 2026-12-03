@@ -166,3 +166,139 @@ def test_env_default_off(monkeypatch):
     assert envs.TPU_LM_HEAD_TARGET_FP8 == 0
     monkeypatch.setenv("TPU_LM_HEAD_TARGET_FP8", "2")
     assert envs.TPU_LM_HEAD_TARGET_FP8 == 2
+
+
+class _DraftWithEmbed(torch.nn.Module):
+    """The draft also binds an input table of the head's geometry first."""
+
+    def __init__(self, head, embed):
+        super().__init__()
+        self.embed_tokens = embed
+        self.lm_head = head
+
+
+def test_head_report_draft_distinct_bf16_tensor():
+    w = _w()
+    head = _Head(w.clone())
+    model = _Model(head)
+    draft = _DraftWithEmbed(head, _Head(_w(seed=3)))
+    before = lm_head_e4m3.head_report(model, draft)
+    assert before["target"]["weight_id"] == before["draft"]["weight_id"]
+    assert lm_head_e4m3.arm_target_only(model, draft, 1)
+    rep = lm_head_e4m3.head_report(model, draft)
+    tgt, dft = rep["target"], rep["draft"]
+    # Two distinct tensors and modules: the draft's is the original bf16 one.
+    assert tgt["weight_id"] != dft["weight_id"]
+    assert tgt["module_id"] != dft["module_id"]
+    assert dft["weight_id"] == id(head.weight) == before["draft"]["weight_id"]
+    assert dft["module_id"] == id(draft.lm_head) == id(head)
+    assert tgt["dtype"] == "torch.float8_e4m3fn" and dft["dtype"] == "torch.bfloat16"
+    assert tgt["method"] == "Fp8LMHeadMethod"
+    assert dft["method"] == "UnquantizedEmbeddingMethod"
+    assert model.lm_head.weight.dtype == torch.float8_e4m3fn
+    assert draft.lm_head.weight.dtype == torch.bfloat16
+    assert draft.lm_head.weight.data_ptr() != model.lm_head.weight.data_ptr()
+
+
+def test_chunked_quantize_is_exact(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import fp8_lm_head
+
+    w = _w(rows=300)
+    monkeypatch.setattr(lm_head_e4m3, "_QUANT_CHUNK_ROWS", 64)
+    q, s = lm_head_e4m3._chunked_rows(fp8_lm_head.quantize, w, scale_dim=1)
+    q0, s0 = fp8_lm_head.quantize(w)
+    assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8))
+    assert torch.equal(s, s0) and s.shape == (1, 300)
+    q, s = lm_head_e4m3._chunked_rows(lm_head_e4m3.quantize_rows, w, scale_dim=0)
+    q0, s0 = lm_head_e4m3.quantize_rows(w)
+    assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8)) and torch.equal(s, s0)
+
+
+def test_target_logits_tolerance_vs_bf16_kernel_interpret():
+    """Target logits through the e4m3 head Pallas kernel (interpret mode)
+    against the draft's (= the image's) bf16 logits of the same rows."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels import fp8_lm_head as kernel
+
+    vocab, hidden = 2048, 256
+    g = torch.Generator().manual_seed(7)
+    w = (torch.randn(vocab, hidden, generator=g) * 0.02).to(torch.bfloat16)
+    head = _Head(w.clone())
+    model = _Model(head)
+    draft = _Draft(head)
+    assert lm_head_e4m3.arm_target_only(model, draft, 1)
+    tgt = model.lm_head
+    for rows in (8, 24, 40):
+        x = _x(rows=rows, hidden=hidden, seed=rows)
+        ref = _logits(draft.lm_head, x).float()  # bf16 x bf16, the default head
+        out = kernel.fp8_lm_head(
+            jnp.asarray(x.float().numpy(), jnp.bfloat16),
+            jnp.asarray(tgt.weight.float().numpy()).astype(jnp.float8_e4m3fn),
+            jnp.asarray(tgt.weight_scale.numpy()),
+            interpret=True,
+        )
+        out = torch.from_numpy(np.asarray(out, np.float32))
+        assert out.shape == ref.shape
+        rel = ((out - ref).norm() / ref.norm()).item()
+        assert rel < 0.05, rel
+        # e4m3 rounding of the weight (3 mantissa bits): a per-logit bound of
+        # 2^-4 of the row amax times |x|_1.
+        bound = tgt.weight_scale.view(1, -1) * kernel.E4M3_MAX * 2**-4
+        bound = bound * x.float().abs().sum(1, keepdim=True) + 0.05
+        assert torch.all((out - ref).abs() <= bound)
+        top1 = (out.argmax(1) == ref.argmax(1)).float().mean().item()
+        assert top1 >= 0.85, top1
+
+
+def _meta_heads(mode):
+    w = torch.empty(1024, 256, dtype=torch.bfloat16, device="meta")
+    head = _Head(w)
+    model = _Model(head)
+    draft = _Draft(head)
+    if mode:
+        assert lm_head_e4m3.arm_target_only(model, draft, mode)
+    return model, draft
+
+
+def test_dynamo_fullgraph_target_head_same_inputs_across_buckets():
+    pytest.importorskip("torch_tpu")
+    from tests.utils.placeholder_signature import assert_same_placeholders
+
+    model, _ = _meta_heads(1)
+    assert model.lm_head.weight.dtype == torch.float8_e4m3fn
+    assert_same_placeholders(
+        {"target_fp8": lambda x: _logits(model.lm_head, x)},
+        lambda t: (torch.empty(t, 256, dtype=torch.bfloat16, device="meta"),),
+        num_tokens=(4, 8, 16, 24, 256, 512),
+    )
+
+
+def test_draft_head_flag_keeps_placeholders(monkeypatch):
+    """The draft's logits subgraph is the image default's, flag off or on."""
+    pytest.importorskip("torch_tpu")
+    import vllm_torchtpu.envs as envs
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+
+    model, draft = _meta_heads(0)
+    bf16_head = draft.lm_head
+
+    def make_args(t):
+        # The flag-on traces run after arming, as a served load does.
+        if envs.TPU_LM_HEAD_TARGET_FP8 and model.lm_head is bf16_head:
+            assert lm_head_e4m3.arm_target_only(model, draft, 1)
+        return (torch.empty(t, 256, dtype=torch.bfloat16, device="meta"),)
+
+    traces = assert_flag_keeps_placeholders(
+        lambda x: _logits(draft.lm_head, x),
+        make_args,
+        flag="TPU_LM_HEAD_TARGET_FP8",
+        monkeypatch=monkeypatch,
+        num_tokens=(8, 24, 512),
+        values=(0, 1),
+    )
+    assert model.lm_head is not bf16_head
+    assert model.lm_head.weight.dtype == torch.float8_e4m3fn
+    assert draft.lm_head is bf16_head and bf16_head.weight.dtype == torch.bfloat16
+    assert len(traces) == 6
