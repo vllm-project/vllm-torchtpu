@@ -201,7 +201,14 @@ def qsa_step_inputs(
     # Shapes the kernel does not take (tables or caps off whole 128-lane rows, e.g. a
     # 32K cap) keep the XLA paths.
     kernel = envs.VLLM_TPU_MK_WHOLE_INPUTS_KERNEL and fused_inputs_supported(
-        pool, tables, trig, n_req, pages_per_seq=pages_per_seq, n_ck=n_ck, lp=lp,
+        pool,
+        tables,
+        trig,
+        n_req,
+        nreq=nreq,
+        pages_per_seq=pages_per_seq,
+        n_ck=n_ck,
+        lp=lp,
         **ring_kw,
     )
     if kernel:

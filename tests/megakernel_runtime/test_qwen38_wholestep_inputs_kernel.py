@@ -21,28 +21,34 @@ import pytest
 
 from vllm_torchtpu.megakernel_runtime.qwen38_wholestep_inputs import qsa_step_inputs
 
-P = pytest.param
+
+def P(n_req, nreq, Bq, main_w, pps, L=12, fused=True, *, id, **kw):  # noqa: A002
+    """A case: comp_w 128, max_groups 16384, layer-major tables, 32-column ring tables
+    unless given."""
+    kw = dict(comp_w=128, max_groups=16384, layer_major=True, ring_w=32) | kw
+    return pytest.param(n_req, nreq, Bq, main_w, pps, L, fused, kw, id=id)
 
 
 @pytest.mark.parametrize(
-    "n_req,nreq,Bq,main_w,comp_w,pps,max_groups,layer_major,L,fused",
+    "n_req,nreq,Bq,main_w,pps,L,fused,kw",
     [
-        P(16, 4, 4, 512, 128, 512, 16384, True, 12, True, id="served-1req"),
-        P(16, 4, 16, 512, 128, 512, 16384, True, 12, True, id="served-4req"),
-        P(16, 4, 8, 256, 128, 512, 16384, False, 12, True, id="narrow-main-zero-cols"),
-        P(3, 4, 12, 512, 128, 256, 16384, True, 12, True, id="few-runner-reqs-cropped"),
-        P(16, 4, 20, 512, 128, 512, 16384, True, 12, True, id="positions-past-rows"),
-        P(16, 4, 8, 512, 128, 2048, 16384, True, 1, True, id="one-layer-tail-draft"),
-        P(16, 8, 24, 512, 128, 512, 16384, True, 11, True, id="M32-L11"),
-        P(16, 12, 40, 512, 128, 512, 16384, True, 12, True, id="M48-L12"),
-        P(16, 16, 64, 512, 128, 512, 16384, True, 12, True, id="M64-L12"),
-        P(16, 16, 60, 512, 128, 512, 16384, True, 1, True, id="M64-L1"),
-        P(16, 8, 32, 512, 128, 2048, 16384, True, 1, True, id="M32-L1-draft-cap"),
-        P(16, 4, 8, 64, 260, 64, 8192, True, 12, False, id="32k-cap-keeps-xla"),
+        P(16, 4, 4, 512, 512, id="served-1req"),
+        P(16, 4, 16, 512, 512, id="served-4req"),
+        P(16, 4, 8, 256, 512, layer_major=False, id="narrow-main-zero-cols"),
+        P(3, 4, 12, 512, 256, id="few-runner-reqs-cropped"),
+        P(16, 4, 20, 512, 512, id="positions-past-rows"),
+        P(16, 4, 8, 512, 2048, 1, id="one-layer-tail-draft"),
+        P(16, 8, 24, 512, 512, 11, id="M32-L11"),
+        P(16, 12, 40, 512, 512, id="M48-L12"),
+        P(16, 16, 64, 512, 512, id="M64-L12"),
+        P(16, 16, 60, 512, 512, 1, id="M64-L1"),
+        P(16, 8, 32, 512, 2048, 1, id="M32-L1-draft-cap"),
+        P(16, 4, 8, 64, 64, 12, False, comp_w=260, max_groups=8192, id="32k-cap-xla"),
+        P(16, 4, 8, 512, 512, 12, False, ring_w=2048, id="wide-ring-tables-xla"),
     ],
 )
 def test_fused_inputs_are_the_batched_inputs(
-    n_req, nreq, Bq, main_w, comp_w, pps, max_groups, layer_major, L, fused, monkeypatch
+    n_req, nreq, Bq, main_w, pps, L, fused, kw, monkeypatch
 ):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -65,7 +71,7 @@ def test_fused_inputs_are_the_batched_inputs(
     tables = [
         tuple(
             jnp.asarray(rng.integers(-1, 64, size=n_req * c), jnp.int32)
-            for c in (32, main_w, comp_w)
+            for c in (kw["ring_w"], main_w, kw["comp_w"])
         )
         for _ in range(L)
     ]
@@ -91,8 +97,8 @@ def test_fused_inputs_are_the_batched_inputs(
         M=nreq * T,
         T=T,
         pages_per_seq=pps,
-        max_groups=max_groups,
-        layer_major_tables=layer_major,
+        max_groups=kw["max_groups"],
+        layer_major_tables=kw["layer_major"],
     )
     outs = {}
     for flag in (False, True):

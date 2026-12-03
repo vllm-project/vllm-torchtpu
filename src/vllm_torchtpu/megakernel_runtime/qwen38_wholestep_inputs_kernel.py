@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels import typed_ldst
 from vllm_torchtpu.kernels.qwen4_exp.cache_regions import region_rows
 
 LANES = 128
+RING_TABLE_SMEM_BYTES = 256 * 1024  # a quarter of tpu7x SMEM (served: 24 KiB at M = 64)
 TRIG_TILE = 8  # rows of a 16-bit HBM tile
 _RING_TABS, _TABLES, _TRIG, _RING, _OUT = range(5)  # DMA semaphores
 
@@ -43,6 +44,7 @@ def fused_inputs_supported(
     trig: Any,
     n_req: int,
     *,
+    nreq: int,
     pages_per_seq: int,
     n_ck: int,
     lp: int,
@@ -51,7 +53,7 @@ def fused_inputs_supported(
 ) -> bool:
     """Whether `fused_step_inputs` takes these shapes: one table shape for every layer,
     page tables, caps and key pages in whole 128-lane rows, whole RoPE tiles, the ring
-    in whole pool rows and the tags in one token."""
+    in whole pool rows, the tags in one token and the ring tables' rows in SMEM."""
     sizes = [tuple(t.size for t in tab) for tab in tables]
     widths = [size // n_req for size in sizes[0][1:]]
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
@@ -64,6 +66,7 @@ def fused_inputs_supported(
         and pool.shape[-1] % LANES == 0
         and ring_rows * pool.shape[-1] == ring_elements
         and tag_tokens == 1
+        and len(tables) * nreq * (sizes[0][0] // n_req) * 4 <= RING_TABLE_SMEM_BYTES
     )
 
 
@@ -99,6 +102,7 @@ def fused_step_inputs(
         tables,
         trig,
         len(context),
+        nreq=nreq,
         pages_per_seq=pages_per_seq,
         n_ck=n_ck,
         lp=lp,
