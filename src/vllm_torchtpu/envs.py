@@ -377,6 +377,8 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB: int = 128
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB: int = 64
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS: int = 0
+    VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = 0
+    VLLM_TPU_OFFLOAD_PACK_HOST_RUNS: bool = False
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
     TPU_RAIDEN_LRU_REFRESH: int = 0
     TPU_HOST_HEAP_REPORT: int = 0
@@ -2860,6 +2862,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": env_int(
         "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS", 0
     ),
+    # Override Raiden contiguous-alloc scan factor (>0 overrides extra_config).
+    "VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
+        "VLLM_TPU_OFFLOAD_CONTIGUOUS_ALLOC_SCAN_FACTOR", 0
+    ),
+    # Raiden KV offload loads (cd507fe296): hand a load's fresh HBM blocks
+    # out so each host run lands whole in one fresh run (`pack_host_runs`)
+    # when that makes no more copies than the sorted hand-out. Placement
+    # only. Default off (the sorted hand-out).
+    "VLLM_TPU_OFFLOAD_PACK_HOST_RUNS": env_bool("VLLM_TPU_OFFLOAD_PACK_HOST_RUNS", default=False),
     # Raiden KV offload: refresh a request's host-resident chain head last
     # (`RaidenOffloadingManager.refresh_resident`), so a live conversation's
     # oldest chunks are not evicted first. Write-through refreshes when the
