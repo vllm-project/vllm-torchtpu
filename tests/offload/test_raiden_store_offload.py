@@ -542,6 +542,59 @@ class TestConstructionGuards(unittest.TestCase):
             self.assertIsNotNone(spec)
             self.assertEqual(spec.key_namespace, b"test_ns")
 
+    def test_cp_scale_check_matches_offloaded_groups_by_id(self):
+        # Regression: `config.groups` holds only the prefix-cacheable groups.
+        # A non-cacheable attention group (a per-request circular buffer
+        # with a 4-token block) ahead of the offloaded one must not be paired
+        # with it positionally, or the CP check compares 512 against 4.
+        from vllm.v1.kv_cache_interface import CircularBufferSpec, FullAttentionSpec
+
+        from vllm_torchtpu.offload.raiden_store import TPURaidenStoreOffloadingSpec
+
+        ring = MagicMock(spec=CircularBufferSpec)
+        ring.block_size = 4
+        main = MagicMock(spec=FullAttentionSpec)
+        main.block_size = 512
+        vllm_config = MagicMock()
+        vllm_config.model_config.is_hybrid = False
+        vllm_config.parallel_config.data_parallel_rank = 0
+        vllm_config.parallel_config.data_parallel_rank_local = 0
+        kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(kv_cache_spec=ring),
+                SimpleNamespace(kv_cache_spec=main),
+            ],
+            kv_cache_tensors=[object()],
+        )
+        config = MagicMock()
+        config.cache.blocks_per_chunk = 1
+        config.parallel.dcp_size = 1
+        config.parallel.pcp_size = 1
+        config.parallel.world_size = 1
+        config.parallel.pp_size = 1
+        config.extra_config = {"cpu_bytes_to_use": 1024 * 1024}
+        config.worker_kv_bytes_per_block = 1024
+        config.groups = [SimpleNamespace(group_id=1, tokens_per_block=512)]
+        with (
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_kernel_geometry",
+                return_value=(512, (1, 1), None, 512),
+            ),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.resolve_block_major_contract",
+                return_value=None,
+            ),
+            patch(
+                "vllm_torchtpu.offload.raiden_store.derive_offload_namespace",
+                return_value=b"test_ns",
+            ),
+        ):
+            TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
+            # A genuine mismatch on the offloaded group still fails.
+            main.block_size = 256
+            with self.assertRaises(AssertionError):
+                TPURaidenStoreOffloadingSpec(config, vllm_config, kv_cache_config)
+
     def test_registry_requires_pythonhashseed(self):
         # Require PYTHONHASHSEED to prevent hash mismatch across distributed replicas.
         env = {k: v for k, v in os.environ.items() if k != "PYTHONHASHSEED"}
@@ -561,7 +614,10 @@ class TestEvictionEvents(unittest.TestCase):
     def test_eviction_callback_registered_and_unregistered(self):
         self.assertEqual(self.store.eviction_callback, self.manager._on_eviction)
         self.manager.shutdown()
-        self.assertIsNone(self.store.eviction_callback)
+        # The real binding rejects None (set_eviction_callback(self, callback:
+        # object)); shutdown detaches the manager by registering a no-op.
+        self.assertTrue(callable(self.store.eviction_callback))
+        self.assertNotEqual(self.store.eviction_callback, self.manager._on_eviction)
 
     def test_sub_hash_to_offload_key(self):
         key = OffloadKey(_key(1) + (0).to_bytes(4, "big"))
@@ -3739,33 +3795,18 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
                 _get_ephemeral_port_range(missing_file), _DEFAULT_EPHEMERAL_PORT_RANGE
             )
 
-    def test_spec_warns_when_controller_port_in_ephemeral_range(self):
+    def test_spec_refuses_controller_port_in_ephemeral_range(self):
         from vllm_torchtpu.offload import raiden_store as rs
 
-        with (
-            patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)),
-            patch.object(rs.logger, "warning") as warning,
-        ):
+        with patch.object(rs, "_get_ephemeral_port_range", return_value=(32768, 60999)):
             default_spec = _build_spec({})
             self.assertEqual(default_spec.raiden_controller_port, 27800)
-            warning.assert_not_called()
 
-            ephemeral_spec = _build_spec({"raiden_controller_port": 48800})
-            self.assertEqual(ephemeral_spec.raiden_controller_port, 48800)
-            warning.assert_called_once()
-            rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("48800", rendered)
-            self.assertIn("32768..60999", rendered)
-            self.assertIn("raiden_controller_port", rendered)
+            with self.assertRaisesRegex(ValueError, "48800.*32768-60999"):
+                _build_spec({"raiden_controller_port": 48800})
 
-            warning.reset_mock()
-            dp_offset_spec = _build_spec(
-                {"raiden_controller_port": 32766}, dp_rank_local=2
-            )
-            self.assertEqual(dp_offset_spec.raiden_controller_port, 32768)
-            warning.assert_called_once()
-            dp_rendered = warning.call_args.args[0] % warning.call_args.args[1:]
-            self.assertIn("base=32766 + dp_rank_local=2", dp_rendered)
+            with self.assertRaisesRegex(ValueError, "32768.*32768-60999"):
+                _build_spec({"raiden_controller_port": 32766}, dp_rank_local=2)
 
 
 # -- storage tier: settings, backend configs, and plumbing ---------------------
