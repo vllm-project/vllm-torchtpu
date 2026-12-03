@@ -167,7 +167,7 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
         # of them written did not see the kernels' writes (a walk that stops at
         # a placement, for one); the role rules judge that export instead.
         pools = [n for n, role, *_ in roles if role in ("pool", "index")]
-        if pools and not any(n in written for n in pools):
+        if pools and not any(n in written for n in pools) or record.get("unrooted"):
             record = None
     if record is not None:
         for n, counts in written.items():
@@ -204,6 +204,8 @@ def writes_source(roles, side: dict | None) -> str:
     pools = [n for n, role, *_ in roles if role in ("pool", "index")]
     if pools and not any(n in written for n in pools):
         return "role rules: operand_writes marks no KV pool written"
+    if record.get("unrooted"):
+        return "role rules: operand_writes has unrooted kernel writes"
     return f"writes record (source {record.get('source')}, rev {record.get('rev')})"
 
 

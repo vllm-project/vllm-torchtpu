@@ -378,6 +378,25 @@ def test_writes_source_names_what_decided():
     assert mk_alias.writes_source(roles, None).startswith("all written")
 
 
+def test_a_writes_record_with_unrooted_writes_falls_back_to_the_roles():
+    """Kernel writes the build traced to no step operand make the record
+    incomplete; the role rules judge that export."""
+    roles = [(n, *ROLES[n]) for n in ORDER] + [("kv_t0", "pool", "t0", None, None)]
+    names = [r[0] for r in roles]
+    rec = {"source": "build", "rev": "r1", "written": {"kv_t0": [1, 0]}}
+    side = {
+        "inputs": {"order": names, "outs": ["res"], "donate": []},
+        "operand_writes": dict(rec, unrooted={"custom_call": 2}),
+    }
+    got = mk_alias.operand_writes(roles, side)
+    assert got["sc"] == "role scratch" and got["kv_t0"] == "role pool"
+    assert "unrooted" in mk_alias.writes_source(roles, side)
+    clean = dict(side, operand_writes=dict(rec, unrooted={}))
+    assert mk_alias.operand_writes(roles, clean) == {
+        "kv_t0": "the build's writes record (1 TC, 0 SC writes)"
+    }
+
+
 def test_read_only_roles_hold_the_digest_checks_roles():
     """The roles the read-only digest check takes as read only (Ruling
     244.4) are read-only here too, and no role is in both sets."""
