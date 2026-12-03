@@ -91,4 +91,9 @@ vllm serve nvidia/Qwen3-30B-A3B-NVFP4 \
 
 # Env-var prefix selection (covers excluded LinearBase and RoutedExperts)
 QUANTIZE_ON_LOAD_PREFIXES="self_attn,experts" vllm serve nvidia/Qwen3-30B-A3B-NVFP4
+
+# BF16 checkpoint: routed experts only to FP4 (W4A16, per-channel scales);
+# attention, shared experts and the router stay BF16
+QUANTIZE_ON_LOAD_PREFIXES="experts" MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 \
+  vllm serve Qwen/Qwen3-30B-A3B
 ```

@@ -96,6 +96,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
+    quantize_native_fp4_kmajor,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
@@ -149,6 +150,15 @@ _MOE_REQUANT_WEIGHT_DTYPES = {
 }
 if hasattr(torch, "float8_e5m2"):
     _MOE_REQUANT_WEIGHT_DTYPES["float8_e5m2"] = torch.float8_e5m2
+
+# MoE-only requantization target: FP4 (E2M1) expert weights with fp32
+# per-channel or K-block scales, run by gmm_v2 as W4A16 (bf16 activations).
+# torch carries native fp4 as `float4_e2m1fn_x2`, two values per element along
+# the last axis, so the runtime weight [E, K, N] has torch shape [E, K, N // 2].
+# Kept out of `_MOE_REQUANT_WEIGHT_DTYPES`, which also gates dense linears.
+_MOE_FP4_WEIGHT_DTYPE_NAME = "float4_e2m1fn"
+_MOE_FP4_WEIGHT_DTYPE_ALIASES = frozenset({"fp4", _MOE_FP4_WEIGHT_DTYPE_NAME})
+_MOE_FP4_TORCH_DTYPE = torch.float4_e2m1fn_x2
 
 LinearQuantConfig = tuple[str, torch.dtype, int | None, bool]
 
@@ -232,8 +242,13 @@ def _get_moe_quant_config(
         )
 
     requant_dtype = _MOE_REQUANT_WEIGHT_DTYPES.get(desired_quant_dtype)
+    if desired_quant_dtype.lower() in _MOE_FP4_WEIGHT_DTYPE_ALIASES:
+        desired_quant_dtype = _MOE_FP4_WEIGHT_DTYPE_NAME
+        requant_dtype = _MOE_FP4_TORCH_DTYPE
     if requant_dtype is None:
-        supported = ", ".join(sorted(_MOE_REQUANT_WEIGHT_DTYPES))
+        supported = ", ".join(
+            sorted({*_MOE_REQUANT_WEIGHT_DTYPES, *_MOE_FP4_WEIGHT_DTYPE_ALIASES})
+        )
         raise ValueError(
             "Unsupported MOE_REQUANTIZE_WEIGHT_DTYPE="
             f"{desired_quant_dtype!r}. Supported values: {supported}."
@@ -422,6 +437,9 @@ def _quantize_and_format_single_moe_weight(
             f"block_size={block_size}."
         )
 
+    if quant_dtype == _MOE_FP4_TORCH_DTYPE:
+        return _quantize_fp4_moe_weight_kmajor(w, name=name, block_size=block_size)
+
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
     )
@@ -438,6 +456,32 @@ def _quantize_and_format_single_moe_weight(
         w_scale = fresh_buffer(s.unsqueeze(2))
 
     return w, w_scale
+
+
+def _quantize_fp4_moe_weight_kmajor(
+    w: torch.Tensor, *, name: str, block_size: int | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a padded float MoE weight [E, N, K] to native FP4 for gmm_v2.
+
+    Returns the weight K-major as `float4_e2m1fn_x2` (logical [E, K, N], torch
+    shape [E, K, N // 2]) and its fp32 absmax scale [E, K // block, 1, N]:
+    per output channel when `block_size` is None, else per K block. The
+    quantizer is the JAX op the DeepSeek-V4 MXFP4 path already uses, so the
+    weight rounds to fp4 with the same cast gmm_v2 reads. Same recipe as
+    MaxText's `fp4_moe` (`quantize_moe_weight_fp4`) and tpu-inference's
+    `MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`.
+    """
+    _, size_n, size_k = w.shape
+    block = size_k if block_size is None else block_size
+    if size_n % 2 or size_k % 2:
+        raise ValueError(
+            f"FP4 MoE requantization needs even {name} dims, got {tuple(w.shape)}."
+        )
+    # No `fresh_buffer` on the weight: it copies through bfloat16, which
+    # corrupts `float4_e2m1fn_x2`. The op's outputs are fresh buffers already.
+    return quantize_native_fp4_kmajor(
+        w.transpose(1, 2).contiguous(), block=block, pack=False
+    )
 
 
 def _requantize_expert_chunks(
@@ -1108,7 +1152,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "per-channel" if requant_block_size is None else str(requant_block_size)
         )
         logger.info_once(
-            "FP8 weights transposed for GMM kernel: "
+            f"MoE weights requantized to {requant_dtype_name} for GMM kernel: "
             f"w13={list(layer.w13_weight.shape)}, "
             f"w2={list(layer.w2_weight.shape)}, "
             f"w13_scale={list(layer.w13_weight_scale_inv.shape)}, "
@@ -1118,6 +1162,16 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
+        is_fp4 = requant_dtype_name == _MOE_FP4_WEIGHT_DTYPE_NAME
+        if is_fp4 and self._use_adaptive_fused_moe:
+            # TODO: admit FP4 here; the adaptive kernel infers its weight
+            # format from the dtype but is only validated with NVFP4 layouts.
+            logger.warning_once(
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive is not supported with "
+                "MOE_REQUANTIZE_WEIGHT_DTYPE=%s on this path; using GMM.",
+                requant_dtype_name,
+            )
+            self._use_adaptive_fused_moe = False
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = adaptive_moe.prebuild_adaptive_fused_moe(
                 layer,
@@ -1132,6 +1186,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
+        if is_fp4:
+            # gmm_v2 keeps bf16 activations for native fp4 weights (W4A16).
+            # The fused EP kernel's FP4 form is W4A8 and admitted through the
+            # NVFP4/MXFP4 methods only, so FP4 layers here stay on GMM.
+            logger.info_once(
+                "MoE FP4 GMM W4A16 enabled: block-%s (fused EP MoE not engaged).",
+                scale_desc,
+            )
+            return
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
         # collective inside the compiled graph. The result is recorded on this
