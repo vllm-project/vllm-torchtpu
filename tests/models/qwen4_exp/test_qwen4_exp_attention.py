@@ -177,6 +177,17 @@ def test_attention_plan_resolve_defaults() -> None:
     dense = AttentionPlan.resolve(_desc(sparse=False))
     assert dense == AttentionPlan(
         qkv_proj=QKVProj.UNFUSED,
+        core_attn=CoreAttn.BATCHED_RPA,
+        out_proj=OutProj.UNFUSED,
+        qkv_layout=unfused_qkv(torch.bfloat16),
+        o_layout=unfused_o(torch.bfloat16),
+    )
+
+    dense_hnd = AttentionPlan.resolve(
+        _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC)
+    )
+    assert dense_hnd == AttentionPlan(
+        qkv_proj=QKVProj.UNFUSED,
         core_attn=CoreAttn.RPA_V3,
         out_proj=OutProj.UNFUSED,
         qkv_layout=unfused_qkv(torch.bfloat16),
@@ -199,7 +210,12 @@ def test_attention_plan_rejects_unsupported_stage_overrides() -> None:
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(_desc(sparse=False), out_proj=OutProj.FUSED)
     with pytest.raises(ValueError, match="No compatible"):
-        AttentionPlan.resolve(_desc(sparse=False), core_attn=CoreAttn.BATCHED_RPA)
+        AttentionPlan.resolve(
+            _desc(sparse=False, kv_layout=KVCacheLayout.LBHNC),
+            core_attn=CoreAttn.BATCHED_RPA,
+        )
+    with pytest.raises(ValueError, match="No compatible"):
+        AttentionPlan.resolve(_desc(sparse=True), core_attn=CoreAttn.BATCHED_RPA)
     with pytest.raises(ValueError, match="No compatible"):
         AttentionPlan.resolve(_desc(sparse=False), core_attn=CoreAttn.QSA)
     with pytest.raises(ValueError, match="No compatible"):
@@ -398,7 +414,9 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
             )
-            assert layer.plan.core_attn is (CoreAttn.QSA if sparse else CoreAttn.RPA_V3)
+            assert layer.plan.core_attn is (
+                CoreAttn.QSA if sparse else CoreAttn.BATCHED_RPA
+            )
             assert (layer.indexer is not None) is sparse
 
             # Stub self.attn to exercise _qkv_proj -> _core_attn -> _out_proj on CPU.
@@ -422,13 +440,17 @@ def test_qwen4_exp_attention_init_and_forward_cpu(
             )
             assert tuple(out.shape) == (num_tokens, hidden_size)
             assert out.dtype == torch.bfloat16
-            assert seen_shapes == [
-                (
-                    (num_tokens, num_heads * head_dim),
-                    (num_tokens, num_kv_heads * head_dim),
-                    (num_tokens, num_kv_heads * head_dim),
-                )
-            ]
+            if sparse:
+                assert seen_shapes == [
+                    (
+                        (num_tokens, num_heads * head_dim),
+                        (num_tokens, num_kv_heads * head_dim),
+                        (num_tokens, num_kv_heads * head_dim),
+                    )
+                ]
+            else:
+                # Warmup (empty kv_cache) returns zeros without invoking self.attn.
+                assert seen_shapes == []
             if sparse:
                 assert layer.indexer is not None
                 with pytest.raises(NotImplementedError, match="packed KV layout"):
