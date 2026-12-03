@@ -1157,6 +1157,8 @@ class Eagle3Proposer:
             "eagle_head"
         )
         self.draft_vllm_config.compilation_config = draft_compilation_config
+        from vllm_torchtpu.model_loader_patches import draft_weight_load_context
+
         with (
             set_model_tag("eagle_head"),
             set_vllm_model_wrapper_context(
@@ -1164,6 +1166,9 @@ class Eagle3Proposer:
             ),
             set_current_vllm_config(self.draft_vllm_config),
             draft_tp1_ctx,
+            draft_weight_load_context(
+                speculative_method=self.speculative_config.method,
+            ),
         ):
             if (
                 target_model is not None
@@ -1238,12 +1243,18 @@ class Eagle3Proposer:
                     if not any(key in name for key in shared_keys)
                 )
 
+            from vllm_torchtpu.model_loader_patches import draft_weight_load_context
+
             cast(Any, model).load_weights = load_weights
             cast(Any, model).is_unused_checkpoint_weight = lambda name: (
                 model_is_unused is not None and model_is_unused(name)
             ) or any(key in name for key in shared_keys)
             try:
-                model_loader.load_weights(model, draft_model_config)
+                with draft_weight_load_context(
+                    shared_keys=shared_keys,
+                    speculative_method=self.speculative_config.method,
+                ):
+                    model_loader.load_weights(model, draft_model_config)
             finally:
                 del cast(Any, model).load_weights
                 del cast(Any, model).is_unused_checkpoint_weight

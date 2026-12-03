@@ -260,6 +260,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GC_GEN2_THRESHOLD: int = 0
     VLLM_TPU_GC_GEN2_PERIOD_S: float = 0.0
     VLLM_TPU_GC_CENSUS: str = ""
+    VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS: bool = False
 
 
 def env_with_choices(
@@ -1647,6 +1648,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tracked heap and the length of one generation-2 pass. "" is off.
     # Host-only.
     "VLLM_TPU_GC_CENSUS": env_str("VLLM_TPU_GC_CENSUS", ""),
+    # Load only safetensors shards whose keys belong to the draft model when an
+    # index file is present (model_loader_patches.py).
+    "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS": env_bool(
+        "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", default=False
+    ),
 }
 
 
