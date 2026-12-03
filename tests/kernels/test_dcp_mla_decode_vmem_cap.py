@@ -475,7 +475,9 @@ def _tpu_bits(decode_vmem_cap, arrays):
     out = jax.block_until_ready(
         _tpu_attention(*arrays, decode_vmem_cap=decode_vmem_cap)
     )
-    return [np.asarray(x).view(np.uint8) for x in jax.tree.leaves(out)]
+    # Raw bytes of every output (bf16 / f32 alike); the lse may come back strided.
+    leaves = jax.tree.leaves(out)
+    return [np.ascontiguousarray(np.asarray(x)).view(np.uint8) for x in leaves]
 
 
 @pytest.mark.tpu_test
@@ -510,16 +512,18 @@ def test_switch_pins_the_80_token_call_and_sets_its_limit_on_tpu():
             for line in text.splitlines()
             if (m := re.search(r'backend_config = "(.*?)".*kernel_name = "MLA-', line))
         ]
-        assert len(configs) == 1, len(configs)
-        return configs[0]
+        assert configs
+        return configs
 
+    # This 80-token call lowers to two attention calls (chunks of the one call,
+    # each with the whole 80-token q), so both take the cap and the pins.
     on, off = config(True), config(False)
-    assert "input_memory_space_colors" in on["custom_call_config"]
-    assert "input_memory_space_colors" not in off["custom_call_config"]
-    assert (
-        off["scoped_memory_configs"][0]["size"] == sparse_mla.DEFAULT_VMEM_LIMIT_BYTES
-    )
-    assert (
-        on["scoped_memory_configs"][0]["size"]
-        == sparse_mla.SEND_LAYOUT_VMEM_LIMIT_BYTES
-    )
+    assert len(on) == len(off) == 2, (len(on), len(off))
+    for c in on:
+        assert "input_memory_space_colors" in c["custom_call_config"]
+        size = c["scoped_memory_configs"][0]["size"]
+        assert size == sparse_mla.SEND_LAYOUT_VMEM_LIMIT_BYTES
+    for c in off:
+        assert "input_memory_space_colors" not in c["custom_call_config"]
+        size = c["scoped_memory_configs"][0]["size"]
+        assert size == sparse_mla.DEFAULT_VMEM_LIMIT_BYTES
