@@ -413,7 +413,9 @@ class MkDraft(nn.Module):
         ops = pack_wholestep_operands(
             draft, g, spec, ex, [0],
             tail=tail if vocab_ids is None else (*tail, vocab_ids),
-            flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+            # The smalls at their planned [1, 1, S] without write history (a flat
+            # layout costs a relayout in every call).
+            trip_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
         )
         self.n_w = len(ops)
         # Largest traced row count per T the kernel is built for (set by the driver from

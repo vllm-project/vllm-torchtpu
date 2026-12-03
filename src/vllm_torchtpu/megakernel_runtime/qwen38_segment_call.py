@@ -93,7 +93,8 @@ GDN_META = 5
 def smalls_flat(boundary: bool, head: bool) -> bool:
     """Whether the torch-boundary operand layout passes "smalls" flat, as
     `[L * S / 128, 128]` (restored to `[L, 1, S]` in the call, a relayout op every
-    step): segment and MTP tail kernels. A head group's `[L, 1, S]` goes as it is
+    step): segment kernels (the MTP tail's packer and call pass `[L, 1, S]`, see
+    `MtpTailKind`). A head group's `[L, 1, S]` goes as it is
     after the boundary's host round trip, like the other f32 operands with a size-1
     second-minor dim (the expert scales `[L * EW, 1, X]`, the whole step's smalls),
     which the served whole-step program takes without a copy."""

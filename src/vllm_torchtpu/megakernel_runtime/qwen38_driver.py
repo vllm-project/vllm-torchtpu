@@ -792,11 +792,12 @@ class MtpTail(nn.Module):
         ex = ExecSpec(
             R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
         )
-        boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
+        boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # small operands round-tripped
         hc_fp8 = envs.VLLM_TPU_MK_DRAFT_HC_FP8  # as MtpTailKind builds the kernel
+        # Smalls as `[1, 1, S]`, round-tripped (`MtpTailKind` builds the call so).
         ops = pack_segment_operands(
             draft, g, -1, qwen38.segment_spec(g, R, L=1, hc_fp8=hc_fp8), ex,
-            layer_ids=[0], boundary=boundary,
+            layer_ids=[0], boundary=boundary, flat_smalls=False,
         )
         ops = Qwen38Segments._own(ops, "MTP tail")
         self.n_w = len(ops)
@@ -816,6 +817,7 @@ class MtpTail(nn.Module):
                 layer_ids=[0],
                 boundary=boundary,
                 tail=tail,
+                flat_smalls=False,
             )
             gops = Qwen38Segments._own(gops, "MTP greedy tail")
             self.n_gw = len(gops)

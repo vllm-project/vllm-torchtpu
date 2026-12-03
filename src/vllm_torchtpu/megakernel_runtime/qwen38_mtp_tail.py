@@ -156,7 +156,9 @@ class MtpTailKind:
             )
             full, in_specs, outs, donate = build_tail_call(
                 self.mesh, self.g, B, self.layout, self.chunk, self.write,
-                tail=self.tail, flat_smalls=bool(envs.VLLM_TPU_MK_OWN_OPERANDS),
+                # The packer's smalls are `[1, 1, S]` (round-tripped, no history): the
+                # call takes them as they are, with no relayout per step.
+                tail=self.tail, flat_smalls=False,
                 hc_fp8=envs.VLLM_TPU_MK_DRAFT_HC_FP8,
             )
             typed = make_typed_step_wrapper(

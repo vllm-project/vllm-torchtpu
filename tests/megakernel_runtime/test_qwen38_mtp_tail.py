@@ -251,8 +251,9 @@ def test_chunked_greedy_tail_matches_its_residual(monkeypatch):
 
 
 def test_chunked_greedy_tail_takes_flat_smalls(monkeypatch):
-    """`flat_smalls` (VLLM_TPU_MK_OWN_OPERANDS, what `MtpTail` packs): 'smalls' as
-    `[L * S / 128, 128]` gives the `[L, 1, S]` call's residual and tokens."""
+    """`flat_smalls` (the segment calls' boundary layout; `MtpTail` packs
+    `[L, 1, S]`): 'smalls' as `[L * S / 128, 128]` gives the `[L, 1, S]` call's
+    residual and tokens."""
     B = 12
     tail, mesh, _, greedy_args, _, _ = _greedy_tail_case(False, B, monkeypatch)
     gspec = qwen38.segment_spec(G, R, L=1, tail=tail)

@@ -261,17 +261,16 @@ def pack_wholestep_operands(
     ex: ExecSpec,
     layer_ids: list[int],
     tail: tuple | None = None,
-    flat_smalls: bool = False,
+    trip_smalls: bool = False,
 ) -> list[torch.Tensor]:
     """This rank's whole-step operands, flattened in `plan.w_names` order.
 
     `tail` = `(final HC mixer, lm_head, vocab shard[, draft vocab ids])` for a spec
     with the greedy tail (`wholestep_spec(tail=...)`, the MTP draft step): its mixer
     and `lm_head` weights.
-    `flat_smalls`: "smalls" as `[L * S / 128, 128]` with no write history, as
-    `pack_segment_operands(boundary=True)`: torch_tpu re-lays an `[L, 1, S]` buffer
-    with in-place writes out per call (the MK draft's `L = 1`); the call reshapes
-    every operand to its planned shape under jit.
+    `trip_smalls`: "smalls" host round-tripped (no write history): torch_tpu re-lays
+    a buffer with in-place writes out per call, and an f32 `[L, 1, S]` one without
+    them passes the boundary as it is (the MK draft's `L = 1`).
     """
     p = planner.plan(spec, ex)
     L = spec.config.L
@@ -400,7 +399,7 @@ def pack_wholestep_operands(
     out: list[torch.Tensor] = []
     for name in p.w_names:
         if name == "smalls":
-            out.append(smalls.reshape(-1, 128).cpu().to(dev) if flat_smalls else smalls)
+            out.append(smalls.cpu().to(dev) if trip_smalls else smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, g.NHC * g.H), dtype=torch.float32, device=dev))
         elif name in ("e13", "e2", "e13x", "e2x"):

@@ -163,6 +163,7 @@ def pack_segment_operands(
     head: bool = False,
     boundary: bool = False,
     tail: tuple | None = None,
+    flat_smalls: bool | None = None,
 ) -> list[torch.Tensor]:
     """This rank's segment-`s` (or head group `layer_ids`) weight operands.
 
@@ -174,6 +175,8 @@ def pack_segment_operands(
     views as fresh tensors (a view keeps its base's device layout).
     `tail` = `(final HC mixer, lm_head, vocab shard[, draft vocab ids])` for a spec
     with the greedy tail (`segment_spec(tail=...)`, the MTP draft tail).
+    `flat_smalls`: overrides `smalls_flat(boundary, head)` (the MTP tail's call takes
+    `[L, 1, S]`).
     """
     p = planner.plan(spec, ex)
     L = spec.config.L
@@ -264,7 +267,7 @@ def pack_segment_operands(
     out: list[torch.Tensor] = []
     for name in p.w_names:
         if name == "smalls":
-            flat = smalls_flat(boundary, head)
+            flat = smalls_flat(boundary, head) if flat_smalls is None else flat_smalls
             out.append(smalls.reshape(-1, 128).clone() if flat else smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, W), dtype=torch.float32, device=dev))
