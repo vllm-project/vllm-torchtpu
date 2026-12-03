@@ -34,6 +34,11 @@ _BLOCK_TOPK_BLOCK = 8
 # Limit the live FP32 score buffer to 512 MiB.
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
 
+# Minimum token bucket size for emitting a short-context entry branch in
+# select_topk_indices. Keeps decode buckets (e.g. 96/192/288) free of
+# kConditional scheduling barriers and extra compiled branches.
+_INDEX_SHORT_PREFILL_MIN_TOKENS = 512
+
 
 @dataclass(frozen=True)
 class TileBlocks:
@@ -138,15 +143,17 @@ def select_topk_indices(
                 for x in inputs
             )
         tile_lengths = inputs[2]
+        tile_rows = chunk_rows if use_pipeline else rows
         maxima_block = blocks.block_size if blocks else _BLOCK_TOPK_BLOCK
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
         # Prefill tiles select on SparseCore too: a 256 x 65,536 tile selects
-        # in 113 us there against 180 us for the streaming top-k.
-        if use_pipeline:
+        # in 113 us there against 180 us for the streaming top-k. Serial
+        # decode tiles do as well.
+        if stream_select and (use_pipeline or prefill_chunk_rows is None):
             resident = block_topk.is_supported(
-                chunk_rows,
+                tile_rows,
                 capacity,
                 topk,
                 maxima_block,
@@ -160,7 +167,7 @@ def select_topk_indices(
                 sizes = (maxima_block, 2 * maxima_block) if blocks else (maxima_block,)
                 for size in sizes:
                     if block_topk.is_supported(
-                        chunk_rows,
+                        tile_rows,
                         capacity,
                         topk,
                         size,
@@ -171,6 +178,13 @@ def select_topk_indices(
                     ):
                         selection_block = size
                         break
+
+        publish_block = (
+            maxima_block if (publish and not resident) else (selection_block or 1)
+        )
+        skip_short_in_kernel = selection_block is not None and (
+            not publish or (topk + publish_block - 1) // publish_block <= publish
+        )
 
         def score(start, rows, group=None):
             """Score `rows` queries from `start`; decode tiles share the inputs."""
@@ -183,6 +197,11 @@ def select_topk_indices(
             # Pipelined tiles inline inside the outer model jit so scheduling
             # metadata reaches the Pallas call instead of the inner jit boundary.
             reuse_keys = prefill_chunk_rows is not None and capacity == key_tile
+            if skip_short_in_kernel and not reuse_keys:
+                # Rows with length <= topk are handled directly inside block_topk
+                # without reading scores/maxima; zeroing their scorer length skips
+                # KV loads, MXU dots, and HBM writes with zero XLA kConditional.
+                row_lengths = jnp.where(row_lengths <= topk, 0, row_lengths)
             # A single resident K tile serves successive prefill query chunks.
             scorer = score_resident_keys if reuse_keys else fp8_paged_mqa_logits
             if use_pipeline:
@@ -236,6 +255,7 @@ def select_topk_indices(
                     maxima=maxima,
                     maxima_block=maxima_block,
                     publish_maxima=bool(publish) and not resident,
+                    skip_short_rows=skip_short_in_kernel,
                     scheduling_group_id=group,
                 )
             else:
@@ -258,8 +278,6 @@ def select_topk_indices(
                     scheduling_group_id=group,
                 )
             return selected
-
-        tile_rows = chunk_rows if use_pipeline else rows
 
         tile_order = None
         num_tiles = padded // tile_rows
@@ -341,7 +359,15 @@ def select_topk_indices(
             return result
         return result, consume(0, result, None, None)[0]
 
-    if blocks or not narrow_prefill or not unordered:
+    def short_result():
+        # Every context fits top-k: select each visible key without scoring.
+        ids = jnp.arange(min(topk, score_width), dtype=jnp.int32)
+        ids = jnp.where(ids < lengths[:, None], ids, -1)
+        if consume is None:
+            return ids
+        return ids, consume(0, ids, None, None)[0]
+
+    if blocks or not narrow_prefill or not unordered or jax.default_backend() != "tpu":
         return select_width(score_width)
     width = paged_mqa_key_tile(
         score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
@@ -351,38 +377,44 @@ def select_topk_indices(
         PACKED_FP8_MQA_CONFIG.query_tile,
         _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
     )
-    if (
-        width >= score_width
-        or chunk > q.shape[0]
-        or q.shape[0] % chunk
-        or topk > width
-        or jax.default_backend() != "tpu"
-    ):
-        return select_width(score_width)
-
-    # Score only the batch's live keys while one resident K tile covers them,
-    # in 16,384-key steps; longer batches score the full width. Scoring all
-    # 524,288 columns for a 147K-token context (73,728 keys) took 8.9 ms per
-    # 2,048-row chunk, against 1.8 ms for 57,344 keys in one tile.
-    # The step is a run-time scalar of one resident program: a program per
-    # width multiplied the indexer's compile time (prefill startup 2,920 s
-    # against 771 s with two programs on v7x-8).
-    steps = range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
-    widths = tuple(w for w in steps if w < score_width)
-    if not widths:
-        return jax.lax.cond(
-            ~has_padding(requests) & (lengths.max() <= width),
-            lambda: select_width(width, chunk),
-            lambda: select_width(score_width, chunk),
+    # One flat dispatch: the branches below plus, for prefill buckets, the
+    # short-context branch in front of them.
+    if width >= score_width or chunk > tokens or tokens % chunk or topk > width:
+        branches = [lambda: select_width(score_width)]
+        branch = jnp.int32(0)
+    else:
+        # Score only the batch's live keys while one resident K tile covers
+        # them, in 16,384-key steps; longer batches score the full width.
+        # Scoring all 524,288 columns for a 147K-token context (73,728 keys)
+        # took 8.9 ms per 2,048-row chunk, against 1.8 ms for 57,344 keys in
+        # one tile. The step is a run-time scalar of one resident program: a
+        # program per width multiplied the indexer's compile time (prefill
+        # startup 2,920 s against 771 s with two programs on v7x-8).
+        steps = range(width, PACKED_FP8_RESIDENT_KEYS + 1, PACKED_FP8_WIDTH_STEP)
+        widths = tuple(w for w in steps if w < score_width)
+        if widths:
+            fitting = jnp.searchsorted(jnp.asarray(widths, jnp.int32), lengths.max())
+            live_width = jnp.asarray(widths, jnp.int32)[
+                jnp.minimum(fitting, len(widths) - 1)
+            ]
+            fits = fitting < len(widths)
+            narrow = functools.partial(
+                select_width, widths[-1], chunk, widths, live_width
+            )
+        else:
+            fits = lengths.max() <= width
+            narrow = functools.partial(select_width, width, chunk)
+        # A negative padding ID keeps the original full-width prefill tile.
+        branches = [narrow, lambda: select_width(score_width, chunk)]
+        branch = jnp.where(~has_padding(requests) & fits, 0, 1)
+    if tokens >= _INDEX_SHORT_PREFILL_MIN_TOKENS:
+        branches = [short_result, *branches]
+        branch = jnp.where(
+            jnp.minimum(batch_max.max(), score_width) <= topk, 0, branch + 1
         )
-    fitting = jnp.searchsorted(jnp.asarray(widths, jnp.int32), lengths.max())
-    live_width = jnp.asarray(widths, jnp.int32)[jnp.minimum(fitting, len(widths) - 1)]
-    # A negative padding ID keeps the original full-width prefill tile.
-    return jax.lax.cond(
-        ~has_padding(requests) & (fitting < len(widths)),
-        lambda: select_width(widths[-1], chunk, widths, live_width),
-        lambda: select_width(score_width, chunk),
-    )
+    if len(branches) == 1:
+        return branches[0]()
+    return jax.lax.switch(branch, branches)
 
 
 def has_padding(requests):

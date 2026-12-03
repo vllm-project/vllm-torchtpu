@@ -49,11 +49,20 @@ def prepare_candidate_keys(
     layout: tuple[int, ...],
     block: int,
     width: int,
+    *,
+    skip: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Gather each query group's union of published, ascending candidate blocks."""
     cache_layout = PackedFP8Layout(*layout)
     metadata = prepare_candidate_metadata(
-        page_table, candidates, requests, cache_layout, block, width, ascending=True
+        page_table,
+        candidates,
+        requests,
+        cache_layout,
+        block,
+        width,
+        ascending=True,
+        skip=skip,
     )
     keys = gather_candidate_keys(
         banks,
@@ -61,6 +70,7 @@ def prepare_candidate_keys(
         metadata.offsets,
         block=min(block, cache_layout.page_size),
         layout=cache_layout,
+        skip=skip,
     )
     return (keys, *metadata[1:])
 
@@ -74,6 +84,7 @@ def prepare_candidate_metadata(
     width: int,
     *,
     ascending: bool = False,
+    skip: jax.Array | None = None,
 ) -> CandidateMetadata:
     """Pair queries of even-sized requests; odd-sized requests stay unpaired.
 
@@ -131,6 +142,7 @@ def prepare_candidate_metadata(
         width=width,
         cache_pages=layout.pages,
         page_size=layout.page_size,
+        skip=skip,
     )
 
     member = rows - offsets[groups]
@@ -172,6 +184,7 @@ def canonical_candidate_blocks(
     width: int,
     cache_pages: int,
     page_size: int = PAGE_RECORDS,
+    skip: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Deduplicate and partition each query pair into A-only/shared/B-only blocks.
 
@@ -257,6 +270,8 @@ def canonical_candidate_blocks(
 
     # [live pairs][offsets][requests], each lane-aligned.
     live = jnp.max(jnp.where(offsets[1:] > offsets[:-1], jnp.arange(1, pairs + 1), 0))
+    if skip is not None:
+        live = jnp.where(jnp.asarray(skip, jnp.bool_).any(), jnp.int32(0), live)
     request_base = alignment + offset_words
     control = jnp.concatenate(
         (
@@ -553,6 +568,7 @@ def gather_candidate_keys(
     *,
     block: int,
     layout: PackedFP8Layout,
+    skip: jax.Array | None = None,
 ) -> jax.Array:
     """Gather compact pages, skipping empty tiles inside SparseCore.
 
@@ -611,11 +627,12 @@ def gather_candidate_keys(
             offsets[1:] > offsets[:-1], jnp.arange(physical_block_ids.shape[0]) + 1, 0
         )
     )
-    control = jnp.full(
-        (lanes,),
-        pl.cdiv(live_rows * physical_block_ids.shape[1], units * group),
-        jnp.int32,
-    )
+    active_steps = pl.cdiv(live_rows * physical_block_ids.shape[1], units * group)
+    if skip is not None:
+        active_steps = jnp.where(
+            jnp.asarray(skip, jnp.bool_).any(), jnp.int32(0), active_steps
+        )
+    control = jnp.full((lanes,), active_steps, jnp.int32)
     # Rotate ownership across rows to spread their partially populated tails.
     rotate = physical_block_ids.shape[1] % (units * group) == 0
     steps_per_group = max(1, physical_block_ids.shape[1] // (units * group))

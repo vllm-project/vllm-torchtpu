@@ -201,3 +201,86 @@ def test_folded_publication_selects_tokens_from_fine_blocks():
         np.testing.assert_array_equal(
             selected[row], expected(scores[row, : lengths[row]], K)
         )
+
+
+@pytest.mark.parametrize(
+    "width,block_size,given_maxima,publish",
+    [
+        (49408, BLOCK, False, 0),
+        (49408, BLOCK, False, PUBLISH),
+        (524288, 16, True, PUBLISH),
+    ],
+)
+def test_skip_short_rows_interleaved_with_long_rows(
+    width, block_size, given_maxima, publish
+):
+    """Short rows (<= k) bypass score/maxima reads even interleaved with long rows."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore Pallas kernel requires TPU")
+    rows = 64
+    if not is_supported(
+        rows,
+        width,
+        K,
+        block_size,
+        given_maxima=given_maxima,
+        maxima_block=BLOCK if given_maxima else None,
+        publish_maxima=publish if given_maxima and publish else 0,
+        publish=publish,
+    ):
+        pytest.skip("Shape exceeds SparseCore VMEM")
+    rng = np.random.default_rng(7)
+    scores = rng.standard_normal((rows, width), dtype=np.float32)
+    short_lens = [0, 1, 7, 8, 64, K - 1, K]
+    lengths = np.array(
+        [short_lens[i % len(short_lens)] if i % 2 == 0 else 2048 for i in range(rows)],
+        dtype=np.int32,
+    )
+    for row, length in enumerate(lengths):
+        scores[row, length:] = -np.inf
+    maxima = _block_maxima(scores) if given_maxima else None
+    # Poison short-row scores and maxima with NaN to prove they are never read.
+    for row, length in enumerate(lengths):
+        if length <= K:
+            scores[row, :] = np.nan
+            if maxima is not None:
+                maxima[row, :] = np.nan
+
+    res = block_topk(
+        jnp.asarray(scores),
+        jnp.asarray(lengths),
+        k=K,
+        block_size=block_size,
+        maxima=jnp.asarray(maxima) if maxima is not None else None,
+        maxima_block=BLOCK if given_maxima else None,
+        publish=publish,
+        publish_maxima=bool(publish) and given_maxima,
+        skip_short_rows=True,
+    )
+    selected, published = map(np.asarray, res) if publish else (np.asarray(res), None)
+    for row, length in enumerate(lengths):
+        if length <= K:
+            exp_sel = np.full(K, -1, np.int32)
+            exp_sel[:length] = np.arange(length, dtype=np.int32)
+            np.testing.assert_array_equal(selected[row], exp_sel)
+            if published is not None:
+                nblk = (length + BLOCK - 1) // BLOCK
+                exp_pub = np.full(publish, -1, np.int32)
+                exp_pub[:nblk] = np.arange(nblk, dtype=np.int32)
+                np.testing.assert_array_equal(published[row], exp_pub)
+        else:
+            ref_vals = scores[row, :length]
+            ids = np.flatnonzero(ref_vals > -np.inf)
+            ranked = np.lexsort((ids, np.signbit(ref_vals[ids]), -ref_vals[ids]))
+            exp_sel = np.sort(ids[ranked[:K]]).astype(np.int32)
+            np.testing.assert_array_equal(selected[row], exp_sel)
+            if published is not None:
+                nblk = (length + BLOCK - 1) // BLOCK
+                bm = _block_maxima(scores[row : row + 1])[0, :nblk]
+                bm[-1] = np.inf
+                bids = np.arange(nblk)
+                branked = np.lexsort((bids, np.signbit(bm), -bm))
+                exp_pub = np.full(publish, -1, np.int32)
+                winners = np.sort(bids[branked[:publish]])
+                exp_pub[: len(winners)] = winners
+                np.testing.assert_array_equal(published[row], exp_pub)
