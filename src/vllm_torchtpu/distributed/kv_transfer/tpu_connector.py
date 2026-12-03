@@ -66,6 +66,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -525,6 +526,14 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     """A pipeline-parallel engine: each stage transfers its own layers, so
     the transfer ranks are the pipeline stages (or their PCP ranks)."""
     return _pipeline_parallel_size(vllm_config) > 1
+
+
+def _stage3_park_fence_event() -> Any:
+    """Record a device event behind every program enqueued so far so the next
+    send drain can query completion without blocking."""
+    event = torch.tpu.Event()
+    event.record()
+    return event
 
 
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
@@ -2108,6 +2117,8 @@ class TPURaidenConnectorWorker:
         # wall-clock deadline). Every TP rank re-drives them on each submit
         # pass, in the same order, since the reservation is collective.
         self._stage3_destination_waits: dict[str, tuple[Any, float]] = {}
+        self._stage3_send_park: stage3_send_park.Stage3SendParking | None = None
+        self._stage3_send_park_decided: bool = False
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -3386,6 +3397,10 @@ class TPURaidenConnectorWorker:
     ) -> None:
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
+            park = self._stage3_send_parking()
+            if park is not None:
+                self._process_send_load_parked(park, metadata)
+                return
             if self.vllm_config.speculative_config is not None and any(
                 req_meta.registered_ahead is not True
                 for req_meta in metadata.reqs_to_send.values()
@@ -3401,14 +3416,7 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if _use_raiden_dsv4_admission():
-                self._register_stage3_request_blocks_dsv4(metadata)
-            elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                self.vllm_config
-            ):
-                self._register_stage3_request_row_spans(metadata)
-            else:
-                self._register_stage3_request_blocks(metadata)
+            self._register_stage3_producer_sends(metadata)
             return
 
         # Inline mode waits for the loads below, so the coordination RPCs
@@ -3419,6 +3427,71 @@ class TPURaidenConnectorWorker:
             self._wait_for_recving(submitted_loads)
             if not report_completion:
                 self._suppress_done_recving.update(submitted_loads)
+
+    def _register_stage3_producer_sends(self, metadata: TPUConnectorMetadata) -> None:
+        if _use_raiden_dsv4_admission():
+            self._register_stage3_request_blocks_dsv4(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
+    def _stage3_send_parking(self) -> stage3_send_park.Stage3SendParking | None:
+        """Return this producer worker's send parking (decided once), or None."""
+        if self.__dict__.get("_stage3_send_park_decided"):
+            return self.__dict__.get("_stage3_send_park")
+        park: stage3_send_park.Stage3SendParking | None = None
+        if stage3_send_park.enabled():
+            if not _engine_is_pipeline(self.vllm_config):
+                logger.warning(
+                    "Stage-3 send park NOT ENGAGED: not a pipeline producer (%s)",
+                    stage3_send_park.ENV,
+                )
+            else:
+                park = stage3_send_park.Stage3SendParking(
+                    self._local_raiden_transfer_rank()
+                )
+        self._stage3_send_park = park
+        self._stage3_send_park_decided = True
+        return park
+
+    def _process_send_load_parked(
+        self,
+        park: stage3_send_park.Stage3SendParking,
+        metadata: TPUConnectorMetadata,
+    ) -> None:
+        """Producer send path with event-gated parked registration."""
+        # Every step parked by an earlier call registers first, oldest first,
+        # each once its event completed (drain waits on it otherwise).
+        park.drain(
+            self._register_stage3_producer_sends,
+            self._stage3_arm_parked_finish,
+        )
+        if self.vllm_config.speculative_config is not None and any(
+            getattr(req_meta, "registered_ahead", False) is not True
+            for req_meta in metadata.reqs_to_send.values()
+        ):
+            # Enqueue the blocking path's materialization set without waiting;
+            # the event behind it covers every write enqueued so far.
+            synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+            parked = TPUConnectorMetadata()
+            parked.reqs_to_send = dict(metadata.reqs_to_send)
+            parked.reqs_to_release = dict(metadata.reqs_to_release)
+            park.park(parked, _stage3_park_fence_event())
+            return
+        self._register_stage3_producer_sends(metadata)
+
+    def _stage3_arm_parked_finish(self, req_id: str) -> None:
+        """Apply get_finished's finish transition for a registration that was
+        parked when finished_req_ids named its request."""
+        registration = self._stage3_registered_sends.get(req_id)
+        if registration is not None and registration.finish_pending:
+            self._stage3_registered_sends[req_id] = dataclasses.replace(
+                registration,
+                finish_pending=False,
+                expiration_time=time.time()
+                + float(dist_utils.get_p2p_wait_pull_timeout()),
+            )
 
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
@@ -5905,6 +5978,11 @@ class TPURaidenConnectorWorker:
                         expiration_time=now
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
+            park = self.__dict__.get("_stage3_send_park")
+            if park is not None and finished_req_ids:
+                # A finish of a still-parked send is applied right after its
+                # registration in Stage3SendParking.drain.
+                park.note_finished(finished_req_ids)
         self._poll_finished(engine)
         done_sending = self._done_sending
         if self.is_producer:
