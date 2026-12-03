@@ -414,6 +414,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
+    TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3278,6 +3279,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # itself costs 10-40 us/layer on TPU (more than it saves), so keep 0.
     "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX": env_nonnegative_int(
         "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX", 0
+    ),
+    # The full verify (TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER, and the real
+    # non-greedy verify) on the dense-row top-p kernel (needs
+    # TPU_SAMPLER_TOP_P_KERNEL; top-p only, no top-k, no draft probabilities):
+    # one kernel pass per row gives the recovered token, the argmax and the
+    # accept test's p(draft), instead of XLA's [rows, vocab] temperature /
+    # top-p bisection, softmax, gather and recovery. Every row is still
+    # verified; under TPU_SPEC_VERIFY_ROW_SPLIT each rank runs its block.
+    # Same tokens on fixed uniforms; the per-row sums run in another order.
+    "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
+        "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
     ),
 }
 
