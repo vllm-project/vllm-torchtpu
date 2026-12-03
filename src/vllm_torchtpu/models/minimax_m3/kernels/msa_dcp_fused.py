@@ -84,13 +84,16 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     instead of read from a [D, D] input. Same values: bitwise.
 #   sh: the attention reads the cache's one KV head as a static 0 (page
 #     copies of the whole row width at a static offset). Same pages: bitwise.
+#   wu: the work list's per-tile unions reduce over sublanes only
+#     (`msa_attention_lse._dense_union_row_sub`: no [n, n] lane reductions on
+#     the XLU). The same unions: bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -342,6 +345,7 @@ def _body(
     early_send: bool = False,
     hadamard_gen: bool = False,
     static_head: bool = False,
+    union_sub: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -443,6 +447,7 @@ def _body(
             pages_per_step=pages_per_step,
             tiles_per_step=tiles,
             offsets=offsets,
+            **({"union_sub": True} if union_sub else {}),
         )
         to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
         to_smem.start()
@@ -791,6 +796,7 @@ def fused_attend_and_merge(
             merge_t="mt" in opt,
             **({"early_send": True} if "es" in opt else {}),
             **({"static_head": True} if "sh" in opt else {}),
+            **({"union_sub": True} if "wu" in opt else {}),
             **({"probes": probes} if probes else {}),
             axis=axis,
             sm_scale=sm_scale,
