@@ -252,8 +252,14 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         nh, P = self.nh(g, ex), self.union_split - 1
         o, lse = pltpu.VMEM((ex.MB, nh, g.HD), F32), pltpu.VMEM((ex.MB, nh, 128), F32)
         po, plse = pltpu.VMEM((P, ex.MB, nh, g.HD), F32), pltpu.VMEM((P, ex.MB, nh, 128), F32)
-        return [
-            ScratchReq("qs_q", po),
+        qq = po
+        if self.head_major:  # `head_major`: partials `[nh, MB, HD]`, lse of head h in lane h
+            assert nh <= 128, nh
+            o, lse = pltpu.VMEM((nh, ex.MB, g.HD), F32), pltpu.VMEM((ex.MB, 128), F32)
+            po, plse = pltpu.VMEM((P, nh, ex.MB, g.HD), F32), pltpu.VMEM((P, ex.MB, 128), F32)
+        return ([ScratchReq("qf_gh", pltpu.VMEM((nh, ex.MB, g.HD), F32))]
+                if self.head_major else []) + [
+            ScratchReq("qs_q", qq),
             ScratchReq("qs_o", o), ScratchReq("qs_l", lse),
             ScratchReq("qs_os", po), ScratchReq("qs_ls", plse),
             ScratchReq("qs_or", po), ScratchReq("qs_lr", plse),
@@ -268,7 +274,11 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         `qd_ls`, received into `qd_or` / `qd_lr`); lse rows lane-broadcast `[nh, 128]`."""
         nh = self.nh(g, ex)
         o, lse = pltpu.VMEM((ex.MB, nh, g.HD), F32), pltpu.VMEM((ex.MB, nh, 128), F32)
-        return [
+        if self.head_major:  # `head_major`: partials `[nh, MB, HD]`, lse of head h in lane h
+            assert nh <= 128, nh
+            o, lse = pltpu.VMEM((nh, ex.MB, g.HD), F32), pltpu.VMEM((ex.MB, 128), F32)
+        return ([ScratchReq("qf_gh", pltpu.VMEM((nh, ex.MB, g.HD), F32))]
+                if self.head_major else []) + [
             ScratchReq("qd_q", pltpu.VMEM((ex.MB, nh, g.HD), F32)),
             ScratchReq("qd_o", o), ScratchReq("qd_l", lse),
             ScratchReq("qd_os", o), ScratchReq("qd_ls", lse),
@@ -1925,6 +1935,32 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 def _():
                     stage_ids(jnp.minimum(q + 1, nreq - 1), 0, wait=False)
 
+            if self.head_major and (self.dcp > 1 or us):
+                # Group rank j's heads are rows [j * nh, (j + 1) * nh) of `att` / `lse`; head
+                # h of a row goes to row r of head plane h, its lse to lane h of row r.
+                lane = jax.lax.broadcasted_iota(I32, (1, 128), 1)
+                S = self.split
+                for r, (att, lse) in zip(rs, res):
+                    lse = jnp.broadcast_to(lse, (S * nh, 128))
+                    rr = pl.ds(r, 1)
+                    for j in range(S):
+                        lrow = jnp.zeros((1, 128), F32)
+                        for h in range(nh):
+                            lrow = jnp.where(lane == h, lse[j * nh + h : j * nh + h + 1], lrow)
+                        if j == 0:
+                            o_, l_ = ("qd_o", "qd_l") if self.dcp > 1 else ("qs_o", "qs_l")
+                            for h in range(nh):
+                                scr[o_][h, rr] = att[h : h + 1]
+                            scr[l_][rr] = lrow
+                        elif self.dcp > 1:
+                            for h in range(nh):
+                                scr["qd_os"][h, rr] = att[nh + h : nh + h + 1]
+                            scr["qd_ls"][rr] = lrow
+                        else:
+                            for h in range(nh):
+                                scr["qs_os"][j - 1, h, rr] = att[j * nh + h : j * nh + h + 1]
+                            scr["qs_ls"][j - 1, rr] = lrow
+                return (outs, nxt_base(sbase, n_u)) if xreq else outs
             if self.dcp > 1:
                 for r, (att, lse) in zip(rs, res):
                     lse = jnp.broadcast_to(lse, (2 * nh, 128))
@@ -2011,6 +2047,23 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         math and rounding; rows no rank owns a token of stay 0). `nh` `[MB, HD]` F32."""
         ex, scr, g = ctx.ex, ctx.scr, ctx.g
         nh = self.nh(g, ex)
+        if self.head_major:  # every row of a head at once, same per-element math
+            outs = []
+            for h in range(nh):
+                l0, l1 = scr["qd_l"][:, h : h + 1], scr["qd_lr"][:, h : h + 1]
+                top = jnp.maximum(l0, l1)
+                fin = top > -jnp.inf
+                safe = jnp.where(fin, top, 0.0)
+                w0 = jnp.where(fin, jnp.exp(l0 - safe), 0.0)
+                w1 = jnp.where(fin, jnp.exp(l1 - safe), 0.0)
+                tot = w0 + w1
+                o = (w0 * scr["qd_o"][h] + w1 * scr["qd_or"][h]) / jnp.where(tot > 0, tot, 1.0)
+                gated = (
+                    o.astype(BF16).astype(F32)
+                    * jax.nn.sigmoid(scr["qf_gh"][h].astype(F32)).astype(BF16).astype(F32)
+                ).astype(BF16).astype(F32)
+                outs.append(jnp.where(fin, gated, 0.0))
+            return outs
         rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
 
         def row(r: Any, outs: Any) -> Any:
@@ -2069,6 +2122,27 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         stay 0). `nh` `[MB, HD]` F32."""
         ex, scr, g = ctx.ex, ctx.scr, ctx.g
         nh, P = self.nh(g, ex), self.union_split - 1
+        if self.head_major:  # every row of a head at once, same per-element math and order
+            n_rows = self._n_live(ctx) * ex.T if self.skip_idle else ex.MB
+            live = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0) < n_rows
+            lses = [scr["qs_l"][...]] + [scr["qs_lr"][j] for j in range(P)]
+            outs = []
+            for h in range(nh):
+                ls = [x[:, h : h + 1] for x in lses]
+                os_ = [scr["qs_o"][h]] + [scr["qs_or"][j, h] for j in range(P)]
+                top = functools.reduce(jnp.maximum, ls)
+                fin = top > -jnp.inf
+                safe = jnp.where(fin, top, 0.0)
+                ws = [jnp.where(fin, jnp.exp(x - safe), 0.0) for x in ls]
+                tot = functools.reduce(jnp.add, ws)
+                num = functools.reduce(jnp.add, [w * x for w, x in zip(ws, os_)])
+                o = num / jnp.where(tot > 0, tot, 1.0)
+                gated = (
+                    o.astype(BF16).astype(F32)
+                    * jax.nn.sigmoid(scr["qf_gh"][h].astype(F32)).astype(BF16).astype(F32)
+                ).astype(BF16).astype(F32)
+                outs.append(jnp.where(live & fin, gated, 0.0))
+            return outs
         rows = jax.lax.broadcasted_iota(I32, (ex.MB, 1), 0)
 
         def row(r: Any, outs: Any) -> Any:

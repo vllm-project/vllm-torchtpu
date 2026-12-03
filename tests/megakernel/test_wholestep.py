@@ -2322,3 +2322,53 @@ def test_pair_score_where_it_applies(monkeypatch):
     assert not blk._paired(mk(8, 16))
     monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_PAIR_SCORE", True, raising=False)
     assert wc.main_call_options(16).get("pair_score") is True
+
+
+@pytest.mark.parametrize("form", ["dcp2", "split4", "split4_skip_idle"])
+def test_head_major_combine_bit_identical(monkeypatch, form):
+    """VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE: union-split / main-KV DCP-2 partials head-major,
+    lse in lane h, combine per head; every step output byte-identical, selection included
+    (DCP-2 with the lane pack; the union split over 4 ranks, with idle request slots
+    skipped)."""
+    import gc
+
+    if form == "dcp2":
+        run_kw = _skip_ids_kw(monkeypatch, SKIP_ROW_IDS_CASES[3][1], "16384", 2)
+    else:
+        monkeypatch.setenv("VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT", "1")
+        monkeypatch.setenv("VLLM_TPU_MK_FP8_DENSE_READ", "1")
+        run_kw = dict(long=True, rank_ids=True, union=True, shard=True, shared_kv=True, R=4,
+                      geom=dataclasses.replace(G, NH=8, NKV=1), loop=True, B=16,
+                      ctx=[3001, 100, 3, 2000] if form == "split4" else [3001, 100, 0, 0],
+                      async_dma=True, xreq=2, req_async=1, phys_mxu=2, max_groups=4096,
+                      xmerge=True, uattn_lite=True, union_split=4,
+                      skip_idle=form == "split4_skip_idle")
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    gc.collect()
+    run = _run_c(**run_kw, head_major=True)
+    _assert_skip_ids_identical(base, run)
+    np.testing.assert_array_equal(run[7], base[7])
+
+
+def test_head_major_wrong_head_is_caught(monkeypatch):
+    """Mutation: the head-major combine gates head h with head 0's gates; must fail."""
+    from vllm_torchtpu.megakernel.wholestep import qsa_full as qf
+
+    run_kw = _skip_ids_kw(monkeypatch, SKIP_ROW_IDS_CASES[3][1], "16384", 2)
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    src = open(qf.__file__).read()
+    assert 'scr["qf_gh"][h] = gt' in src
+    orig = qf.QSAFullBlock._project
+
+    def wrong(self, ctx, l, slot):  # noqa: ANN001
+        out = orig(self, ctx, l, slot)
+        if "qf_gh" in ctx.scr:
+            ctx.scr["qf_gh"][1] = ctx.scr["qf_gh"][0]
+        return out
+
+    monkeypatch.setattr(qf.QSAFullBlock, "_project", wrong)
+    run = _run_c(**run_kw, head_major=True)
+    with pytest.raises(AssertionError):
+        _assert_skip_ids_identical(base, run)

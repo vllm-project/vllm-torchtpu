@@ -134,6 +134,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         skip_row_ids: bool = False,
         rowsel_unroll: bool = False,
         pair_score: bool = False,
+        head_major: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -297,6 +298,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
         )
         # Ranks whose partial attentions are LSE-combined: the main-KV DCP pair or the split group.
         self.split = self.union_split or self.dcp
+        # `head_major` (VLLM_TPU_MK_QSA_HEAD_MAJOR_COMBINE, main call; T10): the union split's /
+        # main-KV DCP's partials are head-major `[nh, MB, HD]` with a row's lse of head h in
+        # lane h of one `[MB, 128]` row (dense tiles to exchange instead of nh of 8 sublanes),
+        # and the combine merges whole `[MB, HD]` heads instead of selecting row by row. Same
+        # per-element math in the same order: exact.
+        self.head_major = bool(head_major) and self.split > 1
+        if self.head_major:
+            _log_once(f"MK QSA head-major combine active: {self.split} partials per head")
         self.compressed_dcp = compressed_dcp
         assert not compressed_dcp or (
             self.dcp == 2 and carrier and per_request_scores and bounded_chunks
