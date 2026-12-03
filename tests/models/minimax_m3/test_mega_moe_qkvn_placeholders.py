@@ -193,3 +193,19 @@ def test_qkvn_model_loop_dynamo_fullgraph(padded_step, monkeypatch):  # noqa: F8
     # The served attention's qkv_proj matmul ran only in the first layer: layers 2 and 3 took the folded qkv.
     folded = [mega_moe.folds_next_qkv(ly, 8) for ly in layers]
     assert folded == [True, True, False]
+
+
+def test_qkvn_never_arms_dspark_draft_layers():
+    """The DSpark draft keeps default numerics: its decoder layers are not MiniMaxM3DecoderLayer (the only class
+    mega_moe.arm / _arm_qkvn arm), so neither Kernel A nor qkvn can reach them, and folds_next_qkv is False on any
+    unarmed layer whatever the step size."""
+    from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkDecoderLayer
+    from vllm_torchtpu.models.minimax_m3.model import MiniMaxM3DecoderLayer
+
+    assert not issubclass(MiniMaxM3DSparkDecoderLayer, MiniMaxM3DecoderLayer)
+    draft = torch.nn.Module()
+    draft.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(3)])  # stand-ins: not target layers
+    assert mega_moe._arm_qkvn(draft, mesh=None, n=8, hier=None) == 0
+    for ly in draft.layers:
+        assert mega_moe.NEXT_ATTR not in ly.__dict__ and mega_moe.OP_ATTR not in ly.__dict__
+        assert not any(mega_moe.folds_next_qkv(ly, t) for t in (4, 8, 32))
