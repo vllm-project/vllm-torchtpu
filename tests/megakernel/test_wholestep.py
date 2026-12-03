@@ -296,7 +296,7 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
            req_async: int = 0, nvis_balance: bool = False, uattn_lite: bool = False,
            key_lanes: int = 0, export: bool = False, select_nvis: int = 0,
            nvis_rows: tuple | None = None, phys_mxu: int = 0, union_split: int = 0,
-           R: int = 2, geom=None, **blk_kw):
+           R: int = 2, geom=None, mb8: int = 0, **blk_kw):
     from vllm_torchtpu.megakernel.wholestep.qsa_full_b import DBG_IDS, DBG_IQ
     from vllm_torchtpu.megakernel.wholestep.qsa_full_c import (
         CK_NEW,
@@ -308,7 +308,8 @@ def _run_c(key: int = 17, T: int = 4, long: bool = False, shard: bool = False, r
     g_ = G if geom is None else geom  # geometry (`geom`: e.g. more heads for R = 4)
     CTX = CTX_C if ctx is None else ctx
     MG = MAX_GROUPS if max_groups is None else max_groups
-    ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=_TILES)
+    tiles = dataclasses.replace(_TILES, mb8=mb8) if mb8 else _TILES  # mb8 2: MB = rup(B, 8)
+    ex = ExecSpec(R=R, B=2 * T if B is None else B, T=T, ctx=128, interpret=True, tiles=tiles)
     d = wi.random_wholestep_inputs(
         key, g_, ex, L, budget=BUDGET, n_pages=PAGES, identical_experts=True
     )
@@ -2238,20 +2239,21 @@ def test_rowsel_unroll_bit_identical(monkeypatch, skip):
 
 
 # VLLM_TPU_MK_QSA_PAIR_SCORE (T10): at most R / 2 request slots, each request scored by a core
-# pair (half its key chunks each). R = 2 with one request slot, R = 4 with two; deep key ring.
+# pair (half its key chunks each). R = 4 cores with 8-row tiles (mb8 2): 2 request slots, both
+# live (B 8) or one live and one idle (B 4); deep key ring. (Served: R = 8, b4..b16 16-row
+# tiles, 4 slots.)
 PAIR_SCORE_CASES = [
-    ("r2_b4", dict(R=2, B=4, ctx=[30001]), False),
-    ("r2_b4_skip", dict(R=2, B=4, ctx=[30001]), True),
-    ("r4_b8", dict(R=4, B=8, ctx=[30001, 9000]), True),
+    ("b8", dict(B=8, ctx=[12001, 9000]), False),
+    ("b8_skip", dict(B=8, ctx=[12001, 9000]), True),
+    ("b4_idle", dict(B=4, ctx=[12001, 0]), False),
 ]
 
 
 def _pair_kw(monkeypatch, kw: dict) -> dict:
     run_kw = _skip_ids_kw(monkeypatch, dict(xmerge=True, req_async=1, select_nvis=3,
-                                            nvis_rows=(16, 16), max_groups=8192, key_slots=4),
+                                            nvis_rows=(16, 16), max_groups=4096, key_slots=4),
                           "16384", 1)
-    if kw["R"] == 4:
-        run_kw["geom"] = dataclasses.replace(G, NH=8, NKV=1)
+    run_kw.update(R=4, geom=dataclasses.replace(G, NH=8, NKV=1), mb8=2)
     run_kw.update(kw)
     return run_kw
 
@@ -2379,7 +2381,8 @@ def test_head_major_wrong_head_is_caught(monkeypatch):
 # core-pair scoring, main-KV DCP-2.
 EARLY_CASES = [
     ("runs2", dict(R=2, B=16, ctx=[30001, 9000, 777, 0]), dict(), 1),
-    ("pair", dict(R=2, B=4, ctx=[30001]), dict(pair_score=True), 1),
+    ("pair", dict(R=4, B=8, ctx=[12001, 9000], max_groups=4096, mb8=2,
+                  geom=dataclasses.replace(G, NH=8, NKV=1)), dict(pair_score=True), 1),
     ("dcp2", dict(R=2, B=16, ctx=[30001, 9000, 777, 0]), dict(), 2),
 ]
 
