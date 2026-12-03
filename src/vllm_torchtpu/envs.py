@@ -1502,3 +1502,17 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def vfy_one_value() -> int:
+    """Mode of ``VLLM_TPU_VPS_VFY_ONE``: 0 (off), 1 (verify+RO), or 2 (+seed)."""
+    raw = (os.getenv("VLLM_TPU_VPS_VFY_ONE") or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return 1
+    if raw == "2":
+        return 2
+    raise ValueError(
+        f"Invalid value '{raw}' for VLLM_TPU_VPS_VFY_ONE. Valid options: 0, 1, 2."
+    )
