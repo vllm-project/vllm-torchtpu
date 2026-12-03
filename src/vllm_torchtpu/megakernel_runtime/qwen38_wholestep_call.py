@@ -147,11 +147,12 @@ def indexed_options(B: int | None = None) -> dict:
 
 
 def main_call_options() -> dict:
-    """Main whole-step call only (the draft passes its own `skip_idle`): VLLM_TPU_MK_QSA_XMERGE
-    (one exchange per QSA layer), VLLM_TPU_MK_WHOLE_SKIP_IDLE (request loops stop after
-    the last live request) and VLLM_TPU_MK_QSA_UNION_SPLIT (union tiles split over the ranks
-    sharing a KV head), VLLM_TPU_MK_QSA_EARLY_LOADS and VLLM_TPU_MK_QSA_PAIR_SCORE
-    (`QSAFullStepBlock`). Empty when all are off, so the spec is unchanged."""
+    """Main whole-step call and MK draft step (which passes its own `skip_idle`):
+    VLLM_TPU_MK_QSA_XMERGE (one exchange per QSA layer), VLLM_TPU_MK_WHOLE_SKIP_IDLE
+    (request loops stop after the last live request) and VLLM_TPU_MK_QSA_UNION_SPLIT
+    (union tiles split over the ranks sharing a KV head), VLLM_TPU_MK_QSA_EARLY_LOADS
+    and VLLM_TPU_MK_QSA_PAIR_SCORE (`QSAFullStepBlock`). Empty when all are off, so
+    the spec is unchanged."""
     out: dict = {}
     if envs.VLLM_TPU_MK_QSA_XMERGE:
         out["xmerge"] = True

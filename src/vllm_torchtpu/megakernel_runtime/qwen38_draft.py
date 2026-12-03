@@ -61,6 +61,7 @@ from .qwen38_wholestep_call import (
     QSA_TABLES,
     compressed_dcp,
     indexed_options,
+    main_call_options,
     wholestep_tiles,
 )
 from .qwen38_wholestep_inputs import qsa_step_inputs
@@ -90,6 +91,11 @@ def draft_spec(
     request a 16-row tile holds 16 request slots). `B`: the kernel's rows, which size
     the indexer's key ring as the whole-step call's (None: the operand-packing spec)."""
     opts = indexed_options(B)
+    # The main call's QSA exchange options (one merged exchange, union tiles split over
+    # the ranks sharing a KV head); the draft passes its own `skip_idle`.
+    main = main_call_options()
+    main.pop("skip_idle", None)
+    opts.update(main)
     dcp = draft_kv_dcp()
     compressed = bool(opts.get("compressed_dcp")) and dcp > 1
     opts.update(dcp=dcp, compressed_dcp=compressed)
