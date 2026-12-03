@@ -54,6 +54,11 @@ MIRROR_MISMATCH: Final[str] = "mirror_mismatch"
     _COL_TOP_P,
 ) = range(8)
 _NUM_SCALAR_COLS: Final[int] = 8
+# Columns of a staged block-table entry: the slot, the column in the slot's
+# concatenated row of every group's ids (group g owns `width_g` columns from
+# the sum of the widths before it), and the block id.
+_ENTRY_SLOT, _ENTRY_COL, _ENTRY_BLOCK = range(3)
+_NUM_ENTRY_COLS: Final[int] = 3
 
 
 def derive_request_seed(
@@ -111,8 +116,12 @@ def scalar_write_key(num_rows: int) -> tuple:
     return ("slot_scalar_write", num_rows)
 
 
-def block_write_key(kv_cache_group_id: int, num_rows: int) -> tuple:
-    return ("slot_block_write", kv_cache_group_id, num_rows)
+def block_write_key(num_rows: int) -> tuple:
+    return ("slot_block_write", num_rows)
+
+
+def block_append_key(num_entries: int) -> tuple:
+    return ("slot_block_append", num_entries)
 
 
 def write_back_key(num_rows_padded: int) -> tuple:
@@ -194,9 +203,39 @@ def _write_scalar_rows_impl(
     top_p.index_put_(index, float_rows[:, _COL_TOP_P])
 
 
-def _write_block_rows_impl(staged: torch.Tensor, block_table: torch.Tensor) -> None:
-    rows = staged.view(-1, 1 + block_table.shape[1])
-    block_table.index_put_((rows[:, 0].long(),), rows[:, 1:])
+def _write_block_rows_impl(
+    staged: torch.Tensor, block_tables: tuple[torch.Tensor, ...]
+) -> None:
+    rows = staged.view(-1, 1 + sum(t.shape[1] for t in block_tables))
+    index = (rows[:, 0].long(),)
+    start = 1
+    for block_table in block_tables:
+        width = block_table.shape[1]
+        block_table.index_put_(index, rows[:, start : start + width])
+        start += width
+
+
+def _append_block_entries_impl(
+    staged: torch.Tensor, block_tables: tuple[torch.Tensor, ...]
+) -> None:
+    entries = staged.view(-1, _NUM_ENTRY_COLS)
+    slots = entries[:, _ENTRY_SLOT]
+    cols = entries[:, _ENTRY_COL]
+    block_ids = entries[:, _ENTRY_BLOCK]
+    start = 0
+    for block_table in block_tables:
+        num_slots, width = block_table.shape
+        mine = (cols >= start) & (cols < start + width)
+        # Another group's entry, like a padding entry, rewrites the null
+        # slot's first id (the last row) with its value, 0.
+        block_table.index_put_(
+            (
+                torch.where(mine, slots, num_slots - 1).long(),
+                torch.where(mine, cols - start, 0).long(),
+            ),
+            torch.where(mine, block_ids, 0),
+        )
+        start += width
 
 
 def _write_back_impl(
@@ -219,6 +258,7 @@ def _write_back_impl(
 _tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 _write_scalar_rows_compiled = _tpu_compile(_write_scalar_rows_impl)
 _write_block_rows_compiled = _tpu_compile(_write_block_rows_impl)
+_append_block_entries_compiled = _tpu_compile(_append_block_entries_impl)
 _write_back_compiled = _tpu_compile(_write_back_impl)
 
 
@@ -226,9 +266,10 @@ class DecodeSlots:
     """Device slot tensors and the host mirrors that decide every write.
 
     Device state changes only through the programs here and the decode head:
-    staged scalar and block-row writes (`apply_staged_writes`), the stock
-    write-back (`write_back_stock_chunk`) and the head's post-update of
-    `num_computed` / `last_token`. `last_token` is never written from the host.
+    staged scalar, block-row and block-entry writes (`apply_staged_writes`),
+    the stock write-back (`write_back_stock_chunk`) and the head's post-update
+    of `num_computed` / `last_token`. `last_token` is never written from the
+    host.
     """
 
     def __init__(self, config: SlotConfig, device: torch.device) -> None:
@@ -260,6 +301,17 @@ class DecodeSlots:
         self._num_blocks = np.zeros(
             (len(config.group_widths), num_slots), dtype=np.int32
         )
+        # Each slot's block-table rows as the device holds them once the
+        # staged writes have run: the row's ids, then 0. An appended id is
+        # staged only while the ids before it still match this mirror.
+        self._block_rows = tuple(
+            np.zeros((num_slots, width), dtype=np.int32)
+            for width in config.group_widths
+        )
+        # Where each group's columns start in a staged entry's column space.
+        self._group_offsets = tuple(
+            int(offset) for offset in np.cumsum((0, *config.group_widths))[:-1]
+        )
         self._slot_by_req: dict[str, int] = {}
         # One entry per live slot: the null slot never holds a request.
         self._req_by_slot: list[str | None] = [None] * config.max_num_reqs
@@ -267,9 +319,11 @@ class DecodeSlots:
         self._free = list(range(config.max_num_reqs - 1, -1, -1))
         self._num_allocations = 0
         self._dirty_scalars: set[int] = set()
-        self._staged_blocks: list[dict[int, np.ndarray]] = [
-            {} for _ in config.group_widths
-        ]
+        # The slots whose rows in every group are staged whole, and per group
+        # the slots whose ids from a column on (the value) are staged as
+        # appended entries. A slot is never in both.
+        self._staged_rows: set[int] = set()
+        self._staged_appends: list[dict[int, int]] = [{} for _ in config.group_widths]
         # Slots whose compact-mamba slot the stock prefill has yet to assign.
         self._mamba_pending: set[int] = set()
         # Bumped on every allocation and free; keys the row -> slot cache.
@@ -293,9 +347,10 @@ class DecodeSlots:
         Frees the slots of finished and preempted requests (and of any
         request the runner no longer holds), allocates slots for new requests
         in sorted order, and stages the rows that changed: new slots' scalars
-        and block rows, block rows whose block count grew, and compact-mamba
-        slots the stock prefill assigned. A request resumed after preemption
-        comes back as a new request, so it gets a new slot. Host only.
+        and block rows, the ids appended to block rows that grew, and
+        compact-mamba slots the stock prefill assigned. A request resumed
+        after preemption comes back as a new request, so it gets a new slot.
+        Host only.
         """
         invalidated = scheduler_output.finished_req_ids | (
             scheduler_output.preempted_req_ids or set()
@@ -314,7 +369,10 @@ class DecodeSlots:
 
     def apply_staged_writes(self, runner: Any) -> None:
         """Writes the staged rows: per kind at most one H2D transfer and one
-        program, padded to the request bucket ladder; a no-op when clean."""
+        program, padded to the request bucket ladder; a no-op when clean.
+        Appended block ids of every group go in one entry program; the slots
+        whose block rows changed in another way get their rows in every
+        group written whole, in one row program."""
         null_slot = self.config.null_slot
         if self._dirty_scalars:
             slots = sorted(self._dirty_scalars)
@@ -325,20 +383,61 @@ class DecodeSlots:
             rows[:] = self._scalars[null_slot]
             rows[: len(slots)] = self._scalars[slots]
             self._write_scalar_rows(stage_h2d_upload(runner, host))
-        for gid, staged in enumerate(self._staged_blocks):
-            if not staged:
-                continue
-            items = sorted(staged.items())
-            staged.clear()
-            num_rows = num_reqs_padding(runner, len(items))
-            row_width = 1 + self.config.group_widths[gid]
+        if any(self._staged_appends):
+            # Before the whole rows: it moves the rows it cannot fit there.
+            self._apply_staged_appends(runner)
+        if self._staged_rows:
+            slots = sorted(self._staged_rows)
+            self._staged_rows.clear()
+            num_rows = num_reqs_padding(runner, len(slots))
+            row_width = 1 + sum(self.config.group_widths)
             host = zeros_h2d_source(runner, num_rows * row_width)
             rows = host.numpy().reshape(num_rows, row_width)
             rows[:, 0] = null_slot
-            for i, (slot, block_ids) in enumerate(items):
-                rows[i, 0] = slot
-                rows[i, 1 : 1 + block_ids.shape[0]] = block_ids
-            self._write_block_rows(stage_h2d_upload(runner, host), gid)
+            rows[: len(slots), 0] = slots
+            for mirror, offset in zip(self._block_rows, self._group_offsets):
+                start = 1 + offset
+                rows[: len(slots), start : start + mirror.shape[1]] = mirror[slots]
+            self._write_block_rows(stage_h2d_upload(runner, host))
+
+    def _apply_staged_appends(self, runner: Any) -> None:
+        """Writes every group's appended ids as (slot, column, block id)
+        entries, padded with null entries to the request bucket ladder: one
+        H2D transfer and one program. When the entries outnumber the last
+        bucket, the slots with the most of them are staged whole instead."""
+        pending = [
+            (gid, slot, start, int(self._num_blocks[gid, slot]))
+            for gid, staged in enumerate(self._staged_appends)
+            for slot, start in sorted(staged.items())
+        ]
+        for staged in self._staged_appends:
+            staged.clear()
+        num_entries = sum(end - start for _, _, start, end in pending)
+        max_entries = runner.num_reqs_paddings[-1]
+        if num_entries > max_entries:
+            per_slot: dict[int, int] = {}
+            for _, slot, start, end in pending:
+                per_slot[slot] = per_slot.get(slot, 0) + end - start
+            for slot, count in sorted(per_slot.items(), key=lambda s: (-s[1], s[0])):
+                if num_entries <= max_entries:
+                    break
+                num_entries -= count
+                self._staged_rows.add(slot)
+            pending = [p for p in pending if p[1] not in self._staged_rows]
+        if not pending:
+            return
+        num_rows = num_reqs_padding(runner, num_entries)
+        host = zeros_h2d_source(runner, num_rows * _NUM_ENTRY_COLS)
+        entries = host.numpy().reshape(num_rows, _NUM_ENTRY_COLS)
+        entries[:, _ENTRY_SLOT] = self.config.null_slot
+        i = 0
+        for gid, slot, start, end in pending:
+            rows = entries[i : i + end - start]
+            rows[:, _ENTRY_SLOT] = slot
+            rows[:, _ENTRY_COL] = np.arange(start, end) + self._group_offsets[gid]
+            rows[:, _ENTRY_BLOCK] = self._block_rows[gid][slot, start:end]
+            i += end - start
+        self._append_block_entries(stage_h2d_upload(runner, host))
 
     def idx_mapping_host(self, req_ids: Sequence[str]) -> np.ndarray:
         """int32 [max_num_reqs]: each batch row's slot, the null slot after
@@ -449,8 +548,9 @@ class DecodeSlots:
         self._write_back(plan.to_device(runner), sampled)
 
     def precompile(self, runner: Any) -> list[tuple]:
-        """Runs every write program once per request bucket on all-null rows,
-        which rewrite the null slot's own values. Returns the program keys."""
+        """Runs every write program once per request bucket on all-null rows
+        (block entries too: they use the same buckets), which rewrite the
+        null slot's own values. Returns the program keys."""
         device = runner.device
         null_slot = self.config.null_slot
         keys: list[tuple] = []
@@ -458,13 +558,20 @@ class DecodeSlots:
             scalar_rows = np.tile(self._scalars[null_slot], num_rows)
             self._write_scalar_rows(torch.from_numpy(scalar_rows).to(device))
             keys.append(scalar_write_key(num_rows))
-            for gid, width in enumerate(self.config.group_widths):
+            if self.block_tables:
+                width = sum(self.config.group_widths)
                 block_rows = np.zeros((num_rows, 1 + width), dtype=np.int32)
                 block_rows[:, 0] = null_slot
                 self._write_block_rows(
-                    torch.from_numpy(block_rows.reshape(-1)).to(device), gid
+                    torch.from_numpy(block_rows.reshape(-1)).to(device)
                 )
-                keys.append(block_write_key(gid, num_rows))
+                keys.append(block_write_key(num_rows))
+                entries = np.zeros((num_rows, _NUM_ENTRY_COLS), dtype=np.int32)
+                entries[:, _ENTRY_SLOT] = null_slot
+                self._append_block_entries(
+                    torch.from_numpy(entries.reshape(-1)).to(device)
+                )
+                keys.append(block_append_key(num_rows))
             plan = np.zeros((num_rows, 4), dtype=np.int32)
             plan[:, 0] = null_slot
             self._write_back(
@@ -504,14 +611,23 @@ class DecodeSlots:
                 self.top_p,
             )
 
-    def _write_block_rows(self, staged: torch.Tensor, gid: int) -> None:
+    def _write_block_rows(self, staged: torch.Tensor) -> None:
         fn = (
             _write_block_rows_compiled
             if staged.device.type == "tpu"
             else _write_block_rows_impl
         )
         with torch.no_grad():
-            fn(staged, self.block_tables[gid])
+            fn(staged, self.block_tables)
+
+    def _append_block_entries(self, staged: torch.Tensor) -> None:
+        fn = (
+            _append_block_entries_compiled
+            if staged.device.type == "tpu"
+            else _append_block_entries_impl
+        )
+        with torch.no_grad():
+            fn(staged, self.block_tables)
 
     def _allocate(self, runner: Any, req_id: str) -> None:
         if not self._free:
@@ -565,21 +681,48 @@ class DecodeSlots:
         self._req_by_slot[slot] = None
         self._ready[slot] = False
         self._dirty_scalars.discard(slot)
-        for staged in self._staged_blocks:
+        self._staged_rows.discard(slot)
+        for staged in self._staged_appends:
             staged.pop(slot, None)
         self._mamba_pending.discard(slot)
         self._free.append(slot)
         self._epoch += 1
 
     def _stage_block_row(self, table: Any, gid: int, slot: int, row: int) -> None:
+        """Stages the slot's whole rows: in group `gid` its ids, then 0 over
+        any stale ones; the other groups' rows as their mirrors hold them,
+        which also covers ids appended to them."""
         num_blocks = int(table.num_blocks_per_row[row])
-        self._staged_blocks[gid][slot] = (
-            table.get_cpu_tensor()[row, :num_blocks].numpy().copy()
-        )
+        mirror = self._block_rows[gid][slot]
+        mirror[:num_blocks] = table.get_numpy_array()[row, :num_blocks]
+        mirror[num_blocks:] = 0
         self._num_blocks[gid, slot] = num_blocks
+        for staged in self._staged_appends:
+            staged.pop(slot, None)
+        self._staged_rows.add(slot)
+
+    def _stage_appended_blocks(self, table: Any, gid: int, slot: int, row: int) -> bool:
+        """Stages the ids a grown row appended past its slot's mirror, or
+        returns False if the row changed in another way: it shrank, an id
+        before the mirror's end changed, or its whole row is staged."""
+        start = int(self._num_blocks[gid, slot])
+        end = int(table.num_blocks_per_row[row])
+        if end <= start or slot in self._staged_rows:
+            return False
+        block_ids = table.get_numpy_array()[row]
+        mirror = self._block_rows[gid][slot]
+        if not np.array_equal(block_ids[:start], mirror[:start]):
+            return False
+        mirror[start:end] = block_ids[start:end]
+        self._num_blocks[gid, slot] = end
+        # Ids staged by an earlier sync that no write has applied yet stay.
+        self._staged_appends[gid].setdefault(slot, start)
+        return True
 
     def _stage_grown_block_rows(self, input_batch: Any) -> None:
-        """Stages every batch row whose block count left its slot's mirror.
+        """Stages every batch row whose block count left its slot's mirror:
+        the appended ids when the ids before them are unchanged, else the
+        whole row.
 
         The count tracks the contents because, with vLLM 0.34, a request's
         blocks only grow while it keeps its slot. `_update_states` appends a
@@ -591,13 +734,14 @@ class DecodeSlots:
         slot, which stages the whole row. Kernel block tables only append,
         and each KV cache group has its own table and mirror count. A change
         that rewrote a row in place without changing its count would get
-        past this check.
+        past this check; one that also changed the count is written whole.
 
-        Nothing here can catch that: the mirror keeps one count per row, not
-        the block ids. So whatever drives the slots has to keep the rule. A
-        feature that changes a running request's block ids without changing
-        their number must give the request a new slot, as a re-sent request
-        gets, or run with the decode slots off.
+        Nothing here catches a rewrite that keeps the count: a row's ids are
+        compared with the mirror only when its count changes. So whatever
+        drives the slots has to keep the rule. A feature that changes a
+        running request's block ids without changing their number must give
+        the request a new slot, as a re-sent request gets, or run with the
+        decode slots off.
         """
         num_reqs = input_batch.num_reqs
         if not num_reqs:
@@ -612,7 +756,9 @@ class DecodeSlots:
                 != self._num_blocks[gid, mirror_slots]
             )
             for row in np.flatnonzero(changed).tolist():
-                self._stage_block_row(table, gid, int(slots[row]), row)
+                slot = int(slots[row])
+                if not self._stage_appended_blocks(table, gid, slot, row):
+                    self._stage_block_row(table, gid, slot, row)
 
     def _stage_assigned_mamba_slots(self, mamba_slot_by_req_id: dict[str, int]) -> None:
         assigned = []
