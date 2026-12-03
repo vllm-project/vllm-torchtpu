@@ -30,10 +30,19 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode import hc_dec
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_cmp import (
     hc_decode_mix_auto,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_norm import _normalize
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_cmp import (
-    hc_prefill_mix_cmp,
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
+    MODES as WIDE_MODES,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
+    hc_decode_mix_wide_auto,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
+    logger as _hck_logger,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
+    rank_fields as _hck_rank_fields,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_norm import _normalize
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_fused import (
     hc_prefill_mix,
 )
@@ -306,6 +315,60 @@ def build_up_epilogue_op(
 
 
 @functools.cache
+def _log_w1_sched(tag: str) -> None:
+    """Log TPU_QWEN4_HC_DECODE_W1_SCHED engagement once per tag per rank."""
+    msg = (
+        "TPU_QWEN4_HC_DECODE_W1_SCHED=1 engaged: hc_decode_wide mode 1 "
+        f"schedule v2 (all copies at entry, one-pass B2), op tag {tag},"
+    )
+    _hck_logger.info(msg + _hck_rank_fields())
+
+
+def _decode_mix_choice(
+    *,
+    cmp: bool = False,
+    wide: int = 0,
+    inject_fold: bool = False,
+    w1_sched: bool = False,
+):
+    """Select the fused decode HC mix kernel and its op-name tag."""
+    if inject_fold and wide != 1:
+        raise ValueError(
+            "TPU_QWEN4_HC_DECODE_INJECT_FOLD needs TPU_QWEN4_HC_DECODE_WIDE=1 "
+            f"(got {wide})"
+        )
+    if w1_sched and wide != 1:
+        raise ValueError(
+            "TPU_QWEN4_HC_DECODE_W1_SCHED=1 needs TPU_QWEN4_HC_DECODE_WIDE=1 "
+            f"(got {wide})"
+        )
+    if wide:
+        if wide not in WIDE_MODES:
+            raise ValueError(
+                f"TPU_QWEN4_HC_DECODE_WIDE={wide}: expected 0 (off), 1, 2 or 3"
+            )
+        if cmp:
+            raise ValueError(
+                "TPU_QWEN4_HC_DECODE_WIDE and TPU_QWEN4_HC_DECODE_COMPARE are exclusive"
+            )
+        if w1_sched:
+            tag = "_w1fs" if inject_fold else "_w1s"
+            _log_w1_sched(tag)
+            return (
+                functools.partial(
+                    hc_decode_mix_wide_auto, mode=1, fold=inject_fold, sched=True
+                ),
+                tag,
+            )
+        if inject_fold:
+            return functools.partial(hc_decode_mix_wide_auto, mode=1, fold=True), "_w1f"
+        return functools.partial(hc_decode_mix_wide_auto, mode=wide), f"_w{wide}"
+    if cmp:
+        return hc_decode_mix_auto, "_cmp"
+    return hc_decode_mix, ""
+
+
+@functools.cache
 def build_decode_mix_op(
     branches: int,
     hidden: int,
@@ -314,6 +377,9 @@ def build_decode_mix_op(
     up_transposed: bool = False,
     max_tile: int = 0,
     cmp: bool = False,
+    wide: int = 0,
+    inject_fold: bool = False,
+    w1_sched: bool = False,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
 
@@ -321,12 +387,14 @@ def build_decode_mix_op(
     from the same normalized input), else ``mixed`` only.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
-    if cmp:
+    mix, impl_tag = _decode_mix_choice(
+        cmp=cmp, wide=wide, inject_fold=inject_fold, w1_sched=w1_sched
+    )
+    if cmp or wide:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
         _up = _up_operand(up_transposed)
-        mix = hc_decode_mix_auto
     else:
         static = dict(
             branches=branches,
@@ -336,9 +404,7 @@ def build_decode_mix_op(
             up_transposed=up_transposed,
         )
         _up = _up_operand(False)
-        mix = hc_decode_mix
     tile_tag = f"_r{max_tile}" if max_tile else ""
-    cmp_tag = "_cmp" if cmp else ""
     if inject:
 
         def core(
@@ -359,7 +425,7 @@ def build_decode_mix_op(
 
     op = pallas.jax_op(
         f"qwen4_exp::hc_decode_c{branches}_h{hidden}_e{eps_tag}"
-        f"{'_inj' if inject else ''}_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1",
+        f"{'_inj' if inject else ''}_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1",
         core,
     )
 
@@ -391,6 +457,9 @@ def build_decode_combine_mix_op(
     inject: bool = True,
     max_tile: int = 0,
     cmp: bool = False,
+    wide: int = 0,
+    inject_fold: bool = False,
+    w1_sched: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
 
@@ -398,12 +467,14 @@ def build_decode_combine_mix_op(
     ``(mixed, combined)``; ``combined`` is the hyper input this HC mixed.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
-    if cmp:
+    mix, impl_tag = _decode_mix_choice(
+        cmp=cmp, wide=wide, inject_fold=inject_fold, w1_sched=w1_sched
+    )
+    if cmp or wide:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
         _up = _up_operand(up_transposed)
-        mix = hc_decode_mix_auto
     else:
         static = dict(
             branches=branches,
@@ -413,9 +484,7 @@ def build_decode_combine_mix_op(
             up_transposed=up_transposed,
         )
         _up = _up_operand(False)
-        mix = hc_decode_mix
     tile_tag = f"_r{max_tile}" if max_tile else ""
-    cmp_tag = "_cmp" if cmp else ""
     if inject:
 
         def core(
@@ -440,7 +509,7 @@ def build_decode_combine_mix_op(
 
         op_name = (
             f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
-            f"_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1"
+            f"_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1"
         )
     else:
 
@@ -465,7 +534,7 @@ def build_decode_combine_mix_op(
 
         op_name = (
             f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
-            f"_noinj_ut{int(up_transposed)}{tile_tag}{cmp_tag}_v1"
+            f"_noinj_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1"
         )
 
     op = pallas.jax_op(op_name, core)
@@ -502,15 +571,13 @@ def build_prefill_inj_mix_op(
     token_tile: int,
     partial: bool = False,
     norm_impl: str = "vpu",
-    cmp: bool = False,
     up_transposed: bool = False,
+    down_asm: bool = False,
 ):
     """TPU_QWEN4_HC_PREFILL_FUSED_MIX: prefill HC mix returning ``(mixed,
     injection)``; ``norm`` stays on chip. Callers gate it to whole tiles.
-    ``cmp`` (TPU_QWEN4_HC_PREFILL_COMPARE): hc_prefill_cmp's kernel, which
-    ignores ``norm_impl``."""
+    ``down_asm``: TPU_QWEN4_HC_PREFILL_DOWN_ASM."""
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
-    mix = hc_prefill_mix_cmp if cmp else hc_prefill_mix
     _up = _up_operand(up_transposed)
 
     def core(
@@ -520,7 +587,7 @@ def build_prefill_inj_mix_op(
         up: jax.Array,
         inject_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        return mix(
+        return hc_prefill_mix(
             x,
             weight,
             down,
@@ -532,12 +599,14 @@ def build_prefill_inj_mix_op(
             token_tile=token_tile,
             partial=partial,
             norm_impl=norm_impl,
+            down_asm=down_asm,
         )
 
     op = pallas.jax_op(
         f"qwen4_exp::hc_prefill_inj_c{branches}_h{hidden}_m{token_tile}_e{eps_tag}"
         f"_ut{int(up_transposed)}{'_p' if partial else ''}"
-        f"{'_cmp' if cmp else '' if norm_impl == 'vpu' else '_n' + norm_impl}_v1",
+        f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
+        f"{'_da' if down_asm else ''}_v1",
         core,
     )
 
@@ -559,17 +628,18 @@ def build_prefill_combine_mix_op(
     token_tile: int,
     partial: bool = False,
     norm_impl: str = "vpu",
-    cmp: bool = False,
     up_transposed: bool = False,
+    reread: bool = False,
+    down_asm: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's prefill mix.
 
     Returns ``(mixed, injection, combined)``; ``combined`` is the hyper input
-    this HC mixed (the next combine's residual). ``cmp`` as in
-    ``build_prefill_inj_mix_op``.
+    this HC mixed (the next combine's residual). ``reread``: the norm reads
+    the combined rows back from VMEM (TPU_QWEN4_HC_PREFILL_FOLD); ``down_asm``:
+    TPU_QWEN4_HC_PREFILL_DOWN_ASM.
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
-    mix = hc_prefill_mix_cmp if cmp else hc_prefill_mix
     _up = _up_operand(up_transposed)
 
     def core(
@@ -581,7 +651,7 @@ def build_prefill_combine_mix_op(
         up: jax.Array,
         inject_weight: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        return mix(
+        return hc_prefill_mix(
             residual,
             weight,
             down,
@@ -595,12 +665,15 @@ def build_prefill_combine_mix_op(
             prev_injection=prev_injection,
             partial=partial,
             norm_impl=norm_impl,
+            reread=reread,
+            down_asm=down_asm,
         )
 
     op = pallas.jax_op(
         f"qwen4_exp::hc_prefill_combine_c{branches}_h{hidden}_m{token_tile}"
         f"_e{eps_tag}_ut{int(up_transposed)}{'_p' if partial else ''}"
-        f"{'_cmp' if cmp else '' if norm_impl == 'vpu' else '_n' + norm_impl}_v1",
+        f"{'' if norm_impl == 'vpu' else '_n' + norm_impl}"
+        f"{'_rr' if reread else ''}{'_da' if down_asm else ''}_v1",
         core,
     )
 

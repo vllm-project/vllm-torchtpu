@@ -50,6 +50,7 @@ class TopKBackend(Protocol):
         *,
         scheduling_group_id: int | None,
         return_scores: bool,
+        live_rows: int | None = None,
     ) -> jax.Array | tuple[jax.Array, jax.Array]: ...
 
 
@@ -78,6 +79,7 @@ class SparseCoreTopK:
         *,
         scheduling_group_id: int | None,
         return_scores: bool,
+        live_rows: int | None = None,
     ) -> jax.Array | tuple[jax.Array, jax.Array]:
         select = sparsecore_topk.__wrapped__ if self.inline else sparsecore_topk
         return select(
@@ -88,4 +90,5 @@ class SparseCoreTopK:
             scheduling_group_id=scheduling_group_id,
             return_scores=return_scores,
             bounded_copy=self.bounded_copy,
+            **({"live_rows": live_rows} if live_rows is not None else {}),
         )

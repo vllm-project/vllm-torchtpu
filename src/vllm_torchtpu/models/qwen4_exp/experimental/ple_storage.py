@@ -180,12 +180,18 @@ class ResidentPLETable(Qwen4ExpPLETable):
             dtype=torch.int32,
             device=self.table.device,
         )
+        extra_kw: dict[str, int | bool] = {}
+        if envs.VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS:
+            extra_kw["skip_empty"] = True
+        min_rows = envs.VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS
+        if min_rows:
+            extra_kw["min_rows"] = min_rows
         self._raw_lookup = build_raw_lookup_op(
             self.shard_indices.num_org_elements,
             self.embedding_dim,
             envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
             envs.VLLM_TPU_PLE_OWNED_GATHER_PCT,
-            envs.VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS,
+            **extra_kw,
         )
 
     def lookup_raw(self, ids: torch.Tensor) -> torch.Tensor:

@@ -31,6 +31,9 @@ and processing stay, and on top of them
 Layers of any other quantization keep their method.
 """
 
+import dataclasses
+from typing import Any
+
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
@@ -48,26 +51,34 @@ SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
 
 
 def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
-    return nonep_moe.NonepMoEConfig(
-        permute=envs.TPU_MOE_NONEP_PERMUTE,
-        gather=envs.TPU_MOE_NONEP_GATHER,
-        gather_cols=envs.TPU_MOE_NONEP_GATHER_COLS,
-        gather_chunk=envs.TPU_MOE_NONEP_GATHER_CHUNK,
-        combine_split=int(envs.TPU_MOE_NONEP_COMBINE_SPLIT),
-        gmm_tile_m=int(envs.TPU_MOE_NONEP_GMM_TILE_M),
-        gmm_hoist_quant=envs.TPU_MOE_NONEP_GMM_HOIST_QUANT,
-        gmm2_rhs_split=int(envs.TPU_MOE_NONEP_GMM2_RHS_SPLIT),
+    if envs.TPU_MOE_NONEP_RFORM_PORT:
+        permute = "packed_onehot"
+        gather = "sc_fp8"
+        dispatch_chunks = 2
+        combine_presorted = True
+    else:
+        permute = envs.TPU_MOE_NONEP_PERMUTE
+        gather = envs.TPU_MOE_NONEP_GATHER
+        dispatch_chunks = int(envs.TPU_MOE_NONEP_DISPATCH_CHUNKS)
+        combine_presorted = envs.TPU_MOE_COMBINE_PRESORTED
+    kwargs: dict[str, Any] = dict(
+        permute=permute,
+        gather=gather,
         gmm_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT),
-        gmm2_experts_per_visit=int(envs.TPU_MOE_NONEP_GMM2_EXPERTS_PER_VISIT),
         fused_mlp=envs.TPU_MOE_NONEP_FUSED_MLP,
         combine_packed=envs.TPU_MOE_NONEP_COMBINE_PACKED,
         gmm_bucket=int(envs.TPU_MOE_NONEP_GMM_BUCKET),
         sc_combine_dense=envs.TPU_SC_COMBINE_DENSE,
-        sc_combine_bench=envs.TPU_SC_COMBINE_BENCH,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
         dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
     )
+    fields = {f.name for f in dataclasses.fields(nonep_moe.NonepMoEConfig)}
+    if "dispatch_chunks" in fields:
+        kwargs["dispatch_chunks"] = dispatch_chunks
+    if "combine_presorted" in fields:
+        kwargs["combine_presorted"] = combine_presorted
+    return nonep_moe.NonepMoEConfig(**kwargs)
 
 
 def _nonep_moe_eligible(method: VllmFp8MoEMethodTPU, layer: torch.nn.Module) -> bool:
@@ -88,9 +99,7 @@ def _nonep_moe_eligible(method: VllmFp8MoEMethodTPU, layer: torch.nn.Module) -> 
         or fused_moe_decode_supported(method)
     ):
         return False
-    return not (
-        enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
-    )
+    return not enable_pipelined_collective_and_compute()
 
 
 class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):

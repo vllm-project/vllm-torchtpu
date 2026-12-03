@@ -532,7 +532,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 prev_output,
                 prev_residual,
                 self.attn_hyper_connection,
-                prefill_fused=envs.TPU_QWEN4_HC_PREFILL_COMPARE,
+                prefill_fused=False,
+                prefill_fold=envs.TPU_QWEN4_HC_PREFILL_FOLD,
             )
         else:
             hidden = self.apply_ple(
@@ -638,6 +639,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         sequence_parallel=False,
         sp_pad=0,
         ple_combined_raw=None,
+        uniform_windows=False,
     ):
         """``hidden`` plus this layer's per-layer embedding (unchanged without PLE).
 
@@ -676,6 +678,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             sequence_parallel=sequence_parallel,
             prefill_ckpt=prefill_ckpt,
             combined_raw=ple_combined_raw,
+            uniform_windows=uniform_windows,
         )
         return hidden + sp.pad_shard(addend, sp_pad)
 
@@ -987,7 +990,7 @@ class Qwen4ExpBackbone(nn.Module):
             else None
         )
         fold = (
-            envs.TPU_QWEN4_HC_DECODE_FOLD or envs.TPU_QWEN4_HC_PREFILL_COMPARE
+            envs.TPU_QWEN4_HC_DECODE_FOLD or envs.TPU_QWEN4_HC_PREFILL_FOLD
         ) and not sequence_parallel
         pending = None
         for index, layer in enumerate(self.layers):
@@ -1033,6 +1036,7 @@ class Qwen4ExpBackbone(nn.Module):
                 last_residual,
                 self.hyper_connection_mixer,
                 prefill_fused=False,
+                prefill_fold=envs.TPU_QWEN4_HC_PREFILL_FOLD,
             )
         else:
             mixed = self.hyper_connection_mixer.mix(hidden)[0]

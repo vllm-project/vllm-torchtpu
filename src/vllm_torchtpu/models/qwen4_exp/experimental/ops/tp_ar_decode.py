@@ -18,8 +18,8 @@ the attention output all-reduces of the Qwen3.8 decode forward
 (``sequence_parallel.reduce`` on the replicated path and
 ``Qwen4ExpQSA.forward_with_indices(reduce=True)``) call one Pallas kernel per
 rank over the EP mesh. Inside the op the row count is static: rows that H8 does
-not take (not a multiple of 16, or above ``VLLM_TPU_DECODE_TP_AR_MAX_ROWS``,
-default 256) use ``lax.psum`` in the same program.
+not take (not a multiple of 16, or above ``h8.MAX_ROWS``, 256) use ``lax.psum``
+in the same program.
 
 When unset or empty (the default), ``arm`` returns False, ``_ARMED`` stays None,
 ``use_kernel`` is False, and callers keep ``tensor_model_parallel_all_reduce``.
@@ -36,15 +36,12 @@ import torch
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.collectives.tp8_ar_decode_fn import (  # noqa: F401
     ENV,
-    MAX_ROWS_ENV,
     MODES,
     N_MEMBERS,
-    PAD16_ENV,
     compile_factors,
     global_fn,
     max_rows,
     mode,
-    pad16,
     pairs_from_device_ids,
 )
 
@@ -75,7 +72,6 @@ def arm(model_runner: Any = None) -> bool:
     if not m:
         return False
     rows_cap = max_rows()
-    pad = pad16()
     from jax.experimental.pallas import (
         tpu as pltpu,  # noqa: F401  (import check before any op is built)
     )
@@ -123,13 +119,11 @@ def arm(model_runner: Any = None) -> bool:
         )
     pairs = pairs_from_device_ids(device_ids)
     wire = MODES[m]
-    signature = (m, wire, rows_cap, pad, pairs, device_ids)
+    signature = (m, wire, rows_cap, pairs, device_ids)
     _check_same_on_every_rank(signature, tp)
     spec = PartitionSpec(EP_AXIS_NAME)
-    fn = global_fn(
-        mesh, axis=EP_AXIS_NAME, pairs=pairs, wire=wire, max_rows_=rows_cap, pad16_=pad
-    )
-    op_suffix = closure_op_name("q38_tp_ar_decode", (mesh, pairs, wire, rows_cap, pad))
+    fn = global_fn(mesh, axis=EP_AXIS_NAME, pairs=pairs, wire=wire, max_rows_=rows_cap)
+    op_suffix = closure_op_name("q38_tp_ar_decode", (mesh, pairs, wire, rows_cap))
     name = f"qwen4_exp::{op_suffix}"
     # pyrefly: ignore[no-matching-overload]
     op = jax_op(
@@ -149,13 +143,11 @@ def arm(model_runner: Any = None) -> bool:
     logger.info(
         "Decode TP all-reduce ARMED: %s=%s (H8, wire %s), "
         "rows %% 16 == 0 and <= %d take the kernel, others XLA psum; "
-        "%s=%d; hidden %d; mesh device ids %s; pairs %s; op %s",
+        "hidden %d; mesh device ids %s; pairs %s; op %s",
         ENV,
         m,
         wire,
         rows_cap,
-        PAD16_ENV,
-        int(pad),
         hidden,
         device_ids,
         pairs,

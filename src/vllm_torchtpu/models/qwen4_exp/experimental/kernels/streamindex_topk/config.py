@@ -141,3 +141,14 @@ def chunked_scheduling_group_slot(
     nothing, and every layer would trace every unchunked bucket again.
     """
     return slot if num_chunks(num_tokens, chunk_tokens) > 1 else None
+
+
+# Fixed per-layer ranges for the ragged prefill indexer without its early-exit
+# cond (VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND), sharing the unified scheduling
+# group slot space.
+LAYER_SCHEDULING_GROUP_STRIDE = MAX_IDS_PER_SLOT
+
+
+def layer_scheduling_group_base(key: str) -> int:
+    """First scheduling-group id of the fixed range for layer ``key``."""
+    return slot_scheduling_group_ids(layer_scheduling_group_slot(key), 1)

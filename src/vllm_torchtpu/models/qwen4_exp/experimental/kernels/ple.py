@@ -230,6 +230,7 @@ def short_conv(
     *,
     dilation: int,
     request_owned_history: bool = False,
+    past_matmul: bool = False,
 ):
     """Configured dilated convolution with BF16 history [slots,state_len,C].
 
@@ -241,6 +242,10 @@ def short_conv(
 
     Request-owned history uses identity slots for active requests. Its caller
     masks idle writes, so updated rows can be returned without a slot scatter.
+
+    ``past_matmul`` (request-owned history only) reads the history taps as a
+    one-hot ``[T, slots*state_len] x [slots*state_len, C]`` matmul instead of a
+    ``[T, C]`` gather per tap (``VLLM_TPU_PLE_CONV_ONEHOT``).
     """
     token_count, channels = x.shape
     requests = state_indices.shape[0]
@@ -267,13 +272,32 @@ def short_conv(
         return history[slot, pos]
 
     accum = jnp.zeros((token_count, channels), jnp.float32)
+    onehot = bool(past_matmul) and request_owned_history and state_len > 0
+    if onehot:
+        owned = has_initial_states & (slots >= 0)
+        table = jnp.where(owned[:, None, None], history, jnp.zeros((), history.dtype))
+        table = table.reshape(-1, channels)
+        uses = request_rows(has_initial_states, req) & (request_rows(slots, req) >= 0)
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation
         position = relative - distance
         # x[t - distance]: a static shift. Rows t < distance (zero here) have
         # position < 0 and take history or zero below.
         current = jnp.pad(x, ((distance, 0), (0, 0)))[:token_count]
-        if fast_history and distance == 0:
+        if onehot:
+            column = request_rows(safe_slots, req) * state_len + jnp.clip(
+                position + state_len, 0, state_len - 1
+            )
+            column = jnp.where(uses & (position < 0), column, -1)
+            select = (column[:, None] == jnp.arange(table.shape[0])[None, :]).astype(
+                table.dtype
+            )
+            past = jnp.dot(select, table, preferred_element_type=jnp.float32).astype(
+                x.dtype
+            )
+            past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
+            value = jnp.where((position >= 0)[:, None], current, past)
+        elif fast_history and distance == 0:
             # Packed positions are nonnegative, so distance 0 reads no history.
             value = current
         elif (

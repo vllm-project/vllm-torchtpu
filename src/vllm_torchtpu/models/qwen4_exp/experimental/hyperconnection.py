@@ -41,7 +41,14 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_prefill_policy impor
     validate_hc_prefill_mode,
 )
 
-from .kernels.hc_decode import decode_token_tile
+from .kernels.hc_decode import (
+    decode_fused_allows,
+    decode_fused_max_rows,
+    decode_tile_rows,
+    decode_token_tile,
+    decode_xla_applies,
+    decode_xla_max_rows,
+)
 
 logger = init_logger(__name__)
 
@@ -202,12 +209,10 @@ class GatedResidual(common_hc.GatedResidual):
         self._prefill_combine_op = None
         self._prefill_inj_mix_op = None
         self._prefill_combine_mix_op = None
+        self._prefill_fold_mix_op = None
         self._prefill_full_up_t = False
         self._prefill_inject = False
-        self._prefill_cmp = bool(envs.TPU_QWEN4_HC_PREFILL_COMPARE)
-        self._prefill_fused_mix_enabled = bool(
-            envs.TPU_QWEN4_HC_PREFILL_FUSED_MIX or self._prefill_cmp
-        )
+        self._prefill_fused_mix_enabled = bool(envs.TPU_QWEN4_HC_PREFILL_FUSED_MIX)
         base_tile = prefill_full_tile if isinstance(prefill_full_tile, int) else 0
         self._prefill_tile_step = (
             base_tile
@@ -220,6 +225,8 @@ class GatedResidual(common_hc.GatedResidual):
         self._decode_mix_op = None
         self._tpu_decode_mix_op = None
         self._decode_combine_mix_op = None
+        self._hcx_max_rows = decode_xla_max_rows()
+        self._hcf_max_rows = decode_fused_max_rows()
 
         if (
             self.use_mix
@@ -407,8 +414,11 @@ class GatedResidual(common_hc.GatedResidual):
 
         inject = self.use_combine and hasattr(self, "block_inject_weight")
         eps = self.hc_norm.variance_epsilon
-        max_tile = envs.TPU_QWEN4_HC_DECODE_TILE_ROWS
+        max_tile = decode_tile_rows(envs.TPU_QWEN4_HC_DECODE_TILE_ROWS)
         cmp = bool(envs.TPU_QWEN4_HC_DECODE_COMPARE)
+        wide = envs.TPU_QWEN4_HC_DECODE_WIDE
+        inject_fold = bool(envs.TPU_QWEN4_HC_DECODE_INJECT_FOLD)
+        w1_sched = envs.TPU_QWEN4_HC_DECODE_W1_SCHED == "1"
         extra_kw: dict = {}
         if up_transposed:
             extra_kw["up_transposed"] = True
@@ -416,6 +426,12 @@ class GatedResidual(common_hc.GatedResidual):
             extra_kw["max_tile"] = max_tile
         if cmp:
             extra_kw["cmp"] = True
+        if wide:
+            extra_kw["wide"] = wide
+        if inject_fold:
+            extra_kw["inject_fold"] = True
+        if w1_sched:
+            extra_kw["w1_sched"] = True
         self._decode_mix_op = build_decode_mix_op(
             self.hc_count, self.hidden_size, eps, inject, **extra_kw
         )
@@ -520,6 +536,7 @@ class GatedResidual(common_hc.GatedResidual):
             }
         self._prefill_inj_mix_op = None
         self._prefill_combine_mix_op = None
+        self._prefill_fold_mix_op = None
         if (
             self._prefill_fused_mix_enabled
             and isinstance(self.prefill_full_tile, int)
@@ -531,6 +548,7 @@ class GatedResidual(common_hc.GatedResidual):
             and hasattr(self, "block_inject_weight")
         ):
             norm_impl = (envs.TPU_QWEN4_HC_PREFILL_NORM or "vpu").lower()
+            down_asm = {"down_asm": True} if envs.TPU_QWEN4_HC_PREFILL_DOWN_ASM else {}
             self._prefill_inj_mix_op = build_prefill_inj_mix_op(
                 self.hc_count,
                 self.hidden_size,
@@ -538,8 +556,8 @@ class GatedResidual(common_hc.GatedResidual):
                 self.prefill_full_tile,
                 partial,
                 norm_impl,
-                self._prefill_cmp,
                 up_transposed=up_transposed,
+                **down_asm,
             )
             self._prefill_combine_mix_op = build_prefill_combine_mix_op(
                 self.hc_count,
@@ -548,9 +566,21 @@ class GatedResidual(common_hc.GatedResidual):
                 self.prefill_full_tile,
                 partial,
                 norm_impl,
-                self._prefill_cmp,
                 up_transposed=up_transposed,
+                **down_asm,
             )
+            if envs.TPU_QWEN4_HC_PREFILL_FOLD:
+                self._prefill_fold_mix_op = build_prefill_combine_mix_op(
+                    self.hc_count,
+                    self.hidden_size,
+                    eps,
+                    self.prefill_full_tile,
+                    partial,
+                    norm_impl,
+                    up_transposed=up_transposed,
+                    reread=True,
+                    **down_asm,
+                )
 
     def disable_decode_fused(self):
         """Keep the unfused mix at every token count.
@@ -572,6 +602,7 @@ class GatedResidual(common_hc.GatedResidual):
         self._prefill_combine_op = None
         self._prefill_inj_mix_op = None
         self._prefill_combine_mix_op = None
+        self._prefill_fold_mix_op = None
         self._prefill_up_op = None
         self._prefill_norm_op = None
 
@@ -630,6 +661,8 @@ class GatedResidual(common_hc.GatedResidual):
         """TPU_QWEN4_HC_DECODE_FUSED: one Pallas call for <= 512 BF16 rows."""
         if self._decode_mix_op is None or hyper_input.dim() != 2:
             return False
+        if not decode_fused_allows(hyper_input.shape[0], self._hcf_max_rows):
+            return False
         if decode_token_tile(hyper_input.shape[0]) is None:
             return False
         if self._decode_mix_op is self._tpu_decode_mix_op:
@@ -640,6 +673,39 @@ class GatedResidual(common_hc.GatedResidual):
             return _same_tpu_bf16(hyper_input, *self._decode_weights())
         return hyper_input.dtype == torch.bfloat16 and all(
             w.dtype == torch.bfloat16 for w in self._decode_weights()
+        )
+
+    def _decode_rows(self, tokens: int) -> bool:
+        """Whether this module's fused decode path covers ``tokens`` rows."""
+        return (
+            self._decode_mix_op is not None
+            and decode_fused_allows(tokens, self._hcf_max_rows)
+            and decode_token_tile(tokens) is not None
+        )
+
+    def decode_fold_rows(self, tokens: int, dtype) -> bool:
+        """Whether a deferred combine handed to this HC runs the fused decode mix."""
+        return (
+            self._decode_combine_mix_op is not None
+            and self._decode_rows(tokens)
+            and dtype == torch.bfloat16
+            and all(w.dtype == torch.bfloat16 for w in self._decode_weights())
+        )
+
+    def _hcx_xla(self, hyper_input) -> bool:
+        """VLLM_TPU_HC_XLA_MAX_ROWS: skip prefill-tile Pallas ops for <= N rows."""
+        has_tiles = (
+            self._prefill_norm_op is not None
+            or self._prefill_up_op is not None
+            or bool(self._prefill_full_ops)
+            or self._prefill_inj_mix_op is not None
+            or self._prefill_combine_op is not None
+        )
+        return (
+            self._hcx_max_rows > 0
+            and has_tiles
+            and hyper_input.dim() == 2
+            and decode_xla_applies(hyper_input.shape[0], self._hcx_max_rows)
         )
 
     def _use_prefill_mix(self, hyper_input):
@@ -741,13 +807,14 @@ class GatedResidual(common_hc.GatedResidual):
                 mixed, injection = out
                 return mixed, (hyper_input, injection)
             return out, (hyper_input, None)
-        if not small_rows and self._prefill_fused_mix(hyper_input):
+        skip_prefill = small_rows or self._hcx_xla(hyper_input)
+        if not skip_prefill and self._prefill_fused_mix(hyper_input):
             assert self._prefill_inj_mix_op is not None
             mixed, injection = self._prefill_inj_mix_op(
                 hyper_input, *self._decode_weights()
             )
             return mixed, (hyper_input, injection)
-        if not small_rows and self._use_prefill_mix(hyper_input):
+        if not skip_prefill and self._use_prefill_mix(hyper_input):
             tile = _full_tile(self, hyper_input.shape[0], self._prefill_full_ops)
             assert tile is not None
             if getattr(self, "_prefill_inject", False):
@@ -762,7 +829,7 @@ class GatedResidual(common_hc.GatedResidual):
                 self.input_mix_weight_up.weight,
             )
             return mixed, self._residual(hyper_input, norm)
-        norm = self._normalize(hyper_input, small_rows)
+        norm = self._normalize(hyper_input, skip_prefill)
         gate = F.linear(norm, self.input_mix_weight_down.weight)
         # TorchTPU can lower BF16 SiLU through BF16 logistic/tanh, rounding
         # negative tails to zero. Compute the activation in FP32 and round
@@ -770,7 +837,7 @@ class GatedResidual(common_hc.GatedResidual):
         gate = F.silu(gate.float() / self.hc_count).to(gate.dtype)
         if (
             self._prefill_up_op is not None
-            and not small_rows
+            and not skip_prefill
             and gate.shape[0] >= self.prefill_up_tile
             and gate.shape[0] % self.prefill_up_tile == 0
             and gate.dtype == torch.bfloat16
@@ -865,8 +932,12 @@ class GatedResidual(common_hc.GatedResidual):
         assert block_output.shape[-1] == self.hidden_size
 
         injection = self._injection(residuals)
-        if self._use_prefill_combine(block_output, hyper_input, hyper_input_normed):
-            assert self._prefill_combine_op is not None
+        if (
+            self._prefill_combine_op is not None
+            and not self._decode_rows(hyper_input.shape[0])
+            and not self._hcx_xla(hyper_input)
+            and self._use_prefill_combine(block_output, hyper_input, hyper_input_normed)
+        ):
             return self._prefill_combine_op(hyper_input, block_output, injection)
         # Keep each HC branch in the projection-native flat layout. The
         # three-dimensional FP32 broadcast otherwise requires a full-layout
@@ -885,14 +956,23 @@ class GatedResidual(common_hc.GatedResidual):
         )
         return output.to(hyper_input.dtype)
 
-    def combine_mix(self, block_output, residuals, next_hc, prefill_fused=True):
+    def combine_mix(
+        self,
+        block_output,
+        residuals,
+        next_hc,
+        prefill_fused=True,
+        prefill_fold=False,
+    ):
         """``next_hc.mix(self.combine(block_output, residuals))``.
 
         After a fused decode mix, this combine runs as the prologue of
         ``next_hc``'s fused mix (one Pallas call; the combined hyper input is
         written once and returned as the next residual). ``prefill_fused``
         allows the fused prefill combine-mix at whole prefill tiles; without
-        it those sizes run the separate combine and mix.
+        it those sizes run the separate combine and mix. ``prefill_fold``
+        (TPU_QWEN4_HC_PREFILL_FOLD, the mlp -> next attn fold) runs those sizes
+        through ``next_hc``'s reread combine-mix instead.
         """
         hyper_input, gate = residuals
         if (
@@ -912,17 +992,26 @@ class GatedResidual(common_hc.GatedResidual):
                 return mixed, (combined, injection)
             mixed, combined = outs
             return mixed, (combined, None)
+        prefill_op = (
+            getattr(next_hc, "_prefill_fold_mix_op", None)
+            if prefill_fold
+            else (
+                getattr(next_hc, "_prefill_combine_mix_op", None)
+                if prefill_fused
+                else None
+            )
+        )
         if (
-            prefill_fused
+            prefill_op is not None
             and self.use_combine
-            and getattr(next_hc, "_prefill_combine_mix_op", None) is not None
             and gate is not None
             and gate.shape[-1] == self.hc_count
             and gate.dtype == torch.float32
             and block_output.dtype == torch.bfloat16
+            and not next_hc._hcx_xla(hyper_input)
             and next_hc._prefill_fused_mix(hyper_input)
         ):
-            mixed, injection, combined = next_hc._prefill_combine_mix_op(
+            mixed, injection, combined = prefill_op(
                 hyper_input, block_output, gate, *next_hc._decode_weights()
             )
             return mixed, (combined, injection)
@@ -931,6 +1020,7 @@ class GatedResidual(common_hc.GatedResidual):
             and self.use_combine
             and getattr(next_hc, "_prefill_combine_full_ops", None)
             and self._prefill_combine_op is not None
+            and not next_hc._hcx_xla(hyper_input)
             and next_hc._use_prefill_mix(hyper_input)
             and self._use_prefill_combine(block_output, hyper_input, gate)
         ):

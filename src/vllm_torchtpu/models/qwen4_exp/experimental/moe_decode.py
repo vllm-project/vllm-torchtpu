@@ -129,6 +129,8 @@ _SHARED_BUFFERS = (
 _OPS: dict[tuple, Any] = {}
 # Token cap of the kernel path (served 256); larger steps run the GMM MoE.
 MAX_TOKENS = 256
+# Minimum token count for non-pipelined routed-row compaction.
+_COMPACT_MIN_TOKENS = 256
 # Per rank [[mesh index, first global expert]]: the kernel addresses peers by
 # mesh index, and the expert range follows vLLM's EP placement, which is not
 # tied to mesh order.
@@ -251,11 +253,15 @@ def _layer(
     ar2d_min=0,
     exact_width=False,
     padding_mask=False,
+    compact_rows=0,
+    compact_pipe_min=0,
+    compact_pipe_rows=32,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
     (fixed op arity); shared_gated=False ignores it. With fold, kernel calls of
-    at least routed_min padded rows (0: none) run the kernel's routed mode.
+    at least routed_min padded rows (0: none) run the kernel's routed mode;
+    otherwise compact_pipe_min / compact_rows enable routed-row compaction.
     padding_mask (needs fold): rank is [1, 3], rank[0, 2] the real-row count;
     rows from it on are computed as zero hidden states with zero route weights."""
     start = rank[0, 1] if expert_parallel else None
@@ -300,13 +306,47 @@ def _layer(
         if fold != "off" and ib is None and 0 < routed_min <= m
         else None
     )
+    compact = None
+    pipe = False
+    if routed is None and compact_pipe_min and x.shape[0] >= compact_pipe_min:
+        if fold != "off" and ib is None:
+            compact, pipe = compact_pipe_rows, True
+        else:
+            logger.info(
+                "Fused MoE decode compact_pipe rows=%d not applied at %d tokens "
+                "(needs folded whole-expert mode: fold=%s, ib=%s)",
+                compact_pipe_rows,
+                x.shape[0],
+                fold,
+                ib,
+            )
+    elif routed is None and compact_rows and x.shape[0] >= _COMPACT_MIN_TOKENS:
+        if fold != "off" and ib is None:
+            compact = compact_rows
+        else:
+            logger.info(
+                "Fused MoE decode compact_rows=%d not applied at %d tokens "
+                "(needs folded whole-expert mode: fold=%s, ib=%s)",
+                compact_rows,
+                x.shape[0],
+                fold,
+                ib,
+            )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+    if routed is not None:
+        mode_desc = f"routed block {routed[0]} tile {routed[1]}"
+    elif compact:
+        mode_desc = (
+            f"compact_rows {compact} pipelined" if pipe else f"compact_rows {compact}"
+        )
+    else:
+        mode_desc = "dense"
     logger.info(
         "Fused MoE decode kernel traced for %d tokens (%s, ring %d, %s, %s)",
         x.shape[0],
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
-        "dense" if routed is None else f"routed block {routed[0]} tile {routed[1]}",
+        mode_desc,
         "AR2D exchange" if ar2d else "all-to-all exchange",
     )
     if fold != "off":
@@ -334,6 +374,8 @@ def _layer(
             ar2d_min_tokens=ar2d_min,
             exact_width=exact_width,
             valid_rows=padding_mask,
+            **({"compact_rows": compact} if compact else {}),
+            **({"compact_pipe": True} if pipe else {}),
         )
     assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
@@ -372,7 +414,20 @@ def _build_op(
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
     exact_width = envs.FUSED_MOE_DECODE_EXACT_WIDTH
-    key = (
+    compact_rows = envs.FUSED_MOE_DECODE_COMPACT_ROWS
+    pipe_min = envs.FUSED_MOE_DECODE_COMPACT_PIPE
+    pipe_rows = envs.FUSED_MOE_DECODE_COMPACT_PIPE_ROWS
+    if compact_rows < 0 or compact_rows % 16:
+        raise ValueError(
+            "FUSED_MOE_DECODE_COMPACT_ROWS must be 0 or a positive multiple of "
+            f"16, got {compact_rows}"
+        )
+    if pipe_min and (pipe_rows <= 0 or pipe_rows % 16):
+        raise ValueError(
+            "FUSED_MOE_DECODE_COMPACT_PIPE_ROWS must be a positive multiple of 16 "
+            f"when FUSED_MOE_DECODE_COMPACT_PIPE is set, got {pipe_rows}"
+        )
+    key: tuple[Any, ...] = (
         id(mesh),
         n_ranks,
         topk,
@@ -386,6 +441,10 @@ def _build_op(
         exact_width,
         padding_mask,
     )
+    if compact_rows:
+        key = key + (("compact_rows", compact_rows),)
+    if pipe_min:
+        key = key + (("compact_pipe", pipe_min, pipe_rows),)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -403,6 +462,12 @@ def _build_op(
         ar2d_min=ar2d_min,
         exact_width=exact_width,
         padding_mask=padding_mask,
+        **({"compact_rows": compact_rows} if compact_rows else {}),
+        **(
+            {"compact_pipe_min": pipe_min, "compact_pipe_rows": pipe_rows}
+            if pipe_min
+            else {}
+        ),
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a

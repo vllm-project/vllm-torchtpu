@@ -19,8 +19,7 @@
 
 Scheduler pages remain intact. Selected compression groups become virtual RPA
 pages by a view; the returned cache is threaded through donation, never dropped.
-Prefill reuses KV tiles through block-sparse attention; decode uses batched RPA,
-or the fused sparse GQA decode kernel under VLLM_TPU_QSA_FUSED_SPARSE_DECODE.
+Prefill reuses KV tiles through block-sparse attention; decode uses batched RPA.
 """
 
 import dataclasses
@@ -32,18 +31,25 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import shape_tuned
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import (
+
+from . import (
+    qsa_glueb as glueb,
+)
+from . import (
+    qsa_qchain,
+    shape_tuned,
+)
+from .decode_indexer import (
     select_decode_blocks,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
+from .qsa import (
     _token_metadata,
     _update_indexer,
     bf16,
     produce,
     quantize_kv,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import (
+from .request_types import (
     short_request_prefix_tokens,
 )
 
@@ -343,7 +349,7 @@ def _rpa_attention_batch(
     rows with no key get 0 and -inf. ``dcp``: see ``virtual_page_metadata``.
     ``read_only``: RPA neither writes nor returns the cache (the returned
     cache is the argument), for callers inside a conditional."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import (
+    from .batched_rpa import (
         configs,
         wrapper,
     )
@@ -584,6 +590,10 @@ def union_page_slots(budget, ratio, tile, rows=4):
     return -(-(rows * (budget + 1)) // per_tile) * per_tile
 
 
+# (rows, request slots, covered, issue) of programs traced with
+# VLLM_TPU_QSA_DECODE_FUSED_UNION (log once each).
+FUSED_UNION_TRACED: dict[tuple[int, int, int, str], bool] = {}
+
 # Diagnostics for the bench: build the union metadata before the route instead
 # of inside its union branch, or skip the route (wrong for requests of more
 # than max_query_len rows).
@@ -628,7 +638,7 @@ def union_metadata(blocks, lengths, table, starts, *, rows, ratio, max_query_len
     covered requests' starts, and their union pages, per-token row words and
     meta from the SparseCore kernel (qsa_union_meta), with each row's
     liveness."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_meta import (
+    from .qsa_union_meta import (
         union_row_live,
         union_sc_metadata,
     )
@@ -690,7 +700,7 @@ def union_decode_attention(
     ``read_only``: see ``_rpa_attention_batch``. ``metadata``:
     ``union_metadata``'s result, when the caller built it.
     """
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.batched_rpa import (
+    from .batched_rpa import (
         configs,
         wrapper,
     )
@@ -707,6 +717,33 @@ def union_decode_attention(
             max_query_len=max_query_len,
             dcp=dcp,
         )
+    from . import qsa_fused_union_keys
+
+    if qsa_fused_union_keys.enabled():
+        from .qsa_fused_union import fused_union_attention
+
+        issue = qsa_fused_union_keys.issue()
+        key = (len(q), len(starts) - 1, len(metadata[0]) - 1, issue)
+        if key not in FUSED_UNION_TRACED:
+            FUSED_UNION_TRACED[key] = True
+            logger.info(
+                "QSA fused union decode traced: rows %d slots %d covered %d issue %s",
+                *key,
+            )
+        out, lse = fused_union_attention(
+            q,
+            cache,
+            metadata,
+            ratio=ratio,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_head_offset=kv_head_offset,
+            max_query_len=max_query_len,
+            issue=issue,
+            tile=tile,
+            lanes=envs.VLLM_TPU_QSA_DECODE_RPA_LANES,
+        )
+        return out, lse, cache
     starts, pages, sel, meta, live = metadata
     requests = len(starts) - 1
     chunks = -(-requests // UNION_REQUESTS)
@@ -815,69 +852,6 @@ def union_decode_attention(
     return out, lse, virtual_cache.reshape(cache.shape)
 
 
-def fused_sparse_decode(
-    q,
-    gate,
-    blocks,
-    lengths,
-    table,
-    cache,
-    *,
-    kv_heads,
-    ratio,
-    k_scale=1.0,
-    v_scale=1.0,
-    kv_head_offset=0,
-):
-    """``rpa_attention`` on the fused sparse GQA decode kernel, or None.
-
-    Same contract as ``rpa_attention``: one query row per token, gated output
-    (the kernel applies the sigmoid gate before its output DMA, so callers
-    must not gate again), zero rows for zero lengths, and the cache returned
-    unchanged through donation. Returns None when the inputs fall outside the
-    kernel's static envelope (non-TPU7x, unsupported shapes or dtypes) so the
-    caller can fall back to RPA.
-
-    ``kv_head_offset`` follows ``rpa_attention``: the kernel reads a row's
-    leading heads, so the cache presents ``kv_head_offset + kv_heads`` heads
-    and zero queries/gates attend the heads ahead of this layer's.
-    """
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import sparse_gqa_decode
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparse_gqa_decode import (
-        decode,
-    )
-
-    if kv_heads <= 0 or kv_head_offset < 0 or q.shape[1] % kv_heads:
-        return None
-    skipped_heads = kv_head_offset * (q.shape[1] // kv_heads)
-    if skipped_heads:
-        pad = ((0, 0), (skipped_heads, 0), (0, 0))
-        q, gate = jnp.pad(q, pad), jnp.pad(gate, pad)
-    options = dict(
-        kv_heads=kv_heads + kv_head_offset,
-        ratio=ratio,
-        k_scale=k_scale,
-        v_scale=v_scale,
-    )
-    launch = sparse_gqa_decode.plan_decode(
-        q, gate, blocks, lengths, table, cache, **options
-    )
-    if launch is None:
-        return None
-    out, cache = decode.execute_decode(
-        q,
-        gate,
-        blocks,
-        lengths,
-        table,
-        cache,
-        launch=launch,
-        k_scale=k_scale,
-        v_scale=v_scale,
-    )
-    return (out[:, skipped_heads:] if skipped_heads else out), cache
-
-
 def decode_attention(
     q,
     gate,
@@ -891,21 +865,16 @@ def decode_attention(
     k_scale=1.0,
     v_scale=1.0,
     kv_head_offset=0,
-    fused=None,
     shared_schedule=None,
     dcp=None,
     return_lse=False,
     ascending=False,
     read_only=False,
 ):
-    """Per-row decode attention: fused sparse decode when enabled, else RPA.
+    """Per-row decode attention via batched RPA.
 
-    ``dcp`` / ``return_lse``: see ``rpa_attention`` (RPA only: the fused
-    sparse decode kernel has no LSE output). With ``return_lse`` returns
+    ``dcp`` / ``return_lse``: see ``rpa_attention``. With ``return_lse`` returns
     ``(out, lse, cache)``.
-
-    ``fused`` defaults to ``VLLM_TPU_QSA_FUSED_SPARSE_DECODE`` (read at trace
-    time). Ineligible inputs fall back to RPA.
 
     ``shared_schedule`` (default ``VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE``)
     presents every head slot of the cache row, with zero queries for the heads
@@ -926,13 +895,8 @@ def decode_attention(
     trailing = 0
     if shared and cache.ndim == 5:
         trailing = cache.shape[2] * cache.shape[3] // 2 - kv_head_offset - kv_heads
-    use_fused = envs.VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused
-    if return_lse or dcp is not None:
-        use_fused = fused = False
-    if (
-        _OPTIONS["VLLM_TPU_QSA_DECODE_SLOT_READ"]
-        and not use_fused
-        and slot_readable(cache, kv_heads, kv_head_offset)
+    if _OPTIONS["VLLM_TPU_QSA_DECODE_SLOT_READ"] and slot_readable(
+        cache, kv_heads, kv_head_offset
     ):
         # Every layer already launches one KV head (slot reads); no padding.
         trailing = 0
@@ -951,7 +915,6 @@ def decode_attention(
         k_scale=k_scale,
         v_scale=v_scale,
         kv_head_offset=kv_head_offset,
-        fused=fused,
         decode_only=shared,
         **({"dcp": dcp} if dcp is not None else {}),
         **({"return_lse": True} if return_lse else {}),
@@ -976,7 +939,6 @@ def _decode_attention(
     k_scale,
     v_scale,
     kv_head_offset,
-    fused,
     decode_only=False,
     dcp=None,
     return_lse=False,
@@ -986,14 +948,6 @@ def _decode_attention(
     options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
     if kv_head_offset:
         options["kv_head_offset"] = kv_head_offset
-    if (
-        not return_lse
-        and dcp is None
-        and (envs.VLLM_TPU_QSA_FUSED_SPARSE_DECODE if fused is None else fused)
-    ):
-        result = fused_sparse_decode(q, gate, blocks, lengths, table, cache, **options)
-        if result is not None:
-            return result
     if decode_only:
         options["decode_only"] = True
     if _OPTIONS["VLLM_TPU_QSA_DECODE_LEAN_FETCH"]:
@@ -1016,6 +970,35 @@ def _decode_attention(
     return rpa_attention(q, gate, blocks, lengths, table, cache, **options)
 
 
+def _union_walk_applies(
+    query,
+    cache,
+    *,
+    kv_heads,
+    ratio,
+    kv_head_offset=0,
+    dcp=None,
+    return_lse=False,
+    **_,
+):
+    """Whether ``_prefill_attention`` runs ``union_walk_prefill`` for these operands."""
+    union_group = envs.VLLM_TPU_QSA_PREFILL_UNION_WALK
+    return bool(
+        union_group
+        and dcp is None
+        and not return_lse
+        and kv_head_offset == 0
+        and ratio == 4
+        and cache.dtype == jnp.float8_e4m3fn
+        and cache.shape[1] % 128 == 0
+        and tuple(cache.shape[2:]) == (1, 4, 256)
+        and (query.shape[1], kv_heads) in ((24, 2), (12, 1), (6, 1), (3, 1))
+        and query.shape[2] == 256
+        and query.shape[0] % union_group == 0
+        and query.shape[0] >= 1024
+    )
+
+
 def _prefill_attention(
     query,
     gate,
@@ -1033,108 +1016,25 @@ def _prefill_attention(
     dcp=None,
     return_lse=False,
     ascending=False,
-    compare=True,
 ) -> Any:
     """With ``return_lse`` returns ``(out, lse, cache)`` (see
     ``block_sparse_gqa_attention``). ``ascending``: rows' valid selections
-    are ascending (a speed hint for the block-sparse DCP path).
-    ``compare=False`` skips the compare core (its own fallback: the flag-off
-    call)."""
-    if (
-        compare
-        and envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE
-        and dcp is None
-        and not return_lse
-        and kv_head_offset == 0
-        and ratio == 4
-        and cache.dtype == jnp.float8_e4m3fn
-        and cache.shape[1] % 128 == 0
-        and tuple(cache.shape[2:]) == (1, 4, 256)
-        and query.shape[1:] == (24, 256)
-        and kv_heads == 2
-        and query.shape[0] % 16 == 0
-        and query.shape[0] >= 1024
-    ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_compare_core import (
-            compare_core_prefill,
-        )
-
-        def fallback():
-            output, _ = _prefill_attention(
-                query,
-                gate,
-                blocks,
-                lengths,
-                table,
-                cache,
-                starts,
-                kv_heads=kv_heads,
-                ratio=ratio,
-                k_scale=k_scale,
-                v_scale=v_scale,
-                compare=False,
-            )
-            return output
-
-        return compare_core_prefill(
-            query,
-            gate,
-            blocks,
-            lengths,
-            table,
-            cache,
-            starts,
-            kv_heads=kv_heads,
-            ratio=ratio,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            union_cap=envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE_CAP,
-            min_context=envs.VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT,
-            fallback=fallback,
-            depth=envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE_DEPTH,
-            bitset=(
-                "sparsecore"
-                if envs.VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET
-                else "tensorcore"
-            ),
-            lister=envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE_TABLES,
-            stats=0,
-            held_tokens=envs.VLLM_TPU_QSA_PREFILL_COMPARE_CORE_HELD,
-        )
+    are ascending (a speed hint for the block-sparse DCP path)."""
     union_group = envs.VLLM_TPU_QSA_PREFILL_UNION_WALK
     if union_group and (128 % union_group or union_group < 8):
         raise ValueError(
             "VLLM_TPU_QSA_PREFILL_UNION_WALK must be a divisor of 128, at least 8"
         )
-    # VLLM_TPU_QSA_PREFILL_UNION_DCP: the union walk also serves main-KV DCP's
-    # (out, lse) partials (bit-scan walk only; either paired KV slot).
-    union_dcp = bool(
-        union_group
-        and dcp is not None
-        and return_lse
-        and envs.VLLM_TPU_QSA_PREFILL_UNION_DCP
-        and kv_heads == 1
-        and kv_head_offset in (0, 1)
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_LISTED
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS
-        and not envs.VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS
-    )
-    if (
-        union_group
-        and (union_dcp or (dcp is None and not return_lse and kv_head_offset == 0))
-        and ratio == 4
-        and cache.dtype == jnp.float8_e4m3fn
-        and cache.shape[1] % 128 == 0
-        and tuple(cache.shape[2:]) == (1, 4, 256)
-        # Unsharded Q24/KV2, or a TP rank's one KV head with 24 / TP queries.
-        and (query.shape[1], kv_heads) in ((24, 2), (12, 1), (6, 1), (3, 1))
-        and query.shape[2] == 256
-        and query.shape[0] % union_group == 0
-        and query.shape[0] >= 1024
+    if _union_walk_applies(
+        query,
+        cache,
+        kv_heads=kv_heads,
+        ratio=ratio,
+        kv_head_offset=kv_head_offset,
+        dcp=dcp,
+        return_lse=return_lse,
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_dense import (
+        from .qsa_union_dense import (
             union_walk_prefill,
         )
 
@@ -1157,11 +1057,7 @@ def _prefill_attention(
             lean=envs.VLLM_TPU_QSA_PREFILL_LEAN,
             listed=envs.VLLM_TPU_QSA_PREFILL_UNION_LISTED or None,
             share_bits=envs.VLLM_TPU_QSA_PREFILL_UNION_SHARE_BITS,
-            union_alpha=(
-                envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_ALPHA
-                if union_dcp
-                else envs.VLLM_TPU_QSA_PREFILL_UNION_ALPHA
-            ),
+            union_alpha=envs.VLLM_TPU_QSA_PREFILL_UNION_ALPHA,
             qk16=envs.VLLM_TPU_QSA_PREFILL_UNION_QK16,
             run_tables=envs.VLLM_TPU_QSA_PREFILL_UNION_RUN_TABLES,
             lazy_share=envs.VLLM_TPU_QSA_PREFILL_UNION_LAZY_SHARE,
@@ -1171,17 +1067,6 @@ def _prefill_attention(
             compact_reqs=envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_REQS,
             compact_copy_method=envs.VLLM_TPU_QSA_PREFILL_UNION_COMPACT_COPY,
             sc_bitset=envs.VLLM_TPU_QSA_PREFILL_UNION_SC_BITSET,
-            **(
-                {
-                    "dcp": dcp,
-                    "return_lse": True,
-                    "kv_head_offset": kv_head_offset,
-                    "precheck_stride": envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_PRECHECK,
-                    "precheck_cost": _union_dcp_cost(),
-                }
-                if union_dcp
-                else {}
-            ),
             **({"in_place": True} if envs.VLLM_TPU_QSA_PREFILL_UNION_IN_PLACE else {}),
             **(
                 {"sc_bits_plan": True}
@@ -1193,7 +1078,59 @@ def _prefill_attention(
                 if envs.VLLM_TPU_QSA_PREFILL_UNION_GATHERED_LEAN
                 else {}
             ),
+            **(
+                {"mask_view": True} if envs.VLLM_TPU_QSA_PREFILL_UNION_MASK_VIEW else {}
+            ),
+            **(
+                {"vguard_lean": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_VGUARD_LEAN
+                else {}
+            ),
+            **(
+                {"align_gather": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_ALIGN_GATHER
+                else {}
+            ),
+            **(
+                {"bf16_softmax": True}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_BF16_SOFTMAX
+                else {}
+            ),
+            **(
+                {"fos": int(envs.VLLM_TPU_QSA_PREFILL_UNION_FOS)}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_FOS
+                else {}
+            ),
+            **(
+                {"lean_tile": True} if envs.VLLM_TPU_QSA_PREFILL_UNION_LEAN_TILE else {}
+            ),
+            **(
+                {"walk_ring": int(envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING)}
+                if envs.VLLM_TPU_QSA_PREFILL_UNION_WALK_RING
+                else {}
+            ),
         )
+    if gate.ndim == 2:
+        # qsa_qchain E4: a step off the union walk takes the 3-D gate and returns
+        # the [rows / 8, 8, heads * D] view the union walk returns.
+        output, cache = _prefill_attention(
+            query,
+            gate.reshape(query.shape),
+            blocks,
+            lengths,
+            table,
+            cache,
+            starts,
+            kv_heads=kv_heads,
+            ratio=ratio,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            kv_head_offset=kv_head_offset,
+            dcp=dcp,
+            return_lse=return_lse,
+            ascending=ascending,
+        )
+        return output.reshape(len(query) // 8, 8, -1), cache
     return block_sparse_prefill(
         query,
         gate,
@@ -1211,18 +1148,6 @@ def _prefill_attention(
         return_lse=return_lse,
         **({"ascending": True} if ascending and dcp is not None else {}),
     )
-
-
-def _union_dcp_cost():
-    raw = envs.VLLM_TPU_QSA_PREFILL_UNION_DCP_COST.strip()
-    if not raw or raw.lower() in ("0", "off", "none"):
-        return None
-    cost = tuple(float(x) for x in raw.split(","))
-    if len(cost) != 4:
-        raise ValueError(
-            "VLLM_TPU_QSA_PREFILL_UNION_DCP_COST: walk_fixed,walk_per_group,sparse_fixed,sparse_per_page"
-        )
-    return cost
 
 
 def block_sparse_prefill(
@@ -1245,10 +1170,10 @@ def block_sparse_prefill(
 ):
     """``_prefill_attention``'s block-sparse call (served tiles, DCP tiles under
     ``dcp``); also the DCP union walk's fallback."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill import (
+    from .block_sparse_gqa_prefill import (
         block_sparse_gqa_attention,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.prefill_tiles import (
+    from .prefill_tiles import (
         get_sparse_prefill_tiles,
     )
 
@@ -1438,7 +1363,8 @@ def dcp_merge_scale(out, lse, lse_all, *, out_dtype=jnp.float32):
 def dcp_merge_scale_step(
     out: jax.Array, lse: jax.Array, lse_all: jax.Array
 ) -> jax.Array:
-    """``dcp_merge_scale`` (f32 addends) with a fully annotated signature for ``jax_op``."""
+    """``dcp_merge_scale`` (f32 addends) with a fully annotated signature for
+    ``jax_op``."""
     return dcp_merge_scale(out, lse, lse_all)
 
 
@@ -1556,8 +1482,7 @@ def qsa_attention(
 ) -> Any:
     """Route a decode prefix to per-row decode and the remaining rows to prefill.
 
-    Decode rows run on batched RPA, or on the fused sparse GQA decode kernel
-    when ``VLLM_TPU_QSA_FUSED_SPARSE_DECODE`` is set and the inputs qualify.
+    Decode rows run on batched RPA.
 
     ``max_query_len`` is the most tokens a decoding request carries in one step
     (``num_speculative_tokens + 1`` under MTP). A step with at most that many
@@ -1582,6 +1507,13 @@ def qsa_attention(
     copy the pool for a returned cache).
     """
     options = dict(kv_heads=kv_heads, ratio=ratio, k_scale=k_scale, v_scale=v_scale)
+    if gate.ndim == 2 and not (
+        envs.VLLM_TPU_QSA_ZERO_PREFIX_FAST
+        and dcp is None
+        and len(query) > (len(starts) - 1) * max_query_len
+    ):
+        # qsa_qchain E4: the 2-D gate serves the ZERO_PREFIX_FAST prefill route only.
+        gate = gate.reshape(query.shape)
     if kv_head_offset:
         options["kv_head_offset"] = kv_head_offset
     split = _split_lse_channel
@@ -1708,15 +1640,41 @@ def qsa_attention(
     # the cache threads through both kernels exactly once.
     prefix = short_request_prefix_tokens(starts, capacity)
     decode_lengths = jnp.where(jnp.arange(capacity) < prefix, lengths[:capacity], 0)
-    decoded, cache = decode_fn(
-        query[:capacity],
-        gate[:capacity],
-        blocks[:capacity],
-        decode_lengths,
-        table[:capacity],
-        cache,
-        **options,
-    )
+    if envs.VLLM_TPU_QSA_ZERO_PREFIX_FAST and dcp is None and qsa_qchain.engaged(1):
+        # qsa_qchain E1: the decode prefix reads its own row slices, pinned before
+        # the routing conditional.
+        (query, gate, blocks, table), rows_in = qsa_qchain.e1_pin_decode_rows(
+            query, gate, blocks, table, capacity
+        )
+        decoded, cache = decode_fn(
+            rows_in[0],
+            rows_in[1].reshape(rows_in[0].shape),
+            rows_in[2],
+            decode_lengths,
+            rows_in[3],
+            cache,
+            **options,
+        )
+    elif gate.ndim == 2:
+        decoded, cache = decode_fn(
+            query[:capacity],
+            gate[:capacity].reshape(query[:capacity].shape),
+            blocks[:capacity],
+            decode_lengths,
+            table[:capacity],
+            cache,
+            **options,
+        )
+    else:
+        decoded, cache = decode_fn(
+            query[:capacity],
+            gate[:capacity],
+            blocks[:capacity],
+            decode_lengths,
+            table[:capacity],
+            cache,
+            **options,
+        )
     if envs.VLLM_TPU_QSA_ZERO_PREFIX_FAST and dcp is None:
         # Steps without a decode prefix hand the prefill kernel the rows in
         # place; the rest route as below. Same values.
@@ -1837,9 +1795,54 @@ def _zero_prefix_fast_route(
         **options,
     )
     live = (lengths > 0)[:, None, None]
+    if gate.ndim == 2:
+        # qsa_qchain E4: the prefill rows came back as [rows / 8, 8, heads * D];
+        # the decoded rows and row move are reshaped inside the merge branch only.
+        live8 = (lengths > 0).reshape(-1, 8, 1)
+        width = prefilled.shape[2]
+
+        def direct8(out):
+            return jnp.where(live8, out, 0)
+
+        if (
+            glueb.epi_fold()
+            and prefill_fn is _prefill_attention
+            and _union_walk_applies(query, cache, **options)
+        ):
+            glueb.engaged(
+                "G3",
+                "zero-prefix in-place output mask dropped, E4 flat view (%d rows)",
+                n,
+            )
+
+            def direct8(out):  # noqa: F811
+                return out
+
+        def merged8(out):
+            head = (rows < prefix).reshape(-1, 8, 1)
+            dec = decoded_rows().reshape(-1, 8, width)
+            return jnp.where(
+                live8,
+                jnp.where(
+                    head, dec, move_out(out.reshape(n, width)).reshape(-1, 8, width)
+                ),
+                0,
+            )
+
+        return jax.lax.cond(in_place, direct8, merged8, prefilled), cache
 
     def direct(out):
         return jnp.where(live, out, 0)
+
+    if (
+        glueb.epi_fold()
+        and prefill_fn is _prefill_attention
+        and _union_walk_applies(query, cache, **options)
+    ):
+        glueb.engaged("G3", "zero-prefix in-place output mask dropped (%d rows)", n)
+
+        def direct(out):  # noqa: F811
+            return out
 
     def merged(out):
         head = (rows < prefix)[:, None, None]

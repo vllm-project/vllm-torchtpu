@@ -20,6 +20,8 @@
 import jax
 import jax.numpy as jnp
 
+from .. import envs
+from . import qsa_glueb as glueb
 from .rounding import bf16
 
 # Served-setup options, set by the model plan through `configure` (defaults:
@@ -110,20 +112,41 @@ def produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim):
     key = main_rope(gemma_norm(key, nk, norm_eps), positions, trig, rotary_dim)
     # VLLM_TPU_QSA_PREFILL_BOUND_STAB: this layer's key norm bound for the
     # prefill attention traced next (no-op when the bound stabilizer is off).
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import block_sparse_gqa_prefill as bsp
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
+        block_sparse_gqa_prefill as bsp,
+    )
 
     bsp.trace_key_norm_bound(nk, head_dim)
     return key, value
 
 
 def produce(
-    qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim
+    qgate,
+    key,
+    value,
+    index_qk,
+    nq,
+    nk,
+    niq,
+    positions,
+    trig,
+    norm_eps,
+    rotary_dim,
+    prefill_rows=False,
 ):
+    del prefill_rows
     head_dim, index_dim = nq.shape[0], niq.shape[0]
     qgate = qgate.reshape(len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim)
-    q = main_rope(
-        gemma_norm(qgate[..., :head_dim], nq, norm_eps), positions, trig, rotary_dim
-    )
+    gate = None
+    if envs.VLLM_TPU_QSA_PREFILL_QPREP_FUSED:
+        from . import qsa_qprep_fused as qpf
+
+        if qpf.applies(len(qgate), qgate.shape[1], head_dim, rotary_dim):
+            q, gate = qpf.fused_qprep(qgate, nq, positions, trig, norm_eps, rotary_dim)
+    if gate is None:
+        q = main_rope(
+            gemma_norm(qgate[..., :head_dim], nq, norm_eps), positions, trig, rotary_dim
+        )
     key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
     index_heads = index_qk.shape[1] // index_dim - 1
     iq = index_rope(
@@ -136,7 +159,56 @@ def produce(
         trig,
         rotary_dim,
     )
-    return q, key, value, qgate[..., head_dim:], iq, index_qk[:, -index_dim:]
+    gate = qgate[..., head_dim:] if gate is None else gate
+    return q, key, value, gate, iq, index_qk[:, -index_dim:]
+
+
+def produce_main(qgate, key, value, nq, nk, positions, trig, norm_eps, rotary_dim):
+    """``produce`` without the indexer: ``(q, key, value, gate)``, the same expressions.
+
+    Used by ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE`` for a layer that attends another
+    layer's selection and keeps no indexer state of its own.
+    """
+    head_dim = nq.shape[0]
+    qgate = qgate.reshape(len(qgate), qgate.shape[1] // (2 * head_dim), 2 * head_dim)
+    q = main_rope(
+        gemma_norm(qgate[..., :head_dim], nq, norm_eps), positions, trig, rotary_dim
+    )
+    key, value = produce_kv(key, value, nk, positions, trig, norm_eps, rotary_dim)
+    return q, key, value, qgate[..., head_dim:]
+
+
+_ROPE_DERIVED_LOGGED: set[tuple[int, int]] = set()
+
+
+def _log_rope_derived(tokens: int, ratio: int) -> None:
+    """Trace-time engagement line for ``VLLM_TPU_QSA_INDEX_ROPE_DERIVED``."""
+    key = (tokens, ratio)
+    if key in _ROPE_DERIVED_LOGGED:
+        return
+    _ROPE_DERIVED_LOGGED.add(key)
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA index rope derived traced: %d rows, ratio %d "
+        "(VLLM_TPU_QSA_INDEX_ROPE_DERIVED)",
+        tokens,
+        ratio,
+    )
+
+
+def log_rope_derived_bind(layer_prefix: str) -> str | None:
+    """Bind-time engagement line for ``VLLM_TPU_QSA_INDEX_ROPE_DERIVED``."""
+    if not envs.VLLM_TPU_QSA_INDEX_ROPE_DERIVED:
+        return None
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA index rope derived bound: decision=ENGAGED layer=%s "
+        "(VLLM_TPU_QSA_INDEX_ROPE_DERIVED=1)",
+        layer_prefix,
+    )
+    return "ENGAGED"
 
 
 def _token_metadata(count, starts, context, slots):
@@ -203,6 +275,7 @@ def _indexer_updates(
     norm_eps,
     rotary_dim,
     rows_are_slots=False,
+    prefill_rows=False,
 ):
     """``rows_are_slots``: request row ``r`` owns ring row ``r`` (``ring`` and
     ``tags`` hold one row per request and ``slots`` is ``r`` or -1, as in the
@@ -244,6 +317,24 @@ def _indexer_updates(
             tags[..., 0].reshape(-1, 1),
         )[:, 0, 0]
         first_current = _select_shift(positions, phase, 0, ratio)
+    elif glueb.ring_producer_applies(
+        raw,
+        ring,
+        tags,
+        ratio,
+        prefill_rows,
+        update_shift=bool(_OPTIONS["VLLM_TPU_QSA_INDEXER_UPDATE_SHIFT"]),
+    ):
+        glueb.engaged(
+            "G2",
+            "ring update gathers in one producer kernel (%d rows, %d slots)",
+            count,
+            len(slots),
+        )
+        current, previous, old_position = glueb.ring_producer(
+            raw, ring, tags, starts, context, safe_slots
+        )
+        first_current = positions[jnp.clip(first_index, 0, count - 1)]
     else:
         current = raw[jnp.clip(chunk_indices, 0, count - 1)]
         previous = ring[safe_slots[req, None], members % rows]
@@ -255,6 +346,11 @@ def _indexer_updates(
     )
     pooled = bf16(jnp.mean(joined.astype(jnp.float32), axis=1))
     first_position = jnp.where(first_index >= starts[req], first_current, old_position)
+    if envs.VLLM_TPU_QSA_INDEX_ROPE_DERIVED:
+        # Derive the group's first position from step positions (layer-invariant:
+        # one trig gather per step).
+        _log_rope_derived(count, ratio)
+        first_position = positions - logical % ratio
     completed = index_rope(
         gemma_norm(pooled, norm_k, norm_eps),
         jnp.maximum(first_position, 0),

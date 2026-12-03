@@ -254,9 +254,7 @@ def replicated_token_shard_eligible(
 
 def min_tokens(tp_size: int, rows: int = ROW_ALIGNMENT) -> int:
     """Smallest bucket of the sequence-parallel graph."""
-    return max(
-        int(envs.QWEN4_EXP_PREFILL_SP_MIN_TOKENS), MIN_TOKENS_FLOOR, tp_size * rows
-    )
+    return max(MIN_TOKENS_FLOOR, tp_size * rows)
 
 
 def tp_world_size() -> int:

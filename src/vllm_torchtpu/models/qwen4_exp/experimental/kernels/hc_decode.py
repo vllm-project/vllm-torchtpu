@@ -47,16 +47,36 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from .. import envs
+
 MAX_TOKENS = 512
 _SINGLE_TILE_MAX = 128
 _ROW_CHUNK = 32
+_TILE_ROWS_MULTIPLE = 16
+
+
+def decode_tile_rows(value: int) -> int:
+    """Validated ``TPU_QWEN4_HC_DECODE_TILE_ROWS``: 0 (off) or a multiple of 16
+    in [128, MAX_TOKENS]."""
+    rows = int(value)
+    if rows == 0:
+        return 0
+    if rows < _SINGLE_TILE_MAX or rows > MAX_TOKENS or rows % _TILE_ROWS_MULTIPLE:
+        raise ValueError(
+            f"TPU_QWEN4_HC_DECODE_TILE_ROWS={rows}: must be 0 (off) or a multiple of "
+            f"{_TILE_ROWS_MULTIPLE} in [{_SINGLE_TILE_MAX}, {MAX_TOKENS}]"
+        )
+    return rows
 
 
 def decode_token_tile(tokens: int) -> int | None:
     """Token tile for ``tokens`` rows, or None when the kernel does not apply."""
     if tokens < 1 or tokens > MAX_TOKENS:
         return None
-    if tokens <= _SINGLE_TILE_MAX:
+    # Exclusive: 128 rows take the 128-row tile below, the same tile. Called
+    # with the traced token count, this keeps the 128 bucket a lower bound of
+    # the trace (see compilation/shape_variants.py on half-open token gates).
+    if tokens < _SINGLE_TILE_MAX:
         return tokens
     for tile in (128, 64, 32, 16):
         if tokens % tile == 0:
@@ -75,9 +95,97 @@ def decode_kernel_tile(tokens: int, max_tile: int = 0) -> int | None:
     if tile is None or not max_tile or tokens < _SINGLE_TILE_MAX:
         return tile
     for count in range(-(-tokens // max_tile), tokens // tile):
-        if tokens % count == 0 and (tokens // count) % 16 == 0:
+        if tokens % count == 0 and (tokens // count) % _TILE_ROWS_MULTIPLE == 0:
             return tokens // count
     return tile
+
+
+DECODE_XLA_MAX_ROWS_ENV = "VLLM_TPU_HC_XLA_MAX_ROWS"
+_HCX_LIMITS = (128, 256, 512)
+
+
+def decode_xla_max_rows() -> int:
+    """The HCX row limit: 0 (off) when unset, else 128, 256 or 512."""
+    value = str(envs.VLLM_TPU_HC_XLA_MAX_ROWS or "").strip()
+    if not value:
+        return 0
+    try:
+        rows = int(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid value '{value}' for {DECODE_XLA_MAX_ROWS_ENV}: "
+            "must be an integer."
+        ) from exc
+    if rows < 1:
+        raise ValueError(f"{DECODE_XLA_MAX_ROWS_ENV} must be >= 1, got {rows}")
+    if rows not in _HCX_LIMITS:
+        raise ValueError(
+            f"{DECODE_XLA_MAX_ROWS_ENV}={rows}: only 128, 256 and 512 are accepted"
+        )
+    return rows
+
+
+def decode_xla_applies(tokens: int, limit: int | None = None) -> bool:
+    """True when an HC mix of ``tokens`` rows takes the XLA path under HCX."""
+    if limit is None:
+        limit = decode_xla_max_rows()
+    return limit > 0 and tokens % (2 * limit) != 0
+
+
+DECODE_FUSED_MAX_ROWS_ENV = "VLLM_TPU_HC_DECODE_FUSED_MAX_ROWS"
+DECODE_FUSED_FLOOR_ROWS = 128
+_BAND_MIN_GAP = 16
+_GUARD_NEUTRAL_LO = _SINGLE_TILE_MAX
+_GUARD_NEUTRAL_HI = (0, 2 * _SINGLE_TILE_MAX)
+
+
+def _rows_int(value: str, part: str) -> int:
+    try:
+        return int(part)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid value '{value}' for {DECODE_FUSED_MAX_ROWS_ENV}: "
+            "must be N or N:M with integers N and M."
+        ) from exc
+
+
+def decode_fused_max_rows() -> tuple[int, int]:
+    """The HCGATE limits ``(N, M)``: ``(0, 0)`` (off) when unset, ``(128, 0)``
+    for ``128``, or ``(128, 256)`` for ``128:256``."""
+    value = str(envs.VLLM_TPU_HC_DECODE_FUSED_MAX_ROWS or "").strip()
+    if not value:
+        return 0, 0
+    parts = value.split(":")
+    if len(parts) > 2:
+        raise ValueError(
+            f"Invalid value '{value}' for {DECODE_FUSED_MAX_ROWS_ENV}: at most one ':'."
+        )
+    lo = _rows_int(value, parts[0])
+    hi = _rows_int(value, parts[1]) if len(parts) == 2 else 0
+    if lo < 1:
+        raise ValueError(f"{DECODE_FUSED_MAX_ROWS_ENV} must be >= 1, got {lo}")
+    if len(parts) == 2 and not (lo + _BAND_MIN_GAP <= hi <= MAX_TOKENS):
+        raise ValueError(
+            f"{DECODE_FUSED_MAX_ROWS_ENV}={value}: M must satisfy "
+            f"N + {_BAND_MIN_GAP} <= M <= {MAX_TOKENS}"
+        )
+    if lo < DECODE_FUSED_FLOOR_ROWS and decode_xla_max_rows() < DECODE_FUSED_FLOOR_ROWS:
+        raise ValueError(
+            f"{DECODE_FUSED_MAX_ROWS_ENV}={value}: N < {DECODE_FUSED_FLOOR_ROWS} needs "
+            f"{DECODE_XLA_MAX_ROWS_ENV} >= {DECODE_FUSED_FLOOR_ROWS}"
+        )
+    if lo != _GUARD_NEUTRAL_LO or hi not in _GUARD_NEUTRAL_HI:
+        raise ValueError(
+            f"{DECODE_FUSED_MAX_ROWS_ENV}={value}: only 128 and 128:256 are accepted"
+        )
+    return lo, hi
+
+
+def decode_fused_allows(tokens: int, limit) -> bool:
+    """Whether HCGATE allows an HC of ``tokens`` rows to take the fused decode
+    kernel."""
+    lo, hi = (limit, 0) if isinstance(limit, int) else limit
+    return lo <= 0 or tokens <= lo or (hi > 0 and tokens % _SINGLE_TILE_MAX == 0)
 
 
 def _kernel(

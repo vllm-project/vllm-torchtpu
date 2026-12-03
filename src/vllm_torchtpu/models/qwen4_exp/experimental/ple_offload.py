@@ -17,7 +17,6 @@
 #   Owned by models/qwen4_exp from this copy on.
 """Host PLE lookup boundary for vLLM piecewise compilation."""
 
-import time
 from typing import Any
 
 import torch
@@ -30,27 +29,65 @@ from .ple_storage import HostPLETable
 
 logger = init_logger(__name__)
 
-_timing = {"n": 0, "rows": 0, "d2h": 0.0, "take": 0.0, "h2d": 0.0}
+# VLLM_TPU_PLE_HOST_IDS=1: compute the step's PLE table rows on the host from
+# host copies of the step's inputs (stashed before forward via stash_host_ids).
+_host_ids: dict[str, torch.Tensor] = {}
+_host_ids_stats = {"used": 0, "fallback": 0, "checked": 0, "bad": 0}
 
 
-def _timing_record(rows: int, d2h: float, take: float, h2d: float) -> None:
-    t = _timing
-    t["n"] += 1
-    t["rows"] += rows
-    t["d2h"] += d2h
-    t["take"] += take
-    t["h2d"] += h2d
-    if t["n"] % 1000 == 0:
-        n = t["n"]
+def host_ids_enabled() -> bool:
+    return bool(envs.VLLM_TPU_PLE_HOST_IDS)
+
+
+def _host_ids_check_budget() -> int:
+    return int(envs.VLLM_TPU_PLE_HOST_IDS_CHECK)
+
+
+def stash_host_ids(prefix: str, ids: torch.Tensor) -> None:
+    _host_ids[prefix] = ids
+
+
+def clear_host_ids() -> None:
+    _host_ids.clear()
+
+
+def take_host_ids(prefix: str, ids: torch.Tensor) -> torch.Tensor | None:
+    """Return stashed host ids for this lookup, or None to fall back to D2H."""
+    host = _host_ids.pop(prefix, None)
+    if host is None:
+        return None
+    st = _host_ids_stats
+    if tuple(host.shape) != tuple(ids.shape) or host.dtype != ids.dtype:
+        st["fallback"] += 1
+        if st["fallback"] <= 3:
+            logger.warning(
+                "PLE host ids: stash %s %s does not match device ids %s %s; "
+                "copying the device ids",
+                tuple(host.shape),
+                host.dtype,
+                tuple(ids.shape),
+                ids.dtype,
+            )
+        return None
+    budget = _host_ids_check_budget()
+    if st["checked"] < budget:
+        st["checked"] += 1
+        if not torch.equal(host, ids.cpu()):
+            st["bad"] += 1
+        if st["checked"] == budget:
+            logger.warning(
+                "PLE host ids check: %d of %d host ids differed from the device ids",
+                st["bad"],
+                budget,
+            )
+    st["used"] += 1
+    if st["used"] in (1, 1000) or st["used"] % 10000 == 0:
         logger.info(
-            "PLE host lookup: %d calls, avg %.0f rows, d2h %.3f ms, take %.3f ms, "
-            "h2d %.3f ms",
-            n,
-            t["rows"] / n,
-            t["d2h"] / n * 1e3,
-            t["take"] / n * 1e3,
-            t["h2d"] / n * 1e3,
+            "PLE host ids: %d lookups used host ids (%d fallbacks)",
+            st["used"],
+            st["fallback"],
         )
+    return host
 
 
 @torch.library.custom_op("qwen4_exp::host_lookup", mutates_args=())
@@ -64,22 +101,11 @@ def host_lookup(
     layer = get_forward_context().no_compile_layers[prefix]
     table = layer.ple_embedding.ngram_embedding
     assert isinstance(table, HostPLETable)
-    if not envs.VLLM_TPU_PLE_HOST_TIMING:
-        raw = table.lookup_host(ids.cpu())
-        return raw.reshape(local_tokens, embedding_dim).to(
-            ids.device, non_blocking=raw.is_pinned()
-        )
-    t0 = time.perf_counter()
-    host_ids = ids.cpu()
-    t1 = time.perf_counter()
-    raw = table.lookup_host(host_ids)
-    t2 = time.perf_counter()
-    out = raw.reshape(local_tokens, embedding_dim).to(
+    host_ids = take_host_ids(prefix, ids)
+    raw = table.lookup_host(ids.cpu() if host_ids is None else host_ids)
+    return raw.reshape(local_tokens, embedding_dim).to(
         ids.device, non_blocking=raw.is_pinned()
     )
-    t3 = time.perf_counter()
-    _timing_record(ids.numel(), t1 - t0, t2 - t1, t3 - t2)
-    return out
 
 
 @host_lookup.register_fake
@@ -95,8 +121,7 @@ def _host_lookup_fake(ids, local_tokens, embedding_dim, fp8, prefix):
 # PLE layer are dispatched next; `finish` then waits only for that copy, so the
 # host gather and the upload overlap those layers on the device instead of
 # draining it. Both are graph splitting ops, run eagerly in order.
-_pending: dict[str, tuple[torch.Tensor, Any, torch.Tensor]] = {}
-_check: dict[str, int | None] = {"left": None, "bad": 0}
+_pending: dict[str, tuple[torch.Tensor, Any]] = {}
 
 
 @torch.library.custom_op("qwen4_exp::host_lookup_start", mutates_args=())
@@ -105,7 +130,7 @@ def host_lookup_start(ids: torch.Tensor, prefix: str) -> torch.Tensor:
     event = torch.tpu.Event() if hasattr(torch, "tpu") else None
     if event is not None:
         event.record()
-    _pending[prefix] = (host_ids, event, ids)
+    _pending[prefix] = (host_ids, event)
     return ids.new_empty(0)
 
 
@@ -126,22 +151,9 @@ def host_lookup_finish(
     """``token`` orders this after ``host_lookup_start``; ``after`` (the hidden
     state of the last layer before the PLE layer) orders it after those layers'
     dispatch."""
-    host_ids, event, device_ids = _pending.pop(prefix)
+    host_ids, event = _pending.pop(prefix)
     if event is not None:
         event.synchronize()
-    if _check["left"] is None:
-        _check["left"] = envs.VLLM_TPU_PLE_HOST_OVERLAP_CHECK
-    left = _check["left"]
-    if left is not None and left > 0:
-        _check["left"] = left - 1
-        if not torch.equal(host_ids, device_ids.cpu()):
-            _check["bad"] = (_check["bad"] or 0) + 1
-        if _check["left"] == 0:
-            logger.warning(
-                "PLE host overlap check: %d of %d async ids copies differed",
-                _check["bad"],
-                envs.VLLM_TPU_PLE_HOST_OVERLAP_CHECK,
-            )
     layer = get_forward_context().no_compile_layers[prefix]
     table = layer.ple_embedding.ngram_embedding
     assert isinstance(table, HostPLETable)

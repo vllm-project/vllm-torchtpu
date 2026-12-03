@@ -773,6 +773,7 @@ def _sc_topk_direct(
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
     bounded_copy: bool = False,
+    live_rows: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -784,6 +785,11 @@ def _sc_topk_direct(
     compares raw bits either way.
     """
     b, n = scores.shape
+    rows = b
+    if live_rows is not None:
+        if local_idxs is not None:
+            raise ValueError("live_rows does not combine with local_idxs")
+        b = live_rows
     if bounded_copy and (p != 1 or local_idxs is not None):
         raise ValueError("bounded_copy reads one whole row per subcore (p == 1)")
     info = pltpu.get_tpu_info()
@@ -802,7 +808,12 @@ def _sc_topk_direct(
     padded_b = num_waves * groups_per_chip
     pad_b = padded_b - b
     pad_n = slice_len * p - n
-    if pad_b > 0 or pad_n > 0:
+    if live_rows is not None:
+        if rows != padded_b:
+            raise ValueError(f"live_rows={b} needs {padded_b} score rows, got {rows}")
+        if pad_n > 0:
+            words = jnp.pad(words, ((0, 0), (0, pad_n)))
+    elif pad_b > 0 or pad_n > 0:
         words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
@@ -901,6 +912,22 @@ def _sc_topk_direct(
     return slots_2d
 
 
+def bounded_copy_decision(b: int, n: int, bounded_copy: bool) -> tuple[bool, str]:
+    """Whether ``sparsecore_topk`` takes the bounded copy for a ``[b, n]`` score
+    buffer, and why."""
+    if not bounded_copy:
+        return False, "bounded copy not requested"
+    if b < 32:
+        return False, f"b={b} < 32"
+    words = _align_to(n, LANES)
+    if words > BOUNDED_MAX_WORDS:
+        return False, f"align(n)={words} > BOUNDED_MAX_WORDS={BOUNDED_MAX_WORDS}"
+    return (
+        True,
+        f"b={b} >= 32 and align(n)={words} <= BOUNDED_MAX_WORDS={BOUNDED_MAX_WORDS}",
+    )
+
+
 def _pick_partition(b: int, n: int, k: int) -> int:
     """Picks the power-of-two partition factor P (1..16) per row to maximize
 
@@ -931,6 +958,7 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "return_scores",
         "bounded_copy",
+        "live_rows",
     ),
 )
 def sparsecore_topk(
@@ -942,6 +970,7 @@ def sparsecore_topk(
     scheduling_group_id: int | None = None,
     return_scores: bool = False,
     bounded_copy: bool = False,
+    live_rows: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -952,12 +981,20 @@ def sparsecore_topk(
 
     ``scores`` may be f32 or i32 holding those f32 bits; the comparison is on
     raw bits either way.
+
+    ``live_rows`` (``VLLM_TPU_QSA_INDEXER_PADDED_ROWS``): ``scores`` holds
+    exactly ``sc_topk_padded_rows(live_rows, n, k, bounded_copy)`` rows, of
+    which the first ``live_rows`` are real; the kernel reads the buffer without
+    padding it and returns ``live_rows`` rows.
     """
     if scores.ndim != 2:
         raise ValueError(f"scores must be 2D, got {scores.shape}")
     if scores.dtype not in (jnp.float32, jnp.int32):
         raise ValueError(f"scores must be f32 or i32, got {scores.dtype}")
     b, n = scores.shape
+    rows = b
+    if live_rows is not None:
+        b = int(live_rows)
     if n % LANES != 0:
         raise ValueError(f"{n=} must be a multiple of {LANES}")
     if k % LANES != 0 or not 0 < k <= 4096:
@@ -973,8 +1010,12 @@ def sparsecore_topk(
     # buffers and short rows (a decode indexer sized for max_model_len) most
     # of each row is never read. It needs a full wave of rows (b >= 32) and a
     # row that fits single-buffered; otherwise the partitioned path runs.
-    bounded = bounded_copy and b >= 32 and _align_to(n, LANES) <= BOUNDED_MAX_WORDS
+    bounded, _ = bounded_copy_decision(b, n, bounded_copy)
     p = 1 if bounded else _pick_partition(b, n, k)
+    if live_rows is not None:
+        want = _cdiv(b, 32 // p) * (32 // p)
+        if rows != want:
+            raise ValueError(f"live_rows={b} needs {want} score rows, got {rows}")
     return _sc_topk_direct(
         scores,
         k,
@@ -984,7 +1025,17 @@ def sparsecore_topk(
         return_scores=return_scores,
         scheduling_group_id=scheduling_group_id,
         bounded_copy=bounded,
+        **({"live_rows": b} if live_rows is not None else {}),
     )
+
+
+def sc_topk_padded_rows(b: int, n: int, k: int, bounded_copy: bool = False) -> int:
+    """Score rows ``sparsecore_topk(scores[b, n], k, bounded_copy=...)`` pads
+    to: whole SparseCore waves of ``32 // p`` rows for the partition it picks.
+    """
+    bounded, _ = bounded_copy_decision(b, n, bounded_copy)
+    p = 1 if bounded else _pick_partition(b, n, k)
+    return _cdiv(b, 32 // p) * (32 // p)
 
 
 @functools.partial(
