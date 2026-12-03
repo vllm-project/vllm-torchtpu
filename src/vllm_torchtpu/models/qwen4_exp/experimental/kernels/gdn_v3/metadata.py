@@ -28,6 +28,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -38,6 +40,31 @@ from vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3 import (
 )
 
 
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
+class GdnSlotRows:
+    """Per-sequence state indices and read offsets of every GDN layer of the
+    step, [layers, num_seqs] each, and this layer's row (int32 [1]). Every
+    layer passes the same stacks, so their glue (the read-offset gather, the
+    PER_SEQ roll, the SMEM operand copies) is one computation a step."""
+
+    state_indices: jax.Array
+    read_offsets: jax.Array
+    row: jax.Array
+
+    def rows(self, stacked: jax.Array) -> memory_ref.SlotRows:
+        return memory_ref.SlotRows(
+            stacked.reshape(-1).astype(jnp.int32), self.row, stacked.shape[-1]
+        )
+
+    def rolled(self, shift) -> "GdnSlotRows":
+        return GdnSlotRows(
+            jnp.roll(self.state_indices, shift=shift, axis=1),
+            jnp.roll(self.read_offsets, shift=shift, axis=1),
+            self.row,
+        )
+
+
 def compute_batched_seq_metadata(
     cfg: config.GDNConfig,
     seq_lens: jax.Array,
@@ -46,6 +73,7 @@ def compute_batched_seq_metadata(
     read_offsets: jax.Array,
     end_seq: jax.Array,
     ckpt_indices: jax.Array | None = None,
+    slot_rows: GdnSlotRows | None = None,
 ) -> memory_ref.MetadataRef:
     """Metadata for computing multiple sequences per tile.
 
@@ -67,17 +95,33 @@ def compute_batched_seq_metadata(
     has_initial_state = (seq_lens - query_lens) > 0
     all_valid_seqs = jnp.where(is_valid_seqs, all_seqs, 0)
 
+    # q38 GDN-FIX F1: the kernel reads the per-slot arrays at
+    # p_id * seq_tile_size + idx for every slot of every tile, so they are
+    # padded to whole tiles (padding slots: invalid, 0 rows, sequence 0, so no
+    # state read or write); unpadded, a seat count that is not a multiple of
+    # the tile read past the arrays' end.
+    t = cfg.seq_tile_size
+    pad = (-is_valid_seqs.size) % t
+    valid = jnp.pad(is_valid_seqs, (0, pad))
     return memory_ref.MetadataRef.create(
         cfgs=cfg,
         num_tiles=pl.cdiv(end_seq, cfg.tile_size),
-        p_id_to_s_idx=all_valid_seqs,
-        p_id_to_r_base=query_start_loc[all_valid_seqs],
-        p_id_to_r_size=jnp.where(is_valid_seqs, query_lens, 0),
-        p_id_is_first_tile=is_valid_seqs,
-        p_id_is_last_tile=is_valid_seqs,
+        p_id_to_s_idx=jnp.pad(all_valid_seqs, (0, pad)),
+        p_id_to_r_base=jnp.pad(query_start_loc[all_valid_seqs], (0, pad)),
+        p_id_to_r_size=jnp.pad(jnp.where(is_valid_seqs, query_lens, 0), (0, pad)),
+        p_id_is_first_tile=valid,
+        p_id_is_last_tile=valid,
         s_idx_has_initial_state=has_initial_state,
-        s_idx_to_state_indices=state_indices,
-        s_idx_to_read_offset=read_offsets,
+        s_idx_to_state_indices=(
+            state_indices
+            if slot_rows is None
+            else slot_rows.rows(slot_rows.state_indices)
+        ),
+        s_idx_to_read_offset=(
+            read_offsets
+            if slot_rows is None
+            else slot_rows.rows(slot_rows.read_offsets)
+        ),
         s_idx_to_ckpt_indices=ckpt_indices,
     )
 
@@ -133,6 +177,7 @@ def compute_per_seq_metadata(
     prefill_ckpt: tuple[jax.Array, jax.Array] | None = None,
     tile_sized: bool = False,
     state_rows: jax.Array | None = None,
+    slot_rows: GdnSlotRows | None = None,
 ) -> memory_ref.MetadataRef:
     """Metadata for computing single sequence per tile.
 
@@ -180,6 +225,8 @@ def compute_per_seq_metadata(
                 ckpt_indices,
             )
         )
+        if slot_rows is not None:
+            slot_rows = slot_rows.rolled(-start_seq)
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
     # NOTE: query_lens is used for calculating num_tiles. Defensive programming
@@ -260,8 +307,16 @@ def compute_per_seq_metadata(
         p_id_is_first_tile=p_id_is_first_tile,
         p_id_is_last_tile=p_id_is_last_tile,
         s_idx_has_initial_state=has_initial_state,
-        s_idx_to_state_indices=state_indices,
-        s_idx_to_read_offset=read_offsets,
+        s_idx_to_state_indices=(
+            state_indices
+            if slot_rows is None
+            else slot_rows.rows(slot_rows.state_indices)
+        ),
+        s_idx_to_read_offset=(
+            read_offsets
+            if slot_rows is None
+            else slot_rows.rows(slot_rows.read_offsets)
+        ),
         s_idx_to_ckpt_indices=ckpt_indices,
         p_id_to_state_override=p_id_to_state_override,
     )

@@ -129,3 +129,101 @@ def test_qwen_prepared_input_uses_real_torch_bridge_and_preserves_state():
             atol=0,
         )
         context += tokens
+
+
+@pytest.mark.parametrize(
+    "flag,num_rows,num_seqs,num_spec,expected",
+    [
+        ("0", 2048, 8, 0, True),
+        ("0", 128, 32, 3, True),
+        ("1", 128, 32, 3, True),  # decode/verify bucket: rows == seqs * (spec + 1)
+        ("1", 129, 32, 3, False),  # prefill-sized bucket: skips zero-fill
+        ("1", 2048, 8, 0, False),
+        ("1", 8, 8, 0, True),
+    ],
+)
+def test_pooled_gdn_zero_initialize_out(
+    monkeypatch, flag, num_rows, num_seqs, num_spec, expected
+):
+    from vllm_torchtpu.models.qwen4_exp.experimental.gdn_attention import (
+        pooled_gdn_zero_initialize_out,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_GDN_PREFILL_NO_ZERO_INIT", flag)
+    assert pooled_gdn_zero_initialize_out(num_rows, num_seqs, num_spec) is expected
+
+
+def test_pooled_gdn_op_window_log_and_factored_validation(monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock, patch
+
+    import torch
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.ops import gdn_attention_op
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    vllm_config = NS(cache_config=NS(block_size=512))
+
+    def make_attn(cls, num_spec):
+        attn = cls.__new__(cls)
+        attn.prefix = "model.layers.0.linear_attn"
+        attn.num_k_heads, attn.num_v_heads, attn.tp_size = 2, 6, 1
+        attn.gqa_interleaved_layout = False
+        attn.head_k_dim = attn.head_v_dim = 128
+        attn.conv_kernel_size, attn.num_spec = 4, num_spec
+        attn._pooled_conv_state_dtype = torch.float32
+        attn.model_config = NS(dtype=torch.bfloat16, architecture="Qwen4ExpForCausalLM")
+        attn.cache_config = NS(
+            mamba_cache_dtype="float32", mamba_ssm_cache_dtype="float32"
+        )
+        return attn
+
+    captured = []
+
+    def fake_jax_op(name, fn, **kwargs):
+        captured.append((name, fn))
+        return MagicMock()
+
+    with (
+        patch.dict(gdn_attention_op._shared_gdn_ops, {}, clear=True),
+        set_vllm_model_wrapper_context(mesh=mesh, vllm_config=vllm_config),
+        patch.object(gdn_attention_op.pallas, "jax_op", side_effect=fake_jax_op),
+    ):
+        # Factored window without window log is refused.
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "0")
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "1")
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_FACTORED"):
+            make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+
+        # Window log on base op (window_log_supported=False) or num_spec=0 is refused.
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_LOG", "1")
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "0")
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_LOG"):
+            make_attn(
+                gdn_attention_op.VllmGatedDeltaNetAttention, 3
+            )._build_pooled_gdn_op()
+        with pytest.raises(ValueError, match="VLLM_TPU_GDN_WINDOW_LOG"):
+            make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 0)._build_pooled_gdn_op()
+
+        # Qwen4ExpGatedDeltaNetAttention with num_spec=3 builds distinct cached ops
+        # for window_log only vs window_log + window_factored, and forwards both flags.
+        make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+        monkeypatch.setenv("VLLM_TPU_GDN_WINDOW_FACTORED", "1")
+        make_attn(gdn.Qwen4ExpGatedDeltaNetAttention, 3)._build_pooled_gdn_op()
+
+    assert len(captured) == 2
+    assert captured[0][0] != captured[1][0]
+    operands = [jnp.zeros((1, 1)) for _ in range(12)]
+    operands[5] = None
+    for (_, fn), expected_factored in zip(captured, (False, True)):
+        with patch.object(
+            gdn_attention_op,
+            "gdn_attention_pooled_core_tpu",
+            return_value=(operands[3], operands[0]),
+        ) as dispatch:
+            fn(*operands)
+        assert dispatch.call_args.kwargs["window_log"] is True
+        assert dispatch.call_args.kwargs["window_factored"] is expected_factored
