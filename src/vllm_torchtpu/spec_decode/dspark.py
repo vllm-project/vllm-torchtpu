@@ -30,6 +30,22 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 logger = init_logger(__name__)
 
 
+def sample_from_anchor(speculative_config) -> bool:
+    """Whether the DSpark draft samples from its anchor slot. Same key and
+    default as upstream DSparkSpeculator: dense checkpoints omit it (-> True);
+    the speculators converter writes it explicitly."""
+    hf_config = speculative_config.draft_model_config.hf_config
+    hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
+    return bool(hf_dict.get("sample_from_anchor", True))
+
+
+def query_block_size(K: int, sample_from_anchor: bool) -> int:
+    """Tokens per request in a DSpark draft forward. Dense layout: K query
+    tokens (anchor + K-1 noise), every slot predicts the next token.
+    Speculators-format checkpoints keep the DFlash 1 + K layout."""
+    return K if sample_from_anchor else K + 1
+
+
 class DSparkProposer(DFlashProposer):
     def __init__(self, runner, vllm_config: VllmConfig):
         speculative_config = vllm_config.speculative_config
@@ -47,9 +63,7 @@ class DSparkProposer(DFlashProposer):
                 "target_layer_ids, or dflash_config.target_layer_ids)."
             )
 
-        # Same key/default as upstream DSparkSpeculator: dense checkpoints
-        # omit it (-> True); the speculators converter writes it explicitly.
-        self.sample_from_anchor = bool(hf_dict.get("sample_from_anchor", True))
+        self.sample_from_anchor = sample_from_anchor(speculative_config)
         block = hf_dict.get("dspark_block_size") or hf_dict.get("block_size")
         K = self.speculative_config.num_speculative_tokens
         if block is not None and int(block) != K:
@@ -82,10 +96,7 @@ class DSparkProposer(DFlashProposer):
     _force_share_target_embeddings = False
 
     def _query_block_size(self, K: int) -> int:
-        # Dense layout: K query tokens (anchor + K-1 noise), every slot
-        # predicts the next token. Speculators-format checkpoints keep the
-        # DFlash 1 + K layout.
-        return K if self.sample_from_anchor else K + 1
+        return query_block_size(K, self.sample_from_anchor)
 
     def _target_aux_layer_ids(self) -> list[int]:
         hf_config = self.speculative_config.draft_model_config.hf_config
