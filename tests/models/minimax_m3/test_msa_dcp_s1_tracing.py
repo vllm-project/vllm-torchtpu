@@ -181,3 +181,151 @@ def test_s1_keeps_placeholders(ops):
         NUM_TOKENS,
     )
     assert recorders[0].calls, "the S1 variant did not take the S1 op"
+
+
+# ------------------------------------------- rung 1: the o_proj epilogue
+N_OUT = 6144
+
+
+@pytest.fixture(scope="module")
+def oproj_ops():
+    """The 4-bit DCP-2 op with S1 at 48 rows, without and with the o_proj
+    epilogue (TPU_MINIMAX_M3_S1_ATTN_OPROJ)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(dcp_mod, "get_dcp_group", lambda: _Group())
+    mp.setattr(envs, "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", FUSED_MAX, raising=False)
+    mp.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_FUSE", 48, raising=False)
+    built = {}
+    try:
+        for i, on in enumerate((False, True)):
+            mp.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_OPROJ", on, raising=False)
+            built[on] = msa_ops.get_msa_dcp_op(
+                SCALE * (1.5 + 0.125 * i), TOPK, 0, 1, 2, 2, fp4=True, decode_rows=8
+            )
+    finally:
+        msa_ops.get_msa_dcp_op.cache_clear()
+    yield built
+    mp.undo()
+
+
+def _o_proj_operands(device="cpu"):
+    return (
+        _empty((HEADS * HEAD_DIM, N_OUT), torch.float8_e4m3fn, device),
+        _empty((N_OUT,), torch.float32, device),
+    )
+
+
+def test_oproj_modes_built(oproj_ops):
+    assert oproj_ops[False].s1_oproj_modes == ()
+    assert set(oproj_ops[True].s1_oproj_modes) == {"split", "bf16"}
+
+
+@pytest.mark.parametrize("mode", ["split", "bf16"])
+def test_oproj_returns_partial_within_caps(oproj_ops, mode):
+    for num in NUM_TOKENS:
+        with FakeTensorMode():
+            caches, meta, extra = _state()
+            w, s = _o_proj_operands()
+            out = oproj_ops[True](
+                *_operands(num), *caches, meta, **extra, o_proj=(w, s, mode)
+            )
+        want = N_OUT if num <= 48 else HEADS * HEAD_DIM
+        assert out.shape == (num, want), (num, out.shape)
+
+
+@pytest.mark.parametrize("mode", ["split", "bf16"])
+def test_oproj_keeps_placeholders(oproj_ops, mode):
+    """The attention side as attention.py runs it: without the epilogue the
+    heads go through o_proj (here a torch stand-in on the same weight and
+    scale) after the DCP op; with it the DCP op takes the weight and scale
+    and returns the partial within the caps. The weight and scale are read
+    in the same place of the input list either way."""
+    caches, meta, extra = _state("meta")
+    w, s = _o_proj_operands("meta")
+
+    def variant(on):
+        op = oproj_ops[on]
+
+        def fn(qt, k, v, iq, ik):
+            kw = {"o_proj": (w, s, mode)} if on else {}
+            out = op(qt.transpose(0, 1), k, v, iq, ik, *caches, meta, **extra, **kw)
+            if out.shape[-1] == N_OUT:
+                return out
+            return torch.matmul(out, w.to(BF16)) * s.to(BF16)
+
+        return fn
+
+    assert_same_placeholders(
+        {"OPROJ=0": variant(False), "OPROJ=1": variant(True)},
+        lambda t: [_operands(t, "meta")[0].transpose(0, 1), *_operands(t, "meta")[1:]],
+        NUM_TOKENS,
+    )
+
+
+def test_s1_oproj_mode_mirrors_apply(monkeypatch):
+    """quant.s1_oproj_mode picks the formula MiniMaxM3Mxfp8LinearMethod.apply
+    runs at each row count (c4 / c16 envs: split up to 96 rows)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    layer = torch.nn.Module()
+    layer.quant_method = quant.MiniMaxM3Mxfp8LinearMethod.__new__(
+        quant.MiniMaxM3Mxfp8LinearMethod
+    )
+    layer.weight = torch.nn.Parameter(
+        _empty((HEADS * HEAD_DIM, N_OUT), torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.bias = None
+    layer.prefix = "model.layers.0.self_attn.o_proj"
+    for name, value in (
+        ("TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS", 0),
+        ("TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", 0),
+        ("TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", 0),
+        ("TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96),
+        ("TPU_MINIMAX_M3_FP8_SPLIT_BF16", False),
+        ("TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", True),
+        ("TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS", 1024),
+    ):
+        monkeypatch.setattr(envs, name, value, raising=False)
+    assert quant.s1_oproj_mode(layer, 8) == "split"
+    assert quant.s1_oproj_mode(layer, 48) == "split"
+    assert quant.s1_oproj_mode(layer, 128) == "bf16"
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_BF16", True)
+    assert quant.s1_oproj_mode(layer, 8) is None
+
+
+def test_attention_asks_for_epilogue_only_when_applicable(monkeypatch):
+    """MiniMaxM3SparseAttention._s1_oproj_mode: off without the flag, without the
+    DCP op's epilogues, under S2's o_proj mode, or (residual path) with the
+    e4m3 rows of FUSED_RESIDUAL_AR_E4M3; else the apply / op_b formula."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import attention, quant
+
+    monkeypatch.setattr(quant, "s1_oproj_mode", lambda layer, rows: "split")
+    me = SimpleNamespace(
+        dcp_size=2,
+        msa_op=SimpleNamespace(s1_oproj_modes=("split", "bf16")),
+        scale_cache=object(),
+        o_proj=None,
+    )
+    mode = attention.MiniMaxM3SparseAttention._s1_oproj_mode
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_OPROJ", False, raising=False)
+    assert mode(me, 8, True, False) is None
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_OPROJ", True, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3", False, raising=False)
+    assert mode(me, 8, True, False) == "split"
+    assert mode(me, 8, False, True) == "bf16"
+    assert mode(me, 8, False, False) is None
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3", True, raising=False)
+    assert mode(me, 8, False, True) is None
+    monkeypatch.setattr(attention, "_S2_MOVES_O_PROJ", True)
+    assert mode(me, 8, True, False) is None
+    monkeypatch.setattr(attention, "_S2_MOVES_O_PROJ", False)
+    me.msa_op = SimpleNamespace()
+    assert mode(me, 8, True, False) is None

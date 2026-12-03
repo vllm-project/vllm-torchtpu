@@ -24,6 +24,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -270,6 +271,22 @@ def norm_rope_heads(
     return op(qkv, cos_sin, weight)
 
 
+def _s2_moves_o_proj() -> bool:
+    """TPU_MINIMAX_M3_S2_LAYER_FUSE with "oproj" (or "1"): Kernel A runs
+    o_proj, so the S1 o_proj epilogue stays off. Read at construction,
+    outside traced code (`_S2_MOVES_O_PROJ`)."""
+    import os
+
+    s2 = str(getattr(envs, "TPU_MINIMAX_M3_S2_LAYER_FUSE", None) or os.environ.get(
+        "TPU_MINIMAX_M3_S2_LAYER_FUSE", ""
+    ))
+    return "oproj" in s2.split("+") or s2 == "1"
+
+
+# Set by every attention layer's construction (`_s2_moves_o_proj`).
+_S2_MOVES_O_PROJ = False
+
+
 def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
     """Rows of the all-gathered pieces (piece i: every rank's i-th row block
     of its shard) back in step order."""
@@ -329,6 +346,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         sp_o_proj.mark(self.o_proj)
+        global _S2_MOVES_O_PROJ
+        _S2_MOVES_O_PROJ = _s2_moves_o_proj()  # read before any trace
         eps = config.rms_norm_eps
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=eps)
@@ -533,6 +552,31 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_norm.weight, self.k_norm.weight, self.head_dim, rounding
         )
 
+    def _s1_oproj_mode(
+        self, num_tokens: int, project: bool, o_proj_partial: bool
+    ) -> str | None:
+        """The `msa_dcp_s1` o_proj epilogue a step asks the DCP op for
+        (TPU_MINIMAX_M3_S1_ATTN_OPROJ), or None: the formula of the o_proj
+        that would otherwise run (MiniMaxM3Mxfp8LinearMethod.apply, or op_b's
+        bf16 matmul), and never while TPU_MINIMAX_M3_S2_LAYER_FUSE moves
+        o_proj into Kernel A."""
+        if not envs.TPU_MINIMAX_M3_S1_ATTN_OPROJ or self.dcp_size < 2:
+            return None
+        modes = getattr(self.msa_op, "s1_oproj_modes", ())
+        if not modes or self.scale_cache is None:
+            return None
+        if _S2_MOVES_O_PROJ:
+            return None
+        if project:
+            from vllm_torchtpu.models.minimax_m3.quant import s1_oproj_mode
+
+            mode = s1_oproj_mode(self.o_proj, num_tokens)
+        elif o_proj_partial and not envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3:
+            mode = "bf16"
+        else:
+            return None
+        return mode if mode in modes else None
+
     def _qkv(
         self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
     ) -> torch.Tensor:
@@ -554,6 +598,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         index_reuse: dict | None = None,
         project: bool = True,
         qkv: torch.Tensor | None = None,
+        o_proj_partial: bool = False,
     ) -> torch.Tensor:
         """``index_reuse`` (MSA index reuse on) is a dict the step's layers
         share: on a decode step a Full layer leaves its selection in it for
@@ -564,7 +609,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         as a list of such gathered row pieces (model.py `_norm_gather_pieces`).
         ``project=False`` returns this rank's heads before o_proj. ``qkv``
         (with hidden_states None) is qkv_proj's output, already computed
-        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR). ``o_proj_partial`` (with
+        ``project=False``, TPU_MINIMAX_M3_S1_ATTN_OPROJ under the fused
+        residual all-reduce): a step whose attention program also ran
+        o_proj returns this rank's o_proj partial ``[T, hidden]`` (bf16
+        formula) instead of its heads; the caller tells them apart by
+        width."""
         if qkv is None and isinstance(hidden_states, list):
             # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
             # project each as it lands, then put the rows in step order.
@@ -606,6 +656,13 @@ class MiniMaxM3SparseAttention(nn.Module):
                     extra["hadamard"] = self.hadamard
                     if self.dcp_lane is not None:
                         extra["dcp_lane"] = self.dcp_lane
+            s1_mode = self._s1_oproj_mode(num_tokens, project, o_proj_partial)
+            if s1_mode is not None:
+                extra["o_proj"] = (
+                    sp_o_proj.local_weight(self.o_proj),
+                    self.o_proj.weight_scale,
+                    s1_mode,
+                )
             if (
                 index_reuse is not None
                 and self.index_reuse_full is not None
@@ -638,6 +695,12 @@ class MiniMaxM3SparseAttention(nn.Module):
                 return sp_o_proj.fold_o_proj(
                     self.o_proj, folded, self.dcp_size, self.dcp_rank
                 )
+            if "o_proj" in extra and attn_output.shape[-1] == extra["o_proj"][0].shape[1]:
+                # TPU_MINIMAX_M3_S1_ATTN_OPROJ: the program ran o_proj; this
+                # is the partial RowParallelLinear would have produced.
+                if project and self.o_proj.reduce_results and self.o_proj.tp_size > 1:
+                    return tensor_model_parallel_all_reduce(attn_output)
+                return attn_output
             attn_output = attn_output.reshape(num_tokens, self.q_size)
         if not project:
             return attn_output

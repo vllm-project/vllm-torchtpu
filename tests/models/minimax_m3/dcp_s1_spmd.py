@@ -23,7 +23,10 @@ output, KV cache, index cache and scale pages.
 modes: ``served`` (the c4 / c16 options: max-free softmax with the MXU mask,
 TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT=rows+mt, the layer at row 6 of a shared
 scale page), ``fault`` (the S1 program drops half of its candidates; the
-check must fail).
+check must fail), ``oproj=split|bf16`` (rung 1: the program ends in the o_proj
+partial, against the two-op output through `msa_dcp_s1.o_proj_partial` per
+rank on that rank's e4m3 block), ``faultscale`` (rung 1 skips the o_proj
+channel scale; the check must fail).
 
 8 verify rows per request over the given contexts, then the padding rows;
 4-bit caches, different K / V / index rows and queries on each rank.
@@ -84,6 +87,13 @@ def main():
     dist = jnp.asarray([0, 0, len(ctx)], jnp.int32)
     hadamard = jnp.asarray(msa_fp4.hadamard(D), jnp.bfloat16)
     rank = jnp.arange(DCP, dtype=jnp.int32)
+    oproj = next((m[6:] for m in modes if m.startswith("oproj=")), "")
+    n_out = 768
+    # Rank r's e4m3 o_proj block [HL * D, N] and power-of-two channel scale.
+    w = jnp.asarray(rng.standard_normal((DCP * HL * D, n_out)) * 8).astype(
+        jnp.float8_e4m3fn
+    )
+    w_scale = jnp.exp2(jnp.asarray(rng.integers(-12, -6, DCP * n_out), jnp.float32))
 
     mesh = Mesh(np.array(jax.devices()[:DCP]), ("dcp",))
     sh, rep = P("dcp"), P()
@@ -127,22 +137,38 @@ def main():
         *meta, jnp.concatenate(sc_o), hadamard,
     )  # fmt: skip
 
+    fault = "cand" if "fault" in modes else "scale" if "faultscale" in modes else ""
     body = functools.partial(
         msa_dcp_s1.write_attend_merge,
         axis="dcp",
         init_blocks=1,
         local_blocks=1,
         scale_row0=row0,
-        _fault="cand" if "fault" in modes else "",
+        oproj=oproj,
+        _fault=fault,
         **kw,
     )
+    tail, tail_specs = ((w, w_scale), (sh, sh)) if oproj else ((), ())
     got = jax.shard_map(
         body,
         mesh=mesh,
-        in_specs=(sh,) * 7 + (rep,) * 4 + (sh,) * 2 + (rep,),
+        in_specs=(sh,) * 7 + (rep,) * 4 + (sh,) * 2 + (rep,) + tail_specs,
         out_specs=(sh,) * 4,
         check_vma=False,
-    )(k, v, iq, ik, kv, index, scale, *meta, dist, rank, q, hadamard)
+    )(k, v, iq, ik, kv, index, scale, *meta, dist, rank, q, hadamard, *tail)
+    if oproj:
+        # The served o_proj after the two-op path, rank by rank.
+        want = jnp.concatenate(
+            [
+                msa_dcp_s1.o_proj_partial(
+                    per_rank(want, r, t),
+                    per_rank(w, r, HL * D),
+                    per_rank(w_scale, r, n_out),
+                    oproj,
+                )
+                for r in range(DCP)
+            ]
+        )
 
     want_all = (jnp.concatenate(kv_o), jnp.concatenate(ix_o), jnp.concatenate(sc_o), want)
     names = ("kv_cache", "index_cache", "scale_pages", "out")
@@ -162,7 +188,7 @@ def main():
         n = int((a != b).sum()) if a.dtype != np.uint8 else int((a != b).sum())
         if n:
             differ[name] = n
-    if "fault" in modes:
+    if fault:
         assert "out" in differ, "fault not detected"
         print("OK fault detected", differ)
         return

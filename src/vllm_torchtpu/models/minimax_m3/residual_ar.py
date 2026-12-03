@@ -178,6 +178,51 @@ def _make_ops(armed, max_rows: int, eps: float):
     return tuple(ops)
 
 
+def _make_partial_op(armed, max_rows: int, eps: float):
+    """TPU_MINIMAX_M3_S1_ATTN_OPROJ: op_b on an o_proj partial the attention
+    program already computed, ``op_c(p, residual, norm_w, rank) -> (normed,
+    r)``: the all-reduce + residual add + norm of op_b without its matmul
+    (`kernel.ar_add_norm` up to the armed rows, else the XLA math around the
+    armed all-reduce)."""
+    mesh = armed.mesh
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    reduce = pallas_all_reduce.reduce_body(armed)
+    specs = (P(axis),) * 4
+    out_specs = (P(axis), P(axis))
+
+    def body_c(x, residual, norm_w, rank):
+        m, h = x.shape
+        if kernel.supported(m, h, n, max_rows):
+            return kernel.ar_add_norm(x, residual, norm_w, rank, n, eps)
+        return kernel.reference_add_norm(reduce(x, rank), residual, norm_w, eps)
+
+    f = jax.shard_map(
+        body_c, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
+    )
+
+    def fn_c(x: A, residual: A, norm_w: A, rank: A) -> tuple[A, A]:
+        return f(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip((x, residual, norm_w, rank), specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::minimax_m3_residual_ar_c",
+        fn_c,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+    op.register_fake(
+        lambda x, residual, norm_w, rank: (
+            torch.empty_like(residual),
+            torch.empty_like(residual),
+        )
+    )
+    return op
+
+
 def _gemma_weight(norm) -> torch.Tensor | None:
     """A GemmaRMSNorm's stored 1-D weight w (it scales by 1 + w), else None."""
     if not isinstance(norm, GemmaRMSNorm) or norm.weight.dim() != 1:
@@ -390,8 +435,15 @@ def arm(model: torch.nn.Module, max_rows: int) -> int:
             "MiniMax-M3 fused residual all-reduce: self-test failed %s", seen
         )
         return 0
+    op_c = (
+        _make_partial_op(armed, max_rows, eps)
+        if envs.TPU_MINIMAX_M3_S1_ATTN_OPROJ
+        and not envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3
+        else None
+    )
     for layer in layers:
         layer._residual_ar_ops = ops
+        layer._residual_ar_partial_op = op_c
         layer.register_buffer("_mesh_rank", armed.rank, persistent=False)
         layer.self_attn.o_proj.reduce_results = False
         owner, attr, value = _ffn_reduction_owner(layer)

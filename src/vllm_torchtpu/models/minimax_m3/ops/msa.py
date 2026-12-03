@@ -1363,6 +1363,22 @@ def _get_msa_dcp_fp4_op(
         suffix,
         scale_row0=scale_row0,
     )
+    # Rung 1 (TPU_MINIMAX_M3_S1_ATTN_OPROJ): the same program ending in the
+    # o_proj partial, one op per epilogue formula.
+    s1_oproj_ops = {}
+    if s1_op is not None and envs.TPU_MINIMAX_M3_S1_ATTN_OPROJ:
+        for mode in msa_dcp_s1.OPROJ_MODES:
+            s1_oproj_ops[mode] = _s1_attn_op(
+                sm_scale,
+                topk,
+                init_blocks,
+                local_blocks,
+                dcp,
+                fused_max,
+                suffix,
+                scale_row0=scale_row0,
+                oproj=mode,
+            )[1]
     attend_op = None
     if kv_heads == 1 and _packed_collectives_enabled():
         attend_op = pallas.jax_op(
@@ -1528,7 +1544,12 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        o_proj: tuple | None = None,
     ) -> torch.Tensor:
+        """``o_proj`` (TPU_MINIMAX_M3_S1_ATTN_OPROJ): ``(e4m3 weight block,
+        channel scale, mode)``; a step that takes the one-program path then
+        returns this rank's o_proj partial ``[T, N]`` instead of its heads
+        (the caller tells them apart by width)."""
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
         if dcp_lane is not None:
@@ -1756,7 +1777,10 @@ def _get_msa_dcp_fp4_op(
                 # TPU_MINIMAX_M3_S1_ATTN_FUSE: the score op and the fused
                 # attention op as one program; the same operands, caches
                 # and output bits.
-                new_kv_cache, new_index_cache, new_scale_cache, out = s1_op(
+                taken, tail = s1_op, ()
+                if o_proj is not None and o_proj[2] in s1_oproj_ops:
+                    taken, tail = s1_oproj_ops[o_proj[2]], tuple(o_proj[:2])
+                new_kv_cache, new_index_cache, new_scale_cache, out = taken(
                     k,
                     v,
                     index_q,
@@ -1771,6 +1795,7 @@ def _get_msa_dcp_fp4_op(
                     dcp_rank,
                     q.contiguous(),
                     hadamard,
+                    *tail,
                 )
                 kv_cache.copy_(new_kv_cache)
                 index_cache.copy_(new_index_cache)
@@ -1900,6 +1925,7 @@ def _get_msa_dcp_fp4_op(
         return merge_head_partials(out, lse, group, hadamard)
 
     op.index_reuse = reuse
+    op.s1_oproj_modes = tuple(s1_oproj_ops)
     return op
 
 
@@ -2059,6 +2085,7 @@ def _s1_attn_op(
     fused_max: int,
     suffix: str,
     scale_row0: int = 0,
+    oproj: str = "",
 ) -> tuple[int, Callable[..., Any] | None]:
     """TPU_MINIMAX_M3_S1_ATTN_FUSE: ``(max tokens, op)`` of the one-program
     write + score + fused attention op (`msa_dcp_s1.write_attend_merge`) that
@@ -2068,6 +2095,16 @@ def _s1_attn_op(
     s1_max = envs.TPU_MINIMAX_M3_S1_ATTN_FUSE
     if not s1_max or not fused_max or dcp != 2:
         return 0, None
+    if oproj:
+        # Rung 1 (TPU_MINIMAX_M3_S1_ATTN_OPROJ): two more operands, this
+        # rank's e4m3 o_proj block and its channel scale; the output is the
+        # o_proj partial before the TP all-reduce.
+        logger.info_once(
+            "MiniMax M3 DCP decode: the one-program attention also runs o_proj "
+            "(%s, %s epilogue)",
+            msa_dcp_s1.OPROJ_ENV,
+            oproj,
+        )
     logger.info_once(
         "MiniMax M3 DCP decode: steps of <= %d tokens write, score and attend "
         "in one program (%s=%d)",
@@ -2084,6 +2121,8 @@ def _s1_attn_op(
     # k, v, index_q, index_k, kv_cache, index_cache, scale_cache | seq_lens,
     # block_tables, query_start_loc, request_distribution | rank, q | hadamard
     specs = (sharded,) * 7 + (replicated,) * 4 + (sharded,) * 2 + (replicated,)
+    if oproj:
+        specs += (sharded, sharded)  # o_proj weight block, channel scale
     body = jax.shard_map(
         functools.partial(
             msa_dcp_s1.write_attend_merge,
@@ -2094,6 +2133,7 @@ def _s1_attn_op(
             init_blocks=init_blocks,
             local_blocks=local_blocks,
             scale_row0=scale_row0,
+            oproj=oproj,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2139,10 +2179,51 @@ def _s1_attn_op(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
+    def _s1_oproj_jax(
+        k: jax.Array,
+        v: jax.Array,
+        index_q: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        hadamard: jax.Array,
+        w: jax.Array,
+        w_scale: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        args = (
+            k,
+            v,
+            index_q,
+            index_k,
+            kv_cache,
+            index_cache,
+            scale_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            dcp_rank,
+            q,
+            hadamard,
+            w,
+            w_scale,
+        )
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        f"pallas::minimax_m3_msa_dcp_s1_attn_{suffix}",
-        _s1_jax,
+        f"pallas::minimax_m3_msa_dcp_s1_attn_{suffix}"
+        + (f"_oproj_{oproj}" if oproj else ""),
+        _s1_oproj_jax if oproj else _s1_jax,
         # kv_cache, index_cache, scale_cache (as the score op donates them).
         donate_argnums=(
             _SHARD_KV_CACHE_ARG,
@@ -2155,13 +2236,14 @@ def _s1_attn_op(
     )
 
     def _fake(k, v, index_q, index_k, kv_cache, index_cache, scale_cache, *args):
-        q = args[-2]
+        q = args[5]
         num_heads, num_tokens, head_dim = q.shape
+        width = args[7].shape[1] if oproj else num_heads * head_dim
         return (
             torch.empty_like(kv_cache),
             torch.empty_like(index_cache),
             torch.empty_like(scale_cache),
-            q.new_empty((num_tokens, num_heads * head_dim)),
+            q.new_empty((num_tokens, width)),
         )
 
     op.register_fake(_fake)

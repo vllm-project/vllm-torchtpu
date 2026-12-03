@@ -457,6 +457,42 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
         return _e4m3_matmul(q, row_scale, w8, layer.weight_scale)
 
 
+def s1_oproj_mode(layer: torch.nn.Module, rows: int) -> str | None:
+    """The `msa_dcp_s1` o_proj epilogue whose formula
+    ``MiniMaxM3Mxfp8LinearMethod.apply`` runs for bf16 rows of this count on
+    `layer` (TPU_MINIMAX_M3_S1_ATTN_OPROJ): "split" (the split-e4m3 op),
+    "bf16" (``x @ bf16(W) * s``), or None where apply takes another path
+    (W8A8, the bf16 split, a VMEM dot, the e4m3 cast, a materialized
+    weight), which the epilogue does not reproduce."""
+    method = getattr(layer, "quant_method", None)
+    w = getattr(layer, "weight", None)
+    if (
+        not isinstance(method, MiniMaxM3Mxfp8LinearMethod)
+        or w is None
+        or w.dtype != torch.float8_e4m3fn
+        or getattr(layer, "bias", None) is not None
+    ):
+        return None
+    w8 = sp_o_proj.local_weight(layer)
+    if (
+        max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
+        <= rows
+        <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
+    ):
+        return None
+    if (
+        max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
+        <= rows
+        <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+    ):
+        if _vmem_dot_applies(layer, w8, rows) or envs.TPU_MINIMAX_M3_FP8_SPLIT_BF16:
+            return None
+        return "split"
+    if _fp8_cast_applies(layer, rows) or rows >= _UPCAST_MIN_ROWS:
+        return None
+    return "bf16"
+
+
 class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):
     """Compressed-tensors NVFP4 experts on the TPU NVFP4 MoE path.
 

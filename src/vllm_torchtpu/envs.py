@@ -383,6 +383,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_S1_ATTN_FUSE: int = 0
+    TPU_MINIMAX_M3_S1_ATTN_OPROJ: bool = False
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
@@ -2692,6 +2693,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_S1_ATTN_FUSE": env_nonnegative_int(
         "TPU_MINIMAX_M3_S1_ATTN_FUSE", 0
     ),
+    # With TPU_MINIMAX_M3_S1_ATTN_FUSE (rung 1): the one-program attention
+    # also runs o_proj, returning this rank's partial before the TP
+    # all-reduce, in the formula of the o_proj it replaces (split e4m3 on the
+    # plain decode path, bf16 under TPU_MINIMAX_M3_FUSED_RESIDUAL_AR, whose
+    # op_b then all-reduces the partial without its own matmul). Not taken
+    # when TPU_MINIMAX_M3_S2_LAYER_FUSE moves o_proj into Kernel A. 0
+    # (default) = off.
+    "TPU_MINIMAX_M3_S1_ATTN_OPROJ": env_bool("TPU_MINIMAX_M3_S1_ATTN_OPROJ"),
     # With MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE) on 4-bit
     # caches, Full and Shared layers' decode steps of at most
     # TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS rows also take the fused DCP

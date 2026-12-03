@@ -38,9 +38,31 @@ the caches and the candidates are bitwise those of the two-op path.
 
 import jax
 
+from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_fused, msa_fp4
 
 FUSE_ENV = "TPU_MINIMAX_M3_S1_ATTN_FUSE"
+OPROJ_ENV = "TPU_MINIMAX_M3_S1_ATTN_OPROJ"
+# o_proj epilogues (rung 1), each the formula of the served o_proj it stands
+# in for:
+#   split: `fp8_split.split_e4m3_matmul` (MiniMaxM3Mxfp8LinearMethod.apply
+#     at TPU_MINIMAX_M3_FP8_SPLIT_*_ROWS, the c4 decode path; the same JAX
+#     function the served `pallas::minimax_m3_split_e4m3_matmul` op runs);
+#   bf16: ``bf16(x @ bf16(w)) * s`` (`residual_ar.reference_matmul`, the
+#     formula of op_b's `matmul_ar_norm`, TPU_MINIMAX_M3_FUSED_RESIDUAL_AR).
+OPROJ_MODES = ("split", "bf16")
+
+
+def o_proj_partial(x: jax.Array, w: jax.Array, w_scale: jax.Array, mode: str) -> jax.Array:
+    """This rank's o_proj partial ``[T, N]`` of heads ``x [T, K]`` on its
+    e4m3 weight block ``w [K, N]`` with channel scale ``w_scale [N]``."""
+    if mode == "split":
+        return split_e4m3_matmul(x, w, w_scale)
+    if mode == "bf16":
+        from vllm_torchtpu.kernels.collectives import residual_ar
+
+        return residual_ar.reference_matmul(x, w, w_scale)
+    raise ValueError(f"o_proj mode must be one of {OPROJ_MODES}, got {mode!r}")
 
 
 def eligible(num_tokens: int, max_tokens: int, fused_max: int) -> bool:
@@ -67,6 +89,8 @@ def write_attend_merge(
     rank: jax.Array,
     q: jax.Array,
     hadamard: jax.Array,
+    w: jax.Array | None = None,
+    w_scale: jax.Array | None = None,
     *,
     axis: str,
     dcp: int,
@@ -76,6 +100,7 @@ def write_attend_merge(
     local_blocks: int,
     scale_row0: int = 0,
     interpret: bool = False,
+    oproj: str = "",
     _fault: str = "",
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The score op then the fused attention op, inside one ``shard_map``
@@ -86,7 +111,11 @@ def write_attend_merge(
 
     `_fault` is for tests only: "cand" drops this rank's second candidate
     half before the attention (a negative control the bitwise check must
-    catch)."""
+    catch); "scale" skips the o_proj channel scale.
+
+    `oproj` (rung 1, `OPROJ_MODES`): ``out`` is this rank's o_proj partial
+    ``[T, N]`` (before the TP all-reduce) of the merged heads on the e4m3
+    o_proj block `w` and scale `w_scale`, in the same program."""
     kv_cache, index_cache, scale_cache, packed = msa_dcp.msa_write_and_candidates_dcp(
         k,
         v,
@@ -125,4 +154,8 @@ def write_attend_merge(
         topk=topk,
         interpret=interpret,
     )
+    if oproj:
+        if _fault == "scale":
+            w_scale = jax.numpy.ones_like(w_scale)
+        out = o_proj_partial(out, w, w_scale, oproj)
     return kv_cache, index_cache, pages, out

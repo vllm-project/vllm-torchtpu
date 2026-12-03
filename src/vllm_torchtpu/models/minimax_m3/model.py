@@ -175,15 +175,33 @@ class MiniMaxM3DecoderLayer(nn.Module):
         op_a, op_b = self._residual_ar_ops
         w_qkv, s_qkv, nw_in, w_o, s_o, nw_post = residual_ar.residual_ar_operands(self)
         attn = self.self_attn
+        op_c = getattr(self, "_residual_ar_partial_op", None)
+        # TPU_MINIMAX_M3_S1_ATTN_OPROJ: ask for the o_proj partial.
+        s1_kw = {} if op_c is None else {"o_proj_partial": True}
         if residual is None:
             entry = partial
             heads = attn(
-                positions, self.input_layernorm(partial), index_reuse, project=False
+                positions,
+                self.input_layernorm(partial),
+                index_reuse,
+                project=False,
+                **s1_kw,
             )
         else:
             qkv, entry = op_a(partial, residual, nw_in, w_qkv, s_qkv, self._mesh_rank)
-            heads = attn(positions, None, index_reuse, project=False, qkv=qkv)
-        normed, residual = op_b(heads, w_o, s_o, entry, nw_post, self._mesh_rank)
+            heads = attn(
+                positions,
+                None,
+                index_reuse,
+                project=False,
+                qkv=qkv,
+                **s1_kw,
+            )
+        if op_c is not None and heads.shape[-1] == w_o.shape[1]:
+            # TPU_MINIMAX_M3_S1_ATTN_OPROJ: the attention program ran o_proj.
+            normed, residual = op_c(heads, entry, nw_post, self._mesh_rank)
+        else:
+            normed, residual = op_b(heads, w_o, s_o, entry, nw_post, self._mesh_rank)
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(normed), residual, entry
 

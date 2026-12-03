@@ -73,6 +73,24 @@ def test_s1_matches_default_options_bitwise():
     _run("6000,2600", "0")
 
 
+@pytest.mark.parametrize(
+    "tokens,mode",
+    [(8, "split"), (16, "bf16"), (24, "split"), (32, "bf16"), (40, "split"), (48, "bf16")],
+)
+def test_s1_oproj_matches_served_path_bitwise(tokens, mode):
+    """Rung 1 (TPU_MINIMAX_M3_S1_ATTN_OPROJ): the program's o_proj partial
+    equals the two-op output through the served o_proj formula, bit for bit
+    (caches and scale pages too)."""
+    ctx, pad = CELLS[tokens]
+    _run(ctx, str(pad), f"served,oproj={mode}")
+
+
+def test_s1_oproj_fault_detected():
+    """Negative control: rung 1 without the o_proj channel scale differs."""
+    out = _run("6000,2600", "0", "served,oproj=split,faultscale")
+    assert "fault detected" in out
+
+
 def test_s1_fault_detected():
     """Negative control: the S1 program with half of its candidates dropped
     before the attention differs from the served path."""
@@ -90,8 +108,10 @@ def test_eligible():
     assert not e(8, 48, 0)  # fused call off
 
 
-@pytest.mark.parametrize("tokens", [8, 32, 48])
-def test_compiles_for_tpu7x(tokens):
+@pytest.mark.parametrize(
+    "tokens,oproj", [(8, ""), (32, ""), (48, ""), (8, "split"), (48, "split"), (48, "bf16")]
+)
+def test_compiles_for_tpu7x(tokens, oproj):
     """Mosaic and XLA lower the S1 program at the served shapes (TP 8: 8
     query heads per rank, top-16, 4-bit caches, a shared scale page) for a
     tpu7x DCP pair, within the 32 MiB VMEM limit."""
@@ -133,6 +153,9 @@ def test_compiles_for_tpu7x(tokens):
         s((2 * hl, tokens, d), bf, sh),
         s((d, d), bf, rep),
     )
+    tail = ()
+    if oproj:  # rung 1: this rank's e4m3 o_proj block [Hl * D, 6144] and scale
+        tail = (s((2 * hl * d, 6144), jnp.float8_e4m3fn, sh), s((2 * 6144,), jnp.float32, sh))
     body = functools.partial(
         msa_dcp_s1.write_attend_merge,
         axis="dcp",
@@ -142,15 +165,16 @@ def test_compiles_for_tpu7x(tokens):
         init_blocks=1,
         local_blocks=1,
         scale_row0=6,
+        oproj=oproj,
     )
     fn = jax.jit(
         jax.shard_map(
             body,
             mesh=mesh,
-            in_specs=(sh,) * 7 + (rep,) * 4 + (sh,) * 2 + (rep,),
+            in_specs=(sh,) * 7 + (rep,) * 4 + (sh,) * 2 + (rep,) + (sh,) * len(tail),
             out_specs=(sh,) * 4,
             check_vma=False,
         ),
         donate_argnums=(4, 5, 6),
     )
-    fn.lower(*args).compile()
+    fn.lower(*args, *tail).compile()
