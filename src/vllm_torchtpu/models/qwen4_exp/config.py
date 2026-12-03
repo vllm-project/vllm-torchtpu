@@ -15,15 +15,54 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
+from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+
+
+def _verify_with_parallel_config(
+    model_config: ModelConfig, parallel_config: ParallelConfig
+) -> None:
+    # vLLM documents --enable-hc-sp as ignored at TP=1.
+    if parallel_config.tensor_parallel_size == 1 and parallel_config.enable_hc_sp:
+        init_logger(__name__).info_once(
+            "Disabling --enable-hc-sp for Qwen4Exp because tensor_parallel_size=1."
+        )
+        parallel_config.enable_hc_sp = False
+    enable_hc_sp = parallel_config.enable_hc_sp
+    parallel_config.enable_hc_sp = False
+    type(model_config).verify_with_parallel_config(model_config, parallel_config)
+    parallel_config.enable_hc_sp = enable_hc_sp
+
+
+def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
+    """Rejects parallelism modes not yet supported by Qwen4Exp on TPU."""
+    if parallel_config.pipeline_parallel_size > 1:
+        raise NotImplementedError("Qwen4Exp on TPU requires pipeline_parallel_size=1.")
+    if parallel_config.data_parallel_size > 1:
+        raise NotImplementedError(
+            "Qwen4Exp on TPU does not support data parallelism yet."
+        )
+    if parallel_config.use_sequence_parallel_moe:
+        raise NotImplementedError(
+            "Qwen4Exp hyper-connections do not support sequence-parallel "
+            "MoE; unset TPU_MOE_SEQUENCE_PARALLEL."
+        )
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp on TPU does not support context parallelism yet."
+        )
 
 
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
@@ -35,6 +74,11 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         model_config = vllm_config.model_config
         text_config = model_config.hf_text_config
         parallel_config = vllm_config.parallel_config
+        # vLLM admits --enable-hc-sp only on CUDA and ROCm. Therefore, we
+        # create a hook that ensures enable_hc_sp is correctly respected.
+        model_config.verify_with_parallel_config = functools.partial(
+            _verify_with_parallel_config, model_config
+        )
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
         # linear_attention layers).
@@ -71,19 +115,4 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             raise NotImplementedError(
                 "Qwen4Exp on TPU does not support speculative decoding yet."
             )
-        if parallel_config.pipeline_parallel_size > 1:
-            raise NotImplementedError(
-                "Qwen4Exp on TPU requires pipeline_parallel_size=1."
-            )
-        if parallel_config.use_sequence_parallel_moe:
-            raise NotImplementedError(
-                "Qwen4Exp hyper-connections do not support sequence-parallel "
-                "MoE; unset TPU_MOE_SEQUENCE_PARALLEL."
-            )
-        if (
-            parallel_config.prefill_context_parallel_size > 1
-            or parallel_config.decode_context_parallel_size > 1
-        ):
-            raise NotImplementedError(
-                "Qwen4Exp on TPU does not support context parallelism yet."
-            )
+        _verify_parallel_config(parallel_config)
