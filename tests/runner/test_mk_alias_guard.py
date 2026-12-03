@@ -362,6 +362,22 @@ def test_a_writes_record_that_marks_no_pool_written_falls_back_to_the_roles():
     assert got == {"kv_t0": "the build's writes record (2 TC, 0 SC writes)"}
 
 
+def test_writes_source_names_what_decided():
+    """writes_source names the writes record, the role-rules fallback, or the
+    all-written cases, as MK_ALIASES reports it."""
+    roles = [(n, *ROLES[n]) for n in ORDER] + [("kv_t0", "pool", "t0", None, None)]
+    names = [r[0] for r in roles]
+    base = {"inputs": {"order": names, "outs": ["res"], "donate": []}}
+    rec = {"source": "build", "rev": "r1", "written": {"kv_t0": [1, 0]}}
+    assert mk_alias.writes_source(roles, base).startswith("role rules: the sidecar")
+    assert mk_alias.writes_source(roles, dict(base, operand_writes=rec)) == (
+        "writes record (source build, rev r1)"
+    )
+    empty = dict(base, operand_writes=dict(rec, written={}))
+    assert "marks no KV pool written" in mk_alias.writes_source(roles, empty)
+    assert mk_alias.writes_source(roles, None).startswith("all written")
+
+
 def test_read_only_roles_hold_the_digest_checks_roles():
     """The roles the read-only digest check takes as read only (Ruling
     244.4) are read-only here too, and no role is in both sets."""

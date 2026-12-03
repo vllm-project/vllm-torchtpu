@@ -187,6 +187,26 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
     return out
 
 
+def writes_source(roles, side: dict | None) -> str:
+    """Names what operand_writes judged the operands by: the build's writes
+    record, the role rules (no record, or a record marking no KV pool written),
+    or every operand written (no usable operand order or record)."""
+    inputs = (side or {}).get("inputs") or {}
+    order = inputs.get("order")
+    if order is None or list(order) != [r[0] for r in roles]:
+        return "all written: no sidecar operand order matching the bind"
+    record = (side or {}).get("operand_writes")
+    if record is None:
+        return "role rules: the sidecar has no operand_writes"
+    written = record.get("written")
+    if not isinstance(written, dict):
+        return "all written: operand_writes has no 'written' map"
+    pools = [n for n, role, *_ in roles if role in ("pool", "index")]
+    if pools and not any(n in written for n in pools):
+        return "role rules: operand_writes marks no KV pool written"
+    return f"writes record (source {record.get('source')}, rev {record.get('rev')})"
+
+
 def buffer_groups(xs) -> list[list[int]]:
     """Gives the positions of the operands that share one buffer (the same
     storage on the same device, the storage's address as torch_tpu hands the
@@ -275,5 +295,13 @@ def first_call(op, xs) -> None:
     op.info["aliases"] = recs
     logger.info(
         "MK_ALIASES %s",
-        json.dumps({"rank": op.rank, "rows": rows, "tensors": recs}, sort_keys=True),
+        json.dumps(
+            {
+                "rank": op.rank,
+                "rows": rows,
+                "tensors": recs,
+                "writes_from": writes_source(op.roles, op.export_side),
+            },
+            sort_keys=True,
+        ),
     )
