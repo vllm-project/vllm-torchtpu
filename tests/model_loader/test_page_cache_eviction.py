@@ -101,7 +101,9 @@ def test_eviction_stops_prefetch_before_evicting(tmp_path, monkeypatch):
     monkeypatch.setattr(mlp, "_loaded_weight_files", {str(path): None})
     monkeypatch.setattr(mlp, "_prefetches", [])
     monkeypatch.setattr(
-        mlp, "_local_tensor_ranges", lambda p, ids, unused=None: [(0, 64 * 4)]
+        mlp,
+        "_local_tensor_ranges",
+        lambda p, ids, unused=None, is_stacked=None: [(0, 64 * 4)],
     )
 
     events: list[str] = []
@@ -409,7 +411,7 @@ def test_stop_during_header_scan_skips_reads(tmp_path, monkeypatch):
     scanned: list[str] = []
     in_scan = threading.Event()
 
-    def ranges(path, ids, unused=None):
+    def ranges(path, ids, unused=None, is_stacked=None):
         scanned.append(path)
         _, stop = mlp._prefetches[0]
         in_scan.set()
@@ -436,7 +438,9 @@ def test_ended_prefetch_threads_are_dropped(tmp_path, monkeypatch):
     path.write_bytes(b"\0" * 64)
     monkeypatch.setattr(mlp, "_prefetches", [])
     monkeypatch.setattr(
-        mlp, "_local_tensor_ranges", lambda p, ids, unused=None: [(0, 64)]
+        mlp,
+        "_local_tensor_ranges",
+        lambda p, ids, unused=None, is_stacked=None: [(0, 64)],
     )
     mlp._start_ep_range_prefetch([str(path)], set(), None, num_threads=1, block_size=64)
     first, _ = mlp._prefetches[0]
