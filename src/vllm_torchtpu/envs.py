@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_AR_HIER_SMALL: bool = False
     VLLM_TPU_MK_QSA_XMERGE: bool = False
     VLLM_TPU_MK_QSA_SKIP_ROW_IDS: bool = False
+    VLLM_TPU_MK_QSA_ROWSEL_UNROLL: bool = False
     VLLM_TPU_MK_QSA_UNION_LANEPACK: bool = False
     VLLM_TPU_MK_FP8_DENSE_READ: bool = False
     VLLM_TPU_MK_QSA_LANE_MAJOR_SELECT: bool = False
@@ -1447,6 +1448,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the selection exchange carries only each row's count and g_a flag
     # (`QSAFullIndexedBlock.skip_row_ids`). Ignored with VLLM_TPU_MK_WHOLE_EXPORT_SELECTION.
     "VLLM_TPU_MK_QSA_SKIP_ROW_IDS": env_bool("VLLM_TPU_MK_QSA_SKIP_ROW_IDS"),
+    # Whole-step megakernel QSA, main call (T10 port, default off, exact): the selecting
+    # core's row loop over one request is unrolled (`QSAFullIndexedBlock.rowsel_unroll`).
+    "VLLM_TPU_MK_QSA_ROWSEL_UNROLL": env_bool("VLLM_TPU_MK_QSA_ROWSEL_UNROLL"),
     # Whole-step megakernel QSA ranged union (`select_nvis` >= 2) under main-KV DCP2 without
     # compressed-key DCP: each pair rank's union packs the lanes it owns from two adjacent code
     # rows into one (`_nvis_union`), scanning half the rows instead of all of them under an

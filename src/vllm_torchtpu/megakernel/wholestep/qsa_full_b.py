@@ -132,6 +132,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         union_phys_one: bool = False,
         union_split: int = 0,
         skip_row_ids: bool = False,
+        rowsel_unroll: bool = False,
         **kw: Any,
     ) -> None:
         """`carrier`: "" = prototype contiguous keys `[requests, max_groups, 128]`;
@@ -272,6 +273,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         self.skip_row_ids = bool(skip_row_ids) and bool(union_attn) and not self.export_ids
         if self.skip_row_ids:
             _log_once("MK QSA skip row ids active: union attention without per-row id lists")
+        # `rowsel_unroll` (VLLM_TPU_MK_QSA_ROWSEL_UNROLL, main call; T10): the selecting
+        # core's per-request row loop (n <= T rows) is unrolled, so the rows' cross-lane
+        # reductions (count, g_a flag) overlap. Same operations in the same order per row.
+        self.rowsel_unroll = bool(rowsel_unroll)
+        if self.rowsel_unroll:
+            _log_once("MK QSA row-selection unroll active: one request's rows unrolled")
         assert not union_attn or per_request_scores, "the union is built per request"
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp

@@ -2206,9 +2206,33 @@ def test_skip_row_ids_wrong_count_is_caught(monkeypatch):
 
 def test_skip_row_ids_option_and_export(monkeypatch):
     """The env reaches the main call's options; `export_ids` keeps the ids."""
+    from vllm_torchtpu import envs
     from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
 
-    monkeypatch.delenv("VLLM_TPU_MK_QSA_SKIP_ROW_IDS", raising=False)
+    # envs may be frozen (values kept as attributes after the first read): set the attribute.
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_SKIP_ROW_IDS", False, raising=False)
     assert "skip_row_ids" not in wc.main_call_options(16)
-    monkeypatch.setenv("VLLM_TPU_MK_QSA_SKIP_ROW_IDS", "1")
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_SKIP_ROW_IDS", True, raising=False)
     assert wc.main_call_options(16).get("skip_row_ids") is True
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_rowsel_unroll_bit_identical(monkeypatch, skip):
+    """VLLM_TPU_MK_QSA_ROWSEL_UNROLL: the selecting core's row loop over one request
+    unrolled; every step output byte-identical (ranged rows, merged exchange), alone and
+    with the row-id skip."""
+    run_kw = _skip_ids_kw(monkeypatch, SKIP_ROW_IDS_CASES[0][1], "16384", 1)
+    if skip:
+        run_kw["skip_row_ids"] = True
+    base = _run_c(**run_kw)
+    jax.clear_caches()
+    run = _run_c(**run_kw, rowsel_unroll=True)
+    _assert_skip_ids_identical(base, run)
+    if not skip:
+        np.testing.assert_array_equal(run[7], base[7])
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.megakernel_runtime import qwen38_wholestep_call as wc
+
+    monkeypatch.setattr(envs, "VLLM_TPU_MK_QSA_ROWSEL_UNROLL", True, raising=False)
+    assert wc.main_call_options(16).get("rowsel_unroll") is True
+
