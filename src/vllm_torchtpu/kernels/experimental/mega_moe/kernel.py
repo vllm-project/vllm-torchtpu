@@ -172,7 +172,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
-            act, probe, wsplit=1, wdma=False, ar_shot=0):
+            act, probe, wsplit=1, wdma=False, ar_shot=0, gate_pre=False):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -180,7 +180,9 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     (recv1, red1, y1, recv2, red2, part, xn_v, g_v, gcol_v, acc, wv, sv, hl_v, hit_s, nh_s, *rest) = rest
     if bd2:
         xbd, hbd, *rest = rest
-    shot1 = shot2 = None
+    shot1 = shot2 = gbf = None
+    if gate_pre:
+        gbf, *rest = rest
     if ar_shot & 1:
         shot1, *rest = rest
     if ar_shot & 2:
@@ -219,13 +221,15 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
-    def all_reduce(src, recv, red, dst, sems, local=False, shot=None):
+    def all_reduce(src, recv, red, dst, sems, local=False, shot=None, under=None):
         """tp_all_reduce's protocol on src [mp, h] (a VMEM ref) into dst; returns the sends to wait. With shot (an
         [n, mp, h] VMEM ref): one round instead of two, every rank sends its whole partial to every peer and sums
         the n partials in rank order in f32 (the bits of the reduce-scatter's chunk sums, one bf16 rounding)."""
         rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
+            if under is not None:
+                under()
             return []
         if shot is not None:
             out = []
@@ -236,6 +240,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
                 c.start()
                 out.append(c)
             shot[me] = src[...]
+            if under is not None:
+                under()
             for step in range(1, n):
                 t = lax.rem(me + n - step, n)
                 pltpu.make_async_copy(shot.at[t], shot.at[t], rs_recv.at[t]).wait_recv()
@@ -262,6 +268,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
 
         sends = send_all(lambda t: chunk(src, t), recv.at[me], rs_send, rs_recv)
         recv[me] = src[:, pl.ds(pl.multiple_of(me * cw, cw), cw)]
+        if under is not None:  # vector work with no dependence on the reduction, issued under its first round
+            under()
         recv_all(lambda t: recv.at[t], rs_recv)
         a = recv[0].astype(F32)
         for s_ in range(1, n):
@@ -273,7 +281,11 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         return sends
 
     # 1. all-reduce of the o_proj partial.
-    sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, "ar1_local" in probe, shot1)
+    def gate_cast():
+        gbf[...] = gate_v[...].astype(BF16)
+
+    sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, "ar1_local" in probe, shot1,
+                       gate_cast if gate_pre and router_prec != "f32" else None)
 
     # 2. residual add (rounded) + Gemma RMSNorm in f32.
     if "norm_off" in probe:
@@ -301,7 +313,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         if router_prec == "f32":
             xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
         else:
-            xg, wg, prec = xn, gate_v[...].astype(BF16), None
+            # gate_pre: the bf16 router weight was cast under the first all-reduce's first round (same bits).
+            xg, wg, prec = xn, (gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
         dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
         logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
         scores = jax.nn.sigmoid(logits)
@@ -466,7 +479,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
 
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
-           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, wsplit=1, wdma=False, ar_shot=0):
+           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, wsplit=1, wdma=False, ar_shot=0,
+           gate_pre=False):
     fs = f2 // 2
     k = h
     nch = (rows - k) // fs
@@ -477,7 +491,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     kern = functools.partial(
         _kernel, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
-        wsplit=wsplit, wdma=wdma, ar_shot=ar_shot)
+        wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre)
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
@@ -497,6 +511,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     ]
     if bd2:
         scratch += [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), BF16), pltpu.VMEM((2 * mp, 2 * QB), BF16)]
+    if gate_pre:
+        scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), BF16)]
     scratch += [pltpu.VMEM((n, mp, h), BF16)] * ((ar_shot & 1) + (ar_shot >> 1 & 1))
     if wdma:
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
@@ -509,6 +525,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     # left XLA no room to prefetch the next layer's weights under this call (chain HLO: serialized copies).
     used = vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype, w_dtype, sw_dtype, weights=wdma)
     used += ((ar_shot & 1) + (ar_shot >> 1 & 1)) * _nbytes((n, mp, h), BF16)
+    used += _nbytes((e, h), BF16) if gate_pre else 0
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern, **extra,
@@ -530,7 +547,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
 def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, wsplit=1,
-             wdma=False, ar_shot=0):
+             wdma=False, ar_shot=0, gate_pre=False):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -549,7 +566,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     production. wsplit: each expert record as that many row-slice DMAs (same bytes). wdma: the router and
     shared-expert weights are HBM operands the kernel DMAs into VMEM scratch at entry, under the barrier and the
     first all-reduce (same bits). ar_shot: bit 0 / bit 1 run the first / second all-reduce as one round (every
-    partial to every peer, rank-order f32 sum: same bits as the two-round protocol)."""
+    partial to every peer, rank-order f32 sum: same bits as the two-round protocol). gate_pre: the f32 -> bf16
+    cast of the router weight runs under the first all-reduce's first round, off the router's path (same bits)."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -571,7 +589,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     call = _build(n, mp, h, e, topk, int(sh_w1.shape[1]), rows, int(ts.shape[1]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
-                  int(wsplit), bool(wdma), int(ar_shot))
+                  int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"))
     outs = call(rank.reshape(1).astype(jnp.int32), xa, res, norm_w.reshape(1, h).astype(F32),
                 bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
                 sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)

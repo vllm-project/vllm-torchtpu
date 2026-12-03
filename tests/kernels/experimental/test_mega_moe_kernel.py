@@ -328,3 +328,21 @@ def test_ar_shot_fault_is_caught():
     """Positive control on the ar_shot path: dropping the shared expert turns the oracle red."""
     got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(ar_shot=3))
     assert _report(got, want)["out"]["rel_l2"] > 2e-2
+
+
+@pytest.mark.parametrize("t,kw", [(8, dict(gate_pre=True)), (40, dict(gate_pre=True)),
+                                  (8, dict(gate_pre=True, ar_shot=3))])
+def test_gate_pre_is_bitwise(t, kw):
+    """gate_pre (router weight cast under the first all-reduce) gives the same bits."""
+    wts = _weights(seed=13)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=kw)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_gate_pre_tie_fault_is_caught():
+    """Positive control on the gate_pre path: the tie rule flipped turns the oracle red."""
+    got, want = _run(8, _weights(seed=5, tie=True), mutate="tie_high", mk_kw=dict(gate_pre=True))
+    rec = _report(got, want)
+    assert (not rec["ids_equal"]) or rec["routing"]["rel_l2"] > 1e-2, rec
