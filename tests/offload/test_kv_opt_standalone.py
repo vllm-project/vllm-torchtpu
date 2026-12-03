@@ -602,12 +602,16 @@ class TestEnvsAndSyntax(unittest.TestCase):
                         typed_names.add(stmt.target.id)
 
         expected = {
+            "VLLM_TPU_OFFLOAD_TIER_CLASSES": False,
+            "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": 4.7,
+            "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": False,
             "VLLM_TPU_OFFLOAD_DIVERGENT_HITS": False,
             "VLLM_TPU_OFFLOAD_TIER_POLICY": "write_through",
             "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": "",
             "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": 0.25,
             "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": False,
             "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": 0,
+            "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": False,
         }
         mod = _load_module_direct("_test_envs", "vllm_torchtpu/envs.py")
         try:
@@ -651,10 +655,12 @@ class TestEnvsAndSyntax(unittest.TestCase):
         files = (
             "vllm_torchtpu/envs.py",
             "vllm_torchtpu/distributed/kv_transfer/tpu_multi_connector.py",
+            "vllm_torchtpu/offload/model_hooks.py",
             "vllm_torchtpu/offload/slru.py",
             "vllm_torchtpu/offload/victim.py",
             "vllm_torchtpu/offload/raiden_store.py",
             "vllm_torchtpu/offload/raiden_connector.py",
+            "vllm_torchtpu/offload/tier_classes.py",
         )
         for rel in files:
             path = SRC_ROOT / rel
@@ -931,14 +937,20 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertFalse(mgr._slru.contains(k1))
             self.assertGreaterEqual(mgr.slru_stats().pruned, 1)
 
-    def test_slru_victim_rehit_touch_and_unwind(self):
+    def test_slru_victim_rehit_touch_unwind_and_tiered_telemetry(self):
         with _StubEnv():
             import vllm_torchtpu.offload.raiden_store as rs
+            from vllm_torchtpu.offload.tier_classes import (
+                TierClass,
+                TieredOffloadingManager,
+                TierPlan,
+            )
 
             store_types = SimpleNamespace(
                 BlockStatus=_FakeBlockStatus, RaidenBlockId=_FakeRaidenBlockId
             )
             store_m = CapacityLRUStore(capacity=8)
+            store_c = CapacityLRUStore(capacity=4)
             main_mgr = rs.RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=8,
                 offload_logical_blocks_capacity=8,
@@ -946,13 +958,39 @@ class TestSlruWithRaidenManager(unittest.TestCase):
                 world_size=1,
                 raiden_controller_port=0,
                 raiden_job_name="main",
+                track_held=True,
                 slru_probation_frac=0.25,
                 store=store_m,
                 store_types=store_types,
             )
+            ckpt_mgr_lru = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=4,
+                offload_logical_blocks_capacity=4,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="gdn-c",
+                track_held=True,
+                slru_probation_frac=None,
+                store=store_c,
+                store_types=store_types,
+            )
+            c_main = TierClass("main", 0, "main", (4,), ((0,),), row_bytes=1024)
+            c_ckpt = TierClass("gdn-c", 1, "gdn", (2,), ((0,),), row_bytes=1024)
+            plan = TierPlan(
+                (c_main, c_ckpt),
+                budget=12 * 1024,
+                ratio=2.0,
+                token_blocks=8,
+                checkpoints=4,
+            )
+            tiered = TieredOffloadingManager(plan, [main_mgr, ckpt_mgr_lru])
 
+            # Store one key in main, one checkpoint key in gdn-c.
             km0, km1 = _block_key(0, group=4), _block_key(1, group=4)
+            kc0 = _block_key(0, group=2)
             self._store_batch(main_mgr, store_m, 1, [km0, km1])
+            self._store_batch(ckpt_mgr_lru, store_c, 2, [kc0])
             self.assertTrue(main_mgr._slru.is_probation(km0))
             self.assertTrue(main_mgr._slru.is_probation(km1))
 
@@ -963,7 +1001,7 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertEqual(store_m.pinned_counts(), {})
 
             # touch() promotes km0 to protected with zero leaked pins.
-            main_mgr.touch([km0], _new_req_ctx("t"))
+            tiered.touch([km0], _new_req_ctx("t"))
             self.assertTrue(main_mgr._slru.is_protected(km0))
             self.assertEqual(store_m.pinned_counts(), {})
 
@@ -974,9 +1012,71 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertTrue(main_mgr._slru.is_protected(km1))
             self.assertEqual(store_m.pinned_counts(), {})
 
-            # demote_keys moves km0 back to probation.
-            self.assertEqual(main_mgr.demote_keys([km0]), 1)
+            # demote_keys moves km0 back to probation; gdn-c (plain LRU) returns 0.
+            self.assertEqual(tiered.demote_keys([km0, kc0]), 1)
             self.assertTrue(main_mgr._slru.is_probation(km0))
+
+            # Telemetry line contains slru= for main ONLY (not for plain-LRU gdn-c!).
+            line = tiered.telemetry_line(now=100.0)
+            self.assertIn("tier[main]", line)
+            self.assertIn("slru=1/1(", line)
+            ckpt_part = line.split("tier[gdn-c]")[1]
+            self.assertNotIn("slru=", ckpt_part)
+
+    def test_tiered_manager_host_resident_prefix_and_probe(self):
+        with _StubEnv():
+            import vllm_torchtpu.offload.raiden_store as rs
+            from vllm_torchtpu.offload.tier_classes import (
+                TierClass,
+                TieredOffloadingManager,
+                TierPlan,
+            )
+
+            store_types = SimpleNamespace(
+                BlockStatus=_FakeBlockStatus, RaidenBlockId=_FakeRaidenBlockId
+            )
+            store_m = CapacityLRUStore(capacity=8)
+            store_c = CapacityLRUStore(capacity=4)
+            main_mgr = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=8,
+                offload_logical_blocks_capacity=8,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="main",
+                store=store_m,
+                store_types=store_types,
+            )
+            ckpt_mgr = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=4,
+                offload_logical_blocks_capacity=4,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="gdn-c",
+                store=store_c,
+                store_types=store_types,
+            )
+            c_main = TierClass("main", 0, "main", (4,), ((0,),), row_bytes=1024)
+            c_ckpt = TierClass("gdn-c", 1, "gdn", (2,), ((0,),), row_bytes=1024)
+            plan = TierPlan(
+                (c_main, c_ckpt),
+                budget=12 * 1024,
+                ratio=2.0,
+                token_blocks=8,
+                checkpoints=4,
+            )
+            tiered = TieredOffloadingManager(plan, [main_mgr, ckpt_mgr])
+            km0, km1, km2 = (_block_key(i, group=4) for i in range(3))
+            kc0 = _block_key(0, group=2)
+            self._store_batch(main_mgr, store_m, 1, [km0, km1])
+            self._store_batch(ckpt_mgr, store_c, 2, [kc0])
+            self.assertEqual(tiered.host_resident_prefix([km0, km1, km2]), 2)
+            self.assertEqual(tiered.host_resident_prefix([km0, kc0, km2]), 2)
+            probed = tiered._probe(tiered._sub_hashes(km0) + tiered._sub_hashes(kc0))
+            self.assertEqual(len(probed), 2)
+            self.assertEqual(store_m.pinned_counts(), {})
+            self.assertEqual(store_c.pinned_counts(), {})
 
 
 class TestSupersededCheckpointTracker(unittest.TestCase):

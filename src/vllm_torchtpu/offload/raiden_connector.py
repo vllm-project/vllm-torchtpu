@@ -134,6 +134,7 @@ from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
 )
+from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
@@ -255,6 +256,51 @@ class _ParkedStore:
     acks: int = 0
 
 
+def _planned_region_storages(
+    kv_cache_config: KVCacheConfig,
+    kv_caches: Mapping[str, torch.Tensor | list[torch.Tensor]],
+) -> tuple[dict[int, tuple[torch.UntypedStorage, torch.device]], list[set[int]]]:
+    """The pool storages keyed by the region the model's plan gives their
+    layers (``layer_to_pool_index``), in region order, and each group's region
+    set. Fails when a layer's tensors sit outside its planned region's storage
+    or two regions share one."""
+    from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
+
+    index = layer_to_pool_index(kv_cache_config)
+    by_region: dict[int, tuple[torch.UntypedStorage, torch.device]] = {}
+    unplanned: list[tuple[str, torch.UntypedStorage]] = []
+    for name, layer_kv_cache in kv_caches.items():
+        state_tensors = (
+            [layer_kv_cache]
+            if isinstance(layer_kv_cache, torch.Tensor)
+            else layer_kv_cache
+        )
+        for tensor in state_tensors:
+            storage = tensor.untyped_storage()
+            if name not in index:
+                unplanned.append((name, storage))
+                continue
+            region = index[name]
+            seen = by_region.setdefault(region, (storage, tensor.device))
+            assert seen[0].data_ptr() == storage.data_ptr(), (
+                f"host tier classes: layer {name} is planned in pool region "
+                f"{region} but its tensor sits in another storage"
+            )
+    ptrs = [storage.data_ptr() for storage, _ in by_region.values()]
+    assert len(set(ptrs)) == len(ptrs), (
+        "host tier classes: two planned pool regions share one storage"
+    )
+    assert sorted(by_region) == list(range(len(by_region))), sorted(by_region)
+    for name, storage in unplanned:
+        # A layer that shares another's cache: it must sit in a region.
+        assert storage.data_ptr() in ptrs, (
+            f"host tier classes: layer {name} is outside every planned region"
+        )
+    group_regions = [
+        {index[name] for name in group.layer_names}
+        for group in kv_cache_config.kv_cache_groups
+    ]
+    return {r: by_region[r] for r in sorted(by_region)}, group_regions
 def divergent_hits_restore_state(
     kv_cache_config: KVCacheConfig, offloaded_group_ids: Iterable[int]
 ) -> bool:
@@ -568,9 +614,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 "TPURaidenOffloadingConnector does not support "
                 "sync_load_budget_bytes: its loads always complete asynchronously."
             )
-        assert isinstance(self.manager, RaidenOffloadingManager)
-        self._raiden_manager: RaidenOffloadingManager = self.manager
+        assert isinstance(
+            self.manager, (RaidenOffloadingManager, TieredOffloadingManager)
+        )
+        self._raiden_manager: RaidenOffloadingManager | TieredOffloadingManager = (
+            self.manager
+        )
         self._fence_pending: dict[int, _ParkedStore] = {}
+        # With the tier classes a drain that times out stops the engine: the
+        # source blocks are about to be reused under a live DMA, and a save
+        # that lands later would publish their new bytes under the old hash.
+        self._fatal_drain = isinstance(self.manager, TieredOffloadingManager)
         # VLLM_TPU_OFFLOAD_DIVERGENT_HITS: every tier load restores the state
         # groups at its boundary (read by supports_divergent_local_hybrid_hits).
         self._restores_state = divergent_hits_restore_state(
@@ -604,6 +658,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     "cannot be combined with store_policy='write_back'"
                 )
             self._enable_victim_policy(spec, vllm_config)
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE:
+            self._enable_exclusive_restore()
         if tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC:
             self._enable_victim_async(tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC)
         self._superseded_tracker: victim.SupersededCheckpointTracker | None = None
@@ -727,6 +783,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             f"offload-tier telemetry: {counters} "
             f"fence_pending={len(self._fence_pending)}"
         )
+        manager = self.__dict__.get("_raiden_manager")
+        if isinstance(manager, TieredOffloadingManager):
+            line += " " + manager.telemetry_line()
+        if self.__dict__.get("_excl", False) and manager is not None:
+            stats = manager.excl_stats()
+            if isinstance(stats, dict):
+                stats = [stats]
+            totals = {
+                k: sum(s[k] for s in stats)
+                for k in ("calls", "asked", "evicted", "abandoned", "discarded")
+            }
+            line += " excl_restore=" + ",".join(f"{k}:{v}" for k, v in totals.items())
         vasync = self.__dict__.get("_vasync")
         if vasync is not None:
             line += " " + vasync.telemetry()
@@ -755,6 +823,28 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             "eviction, keep on load); groups %s, young-block guard %d steps",
             sorted(self._victim_groups),
             self._victim_min_age,
+        )
+
+    def _enable_exclusive_restore(self) -> None:
+        """``VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE``: a landed load's host copy is
+        evicted. Only with the victim policy, which stores the block again
+        when HBM evicts it; write-through would never store it back."""
+        if not self.__dict__.get("_victim", False):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE "
+                f"needs {victim.POLICY_ENV}=victim (the host tier stores a block "
+                "again only when HBM evicts it)"
+            )
+        manager = self._raiden_manager
+        manager.set_exclusive_restore(True)
+        self._excl = True
+        logger.info(
+            "TPURaidenOffloadingConnector: host-tier exclusive restore on (a "
+            "landed load's host copy is evicted with KVCacheStore.evict; HBM "
+            "eviction stores it again); %s",
+            "classes " + ",".join(c.name for c in manager.classes)
+            if isinstance(manager, TieredOffloadingManager)
+            else "single store",
         )
 
     def _enable_victim_async(self, reserve: int) -> None:
@@ -813,6 +903,16 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 t0 = time.perf_counter()
                 manager.submit_store_job(job_id, keys, [source[k] for k in keys])
                 done = manager.drain_jobs({job_id})
+                if self.__dict__.get("_fatal_drain", False) and not any(
+                    f.job_id == job_id for f in done
+                ):
+                    raise RuntimeError(
+                        f"TPURaidenOffloadingConnector: victim store job {job_id} "
+                        f"({len(keys)} keys) did not finish within the drain timeout; "
+                        "its source blocks are about to be reused under a live "
+                        "transfer, so the engine stops before this step's metadata "
+                        "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
+                    )
                 tel["victim_drain_us"] = tel.get("victim_drain_us", 0) + int(
                     (time.perf_counter() - t0) * 1e6
                 )
@@ -1046,51 +1146,76 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # the late stores first.
         late_launched = {j for j in late_ids if manager.is_job_launched(j)}
         late_drained = manager.drain_jobs(late_launched) if late_launched else []
-
-        # Submit load jobs immediately: destination HBM blocks are freshly
-        # allocated and safe to write into.
-        for job_id, job in meta.load_jobs.items():
-            src_spec, dst_spec = job.src_spec, job.dst_spec
-            assert isinstance(src_spec, RaidenLoadStoreSpec)
-            assert isinstance(dst_spec, GPULoadStoreSpec)
-            device_block_ids = dst_spec.block_ids.tolist()
-            assert len(device_block_ids) == len(src_spec.keys), (
-                len(device_block_ids),
-                len(src_spec.keys),
-            )
-            manager.submit_load_job(
-                job_id,
-                src_spec.keys,
-                device_block_ids,
-                job.req_id,
-                pinned=src_spec.pinned,
-                host_block_ids=src_spec.host_block_ids,
-            )
-
-        # Handle jobs_to_flush (source blocks are about to be recycled):
-        # - Cancel fence-pending stores before they start.
-        # - Synchronously drain launched stores so DMA finishes before blocks
-        #   are overwritten.
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
         failed_load_req_ids: set[str] = set()
-        flush_ids = meta.jobs_to_flush or set()
-        launched_flush_ids: set[int] = set()
-        for job_id in flush_ids:
-            parked = self._fence_pending.pop(job_id, None)
-            if parked is not None:
-                manager.on_store_job_cancelled(parked.keys)
-                finished_store_ids.append(job_id)
-                # Avoid useless TPU sync if created and cancelled in the same step.
-                new_fence_ids.discard(job_id)
-                logger.debug(
-                    "TPURaidenOffloadingConnector: cancelled fence-pending "
-                    "store job %d (source blocks reused)",
-                    job_id,
+        drained: list = []
+
+        def submit_loads() -> None:
+            # Submit load jobs immediately: destination HBM blocks are freshly
+            # allocated and safe to write into.
+            for job_id, job in meta.load_jobs.items():
+                src_spec, dst_spec = job.src_spec, job.dst_spec
+                assert isinstance(src_spec, RaidenLoadStoreSpec)
+                assert isinstance(dst_spec, GPULoadStoreSpec)
+                device_block_ids = dst_spec.block_ids.tolist()
+                assert len(device_block_ids) == len(src_spec.keys), (
+                    len(device_block_ids),
+                    len(src_spec.keys),
                 )
-            elif job_id not in late_launched and manager.is_job_launched(job_id):
-                launched_flush_ids.add(job_id)
-        drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+                manager.submit_load_job(
+                    job_id,
+                    src_spec.keys,
+                    device_block_ids,
+                    job.req_id,
+                    pinned=src_spec.pinned,
+                    host_block_ids=src_spec.host_block_ids,
+                )
+        def flush() -> None:
+            nonlocal drained
+            # Handle jobs_to_flush (source blocks are about to be recycled):
+            # - Cancel fence-pending stores before they start.
+            # - Synchronously drain launched stores so DMA finishes before blocks
+            #   are overwritten.
+            flush_ids = meta.jobs_to_flush or set()
+            launched_flush_ids: set[int] = set()
+            for job_id in flush_ids:
+                parked = self._fence_pending.pop(job_id, None)
+                if parked is not None:
+                    manager.on_store_job_cancelled(parked.keys)
+                    finished_store_ids.append(job_id)
+                    # Avoid useless TPU sync if created and cancelled in the
+                    # same step.
+                    new_fence_ids.discard(job_id)
+                    logger.debug(
+                        "TPURaidenOffloadingConnector: cancelled fence-pending "
+                        "store job %d (source blocks reused)",
+                        job_id,
+                    )
+                elif job_id not in late_launched and manager.is_job_launched(job_id):
+                    launched_flush_ids.add(job_id)
+            if launched_flush_ids:
+                drained = manager.drain_jobs(launched_flush_ids)
+            if self.__dict__.get("_fatal_drain", False):
+                stuck = launched_flush_ids - {f.job_id for f in drained}
+                if stuck:
+                    raise RuntimeError(
+                        "TPURaidenOffloadingConnector: store jobs "
+                        f"{sorted(stuck)} did not finish within the drain timeout; "
+                        "their source blocks are about to be reused under a live "
+                        "transfer, so the engine stops before this step's metadata "
+                        "ships (VLLM_TPU_OFFLOAD_TIER_CLASSES). Rerun."
+                    )
+
+        if self.__dict__.get("_fatal_drain", False):
+            # Tier classes: a launched store whose source block this step
+            # reallocates finishes before any load is submitted, so a load
+            # into that block cannot land under the save's read.
+            flush()
+            submit_loads()
+        else:
+            submit_loads()
+            flush()
 
         # Collect completed/drained jobs for the worker echo channel.
         for finished_job in [*late_drained, *drained, *manager.poll_finished_jobs()]:
@@ -1589,18 +1714,63 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 f"share storage with offloaded layers {sharing}"
             )
 
+        from vllm_torchtpu.offload.model_hooks import get_offload_hooks
+
+        group_regions = None
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CLASSES:
+            # Host tier classes: each group refers to the regions its own
+            # layers occupy, by the model's plan, and the tensors are in
+            # region order (TPURaidenStoreOffloadingSpec._tier_worker).
+            pool_storages, group_regions = _planned_region_storages(
+                kv_cache_config, kv_caches
+            )
+
+        hooks = get_offload_hooks(getattr(self, "_vllm_config", None))
+        if hooks is not None:
+            # A worker's unified pool is several raw regions under the gcd
+            # group rule (2 per PP8 stage); every one must be registered.
+            expected = hooks.pool_regions(kv_cache_config)
+            assert len(pool_storages) == expected, (
+                "Host offload registers every pool region: found "
+                f"{len(pool_storages)} distinct storages, the KV cache config "
+                f"plans {expected}"
+            )
+
+        # Merged compressed keys: each carrier also holds the key region after
+        # the scheduler's pages, so a storage is longer than num_blocks pages. The
+        # page is the plan's, and the view covers the whole storage (block b is
+        # still row b; the merged-key mirror class addresses the region).
+        merged_page = None
+        if hooks is not None and hooks.merge_compressed_k_enabled():
+            merged_page = max(
+                g.kv_cache_spec.page_size_bytes for g in kv_cache_config.kv_cache_groups
+            )
+
         pool_tensors: list[CanonicalKVCacheTensor] = []
         for storage, device in pool_storages.values():
             storage_bytes = storage.nbytes()
-            assert storage_bytes % num_blocks == 0, (
-                "KV pool storage must hold whole scheduler blocks: "
-                f"storage_bytes={storage_bytes}, num_blocks={num_blocks}"
-            )
-            page_size_bytes = storage_bytes // num_blocks
+            if merged_page is not None:
+                page_size_bytes = merged_page
+                assert (
+                    storage_bytes % page_size_bytes == 0
+                    and storage_bytes >= num_blocks * page_size_bytes
+                ), (
+                    "KV pool storage must hold whole pages, at least the scheduler's: "
+                    f"storage_bytes={storage_bytes}, page={page_size_bytes}, "
+                    f"num_blocks={num_blocks}"
+                )
+                rows = storage_bytes // page_size_bytes
+            else:
+                assert storage_bytes % num_blocks == 0, (
+                    "KV pool storage must hold whole scheduler blocks: "
+                    f"storage_bytes={storage_bytes}, num_blocks={num_blocks}"
+                )
+                page_size_bytes = storage_bytes // num_blocks
+                rows = num_blocks
             int8_view = (
                 torch.empty(0, dtype=torch.int8, device=device)
                 .set_(storage)
-                .view(num_blocks, page_size_bytes)
+                .view(rows, page_size_bytes)
             )
             pool_tensors.append(
                 CanonicalKVCacheTensor(
@@ -1623,8 +1793,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                     tensor_idx=idx, page_size_bytes=pool_tensor.page_size_bytes
                 )
                 for idx, pool_tensor in enumerate(pool_tensors)
+                if group_regions is None or idx in group_regions[group_id]
             ]
-            for _ in offloading_config_module.get_offloading_group_ids(kv_cache_config)
+            for group_id in offloading_config_module.get_offloading_group_ids(
+                kv_cache_config
+            )
         ]
 
         self.connector_worker._init_worker(
