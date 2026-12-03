@@ -133,6 +133,10 @@ if TYPE_CHECKING:
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_KV_CACHE_GROUP_SIZE_RULE: str = "min"
+    TPU_PP_WARM_FIRST: bool = False
+    TPU_PP_WARM_FIRST_AGING: float = 10000.0
+    TPU_PP_WARM_FIRST_TIER: bool = False
+    TPU_PP_WARM_FIRST_WINDOW: int = 128
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -201,6 +205,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
+    VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
+    VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1038,6 +1044,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KV_CACHE_GROUP_SIZE_RULE": env_with_choices(
         "TPU_KV_CACHE_GROUP_SIZE_RULE", "min", ["gcd", "min"]
     ),
+    # Pipeline chunk scheduler: the head of the waiting queue is ordered by
+    # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
+    # for every second a request has waited, then by arrival (core/
+    # pp_chunk_scheduler.py _order_waiting). Off: first come, first served.
+    # Host-only.
+    "TPU_PP_WARM_FIRST": env_bool("TPU_PP_WARM_FIRST", default=False),
+    # Aging rate of TPU_PP_WARM_FIRST in prompt tokens per second waited. A
+    # request with U uncached tokens is passed only by requests that arrive
+    # less than U / rate seconds after it. 0: no aging. Host-only.
+    "TPU_PP_WARM_FIRST_AGING": env_nonnegative_float(
+        "TPU_PP_WARM_FIRST_AGING", 10000.0
+    ),
+    # With TPU_PP_WARM_FIRST: a prompt's tokens that the raiden offload
+    # connector's host pool holds count as cached too, as a tier load computes
+    # nothing (offload/raiden_connector.py host_tier_hit_tokens). Off: only the
+    # local prefix cache counts. Host-only.
+    "TPU_PP_WARM_FIRST_TIER": env_bool("TPU_PP_WARM_FIRST_TIER", default=False),
+    # Maximum number of waiting requests ordered by TPU_PP_WARM_FIRST each
+    # step. Positive values scan up to that many waiting requests (default 128);
+    # -1 scans the full waiting queue (unbounded). Host-only.
+    "TPU_PP_WARM_FIRST_WINDOW": env_int("TPU_PP_WARM_FIRST_WINDOW", 128),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
@@ -1343,6 +1370,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (core/mamba_checkpoint_retention.py). Default off. Host-only.
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT": env_bool(
         "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", default=False
+    ),
+    # With async scheduling off, the last pipeline stage returns its sampled
+    # tokens unwaited and replies from the worker's output thread, so its next
+    # step's host work overlaps the forward (runner/pp_last_async_output.py).
+    # Host-only.
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT": env_bool(
+        "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", default=False
+    ),
+    # Under VLLM_TPU_PP_LAST_ASYNC_OUTPUT, also admit a prefill-only MTP
+    # producer: its drafts stay on device as bucketed chunks and the copy gate
+    # is re-armed behind them (runner/pp_last_async_drafter.py). Host-only.
+    "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER": env_bool(
+        "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER", default=False
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.

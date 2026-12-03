@@ -235,6 +235,18 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Scheduler Mamba prefix-cache checkpoint retention (host-only).
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION",
     "VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT",
+    # The chunk scheduler's waiting order (engine side): it changes which
+    # requests/buckets a step carries, not the compiled programs.
+    "TPU_PP_WARM_FIRST",
+    "TPU_PP_WARM_FIRST_AGING",
+    "TPU_PP_WARM_FIRST_TIER",
+    "TPU_PP_WARM_FIRST_WINDOW",
+    # Last pipeline stage replies from the output thread (host only;
+    # runner/pp_last_async_output.py).
+    "VLLM_TPU_PP_LAST_ASYNC_OUTPUT",
+    # Last pipeline stage async output with a prefill-only MTP drafter (host
+    # only: the drafter's graph is unchanged; runner/pp_last_async_drafter.py).
+    "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
