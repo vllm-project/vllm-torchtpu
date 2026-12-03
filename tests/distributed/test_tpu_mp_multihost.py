@@ -125,6 +125,7 @@ def test_rendezvous_rejects_duplicate_slicebuilder_hosts(monkeypatch):
             master_addr="2001:db8::1",
             port=9001,
             key_prefix="test",
+            timeout=mp._RENDEZVOUS_TIMEOUT,
         )
 
 
@@ -301,6 +302,7 @@ def test_mp_ipv6_slicebuilder_uses_self_published_hosts(monkeypatch, bootstrap, 
                 local_world_size=4,
                 master_addr=leader_dns,
                 master_port=9000,
+                cpu_distributed_timeout=None,
             )
         )
     else:
@@ -313,6 +315,7 @@ def test_mp_ipv6_slicebuilder_uses_self_published_hosts(monkeypatch, bootstrap, 
                 data_parallel_master_ip=leader_dns,
                 world_size=2,
                 local_world_size=2,
+                cpu_distributed_timeout=None,
             ),
             8,
         )
@@ -358,6 +361,7 @@ def test_rendezvous_publishes_local_lws_ipv6_hostname(monkeypatch):
         master_addr=leader_dns,
         port=9001,
         key_prefix="test",
+        timeout=mp._RENDEZVOUS_TIMEOUT,
     )
     assert host_ips == ["2001:db8::9", "fd00:1::a"]
     assert sb_hosts == [leader_dns, worker1_dns]
