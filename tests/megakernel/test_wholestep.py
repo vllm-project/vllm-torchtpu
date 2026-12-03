@@ -1249,6 +1249,60 @@ def test_last_layer_with_tail_in_one_call():
 
 
 @pytest.mark.parametrize("T", [1, 4])
+def test_draft_step_kernel_row_io_bit_identical(T):
+    """The MK draft step's `Tiles.row_io` (hidden in, residual and step K-V out at
+    the B live rows): residual, step K-V rows and per-rank top tokens bitwise as at
+    M rows."""
+    from vllm_torchtpu.megakernel.wholestep.qsa_full_c import KR_NEW
+    from vllm_torchtpu.megakernel.wholestep.tail import TOP
+
+    R, V, Lt = 2, 384, 1
+
+    def run(row_io):
+        tiles = dataclasses.replace(_TILES, row_io=row_io)
+        ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=tiles)
+        d = wi.random_wholestep_inputs(
+            31, G, ex, Lt, budget=BUDGET, n_pages=PAGES, identical_experts=True,
+            first="qsa", vocab_shard=V,
+        )
+        d = wi.add_indexer_inputs(31, G, ex, d, Lt, max_groups=MAX_GROUPS, ctx=CTX_C)
+        d = wi.add_step_inputs(31, G, ex, d, Lt, ctx=CTX_C)
+        d = wi.add_per_layer(31, G, ex, d, Lt)
+        d = wi.add_carrier(31, d)
+        d.pop("_step_out", None)
+        idx = dict(
+            max_groups=MAX_GROUPS, pages_per_seq=d["mtab"].shape[-1], carrier="bf16",
+            chunk_pages=32, n_layers=1,
+        )
+        spec = wholestep_spec(
+            G, R, L=Lt, qsa=dict(budget=BUDGET), step=True, indexed=idx, first="qsa",
+            tail=dict(vocab_shard=V),
+        )
+        w_mk, states = wi.pack_wholestep(spec, G, ex, d, Lt)
+        mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
+        pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
+            mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states
+        )
+        io = ex.IO_ROWS
+        if io < ex.M:
+            hid_mk = jax.device_put(
+                hid_mk.reshape(R, ex.M, -1)[:, :io].reshape(R * io, -1), hid_mk.sharding
+            )
+        step, _ = kernel.make_step(mesh, spec, ex)
+        _, outs = step(pos_mk, hid_mk, w_mk, st_mk, *wi.extras_c(d, mesh, R))
+        B = ex.B
+        return [
+            np.asarray(outs[RESIDUAL_OUT], np.float32).reshape(R, io, -1)[:, :B],
+            np.asarray(outs[KV_NEW], np.float32).reshape(R, io, -1)[:, :B],
+            np.asarray(outs[KR_NEW], np.float32).reshape(R, io, -1)[:, :B],
+            np.asarray(outs[TOP]).reshape(R, ex.M, -1)[:, :B, :2],
+        ]
+
+    for a, b, name in zip(run(False), run(True), ("residual", "kv", "kr", "top")):
+        np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+@pytest.mark.parametrize("T", [1, 4])
 def test_draft_step_kernel_attention_moe_and_greedy_tail(T):
     """MTP draft step as one kernel call (VLLM_TPU_MK_DRAFT): one QSA layer at the served
     stage-C packing (in-kernel indexer, selection, step K/V) + MoE + final HC mixer +

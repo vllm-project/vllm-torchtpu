@@ -34,6 +34,7 @@ scores the VLLM_TPU_DRAFT_VOCAB draft vocabulary when that is set.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import Any
 
@@ -165,9 +166,12 @@ def build_draft_call(
     del layout  # the draft layer has no GDN state; kept for the whole-step signature
     R = mesh.size
     assert B % T == 0, (B, T)
+    tiles = wholestep_tiles(B, max_groups) if tiles is None else tiles
     ex = ExecSpec(
         R=R, B=B, T=T, ctx=128,
-        tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
+        # The hidden input and the residual / step K-V outputs at the B live rows, as
+        # the whole-step call's (`Tiles.row_io`): no pad before the kernel, no crop.
+        tiles=dataclasses.replace(tiles, row_io=True),
         interpret=interpret,
         # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
         debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),
@@ -198,7 +202,7 @@ def build_draft_call(
         "qsa_scales", "qsa_rope", "qsa_ctx", "qsa_ring",
     )
     pad = jax.shard_map(
-        lambda h: jnp.pad(h, ((0, M - B), (0, 0))), mesh=mesh, in_specs=tp,
+        lambda h: jnp.pad(h, ((0, ex.IO_ROWS - B), (0, 0))), mesh=mesh, in_specs=tp,
         out_specs=tp, check_vma=False,
     )
     unpad = jax.shard_map(
