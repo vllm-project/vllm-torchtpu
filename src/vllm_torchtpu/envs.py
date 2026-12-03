@@ -342,6 +342,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_LATENT_GATHER_FP8: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
+    TPU_PREFILL_OPROJ_PER_CHUNK: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
@@ -2497,6 +2498,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS": env_int(
         "TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS", 2048
     ),
+    # With TPU_PREFILL_SEQ_PARALLEL and without the rotated collectives
+    # (TPU_PREFILL_ROTATED_COLLECTIVES off, or a mesh they do not run on, such
+    # as one 4-chip host's 8 cores): a per-channel fp8 o_proj of a
+    # step with several combine chunks runs as one op that quantizes the
+    # step's rows once and projects and reduce-scatters each chunk as soon as
+    # it exists, so the reduce-scatter runs under the next chunk's matmul and
+    # no chunk is sliced out of a whole-step product. Same bits as the
+    # whole-step projection; off keeps today's o_proj path.
+    "TPU_PREFILL_OPROJ_PER_CHUNK": env_bool("TPU_PREFILL_OPROJ_PER_CHUNK"),
     # RMSNorm (and fused add + RMSNorm) on >= MIN_TOKENS rows of a >= MIN_HIDDEN
     # residual stream runs as one Pallas pass (layers/adapter/rmsnorm.py) instead of
     # XLA's reduce + re-read apply. Decode-sized batches are unchanged. Residual
