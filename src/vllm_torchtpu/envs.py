@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS: str = ""
     VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC: bool = False
     VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = False
+    VLLM_TPU_MK_GDN_REC_BATCHED: bool = False
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
@@ -1470,6 +1471,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
     # (`Qwen38PoolGDN.state_prefetch`, T10 port; default off). Exact: scheduling only.
     "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool("VLLM_TPU_MK_GDN_STATE_PREFETCH"),
+    # Megakernel GDN recurrence (`recurrence.rec_batched`, T10 port; default off): q/k L2
+    # norms of all rows before the row loop, verify rows request-interleaved, each head's
+    # update in vregs, gated RMS norm after the loop. Exact: same per-element math.
+    "VLLM_TPU_MK_GDN_REC_BATCHED": env_bool("VLLM_TPU_MK_GDN_REC_BATCHED"),
     # Whole-step megakernel (with VLLM_TPU_MK_BUCKET_TUNE): Batcher lane top-k for the
     # router (`moe.topk_lanes`) at b4..b48 (`MOE_TOPK_LANES_BUCKETS`, T10 port; default
     # off). Exact: distinct packed keys, same picks in the same order.

@@ -253,6 +253,10 @@ def mk_options_line(B: int, spec: Any, tiles: Any, label: str = "MK") -> str:
             parts.append("moe_topk_lanes=1")
     except (AttributeError, KeyError, TypeError):
         pass
+    from vllm_torchtpu.megakernel.blocks.gdn.recurrence import rec_batched
+
+    if rec_batched():
+        parts.append("gdn_rec_batched=1")
     return f"qwen38 {label} options b{B}: " + " ".join(parts)
 
 
