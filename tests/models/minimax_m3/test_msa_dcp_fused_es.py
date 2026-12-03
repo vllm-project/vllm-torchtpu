@@ -42,6 +42,28 @@ def test_es_matches_unfused_bitwise(ctx, pad, control):
     _run("fp4", ctx, pad, control, "shared,maxfree,opt=" + SERVED)
 
 
+@pytest.mark.parametrize(
+    "opt,ctx,pad,control",
+    [
+        ("rows+mt+pk", "5000", "0", "1"),
+        ("rows+mt+pk", "5000,3000,700", "8", "0"),
+        ("rows+mt+sh", "5000", "0", "1"),
+        ("rows+mt+sh", "5000,3000,700", "8", "0"),
+        ("rows+mt+pk+sh", "6000,2600,4100,900,3300", "8", "0"),
+        ("pk+sh", "6000,2600", "0", "0"),  # whole table in SMEM (no rows)
+    ],
+)
+def test_pk_sh_match_unfused_bitwise(opt, ctx, pad, control):
+    """``pk`` (packed operands, in-kernel hadamard) and ``sh`` (static KV
+    head) on the served combination: bit for bit the unfused call's."""
+    _run("fp4", ctx, pad, control, "shared,maxfree,opt=" + opt)
+
+
+def test_pk_mutation_detected():
+    """`msa_dcp_fused._MUTATE_PK`: the own-page column read as the limit."""
+    _run("fp4", "5000,3000,700", "8", "0", "maxfree,opt=rows+mt+pk,mutpk")
+
+
 def test_es_mutation_detected():
     """`msa_dcp_fused._MUTATE_ES`: each tile sends this rank's own half in
     place of the partner's; the bitwise oracle must see it."""
@@ -111,7 +133,7 @@ def _compile(tokens, seqs, pps=4096, pages=8192):
     "tokens,seqs",
     [(t, 4) for t in (8, 16, 24, 32)] + [(t, 16) for t in (8, 16, 24, 32, 40, 48)],
 )
-@pytest.mark.parametrize("opt", ["rows+mt", SERVED])
+@pytest.mark.parametrize("opt", ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh"])
 def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     """c4 buckets 8..32 (max_num_seqs 4), c16 8..48 (16): the fused call with
     and without ``es`` lowers on tpu7x at the served table size."""

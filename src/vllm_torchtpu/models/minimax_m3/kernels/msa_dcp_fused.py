@@ -76,13 +76,21 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     tile's partner half is copied to the partner as soon as it is stored,
 #     under this rank's half of the attention (and the later tiles), instead
 #     of after the whole attention. Per-row arithmetic unchanged: bitwise.
+#   pk: fewer operands for the call's prologue to copy in: the three [T, 1]
+#     per-token words (own page, its limit, table base) as one [T, 3] input
+#     (split into scratch in the kernel), the rank and the two zero scalar
+#     prefetches as one, and the 4-bit inverse rotation's Sylvester matrix
+#     built in the kernel (entries (-1)^popcount(i & j), exact in bf16)
+#     instead of read from a [D, D] input. Same values: bitwise.
+#   sh: the attention reads the cache's one KV head as a static 0 (page
+#     copies of the whole row width at a static offset). Same pages: bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -150,6 +158,8 @@ _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
 # Tests: "es" sends this rank's own half instead of the partner's (a fault
 # the bitwise oracle must catch).
 _MUTATE_ES = False
+# Tests: "pk" splits the own page into the limit column (a fault).
+_MUTATE_PK = False
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
 
@@ -205,6 +215,50 @@ def _device(axis, device, interpret):
     return device if interpret else {axis: device}
 
 
+def _sylvester(n: int, dtype) -> jax.Array:
+    """`msa_fp4.hadamard(n)` built in the kernel: ``(-1)^popcount(i & j)``."""
+    i = jax.lax.broadcasted_iota(jnp.int32, (n, n), 0)
+    j = jax.lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    x = i & j
+    shift = 1
+    while shift < n:
+        shift *= 2
+    shift //= 2
+    while shift >= 1:  # fold the bits: bit 0 ends as the parity
+        x = x ^ (x >> shift)
+        shift //= 2
+    return jnp.where((x & 1) == 0, 1.0, -1.0).astype(dtype)
+
+
+def _kernel_packed(*refs, fp4: bool, rows: bool = False, **kwargs):
+    """`_kernel` with the "pk" operands: one scalar prefetch ``[rank, 0, 0,
+    0]`` (then the table unless `rows`), the per-token words as one ``[T,
+    3]`` input in place of three ``[T, 1]`` ones, no hadamard input, and
+    three ``[T, 1]`` scratch refs last that the words are split into."""
+    lp_s, ll_s, base_s = refs[-3:]
+    refs = refs[:-3]
+    sp = refs[0]
+    n_sp = 1 if rows else 2
+    table = () if rows else (refs[1],)
+    q_ref, cand_ref, tok_ref = refs[n_sp : n_sp + 3]
+    rest = refs[n_sp + 3 :]
+    tok = tok_ref[...]
+    lp_s[...] = tok[:, 0:1]
+    ll_s[...] = tok[:, 0:1] if _MUTATE_PK else tok[:, 1:2]
+    base_s[...] = tok[:, 2:3]
+    # Inputs after the per-token words: [table (rows)], kv, [scale (4-bit)].
+    n_tail = (1 if rows else 0) + (2 if fp4 else 1)
+    tail_in, rest = rest[:n_tail], rest[n_tail:]
+    had = ("gen",) if fp4 else ()
+    std = (
+        sp.at[pl.ds(0, 1)], *table, sp.at[pl.ds(1, 2)], sp.at[pl.ds(3, 1)],
+        q_ref, cand_ref, lp_s, ll_s, base_s, *tail_in, *had, *rest,
+    )  # fmt: skip
+    if rows:  # `_kernel`'s rows order: prefetch (3), then the inputs
+        std = (std[0], std[1], std[2], *std[3:])
+    return _kernel(*std, fp4=fp4, rows=rows, **kwargs)
+
+
 def _kernel(
     *refs, fp4: bool, selection: str = "candidates", rows: bool = False, **kwargs
 ):
@@ -227,6 +281,9 @@ def _kernel(
         inputs = (*inputs, None, None)
         scratch = (*scratch[:16], None, None, *scratch[16:])
     sel_out = outs[1] if n_out == 2 else None
+    if isinstance(inputs[7], str):  # "pk": the hadamard is built in the kernel
+        inputs = (*inputs[:7], None)
+        kwargs["hadamard_gen"] = True
     return _body(*prefetch, *inputs, outs[0], *scratch, sel_out_ref=sel_out,
                  selection=selection, **kwargs)
 
@@ -283,6 +340,8 @@ def _body(
     merge_t: bool = False,
     probes: frozenset = frozenset(),
     early_send: bool = False,
+    hadamard_gen: bool = False,
+    static_head: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -474,6 +533,7 @@ def _body(
             table_rows=table_rows,
             pair=pair,
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
+            **({"static_head": True} if static_head else {}),
         )
     if on_write is not None and attn_write is None:
         for t in range(tiles):
@@ -529,6 +589,11 @@ def _body(
             w = jnp.concatenate([w, jnp.zeros((rows - tiles, lanes), w.dtype)], axis=0)
         weights.append(w.T)  # [Hl Bq, rows]: row h * Bq + t, column tile
     own_part = part_o.at[mine_heads]
+    rotate = (hadamard_ref is not None or hadamard_gen) and "nohad" not in probes
+    if rotate:
+        had = (
+            _sylvester(head_dim, o_ref.dtype) if hadamard_gen else hadamard_ref[...]
+        )
     for h in range(num_heads):
         cols = []
         for w_t in weights:
@@ -546,10 +611,8 @@ def _body(
         p0 = jnp.where(first, own, peer)
         p1 = jnp.where(first, peer, own)
         merged = (p0 * cols[0] + p1 * cols[1]).astype(o_ref.dtype)
-        if hadamard_ref is not None and "nohad" not in probes:  # back from the rotated basis
-            merged = jnp.dot(
-                merged, hadamard_ref[...], preferred_element_type=jnp.float32
-            )
+        if rotate:  # back from the rotated basis
+            merged = jnp.dot(merged, had, preferred_element_type=jnp.float32)
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
     _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
@@ -626,6 +689,8 @@ def fused_attend_and_merge(
     opt = fused_opt()
     probes = probe()
     pair = "pair" in opt
+    if "sh" in opt and kv_cache.shape[-1] != 2 * head_dim:
+        raise ValueError(f"{FUSED_OPT_ENV}: sh needs one KV head in the cache rows")
     if pair and "es" in opt:
         raise ValueError(f"{FUSED_OPT_ENV}: es does not run with pair")
     if pair:  # `_pair_loop`: two running groups + two in flight
@@ -657,12 +722,25 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
+    packed = "pk" in opt
+    if packed:
+        num_sp = 1 if stream_rows else 2
+        in_specs = (
+            [vmem] * 3 + ([hbm] if stream_rows else []) + ([hbm, hbm] if fp4 else [hbm])
+        )
+        pk_scratch = [pltpu.VMEM((num_tokens, 1), jnp.int32)] * 3
+    else:
+        num_sp = 3 if stream_rows else 4
+        in_specs = (
+            [vmem] * 5
+            + ([hbm] if stream_rows else [])
+            + ([hbm, hbm, vmem] if fp4 else [hbm])
+        )
+        pk_scratch = []
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3 if stream_rows else 4,
+        num_scalar_prefetch=num_sp,
         grid=(1,),
-        in_specs=[vmem] * 5
-        + ([hbm] if stream_rows else [])
-        + ([hbm, hbm, vmem] if fp4 else [hbm]),
+        in_specs=in_specs,
         out_specs=(vmem, vmem) if selection == "return" else vmem,
         scratch_shapes=[
             pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
@@ -693,6 +771,7 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((1,)),
             *rows_scratch,
+            *pk_scratch,
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
@@ -704,13 +783,14 @@ def fused_attend_and_merge(
         cand_in = candidates.astype(jnp.float32)
     res = tight_vmem.pallas_call(
         functools.partial(
-            _kernel,
+            _kernel_packed if packed else _kernel,
             fp4=fp4,
             selection=selection,
             rows=stream_rows,
             pair=pair,
             merge_t="mt" in opt,
             **({"early_send": True} if "es" in opt else {}),
+            **({"static_head": True} if "sh" in opt else {}),
             **({"probes": probes} if probes else {}),
             axis=axis,
             sm_scale=sm_scale,
@@ -729,20 +809,33 @@ def fused_attend_and_merge(
         ),
         interpret=_INTERPRET if interpret else False,
         name="minimax_m3_msa_dcp_fused_decode",
-    )(
-        rank,
-        *(() if stream_rows else (table,)),
-        jnp.zeros((2,), jnp.int32),
-        jnp.zeros((1,), jnp.int32),
-        q,
-        cand_in,
-        local_page[:, None],
-        local_limit[:, None],
-        base[:, None],
-        *((table,) if stream_rows else ()),
-        kv_cache,
-        *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
-    )
+    )(*(
+        (
+            jnp.concatenate([rank, jnp.zeros((3,), jnp.int32)]),
+            *(() if stream_rows else (table,)),
+            q,
+            cand_in,
+            jnp.stack([local_page, local_limit, base], axis=1).astype(jnp.int32),
+            *((table,) if stream_rows else ()),
+            kv_cache,
+            *((scale_cache,) if fp4 else ()),
+        )
+        if packed
+        else (
+            rank,
+            *(() if stream_rows else (table,)),
+            jnp.zeros((2,), jnp.int32),
+            jnp.zeros((1,), jnp.int32),
+            q,
+            cand_in,
+            local_page[:, None],
+            local_limit[:, None],
+            base[:, None],
+            *((table,) if stream_rows else ()),
+            kv_cache,
+            *((scale_cache, hadamard.astype(q.dtype)) if fp4 else ()),
+        )
+    ))
     if selection == "return":
         out, sel = res
         return out, sel[:, None, :]

@@ -708,6 +708,7 @@ def _kernel(
     table_rows=None,
     carry_full_width: bool = False,
     on_write=None,
+    static_head: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -755,7 +756,11 @@ def _kernel(
 
     `on_write` ``(tile, part, parts)``: called after a tile's output and lse
     rows of query-head part `part` of `parts` are stored (the fused DCP
-    call starts the partner's copy of them there)."""
+    call starts the partner's copy of them there).
+
+    `static_head`: the cache rows hold one KV head, read as the static 0
+    (each page copy is then the whole row width at a static offset, not a
+    window at a run-time one)."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -911,6 +916,8 @@ def _kernel(
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
     def group_head(w):
+        if static_head:
+            return 0
         if not tiles_per_head:
             return head_ref[0]
         tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
