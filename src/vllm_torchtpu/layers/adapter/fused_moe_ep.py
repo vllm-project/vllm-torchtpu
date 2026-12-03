@@ -65,6 +65,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -472,6 +473,25 @@ def _squeeze_channel_scale_checked(scale: torch.Tensor) -> torch.Tensor:
     while s.ndim > 2 and s.shape[1] == 1:
         s = s.squeeze(1)
     return s
+
+
+def register_fused_scale_buffers(
+    layer,
+    *,
+    scale_names: tuple[str, str] = ("w13_weight_scale", "w2_weight_scale"),
+) -> None:
+    """Stage squeezed FP4 scale tables as non-persistent buffers on `layer`."""
+    w13_param, w2_param = scale_names
+    tables = []
+    for param, buf in (
+        (w13_param, "_tpu_fused_w13_scale"),
+        (w2_param, "_tpu_fused_w2_scale"),
+    ):
+        table = fresh_buffer(getattr(layer, param).squeeze(2))
+        layer.register_buffer(buf, table, persistent=False)
+        tables.append(table)
+    if tables and tables[0].device.type == "tpu":
+        synchronize_tensors(tables)
 
 
 def prebuild_fused_moe_ep(
