@@ -41,7 +41,6 @@ from vllm.models.qwen4_exp.common.ngram_embedding import (
 )
 
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
-from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
 from vllm_torchtpu.models.qwen4_exp.config import TPUQwen4ExpConfig
@@ -61,6 +60,7 @@ from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     ngram_ids,
     token_requests,
 )
+from vllm_torchtpu.models.vllm import register_models
 
 HIDDEN = 16
 HC = 4
@@ -110,10 +110,12 @@ def _text_config(**overrides: object) -> Qwen4ExpTextConfig:
     ],
 )
 def test_qwen4_exp_is_registered(arch: str) -> None:
+    # The central registration still names the core model; the experimental
+    # tier, a later model directory, overrides it at plugin load.
     previous_model = ModelRegistry.models.get(arch)
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
-        register_layers()
+        register_models()
         assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
         assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
         assert arch in QWEN_GDN_ARCHITECTURES
