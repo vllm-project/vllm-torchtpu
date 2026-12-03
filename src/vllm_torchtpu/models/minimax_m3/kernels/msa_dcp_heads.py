@@ -483,8 +483,23 @@ def _pair_first_merge_by_head(
         return _combine(pick(out, keep), pick(lse, keep), got_o, got_l)
 
     out_far, lse_far = far_call()
-    o_far, l_far = pair_combine(out_far, lse_far, far)
-    o_far = o_far.astype(out_far.dtype if rs_out_precision else jnp.float32)
+    if rs_out_precision and out_far.dtype == jnp.bfloat16:
+        # The far head's pair combine in one kernel that reads block `keep` in
+        # place (as XLA ops: selects over all four blocks and an f32 combine,
+        # 4.2 us per layer at 384 rows against a 0.7 us HBM floor).
+        lse4 = lse_far.astype(jnp.float32).reshape(4, -1, lse_far.shape[-1])
+        keep, send = 2 * far + parity, 2 * far + 1 - parity
+        blocks = out_far.reshape(4, -1, *out_far.shape[1:])
+        got_o, got_l = (
+            jax.lax.ppermute(pick(x, send), axis, pair) for x in (blocks, lse4)
+        )
+        o_far, l_far = _combine_block(
+            out_far, keep, got_o[0], pick(lse4, keep)[0], got_l[0], interpret=interpret
+        )
+        o_far, l_far = o_far[None], l_far[None]
+    else:
+        o_far, l_far = pair_combine(out_far, lse_far, far)
+        o_far = o_far.astype(out_far.dtype if rs_out_precision else jnp.float32)
     cross = [(r, r ^ 2) for r in range(4)]
     other_o = jax.lax.ppermute(o_far, axis, cross)
     other_l = jax.lax.ppermute(l_far, axis, cross)
@@ -521,6 +536,43 @@ def _weights(l1, l2):
     w1, w2 = jnp.exp(l1 - peak), jnp.exp(l2 - peak)
     total = w1 + w2
     return w1, w2, total, peak + jnp.log(total)
+
+
+def _combine_block(out, keep, o2, l1, l2, *, interpret=False):
+    """``_combine(out[keep block], l1, o2, l2)`` (bf16 partials ``[Hl, T,
+    D]``, f32 LSEs ``[Hl, T]``) cast to bf16, and its LSE: op for op the XLA
+    combine, in one kernel that reads block `keep` (traced) of the head-major
+    ``out [4 Hl, T, D]`` in place."""
+    heads, num_tokens, head_dim = o2.shape
+    w1, w2, total, lse = _weights(l1, l2)
+    weights = jnp.stack([w1, w2, total]).transpose(0, 2, 1)  # [3, T, Hl]
+
+    def kernel(keep_ref, o1_ref, o2_ref, w_ref, out_ref):
+        del keep_ref
+        for h in range(heads):
+            w = [w_ref[k, :, h : h + 1] for k in range(3)]
+            o = jnp.where(w[0] > 0, o1_ref[h].astype(jnp.float32) * w[0], 0.0)
+            o = o + jnp.where(w[1] > 0, o2_ref[h].astype(jnp.float32) * w[1], 0.0)
+            out_ref[h] = jnp.where(w[2] > 0, o / w[2], 0.0).astype(out_ref.dtype)
+
+    full = lambda shape: pl.BlockSpec(shape, lambda i, k: (0,) * len(shape))  # noqa: E731
+    combined = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((heads, num_tokens, head_dim), lambda i, k: (k[0], 0, 0)),
+                full(o2.shape),
+                full(weights.shape),
+            ],
+            out_specs=full(o2.shape),
+        ),
+        out_shape=jax.ShapeDtypeStruct(o2.shape, jnp.bfloat16),
+        interpret=interpret,
+        name="minimax_m3_msa_dcp_pair_combine",
+    )(jnp.reshape(keep, (1,)).astype(jnp.int32), out, o2, weights)
+    return combined, lse
 
 
 def _merge_unrotate(out, keep, o2, o3, l1, l2, l3, *, interpret=False):

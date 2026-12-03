@@ -566,3 +566,27 @@ def test_fp4_targets_take_quantized_kv():
     got = msa.fp4_targets(*caches, kv, None, index_k, interpret=True)
     for g, w in zip(jax.tree.leaves(got), jax.tree.leaves(want)):
         np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
+
+
+@pytest.mark.parametrize("keep", [0, 3])
+def test_combine_block_is_the_xla_combine(keep):
+    """`_combine_block` (the far KV head's pair combine of
+    `_pair_first_merge_by_head` in one kernel) is `_combine` of block `keep`
+    cast to bf16, bit for bit, LSE included, with zero-weight (-inf) rows."""
+    heads, tokens = 8, 48
+    rng = np.random.default_rng(keep)
+    out = jnp.asarray(rng.standard_normal((4 * heads, tokens, HEAD_DIM)), jnp.bfloat16)
+    o2 = jnp.asarray(rng.standard_normal((heads, tokens, HEAD_DIM)), jnp.bfloat16)
+    l1, l2 = (rng.standard_normal((heads, tokens)).astype(np.float32) for _ in range(2))
+    l1[0, :5] = -np.inf
+    l2[1, 3:9] = -np.inf
+    l1[2, 7], l2[2, 7] = -np.inf, -np.inf
+    got_o, got_l = msa_dcp_heads._combine_block(
+        out, jnp.int32(keep), o2, jnp.asarray(l1), jnp.asarray(l2), interpret=True
+    )
+    block = out.reshape(4, heads, tokens, HEAD_DIM)[keep]
+    want_o, want_l = msa_dcp_heads._combine(block, jnp.asarray(l1), o2, jnp.asarray(l2))
+    np.testing.assert_array_equal(
+        np.asarray(got_o), np.asarray(want_o.astype(jnp.bfloat16))
+    )
+    np.testing.assert_array_equal(np.asarray(got_l), np.asarray(want_l))
