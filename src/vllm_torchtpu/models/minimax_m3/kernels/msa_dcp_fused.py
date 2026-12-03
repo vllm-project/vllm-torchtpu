@@ -141,7 +141,7 @@ def fused_opt(spec: str | None = None) -> frozenset:
 PROBE_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE"
 _PROBE_ITEMS = (
     "empty", "noxin", "noxout", "nobar", "nomerge", "wl2", "noattn", "nop",
-    "nopd", "nos", "nolse", "nohad", "wlk2", "sm2", "rw2",
+    "nopd", "nos", "nolse", "nohad", "wlk2", "sm2", "rw2", "sc",
 )
 
 
@@ -430,16 +430,21 @@ def _body(
                     rows_sems.at[d],
                 ).start()
 
+    _SC = _Scopes("sc" in probes)
+    _SC.enter("x_pre")
     if "empty" in probes:
+        _SC.enter("x_empty")
         o_ref[...] = jnp.zeros_like(o_ref)
         if sel_out_ref is not None:
             sel_out_ref[...] = jnp.zeros_like(sel_out_ref)
+        _SC.close()
         return
     xin = "noxin" not in probes
     xout = "noxout" not in probes
 
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
+    _SC.enter("x_bar")
     if not interpret and "nobar" not in probes:  # the CPU interpreter runs the ranks in lockstep
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(
@@ -449,6 +454,7 @@ def _body(
             device_id_type=pl.DeviceIdType.MESH,
         )
         pl.semaphore_wait(barrier, 1)
+    _SC.enter("x_in")
     mine_heads = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     theirs = pl.ds(pl.multiple_of(other * num_heads, num_heads), num_heads)
     # The partner's copy of this rank's heads lands in its first block.
@@ -499,6 +505,7 @@ def _body(
         own_c.wait()
         after_inputs()
 
+    _SC.enter("x_sel")
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
     if given:
@@ -544,6 +551,7 @@ def _body(
         extra.start()
         extra.wait()
 
+    _SC.enter("x_att")
     # 3. The served attention body over all the step's tiles in one grid step.
     work = work_s.at[0]
     fp4 = scale_hbm_ref is not None
@@ -651,6 +659,7 @@ def _body(
         _remote(
             part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
         ).start()
+    _SC.enter("x_out")
     if xout:
         _wait(recv_o, recv_sem.at[2])
         _wait(recv_lse, recv_sem.at[3])
@@ -658,6 +667,7 @@ def _body(
     # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order. The
     # lse rows are lane-dense per tile (lane h * Bq + t over the group's
     # heads); this rank's heads are lanes [me * Hl * Bq, (me + 1) * Hl * Bq).
+    _SC.enter("x_lse")
     lanes = num_heads * _BLOCK_Q
     own_lse = part_lse[0, :, 0, :]  # [tiles, 2 Hl Bq]
     peer_lse = recv_lse[0, :, 0, :] if xout else own_lse
@@ -665,6 +675,7 @@ def _body(
         own_part = part_o.at[mine_heads]
         for h in range(num_heads):
             o_ref[:, h * head_dim : (h + 1) * head_dim] = own_part[h].astype(o_ref.dtype)
+        _SC.close()
         _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
         return
     first = me == 0
@@ -713,7 +724,27 @@ def _body(
             merged = jnp.dot(merged, had, preferred_element_type=jnp.float32)
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
+    _SC.close()
     _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
+
+
+class _Scopes:
+    """Probe "sc": consecutive named scopes (Mosaic trace regions with
+    --xla_enable_custom_call_region_trace); a no-op otherwise."""
+
+    def __init__(self, on):
+        self.on, self.cur = on, None
+
+    def enter(self, name):
+        self.close()
+        if self.on:
+            self.cur = jax.named_scope(name)
+            self.cur.__enter__()
+
+    def close(self):
+        if self.cur is not None:
+            self.cur.__exit__(None, None, None)
+            self.cur = None
 
 
 def _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True):
