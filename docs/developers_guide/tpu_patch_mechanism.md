@@ -11,7 +11,7 @@ call `apply(stage, model_config=..., vllm_config=...)` to apply them.
 | --- | --- | --- |
 | `import` | `env_override.py`, after early environment setup | Import-time prerequisites, currently the JAX Pallas lowering patch. |
 | `pre_register` | `TpuPlatform.pre_register_and_update`, before `EngineArgs` builds the first `VllmConfig` | `VllmConfig` patches whose effect must precede `TpuPlatform.check_and_update_config` in `VllmConfig.__post_init__`. |
-| `general_plugin` | `vllm_torchtpu.layers.register_layers`, vLLM's `vllm.general_plugins` entry point | Patches of vLLM's engine-argument resolution, which runs in `EngineArgs.create_engine_config` before any platform hook; vLLM loads general plugins in `EngineArgs.__post_init__` and in every engine-core and worker process. |
+| `general_plugin` | `vllm_torchtpu.layers.register_layers`, vLLM's `vllm.general_plugins` entry point | Patches of vLLM's engine-argument resolution in `EngineArgs.create_engine_config`. vLLM loads general plugins in `EngineArgs.__post_init__`, before `create_engine_config` runs, and in every engine-core and worker process. |
 | `platform_activation` | `TpuPlatform.check_and_update_config` | Shared TPU patches and model-specific patches with `vllm_config.model_config` and `vllm_config`. |
 | `engine_core` | `_run_engine_core_with_tpu_patches` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point. |
 | `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers. |
