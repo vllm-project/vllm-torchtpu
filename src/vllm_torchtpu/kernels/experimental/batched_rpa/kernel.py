@@ -401,7 +401,7 @@ def generate_mask(
         # keys at each query's position, which also keeps them off the stale
         # tail of a partial last tile; this bound does that instead. Sliding
         # window and attention scopes are rejected for non-causal in
-        # `validate_non_causal`.
+        # `RpaConfigs.validate_inputs`.
         return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
 
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)

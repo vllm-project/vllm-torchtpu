@@ -552,23 +552,6 @@ class RpaConfigs:
             multiplier *= 2
         return multiplier
 
-    def validate_non_causal(self) -> None:
-        """Rejects features whose non-causal semantics are undefined."""
-        if self.model.causal:
-            return
-        if self.model.sliding_window is not None:
-            raise NotImplementedError(
-                "Non-causal attention does not support sliding window."
-            )
-        if self.serve.cp_group_size is not None:
-            raise NotImplementedError(
-                "Non-causal attention does not support Context Parallel."
-            )
-        if self.serve.attention_scope != AttentionScope.FULL:
-            raise NotImplementedError(
-                "Non-causal attention only supports AttentionScope.FULL."
-            )
-
     def validate_inputs(
         self,
         q: jax.Array,
@@ -689,7 +672,20 @@ class RpaConfigs:
                     "Context Parallel does not support sliding window right now"
                 )
 
-        self.validate_non_causal()
+        # Non-causal attention: features whose non-causal semantics are undefined.
+        if not self.model.causal:
+            if self.model.sliding_window is not None:
+                raise NotImplementedError(
+                    "Non-causal attention does not support sliding window."
+                )
+            if self.serve.cp_group_size is not None:
+                raise NotImplementedError(
+                    "Non-causal attention does not support Context Parallel."
+                )
+            if self.serve.attention_scope != AttentionScope.FULL:
+                raise NotImplementedError(
+                    "Non-causal attention only supports AttentionScope.FULL."
+                )
 
         # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz
         # and to pages starting at k_idx * bkv_p, which only agree when bkv_sz
