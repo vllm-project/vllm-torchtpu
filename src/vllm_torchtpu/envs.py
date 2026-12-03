@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
     TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
     TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -1940,6 +1941,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # results (ids and probability bits). Same tokens bit for bit; 1/tp of
     # the sampler's [rows, vocab] work and f32 buffers per rank.
     "TPU_SPEC_VERIFY_ROW_SPLIT": env_bool("TPU_SPEC_VERIFY_ROW_SPLIT", default=False),
+    # With TPU_SPEC_VERIFY_ROW_SPLIT: the verify head all-gathers only the
+    # bonus rows and sends the target rows' LM head shards in one all-to-all,
+    # so each rank receives just its block of the target rows: no full
+    # [rows, vocab] logits per rank. Same values (data movement only). Steps
+    # needing every row's full logits (grammar, logprobs, min_tokens, an
+    # all-greedy batch) keep the gathered head.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=False
+    ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
     # identity case), build them and re-source the verify's draft ids in one
