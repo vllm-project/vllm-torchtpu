@@ -622,6 +622,74 @@ def test_growth_in_every_group_is_one_entry_program(monkeypatch):
     assert slots.mismatch_reason(runner, 2) is None
 
 
+def test_new_slots_write_every_group_in_one_row_program(monkeypatch):
+    runner = make_runner(monkeypatch, widths=(4, 4), kernel_block_sizes=[8, BLOCK])
+    sched = Scheduler(runner, num_groups=2)
+    slots = make_slots(runner)
+    spy = Spy(monkeypatch, runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "ab"}))
+    assert spy.uploads == 2
+    assert spy.programs == [
+        ("_write_scalar_rows_impl", (8 * 8,)),
+        ("_write_block_rows_impl", (8 * (1 + 8 + 4),)),
+    ]
+    a, b, null = slots.slot_of("a"), slots.slot_of("b"), slots.config.null_slot
+    # A staged row: the slot, the split group's 8 kernel ids, then the second
+    # group's 4 ids.
+    rows = spy.staged[1].view(8, 13)
+    assert rows[:2].tolist() == [
+        [a, 2, 3, 4, 5, 6, 7, 0, 0, 1, 2, 3, 0],
+        [b, 8, 9, 10, 11, 12, 13, 0, 0, 4, 5, 6, 0],
+    ]
+    assert rows[2:, 0].tolist() == [null] * 6 and not rows[2:, 1:].any()
+    assert_block_rows_match(slots, runner)
+
+
+def test_a_row_that_shrinks_in_one_group_is_written_in_every_group(monkeypatch):
+    runner = make_runner(monkeypatch, widths=(8, 8))
+    sched = Scheduler(runner, num_groups=2)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "ab"}))
+    row = runner.input_batch.req_id_to_index["b"]
+    table = runner.input_batch.block_table[1]
+    table.get_numpy_array()[row, 1:3] = 0
+    table.num_blocks_per_row[row] = 1
+    spy = Spy(monkeypatch, runner)
+    # a and b grow by one block (7 and 8) in both groups, after b's
+    # second-group row shrank to one block: b's appended id in the first
+    # group goes with its whole rows, not as an entry.
+    sync(slots, runner, sched.step(run="ab", grow={"a": 1, "b": 1}))
+    assert spy.programs == [
+        ("_append_block_entries_impl", (8 * 3,)),
+        ("_write_block_rows_impl", (8 * (1 + 8 + 8),)),
+    ]
+    a, b, null = slots.slot_of("a"), slots.slot_of("b"), slots.config.null_slot
+    assert spy.staged[0].view(8, 3)[:, 0].tolist() == [a, a] + [null] * 6
+    assert spy.staged[1].view(8, 17)[0].tolist() == (
+        [b] + [4, 5, 6, 8, 0, 0, 0, 0] + [4, 8, 0, 0, 0, 0, 0, 0]
+    )
+    assert_block_rows_match(slots, runner)
+
+
+def test_a_slot_whose_entries_do_not_fit_is_written_whole(monkeypatch):
+    """With two groups the 8-entry bucket overflows at 12 entries; the slot
+    with the most (the lowest on a tie) goes whole in both groups."""
+    runner = make_runner(monkeypatch, widths=(8, 8))
+    sched = Scheduler(runner, num_groups=2)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "abc"}))
+    spy = Spy(monkeypatch, runner)
+    sync(slots, runner, sched.step(run="abc", grow={r: 2 for r in "abc"}))
+    assert spy.programs == [
+        ("_append_block_entries_impl", (8 * 3,)),
+        ("_write_block_rows_impl", (8 * (1 + 8 + 8),)),
+    ]
+    a, b, c = (slots.slot_of(r) for r in "abc")
+    assert spy.staged[0].view(8, 3)[:, 0].tolist() == [b, b, c, c] * 2
+    assert spy.staged[1].view(8, 17)[0, 0] == a
+    assert_block_rows_match(slots, runner)
+
+
 @pytest.mark.parametrize("change", ["shrink", "rewrite_and_grow"])
 def test_rows_that_change_otherwise_are_written_whole(monkeypatch, change):
     """Neither change happens with vLLM 0.34 while a request keeps its slot;
@@ -1069,19 +1137,18 @@ def test_precompile_runs_every_bucket_without_changing_state(monkeypatch):
         for rows in (8, 16, 32)
         for key in (
             scalar_write_key(rows),
-            block_write_key(0, rows),
-            block_write_key(1, rows),
+            block_write_key(rows),
             block_append_key(rows),
             write_back_key(rows),
         )
     ]
+    # One row program and one entry program per bucket, for both groups.
     assert spy.programs == [
         program
         for rows in (8, 16, 32)
         for program in (
             ("_write_scalar_rows_impl", (rows * 8,)),
-            ("_write_block_rows_impl", (rows * (1 + 8),)),
-            ("_write_block_rows_impl", (rows * (1 + 4),)),
+            ("_write_block_rows_impl", (rows * (1 + 8 + 4),)),
             ("_append_block_entries_impl", (rows * 3,)),
             ("_write_back_impl", (rows, 4)),
         )
@@ -1131,7 +1198,7 @@ def test_write_programs_trace_as_one_graph(monkeypatch, backend):
     block_rows[:, 0] = null
     block_rows[0, :4] = torch.tensor([a, 9, 8, 7])
     compiled(slots_mod._write_block_rows_impl)(
-        block_rows.reshape(-1), slots.block_tables[0]
+        block_rows.reshape(-1), slots.block_tables
     )
     plan = torch.tensor([[a, 40, 1, 41]] + [[null, 0, 0, 0]] * 7, dtype=torch.int32)
     compiled(slots_mod._write_back_impl)(
