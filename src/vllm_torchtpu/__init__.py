@@ -180,12 +180,15 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""
+    import functools
+
     from vllm.compilation import caching
 
     original = caching.aot_compile_hash_factors
     if getattr(original, "_tpu_compiler_hash_patch", False):
         return
 
+    @functools.wraps(original)
     def tpu_aot_compile_hash_factors(vllm_config):
         from vllm_torchtpu.compilation import shape_variants
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
