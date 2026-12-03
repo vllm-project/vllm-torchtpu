@@ -9,13 +9,14 @@ call that passes one buffer as several operands when the module may write any
 of them, and records every buffer it passes as several operands, each
 read-only.
 
-Host code at bind and at the op's first call. It stays out of the sources an
-armed start's compile key hashes (tpu_compiler._MK_RUNTIME_CACHE_KEY_PATHS),
-so editing it moves no key.
+Host code at the step's lowering, at bind and at the op's first call. It
+stays out of the sources an armed start's compile key hashes
+(tpu_compiler._MK_RUNTIME_CACHE_KEY_PATHS), so editing it moves no key.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 from typing import Any
 
@@ -37,6 +38,82 @@ READ_ONLY_ROLES = frozenset(
 # slots. A role in neither set counts as written.
 WRITTEN_ROLES = frozenset({"pool", "index", "rows", "scratch", "staging", "slots"})
 READ_ONLY = "read-only"
+# The builder's module that derives the sidecar's operand_writes from the
+# traced step's kernels (serving-roofline bottomup/core/opwrites.py, Ruling
+# 295.3).
+BUILDER_WRITES = "bottomup.core.opwrites"
+
+
+def through_placement(closed):
+    """Gives the traced step with each operand as the step's kernels take it:
+    `closed` (a jaxpr, closed or not) without its top-level device_put eqns,
+    every use of a device_put's result reading its operand. CutOp's jit puts
+    each operand on its sharding before the step (`placed` in
+    CutOp._build_cut_op), and opwrites.record follows an operand through
+    views, barriers, refs and sub-programs but not through a device_put."""
+    jx = getattr(closed, "jaxpr", closed)
+    sub: dict = {}
+
+    def to(v):
+        # (a Literal is not hashable and is never a device_put's result)
+        return v if type(v).__name__ == "Literal" else sub.get(v, v)
+
+    eqns = []
+    for e in jx.eqns:
+        if e.primitive.name == "device_put":
+            for o, i in zip(e.outvars, e.invars, strict=True):
+                sub[o] = to(i)
+            continue
+        eqns.append(e.replace(invars=[to(v) for v in e.invars]) if sub else e)
+    if not sub:
+        return closed
+    jx = jx.replace(eqns=eqns, outvars=[to(v) for v in jx.outvars])
+    return closed.replace(jaxpr=jx) if hasattr(closed, "jaxpr") else jx
+
+
+def writes_hook(op, inputs: dict[str, Any]):
+    """Gives the export's writes hook (mk_export.export_step's `writes`): the
+    builder's per-operand writes record of the traced step, for the sidecar's
+    "operand_writes", by the operand order and builder revision of the export
+    key's `inputs`. None where the builder on the path has no BUILDER_WRITES:
+    the sidecar then leaves the field out and operand_writes takes the role
+    rules. Which of the two is logged as MK_OPWRITES and kept in
+    op.info["operand_writes"]."""
+    head = {"rank": op.rank, "rows": op.rows, "key": op.info.get("export_key")}
+    try:
+        writes = importlib.import_module(BUILDER_WRITES)
+    except ModuleNotFoundError as e:
+        if not e.name or not (BUILDER_WRITES + ".").startswith(e.name + "."):
+            raise
+        why = f"the builder has no {BUILDER_WRITES}: role rules"
+        op.info["operand_writes"] = why
+        logger.info("MK_OPWRITES %s", json.dumps(dict(head, record=None, why=why)))
+        return None
+    names, rev = list(inputs["order"]), inputs["rev"]
+
+    def hook(closed):
+        rec = writes.record(through_placement(closed), names, rev=rev)
+        n = len(rec.get("written") or {})
+        op.info["operand_writes"] = (
+            f"the build's record (rev {rev}): {n} of {len(names)} operands written"
+        )
+        logger.info(
+            "MK_OPWRITES %s",
+            json.dumps(
+                dict(
+                    head,
+                    record="build",
+                    rev=rev,
+                    kernels=rec.get("kernels"),
+                    written=n,
+                    operands=len(names),
+                ),
+                default=str,
+            ),
+        )
+        return rec
+
+    return hook
 
 
 def operand_writes(roles, side: dict | None) -> dict[str, str]:

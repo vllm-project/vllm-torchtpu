@@ -394,3 +394,292 @@ def test_identity_carries_the_first_calls_aliases():
     rec = mk_engine.identity(0, [(64, op, "glm_mk_cut_b64")], [[0, 0, 0]], {})
     assert rec["buckets"][0]["aliases"] == listed
     assert "aliases" in rec["kinds"]
+
+
+def lowering_op(monkeypatch, tmp_path, export_step):
+    """A cut op at its step's lowering (CutOp._lowered_step) for ROLES, under
+    builder revision "rev-b159", nothing stored, `export_step` in place of
+    mk_export's. Returns the op and the (folder, name, side) mk_export.save
+    got."""
+    from vllm_torchtpu.runner import mk_export
+    from vllm_torchtpu.runner import mk_program as MP
+
+    (tmp_path / "REV").write_text("rev-b159\n")
+    monkeypatch.setattr(MP, "builder_form", lambda rows: None)
+    monkeypatch.setenv("TPU_MK_CUT_FORM_OLD", "k")
+    monkeypatch.setenv("TPU_MK_CUT_EXPORT", str(tmp_path / "export"))
+    monkeypatch.delenv("TPU_MK_CUT_EXPECT_KEY", raising=False)
+    monkeypatch.setattr(mk_export, "key", lambda inputs: "k")
+    monkeypatch.setattr(mk_export, "load", lambda folder, name: None)
+    monkeypatch.setattr(mk_export, "export_step", export_step)
+    saved = []
+    monkeypatch.setattr(
+        mk_export, "save", lambda *a: saved.append((a[0], a[1], a[3])) or True
+    )
+    op = MP.CutOp.__new__(MP.CutOp)
+    op.root, op.cfg, op.rows, op.info, op.rank = str(tmp_path), {}, 128, {}, 0
+    op.spec = None
+    sv = types.SimpleNamespace(
+        db=types.SimpleNamespace(program=types.SimpleNamespace(side_effects=True)),
+        order=ORDER,
+        outs=["res.normed", "res"],
+        share_rule=lambda: None,
+    )
+    assert op._lowered_step(sv, None, [], []) == "the step"
+    return op, saved
+
+
+def opwrites_lines(caplog):
+    return [
+        json.loads(r.getMessage().split("MK_OPWRITES ", 1)[1])
+        for r in caplog.records
+        if "MK_OPWRITES" in r.getMessage()
+    ]
+
+
+def test_the_lowering_stores_the_builds_writes_record_in_the_sidecar(
+    monkeypatch, tmp_path, caplog
+):
+    """With the builder's opwrites module on the path, the lowering runs its
+    record on the traced step, by the export key's operand order and builder
+    revision, and the sidecar it stores carries it as operand_writes; the
+    alias guard then reads that record: a trig operand it marks written,
+    passed as one buffer with another kind's, is refused."""
+    import sys
+
+    from vllm_torchtpu.runner import mk_alias
+
+    calls = []
+    record = {
+        "source": "build",
+        "rev": "rev-b159",
+        "kernels": 3,
+        "written": {"mla_t0_trc": [1, 0], "sc": [2, 1]},
+    }
+
+    def fake_record(closed, names, rev=None):
+        calls.append((closed, list(names), rev))
+        return record
+
+    monkeypatch.setitem(
+        sys.modules,
+        mk_alias.BUILDER_WRITES,
+        types.SimpleNamespace(record=fake_record),
+    )
+    traced = types.SimpleNamespace(eqns=[], invars=[], outvars=[])
+
+    def export_step(jit_fn, avals, check, writes):
+        assert check is None
+        return "the step", {"trace_s": 1.0, "lower_s": 2.0}, writes(traced)
+
+    with caplog.at_level(logging.INFO, logger="vllm_torchtpu.runner.mk_alias"):
+        op, saved = lowering_op(monkeypatch, tmp_path, export_step)
+    assert calls == [(traced, ORDER, "rev-b159")]
+    assert op.export_side["operand_writes"] == record
+    assert set(op.export_side) == {
+        "trace_s",
+        "lower_s",
+        "inputs",
+        "side_effects",
+        "flag_rows",
+        "operand_writes",
+    }
+    ((folder, name, side),) = saved
+    assert name == "k" and side["operand_writes"] == record
+    assert op.info["operand_writes"] == (
+        "the build's record (rev rev-b159): 2 of 9 operands written"
+    )
+    assert opwrites_lines(caplog) == [
+        {
+            "rank": 0,
+            "rows": 128,
+            "key": "k",
+            "record": "build",
+            "rev": "rev-b159",
+            "kernels": 3,
+            "written": 2,
+            "operands": 9,
+        }
+    ]
+    roles = [(n, *ROLES[n]) for n in ORDER]
+    writes = mk_alias.operand_writes(roles, op.export_side)
+    assert writes == {
+        "mla_t0_trc": "the build's writes record (1 TC, 0 SC writes)",
+        "sc": "the build's writes record (2 TC, 1 SC writes)",
+    }
+    c = torch.ones((64, 128), dtype=BF)
+    xs = [torch.zeros(1) for _ in ORDER]
+    xs[ORDER.index("mla_t0_trc")] = xs[ORDER.index("mla_t1_trc")] = c
+    with pytest.raises(ValueError, match="the module may write mla_t0_trc"):
+        mk_alias.check(roles, xs, writes, "call")
+
+
+def test_without_the_builders_writes_module_the_sidecar_keeps_its_fields(
+    monkeypatch, tmp_path, caplog
+):
+    """A builder without bottomup.core.opwrites: the lowering passes no writes
+    hook, the sidecar has the fields it had before (no operand_writes), the
+    alias guard takes the role rules, and the log and op.info say so. A
+    missing module the builder's own module imports is raised, not taken for
+    an old builder."""
+    import sys
+
+    from vllm_torchtpu.runner import mk_alias
+
+    monkeypatch.setitem(sys.modules, mk_alias.BUILDER_WRITES, None)
+
+    def export_step(jit_fn, avals, check, writes):
+        assert writes is None
+        return "the step", {"trace_s": 1.0, "lower_s": 2.0}, None
+
+    with caplog.at_level(logging.INFO, logger="vllm_torchtpu.runner.mk_alias"):
+        op, saved = lowering_op(monkeypatch, tmp_path, export_step)
+    assert set(op.export_side) == {
+        "trace_s",
+        "lower_s",
+        "inputs",
+        "side_effects",
+        "flag_rows",
+    }
+    assert "operand_writes" not in saved[0][2]
+    why = "the builder has no bottomup.core.opwrites: role rules"
+    assert op.info["operand_writes"] == why
+    assert opwrites_lines(caplog) == [
+        {"rank": 0, "rows": 128, "key": "k", "record": None, "why": why}
+    ]
+    roles = [(n, *ROLES[n]) for n in ORDER]
+    writes = mk_alias.operand_writes(roles, op.export_side)
+    assert writes["sc"] == "role scratch" and writes["res_in"] == "role rows"
+
+    real = importlib.import_module
+
+    def broken(name, *a):
+        if name == mk_alias.BUILDER_WRITES:
+            raise ModuleNotFoundError("No module named 'jax.gone'", name="jax.gone")
+        return real(name, *a)
+
+    monkeypatch.setattr(mk_alias.importlib, "import_module", broken)
+    with pytest.raises(ModuleNotFoundError, match="jax.gone"):
+        mk_alias.writes_hook(op, {"order": ORDER, "rev": "r"})
+
+
+def test_a_build_record_marking_a_trig_operand_written_refuses_its_shared_rows(
+    monkeypatch, tmp_path
+):
+    """A bind whose sidecar's writes record marks a kind's cos rows written:
+    the bind passes (the trig rows are laid each call), and its first call,
+    which passes one C buffer as both kinds' cos rows, is refused, naming the
+    record; with a record that leaves the trig rows out the same call passes.
+    A weight the record marks written, bound as one buffer with another
+    weight, is refused at the bind."""
+
+    def with_record(written):
+        return dict(
+            sidecar(),
+            operand_writes={"source": "build", "rev": "t", "written": written},
+        )
+
+    op = bind_through(
+        monkeypatch, tmp_path, two_weights(False), with_record({"mla_t0_trc": [1, 0]})
+    )
+    assert op.info["bind_aliases"] == 0
+    with pytest.raises(ValueError) as e:
+        mk_alias.first_call(op, call_operands(op))
+    msg = str(e.value)
+    assert "passed as 2 operands, mla_t0_trc (trig), mla_t1_trc (trig)" in msg
+    assert (
+        "the module may write mla_t0_trc: the build's writes record "
+        "(1 TC, 0 SC writes)" in msg
+    )
+    op = bind_through(
+        monkeypatch, tmp_path, two_weights(False), with_record({"sc": [1, 0]})
+    )
+    mk_alias.first_call(op, call_operands(op))
+    assert len(op.info["aliases"]) == 2
+    with pytest.raises(ValueError) as e:
+        bind_through(
+            monkeypatch, tmp_path, two_weights(True), with_record({"w_b": [0, 1]})
+        )
+    assert (
+        "the module may write w_b: the build's writes record (0 TC, 1 SC writes)"
+        in str(e.value)
+    )
+
+
+def _placed_step(writes_a: bool):
+    """CutOp's jit around a step (`placed` in CutOp._build_cut_op): each of
+    the operands a, b, c put on its sharding, b reshaped, then one Pallas
+    call over them that copies b into its output and, with `writes_a`, into
+    a. Returns the traced jaxpr."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    def body(a_ref, b_ref, c_ref, o_ref):
+        pltpu.sync_copy(b_ref, o_ref)
+        if writes_a:
+            pltpu.sync_copy(b_ref, a_ref)
+
+    def step(a, b, c):
+        return pl.pallas_call(
+            body,
+            out_shape=jax.ShapeDtypeStruct(a.shape, a.dtype),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 3,
+            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        )(a, b, c)
+
+    sh = NamedSharding(Mesh(np.array(jax.devices()[:1]), ("d",)), P("d"))
+
+    def placed(*a):
+        xs = [jax.device_put(x, sh) for x in a]
+        return (step(xs[0], xs[1].reshape(8, 128), xs[2]),)
+
+    avals = [
+        jax.ShapeDtypeStruct((8, 128), jnp.uint32, sharding=sh),
+        jax.ShapeDtypeStruct((16, 64), jnp.uint32, sharding=sh),
+        jax.ShapeDtypeStruct((8, 128), jnp.uint32, sharding=sh),
+    ]
+    return jax.jit(placed, keep_unused=True).trace(*avals).jaxpr
+
+
+def test_through_placement_hands_the_step_the_jits_own_operands():
+    """Without the wrapper's device_put eqns, the step's eqns read the jit's
+    operands themselves (the Pallas call a and c, the reshape b), and every
+    variable an eqn reads is an operand or an earlier eqn's result."""
+    pytest.importorskip("jax")
+    traced = _placed_step(writes_a=True)
+    assert "device_put" in [e.primitive.name for e in traced.jaxpr.eqns]
+    got = mk_alias.through_placement(traced)
+    jx = got.jaxpr
+    assert [e.primitive.name for e in jx.eqns] == ["reshape", "pallas_call"]
+    a, b, c = jx.invars
+    reshape, call = jx.eqns
+    assert reshape.invars == [b]
+    assert call.invars == [a, reshape.outvars[0], c]
+    seen = set(jx.invars) | set(jx.constvars)
+    for e in jx.eqns:
+        assert all(v in seen for v in e.invars if type(v).__name__ != "Literal")
+        seen |= set(e.outvars)
+    assert all(v in seen for v in jx.outvars)
+    assert got.consts == traced.consts
+    # A jaxpr with no device_put is handed back as it is.
+    assert mk_alias.through_placement(got) is got
+
+
+def test_the_writes_hook_on_the_builders_module_finds_a_write_behind_the_placement(
+    monkeypatch,
+):
+    """With serving-roofline's opwrites on the path: the hook's record of a
+    step behind CutOp's placement names the operand the Pallas call writes,
+    and none where it writes nothing."""
+    pytest.importorskip("jax")
+    pytest.importorskip(mk_alias.BUILDER_WRITES)
+    op = types.SimpleNamespace(rank=0, rows=128, info={})
+    hook = mk_alias.writes_hook(op, {"order": ["a", "b", "c"], "rev": "r"})
+    rec = hook(_placed_step(writes_a=True))
+    assert rec["source"] == "build" and rec["rev"] == "r" and rec["kernels"] == 1
+    assert rec["written"] == {"a": [1, 0]}
+    assert hook(_placed_step(writes_a=False))["written"] == {}

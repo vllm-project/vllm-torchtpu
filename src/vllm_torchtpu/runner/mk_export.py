@@ -40,10 +40,13 @@ class StoredStep:
             return mlir.module_to_string(module)
 
 
-def export_step(jit_fn, avals, check=None) -> tuple[StoredStep, dict[str, float]]:
+def export_step(
+    jit_fn, avals, check=None, writes=None
+) -> tuple[StoredStep, dict[str, float], Any]:
     """Traces and lowers ``jit_fn`` once for TPU as ``jax.export.export`` does
-    under torch_tpu's settings (jax 0.11.2), with ``check`` run on the jaxpr
-    between the trace and the lowering."""
+    under torch_tpu's settings (jax 0.11.2), with ``check`` and ``writes`` run
+    on the jaxpr between the trace and the lowering. Returns the stored step,
+    the phase times and what ``writes`` gives (None without it)."""
     from jax._src import config as jax_config
     from jax._src.export import _export
     from jax._src.interpreters import mlir
@@ -55,6 +58,11 @@ def export_step(jit_fn, avals, check=None) -> tuple[StoredStep, dict[str, float]
         times["trace_s"] = round(time.monotonic() - t, 1)
         if check is not None:
             check(traced.jaxpr)
+        record = None
+        if writes is not None:
+            t = time.monotonic()
+            record = writes(traced.jaxpr)
+            times["writes_s"] = round(time.monotonic() - t, 1)
         t = time.monotonic()
         lowered = traced.lower(
             lowering_platforms=("tpu",),
@@ -71,7 +79,8 @@ def export_step(jit_fn, avals, check=None) -> tuple[StoredStep, dict[str, float]
             disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("ALL")],
         )
         times["lower_s"] = round(time.monotonic() - t, 1)
-    return StoredStep(exp.mlir_module_serialized, exp.out_avals, exp.out_tree), times
+    stored = StoredStep(exp.mlir_module_serialized, exp.out_avals, exp.out_tree)
+    return stored, times, record
 
 
 def key(inputs: dict[str, Any]) -> str:

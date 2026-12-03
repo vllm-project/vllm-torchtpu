@@ -2904,7 +2904,8 @@ class CutOp(ProgramOp):
             # reaches: the builder's check refuses dead, unordered or
             # mergeable kernels in the op as jitted.
             check = importlib.import_module("bottomup.core.sideeffects").require
-        stored, times = mk_export.export_step(jit_fn, avals, check)
+        writes = mk_alias.writes_hook(self, inputs)
+        stored, times, written = mk_export.export_step(jit_fn, avals, check, writes)
         self.info.update(times)
         if side_off:
             self.info["side_effects"] = "off, checked"
@@ -2915,6 +2916,8 @@ class CutOp(ProgramOp):
             side_effects="checked" if side_off else "on",
             flag_rows=self._flag_rows(),
         )
+        if written is not None:
+            self.export_side["operand_writes"] = written
         if folder and self.rank == 0:
             try:
                 kept = not mk_export.save(folder, name, stored, self.export_side)
