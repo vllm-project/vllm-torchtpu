@@ -29,6 +29,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.runner.decode_prompt_copy import (
     TAIL_KEEP_TOKENS,
     install_decode_skip_prompt_copy,
+    materialize_rolled_back_prefixes,
     spec_method_eligible,
 )
 
@@ -558,3 +559,89 @@ def test_pre_condense_hole_materializes_and_checks_active_slots(monkeypatch):
         np.asarray(h1.prompt_token_ids, dtype=np.int32),
     )
     assert state.unmaterialized_prefix_len[1] == 0
+
+
+def test_materialize_rolled_back_prefixes_on_recompute(monkeypatch):
+    """Rolling ``num_computed_tokens_cpu`` back below ``unmaterialized_prefix_len``
+    without calling ``add_request`` (e.g. ``kv_load_failure_policy='recompute'``)
+    must materialize the exposed slice before the next forward step."""
+    monkeypatch.setattr(envs, "VLLM_TPU_DECODE_SKIP_PROMPT_COPY", True)
+    opt_batch = _make_input_batch(max_num_reqs=4, max_model_len=16_384)
+    opt_batch.token_ids_cpu.fill(-777)
+    opt_batch.is_token_ids.fill(False)
+    assert install_decode_skip_prompt_copy(opt_batch) is True
+
+    # Admit two long requests with skipped prefixes.
+    r0 = _make_request("r_recompute", 10_000, num_computed_tokens=9_999, seed=51)
+    r1 = _make_request("r_steady", 8_000, num_computed_tokens=7_999, seed=52)
+    idx0 = opt_batch.add_request(r0)
+    idx1 = opt_batch.add_request(r1)
+    state = opt_batch._tpu_skip_prompt_copy_state  # type: ignore[attr-defined]
+    expected_unmat0 = 9_999 - TAIL_KEEP_TOKENS
+    expected_unmat1 = 7_999 - TAIL_KEEP_TOKENS
+    assert state.unmaterialized_prefix_len[idx0] == expected_unmat0
+    assert state.unmaterialized_prefix_len[idx1] == expected_unmat1
+    assert np.all(opt_batch.token_ids_cpu[idx0, :expected_unmat0] == -777)
+
+    # Partial rollback of slot 0 (e.g., partial KV block loss): only [2048, unmat0)
+    # is materialized while [0, 2048) and untouched slot 1 remain lazy.
+    opt_batch.num_computed_tokens_cpu[idx0] = 2_048
+    materialize_rolled_back_prefixes(opt_batch)
+
+    np.testing.assert_array_equal(
+        opt_batch.token_ids_cpu[idx0, 2_048:10_000],
+        np.asarray(r0.prompt_token_ids[2_048:], dtype=np.int32),
+    )
+    assert np.all(opt_batch.is_token_ids[idx0, 2_048:10_000])
+    assert np.all(opt_batch.token_ids_cpu[idx0, :2_048] == -777)
+    assert state.unmaterialized_prefix_len[idx0] == 2_048
+    assert state.lazy_prompt_token_ids[idx0] is not None
+    assert state.unmaterialized_prefix_len[idx1] == expected_unmat1
+    assert np.all(opt_batch.token_ids_cpu[idx1, :expected_unmat1] == -777)
+
+    # Full rollback of slot 0 to 0: remaining [0, 2048) is materialized and the
+    # lazy prompt reference is released.
+    opt_batch.num_computed_tokens_cpu[idx0] = 0
+    materialize_rolled_back_prefixes(opt_batch)
+
+    np.testing.assert_array_equal(
+        opt_batch.token_ids_cpu[idx0, :10_000],
+        np.asarray(r0.prompt_token_ids, dtype=np.int32),
+    )
+    assert np.all(opt_batch.is_token_ids[idx0, :10_000])
+    assert state.unmaterialized_prefix_len[idx0] == 0
+    assert state.lazy_prompt_token_ids[idx0] is None
+
+
+def test_materialize_rolled_back_prefixes_edge_cases(monkeypatch):
+    """Defensive handling for unguarded batches, negative nc, and missing lazy ids."""
+    plain_batch = _make_input_batch(max_num_reqs=2, max_model_len=4_096)
+    materialize_rolled_back_prefixes(plain_batch)
+
+    monkeypatch.setattr(envs, "VLLM_TPU_DECODE_SKIP_PROMPT_COPY", True)
+    opt_batch = _make_input_batch(max_num_reqs=2, max_model_len=4_096)
+    opt_batch.token_ids_cpu.fill(-333)
+    opt_batch.is_token_ids.fill(False)
+    assert install_decode_skip_prompt_copy(opt_batch) is True
+
+    r0 = _make_request("r_neg", 2_000, num_computed_tokens=1_999, seed=61)
+    r1 = _make_request("r_none", 2_000, num_computed_tokens=1_999, seed=62)
+    idx0 = opt_batch.add_request(r0)
+    idx1 = opt_batch.add_request(r1)
+    state = opt_batch._tpu_skip_prompt_copy_state  # type: ignore[attr-defined]
+
+    # Negative num_computed_tokens_cpu clamps safely to 0.
+    opt_batch.num_computed_tokens_cpu[idx0] = -5
+    # Missing lazy_prompt_token_ids does not raise.
+    state.lazy_prompt_token_ids[idx1] = None
+    opt_batch.num_computed_tokens_cpu[idx1] = 0
+
+    materialize_rolled_back_prefixes(opt_batch)
+
+    np.testing.assert_array_equal(
+        opt_batch.token_ids_cpu[idx0, :2_000],
+        np.asarray(r0.prompt_token_ids, dtype=np.int32),
+    )
+    assert np.all(opt_batch.is_token_ids[idx0, :2_000])
+    assert state.unmaterialized_prefix_len[idx0] == 0
+    assert state.lazy_prompt_token_ids[idx0] is None

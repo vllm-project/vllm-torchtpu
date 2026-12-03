@@ -125,6 +125,57 @@ class _LazyPromptCopyState:
         for req_index in np.flatnonzero(self.unmaterialized_prefix_len > 0):
             self.materialize_row(input_batch, int(req_index))
 
+    def materialize_rolled_back_prefixes(self, input_batch: InputBatch) -> None:
+        """Materialize uncopied prompt slices exposed by computed-token rollback.
+
+        State updates such as sync KV-load failure recompute
+        (``kv_load_failure_policy="recompute"``) can lower
+        ``num_computed_tokens_cpu[i]`` in place without calling
+        ``add_request()``. Whenever a slot's computed prefix drops below
+        ``unmaterialized_prefix_len[i]``, populate ``[nc, unmat)`` from
+        ``lazy_prompt_token_ids`` before the next forward step reads
+        ``token_ids_cpu``.
+        """
+        unmat_indices = np.flatnonzero(self.unmaterialized_prefix_len > 0)
+        if unmat_indices.size == 0:
+            return
+        num_computed_cpu = getattr(input_batch, "num_computed_tokens_cpu", None)
+        if num_computed_cpu is None:
+            return
+        max_pos = input_batch.token_ids_cpu.shape[1]
+        for req_index in unmat_indices:
+            i = int(req_index)
+            if i >= len(num_computed_cpu):
+                continue
+            unmat = int(self.unmaterialized_prefix_len[i])
+            nc = max(0, int(num_computed_cpu[i]))
+            if nc >= unmat:
+                continue
+            prompt_ids = self.lazy_prompt_token_ids[i]
+            if prompt_ids is None:
+                logger.warning_once(
+                    "Missing lazy prompt_token_ids while materializing "
+                    "rolled-back prefix for slot %d (nc=%d, unmat=%d).",
+                    i,
+                    nc,
+                    unmat,
+                )
+                continue
+            end = min(unmat, len(prompt_ids), max_pos)
+            if nc < end:
+                input_batch.token_ids_cpu[i, nc:end] = prompt_ids[nc:end]
+                input_batch.is_token_ids[i, nc:end] = True
+            self.unmaterialized_prefix_len[i] = nc
+            if nc == 0:
+                self.lazy_prompt_token_ids[i] = None
+
+
+def materialize_rolled_back_prefixes(input_batch: InputBatch) -> None:
+    """Materialize any uncopied prompt prefix exposed by a computed-token rollback."""
+    state: _LazyPromptCopyState | None = getattr(input_batch, _STATE_ATTR, None)
+    if state is not None:
+        state.materialize_rolled_back_prefixes(input_batch)
+
 
 def _predict_condense_moves(
     num_reqs: int, removed_desc: list[int]
