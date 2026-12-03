@@ -372,7 +372,7 @@ def _mtp_spec_config(
         (_MTP_HEAD, {}),
         ({"mtp_num_hidden_layers": 1}, {}),
         # vLLM's own name for the layer count.
-        ({"num_nextn_predict_layers": 1}, {}),
+        ({"mtp_num_hidden_layers": None, "num_nextn_predict_layers": 1}, {}),
         # An unset draft TP means the target's.
         (_MTP_HEAD, {"draft_tp": None}),
     ],
@@ -618,9 +618,9 @@ def _model_vllm_config(
     )
 
 
-def _randomize_hc_norms(model: nn.Module) -> None:
+def _randomize_norms(model: nn.Module, *, match: str = "norm") -> None:
     for name, param in model.named_parameters():
-        if name.endswith("hc_norm.weight"):
+        if match in name:
             with torch.no_grad():
                 param.normal_(0.0, 0.1)
 
@@ -652,7 +652,7 @@ def test_model_matches_hyper_connection_reference() -> None:
     model = qwen4_model.Qwen4ExpModel(
         vllm_config=_model_vllm_config(_text_config()), prefix="model"
     )
-    _randomize_hc_norms(model)
+    _randomize_norms(model, match="hc_norm.weight")
     input_ids = torch.tensor([1, 5, 7, 30, 2])
     positions = torch.arange(input_ids.numel())
 
@@ -1567,7 +1567,7 @@ def test_model_sequence_parallel_matches_replicated(
         vllm_config=_model_vllm_config(text_config, enable_hc_sp=False),
         prefix="model",
     )
-    _randomize_hc_norms(ref_model)
+    _randomize_norms(ref_model, match="hc_norm.weight")
 
     rank_state = threading.local()
     monkeypatch.setattr(
@@ -1669,13 +1669,6 @@ def fake_mtp_sublayers(
         yield
 
 
-def _randomize_norms(model: nn.Module) -> None:
-    for name, param in model.named_parameters():
-        if "norm" in name:
-            with torch.no_grad():
-                param.normal_(0.0, 0.1)
-
-
 def _ref_gemma_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm.variance_epsilon)
     return x * (1.0 + norm.weight)
@@ -1733,6 +1726,9 @@ def test_mtp_draft_matches_reference_math() -> None:
     )
     _randomize_norms(draft)
     head = draft.model
+    with torch.no_grad():
+        head.fc_embedding.weight.normal_(0.0, 0.1)
+        head.fc_hidden.weight.normal_(0.0, 0.1)
     layer = head.layers[0]
     input_ids = torch.tensor([1, 5, 7])
     positions = torch.arange(input_ids.numel())
@@ -1921,6 +1917,7 @@ def test_mtp_draft_keeps_the_checkpoint_quantization_ignore_list() -> None:
     vllm_config = _model_vllm_config(_text_config(), _mtp_spec_config())
     vllm_config.quant_config = quant_config
     draft = qwen4_mtp.Qwen4ExpMTP(vllm_config=vllm_config)
+    assert draft.quant_config is quant_config
 
     def skipped(prefix: str) -> bool:
         return is_layer_skipped(
