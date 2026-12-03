@@ -1137,9 +1137,14 @@ def msa_write_and_candidates_dcp(
     dcp: int,
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
+    scores_only: bool = False,
 ) -> tuple[jax.Array, ...]:
     """First half of the DCP forward: write this rank's tokens, score its
     blocks and pick its candidates.
+
+    `scores_only` (S1-K, `candidates_dcp`): the last output is
+    ``("scores", scores, pos)`` when the slot top-k applies, else
+    ``("packed", packed)``.
 
     With 4-bit caches (`msa_fp4`, one KV head per rank) pass `scale_cache`;
     it is returned updated after `index_cache`.
@@ -1196,6 +1201,7 @@ def msa_write_and_candidates_dcp(
         scale_cache=scale_cache,
         interpret=interpret,
         tokens=(seq_id, pos, valid),
+        scores_only=scores_only,
     )
     if fp4:
         return kv_cache, index_cache, scale_cache, packed
@@ -1219,12 +1225,19 @@ def candidates_dcp(
     scale_cache: jax.Array | None = None,
     interpret: bool = False,
     tokens: tuple[jax.Array, jax.Array, jax.Array] | None = None,
-) -> jax.Array:
+    scores_only: bool = False,
+) -> jax.Array | tuple:
     """The scoring half of `msa_write_and_candidates_dcp` over caches that
     already hold the step's writes: this rank's packed candidates ``[T, G *
     2 * topk]`` (unrotated ``index_q [T, G, D]``). `tokens`: the step's
     `msa.token_positions`, when the caller has them. `block_size`: tokens
-    per page of the KV cache (`msa.page_size`)."""
+    per page of the KV cache (`msa.page_size`).
+
+    `scores_only` (S1-K, TPU_MINIMAX_M3_S1_ATTN_INDEXER): when the slot
+    top-k (`decode_candidates_packed`) would pick from one head's decode
+    scores, return ``("scores", scores [T, 1, P], pos [T])`` for a caller
+    that runs `_slot_candidates_kernel` itself; otherwise ``("packed",
+    packed)``."""
     num_tokens, num_heads, _ = index_q.shape
     rank = rank_array(rank)[0]
     max_num_seqs = seq_lens.shape[0]
@@ -1261,7 +1274,7 @@ def candidates_dcp(
             scale_cache=scale_cache,
             scale_row=scale_row,
         )
-        return packed
+        return ("packed", packed) if scores_only else packed
     if num_heads == 1:
         scores = msa._block_scores(
             index_q,
@@ -1290,6 +1303,12 @@ def candidates_dcp(
             scale_row=scale_row,
         ).reshape(num_heads * num_tokens, 1, -1)
     depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
+    if (
+        scores_only
+        and num_heads == 1
+        and slot_candidates_supported(scores.shape[-1], topk, depth)
+    ):
+        return ("scores", scores, pos)
     if slot_candidates_supported(scores.shape[-1], topk, depth):
         packed = decode_candidates_packed(
             scores,
@@ -1307,7 +1326,8 @@ def candidates_dcp(
         cand_scores, cand_blocks = candidates(scores, jnp.tile(pos, num_heads))
         packed = pack_candidates(cand_scores, cand_blocks)  # [G * T, 2 * topk]
     packed = packed.reshape(num_heads, num_tokens, -1).transpose(1, 0, 2)
-    return packed.reshape(num_tokens, -1)
+    packed = packed.reshape(num_tokens, -1)
+    return ("packed", packed) if scores_only else packed
 
 
 # ---- Decode indexer split over the DCP groups (TPU_MINIMAX_M3_MSA_INDEX_SPLIT)

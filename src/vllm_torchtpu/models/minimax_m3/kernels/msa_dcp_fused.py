@@ -189,6 +189,35 @@ def _kernel(
                  selection=selection, **kwargs)
 
 
+# S1-K rung 2a (TPU_MINIMAX_M3_S1_ATTN_INDEXER): scratch refs the in-kernel
+# slot top-k appends after every other scratch ref (the packed candidates,
+# then `msa_dcp._slot_candidates_kernel`'s seven).
+_SLOT_SCRATCH = 8
+
+
+def _kernel_with_candidates(*refs, slot: dict, rows: bool = False, **kwargs):
+    """`_kernel` whose packed candidates are picked here first: the inputs
+    hold ``pos [1, R]`` (lane-padded) and this rank's block scores ``[T, P]``
+    (HBM) in the candidates' place, and `msa_dcp._slot_candidates_kernel`
+    writes the packed candidates into a VMEM scratch that `_body` then
+    exchanges as it would the input (the same picks: bitwise)."""
+    refs = list(refs)
+    if rows:  # the table-row ring stays the last scratch refs
+        extra = refs[-3 - _SLOT_SCRATCH : -3]
+        refs = refs[: -3 - _SLOT_SCRATCH] + refs[-3:]
+    else:
+        extra = refs[-_SLOT_SCRATCH:]
+        refs = refs[:-_SLOT_SCRATCH]
+    cand_scr, slot_scratch = extra[0], extra[1:]
+    npf = 3 if rows else 4
+    pos_ref, scores_ref = refs[npf + 1], refs[npf + 2]
+    msa_dcp._slot_candidates_kernel(
+        refs[0], pos_ref, scores_ref, cand_scr, *slot_scratch, **slot
+    )
+    base = refs[: npf + 1] + [cand_scr] + refs[npf + 3 :]
+    return _kernel(*base, rows=rows, **kwargs)
+
+
 def _body(
     # scalar prefetch
     rank_ref,  # [1] this rank
@@ -449,6 +478,7 @@ def fused_attend_and_merge(
     topk: int,
     interpret: bool = False,
     selection: str = "candidates",
+    in_kernel_candidates: dict | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`msa_dcp.attend_and_merge` (DCP 2, one KV head; any of
     `msa_dcp.SELECTIONS`: "return" also returns the merged selection
@@ -456,7 +486,13 @@ def fused_attend_and_merge(
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
     [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
-    bitwise equal to the unfused program's."""
+    bitwise equal to the unfused program's.
+
+    `in_kernel_candidates` (S1-K rung 2a, selection "candidates" only):
+    ``dict(scores=[T, 1, P] f32, pos=[T] i32, block_size, init_blocks,
+    local_blocks, depth)``; `candidates` is then ignored and the call picks
+    them itself (`msa_dcp.decode_candidates_packed`'s kernel) ahead of the
+    exchange."""
     if dcp != 2:
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
     if selection not in msa_dcp.SELECTIONS:
@@ -520,10 +556,49 @@ def fused_attend_and_merge(
         if fp4
         else []
     )
+    slot = None
+    slot_scratch = ()
+    cand_operands = None
+    if in_kernel_candidates is not None:
+        if selection != "candidates":
+            raise ValueError("in-kernel candidates need selection 'candidates'")
+        ikc = in_kernel_candidates
+        scores = ikc["scores"]
+        num_cols = scores.shape[-1]
+        nb = -(-num_tokens // msa_dcp._SLOT_ROWS)
+        slot_pair = max(1, min(2, nb))
+        max_chunks = num_cols // msa_dcp._SLOT_CHUNK
+        slot = dict(
+            num_rows=num_tokens,
+            block_size=ikc["block_size"],
+            topk=topk,
+            init_blocks=ikc["init_blocks"],
+            local_blocks=ikc["local_blocks"],
+            dcp=dcp,
+            depth=ikc["depth"],
+            pair=slot_pair,
+        )
+        slot_scratch = (
+            pltpu.VMEM((num_tokens, 2 * topk), jnp.float32),
+            pltpu.VMEM((max_chunks, msa_dcp._SLOT_ROWS, msa_dcp._SLOT_CHUNK), jnp.float32),
+            pltpu.VMEM((slot_pair, num_cols, msa_dcp._SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((nb, 2, topk, msa_dcp._SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((nb, 2, topk, msa_dcp._SLOT_ROWS), jnp.int32),
+            pltpu.SemaphoreType.DMA((max_chunks,)),
+            pltpu.SMEM((nb,), jnp.int32),
+            pltpu.SMEM((nb,), jnp.int32),
+        )
+        # Lanes past the rows see no block (as decode_candidates_packed).
+        p = jnp.pad(
+            ikc["pos"].astype(jnp.int32),
+            (0, nb * msa_dcp._SLOT_ROWS - num_tokens),
+            constant_values=-ikc["block_size"],
+        )[None]
+        cand_operands = (p, scores.reshape(num_tokens, num_cols).astype(jnp.float32))
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3 if stream_rows else 4,
         grid=(1,),
-        in_specs=[vmem] * 5
+        in_specs=([vmem, vmem, hbm] + [vmem] * 3 if slot else [vmem] * 5)
         + ([hbm] if stream_rows else [])
         + ([hbm, hbm, vmem] if fp4 else [hbm]),
         out_specs=(vmem, vmem) if selection == "return" else vmem,
@@ -555,19 +630,26 @@ def fused_attend_and_merge(
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((1,)),
+            *(slot_scratch if stream_rows else ()),
             *rows_scratch,
+            *(() if stream_rows else slot_scratch),
         ],
     )
     out_shape = jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)
     if selection == "return":
         out_shape = (out_shape, jax.ShapeDtypeStruct((num_tokens, topk), jnp.int32))
-    if selection == "given":
+    if cand_operands is not None:
+        cand_in = None
+    elif selection == "given":
         cand_in = candidates.reshape(num_tokens, topk).astype(jnp.int32)
     else:
         cand_in = candidates.astype(jnp.float32)
+    kernel_fn = (
+        functools.partial(_kernel_with_candidates, slot=slot) if slot else _kernel
+    )
     res = tight_vmem.pallas_call(
         functools.partial(
-            _kernel,
+            kernel_fn,
             fp4=fp4,
             selection=selection,
             rows=stream_rows,
@@ -594,7 +676,7 @@ def fused_attend_and_merge(
         jnp.zeros((2,), jnp.int32),
         jnp.zeros((1,), jnp.int32),
         q,
-        cand_in,
+        *((cand_in,) if cand_operands is None else cand_operands),
         local_page[:, None],
         local_limit[:, None],
         base[:, None],

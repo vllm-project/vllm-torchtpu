@@ -26,7 +26,10 @@ scale page), ``fault`` (the S1 program drops half of its candidates; the
 check must fail), ``oproj=split|bf16`` (rung 1: the program ends in the o_proj
 partial, against the two-op output through `msa_dcp_s1.o_proj_partial` per
 rank on that rank's e4m3 block), ``faultscale`` (rung 1 skips the o_proj
-channel scale; the check must fail).
+channel scale; the check must fail), ``indexer`` (S1-K rung 2a,
+TPU_MINIMAX_M3_S1_ATTN_INDEXER: the slot top-k runs inside the fused call;
+both paths use the served slot depth 6, and the run asserts the in-kernel
+path was traced).
 
 8 verify rows per request over the given contexts, then the padding rows;
 4-bit caches, different K / V / index rows and queries on each rank.
@@ -62,6 +65,17 @@ def main():
         msa_attention_lse.configure_max_free(0.0, enabled=True, mxu_mask=True)
         os.environ[msa_dcp_fused.FUSED_OPT_ENV] = "rows+mt"
         row0 = 6
+    indexer = "indexer" in modes
+    traced = []
+    if indexer:
+        os.environ["TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS"] = "6"
+        inner = msa_dcp_fused._kernel_with_candidates
+
+        def counted(*a, **k):
+            traced.append(1)
+            return inner(*a, **k)
+
+        msa_dcp_fused._kernel_with_candidates = counted
     ctx = [int(x) for x in sys.argv[1].split(",")]
     pad = int(sys.argv[2])
     rng = np.random.default_rng(len(ctx) * 11 + pad)
@@ -145,6 +159,7 @@ def main():
         local_blocks=1,
         scale_row0=row0,
         oproj=oproj,
+        indexer=indexer,
         _fault=fault,
         **kw,
     )
@@ -170,6 +185,8 @@ def main():
             ]
         )
 
+    if indexer:
+        assert traced, "the in-kernel candidates path was not taken"
     want_all = (jnp.concatenate(kv_o), jnp.concatenate(ix_o), jnp.concatenate(sc_o), want)
     names = ("kv_cache", "index_cache", "scale_pages", "out")
     w_out = np.asarray(want.astype(jnp.float32))

@@ -384,6 +384,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_S1_ATTN_FUSE: int = 0
     TPU_MINIMAX_M3_S1_ATTN_OPROJ: bool = False
+    TPU_MINIMAX_M3_S1_ATTN_INDEXER: bool = False
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
@@ -2701,6 +2702,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # when TPU_MINIMAX_M3_S2_LAYER_FUSE moves o_proj into Kernel A. 0
     # (default) = off.
     "TPU_MINIMAX_M3_S1_ATTN_OPROJ": env_bool("TPU_MINIMAX_M3_S1_ATTN_OPROJ"),
+    # With TPU_MINIMAX_M3_S1_ATTN_FUSE (S1-K rung 2a): the slot top-k of this
+    # rank's block scores (`msa_dcp._slot_candidates_kernel`) runs inside the
+    # fused attention call, ahead of its candidate exchange, instead of as
+    # its own Pallas call: the packed candidates never reach HBM. The same
+    # picks in the same order (bitwise). 0 (default) = off.
+    "TPU_MINIMAX_M3_S1_ATTN_INDEXER": env_bool("TPU_MINIMAX_M3_S1_ATTN_INDEXER"),
     # With MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE) on 4-bit
     # caches, Full and Shared layers' decode steps of at most
     # TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS rows also take the fused DCP

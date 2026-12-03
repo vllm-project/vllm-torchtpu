@@ -39,10 +39,13 @@ the caches and the candidates are bitwise those of the two-op path.
 import jax
 
 from vllm_torchtpu.models.minimax_m3.fp8_split import split_e4m3_matmul
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_dcp_fused, msa_fp4
+from vllm_torchtpu import envs
+from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_dcp_fused, msa_fp4
 
 FUSE_ENV = "TPU_MINIMAX_M3_S1_ATTN_FUSE"
 OPROJ_ENV = "TPU_MINIMAX_M3_S1_ATTN_OPROJ"
+# S1-K rung 2a: the slot top-k moves into the fused attention call.
+INDEXER_ENV = "TPU_MINIMAX_M3_S1_ATTN_INDEXER"
 # o_proj epilogues (rung 1), each the formula of the served o_proj it stands
 # in for:
 #   split: `fp8_split.split_e4m3_matmul` (MiniMaxM3Mxfp8LinearMethod.apply
@@ -101,6 +104,7 @@ def write_attend_merge(
     scale_row0: int = 0,
     interpret: bool = False,
     oproj: str = "",
+    indexer: bool = False,
     _fault: str = "",
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The score op then the fused attention op, inside one ``shard_map``
@@ -115,7 +119,13 @@ def write_attend_merge(
 
     `oproj` (rung 1, `OPROJ_MODES`): ``out`` is this rank's o_proj partial
     ``[T, N]`` (before the TP all-reduce) of the merged heads on the e4m3
-    o_proj block `w` and scale `w_scale`, in the same program."""
+    o_proj block `w` and scale `w_scale`, in the same program.
+
+    `indexer` (S1-K rung 2a, `INDEXER_ENV`): when the slot top-k applies,
+    the fused attention call picks this rank's candidates from its block
+    scores itself (no candidates kernel, no packed candidates in HBM); the
+    same picks, so the same bits. `_fault` "cand" then corrupts the scores
+    of the second half of the blocks instead (still a detectable change)."""
     kv_cache, index_cache, scale_cache, packed = msa_dcp.msa_write_and_candidates_dcp(
         k,
         v,
@@ -134,9 +144,27 @@ def write_attend_merge(
         dcp=dcp,
         scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
         interpret=interpret,
+        scores_only=indexer,
     )
     pages = msa_fp4.pages_of(scale_cache)
-    if _fault == "cand":
+    ikc = None
+    if indexer:
+        if packed[0] == "scores":
+            _, scores, pos = packed
+            if _fault == "cand":
+                scores = scores * -1.0
+            ikc = dict(
+                scores=scores,
+                pos=pos,
+                block_size=msa.page_size(kv_cache),
+                init_blocks=init_blocks,
+                local_blocks=local_blocks,
+                depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+            )
+            packed = None
+        else:
+            packed = packed[1]
+    if _fault == "cand" and packed is not None:
         packed = packed.at[:, topk // 2 : topk].set(-jax.numpy.inf)
     out = msa_dcp_fused.fused_attend_and_merge(
         rank,
@@ -153,6 +181,7 @@ def write_attend_merge(
         sm_scale=sm_scale,
         topk=topk,
         interpret=interpret,
+        in_kernel_candidates=ikc,
     )
     if oproj:
         if _fault == "scale":

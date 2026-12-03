@@ -98,6 +98,21 @@ def test_s1_fault_detected():
     assert "fault detected" in out
 
 
+@pytest.mark.parametrize("tokens", sorted(CELLS))
+def test_s1k_indexer_matches_served_path_bitwise(tokens):
+    """S1-K rung 2a (TPU_MINIMAX_M3_S1_ATTN_INDEXER): the slot top-k inside
+    the fused call; output, caches and scale pages bitwise vs the served
+    two-op path (slot depth 6 on both)."""
+    ctx, pad = CELLS[tokens]
+    _run(ctx, str(pad), "served,indexer")
+
+
+def test_s1k_indexer_fault_detected():
+    """Negative control: S1-K picking from negated scores differs."""
+    out = _run("6000,2600", "0", "served,indexer,fault")
+    assert "fault detected" in out
+
+
 def test_eligible():
     e = msa_dcp_s1.eligible
     assert e(8, 48, 48) and e(48, 48, 48) and e(32, 32, 32)
@@ -109,9 +124,15 @@ def test_eligible():
 
 
 @pytest.mark.parametrize(
-    "tokens,oproj", [(8, ""), (32, ""), (48, ""), (8, "split"), (48, "split"), (48, "bf16")]
-)
-def test_compiles_for_tpu7x(tokens, oproj):
+    "tokens,oproj,indexer",
+    [(8, "", False), (32, "", False), (48, "", False), (8, "split", False),
+     (48, "split", False), (48, "bf16", False),
+     (8, "", True), (16, "", True), (24, "", True), (32, "", True), (40, "", True), (48, "", True),
+     (48, "bf16", True), (8, "", 4096), (48, "", 4096)],
+)  # fmt: skip
+def test_compiles_for_tpu7x(tokens, oproj, indexer, monkeypatch):
+    """`indexer` 4096: S1-K with the served c16 table width (4096 pages per
+    sequence: 4 MiB of in-kernel top-k scratch)."""
     """Mosaic and XLA lower the S1 program at the served shapes (TP 8: 8
     query heads per rank, top-16, 4-bit caches, a shared scale page) for a
     tpu7x DCP pair, within the 32 MiB VMEM limit."""
@@ -129,8 +150,11 @@ def test_compiles_for_tpu7x(tokens, oproj):
     except Exception as e:  # no libtpu
         pytest.skip(f"no deviceless tpu7x topology: {e}")
     os.environ["TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"] = "rows+mt"
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", "6")
     mesh = Mesh(np.array(topo.devices[:2]), ("dcp",))
     hl, d, topk, pages, seqs, pps = 8, 128, 16, 4096, 32, 1024
+    if indexer == 4096:
+        pages, seqs, pps = 32768, 16, 4096
     sh, rep = P("dcp"), P()
 
     def s(shape, dt, spec):
@@ -166,6 +190,7 @@ def test_compiles_for_tpu7x(tokens, oproj):
         local_blocks=1,
         scale_row0=6,
         oproj=oproj,
+        indexer=bool(indexer),
     )
     fn = jax.jit(
         jax.shard_map(

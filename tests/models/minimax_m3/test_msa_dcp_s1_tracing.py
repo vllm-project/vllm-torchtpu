@@ -92,9 +92,11 @@ def ops():
     mp.setattr(msa_ops, "_s1_attn_op", spy)
     built = {}
     try:
-        for i, s1 in enumerate((0, 48)):
+        # S1 off, S1 at 48 rows, and S1-K rung 2a (in-kernel slot top-k).
+        for i, (key, s1, ikc) in enumerate(((0, 0, False), (48, 48, False), ("48i", 48, True))):
             mp.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_FUSE", s1, raising=False)
-            built[s1] = msa_ops.get_msa_dcp_op(
+            mp.setattr(envs, "TPU_MINIMAX_M3_S1_ATTN_INDEXER", ikc, raising=False)
+            built[key] = msa_ops.get_msa_dcp_op(
                 SCALE * (1 + 0.125 * i), TOPK, 0, 1, 2, 2, fp4=True, decode_rows=8
             )
     finally:
@@ -128,7 +130,7 @@ def _state(device="cpu"):
 
 def test_off_builds_no_s1_op(ops):
     _, recorders, _ = ops
-    assert len(recorders) == 1  # only the S1=48 variant built it
+    assert len(recorders) == 2  # only the S1=48 variants built it
 
 
 def test_s1_op_fake_schema(ops):
@@ -175,12 +177,28 @@ def test_s1_keeps_placeholders(ops):
         return fn
 
     recorders[0].calls.clear()
+    recorders[1].calls.clear()
     assert_same_placeholders(
-        {"S1=0": variant(0), "S1=48": variant(48)},
+        {"S1=0": variant(0), "S1=48": variant(48), "S1-K": variant("48i")},
         lambda t: [_operands(t, "meta")[0].transpose(0, 1), *_operands(t, "meta")[1:]],
         NUM_TOKENS,
     )
     assert recorders[0].calls, "the S1 variant did not take the S1 op"
+    assert recorders[1].calls, "the S1-K variant did not take the S1 op"
+
+
+def test_s1k_takes_s1_within_caps(ops):
+    """S1-K (TPU_MINIMAX_M3_S1_ATTN_INDEXER) keeps S1's routing and schema:
+    the same op at T 8..48, the S1 output shape."""
+    built, recorders, _ = ops
+    rec = recorders[1]
+    rec.calls.clear()
+    for num in NUM_TOKENS:
+        with FakeTensorMode():
+            caches, meta, extra = _state()
+            out = built["48i"](*_operands(num), *caches, meta, **extra)
+        assert out.shape == (num, HEADS * HEAD_DIM)
+    assert rec.calls == [8, 16, 24, 32, 40, 48]
 
 
 # ------------------------------------------- rung 1: the o_proj epilogue

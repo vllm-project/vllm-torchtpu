@@ -2112,6 +2112,13 @@ def _s1_attn_op(
         msa_dcp_s1.FUSE_ENV,
         s1_max,
     )
+    indexer = envs.TPU_MINIMAX_M3_S1_ATTN_INDEXER
+    if indexer:
+        logger.info_once(
+            "MiniMax M3 DCP decode: the slot top-k of the block scores runs "
+            "inside the fused attention call (%s=1)",
+            msa_dcp_s1.INDEXER_ENV,
+        )
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2134,6 +2141,7 @@ def _s1_attn_op(
             local_blocks=local_blocks,
             scale_row0=scale_row0,
             oproj=oproj,
+            indexer=indexer,
         ),
         mesh=mesh,
         in_specs=specs,
