@@ -105,12 +105,47 @@ def test_planner_hybrid_switch_slot(fake_ex: ExecSpec):
     ):
         planner.plan(bad_ms, fake_ex)
 
-    # Layer count not divisible by SwitchSlot period raises MegakernelConfigError
-    bad_period_ms = make_fake_model_spec(L=6, att_every=4, H=256)
-    with pytest.raises(
-        MegakernelConfigError, match="positive multiple of SwitchSlot period=4"
-    ):
-        planner.plan(bad_period_ms, fake_ex)
+    # Non-positive layer count raises MegakernelConfigError
+    bad_l_ms = make_fake_model_spec(L=0, att_every=4, H=256)
+    with pytest.raises(MegakernelConfigError, match="Layer count L=0 must be positive"):
+        planner.plan(bad_l_ms, fake_ex)
+
+    # Partial last cycle (`L % period != 0`) allocates remaining layers in branch order
+    p_part = planner.plan(make_fake_model_spec(L=6, att_every=4, H=256), fake_ex)
+    assert p_part.period == 4
+    assert p_part.branch_counts == (3, 1)
+    assert p_part.module_layer_counts["fake_gdn"] == 5
+    assert p_part.module_layer_counts["fake_gqa"] == 1
+    assert p_part.module_layer_counts["fake_moe"] == 6
+    assert 5 * p_part.branch_tiles[0] + 1 * p_part.branch_tiles[1] == p_part.T_TOTAL
+    wsh_part = planner.weight_shapes(
+        make_fake_model_spec(L=6, att_every=4, H=256), fake_ex, p_part
+    )
+    assert wsh_part["lin_in"][0][0] == 5
+    assert wsh_part["att_in"][0][0] == 1
+    assert wsh_part["router"][0][0] == 6
+
+    # 45-layer period-4 schedule `(1, 3)` (11 full cycles + 1 trailing branch-0 layer)
+    ms_l45 = ModelSpec(
+        name="partial_l45",
+        config=FakeGeometry(L=45, H=256),
+        layer_type=LayerType(
+            "l",
+            slots=(
+                SwitchSlot(
+                    "mixer",
+                    branches=(FakeMixerModule(), FakeAltMixerModule()),
+                    branch_counts=(1, 3),
+                ),
+            ),
+        ),
+    )
+    p_l45 = planner.plan(ms_l45, fake_ex)
+    assert p_l45.period == 4
+    assert p_l45.branch_counts == (1, 3)
+    assert p_l45.module_layer_counts["fake_gqa"] == 12
+    assert p_l45.module_layer_counts["fake_gdn"] == 33
+    assert 12 * p_l45.branch_tiles[0] + 33 * p_l45.branch_tiles[1] == p_l45.T_TOTAL
 
     # >2 allreduce slots per layer raises MegakernelConfigError
     class ExtraARModule(Module):
