@@ -29,6 +29,7 @@ the ids it could and could not see, rather than letting a caller build a mesh
 that silently addresses the wrong device.
 """
 
+import os
 from typing import Any
 
 import torch
@@ -213,9 +214,13 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
             f"Two EP ranks report the same TPU global device id: {device_ids}"
         )
     ep_ranks = range(len(device_ids))
+    qsa_dcp_raw = os.environ.get("VLLM_TPU_QSA_MAIN_KV_DCP", "").strip()
+    qsa_dcp = int(qsa_dcp_raw) if qsa_dcp_raw.isdigit() else 1
     if (
         get_pcp_world_size() > 1
         or get_dcp_world_size() > 1
+        or qsa_dcp > 1
+        or bool(os.environ.get("VLLM_TPU_MEGAKERNEL", "").strip())
         or envs.MOE_FUSED_EP_SORTED_GATHER
     ):
         return tuple(ep_ranks)
