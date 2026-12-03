@@ -340,6 +340,28 @@ def test_operand_writes_takes_the_builds_writes_record_over_the_roles():
     assert set(mk_alias.operand_writes(roles, broken)) == set(names)
 
 
+def test_a_writes_record_that_marks_no_pool_written_falls_back_to_the_roles():
+    """A record that marks none of the step's KV pools written did not see the
+    kernels' writes (an empty map from a walk stopped at a placement); the role
+    rules judge that export, so a pool and the scratch still count as written."""
+    roles = [(n, *ROLES[n]) for n in ORDER] + [("kv_t0", "pool", "t0", None, None)]
+    names = [r[0] for r in roles]
+    side = {
+        "inputs": {"order": names, "outs": ["res"], "donate": []},
+        "flag_rows": None,
+        "operand_writes": {"source": "build", "rev": "test", "written": {}},
+    }
+    got = mk_alias.operand_writes(roles, side)
+    assert got["kv_t0"] == "role pool"
+    assert got["sc"] == "role scratch"
+    assert "mla_t0_trc" not in got
+    kept = dict(
+        side, operand_writes=dict(side["operand_writes"], written={"kv_t0": [2, 0]})
+    )
+    got = mk_alias.operand_writes(roles, kept)
+    assert got == {"kv_t0": "the build's writes record (2 TC, 0 SC writes)"}
+
+
 def test_read_only_roles_hold_the_digest_checks_roles():
     """The roles the read-only digest check takes as read only (Ruling
     244.4) are read-only here too, and no role is in both sets."""

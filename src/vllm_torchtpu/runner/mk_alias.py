@@ -156,12 +156,20 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
             if n in have:
                 out.setdefault(n, f"the sidecar's {kind} flag row")
     record = (side or {}).get("operand_writes")
+    written: dict = {}
     if record is not None:
         written = record.get("written")
         if not isinstance(written, dict):
             return dict.fromkeys(
                 names, "the sidecar's operand_writes has no 'written' map"
             )
+        # A step writes its KV pools every call, so a record that marks none
+        # of them written did not see the kernels' writes (a walk that stops at
+        # a placement, for one); the role rules judge that export instead.
+        pools = [n for n, role, *_ in roles if role in ("pool", "index")]
+        if pools and not any(n in written for n in pools):
+            record = None
+    if record is not None:
         for n, counts in written.items():
             if n in have:
                 tc, sc = (list(counts) + [0, 0])[:2]
