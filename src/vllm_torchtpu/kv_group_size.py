@@ -13,6 +13,74 @@
 # limitations under the License.
 """KV cache group size rule (see _patch_vllm_kv_cache_group_size)."""
 
+import importlib
+from functools import wraps
+from typing import Any
+
+_KV_GROUP_SIZE_HOOKS: dict[str, Any] = {}
+_AUTO_REGISTERED = False
+
+
+def _ensure_registered() -> None:
+    """Load model-directory KV group-size hooks without importing model code."""
+    global _AUTO_REGISTERED
+    if _AUTO_REGISTERED:
+        return
+    _AUTO_REGISTERED = True
+    from vllm_torchtpu.models import MODEL_DIRECTORIES
+
+    for name in MODEL_DIRECTORIES:
+        pkg = importlib.import_module(f"vllm_torchtpu.models.{name}")
+        fn = getattr(pkg, "register_kv_group_size_hook", None)
+        if callable(fn):
+            fn()
+
+
+def register_kv_group_size_hook(
+    architectures: tuple[str, ...] | list[str], target: Any
+) -> None:
+    """Register a lazy ``'module:attr'`` KV group-size hook for ``architectures``."""
+    for arch in architectures:
+        _KV_GROUP_SIZE_HOOKS[arch] = target
+
+
+def _architecture_of(vllm_config: Any) -> str | None:
+    model_config = getattr(vllm_config, "model_config", None)
+    arch = getattr(model_config, "architecture", None)
+    if isinstance(arch, str):
+        return arch
+    archs = getattr(model_config, "architectures", None)
+    if isinstance(archs, (list, tuple)) and archs and isinstance(archs[0], str):
+        return archs[0]
+    return None
+
+
+def apply_model_kv_group_size_rule(vllm_config: Any) -> None:
+    """Invoke any model-registered KV group-size hook for ``vllm_config``.
+
+    Spawned ``EngineCoreProc`` processes do not re-run
+    ``VerifyAndUpdateConfig.verify_and_update_config``; calling this before KV
+    cache planning ensures models with per-config group-size rules (e.g. GCD vs
+    min) agree between the engine core and workers.
+    """
+    if vllm_config is None:
+        return
+    _ensure_registered()
+    arch = _architecture_of(vllm_config)
+    if arch is None:
+        return
+    target = _KV_GROUP_SIZE_HOOKS.get(arch)
+    if target is None:
+        return
+    if isinstance(target, str):
+        module, sep, attr = target.partition(":")
+        if not sep or not module or not attr:
+            raise ValueError(f"Expected 'module:attr' target, got {target!r}")
+        fn = getattr(importlib.import_module(module), attr)
+    else:
+        fn = target
+    fn(vllm_config)
+
 
 def kv_cache_group_size(bucket_sizes: list[int], rule: str = "gcd") -> int:
     """Layers per KV cache group for buckets of same-type layers.
@@ -93,15 +161,36 @@ def get_kv_cache_groups_uniform_page_size(kv_cache_spec: dict, rule: str):
     return kcp.create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
 
 
+def _patch_engine_core_kv_group_size() -> None:
+    """Ensure ``EngineCore._initialize_kv_caches`` applies model group-size hooks."""
+    from vllm.v1.engine.core import EngineCore
+
+    orig = EngineCore._initialize_kv_caches
+    if getattr(orig, "_tpu_model_kv_group_size_patch", False):
+        return
+
+    @wraps(orig)
+    def _initialize_kv_caches(self, vllm_config, *args, **kwargs):
+        apply_model_kv_group_size_rule(vllm_config)
+        return orig(self, vllm_config, *args, **kwargs)
+
+    _initialize_kv_caches.__dict__["_tpu_model_kv_group_size_patch"] = True
+    EngineCore._initialize_kv_caches = _initialize_kv_caches
+
+
 def patch_kv_cache_group_size() -> None:
     """Size uniform-page KV cache groups by ``TPU_KV_CACHE_GROUP_SIZE_RULE``.
 
-    Inert when ``TPU_KV_CACHE_GROUP_SIZE_RULE`` is ``"min"`` (upstream default).
+    Inert on ``kv_cache_planning`` when ``TPU_KV_CACHE_GROUP_SIZE_RULE`` is
+    ``"min"`` (upstream default); still installs the lazy ``EngineCore`` hook
+    so models with their own default group-size rule apply it before planning.
     """
     import vllm.v1.core.kv_cache_planning as kcp
 
     from vllm_torchtpu import envs
     from vllm_torchtpu.logger import init_logger
+
+    _patch_engine_core_kv_group_size()
 
     if getattr(kcp, "_tpu_group_size_patch", False):
         return
@@ -113,5 +202,5 @@ def patch_kv_cache_group_size() -> None:
         return get_kv_cache_groups_uniform_page_size(kv_cache_spec, rule)
 
     kcp._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
-    kcp._tpu_group_size_patch = True
+    kcp.__dict__["_tpu_group_size_patch"] = True
     init_logger(__name__).info("Applied TPU patch: KV cache group size rule %s", rule)
