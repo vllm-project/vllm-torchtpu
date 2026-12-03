@@ -63,7 +63,12 @@ def test_ar_cost_min_rows_keeps_placeholders(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "flag", ["TPU_MOE_DECODE_STREAM_ZERO_TAIL", "TPU_MOE_DECODE_STREAM_ROW_MASK"]
+    "flag",
+    [
+        "TPU_MOE_DECODE_STREAM_ZERO_TAIL",
+        "TPU_MOE_DECODE_STREAM_ROW_MASK",
+        "TPU_MOE_ROUTE_PREP",
+    ],
 )
 def test_zero_tail_keeps_placeholders(monkeypatch, flag):
     from vllm_torchtpu.layers.adapter import fused_moe as A

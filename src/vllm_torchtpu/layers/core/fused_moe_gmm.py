@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
+from vllm_torchtpu.kernels.megablox import moe_route_prep
 from vllm_torchtpu.kernels.megablox import pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
@@ -741,8 +742,13 @@ def moe_gmm(
     shared: tuple | None = None,
     valid_count: jax.Array | None = None,
     combine_experts: int | None = None,
+    combine_matrix: jax.Array | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``combine_matrix`` (bf16 [T, M], TPU_MOE_ROUTE_PREP): the dense one-hot
+    combine's matrix, already built (`moe_route_prep`); the revert indices,
+    weights and mask are then unused (None allowed for the indices).
 
     ``combine_experts``: the TensorCore combine takes only the first that
     many groups (the trailing ones are known empty); None = all.
@@ -915,9 +921,20 @@ def moe_gmm(
                     reduce_group_size=topk,
                 ).astype(x.dtype)
     if use_ep and use_sparse_core:
-        if argsort_revert_indices.size <= onehot_moe_permute_threshold:
+        if num_tokens * topk <= onehot_moe_permute_threshold:
             # Use onehot + matmul for unpermutation, which can be faster
             # for small batch size.
+            if valid_count is None:
+                valid_count = group_sizes.sum(dtype=jnp.int32)[None]
+            if combine_matrix is not None:
+                if row_mask is not None:
+                    gmm2_res = jnp.where(row_mask != 0, gmm2_res, 0)
+                elif not zero_tail:
+                    computed = (
+                        jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < valid_count[0]
+                    )
+                    gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+                return (combine_matrix @ gmm2_res).astype(x.dtype)
             # `argsort_revert_indices` is the inverse of the sort, so scattering
             # through it is the gather by the (unmaterialised) forward one.
             topk_weights_sorted = (
@@ -925,8 +942,6 @@ def moe_gmm(
                 .at[argsort_revert_indices]
                 .set(topk_weights_flat)
             )
-            if valid_count is None:
-                valid_count = group_sizes.sum(dtype=jnp.int32)[None]
             if (
                 envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
                 and can_use_blockwise_onehot_unpermute(
@@ -1294,6 +1309,7 @@ def fused_moe_func(
         # states, see prepare_routed_gmm_inputs).
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
+    raw_ids, raw_weights = topk_ids, topk_weights
     if use_ep and experts_start is not None:
         local_ids = topk_ids - experts_start
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
@@ -1403,6 +1419,29 @@ def fused_moe_func(
         if onehot_permute and w1_bias is None and w2_bias is None
         else None
     )
+    if fold is None and _route_prep_applies(
+        hidden_states, w1, w2, w1_bias, w2_bias, raw_weights, experts_start,
+        topk=topk, onehot_permute=onehot_permute,
+        skip_padded_tokens=skip_padded_tokens, rhs_quant_dtype=rhs_quant_dtype,
+        padded_hidden_size=padded_hidden_size, shared=shared, use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+    ):
+        # TPU_MOE_ROUTE_PREP: remap, counting sort, group sizes and both
+        # one-hot matrices in one kernel (same values as the path below).
+        perm, comb, group_sizes = moe_route_prep.route_prep(
+            raw_ids, raw_weights, experts_start, num_groups=w1.shape[0]
+        )
+        x = jnp.einsum("tm,th->mh", perm, _zero_non_finite(hidden_states))
+        x = moe_gmm(
+            x, w1, w1_scale, None, w2, w2_scale, None, group_sizes, None,
+            topk_weights.reshape(-1), topk_ids.reshape(-1) >= 0, None,
+            activation=activation, num_tokens=num_tokens, topk=topk,
+            use_ep=use_ep, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype, combine_matrix=comb,
+        )
+        return _with_shared(x[:num_tokens, :hidden_size], shared)
     (
         x,
         group_sizes,
@@ -1488,6 +1527,60 @@ def fused_moe_func(
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
+
+
+_route_prep_logged: set[int] = set()
+
+
+def _route_prep_applies(
+    hidden_states, w1, w2, w1_bias, w2_bias, topk_weights, experts_start, *,
+    topk, onehot_permute, skip_padded_tokens, rhs_quant_dtype,
+    padded_hidden_size, shared, use_ep, use_sparse_core,
+    onehot_moe_permute_threshold,
+) -> bool:
+    """TPU_MOE_ROUTE_PREP on an EP one-hot step that would otherwise run the
+    counting sort, the dense one-hot permute (not the bounded kernel) and
+    `moe_gmm`'s dense one-hot combine around the fp4 expert MLP."""
+    if not envs.TPU_MOE_ROUTE_PREP:
+        return False
+    num_tokens, hidden_size = hidden_states.shape
+    rows = num_tokens * topk
+    ok = (
+        onehot_permute
+        and use_ep
+        and experts_start is not None
+        and not skip_padded_tokens
+        and w1_bias is None
+        and w2_bias is None
+        and _COUNTING_SORT
+        and rows <= _SINGLE_SORT_MAX_ROWS
+        and hidden_states.dtype == jnp.bfloat16
+        and topk_weights.dtype == hidden_states.dtype
+        and padded_hidden_size == hidden_size
+        and _is_fp4_weight(w1)
+        and _is_fp4_weight(w2)
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        and moe_route_prep.supported(num_tokens, topk, w1.shape[0])
+        and not (
+            shared is not None
+            and _tc_shared_applies(
+                num_tokens, padded_hidden_size, topk, w1.shape[0],
+                hidden_states.dtype, shared[0].shape[1], shared[1].dtype,
+                use_ep=use_ep, use_sparse_core=use_sparse_core,
+                onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            )
+        )
+    )
+    if ok and num_tokens not in _route_prep_logged:
+        _route_prep_logged.add(num_tokens)
+        logger.info(
+            "TPU_MOE_ROUTE_PREP=1 on: T=%d routes %d groups %d",
+            num_tokens, rows, w1.shape[0],
+        )
+    return ok
 
 
 def _fold_spec() -> int | None:
