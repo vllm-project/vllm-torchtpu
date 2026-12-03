@@ -1026,8 +1026,8 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             ),
         ):
             started = time.perf_counter()
-            out, _ = runner.forward_model(
-                input_ids=ids, positions=positions, model_kwargs=kwargs
+            out, _ = runner._forward_model_with_kwargs(
+                ids, positions, None, None, kwargs
             )
             if dp_lockstep and runner.parallel_config.tensor_parallel_size > 1:
                 # Match the generic runner's idle-DP protocol. The LM head

@@ -194,7 +194,6 @@ def test_profiles_turn_on_the_shared_runner_features():
         "pinned_token_copy",
         "steady_decode_metadata",
         "zero_padded_seq_lens",
-        "warm_serving_threads",
         "warm_spec_logits_lengths",
         "direct_dispatch",
         "fused_read_offset_update",

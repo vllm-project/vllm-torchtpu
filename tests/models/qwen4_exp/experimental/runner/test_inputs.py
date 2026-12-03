@@ -185,8 +185,8 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
         captured["context_kwargs"] = kwargs
         return nullcontext()
 
-    def forward(**kwargs):
-        captured.update(kwargs)
+    def forward(input_ids, positions, inputs_embeds, intermediate_tensors, kwargs):
+        captured.update(input_ids=input_ids, positions=positions, model_kwargs=kwargs)
         return torch.zeros((128, 2560)), None
 
     monkeypatch.setattr(inputs, "set_forward_context", context)
@@ -206,7 +206,7 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(monkeypatch, 
         vllm_config=NS(),
         mesh=None,
         _dp_num_tokens_across_dp=lambda n: torch.full((8,), n, dtype=torch.int32),
-        forward_model=forward,
+        _forward_model_with_kwargs=forward,
         compute_selected_logits=logits,
     )
     runner.model_config = NS(hf_text_config=q4exp_text_config())

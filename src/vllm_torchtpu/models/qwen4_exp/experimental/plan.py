@@ -338,7 +338,6 @@ SHARED_FEATURES: dict[str, str] = {
     "pinned_token_copy": "VLLM_TPU_PINNED_TOKEN_COPY",
     "steady_decode_metadata": "VLLM_TPU_STEADY_DECODE_METADATA",
     "zero_padded_seq_lens": "VLLM_TPU_ZERO_PADDED_SEQ_LENS",
-    "warm_serving_threads": "VLLM_TPU_WARM_SERVING_THREADS",
     "warm_spec_logits_lengths": "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS",
     "direct_dispatch": "VLLM_TPU_DIRECT_DISPATCH",
 }

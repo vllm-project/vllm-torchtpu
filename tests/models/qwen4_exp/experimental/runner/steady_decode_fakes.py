@@ -392,7 +392,7 @@ class Workload:
             scheduled_spec_decode_tokens=spec,
             scheduled_new_reqs=list(self.new_ids),
             finished_req_ids=set(self.finished),
-            scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
+            preempted_req_ids=None,
         )
 
     def segments(self) -> tuple[int, int]:

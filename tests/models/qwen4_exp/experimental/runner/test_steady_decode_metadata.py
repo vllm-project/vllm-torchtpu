@@ -18,12 +18,13 @@ over the model's runner and metadata walk copies; mamba geometries carry
 the branch's fourth (prefill checkpoint) field.
 """
 
+import dataclasses
 import random
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from tests.models.qwen4_exp.experimental.runner.steady_decode_fakes import (
     Workload,
@@ -249,23 +250,15 @@ def test_key_rejects_non_steady_chunks():
 
 
 def test_scheduler_output_is_quiet():
-    quiet = SimpleNamespace(
-        scheduled_new_reqs=[],
-        finished_req_ids=set(),
-        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
-    )
+    quiet = SchedulerOutput.make_empty()
     assert steady_md.scheduler_output_is_quiet(quiet)
+    # A resumed request comes back in scheduled_new_reqs.
     for field, value in (
         ("scheduled_new_reqs", [object()]),
         ("finished_req_ids", {"x"}),
         ("preempted_req_ids", {"x"}),
-        ("scheduled_cached_reqs", SimpleNamespace(resumed_req_ids={"x"})),
-        (
-            "scheduled_cached_reqs",
-            SimpleNamespace(resumed_from_preemption=[False, True]),
-        ),
     ):
-        noisy = SimpleNamespace(**{**vars(quiet), field: value})
+        noisy = dataclasses.replace(quiet, **{field: value})
         assert not steady_md.scheduler_output_is_quiet(noisy), field
 
 
