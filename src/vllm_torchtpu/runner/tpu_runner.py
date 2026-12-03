@@ -504,6 +504,12 @@ def _substitute_placeholder_token(
 logger = init_logger(__name__)
 
 
+# Built in `load_model` (TPU_SPEC_GATHER_IN_BOUNDS): Dynamo traces into a
+# functools.cache wrapper and would build the jax_op inside the traced forward
+# (AttributeError in inspect.get_annotations), so the traced code reads this.
+_SPEC_ROW_GATHER_OP = None
+
+
 @functools.cache
 def _spec_row_gather_op():
     """`spec_gather_bonus_and_target_logits` as one JAX op: ``logits[idx]``
@@ -6521,7 +6527,8 @@ class TPUModelRunner(GPUModelRunner):
 
     def load_model(self) -> None:
         if envs.TPU_SPEC_GATHER_IN_BOUNDS:
-            _spec_row_gather_op()  # built eagerly: Dynamo cannot build a jax_op
+            global _SPEC_ROW_GATHER_OP
+            _SPEC_ROW_GATHER_OP = _spec_row_gather_op()  # built eagerly: Dynamo cannot build a jax_op
             logger.info(
                 "TPU_SPEC_GATHER_IN_BOUNDS=1: non-greedy verify gathers its "
                 "bonus/target logits rows with one in-bounds JAX gather op."
@@ -10492,10 +10499,10 @@ class TPUModelRunner(GPUModelRunner):
         # logits[indices] gathers are eager ops torch-tpu's DEFER_AND_FUSE fuses
         # with the live per-step dispatch into per-context programs (cold
         # recompiles).index_select is value-identical to logits[indices].
-        if envs.TPU_SPEC_GATHER_IN_BOUNDS:
+        if envs.TPU_SPEC_GATHER_IN_BOUNDS and _SPEC_ROW_GATHER_OP is not None:
             # One JAX op, in-bounds row gathers (TPU_SPEC_GATHER_IN_BOUNDS):
             # same rows, no out-of-bounds fill pass.
-            return _spec_row_gather_op()(
+            return _SPEC_ROW_GATHER_OP(
                 logits, bonus_logits_indices, target_logits_indices
             )
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
