@@ -183,7 +183,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 f"Qwen4Exp layer types {unsupported_layer_types} are not "
                 "supported on TPU yet."
             )
-        spec_config = vllm_config.speculative_config
         if spec_config is not None:
             _verify_mtp_runtime(vllm_config, spec_config)
             _verify_mtp_head_shape(text_config)

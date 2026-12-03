@@ -738,7 +738,7 @@ def test_propose_delegates_carry_aggregation_after_gather():
 
 @pytest.mark.parametrize(
     ("method", "num_aux"),
-    [("mtp", 0), ("mtp", 1), ("mtp", 3), ("draft_model", 1)],
+    [("mtp", 0), ("mtp", 1), ("mtp", 2), ("mtp", 3), ("draft_model", 1)],
 )
 def test_propose_starts_an_mtp_draft_from_the_aux_state_its_target_returns(
     method, num_aux
