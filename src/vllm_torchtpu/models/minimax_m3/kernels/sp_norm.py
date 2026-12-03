@@ -35,17 +35,35 @@ from jax.experimental.pallas import tpu as pltpu
 FP8 = jnp.float8_e4m3fn
 FP8_MAX = 448.0
 BLOCK_ROWS = 128
+# Rows of one e4m3 output tile: a block shorter than the shard keeps whole ones.
+_ROW_TILE = 32
+
+
+def step_rows(rows: int, max_rows: int = BLOCK_ROWS) -> int | None:
+    """Rows of one grid step over a ``rows``-row shard: all of them up to
+    ``max_rows``, else the largest divisor of ``rows`` up to ``max_rows`` in
+    whole e4m3 tiles (a 480-row SP piece: 96); None when none divides."""
+    if rows <= max_rows:
+        return rows
+    for tm in range(max_rows - max_rows % _ROW_TILE, 0, -_ROW_TILE):
+        if rows % tm == 0:
+            return tm
+    return None
 
 
 def _kernel(eps, shard_ref, upd_ref, w_ref, res_ref, normed_ref, scale_ref):
-    r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
-    r = r.astype(jnp.bfloat16)
+    # bf16(f32 sum) rounds twice, which equals one rounding when the wider
+    # format has at least 2 * 8 + 2 significand bits (f32: 24): a bf16 add.
+    r = shard_ref[...] + upd_ref[...]
     res_ref[...] = r
     rf = r.astype(jnp.float32)
     var = jnp.mean(rf * rf, axis=-1, keepdims=True)
-    normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
-    nf = normed.astype(jnp.float32)
-    scale = jnp.maximum(jnp.max(jnp.abs(nf), axis=-1, keepdims=True), 1e-12) / FP8_MAX
+    normed = rf * jax.lax.rsqrt(var + eps) * w_ref[...]
+    nf = normed.astype(jnp.bfloat16).astype(jnp.float32)
+    # Rounding is monotonic: the bf16 of the f32 amax is the amax of the bf16 rows.
+    amax = jnp.max(jnp.abs(normed), axis=-1, keepdims=True)
+    amax = amax.astype(jnp.bfloat16).astype(jnp.float32)
+    scale = jnp.maximum(amax, 1e-12) / FP8_MAX
     normed_ref[...] = (nf * (1.0 / scale)).astype(FP8)
     scale_ref[...] = scale
 
@@ -63,8 +81,8 @@ def add_norm_quant(
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``."""
     rows, hidden = shard.shape
-    tm = min(block_rows, rows)
-    assert rows % tm == 0, (rows, tm)
+    tm = step_rows(rows, block_rows)
+    assert tm is not None, (rows, block_rows)
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
