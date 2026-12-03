@@ -64,6 +64,41 @@ def test_needs_every_shard_on_one_host(tpu7x):
     assert not _supports(single_host=False)
 
 
+def _pallas_mesh(ranks):
+    """The mesh get_pallas_mesh builds in serving: one process_index per rank."""
+    from torch_tpu._internal.pallas._mock_device import _PallasDevice
+
+    devices = [_PallasDevice(id=i, process_index=i) for i in range(ranks)]
+    return Mesh(np.array(devices), axis_names=(AXIS,))
+
+
+def test_one_process_mesh_is_on_one_host(monkeypatch):
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    devices = [SimpleNamespace(process_index=0) for _ in range(8)]
+    assert gather.mesh_on_one_host(SimpleNamespace(devices=np.array(devices)))
+
+
+def test_serving_mesh_of_one_host_is_on_one_host(monkeypatch):
+    """DP8 EP on one 2x2 TPU7x host: 8 ranks, each with its own process_index."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
+    assert gather.mesh_on_one_host(_pallas_mesh(8))
+
+
+def test_serving_mesh_over_two_hosts_is_not(monkeypatch):
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
+    assert not gather.mesh_on_one_host(_pallas_mesh(16))
+
+
+def test_serving_mesh_counts_only_the_chips_after_the_offset(monkeypatch):
+    """A server bound to chips 4-7 of a host: LOCAL_WORLD_SIZE=8, offset 4."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", "4")
+    assert gather.mesh_on_one_host(_pallas_mesh(4))
+    assert not gather.mesh_on_one_host(_pallas_mesh(8))
+
+
 def test_stays_within_the_measured_row_size(tpu7x):
     assert _supports(local_bytes=gather.MAX_LOCAL_BYTES)
     assert not _supports(

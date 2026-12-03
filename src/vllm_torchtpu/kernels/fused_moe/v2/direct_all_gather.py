@@ -21,12 +21,18 @@ a single round of copies. It runs asynchronously on the SparseCore, like
 XLA's, so the TensorCore keeps working until it reads the result.
 """
 
+import os
+
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.compute_on import compute_on
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
+
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # The scoped SPMEM allocation on TPU7x, the bound
 # preprocessing.supports_activation_gather also uses. Every shard's payload
@@ -40,6 +46,41 @@ MAX_LOCAL_BYTES = 64 * 1024
 # Whole 128-lane int32 rows, as layer._exchange_layout pads every routing
 # row; a multiple of the SparseCore's 64-byte DMA granule.
 LOCAL_BYTES_ALIGNMENT = 512
+
+
+def mesh_on_one_host(mesh) -> bool:
+    """Whether every device of mesh is on one host.
+
+    A mesh over jax.devices() of one process is. torch_tpu's get_pallas_mesh
+    gives every torch.distributed rank its own process_index and spans the
+    whole world (build_ep_mesh checks that), so for it the world must fit the
+    chips this server binds on its host: LOCAL_WORLD_SIZE less
+    TPU_LOCAL_RANK_OFFSET, as the worker binding sets them.
+    """
+    if len({d.process_index for d in mesh.devices.flat}) == 1:
+        return True
+    from vllm_torchtpu import envs
+
+    host_chips = int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
+    return mesh.size <= host_chips - envs.TPU_LOCAL_RANK_OFFSET
+
+
+_LOGGED_CHOICES: set[tuple[bool, int, bool]] = set()
+
+
+def log_exchange_choice(direct: bool, ep: int, single_host: bool) -> None:
+    """Log once per process which gather a routing exchange of ep shards
+    takes, so a server's log shows whether the direct gather serves it."""
+    key = (direct, ep, single_host)
+    if key in _LOGGED_CHOICES:
+        return
+    _LOGGED_CHOICES.add(key)
+    logger.info(
+        "fused EP MoE v2 routing exchange: %s (ep=%d, one host=%s)",
+        "direct SparseCore all-gather" if direct else "lax.all_gather",
+        ep,
+        single_host,
+    )
 
 
 def supports_direct_all_gather(ep: int, local_bytes: int, single_host: bool) -> bool:

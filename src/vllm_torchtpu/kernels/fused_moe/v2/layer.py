@@ -26,6 +26,8 @@ from jax import lax
 
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
+    log_exchange_choice,
+    mesh_on_one_host,
     supports_direct_all_gather,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
@@ -564,7 +566,7 @@ def fused_ep_moe_v2(
                 )
     (ax,) = mesh.axis_names
     ep = mesh.shape[ax]
-    single_host = len({d.process_index for d in mesh.devices.flat}) == 1
+    single_host = mesh_on_one_host(mesh)
     if mesh_ep_ranks is not None:
         mesh_ep_ranks = tuple(int(rank) for rank in mesh_ep_ranks)
         if tuple(sorted(mesh_ep_ranks)) != tuple(range(ep)):
@@ -1280,9 +1282,11 @@ def fused_ep_moe_v2(
         of XLA's SparseCore all-gather, which passes the rows around a ring.
         Same rows in the same order.
         """
-        if supports_direct_all_gather(
+        direct = supports_direct_all_gather(
             ep, packed.size * packed.dtype.itemsize, single_host
-        ):
+        )
+        log_exchange_choice(direct, ep, single_host)
+        if direct:
             gathered = direct_all_gather(packed, ax, ep)
         else:
             gathered = lax.all_gather(packed, ax, axis=0, tiled=True)
