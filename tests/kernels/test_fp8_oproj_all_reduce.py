@@ -16,6 +16,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.kernels.quantized_matmul import fp8_oproj_all_reduce as k
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
@@ -279,6 +281,107 @@ def test_fast_pairs_halves_8_devices_no_waves(on_8_devices):
     race-free and bitwise identical to halves=False."""
     got = on_8_devices["fp8_halves_w0"]
     assert got["oracle_h1"] and got["halves_equal"] and not got["races"], got
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_fp8_oproj_fast_pairs_on_tpu():
+    """Verify plain and UV fp8_oproj_all_reduce fast_pairs (halves=False/True)
+    against the standard (fast_pairs=False) kernel on an 8-chip/8-device TPU."""
+    try:
+        devices = sorted(jax.devices("tpu"), key=lambda d: d.id)
+    except RuntimeError:
+        pytest.skip("TPU backend unavailable")
+    if len(devices) < 8:
+        pytest.skip("requires at least 8 TPU devices for fast_pairs_halves")
+
+    n_cores, m = 8, 48
+    mesh = Mesh(np.asarray(devices[:n_cores]), (AXIS,))
+    sh = NamedSharding(mesh, P(AXIS))
+    rng = np.random.default_rng(13)
+
+    def put(arr, dtype=None):
+        a = jnp.asarray(arr, dtype=dtype) if dtype is not None else jnp.asarray(arr)
+        return jax.device_put(a, sh)
+
+    rank = put(np.arange(n_cores, dtype=np.int32))
+    x = put(_exact_activations(rng, m, n_cores=n_cores, k_dim=K))
+    w_q = put(rng.integers(-2, 3, (n_cores, K, N_OUT)).astype(F8))
+    w_s = put(rng.uniform(2.0**-8, 2.0**-6, (n_cores, N_OUT)).astype(np.float32))
+    x_lat = put(rng.integers(-3, 4, (n_cores, m, HEADS * LATENT)), jnp.bfloat16)
+    w_uv = put(
+        rng.integers(-3, 4, (n_cores, HEADS, LATENT, K // HEADS)) * 2.0**-6,
+        jnp.bfloat16,
+    )
+
+    def run_plain(*, fast_pairs: bool, halves: bool):
+        fn = jax.jit(
+            jax.shard_map(
+                lambda r_, x_, w_, s_: k.fp8_matmul_all_reduce(
+                    x_[0],
+                    w_[0],
+                    s_[0],
+                    r_,
+                    num_cores=n_cores,
+                    axis=AXIS,
+                    waves=True,
+                    max_m=k.LIMIT_M,
+                    pair_rows=32,
+                    fast_pairs=fast_pairs,
+                    fast_pairs_halves=halves,
+                )[None],
+                mesh=mesh,
+                in_specs=(P(AXIS),) * 4,
+                out_specs=P(AXIS),
+                check_vma=False,
+            )
+        )
+        return np.asarray(jax.block_until_ready(fn(rank, x, w_q, w_s)))
+
+    def run_uv(*, fast_pairs: bool, halves: bool):
+        fn = jax.jit(
+            jax.shard_map(
+                lambda r_, xl_, wuv_, w_, s_: k.fp8_uv_matmul_all_reduce(
+                    xl_[0],
+                    wuv_[0],
+                    w_[0],
+                    s_[0],
+                    r_,
+                    num_cores=n_cores,
+                    axis=AXIS,
+                    out_dtype=jnp.bfloat16,
+                    waves=True,
+                    max_m=k.LIMIT_M,
+                    pair_rows=32,
+                    fast_pairs=fast_pairs,
+                    fast_pairs_halves=halves,
+                )[None],
+                mesh=mesh,
+                in_specs=(P(AXIS),) * 5,
+                out_specs=P(AXIS),
+                check_vma=False,
+            )
+        )
+        return np.asarray(jax.block_until_ready(fn(rank, x_lat, w_uv, w_q, w_s)))
+
+    for runner in (run_plain, run_uv):
+        out_ref = runner(fast_pairs=False, halves=False)
+        out_fp = runner(fast_pairs=True, halves=False)
+        out_h2 = runner(fast_pairs=True, halves=True)
+        assert _same(out_fp, out_h2)
+        assert all(_same(out_h2[r], out_h2[0]) for r in range(n_cores))
+        np.testing.assert_allclose(
+            out_fp.astype(np.float32),
+            out_ref.astype(np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        np.testing.assert_allclose(
+            out_h2.astype(np.float32),
+            out_ref.astype(np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
 
 
 def _make_runner(n_cores: int):
