@@ -69,6 +69,8 @@ def _parse():
     p.add_argument("--arms", required=True)
     p.add_argument("--tag", default="")
     p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--trace-dir", default="", help="xprof trace of the L-layer program per traced arm")
+    p.add_argument("--trace-arms", default="", help="comma list of arm names to trace (default all)")
     p.add_argument("--smoke", action="store_true")
     return p.parse_args()
 
@@ -188,6 +190,15 @@ def main():
             for name, (p1, pl_) in compiled.items():
                 t1, tl = timed(p1), timed(pl_)
                 slopes[name].append((tl - t1) / n * 1e3)
+        if args.trace_dir:
+            want = set(args.trace_arms.split(",")) if args.trace_arms else set(compiled)
+            for name, (_, pl_) in compiled.items():
+                if name not in want:
+                    continue
+                jax.block_until_ready(pl_(*inputs))
+                with jax.profiler.trace(os.path.join(args.trace_dir, f"{args.tag}_t{T}_{name}")):
+                    for _ in range(3):
+                        jax.block_until_ready(pl_(*inputs))
         for name, xs in slopes.items():
             row[name]["us"] = round(statistics.median(xs), 3)
             row[name]["us_rounds"] = [round(x, 2) for x in xs]
