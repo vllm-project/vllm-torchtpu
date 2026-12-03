@@ -28,9 +28,12 @@ def clean_env(monkeypatch):
 def config(**policy):
     return SimpleNamespace(
         additional_config={"deepseek_v41": policy, "unrelated": 17},
-        engram_config=SimpleNamespace(cpu_offload=True),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=None),
         parallel_config=SimpleNamespace(
-            enable_expert_parallel=True, prefill_context_parallel_size=1
+            enable_expert_parallel=True,
+            prefill_context_parallel_size=1,
+            data_parallel_size=8,
+            tensor_parallel_size=1,
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp4")),
@@ -147,6 +150,30 @@ def test_standard_engram_config_controls_placement(offload):
     cfg.engram_config.cpu_offload = offload
     verify_and_update_config(cfg)
     assert engram_cpu_offload(cfg) is offload
+
+
+@pytest.mark.parametrize(
+    "hbm, shared, dp, tp, want",
+    [
+        (None, None, 8, 1, False),  # default: head-shard so layer 1 serves from HBM
+        ("first", None, 8, 1, False),
+        (None, True, 8, 1, True),  # explicit sharing is kept
+        ("off", None, 8, 1, None),  # vLLM resolves its own default
+        (None, None, 1, 1, None),
+        (None, None, 8, 2, None),
+    ],
+)
+def test_engram_tables_head_shard_when_hbm_lookup_applies(
+    monkeypatch, hbm, shared, dp, tp, want
+):
+    if hbm is not None:
+        monkeypatch.setenv("TPU_DEEPSEEK_V41_ENGRAM_HBM", hbm)
+    cfg = config()
+    cfg.engram_config.dp_shared_memory = shared
+    cfg.parallel_config.data_parallel_size = dp
+    cfg.parallel_config.tensor_parallel_size = tp
+    verify_and_update_config(cfg)
+    assert cfg.engram_config.dp_shared_memory is want
 
 
 def test_legacy_engram_conflict_is_rejected(monkeypatch):

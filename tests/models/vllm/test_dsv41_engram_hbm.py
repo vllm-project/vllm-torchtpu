@@ -127,16 +127,14 @@ def _gate(monkeypatch, mode, *, ep=16, explicit=False, tp=1, **kw):
     return engram_hbm.should_use_hbm_lookup(**args)
 
 
-def test_default_is_auto_and_enables_first_from_ep16(monkeypatch):
+def test_default_is_auto_and_acts_as_first(monkeypatch):
     from vllm_torchtpu import envs
 
     monkeypatch.delenv("TPU_DEEPSEEK_V41_ENGRAM_HBM", raising=False)
     assert envs.environment_variables["TPU_DEEPSEEK_V41_ENGRAM_HBM"]() == "auto"
-    assert engram_hbm.AUTO_MIN_EP_SIZE == 16
-    assert _gate(monkeypatch, "auto", ep=16) is True
-    assert _gate(monkeypatch, "auto", ep=32) is True
-    assert _gate(monkeypatch, "auto", ep=16, layer_hash_index=1) is False
-    assert _gate(monkeypatch, "auto", ep=8) is False
+    for ep in (8, 16, 32):
+        assert _gate(monkeypatch, "auto", ep=ep) is True
+    assert _gate(monkeypatch, "auto", ep=8, layer_hash_index=1) is False
     assert _gate(monkeypatch, "auto", ep=None) is False
     # auto falls back (warns) instead of raising when the layout cannot apply.
     assert _gate(monkeypatch, "auto", ep=16, dp_size=1) is False
