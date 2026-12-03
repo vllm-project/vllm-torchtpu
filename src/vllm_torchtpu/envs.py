@@ -192,6 +192,9 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_PIN_WAITING_PREFIX: bool = False
+    VLLM_TPU_PIN_WAITING_MAX_FRAC: float = 0.35
+    VLLM_TPU_PIN_WAITING_RESERVE_FRAC: float = 0.25
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1262,6 +1265,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
+    ),
+    # Scheduler: pin cached prefix blocks of waiting requests in queue order
+    # so queued prefixes are not evicted before admission
+    # (core/pin_waiting_prefix.py). Default off. Host-only.
+    "VLLM_TPU_PIN_WAITING_PREFIX": env_bool(
+        "VLLM_TPU_PIN_WAITING_PREFIX", default=False
+    ),
+    # Maximum fraction of the block pool pinned by VLLM_TPU_PIN_WAITING_PREFIX.
+    # Host-only.
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_nonnegative_float(
+        "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
+    ),
+    # Minimum fraction of the block pool kept free (unpinned) when
+    # VLLM_TPU_PIN_WAITING_PREFIX is enabled. Host-only.
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_nonnegative_float(
+        "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
