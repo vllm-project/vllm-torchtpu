@@ -11,16 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU vs. float32 CPU parity tests for the Qwen3-Omni Audio Encoder."""
+"""TPU vs. float32 CPU parity tests for Qwen3-Omni Audio and Vision Encoders."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 from transformers import Qwen3OmniMoeAudioEncoderConfig
+from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import (
+    Qwen3OmniMoeVisionEncoderConfig,
+)
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeAudioEncoder as HfQwen3OmniMoeAudioEncoder,
 )
@@ -29,6 +32,7 @@ from vllm_omni.model_executor.models.common.qwen3_code_predictor import (
     CodePredictorWrapperConfig,
 )
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+    Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeAudioEncoder,
     _get_feat_extract_output_lengths,
 )
@@ -42,7 +46,9 @@ from tests_omni.models.qwen3_omni.utils import (
 from tests_omni.omni_test_utils import (
     assert_all_loaded,
     assert_parity,
-    restore_class_attrs,
+    init_test_weights,
+    isolate_thinker_patch_targets,
+    native_ops_on_cpu,
 )
 from vllm_torchtpu.omni.patches.qwen3omni_talker import (
     maybe_patch_qwen3_omni_talker,
@@ -66,6 +72,22 @@ AUDIO_CONFIG = Qwen3OmniMoeAudioEncoderConfig(
     n_window_infer=400,
 )
 
+VISION_CONFIG = Qwen3OmniMoeVisionEncoderConfig(
+    depth=2,
+    hidden_size=128,
+    intermediate_size=256,
+    num_heads=4,
+    in_channels=3,
+    image_size=256,
+    patch_size=16,
+    spatial_merge_size=2,
+    temporal_patch_size=2,
+    out_hidden_size=128,
+    num_position_embeddings=256,
+    apply_vit_abs_pos_embed=True,
+    deepstack_visual_indexes=[0, 1],
+)
+
 # Exercises all 5 buckets (8, 16, 32, 64, 128), sub-second odd/even CNN widths
 # ([50], [79]), multi-clip packing ([800, 801], [801, 800], [2000, 2000]), and
 # >128 multi-pass splits with dead-segment isolation ([12801, 200], [25601, 200]).
@@ -82,12 +104,25 @@ PARITY_CASES = [
     pytest.param([25601, 200], {128, 8}, id="25601_200"),
 ]
 
+# Small image (600 patches -> 2048 bucket), medium image (3000 patches -> 4096
+# bucket), medium video (4800 patches -> 8192 bucket), and multi-chunk video
+# (20480 patches > 16384 split into 4 + 1 frames hitting 16384 and 4096).
+VISION_PARITY_GRIDS = [
+    [[1, 20, 30]],
+    [[1, 50, 60]],
+    [[8, 20, 30]],
+    [[5, 64, 64]],
+]
+
 # (max relative L2, max abs) vs float32 HF CPU reference on TPU v6e and v7x.
 ATTN_LIMITS = (1.0e-2, 3.0e-3)
 LAYER_LIMITS = (8.0e-3, 5.5e-2)
 END_TO_END_LIMITS = (1.5e-2, 3.5e-3)
 
-_PATCHED_ATTRS = ("forward", "_tpu_enforce_eager")
+# (max relative L2, max abs) vs float32 CPU reference (~2.5x measured on TPU
+# v6e across single-image, short-video, and multi-chunk video grids:
+# measured rel_l2<=8e-3, max_abs<=6e-3).
+VISION_LIMITS = (2.0e-2, 1.5e-2)
 
 
 def _make_mel_features(n_frames: int, seed: int = 0) -> torch.Tensor:
@@ -111,7 +146,7 @@ def encoders(
     cls = Qwen3OmniMoeAudioEncoder
     upstream_forward = cls.forward
     assert upstream_forward is not _padded_audio_forward
-    with restore_class_attrs(cls, _PATCHED_ATTRS):
+    with isolate_thinker_patch_targets():
         assert (
             maybe_patch_qwen3_omni_thinker(["Qwen3OmniMoeForConditionalGeneration"])
             is True
@@ -304,3 +339,45 @@ def test_code_predictor_wrapper_on_tpu_matches_cpu_reference(omni_ctx: None) -> 
         assert tpu_proj.device.type == "tpu"
         assert torch.equal(tpu_codes.cpu(), ref_codes)
         assert torch.allclose(tpu_proj.cpu(), ref_proj, atol=1e-5)
+
+
+@pytest.mark.parametrize("grid", VISION_PARITY_GRIDS)
+@torch.no_grad()
+def test_vision_encoder_matches_cpu_reference(encoders, grid: list[list[int]]) -> None:
+    """Verify Qwen3Omni_VisionTransformer TPU bucketing and chunking vs CPU."""
+    del encoders  # ensures patch is active and TPU is available
+    torch.manual_seed(0)
+    vit_cpu = Qwen3Omni_VisionTransformer(VISION_CONFIG, norm_eps=1e-6).eval()
+    init_test_weights(vit_cpu, seed=0)
+    vit_cpu.forward = MethodType(Qwen3Omni_VisionTransformer._tpu_orig_forward, vit_cpu)
+
+    vit_tpu = Qwen3Omni_VisionTransformer(VISION_CONFIG, norm_eps=1e-6).eval()
+    vit_tpu.load_state_dict(vit_cpu.state_dict())
+    vit_tpu = vit_tpu.to(device="tpu", dtype=torch.bfloat16)
+
+    total_patches = sum(t * h * w for t, h, w in grid)
+    patch_dim = (
+        VISION_CONFIG.in_channels
+        * VISION_CONFIG.temporal_patch_size
+        * VISION_CONFIG.patch_size**2
+    )
+    generator = torch.Generator().manual_seed(total_patches)
+    pixels = (
+        torch.randn(total_patches, patch_dim, generator=generator)
+        .to(torch.bfloat16)
+        .float()
+    )
+    grid_tensor = torch.tensor(grid, dtype=torch.int32)
+
+    with native_ops_on_cpu(vit_cpu):
+        ref_out = vit_cpu(pixels, grid_tensor)
+    tpu_out = vit_tpu(pixels.to(device="tpu", dtype=torch.bfloat16), grid_tensor)
+
+    assert tpu_out.device.type == "tpu"
+    assert_parity(
+        tpu_out,
+        ref_out,
+        name=f"vision encoder grid={grid}",
+        max_rel_l2=VISION_LIMITS[0],
+        max_abs=VISION_LIMITS[1],
+    )
