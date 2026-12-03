@@ -45,8 +45,11 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
     ...) per operand; `side`: the export's sidecar (mk_export.save's record).
 
     Written: what the sidecar records (an output named for the operand, bare
-    or with "@", a donated position, an own-token or guard flag row), a role
-    in WRITTEN_ROLES, and a role in neither role set. Without a sidecar that
+    or with "@", a donated position, an own-token or guard flag row), and then
+    either the build's per-operand writes record (the sidecar's
+    "operand_writes", derived from the kernels' DMA records; an operand it
+    leaves out is read-only) or, for an export without it, a role in
+    WRITTEN_ROLES and a role in neither role set. Without a sidecar that
     records the operand order, or with one whose order is not `roles`', every
     operand counts as written."""
     names = [r[0] for r in roles]
@@ -75,6 +78,20 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
         for n in flags.get(kind) or ():
             if n in have:
                 out.setdefault(n, f"the sidecar's {kind} flag row")
+    record = (side or {}).get("operand_writes")
+    if record is not None:
+        written = record.get("written")
+        if not isinstance(written, dict):
+            return dict.fromkeys(
+                names, "the sidecar's operand_writes has no 'written' map"
+            )
+        for n, counts in written.items():
+            if n in have:
+                tc, sc = (list(counts) + [0, 0])[:2]
+                out.setdefault(
+                    n, f"the build's writes record ({tc} TC, {sc} SC writes)"
+                )
+        return out
     for n, role, *_ in roles:
         if n in out:
             continue

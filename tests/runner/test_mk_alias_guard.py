@@ -312,6 +312,34 @@ def test_operand_writes_reads_the_sidecar_and_the_roles():
     assert set(mk_alias.operand_writes(roles, past)) == set(names)
 
 
+def test_operand_writes_takes_the_builds_writes_record_over_the_roles():
+    """With the sidecar's operand_writes, its written map replaces the role
+    rules: an operand it lists is written whatever its role, one it leaves out
+    is read-only whatever its role; the sidecar's outputs and flag rows still
+    count. A record without a written map makes every operand written."""
+    roles = [(n, *ROLES[n]) for n in ORDER] + [("plant:x", "plant", "x", None, None)]
+    names = [r[0] for r in roles]
+    side = {
+        "inputs": {"order": names, "outs": ["res"], "donate": []},
+        "flag_rows": {"own": ["mla_t1_trc"]},
+        "operand_writes": {
+            "source": "build",
+            "rev": "test",
+            "written": {"sc": [3, 0], "mla_t0_trc": [1, 2], "not_an_operand": [1, 0]},
+        },
+    }
+    got = mk_alias.operand_writes(roles, side)
+    assert got == {
+        "mla_t1_trc": "the sidecar's own flag row",
+        "sc": "the build's writes record (3 TC, 0 SC writes)",
+        "mla_t0_trc": "the build's writes record (1 TC, 2 SC writes)",
+    }
+    # res_in (role rows) and plant:x (no stated role) are read-only by the record.
+    assert {"res_in", "plant:x"} <= set(names) - set(got)
+    broken = dict(side, operand_writes={"source": "build"})
+    assert set(mk_alias.operand_writes(roles, broken)) == set(names)
+
+
 def test_read_only_roles_hold_the_digest_checks_roles():
     """The roles the read-only digest check takes as read only (Ruling
     244.4) are read-only here too, and no role is in both sets."""
