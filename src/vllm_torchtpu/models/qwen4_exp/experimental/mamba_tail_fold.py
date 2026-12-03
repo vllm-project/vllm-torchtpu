@@ -32,7 +32,7 @@ state. ``VLLM_TPU_MAMBA_TAIL_FOLD=1`` turns it on for this model:
   it the prefix-match unit).
 - The runner computes each request's checkpoint offset with vLLM's own rule
   (``compute_mamba_prefill_checkpoints``, through the shared
-  ``PrefillCheckpointUnits``; ``Qwen38Runner._init_prefill_checkpoint_units``)
+  ``PrefillCheckpointUnits``; ``RunnerSteps.on_kv_cache_config``)
   and the shared metadata resolves each group's block
   (``mamba_prefill_ckpt_offsets`` / ``mamba_prefill_ckpt_indices``).
 - ``prefill_checkpoint_of`` hands them to the GDN kernel, which writes the

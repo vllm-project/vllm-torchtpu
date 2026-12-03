@@ -32,6 +32,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import RunnerSteps
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -272,9 +273,11 @@ def dummy_query_lengths(num_tokens, num_reqs, max_active):
     return lengths
 
 
-class Qwen4ExpAdapter(ModelAdapter):
+class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
     def __init__(self, runner):
         self.runner = runner
+        # The model's runner steps (runner/steps.py).
+        self._init_runner_steps()
         self.pooled = use_unified_pool()
         self.config = runner.model_config.hf_text_config
         self.block_size = runner.cache_config.block_size
@@ -769,10 +772,9 @@ class Qwen4ExpAdapter(ModelAdapter):
         if not plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return
         runner = self.runner
-        if not substitution_sources:  # noqa: SIM102
-            # The shared capture passes none: take Qwen38Runner's.
-            if hasattr(runner, "_step_substitution_sources"):
-                substitution_sources = runner._step_substitution_sources()
+        # The shared capture passes none: take the runner's.
+        if not substitution_sources and hasattr(runner, "_step_substitution_sources"):
+            substitution_sources = runner._step_substitution_sources()
         device = runner.device
         window = _ngram_window()
         store_rows = runner.input_batch.token_ids_cpu_tensor.shape[0]

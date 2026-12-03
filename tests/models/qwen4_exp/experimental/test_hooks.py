@@ -15,6 +15,8 @@
 
 from unittest import mock
 
+import pytest
+
 from vllm_torchtpu.models.qwen4_exp.experimental import hooks
 
 
@@ -24,9 +26,6 @@ def test_register_runtime_registers_runner_extensions():
             "vllm_torchtpu.compilation.tpu_compiler.register_compile_cache_key"
         ) as cache_key,
         mock.patch(
-            "vllm_torchtpu.runner.model_adapters.register_model_adapter"
-        ) as model_adapter,
-        mock.patch(
             "vllm_torchtpu.spec_decode.proposer_registry.register_draft_proposer"
         ) as draft_proposer,
         mock.patch(
@@ -35,13 +34,55 @@ def test_register_runtime_registers_runner_extensions():
         ) as block_table_version,
     ):
         hooks.register_runtime()
-    assert cache_key.call_args.args == ("qwen4_exp",)
-    adapter_archs, make_adapter = model_adapter.call_args.args
-    assert set(adapter_archs) == set(hooks.QWEN4_EXP_ARCHITECTURES)
-    assert make_adapter is hooks._make_adapter
+    owners = {c.args[0]: c.kwargs for c in cache_key.call_args_list}
+    assert set(owners) == {"qwen4_exp"}
     draft_archs, make_draft = draft_proposer.call_args.args
     assert tuple(draft_archs) == ("Qwen4ExpMTP",)
     assert make_draft is hooks._make_draft_proposer
     block_table_version.assert_called_once_with()
-    factors = cache_key.call_args.kwargs["env_factors"]()
+    # The registry calls env_factors(vllm_config).
+    factors = owners["qwen4_exp"]["env_factors"](None)
     assert {"model_plan", "model_plan_features"} <= set(factors)
+
+
+def test_setup_binds_the_plan_then_registers_the_runtime():
+    order = []
+    with (
+        mock.patch.object(
+            hooks.plan, "bind", side_effect=lambda cfg: order.append(("bind", cfg))
+        ),
+        mock.patch.object(
+            hooks, "register_runtime", side_effect=lambda: order.append("runtime")
+        ),
+    ):
+        hooks.setup_runner("cfg")
+    assert order == [("bind", "cfg"), "runtime"]
+
+
+def test_setup_runs_first_in_the_runner_init():
+    """The stock runner runs the registered setup before anything else."""
+    from vllm_torchtpu.runner import model_adapters
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    order = []
+
+    def setup(cfg):
+        order.append("setup")
+        raise _Stop
+
+    cfg = mock.MagicMock()
+    cfg.model_config.architecture = hooks.QWEN4_EXP_ARCHITECTURES[0]
+    with (
+        mock.patch.dict(model_adapters._FACTORIES),
+        mock.patch.dict(model_adapters._SETUPS),
+        pytest.raises(_Stop),
+    ):
+        model_adapters.register_model_adapter(
+            hooks.QWEN4_EXP_ARCHITECTURES, hooks.make_adapter, setup=setup
+        )
+        TPUModelRunner(cfg, None, profiler_rank=0, profiler_world_size=1)
+    assert order == ["setup"]
+
+
+class _Stop(Exception):
+    pass

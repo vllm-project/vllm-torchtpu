@@ -307,6 +307,41 @@ def value(name: str) -> Any:
     return feats[name]
 
 
+# Shared runner features (`vllm_torchtpu.model_features.SharedFeatures`
+# fields, default off) the served reference turns on with an environment
+# variable of the experimental tier (`envs`): field -> variable.
+SHARED_FEATURES: dict[str, str] = {
+    "sampling_params_reuse": "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "spec_tail_compiled": "VLLM_TPU_SPEC_TAIL_COMPILED",
+    "steady_decode_metadata": "VLLM_TPU_STEADY_DECODE_METADATA",
+    "direct_dispatch": "VLLM_TPU_DIRECT_DISPATCH",
+}
+
+# Shared runner features the served reference runs unconditionally.
+ALWAYS_SHARED_FEATURES: dict[str, Any] = {
+    # The post-verify read offsets in one program.
+    "fused_read_offset_update": True,
+    # Speculative seed-copy sources in one program.
+    "spec_seed_rows_compiled": True,
+    # The draft launches before waiting on the previous token copy.
+    "draft_before_prev_copy_wait": True,
+    # Stage timings only with a KV connector to report them.
+    "stage_timing_needs_sink": True,
+}
+
+
+def shared_features(vllm_config: Any = None) -> dict[str, Any]:
+    """The shared features the served reference turns on for this model
+    (`vllm_torchtpu.model_features`); needs no bind, so any process can ask."""
+    from . import envs
+
+    out: dict[str, Any] = {
+        shared: bool(getattr(envs, name)) for shared, name in SHARED_FEATURES.items()
+    }
+    out.update(ALWAYS_SHARED_FEATURES)
+    return out
+
+
 def compile_key_factors(vllm_config: Any = None) -> dict[str, Any]:
     """The bound plan and its feature values, for the compile-cache key.
 
