@@ -70,13 +70,19 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     `table_rows`, as the streamed unfused calls do).
 #   pair: one-group tiles run two at a time (`msa_attention_lse._pair_loop`,
 #     a ring of 4 group slots); with "rows" its table rows stream too.
+#   es: early send. The group's query heads sit partner-first in VMEM
+#     (rows of the partner's heads, then this rank's) and run as two
+#     independent halves (`msa_attention_lse._kernel`'s `row_split`): each
+#     tile's partner half is copied to the partner as soon as it is stored,
+#     under this rank's half of the attention (and the later tiles), instead
+#     of after the whole attention. Per-row arithmetic unchanged: bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -96,6 +102,39 @@ def fused_opt(spec: str | None = None) -> frozenset:
             FUSED_OPT_ENV, f"MSA fused DCP-2 decode options {sorted(items)}"
         )
     return items
+# TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE: timing probes (removal arms of the
+# decomposition bench, wrong outputs; never served). Items ("+" separated):
+#   empty: the call writes zeros and returns (launch, operand copies);
+#   noxin / noxout: no remote copies of the query heads and candidates /
+#     of the partials (local stand-ins); nobar: no barrier (needs both);
+#   nomerge: this rank's own candidates as the selection; wl2: the work list
+#     twice; noattn: no attention (zero partials); nop / nopd / nos: the
+#     attention's page copies with no work / neither / work with no copies;
+#   nolse: no LSE merge (own partials out); nohad: no inverse rotation.
+PROBE_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE"
+_PROBE_ITEMS = (
+    "empty", "noxin", "noxout", "nobar", "nomerge", "wl2", "noattn", "nop",
+    "nopd", "nos", "nolse", "nohad",
+)
+
+
+def probe(spec: str | None = None) -> frozenset:
+    """`PROBE_ENV` (or `spec`) as a set of items."""
+    import os
+
+    if spec is None:
+        spec = os.environ.get(PROBE_ENV, "")
+    items = frozenset(
+        x.strip() for x in spec.replace("+", ",").split(",") if x.strip()
+    )
+    bad = items - frozenset(_PROBE_ITEMS)
+    if bad:
+        raise ValueError(f"{PROBE_ENV}={spec!r}: unknown items {sorted(bad)}")
+    if "nobar" in items and not {"noxin", "noxout"} <= items:
+        raise ValueError(f"{PROBE_ENV}: nobar needs noxin and noxout")
+    return items
+
+
 # The fused call's barrier semaphore (the DCP pair's exchange kernels and the
 # TP all-reduce use 0 too: every use waits for data its partner sends after
 # its own barrier, so the counts cannot run ahead).
@@ -108,6 +147,9 @@ MAX_TOKENS = 256
 # Smallest scoped-VMEM limit candidate (`tight_vmem`): larger limits cost
 # ~2.5 us per call on v7x.
 _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
+# Tests: "es" sends this rank's own half instead of the partner's (a fault
+# the bitwise oracle must catch).
+_MUTATE_ES = False
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
 
@@ -239,6 +281,8 @@ def _body(
     table_rows=None,
     pair: bool = False,
     merge_t: bool = False,
+    probes: frozenset = frozenset(),
+    early_send: bool = False,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -253,10 +297,17 @@ def _body(
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
     other = 1 - me
+    if "empty" in probes:
+        o_ref[...] = jnp.zeros_like(o_ref)
+        if sel_out_ref is not None:
+            sel_out_ref[...] = jnp.zeros_like(sel_out_ref)
+        return
+    xin = "noxin" not in probes
+    xout = "noxout" not in probes
 
     # 1. Both ranks are in the call (their scratch is live); exchange the
     # query heads and the candidates.
-    if not interpret:  # the CPU interpreter runs the ranks in lockstep
+    if not interpret and "nobar" not in probes:  # the CPU interpreter runs the ranks in lockstep
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(
             barrier,
@@ -267,16 +318,26 @@ def _body(
         pl.semaphore_wait(barrier, 1)
     mine_heads = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     theirs = pl.ds(pl.multiple_of(other * num_heads, num_heads), num_heads)
-    _remote(
-        q_ref,
-        q_all.at[mine_heads],
-        send_sem.at[0],
-        recv_sem.at[0],
-        axis,
-        other,
-        interpret,
-    ).start()
-    if not given:
+    # The partner's copy of this rank's heads lands in its first block.
+    peer_slot = mine_heads
+    if early_send:  # partner-first: the partner's heads, then this rank's
+        theirs, mine_heads = pl.ds(0, num_heads), pl.ds(num_heads, num_heads)
+        peer_slot = theirs
+    if not xin:
+        q_all[theirs] = q_ref[...]
+        if not given:
+            cand_all[other] = cand_ref[...]
+    if xin:
+        _remote(
+            q_ref,
+            q_all.at[peer_slot],
+            send_sem.at[0],
+            recv_sem.at[0],
+            axis,
+            other,
+            interpret,
+        ).start()
+    if xin and not given:
         _remote(
             cand_ref,
             cand_all.at[me],
@@ -289,14 +350,17 @@ def _body(
     q_all[mine_heads] = q_ref[...]
     if not given:
         cand_all[me] = cand_ref[...]
-    _wait(q_all.at[theirs], recv_sem.at[0])
-    if not given:
+    if xin:
+        _wait(q_all.at[theirs], recv_sem.at[0])
+    if xin and not given:
         _wait(cand_all.at[other], recv_sem.at[1])
 
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
     if given:
         sel_ref[...] = cand_ref[...]
+    elif "nomerge" in probes:
+        sel_ref[...] = cand_all[me][:, topk:].astype(jnp.int32)
     else:
         merge = msa_dcp._merge_kernel_t if merge_t else msa_dcp._merge_kernel
         merge(cand_all, sel_ref, topk=topk)
@@ -312,17 +376,18 @@ def _body(
         rows_ref[tile : tile + 1, slot * topk : (slot + 1) * topk] = keys_ref[
             t : t + 1, :
         ]
-    msa_attention_lse._work_list_kernel(
-        rows_ref,
-        work_v,
-        block_q=_BLOCK_Q,
-        pages_per_step=pages_per_step,
-        tiles_per_step=tiles,
-        offsets=offsets,
-    )
-    to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
-    to_smem.start()
-    to_smem.wait()
+    for _ in range(2 if "wl2" in probes else 1):
+        msa_attention_lse._work_list_kernel(
+            rows_ref,
+            work_v,
+            block_q=_BLOCK_Q,
+            pages_per_step=pages_per_step,
+            tiles_per_step=tiles,
+            offsets=offsets,
+        )
+        to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
+        to_smem.start()
+        to_smem.wait()
 
     # 3. The served attention body over all the step's tiles in one grid step.
     work = work_s.at[0]
@@ -330,64 +395,124 @@ def _body(
     fp4_in = (scale_hbm_ref,) if fp4 else ()
     fp4_scratch = (scale_buf_ref, scale_sem_ref) if fp4 else ()
     fp4_rows = {"fp4_rows": (scale_row0, scale_row0 + 1)} if fp4 else {}
-    msa_attention_lse._kernel(
-        work.at[pl.ds(offsets[0], union_len)],
-        work.at[pl.ds(offsets[1], max_groups)],
-        work.at[pl.ds(offsets[2], max_groups)],
-        page_table_ref,
-        head_ref,
-        tile_offset_ref,
-        q_all,
-        keys_ref,
-        local_page_ref,
-        local_limit_ref,
-        kv_hbm_ref,
-        *fp4_in,
-        part_o,
-        part_lse,
-        m_ref,
-        l_ref,
-        acc_ref,
-        buf_ref,
-        sem_ref,
-        *fp4_scratch,
-        sm_scale=sm_scale,
-        **fp4_rows,
-        block_start_ref=work.at[pl.ds(offsets[3], 2)],
-        tiles_per_step=tiles,
-        groups_per_tile=groups_per_tile,
-        transposed=False,
-        step_widths=msa_dcp.DECODE_STEP_WIDTHS,
-        carry_full_width=True,
-        pages_per_step=pages_per_step,
-        precision=msa_attention_lse.max_free_levers(),
-        table_rows=table_rows,
-        pair=pair,
+    attn_probe = frozenset(
+        "k16:" + x for x in ("nop", "nopd", "nos") if x in probes
     )
+    on_write = None
+    if early_send and xout:
+
+        def send_tile(tile):
+            """The partner's half of a tile's rows and the tile's lse row."""
+            rows = pl.ds(pl.multiple_of(tile * _BLOCK_Q, _BLOCK_Q), _BLOCK_Q)
+            _remote(
+                part_o.at[mine_heads if _MUTATE_ES else theirs, rows],
+                recv_o.at[:, rows],
+                send_sem.at[2],
+                recv_sem.at[2],
+                axis,
+                other,
+                interpret,
+            ).start()
+            _remote(
+                part_lse.at[:, pl.ds(tile, 1)],
+                recv_lse.at[:, pl.ds(tile, 1)],
+                send_sem.at[3],
+                recv_sem.at[3],
+                axis,
+                other,
+                interpret,
+            ).start()
+
+        def on_write(tile, part, parts):
+            """The partner's half (part 0) of a tile goes to the partner as
+            soon as it is stored."""
+            if parts == 1 or part == 0:
+                send_tile(tile)
+
+    attn_write = on_write
+    if interpret:
+        # The CPU interpreter's remote copies are collectives over both
+        # ranks: they cannot sit in a branch one rank skips (a padding
+        # tile's). The same per-tile copies run after the attention.
+        attn_write = None
+
+    if "noattn" in probes:
+        part_o[...] = jnp.zeros_like(part_o)
+        part_lse[...] = jnp.zeros_like(part_lse)
+    else:
+        msa_attention_lse._kernel(
+            work.at[pl.ds(offsets[0], union_len)],
+            work.at[pl.ds(offsets[1], max_groups)],
+            work.at[pl.ds(offsets[2], max_groups)],
+            page_table_ref,
+            head_ref,
+            tile_offset_ref,
+            q_all,
+            keys_ref,
+            local_page_ref,
+            local_limit_ref,
+            kv_hbm_ref,
+            *fp4_in,
+            part_o,
+            part_lse,
+            m_ref,
+            l_ref,
+            acc_ref,
+            buf_ref,
+            sem_ref,
+            *fp4_scratch,
+            sm_scale=sm_scale,
+            **fp4_rows,
+            block_start_ref=work.at[pl.ds(offsets[3], 2)],
+            tiles_per_step=tiles,
+            groups_per_tile=groups_per_tile,
+            transposed=False,
+            step_widths=msa_dcp.DECODE_STEP_WIDTHS,
+            carry_full_width=True,
+            pages_per_step=pages_per_step,
+            precision=msa_attention_lse.max_free_levers() | attn_probe,
+            table_rows=table_rows,
+            pair=pair,
+            **({"row_split": 2, "on_write": attn_write} if early_send else {}),
+        )
+    if on_write is not None and attn_write is None:
+        for t in range(tiles):
+            send_tile(t)
 
     # 4. The partner's heads' partial and every LSE go to the partner.
-    _remote(
-        part_o.at[theirs],
-        recv_o,
-        send_sem.at[2],
-        recv_sem.at[2],
-        axis,
-        other,
-        interpret,
-    ).start()
-    _remote(
-        part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
-    ).start()
-    _wait(recv_o, recv_sem.at[2])
-    _wait(recv_lse, recv_sem.at[3])
+    if xout and not early_send:
+        _remote(
+            part_o.at[theirs],
+            recv_o,
+            send_sem.at[2],
+            recv_sem.at[2],
+            axis,
+            other,
+            interpret,
+        ).start()
+        _remote(
+            part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
+        ).start()
+    if xout:
+        _wait(recv_o, recv_sem.at[2])
+        _wait(recv_lse, recv_sem.at[3])
 
     # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order. The
     # lse rows are lane-dense per tile (lane h * Bq + t over the group's
     # heads); this rank's heads are lanes [me * Hl * Bq, (me + 1) * Hl * Bq).
     lanes = num_heads * _BLOCK_Q
     own_lse = part_lse[0, :, 0, :]  # [tiles, 2 Hl Bq]
-    peer_lse = recv_lse[0, :, 0, :]
+    peer_lse = recv_lse[0, :, 0, :] if xout else own_lse
+    if "nolse" in probes:
+        own_part = part_o.at[mine_heads]
+        for h in range(num_heads):
+            o_ref[:, h * head_dim : (h + 1) * head_dim] = own_part[h].astype(o_ref.dtype)
+        _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
+        return
     first = me == 0
+    if early_send:  # this rank's heads only: own lanes past the partner's,
+        # the partner's lanes of them first (`peer_slot`)
+        own_lse, peer_lse = own_lse[:, lanes:], peer_lse[:, :lanes]
     lse0 = jnp.where(first, own_lse, peer_lse)
     lse1 = jnp.where(first, peer_lse, own_lse)
     peak = jnp.maximum(lse0, lse1)
@@ -397,7 +522,8 @@ def _body(
     for lse in (lse0, lse1):
         w = jnp.exp(lse - total)
         w = jnp.where(w > 0, w, 0.0)
-        w = jnp.where(first, w[:, :lanes], w[:, lanes:])  # [tiles, Hl Bq]
+        if not early_send:
+            w = jnp.where(first, w[:, :lanes], w[:, lanes:])  # [tiles, Hl Bq]
         rows = max(8, -(-tiles // 8) * 8)
         if rows > tiles:
             w = jnp.concatenate([w, jnp.zeros((rows - tiles, lanes), w.dtype)], axis=0)
@@ -415,21 +541,29 @@ def _body(
             )  # [T, 1]
             cols.append(jnp.broadcast_to(col, (num_tokens, head_dim)))
         own = own_part[h].astype(o_ref.dtype).astype(jnp.float32)
-        peer = recv_o[h].astype(o_ref.dtype).astype(jnp.float32)
+        peer = recv_o[h] if xout else part_o.at[theirs][h]
+        peer = peer.astype(o_ref.dtype).astype(jnp.float32)
         p0 = jnp.where(first, own, peer)
         p1 = jnp.where(first, peer, own)
         merged = (p0 * cols[0] + p1 * cols[1]).astype(o_ref.dtype)
-        if hadamard_ref is not None:  # back from the rotated basis
+        if hadamard_ref is not None and "nohad" not in probes:  # back from the rotated basis
             merged = jnp.dot(
                 merged, hadamard_ref[...], preferred_element_type=jnp.float32
             )
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
-    _wait(q_ref, send_sem.at[0])
-    if not given:
+    _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
+
+
+def _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True):
+    """This rank's sends are done (their buffers outlive the call)."""
+    if xin:
+        _wait(q_ref, send_sem.at[0])
+    if xin and not given:
         _wait(cand_ref, send_sem.at[1])
-    _wait(recv_o, send_sem.at[2])
-    _wait(part_lse, send_sem.at[3])
+    if xout:
+        _wait(recv_o, send_sem.at[2])
+        _wait(part_lse, send_sem.at[3])
 
 
 def fused_attend_and_merge(
@@ -490,7 +624,10 @@ def fused_attend_and_merge(
     rows = group_heads * _BLOCK_Q
     ring = 1 + (msa_attention_lse._FP4_PREFETCH if scale_cache is not None else 1)
     opt = fused_opt()
+    probes = probe()
     pair = "pair" in opt
+    if pair and "es" in opt:
+        raise ValueError(f"{FUSED_OPT_ENV}: es does not run with pair")
     if pair:  # `_pair_loop`: two running groups + two in flight
         ring = 4
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
@@ -573,6 +710,8 @@ def fused_attend_and_merge(
             rows=stream_rows,
             pair=pair,
             merge_t="mt" in opt,
+            **({"early_send": True} if "es" in opt else {}),
+            **({"probes": probes} if probes else {}),
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
@@ -582,7 +721,9 @@ def fused_attend_and_merge(
         grid_spec=grid_spec,
         out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
-            collective_id=_COLLECTIVE_ID,
+            collective_id=(
+                None if {"empty", "nobar"} & probes else _COLLECTIVE_ID
+            ),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,
         ),

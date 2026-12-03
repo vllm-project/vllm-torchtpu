@@ -707,6 +707,7 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
+    on_write=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -750,7 +751,11 @@ def _kernel(
     SMEM ``rows_ref`` slot ``w % len(sems)`` a group before starting its page
     copies: one window of `pages_per_step` 128-word rows from its first
     page's row when its last page's falls in it (the union is sorted by key;
-    ``window_ref`` notes which, and where it starts), else one row a page."""
+    ``window_ref`` notes which, and where it starts), else one row a page.
+
+    `on_write` ``(tile, part, parts)``: called after a tile's output and lse
+    rows of query-head part `part` of `parts` are stored (the fused DCP
+    call starts the partner's copy of them there)."""
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -811,6 +816,8 @@ def _kernel(
     k16_tail = _k16_int(precision, "t", 0) if fp4 and max_free and not pv8 else 0
     k16_nopd = fp4 and "k16:nopd" in precision  # probe: nop without streaming DMA
     k16_nop = fp4 and ("k16:nop" in precision or k16_nopd)
+    # probe: the attention work with no streaming copies (stale page slots)
+    k16_nos = fp4 and "k16:nos" in precision
     k16_pg = fp4 and max_free and not pv8 and "k16:pg" in precision
     k16_one = (
         fp4 and max_free and not pv8 and "k16:one" in precision and not bf16_cache
@@ -1081,7 +1088,7 @@ def _kernel(
                 n *= 2
 
         if not cached:
-            if mode == "full" and not k16_nopd:  # `pair` kernels copy and wait outside
+            if mode == "full" and not (k16_nopd or k16_nos):  # `pair` kernels copy and wait outside
                 stream()
 
             def group_page(g):
@@ -1153,6 +1160,11 @@ def _kernel(
 
         def write(out, lse, part=0, parts=1):
             """Rows of query-head part `part` of `parts` (all heads by default)."""
+            _write(out, lse, part, parts)
+            if on_write is not None:
+                on_write(msa_attention._meta_tile(meta, groups_per_tile), part, parts)
+
+        def _write(out, lse, part=0, parts=1):
             if parts == 1:
                 put(out)
                 lse_ref[...] = lse.T.reshape(lse_ref.shape)  # lane-dense row
