@@ -53,6 +53,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.hbm_pin import pin_hbm
+
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
 _MESH = pl.DeviceIdType.MESH
@@ -411,6 +413,9 @@ def markov_argmax(
         p0,
         lg,
         w1,
-        w2p,
+        # The kernel tiles its own w2 load; unpinned, XLA copied all 12.85 MB
+        # into VMEM first (serial, ~4.7 us/step, c4/c16 twins j-02115926,
+        # j-943c3466). Not w1 (too big for VMEM) nor lg (written in place).
+        pin_hbm(w2p),
     )
     return jnp.transpose(out)[:rows]
