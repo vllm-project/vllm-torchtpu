@@ -479,6 +479,10 @@ def test_tokenizer_made_ids_are_taken_once_by_identity():
     made = TokenizerMadeIds(max_tokens=4)
     ids = [1, 2, 3]
     made.add(ids)
+    made.add(ids)  # a re-added list counts once: [9] then fits the budget
+    one = [9]
+    made.add(one)
+    assert len(made) == 2 and made.take(one)
     assert not made.take([1, 2, 3])
     assert made.take(ids)
     assert not made.take(ids)
@@ -501,6 +505,18 @@ def test_tokenizer_made_ids_are_taken_once_by_identity():
     made.add([0])
     made.add(whole)
     assert len(made) == 1 and made.take(whole)
+
+
+def test_tokenizer_made_ids_cap_the_number_of_lists():
+    """Lists that hold no ids never fill the id budget; the list cap drops the
+    oldest of them."""
+    made = TokenizerMadeIds(max_tokens=100, max_lists=2)
+    first, second, third = [], [], []
+    for lst in (first, second, third):
+        made.add(lst)
+    assert len(made) == 2
+    assert not made.take(first)
+    assert made.take(second) and made.take(third)
 
 
 def test_vocabulary_check_skips_only_segment_tokenizer_ids(monkeypatch):

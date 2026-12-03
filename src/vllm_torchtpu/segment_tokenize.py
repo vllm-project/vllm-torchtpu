@@ -449,12 +449,14 @@ class TokenizerMadeIds:
     Each entry holds its list, so its id is never reused by another list while
     the entry exists. Lists whose check never comes (a ``/tokenize`` request,
     a prompt refused before the check) are dropped oldest first once the
-    remembered lists hold more than ``max_tokens`` ids; a dropped list is
-    simply checked.
+    remembered lists hold more than ``max_tokens`` ids or number more than
+    ``max_lists``; a dropped list is simply checked. The list cap bounds
+    short lists, empty ones included, that the id budget alone never drops.
     """
 
-    def __init__(self, max_tokens: int = 1 << 22):
+    def __init__(self, max_tokens: int = 1 << 22, max_lists: int = 4096):
         self._max_tokens = max_tokens
+        self._max_lists = max_lists
         self._tokens = 0
         self._lists: OrderedDict[int, tuple[list[int], int]] = OrderedDict()
         self._lock = threading.Lock()
@@ -466,7 +468,9 @@ class TokenizerMadeIds:
                 self._tokens -= old[1]
             self._lists[id(ids)] = (ids, len(ids))
             self._tokens += len(ids)
-            while self._tokens > self._max_tokens and len(self._lists) > 1:
+            while len(self._lists) > 1 and (
+                self._tokens > self._max_tokens or len(self._lists) > self._max_lists
+            ):
                 _, (_, length) = self._lists.popitem(last=False)
                 self._tokens -= length
 
