@@ -375,6 +375,39 @@ def test_model_load_stage_precedes_runner(monkeypatch):
     assert events == [("model_load", {"model_config": config}), "load"]
 
 
+@pytest.mark.parametrize("evict", [False, True])
+def test_programs_evicted_after_the_weights_load(monkeypatch, evict):
+    """TPU_EVICT_PROGRAMS_AFTER_LOAD: off by default and out of the compile key;
+    on, the executable cache is evicted once the weights are loaded, after the
+    load_post account and before the load_evicted one."""
+    from vllm_torchtpu import mk_envs
+    from vllm_torchtpu.compilation import tpu_compiler as TC
+    from vllm_torchtpu.worker import hbm_account
+
+    assert "TPU_EVICT_PROGRAMS_AFTER_LOAD" in TC._MK_COMPILE_ENV_IGNORED
+    assert "TPU_EVICT_PROGRAMS_AFTER_LOAD" not in TC._tpu_compile_env_factors()
+    monkeypatch.delenv("TPU_EVICT_PROGRAMS_AFTER_LOAD", raising=False)
+    assert mk_envs.TPU_EVICT_PROGRAMS_AFTER_LOAD is False
+    if evict:
+        monkeypatch.setenv("TPU_EVICT_PROGRAMS_AFTER_LOAD", "1")
+    events = []
+    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: None)
+    monkeypatch.setattr(hbm_account, "enabled", lambda: True)
+    monkeypatch.setattr(
+        hbm_account, "snapshot", lambda worker, tag, **kw: events.append(tag)
+    )
+    monkeypatch.setattr(
+        hbm_account, "clear_program_cache", lambda: events.append("evict")
+    )
+    worker = SimpleNamespace(
+        model_config=object(),
+        model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
+    )
+    TPUWorker.load_model(worker)
+    tail = ["evict", "load_evicted"] if evict else []
+    assert events == ["load_pre", "load", "load_post", *tail]
+
+
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
 def test_warmup_restores_runtime_threads_without_overriding_user_choice(
     monkeypatch, managed_by_vllm, runtime_threads

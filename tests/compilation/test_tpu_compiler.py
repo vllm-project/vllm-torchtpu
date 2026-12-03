@@ -158,7 +158,10 @@ class TestTpuCompilerCache:
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
             if "pallas.jax_op" in path.read_text()
         }
-        assert custom_op_boundaries <= hashed
+        # (the decode megakernel's sources are hashed only on a start that
+        # arms it: tests/runner/test_mk_engine.py)
+        mk_only = set(tpu_compiler._MK_RUNTIME_CACHE_KEY_PATHS)
+        assert custom_op_boundaries - mk_only <= hashed
         assert {
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",

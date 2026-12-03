@@ -451,7 +451,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
 
 # The decode megakernel's sources behind custom-op boundaries: the
 # decode-step capture's donating row op (TPU_MK_CAPTURE), and the megakernel
-# program module and the HBM read meter it calls, both pallas.jax_op ops.
+# program module and the HBM read meter it calls, both Pallas custom ops.
 # Hashed only on a start that arms the megakernel or the capture
 # (mk_envs.armed()). On any other start no compiled graph reaches them, and
 # the meter, which sits under vllm_torchtpu/kernels, leaves that folder's set,
