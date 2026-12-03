@@ -2687,6 +2687,9 @@ class TPURaidenConnectorWorker:
         self._raiden_manifest: Any | None = None
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
+        # TPU_RAIDEN_GLM_COPY_CHECK (raiden/glm_copy_check.py), set at GLM
+        # admission.
+        self._glm_copy_check: Any | None = None
         self._raiden_controller_facade: Any | None = None
         self._raiden_controller_address: str | None = None
         # In-engine store hosting: set only on the engine's rank-0 worker.
@@ -3170,6 +3173,7 @@ class TPURaidenConnectorWorker:
         # Per-tag (live_bytes_per_block, row_bytes) is fixed by the admitted manifest;
         # cache it here because the producer's span lowering reads it every step.
         self._stage3_row_geometry = self._measure_glm_tag_geometry(manifest)
+        self._glm_copy_check = self._new_glm_copy_check(manifest)
 
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
@@ -3203,6 +3207,57 @@ class TPURaidenConnectorWorker:
                 int(geo["block_stride_bytes"]),
                 int(geo["live_bytes_per_block"]),
             )
+
+    def _new_glm_copy_check(self, manifest: Any) -> Any | None:
+        """This rank's side of the GLM copy check (TPU_RAIDEN_GLM_COPY_CHECK),
+        or None when it is off."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_copy_check as gcc
+
+        every = gcc.check_every()
+        if not every:
+            return None
+        if not _raiden_glm_dcp_identity():
+            raise ValueError(
+                "TPU_RAIDEN_GLM_COPY_CHECK compares pages under the identity "
+                "transfer and needs TPU_RAIDEN_GLM_DCP_IDENTITY=1 on both peers"
+            )
+        parallel_config = self.vllm_config.parallel_config
+        check = gcc.CopyCheck(
+            manifest=manifest,
+            page_tokens=int(self.vllm_config.cache_config.block_size),
+            indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
+            tp_rank=int(self.tp_rank),
+            dcp_size=int(parallel_config.decode_context_parallel_size),
+            interleave=int(parallel_config.cp_kv_cache_interleave_size),
+            every=every,
+            limit=gcc.check_max(),
+            log=lambda line: logger.info("%s", line),
+        )
+        logger.info(
+            "GLM copy check on: one load in %d, at most %d a rank, pools %s",
+            check.every,
+            check.limit,
+            check.pool_counts(),
+        )
+        return check
+
+    def _glm_copy_check_landed(self, req_id: str) -> None:
+        """Digests a checked load's landed pages. A load that skipped a local
+        prefix lands request page skip_tokens // (block_size * DCP) onward."""
+        check = self._glm_copy_check
+        req_meta = self._stage3_submitted_load_metas.get(req_id)
+        blocks = self._load_block_ids.get(req_id)
+        if check is None or req_meta is None or not blocks:
+            return
+        first = int(req_meta.skip_tokens) // (check.page_tokens * check.dcp_size)
+        check.record(
+            "dst",
+            req_meta.source_req_id,
+            int(req_meta.num_tokens),
+            list(range(first, first + len(blocks))),
+            blocks,
+            dst_req_id=req_id,
+        )
 
     def _raiden_glm_admission_topology(self) -> str:
         """Validates the one supported topology. Anything else fails closed here."""
@@ -4810,6 +4865,16 @@ class TPURaidenConnectorWorker:
                         f"for req_id={req_id}"
                     )
                 continue
+            if dcp_identity and has_work and self._glm_copy_check is not None:
+                # A GLM producer registers at the finish (never ahead), so the
+                # request's KV writes are enqueued before these reads.
+                self._glm_copy_check.record(
+                    "src",
+                    req_id,
+                    num_tokens,
+                    list(range(len(scheduler_ids))),
+                    scheduler_ids,
+                )
             try:
                 with TraceAnnotation(
                     "KV_Cache_Prefill_Register_Blocks",
@@ -6832,6 +6897,11 @@ class TPURaidenConnectorWorker:
         native_terminal_sends = set(done_sending) | sender_failures
         terminal_sends = native_terminal_sends | cancelled_sends
         self._done_sending.update(terminal_sends)
+        if self._glm_copy_check is not None and not self.is_producer:
+            failed_now = set(failed_recving)
+            for req_id in done_recving:
+                if req_id not in failed_now and req_id not in self._failed_recving:
+                    self._glm_copy_check_landed(req_id)
         self._done_recving.update(done_recving)
         newly_failed = set(failed_recving) - self._failed_recving
         self._failed_recving.update(failed_recving)
