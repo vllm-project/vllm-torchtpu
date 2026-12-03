@@ -885,6 +885,7 @@ class Qwen38Runner(TPUModelRunner):
     def _init_speculative_decoding(self) -> None:
         self.drafter = None
         self.rejection_sampler = None
+        self._init_vps_state()
         # Full speculative verify windows (1 + K tokens) lead the verify
         # segment and their count goes into request_distribution[1]
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
