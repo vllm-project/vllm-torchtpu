@@ -1198,13 +1198,24 @@ class GuardFlags:
         self.names = [str(n) for n in names]
         self.layers = {n: [int(x) for x in layers.get(n, ())] for n in self.names}
         self.words = {w: int(words[w]) for w in GUARD_WORDS}
-        self.n_words = max(self.words.values()) + 1
+        # Words the build names beyond GUARD_WORDS are the checks a key adds
+        # (the units table, the no-key mark); each is a flag word, so a row
+        # with any of them set counts as raised and the hit names it.
+        self.checks = {str(w): int(i) for w, i in words.items() if w not in GUARD_WORDS}
+        self.n_words = max([*self.words.values(), *self.checks.values()]) + 1
         self.members, self.ranks = int(members), int(ranks)
 
     def raised(self, rows: np.ndarray) -> bool:
         """Whether any of `rows` (every rank's, [ranks, guards, words]) is
         raised."""
-        return bool((rows[:, :, self.words["raised"]] != 0).any())
+        return bool(self._raised(np.asarray(rows)).any())
+
+    def _raised(self, a: np.ndarray) -> np.ndarray:
+        """[ranks, guards] of rows whose raised word or any check word is set."""
+        hit = a[:, :, self.words["raised"]] != 0
+        for i in self.checks.values():
+            hit = hit | (a[:, :, i] != 0)
+        return hit
 
     def hits(
         self, rows, rank: int | None = None, order: Sequence[int] | None = None
@@ -1224,7 +1235,7 @@ class GuardFlags:
         first = 0 if rank is None else int(rank)
         w = self.words
         out = []
-        for i, j in zip(*np.nonzero(a[:, :, w["raised"]] != 0)):
+        for i, j in zip(*np.nonzero(self._raised(a))):
             name, p = self.names[j], first + int(i)
             o = int(a[i, j, w["ordinal"]])
             ls = self.layers[name]
@@ -1247,6 +1258,7 @@ class GuardFlags:
                     "extent": int(a[i, j, w["extent"]]),
                     "bound": int(a[i, j, w["bound"]]),
                     "ctx": int(a[i, j, w["ctx"]]),
+                    "checks": [c for c, k in self.checks.items() if a[i, j, k] != 0],
                 }
             )
         return out
@@ -1265,6 +1277,7 @@ class GuardFlags:
                 f"{h['guard']}), rank {h['rank']} member {h['member']}: {req}, "
                 f"row {h['row']}, extent {h['extent']} past bound {h['bound']} "
                 f"(context {h['ctx']}), {h['count']} requests past their tiles"
+                + (f"; checks raised: {', '.join(h['checks'])}" if h["checks"] else "")
             )
         return out
 

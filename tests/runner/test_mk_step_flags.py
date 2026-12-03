@@ -1026,3 +1026,23 @@ def test_bind_takes_a_sidecar_that_miscounts_its_own_rows_by_the_output(
     }
     with pytest.raises(ValueError, match="sidecar records flag rows"):
         bind_through(monkeypatch, tmp_path, OWN, GUARDS, side={"flag_rows": other})
+
+
+def test_a_check_word_beyond_the_guard_words_raises_and_is_named():
+    """A key's added checks (named words past GUARD_WORDS, e.g. the units table
+    and the no-key mark) are flag words: a row with one set is raised even
+    with the raised word clear, and the hit names the check."""
+    words = {w: i for i, w in enumerate(MT.GUARD_WORDS)} | {"units": 7, "nokey": 8}
+    guard = MT.GuardFlags(GUARDS, GUARD_LAYERS, words, MEMBERS, RANKS)
+    rows = np.zeros((RANKS * len(GUARDS), 16), np.int32)
+    assert not guard.raised(rows.reshape(RANKS, len(GUARDS), 16))
+    rows[5 * len(GUARDS) + 1, 8] = 1  # rank 5, dsai_t3_guard: the no-key mark only
+    hits = guard.hits(rows)
+    assert [(h["rank"], h["guard"], h["checks"]) for h in hits] == [
+        (5, "dsai_t3_guard", ["nokey"])
+    ]
+    assert guard.raised(rows.reshape(RANKS, len(GUARDS), 16))
+    assert "checks raised: nokey" in guard.faults(rows)[0]
+    # A 16-word row reads the same as an 8-word one where only GUARD_WORDS are named.
+    plain = MT.GuardFlags(GUARDS, GUARD_LAYERS, GUARD_RB["words"], MEMBERS, RANKS)
+    assert plain.hits(np.zeros((RANKS * len(GUARDS), 16), np.int32)) == []
