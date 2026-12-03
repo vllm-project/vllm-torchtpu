@@ -45,7 +45,10 @@ def unfold_args(
 
 
 def quantize_tensor(
-    x: jax.Array, dtype: jnp.dtype, dim: int = -1, block_size: int | None = None
+    x: jax.Array,
+    dtype: jax.typing.DTypeLike,
+    dim: int = -1,
+    block_size: int | None = None,
 ):
     if block_size is not None:
         # Flatten all leading dims into a single batch dim for block
@@ -77,6 +80,26 @@ def get_kernel_name(tuned_value: TunedValue):
     )
 
 
+def xla_prequantized_matmul(
+    x_q: jax.Array,
+    x_scale: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    out_dtype: jax.typing.DTypeLike,
+) -> jax.Array:
+    """Contraction half of `xla_quantized_matmul` on pre-quantized `[m, k]` rows."""
+    acc_dtype = jnp.int32 if jnp.issubdtype(w_q.dtype, jnp.integer) else jnp.float32
+    out = jax.lax.dot_general(
+        x_q,
+        w_q,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        preferred_element_type=acc_dtype,
+    ).astype(jnp.float32)
+    out *= x_scale
+    out *= jnp.expand_dims(w_scale, 0)
+    return out.astype(out_dtype)
+
+
 def xla_quantized_matmul(
     x: jax.Array,
     w_q: jax.Array,
@@ -92,7 +115,6 @@ def xla_quantized_matmul(
     their tests) transpose at the call site.
 
     Args:
-        x:  Activation.
         x: Activation. [num_tokens, n_input_features]
         w_q: Weight quantized array. [n_input_features, n_output_features]
         w_scale: Weight quantization scale. [n_output_features]
@@ -101,25 +123,14 @@ def xla_quantized_matmul(
         Output of the quantized matmul.
     """
     if quantize_activation:
-        acc_dtype = jnp.float32
-        if quantize_activation and jnp.issubdtype(w_q.dtype, jnp.integer):
-            acc_dtype = jnp.int32
-
         x_q, x_scale = quantize_tensor(x, w_q.dtype)
-        out = jax.lax.dot_general(
-            x_q,
-            w_q,
-            dimension_numbers=(((1,), (0,)), ((), ())),
-            preferred_element_type=acc_dtype,
-        ).astype(jnp.float32)
-        out *= x_scale
-    else:
-        out = jax.lax.dot_general(
-            x,
-            w_q,
-            dimension_numbers=(((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
+        return xla_prequantized_matmul(x_q, x_scale, w_q, w_scale, out_dtype=x.dtype)
+    out = jax.lax.dot_general(
+        x,
+        w_q,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
     out *= jnp.expand_dims(w_scale, 0)
     return out.astype(x.dtype)
 
@@ -196,7 +207,7 @@ def xla_quantized_batched_matmul(
 def quantize_array(
     x: jax.Array,  # [bs_block_size, in_block_size]
     x_abs_max: jax.Array,  # [1, bs_block_size]
-    quant_dtype: jnp.dtype,
+    quant_dtype: jax.typing.DTypeLike,
 ):
     is_float = jnp.issubdtype(quant_dtype, jnp.floating)
     dtype_info = jnp.finfo(quant_dtype) if is_float else jnp.iinfo(quant_dtype)
@@ -215,12 +226,12 @@ def get_vmem_limit(
     batch_block_size: int,
     out_block_size: int,
     in_block_size: int,
-    x_dtype: jnp.dtype,
-    x_q_dtype: jnp.dtype,
-    w_q_dtype: jnp.dtype,
-    scale_dtype: jnp.dtype,
-    out_dtype: jnp.dtype,
-    acc_dtype: jnp.dtype,
+    x_dtype: jax.typing.DTypeLike,
+    x_q_dtype: jax.typing.DTypeLike,
+    w_q_dtype: jax.typing.DTypeLike,
+    scale_dtype: jax.typing.DTypeLike,
+    out_dtype: jax.typing.DTypeLike,
+    acc_dtype: jax.typing.DTypeLike,
     save_acc: bool,
     save_x_q: bool,
     upper_limit_bytes: int,
