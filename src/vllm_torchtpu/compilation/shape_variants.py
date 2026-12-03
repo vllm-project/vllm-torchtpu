@@ -256,10 +256,35 @@ def symint_permutation(
     return perm
 
 
+def _symint_exprs(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: live ``(root_symbol, expr)`` for a SymInt, else None.
+
+    Aligned with :func:`_signature`. Keeping the live SymPy expression avoids
+    round-tripping PyTorch's ``FloorDiv``/``ModularIndexing`` through ``str``
+    and ``sympy.sympify`` (where ``"root"`` also collides with ``sympy.root``).
+    """
+    env = trace_shape_env(graph)
+
+    def expr_for(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) == 0:
+            return (None, expr)
+        if len(free) != 1:
+            return None
+        (root,) = free
+        return (root, expr)
+
+    return tuple(expr_for(value) for value in _placeholder_values(graph))
+
+
 def _symint_bucket_plan(
     old: tuple[tuple, tuple],
     new: tuple[tuple, tuple],
     size: int,
+    old_exprs: tuple | None = None,
 ) -> list[tuple[bool, int]] | None:
     """Map `new` args to `old` args when only SymInt placeholder counts differ.
 
@@ -282,13 +307,19 @@ def _symint_bucket_plan(
         plan[o] = (True, n)
     for o in old_ints:
         src = old_srcs[o]
-        if src is None:
-            return None
-        if src in new_by_key:
+        if src is not None and src in new_by_key:
             plan[o] = (True, new_by_key[src])
             continue
         try:
-            val = sympy.sympify(src[1]).subs(root_name, int(size))
+            if old_exprs is not None and old_exprs[o] is not None:
+                root, expr = old_exprs[o]
+                val = expr if root is None else expr.subs(root, int(size))
+            elif src is not None:
+                val = sympy.sympify(src[1], locals={"root": root_name}).subs(
+                    root_name, int(size)
+                )
+            else:
+                return None
             if not val.is_number:
                 return None
             plan[o] = (False, int(val))
@@ -324,7 +355,7 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple]
+            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple, tuple]
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
@@ -339,7 +370,7 @@ class BucketExecutables:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature, sources = found
+        runnable, signature, sources, exprs = found
         new_signature = _signature(graph)
         if signature == new_signature:
             return runnable
@@ -367,7 +398,10 @@ class BucketExecutables:
             return adopted
         if size is not None:
             plan = _symint_bucket_plan(
-                (signature, sources), (new_signature, new_sources), size
+                (signature, sources),
+                (new_signature, new_sources),
+                size,
+                old_exprs=exprs,
             )
             if plan is not None:
                 logger.info(
@@ -408,6 +442,7 @@ class BucketExecutables:
             runnable,
             _signature(graph),
             _symint_sources(graph),
+            _symint_exprs(graph),
         )
 
     def needs_retrace(self, size: int) -> bool:

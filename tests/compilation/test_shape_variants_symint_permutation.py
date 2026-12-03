@@ -127,3 +127,29 @@ def test_a_real_input_difference_still_refuses():
 
 def test_a_symint_from_another_source_still_refuses():
     assert _refused(_graph(("x", "y", "n"), n_source="positions"))
+
+
+def test_symint_bucket_plan_binds_plain_root_and_floordiv():
+    import sympy
+    from torch.utils._sympy.functions import FloorDiv
+
+    s = sympy.Symbol("s16", integer=True)
+    old_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
+    old_srcs = (None, ("input_ids", "root"), ("input_ids", "(root//4)"))
+    old_exprs = (None, (s, s), (s, FloorDiv(s, 4)))
+    new_sig = (("torch.int32", ("?",)),)
+    new_srcs = (None,)
+
+    plan = shape_variants._symint_bucket_plan(
+        (old_sig, old_srcs), (new_sig, new_srcs), size=16, old_exprs=old_exprs
+    )
+    assert plan == [(True, 0), (False, 16), (False, 4)]
+
+    # String fallback without old_exprs must also handle plain "root" without
+    # colliding with sympy.root.
+    plan_fallback = shape_variants._symint_bucket_plan(
+        (("SymInt",), (("input_ids", "root"),)),
+        ((), ()),
+        size=16,
+    )
+    assert plan_fallback == [(False, 16)]
