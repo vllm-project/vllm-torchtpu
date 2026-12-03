@@ -1615,7 +1615,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         """
         scheduler = self.connector_scheduler
         assert scheduler is not None
-        if request.skip_reading_prefix_cache:
+        if request.skip_reading_external_kv:
             return 0
         hit = scheduler.host_resident_tokens(request, num_local_tokens)
         if hit == 0:
