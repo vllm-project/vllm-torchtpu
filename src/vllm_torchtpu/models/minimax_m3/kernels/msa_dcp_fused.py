@@ -99,6 +99,10 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     HBM (no prologue copies into VMEM before the body starts): the remote
 #     copies read them there, and their local copies run beside the
 #     exchange. Same values: bitwise.
+#   cs (with pk; read when the 4-bit DCP op is built, ops/msa.py): the fused
+#     steps' score op returns the block scores and this call picks the local
+#     candidates itself (`fused_attend_and_merge` from_scores), between the
+#     barrier signal and wait: the separate candidates call is gone. Bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
@@ -106,7 +110,7 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
-    "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai",
+    "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs",
 )
 
 

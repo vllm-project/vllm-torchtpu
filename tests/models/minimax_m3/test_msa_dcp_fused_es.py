@@ -257,3 +257,155 @@ def test_dense_union_row_sub_matches():
     assert not np.array_equal(
         want, np.asarray(msa_attention_lse._dense_union_row_sub(jnp.asarray(y)))
     )
+
+
+def _bench_smoke(tokens, arms):
+    import json
+    import subprocess
+    import sys
+
+    from tests.models.minimax_m3.test_msa_dcp_fused import ROOT
+
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS="--xla_force_host_platform_device_count=2",
+        PYTHONPATH=f"{ROOT}:{ROOT}/src",
+    )
+    res = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "bench_dcp_fused_floor.py"), "--smoke",
+         "--scores", "--tokens", str(tokens), "--ctx", "5000:9000", "--max-seqs", "8",
+         "--table-pages", "4096", "--arms", arms],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=3000,
+    )  # fmt: skip
+    rows = [json.loads(x[9:]) for x in res.stdout.splitlines() if x.startswith("MSAFLOOR ")]
+    assert rows, res.stderr[-3000:]
+    return rows[0]
+
+
+@pytest.mark.parametrize("tokens", [8, 24])
+def test_from_scores_matches_candidates_call_bitwise(tokens):
+    """``from_scores`` (local top-k folded into the fused call) against the
+    served chain (`msa_dcp.decode_candidates_packed`, then the fused call),
+    random block scores over a 4096-column table, the stack's options; a
+    different forced-local count in the fold must show (the oracle can fail)."""
+    s = STACK
+    row = _bench_smoke(
+        tokens,
+        f"chain={s}/,fold={s}//MSAFLOOR_FOLD:1,fault={s}//MSAFLOOR_FOLD:1;MSAFLOOR_FOLD_LOCAL:3",
+    )
+    assert row["fold"]["finite"] and row["fold"]["bitwise_vs_chain"], row
+    assert not row["fault"]["bitwise_vs_chain"], row
+
+
+def _cs_dcp_op(monkeypatch, cs):
+    """The 4-bit DCP op with the fused call on (32 rows), slot candidates 6,
+    and the stack with or without ``cs``; records each fused op's calls."""
+    from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+
+    msa_ops = ft._ops()
+    built = {}
+    real = msa_ops._get_msa_dcp_attend_merge_op
+
+    def spy(*a, **kw):
+        op = real(*a, **kw)
+        if kw.get("fused"):
+            rec = built.setdefault("cs" if kw.get("from_scores") else "plain", [])
+
+            def call(*args, op=op, rec=rec):
+                rec.append(tuple(args[3].shape))
+                return op(*args)
+
+            return call
+        return op
+
+    monkeypatch.setattr(msa_ops, "_get_msa_dcp_attend_merge_op", spy)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", 32, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 6, raising=False)
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, STACK + ("+cs" if cs else ""))
+    monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: ft._Group())
+    op = msa_ops.get_msa_dcp_op(
+        ft.SCALE * (3.0 + 0.125 * cs), ft.TOPK, 0, 1, 2, 2, fp4=True, decode_rows=8
+    )
+    return op, built
+
+
+def _cs_args(t):
+    import torch
+
+    from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
+
+    e = ft._empty
+    return [
+        e((ft.HEADS, t, ft.HEAD_DIM), ft.BF16),
+        e((t, 1, ft.HEAD_DIM), ft.BF16),
+        e((t, 1, ft.HEAD_DIM), ft.BF16),
+        e((t, 1, ft.HEAD_DIM), ft.BF16),
+        e((t, ft.HEAD_DIM), ft.BF16),
+        ft._kv(True),
+        e((ft.PAGES, 17, 4, ft.HEAD_DIM), torch.uint8),
+        e((1,), ft.I32),
+        e((ft.PAGES, 8, 128), torch.float32),
+        e((ft.HEAD_DIM, ft.HEAD_DIM), ft.BF16),
+        *ft._meta(),
+        e((3,), ft.I32),
+    ]
+
+
+class _Meta:
+    def __init__(self, seq_lens, block_tables, query_start_loc, request_distribution):
+        self.seq_lens, self.block_tables = seq_lens, block_tables
+        self.query_start_loc, self.request_distribution = query_start_loc, request_distribution
+
+
+def _cs_call(op, *a):
+    return op(*a[:7], _Meta(*a[10:14]), dcp_rank=a[7], scale_cache=a[8], hadamard=a[9])
+
+
+def test_cs_dcp_op_takes_scores_path(monkeypatch):
+    """With ``cs`` the 4-bit DCP op builds a scores-in fused op and calls it
+    for the fused steps (8 / 16 / 32 rows) with block scores ``[T, 1, P]``;
+    40 / 48 rows keep the attend+merge op; outputs keep their shape. Without
+    ``cs`` the plain fused op takes packed candidates."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
+
+    for cs in (False, True):
+        op, built = _cs_dcp_op(monkeypatch, cs)
+        for num in (8, 16, 32, 40, 48):
+            with FakeTensorMode():
+                out = _cs_call(op, *_cs_args(num))
+            assert out.shape == (num, ft.HEADS * ft.HEAD_DIM)
+        key = "cs" if cs else "plain"
+        calls = built.get(key, [])
+        assert [c[0] for c in calls] == [8, 16, 32], built
+        width = -(-ft.PPS // 128) * 128
+        assert all(c == ((c[0], 1, width) if cs else (c[0], 2 * ft.TOPK)) for c in calls), calls
+
+
+def test_cs_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
+    """``cs`` swaps two ops inside the DCP op; the compiled region's inputs
+    are the same with it on and off (T 16 / 24), and the op traces under
+    Dynamo fullgraph with it on."""
+    import torch
+
+    from tests.utils.placeholder_signature import compare, trace_placeholders
+
+    traces = {}
+    for cs in (False, True):
+        op, _ = _cs_dcp_op(monkeypatch, cs)
+        traces[cs] = trace_placeholders(
+            lambda *a, op=op: _cs_call(op, *a) + 1,
+            lambda t: [x.to("meta") for x in _cs_args(t)],
+            (16, 24),
+            label=f"cs={cs}",
+        )
+    problems = [p for a, b in zip(traces[False], traces[True]) if (p := compare(a, b))]
+    assert not problems, "\n".join(problems)
+    meta = [x.to("meta") for x in _cs_args(16)]
+    torch._dynamo.reset()
+    out = torch.compile(lambda *a: _cs_call(op, *a) + 1, backend="eager", fullgraph=True)(*meta)
+    assert out.shape[0] == 16
