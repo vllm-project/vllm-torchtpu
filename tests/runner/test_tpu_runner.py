@@ -2855,7 +2855,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _fenced_h2d_sources=[],
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
-        _block_table_upload_reuse=None,
+        _block_table_uploads=OrderedDict(),
         _token_padding_state=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
@@ -3099,7 +3099,7 @@ class TestInputStagingFence:
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
         # Dummy walks always upload and leave no block table for reuse.
-        assert runner._block_table_upload_reuse is None
+        assert not runner._block_table_uploads
 
         # With through_handoff=True, the fence must be recorded before
         # _pp_handoff.start_forward so the next wait never blocks on the receive.

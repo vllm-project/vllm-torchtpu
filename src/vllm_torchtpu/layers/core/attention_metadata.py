@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import jax
+import numpy as np
 import torch
 from vllm.distributed import get_pcp_group
 from vllm.utils.math_utils import cdiv
@@ -423,25 +424,54 @@ def _release_unused_h2d_source(runner: Any, host: torch.Tensor) -> None:
     runner._free_h2d_sources[key] = free
 
 
+# How many walk layouts keep their last block-table upload for reuse (see
+# `_stage_block_table_upload`); the least recently used layout goes first. A
+# decode chunk's full walk and its drafter's targeted walk are two layouts.
+_BLOCK_TABLE_UPLOAD_CACHE_MAX = 4
+
+
 def _stage_block_table_upload(
-    runner: Any, ctx: AttentionMetadataBuilderContext, flat: torch.Tensor
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    flat: torch.Tensor,
+    num_reqs_padded: int,
+    gids: set[int] | None,
 ) -> torch.Tensor:
     """`stage_h2d_upload(runner, flat)` for the batched block-table buffer,
-    reusing the previous walk's device copy while `flat`'s bytes repeat
-    (decode steps between block-boundary crossings and batch changes).
-    Downstream only reads the staged tensor (the split program clones and
-    gathers from it; the single-group view reaches the attention kernels as
-    read-only metadata), so a reused upload holds the values a fresh upload
-    would. Dummy walks (`position_ids_override`) always upload."""
+    reusing the device copy of this walk layout's last upload while `flat`
+    repeats what it uploaded (decode steps between block-boundary crossings
+    and batch changes).
+
+    A layout is the walk's groups (`gids`, None for every group), its padded
+    row count, its first row and the buffer's size and dtype, so a full walk,
+    a drafter's targeted walk and each chunk keep their own entry. Each entry
+    keeps a copy of the buffer it uploaded, and a walk compares `flat` with
+    that copy rather than copying `flat` to bytes. Downstream only reads the
+    staged tensor (the split program clones and gathers from it; the
+    single-group view reaches the attention kernels as read-only metadata), so
+    a reused upload holds the values a fresh upload would. Dummy walks
+    (`position_ids_override`) always upload."""
     if ctx.position_ids_override is not None:
         return stage_h2d_upload(runner, flat)
-    key = (flat.numel(), flat.dtype, flat.numpy().tobytes())
-    prev = runner._block_table_upload_reuse
-    if prev is not None and prev[0] == key:
+    key = (
+        None if gids is None else tuple(sorted(gids)),
+        num_reqs_padded,
+        ctx.start_index,
+        flat.numel(),
+        flat.dtype,
+    )
+    uploads = runner._block_table_uploads
+    packed = flat.numpy()
+    cached = uploads.get(key)
+    if cached is not None and np.array_equal(packed, cached[0]):
+        uploads.move_to_end(key)
         _release_unused_h2d_source(runner, flat)
-        return prev[1]
+        return cached[1]
     staged_dev = stage_h2d_upload(runner, flat)
-    runner._block_table_upload_reuse = (key, staged_dev)
+    uploads.pop(key, None)
+    if len(uploads) >= _BLOCK_TABLE_UPLOAD_CACHE_MAX:
+        uploads.popitem(last=False)
+    uploads[key] = (packed.copy(), staged_dev)
     return staged_dev
 
 
@@ -782,7 +812,7 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = _stage_block_table_upload(runner, ctx, flat)
+    staged_dev = _stage_block_table_upload(runner, ctx, flat, num_reqs_padded, gids)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

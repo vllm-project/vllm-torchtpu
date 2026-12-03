@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import random
+import tracemalloc
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -54,7 +56,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
-        runner._block_table_upload_reuse = None
+        runner._block_table_uploads = OrderedDict()
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -840,8 +842,8 @@ class _DecodeTrace:
 
 
 class TestBlockTableUploadReuse:
-    """A walk reuses the previous walk's staged block table while the packed
-    host bytes repeat, and uploads whenever they change."""
+    """A walk reuses its layout's last staged block table while the packed
+    buffer repeats, and uploads whenever it changes."""
 
     def _runner(self, groups, unified=True, max_num_reqs=32):
         """A runner stand-in with one real builder per `(is_mamba, num_blocks,
@@ -853,7 +855,7 @@ class TestBlockTableUploadReuse:
             _fenced_h2d_sources=[],
             _free_h2d_sources={},
             _registered_h2d_sources=set(),
-            _block_table_upload_reuse=None,
+            _block_table_uploads=OrderedDict(),
             pcp_manager=None,
         )
         tables, groups_out = [], []
@@ -893,11 +895,11 @@ class TestBlockTableUploadReuse:
         runner.attn_groups = groups_out
         return runner
 
-    def _walk(self, runner, ctx, num_reqs_padded, uploads):
+    def _walk(self, runner, ctx, num_reqs_padded, uploads, gids=None):
         """One chunk's staging, between the fence wait and the fence record."""
         _wait_staging_fence(runner)
         before = uploads.count
-        stage_block_table_uploads(runner, ctx, num_reqs_padded)
+        stage_block_table_uploads(runner, ctx, num_reqs_padded, gids=gids)
         _record_staging_fence(runner)
         return uploads.count - before
 
@@ -937,9 +939,9 @@ class TestBlockTableUploadReuse:
             reused_uploads += self._walk(
                 reused, ctx_reused, num_reqs_padded, h2d_uploads
             )
-            # Dropping the previous upload makes every walk upload, as before
-            # this reuse.
-            fresh._block_table_upload_reuse = None
+            # Dropping the kept uploads makes every walk upload, as before this
+            # reuse.
+            fresh._block_table_uploads.clear()
             fresh_uploads += self._walk(fresh, ctx_fresh, num_reqs_padded, h2d_uploads)
 
             assert ctx_reused.staged_block_tables.keys() == (
@@ -994,7 +996,7 @@ class TestBlockTableUploadReuse:
                 position_ids_override=torch.zeros(8, dtype=torch.int32),
             )
             assert self._walk(runner, ctx, 8, h2d_uploads) == 1
-        assert runner._block_table_upload_reuse is None
+        assert not runner._block_table_uploads
 
     def test_recycled_host_buffer_cannot_corrupt_the_reused_table(self, h2d_uploads):
         """Once its fence is waited on, the host buffer of a staged walk goes
@@ -1005,7 +1007,7 @@ class TestBlockTableUploadReuse:
         trace = _DecodeTrace(groups, num_reqs=3, seed=9)
         trace.write(runner)
         assert self._walk(runner, trace.ctx(8), 8, h2d_uploads) == 1
-        staged = runner._block_table_upload_reuse[1]
+        [(_, staged)] = runner._block_table_uploads.values()
         expected = staged.clone()
         _wait_staging_fence(runner)
         for bufs in runner._free_h2d_sources.values():
@@ -1016,6 +1018,95 @@ class TestBlockTableUploadReuse:
         ctx = trace.ctx(8)
         assert self._walk(runner, ctx, 8, h2d_uploads) == 0
         assert torch.equal(ctx.staged_block_tables[0], expected)
+
+    @staticmethod
+    def _chunk_ctx(trace, start, num_reqs, num_reqs_padded):
+        """`trace.ctx` for the chunk of `num_reqs` requests from `start`."""
+        seq_lens = torch.zeros(num_reqs_padded, dtype=torch.int32)
+        seq_lens[:num_reqs] = torch.tensor(
+            trace.seq_lens[start : start + num_reqs], dtype=torch.int32
+        )
+        return AttentionMetadataBuilderContext(
+            num_reqs=num_reqs,
+            start_index=start,
+            use_max_model_len=True,
+            seq_lens=seq_lens,
+            query_start_loc=torch.zeros(num_reqs_padded + 1, dtype=torch.int32),
+            request_distribution=torch.zeros(3, dtype=torch.int32),
+        )
+
+    @pytest.mark.parametrize("num_chunks", [1, 2])
+    def test_alternating_walks_each_keep_their_upload(self, h2d_uploads, num_chunks):
+        """Full walks alternating with a drafter's targeted walk (`gids`), in
+        one chunk or two, keep one upload each instead of evicting each other:
+        while the tables stay the same, every walk after the first round reuses
+        its upload, and every walk stages what a fresh upload stages. A changed
+        block uploads again only for the walks that pack its row."""
+        groups = [(False, 9, 128), (True, 9, 128), (False, 5, 128)]
+        reused = self._runner(groups)
+        fresh = self._runner(groups)
+        trace = _DecodeTrace(groups, num_reqs=8, seed=17)
+        trace.write(reused)
+        trace.write(fresh)
+        per_chunk = 8 // num_chunks
+        walks = [
+            (start, gids) for start in range(0, 8, per_chunk) for gids in (None, {2})
+        ]
+
+        def walk_round():
+            uploads = []
+            for start, gids in walks:
+                ctx = self._chunk_ctx(trace, start, per_chunk, 8)
+                uploads.append(self._walk(reused, ctx, 8, h2d_uploads, gids=gids))
+                fresh._block_table_uploads.clear()
+                want = self._chunk_ctx(trace, start, per_chunk, 8)
+                self._walk(fresh, want, 8, h2d_uploads, gids=gids)
+                assert ctx.staged_block_tables.keys() == want.staged_block_tables.keys()
+                for gid, table in want.staged_block_tables.items():
+                    assert torch.equal(ctx.staged_block_tables[gid], table), gid
+            return uploads
+
+        assert walk_round() == [1] * len(walks)
+        for _ in range(3):
+            assert walk_round() == [0] * len(walks)
+        assert len(reused._block_table_uploads) == len(walks)
+
+        # Request 0 (first chunk) gets a new block in group 2, which both of
+        # its chunk's walks pack, then one in group 0, which only the full walk
+        # packs.
+        for gid, first_chunk in ((2, [1, 1]), (0, [1, 0])):
+            for runner in (reused, fresh):
+                runner.input_batch.block_table[gid].get_cpu_tensor()[0, -1] = 900 + gid
+            assert walk_round() == first_chunk + [0, 0] * (num_chunks - 1)
+            assert walk_round() == [0] * len(walks)
+
+    def test_reused_walk_makes_no_byte_copy(self, h2d_uploads):
+        """A walk whose packed buffer repeats compares it with the kept copy
+        instead of copying it to bytes: it allocates less than half the size
+        of the packed table (the one-slot reuse made a whole tobytes() copy on
+        every walk) and hands its buffer straight back to the pool."""
+        groups = [(False, 128, 16), (True, 128, 16)]
+        runner = self._runner(groups, max_num_reqs=64)
+        trace = _DecodeTrace(groups, num_reqs=48, seed=21)
+        trace.write(runner)
+        assert self._walk(runner, trace.ctx(64), 64, h2d_uploads) == 1
+        _wait_staging_fence(runner)
+        pooled = [buf for bufs in runner._free_h2d_sources.values() for buf in bufs]
+        assert pooled
+
+        ctx = trace.ctx(64)
+        tracemalloc.start()
+        try:
+            assert self._walk(runner, ctx, 64, h2d_uploads) == 0
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert [
+            id(buf) for bufs in runner._free_h2d_sources.values() for buf in bufs
+        ] == [id(buf) for buf in pooled]
+        assert not runner._unfenced_h2d_sources and not runner._fenced_h2d_sources
+        table_bytes = 64 * (128 + 128) * 4
+        assert peak < table_bytes // 2, peak
 
 
 class TestPrefillCheckpointIds:
