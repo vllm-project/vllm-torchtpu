@@ -1,0 +1,272 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4` on the FP8 / on-load MoE method.
+
+Routed experts are requantized at load to native FP4 (E2M1) with fp32
+per-channel or K-block scales and run by gmm_v2 as W4A16. The CPU tests stub
+the JAX quantizer (a TPU custom op) and check the layout handed to it and the
+runtime parameters installed on the layer; the TPU test runs the real
+quantizer and GMM kernel.
+"""
+
+import pytest
+import torch
+
+from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    VllmFp8Config,
+    _get_moe_quant_config,
+    _process_fp8_moe_weights,
+)
+
+FP4 = torch.float4_e2m1fn_x2
+
+
+def _fake_fp4_quantizer(calls):
+    """Stands in for `quantize_native_fp4_kmajor`: records its input and
+    returns tensors of the layout the real op produces."""
+
+    def quantize(w, block, pack=True):
+        calls.append((tuple(w.shape), w.dtype, block, pack, w.is_contiguous()))
+        e, k, n = w.shape
+        weight = torch.empty((e, k, n // 2), dtype=FP4)
+        scale = torch.ones((e, k // block, 1, n), dtype=torch.float32)
+        return weight, scale
+
+    return quantize
+
+
+def _stub_moe_kernel_setup(monkeypatch):
+    """Stub routing/kernel setup; fail if the fused EP kernel is armed."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+    def no_fused_ep(*args, **kwargs):
+        raise AssertionError("FP4 layers on this path must not arm fused EP")
+
+    monkeypatch.setattr(
+        fp8_mod.moe_routing, "register_experts_start_buffer", lambda *a, **k: None
+    )
+    monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **kwargs: None)
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", no_fused_ep)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("value", ["fp4", "float4_e2m1fn", "FP4"])
+@pytest.mark.parametrize("block", [None, 256])
+def test_moe_requant_config_accepts_fp4(monkeypatch, value, block):
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", value)
+    if block is None:
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
+
+    assert _get_moe_quant_config("[test]") == ("float4_e2m1fn", FP4, block)
+
+
+@pytest.mark.cpu_test
+def test_moe_requant_config_rejects_unknown_dtype(monkeypatch):
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "int4")
+    with pytest.raises(ValueError, match="Supported values: .*fp4"):
+        _get_moe_quant_config("[test]")
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("block", [None, 128])
+def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
+    """BF16 experts quantized on load land as native fp4 K-major + fp32 scales."""
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    if block is None:
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
+    calls = []
+    monkeypatch.setattr(
+        fp8_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer(calls)
+    )
+    _stub_moe_kernel_setup(monkeypatch)
+
+    # 2 experts, hidden 256, intermediate 256 (tp_size=1).
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+
+    e, hidden, inter = 2, 256, 256
+    k13, k2 = hidden, inter
+    b13 = k13 if block is None else block
+    b2 = k2 if block is None else block
+    # The quantizer is handed the padded weight already K-major, as float32.
+    assert calls == [
+        ((e, k13, 2 * inter), torch.float32, b13, False, True),
+        ((e, k2, hidden), torch.float32, b2, False, True),
+    ]
+    assert layer.w13_weight.dtype == FP4 and layer.w2_weight.dtype == FP4
+    # float4_e2m1fn_x2 halves the last (N) axis; K stays logical for gmm_v2.
+    assert tuple(layer.w13_weight.shape) == (e, k13, inter)
+    assert tuple(layer.w2_weight.shape) == (e, k2, hidden // 2)
+    assert tuple(layer.w13_weight_scale_inv.shape) == (e, k13 // b13, 1, 2 * inter)
+    assert tuple(layer.w2_weight_scale_inv.shape) == (e, k2 // b2, 1, hidden)
+    assert layer.w13_weight_scale_inv.dtype == torch.float32
+    assert not layer.quant_method._use_adaptive_fused_moe
+
+
+@pytest.mark.cpu_test
+def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypatch):
+    """The adaptive fused EP kernel is not engaged for FP4 on this path."""
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")
+    monkeypatch.setattr(fp8_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    _stub_moe_kernel_setup(monkeypatch)
+
+    def no_adaptive(*args, **kwargs):
+        raise AssertionError("FP4 layers on this path must not arm adaptive MoE")
+
+    monkeypatch.setattr(
+        fp8_mod.adaptive_moe, "prebuild_adaptive_fused_moe", no_adaptive
+    )
+
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+
+    assert layer.w13_weight.dtype == FP4
+    assert not layer.quant_method._use_adaptive_fused_moe
+
+
+class _FakeMoEConfig:
+    """The `moe_config` attributes `_process_fp8_moe_weights` reads."""
+
+    def __init__(self, intermediate):
+        self.intermediate_size_per_partition = intermediate
+        self.intermediate_size_per_partition_unpadded = intermediate
+        self.has_bias = False
+
+
+@pytest.mark.cpu_test
+def test_fp8_checkpoint_requantizes_to_fp4(monkeypatch):
+    """Block-FP8 checkpoint experts dequantize, then requantize to fp4."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+    calls = []
+    monkeypatch.setattr(
+        fp8_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer(calls)
+    )
+
+    e, inter, hidden, b = 2, 128, 384, 128
+    gen = torch.Generator().manual_seed(0)
+
+    def param(t):
+        return torch.nn.Parameter(t, requires_grad=False)
+
+    layer = SimpleNamespace(
+        w13_weight=param(
+            torch.randn(e, 2 * inter, hidden, generator=gen).to(torch.float8_e4m3fn)
+        ),
+        w2_weight=param(
+            torch.randn(e, hidden, inter, generator=gen).to(torch.float8_e4m3fn)
+        ),
+        w13_weight_scale_inv=param(
+            torch.rand(e, 2 * inter // b, hidden // b, generator=gen) + 0.5
+        ),
+        w2_weight_scale_inv=param(
+            torch.rand(e, hidden // b, inter // b, generator=gen) + 0.5
+        ),
+        moe_config=_FakeMoEConfig(inter),
+    )
+
+    w13, w13_s, w2, w2_s, name, block = _process_fp8_moe_weights(
+        layer, weight_block_size=(b, b), activation="silu"
+    )
+
+    assert (name, block) == ("float4_e2m1fn", None)
+    assert calls == [
+        ((e, hidden, 2 * inter), torch.float32, hidden, False, True),
+        ((e, inter, hidden), torch.float32, inter, False, True),
+    ]
+    assert w13.dtype == FP4 and w2.dtype == FP4
+    assert tuple(w13.shape) == (e, hidden, inter)
+    assert tuple(w2.shape) == (e, inter, hidden // 2)
+    assert tuple(w13_s.shape) == (e, 1, 1, 2 * inter)
+    assert tuple(w2_s.shape) == (e, 1, 1, hidden)
+
+
+@pytest.mark.cpu_test
+def test_fp4_requant_rejects_indivisible_block(monkeypatch):
+    monkeypatch.setattr(fp8_mod, "quantize_native_fp4_kmajor", _fake_fp4_quantizer([]))
+    w = torch.zeros(1, 256, 384)
+    with pytest.raises(ValueError, match="not divisible by block_size=256"):
+        fp8_mod._quantize_and_format_single_moe_weight(
+            w, name="w2", quant_dtype=FP4, block_size=256
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("block", [None, 128, 256])
+def test_fp4_requant_gmm_matches_dequantized_reference(device, block):
+    """Real quantizer + gmm_v2 W4A16 against bf16 GMM on dequantized weights."""
+    from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
+    from vllm_torchtpu.layers.core.quantization import (
+        fp4_indices_to_float,
+        quantize_tensor_to_fp4,
+    )
+
+    e, inter, hidden, tokens, topk = 4, 256, 512, 16, 2
+    gen = torch.Generator().manual_seed(0)
+    w13 = torch.randn(e, 2 * inter, hidden, generator=gen) / hidden**0.5
+    w2 = torch.randn(e, hidden, inter, generator=gen) / inter**0.5
+    x = torch.randn(tokens, hidden, generator=gen).to(torch.bfloat16)
+    topk_ids = torch.randint(0, e, (tokens, topk), generator=gen, dtype=torch.int32)
+    topk_weights = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1)
+
+    def reference_kmajor(w):
+        # Same absmax/6 recipe on CPU, round-to-nearest onto the E2M1 grid.
+        k = w.shape[-1]
+        idx, scale = quantize_tensor_to_fp4(w, axis=-1, block_size=block or k)
+        deq = fp4_indices_to_float(idx).reshape(*w.shape[:-1], -1, block or k)
+        deq = (deq * scale.unsqueeze(-1)).reshape(w.shape)
+        return deq.transpose(1, 2).contiguous().to(torch.bfloat16)
+
+    w13_q, w13_s = fp8_mod._quantize_and_format_single_moe_weight(
+        w13.to(device), name="w13", quant_dtype=FP4, block_size=block
+    )
+    w2_q, w2_s = fp8_mod._quantize_and_format_single_moe_weight(
+        w2.to(device), name="w2", quant_dtype=FP4, block_size=block
+    )
+    assert w13_q.dtype == FP4 and w2_q.dtype == FP4
+
+    common = dict(
+        hidden_states=x.to(device),
+        w1_bias=None,
+        w2_bias=None,
+        topk_weights=topk_weights.to(device),
+        topk_ids=topk_ids.to(device),
+        experts_start=None,
+        topk=topk,
+        activation="silu",
+    )
+    actual = fused_moe_gmm(
+        w1=w13_q, w2=w2_q, w1_scale=w13_s, w2_scale=w2_s, **common
+    ).cpu()
+    expected = fused_moe_gmm(
+        w1=reference_kmajor(w13).to(device),
+        w2=reference_kmajor(w2).to(device),
+        w1_scale=None,
+        w2_scale=None,
+        **common,
+    ).cpu()
+
+    torch.testing.assert_close(actual.float(), expected.float(), atol=3e-2, rtol=3e-2)
