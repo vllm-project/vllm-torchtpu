@@ -3763,6 +3763,8 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         worker._rank = 0
         worker._mgr = None
         worker._backend_configs = []
+        worker._label = ""
+        worker._row_bytes = None
         worker._stop_registration = threading.Event()
 
         self_connected_sock = MagicMock()
