@@ -307,6 +307,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_GEN2_THRESHOLD",
     "VLLM_TPU_GC_GEN2_PERIOD_S",
     "VLLM_TPU_GC_CENSUS",
+    # Host-only weight-load knob: never affects compiled model graphs.
+    "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
