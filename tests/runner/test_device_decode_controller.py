@@ -566,6 +566,71 @@ def test_a_step_without_compiled_programs_runs_on_the_stock_path(monkeypatch):
     assert engine.controller.counters()["device_steps"] == 2
 
 
+def test_a_step_without_its_head_program_counts_as_an_uncompiled_sampler(
+    monkeypatch,
+):
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    engine.add("a", 5, temperature=0.8)
+    engine.run(2)
+    heads = {key for key in engine.controller.registry if key[0] == "decode_head"}
+    engine.controller.registry -= heads
+    log = MagicMock()
+    monkeypatch.setattr(controller_mod, "logger", log)
+    engine.run(1)
+    counters = engine.controller.counters()
+    assert counters["uncompiled_sampler"] == 1, counters
+    assert "unregistered_shape" not in counters, counters
+    # The warning names the batch's sampler graph and logprob width.
+    (call,) = log.warning_once.call_args_list
+    assert call.args[1:] == ("random", "none")
+    engine.controller.registry |= heads
+    engine.run(1)
+    assert engine.controller.counters()["device_steps"] == 2
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_serving_runs_only_the_head_programs_the_selection_compiled(
+    monkeypatch, async_scheduling
+):
+    """With only random sampling and the sampled token's logprob compiled,
+    the head runs only that program; a greedy batch and a batch that asks
+    for no logprobs run on the stock path and sample what it samples."""
+    monkeypatch.setenv(SAMPLERS, "random")
+    monkeypatch.setenv(LOGPROBS, "sampled")
+    ran = []
+    decode_head = controller_mod.decode_head
+
+    def spy(logits, *args, variant, null_slot):
+        ran.append(head_key(logits.shape[0], variant))
+        return decode_head(logits, *args, variant=variant, null_slot=null_slot)
+
+    monkeypatch.setattr(controller_mod, "decode_head", spy)
+    device = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    stock = SimEngine(monkeypatch, async_scheduling=async_scheduling, device=True)
+    monkeypatch.setattr(stock.controller, "try_execute", lambda *_args: False)
+    for engine in (device, stock):
+        engine.add("r", 5, temperature=0.8, logprobs=0)
+        engine.run_until_done()
+        engine.add("g", 4, temperature=0.0, logprobs=0)
+        engine.add("h", 6, temperature=0.0, logprobs=0)
+        engine.run_until_done()
+        engine.add("n", 3, temperature=0.8)
+        engine.run_until_done()
+    assert device.tokens == stock.tokens
+    assert device.logprobs == stock.logprobs
+    compiled = {key for key in device.controller.registry if key[0] == "decode_head"}
+    assert {key[2] for key in compiled} == {SamplerVariant(False, 0, False, 0)}
+    assert ran and set(ran) <= compiled
+    # 3 prompt steps; r's 11 decode steps on the device; the 11 of g and h
+    # (greedy) and the 11 of n (no logprobs) on the stock path.
+    assert device.controller.counters() == {
+        "not_pure_decode": 3,
+        "device_steps": 11,
+        "uncompiled_sampler": 22,
+    }
+    assert len(ran) == 11
+
+
 def test_a_caller_in_inference_mode_still_decodes_on_the_device(monkeypatch):
     """Warmup ran outside inference mode and serving runs inside it: the
     steps are not refused as unregistered shapes, and sample what the stock
