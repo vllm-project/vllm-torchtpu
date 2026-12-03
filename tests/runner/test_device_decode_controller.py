@@ -40,6 +40,7 @@ from vllm_torchtpu.runner.device_decode.inputs import DecodeShape
 from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
 from vllm_torchtpu.runner.device_decode.slots import (
     NO_SLOT,
+    block_append_key,
     block_write_key,
     scalar_write_key,
     write_back_key,
@@ -147,7 +148,8 @@ def test_startup_compiles_every_program_a_step_can_run(monkeypatch):
     expected |= {stock_uniform_key(rows, runner.vocab_size) for rows in paddings}
     expected |= {s.program_key for s in DecodeShape.all_decode_shapes(runner)}
     for rows in paddings:
-        expected |= {scalar_write_key(rows), block_write_key(0, rows)}
+        expected |= {scalar_write_key(rows), block_write_key(rows)}
+        expected.add(block_append_key(rows))
         expected.add(write_back_key(rows))
     assert controller.registry == expected
 
