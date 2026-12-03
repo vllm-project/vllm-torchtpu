@@ -118,39 +118,65 @@ def _out_of_scope_params(
     if isinstance(vision_config, dict) and str(vision_config.get("model_type", "")) in (
         "qwen3_5_moe",
         "qwen4_exp",
+        "deepseek_v41_vision",
     ):
         vision_hidden = int(vision_config["hidden_size"])
         vision_inter = int(vision_config["intermediate_size"])
-        vision_depth = int(vision_config["depth"])
-        in_ch = int(vision_config.get("in_channels", 3))
-        temporal_patch_size = int(vision_config.get("temporal_patch_size", 2))
-        patch_size = int(vision_config.get("patch_size", 16))
-        spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
-        vision_out_hidden = int(
-            vision_config.get("out_hidden_size", profile.hidden_size)
+        vision_depth = int(
+            vision_config.get("depth") or vision_config.get("num_hidden_layers") or 0
         )
-        m_in = vision_hidden * spatial_merge_size * spatial_merge_size
+        in_ch = int(vision_config.get("in_channels", 3))
+        is_deepseek_vision = (
+            str(vision_config.get("model_type", "")) == "deepseek_v41_vision"
+        )
+        temporal_patch_size = int(
+            vision_config.get("temporal_patch_size", 1 if is_deepseek_vision else 2)
+        )
+        patch_size = int(vision_config.get("patch_size", 16))
         extra += (
             vision_depth
             * (4 * vision_hidden * vision_hidden + 3 * vision_hidden * vision_inter)
             + vision_hidden * in_ch * temporal_patch_size * patch_size * patch_size
-            + m_in * m_in
-            + m_in * vision_out_hidden
         )
+        if is_deepseek_vision:
+            downsample_ratio = int(vision_config.get("downsample_ratio", 1))
+            extra += (
+                vision_hidden
+                * downsample_ratio
+                * downsample_ratio
+                * profile.hidden_size
+            )
+        else:
+            spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
+            vision_out_hidden = int(
+                vision_config.get("out_hidden_size", profile.hidden_size)
+            )
+            m_in = vision_hidden * spatial_merge_size * spatial_merge_size
+            extra += m_in * m_in + m_in * vision_out_hidden
     ple_layer_ids = text_config.get("ple_layer_ids")
     if isinstance(ple_layer_ids, list) and ple_layer_ids:
         ple_embed_dim = int(text_config.get("ple_embed_dim") or profile.hidden_size)
         extra += models.compute_ple_table_bytes(
             text_config, len(ple_layer_ids), ple_embed_dim
         )
+    engram_counts = text_config.get("engram_num_embeddings")
+    engram_head_dim = int(text_config.get("engram_head_dim") or 0)
+    if isinstance(engram_counts, list) and engram_head_dim > 0:
+        extra += sum(int(value) for value in engram_counts) * engram_head_dim
     mtp_layers = int(
         text_config.get("mtp_num_hidden_layers")
         or text_config.get("num_nextn_predict_layers")
         or 0
     )
     if mtp_layers:
+        dspark_experts = int(text_config.get("dspark_n_routed_experts") or 0)
+        mtp_profile = (
+            dataclasses.replace(profile, num_experts=dspark_experts, host_tables=())
+            if dspark_experts > 0
+            else profile
+        )
         per_layer_dec = (
-            roofline.compute_decoder_param_count(profile) / profile.num_layers
+            roofline.compute_decoder_param_count(mtp_profile) / mtp_profile.num_layers
         )
         extra += round(
             mtp_layers * (per_layer_dec + 2 * profile.hidden_size * profile.hidden_size)
