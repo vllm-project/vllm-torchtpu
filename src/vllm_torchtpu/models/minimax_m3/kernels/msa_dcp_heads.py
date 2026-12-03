@@ -47,6 +47,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention,
     msa_attention_lse,
+    msa_attention_pairs,
     msa_dcp,
     msa_dcp_fused4,
     msa_exchange_sc,
@@ -1363,7 +1364,36 @@ def pairs_or_tiles(
         f"tiles hold more than {threshold}x the pages their tokens select",
     )
 
+    from vllm_torchtpu import envs
+
+    sc_arr, _ = msa_fp4.split_scales(scale_cache)
+    use_v2 = (
+        envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2
+        and msa_attention_pairs.supports(
+            q.shape[1],
+            q.shape[2],
+            msa_attention.page_tokens(kv),
+            page_table.shape[0],
+            num_pages=sc_arr.shape[0],
+            return_lse=True,
+        )
+    )
+    if use_v2:
+        msa_attention_lse._proof(
+            "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2",
+            "head-parallel MSA prefill attention using 1M-safe work-list "
+            "msa_attention_pairs kernel",
+        )
+
     def pairs(ops):
+        if use_v2:
+            return msa_attention_pairs.msa_sparse_attention_pairs(
+                *ops,
+                sm_scale=sm_scale,
+                scale_cache=scale_cache,
+                return_lse=True,
+                interpret=interpret,
+            )
         return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
             *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
         )

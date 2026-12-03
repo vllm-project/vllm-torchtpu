@@ -389,6 +389,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2: bool = False
+    TPU_MINIMAX_M3_DCP_LOCAL_KV: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -2745,6 +2747,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs TPU_MINIMAX_M3_MSA_MAX_FREE. 0: off.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": env_nonnegative_float(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", 0.0
+    ),
+    # Use the 1M-ready work-list/width-ordered msa_attention_pairs kernel in
+    # head-parallel prefill pairs dispatch when supported (default off).
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_V2", default=False
+    ),
+    # Project the DCP group's K/V/index_q heads locally in decode-sized steps
+    # instead of all-gathering them across the DCP group (default off).
+    "TPU_MINIMAX_M3_DCP_LOCAL_KV": env_bool(
+        "TPU_MINIMAX_M3_DCP_LOCAL_KV", default=False
     ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
