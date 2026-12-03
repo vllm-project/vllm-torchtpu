@@ -98,15 +98,7 @@ def _chip_family() -> str | None:
 
 def _has_calibrated_shape(model_config) -> bool:
     """Whether the checkpoint has the calibrated shape (Qwen3.5-397B-A17B's
-    text config), whatever the device."""
-    text = model_config.hf_text_config
-    return all(getattr(text, k, None) == v for k, v in _CALIBRATED_SHAPE.items())
-
-
-def _is_calibrated(model_config) -> bool:
-    """Whether the defaults were measured for this checkpoint and device:
-    the calibrated checkpoint shape on a TPU7x device. Any other shape, a
-    smaller device or an unknown device keeps main's behaviour.
+    text config), whatever the device.
 
     The text config's fields are read directly: every Qwen3.5 MoE text
     config has them, so a renamed field fails at engine start instead of
@@ -117,7 +109,14 @@ def _is_calibrated(model_config) -> bool:
         "hidden_size": text.hidden_size,
         "num_hidden_layers": text.num_hidden_layers,
     }
-    return shape == _CALIBRATED_SHAPE and _chip_family() == _CALIBRATED_CHIP
+    return shape == _CALIBRATED_SHAPE
+
+
+def _is_calibrated(model_config) -> bool:
+    """Whether the defaults were measured for this checkpoint and device:
+    the calibrated checkpoint shape on a TPU7x device. Any other shape, a
+    smaller device or an unknown device keeps main's behaviour."""
+    return _has_calibrated_shape(model_config) and _chip_family() == _CALIBRATED_CHIP
 
 
 def _block_size_may_not_fit_the_unit(vllm_config: VllmConfig) -> str | None:
