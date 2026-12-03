@@ -27,10 +27,10 @@ import torch
 from vllm.distributed.parallel_state import get_dp_group
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed.collectives import quantized_all_gather
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
-from vllm_torchtpu.layers.core.quantization import dequantize_tensor, quantize_tensor
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -105,22 +105,6 @@ def enable_pipelined_collective_and_compute() -> bool:
 
 # Alias for alternative naming convention
 enable_pipeline_collective_and_compute = enable_pipelined_collective_and_compute
-
-
-def _quantized_all_gather(
-    collective_group, hidden_states: torch.Tensor
-) -> torch.Tensor:
-    """All-gather activations in fp8, restored on arrival."""
-    out_dtype = hidden_states.dtype
-    quantized, scale = quantize_tensor(
-        hidden_states, quant_dtype=torch.float8_e4m3fn, axis=-1
-    )
-    ag_rows = collective_group.all_gather(quantized.view(torch.int8), dim=0)
-    ag_scale = collective_group.all_gather(scale, dim=0)
-    ag_hidden_states = dequantize_tensor(
-        ag_rows.view(torch.float8_e4m3fn), ag_scale, axis=-1, out_dtype=out_dtype
-    )
-    return ag_hidden_states
 
 
 def calculate_moe_chunks(
@@ -205,6 +189,9 @@ def pipelined_fused_moe_gmm(
     activation: str,
     rhs_quant_dtype=None,
     skip_padded_tokens: bool | None = None,
+    topk_weights_float32: bool = False,
+    row_info: torch.Tensor | None = None,
+    return_rows: bool = False,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP collectives and compute.
 
@@ -238,10 +225,25 @@ def pipelined_fused_moe_gmm(
         activation: Gated activation function string (e.g., "silu" for SwiGLU).
         rhs_quant_dtype: Optional RHS quantization data type.
         skip_padded_tokens: Optional flag to skip padded tokens.
+        row_info: Unsupported in pipelined mode; must be None.
+        return_rows: Not supported here: the rows of each expert are reduced
+            after this wrapper's reduce-scatter would already have run.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
     """
+    if return_rows:
+        raise NotImplementedError(
+            "pipelined_fused_moe_gmm reduce-scatters weighted sums; expert rows "
+            "(return_rows=True) need the caller's own collectives"
+        )
+    if row_info is not None:
+        # Each chunk holds rows gathered from several ranks, so one local
+        # valid-row count would drop real rows of the other ranks.
+        raise NotImplementedError(
+            "pipelined_fused_moe_gmm does not support row_info (chunked DP/PCP "
+            "layouts cannot reuse a single local valid-row count)."
+        )
     collective_group, _ = _get_moe_collective_group()
 
     seq_len = hidden_states.shape[0]
@@ -259,9 +261,7 @@ def pipelined_fused_moe_gmm(
             # parallel_size > 1 only when collective_group is set.
             assert collective_group is not None
             if quantize_ag:
-                ag_hidden_states = _quantized_all_gather(
-                    collective_group, hidden_states
-                )
+                ag_hidden_states = quantized_all_gather(hidden_states, collective_group)
             else:
                 ag_hidden_states = collective_group.all_gather(hidden_states, dim=0)
             ag_topk_weights = (
@@ -295,6 +295,7 @@ def pipelined_fused_moe_gmm(
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
+            topk_weights_float32=topk_weights_float32,
         )
 
         if parallel_size > 1:
@@ -329,7 +330,7 @@ def pipelined_fused_moe_gmm(
 
     def _all_gather_hs(hs_slice):
         if quantize_ag:
-            return _quantized_all_gather(collective_group, hs_slice)
+            return quantized_all_gather(hs_slice, collective_group)
         return collective_group.all_gather(hs_slice, dim=0)
 
     # Prime pipeline with initial all-gather for chunk 0
@@ -382,6 +383,7 @@ def pipelined_fused_moe_gmm(
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
+            topk_weights_float32=topk_weights_float32,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

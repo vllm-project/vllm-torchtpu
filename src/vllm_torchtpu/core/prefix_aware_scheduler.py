@@ -558,18 +558,20 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
         kvm = self.kv_cache_manager
-        if not kvm.enable_caching or request.skip_reading_prefix_cache:
+        # Bounded by the request's prefix cache hit limit (0 when it skips
+        # prefix cache reads) and by the last token, which is always recomputed.
+        max_hit = request.get_max_cache_hit_length()
+        if not kvm.enable_caching or max_hit <= 0:
             return 0
         if request.num_computed_tokens > 0:
             return request.num_computed_tokens
-        max_len = max(request.num_tokens - 1, 0)
         epoch = self._get_prefix_cache_epoch()
         try:
             # A memo reuse can recompute the lookup to verify it.
-            cached = self._memo_get(request, epoch, max_len)
+            cached = self._memo_get(request, epoch, max_hit)
             if cached is not None:
                 return cached[3]
-            return self._memo_compute(request, epoch, max_len)[3]
+            return self._memo_compute(request, epoch, max_hit)[3]
         except Exception:
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True

@@ -19,15 +19,18 @@ from unittest.mock import MagicMock
 import numpy as np
 import torch
 from vllm.config.reasoning import ReasoningConfig
+from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionType
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
+from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
-from vllm_torchtpu.runner import min_tokens
+from vllm_torchtpu.runner import min_tokens, repetition_penalty
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
     StructuredDecodingManager,
 )
@@ -51,11 +54,18 @@ def _make_runner(
     uses_mrope=False,
     mtp_enabled=False,
     pcp_size=2,
+    dp_size=1,
+    dp_rank=0,
+    enable_ep=False,
     max_num_reqs=8,
     block_size=16,
 ):
     num_reqs = len(scheduled_tokens)
-    max_model_len = max(64, max(prompt_tokens) + 16)
+    max_seq_len = max(
+        max(int(p), int(c) + int(s))
+        for p, c, s in zip(prompt_tokens, num_computed_tokens, scheduled_tokens)
+    )
+    max_model_len = max(64, max_seq_len + 16)
     target_num_reqs = max_num_reqs
     max_num_tokens = max(token_paddings)
 
@@ -83,19 +93,49 @@ def _make_runner(
     runner._pp_is_last = True
     runner._pp_handoff = None
     runner._adaptive_verification = None
-    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner._routed_experts = None
+    runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state
+    runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state
+    runner.dp_size = dp_size
+    runner.dp_rank = dp_rank
+    runner.scheduler_config = SimpleNamespace(
+        async_scheduling=False,
+        max_num_batched_tokens=max_num_tokens,
+        max_num_scheduled_tokens=None,
+    )
     runner.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
         cp_kv_cache_interleave_size=block_size,
         decode_context_parallel_size=1,
         pipeline_parallel_size=1,
+        data_parallel_size=dp_size,
+        data_parallel_rank=dp_rank,
+        tensor_parallel_size=1,
+        world_size=dp_size * pcp_size,
+        enable_expert_parallel=enable_ep,
+        is_moe_model=enable_ep,
+        use_sequence_parallel_moe=False,
+    )
+    runner._dp_lockstep_enabled = types.MethodType(
+        TPUModelRunner._dp_lockstep_enabled,
+        runner,
+    )
+    runner._dp_num_tokens_across_dp = types.MethodType(
+        TPUModelRunner._dp_num_tokens_across_dp,
+        runner,
+    )
+    runner._prompt_logprob_rows_per_call = types.MethodType(
+        TPUModelRunner._prompt_logprob_rows_per_call,
+        runner,
     )
     runner.vllm_config = SimpleNamespace(
         parallel_config=runner.parallel_config,
         scheduler_config=runner.scheduler_config,
         speculative_config=None,
         kv_transfer_config=None,
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        compilation_config=SimpleNamespace(
+            static_forward_context={}, fast_moe_cold_start=False
+        ),
     )
     runner.sequence_layout_planner = create_sequence_layout_planner(runner.vllm_config)
     runner.pcp_manager = None
@@ -190,7 +230,9 @@ def _make_runner(
         runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
 
         def fill_mrope_positions(_scheduler_output):
-            positions = torch.arange(max_num_tokens + 1, dtype=torch.int32)
+            positions = torch.arange(
+                runner.mrope_positions.cpu.shape[1], dtype=torch.int32
+            )
             runner.mrope_positions.cpu[0] = positions
             runner.mrope_positions.cpu[1] = positions + 1000
             runner.mrope_positions.cpu[2] = positions + 2000
@@ -205,7 +247,7 @@ def _make_runner(
             dtype=torch.int32,
         )
 
-    pages_per_req = max(4, (max(prompt_tokens) + block_size - 1) // block_size)
+    pages_per_req = max(4, (max_seq_len + block_size - 1) // block_size)
     block_tables = torch.zeros((num_reqs, pages_per_req), dtype=torch.int32)
     next_block = 0
     for req_idx, seq_len in enumerate(prompt_tokens):
@@ -282,6 +324,7 @@ def _scheduler_output(scheduled_tokens):
             f"req{i}": int(n) for i, n in enumerate(scheduled_tokens)
         },
         scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
     )
 
 
@@ -304,7 +347,8 @@ def _make_sample_runner(
     ``_sample_plain_chunk``, ``_sample_spec_verify_chunk``, min_tokens, async
     output, verify gathers) to a CPU ``SimpleNamespace`` with real
     ``MinTokensTracker`` and ``ThinkingBudgetTracker`` instances fed from
-    ``requests``.
+    ``requests``, and a real ``RepetitionPenaltyTracker`` with no penalized
+    request.
     """
     tracker = ThinkingBudgetTracker(
         reasoning_cfg, max_num_reqs=max_num_reqs, device=torch.device("cpu")
@@ -345,6 +389,7 @@ def _make_sample_runner(
                 for rid in req_ids
             ],
             token_ids_cpu=np.zeros((max(len(req_ids), 1), 64), dtype=np.int32),
+            repetition_penalties_reqs=set(),
         ),
         requests=requests,
         num_prompt_logprobs={},
@@ -352,7 +397,15 @@ def _make_sample_runner(
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
+        _repetition_penalty=repetition_penalty.RepetitionPenaltyTracker(
+            vocab_size,
+            max_num_reqs,
+            async_scheduling=async_scheduling,
+            speculative_decoding=spec_k is not None,
+        ),
+        _routed_experts=None,
         _greedy_head_owner=object() if top_tokens else None,
+        _distributed_sampling_owner=None,
         speculative_config=spec_cfg,
         rejection_sampler=(
             None
@@ -395,6 +448,7 @@ def _make_sample_runner(
         TPUModelRunner._settle_draft_placeholders_for_min_tokens,
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
+        TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
@@ -422,3 +476,28 @@ def _make_sample_runner(
         runner  # type: ignore[arg-type]
     )
     return runner
+
+
+def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
+    """An `Attention` mock whose `get_attn_backend()` returns a real backend.
+
+    `get_kv_cache_spec` measures page padding through the backend the layer
+    reports. A bare `MagicMock` returns a mock shape, which iterates as empty
+    and silently makes that arithmetic meaningless.
+
+    `attrs` set layer attributes; when given, the layer is also a plain
+    decoder layer with no sliding window, KV sharing or draft role unless
+    `attrs` say otherwise.
+    """
+    layer = MagicMock(spec=Attention)
+    layer.get_attn_backend.return_value = backend
+    if attrs:
+        defaults = {
+            "attn_type": AttentionType.DECODER,
+            "sliding_window": None,
+            "kv_sharing_target_layer_name": None,
+            "is_draft_layer": False,
+        }
+        for name, value in {**defaults, **attrs}.items():
+            setattr(layer, name, value)
+    return layer
