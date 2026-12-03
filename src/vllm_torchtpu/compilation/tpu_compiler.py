@@ -247,6 +247,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Last pipeline stage async output with a prefill-only MTP drafter (host
     # only: the drafter's graph is unchanged; runner/pp_last_async_drafter.py).
     "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER",
+    # Host-only CPU barriers during startup warmup (runner/tpu_runner.py
+    # _pp_warmup_barrier); they change no compiled program.
+    "TPU_PP_WARMUP_BARRIER",
+    "TPU_PP_MTP_WARMUP_BARRIER",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
