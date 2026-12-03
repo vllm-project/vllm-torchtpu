@@ -303,7 +303,7 @@ def _check_head_matches_stock(
 
         monkeypatch.setattr(head, "sample_from_logits_impl", spy)
 
-    sampled, packed = decode_head(
+    next_tokens, packed = decode_head(
         logits,
         idx_mapping.to(device),
         *(slots[field] for field in SLOT_FIELDS),
@@ -326,16 +326,19 @@ def _check_head_matches_stock(
         # No output aliases another output or an input.
         inputs = [logits, *slots.values()]
         pointers = {t.untyped_storage().data_ptr() for t in inputs}
-        outputs = {t.untyped_storage().data_ptr() for t in (sampled, packed)}
+        outputs = {t.untyped_storage().data_ptr() for t in (next_tokens, packed)}
         assert len(outputs) == 2 and not outputs & pointers
 
     layout = PackedLayout(num_rows, variant.num_logprobs)
-    sampled, packed = sampled.cpu(), packed.cpu()
+    next_tokens, packed = next_tokens.cpu(), packed.cpu()
     assert packed.dtype == torch.int32 and packed.shape == (num_rows, layout.width)
-    assert sampled.dtype == torch.int32 and sampled.shape == (num_rows,)
-    assert torch.equal(sampled, packed[:, 0])
     tokens, echo, logprobs = layout.unpack(packed, num_reqs)
     stock = _stock_tokens(runner, logits, u, num_reqs, monkeypatch)
+    # The tokens for the next step's substitution come as the stock sampler
+    # returns its tokens, int64 [rows, 1]; the buffer holds them as int32.
+    assert next_tokens.dtype == stock.dtype == torch.int64
+    assert next_tokens.shape == stock.shape == (num_rows, 1)
+    assert torch.equal(next_tokens.view(-1), packed[:, 0].long())
     assert tokens.dtype == torch.int64 and tokens.shape == (num_reqs, 1)
     stock_tokens = stock[:num_reqs].cpu()
     if allow_ties:
@@ -704,7 +707,7 @@ def test_draws_follow_the_tempered_softmax():
             variant=variant,
             null_slot=rows,
         )
-        counts += torch.bincount(sampled.long(), minlength=vocab).double()
+        counts += torch.bincount(sampled.view(-1), minlength=vocab).double()
     # Each step sampled at the next position.
     assert torch.equal(slots["num_computed"][:rows], torch.full((rows,), steps).int())
 
@@ -740,7 +743,7 @@ def test_draws_stay_in_the_top_k_and_top_p_sets():
             variant=variant,
             null_slot=rows,
         )
-        draws.append(sampled)
+        draws.append(sampled.view(-1))
     draws = torch.stack(draws)
     assert set(draws[:, :half].unique().tolist()) == {0, 1, 2}
     assert set(draws[:, half:].unique().tolist()) == set(range(14))
