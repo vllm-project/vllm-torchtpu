@@ -142,3 +142,7 @@ def test_pipeline_knobs_do_not_change_the_compile_cache_key():
     assert "TPU_PP_WARM_FIRST_TIER" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "TPU_PP_WARM_FIRST_WINDOW" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert "VLLM_TPU_PP_LAST_ASYNC_OUTPUT" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert (
+        "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER"
+        in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    )
