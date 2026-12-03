@@ -228,6 +228,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DIRECT_DISPATCH",
     # Host-only: torch_tpu split pieces called without nn.Module.__call__.
     "VLLM_TPU_SPLIT_DIRECT_CALL",
+    # Host-only: the interpreter's GIL switch interval.
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
     "VLLM_TPU_MK_STEP_MIX_INTERVAL_S",
     "VLLM_TPU_PY_SAMPLER_DELAY_S",
     "VLLM_TPU_PY_SAMPLER_INTERVAL_MS",

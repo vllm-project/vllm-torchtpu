@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import sys
+
+from vllm_torchtpu import envs
+
 # Imported for their registration side effects; the out-of-tree
 # RowParallelLinear in `linear` only affects layers built after the import, so
 # this module must be imported before any model is constructed.
@@ -27,3 +31,13 @@ def register_layers() -> None:
     from vllm_torchtpu.stall_watchdog import install_signal_dump
 
     install_signal_dump()
+    # Process configuration, set here because every vLLM process loads this
+    # plugin (engine core and workers alike). VLLM_TPU_GIL_SWITCH_INTERVAL_US.
+    if envs.VLLM_TPU_GIL_SWITCH_INTERVAL_US:
+        sys.setswitchinterval(envs.VLLM_TPU_GIL_SWITCH_INTERVAL_US / 1e6)
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).info(
+            "VLLM_TPU_GIL_SWITCH_INTERVAL_US: switch interval %d us",
+            envs.VLLM_TPU_GIL_SWITCH_INTERVAL_US,
+        )

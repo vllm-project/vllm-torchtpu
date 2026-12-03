@@ -209,6 +209,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
     VLLM_TPU_DIRECT_DISPATCH: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
+    VLLM_TPU_GIL_SWITCH_INTERVAL_US: int = 0
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
     VLLM_TPU_MK_WHOLE_EXPORT_SELECTION: bool = False
@@ -1492,6 +1493,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # T10 port, default off, exact: torch_tpu's split pieces call forward() without
     # nn.Module.__call__ when no hooks are set (compilation/split_direct_call.py).
     "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
+    # T10 port, host-only: every vLLM process's GIL switch interval in us (0 keeps
+    # Python's 5 ms).
+    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": env_nonnegative_int(
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US", 0
+    ),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
     # the stock L47 attention core and last segment kernel are skipped.
