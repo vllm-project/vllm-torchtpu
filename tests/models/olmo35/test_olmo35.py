@@ -721,7 +721,8 @@ def test_load_weights_routes_shared_names_by_layer_type(routed_scale, names):
 
 def test_load_weights_casts_ai2_dtypes(monkeypatch):
     """Ai2's release stores q/k/v_conv1d in fp32 and ssmax_scale in bf16; they
-    load into the bf16 conv weights and the fp32 ssmax_scale."""
+    load into the bf16 conv weights (cast before the conv loader) and the
+    fp32 ssmax_scale."""
     for module in (kda_attention, model_mod):
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
@@ -732,6 +733,14 @@ def test_load_weights_casts_ai2_dtypes(monkeypatch):
     kda.mixer = nn.Module()
     kda.mixer.q_conv1d = kda_attention.CausalDepthwiseConv1d(4, 3)
     kda.mixer.q_conv1d.weight.data = kda.mixer.q_conv1d.weight.data.bfloat16()
+    conv_loader = kda.mixer.q_conv1d.weight.weight_loader
+    conv_dtypes = []
+
+    def recording_conv_loader(parameter, loaded_weight):
+        conv_dtypes.append(loaded_weight.dtype)
+        conv_loader(parameter, loaded_weight)
+
+    kda.mixer.q_conv1d.weight.weight_loader = recording_conv_loader
     attn = nn.Module()
     attn.mixer = nn.Module()
     attn.mixer.ssmax_scale = nn.Parameter(torch.ones(2, dtype=torch.float32))
@@ -754,6 +763,8 @@ def test_load_weights_casts_ai2_dtypes(monkeypatch):
         "model.layers.0.mixer.q_conv1d.weight",
         "model.layers.1.mixer.ssmax_scale",
     }
+    # Cast before vLLM's loader, which warns on a narrowing load.
+    assert conv_dtypes == [torch.bfloat16]
     conv_weight = kda.mixer.q_conv1d.weight
     assert conv_weight.dtype == torch.bfloat16
     torch.testing.assert_close(conv_weight.detach(), conv.bfloat16(), rtol=0, atol=0)

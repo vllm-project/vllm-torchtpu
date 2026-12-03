@@ -557,6 +557,12 @@ class Olmo35ForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
         def _ordinary_weights():
             for name, loaded_weight in _AI2_TO_OLMO35.apply(weights):
+                if name.endswith("_conv1d.weight"):
+                    # Ai2's release stores the KDA conv weights in fp32; the
+                    # model keeps them in the model dtype, as the olmo35
+                    # layout ships them. Cast here, or vLLM's loader warns
+                    # for every layer on every rank.
+                    loaded_weight = loaded_weight.to(params_dict[name].dtype)
                 if ".moe.latent_up." in name and routed_scale != 1.0:
                     # See olmo35_moe: the top-k rescale is linear, so it is
                     # folded into the latent up-projection.
