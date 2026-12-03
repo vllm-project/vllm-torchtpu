@@ -42,6 +42,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         "tpu_moe_topk_weights_float32",  # moe_reference_parity.py
         "tpu_online_fp8",  # layers/adapter/quantization/online_fp8.py
         "tpu_rope_in_graph",  # rope_in_graph_flag.py
+        "tpu_sparse_mla_sc_gather_ring",  # layers/adapter/attention.py
         "tpu_vocab_parallel_sampling",  # runner/utils.py
         # keep-sorted end
     }
