@@ -194,7 +194,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
-            rank_axis=None):
+            rank_axis=None, wdma_at="entry"):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -222,8 +222,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         (ar1_sems, ar2_sems, hsem, esem, wsem) = rest
         wcp = [pltpu.make_async_copy(src, dst, wsem.at[i])
                for i, (src, dst) in enumerate(((gate_hbm, gate_v), (w1s_hbm, w1s_v), (w2s_hbm, w2s_v)))]
-        for c in wcp:
-            c.start()
+        # wdma_at: where the three DMAs start. "entry" ahead of the barrier; "bar" once the barrier round is done;
+        # "ar1" once the first all-reduce's first-round sends are in flight (its ICI DMAs queue first). Each is
+        # waited right before its first use (router / shared expert), so the bytes ride the HBM-idle barrier + AR1.
+        if wdma_at == "entry":
+            for c in wcp:
+                c.start()
     else:
         (ar1_sems, ar2_sems, hsem, esem) = rest
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
@@ -237,10 +241,16 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         for d in range(n):
             pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
         pl.semaphore_wait(bsem, n)
+    if wdma and wdma_at == "bar":
+        for c in wcp:
+            c.start()
     if "empty" in probe:
         if probe & {"inany", "outany", "nobarrier"} and probe - {"empty", "inany", "outany", "nobarrier", "wany"}:
             raise ValueError(probe)
         if wdma:
+            if wdma_at == "ar1":
+                for c in wcp:
+                    c.start()
             for c in wcp:
                 c.wait()
         return
@@ -419,8 +429,17 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     def gate_cast():
         gbf[...] = gate_v[...].astype(BF16)
 
+    def under1():
+        if wdma and wdma_at == "ar1":
+            for c in wcp:
+                c.start()
+        if gate_pre and router_prec != "f32":
+            if wdma:
+                wcp[0].wait()
+            gate_cast()
+
     sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
-                       gate_cast if gate_pre and router_prec != "f32" else None)
+                       under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
 
     # 2. residual add (rounded) + Gemma RMSNorm in f32.
     if "norm_off" in probe:
@@ -435,7 +454,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     xn_v[...] = xn
 
     lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-    if wdma:
+    if wdma and not (gate_pre and router_prec != "f32"):  # gate_pre waited for it under the first all-reduce
         wcp[0].wait()
     if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
         row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
@@ -653,7 +672,8 @@ def _kernel_x2(rank_ref, tab_ref, *refs, x2w=False, **kw):
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
-           ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False):
+           ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
+           wdma_at="entry"):
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     k = h
@@ -666,6 +686,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         _kernel if layers == 1 else _kernel_x2, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
+        wdma_at=wdma_at,
         **({"x2w": x2w} if layers == 2 else {}))
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
@@ -744,7 +765,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
-             copts=(), x2w=False):
+             copts=(), x2w=False, wdma_at="entry"):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -762,8 +783,10 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     pop-bound). auto_bd2=False takes bd2 as given. probe: a timing-only removal arm (PROBES), never for
     production. wsplit: each expert record as that many row-slice DMAs (same bytes). wdma: the router and
     shared-expert weights are HBM operands the kernel DMAs into VMEM scratch at entry, under the barrier and the
-    first all-reduce (same bits). ar_shot: bit 0 / bit 1 run the first / second all-reduce as one round (every
-    partial to every peer, rank-order f32 sum: same bits as the two-round protocol). gate_pre: the f32 -> bf16
+    first all-reduce (same bits); wdma_at "entry" / "bar" / "ar1" starts those DMAs ahead of the barrier, after
+    it, or once the first all-reduce's first-round sends are in flight (each waited right before its use).
+    ar_shot: bit 0 / bit 1 run the first / second all-reduce as one round (every partial to every peer,
+    rank-order f32 sum: same bits as the two-round protocol). gate_pre: the f32 -> bf16
     cast of the router weight runs under the first all-reduce's first round, off the router's path (same bits).
 
     hier = (layout table, mode, min_rows, max_rows) (tp_all_reduce_hier.layout_table, "ag" | "full";
@@ -810,7 +833,10 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
                   None if ar2l is None or hier_mode is not None else int(ar2l), 1 if second is None else 2,
-                  rank_axis, frozenset(copts), bool(x2w and second is not None))
+                  rank_axis, frozenset(copts), bool(x2w and second is not None),
+                  wdma_at if wdma else "entry")
+    if wdma_at not in ("entry", "bar", "ar1"):
+        raise ValueError(wdma_at)
     if set(copts) - {"sdb", "dsc", "dbc"}:
         raise ValueError(copts)
     pre = (() if rank_axis is not None else (rank.reshape(1).astype(jnp.int32),)) + ((tab,) if hier_mode else ())

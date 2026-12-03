@@ -254,7 +254,8 @@ def test_opts_flag_keeps_placeholders(padded_step, monkeypatch):
 
     assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", monkeypatch,
                                    num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2", "gate_bf16", "hier24+gate_bf16",
-                                                                     "gate_bf16+norank+dsc", "norank+sdb+dsc+dbc"))
+                                                                     "gate_bf16+norank+dsc", "norank+sdb+dsc+dbc",
+                                                                     "gate_bf16+wdma_ar1", "gate_bf16+wdma_bar+norank+dsc"))
 
 
 def test_opts_parse(monkeypatch):
@@ -268,6 +269,8 @@ def test_opts_parse(monkeypatch):
     assert mega_moe.options() == ("gate_bf16", "hier24", "shot1")
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gate_bf16+norank+dsc", raising=False)
     assert mega_moe.options() == ("dsc", "gate_bf16", "norank")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "wdma_ar1+gate_bf16", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "wdma_ar1")
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gatepre", raising=False)
     with pytest.raises(ValueError, match="unknown"):
         mega_moe.options()

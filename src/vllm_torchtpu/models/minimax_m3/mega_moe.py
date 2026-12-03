@@ -40,7 +40,9 @@ the first / second all-reduce as one round (measured slower, j-bc81d93d); hier
 runs both all-reduces in-kernel with the served two-level protocol on the
 served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
 bits as the served two-level kernel there, not the flat one); wdma fetches the router and
-shared-expert weights in-kernel at entry (measured slower, j-5ac21e88);
+shared-expert weights in-kernel at entry (measured slower, j-5ac21e88), wdma_bar /
+wdma_ar1 start those DMAs after the barrier / under the first all-reduce's first
+round instead (each waited right before its use);
 gate_bf16 registers a bf16 copy of the router weight on each armed layer that
 both the served router and the kernel read (persist_bf16_router). Call-overhead
 options (M1, same bits): norank takes the rank from the device id (no rank
@@ -127,7 +129,9 @@ def _jax_body(n, statics, hier=None, axis=None):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
     plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
-    kw = dict(wdma="wdma" in opts, gate_pre="gate_pre" in opts,
+    wdma_at = "ar1" if "wdma_ar1" in opts else "bar" if "wdma_bar" in opts else "entry"
+    kw = dict(wdma=bool({"wdma", "wdma_bar", "wdma_ar1"} & set(opts)), wdma_at=wdma_at,
+              gate_pre="gate_pre" in opts,
               ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
               rank_axis=axis if "norank" in opts else None,
               copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
@@ -178,7 +182,8 @@ def _build_op(mesh, n: int, statics: tuple, hier=None):
     return op
 
 
-OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier", "gate_bf16", "norank", "sdb", "dsc", "dbc")
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "wdma_bar", "wdma_ar1", "hier", "gate_bf16", "norank", "sdb", "dsc",
+           "dbc")
 
 
 def persist_bf16_router(moe: Any) -> None:

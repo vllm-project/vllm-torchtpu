@@ -338,6 +338,25 @@ def test_wdma_is_bitwise(t):
         assert np.array_equal(a, b), name
 
 
+@pytest.mark.parametrize("t,at,gate_pre", [(8, "bar", False), (8, "ar1", False), (40, "ar1", False),
+                                          (8, "ar1", True)])
+def test_wdma_at_is_bitwise(t, at, gate_pre):
+    """wdma_at (the weight DMAs started after the barrier / under the first all-reduce) gives the same bits as VMEM
+    operands; with gate_pre the router cast waits for the gate DMA inside the all-reduce."""
+    wts = _weights(seed=11)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(wdma=True, wdma_at=at, gate_pre=gate_pre))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_wdma_ar1_shared_off_is_caught():
+    """The oracle still turns red on the wdma_at="ar1" path (shared expert dropped)."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True, wdma_at="ar1"))
+    rec = _report(got, want)
+    assert rec["out"]["rel_l2"] > 2e-2, rec
+
+
 def test_wdma_shared_off_is_caught():
     """The oracle still turns red on the wdma path (shared expert dropped)."""
     got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True))
