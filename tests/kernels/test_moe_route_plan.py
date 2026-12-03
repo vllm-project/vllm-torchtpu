@@ -45,7 +45,7 @@ def _reference(ids, w, start, skip_padded):
         dispatch[i // topk, pos[i]] += 1
         combine[i // topk, pos[i]] += w.reshape(-1)[i] * valid.reshape(-1)[i]
     sizes = np.bincount(keys, minlength=SLOTS + 1)[:SLOTS]
-    computed = (np.arange(m) < valid.sum()).astype(np.int32)[:, None]
+    computed = (np.arange(m) < valid.sum()).astype(np.int32)
     return sizes, dispatch, combine, computed
 
 
