@@ -22,7 +22,9 @@ import torch
 from torch import nn
 from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.config.compilation import CompilationMode
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 from vllm.model_executor.utils import set_weight_attrs
@@ -31,6 +33,7 @@ import vllm_torchtpu.gdn_pool_layout as gdn_pool_layout
 import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
+from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
 from vllm_torchtpu.models.olmo35.config import Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
@@ -498,3 +501,39 @@ def test_attention_folds_the_scalable_softmax_factor_into_q(scalable_softmax):
         factor = torch.log(positions.float() + 1.0)[:, None] * layer.ssmax_scale
         q = q * factor[..., None]
     torch.testing.assert_close(captured["q"], q.reshape(3, -1).detach())
+
+
+class _Stub(nn.Module):
+    """Stands in for a submodule the compile-prefix test does not exercise."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__()
+        del args, kwargs
+
+
+def test_model_keys_the_compile_cache_on_its_prefix(monkeypatch):
+    """The TPU compile-prefix patch keys the on-disk compile cache on
+    `self.prefix`. Without it the key falls back to a per-process
+    `_tpu_instance_N` counter and the cache never survives a restart."""
+    monkeypatch.setattr(model_mod, "VocabParallelEmbedding", _Stub)
+    monkeypatch.setattr(model_mod, "Olmo35DecoderLayer", _Stub)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=_small_kda_config()),
+        quant_config=None,
+        # Mode NONE: the decorator skips the wrapper; it is applied below.
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+    )
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        model = model_mod.Olmo35Model(vllm_config=vllm_config, prefix="model")
+    assert model.prefix == "model"
+
+    seen = []
+
+    def recorder(self, compile_prefix="", is_encoder=False):
+        seen.append(compile_prefix)
+
+    monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__init__", recorder)
+    _patch_vllm_compile_prefix_isolation()
+    # The call support_torch_compile makes for a non-encoder model.
+    TorchCompileWithNoGuardsWrapper.__init__(model, compile_prefix="", is_encoder=False)
+    assert seen == ["model"]
