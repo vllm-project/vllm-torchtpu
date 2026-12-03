@@ -86,7 +86,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.helper_cache import helper_compile
@@ -706,6 +706,18 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
     return next(iter(found.values()))
 
 
+def _draft_context_only(runner: "TPUModelRunner") -> bool:
+    """Whether this step's DFlash/DSpark drafter only updates its context KV:
+    `draft_skip_partial_prefill_proposals` is on and no DP rank needs
+    proposals (TPUModelRunner._needs_draft_proposals)."""
+    return (
+        model_features.current().draft_skip_partial_prefill_proposals
+        and not runner._draft_proposals_needed
+        and isinstance(runner.drafter, DFlashProposer)
+        and not runner._is_dspark_pd_producer
+    )
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
@@ -981,6 +993,9 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_vocab_logits = False
         self._dp_step_num_chunks: int = 0
         self._dp_step_max_reqs: int = 0
+        # Whether any DP rank needs draft proposals this step
+        # (_needs_draft_proposals); False runs the drafter context-only.
+        self._draft_proposals_needed: bool = True
         self._dp_step_has_encoder_inputs = False
         # The DP-wide maximum of the prompt rows an engine scores this step.
         self._dp_step_prompt_logprob_rows = 0
@@ -4309,6 +4324,24 @@ class TPUModelRunner(GPUModelRunner):
             start_index += len(counts)
         return rows
 
+    def _needs_draft_proposals(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a DFlash/DSpark drafter must propose this step: only once
+        some scheduled request reaches the end of its prompt can its drafts be
+        verified. Other drafters, and every drafter while
+        `draft_skip_partial_prefill_proposals` is off, always propose."""
+        if not (
+            model_features.current().draft_skip_partial_prefill_proposals
+            and isinstance(self.drafter, DFlashProposer)
+        ):
+            return True
+        batch = self.input_batch
+        for req_id, count in scheduler_output.num_scheduled_tokens.items():
+            index = batch.req_id_to_index[req_id]
+            computed = int(batch.num_computed_tokens_cpu[index])
+            if computed + count >= int(batch.num_prompt_tokens[index]):
+                return True
+        return False
+
     def _dp_coordinated_step(
         self,
         local_num_tokens: int,
@@ -4317,10 +4350,12 @@ class TPUModelRunner(GPUModelRunner):
         has_encoder_inputs: bool = False,
         local_any_decode: bool = False,
         local_prompt_logprob_rows: int = 0,
+        needs_draft_proposals: bool = True,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._dp_step_other_decode = False
         self._dp_step_prompt_logprob_rows = 0
+        self._draft_proposals_needed = needs_draft_proposals
         if not self._dp_lockstep_enabled():
             return None, local_num_chunks
         from vllm.distributed.parallel_state import get_dp_group
@@ -4342,6 +4377,9 @@ class TPUModelRunner(GPUModelRunner):
                 int(local_any_decode) * (dp_rank + 1),
                 int(local_any_decode) * (dp_size - dp_rank),
                 int(local_prompt_logprob_rows),
+                # Any rank whose drafter must propose makes every rank pair
+                # the draft forwards (an idle rank passes False).
+                int(needs_draft_proposals),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4357,6 +4395,7 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_max_reqs = int(t[2].item())
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._dp_step_prompt_logprob_rows = int(t[6].item())
+        self._draft_proposals_needed = bool(t[7].item())
         highest, lowest = int(t[4].item()) - 1, dp_size - int(t[5].item())
         self._dp_step_other_decode = highest >= 0 and (
             highest != lowest or highest != dp_rank
@@ -4458,6 +4497,11 @@ class TPUModelRunner(GPUModelRunner):
                 # forward here would emit collectives with no busy-rank peer.
                 self.drafter.run_dp_dummy_context(num_chunks)
                 synchronize_tensors()
+            elif _draft_context_only(self):
+                # No rank proposes this step (_needs_draft_proposals), so
+                # the busy ranks only update draft context KV.
+                assert isinstance(self.drafter, DFlashProposer)
+                self.drafter.run_dp_dummy_context(num_chunks)
             else:
                 self._async_drafter.run_dp_dummy_draft(num_chunks)
 
@@ -4552,6 +4596,7 @@ class TPUModelRunner(GPUModelRunner):
             local_prompt_logprob_rows=self._dp_local_prompt_logprob_rows(
                 scheduler_output
             ),
+            needs_draft_proposals=self._needs_draft_proposals(scheduler_output),
         )
         self._dp_step_num_chunks = target_num_chunks
         readmitted = self._readmit_trimmed_drafts(
@@ -6172,12 +6217,19 @@ class TPUModelRunner(GPUModelRunner):
         # below.
         is_async = bool(self.scheduler_config.async_scheduling)
         eagle3_drafts = None
+        context_only_draft = _draft_context_only(self)
         if (
             self._is_async_drafter
             and combined_selected_tokens
             and not self._is_dspark_pd_producer
         ):
-            if is_spec_step:
+            if context_only_draft:
+                assert isinstance(self.drafter, DFlashProposer)
+                # Every scheduled request is inside its prompt: keep the
+                # draft context KV current and propose nothing.
+                with self._stage_timing.stage("draft_context_update"):
+                    self.drafter.prepare_prefill_handoff()
+            elif is_spec_step:
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
@@ -6298,7 +6350,11 @@ class TPUModelRunner(GPUModelRunner):
                 ) = self._assemble_async_spec_substitution(
                     eagle3_drafts, next_tokens_per_chunk, state
                 )
-            elif self._is_async_drafter and next_tokens_tpu_chunks:
+            elif (
+                self._is_async_drafter
+                and next_tokens_tpu_chunks
+                and not context_only_draft
+            ):
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
                 # branch parked a stride-1 source (sampled token only). Rebuild
                 # it as a stride-(1+K) [bonus, draft_1..K] source carrying real

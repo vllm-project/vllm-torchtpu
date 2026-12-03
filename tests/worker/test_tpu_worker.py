@@ -1094,7 +1094,7 @@ def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
         compiled_add(x)
 
     runner = SimpleNamespace(
-        _dp_coordinated_step=lambda *_args: (16, 1),
+        _dp_coordinated_step=lambda *_args, **_kwargs: (16, 1),
         _run_dp_idle_pairing=_run_dp_idle_pairing,
         _update_num_xla_graphs=lambda _name: None,
     )
