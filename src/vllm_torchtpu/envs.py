@@ -350,6 +350,7 @@ if TYPE_CHECKING:
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
+    TPU_LM_HEAD_TARGET_FP8: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
@@ -2488,6 +2489,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for this many decode steps, the LM head inputs under
     # $CDK_OUTPUT_DIR/lm_head_dump. 0 = off.
     "TPU_LM_HEAD_E4M3_DUMP": env_nonnegative_int("TPU_LM_HEAD_E4M3_DUMP", 0),
+    # Target-only e4m3 LM head: the target's logits read an e4m3 copy of the
+    # head with one float32 scale per vocab row, while a draft that shares the
+    # head keeps the original bf16 module (its logits stay bitwise bf16).
+    # Costs the e4m3 copy (vocab shard x hidden bytes) when the head is
+    # shared. 0 = off; 1 = the e4m3 head Pallas kernel (`kernels.fp8_lm_head`,
+    # bf16 x e4m3 on the MXU); 2 = the split-e4m3 fp8 matmul for calls of at
+    # most TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS rows, the upcast weight above
+    # (`layers.adapter.lm_head_e4m3`). Not exact: the target's logits carry the
+    # e4m3 rounding of the weight.
+    "TPU_LM_HEAD_TARGET_FP8": env_nonnegative_int("TPU_LM_HEAD_TARGET_FP8", 0),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the
     # per-chunk outputs. 0 disables (encode the whole video in one batch).
