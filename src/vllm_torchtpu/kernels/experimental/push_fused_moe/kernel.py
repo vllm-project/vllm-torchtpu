@@ -97,14 +97,37 @@ class _CopyGroup:
             copy.wait()
 
 
-def tile_height_rungs(tile_m, override=0):
+def tile_height_rungs(tile_m, override=0, ladder=()):
     """v2's equally spaced tile-height ladder at this build's HEIGHT_RUNGS.
 
     v2 emits the ladder only where a routed expert is expected to fit in one
     tile (rows_alloc <= ep * g_local * tile_m); this build always emits it,
     which is what the push dispatch was measured with. `override` (0 = the
     default HEIGHT_RUNGS) is the rung count the caller chose.
+
+    `ladder` (empty = unset) lists the heights instead, e.g. (32, 64, 128):
+    uneven steps add a short decode rung without a body copy per step. Each
+    must be a whole number of ROWBLK, ascending, ending at tile_m, so the
+    rungs still partition [ROWBLK, tile_m]; anything else, or a ladder with
+    an override, is refused rather than built as some other program.
     """
+    if ladder:
+        heights = tuple(ladder)
+        if override:
+            raise ValueError(
+                f"tile-height ladder {heights} and rung count {override} are "
+                "both set; set one of them"
+            )
+        if (
+            heights[-1] != tile_m
+            or any(h <= 0 or h % ROWBLK for h in heights)
+            or any(lo >= hi for lo, hi in zip(heights, heights[1:]))
+        ):
+            raise ValueError(
+                f"tile-height ladder {heights} must be strictly increasing "
+                f"positive multiples of {ROWBLK} rows ending at tile_m={tile_m}"
+            )
+        return heights
     rungs = override or HEIGHT_RUNGS
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
@@ -143,6 +166,7 @@ def _build_push_moe_kernel(
     push_tokens,
     sc_prepush,
     height_rungs_override=0,
+    height_rungs_ladder=(),
     tail_barrier=True,
     hbm_staging=False,
     dispatch_ahead=1,
@@ -433,7 +457,7 @@ def _build_push_moe_kernel(
     # kernel converts between them with a shift.
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
-    height_rungs = tile_height_rungs(tile_m, height_rungs_override)
+    height_rungs = tile_height_rungs(tile_m, height_rungs_override, height_rungs_ladder)
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local

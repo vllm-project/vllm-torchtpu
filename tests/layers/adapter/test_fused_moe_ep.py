@@ -1387,6 +1387,8 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_SC_PREPUSH", 3)
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_TC_EXCHANGE", True)
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", 4)
+    # Forwarding only: the kernel build, mocked here, refuses this pair.
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER", (32, 128))
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_TAIL_BARRIER", False)
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_ONEHOT_SLOTS", True)
     monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_PUSH_HBM_STAGING", True)
@@ -1418,6 +1420,7 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
         assert forwarded["sc_prepush"] == 3
         assert forwarded["tc_exchange"] is True
         assert forwarded["height_rungs_override"] == 4
+        assert forwarded["height_rungs_ladder"] == (32, 128)
         assert forwarded["tail_barrier"] is False
         assert forwarded["onehot_slots"] is True
         assert forwarded["hbm_staging"] is True
@@ -1438,6 +1441,7 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
             "sc_prepush",
             "tc_exchange",
             "height_rungs_override",
+            "height_rungs_ladder",
             "tail_barrier",
             "onehot_slots",
             "hbm_staging",
@@ -1459,6 +1463,37 @@ def test_plan_kernel_switch_is_copied_to_ray_workers():
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
     assert "MOE_FUSED_EP_V2_PLAN_KERNEL" in TpuPlatform.additional_env_vars
+
+
+def test_dspark_draft_two_rungs_replace_the_height_ladder(monkeypatch):
+    """A DSpark draft layer keeps its two equal rungs under a process-wide
+    ladder: the pair would otherwise be refused at kernel build."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.experimental import push_fused_moe
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    closures = []
+
+    def build(name, fn, **kwargs):
+        closures.append(fn)
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    push_kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(push_fused_moe, "fused_ep_moe_push", push_kernel)
+    monkeypatch.setitem(vars(envs), "MOE_FUSED_EP_KERNEL_IMPL", "push")
+    monkeypatch.setitem(vars(envs), "TPU_DSPARK_DRAFT_MOE_TUNING", True)
+    monkeypatch.setitem(
+        vars(envs), "MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER", (32, 64, 128)
+    )
+    bridge._build_op(None, 2, True, "silu", None, False, dspark_draft=True)
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    rank = jnp.zeros((1, 1), dtype=jnp.int32)
+    assert closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank) is x
+    forwarded = push_kernel.call_args.kwargs
+    assert forwarded["height_rungs_override"] == 2
+    assert forwarded["height_rungs_ladder"] == ()
 
 
 def test_shared_expert_operands_reach_the_push_layer(monkeypatch):

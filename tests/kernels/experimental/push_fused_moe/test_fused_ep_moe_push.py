@@ -737,6 +737,7 @@ def test_served_dims_program_knobs_are_bit_exact(shape):
         dict(height_rungs_override=4, tail_barrier=False),
         dict(height_rungs_override=2),
         dict(height_rungs_override=1),
+        dict(height_rungs_ladder=(32, 64, 128)),
         dict(height_rungs_override=2, tail_barrier=False),
         dict(height_rungs_override=2, hbm_staging=True),
         dict(height_rungs_override=2, dispatch_ahead=3),

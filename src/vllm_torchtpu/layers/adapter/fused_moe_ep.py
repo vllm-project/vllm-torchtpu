@@ -268,6 +268,7 @@ def _build_op(
             sc_prepush=envs.MOE_FUSED_EP_PUSH_SC_PREPUSH,
             tc_exchange=envs.MOE_FUSED_EP_PUSH_TC_EXCHANGE,
             height_rungs_override=envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE,
+            height_rungs_ladder=envs.MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER,
             tail_barrier=envs.MOE_FUSED_EP_PUSH_TAIL_BARRIER,
             onehot_slots=envs.MOE_FUSED_EP_PUSH_ONEHOT_SLOTS,
             hbm_staging=envs.MOE_FUSED_EP_PUSH_HBM_STAGING,
@@ -290,7 +291,10 @@ def _build_op(
             decode_combine=envs.MOE_FUSED_EP_PUSH_DECODE_COMBINE,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
-            impl_kw.update(sc_prepush=1, height_rungs_override=2)
+            # The draft's two rungs replace a process-wide ladder too.
+            impl_kw.update(
+                sc_prepush=1, height_rungs_override=2, height_rungs_ladder=()
+            )
         if envs.MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT and shared_limit is not None:
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
 
