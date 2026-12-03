@@ -49,7 +49,6 @@ class Patch:
     model_config: bool = False
     vllm_config: bool = False
     refresh: str | None = None
-    vllm_config: bool = False
 
 
 # Processes can enter through different lifecycle boundaries. _ACTIVE covers
