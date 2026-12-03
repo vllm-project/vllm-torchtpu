@@ -129,7 +129,6 @@ if TYPE_CHECKING:
     TPU_PP_EQUAL_COST_CHUNKS: bool = True
     TPU_PP_CHUNK_SLACK: float = 0.1
     TPU_PP_HANDOFF_DEPTH: int = 2
-    TPU_PP_SPREAD_MAX_PREFIX: int = 0
     TPU_PP_WARM_FIRST: bool = False
     TPU_PP_WARM_FIRST_AGING: float = 10000.0
     TPU_PP_WARM_FIRST_TIER: bool = False
@@ -990,12 +989,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pipeline parallelism: the forwards a stage may queue for sending to the
     # next stage before end_forward waits for room (distributed/pp_buffered.py).
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
-    # Pipeline chunk scheduler: pending prefill of requests that have at least
-    # this many tokens computed is left out of the spread over the stages, so
-    # when no shorter request is pending their chunks are cut by the step's
-    # time budget alone (full steps at long context instead of halves).
-    # 0: every request spreads (core/pp_chunk_scheduler.py _pending_step_limit).
-    "TPU_PP_SPREAD_MAX_PREFIX": env_nonnegative_int("TPU_PP_SPREAD_MAX_PREFIX", 0),
     # Pipeline chunk scheduler: the head of the waiting queue is ordered by
     # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
     # for every second a request has waited, then by arrival (core/

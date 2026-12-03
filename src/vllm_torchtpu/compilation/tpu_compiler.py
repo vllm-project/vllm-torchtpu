@@ -223,9 +223,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
-    # The chunk scheduler's spread and waiting order (engine side): they
-    # change which requests/buckets a step carries, not the compiled programs.
-    "TPU_PP_SPREAD_MAX_PREFIX",
+    # The chunk scheduler's waiting order (engine side): it changes which
+    # requests/buckets a step carries, not the compiled programs.
     "TPU_PP_WARM_FIRST",
     "TPU_PP_WARM_FIRST_AGING",
     "TPU_PP_WARM_FIRST_TIER",
