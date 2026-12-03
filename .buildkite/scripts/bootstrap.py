@@ -1045,6 +1045,21 @@ def _merge_queue_pr_extras(
     return latest_extras, latest_actor, None
 
 
+def pr_concurrency_group(
+    group: str | None, generation: tpu_generations.TpuGeneration | None
+) -> str | None:
+    """Return the concurrency group of `generation`'s PR TPU steps.
+
+    BASE_TPU_GENERATION (or no generation) keeps `group`; any other generation
+    gets `<group>/<name>`, so each generation has its own per-author cap. A
+    suffix, not a prefix: PR_TPU_CONCURRENCY_GROUP may be any string a manual
+    build sets. No group (e.g. the merge queue) stays none.
+    """
+    if not group or generation in (None, tpu_generations.BASE_TPU_GENERATION):
+        return group
+    return f"{group}/{generation.name}"
+
+
 def upload_with_priority(
     yaml_file: str,
     *,
@@ -1063,6 +1078,10 @@ def upload_with_priority(
     prefixes are stamped on the steps (tpu_generations.stamp_tpu_generation).
     That upload fails with BootstrapError rather than go up unstamped: its
     steps would take the keys and labels of every other generation's.
+
+    `pr_tpu_concurrency_group` is the author's group. The upload's TPU steps go
+    in `tpu_generation`'s own group (pr_concurrency_group), capped at
+    `pr_tpu_jobs_per_author`.
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1118,9 +1137,11 @@ def upload_with_priority(
         except ValueError as exc:
             raise BootstrapError(f"ERROR: {exc}") from exc
 
-    # A pull-request build's TPU steps go in its author's concurrency group. If
-    # that fails the file goes up uncapped rather than failing the build.
-    if pr_tpu_concurrency_group:
+    # A pull-request build's TPU steps go in its author's concurrency group,
+    # each generation's in a group of its own. If that fails the file goes up
+    # uncapped rather than failing the build.
+    group = pr_concurrency_group(pr_tpu_concurrency_group, tpu_generation)
+    if group:
         capped = None
         if pipeline is not None:
             # On a copy: a cap that fails part-way leaves `pipeline` as it was.
@@ -1128,7 +1149,7 @@ def upload_with_priority(
             try:
                 cap_pr_tpu_concurrency.cap(
                     candidate.get("steps") or [],
-                    pr_tpu_concurrency_group,
+                    group,
                     pr_tpu_jobs_per_author,
                 )
             except Exception as exc:
@@ -1145,8 +1166,7 @@ def upload_with_priority(
                     file=sys.stderr,
                 )
             print(
-                f"WARNING: could not put {upload} in {pr_tpu_concurrency_group}; "
-                "uploading it uncapped",
+                f"WARNING: could not put {upload} in {group}; uploading it uncapped",
                 file=sys.stderr,
             )
         else:
@@ -1179,21 +1199,6 @@ def upload_generations(
     return tpu_generations.picked_generations(
         tpu_generations.TPU_GENERATION_FILES[path], extras
     )
-
-
-def pr_concurrency_group(
-    group: str | None, generation: tpu_generations.TpuGeneration | None
-) -> str | None:
-    """Return the concurrency group of `generation`'s PR TPU steps.
-
-    BASE_TPU_GENERATION (or no generation) keeps `group`; any other generation
-    gets `<group>/<name>`, so each generation has its own per-author cap. A
-    suffix, not a prefix: PR_TPU_CONCURRENCY_GROUP may be any string a manual
-    build sets. No group (e.g. the merge queue) stays none.
-    """
-    if not group or generation in (None, tpu_generations.BASE_TPU_GENERATION):
-        return group
-    return f"{group}/{generation.name}"
 
 
 def upload_stages(
@@ -1318,9 +1323,7 @@ def upload_stages(
                 repo_root=repo_root,
                 job_priority=job_priority,
                 nightly=nightly,
-                pr_tpu_concurrency_group=pr_concurrency_group(
-                    concurrency_group, generation
-                ),
+                pr_tpu_concurrency_group=concurrency_group,
                 pr_tpu_jobs_per_author=jobs_per_author,
                 env=child_env,
                 tpu_generation=generation,
