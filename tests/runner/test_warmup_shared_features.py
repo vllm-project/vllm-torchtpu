@@ -152,6 +152,7 @@ def _region_args(name: str, gen: torch.Generator, device) -> tuple:
             ints(4, high=3),
             2,
             16,
+            None,
             ints(4, high=100),
             ints(4, high=100),
         )
