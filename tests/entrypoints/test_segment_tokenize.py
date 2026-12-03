@@ -26,8 +26,10 @@ import weakref
 import pytest
 import tokenizers
 from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
+from vllm.exceptions import VLLMValidationError
+from vllm.renderers import base as renderer_base
 
-from vllm_torchtpu.segment_tokenize import SegmentTokenizer
+from vllm_torchtpu.segment_tokenize import SegmentTokenizer, TokenizerMadeIds
 
 SPECIALS = [
     "<|user|>",
@@ -428,8 +430,10 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
         return original(self, prompt, params)
 
     monkeypatch.setattr(cls, "_tokenize_prompt", counted_original)
+    monkeypatch.setattr(cls, "validate_token_ids", cls.validate_token_ids)
     monkeypatch.setattr(cls, "_tpu_segment_tokenize", False, raising=False)
     monkeypatch.setattr(st, "_INSTANCES", {})
+    monkeypatch.setattr(st, "TOKENIZER_MADE_IDS", TokenizerMadeIds())
     monkeypatch.setenv("VLLM_TPU_SEGMENT_TOKENIZE", "1")
     st.patch_renderer_segment_tokenize()
     assert cls._tokenize_prompt is not counted_original
@@ -469,3 +473,113 @@ def test_renderer_patch_routes_and_falls_back(monkeypatch):
         assert got == original(renderer, dict(prompt), params)
     assert len(fallbacks) == 3
     assert len(got["prompt_token_offsets"]) == len(got["prompt_token_ids"])
+
+
+def test_tokenizer_made_ids_are_taken_once_by_identity():
+    made = TokenizerMadeIds(max_tokens=4)
+    ids = [1, 2, 3]
+    made.add(ids)
+    made.add(ids)  # a re-added list counts once: [9] then fits the budget
+    one = [9]
+    made.add(one)
+    assert len(made) == 2 and made.take(one)
+    assert not made.take([1, 2, 3])
+    assert made.take(ids)
+    assert not made.take(ids)
+
+    made.add(ids)
+    ids.append(4)
+    assert not made.take(ids)
+
+    first, second, third = [1, 1], [2], [3]
+    for lst in (first, second, third):
+        made.add(lst)
+    assert len(made) == 3
+    fourth = [4, 4]
+    made.add(fourth)
+    assert len(made) == 3
+    assert not made.take(first)
+    assert made.take(second) and made.take(third) and made.take(fourth)
+
+    whole = list(range(10))
+    made.add([0])
+    made.add(whole)
+    assert len(made) == 1 and made.take(whole)
+
+
+def test_tokenizer_made_ids_cap_the_number_of_lists():
+    """Lists that hold no ids never fill the id budget; the list cap drops the
+    oldest of them."""
+    made = TokenizerMadeIds(max_tokens=100, max_lists=2)
+    first, second, third = [], [], []
+    for lst in (first, second, third):
+        made.add(lst)
+    assert len(made) == 2
+    assert not made.take(first)
+    assert made.take(second) and made.take(third)
+
+
+def test_vocabulary_check_skips_only_segment_tokenizer_ids(monkeypatch):
+    from vllm_torchtpu import segment_tokenize as st
+
+    toy = _toy_tokenizer()
+
+    class HF:
+        backend_tokenizer = toy
+        max_token_id = toy.get_vocab_size(with_added_tokens=True) - 1
+
+    class ModelConfig:
+        @staticmethod
+        def get_vocab_size():
+            return HF.max_token_id + 1
+
+    class Params:
+        def get_encode_kwargs(self):
+            return dict(truncation=False, max_length=None, add_special_tokens=False)
+
+    cls = renderer_base.BaseRenderer
+    monkeypatch.setattr(cls, "_tokenize_prompt", cls._tokenize_prompt)
+    monkeypatch.setattr(cls, "validate_token_ids", cls.validate_token_ids)
+    monkeypatch.setattr(cls, "_tpu_segment_tokenize", False, raising=False)
+    monkeypatch.setenv("VLLM_TPU_SEGMENT_TOKENIZE", "1")
+    monkeypatch.setattr(st, "_INSTANCES", {})
+    monkeypatch.setattr(st, "TOKENIZER_MADE_IDS", TokenizerMadeIds())
+    st.patch_renderer_segment_tokenize()
+
+    class R:
+        _tokenize_prompt = cls._tokenize_prompt
+        validate_token_ids = cls.validate_token_ids
+        _build_tokens_prompt = staticmethod(cls._build_tokens_prompt)
+        tokenizer = HF()
+        model_config = ModelConfig()
+
+        def get_tokenizer(self):
+            return self.tokenizer
+
+        def _wants_offsets(self, prompt, params):
+            return False
+
+    r = R()
+    text = "[gMASK]<sop><|user|>" + CORPUS + "<|assistant|>"
+    ids = r._tokenize_prompt({"prompt": text}, Params())["prompt_token_ids"]
+    assert ids == toy.encode(text, add_special_tokens=False).ids
+    assert len(st.TOKENIZER_MADE_IDS) == 1
+
+    # A vocabulary one id smaller makes vLLM's check fail on these ids,
+    # so passing proves the check was skipped.
+    HF.max_token_id = max(ids) - 1
+    r.validate_token_ids(ids)
+    # Taken once: a second check of the same list runs in full.
+    with pytest.raises(VLLMValidationError):
+        r.validate_token_ids(ids)
+
+    HF.max_token_id = toy.get_vocab_size(with_added_tokens=True) - 1
+    out_of_vocab = HF.max_token_id + 1
+    for sent in ([5, out_of_vocab], [5, -1]):
+        with pytest.raises(VLLMValidationError):
+            r.validate_token_ids(sent)
+
+    grown = r._tokenize_prompt({"prompt": text}, Params())["prompt_token_ids"]
+    grown.append(out_of_vocab)
+    with pytest.raises(VLLMValidationError):
+        r.validate_token_ids(grown)
