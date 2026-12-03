@@ -425,7 +425,7 @@ def _body(
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
     other = 1 - me
-    if rows_ahead is not None:
+    if rows_ahead is not None and "empty" not in probes:
         # "rp": each first group's table-row window, from its tile's table
         # base, starts copying now (under the barrier and the exchanges);
         # the attention adopts it when the group's pages fit.
