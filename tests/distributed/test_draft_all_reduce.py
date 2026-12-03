@@ -120,6 +120,20 @@ def test_f4_takes_the_decode_buckets(monkeypatch):
         assert ("rh", mode) in _route(monkeypatch, target, rows), rows
 
 
+@pytest.mark.parametrize("rows,ok", [(0, True), (128, False), (255, False), (256, True), (384, True)])
+def test_f4_row_floor(monkeypatch, rows, ok):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS below 256 is refused (the
+    accuracy probe only passed at >= 256 rows)."""
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", rows,
+                        raising=False)
+    if ok:
+        assert par.rh_f4_min_rows() == rows
+        _bodies("i8f4")
+    else:
+        with pytest.raises(ValueError, match=">= 256"):
+            _bodies("i8f4")
+
+
 def test_quantized_detection():
     tab = object()
     assert par.target_ar_quantized((None, 0, 0, 0, 320, None, tab), "bf16")
