@@ -113,7 +113,9 @@ def program(mesh, num_layers, interpret, row0, scores_mode=False):
                 c = c + link
             kw = {}
             if scores_mode and fold:
-                kw = {"from_scores": FOLD}
+                # MSAFLOOR_FOLD_LOCAL: a different forced-local count (a fault for tests).
+                local = int(os.environ.get("MSAFLOOR_FOLD_LOCAL", FOLD["local_blocks"]))
+                kw = {"from_scores": dict(FOLD, local_blocks=local)}
             elif scores_mode:  # served: the candidates call, then the fused call
                 c = msa_dcp.decode_candidates_packed(
                     c, pos, block_size=base_bench.PAGE, topk=TOPK, init_blocks=1,
