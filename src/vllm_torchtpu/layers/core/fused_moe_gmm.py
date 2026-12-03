@@ -724,6 +724,75 @@ def _flat_onehot_combine(
     ).astype(dtype)
 
 
+def _routed_mlp(
+    x: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    *,
+    activation: str,
+    num_tokens: int,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> jax.Array:
+    """The grouped gate_up + activation + down over expert-sorted rows ``x``."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    if (
+        _is_fp4_weight(w1)
+        and _is_fp4_weight(w2)
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and w1_bias is None
+        and w2_bias is None
+    ):
+        # One kernel for both gmms (gmm_v2_mlp): down's first weight block
+        # loads under gate_up's last step instead of after it. Packing
+        # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
+        gmm2_res = gmm_v2_mlp(
+            x,
+            w1,
+            w2,
+            group_sizes,
+            rhs1_scale=w1_scale,
+            rhs2_scale=w2_scale,
+            group_offset=group_offset,
+            fuse_act=activation,
+            preferred_element_type=x.dtype,
+            maybe_quantize_lhs=False,
+            max_group_size=num_tokens,
+        )
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+    return gmm2_res
+
+
 def moe_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -1029,75 +1098,6 @@ def moe_gmm(
 # Mixed / prefill-sized steps only: decode and drafter buckets keep one
 # combine call, and with 2 pieces every piece keeps >= 2048 tokens, like the
 # SP row pieces it feeds (TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS).
-def _routed_mlp(
-    x: jax.Array,
-    w1: jax.Array,
-    w1_scale: jax.Array | None,
-    w1_bias: jax.Array | None,
-    w2: jax.Array,
-    w2_scale: jax.Array | None,
-    w2_bias: jax.Array | None,
-    group_sizes: jax.Array,
-    *,
-    activation: str,
-    num_tokens: int,
-    rhs_quant_dtype: jnp.dtype | None,
-) -> jax.Array:
-    """The grouped gate_up + activation + down over expert-sorted rows ``x``."""
-    group_offset = jnp.array([0], dtype=jnp.int32)
-    if (
-        _is_fp4_weight(w1)
-        and _is_fp4_weight(w2)
-        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
-        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and w1_bias is None
-        and w2_bias is None
-    ):
-        # One kernel for both gmms (gmm_v2_mlp): down's first weight block
-        # loads under gate_up's last step instead of after it. Packing
-        # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
-        gmm2_res = gmm_v2_mlp(
-            x,
-            w1,
-            w2,
-            group_sizes,
-            rhs1_scale=w1_scale,
-            rhs2_scale=w2_scale,
-            group_offset=group_offset,
-            fuse_act=activation,
-            preferred_element_type=x.dtype,
-            maybe_quantize_lhs=False,
-            max_group_size=num_tokens,
-        )
-    else:
-        gmm1_res = gmm_wrapper(
-            x,
-            w1,
-            w1_scale,
-            w1_bias,
-            group_sizes,
-            group_offset,
-            zero_initialize=False,
-            fuse_act=activation,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
-        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-        gmm2_res = gmm_wrapper(
-            gmm1_res,
-            w2,
-            w2_scale,
-            w2_bias,
-            group_sizes,
-            group_offset,
-            zero_initialize=False,
-            preferred_element_type=x.dtype,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
-    return gmm2_res
-
-
 _COMBINE_PIECES_MIN_TOKENS = 4096
 
 
@@ -1426,7 +1426,9 @@ def fused_moe_func(
         and fold is None
         and onehot_permute
         and experts_start is not None
-        and _route_plan_applies(hidden_states, routed_weights, topk, w1.shape[0])
+        and _route_plan_applies(
+            hidden_states, routed_weights, topk, w1.shape[0], padded_hidden_size
+        )
     ):
         out = _route_plan_moe(
             hidden_states, w1, w1_scale, w1_bias, w2, w2_scale, w2_bias,
@@ -1523,16 +1525,24 @@ def fused_moe_func(
 
 
 def _route_plan_applies(
-    hidden_states: jax.Array, topk_weights: jax.Array, topk: int, local_num_experts: int
+    hidden_states: jax.Array,
+    topk_weights: jax.Array,
+    topk: int,
+    local_num_experts: int,
+    padded_hidden_size: int,
 ) -> bool:
     """Whether TPU_MOE_ROUTE_PLAN_KERNEL takes an EP one-hot step: the step
     would otherwise run the dense one-hot permute and combine (not the
-    bounded kernels or the owner-output combine), with the combine matrix in
-    the routed rows' dtype, at a shape the kernel lays out."""
-    num_tokens = hidden_states.shape[0]
+    bounded kernels, which the permute picks at the hidden width and the
+    combine at the padded one, nor the owner-output combine), with the
+    combine matrix in the routed rows' dtype, at a shape the kernel lays out."""
+    num_tokens, hidden_size = hidden_states.shape
+    rows = num_tokens * topk
+    padded = jax.ShapeDtypeStruct((rows, padded_hidden_size), hidden_states.dtype)
     return (
         moe_route_plan.supported(num_tokens, topk, local_num_experts)
-        and not _use_bounded_onehot(num_tokens, num_tokens * topk, hidden_states)
+        and not _use_bounded_onehot(num_tokens, rows, hidden_states)
+        and not _use_bounded_onehot(num_tokens, rows, padded)
         and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
         and topk_weights.dtype == hidden_states.dtype
     )
