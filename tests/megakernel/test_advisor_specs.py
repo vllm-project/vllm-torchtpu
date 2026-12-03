@@ -57,7 +57,7 @@ if TYPE_CHECKING:
 SOURCE_PREFIXES = ("FACT:", "DERIVED:", "ASSUMED:", "CHOSEN:")
 
 
-SHIPPED_PRESET_COUNT = 3
+SHIPPED_PRESET_COUNT = 4
 NEGATIVE_CONTROL_SNAPSHOTS = frozenset({"kimi-k3.1-pro", "qwen3.8-2.4t", "deepseek-v3"})
 
 
@@ -199,7 +199,7 @@ def test_authentic_hf_snapshots_autodiscovery_and_lock_in(preset_slug: str) -> N
     assert profile.weight_block_k == preset.weight_block_k
     assert profile.expert_weight_block_k == preset.expert_weight_block_k
     if profile.num_linear_layers > 0:
-        expected_state_dtype = "fp32" if "kda" in profile.layer_families else "bf16"
+        expected_state_dtype = RUNTIME_DTYPE_OVERRIDES[preset_slug]["state_dtype"]
         assert profile.state_dtype == expected_state_dtype
         assert profile.state_dtype == preset.state_dtype
     if models.has_dsa_profile(profile):
@@ -216,7 +216,7 @@ def test_preset_models_json_schema() -> None:
     models_data = json.loads(models_json.read_text(encoding="utf-8"))
     assert "presets" in models_data
     assert len(models_data["presets"]) == SHIPPED_PRESET_COUNT
-    for moe_slug in ("qwen3.5-397b", "kimi-k3", "glm-5.2"):
+    for moe_slug in ("qwen3.5-397b", "kimi-k3", "glm-5.2", "qwen3.8-flash-next"):
         assert models_data["presets"][moe_slug]["moe_intermediate_size"] > 0
     deployments_data = json.loads(deployments_json.read_text(encoding="utf-8"))
     assert "deployments" in deployments_data
@@ -583,6 +583,7 @@ RUNTIME_DTYPE_OVERRIDES: dict[str, dict[str, str]] = {
     "qwen3.5-397b": {"kv_dtype": "fp8", "state_dtype": "bf16"},
     "kimi-k3": {"kv_dtype": "fp8", "state_dtype": "fp32"},
     "glm-5.2": {"kv_dtype": "fp8"},
+    "qwen3.8-flash-next": {"kv_dtype": "fp8", "state_dtype": "fp32"},
 }
 
 
@@ -664,41 +665,8 @@ def _parse_skipped_attention_config(
     return skipped_config, parsed_profile
 
 
-def test_config_path_honors_quantization_ignore_list() -> None:
-    """Verify HF config parsing honors per-module quantization skip lists."""
-    snapshots = load_preset_hf_snapshots()
-    kimi_config = snapshots["kimi-k3"]["config"]
-    assert isinstance(kimi_config, dict)
-    kimi_profile = advisor.model_profile_from_hf_config(kimi_config)
-    assert kimi_profile.weight_dtype == "bf16"
-    assert kimi_profile.expert_dtype == "mxfp4"
-    assert kimi_profile.act_dtype == "bf16"
-
-    for preset_name in ("qwen3.5-397b", "glm-5.2"):
-        model_config = snapshots[preset_name]["config"]
-        assert isinstance(model_config, dict)
-        model_profile = advisor.model_profile_from_hf_config(model_config)
-        assert model_profile.weight_dtype == "fp8"
-        assert model_profile.expert_dtype == "fp8"
-
-    glm_config = snapshots["glm-5.2"]["config"]
-    assert isinstance(glm_config, dict)
-    mla_config, mla_profile = _parse_skipped_attention_config(
-        glm_config,
-        [
-            "model.layers.*.self_attn.q_a_proj",
-            "model.layers.*.self_attn.kv_a_proj_with_mqa",
-        ],
-        "glm-mla-bf16",
-        replace_quant=True,
-    )
-    assert mla_profile.weight_dtype == "bf16"
-    assert mla_profile.expert_dtype == "fp8"
-    with pytest.raises(models.UnsupportedArchitectureError):
-        advisor.model_profile_from_hf_config(mla_config)
-
-    qwen_base = snapshots["qwen3.5-397b"]["config"]
-    assert isinstance(qwen_base, dict)
+def _assert_qwen35_attention_skip_quant(qwen_base: dict[str, object]) -> None:
+    """Verify partial vs full attention quantization skip on Qwen3.5 config."""
     qwen_text = qwen_base["text_config"]
     assert isinstance(qwen_text, dict)
     qwen_layer_types = qwen_text["layer_types"]
@@ -723,11 +691,59 @@ def test_config_path_honors_quantization_ignore_list() -> None:
     )
     assert qwen_skip_profile.weight_dtype == "bf16"
     assert qwen_skip_profile.expert_dtype == "fp8"
-    with pytest.raises(models.UnsupportedArchitectureError):
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="matches no validated preset by geometry and config dtypes",
+    ):
         advisor.model_profile_from_hf_config(qwen_all_skip)
 
-    kv_only_config = copy.deepcopy(snapshots["glm-5.2"]["config"])
-    assert isinstance(kv_only_config, dict)
+
+def test_config_path_honors_quantization_ignore_list() -> None:
+    """Verify HF config parsing honors per-module quantization skip lists."""
+    snapshots = load_preset_hf_snapshots()
+    kimi_config = snapshots["kimi-k3"]["config"]
+    assert isinstance(kimi_config, dict)
+    kimi_profile = advisor.model_profile_from_hf_config(kimi_config)
+    assert kimi_profile.weight_dtype == "bf16"
+    assert kimi_profile.expert_dtype == "mxfp4"
+    assert kimi_profile.act_dtype == "bf16"
+
+    for preset_name in ("qwen3.5-397b", "glm-5.2"):
+        model_config = snapshots[preset_name]["config"]
+        assert isinstance(model_config, dict)
+        model_profile = advisor.model_profile_from_hf_config(model_config)
+        assert model_profile.weight_dtype == "fp8"
+        assert model_profile.expert_dtype == "fp8"
+
+    qwen38_config = snapshots["qwen3.8-flash-next"]["config"]
+    assert isinstance(qwen38_config, dict)
+    qwen38_profile = advisor.model_profile_from_hf_config(qwen38_config)
+    assert qwen38_profile.weight_dtype == "bf16"
+    assert qwen38_profile.expert_dtype == "fp8"
+    assert qwen38_profile.act_dtype == "bf16"
+    assert qwen38_profile.expert_act_dtype == "fp8"
+
+    glm_config = snapshots["glm-5.2"]["config"]
+    assert isinstance(glm_config, dict)
+    mla_config, mla_profile = _parse_skipped_attention_config(
+        glm_config,
+        [
+            "model.layers.*.self_attn.q_a_proj",
+            "model.layers.*.self_attn.kv_a_proj_with_mqa",
+        ],
+        "glm-mla-bf16",
+        replace_quant=True,
+    )
+    assert mla_profile.weight_dtype == "bf16"
+    assert mla_profile.expert_dtype == "fp8"
+    with pytest.raises(models.UnsupportedArchitectureError):
+        advisor.model_profile_from_hf_config(mla_config)
+
+    qwen_base = snapshots["qwen3.5-397b"]["config"]
+    assert isinstance(qwen_base, dict)
+    _assert_qwen35_attention_skip_quant(qwen_base)
+
+    kv_only_config = copy.deepcopy(glm_config)
     kv_only_config["quantization_config"] = {
         "quant_method": "fp8",
         "modules_to_not_convert": ["kv_a_proj_with_mqa"],
@@ -787,9 +803,9 @@ def test_preset_loaders_reject_malformed_fields(
         models.load_model_presets()
 
 
-def test_shipped_presets_are_the_three_validated_models() -> None:
-    """Verify models.json ships only the three validated presets and their aliases."""
-    expected_presets = {"qwen3.5-397b", "kimi-k3", "glm-5.2"}
+def test_shipped_presets_match_expected_models() -> None:
+    """Verify models.json ships only the validated presets and their aliases."""
+    expected_presets = {"qwen3.5-397b", "kimi-k3", "glm-5.2", "qwen3.8-flash-next"}
     expected_aliases = {
         "qwen3.5-397b": "qwen3.5-397b",
         "qwen3.5-397b-a17b": "qwen3.5-397b",
@@ -798,6 +814,9 @@ def test_shipped_presets_are_the_three_validated_models() -> None:
         "glm-5.2": "glm-5.2",
         "glm-5.2-fp8": "glm-5.2",
         "glm5.2": "glm-5.2",
+        "qwen3.8-flash-next": "qwen3.8-flash-next",
+        "qwen3.8-flash-next-fp8": "qwen3.8-flash-next",
+        "qwen3.8-flash": "qwen3.8-flash-next",
     }
     assert set(models.MODEL_PRESETS) == expected_presets
     assert dict(models.REGISTERED_MODEL_ALIASES) == expected_aliases
@@ -811,11 +830,12 @@ def test_shipped_presets_are_the_three_validated_models() -> None:
 
 
 def test_unsupported_authentic_config_fails_closed() -> None:
-    """Verify authentic negative-control HF configs fail closed listing the 3 repos."""
+    """Verify negative-control HF configs fail closed listing shipped repos."""
     expected_repos = (
         "Qwen/Qwen3.5-397B-A17B-FP8",
         "moonshotai/Kimi-K3",
         "zai-org/GLM-5.2-FP8",
+        "Qwen/Qwen3.8-Flash-Next-FP8",
     )
     for neg_name in ("kimi-k3.1-pro", "qwen3.8-2.4t", "deepseek-v3"):
         snapshot = load_hf_snapshot(neg_name)
@@ -868,12 +888,18 @@ def test_perturbed_supported_config_fails_closed(
     elif perturb_field == "num_attention_heads":
         target_cfg["num_attention_heads"] = int(target_cfg["num_attention_heads"]) * 2
     elif perturb_field == "output_gate":
-        gate_key = (
-            "mla_use_output_gate"
-            if "mla_use_output_gate" in target_cfg
-            else "attn_output_gate"
-        )
-        target_cfg[gate_key] = not bool(target_cfg.get(gate_key, False))
+        if "output_gate_type" in target_cfg:
+            current_output_gate = str(target_cfg["output_gate_type"]).strip().lower()
+            target_cfg["output_gate_type"] = (
+                "none" if current_output_gate != "none" else "sigmoid"
+            )
+        else:
+            gate_key = (
+                "mla_use_output_gate"
+                if "mla_use_output_gate" in target_cfg
+                else "attn_output_gate"
+            )
+            target_cfg[gate_key] = not bool(target_cfg.get(gate_key, False))
     else:
         perturbed.pop("quantization_config", None)
         target_cfg["quantization_config"] = {"quant_method": "awq", "bits": 4}
@@ -1252,17 +1278,35 @@ def test_resolve_precision_identity_and_equal_byte_provenance(
     )
     assert identity_over == base
     assert identity_over.dtype_source == base.dtype_source
+    if base.expert_act_dtype:
+        identity_expert = models.resolve_precision(
+            base, {"expert_act_dtype": base.expert_act_dtype}
+        )
+        assert identity_expert == base
+        assert identity_expert.dtype_source == base.dtype_source
 
-    same_byte_cases: tuple[tuple[str, str], ...] = (
+    same_byte_cases: list[tuple[str, str]] = [
         ("act_dtype", "fp8_e5m2" if base.act_dtype == "fp8" else "fp16"),
         ("kv_dtype", "fp8_e4m3fn" if base.kv_dtype == "fp8" else "fp16"),
         ("state_dtype", "fp16" if base.state_dtype == "bf16" else "bf16"),
-    )
+    ]
+    if base.expert_act_dtype:
+        same_byte_cases.append(
+            (
+                "expert_act_dtype",
+                "fp8_e5m2" if base.expert_act_dtype == "fp8" else "fp16",
+            )
+        )
     for field_name, alt_dtype in same_byte_cases:
         if alt_dtype == getattr(base, field_name):
             continue
         updated = models.resolve_precision(base, {field_name: alt_dtype})
-        assert updated.dtype_source == f"flag ({field_name})"
+        expected_source = (
+            "flag (act_dtype, expert_act_dtype)"
+            if field_name == "act_dtype" and base.expert_act_dtype
+            else f"flag ({field_name})"
+        )
+        assert updated.dtype_source == expected_source
         assert getattr(updated, field_name) == alt_dtype
 
 

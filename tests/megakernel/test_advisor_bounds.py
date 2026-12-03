@@ -97,12 +97,13 @@ def _validate_workload(
 
 
 def _out_of_scope_params(
-    slug: str, profile: advisor.ModelProfile, raw_config: dict[str, object]
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
 ) -> int:
     """Compute HuggingFace non-decoder parameter counts excluded from decoder scope.
 
     Returns:
-        Total parameter count in embeddings, LM head, vision tower, and MTP layers.
+        Total parameter count in embeddings, LM head, vision tower, PLE table,
+        and MTP layers.
     """
     cfg = raw_config.get("config", raw_config)
     assert isinstance(cfg, dict)
@@ -113,22 +114,34 @@ def _out_of_scope_params(
         cfg.get("tie_word_embeddings", text_config.get("tie_word_embeddings", False))
     )
     extra = vocab_size * profile.hidden_size * (1 if tied else 2)
-    if slug == "qwen3.5-397b" and isinstance(cfg.get("vision_config"), dict):
-        vc = cfg["vision_config"]
-        vh = int(vc["hidden_size"])
-        vi = int(vc["intermediate_size"])
-        vd = int(vc["depth"])
-        in_ch = int(vc.get("in_channels", 3))
-        pt = int(vc.get("temporal_patch_size", 2))
-        ps = int(vc.get("patch_size", 16))
-        sm = int(vc.get("spatial_merge_size", 2))
-        oh = int(vc.get("out_hidden_size", profile.hidden_size))
-        m_in = vh * sm * sm
+    vision_config = cfg.get("vision_config")
+    if isinstance(vision_config, dict) and str(vision_config.get("model_type", "")) in (
+        "qwen3_5_moe",
+        "qwen4_exp",
+    ):
+        vision_hidden = int(vision_config["hidden_size"])
+        vision_inter = int(vision_config["intermediate_size"])
+        vision_depth = int(vision_config["depth"])
+        in_ch = int(vision_config.get("in_channels", 3))
+        temporal_patch_size = int(vision_config.get("temporal_patch_size", 2))
+        patch_size = int(vision_config.get("patch_size", 16))
+        spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
+        vision_out_hidden = int(
+            vision_config.get("out_hidden_size", profile.hidden_size)
+        )
+        m_in = vision_hidden * spatial_merge_size * spatial_merge_size
         extra += (
-            vd * (4 * vh * vh + 3 * vh * vi)
-            + vh * in_ch * pt * ps * ps
+            vision_depth
+            * (4 * vision_hidden * vision_hidden + 3 * vision_hidden * vision_inter)
+            + vision_hidden * in_ch * temporal_patch_size * patch_size * patch_size
             + m_in * m_in
-            + m_in * oh
+            + m_in * vision_out_hidden
+        )
+    ple_layer_ids = text_config.get("ple_layer_ids")
+    if isinstance(ple_layer_ids, list) and ple_layer_ids:
+        ple_embed_dim = int(text_config.get("ple_embed_dim") or profile.hidden_size)
+        extra += models.compute_ple_table_bytes(
+            text_config, len(ple_layer_ids), ple_embed_dim
         )
     mtp_layers = int(
         text_config.get("mtp_num_hidden_layers")
@@ -155,9 +168,7 @@ def test_hub_safetensors_param_closure_oracle() -> None:
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
         decoder_params = roofline.compute_decoder_param_count(profile)
-        predicted_total = decoder_params + _out_of_scope_params(
-            slug, profile, raw_config
-        )
+        predicted_total = decoder_params + _out_of_scope_params(profile, raw_config)
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
         assert rel_err < max_rel_err, (
