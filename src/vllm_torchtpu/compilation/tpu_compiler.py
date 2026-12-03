@@ -201,6 +201,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Decode-loop host switches (runner bookkeeping and Dynamo stance only;
     # TPU_HOST_KEEP_INPUT_MUTATIONS does change the graphs and stays keyed).
     "TPU_HOST_STAGE_TIMING_HOST_ONLY",
+    "TPU_INGEST_HASH_REUSE_PROMPTS",
+    "TPU_INGEST_HASH_REUSE_MAX_TOKENS",
+    "TPU_INGEST_STAGE_LOG",
     "TPU_HOST_TOKEN_PADDING_REUSE",
     "TPU_HOST_SAMPLING_PARAMS_REUSE",
     "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS",

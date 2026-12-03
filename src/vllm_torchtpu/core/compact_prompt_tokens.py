@@ -87,9 +87,21 @@ def install_compact_prompt_tokens() -> None:
 
         def preprocess_add_request(self, request):
             req, wave = orig_preprocess(self, request)
-            arr = to_compact(req.prompt_token_ids, min_tokens)
+            # TPU_INGEST_HASH_REUSE_PROMPTS may have made the int32 copy
+            # already (core/ingest_fast.py); reuse it.
+            arr = getattr(req, _ATTR, None)
+            ids = req.prompt_token_ids
+            if (
+                arr is None
+                or ids is None
+                or len(arr) != len(ids)
+                or len(arr) < max(1, min_tokens)
+            ):
+                arr = to_compact(ids, min_tokens)
             if arr is not None:
                 setattr(req, _ATTR, arr)
+            elif getattr(req, _ATTR, None) is not None:
+                delattr(req, _ATTR)
             return req, wave
 
         EngineCore.preprocess_add_request = preprocess_add_request

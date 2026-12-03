@@ -141,6 +141,9 @@ PATCHES = (
         "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_tokens",
         _ENGINE,
     ),
+    # No-op unless TPU_INGEST_HASH_REUSE_PROMPTS or TPU_INGEST_STAGE_LOG.
+    # After compact_prompt_tokens so it wraps it (its int32 copy is reused).
+    Patch("vllm_torchtpu.core.ingest_fast:install_ingest_fast", _ENGINE),
     # No-op unless TPU_COMPACT_SCHED_OUTPUT.
     Patch(
         "vllm_torchtpu.core.compact_sched_output:install_compact_sched_output",
