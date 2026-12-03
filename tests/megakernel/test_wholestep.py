@@ -2185,9 +2185,9 @@ def test_skip_row_ids_union_split_bit_identical(monkeypatch):
     _assert_skip_ids_identical(base, run)
 
 
-def test_skip_row_ids_wrong_count_is_caught(monkeypatch):
-    """Mutation: under the skip, one row's exchanged count arrives 4 keys short (the count
-    is all the union attention reads of a row); the comparison must fail."""
+def test_skip_row_ids_wrong_flag_is_caught(monkeypatch):
+    """Mutation: under the skip, every row's exchanged g_a flag arrives inverted (the flag
+    and the count are all the union attention reads of a row); the comparison must fail."""
     from vllm_torchtpu.megakernel.wholestep import qsa_full_c as qc
 
     run_kw = _skip_ids_kw(monkeypatch, SKIP_ROW_IDS_CASES[0][1], "16384", 1)
@@ -2197,7 +2197,8 @@ def test_skip_row_ids_wrong_count_is_caught(monkeypatch):
 
     def wrong(self, ctx):  # noqa: ANN001
         orig(self, ctx)
-        ctx.scr["qi_kvl"][1] = jnp.maximum(ctx.scr["qi_kvl"][1] - 4, 0)
+        for r in range(ctx.ex.MB):
+            ctx.scr["qc_sga"][r] = 1 - jnp.minimum(ctx.scr["qc_sga"][r], 1)
 
     monkeypatch.setattr(qc.QSAFullStepBlock, "_exchange_merged", wrong)
     run = _run_c(**run_kw, skip_row_ids=True)
