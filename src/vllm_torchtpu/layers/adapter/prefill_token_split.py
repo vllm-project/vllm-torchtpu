@@ -940,7 +940,8 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
 
         layers = backbone.layers[first:]
         per_chunk = sum(
-            is_xla_fp8_projection(layer.self_attn.mla_attn.o_proj) for layer in layers
+            is_xla_fp8_projection(cast(Any, layer.self_attn).mla_attn.o_proj)
+            for layer in layers
         )
         logger.info(
             "TPU_PREFILL_OPROJ_PER_CHUNK: o_proj can run per combine chunk on steps "
