@@ -537,18 +537,19 @@ def _rss_gb() -> float:
 
 def _own_slots(step: dict, rows: int, member: int, dcp: int, num_pages: int) -> list:
     """(row, page, offset) of each live row whose KV slot is on DCP member `member`:
-    positions interleave 4 at a time over the members, a member's local slot is
-    (p // 16) * 4 + p % 4, its page the request's block-table entry (mod the
-    cache's pages) for local_slot // 256."""
+    positions interleave 4 at a time over the `dcp` members, a member's local
+    slot is (p // (4 * dcp)) * 4 + p % 4, its page the request's block-table
+    entry (mod the cache's pages) for local_slot // 256."""
     pos = step["fwd0/in/positions"].to(torch.int64).tolist()
     seq = step["attn_md/0/seq_lens"]
     bt = step["attn_md/0/block_tables"].to(torch.int64).reshape(seq.shape[0], -1)
+    cycle = 4 * dcp
     out = []
     for row in range(rows):
         p = int(pos[row])
         if (p // 4) % dcp != member:
             continue
-        ls = (p // 16) * 4 + p % 4
+        ls = (p // cycle) * 4 + p % 4
         out.append((row, int(bt[row // 4, ls // 256]) % num_pages, ls % 256))
     return out
 

@@ -1491,16 +1491,12 @@ IDENTITY_KINDS = {
     "hashed without the slice's addresses and ports; xla_flags_sha: its --xla "
     "entries only; init_args_sha: LIBTPU_INIT_ARGS as libtpu got it",
 }
-# Engine settings checked not to enter the front graph's trace (the KV fold,
-# its wire and the DCP identity are transfer modes of the connector and the
-# scheduler, the workers keep every block; the recompute warm-up and the step
-# record are host code); logged beside front_settings so a record compares
-# them too.
+# Engine settings checked not to enter the front graph's trace (the DCP
+# identity is a transfer mode of the connector and the scheduler, the workers
+# keep every block; the step record is host code); logged beside
+# front_settings so a record compares them too.
 MK_FRONT_NOT_TRACED = (
-    "TPU_RAIDEN_GLM_DCP_FOLD",
-    "TPU_RAIDEN_GLM_DCP_FOLD_WIRE",
     "TPU_RAIDEN_GLM_DCP_IDENTITY",
-    "TPU_RECOMPUTE_WARMUP",
     "VLLM_TPU_STEP_RECORD",
 )
 # libtpu argv entries that differ by process or by run, not by program: the

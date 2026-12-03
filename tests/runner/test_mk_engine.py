@@ -97,6 +97,8 @@ def test_captured_step_is_admitted(cap):
         (verify(31) + [MT.ReqView(3, 2, False, 900)], {}, "rows"),
         (verify(40), {}, "over_bucket"),
         (verify(24), {"runner_rows": 96}, "runner_bucket"),
+        # The runner's 48-row bucket (9 to 12 requests) beside a 64-row arm.
+        (verify(12), {"buckets": [64], "runner_rows": 48}, "runner_bucket"),
         (verify(31) + [MT.ReqView(4, 3, False, 131073)], {}, "ctx_cap"),
     ],
 )
@@ -104,6 +106,41 @@ def test_decline_reasons(reqs, kw, reason):
     d = classify(reqs, **kw)
     assert d.bucket is None
     assert d.reason == reason
+
+
+@pytest.mark.parametrize("dcp", [4, 16])
+def test_replay_own_slots_are_the_engine_writer_rows(dcp):
+    """mk_replay._own_slots names the (page, offset) the engine's DCP writer
+    aims each owned row at, at the decode layout's DCP size."""
+    from vllm_torchtpu.runner import mk_replay
+
+    reqs, rpr, page, num_pages = 16, 4, 256, 5120
+    seq = torch.tensor([9000 + 977 * q for q in range(reqs)], dtype=torch.int32)
+    qsl = torch.arange(0, (reqs + 1) * rpr, rpr, dtype=torch.int32)
+    pos = torch.cat([torch.arange(int(s) - rpr, int(s)) for s in seq])
+    width = -(-131072 // (page * dcp))
+    bt = torch.randint(0, 4 * num_pages, (reqs, width), dtype=torch.int32)
+    step = {
+        "fwd0/in/positions": pos,
+        "attn_md/0/seq_lens": seq,
+        "attn_md/0/block_tables": bt.reshape(-1),
+    }
+    for member in range(dcp):
+        g = MT.TableGeometry.for_cap(
+            ctx_cap=131072,
+            num_pages=num_pages,
+            page=page,
+            dcp=dcp,
+            interleave=4,
+            member=member,
+        )
+        want = MT.engine_write_rows(seq, qsl, bt, reqs * rpr, g).tolist()
+        got = [-1] * (reqs * rpr)
+        for row, pg, off in mk_replay._own_slots(
+            step, reqs * rpr, member, dcp, num_pages
+        ):
+            got[row] = pg * page + off
+        assert got == want, member
 
 
 def test_fewer_rows_than_bucket():
@@ -801,10 +838,7 @@ def test_front_graph_settings_are_the_ones_it_traces(cap, monkeypatch):
     assert _front_run(cap, 0, "mg", trace=True) != ref
     monkeypatch.delenv("TPU_MK_CUT_TABLE_CHECK")
     values = {
-        "TPU_RAIDEN_GLM_DCP_FOLD": "4",
-        "TPU_RAIDEN_GLM_DCP_FOLD_WIRE": "lane",
         "TPU_RAIDEN_GLM_DCP_IDENTITY": "1",
-        "TPU_RECOMPUTE_WARMUP": "1",
         "VLLM_TPU_STEP_RECORD": "100",
     }
     assert sorted(values) == sorted(mk_engine.MK_FRONT_NOT_TRACED)
@@ -1530,12 +1564,63 @@ def test_cut_digests_switch_keeps_every_compile_key(monkeypatch):
 
     monkeypatch.delenv("TPU_MK_CUT_DIGESTS", raising=False)
     assert envs.TPU_MK_CUT_DIGESTS is True
-    unset = TC._tpu_compile_env_factors()
+    unset = TC._mk_compile_env_factors()
     assert unset["TPU_MK_CUT_DIGESTS"] is envs.TPU_MK_CUT_DIGESTS
     monkeypatch.setenv("TPU_MK_CUT_DIGESTS", "0")
     assert envs.TPU_MK_CUT_DIGESTS is False
-    assert TC._tpu_compile_env_factors() == unset
-    assert "TPU_MK_CUT_DIGESTS" not in TC._TPU_COMPILE_ENV_IGNORED
+    assert TC._mk_compile_env_factors() == unset
+    assert "TPU_MK_CUT_DIGESTS" not in TC._MK_COMPILE_ENV_IGNORED
+
+
+def test_an_unarmed_start_keeps_the_compile_key_of_the_tree_without_it(monkeypatch):
+    """With TPU_MK_ENGINE and TPU_MK_CAPTURE off, the compile key holds no
+    megakernel switch and none of its sources, whatever the other megakernel
+    and tooling switches say; arming either adds both."""
+    from pathlib import Path
+
+    from vllm_torchtpu.compilation import tpu_compiler as TC
+
+    ns = types.SimpleNamespace
+    cfg = ns(
+        cache_config=ns(gpu_memory_utilization=0.9, num_gpu_blocks=12345),
+        scheduler_config=ns(max_num_batched_tokens=8192, max_num_seqs=64),
+        model_config=ns(max_model_len=202752),
+        speculative_config=None,
+        parallel_config=ns(data_parallel_size=1),
+    )
+    root = Path(TC.__file__).resolve().parents[2]
+    for name in ("TPU_MK_ENGINE", "TPU_MK_CAPTURE"):
+        monkeypatch.delenv(name, raising=False)
+    files = {
+        p.relative_to(root).as_posix() for p in TC._iter_runtime_cache_key_files(root)
+    }
+    assert not files & set(TC._MK_RUNTIME_CACHE_KEY_PATHS)
+    off = TC.compute_tpu_compilation_hash(cfg)
+    for name, value in (
+        ("TPU_MK_CUT_DIGESTS", "0"),
+        ("TPU_MK_ENGINE_ROWS", "64"),
+        ("TPU_HBM_ACCOUNT", "1"),
+        ("VLLM_TPU_HOST_PHASES", "100"),
+        ("VLLM_TPU_STEP_RECORD", "100"),
+    ):
+        monkeypatch.setenv(name, value)
+    assert TC.compute_tpu_compilation_hash(cfg) == off
+    for name in ("TPU_MK_ENGINE", "TPU_MK_CAPTURE"):
+        with monkeypatch.context() as m:
+            m.setenv(name, "1")
+            files = TC._iter_runtime_cache_key_files(root)
+            got = {p.relative_to(root).as_posix() for p in files}
+            assert set(TC._MK_RUNTIME_CACHE_KEY_PATHS) <= got
+            assert TC.compute_tpu_compilation_hash(cfg) != off
+    # (the tooling switches stay out of an armed start's key too)
+    factors = TC._mk_compile_env_factors()
+    for name in (
+        "TPU_HBM_ACCOUNT",
+        "TPU_HBM_ACCOUNT_DETAIL_RANKS",
+        "VLLM_TPU_HOST_PHASES",
+        "VLLM_TPU_STEP_RECORD",
+    ):
+        assert name not in factors
 
 
 def test_readback_switches_keep_every_compile_key(monkeypatch):
@@ -1552,7 +1637,7 @@ def test_readback_switches_keep_every_compile_key(monkeypatch):
     )
     for name in names:
         monkeypatch.delenv(name, raising=False)
-    unset = TC._tpu_compile_env_factors()
+    unset = TC._mk_compile_env_factors()
     for name in names:
         assert unset[name] == getattr(envs, name)
     monkeypatch.setenv("TPU_MK_CUT_READBACK", "4")
@@ -1560,7 +1645,7 @@ def test_readback_switches_keep_every_compile_key(monkeypatch):
     monkeypatch.setenv("TPU_MK_READBACK_ROWS_ALL", "0")
     assert envs.TPU_MK_CUT_READBACK == 4
     assert envs.TPU_MK_CUT_READBACK_AT == ["11", "12", "<11"]
-    assert TC._tpu_compile_env_factors() == unset
+    assert TC._mk_compile_env_factors() == unset
 
 
 def test_readback_stock_compares_slab_pool_and_stock(tmp_path, monkeypatch):
@@ -2378,10 +2463,13 @@ def test_the_bind_refuses_a_step_built_for_another_prologue_form(tmp_path, monke
 
     assert MP.PROLOGUE_FORMS == ("fused_norm_qkva", "xla")
     assert MP.PROLOGUE_LAYERS == ("first", "rest", "draft")
+    from vllm_torchtpu.kernels import fused_norm_qkva as FNQ
+
+    cap = FNQ.MAX_ROWS
     by_layer = types.ModuleType("bottomup.compose.mla")
 
     def latent_held(rows, residual=True):
-        return "bf16" if residual and rows <= 96 else "e4m3"
+        return "bf16" if residual and rows <= cap else "e4m3"
 
     by_layer.latent_held = latent_held
     monkeypatch.setitem(sys.modules, "bottomup.compose.mla", by_layer)
@@ -2451,7 +2539,7 @@ def test_the_bind_refuses_a_step_built_for_another_prologue_form(tmp_path, monke
     assert loads == ["kfx"]
     # Past the fused kernel's rows every layer takes the XLA path's product.
     side["arith_form"] = {"prologue": dict(xla)}
-    assert bind(128)["arith_form"] == "first xla, rest xla, draft xla"
+    assert bind(cap + 16)["arith_form"] == "first xla, rest xla, draft xla"
     # A sidecar recording another form than the builder's.
     with pytest.raises(ValueError, match="sidecar records the prologue form"):
         bind(64)
@@ -2459,7 +2547,7 @@ def test_the_bind_refuses_a_step_built_for_another_prologue_form(tmp_path, monke
     # One form at every layer (latent_held without a residual): the fused dot
     # at the first layer and in MTP blocks, which stock runs on the XLA path.
     one = types.ModuleType("bottomup.compose.mla")
-    one.latent_held = lambda rows: "bf16" if rows <= 96 else "e4m3"
+    one.latent_held = lambda rows: "bf16" if rows <= cap else "e4m3"
     monkeypatch.setitem(sys.modules, "bottomup.compose.mla", one)
     n = len(loads)
     with pytest.raises(
@@ -3181,7 +3269,7 @@ def test_share_order_switch_is_off_and_outside_the_compile_key(monkeypatch):
     assert envs.TPU_MK_CUT_SHARE_ORDER is False
     monkeypatch.setenv("TPU_MK_CUT_SHARE_ORDER", "1")
     assert envs.TPU_MK_CUT_SHARE_ORDER is True
-    assert "TPU_MK_CUT_SHARE_ORDER" in TC._TPU_COMPILE_ENV_IGNORED
+    assert "TPU_MK_CUT_SHARE_ORDER" in TC._MK_COMPILE_ENV_IGNORED
 
 
 def test_share_scan_from_the_fill_spec():
@@ -3353,7 +3441,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
     monkeypatch.setattr(mk_engine, "_gather_coords", lambda: [[0, 0, 1], [0, 1, 1]])
     monkeypatch.setenv("TPU_LOG_DIR", str(tmp_path))
     monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_tpu_a=1 --xla_tpu_b=2")
-    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_FOLD", "4")
+    monkeypatch.setenv("TPU_RAIDEN_GLM_DCP_IDENTITY", "1")
     _libtpu_log(tmp_path, os.getpid(), ["--xla_tpu_a=1"])
     op = _identity_op([8, 9], ["fp0"])
     op.split_op = "cut"
@@ -3409,7 +3497,7 @@ def test_warmup_logs_one_identity_line_a_rank(monkeypatch, tmp_path):
     )
     assert b32["front_settings"]["rows"] == 32
     assert not b32["front_settings"]["share_order"]
-    assert rec["front_not_traced"]["TPU_RAIDEN_GLM_DCP_FOLD"] == 4
+    assert rec["front_not_traced"]["TPU_RAIDEN_GLM_DCP_IDENTITY"] is True
     assert set(rec["front_not_traced"]) == set(mk_engine.MK_FRONT_NOT_TRACED)
     assert rec["libtpu"]["source"].startswith(str(tmp_path))
     assert rec["libtpu"]["init_args_n"] == 2 and rec["libtpu"]["argv_n"] == 4
