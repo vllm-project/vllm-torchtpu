@@ -40,6 +40,21 @@ same one and stays in lockstep through the collectives inside the specialized
 region. The decision has to come from a tensor shape: that is what leaves a
 guard behind. A branch on some other python value is guarded outside the
 ShapeEnv, vLLM drops that guard, and nothing here can see it.
+
+Token-count decisions are half-open: ``tokens < B`` or ``tokens >= B`` with B a
+compile size, so a trace's upper bounds sit one below a compile size and only
+its lower bounds sit on one. An inclusive upper bound at a compile size
+(``tokens <= B``) next to another decision's ``tokens >= B`` pins the trace at
+B to that single value: torch replaces the token count with the constant, the
+trace's graph drops the token-count SymInt inputs, and the other traces'
+buckets can no longer be handed to it.
+
+Slicing a persistent buffer by the token count (``buf[:tokens]``) leaves the
+inclusive bound ``tokens <= len(buf)``. A buffer sized to the token budget puts
+that bound on the largest compile size, and pins the trace at the largest
+bucket whenever a ``tokens >= B`` gate sits at the budget (e.g., budget 512
+against a ``tokens < 512`` gate). Buffers sliced by the token count therefore
+hold one row past the largest bucket.
 """
 
 from __future__ import annotations
@@ -169,6 +184,150 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(shape(value) for value in _placeholder_values(graph))
 
 
+def _symint_sources(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: where a SymInt's value comes from, else None.
+
+    Aligned with :func:`_signature`. Symbol names are allocation order within
+    one trace's ShapeEnv (the token count is ``s16`` in one trace and ``s72``
+    in the next), so a SymInt is identified by the Dynamo source of its root
+    symbol instead -- ``L['input_ids'].size()[0]`` in every trace of the same
+    forward -- together with its expression in that root. The expression is
+    resolved through the ShapeEnv's replacements first, so a derived or
+    guard-introduced symbol maps to the root it stands for. A SymInt that does
+    not resolve to exactly one sourced root symbol maps to None, which only
+    ever matches by position.
+    """
+    env = trace_shape_env(graph)
+    root_name = sympy.Symbol("root", integer=True)
+
+    def source(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) != 1:
+            return None
+        (root,) = free
+        sources = env.var_to_sources.get(root)
+        if not sources:
+            return None
+        name = sources[0].name  # a property in recent torch, a method before
+        return (name() if callable(name) else name, str(expr.subs(root, root_name)))
+
+    return tuple(source(value) for value in _placeholder_values(graph))
+
+
+def symint_permutation(
+    old: tuple[tuple, tuple], new: tuple[tuple, tuple]
+) -> list[int] | None:
+    """For each input of the old trace, where it sits among the new one's.
+
+    Two traces of one split graph can take the same inputs and differ only in
+    where a SymInt placeholder sits: FX orders a subgraph's placeholders by first
+    use, and a specialized branch can first touch the token count later. Returns
+    None unless that is the only difference: every non-SymInt input in the same
+    order, and the SymInts matched one to one by source (see
+    :func:`_symint_sources`).
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    if len(old_sig) != len(new_sig):
+        return None
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    keys = [old_srcs[i] for i in old_ints]
+    new_by_key = {new_srcs[i]: i for i in new_ints}
+    if (
+        any(key is None for key in keys)
+        or None in new_by_key
+        or len(set(keys)) != len(keys)
+        or len(new_by_key) != len(new_ints)
+        or set(keys) != set(new_by_key)
+    ):
+        return None
+    perm = [0] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        perm[o] = n
+    for o in old_ints:
+        perm[o] = new_by_key[old_srcs[o]]
+    return perm
+
+
+def _symint_exprs(graph: fx.GraphModule) -> tuple:
+    """Per placeholder: live ``(root_symbol, expr)`` for a SymInt, else None.
+
+    Aligned with :func:`_signature`. Keeping the live SymPy expression avoids
+    round-tripping PyTorch's ``FloorDiv``/``ModularIndexing`` through ``str``
+    and ``sympy.sympify`` (where ``"root"`` also collides with ``sympy.root``).
+    """
+    env = trace_shape_env(graph)
+
+    def expr_for(value: Any) -> Any:
+        if not isinstance(value, torch.SymInt) or env is None:
+            return None
+        expr = env.replace(value.node.expr)
+        free = expr.free_symbols
+        if len(free) == 0:
+            return (None, expr)
+        if len(free) != 1:
+            return None
+        (root,) = free
+        return (root, expr)
+
+    return tuple(expr_for(value) for value in _placeholder_values(graph))
+
+
+def _symint_bucket_plan(
+    old: tuple[tuple, tuple],
+    new: tuple[tuple, tuple],
+    size: int,
+    old_exprs: tuple | None = None,
+) -> list[tuple[bool, int]] | None:
+    """Map `new` args to `old` args when only SymInt placeholder counts differ.
+
+    Returns a list of ``(is_arg_index, value)`` entries aligned with ``old``:
+    non-SymInt tensor inputs must match 1-to-1 in order; each old SymInt either
+    reads a matching new SymInt by source or evaluates its symbolic expression
+    at the fixed bucket ``size``.
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    new_by_key = {new_srcs[i]: i for i in new_ints if new_srcs[i] is not None}
+    root_name = sympy.Symbol("root", integer=True)
+    plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        plan[o] = (True, n)
+    for o in old_ints:
+        src = old_srcs[o]
+        if src is not None and src in new_by_key:
+            plan[o] = (True, new_by_key[src])
+            continue
+        try:
+            if old_exprs is not None and old_exprs[o] is not None:
+                root, expr = old_exprs[o]
+                val = expr if root is None else expr.subs(root, int(size))
+            elif src is not None:
+                val = sympy.sympify(src[1], locals={"root": root_name}).subs(
+                    root_name, int(size)
+                )
+            else:
+                return None
+            if not val.is_number:
+                return None
+            plan[o] = (False, int(val))
+        except Exception:
+            return None
+    return plan
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature`, for callers outside this module.
 
@@ -196,30 +355,81 @@ class BucketExecutables:
 
     def __init__(self) -> None:
         self._runnables: dict[
-            tuple[str | None, str], tuple[Callable[..., Any], tuple]
+            tuple[str | None, str], tuple[Callable[..., Any], tuple, tuple, tuple]
         ] = {}
         self.refused: set[int] = set()
         self.traces = 0
 
     def get(
-        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+        self,
+        cache_dir: str | None,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None = None,
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
             return None
-        runnable, signature = found
-        if signature != _signature(graph):
-            raise ShapeSpecializationError(
-                f"{key} was compiled by another trace of this model whose "
-                f"inputs differ ({signature} vs {_signature(graph)}). The "
-                "graph is split, so its subgraph boundaries move with the "
-                "specialization and a bucket cannot be handed between traces. "
-                "The split comes from compilation_config.splitting_ops "
-                "(boundaries declared by the model's config hook or the "
-                "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
-                "drop those boundaries to serve this model."
+        runnable, signature, sources, exprs = found
+        new_signature = _signature(graph)
+        if signature == new_signature:
+            return runnable
+        new_sources = _symint_sources(graph)
+        perm = symint_permutation((signature, sources), (new_signature, new_sources))
+        if perm is not None:
+            moved = [
+                (o, n, sources[o]) if sources[o] is not None else (o, n)
+                for o, n in enumerate(perm)
+                if o != n
+            ]
+            logger.info(
+                "[shape-variants] %s adopted by trace %d with SymInt placeholders "
+                "permuted (old index <- new index[, source]): %s",
+                key,
+                self.traces,
+                moved,
             )
-        return runnable
+
+            resolved_perm = perm
+
+            def adopted(*args: Any, **kwargs: Any) -> Any:
+                return runnable(*[args[n] for n in resolved_perm], **kwargs)
+
+            return adopted
+        if size is not None:
+            plan = _symint_bucket_plan(
+                (signature, sources),
+                (new_signature, new_sources),
+                size,
+                old_exprs=exprs,
+            )
+            if plan is not None:
+                logger.info(
+                    "[shape-variants] %s adopted by trace %d with %d->%d SymInt "
+                    "placeholders bound for bucket %d",
+                    key,
+                    self.traces,
+                    sum(1 for v in signature if v == "SymInt"),
+                    sum(1 for v in new_signature if v == "SymInt"),
+                    size,
+                )
+
+                def adapted(*args: Any, **kwargs: Any) -> Any:
+                    return runnable(
+                        *[args[v] if is_arg else v for is_arg, v in plan], **kwargs
+                    )
+
+                return adapted
+        raise ShapeSpecializationError(
+            f"{key} was compiled by another trace of this model whose "
+            f"inputs differ ({signature} vs {new_signature}). The "
+            "graph is split, so its subgraph boundaries move with the "
+            "specialization and a bucket cannot be handed between traces. "
+            "The split comes from compilation_config.splitting_ops "
+            "(boundaries declared by the model's config hook or the "
+            "caller, or the RPA boundaries TPU_KERNEL_ITER_MODE adds); "
+            "drop those boundaries to serve this model."
+        )
 
     def put(
         self,
@@ -228,7 +438,12 @@ class BucketExecutables:
         graph: fx.GraphModule,
         runnable: Callable[..., Any],
     ) -> None:
-        self._runnables[(cache_dir, key)] = (runnable, _signature(graph))
+        self._runnables[(cache_dir, key)] = (
+            runnable,
+            _signature(graph),
+            _symint_sources(graph),
+            _symint_exprs(graph),
+        )
 
     def needs_retrace(self, size: int) -> bool:
         """Whether a graph refused this bucket and no trace has built it yet.
@@ -275,7 +490,7 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
-    ready = _session.get(cache_dir, key, graph) if _session else None
+    ready = _session.get(cache_dir, key, graph, size=size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
         return ready
