@@ -207,6 +207,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = False
     VLLM_TPU_MK_GDN_REC_BATCHED: bool = False
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
+    VLLM_TPU_DIRECT_DISPATCH: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
     VLLM_TPU_MK_WHOLE_EXPORT_SELECTION: bool = False
@@ -1482,6 +1483,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # router (`moe.topk_lanes`) at b4..b48 (`MOE_TOPK_LANES_BUCKETS`, T10 port; default
     # off). Exact: distinct packed keys, same picks in the same order.
     "VLLM_TPU_MK_MOE_TOPK_LANES": env_bool("VLLM_TPU_MK_MOE_TOPK_LANES"),
+    # Host dispatch (T10 port, default off, exact): the step glue regions built with
+    # compilation.direct_dispatch.tpu_compile call their compiled graph directly,
+    # without Dynamo's entry, for inputs they have already seen (regions under our
+    # DirectCall keep plain torch.compile).
+    "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
     # the stock L47 attention core and last segment kernel are skipped.
