@@ -64,8 +64,8 @@ _MUTATORS = ("append_row", "add_row", "clear_row", "move_row", "swap_row", "clea
 # sha256 of the normalized sources (blank lines dropped, lines right-stripped,
 # "\0" after each function): attention_metadata._pack_and_upload and
 # runner/vllm_v1/worker/block_table.py BlockTable mutators + get_cpu_tensor.
-STOCK_PACK_SHA256 = "d25e2160f66f1431f26735accb4805fdb74448f5bef35d7312ca7fffef464d2a"
-BLOCK_TABLE_SHA256 = "205832f889fd34771e44299e34a71d00cd814adab5a21228ec4d5c34c2738bb4"
+STOCK_PACK_SHA256 = "b22d51a19b3b0e850201078606f4618b4834d8cf661dd661d13758d14aa75a5c"
+BLOCK_TABLE_SHA256 = "b64f61937113e3812c95bfb9d463ddc8b6f17a9cb682ce527442ba8b19349ee5"
 
 
 def enabled() -> bool:

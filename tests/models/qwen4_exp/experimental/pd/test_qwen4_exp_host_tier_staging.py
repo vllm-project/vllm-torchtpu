@@ -70,7 +70,7 @@ def test_composed_producer_keeps_bounded_staging(monkeypatch):
     from vllm.config import KVTransferConfig
 
     monkeypatch.setenv("QWEN4_EXP_PD_STAGING_LEASES", "16")
-    monkeypatch.setenv("QWEN4_EXP_HOST_TIER_POLICY", "victim")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_POLICY", "victim")
     cfg = served_prefill()
     qconfig.validate_config(cfg)
     assert qconfig.host_offload_enabled(cfg) and qconfig.pd_transfer_enabled(cfg)

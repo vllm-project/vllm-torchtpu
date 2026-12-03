@@ -195,7 +195,10 @@ def _exact_fit(rank):
 
 def _per_load(free, waits, loads, group, wait_expired):
     st = _staging(free)
-    self = types.SimpleNamespace(_stage3_destination_waits=dict(waits))
+    self = types.SimpleNamespace(
+        _stage3_destination_waits=dict(waits),
+        _log_stage3_destination_expired=lambda *_a, **_k: None,
+    )
     out = []
     for dest, meta in loads:  # the loop's two calls
         if st.reserve(meta.uuid, meta.num_tokens, group, skip_tokens=meta.skip_tokens):
@@ -328,12 +331,6 @@ def test_batched_admission_matches_per_load_on_every_rank():
     assert stats["per_load_collectives"] > 2 * stats["batched_collectives"], stats
 
 
-def test_ab_mode_flips_off_first():
-    seq = [adm.ab_mode(p, 3, False) for p in range(1, 13)]
-    assert seq == [False] * 3 + [True] * 3 + [False] * 3 + [True] * 3
-    assert adm.ab_mode(5, 0, True) and not adm.ab_mode(5, 0, False)
-
-
 def test_no_group_no_collective():
     free = torch.ones(8, dtype=torch.int32)
     a = adm.prepare(
@@ -362,51 +359,29 @@ class _LoadMeta(types.SimpleNamespace):
     pass
 
 
-def test_connector_pass_wiring(monkeypatch):
+def test_connector_pass_wiring():
     """The connector side, real code: candidates are exactly the loads the loop sends
-    to admission; flag off builds nothing; flag on reserves/parks identically."""
-    names = [
-        "_stage3_batched_admission",
-        "_stage3_admission_period_note",
-        "_stage3_admission_after_pass",
-        "_stage3_admission_compare",
-        "_stage3_admission_stats_extra",
-    ]
-    envs_ns = types.SimpleNamespace(QWEN4_EXP_PD_BATCHED_ADMISSION=False)
-    logs = []
+    to admission; flag off builds nothing."""
     ns = {
         "time": time,
         "torch": torch,
         "Any": object,
-        "tpu_envs": envs_ns,
-        "_Stage3LoadMeta": _LoadMeta,
-        "_STAGE3_ADMISSION_STATS_EVERY": 2,
+        "LoadMeta": _LoadMeta,
         "dist_utils": types.SimpleNamespace(
             get_p2p_wait_pull_timeout=lambda: 2 * BUDGET
         ),
-        "logger": types.SimpleNamespace(
-            info=lambda *a: logs.append(a[0] % a[1:]), warning=lambda *a, **k: None
-        ),
     }
     W = type("W", (), {})
-    for n, code in _connector_methods(names).items():
+    for n, code in _connector_methods(["_stage3_batched_admission"]).items():
         exec(code, ns)
         setattr(W, n, ns[n])
     st = _staging(torch.tensor([0] + [1] * 15, dtype=torch.int32))
     w = W()
-    w.tp_rank = 0
-    w._stage3_batched_admission_settings = lambda: (
-        bool(envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION),
-        0,
-        0,
-    )
+    enabled = False
+    w._stage3_batched_admission_enabled = lambda: enabled
     w._stage3_destination_waits = {}
     w._stage3_submitted_loads = {"done": 7}
     w._stage3_admission_free_map = lambda: st.free
-    w._stage3_reserve_destination = lambda d, m, g: st.reserve(
-        m.uuid, m.num_tokens, g, skip_tokens=0
-    )
-    w._stage3_destination_wait_expired = lambda d, m, g: False
     loads = [
         ("a", _LoadMeta(uuid=1, num_tokens=48, release_only=False, fail_only=False)),
         ("rel", _LoadMeta(uuid=2, num_tokens=16, release_only=True, fail_only=False)),
@@ -415,11 +390,10 @@ def test_connector_pass_wiring(monkeypatch):
         ("b", _LoadMeta(uuid=4, num_tokens=64, release_only=False, fail_only=False)),
         ("odd", object()),
     ]
-    assert W._stage3_batched_admission(w, loads, None) is None  # default: today's path
-    assert getattr(w, "_stage3_pass_meta", None) is None
-    envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION = True
+    assert W._stage3_batched_admission(w, loads, None) is None
+    enabled = True
     a = W._stage3_batched_admission(w, loads, None)
-    assert list(a.not_expired) == ["a", "b"]  # only what reaches admission
+    assert list(a.not_expired) == ["a", "b"]
     ok_a = a.reserve(
         "a",
         loads[0][1],
@@ -433,5 +407,5 @@ def test_connector_pass_wiring(monkeypatch):
         lambda m: st.pages_needed(m.uuid, m.num_tokens),
     )
     assert (ok_a, ok_b) == (True, False)
-    a.expired("b", loads[4][1], w._stage3_destination_waits)
-    W._stage3_admission_after_pass(w, a)
+    assert not a.expired("b", loads[4][1], w._stage3_destination_waits)
+    assert "b" in w._stage3_destination_waits

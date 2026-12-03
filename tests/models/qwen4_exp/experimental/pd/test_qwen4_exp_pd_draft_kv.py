@@ -463,16 +463,6 @@ def test_worker_hands_the_carried_hit_to_the_staging_and_keeps_it_in_the_snapsho
     assert worker._stage3_reserve_destination("d7", meta, None)
     assert worker._stage3_reserve_destination_reduced(meta, reduced_free=None)
     assert calls == [(7, 9600), (7, 9600)]
-    # The batched admission's snapshot restores the per-load hits too.
-    import torch
-
-    staging = worker._staging
-    staging.free = torch.ones(4, dtype=torch.int32)
-    staging.draft_zero = {7: 9600}
-    saved = worker._stage3_admission_snapshot()
-    staging.draft_zero[8] = 3200
-    worker._stage3_admission_restore(saved)
-    assert staging.draft_zero == {7: 9600}
 
 
 def test_producer_draft_specs_are_non_prefix_cacheable_on_both_legs(monkeypatch):
