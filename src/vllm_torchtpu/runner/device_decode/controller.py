@@ -38,6 +38,12 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    SAMPLING_EPS,
+    apply_top_k_top_p,
+    gumbel_noise_from_uniform,
+)
 from vllm_torchtpu.layers.core.sequence_layout import (
     AllSequenceLayoutPlanner,
     SequenceLayoutPlan,
@@ -61,7 +67,10 @@ from vllm_torchtpu.runner.device_decode.inputs import (
     precompile_prepare,
     prepare_decode_inputs,
 )
-from vllm_torchtpu.runner.device_decode.rng import counter_uniform_for_rows_impl
+from vllm_torchtpu.runner.device_decode.rng import (
+    counter_uniform_for_rows_impl,
+    counter_uniform_impl,
+)
 from vllm_torchtpu.runner.device_decode.slots import (
     MIRROR_MISMATCH,
     SLOT_NOT_READY,
@@ -102,6 +111,22 @@ VERIFY_INPUT_MISMATCH = "verify_input_mismatch"
 DEVICE_STEPS = "device_steps"
 VERIFY_STEPS = "verify_steps"
 VERIFY_MISMATCHES = "verify_mismatches"
+# Verified steps whose results differ from the stock sampler's only where two
+# programs may differ (`_head_mismatch`): device steps stay on.
+VERIFY_TIES = "verify_ties"
+
+# Logprob values of a verified step may differ from the stock ones by this
+# many float32 ULPs at the magnitude |row max logit| + ln(vocab size), or at
+# the stock logprob's own magnitude if that is larger. Both sides subtract the
+# row's normalizer, a float32 logsumexp over the vocabulary
+# (`gather_logprobs_impl`), from the same float32 logit, but the head computes
+# it inside its own program. Summing the vocabulary in another blocked order
+# moves the normalizer, and so every logprob of the row, by a few ULPs at the
+# magnitude of its terms, which lies in [max, max + ln(vocab size)]; the
+# logprob's own rounding adds at most one ULP at its magnitude. A wrong gather
+# (another row's logits, tempered logits, a wrong normalizer) moves them by
+# far more.
+_LOGPROB_ULPS = 8
 
 # A request whose slot disagrees with the runner on this many checks in a
 # row points at a slot bug, not at a rollback the write-back repairs. A
@@ -110,11 +135,11 @@ VERIFY_MISMATCHES = "verify_mismatches"
 _MAX_MIRROR_MISMATCHES = 3
 
 # HBM that the programs `initialize_and_precompile` compiles after the KV
-# cache is sized take: the prepare and slot-write programs, the int32 token
-# substitution and what the dry steps compile. `hbm_reserve_bytes` adds the
-# slot tensors, which it computes.
+# cache is sized take: the prepare and slot-write programs and what the dry
+# steps compile. `hbm_reserve_bytes` adds the slot tensors, which it computes.
 # On TPU v7x (Qwen3.5-0.8B, TP=1) flag on vs off: +5.6 MiB at max_num_seqs 32 and
-# max_model_len 4352, +15.1 MiB at 256 and 16384; plus 16 MiB for noise, rounded up.
+# max_model_len 4352, +15.1 MiB at 256 and 16384, measured when startup also
+# compiled int32 token substitution programs; plus 16 MiB for noise, rounded up.
 _PROGRAM_SCRATCH_BYTES = 32 << 20
 
 
@@ -320,9 +345,6 @@ class DeviceDecodeController:
             )
         with r._precompile_timed("device_decode_slot_writes"):
             self.registry.update(self.slots.precompile(r))
-        if r.scheduler_config.async_scheduling:
-            # A stock step after a device step substitutes the head's tokens.
-            r._precompile_substitute_placeholder_token(torch.int32)
         if r.device.type == "tpu":
             self._dry_steps(shapes)
         self.enabled = True
@@ -479,16 +501,19 @@ class DeviceDecodeController:
             )
 
     def counters(self) -> dict[str, int]:
-        """Device steps, stock steps by reason, verified steps and verify
-        mismatches. Only steps planned while device steps are on count: once
-        a check turns them off, later steps are not counted."""
+        """Device steps, stock steps by reason, verified steps, verify
+        mismatches and verified steps that differed only at a tie or by
+        logprob rounding (VERIFY_TIES). Only steps planned while device steps
+        are on count: once a check turns them off, later steps are not
+        counted."""
         return dict(self._counters)
 
     def _plan_step(
         self, scheduler_output: Any, target_num_chunks: int
     ) -> str | tuple[DecodeShape, SamplerVariant]:
         """The first reason the step must run on the stock path, or its
-        device shape and sampler."""
+        device shape and sampler. A step with KV connector metadata also
+        turns device steps off."""
         r = self.runner
         assert self.slots is not None
         input_batch = r.input_batch
@@ -512,10 +537,19 @@ class DeviceDecodeController:
         thinking_budget = r._thinking_budget
         if thinking_budget and not thinking_budget.requests.keys().isdisjoint(req_ids):
             return UNSUPPORTED_SAMPLING
-        if (
-            scheduler_output.scheduled_encoder_inputs
-            or scheduler_output.kv_connector_metadata is not None
-        ):
+        if scheduler_output.scheduled_encoder_inputs:
+            return ENCODER_OR_KV
+        if scheduler_output.kv_connector_metadata is not None:
+            # The static gates keep KV transfer off, so only a lifted gate
+            # gets here. The slots follow a request's block ids by their count
+            # alone (`DecodeSlots._stage_grown_block_rows`), which holds for
+            # vLLM's own block updates; nothing checked it against a
+            # connector's. Rather than read a block row the slots may not
+            # have followed, device steps stop.
+            self._disable(
+                "a step carries KV connector metadata, and the decode slots "
+                "follow only vLLM's own block updates"
+            )
             return ENCODER_OR_KV
         mismatch = self.slots.mismatch_reason(r, num_reqs)
         if mismatch is not None:
@@ -881,8 +915,9 @@ class DeviceDecodeController:
         self, state: DeviceDecodeState, copy_state: AsyncTPUCopyState
     ) -> tuple[AsyncTPUCopyState, torch.Tensor, LogprobsLists | None] | None:
         """Samples the step's logits again with the stock programs and the
-        same noise and compares. On a mismatch, returns the stock results,
-        written back into the slots, and turns the device path off."""
+        same noise and compares (`_head_mismatch`). On a mismatch, returns the
+        stock results, written back into the slots, and turns the device path
+        off."""
         r = self.runner
         assert self.slots is not None
         shape, variant = state.shape, state.variant
@@ -899,11 +934,18 @@ class DeviceDecodeController:
         )
         chunk = StockChunk(plan, plan.to_device(r), self.slots)
         logits = state.logits
+        scores = _StockScores(logits, variant)
         if variant.all_greedy:
             stock_tokens = r._greedy_sample(logits)
         else:
             temperatures, top_k, top_p = r._build_padded_sampling_params(
                 0, num_reqs, logits
+            )
+            scores.set_sampler_inputs(
+                (temperatures, top_k, top_p),
+                (self.slots.seed_lo, self.slots.seed_hi),
+                plan.slots,
+                positions,
             )
             stock_tokens = r.sample_from_logits_func(
                 logits,
@@ -931,8 +973,12 @@ class DeviceDecodeController:
                 logprobs=padded.logprobs[:num_reqs],
                 sampled_token_ranks=padded.sampled_token_ranks[:num_reqs],
             )
-        mismatch = _head_mismatch(copy_state, stock_tokens_cpu, logprobs)
+        mismatch, differs = _head_mismatch(
+            copy_state, stock_tokens_cpu, logprobs, scores
+        )
         if mismatch is None:
+            if differs:
+                self._counters[VERIFY_TIES] += 1
             return None
         self._counters[VERIFY_MISMATCHES] += 1
         self.slots.write_back_stock_chunk(r, plan, stock_tokens, chunk.plan_dev)
@@ -958,35 +1004,226 @@ def _next_tokens_cpu(previous: AsyncPreResults) -> np.ndarray:
     return torch.cat([chunk.reshape(-1) for chunk in copy_state.chunks_cpu]).numpy()
 
 
+class _StockScores:
+    """What verify mode needs to tell an exact tie from a mismatch: the step's
+    logits and the stock sampler's inputs. Nothing reaches the host unless a
+    result differs. Then the logits come whole (a device slice would compile
+    a program per request count), and a row's noise is drawn again on the
+    host from its slot's seed and its position, as `stock_uniform` keys it,
+    so verify mode keeps no [rows, vocab] noise on the device."""
+
+    def __init__(self, logits: torch.Tensor, variant: SamplerVariant) -> None:
+        self.logits = logits
+        self.variant = variant
+        self._params: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._seeds: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._slots = np.zeros(0, dtype=np.int32)
+        self._positions = np.zeros(0, dtype=np.int32)
+        self._logits_cpu: torch.Tensor | None = None
+
+    def set_sampler_inputs(
+        self,
+        params: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        seeds: tuple[torch.Tensor, torch.Tensor],
+        slots: np.ndarray,
+        positions: np.ndarray,
+    ) -> None:
+        """A random step's [P, 1] temperatures, top_k and top_p as the stock
+        sampler gets them, the slot seed tensors, and each padded row's slot
+        and int32 position."""
+        self._params = params
+        self._seeds = seeds
+        self._slots = slots
+        self._positions = positions
+
+    def logits_rows(self, rows: np.ndarray) -> torch.Tensor:
+        if self._logits_cpu is None:
+            self._logits_cpu = self.logits.cpu()
+        return self._logits_cpu[torch.from_numpy(rows)]
+
+    def score_rows(self, rows: np.ndarray) -> torch.Tensor:
+        """The scores the stock sampler takes the argmax of, for batch rows
+        `rows`: an all-greedy step's logits, else `_sampling_scores` of the
+        stock sampler's inputs."""
+        logits = self.logits_rows(rows)
+        if self.variant.all_greedy:
+            return logits
+        assert self._params is not None
+        index = torch.from_numpy(rows)
+        temperatures, top_k, top_p = (t.cpu()[index] for t in self._params)
+        u = self.noise_rows(rows, logits.shape[-1])
+        return _sampling_scores(logits, temperatures, u, top_k, top_p, self.variant)
+
+    def noise_rows(self, rows: np.ndarray, vocab_size: int) -> torch.Tensor:
+        """float32 [len(rows), vocab_size]: the rows' stock sampling noise."""
+        assert self._seeds is not None
+        slots = torch.from_numpy(self._slots[rows].astype(np.int64))
+        seed_lo, seed_hi = (t.cpu()[slots] for t in self._seeds)
+        positions = torch.from_numpy(self._positions[rows])
+        return counter_uniform_impl(seed_lo, seed_hi, positions, vocab_size)
+
+
+def _sampling_scores(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    u: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    variant: SamplerVariant,
+) -> torch.Tensor:
+    """The scores whose row argmax `sample_from_logits_impl` takes for a
+    random variant, with its math up to that argmax: a greedy row's logits,
+    another row's tempered (top-k/top-p masked) logits plus Gumbel noise."""
+    is_greedy = temperatures <= SAMPLING_EPS
+    scaled = apply_temperature(logits, temperatures)
+    if variant.apply_topk_topp:
+        scaled = apply_top_k_top_p(scaled, top_k, top_p, variant.topk_candidates)
+    return torch.where(is_greedy, logits, scaled + gumbel_noise_from_uniform(u))
+
+
+def _is_tie(scores: torch.Tensor, got: int, want: int) -> bool:
+    """Whether both tokens' scores (one row) equal the row's maximum, so that
+    either is an argmax."""
+    top = scores.max()
+    return bool(scores[got] == top) and bool(scores[want] == top)
+
+
 def _head_mismatch(
     copy_state: AsyncTPUCopyState,
     stock_tokens: torch.Tensor,
     stock_logprobs: LogprobsLists | None,
-) -> str | None:
+    scores: _StockScores,
+) -> tuple[str | None, bool]:
     """How the device step's copied results differ from the stock sampler's
-    (host copies of the live rows), or None. Waits for the copy."""
+    (host copies of the live rows) beyond what two programs may differ in, or
+    None; and whether they differ at all. Waits for the copy.
+
+    The head and the stock sampler are separate programs, which may break an
+    exact tie differently. So a token may differ where both tokens' scores,
+    the values the stock sampler takes the argmax of, equal the row's maximum
+    (`_StockScores.score_rows`: the logits on a greedy row, the tempered,
+    masked logits plus the same noise on another); logprob ids may differ
+    among equal logits, and logprob values by `_LOGPROB_ULPS`
+    (`_logprob_mismatch`). Scores the host draws again only show a tie the
+    host reproduces; anything else is a mismatch."""
     copy_state.wait()
-    got = copy_state.sampled_token_ids_cpu
-    bad = torch.nonzero(got.view(-1) != stock_tokens.view(-1))
-    if bad.numel():
-        row = int(bad[0])
-        return (
-            f"request row {row} sampled token {int(got[row, 0])} on the device "
-            f"and {int(stock_tokens[row, 0])} on the stock path"
-        )
+    got = copy_state.sampled_token_ids_cpu.view(-1).numpy()
+    want = stock_tokens.view(-1).numpy()
+    vocab_size = scores.logits.shape[-1]
+    rows = np.flatnonzero(got != want)
+    if rows.size:
+        outside = rows[(got[rows] < 0) | (got[rows] >= vocab_size)]
+        row_scores = scores.score_rows(rows) if not outside.size else None
+        for i, row in enumerate(rows.tolist()):
+            if row_scores is None or not _is_tie(
+                row_scores[i], int(got[row]), int(want[row])
+            ):
+                return (
+                    f"request row {row} sampled token {int(got[row])} on the "
+                    f"device and {int(want[row])} on the stock path, not a tie",
+                    True,
+                )
+    differs = bool(rows.size)
     if stock_logprobs is None:
-        return None
+        return None, differs
     lists = copy_state.packed_logprobs()
     assert lists is not None
     cols = lists.logprob_token_ids.shape[1]
-    values = stock_logprobs.logprobs[:, :cols]
-    same = (
-        np.array_equal(
-            lists.logprob_token_ids, stock_logprobs.logprob_token_ids[:, :cols]
-        )
-        and np.array_equal(lists.logprobs.view(np.int32), values.view(np.int32))
-        and np.array_equal(
-            lists.sampled_token_ranks, stock_logprobs.sampled_token_ranks
-        )
+    stock = LogprobsLists(
+        logprob_token_ids=stock_logprobs.logprob_token_ids[:, :cols],
+        logprobs=stock_logprobs.logprobs[:, :cols],
+        sampled_token_ranks=stock_logprobs.sampled_token_ranks,
     )
-    return None if same else "the logprobs differ from the stock gather_logprobs"
+    if (
+        np.array_equal(lists.logprob_token_ids, stock.logprob_token_ids)
+        and np.array_equal(lists.logprobs.view(np.int32), stock.logprobs.view(np.int32))
+        and np.array_equal(lists.sampled_token_ranks, stock.sampled_token_ranks)
+    ):
+        return None, differs
+    live = np.arange(got.shape[0])
+    return _logprob_mismatch(lists, stock, got, want, scores.logits_rows(live)), True
+
+
+def _logprob_mismatch(
+    dev: LogprobsLists,
+    stock: LogprobsLists,
+    got: np.ndarray,
+    want: np.ndarray,
+    logits: torch.Tensor,
+) -> str | None:
+    """How the device step's logprobs differ from the stock ones beyond two
+    programs' differences, or None. Both are [rows, cols] of the live rows;
+    `got` and `want` are the rows' tokens and `logits` their logits, on the
+    host.
+
+    Column 0 holds each side's sampled token. In the other columns ids of
+    equal logits may come in another order, and the run of equal logits that
+    reaches the last column may hold other distinct ids of that logit: a tie
+    across torch.topk's cut. The sampled token's rank must match, counted for
+    the device's token where the two tokens tie. Values may differ by
+    `_LOGPROB_ULPS` (see there); where the tokens tie, the device's
+    sampled-token value is compared with the stock row's normalizer applied
+    to the device's token."""
+    x = logits.float().numpy()
+    vocab_size = x.shape[1]
+    stock_values = stock.logprobs.astype(np.float64)
+    finite = np.where(np.isfinite(stock_values), np.abs(stock_values), 0.0)
+    scale = np.maximum(
+        np.abs(x.max(axis=1)).astype(np.float64) + np.log(vocab_size),
+        finite.max(axis=1),
+    )
+    ulps = np.spacing(scale.astype(np.float32)).astype(np.float64)
+    tolerance = _LOGPROB_ULPS * ulps
+    for row in range(x.shape[0]):
+        ids, stock_ids = dev.logprob_token_ids[row], stock.logprob_token_ids[row]
+        if ids[0] != got[row] or stock_ids[0] != want[row]:
+            return _logprobs_differ(row, "the sampled token's id")
+        if not _same_top_ids(ids[1:], stock_ids[1:], x[row]):
+            return _logprobs_differ(row, "top logprob ids")
+        rank = int(stock.sampled_token_ranks[row])
+        ref = stock_values[row].copy()
+        # The columns whose stock value is the device's reference as it is.
+        as_is = np.ones(ref.shape[0], dtype=bool)
+        if got[row] != want[row]:
+            token_logit = x[row, got[row]]
+            rank = int(np.count_nonzero(x[row] >= token_logit))
+            ref[0] += float(token_logit) - float(x[row, want[row]])
+            as_is[0] = token_logit == x[row, want[row]]
+        if int(dev.sampled_token_ranks[row]) != rank:
+            return _logprobs_differ(row, "the sampled token's rank")
+        dev_values = dev.logprobs[row]
+        stock_bits = stock.logprobs[row].view(np.int32)
+        same_bits = (dev_values.view(np.int32) == stock_bits) & as_is
+        close = np.abs(dev_values.astype(np.float64) - ref) <= tolerance[row]
+        if not np.all(same_bits | close):
+            return _logprobs_differ(row, "values")
+    return None
+
+
+def _logprobs_differ(row: int, what: str) -> str:
+    return (
+        f"request row {row}: the logprobs differ from the stock gather_logprobs "
+        f"({what})"
+    )
+
+
+def _same_top_ids(ids: np.ndarray, stock_ids: np.ndarray, logits: np.ndarray) -> bool:
+    """Whether top-logprob ids match up to ties (`_logprob_mismatch`), given
+    the row's host `logits`."""
+    if ids.size and (ids.min() < 0 or ids.max() >= logits.shape[0]):
+        return False
+    values = logits[stock_ids]
+    if not np.array_equal(logits[ids], values):
+        return False
+    start = 0
+    while start < len(values):
+        end = start + 1
+        while end < len(values) and values[end] == values[start]:
+            end += 1
+        run = set(ids[start:end].tolist())
+        moved = run == set(stock_ids[start:end].tolist())
+        cut_tie = end == len(values) and len(run) == end - start
+        if not (moved or cut_tie):
+            return False
+        start = end
+    return True
