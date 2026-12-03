@@ -27,7 +27,6 @@ import torch
 from vllm import SamplingParams
 from vllm.distributed.device_communicators.shm_broadcast import _reduce_tensor
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from vllm_torchtpu.core import prefix_aware_scheduler
 from vllm_torchtpu.core.packed_ids import (
@@ -36,6 +35,10 @@ from vllm_torchtpu.core.packed_ids import (
     pack_prompt_ids,
 )
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+    CachedRequestState,
+    InputBatch,
+)
 
 
 def _mq_roundtrip(obj):
@@ -66,7 +69,10 @@ def _mq_roundtrip(obj):
     return pickle.loads(data, buffers=oob), data, oob
 
 
-def _new_req(ids, req_kwargs=None, **sp_kwargs):
+def _new_req(ids, req_kwargs=None, prefill_token_ids=None, **sp_kwargs):
+    # Without output tokens, NewRequestData.from_request passes the prompt
+    # list object itself as prefill_token_ids (vLLM 0.34's
+    # Request.prefill_token_ids).
     return NewRequestData(
         req_id="r",
         prompt_token_ids=ids,
@@ -76,6 +82,7 @@ def _new_req(ids, req_kwargs=None, **sp_kwargs):
         block_ids=([1, 2],),
         num_computed_tokens=0,
         lora_request=None,
+        prefill_token_ids=ids if prefill_token_ids is None else prefill_token_ids,
         **(req_kwargs or {}),
     )
 
@@ -93,8 +100,27 @@ def test_roundtrip_is_exact_inline_and_plain(n):
     assert type(got) is np.ndarray and got.dtype == np.int32
     assert not got.flags.writeable
     assert got.tolist() == ids
+    # The prefill ids are the same array, so the ids travel once.
+    assert out.prefill_token_ids is got
     assert len(data) < 4 * n + 4096
     assert out.prompt_len == n
+
+
+def test_a_resumed_request_keeps_its_prefill_list():
+    """A request resumed from preemption has its output tokens after the
+    prompt in a separate prefill list; only the prompt ids are packed, and the
+    worker still reads the output tokens from the prefill list."""
+    ids = list(range(5000))
+    prefill = ids + [7, 8, 9]
+    req = _new_req(list(ids), prefill_token_ids=prefill)
+    so = SimpleNamespace(scheduled_new_reqs=[req])
+    assert pack_new_request_prompt_ids(so) == len(ids)
+    assert isinstance(req.prompt_token_ids, PackedPromptIds)
+    assert req.prefill_token_ids is prefill
+    out, _, _ = _mq_roundtrip(req)
+    assert out.prompt_token_ids.tolist() == ids
+    # GPUModelRunner._update_states' read of the output tokens.
+    assert list(out.prefill_token_ids[out.prompt_len :]) == [7, 8, 9]
 
 
 def test_list_pickle_baseline_is_larger():
@@ -105,12 +131,10 @@ def test_list_pickle_baseline_is_larger():
 
 
 def test_worker_input_batch_identical(monkeypatch):
-    import vllm.v1.worker.block_table as bt
-    import vllm.v1.worker.gpu_input_batch as gib
+    import vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch as gib
 
     # CPU-only test host: no pinned-memory allocator.
     monkeypatch.setattr(gib, "PIN_MEMORY", False, raising=False)
-    monkeypatch.setattr(bt, "PIN_MEMORY", False, raising=False)
     rng = random.Random(1)
     n = 94_000
     ids = [rng.randrange(248_077) for _ in range(n)]
