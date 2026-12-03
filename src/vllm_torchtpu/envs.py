@@ -213,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
     VLLM_TPU_KV_DECODE_FAST_PATH: bool = False
+    VLLM_TPU_ARRIVAL_TOUCH: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1510,6 +1511,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_DECODE_FAST_PATH": env_bool(
         "VLLM_TPU_KV_DECODE_FAST_PATH", default=False
     ),
+    # Scheduler: on request arrival (Scheduler.add_request), rotate any
+    # already-cached unreferenced HBM prefix blocks and resident host-tier
+    # offload blocks to the MRU end without modifying ref counts or holding
+    # pins (core/arrival_touch.py). Default off. Host-only.
+    "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH", default=False),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
     "TPU_SHARDED_LOAD_SYNC_EVERY": env_int("TPU_SHARDED_LOAD_SYNC_EVERY", 512),
