@@ -1263,7 +1263,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with collections in the step records. Independent of TPU_GC_POLICY.
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
     # The runner records device events around its stages only when a KV
-    # connector exists: its stats are the timings' only reader.
+    # connector exists: its stats are the timings' only reader. Default off
+    # (every step records them, runner/tpu_runner.py) until A/B data beyond
+    # DeepSeek-V4.1-Flash on v7x-8.
     "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY": env_bool(
         "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY"
     ),
