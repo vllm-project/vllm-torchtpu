@@ -312,3 +312,19 @@ def test_wdma_shared_off_is_caught():
     got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True))
     rec = _report(got, want)
     assert rec["out"]["rel_l2"] > 2e-2, rec
+
+
+@pytest.mark.parametrize("t,shot", [(8, 3), (8, 1), (40, 2)])
+def test_ar_shot_is_bitwise(t, shot):
+    """The one-round all-reduce (ar_shot) gives the same bits as the reduce-scatter + all-gather protocol."""
+    wts = _weights(seed=12)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(ar_shot=shot))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_ar_shot_fault_is_caught():
+    """Positive control on the ar_shot path: dropping the shared expert turns the oracle red."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(ar_shot=3))
+    assert _report(got, want)["out"]["rel_l2"] > 2e-2
