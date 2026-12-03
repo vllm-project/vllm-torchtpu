@@ -28,6 +28,7 @@ from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     moe_gmm,
+    moe_gmm_rows,
     prepare_routed_gmm_inputs,
 )
 
@@ -1653,3 +1654,115 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+@pytest.mark.parametrize("activation", ["silu", "relu2_no_mul"])
+def test_moe_gmm_rows_activations_match_reference(monkeypatch, activation):
+    num_tokens, topk, hidden, inter, num_experts = 3, 2, 4, 6, 3
+    key = jax.random.key(42)
+    kx, kw1, kw2 = jax.random.split(key, 3)
+    x_tok = jax.random.normal(kx, (num_tokens, hidden), dtype=jnp.bfloat16)
+    w1_cols = 2 * inter if activation == "silu" else inter
+    w1 = jax.random.normal(kw1, (num_experts, hidden, w1_cols), dtype=jnp.bfloat16)
+    w2 = jax.random.normal(kw2, (num_experts, inter, hidden), dtype=jnp.bfloat16)
+
+    # Include an unrouted slot (-1) to verify valid_mask zeroing.
+    topk_ids = jnp.array([[2, 0], [1, -1], [0, 2]], dtype=jnp.int32)
+    flat_ids = topk_ids.reshape(-1)
+    valid_mask = flat_ids >= 0
+    sort_keys = jnp.where(valid_mask, flat_ids, num_experts)
+    order = jnp.argsort(sort_keys, stable=True)
+    revert = jnp.argsort(order)
+    x_sorted = jnp.repeat(x_tok, topk, axis=0)[order]
+    group_sizes = jnp.array(
+        [int(jnp.sum(flat_ids == e)) for e in range(num_experts)], dtype=jnp.int32
+    )
+
+    def _gmm_with_pad(
+        lhs, rhs, rhs_scale, rhs_bias, group_sizes, group_offset, **kwargs
+    ):
+        """Exact per-group matmul fake with NaN-padded trailing invalid slots."""
+        del rhs_scale, rhs_bias, group_offset
+        preferred = kwargs.get("preferred_element_type", lhs.dtype)
+        outs = []
+        offset = 0
+        for expert_idx, count in enumerate(np.asarray(group_sizes).tolist()):
+            if count:
+                seg = jnp.matmul(
+                    lhs[offset : offset + count].astype(jnp.float32),
+                    rhs[expert_idx].astype(jnp.float32),
+                ).astype(preferred)
+                outs.append(seg)
+                offset += count
+        out = jnp.concatenate(outs, axis=0)
+        # Pad trailing invalid rows with NaN (matching zero_initialize=False) so
+        # the test verifies valid_mask_flat actually zeroes unrouted slots.
+        pad_rows = lhs.shape[0] - out.shape[0]
+        if pad_rows > 0:
+            out = jnp.concatenate(
+                [out, jnp.full((pad_rows, out.shape[-1]), jnp.nan, dtype=out.dtype)],
+                axis=0,
+            )
+        return out
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", _gmm_with_pad)
+    actual = moe_gmm_rows(
+        x_sorted,
+        w1,
+        None,
+        None,
+        w2,
+        None,
+        None,
+        group_sizes,
+        revert,
+        valid_mask,
+        activation=activation,
+        num_tokens=num_tokens,
+        topk=topk,
+    )
+    assert actual.shape == (num_tokens, topk, hidden)
+    assert actual.dtype == jnp.bfloat16
+
+    expected = np.zeros((num_tokens, topk, hidden), dtype=np.float32)
+    for t in range(num_tokens):
+        for k in range(topk):
+            e = int(topk_ids[t, k])
+            if e < 0:
+                continue
+            up = jnp.matmul(
+                x_tok[t].astype(jnp.float32), w1[e].astype(jnp.float32)
+            ).astype(jnp.bfloat16)
+            if activation == "silu":
+                gate, val = jnp.split(up, 2, axis=-1)
+                act = jax.nn.silu(gate.astype(jnp.float32)) * val.astype(jnp.float32)
+            else:
+                act = jnp.square(jax.nn.relu(up.astype(jnp.float32)))
+            row = jnp.matmul(
+                act.astype(jnp.bfloat16).astype(jnp.float32),
+                w2[e].astype(jnp.float32),
+            ).astype(jnp.bfloat16)
+            expected[t, k] = np.asarray(row, dtype=np.float32)
+
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32), expected, rtol=0, atol=0
+    )
+
+
+def test_moe_gmm_rows_rejects_unsupported_activation():
+    with pytest.raises(NotImplementedError, match="relu2_no_mul"):
+        moe_gmm_rows(
+            jnp.zeros((2, 4), dtype=jnp.bfloat16),
+            jnp.zeros((1, 4, 4), dtype=jnp.bfloat16),
+            None,
+            None,
+            jnp.zeros((1, 4, 4), dtype=jnp.bfloat16),
+            None,
+            None,
+            jnp.array([2], dtype=jnp.int32),
+            jnp.arange(2, dtype=jnp.int32),
+            jnp.ones((2,), dtype=jnp.bool_),
+            activation="gelu",
+            num_tokens=1,
+            topk=2,
+        )
