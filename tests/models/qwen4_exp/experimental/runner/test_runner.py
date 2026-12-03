@@ -60,7 +60,6 @@ NEW_METHODS = {
     "_init_candidate_sampling",
     "_samples_candidates",
     "_local_logits",
-    "compute_selected_local_logits",
     "_candidate_seed_args",
     "_partial_request_indices",
     "_ro_slot_group_shapes",

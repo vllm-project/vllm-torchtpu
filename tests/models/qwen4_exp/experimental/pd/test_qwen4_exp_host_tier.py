@@ -765,7 +765,7 @@ def _auto_save_store():
 
 
 def test_victim_policy_stores_evicted_blocks_before_reuse_and_they_hit(monkeypatch):
-    """QWEN4_EXP_HOST_TIER_POLICY=victim on the served PP8 groups: computing stores nothing; blocks evicted for
+    """VLLM_TPU_OFFLOAD_TIER_POLICY=victim on the served PP8 groups: computing stores nothing; blocks evicted for
     reuse are stored under the keys a later lookup asks for, drained within the step, never echoed to the
     workers; a block freed too recently is not stored; and a turn-2 request host-hits the stored blocks."""
     from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id

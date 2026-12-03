@@ -64,8 +64,10 @@ def _run_role(role: str, exchange: Path) -> None:
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_pd_manifest import (
         live_pool,
     )
-    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import SendMeta
-    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3LoadMeta
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        LoadMeta,
+        SendMeta,
+    )
     from vllm_torchtpu.models.qwen4_exp.experimental.pd import build_transfer_groups
     from vllm_torchtpu.models.qwen4_exp.experimental.pd_connector import (
         Qwen4ExpRaidenWorker,
@@ -142,7 +144,7 @@ def _run_role(role: str, exchange: Path) -> None:
         dest_tables.append([config.num_blocks - page for page in pages])
         cursor += count
     assert cursor <= config.num_blocks
-    load = _Stage3LoadMeta(
+    load = LoadMeta(
         uuid=1,
         source_req_id="qwen-pages",
         num_tokens=num_tokens,

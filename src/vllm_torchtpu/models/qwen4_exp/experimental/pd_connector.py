@@ -48,12 +48,12 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
     verify_storage_binding,
 )
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+    LoadMeta,
     SendMeta,
     TPURaidenConnector,
     TPURaidenConnectorWorker,
     _engine_is_pipeline,
     _resolved_reshard_controller_address,
-    _Stage3LoadMeta,
     _Stage3TransferGroup,
     _use_per_layer_pool_tags,
 )
@@ -928,26 +928,12 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
     def _stage3_fast_admit_enabled(self) -> bool:
         return bool(envs.QWEN4_EXP_PD_FAST_ADMIT)
 
-    def _stage3_batched_admission_settings(self) -> tuple[bool, int, int]:
-        return (bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION), 0, 0)
+    def _stage3_batched_admission_enabled(self) -> bool:
+        return bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION)
 
     def _stage3_admission_free_map(self):
         staging = getattr(self, "_staging", None)
         return None if staging is None else staging.free
-
-    def _stage3_admission_stats_extra(self) -> str:
-        """Staging pages free and in quarantine at the stats line, the loads
-        holding a reservation and the landed loads waiting for their named
-        repack step. One sum over the free map per stats line."""
-        staging = getattr(self, "_staging", None)
-        if staging is None:
-            return ""
-        return (
-            f" staging pages={staging.pages} free={int(staging.free.sum())}"
-            f" quarantined={staging.quarantined_pages()}"
-            f" reserved_loads={len(staging.reservations)}"
-            f" pending_repacks={len(self._pending_repacks)}"
-        )
 
     def _stage3_reserve_destination_reduced(self, req_meta, reduced_free) -> bool:
         staging = getattr(self, "_staging", None)
@@ -970,32 +956,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             int(req_meta.num_tokens),
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
         )
-
-    def _stage3_admission_snapshot(self):
-        staging = getattr(self, "_staging", None)
-        if staging is None:
-            return None
-        return (
-            staging.free.clone(),
-            dict(staging.reservations),
-            dict(staging.skips),
-            dict(staging.__dict__.get("draft_zero", {})),
-        )
-
-    def _stage3_admission_restore(self, saved) -> None:
-        staging = getattr(self, "_staging", None)
-        if staging is None or saved is None:
-            return
-        free, reservations, skips = saved[:3]
-        staging.free.copy_(free)
-        staging.reservations.clear()
-        staging.reservations.update(reservations)
-        staging.skips.clear()
-        staging.skips.update(skips)
-        if len(saved) > 3:
-            draft_zero = staging.__dict__.setdefault("draft_zero", {})
-            draft_zero.clear()
-            draft_zero.update(saved[3])
 
     def _stage3_finish_destination(self, destination_req_id, ok) -> None:
         staging = getattr(self, "_staging", None)
@@ -1381,7 +1341,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         return registrations
 
     def _stage3_grouped_destination_pages(
-        self, req_meta: _Stage3LoadMeta, num_tokens: int
+        self, req_meta: LoadMeta, num_tokens: int
     ) -> tuple[list[str], list[int], list[int]]:
         """Destination pages per pool tag, in plan order.
 
