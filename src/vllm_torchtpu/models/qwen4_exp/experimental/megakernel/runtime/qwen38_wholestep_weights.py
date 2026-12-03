@@ -52,6 +52,15 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
 
 
+def _need_fp4_plan(p: Any) -> None:
+    """The layer's experts are fp4: the plan must declare them so too."""
+    if "es13" not in p.w_names:
+        raise RuntimeError(
+            "fp4 routed experts but the megakernel plan expects fp8 ones: "
+            "build the MoE spec with weight_dtypes e13/e2 = fp4 (QWEN4_EXP_MOE_FP4)"
+        )
+
+
 def own_operand(t: torch.Tensor) -> torch.Tensor:
     """`t` itself if the bridge can pass it as is, else a fresh contiguous base tensor.
 
@@ -270,7 +279,13 @@ def pack_wholestep_operands(
         e13.append(a)
         e2.append(b_)
         es.append(c)
-    w["e13"], w["e2"], w["es"] = tuple(e13), tuple(e2), torch.stack(es)
+    w["e13"], w["e2"] = tuple(e13), tuple(e2)
+    if isinstance(es[0], tuple):  # fp4: block scales (QWEN4_EXP_MOE_FP4)
+        _need_fp4_plan(p)
+        w["es13"] = torch.stack([c[0] for c in es])
+        w["es2"] = torch.stack([c[1] for c in es])
+    else:
+        w["es"] = torch.stack(es)
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
@@ -314,9 +329,11 @@ def pack_wholestep_operands(
             out.append(torch.zeros((1, g.NHC * g.H), dtype=torch.float32, device=dev))
         elif name in ("e13", "e2"):
             out.extend(w[name])
-        elif (
-            name == "es"
-        ):  # [L, EW, 1, X] -> 3-D [L*EW, 1, X]; the call reshapes it back
+        elif name in (
+            "es",
+            "es13",
+            "es2",
+        ):  # [L, EW, K, X] -> 3-D [L*EW, K, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
         else:
             nt, tk = p.nt[name], p.tk[name]
