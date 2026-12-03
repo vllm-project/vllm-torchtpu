@@ -30,6 +30,7 @@ from vllm.config.utils import Range
 from vllm_torchtpu import envs, expert_placement, utils
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.host_memory import reclaim_after_compile
+from vllm_torchtpu.distributed import ep_mesh
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -312,6 +313,10 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             "effective_data_parallel_size": utils.get_dp_size(
                 vllm_config.parallel_config
             ),
+            # The fused EP MoE's routing gather differs by whether the EP mesh
+            # is on one host (ep_mesh.mesh_on_one_host), and nothing else here
+            # tells a one-host server from one over hosts at the same mesh size.
+            "ep_mesh_on_one_host": ep_mesh.ep_mesh_on_one_host(),
         },
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.

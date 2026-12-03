@@ -94,6 +94,7 @@ def _prebuild(
     build_op = build_op or (lambda *_args, **_kwargs: "op")
     with (
         patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "mesh_on_one_host", return_value=True),
         patch.object(bridge, "ep_mesh_index", return_value=0),
         patch.object(bridge, "ep_rank_order", return_value=ep_order),
         patch.object(bridge, "ep_token_replica_groups", return_value=replica_groups),
@@ -134,6 +135,8 @@ def test_native_replica_groups_reach_prebuilt_op():
         == "op"
     )
     assert seen[0]["token_replica_groups"] == groups
+    # _prebuild has mesh_on_one_host say True: the op gets the host check.
+    assert seen[0]["single_host"] is True
 
 
 @pytest.mark.parametrize("sharded_plan", [False, True])
@@ -180,9 +183,10 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
         dict(scoring_fn="sigmoid" if scoring_fn == "softmax" else "softmax"),
         dict(has_score_bias=not has_bias),
         dict(routed_scaling_factor=scale + 1.0),
+        dict(single_host=True),
     ):
         assert bridge._build_op(*args, **(options | changed)) is not replicated
-    assert len(closures) == 5
+    assert len(closures) == 6
     x = jnp.ones((8, 8), dtype=jnp.bfloat16)
     bias = jnp.arange(4, dtype=jnp.bfloat16)
     operands = (
@@ -202,6 +206,7 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
     assert forwarded["scoring_fn"] == scoring_fn
     assert forwarded["routed_scaling_factor"] == scale
     assert forwarded["sharded_plan"] is sharded_plan
+    assert forwarded["single_host"] is False
     if has_bias:
         np.testing.assert_array_equal(forwarded["score_bias"], bias)
         assert forwarded["score_bias"].dtype == jnp.float32
@@ -1431,6 +1436,7 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
         assert forwarded["exchange_tables"] is True
         assert forwarded["kernel_plan_tables"] is True
         assert "plan_kernel" not in forwarded
+        assert "single_host" not in forwarded
     else:
         push_kernel.assert_not_called()
         forwarded = v2_kernel.call_args.kwargs
@@ -1453,6 +1459,7 @@ def test_build_op_picks_the_push_layer_and_passes_its_knobs(monkeypatch, impl):
         ):
             assert knob not in forwarded
         assert forwarded["plan_kernel"] is True
+        assert forwarded["single_host"] is False
 
 
 def test_plan_kernel_switch_is_copied_to_ray_workers():

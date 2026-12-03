@@ -181,12 +181,14 @@ steps:
             tests/layers/adapter/test_fused_moe_ep.py
             tests/kernels/fused_moe/test_fused_ep_moe_v2_weight_slots.py
             tests/kernels/fused_moe/test_fused_ep_moe_v2_plan_kernel.py
+            tests/kernels/fused_moe/test_direct_all_gather.py
             tests/kernels/test_decode_preparation.py
             tests/kernels/test_decode_bridge.py
             tests/models/vllm/test_csa2_chunk_cache.py
             tests/models/vllm/test_native_swa_manager.py
             tests/compilation/test_moe_schedule.py
             tests/kernels/deepseek_v41/test_csa2_prefill.py
+            tests/compilation/test_tpu_compiler.py::TestTpuCompilerCache::test_tpu_hash_covers_the_ep_mesh_host_check
             -q --junitxml=perf_eval_results/dsv41-kernel-config.xml
 
       # The opt-in serving features: SRPT prefill ordering, API-server segment
