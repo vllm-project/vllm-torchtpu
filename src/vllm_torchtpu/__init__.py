@@ -599,6 +599,39 @@ def _patch_vllm_compile_all_ranges() -> None:
             compile_rotated(pairs, local_rank)
             return
         ranks, slot = host
+        allowed_dirs: set[str] | None = None
+        wait_s = envs.TPU_PRECOMPILE_PEER_WAIT_S
+
+        if envs.VLLM_TPU_PEER_REPLAY_GROUPS and pairs:
+            from vllm_torchtpu.compilation.tpu_compiler import (
+                TpuCompilerAdaptor,
+                replay_peer_group,
+            )
+
+            first_backend = pairs[0][0]
+            compiler = getattr(
+                getattr(first_backend.vllm_backend, "compiler_manager", None),
+                "compiler",
+                None,
+            )
+            parsed = TpuCompilerAdaptor.parse_cache_dir(
+                getattr(compiler, "cache_dir", None)
+            )
+            my_rank_dir = parsed[1] if parsed is not None else None
+            peers = replay_peer_group(first_backend.graph, rank_dir=my_rank_dir)
+            if peers:
+                group_slots = [lr for _, lr, _ in peers]
+                if slot in group_slots:
+                    ranks = len(peers)
+                    slot = group_slots.index(slot)
+                    dirs = {rd for _, _, rd in peers if rd}
+                    allowed_dirs = dirs or None
+                    wait_s = envs.TPU_PRECOMPILE_PEER_WAIT_S if ranks > 1 else 0.0
+                    logger.info(
+                        "Peer replay group: host slots %s (%d owners)",
+                        group_slots,
+                        ranks,
+                    )
 
         # Biggest first, dealt out in a snake: local rank 0 starts on the
         # biggest range, which takes far longer than the others and so bounds
@@ -621,7 +654,7 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
-        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+        with wait_for_peer_artifact(wait_s, allowed_dirs=allowed_dirs):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 

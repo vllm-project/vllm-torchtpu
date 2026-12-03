@@ -134,6 +134,47 @@ def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = Non
         _peer_wait.allowed_dirs = prev_allowed
 
 
+def replay_peer_group(
+    graph: fx.GraphModule,
+    rank_dir: str | None = None,
+) -> list[tuple[int, int, str | None]] | None:
+    """Return ``(global_rank, host_slot, rank_dir)`` for peers on this host
+    whose ``graph`` matches this rank's fingerprint, in host-slot order.
+
+    Uses an ``all_gather_object`` over the world CPU group, so every rank must
+    call it for the same subgraph; returns ``None`` if distributed grouping is
+    unavailable or the graph cannot be fingerprinted.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+        fingerprint = _graph_fingerprint(graph)
+        if fingerprint is None:
+            return None
+        slot = int(os.environ.get("LOCAL_RANK", "0")) - envs.TPU_LOCAL_RANK_OFFSET
+        host = os.uname().nodename
+        mine = (dist.get_rank(), slot, host, fingerprint, rank_dir)
+        gathered: list[Any] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, mine, group=group)
+    except Exception as e:  # noqa: BLE001 - grouping is an optimization only
+        logger.warning("[TpuCompilerAdaptor] peer grouping unavailable: %s", e)
+        return None
+    peers = [
+        (int(r), int(lr), rd)
+        for item in gathered
+        if item is not None
+        for r, lr, h, fp, rd in (item,)
+        if h == host and fp == fingerprint
+    ]
+    peers.sort(key=lambda pair: pair[1])
+    return peers or None
+
+
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
     """Rebuild a runnable from a bundled AOTAutograd entry.
 
@@ -341,6 +382,32 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS",
     "VLLM_TPU_PD_PROMPT_TAIL",
     "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT",
+    # Host-only decode scheduler, engine-core, runner, GC, and precompile
+    # orchestration knobs; none of these affect the compiled device program.
+    "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
+    "VLLM_TPU_DEFER_FIN",
+    "VLLM_TPU_FANIN_LATE",
+    "VLLM_TPU_PREPROC_IN_WAIT",
+    "VLLM_TPU_NEWREQ_BLKARR",
+    "VLLM_TPU_PAM_INCR",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
+    "VLLM_TPU_L6_SEED_SPEC",
+    "VLLM_TPU_PEER_REPLAY_CLAIMS",
+    "VLLM_TPU_PEER_REPLAY_GROUPS",
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",
+    "VLLM_TPU_PINNED_TOKEN_COPY",
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_STAGE_ENTRIES_CACHE",
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -356,6 +423,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
+    "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
@@ -765,6 +833,33 @@ def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     return enabled
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """Return per-bucket XLA code-layout options for ``size``.
+
+    Disables XLA deduplicated call outlining when the static token bucket is at
+    most ``TPU_NO_CODE_FUNCTIONS_MAX_TOKENS`` tokens.
+    """
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """Context manager applying ``code_layout_overrides(size)`` during compile."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -934,6 +1029,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -973,7 +1069,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        with torch._guards.tracing(tracing_ctx), code_layout_options(size):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -1054,6 +1150,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -1064,7 +1161,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1145,7 +1242,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(
+            fallback_graph, example_inputs, size=size
+        )
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1662,6 +1761,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1762,6 +1862,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             # The save replaced `path` with a new file, so a store entry that
             # was a link to the stale one would still hand out the stale
