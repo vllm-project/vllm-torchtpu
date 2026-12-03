@@ -150,7 +150,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if mega_moe.applies(self, hidden_states.shape[0]):
             # TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: o_proj all-reduce through the
             # MoE output in one kernel.
-            return mega_moe.forward(self, positions, hidden_states, residual, index_reuse)
+            return mega_moe.forward(
+                self, positions, hidden_states, residual, index_reuse
+            )
         if index_reuse is None:
             hidden_states = self.self_attn(positions, hidden_states)
         else:
@@ -286,11 +288,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             layer_input = shard
             if sp_o_proj.applies(o_proj):
                 attn = self.self_attn(positions, normed, project=False)
-                pieces = (
-                    _ffn_pieces(shard.shape[0], self.tp_size)
-                    if attn_pieces
-                    else 1
-                )
+                pieces = _ffn_pieces(shard.shape[0], self.tp_size) if attn_pieces else 1
                 update = sp_o_proj.sp_o_proj(o_proj, attn, pieces)
             else:
                 attn = self.self_attn(positions, normed)
@@ -454,7 +452,9 @@ def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
         out = pallas_all_reduce.reduce_scatter(get_tp_group().ranks, x)
         if out is not None:
             return out
-    return tensor_model_parallel_reduce_scatter(x, 0)
+    tp = get_tp_group().world_size
+    shards = x.view(tp, x.shape[0] // tp, *x.shape[1:])
+    return tensor_model_parallel_reduce_scatter(shards, 0).view(-1, *x.shape[1:])
 
 
 _FP8_MAX = 448.0
@@ -472,8 +472,7 @@ def _all_gather_rows(x: torch.Tensor, fp8: bool) -> torch.Tensor:
 
 def _fits_sp_norm(shard: torch.Tensor) -> bool:
     """Whether `sp_norm.add_norm_quant` tiles this shard's rows."""
-    rows = shard.shape[0]
-    return rows <= sp_norm.BLOCK_ROWS or rows % sp_norm.BLOCK_ROWS == 0
+    return sp_norm.step_rows(shard.shape[0]) is not None
 
 
 def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
