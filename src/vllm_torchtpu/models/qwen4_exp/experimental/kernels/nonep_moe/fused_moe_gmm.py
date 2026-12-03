@@ -772,6 +772,25 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def _fused_mlp_weight_ok(w: jax.Array, scale: jax.Array | None) -> bool:
+    """FP8 weights, or native FP4 whose scale block is below the MXU width.
+
+    gmm_mlp_v2 always asks for lhs quantization, which only takes effect when
+    the weight is dequantized after the matmul (block >= MXU width). Below
+    that the FP4 weight is dequantized to bf16 in VMEM and the activations
+    stay bf16 -- the same W4A16 numerics as gmm_wrapper's FP4 rule.
+    """
+    bits = jax.dtypes.itemsize_bits(w.dtype)
+    if bits == 8:
+        return True
+    if bits != 4 or not jnp.issubdtype(w.dtype, jnp.floating) or scale is None:
+        return False
+    if scale.ndim != 4 or scale.shape[1] <= 0 or w.shape[1] % scale.shape[1]:
+        return False
+    block = w.shape[1] // scale.shape[1]
+    return block < pltpu.get_tpu_info().mxu_column_size
+
+
 def _local_ragged_combine_eligible(
     num_rows: int,
     width: int,
@@ -927,8 +946,8 @@ def moe_gmm(
         and w2_bias is None
         and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
         and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and jax.dtypes.itemsize_bits(w1.dtype) == 8
-        and jax.dtypes.itemsize_bits(w2.dtype) == 8
+        and _fused_mlp_weight_ok(w1, w1_scale)
+        and _fused_mlp_weight_ok(w2, w2_scale)
         and w1.shape[2] == 2 * w2.shape[1]
     )
     gmm2_res = None

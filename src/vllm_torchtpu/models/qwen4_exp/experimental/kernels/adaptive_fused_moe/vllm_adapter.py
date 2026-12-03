@@ -138,7 +138,15 @@ def prebuild_adaptive_fused_moe(
     if weights is None:
         w1, w2 = layer.w13_weight, layer.w2_weight
         if w1.dtype == torch.float4_e2m1fn_x2:
-            weights = (w1, w2, layer.w13_weight_scale, layer.w2_weight_scale)
+            # NVFP4 checkpoints install `*_weight_scale`; FP4 requantized by
+            # the FP8 method (QWEN4_EXP_MOE_FP4) keeps `*_weight_scale_inv`.
+            suffix = "" if hasattr(layer, "w13_weight_scale") else "_inv"
+            weights = (
+                w1,
+                w2,
+                getattr(layer, f"w13_weight_scale{suffix}"),
+                getattr(layer, f"w2_weight_scale{suffix}"),
+            )
         else:
             weights = (w1, w2, layer.w13_weight_scale_inv, layer.w2_weight_scale_inv)
     w1, w2, s1, s2 = weights

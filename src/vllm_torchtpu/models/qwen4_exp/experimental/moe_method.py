@@ -144,6 +144,9 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         )
         # pyrefly: ignore[bad-argument-type]
         adaptive_moe.prebuild_sequence_parallel_variant(self, layer, **kwargs)
+        if _is_fp4(layer):
+            # FP4 scales are per contraction block, never per channel.
+            return
         # MOE_ADAPTIVE_2D_CHANNEL_SCALES: [E, N] copies of the per-channel scales.
         adaptive_moe.cache_channel_scales_2d(
             layer,
@@ -233,6 +236,11 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         return super().apply_monolithic(layer, x, router_logits, input_ids)
 
 
+def _is_fp4(layer: torch.nn.Module) -> bool:
+    w = getattr(layer, "w13_weight", None)
+    return w is not None and w.dtype == torch.float4_e2m1fn_x2
+
+
 def own_moe_layer(
     routed_experts: torch.nn.Module,
     *,
@@ -247,6 +255,13 @@ def own_moe_layer(
     if type(method) is not VllmFp8MoEMethodTPU:
         return False
     method.__class__ = Qwen4ExpFp8MoEMethod
+    if envs.QWEN4_EXP_MOE_FP4:
+        # Native FP4 experts (W4A16 GMM, FP4 adaptive fused EP); the FP8 decode
+        # kernel and the whole-step megakernel decline FP4 layers.
+        method.moe_requant_override = (
+            "float4_e2m1fn",
+            int(envs.QWEN4_EXP_MOE_FP4_BLOCK),
+        )
     # The served reference's MOE_ADAPTIVE_AG_LEAD_AXIS (default off).
     setattr(
         routed_experts, adaptive_moe.AG_LEAD_AXIS_ATTR, envs.MOE_ADAPTIVE_AG_LEAD_AXIS
