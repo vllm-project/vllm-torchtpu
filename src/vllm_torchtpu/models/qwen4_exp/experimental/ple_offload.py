@@ -22,7 +22,72 @@ from typing import Any
 import torch
 from vllm.forward_context import get_forward_context
 
+from vllm_torchtpu.logger import init_logger
+
+from . import envs
 from .ple_storage import HostPLETable
+
+logger = init_logger(__name__)
+
+# VLLM_TPU_PLE_HOST_IDS=1: compute the step's PLE table rows on the host from
+# host copies of the step's inputs (stashed before forward via stash_host_ids).
+_host_ids: dict[str, torch.Tensor] = {}
+_host_ids_stats = {"used": 0, "fallback": 0, "checked": 0, "bad": 0}
+
+
+def host_ids_enabled() -> bool:
+    return bool(envs.VLLM_TPU_PLE_HOST_IDS)
+
+
+def _host_ids_check_budget() -> int:
+    return int(envs.VLLM_TPU_PLE_HOST_IDS_CHECK)
+
+
+def stash_host_ids(prefix: str, ids: torch.Tensor) -> None:
+    _host_ids[prefix] = ids
+
+
+def clear_host_ids() -> None:
+    _host_ids.clear()
+
+
+def take_host_ids(prefix: str, ids: torch.Tensor) -> torch.Tensor | None:
+    """Return stashed host ids for this lookup, or None to fall back to D2H."""
+    host = _host_ids.pop(prefix, None)
+    if host is None:
+        return None
+    st = _host_ids_stats
+    if tuple(host.shape) != tuple(ids.shape) or host.dtype != ids.dtype:
+        st["fallback"] += 1
+        if st["fallback"] <= 3:
+            logger.warning(
+                "PLE host ids: stash %s %s does not match device ids %s %s; "
+                "copying the device ids",
+                tuple(host.shape),
+                host.dtype,
+                tuple(ids.shape),
+                ids.dtype,
+            )
+        return None
+    budget = _host_ids_check_budget()
+    if st["checked"] < budget:
+        st["checked"] += 1
+        if not torch.equal(host, ids.cpu()):
+            st["bad"] += 1
+        if st["checked"] == budget:
+            logger.warning(
+                "PLE host ids check: %d of %d host ids differed from the device ids",
+                st["bad"],
+                budget,
+            )
+    st["used"] += 1
+    if st["used"] in (1, 1000) or st["used"] % 10000 == 0:
+        logger.info(
+            "PLE host ids: %d lookups used host ids (%d fallbacks)",
+            st["used"],
+            st["fallback"],
+        )
+    return host
 
 
 @torch.library.custom_op("qwen4_exp::host_lookup", mutates_args=())
@@ -36,7 +101,8 @@ def host_lookup(
     layer = get_forward_context().no_compile_layers[prefix]
     table = layer.ple_embedding.ngram_embedding
     assert isinstance(table, HostPLETable)
-    raw = table.lookup_host(ids.cpu())
+    host_ids = take_host_ids(prefix, ids)
+    raw = table.lookup_host(ids.cpu() if host_ids is None else host_ids)
     return raw.reshape(local_tokens, embedding_dim).to(
         ids.device, non_blocking=raw.is_pinned()
     )

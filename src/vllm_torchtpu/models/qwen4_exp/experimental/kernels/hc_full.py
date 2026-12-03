@@ -125,25 +125,38 @@ def _kernel(
     down_dma.start()
     up_dma.start()
 
-    def wait_norm_output(slot):
+    def rows_of(ref, slot, rows):
+        return ref.at[slot] if rows == token_tile else ref.at[slot, pl.ds(0, rows)]
+
+    def wait_norm_output(slot, rows=token_tile):
         """Wait for the slot's last ``norm`` (or gate projection) output copy."""
         out_vm = proj_vm if inject else norm_vm
         pltpu.make_async_copy(
-            out_vm.at[slot], out_vm.at[slot], norm_sems.at[slot]
+            rows_of(out_vm, slot, rows),
+            rows_of(out_vm, slot, rows),
+            norm_sems.at[slot],
         ).wait()
 
-    def input_copies(step, slot):
-        rows = pl.ds(step * token_tile, token_tile)
-        copies = [pltpu.make_async_copy(x_hbm.at[rows], x_vm.at[slot], x_sems.at[slot])]
+    def input_copies(step, slot, rows=token_tile):
+        row_ds = pl.ds(step * token_tile, rows)
+        copies = [
+            pltpu.make_async_copy(
+                x_hbm.at[row_ds], rows_of(x_vm, slot, rows), x_sems.at[slot]
+            )
+        ]
         if combine:
             copies.append(
                 pltpu.make_async_copy(
-                    block_hbm.at[rows], block_vm.at[slot], block_sems.at[slot]
+                    block_hbm.at[row_ds],
+                    rows_of(block_vm, slot, rows),
+                    block_sems.at[slot],
                 )
             )
             copies.append(
                 pltpu.make_async_copy(
-                    gates_hbm.at[rows], gates_vm.at[slot], gates_sems.at[slot]
+                    gates_hbm.at[row_ds],
+                    rows_of(gates_vm, slot, rows),
+                    gates_sems.at[slot],
                 )
             )
         return copies
@@ -151,7 +164,7 @@ def _kernel(
     for copy in input_copies(0, 0):
         copy.start()
 
-    def combine_rows(parity):
+    def combine_rows(parity, num_rows=token_tile):
         """x tile <- bf16(residual + block * gate) per branch (the gated residual)."""
 
         def rows(index, carry):
@@ -166,14 +179,15 @@ def _kernel(
                 ).astype(jnp.bfloat16)
             return carry
 
-        jax.lax.fori_loop(0, token_tile // 32, rows, jnp.int32(0))
+        jax.lax.fori_loop(0, num_rows // 32, rows, jnp.int32(0))
 
     tiles = tokens // token_tile
+    remainder = tokens % token_tile
     uses_bf16ep = norm_impl.startswith("bf16ep")
 
-    def one_step(step, parity, weight, first=False):
+    def one_step(step, parity, weight, first=False, rows=token_tile):
         # The previous step started this input copy. Wait at its first read.
-        for copy in input_copies(step, parity):
+        for copy in input_copies(step, parity, rows):
             copy.wait()
 
         if combine:
@@ -192,11 +206,18 @@ def _kernel(
             for copy in input_copies(step + 1, 1 - parity):
                 copy.start()
 
+        if remainder and rows == token_tile:
+
+            @pl.when(step + 1 == tiles)
+            def _start_partial_input():
+                for copy in input_copies(step + 1, 1 - parity, remainder):
+                    copy.start()
+
         if combine:
-            combine_rows(parity)
+            combine_rows(parity, rows)
             pltpu.make_async_copy(
-                x_vm.at[parity],
-                combined_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(x_vm, parity, rows),
+                combined_hbm.at[pl.ds(step * token_tile, rows)],
                 combined_sems.at[parity],
             ).start()
 
@@ -209,7 +230,7 @@ def _kernel(
         def _wait_prior_norm_output():
             wait_norm_output(parity)
 
-        step_rows = norm_rows_per_step(norm_impl, token_tile)
+        step_rows = norm_rows_per_step(norm_impl, rows)
 
         def normalize_rows(index, carry):
             offset = index * step_rows
@@ -234,12 +255,14 @@ def _kernel(
                 )
             return carry
 
-        jax.lax.fori_loop(0, token_tile // step_rows, normalize_rows, jnp.int32(0))
-        norm = norm_vm[parity]
+        jax.lax.fori_loop(0, rows // step_rows, normalize_rows, jnp.int32(0))
+        norm = (
+            norm_vm[parity] if rows == token_tile else norm_vm[parity, pl.ds(0, rows)]
+        )
         if not inject:
             pltpu.make_async_copy(
-                norm_vm.at[parity],
-                norm_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(norm_vm, parity, rows),
+                norm_hbm.at[pl.ds(step * token_tile, rows)],
                 norm_sems.at[parity],
             ).start()
 
@@ -255,10 +278,13 @@ def _kernel(
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
         if inject:
-            proj_vm[parity] = down[:, lowrank:]
+            if rows == token_tile:
+                proj_vm[parity] = down[:, lowrank:]
+            else:
+                proj_vm[parity, pl.ds(0, rows)] = down[:, lowrank:]
             pltpu.make_async_copy(
-                proj_vm.at[parity],
-                norm_hbm.at[pl.ds(step * token_tile, token_tile)],
+                rows_of(proj_vm, parity, rows),
+                norm_hbm.at[pl.ds(step * token_tile, rows)],
                 norm_sems.at[parity],
             ).start()
             down = down[:, :lowrank]
@@ -290,10 +316,13 @@ def _kernel(
                 mixed_vm.at[parity], mixed_vm.at[parity], mixed_sems.at[parity]
             ).wait()
 
-        mixed_vm[parity] = (mixed / branches).astype(jnp.bfloat16)
+        if rows == token_tile:
+            mixed_vm[parity] = (mixed / branches).astype(jnp.bfloat16)
+        else:
+            mixed_vm[parity, pl.ds(0, rows)] = (mixed / branches).astype(jnp.bfloat16)
         pltpu.make_async_copy(
-            mixed_vm.at[parity],
-            mixed_hbm.at[pl.ds(step * token_tile, token_tile)],
+            rows_of(mixed_vm, parity, rows),
+            mixed_hbm.at[pl.ds(step * token_tile, rows)],
             mixed_sems.at[parity],
         ).start()
         return weight
@@ -312,16 +341,26 @@ def _kernel(
     jax.lax.fori_loop(1, tiles // 2, step_pair, jnp.int32(0))
     if tiles > 1 and tiles % 2:
         one_step(tiles - 1, 0, weight)
+    if remainder:
+        one_step(tiles, tiles % 2, weight, rows=remainder)
     # A one-tile call never started parity 1; do not wait its semaphore.
-    for parity in range(min(tiles, 2)):
-        wait_norm_output(parity)
+    total_steps = tiles + (1 if remainder else 0)
+    last_rows = {0: token_tile, 1: token_tile}
+    if remainder:
+        last_rows[tiles % 2] = remainder
+    for parity in range(min(total_steps, 2)):
+        wait_norm_output(parity, last_rows[parity])
         pltpu.make_async_copy(
-            mixed_vm.at[parity], mixed_vm.at[parity], mixed_sems.at[parity]
+            rows_of(mixed_vm, parity, last_rows[parity]),
+            rows_of(mixed_vm, parity, last_rows[parity]),
+            mixed_sems.at[parity],
         ).wait()
     if combine:
-        last = (tiles - 1) % 2
+        last = (total_steps - 1) % 2
         pltpu.make_async_copy(
-            x_vm.at[last], x_vm.at[last], combined_sems.at[last]
+            rows_of(x_vm, last, last_rows[last]),
+            rows_of(x_vm, last, last_rows[last]),
+            combined_sems.at[last],
         ).wait()
 
 
@@ -340,6 +379,7 @@ def _pallas_mix(
     up_t,
     hardware=None,
     norm_impl="vpu",
+    partial=False,
 ):
     """The full mix over ``x`` (``extra``: (block, gates) to combine into it first).
 
@@ -357,7 +397,7 @@ def _pallas_mix(
     if (
         tokens == 0
         or lowrank == 0
-        or tokens % token_tile
+        or (tokens % 32 or tokens < token_tile if partial else tokens % token_tile)
         or width != branches * hidden
         or weight.shape != (width,)
         or down.shape != (lowrank, width)
@@ -479,6 +519,7 @@ def _pallas_mix(
         "hardware",
         "up_transposed",
         "norm_impl",
+        "partial",
     ),
 )
 def _full_mix(
@@ -496,6 +537,7 @@ def _full_mix(
     hardware=None,
     up_transposed=False,
     norm_impl="vpu",
+    partial=False,
 ):
     """``up_t``/``up_transposed``: ``up`` is [low rank, width]. ``inject``: the
     second output is the gate projection (see ``_pallas_mix``)."""
@@ -513,6 +555,7 @@ def _full_mix(
         up_t=up_t or up_transposed,
         hardware=hardware,
         norm_impl=norm_impl,
+        partial=partial,
     )
 
 
@@ -527,6 +570,7 @@ def _full_mix(
         "hardware",
         "up_transposed",
         "norm_impl",
+        "partial",
     ),
 )
 def _combine_full_mix(
@@ -546,6 +590,7 @@ def _combine_full_mix(
     hardware=None,
     up_transposed=False,
     norm_impl="vpu",
+    partial=False,
 ):
     """``_full_mix(gated_residual(residual, block, gates), ...)`` in one kernel.
 
@@ -566,4 +611,5 @@ def _combine_full_mix(
         up_t=up_t or up_transposed,
         hardware=hardware,
         norm_impl=norm_impl,
+        partial=partial,
     )

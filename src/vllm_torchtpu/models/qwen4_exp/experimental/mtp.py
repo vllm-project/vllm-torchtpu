@@ -117,6 +117,16 @@ def mtp_checkpoint_name(name):
     return "model." + name.removeprefix("mtp.")
 
 
+def draft_kv_producer(vllm_config) -> bool:
+    """Whether this engine ships KV to another engine (kv_producer or kv_both).
+
+    ``VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE`` leaves the draft's compressed keys,
+    raw ring and tags unwritten, which only a decode consumer may do.
+    """
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return getattr(transfer, "kv_role", None) in ("kv_producer", "kv_both")
+
+
 def draft_additional_config(additional_config):
     """The target's additional_config without the HC prefill tile options.
 
@@ -367,6 +377,7 @@ class Qwen4ExpMTP(nn.Module):
     supports_draft_rows = True
     # Identical to the target's: vLLM writes this onto the shared quant config.
     packed_modules_mapping = Qwen4ExpForCausalLM.packed_modules_mapping
+    kv_producer = False
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -380,6 +391,7 @@ class Qwen4ExpMTP(nn.Module):
         )
         cfg.additional_config = draft_additional_config(vllm_config.additional_config)
         self.config = t
+        self.kv_producer = draft_kv_producer(vllm_config)
         self.model = Qwen4ExpMultiTokenPredictor(cfg, prefixes)
         self.lm_head = ParallelLMHead(t.vocab_size, t.hidden_size, prefix="lm_head")
         self.logits_processor = LogitsProcessor(t.vocab_size)
@@ -418,6 +430,13 @@ class Qwen4ExpMTP(nn.Module):
         draft step 0 reads each request's last verified row from it and
         carries those rows to the later steps. Returns whether it bound.
         """
+        if envs.VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE and self.kv_producer:
+            raise ValueError(
+                "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE=1 on a KV producer "
+                "(kv_role kv_producer / kv_both): the draft's compressed keys, "
+                "raw ring and tags would go unwritten and be shipped stale to "
+                "the consumer. Set it on the decode (kv_consumer) only."
+            )
         if not plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
             return False
         backbone = getattr(target_model, "model", None)
