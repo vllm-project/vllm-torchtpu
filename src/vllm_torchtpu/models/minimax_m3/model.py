@@ -125,11 +125,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         index_reuse: dict | None = None,
         attn_rs: bool = False,
+        qkv_in: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Residual-deferred layer. `index_reuse` (MSA index reuse on) is the
         step's shared selection dict (`MiniMaxM3SparseAttention.forward`);
         ``attn_rs`` (large steps, TPU_MINIMAX_M3_SP_MODE=attn) reduce-scatters
-        the attention output instead of all-reducing it."""
+        the attention output instead of all-reducing it. ``qkv_in``: the
+        previous layer's Kernel A already ran this layer's input norm and qkv
+        projection (TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn); hidden_states is this
+        layer's qkv and residual the residual stream."""
+        if qkv_in:
+            return mega_moe.forward(
+                self, positions, None, residual, index_reuse, qkv=hidden_states
+            )
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -617,12 +625,24 @@ class MiniMaxM3Model(nn.Module):
                 kwargs = {"index_reuse": {}}
             else:
                 kwargs = {}
+            # TPU_MINIMAX_M3_MEGA_MOE_OPTS qkvn: a layer whose Kernel A ran the
+            # next layer's input norm + qkv projection returns (next qkv,
+            # residual stream); the stream is then the aux hidden state.
+            qkv_in = False
             for idx, layer in enumerate(self.layers):
-                hidden_states, residual = layer(
-                    positions, hidden_states, residual, **kwargs
-                )
+                if qkv_in:
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, qkv_in=True, **kwargs
+                    )
+                else:
+                    hidden_states, residual = layer(
+                        positions, hidden_states, residual, **kwargs
+                    )
+                qkv_in = mega_moe.folds_next_qkv(layer, hidden_states.shape[0])
                 if idx + 1 in self.aux_hidden_state_layers:
-                    aux_hidden_states.append(hidden_states + residual)
+                    aux_hidden_states.append(
+                        residual if qkv_in else hidden_states + residual
+                    )
             hidden_states, _ = self.norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states

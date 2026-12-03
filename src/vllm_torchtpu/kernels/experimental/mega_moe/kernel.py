@@ -87,7 +87,10 @@ _NEG = -3.0e38
 _E4M3_MAX = 448.0
 # ar_dup_part / ar_wrong_chunk (ar2l path only): part 0 of every chunk sent in place of the last part; the chunk
 # meant for peer t ^ 1 sent to peer t. Both keep the semaphore byte counts, so they show up as wrong sums.
-MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale", "ar_dup_part", "ar_wrong_chunk")
+MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale", "ar_dup_part", "ar_wrong_chunk",
+             "qkvn_norm_w")
+# qkvn: the next layer's qkv contraction per all-gather chunk in QKV_CN-lane column blocks.
+QKV_CN = 768
 # Shared-expert matmul blocks: gate_up contracts SHARED_CK rows of H per dot, down writes SHARED_CN columns.
 SHARED_CK = 1024
 SHARED_CN = 1536
@@ -194,7 +197,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
-            rank_axis=None, wdma_at="entry"):
+            rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -230,6 +233,12 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 c.start()
     else:
         (ar1_sems, ar2_sems, hsem, esem) = rest
+    if qkvn is not None:
+        # The next layer's qkv weight (HBM-pinned operand) into VMEM scratch, under the barrier, the first
+        # all-reduce and the router: the expert stream has not started, so the HBM is otherwise idle there.
+        nw2_ref, wq_hbm, sq_ref, qkv_out, wq_v, wqsem = qkvn
+        wq_cp = pltpu.make_async_copy(wq_hbm, wq_v, wqsem.at[0])
+        wq_cp.start()
     # rank_axis: this rank's mesh index from the device id (lax.axis_index), no scalar-prefetch operand.
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
@@ -258,7 +267,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
-    def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None):
+    def all_reduce(src, recv, red, dst, sems, sib_in, local=False, shot=None, under=None, on_chunk=None):
         """src [mp, h] (a VMEM ref) summed over the n ranks into dst; returns the sends to wait. Flat
         (hier None): tp_all_reduce's protocol, f32 sum in rank order, one rounding. hier "ag" / "full":
         tp_all_reduce_hier's two-level protocol on this layout ([mp, h], chunk = h / 8 columns); every element
@@ -266,7 +275,10 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         in chip order, f32, one rounding), so the bits match the served two-level kernel whatever its layout.
         With shot (an [n, mp, h] VMEM ref, flat only): one round instead of two, every rank sends its whole
         partial to every peer and sums the n partials in rank order in f32 (the reduce-scatter's bits). under: vector
-        work with no dependence on the reduction, issued once the first round's sends are in flight."""
+        work with no dependence on the reduction, issued once the first round's sends are in flight. on_chunk(t)
+        (flat only): called for each reduced column chunk t of dst as it lands in the all-gather (this rank's own
+        chunk first, right after the reduce-scatter), so vector work on it overlaps the remaining receives."""
+        assert on_chunk is None or (hier is None and shot is None and not local), "on_chunk: flat protocol only"
         if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
             rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
         else:
@@ -345,7 +357,14 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             flat_reduce_scatter(sends)
             dst[:, pl.ds(pl.multiple_of(me * cw, cw), cw)] = red[...]
             sends += send_all(lambda t: red, chunk(dst, me), ag_send, ag_recv)
-            recv_all(lambda t: chunk(dst, t), ag_recv)
+            if on_chunk is None:
+                recv_all(lambda t: chunk(dst, t), ag_recv)
+                return sends
+            on_chunk(me)
+            for step in range(1, n):
+                t = lax.rem(me + n - step, n)
+                pltpu.make_async_copy(chunk(dst, t), chunk(dst, t), ag_recv.at[t]).wait_recv()
+                on_chunk(t)
             return sends
 
         full = hier == "full"
@@ -626,7 +645,40 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
-    sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, "ar2_local" in probe, shot2)
+    if qkvn is None:
+        sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, "ar2_local" in probe, shot2)
+        for c in sends:
+            c.wait_send()
+        return
+    # qkvn: the next layer's input (residual add + Gemma RMSNorm) and its qkv projection, chunk by chunk as the
+    # second all-reduce's all-gather lands (out_ref is a VMEM scratch here). Per row, RMSNorm's rsqrt is a scalar
+    # factor, so it is applied after the contraction: qkv = bf16(sum_t bf16(r_t * w_t) @ wq_t * rsqrt(mean(r^2) +
+    # eps)) * s, with r = bf16(moe + residual) the next residual (bitwise, the served bf16 add).
+    nq = wq_v.shape[1]
+    cn = _chunk(nq, QKV_CN)
+    st = {"ss": jnp.zeros((mp, 1), F32), "acc": [jnp.zeros((mp, cn), F32) for _ in range(nq // cn)],
+          "waited": False}
+
+    def on_chunk(t):
+        if not st["waited"]:
+            wq_cp.wait()
+            st["waited"] = True
+        cols = pl.ds(pl.multiple_of(t * cw, cw), cw)
+        r = (out_ref[:, cols].astype(F32) + resout_ref[:, cols].astype(F32)).astype(BF16)
+        resout_ref[:, cols] = r
+        rf = r.astype(F32)
+        st["ss"] = st["ss"] + jnp.sum(rf * rf, axis=1, keepdims=True)
+        xs = (rf * nw2_ref[:, cols]).astype(BF16)
+        if mutate == "qkvn_norm_w":
+            xs = rf.astype(BF16)
+        for j in range(nq // cn):
+            st["acc"][j] = st["acc"][j] + jnp.dot(xs, wq_v[cols, pl.ds(j * cn, cn)], preferred_element_type=F32)
+
+    sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
+    rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
+    for j in range(nq // cn):
+        q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
+        qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
     for c in sends:
         c.wait_send()
 
@@ -669,13 +721,24 @@ def _kernel_x2(rank_ref, tab_ref, *refs, x2w=False, **kw):
     _kernel(rank_ref, tab_ref, xa2v, res2v, *b[2:], out_ref, resout_ref, *scr, barrier=False, **kw)
 
 
+def _kernel_qkvn(rank_ref, tab_ref, *refs, **kw):
+    """qkvn: the 12 operands, then the next layer's (norm weight, qkv weight in HBM, qkv scale); outputs (next
+    qkv, next residual); the second all-reduce's result, the qkv weight and its DMA semaphore lead the scratch."""
+    ins, (nw2, wq_hbm, sq), (qkv_out, resout) = refs[:_N_OPS], refs[_N_OPS:_N_OPS + 3], refs[_N_OPS + 3:_N_OPS + 5]
+    y2, wq_v, wqsem, *scr = refs[_N_OPS + 5:]
+    _kernel(rank_ref, tab_ref, *ins, y2, resout, *scr, qkvn=(nw2, wq_hbm, sq, qkv_out, wq_v, wqsem), **kw)
+
+
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
-           wdma_at="entry"):
+           wdma_at="entry", nq=0, qkvn_eps=1e-6):
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
+    qkvn = nq > 0
+    assert not qkvn or (layers == 1 and not debug and not hier and not ar_shot & 2 and ar2l is None
+                        and not parse_probe(probe)[0]), "qkvn: one layer, flat second all-reduce, no probe"
     k = h
     nch = (rows - k) // fs
     assert nch * f2 == h, (rows, k, fs, h)
@@ -687,13 +750,17 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
         wdma_at=wdma_at,
-        **({"x2w": x2w} if layers == 2 else {}))
-    outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
+        **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps} if qkvn else {}))
+    if qkvn:
+        kern = functools.partial(_kernel_qkvn, **kern.keywords)
+    outs = [jax.ShapeDtypeStruct((mp, nq) if qkvn else (mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
                  jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     # x2: layer 1's (out, residual) and layer 2's glued (o_proj partial, residual), ahead of the shared scratch.
     scratch = [pltpu.VMEM((mp, h), BF16)] * (4 if layers == 2 else 0)
+    if qkvn:  # second all-reduce result, next layer's qkv weight, its DMA semaphore (_kernel_qkvn)
+        scratch += [pltpu.VMEM((mp, h), BF16), pltpu.VMEM((h, nq), jnp.float8_e4m3fn), pltpu.SemaphoreType.DMA((1,))]
     if layers == 2 and x2w:
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
                     pltpu.VMEM((is2 // 2, h), sw_dtype), pltpu.SemaphoreType.DMA((3,))]
@@ -734,6 +801,9 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     used += (layers - 1) * (4 * _nbytes((mp, h), BF16) + 2 * _nbytes((mp, h), BF16))  # x2 scratch + 2nd inputs
     if layers == 2 and x2w:
         used += _nbytes((e, h), gate_dtype) + _nbytes((h, is2), sw_dtype) + _nbytes((is2 // 2, h), sw_dtype)
+    if qkvn:  # y2, the qkv weight, its f32 accumulator and the per-chunk bf16 weight block, operands nw2 / sq
+        used += (_nbytes((mp, h), BF16) + _nbytes((h, nq), jnp.float8_e4m3fn) + _nbytes((mp, nq), F32)
+                 + _nbytes((h // n, _chunk(nq, QKV_CN)), BF16) + _nbytes((1, h), F32) + _nbytes((1, nq), F32))
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     kern = functools.partial(_scalars, kern, rank_axis is None, bool(hier))
     return pl.pallas_call(
@@ -745,7 +815,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
             num_scalar_prefetch=int(bool(hier)) + int(rank_axis is None),
             in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
                       [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2)
-            + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1),
+            + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1)
+            + ([vmem, hbm, vmem] if qkvn else []),
             out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
@@ -757,7 +828,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
             **({"skip_device_barrier": True} if "sdb" in copts else {}),
             **({"disable_semaphore_checks": True} if "dsc" in copts else {}),
             **({"disable_bounds_checks": True} if "dbc" in copts else {})),
-        name=f"mega_moe{'_x2' if layers == 2 else ''}{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}{f'_ar2l{ar2l}' if ar2l else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
+        name=f"mega_moe{'_x2' if layers == 2 else ''}{'_qkvn' if qkvn else ''}{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}{f'_ar2l{ar2l}' if ar2l else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
     )
 
 
@@ -765,7 +836,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
-             copts=(), x2w=False, wdma_at="entry"):
+             copts=(), x2w=False, wdma_at="entry", qkv_next=None):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -797,7 +868,14 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     second (timing probe, M1): a second layer's (x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     tw, ts, row_mask) run in the same call after this one (_kernel_x2); returns that layer's two outputs only.
     rank_axis: the shard_map mesh axis; the kernel takes its rank from lax.axis_index (rank is then unused, and
-    the call has no rank scalar-prefetch operand). copts: call-level compiler options (sdb / dsc / dbc)."""
+    the call has no rank scalar-prefetch operand). copts: call-level compiler options (sdb / dsc / dbc).
+
+    qkv_next = (norm_w2 [H] f32 = the next layer's Gemma input-norm weight + 1, wq [H, Nq] e4m3, sq [Nq] power-of-two
+    per-channel scale, eps2) or None (qkvn): the call also applies the next layer's residual add + RMSNorm and its
+    qkv projection, overlapped with the second all-reduce's all-gather, and returns (next qkv [T, Nq] bf16, next
+    residual = out + residual [T, H] bf16) instead of (out, residual). wq is pinned in HBM and DMA'd in-kernel at
+    entry. The residual is bitwise; the qkv is bf16(x * w2) @ bf16(wq) with the rsqrt after the contraction
+    (not the bits of the split-e4m3 qkv_proj)."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -839,7 +917,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
                   None if ar2l is None or hier_mode is not None else int(ar2l), 1 if second is None else 2,
                   rank_axis, frozenset(copts), bool(x2w and second is not None),
-                  wdma_at if wdma else "entry")
+                  wdma_at if wdma else "entry", 0 if qkv_next is None else int(qkv_next[1].shape[1]),
+                  1e-6 if qkv_next is None else float(qkv_next[3]))
     if wdma_at not in ("entry", "bar", "ar1"):
         raise ValueError(wdma_at)
     if set(copts) - {"sdb", "dsc", "dbc"}:
@@ -848,6 +927,10 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     ops = operands(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, row_mask)
     if second is not None:
         ops += operands(*second)
+    if qkv_next is not None:
+        nw2, wq, sq, _ = qkv_next
+        ops += (nw2.reshape(1, h).astype(F32), pltpu.with_memory_space_constraint(wq, pltpu.HBM),
+                sq.reshape(1, -1).astype(F32))
     outs = call(*pre, *ops)
     outs = [o[:t] for o in outs]
     if debug:
