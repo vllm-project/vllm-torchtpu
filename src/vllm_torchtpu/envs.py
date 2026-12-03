@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
+    VLLM_TPU_VERIFY_SHARD_TOPK: int = 0
 
 
 def env_with_choices(
@@ -1574,6 +1575,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool(
         "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
     ),
+    # Spec verify on vocabulary-shard candidates (runner/vocab_shard_verify.py).
+    # 0 = off.
+    "VLLM_TPU_VERIFY_SHARD_TOPK": env_nonnegative_int("VLLM_TPU_VERIFY_SHARD_TOPK", 0),
 }
 
 
