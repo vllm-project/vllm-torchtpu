@@ -12,12 +12,14 @@ holding it breaks every later test that starts a worker or an engine core. Same
 reason, and same shape, as tests/distributed/tpu_test_utils.py.
 """
 
+import ast
 import dataclasses
 import importlib
 import multiprocessing
 import os
 import traceback
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,6 +29,7 @@ import torch
 import vllm
 from torch import fx, nn
 from torch.utils._sympy.value_ranges import ValueRanges
+from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import (
     CompilationConfig,
@@ -538,7 +541,7 @@ def test_missing_guard_field_cannot_accept_a_bucket(field):
         unsupported_reason(env, 2048)
 
 
-def _trace_first_compiles_after_every_trace(cache_root):
+def _trace_first_compiles_after_every_trace(cache_root, *, warm_start=False):
     os.environ.update(
         TPU_PARALLEL_PRECOMPILE="1",
         LOCAL_RANK="0",
@@ -546,6 +549,7 @@ def _trace_first_compiles_after_every_trace(cache_root):
     buckets = [16, 2048, 4096, 8192]
     config, backend = prepare(cache_root)
     config.compilation_config.compile_sizes = buckets
+    starts = count_starts()
     vllm_torchtpu._patch_vllm_compile_all_ranges()
     model = build(TieredModel, config)
 
@@ -565,8 +569,12 @@ def _trace_first_compiles_after_every_trace(cache_root):
         assert backend.compiled == []
         deferred.compile()
 
-    # One compile per bucket, biggest first, each with its own trace's structure.
-    assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
+    if warm_start:
+        assert (starts.traced, starts.loaded) == (0, 3)
+        assert backend.compiled == []
+    else:
+        assert (starts.traced, starts.loaded) == (3, 0)
+        assert backend.compiled == [(8192, 4), (4096, 2), (2048, 1), (16, 1)]
     CALLS.clear()
     for num_tokens in buckets:
         assert run(model, config, num_tokens).shape[0] == num_tokens
@@ -574,9 +582,11 @@ def _trace_first_compiles_after_every_trace(cache_root):
 
 
 def test_trace_first_compiles_every_bucket_once_after_all_traces(tmp_path):
-    """Deferred compilation yields the same executables as the serial ladder,
-    built in one pass once every bucket group has been traced."""
+    """Serve all deferred buckets from disk in a fresh process."""
     in_child(partial(_trace_first_compiles_after_every_trace, str(tmp_path)))
+    in_child(
+        partial(_trace_first_compiles_after_every_trace, str(tmp_path), warm_start=True)
+    )
 
 
 def _trace_first_compiles_every_subgraph_across_traces(cache_root):
@@ -587,6 +597,13 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
     config, backend = prepare(
         cache_root, splitting_ops=["tpu_shape_variants_test::split"]
     )
+    config.compilation_config.cache_dir = cache_root
+    index = Path(cache_root) / "rank_0_0" / "backbone" / "vllm_compile_cache.py"
+    index.parent.mkdir(parents=True)
+    # Both traces read the old handle, but only the first trace rebuilds it.
+    stale = ((16, 16), 0, "tpu")
+    unused = ((32, 32), 0, "tpu")
+    index.write_text(repr({stale: "old handle", unused: "untouched handle"}))
     vllm_torchtpu._patch_vllm_compile_all_ranges()
     model = build(SplitWaveModel, config)
 
@@ -604,6 +621,10 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
         assert backend.compiled == []
         deferred.compile()
 
+    saved = ast.literal_eval(index.read_text())
+    assert Path(saved[stale]["graph_handle"][1]).is_file()
+    assert saved[unused] == "untouched handle"
+
     # Subgraph 0 has 0 waves; subgraph 1 has 1 wave up to 2048 and 2 at 4096.
     assert backend.compiled == [
         (4096, 0),
@@ -620,7 +641,8 @@ def _trace_first_compiles_every_subgraph_across_traces(cache_root):
 
     # Repeat session on a fresh model: no stale accepted/refused state carries over.
     backend.compiled.clear()
-    flat = build(FlatModel, config)
+    with set_model_tag("flat"):
+        flat = build(FlatModel, config)
     with set_current_vllm_config(config), shape_variants.warmup() as tracked:
         with shape_variants.trace_only() as deferred:
             for num_tokens in BUCKETS[:2]:
