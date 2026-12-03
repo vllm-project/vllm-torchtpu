@@ -226,6 +226,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PP_HANDOFF",
     "TPU_PP_RING_DEPTH",
     "TPU_PP_EXTRA_STEPS_IN_FLIGHT",
+    "TPU_PP_RING_VERIFY",
+    "TPU_PP_RING_VERIFY_MUTANT",
+    "TPU_PP_LAZY_PUSH",
     # The chunk scheduler's waiting order (engine side): it changes which
     # requests/buckets a step carries, not the compiled programs.
     "TPU_PP_WARM_FIRST",

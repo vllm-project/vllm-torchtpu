@@ -91,9 +91,6 @@ def _stage_without_full_attention(vllm_config: Any) -> str | None:
 # would otherwise be ignored and the pipeline would run differently from what
 # the deployment asked for.
 _REMOVED_PIPELINE_ENVS = {
-    "TPU_PP_LAZY_PUSH": (
-        "it timed the pushes of the removed lockstep hand-off. Unset it."
-    ),
     "TPU_PP_DYNAMIC_CHUNKS": (
         "set TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS instead."
     ),

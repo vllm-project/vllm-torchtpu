@@ -586,6 +586,7 @@ class TestRingPushAndSettle:
     def test_wave_push_settle_warmup_and_drain_flag(self):
         wave = MagicMock(spec=PPWave)
         wave.drain_before_handoff = True
+        wave._drain_group = None
         runner = _runner(
             _pp_handoff=None,
             _pp_wave=wave,
