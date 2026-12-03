@@ -44,6 +44,13 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
 DEFAULT_BLOCK_TOKENS = 256
+# `steps_v2` (TPU_MINIMAX_M3_QK_NORM_ROPE_V2): the default block, the smallest
+# grid step and the VMEM the double-buffered qkv (each piece's), cos_sin and
+# output blocks may take (half the default 32 MiB of scoped VMEM, the rest
+# left to the f32 temporaries).
+V2_BLOCK_TOKENS = 1280
+_MIN_STEP_TOKENS = 256
+_BLOCK_BYTES = 16 << 20
 
 
 def _rope_matrices(head_dim: int, rotary_dim: int) -> tuple[np.ndarray, np.ndarray]:
@@ -137,6 +144,8 @@ def _kernel(
         "q_head_major",
         "rotate_q",
         "block_tokens",
+        "piece_ranks",
+        "steps_v2",
         "interpret",
     ),
 )
@@ -154,6 +163,8 @@ def qk_norm_rope(
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
     extra: jax.Array | None = None,
+    piece_ranks: int = 0,
+    steps_v2: bool = False,
 ) -> tuple[jax.Array, ...]:
     """``(q, k, v, index_q, index_k)`` of ``qkv [T, (nq + 3 * nkv + 1) * D]``.
 
@@ -168,8 +179,20 @@ def qk_norm_rope(
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q), normed with the index_q row (one
     KV head) and rotated like index_q; a sixth output ``[T, E * D]`` holds
     them. The first five outputs are unchanged.
+
+    `steps_v2` (TPU_MINIMAX_M3_QK_NORM_ROPE_V2): grid steps of
+    `_step_tokens` rows (at most V2_BLOCK_TOKENS for the default block,
+    capped by _BLOCK_BYTES); ``qkv`` may then also come as a tuple of row
+    pieces of a sequence-parallel step (`_piece_rows`): piece ``p`` holds
+    row block ``p`` of each of the `piece_ranks` ranks' shards, read in
+    place; the outputs are in step order. Rows are independent: same bits
+    at any step.
     """
-    num_tokens = qkv.shape[0]
+    pieces = tuple(qkv) if isinstance(qkv, (tuple, list)) else (qkv,)
+    if len(pieces) > 1 and (not steps_v2 or rotate_q or extra is not None):
+        raise ValueError("qkv row pieces need steps_v2, without rotate_q / extra")
+    qkv = pieces[0]
+    num_tokens = sum(p.shape[0] for p in pieces)
     nq, nkv, d = num_heads, num_kv_heads, head_dim
     ne = 0 if extra is None else extra.shape[1] // d
     if extra is not None and (
@@ -185,10 +208,22 @@ def qk_norm_rope(
         # The rope's partner lanes move on the MXU, exact for bf16 values.
         raise NotImplementedError(f"qk_norm_rope takes bf16 qkv, got {qkv.dtype}.")
     rotary_dim = cos_sin.shape[1]
-    # Whole-array blocks for small batches (any row count); else multiples
-    # of the 16-row bf16 tile, the last block partial.
-    block_t = max(1, min(num_tokens, block_tokens))
     rows = lambda i: (i, 0)  # noqa: E731
+    piece_specs = None
+    if steps_v2:
+        if block_tokens == DEFAULT_BLOCK_TOKENS:
+            block_tokens = V2_BLOCK_TOKENS
+        width = (len(pieces) + 1) * qkv.shape[1] + rotary_dim  # inputs and outputs
+        block_tokens = min(block_tokens, _BLOCK_BYTES // (2 * qkv.dtype.itemsize * width))
+        if len(pieces) > 1:
+            block_t = max(1, min(num_tokens, block_tokens))
+            piece_specs, block_t = _piece_rows(pieces, piece_ranks, block_t)
+        else:
+            block_t = _step_tokens(num_tokens, block_tokens)
+    else:
+        # Whole-array blocks for small batches (any row count); else multiples
+        # of the 16-row bf16 tile, the last block partial.
+        block_t = max(1, min(num_tokens, block_tokens))
     kv_shape = jax.ShapeDtypeStruct((num_tokens, nkv * d), qkv.dtype)
     if q_head_major:
         q_spec = pl.BlockSpec((nq, block_t, d), lambda i: (0, i, 0))
@@ -198,14 +233,14 @@ def qk_norm_rope(
         q_shape = jax.ShapeDtypeStruct((num_tokens, nq * d), qkv.dtype)
     kv_spec = pl.BlockSpec((block_t, nkv * d), rows)
     in_specs = [
-        pl.BlockSpec((block_t, qkv.shape[1]), rows),
+        *(piece_specs or [pl.BlockSpec((block_t, qkv.shape[1]), rows)]),
         pl.BlockSpec((block_t, rotary_dim), rows),
         pl.BlockSpec(weight.shape, lambda i: (0, 0)),
         pl.BlockSpec((d, d), lambda i: (0, 0)),
         pl.BlockSpec((2, rotary_dim, d), lambda i: (0, 0, 0)),
     ]
     operands = [
-        qkv,
+        *pieces,
         cos_sin,
         weight.astype(jnp.float32),
         *(jnp.asarray(m, jnp.bfloat16) for m in _rope_matrices(d, rotary_dim)),
@@ -216,9 +251,17 @@ def qk_norm_rope(
     if ne:
         in_specs.append(pl.BlockSpec((block_t, ne * d), rows))
         operands.append(extra)
+    kernel = _kernel
+    if len(pieces) > 1:
+        kernel = functools.partial(
+            _pieces_kernel,
+            kernel,
+            len(pieces),
+            num_tokens // (len(pieces) * piece_ranks) // block_t,
+        )
     return pl.pallas_call(
         functools.partial(
-            _kernel,
+            kernel,
             num_heads=nq,
             num_kv_heads=nkv,
             head_dim=d,
@@ -250,3 +293,57 @@ def qk_norm_rope(
         interpret=interpret,
         name="minimax_m3_qk_norm_rope",
     )(*operands)
+
+
+def _step_tokens(num_tokens: int, block_tokens: int) -> int:
+    """Rows of one grid step over one qkv block (`steps_v2`): the largest
+    multiple of 16 (the bf16 row tile) from _MIN_STEP_TOKENS up to
+    `block_tokens` dividing the rows into at least two steps; else one
+    whole-array block up to `block_tokens` rows (any row count), or 16-row
+    multiples up to it, the last block partial."""
+    top = min(block_tokens, num_tokens // 2) // 16 * 16
+    for tokens in range(top, _MIN_STEP_TOKENS - 1, -16):
+        if num_tokens % tokens == 0:
+            return tokens
+    if num_tokens <= block_tokens:
+        return max(1, num_tokens)
+    return max(16, block_tokens // 16 * 16)
+
+
+def _piece_rows(
+    pieces: tuple[jax.Array, ...], ranks: int, block_t: int
+) -> tuple[list[pl.BlockSpec], int]:
+    """Input specs reading step-order row blocks of ``block_t`` rows from
+    the pieces in place (step row block i is in one piece), and the block
+    size: a divisor of a rank's rows per piece."""
+    n, rows, width = len(pieces), pieces[0].shape[0], pieces[0].shape[1]
+    if ranks < 1 or any(p.shape != pieces[0].shape for p in pieces) or rows % ranks:
+        raise ValueError(
+            f"{n} pieces of {[p.shape for p in pieces]} over {ranks} ranks"
+        )
+    per = rows // ranks
+    tiles = [b for b in range(min(per, block_t) // 16 * 16, 0, -16) if per % b == 0]
+    if not tiles:
+        raise ValueError(f"{per} rows per rank and piece do not tile 16-row blocks")
+    block_t = tiles[0]
+    bpp = per // block_t  # blocks per rank and piece
+
+    def spec(k):
+        def index(i):
+            r, p, h = i // (n * bpp), i // bpp % n, i % bpp
+            h = jnp.where(p == k, h, jnp.where(p > k, bpp - 1, 0))
+            return r * bpp + h, 0
+
+        return pl.BlockSpec((block_t, width), index)
+
+    return [spec(k) for k in range(n)], block_t
+
+
+def _pieces_kernel(kernel, n, bpp, *refs, **kw):
+    """`kernel` on the piece the grid step's step-order rows are in."""
+    piece = pl.program_id(0) // bpp % n
+    for k in range(n):
+
+        @pl.when(piece == k)
+        def _(k=k):
+            kernel(refs[k], *refs[n:], **kw)

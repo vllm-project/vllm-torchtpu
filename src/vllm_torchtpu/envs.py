@@ -223,6 +223,7 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTE_GLUE_MAX_ROWS: int = 0
     TPU_MOE_ROUTE_GLUE_FLAT_MIN_ROWS: int = 1024
     TPU_MOE_ROUTE_GLUE_SMALL_MAX_ROWS: int = 0
+    TPU_MINIMAX_M3_QK_NORM_ROPE_V2: bool = False
     TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS: int = 0
     TPU_MINIMAX_M3_QK_NORM_ROPE_ROTATE_Q: int = 0
     TPU_MOE_TOPK_WEIGHTS_FLOAT32: bool = False
@@ -2074,6 +2075,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax M3 fused qk norm + rope kernel: token block of calls with at
     # least this many tokens (0, default: the kernel's 256). Fewer grid
     # steps on large prefill chunks; same bits.
+    # qk_norm_rope v2 (547057269d): grid steps of up to 1280 rows dividing
+    # the step (capped at 16 MiB of blocks; same bits, rows are independent),
+    # and an SP step's two gathered row pieces read in place by one call
+    # instead of their step-order concat. Default off (256-row blocks).
+    "TPU_MINIMAX_M3_QK_NORM_ROPE_V2": env_bool("TPU_MINIMAX_M3_QK_NORM_ROPE_V2", default=False),
     "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS": env_int(
         "TPU_MINIMAX_M3_QK_NORM_ROPE_BLOCK_TOKENS", 0
     ),

@@ -250,7 +250,7 @@ def cache_dtype(cache_config: CacheConfig | None) -> torch.dtype:
 
 
 def norm_rope_heads(
-    qkv: torch.Tensor,
+    qkv: torch.Tensor | list[torch.Tensor],
     positions: torch.Tensor,
     num_heads: int,
     num_kv_heads: int,
@@ -288,8 +288,12 @@ def norm_rope_heads(
             + 1.0
         )
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
-    cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
+    first = qkv[0] if isinstance(qkv, list) else qkv
+    cos_sin = rotary_emb._match_cos_sin_cache_dtype(first)
     cos_sin = cos_sin.index_select(0, positions.flatten())
+    if isinstance(qkv, list):
+        # TPU_MINIMAX_M3_QK_NORM_ROPE_V2: an SP step's two row pieces, read in place.
+        return op(*qkv, cos_sin, weight)
     if extra is not None:
         # TPU_MINIMAX_M3_MSA_INDEX_SPLIT_LOCAL_Q: the other lanes' index heads.
         return op(qkv, cos_sin, weight, extra)
@@ -590,6 +594,24 @@ class MiniMaxM3SparseAttention(nn.Module):
                     xq_op(rotate_q=False),
                     xq_op(rotate_q=True) if self.norm_rope_rot_op is not None else None,
                 )
+        # TPU_MINIMAX_M3_QK_NORM_ROPE_V2: an SP step's two gathered row pieces
+        # (TPU_MINIMAX_M3_SP_ATTN_PIECES) read in place by one kernel call,
+        # without the step-order concat (plain q, no index-split lanes).
+        self.pieces_norm_rope_op = (
+            get_qk_norm_rope_op(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                eps,
+                self.q_head_major,
+                piece_ranks=tp_size,
+            )
+            if tp_size > 1
+            and envs.TPU_MINIMAX_M3_QK_NORM_ROPE_V2
+            and self.norm_rope_rot_op is None
+            and self.norm_rope_xq_ops is None
+            else None
+        )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -693,10 +715,16 @@ class MiniMaxM3SparseAttention(nn.Module):
             if qkv is None:
                 qkv = self._qkv(hidden_states)
             return mkb_backbone.attn_forward(self, mkb_step, qkv)
+        qkv_pieces = None
         if qkv is None and isinstance(hidden_states, list):
             # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
-            # project each as it lands, then put the rows in step order.
-            qkv = _step_rows([self._qkv(p) for p in hidden_states])
+            # project each as it lands, then put the rows in step order (or,
+            # TPU_MINIMAX_M3_QK_NORM_ROPE_V2, read two pieces in place).
+            qkv = [self._qkv(p) for p in hidden_states]
+            if len(qkv) == 2 and getattr(self, "pieces_norm_rope_op", None) is not None:
+                qkv_pieces, qkv = qkv, None
+            else:
+                qkv = _step_rows(qkv)
         elif qkv is None:
             qkv = self._qkv(hidden_states)
         norm_rope_op = self.norm_rope_op
@@ -724,10 +752,12 @@ class MiniMaxM3SparseAttention(nn.Module):
                 norm_rope_op, rot_op = xq_ops
             else:
                 lane_touch = local_index_q.touch(ext)
-        if rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
+        if qkv_pieces is not None:
+            norm_rope_op = self.pieces_norm_rope_op
+        elif rot_op is not None and self.takes_rotated_q(qkv.shape[0]):
             norm_rope_op = rot_op
         q, k, v, index_q, index_k, *xq = norm_rope_heads(
-            qkv,
+            qkv if qkv_pieces is None else qkv_pieces,
             positions,
             self.num_heads,
             self.num_kv_heads,
@@ -738,7 +768,9 @@ class MiniMaxM3SparseAttention(nn.Module):
             norm_hoist.qk_table(self),
             **({} if xq_in is None else {"extra": xq_in}),
         )
-        num_tokens = qkv.shape[0]
+        num_tokens = (
+            qkv.shape[0] if qkv_pieces is None else sum(x.shape[0] for x in qkv_pieces)
+        )
         if not self.q_head_major:
             q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
