@@ -1668,6 +1668,16 @@ def sparse_mla_attention_dcp(
             from vllm_torchtpu.layers.adapter.cp_mla_attention import _merge_chunks
 
             out_pieces = _merge_chunks(topk_idx.shape[0])
+        out_vmem_max = envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
+        q_vmem_max = envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS
+        if q_vmem_max > out_vmem_max:
+            logger.warning_once(
+                "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS (%d) exceeds "
+                "TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS (%d); q_vmem only takes "
+                "effect where out_vmem is active.",
+                q_vmem_max,
+                out_vmem_max,
+            )
         attn = sparse_mla_kernel.sparse_ragged_paged_attention(
             q,
             kv_cache_nope,
@@ -1721,6 +1731,10 @@ def sparse_mla_attention_dcp(
                 envs.TPU_DCP_MLA_OUT_VMEM_MIB * 1024 * 1024
                 if topk_idx.shape[0] <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS
                 else 0
+            ),
+            q_vmem=bool(
+                envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS > 0
+                and topk_idx.shape[0] <= envs.TPU_DCP_MLA_Q_VMEM_MAX_TOKENS
             ),
             **chunk_kwargs,
             **split_kwargs,

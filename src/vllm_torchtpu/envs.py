@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     TPU_MLA_FUSED_XCHG_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
+    TPU_DCP_MLA_Q_VMEM_MAX_TOKENS: int = 0
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
     TPU_DCP_MLA_MERGE_PIECES: int = 2
@@ -791,6 +792,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefetches it may run under the call). The kernel's scratch is ~13 MiB
     # at T = 64; 32 is the pinned fused small all-to-all calls' limit.
     "TPU_DCP_MLA_OUT_VMEM_MIB": env_int("TPU_DCP_MLA_OUT_VMEM_MIB", 32),
+    # With TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: leave `q` and `q_pe` unpinned
+    # (instead of forcing them to HBM) on single-chunk decode calls when the
+    # padded `compile_sizes` bucket (`topk_idx.shape[0]`) is at most this many
+    # tokens, so VMEM producers can feed attention directly from VMEM without a
+    # VMEM->HBM->VMEM round-trip. Kept separate from OUT_VMEM_MAX_TOKENS because
+    # keeping `q` + `q_pe` in VMEM alongside the output buffer more than doubles
+    # attention VMEM footprint and may require a lower bucket cap than out_vmem
+    # alone (only effective where out_vmem is also active; 0 = off).
+    "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", 0
+    ),
     # The DCP small all-gather (TPU_DCP_INDEXER_SMALL_AG) and small all-to-all
     # (TPU_DCP_MLA_SEND_SMALL_A2A) take their data operand constrained to HBM.
     # Unconstrained (pl.ANY), XLA stages it into VMEM with a copy-start/-done

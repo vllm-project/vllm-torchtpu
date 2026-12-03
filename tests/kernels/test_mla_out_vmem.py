@@ -23,6 +23,9 @@ bit-identical and 0 on them. Positive control: a padding row whose lse is not
 -inf lets the undefined partial into the rescale.
 """
 
+import json
+import re
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -38,6 +41,21 @@ TOKENS, HEADS, NOPE, RAW_HEAD, TOPK, CAP, RANKS = 64, 32, 512, 256, 2048, 512, 8
 PAGE_SIZE, CACHE_TOKENS = 256, 8192
 K_SCALE, SM_SCALE = 0.75, 0.125
 OUT_VMEM_BYTES = 32 * 1024 * 1024
+
+
+def _attention_input_hbm_count(mlir_text: str) -> int:
+    """Count color=0 (HBM) input constraints on the out_vmem attention custom_call."""
+    for m in re.finditer(r'backend_config = "(.*?)"', mlir_text):
+        raw = m.group(1).replace(r"\22", '"')
+        if "output_memory_space_colors" not in raw:
+            continue
+        cfg = json.loads(raw)
+        return sum(
+            1
+            for entry in cfg["custom_call_config"].get("input_memory_space_colors", [])
+            if entry.get("color") == 0
+        )
+    raise AssertionError("attention custom_call backend_config not found")
 
 
 def _require_tpu():
@@ -110,7 +128,7 @@ ARRAYS = (
 )
 
 
-def _attention(*arrays, out_vmem):
+def _attention(*arrays, out_vmem, q_vmem=False):
     ql_nope, nope, rope, topk, block_tables, cu_q_lens, distribution, q_raw, table = (
         arrays
     )
@@ -144,6 +162,7 @@ def _attention(*arrays, out_vmem):
         decode_row_widths=(128, 256, 384),
         decode_body_levers=sparse_mla.DECODE_BODY_DEFAULT,
         out_vmem=out_vmem,
+        q_vmem=q_vmem,
     )
 
 
@@ -151,9 +170,11 @@ def _arrays(p):
     return tuple(p[k] for k in ARRAYS)
 
 
-def _call(p, out_vmem):
+def _call(p, out_vmem, q_vmem=False):
     out_vmem = OUT_VMEM_BYTES if out_vmem else 0
-    out, lse = jax.block_until_ready(_attention(*_arrays(p), out_vmem=out_vmem))
+    out, lse = jax.block_until_ready(
+        _attention(*_arrays(p), out_vmem=out_vmem, q_vmem=q_vmem)
+    )
     return np.asarray(out), np.asarray(lse)
 
 
@@ -183,6 +204,21 @@ def test_written_rows_and_merge_bit_identical(real):
     assert not on_x[:, real:].any()
 
 
+@pytest.mark.parametrize("real", [36, 64])
+def test_q_vmem_written_rows_and_merge_bit_identical(real):
+    _require_tpu()
+    p = _problem(real, seed=real)
+    off_out, off_lse = _call(p, out_vmem=True, q_vmem=False)
+    on_out, on_lse = _call(p, out_vmem=True, q_vmem=True)
+    assert np.array_equal(_bits16(on_out[:real]), _bits16(off_out[:real]))
+    assert np.array_equal(on_lse[:real].view(np.uint32), off_lse[:real].view(np.uint32))
+    assert np.all(on_lse[real:] == -np.inf) and np.all(off_lse[real:] == -np.inf)
+    assert np.array_equal(
+        _rescaled(on_out, on_lse, p["other_lses"]),
+        _rescaled(off_out, off_lse, p["other_lses"]),
+    )
+
+
 def test_positive_control_padding_lse():
     _require_tpu()
     real = 36
@@ -202,13 +238,26 @@ def test_switch_places_outputs_in_vmem():
     _require_tpu()
     p = _problem(64, seed=64)
 
-    def lowered(out_vmem):
+    def lowered(out_vmem, q_vmem=False):
         return (
-            jax.jit(_attention, static_argnames="out_vmem")
-            .lower(*_arrays(p), out_vmem=OUT_VMEM_BYTES if out_vmem else 0)
+            jax.jit(_attention, static_argnames=("out_vmem", "q_vmem"))
+            .lower(
+                *_arrays(p), out_vmem=OUT_VMEM_BYTES if out_vmem else 0, q_vmem=q_vmem
+            )
             .as_text()
         )
 
     on, off = lowered(True), lowered(False)
     assert "output_memory_space_colors" in on and "capw_4-ov" in on
     assert "output_memory_space_colors" not in off and "capw_4-ov" not in off
+
+    qv_on = lowered(True, q_vmem=True)
+    qv_no_ov = lowered(False, q_vmem=True)
+    assert "capw_4-ov-qv" in qv_on
+    assert "capw_4-ov-qv" not in on
+    assert "capw_4-ov-qv" not in qv_no_ov
+    assert "output_memory_space_colors" not in qv_no_ov
+    # Unpinning q and q_pe drops two HBM (color 0) input constraints vs q_vmem=False.
+    hbm_on = _attention_input_hbm_count(on)
+    hbm_qv = _attention_input_hbm_count(qv_on)
+    assert hbm_qv == hbm_on - 2
