@@ -154,17 +154,7 @@ def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bo
     k, n = w8.shape
     if e4m3_dot.vmem_limit_bytes(rows, k, n) > e4m3_dot.MAX_VMEM_LIMIT:
         return False
-    name = ".".join(prefix.split(".")[-2:])
-    if not prefix.endswith("qkv_proj") and (name, rows) not in _VMEM_LOGGED:
-        # Trace time, once per (linear kind, bucket).
-        _VMEM_LOGGED.add((name, rows))
-        logger.warning(
-            "fp8 split VMEM dot: %s [%d, %d] at %d rows "
-            "(TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS)", name, k, n, rows)
     return True
-
-
-_VMEM_LOGGED: set[tuple[str, int]] = set()
 
 
 def _e4m3_rows_matmul(
