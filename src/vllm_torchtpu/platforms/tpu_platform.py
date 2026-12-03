@@ -433,6 +433,7 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_PUSH_LIGHT_PREPUSH",
         "MOE_FUSED_EP_PUSH_SINGLE_BARRIER",
         "MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER",
+        "MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import

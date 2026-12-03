@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_PLAN_KERNEL: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
+    MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER: tuple[int, ...] = ()
     TPU_MOE_EPLB_DYNAMIC: bool = False
     TPU_MOE_EPLB_MODE: str = "decode_only"
     TPU_MOE_EPLB_WINDOW_STEPS: int = 16
@@ -638,7 +639,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ROPE_PAIRED_ROWS": env_bool("TPU_ROPE_PAIRED_ROWS", default=True),
     # DSpark draft layers under MOE_FUSED_EP_KERNEL_IMPL=push: build their
     # fused EP op with sc_prepush=1 and two tile-height rungs instead of the
-    # process-wide MOE_FUSED_EP_PUSH_SC_PREPUSH / ..._HEIGHT_RUNGS_OVERRIDE.
+    # process-wide MOE_FUSED_EP_PUSH_SC_PREPUSH / ..._HEIGHT_RUNGS_OVERRIDE /
+    # MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER (cleared).
     # Target layers are untouched. EP16 draft shape on 2x v7x hosts
     # (t_local=240, topk=3, 8 local experts): 161.8 -> 135.8 us per layer
     # (kernel + exposed SparseCore wait), output bit-identical.
@@ -987,6 +989,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel.
     "MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE": lambda: int(
         os.getenv("MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE", "0") or 0
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push: the tile heights as comma-separated rows,
+    # e.g. "32,64,128", instead of the equal steps of the rung count above:
+    # a short decode rung without a body copy per step. Empty is unset; the
+    # kernel refuses a bad ladder or one set with the override. DSV41's config
+    # refuses the override but not this, its opt-in decode-ladder A/B knob.
+    "MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER": lambda: tuple(
+        int(h)
+        for h in os.getenv("MOE_FUSED_EP_PUSH_HEIGHT_RUNGS_LADDER", "").split(",")
+        if h.strip()
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: how many destination expert-visit
     # positions the SparseCore pushes before the TensorCore MoE kernel starts
