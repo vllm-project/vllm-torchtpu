@@ -177,6 +177,32 @@ def test_verify_logits_decides_once_per_step(monkeypatch):
     assert s.verify_logits(s.runner, object(), "hidden", "indices") is None
 
 
+def test_verify_logits_takes_the_shared_hook_call():
+    """The shared runner calls verify_logits with the chunk's spec-decode
+    metadata and row range as keywords (tpu_runner execute_model)."""
+    import inspect
+
+    from vllm_torchtpu.runner.model_adapters import ModelHooks
+
+    base = inspect.signature(ModelHooks.verify_logits).parameters
+    own = inspect.signature(RunnerSteps.verify_logits).parameters
+    assert list(own) == list(base)
+    s = _steps()
+    s._samples_candidates = lambda so: False
+    assert (
+        s.verify_logits(
+            s.runner,
+            object(),
+            "hidden",
+            "indices",
+            md=object(),
+            cur_start_idx=0,
+            cur_end_idx=4,
+        )
+        is None
+    )
+
+
 def test_profiles_turn_on_the_shared_runner_features():
     """Every SharedFeatures field the reference runner copy implemented is
     mapped from a plan feature or always on."""

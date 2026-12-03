@@ -371,10 +371,20 @@ class RunnerSteps(ModelHooks):
             )
         return None
 
-    def verify_logits(self, runner, scheduler_output, hidden_states, logits_indices):
+    def verify_logits(
+        self,
+        runner,
+        scheduler_output,
+        hidden_states,
+        logits_indices,
+        md=None,
+        cur_start_idx=0,
+        cur_end_idx=0,
+    ):
         """VLLM_TPU_CANDIDATE_SAMPLING: this rank's vocab shard only; the
         verify program exchanges per-shard candidates instead of the full
-        logits."""
+        logits. Takes the shared hook's ``md`` and row range, which it does
+        not need."""
         step, candidates = self._candidates_step
         if step is not scheduler_output:
             candidates = self._samples_candidates(scheduler_output)
