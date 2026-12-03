@@ -271,6 +271,28 @@ def test_import_free_check_passes_when_register_adds_a_model_adapter(
     assert res.returncode == 0, res.stderr[-3000:]
 
 
+def test_import_free_check_passes_when_register_registers_whole_step_pcp(
+    tmp_path,
+) -> None:
+    (tmp_path / "_test_pcp").mkdir()
+    (tmp_path / "_test_pcp" / "__init__.py").write_text(
+        "def register():\n"
+        "    from types import SimpleNamespace\n"
+        "    from vllm_torchtpu.distributed.pcp import (\n"
+        "        pcp_splits_tokens,\n"
+        "        register_whole_step_pcp_architectures,\n"
+        "    )\n"
+        "    register_whole_step_pcp_architectures('XForCausalLM')\n"
+        "    cfg = SimpleNamespace(\n"
+        "        model_config=SimpleNamespace(architecture='XForCausalLM')\n"
+        "    )\n"
+        "    assert pcp_splits_tokens(cfg) is False\n"
+    )
+
+    res = _check_import_free("_test_pcp", str(tmp_path))
+    assert res.returncode == 0, res.stderr[-3000:]
+
+
 def test_import_free_check_fails_without_register(tmp_path) -> None:
     (tmp_path / "_test_bare").mkdir()
     (tmp_path / "_test_bare" / "__init__.py").write_text("X = 1\n")
