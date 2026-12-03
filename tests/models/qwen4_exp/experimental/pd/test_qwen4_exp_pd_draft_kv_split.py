@@ -47,8 +47,8 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from tests.models.qwen4_exp.experimental.pd import (
-    test_qwen4_exp_pd_route as rtt,  # noqa: E402
+from tests.models.qwen4_exp.experimental.pd import (  # noqa: E402
+    test_qwen4_exp_pd_route as rtt,
 )
 
 st = rtt.st
@@ -334,7 +334,6 @@ _SPLIT_OWNERS = (
 
 
 def test_key_off_keeps_the_refusal(monkeypatch):
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
     monkeypatch.delenv("QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS", raising=False)
     assert st.draft_kv_split_keys_enabled() is False
     with pytest.raises(ValueError, match="refuses VLLM_TPU_QSA_COMPRESSED_DCP=1"):
@@ -342,8 +341,7 @@ def test_key_off_keeps_the_refusal(monkeypatch):
 
 
 def test_key_on_admits_split_compressed_keys(monkeypatch):
-    # test_qwen4_exp_pd_staging.py's test_check_draft_kv_refuses_compressed_dcp, inverted.
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
+    # Inverse of test_qwen4_exp_pd_staging.test_check_draft_kv_refuses_compressed_dcp.
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS", "1")
     assert st.draft_kv_split_keys_enabled() is True
     st.check_draft_kv(set(), _ST_DST, 4, _SPLIT_OWNERS)
@@ -351,14 +349,10 @@ def test_key_on_admits_split_compressed_keys(monkeypatch):
 
 def test_key_on_keeps_every_other_refusal(monkeypatch):
     monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_SPLIT_KEYS", "1")
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
     with pytest.raises(ValueError, match="no pages for"):
         st.check_draft_kv({_ST_DRAFT + ".compressed_k"}, _ST_DST, 4, _SPLIT_OWNERS)
     with pytest.raises(ValueError, match="needs VLLM_TPU_QSA_MTP_KV_DCP=1"):
         st.check_draft_kv(set(), _ST_DST, 4, (_ST_TARGET, _ST_TARGET + ".compressed_k"))
-    monkeypatch.setenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", "1")
-    with pytest.raises(ValueError, match="QWEN4_EXP_PD_ZERO_DRAFT_KV=1 would zero"):
-        st.check_draft_kv(set(), _ST_DST, 4, _SPLIT_OWNERS)
 
 
 def test_key_registered_off_by_default_and_compile_neutral(monkeypatch):

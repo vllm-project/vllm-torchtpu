@@ -41,6 +41,8 @@ byte first (``kernels/typed_ldst.py``, ``megakernel_runtime/qwen38_gdn_state``).
 import copy
 import dataclasses
 import math
+import os
+import threading
 import time
 import types
 from collections.abc import Sequence
@@ -59,21 +61,6 @@ except ImportError:  # loaded by path (tests, the landing microbench): no packag
     )
     pd_route = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(pd_route)
-
-try:
-    from . import pd_shared_compressed
-except ImportError:  # loaded by path: no package
-    import importlib.util as _ilu
-    import pathlib as _pl
-    import sys as _sys
-
-    _spec = _ilu.spec_from_file_location(
-        "qwen4_exp_pd_shared_compressed",
-        _pl.Path(__file__).with_name("pd_shared_compressed.py"),
-    )
-    pd_shared_compressed = _ilu.module_from_spec(_spec)
-    _sys.modules[_spec.name] = pd_shared_compressed  # its dataclasses look it up
-    _spec.loader.exec_module(pd_shared_compressed)
 
 try:
     from vllm_torchtpu.logger import init_logger
@@ -189,16 +176,104 @@ def fast_admit() -> bool:
     return bool(envs.QWEN4_EXP_PD_FAST_ADMIT)
 
 
-def force_gap_fraction() -> float:
-    """QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP, a fraction in [0, 1)."""
+def gather_bulk_enabled() -> bool:
+    """VLLM_TPU_PD_GATHER_BULK: bulk-tile DMA row gather when literally ``"1"``."""
     from vllm_torchtpu.models.qwen4_exp.experimental import envs
 
-    value = float(envs.QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP)
-    if not 0.0 <= value < 1.0:
-        raise ValueError(
-            f"QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP must be in [0, 1), got {value}"
-        )
-    return value
+    return bool(envs.VLLM_TPU_PD_GATHER_BULK)
+
+
+def staging_fold_enabled() -> bool:
+    """VLLM_TPU_PD_STAGING_FOLD: per-segment direct pool scatter when ``"1"``."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    return bool(envs.VLLM_TPU_PD_STAGING_FOLD)
+
+
+GBULK_BIND = "q38 PDGBULK bind rank=%d tp_rank=%d tp_size=%d pid=%d bulk=%d"
+GBULK_MISMATCH = (
+    "q38 PDGBULK MISMATCH rank=%d tp_rank=%d tp_size=%d pid=%d op=%s bind=%d "
+    "traced=%s rows=%d bulk=%d"
+)
+FOLD_BIND = "q38 PDFOLD bind rank=%d tp_rank=%d tp_size=%d pid=%d fold=%d"
+FOLD_MISMATCH = (
+    "q38 PDFOLD MISMATCH rank=%d tp_rank=%d tp_size=%d pid=%d op=%s bind=%d "
+    "traced=%s concat=%d fold=%d"
+)
+
+
+def _gbulk_rank(rank) -> tuple[int, int, int, int]:
+    """(world_rank, tp_rank, tp_size, pid) for PD gather/fold log lines."""
+    world_rank = -1
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            world_rank = int(dist.get_rank())
+    except Exception as exc:
+        logger.debug("torch.distributed rank unavailable for log line: %s", exc)
+    return (
+        world_rank,
+        int(getattr(rank, "tp_rank", -1)),
+        int(getattr(rank, "tp_size", -1)),
+        os.getpid(),
+    )
+
+
+def gather_bulk_bind_line(rank, bulk: bool) -> str:
+    """Log per-rank VLLM_TPU_PD_GATHER_BULK engagement at consumer build."""
+    line = GBULK_BIND % (*_gbulk_rank(rank), int(bool(bulk)))
+    logger.info(line)
+    return line
+
+
+def gather_bulk_mismatch(consumer, op_name: str, before: tuple[int, int]) -> None:
+    """Verify traced DMA row gathers match the consumer's ``_gather_bulk`` bind."""
+    rows, bulk = (now - was for now, was in zip(_gather_counts(), before))
+    if rows + bulk == 0:
+        return
+    bind = bool(getattr(consumer, "_gather_bulk", False))
+    traced = "mixed" if rows and bulk else ("1" if bulk else "0")
+    if traced == str(int(bind)):
+        return
+    line = GBULK_MISMATCH % (
+        *_gbulk_rank(getattr(consumer, "rank", None)),
+        op_name,
+        int(bind),
+        traced,
+        rows,
+        bulk,
+    )
+    logger.error(line)
+    raise RuntimeError(line)
+
+
+def staging_fold_bind_line(rank, fold: bool) -> str:
+    """Log per-rank VLLM_TPU_PD_STAGING_FOLD engagement at consumer build."""
+    line = FOLD_BIND % (*_gbulk_rank(rank), int(bool(fold)))
+    logger.info(line)
+    return line
+
+
+def staging_fold_mismatch(consumer, op_name: str, before: tuple[int, int]) -> None:
+    """Verify traced landing writes match the consumer's ``_staging_fold`` bind."""
+    concat, fold = (now - was for now, was in zip(_write_counts(), before))
+    if concat + fold == 0:
+        return
+    bind = bool(getattr(consumer, "_staging_fold", False))
+    traced = "mixed" if concat and fold else ("1" if fold else "0")
+    if traced == str(int(bind)):
+        return
+    line = FOLD_MISMATCH % (
+        *_gbulk_rank(getattr(consumer, "rank", None)),
+        op_name,
+        int(bind),
+        traced,
+        concat,
+        fold,
+    )
+    logger.error(line)
+    raise RuntimeError(line)
 
 
 # The producer's prefix hit in its kv_transfer_params (q38 F2 option (a)):
@@ -276,13 +351,6 @@ def check_draft_kv(missing, dst_owners, main_dcp: int, main_dcp_owners) -> None:
             f"QWEN4_EXP_PD_DRAFT_KV=1: the producer's plan has no pages for "
             f"{sorted(missing)}; every decode owner, the MTP draft's included, "
             "must land from the producer"
-        )
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs
-
-    if envs.QWEN4_EXP_PD_ZERO_DRAFT_KV:
-        raise ValueError(
-            "QWEN4_EXP_PD_ZERO_DRAFT_KV=1 would zero the draft KV that "
-            "QWEN4_EXP_PD_DRAFT_KV=1 lands; unset one of them"
         )
     if (
         any(name.endswith(".compressed_k") for name in main_dcp_owners)
@@ -700,32 +768,15 @@ def main_rows_np(
     rank,
     start=0,
     src_first=0,
-    src_pcp=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``main_rows`` as int64 arrays, vectorized (a 100k-token load has a
-    row per token per layer: the Python loop took ~0.7 s per request on the
-    decode's worker thread, stalling its steps).
-
-    ``src_pcp = (P, I)``: a PCP producer split this owner's main KV over its P
-    ranks in units of I tokens (``qsa_rpa.dcp_owner_row``); ``src_pages`` is
-    then one staged page list per producer rank, a page per P-page entry, and
-    ``src_first`` counts entries."""
+    """``main_rows`` as int64 arrays, vectorized."""
     t = np.arange(start, num_tokens, dtype=np.int64)
     d = rank.main_dcp
     if d > 1:
         t = t[(t // dst_block) % d == rank.dcp_rank]
+    sp = np.asarray(src_pages, dtype=np.int64)
     dp = np.asarray(dst_pages, dtype=np.int64)
-    if src_pcp is not None:
-        p, interleave = src_pcp
-        span = p * src_block
-        offset = t % span
-        owner = (offset // interleave) % p
-        row = offset // (interleave * p) * interleave + offset % interleave
-        by_rank = np.asarray(src_pages, dtype=np.int64)  # [P, entries staged]
-        src = by_rank[owner, t // span - src_first] * src_block + row
-    else:
-        sp = np.asarray(src_pages, dtype=np.int64)
-        src = sp[t // src_block - src_first] * src_block + t % src_block
+    src = sp[t // src_block - src_first] * src_block + t % src_block
     dst = dp[t // (d * dst_block)] * dst_block + t % dst_block
     return src, dst
 
@@ -776,50 +827,20 @@ def compressed_rows_np(
     start=0,
     src_first=0,
     dst_offset=0,
-    src_page_rows=None,
     rank=None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """``compressed_rows`` as int64 arrays, vectorized. ``src_page_rows``
-    (default ``src_block``): rows of a source page, when one source page holds
-    the keys of ``src_block`` tokens in fewer rows (merged producer keys).
+    """``compressed_rows`` as int64 arrays, vectorized.
+
     ``rank``: a DCP-split destination owner (VLLM_TPU_QSA_COMPRESSED_DCP); only
     the rank's own pairs land, at their split rows (``owned_pairs``,
-    ``pair_dst_np``)."""
+    ``pair_dst_np``).
+    """
     span = 2 * ratio
     if start % span:
         raise ValueError(f"A repack must start on a compressed pair ({span} tokens)")
     t = pair_tokens_np(num_tokens, ratio, start, dst_block, rank)
     sp = np.asarray(src_pages, dtype=np.int64)
-    page_rows = src_block if src_page_rows is None else src_page_rows
-    src = sp[t // src_block - src_first] * page_rows + (t % src_block) // span
-    return src, pair_dst_np(t, dst_pages, dst_block, span, dst_offset, rank)
-
-
-def compressed_rows_split_np(
-    num_tokens,
-    ratio,
-    src_pages_by_rank,
-    src_block,
-    dst_pages,
-    dst_block,
-    start=0,
-    src_first=0,
-    dst_offset=0,
-    rank=None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """``compressed_rows_np`` for keys split over ``P`` producer ranks by page
-    owner: a main-KV ID spans ``P`` pages of ``src_block`` tokens and rank
-    ``(t // src_block) % P`` holds page ``t // src_block``'s keys, at the start
-    of that rank's staged page for the ID. ``rank`` as in ``compressed_rows_np``."""
-    span = 2 * ratio
-    if start % span:
-        raise ValueError(f"A repack must start on a compressed pair ({span} tokens)")
-    p = len(src_pages_by_rank)
-    t = pair_tokens_np(num_tokens, ratio, start, dst_block, rank)
-    owner = (t // src_block) % p
-    entry = t // (p * src_block) - src_first
-    sp = np.stack([np.asarray(pages, dtype=np.int64) for pages in src_pages_by_rank])
-    src = sp[owner, entry] * src_block + (t % src_block) // span
+    src = sp[t // src_block - src_first] * src_block + (t % src_block) // span
     return src, pair_dst_np(t, dst_pages, dst_block, span, dst_offset, rank)
 
 
@@ -890,24 +911,8 @@ def route_geometry_for(
     row = ROW_SUBLANES * ROW_LANES
     if src_layout.token_bytes != row or decode_layout.token_bytes != row:
         raise ValueError("routed staging needs 1,024-byte rows on both legs")
-    merged = bool(getattr(src_layout, "merged_compressed", False))
-    merged_plain = (
-        merged
-        and int(getattr(src_layout, "merged_key_span", 1)) == 1
-        and not getattr(src_layout, "split_compressed", False)
-    )
-    if (merged and not merged_plain) or int(getattr(src_layout, "main_dcp", 1)) > 1:
-        # pd_route models a TP1 producer with one main-KV page per ID. Merged
-        # keys of one column per ID (QWEN4_EXP_MERGE_COMPRESSED_K on a TP1
-        # pipeline, QWEN4_EXP_PD_PRODUCER_MERGED) route like unmerged ones: a
-        # key block holds exactly an unmerged page's live rows, in order, and
-        # the producer lists it as a pool on the main-KV IDs. A PCP span or
-        # split, and a PCP producer's split main KV, are refused rather than
-        # mis-routed.
-        raise ValueError(
-            "QWEN4_EXP_PD_ROUTED_DST supports a TP1 producer only (merged "
-            "compressed keys of one column per block ID, no PCP split main KV)"
-        )
+    if int(getattr(src_layout, "main_dcp", 1)) > 1:
+        raise ValueError("QWEN4_EXP_PD_ROUTED_DST supports a TP1 producer only")
     src_gdn = gdn_geometry(cfg, 1, src_layout.token_bytes)
     dst_gdn = gdn_geometry(cfg, tp, decode_layout.token_bytes)
     return pd_route.RouteGeometry(
@@ -1072,11 +1077,47 @@ def _untyped(elems, rows: int, itemsize: int):
 
 _GATHER_MARK: dict = {}
 
+# Thread-local trace counters read by _build_op to verify bulk/fold bindings.
+_GATHER_TRACES = threading.local()
+
+
+def _count_gather(bulk: bool) -> None:
+    kind = "bulk" if bulk else "rows"
+    setattr(_GATHER_TRACES, kind, getattr(_GATHER_TRACES, kind, 0) + 1)
+
+
+def _gather_counts() -> tuple[int, int]:
+    """(per-row, bulk) DMA row gathers traced so far on this thread."""
+    return getattr(_GATHER_TRACES, "rows", 0), getattr(_GATHER_TRACES, "bulk", 0)
+
+
+def _count_write(fold: bool) -> None:
+    kind = "write_fold" if fold else "write_concat"
+    setattr(_GATHER_TRACES, kind, getattr(_GATHER_TRACES, kind, 0) + 1)
+
+
+def _write_counts() -> tuple[int, int]:
+    """(default concatenated, fold) landing writes traced so far on this thread."""
+    return (
+        getattr(_GATHER_TRACES, "write_concat", 0),
+        getattr(_GATHER_TRACES, "write_fold", 0),
+    )
+
 
 def dma_row_gather(
-    stage, flat, *, tile: int = REPACK_TILE, interpret: bool = False, out_dtype=None
+    stage,
+    flat,
+    *,
+    tile: int = REPACK_TILE,
+    interpret: bool = False,
+    out_dtype=None,
+    bulk: bool = False,
 ):
     """``stage[flat]`` (``stage``: ``[rows, 4, 256]``), byte-exact.
+
+    ``bulk`` (VLLM_TPU_PD_GATHER_BULK, ``_tile_row_gather``): a tile whose
+    ``tile`` indices are consecutive rows is read with one DMA of ``tile`` rows;
+    any other tile keeps per-row DMAs.
 
     ``out_dtype`` (same element width, e.g. uint8) returns the rows already
     reinterpreted: rows land by DMA in a VMEM scratch block of the carrier
@@ -1102,10 +1143,11 @@ def dma_row_gather(
         "dma"
     ):  # engagement marker, once per process, at trace time
         _GATHER_MARK["dma"] = True
-        print(  # noqa: T201
-            f"Qwen PD staged repack gather: DMA row gather traced "
-            f"(dtype {stage.dtype}, backend {jax.default_backend()})",
-            flush=True,
+        logger.info(
+            "Qwen PD staged repack gather: DMA row gather traced "
+            "(dtype %s, backend %s)",
+            stage.dtype,
+            jax.default_backend(),
         )
     if n == 0:
         return jnp.zeros(
@@ -1121,6 +1163,9 @@ def dma_row_gather(
         )
 
     same = jnp.dtype(out_dtype) == jnp.dtype(stage.dtype)
+    _count_gather(bulk)
+    if bulk:
+        return _tile_row_gather(stage, idx, n, tile, out_dtype, same, interpret)
 
     def kernel(idx_ref, stage_ref, out_ref, semaphore, *scratch):
         first = pl.program_id(0) * tile
@@ -1160,6 +1205,213 @@ def dma_row_gather(
     return out[:n]
 
 
+def gather_bulk_tiles(idx, tile: int = REPACK_TILE):
+    """Per ``tile``-row tile of ``idx``: 1 if indices are consecutive rows, else 0."""
+    import jax.numpy as jnp
+
+    tiles = idx.reshape(-1, tile)
+    run = tiles[:, :1] + jnp.arange(tile, dtype=tiles.dtype)
+    return jnp.all(tiles == run, axis=1).astype(jnp.int32)
+
+
+def _tile_row_gather(
+    stage, idx, n: int, tile: int, out_dtype, same: bool, interpret: bool
+):
+    """``dma_row_gather`` with ``bulk`` (VLLM_TPU_PD_GATHER_BULK): one DMA per
+    consecutive ``tile``-row run, per-row DMAs on non-contiguous tiles."""
+    import jax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if not _GATHER_MARK.get("bulk"):
+        _GATHER_MARK["bulk"] = True
+        logger.info(
+            "q38 SV-GATHER bulk gather traced: one DMA per consecutive %d-row tile "
+            "(dtype %s, backend %s)",
+            tile,
+            stage.dtype,
+            jax.default_backend(),
+        )
+    bulk = gather_bulk_tiles(idx, tile)
+
+    def kernel(idx_ref, bulk_ref, stage_ref, out_ref, semaphore, *scratch):
+        program = pl.program_id(0)
+        first = program * tile
+        dst = out_ref if same else scratch[0]
+
+        @pl.when(bulk_ref[program] != 0)
+        def tile_copy():
+            pltpu.async_copy(
+                stage_ref.at[pl.ds(idx_ref[first], tile)], dst, semaphore
+            ).wait()
+
+        @pl.when(bulk_ref[program] == 0)
+        def row_copies():
+            def row_copy(lane):
+                return pltpu.make_async_copy(
+                    stage_ref.at[pl.ds(idx_ref[first + lane], 1)],
+                    dst.at[pl.ds(lane, 1)],
+                    semaphore,
+                )
+
+            for lane in range(tile):
+                row_copy(lane).start()
+            for lane in range(tile):
+                row_copy(lane).wait()
+
+        if not same:
+            out_ref[...] = pltpu.bitcast(scratch[0][...], out_dtype)
+
+    out = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(idx.shape[0] // tile,),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=pl.BlockSpec(
+                (tile, *stage.shape[1:]),
+                lambda program, *_: (program,) + (0,) * (stage.ndim - 1),
+            ),
+            scratch_shapes=[pltpu.SemaphoreType.DMA]
+            + ([] if same else [pltpu.VMEM((tile, *stage.shape[1:]), stage.dtype)]),
+        ),
+        out_shape=jax.ShapeDtypeStruct((idx.shape[0], *stage.shape[1:]), out_dtype),
+        name="qwen4_pd_staged_row_gather_bulk",
+        **({"interpret": pltpu.InterpretParams()} if interpret else {}),
+    )(idx, bulk, stage)
+    return out[:n]
+
+
+def _write_u8_rows(
+    pool,
+    rows,
+    page,
+    logical,
+    valid,
+    tile: int = REPACK_TILE,
+    interpret: bool = False,
+):
+    """Write uint8 ``rows`` into ``pool`` in place via in-kernel ``pltpu.bitcast``
+    (VLLM_TPU_PD_STAGING_FOLD), avoiding XLA concat/pad/FP8 bitcast."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if len(rows) % tile or pool.shape[1] % tile:
+        raise ValueError(
+            "_write_u8_rows takes whole tiles of rows into whole-tile pages"
+        )
+    if jnp.dtype(rows.dtype).itemsize != jnp.dtype(pool.dtype).itemsize or tuple(
+        rows.shape[1:]
+    ) != tuple(pool.shape[2:]):
+        raise ValueError("_write_u8_rows needs same-width rows of the pool's row shape")
+    if not _GATHER_MARK.get("fold"):
+        _GATHER_MARK["fold"] = True
+        logger.info(
+            "q38 SV-GATHER staging fold traced: segment rows written straight into "
+            "the pool (rows %s -> pool %s, backend %s)",
+            rows.dtype,
+            pool.dtype,
+            jax.default_backend(),
+        )
+    _count_write(True)
+    offsets = logical % pool.shape[1]
+    pages_by_tile = page.reshape(-1, tile)
+    offsets_by_tile = offsets.reshape(-1, tile)
+    valid_by_tile = valid.reshape(-1, tile)
+    bulk = (
+        jnp.all(valid_by_tile, axis=1)
+        & jnp.all(pages_by_tile == pages_by_tile[:, :1], axis=1)
+        & jnp.all(
+            offsets_by_tile
+            == offsets_by_tile[:, :1] + jnp.arange(tile, dtype=offsets.dtype),
+            axis=1,
+        )
+    )
+    pool_dtype = pool.dtype
+    same = jnp.dtype(rows.dtype) == jnp.dtype(pool_dtype)
+
+    def kernel(
+        pages_ref,
+        offsets_ref,
+        valid_ref,
+        bulk_ref,
+        source_ref,
+        _old_ref,
+        target_ref,
+        semaphore,
+        *scratch_refs,
+    ):
+        program = pl.program_id(0)
+        first = program * tile
+        if same:
+            scratch = source_ref
+        else:
+            scratch = scratch_refs[0]
+            scratch[...] = pltpu.bitcast(source_ref[...], pool_dtype)
+
+        @pl.when(bulk_ref[program] != 0)
+        def store_tile():
+            pltpu.async_copy(
+                scratch,
+                target_ref.at[pages_ref[first], pl.ds(offsets_ref[first], tile)],
+                semaphore,
+            ).wait()
+
+        def row_copy(lane, row):
+            return pltpu.make_async_copy(
+                scratch.at[pl.ds(lane, 1)],
+                target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
+                semaphore,
+            )
+
+        @pl.when(bulk_ref[program] == 0)
+        def store_edges():
+            for lane in range(tile):
+                row = first + lane
+
+                @pl.when(valid_ref[row] != 0)
+                def start_row(*, lane=lane, row=row):
+                    row_copy(lane, row).start()
+
+            for lane in range(tile):
+                row = first + lane
+
+                @pl.when(valid_ref[row] != 0)
+                def wait_row(*, lane=lane, row=row):
+                    row_copy(lane, row).wait()
+
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=4,
+            grid=(len(rows) // tile,),
+            in_specs=[
+                pl.BlockSpec(
+                    (tile, *rows.shape[1:]),
+                    lambda program, *_: (program,) + (0,) * (rows.ndim - 1),
+                ),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=[pltpu.SemaphoreType.DMA]
+            + ([] if same else [pltpu.VMEM((tile, *rows.shape[1:]), pool_dtype)]),
+        ),
+        out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+        input_output_aliases={5: 0},
+        name="qwen4_pd_landing_fold_scatter",
+        **({"interpret": pltpu.InterpretParams()} if interpret else {}),
+    )(
+        page.astype(jnp.int32),
+        offsets.astype(jnp.int32),
+        valid.astype(jnp.int32),
+        bulk.astype(jnp.int32),
+        rows,
+        pool,
+    )
+
+
 def make_repack(
     *,
     src_block: int,
@@ -1172,6 +1424,8 @@ def make_repack(
     write=None,
     compact_gdn: tuple[int, int] | None = None,
     gather=None,
+    gather_bulk: bool = False,
+    staging_fold: bool = False,
 ):
     """``fn(pool, staging, main_src, main_dst, copy_src, copy_dst, gdn_src, gdn_dst)``.
 
@@ -1198,7 +1452,11 @@ def make_repack(
     ``gather(stage, flat)`` reads staging rows ``stage[flat]`` byte for byte; by
     default the DMA row gather (``dma_row_gather``) on TPU, where an XLA gather
     of the FP8-typed carrier canonicalised NaN bytes, and a plain gather
-    elsewhere (bit-exact on CPU).
+    elsewhere (bit-exact on CPU). ``gather_bulk`` (VLLM_TPU_PD_GATHER_BULK)
+    selects ``dma_row_gather(bulk=True)`` on TPU. ``staging_fold``
+    (VLLM_TPU_PD_STAGING_FOLD) writes each segment (main KV, copied rows, GDN)
+    directly into the pool via ``_write_u8_rows`` (or bitcast into custom
+    ``write`` for CPU tests) without concatenation or whole-buffer padding.
 
     ``write(pool, rows, page, logical, valid)`` stores ``rows`` at
     ``pool[page, logical % pool.shape[1]]``; by default the forward's aliased
@@ -1220,17 +1478,23 @@ def make_repack(
         if jax.default_backend() == "tpu":
             import functools
 
-            gather = functools.partial(dma_row_gather, out_dtype=jnp.uint8)
-            gather.__name__ = "dma_row_gather_u8"
+            if gather_bulk:
+                gather = functools.partial(
+                    dma_row_gather, out_dtype=jnp.uint8, bulk=True
+                )
+                gather.__name__ = "dma_row_gather_u8_bulk"
+            else:
+                gather = functools.partial(dma_row_gather, out_dtype=jnp.uint8)
+                gather.__name__ = "dma_row_gather_u8"
         else:
             gather = rows_of
-    print(  # noqa: T201
-        f"Qwen PD staged repack gather selected: "
-        f"{getattr(gather, '__name__', 'custom')} "
-        f"(jax backend {jax.default_backend()})",
-        flush=True,
+    logger.info(
+        "Qwen PD staged repack gather selected: %s (jax backend %s)",
+        getattr(gather, "__name__", "custom"),
+        jax.default_backend(),
     )
 
+    custom_write = write is not None
     if write is None:
         import functools
 
@@ -1240,6 +1504,29 @@ def make_repack(
 
         write = functools.partial(
             _write_main_cache_universal, tile=REPACK_TILE, overlap_edges=True
+        )
+
+    def write_segment(pool, rows, dst):
+        """Write one uint8 segment ``[n, 4, 256]`` straight into ``pool``."""
+        dst = dst.astype(jnp.int32)
+        valid = jnp.ones(dst.shape, jnp.bool_)
+        tail = -len(dst) % REPACK_TILE
+        if tail:
+            rows = jnp.pad(rows, ((0, tail), (0, 0), (0, 0)))
+            dst = jnp.pad(dst, (0, tail))
+            valid = jnp.pad(valid, (0, tail))
+        kernel_rows = pool.shape[1]
+        rows = rows.reshape(-1, *pool.shape[2:])
+        if custom_write:
+            return write(
+                pool,
+                jax.lax.bitcast_convert_type(rows, pool.dtype),
+                dst // kernel_rows,
+                dst,
+                valid,
+            )
+        return _write_u8_rows(
+            pool, rows, dst // kernel_rows, dst, valid, tile=REPACK_TILE
         )
 
     def gdn_page(page, s: GdnGeometry, d: GdnGeometry):
@@ -1348,6 +1635,16 @@ def make_repack(
         gdn_dst: jax.Array,
     ) -> jax.Array:
         main, copies, gdn = rows(staging, main_src, copy_src, gdn_src)
+        if staging_fold:
+            pool = write_segment(pool, main, main_dst)
+            pool = write_segment(pool, copies, copy_dst)
+            if has_gdn:
+                pool = write_segment(
+                    pool,
+                    gdn,
+                    (gdn_dst[:, None] * dst_block + jnp.arange(d_rows)).reshape(-1),
+                )
+            return pool
         values = [main, copies]
         flat = [main_dst, copy_dst]
         if has_gdn:
@@ -1365,190 +1662,21 @@ def make_repack(
         values = jax.lax.bitcast_convert_type(values, pool.dtype).reshape(
             -1, *pool.shape[2:]
         )
+        if not custom_write:
+            _count_write(False)
         return write(pool, values, flat // kernel_rows, flat, valid)
 
     fn.rows = rows
     return fn
 
 
-def make_shared_scatter(write=None):
-    """``fn(pool, gathered, src, dst)`` (QWEN4_EXP_PD_SHARED_COMPRESSED): write
-    rows ``src`` of the landing gather's buffer (``[G * Q, stage_rows, 1, 4,
-    256]`` of the pool dtype) to flat pool rows ``dst``, in place. No rank
-    enters it as a constant: every rank runs the same program."""
-    import jax
-    import jax.numpy as jnp
-
-    if write is None:
-        import functools
-
-        from .kernels.pooled_qsa import (
-            _write_main_cache_universal,
-        )
-
-        write = functools.partial(
-            _write_main_cache_universal, tile=REPACK_TILE, overlap_edges=True
-        )
-
-    def fn(
-        pool: jax.Array, gathered: jax.Array, src: jax.Array, dst: jax.Array
-    ) -> jax.Array:
-        rows = gathered.reshape(-1, *pool.shape[2:])
-        if rows.dtype != pool.dtype:
-            rows = jax.lax.bitcast_convert_type(rows, pool.dtype)
-        values = rows[src]
-        flat = dst.astype(jnp.int32)
-        valid = jnp.ones(flat.shape, jnp.bool_)
-        tail = -len(flat) % REPACK_TILE  # the writer takes whole tiles
-        values = jnp.pad(values, ((0, tail),) + ((0, 0),) * (values.ndim - 1))
-        flat = jnp.pad(flat, (0, tail))
-        valid = jnp.pad(valid, (0, tail))
-        return write(pool, values, flat // pool.shape[1], flat, valid)
-
-    return fn
-
-
 @dataclasses.dataclass
 class RepackPlan:
-    """One load's landing, planned before any device work: the shared
-    compressed-key gather passes (``pd_shared_compressed.GatherPass``), then
-    the repack chunks (``repack_chunks``; with QWEN4_EXP_PD_FAST_ADMIT,
-    ``repack_chunks_packed``'s vectors and shapes)."""
+    """One load's landing, planned before any device work: the repack chunks
+    (``repack_chunks``; with QWEN4_EXP_PD_FAST_ADMIT, ``repack_chunks_packed``'s
+    vectors and shapes)."""
 
-    passes: list
     chunks: list
-
-
-class SharedLanding:
-    """The landing gather's device side (QWEN4_EXP_PD_SHARED_COMPRESSED, TPU).
-
-    Per pass: ``pack`` copies this rank's compact staging pages into the send
-    buffer and the send buffer is all-gathered over the TP device group, in
-    one compiled program per bucket (``GroupCoordinator.all_gather``, i.e.
-    ``all_gather_into_tensor`` on the device group, the call the compiled
-    forward makes; ``tpu_runner._tpu_pin_drafts_to_rank0``: eager collectives
-    wedge the cores); then a donated scatter writes the gathered rows into the
-    pool (``make_shared_scatter``). Every buffer is allocated here, before any
-    collective (3eeddf339: a rank blocked on an allocation inside the
-    collective hangs its group). ``selftest`` compiles every bucket and
-    checks the gather on rank-tagged data; it is collective.
-    """
-
-    def __init__(self, staging: torch.Tensor, pool: torch.Tensor, group, geo):
-        self.staging, self.pool, self.group, self.geo = staging, pool, group, geo
-        q = pd_shared_compressed.GATHER_PAGE_BUCKETS[-1]
-        page = tuple(staging.shape[1:])
-        self.send = torch.empty((q,) + page, dtype=staging.dtype, device=staging.device)
-        self.gathered = torch.empty(
-            (geo.group * q,) + page, dtype=staging.dtype, device=staging.device
-        )
-        self._gathers: dict[int, object] = {}
-        self._scatter = None
-
-    @property
-    def buffer_bytes(self) -> int:
-        return (self.send.numel() + self.gathered.numel()) * self.send.element_size()
-
-    def _gather_fn(self, bucket: int):
-        fn = self._gathers.get(bucket)
-        if fn is None:
-            group = self.group
-
-            @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-            def gather(staging, pack, send, gathered):
-                send.copy_(staging[pack])
-                rows = group.all_gather(send.view(torch.int8), dim=0)
-                gathered.copy_(rows.view(gathered.dtype))
-                return pack[0]
-
-            fn = self._gathers[bucket] = gather
-        return fn
-
-    def _scatter_fn(self):
-        if self._scatter is None:
-            from .ops.pd_staging_ops import build_pd_shared_scatter_op
-
-            op = build_pd_shared_scatter_op(make_shared_scatter())
-
-            @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-            def run(pool, gathered, src, dst):
-                new_pool, marker = op(pool, gathered, src, dst)
-                pool.copy_(new_pool)
-                return marker
-
-            self._scatter = run
-        return self._scatter
-
-    def run(self, passes) -> None:
-        device = self.pool.device
-        g = self.geo.group
-
-        def dev(values):
-            return torch.from_numpy(np.ascontiguousarray(values, dtype=np.int32)).to(
-                device
-            )
-
-        for p in passes:
-            send, gathered = self.send[: p.bucket], self.gathered[: g * p.bucket]
-            self._gather_fn(p.bucket)(self.staging, dev(p.pack), send, gathered)
-            self._scatter_fn()(
-                self.pool, gathered, dev(p.scatter_src), dev(p.scatter_dst)
-            )
-
-    def warm(self) -> float:
-        """Compile the gather of every bucket for the staging carrier's own
-        shape; returns the seconds taken. Collective, read-only on the carrier.
-
-        The self-test compiles the gather for its scratch source, so the first
-        landing of each bucket would otherwise compile on the serving path
-        (1.5-1.7 s per shared request in q38-xfer-tputest-s4-i1 run 3,
-        <job>, against about 6 ms for a routed load). Call it after the
-        native manager has registered the carrier: it only reads page 0 (the
-        null page), as every landing reads the carrier, and writes nothing but
-        the landing's own send and gathered buffers."""
-        import time
-
-        g, device = self.geo.group, self.pool.device
-        t0 = time.monotonic()
-        for bucket in pd_shared_compressed.GATHER_PAGE_BUCKETS:
-            pack = torch.zeros(bucket, dtype=torch.int32, device=device)
-            self._gather_fn(bucket)(
-                self.staging, pack, self.send[:bucket], self.gathered[: g * bucket]
-            )
-        return time.monotonic() - t0
-
-    def selftest(self, rank: int) -> list[int]:
-        """Compile the gather and the scatter of every bucket and check the
-        gather's bytes; returns the failing buckets. Collective.
-
-        It never touches the staging carrier. KVCacheManager registers that
-        tensor for raw transfers and refuses it once torch_tpu has re-backed
-        its storage: the first version wrote rank tags into staging page 0
-        through a uint8 view and restored it, and every decode rank's manager
-        then rejected the carrier ("Tensor's leading (block) dimension does not
-        match its base storage buffer", q38-xfer-tputest-s4-i1 run 2,
-        <job>). The gather's source here is a scratch bucket of pages
-        built on the host; each scatter rewrites pool row 0 (the null page's,
-        which nothing reads), as the repack op writes the pool."""
-        g, device = self.geo.group, self.pool.device
-        q = pd_shared_compressed.GATHER_PAGE_BUCKETS[-1]
-        page = tuple(self.staging.shape[1:])
-        host = torch.full((q,) + page, rank + 1, dtype=torch.uint8)
-        source = host.view(self.staging.dtype).to(device)
-        failures = []
-        for bucket in pd_shared_compressed.GATHER_PAGE_BUCKETS:
-            pack = torch.zeros(bucket, dtype=torch.int32, device=device)
-            gathered = self.gathered[: g * bucket]
-            self._gather_fn(bucket)(source, pack, self.send[:bucket], gathered)
-            seen = gathered.view(torch.uint8)[:, 0].reshape(g * bucket, -1)[:, 0].cpu()
-            want = torch.arange(1, g + 1, dtype=torch.uint8).repeat_interleave(bucket)
-            if not torch.equal(seen, want):
-                failures.append(bucket)
-            rows = torch.zeros(
-                g * bucket * self.geo.page_rows, dtype=torch.int32, device=device
-            )
-            self._scatter_fn()(self.pool, gathered, rows, rows)
-        return failures
 
 
 # ---------------------------------------------------------------------------
@@ -1635,21 +1763,9 @@ class StagedConsumer:
     # the broadcast path. A class default, so a consumer assembled without
     # __init__ (tests, tools) takes today's path instead of failing.
     route = None
-    # QWEN4_EXP_PD_SHARED_COMPRESSED geometry and landing buffers (set by
-    # __init__ / enable_shared); the same class defaults, for the same reason.
-    shared = None
-    landing = None
     # QWEN4_EXP_PD_DRAFT_KV (q38 F2), set by __init__; off for a consumer
     # assembled without it.
     draft_kv = False
-    # The producer's PCP / merged-key geometry (QWEN4_EXP_PD_PRODUCER_PCP,
-    # _MERGED, _SPLIT_KEYS), set by __init__; a plain TP1 producer for a
-    # consumer assembled without it (read-only defaults).
-    src_pcp = 1
-    src_merged = False
-    src_split_keys = False
-    _key_pools: "dict[str, int]" = types.MappingProxyType({})
-    _src_split: "frozenset[str]" = frozenset()
     # The repack program shape (QWEN4_EXP_PD_REPACK_SHAPE) and the GDN split
     # (repack_chunks split_gdn), set by __init__; the default fixed chunks for
     # a consumer assembled without it.
@@ -1661,6 +1777,9 @@ class StagedConsumer:
     _null_rows = None
     _fn_rest = None
     _op_rest = None
+    # VLLM_TPU_PD_GATHER_BULK / VLLM_TPU_PD_STAGING_FOLD, set by __init__.
+    _gather_bulk = False
+    _staging_fold = False
     # The decode layout's DCP-split owners (main_dcp_owners), set by
     # __init__; none for a consumer assembled without it.
     _dcp_owners: "frozenset[str]" = frozenset()
@@ -1683,7 +1802,6 @@ class StagedConsumer:
             BINDING_ALIASED_RAW,
             PoolEntry,
             PoolManifest,
-            RegionSpec,
         )
 
         from .pd import TransferExtent, build_transfer_groups
@@ -1700,54 +1818,23 @@ class StagedConsumer:
         self.dst_groups = decode_groups
         # The producer (producer_geometry): TP1 stages, no main-KV DCP,
         # unpacked compressed keys. Without QWEN4_EXP_PD_DRAFT_KV it runs no
-        # MTP draft: a decode-only draft (this engine's speculative_config)
-        # adds draft owners and speculative state blocks the producer's plan
-        # does not have. With it, the producer's prefill-only MTP (K = 1)
+        # MTP draft; with it, the producer's prefill-only MTP (K = 1)
         # allocates and ships the draft's owners too.
-        # A PCP producer (QWEN4_EXP_PD_PRODUCER_PCP=P, the prefill leg's PCP
-        # size) splits its main KV over its P ranks in pcp_interleave() units.
-        from vllm_torchtpu.models.qwen4_exp.experimental import envs
-
-        from .pool_layout import pcp_interleave
-
         draft_kv = draft_kv_enabled()
         # Option (a)'s range zero-fill (draft_zero_end) runs only with it on.
         self.draft_kv = draft_kv
         layout_cfg, src_tp, src_dcp, src_pack, src_draft_cacheable = producer_geometry(
             cfg
         )
-        self.src_pcp = int(envs.QWEN4_EXP_PD_PRODUCER_PCP)
-        # QWEN4_EXP_PD_PRODUCER_MERGED=1: the producer runs
-        # QWEN4_EXP_MERGE_COMPRESSED_K=1, so its keys ride the main-KV IDs in
-        # their own pools ("<layer>.self_attn.compressed_k" on the main group).
-        self.src_merged = bool(envs.QWEN4_EXP_PD_PRODUCER_MERGED)
-        # QWEN4_EXP_PD_PRODUCER_SPLIT_KEYS=1: the producer also runs
-        # QWEN4_EXP_PCP_SPLIT_COMPRESSED_K=1 (each PCP rank sends the keys of
-        # the pages it owns, "<layer>.compressed_k.pcp<r>").
-        self.src_split_keys = self.src_merged and bool(
-            envs.QWEN4_EXP_PD_PRODUCER_SPLIT_KEYS
-        )
-        if draft_kv and (self.src_pcp > 1 or self.src_merged):
-            # F2 models a plain TP1 pipeline producer's draft owners only.
-            raise ValueError(
-                "QWEN4_EXP_PD_DRAFT_KV=1 supports a plain TP1 pipeline producer only "
-                "(not QWEN4_EXP_PD_PRODUCER_PCP > 1 or QWEN4_EXP_PD_PRODUCER_MERGED=1)"
-            )
         layout_kwargs = dict(
             tp=src_tp,
-            main_dcp=self.src_pcp if self.src_pcp > 1 else src_dcp,
+            main_dcp=src_dcp,
             pack_compressed=src_pack,
             pack_main=False,
-            merge_compressed=self.src_merged,
-            split_compressed=self.src_split_keys,
-            main_interleave=pcp_interleave() if self.src_pcp > 1 else None,
         )
         if not src_draft_cacheable:
             layout_kwargs["draft_prefix_cacheable"] = False
         self.src_layout, src_specs = pooled_cache_specs(layout_cfg, **layout_kwargs)
-        self._src_split = (
-            set(self.src_layout.main_dcp_owners) if self.src_pcp > 1 else set()
-        )
         from .config import ensure_kv_group_size_rule
 
         ensure_kv_group_size_rule()
@@ -1792,110 +1879,19 @@ class StagedConsumer:
         self.reservations: dict[int, dict[str, list[int]]] = {}
         # uuid -> (decode-local prefix tokens, first staged source page per group)
         self.skips: dict[int, tuple[int, list[int]]] = {}
-        # uuid -> tokens of the load (QWEN4_EXP_PD_SHARED_COMPRESSED decides
-        # per load whether its compressed keys are shared).
-        self.tokens: dict[int, int] = {}
-        # QWEN4_EXP_PD_SHARED_COMPRESSED (pd_shared_compressed): compressed
-        # pairs land on one rank each and are all-gathered at landing; the
-        # device side (SharedLanding) is built by enable_shared.
-        self.shared = None
-        self.landing = None
-        if pd_shared_compressed.enabled():
-            if self.route is None:
-                raise ValueError(
-                    "QWEN4_EXP_PD_SHARED_COMPRESSED lands into routed compact staging: "
-                    "set QWEN4_EXP_PD_ROUTED_DST"
-                )
-            self.shared = pd_shared_compressed.geometry_for(self.route)
         from .pd_manifest import compressed_live_bytes, page_regions, pool_tag
 
         # The producer sends a compressed-key page's keys only; the carrier
         # declares the same region so both pool layouts agree. Routed staging
         # pages are dense: every byte of a page is live.
         compressed_live = None if self.route else compressed_live_bytes(self.src_layout)
-        # Merged producer keys: one block of `key_stride` bytes per main-KV ID.
-        # Each lands at the start of its own staging page, so its block id is
-        # the page id: raiden bounds every block id by every pool's num_blocks.
-        self._key_pools: dict[str, int] = {}
-        key_entries = []
-        if self.src_merged:
-            span = self.src_layout.merged_key_span
-            key_stride = (
-                span
-                * self.src_layout.page_bytes
-                // self.src_layout.compressed_columns_per_page
-            )
-            self.key_stride = key_stride
-            for group in self.src_groups:
-                for name in group.layer_names:
-                    if owner_kind(name) != "main":
-                        continue
-                    key = name + ".compressed_k"
-                    ranks = range(self.src_pcp) if self.src_split_keys else (None,)
-                    for r in ranks:
-                        pool_name = key if r is None else f"{key}.pcp{r}"
-                        self._key_pools[pool_name] = group.group_index
-                        if self.route is not None:
-                            # Routed (QWEN4_EXP_PD_ROUTED_DST): the producer
-                            # routes each key block's pair rows into compact
-                            # staging exactly as it routes an unmerged page's
-                            # live rows (pd_route.producer_spans, "compressed"),
-                            # so the pool is a plain compact compressed owner.
-                            # Only the producer group differs: main KV's.
-                            if r is not None:
-                                raise ValueError(
-                                    "QWEN4_EXP_PD_ROUTED_DST does not route split "
-                                    "producer keys (QWEN4_EXP_PD_PRODUCER_SPLIT_KEYS)"
-                                )
-                            key_entries.append(
-                                PoolEntry(
-                                    tag=pool_tag(group.group_index, key),
-                                    layer_name=pool_name,
-                                    storage_index=0,
-                                    base_offset_bytes=0,
-                                    block_stride_bytes=page_bytes,
-                                    num_blocks=self.pages,
-                                    regions=page_regions(
-                                        key, page_bytes, compressed_live
-                                    ),
-                                    dtype_tag="qwen4-whole-fp8-page-v1",
-                                )
-                            )
-                            continue
-                        key_entries.append(
-                            PoolEntry(
-                                tag=pool_tag(
-                                    group.group_index,
-                                    key,
-                                    pcp_rank=r or 0,
-                                    split=r is not None,
-                                ),
-                                layer_name=pool_name,
-                                storage_index=0,
-                                base_offset_bytes=0,
-                                block_stride_bytes=self.src_layout.page_bytes,
-                                num_blocks=self.pages,
-                                regions=(
-                                    RegionSpec(
-                                        "keys",
-                                        0,
-                                        self.src_layout.page_bytes,
-                                        key_stride,
-                                        1,
-                                    ),
-                                ),
-                                dtype_tag="qwen4-whole-fp8-page-v1",
-                            )
-                        )
         self.manifest = PoolManifest(
             BINDING_ALIASED_RAW,
             [self.staging],
             [
                 PoolEntry(
-                    # A PCP producer's split main KV: one pool per producer rank,
-                    # staged separately ("<owner>.pcp<r>").
-                    tag=pool_tag(group.group_index, name, pcp_rank=r, split=split),
-                    layer_name=f"{name}.pcp{r}" if split else name,
+                    tag=pool_tag(group.group_index, name),
+                    layer_name=name,
                     storage_index=0,
                     base_offset_bytes=0,
                     block_stride_bytes=page_bytes,
@@ -1905,20 +1901,10 @@ class StagedConsumer:
                 )
                 for group in self.src_groups
                 for name in group.layer_names
-                for split in (name in self._src_split,)
-                for r in (range(self.src_pcp) if split else (0,))
-            ]
-            + key_entries,
+            ],
         )
         self._src_owner = {
             n: g.group_index for g in self.src_groups for n in g.layer_names
-        }
-        self._src_owner.update(self._key_pools)
-        # Staging pool name -> producer group (a split owner's per-rank pools too).
-        self._pool_group = dict(self._src_owner) | {
-            f"{n}.pcp{r}": self._src_owner[n]
-            for n in self._src_split
-            for r in range(self.src_pcp)
         }
         self._dst_owner = {
             n: g.group_index for g in self.dst_groups for n in g.layer_names
@@ -1933,25 +1919,11 @@ class StagedConsumer:
         # VLLM_TPU_QSA_MTP_KV_DCP) and compressed keys under
         # VLLM_TPU_QSA_COMPRESSED_DCP: each rank lands only the rows it owns.
         self._dcp_owners = frozenset(decode_layout.main_dcp_owners)
-        if self.shared is not None and self._dcp_owners.intersection(
-            self._dst_compressed
-        ):
-            # The landing gather writes every pair at its unsplit row on
-            # every rank (pd_shared_compressed.gather_passes).
-            raise ValueError(
-                "QWEN4_EXP_PD_SHARED_COMPRESSED refuses VLLM_TPU_QSA_COMPRESSED_DCP=1: "
-                "its landing gather writes compressed keys unsplit"
-            )
         # Decode-only MTP: the draft layer's owners (and its packed compressed
-        # slot) have no producer pages; its prompt KV starts empty (synthetic
-        # acceptance does not read it). QWEN4_EXP_PD_DRAFT_KV: the producer
-        # ships them, so no owner may be missing, and each lands like a
-        # target QSA layer's (the draft's main KV DCP-split on a DCP decode).
-        # Split keys are staged per producer rank ("<owner>.pcp<r>"), as split
-        # main KV is; either way the logical owner is covered.
-        staged = set(self._src_owner) | {
-            n.rsplit(".pcp", 1)[0] for n in self._key_pools
-        }
+        # slot) have no producer pages; its prompt KV starts empty.
+        # QWEN4_EXP_PD_DRAFT_KV: the producer ships them, so no owner may be
+        # missing, and each lands like a target QSA layer's.
+        staged = set(self._src_owner)
         members = {m for pair in self._main_pairs.values() for m in pair}
         missing = (set(self._dst_owner) | set(self._dst_compressed) | members) - staged
         if draft_kv:
@@ -1981,25 +1953,6 @@ class StagedConsumer:
             raise ValueError(
                 f"Qwen PD staging lacks producer pages for {sorted(missing)}"
             )
-        # QWEN4_EXP_PD_ZERO_DRAFT_KV=1: the repack also writes zeros over the
-        # draft's rows of the landed tokens (staging row 0, the never-reserved
-        # null page, is zero). The scheduler skips zeroing blocks a load will
-        # fill, but no load fills the draft's, so without this they hold
-        # stale bytes and real (non-synthetic) MTP acceptance depends on what
-        # the pages last held. A determinism instrument for identity tests;
-        # synthetic acceptance never reads draft KV.
-        from vllm_torchtpu.models.qwen4_exp.experimental import envs
-
-        self._zero_draft = {}
-        if envs.QWEN4_EXP_PD_ZERO_DRAFT_KV:
-            self._zero_draft = {
-                n: (
-                    self._dst_compressed[n]
-                    if n in self._dst_compressed
-                    else (self._dst_owner[n], 0)
-                )
-                for n in sorted(missing)
-            }
         self._dst_owner = {n: g for n, g in self._dst_owner.items() if n not in missing}
         self._dst_compressed = {
             n: v for n, v in self._dst_compressed.items() if n not in missing
@@ -2029,7 +1982,13 @@ class StagedConsumer:
         # gathers no padded GDN pages.
         self._split_gdn = 0 < len(self._gdn_names) <= self._repack_shape[2]
         self._null_rows = (stage_rows, self.dst_block)
+        self._gather_bulk = gather_bulk_enabled()
+        gather_bulk_bind_line(rank, self._gather_bulk)
+        self._staging_fold = staging_fold_enabled()
+        staging_fold_bind_line(rank, self._staging_fold)
         repack_kwargs = dict(
+            gather_bulk=self._gather_bulk,
+            staging_fold=self._staging_fold,
             src_block=self.src_block,
             dst_block=self.dst_block,
             kv_head=rank.kv_head,
@@ -2051,11 +2010,8 @@ class StagedConsumer:
     # --- allocation (identical on every rank of the engine) ---
 
     def _pool_group_map(self) -> dict[str, int]:
-        """Staging pool name -> producer group (``_pool_group``). A consumer
-        assembled without ``__init__`` (admission and reuse tests) has only
-        ``_src_owner``, which is the same map without split ``.pcp<r>`` pools."""
-        pool_group = getattr(self, "_pool_group", None)
-        return self._src_owner if pool_group is None else pool_group
+        """Staging pool name -> producer group."""
+        return self._src_owner
 
     def _fast(self) -> bool:
         """QWEN4_EXP_PD_FAST_ADMIT, read once per consumer (instance dict, so a
@@ -2099,19 +2055,14 @@ class StagedConsumer:
             )
         owners, kinds, groups = meta
         src_pages = [g.page_count(num_tokens) for g in self.src_groups]
-        shared = self._shared_load(num_tokens)
         by_kind: dict = {}
         counts = []
         for kind, gi in zip(kinds, groups):
             key = (kind, src_pages[gi])
             count = by_kind.get(key)
             if count is None:
-                count = by_kind[key] = (
-                    self.shared.staged_pages(num_tokens, skip_tokens)
-                    if shared and kind == "compressed"
-                    else pd_route.staging_pages(
-                        kind, num_tokens, key[1], skip_tokens, self.route
-                    )
+                count = by_kind[key] = pd_route.staging_pages(
+                    kind, num_tokens, key[1], skip_tokens, self.route
                 )
             counts.append(count)
         return (0,) * len(self.src_groups), owners, tuple(counts)
@@ -2122,11 +2073,8 @@ class StagedConsumer:
             # page list per tag serves the whole engine).
             owners = [pool.layer_name for pool in self.manifest.pools]
             src_pages = [g.page_count(num_tokens) for g in self.src_groups]
-            shared = self._shared_load(num_tokens)
             counts = [
-                self.shared.staged_pages(num_tokens, skip_tokens)
-                if shared and owner_kind(name) == "compressed"
-                else pd_route.staging_pages(
+                pd_route.staging_pages(
                     owner_kind(name),
                     num_tokens,
                     src_pages[self._src_owner[name]],
@@ -2210,9 +2158,6 @@ class StagedConsumer:
                     reduced_free[owner_pages] = 0
         self.reservations[uuid] = pages
         self.skips[uuid] = (skip_tokens, first)
-        # Per-load token counts (shared loads' clips); created on first use so
-        # a consumer assembled without __init__ (D-MK's admission tests) works.
-        self.__dict__.setdefault("tokens", {})[uuid] = int(num_tokens)
         if draft_zero_until > 0:
             self.__dict__.setdefault("draft_zero", {})[uuid] = int(draft_zero_until)
         return True
@@ -2269,21 +2214,11 @@ class StagedConsumer:
         the source pages a prefix-aware load leaves out of each pool."""
         skip, first = self.skips.get(uuid, (0, [0] * len(self.src_groups)))
         if self.route is not None:
-            shared = self._shared_load(getattr(self, "tokens", {}).get(uuid, 0))
-
-            def rows(kind):
-                if shared and kind == "compressed":
-                    # Whole pages, the same pairs' share on every rank.
-                    return self.shared.clip_pages(skip) * self.shared.page_rows
-                return pd_route.skip_rows(kind, skip, self.route)
-
             return [
-                rows(owner_kind(pool.layer_name)) * pd_route.ROW_BYTES
+                pd_route.skip_rows(owner_kind(pool.layer_name), skip, self.route)
+                * pd_route.ROW_BYTES
                 for pool in self.manifest.pools
             ]
-        # The clip is in the destination's live bytes: a merged key pool's
-        # page carries `key_stride` of them (its single "keys" region's
-        # unit), a trimmed compressed-key page its keys, else the stride.
         pool_group = self._pool_group_map()
         return [
             first[pool_group[pool.layer_name]] * _live_page_bytes(pool)
@@ -2293,12 +2228,10 @@ class StagedConsumer:
     def release(self, uuid: int) -> dict[str, list[int]] | None:
         """Drop a load's reservation. Its pages return to the free map only
         after QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS engine steps
-        (``advance_quarantine``): the repack and the S4 landing gather that read
-        them are only enqueued on the device when this runs, and the next
-        load's bytes land through raw host-to-device copies that do not wait
-        for those reads."""
+        (``advance_quarantine``): the repack reading them is only enqueued on
+        the device when this runs, and the next load's bytes land through raw
+        host-to-device copies that do not wait for those reads."""
         self.skips.pop(uuid, None)
-        getattr(self, "tokens", {}).pop(uuid, None)
         self.__dict__.get("draft_zero", {}).pop(uuid, None)
         pages = self.reservations.pop(uuid, None)
         if pages is not None:
@@ -2350,15 +2283,11 @@ class StagedConsumer:
         from its prefix hit Hp on (``reserve(draft_zero_until=Hp)``). Above
         this decode's local prefix (``skip_tokens``, whose draft rows are its
         own) the repack zero-fills [skip, end) instead of landing the
-        producer's unwritten rows. QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP raises the
-        end to that fraction of the load's tokens, down to a compressed pair
-        (q38 F2-3's forced-gap arm)."""
+        producer's unwritten rows."""
         if not getattr(self, "draft_kv", False):
             return 0
         hit = self.__dict__.get("draft_zero", {}).get(uuid, 0)
-        span = 2 * self.ratio
-        forced = int(force_gap_fraction() * num_tokens) // span * span
-        return min(max(hit, forced), int(num_tokens))
+        return min(hit, int(num_tokens))
 
     def draft_stats(self) -> dict[str, int]:
         """Cumulative option (a) counters of this rank (F2-2 / F2-3 engagement):
@@ -2451,38 +2380,16 @@ class StagedConsumer:
         gap = _DraftGap(draft_zero_until if draft_zero_until > skip_tokens else 0)
         for name, (gi, offset) in self._dst_compressed.items():
             split = self._split_rank(name)
-            if self.src_split_keys:
-                # Keys of token t come from producer rank (t // B) % P, in that
-                # rank's page for t's main-KV ID (B-token pages, P per ID).
-                s, d = compressed_rows_split_np(
-                    num_tokens,
-                    self.ratio,
-                    [src_pages[f"{name}.pcp{r}"] for r in range(self.src_pcp)],
-                    self.src_block,
-                    dst_tables[gi],
-                    self.dst_block,
-                    start=skip_tokens,
-                    src_first=first[self._src_owner[f"{name}.pcp0"]],
-                    dst_offset=offset,
-                    rank=split,
-                )
-                copy_s.append(s)
-                copy_d.append(d)
-                continue
-            merged = name in self._key_pools
             s, d = compressed_rows_np(
                 num_tokens,
                 self.ratio,
                 src_pages[name],
-                # Merged: one staging page per main-KV ID, whose keys
-                # (span pages of tokens) start at the page's first row.
-                self.src_block * (self.src_layout.merged_key_span if merged else 1),
+                self.src_block,
                 dst_tables[gi],
                 self.dst_block,
                 start=skip_tokens,
                 src_first=first[self._src_owner[name]],
                 dst_offset=offset,
-                src_page_rows=self.src_block if merged else None,
                 rank=split,
             )
             s, d = gap.split(
@@ -2499,7 +2406,6 @@ class StagedConsumer:
             kind = owner_kind(name)
             if kind == "compressed":
                 continue
-            # A PCP producer's split main KV is staged per rank (below).
             src = src_pages.get(name)
             dst = dst_tables[gi]
             if kind == "main":
@@ -2507,25 +2413,15 @@ class StagedConsumer:
                 # member, from that member's own staging pages, in its order.
                 srcs = []
                 for member in self._main_members(name):
-                    member_src, pcp = src_pages.get(member), None
-                    if member in self._src_split:
-                        from .pool_layout import pcp_interleave
-
-                        # One staged page list per producer rank (same length).
-                        member_src = [
-                            src_pages[f"{member}.pcp{r}"] for r in range(self.src_pcp)
-                        ]
-                        pcp = (self.src_pcp, pcp_interleave())
                     s, d = main_rows_np(
                         num_tokens,
-                        member_src,
+                        src_pages.get(member),
                         self.src_block,
                         dst,
                         self.dst_block,
                         self.rank,
                         start=skip_tokens,
                         src_first=first[self._src_owner[member]],
-                        src_pcp=pcp,
                     )
                     srcs.append(s)
                 s = main_sources(srcs, self._main_columns())
@@ -2556,31 +2452,6 @@ class StagedConsumer:
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
         gap.emit(copy_s, copy_d)
         self.last_draft_rows = (gap.landed, gap.zeroed)
-        for name, (gi, offset) in self._zero_draft.items():
-            dst = dst_tables[gi]
-            kind = owner_kind(name)
-            split = self._split_rank(name)
-            if kind == "compressed":
-                span = 2 * self.ratio
-                d = compressed_dst_np(
-                    num_tokens,
-                    self.ratio,
-                    dst,
-                    self.dst_block,
-                    skip_tokens // span * span,
-                    offset,
-                    rank=split,
-                )
-            elif kind == "main":
-                # Split under VLLM_TPU_QSA_MTP_KV_DCP, else every row.
-                rank = (
-                    self.rank if split else dataclasses.replace(self.rank, main_dcp=1)
-                )
-                d = main_dst_np(num_tokens, dst, self.dst_block, rank, skip_tokens)
-            else:  # ring: its one page's rows
-                d = np.arange(self.dst_block, dtype=np.int64) + dst[0] * self.dst_block
-            copy_s.append(np.zeros(len(d), dtype=np.int64))
-            copy_d.append(d)
 
         return (
             _cat(main_s, self._main_columns()),
@@ -2605,10 +2476,6 @@ class StagedConsumer:
         gdn_s, gdn_d = [], []
         gap = _DraftGap(draft_zero_until if draft_zero_until > skip_tokens else 0)
 
-        # A shared load's compressed keys are written by the landing gather
-        # (shared_passes), not by the repack. The gather runs first, so a
-        # draft gap's zero rows (from the repack) overwrite what it wrote.
-        shared = self._shared_load(num_tokens)
         for name, (gi, offset) in self._dst_compressed.items():
             # Split keys (VLLM_TPU_QSA_COMPRESSED_DCP): every rank receives every
             # pair and lands the ones it owns.
@@ -2628,9 +2495,6 @@ class StagedConsumer:
                 offset,
                 rank=split,
             )
-            if shared:
-                gap.split(name, d, d, pairs)
-                continue
             s = pd_route.compressed_src_rows(
                 num_tokens,
                 skip_tokens,
@@ -2767,14 +2631,10 @@ class StagedConsumer:
         def pages(values):
             return np.asarray(values, dtype=np.int64)
 
-        shared = self._shared_load(num_tokens)
         for name, (gi, offset) in self._dst_compressed.items():
             split = self._split_rank(name)
             t, q, r = pairs(split)
             d = pages(dst_tables[gi])[q] * block + offset + r
-            if shared:
-                gap.split(name, d, d, lambda t=t: t)
-                continue
             sq, sr = pair_src(split)
             s, d = gap.split(
                 name, pages(src_pages[name])[sq] * stage + sr, d, lambda t=t: t
@@ -2826,49 +2686,6 @@ class StagedConsumer:
             np.asarray(gdn_d, dtype=np.int64),
         )
 
-    def _shared_load(self, num_tokens: int) -> bool:
-        """Whether this load's compressed keys go once per host."""
-        shared = getattr(self, "shared", None)
-        return shared is not None and shared.shared(num_tokens)
-
-    def shared_passes(self, src_pages, dst_tables, num_tokens, skip_tokens=0):
-        """The landing gather's passes of a shared load (else none): the same
-        on every rank, since staging pages and decode tables are."""
-        if not self._shared_load(num_tokens):
-            return []
-        tags = [
-            pd_shared_compressed.SharedTag(
-                tuple(int(x) for x in src_pages[name]),
-                tuple(int(x) for x in dst_tables[gi]),
-                offset,
-            )
-            for name, (gi, offset) in self._dst_compressed.items()
-        ]
-        return pd_shared_compressed.gather_passes(
-            num_tokens, tags, self.dst_block, self.shared, skip_tokens=skip_tokens
-        )
-
-    def enable_shared(self, group, rank: int, selftest: bool = True) -> None:
-        """Build the landing gather's buffers and compiled programs (TPU), and
-        self-test the all-gather of every bucket. Collective: every rank of
-        the TP group calls it at the same point of its startup."""
-        if self.shared is None:
-            return
-        self.landing = SharedLanding(self.staging, self.pool, group, self.shared)
-        if selftest:
-            failures = self.landing.selftest(rank)
-            if failures:
-                raise RuntimeError(
-                    f"QWEN4_EXP_PD_SHARED_COMPRESSED self-test: the TP all-gather "
-                    f"returned wrong bytes for buckets {failures}"
-                )
-
-    def warm_shared(self) -> float | None:
-        """``SharedLanding.warm`` when shared compressed keys are on (else None)."""
-        if getattr(self, "landing", None) is None:
-            return None
-        return self.landing.warm()
-
     def warm_repack(self) -> float:
         """Compiles the repack programs for this consumer's chunk shape; returns
         the seconds taken.
@@ -2916,8 +2733,7 @@ class StagedConsumer:
         return seconds
 
     def plan_repack(self, uuid: int, dst_tables, num_tokens: int) -> RepackPlan:
-        """Every index of one load's landing, in numpy, before any device work
-        (and before any collective)."""
+        """Every index of one load's landing, in numpy, before any device work."""
         pages = self.reservations[uuid]
         skip, first = self.skips.get(uuid, (0, None))
         zero_end = self.draft_zero_end(uuid, num_tokens)
@@ -2925,11 +2741,6 @@ class StagedConsumer:
             pages, dst_tables, num_tokens, skip, first, draft_zero_until=zero_end
         )
         self._count_draft(uuid, skip, zero_end)
-        passes = (
-            self.shared_passes(pages, dst_tables, num_tokens, skip)
-            if getattr(self, "route", None) is not None
-            else []
-        )
         main, copied, gdn = self._repack_shape
         chunker = repack_chunks_packed if self._fast() else repack_chunks
         chunks = chunker(
@@ -2940,13 +2751,9 @@ class StagedConsumer:
             split_gdn=self._split_gdn,
             null_rows=self._null_rows,
         )
-        return RepackPlan(passes=passes, chunks=list(chunks))
+        return RepackPlan(chunks=list(chunks))
 
     def run_repack(self, plan: RepackPlan) -> None:
-        if plan.passes:
-            if getattr(self, "landing", None) is None:
-                raise RuntimeError("a shared load landed before enable_shared")
-            self.landing.run(plan.passes)
         self._run_chunks(plan.chunks)
 
     def repack(self, uuid: int, dst_tables, num_tokens: int) -> None:
@@ -2991,10 +2798,7 @@ class StagedConsumer:
         from the local prefix on, at its staging row as it lands unsplit, then
         the pairs this rank owns by the kernel's rule, owner ``(t // B) % D``,
         row ``table[t // (D * B)] * B + slot offset + (t % B) // (2 * ratio)``
-        (``pooled_qsa.compressed_pairs``). Merged or split producer keys are
-        not covered (no rows)."""
-        if self.src_merged:
-            return []
+        (``pooled_qsa.compressed_pairs``)."""
         pages = self.reservations[uuid]
         skip, first = self.skips.get(uuid, (0, None))
         names = [
@@ -3114,7 +2918,7 @@ class StagedConsumer:
             for o, m in self._main_pairs.items()
             if len(m) == 2 and o in self._dst_owner
         ]
-        if not owners or self._src_split:
+        if not owners:
             return []
         done = self.__dict__.get("_verify_main_total", {}).get("checks", 0)
         owner = owners[done % len(owners)]
@@ -3321,7 +3125,42 @@ class StagedConsumer:
         """
         from .ops.pd_staging_ops import build_pd_repack_op
 
-        op = build_pd_repack_op(name, fn)
+        if getattr(self, "_gather_bulk", False):
+            # Distinct op name so graph-keyed compile caches never mix per-row
+            # and bulk-tile gather programs.
+            name = name + "_gbulk"
+        if getattr(self, "_staging_fold", False):
+            # Distinct op name so graph-keyed compile caches never mix
+            # concatenated and per-segment fold scatter programs.
+            name = name + "_fold"
+
+        def checked_fn(
+            pool,
+            staging,
+            main_src,
+            main_dst,
+            copy_src,
+            copy_dst,
+            gdn_src,
+            gdn_dst,
+        ):
+            traced = _gather_counts()
+            written = _write_counts()
+            out = fn(
+                pool,
+                staging,
+                main_src,
+                main_dst,
+                copy_src,
+                copy_dst,
+                gdn_src,
+                gdn_dst,
+            )
+            gather_bulk_mismatch(self, name, traced)
+            staging_fold_mismatch(self, name, written)
+            return out
+
+        op = build_pd_repack_op(name, checked_fn)
 
         if packed is not None:
 

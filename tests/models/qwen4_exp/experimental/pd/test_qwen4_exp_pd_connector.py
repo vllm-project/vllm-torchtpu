@@ -19,10 +19,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.request import RequestStatus
-
 from tests.distributed.test_tpu_connector import (
     _MOD,
     _dsv4_worker_plan,
@@ -32,6 +28,10 @@ from tests.distributed.test_tpu_connector import (
     _make_vllm_config,
 )
 from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_pd import cache_groups
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import RequestStatus
+
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnectorMetadata
 from vllm_torchtpu.models.qwen4_exp.experimental.pd_connector import (
     Qwen4ExpRaidenConnector,
@@ -96,8 +96,7 @@ def test_constructor_routes_every_group_without_checkpoint_tag_shortcut(
 
 @pytest.mark.parametrize("option", ["pcp", "dcp", "pp", "mtp"])
 def test_constructor_rejects_unimplemented_state_lifecycles(option):
-    # A TP1 producer now admits PCP; test PCP rejection on TP>1.
-    cfg = _make_vllm_config(tp_size=2 if option == "pcp" else 1)
+    cfg = _make_vllm_config(tp_size=1)
     if option == "mtp":
         cfg.speculative_config = object()
     else:
@@ -111,7 +110,7 @@ def test_constructor_rejects_unimplemented_state_lifecycles(option):
     match = (
         "pipeline stages produce only"
         if option == "pp"
-        else "DCP1, PCP only on a TP1 producer"
+        else "CP1 and MTP only on a staged TP>1 decode"
     )
     with pytest.raises(NotImplementedError, match=match):
         connector(cfg)
@@ -511,6 +510,7 @@ def test_qwen_loaded_requires_controller_and_native_completion(
     monkeypatch, native_first
 ):
     from tests.distributed.test_tpu_connector import _flush_stage3_submits
+
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _Stage3LoadMeta
 
     worker = qwen_worker(monkeypatch, producer=False)
@@ -586,10 +586,10 @@ def test_qwen_register_runner_admits_actual_materialized_owners(
     monkeypatch, fault, ssm_dtype
 ):
     import torch
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_pd_manifest import (
         live_pool,
     )
+
     from vllm_torchtpu.models.qwen4_exp.experimental import pd_connector as module
     from vllm_torchtpu.models.qwen4_exp.experimental.inputs import Qwen4ExpAdapter
     from vllm_torchtpu.models.qwen4_exp.experimental.pd_manifest import (
@@ -606,6 +606,7 @@ def test_qwen_register_runner_admits_actual_materialized_owners(
     worker.vllm_config.parallel_config.enable_expert_parallel = False
     worker.vllm_config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     from tests.models.qwen4_exp.experimental.runner.test_pool import pool_config
+
     from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
         pooled_cache_specs,
     )

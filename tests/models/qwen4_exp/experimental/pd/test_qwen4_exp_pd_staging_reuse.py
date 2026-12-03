@@ -31,7 +31,6 @@ worker's repack_landed are the real code.
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from vllm_torchtpu.models.qwen4_exp.experimental import pd_connector as pc
@@ -57,10 +56,10 @@ class DeviceQueue:
         self.work.clear()
 
 
-def consumer(queue, pages_per_load=2, shared=False):
+def consumer(queue, pages_per_load=2):
     """A real StagedConsumer (reserve / release / quarantine), assembled
-    without __init__ as D-MK's admission tests do, with a one-owner layout and
-    a repack that runs on the modelled device queue."""
+    without __init__, with a one-owner layout and a repack that runs on the
+    modelled device queue."""
     st = object.__new__(StagedConsumer)
     st.pages = PAGES
     st.free = torch.ones(PAGES, dtype=torch.int32)
@@ -68,13 +67,11 @@ def consumer(queue, pages_per_load=2, shared=False):
     st.reservations, st.skips = {}, {}
     st.staging = torch.zeros(PAGES, ROWS, dtype=torch.int64)
     st.pool = torch.zeros(64, ROWS, dtype=torch.int64)
-    st.shared = object() if shared else None
     st._owner_counts = lambda num_tokens, skip_tokens: ([0], [OWNER], [pages_per_load])
 
     def plan_repack(uuid, dst_tables, num_tokens):
         # Indices are fixed when the plan is built, as on TPU.
         return RepackPlan(
-            passes=[],
             chunks=[(list(st.reservations[uuid][OWNER]), list(dst_tables[0]))],
         )
 
@@ -100,8 +97,6 @@ def worker(staging):
     w._stage3_submitted_load_metas = {}
     w._pending_repacks = {}
     w._sync_repack = True
-    w._sync_on = lambda: True
-    w._tp_cpu_group = lambda: None
     w.tp_rank = 0
     return w
 
@@ -125,13 +120,10 @@ def step(w, named=()):
     w.repack_landed(list(named))
 
 
-@pytest.mark.parametrize("shared", [False, True], ids=["routed", "s4-shared"])
-def test_a_load_is_never_repacked_from_pages_another_load_landed_in(
-    shared, monkeypatch
-):
+def test_a_load_is_never_repacked_from_pages_another_load_landed_in(monkeypatch):
     monkeypatch.delenv("QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS", raising=False)
     q = DeviceQueue()
-    w = worker(consumer(q, shared=shared))
+    w = worker(consumer(q))
     a_pages = admit_and_land(w, "a", 1, dst=[10, 11], value=101)
     step(w, named=["a"])  # A's repack is enqueued and A's pages released...
     b_pages = admit_and_land(
@@ -142,21 +134,6 @@ def test_a_load_is_never_repacked_from_pages_another_load_landed_in(
         "B was given A's staging pages before A's repack ran"
     )
     assert torch.all(w._staging.pool[[10, 11]] == 101), "A's blocks hold B's KV"
-
-
-def test_s4_two_shared_loads_in_one_step(monkeypatch):
-    """Two shared loads named in one step, a third admitted after both."""
-    monkeypatch.delenv("QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS", raising=False)
-    q = DeviceQueue()
-    w = worker(consumer(q, shared=True))
-    admit_and_land(w, "a1", 1, dst=[10, 11], value=101)
-    admit_and_land(w, "a2", 2, dst=[12, 13], value=102)
-    step(w, named=["a1", "a2"])
-    admit_and_land(w, "b", 3, dst=[20, 21], value=303)
-    q.flush()
-    assert torch.all(w._staging.pool[[10, 11]] == 101)
-    assert torch.all(w._staging.pool[[12, 13]] == 102)
-    assert torch.all(w._staging.pool[[20, 21]] == 0)  # B is not named yet
 
 
 def test_quarantined_pages_return_after_the_configured_steps(monkeypatch):
@@ -253,9 +230,7 @@ def draft_consumer(queue):
     def plan_repack(uuid, dst_tables, num_tokens):
         pages = st.reservations[uuid]
         src = list(pages[OWNER]) + list(pages[DRAFT])
-        return RepackPlan(
-            passes=[], chunks=[(src, list(dst_tables[0]) + list(dst_tables[1]))]
-        )
+        return RepackPlan(chunks=[(src, list(dst_tables[0]) + list(dst_tables[1]))])
 
     st.plan_repack = plan_repack
     st.repack = lambda uuid, tables, num_tokens: run_repack(

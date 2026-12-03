@@ -36,7 +36,6 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import pytest
-
 from tests.models.qwen4_exp.experimental.pd import (
     test_qwen4_exp_decode_prefix_cache as dpc,
 )
@@ -334,11 +333,6 @@ def test_split_draft_hit_after_partial_eviction_reads_no_unwritten_rows(kind):
 @pytest.mark.parametrize("case", ["above", "below"])
 def test_split_draft_producer_hit_gap_zero_fills_the_owned_rows(case):
     dpc.test_draft_kv_producer_hit_above_the_decode_hit_zero_fills_the_gap(case)
-
-
-@pytest.mark.usefixtures("engine_patches", "draft_kv", "split_keys", "split_emulation")
-def test_split_draft_forced_gap_zero_fills_exactly_the_requested_span(monkeypatch):
-    dpc.test_draft_kv_forced_gap_zero_fills_exactly_the_requested_span(monkeypatch)
 
 
 @pytest.mark.usefixtures("engine_patches", "draft_kv", "split_keys")

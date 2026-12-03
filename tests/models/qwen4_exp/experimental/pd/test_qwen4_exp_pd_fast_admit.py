@@ -51,7 +51,6 @@ def _load(name):
 
 st = _load("pd_staging")
 rt = st.pd_route
-psc = st.pd_shared_compressed
 
 SERVED = dict(
     geo=rt.RouteGeometry(
@@ -114,7 +113,6 @@ def consumer(
     fast,
     rank=0,
     mtp=False,
-    shared=False,
     free=None,
     pairs=None,
     split_keys=False,
@@ -134,7 +132,7 @@ def consumer(
     names = owners(spec, mtp)
     c.src_groups = [
         SimpleNamespace(
-            page_count=lambda n, k=st.owner_kind(name): (
+            page_count=lambda n, k=kind: (
                 0
                 if n == 0
                 else -(-n // g.src_block)
@@ -142,19 +140,17 @@ def consumer(
                 else 1
             )
         )
-        for name in names
+        for kind in (st.owner_kind(name) for name in names)
     ]
     c._src_owner = {n: i for i, n in enumerate(names)}
     c.manifest = SimpleNamespace(
         pools=[SimpleNamespace(layer_name=n, tag=f"t{i}") for i, n in enumerate(names)]
     )
-    c.shared = psc.geometry_for(g) if shared else None
-    c.landing = None
     if free is None:
         free = torch.ones(spec["pages"], dtype=torch.int32)
         free[0] = 0
     c.free = free.clone()
-    c.reservations, c.skips, c.tokens = {}, {}, {}
+    c.reservations, c.skips = {}, {}
     dst_owner, dst_compressed, gi = {}, {}, 0
     for n in names:
         if st.owner_kind(n) != "compressed":
@@ -290,7 +286,6 @@ def _state(c):
         c.free.clone(),
         {u: {k: list(v) for k, v in p.items()} for u, p in c.reservations.items()},
         {u: (s, list(f) if f is not None else None) for u, (s, f) in c.skips.items()},
-        dict(c.tokens),
         [[e[0], list(e[1])] for e in c.__dict__.get("quarantine", [])],
     )
 
@@ -470,27 +465,6 @@ def test_draft_gap_rows_match(spec):
                 _indices_equal(ref, fast, pages, tables, n, skip, zero_until)
             ref.release(7)
             fast.release(7)
-
-
-@pytest.mark.parametrize("spec", GEOS)
-def test_shared_compressed_rows_match(spec):
-    g = spec["geo"]
-    q = quantum(g)
-    n = 95_000 if spec is SERVED else 2049
-    for rank in (0, 2):
-        ref = consumer(spec, False, rank, shared=True)
-        fast = consumer(spec, True, rank, shared=True)
-        assert ref._shared_load(n)
-        for skip in (0, 2 * q, (n // q - 1) * q):
-            tables = dst_tables(ref, spec, n, seed=skip)
-            _same_counts(fast._owner_counts(n, skip), ref._owner_counts(n, skip))
-            assert ref.reserve(9, n, skip_tokens=skip) and fast.reserve(
-                9, n, skip_tokens=skip
-            )
-            assert ref.reservations[9] == fast.reservations[9]
-            _indices_equal(ref, fast, ref.reservations[9], tables, n, skip)
-            ref.release(9)
-            fast.release(9)
 
 
 def test_pack_and_unpack_index_round_trip():

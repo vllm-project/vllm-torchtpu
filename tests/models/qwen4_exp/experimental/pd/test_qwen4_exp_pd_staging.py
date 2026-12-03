@@ -213,7 +213,7 @@ def test_repack_rank_slices(tp, dcp, chunk):
             row = rows[dst_main[t // (dcp * dst_block)] * dst_block + t % dst_block]
             np.testing.assert_array_equal(row[:2], kv[t, 2 * h : 2 * h + 2])
             assert not row[2:].any()
-        for q in range(-(-(-(-n_tokens // ratio)) // 2)):
+        for q in range(math.ceil(math.ceil(n_tokens / ratio) / 2)):
             t = q * 2 * ratio
             np.testing.assert_array_equal(
                 rows[
@@ -391,7 +391,7 @@ def test_compressed_destinations_refuse_overflow():
 
 
 def test_packed_compressed_rows_match_kernel_pair_addressing():
-    # pooled_qsa writes pair = page * block + slot * (block // (2r)) + (t % block) // (2r).
+    # pooled_qsa writes pair = page * block + slot * (block // 2r) + (t % block) // 2r.
     block, ratio, slot = 512, 4, 3
     dst_pages = [7, 2]
     s, d = st.compressed_rows(
@@ -619,62 +619,35 @@ def test_producer_geometry_with_the_flag_needs_an_mtp_decode(monkeypatch, k, met
         st.producer_geometry(_decode_cfg(k, method))
 
 
-def test_check_draft_kv_admits_a_complete_split_landing(monkeypatch):
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
+def test_check_draft_kv_admits_a_complete_split_landing():
     st.check_draft_kv(set(), _DST, 4, (_TARGET, _DRAFT))
     # Without main-KV DCP every rank keeps all of the draft's rows.
     st.check_draft_kv(set(), _DST, 1, ())
 
 
-def test_check_draft_kv_refuses_missing_owners(monkeypatch):
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
+def test_check_draft_kv_refuses_missing_owners():
     missing = {_DRAFT, _DRAFT + ".compressed_k"}
     with pytest.raises(ValueError, match="no pages for") as err:
         st.check_draft_kv(missing, _DST, 4, (_TARGET, _DRAFT))
     assert all(name in str(err.value) for name in missing)
 
 
-def test_check_draft_kv_refuses_zero_draft(monkeypatch):
-    monkeypatch.setenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", "1")
-    with pytest.raises(ValueError, match="QWEN4_EXP_PD_ZERO_DRAFT_KV=1 would zero"):
-        st.check_draft_kv(set(), _DST, 4, (_TARGET, _DRAFT))
-
-
-def test_check_draft_kv_refuses_an_unsplit_draft_on_a_dcp_decode(monkeypatch):
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
+def test_check_draft_kv_refuses_an_unsplit_draft_on_a_dcp_decode():
     with pytest.raises(ValueError, match="needs VLLM_TPU_QSA_MTP_KV_DCP=1") as err:
         st.check_draft_kv(set(), _DST, 4, (_TARGET,))
     assert _DRAFT in str(err.value)
 
 
-# --- q38 F2 option (a): the producer never caches draft KV --------------------
+# --- The producer never caches draft KV ---------------------------------------
 # The producer computes draft rows only from its prefix hit Hp; a decode with a
-# shorter local hit Hd zero-fills the draft rows in [Hd, Hp) (and a forced gap,
-# QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP) instead of landing unwritten ones.
+# shorter local hit Hd zero-fills the draft rows in [Hd, Hp) instead of landing
+# unwritten ones.
 
 
-def test_check_draft_kv_refuses_compressed_dcp(monkeypatch):
-    monkeypatch.delenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", raising=False)
+def test_check_draft_kv_refuses_compressed_dcp():
     owners = (_TARGET, _DRAFT, _TARGET + ".compressed_k", _DRAFT + ".compressed_k")
     with pytest.raises(ValueError, match="VLLM_TPU_QSA_COMPRESSED_DCP=1"):
         st.check_draft_kv(set(), _DST, 4, owners)
-
-
-@pytest.mark.parametrize(
-    "raw,want",
-    [(None, 0.0), ("", 0.0), ("0", 0.0), ("0.25", 0.25), ("1", None), ("-0.1", None)],
-    ids=["unset", "empty", "zero", "quarter", "one", "negative"],
-)
-def test_force_gap_fraction_reads_a_fraction_below_one(monkeypatch, raw, want):
-    if raw is None:
-        monkeypatch.delenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", raising=False)
-    else:
-        monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", raw)
-    if want is None:
-        with pytest.raises(ValueError, match="QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP"):
-            st.force_gap_fraction()
-    else:
-        assert st.force_gap_fraction() == want
 
 
 @pytest.mark.parametrize(
@@ -702,28 +675,18 @@ def _zero_end_consumer(hit=0, draft_kv=True):
 
 
 @pytest.mark.parametrize(
-    "hit,fraction,want",
+    "hit,want",
     [
-        pytest.param(0, None, 0, id="no_hit"),
-        pytest.param(9600, None, 9600, id="hit"),
-        pytest.param(0, "0.3", 5992, id="forced"),  # int(0.3 * 19999) = 5999 -> 5992
-        pytest.param(9600, "0.3", 9600, id="hit_above_forced"),
-        pytest.param(3200, "0.3", 5992, id="forced_above_hit"),
-        pytest.param(25600, None, 19999, id="capped"),
+        pytest.param(0, 0, id="no_hit"),
+        pytest.param(9600, 9600, id="hit"),
+        pytest.param(25600, 19999, id="capped"),
     ],
 )
-def test_draft_zero_end_is_the_hit_raised_to_the_forced_gap(
-    monkeypatch, hit, fraction, want
-):
-    if fraction is None:
-        monkeypatch.delenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", raising=False)
-    else:
-        monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", fraction)
+def test_draft_zero_end_is_the_hit_capped_at_num_tokens(hit, want):
     assert _zero_end_consumer(hit).draft_zero_end(7, 19999) == want
 
 
-def test_draft_zero_end_is_zero_with_the_flag_off(monkeypatch):
-    monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", "0.5")
+def test_draft_zero_end_is_zero_with_the_flag_off():
     assert _zero_end_consumer(9600, draft_kv=False).draft_zero_end(7, 19999) == 0
 
 
@@ -801,9 +764,8 @@ def test_draft_group_problems_names_cacheable_or_mixed_draft_groups():
 
 def _gap_consumer(mode):
     """A staged TP8 / DCP4 rank (tp_rank 1) with the draft's and one target's
-    main KV, packed compressed slots and ring: broadcast staging, routed
-    compact staging (QWEN4_EXP_PD_ROUTED_DST), or routed with S4's landing
-    gather (QWEN4_EXP_PD_SHARED_COMPRESSED)."""
+    main KV, packed compressed slots and ring: broadcast staging or routed
+    compact staging (QWEN4_EXP_PD_ROUTED_DST)."""
     c = object.__new__(st.StagedConsumer)
     c.rank = st.RankSlice(tp_size=8, tp_rank=1, num_kv_heads=2, main_dcp=4)
     c.ratio, c.dst_block, c.src_block, c._state_entry = 4, 512, 3200, 0
@@ -821,9 +783,6 @@ def _gap_consumer(mode):
             ssm_rows_dst=256,
         )
     )
-    c.shared = (
-        st.pd_shared_compressed.geometry_for(c.route) if mode == "s4_shared" else None
-    )
     c._dst_owner = {_DRAFT: 0, _TARGET: 1, _DRAFT + ".raw_ring": 2}
     c._dst_compressed = {
         _DRAFT + ".compressed_k": (3, 64),
@@ -832,20 +791,17 @@ def _gap_consumer(mode):
     names = list(c._dst_owner) + list(c._dst_compressed)
     c._src_owner = {name: i for i, name in enumerate(names)}
     c.src_groups = [None] * len(names)
-    c._gdn_names, c._zero_draft = [], {}
+    c._gdn_names = []
     return c
 
 
-@pytest.mark.parametrize("mode", ["broadcast", "routed", "s4_shared"])
+@pytest.mark.parametrize("mode", ["broadcast", "routed"])
 def test_every_landing_path_zero_fills_the_draft_gap(mode):
     """``indices`` with a draft gap [skip, hi): the draft's main-KV rows of
     this rank's DCP slice and its compressed pairs in the gap are zero-filled
-    from the null row and not landed; everything else plans as with no gap.
-    Under S4 the gather lands compressed pairs, and the repack's zero rows
-    (enqueued after it) overwrite the gap's."""
+    from the null row and not landed; everything else plans as with no gap."""
     c = _gap_consumer(mode)
     n, skip, hi = 20000, 4096, 9600
-    assert c._shared_load(n) == (mode == "s4_shared")
     pages = {name: list(range(1, 400)) for name in c._src_owner}
     tables = [
         list(range(1000, 1100)),
@@ -872,28 +828,6 @@ def test_every_landing_path_zero_fills_the_draft_gap(mode):
     assert landed1 == landed0 - gap_pairs
     assert not landed1 & zero
     assert c.last_draft_rows[1] == len(gap_main) + len(gap_pairs)
-
-
-@pytest.mark.parametrize(
-    "env", [{"QWEN4_EXP_PD_PRODUCER_PCP": "2"}, {"QWEN4_EXP_PD_PRODUCER_MERGED": "1"}]
-)
-def test_draft_kv_refuses_a_pcp_or_merged_key_producer(monkeypatch, env):
-    """QWEN4_EXP_PD_DRAFT_KV models a plain TP1 producer's draft owners. The
-    staged decode also takes PCP and merged-key producers, so the combination
-    must fail when the decode is built."""
-    pkg = pytest.importorskip("vllm_torchtpu.models.qwen4_exp.experimental.pd_staging")
-    monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    with pytest.raises(ValueError, match="plain TP1 pipeline producer"):
-        pkg.StagedConsumer(_decode_cfg(3), None, None, None, None, 1 << 20)
-    # Control: without the PCP / merged producer the decode gets past this
-    # check and fails later, on the stand-in config, for a different reason.
-    for key in env:
-        monkeypatch.delenv(key)
-    with pytest.raises(Exception) as other:
-        pkg.StagedConsumer(_decode_cfg(3), None, None, None, None, 1 << 20)
-    assert "plain TP1 pipeline producer" not in str(other.value)
 
 
 # --- VLLM_TPU_QSA_COMPRESSED_DCP on a staged decode ----------------------------
@@ -929,7 +863,7 @@ def _split_consumer(tp_rank, split=True):
     }
     c._src_owner = {name: i for i, name in enumerate(_MEMBERS)}
     c.src_groups = [None] * len(_MEMBERS)
-    c._gdn_names, c._zero_draft = [], {}
+    c._gdn_names = []
     c._dcp_owners = frozenset(_MEMBERS) if split else frozenset()
     return c
 
@@ -1075,9 +1009,8 @@ def test_split_compressed_landing_is_the_owned_part_of_the_unsplit_landing(
     "num_tokens,start", [(1, 0), (300, 0), (7521, 0), (20000, 4096)]
 )
 def test_split_compressed_planners_agree(dcp, tp_rank, num_tokens, start):
-    """compressed_rows_np, compressed_rows_split_np (one producer rank) and
-    compressed_dst_np list the same pairs, those pair_tokens_np names, with the
-    kernel's split rows."""
+    """compressed_rows_np and compressed_dst_np list the same pairs, those
+    pair_tokens_np names, with the kernel's split rows."""
     rank = st.RankSlice(tp_size=8, tp_rank=tp_rank, num_kv_heads=2, main_dcp=dcp)
     src, dst = np.arange(1, 9), list(range(100, 140))
     first = start // 3200
@@ -1099,19 +1032,6 @@ def test_split_compressed_planners_agree(dcp, tp_rank, num_tokens, start):
     )
     assert np.array_equal(d, want_d)
     assert np.array_equal(s, src[t // 3200 - first] * 3200 + (t % 3200) // 8)
-    s1, d1 = st.compressed_rows_split_np(
-        num_tokens,
-        4,
-        [src],
-        3200,
-        dst,
-        512,
-        start=start,
-        src_first=first,
-        dst_offset=64,
-        rank=rank,
-    )
-    assert np.array_equal(s1, s) and np.array_equal(d1, d)
     assert np.array_equal(
         st.compressed_dst_np(num_tokens, 4, dst, 512, start, 64, rank=rank), want_d
     )
@@ -1123,35 +1043,6 @@ def test_split_compressed_planners_agree(dcp, tp_rank, num_tokens, start):
     )
 
 
-def test_zero_draft_rows_follow_the_split():
-    """QWEN4_EXP_PD_ZERO_DRAFT_KV: the draft's rows of the landed tokens, split
-    like its pages (main KV under VLLM_TPU_QSA_MTP_KV_DCP, compressed keys
-    under VLLM_TPU_QSA_COMPRESSED_DCP), else every row."""
-    draft = "mtp.layers.48.self_attn"
-    n, skip = 5000, 2048
-    for split in (True, False):
-        c = _split_consumer(5, split=split)
-        c.dst_block, c.ratio = 512, 4
-        c._dst_compressed = {}
-        c._zero_draft = {draft: (1, 0), draft + ".compressed_k": (2, 128)}
-        c._dcp_owners = frozenset(c._zero_draft) if split else frozenset()
-        main_table = list(range(10, 13)) if split else list(range(10, 20))
-        comp_table = list(range(30, 33)) if split else list(range(30, 40))
-        _, _, cs, cd, _, _ = c.indices(
-            {}, [[], main_table, comp_table], n, skip, [0, 0, 0]
-        )
-        assert not cs.any()  # from the null staging row
-        d = 4 if split else 1
-        rank = st.RankSlice(tp_size=8, tp_rank=5, num_kv_heads=2, main_dcp=d)
-        t = np.arange(skip, n)
-        t = t[(t // 512) % d == rank.dcp_rank] if split else t
-        main = np.asarray(main_table)[t // (d * 512)] * 512 + t % 512
-        p = np.arange(skip // 8, math.ceil(math.ceil(n / 4) / 2)) * 8
-        p = p[(p // 512) % d == rank.dcp_rank] if split else p
-        comp = np.asarray(comp_table)[p // (d * 512)] * 512 + 128 + (p % 512) // 8
-        assert set(cd.tolist()) == set(main.tolist()) | set(comp.tolist())
-
-
 def test_verify_split_keys_reads_zero_mismatches_and_catches_a_wrong_row():
     """QWEN4_EXP_PD_VERIFY_SPLIT_KEYS on the landing above, with a host reader
     in place of the device read-back: no mismatch after the split landing, one
@@ -1159,7 +1050,7 @@ def test_verify_split_keys_reads_zero_mismatches_and_catches_a_wrong_row():
     n, skip, r = 2600, 1024, 6
     staging, staged, first, split_table, virtual, stale = _split_load(n, skip, 7)
     c = _split_consumer(r)
-    c.route, c.src_merged = None, False
+    c.route = None
     c.reservations, c.skips = {9: staged}, {9: (skip, first)}
     _, _, cs, cd, _, _ = c.indices(staged, [split_table], n, skip, first)
     pool = flat_rows(_run_copies(stale, staging, cs, cd))
@@ -1239,7 +1130,7 @@ def _pack_consumer(tp_rank, layers, pairs, compressed=(), d=_SPLIT_D):
     names = list(layers) + list(compressed)
     c._src_owner = {n: i for i, n in enumerate(names)}
     c.src_groups = [None] * len(names)
-    c._gdn_names, c._zero_draft = [], {}
+    c._gdn_names = []
     c._dcp_owners = frozenset(compressed) | frozenset(c._dst_owner)
     return c
 
@@ -1543,7 +1434,7 @@ def test_verify_main_pairs_reads_zero_mismatches_and_catches_a_wrong_slot():
         n, skip, layers, np.random.default_rng(11)
     )
     c = _pack_consumer(r, layers, pairs)
-    c.route, c._src_split = None, frozenset()
+    c.route = None
     uuid = 9
     c.reservations, c.skips = {uuid: staged}, {uuid: (skip, [first] * 5)}
     pool = flat_rows(
@@ -1598,7 +1489,7 @@ def test_verify_main_pairs_reports_a_rank_without_rows():
         n, skip, layers, np.random.default_rng(12)
     )
     c = _pack_consumer(r, layers, pairs)
-    c.route, c._src_split = None, frozenset()
+    c.route = None
     c.reservations, c.skips = {4: staged}, {4: (skip, [first] * 2)}
     assert all(len(x[2]) == 0 for x in c.main_pair_check_rows(4, tables, n))
 
@@ -1614,7 +1505,7 @@ def test_verify_split_keys_of_a_rank_without_pairs_reports_zero():
     n, skip, r = 100, 0, 3
     staging, staged, first, split_table, virtual, stale = _split_load(n, skip, 11)
     c = _split_consumer(r)
-    c.route, c.src_merged = None, False
+    c.route = None
     c.reservations, c.skips = {9: staged}, {9: (skip, first)}
 
     def reader(s, d):

@@ -13,8 +13,8 @@
 # limitations under the License.
 """Qwen4Exp served-geometry host tier size-class tests on CPU.
 
-Covers offload/tier_classes.py, offload/tier_check.py, and Qwen4Exp offload
-region planning under the served PP8 geometry.
+Covers offload/tier_classes.py and Qwen4Exp offload region planning under the
+served PP8 geometry.
 """
 
 import hashlib
@@ -22,9 +22,6 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
-from vllm.v1.kv_offload.base import make_offload_key
-
 from tests.offload.test_raiden_store_offload import (
     FAKE_STORE_TYPES,
     FakeKVCacheStore,
@@ -41,8 +38,9 @@ from tests.offload.test_tier_classes import (
     SERVED_BUDGET,
     SERVED_PARTITION,
     GiB,
-    _cpu_rows,
 )
+from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec
+from vllm.v1.kv_offload.base import make_offload_key
 
 # --------------------------------------------------------------
 
@@ -92,6 +90,7 @@ def _spec(monkeypatch, cfg, stages, kvc, cpu_bytes=SERVED_BUDGET, **extra):
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _pp8_offloading_config,
     )
+
     from vllm_torchtpu.offload import raiden_store
 
     monkeypatch.setattr(raiden_store, "_all_ranks_kv_bytes_per_block", None)
@@ -135,8 +134,6 @@ def _tier_scheduler(
 
 def _turn_one(sched, kvc, boundaries=(3,)):
     """Prefills a 3-block-plus prompt; its blocks and checkpoints go to the store."""
-    from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import BLOCK
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _request as request,
@@ -145,6 +142,7 @@ def _turn_one(sched, kvc, boundaries=(3,)):
         _Blocks,
         _tokens,
     )
+    from vllm.v1.core.sched.output import KVConnectorBlockState, SchedulerOutput
 
     prompt = 3 * BLOCK + 5
     first = request("r1", _tokens(prompt, 0))
@@ -186,13 +184,12 @@ def _ack_fences(sched, meta):
 
 
 def test_a_class_missing_its_partner_gives_a_shorter_hit_or_none(monkeypatch):
-    from vllm.v1.core.sched.output import SchedulerOutput
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import BLOCK
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _request as request,
     )
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import _tokens
+    from vllm.v1.core.sched.output import SchedulerOutput
 
     sched, kvc, stores = _tier_scheduler(monkeypatch)
     first, table, meta = _turn_one(sched, kvc, boundaries=(2, 3))
@@ -331,13 +328,13 @@ def test_a_flush_drain_that_times_out_stops_the_engine(monkeypatch):
 
 
 def test_victim_stores_split_by_class_and_hit_again(monkeypatch):
-    from vllm.v1.core.sched.output import SchedulerOutput
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import BLOCK
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _request as request,
     )
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import _tokens
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from vllm_torchtpu.offload import victim
 
     stores = [_AutoSave() for _ in range(5)]
@@ -495,14 +492,14 @@ def _register(stage_config, caches, vllm_config):
 def test_each_stage_registers_its_classes_regions_from_the_plan(monkeypatch, key_rows):
     from unittest.mock import patch
 
-    from vllm.distributed import parallel_state
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _stage_caches,
     )
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import (
         _fake_tpu_sync,
     )
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.models.qwen4_exp.experimental.offload import pool_regions
     from vllm_torchtpu.offload import raiden_store
     from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
@@ -592,6 +589,7 @@ def test_registration_refuses_tensors_that_do_not_follow_the_plan(monkeypatch):
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _stage_caches,
     )
+
     from vllm_torchtpu.models.qwen4_exp.experimental.offload import pool_regions
 
     cfg, _, stages, kvc = _served(monkeypatch)
@@ -651,12 +649,9 @@ def test_the_flag_is_refused_outside_the_local_dram_tier(
         _spec(monkeypatch, cfg, stages, kvc, **extra)
 
 
-@pytest.mark.parametrize(
-    "flag", ["VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", "VLLM_TPU_OFFLOAD_TIER_CHECK"]
-)
-def test_key_rows_and_check_need_the_classes(monkeypatch, flag):
+def test_key_rows_needs_the_classes(monkeypatch):
     cfg, _, stages, kvc = _served(monkeypatch, classes=False)
-    monkeypatch.setenv(flag, "1")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", "1")
     with pytest.raises(ValueError, match="need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"):
         _spec(monkeypatch, cfg, stages, kvc)
 
@@ -702,10 +697,6 @@ def test_flag_off_builds_the_single_store_as_before(monkeypatch, value):
 
 def _flag_off_call_log(monkeypatch):
     """The fake store's calls for write-through and victim traffic, flag off."""
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.core.kv_cache_utils import KVCacheBlock
-    from vllm.v1.core.sched.output import SchedulerOutput
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import BLOCK
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _request as request,
@@ -714,6 +705,10 @@ def _flag_off_call_log(monkeypatch):
         _Blocks,
         _tokens,
     )
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from vllm_torchtpu.offload import victim
 
     store = FakeKVCacheStore()
@@ -792,12 +787,12 @@ def test_lookup_line_shows_each_class_and_restore_line_counts_class_bytes(monkey
     import json
     from unittest.mock import patch
 
-    from vllm.v1.core.sched.output import SchedulerOutput
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _request as request,
     )
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import _tokens
+    from vllm.v1.core.sched.output import SchedulerOutput
+
     from vllm_torchtpu.offload import lookup_log
 
     monkeypatch.setenv("VLLM_TPU_PREFIX_LOOKUP_LOG", "1")
@@ -844,11 +839,11 @@ def test_lookup_line_shows_each_class_and_restore_line_counts_class_bytes(monkey
 def test_a_raiden_that_refuses_the_key_row_view_stops_registering(monkeypatch):
     from unittest.mock import patch
 
-    from vllm.distributed import parallel_state
-
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
         _stage_caches,
     )
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.models.qwen4_exp.experimental.offload import pool_regions
     from vllm_torchtpu.offload import raiden_store
     from vllm_torchtpu.offload.raiden_store import RaidenStoreOffloadingWorker
@@ -909,173 +904,6 @@ def test_a_raiden_that_refuses_the_key_row_view_stops_registering(monkeypatch):
     worker.shutdown()
 
 
-def _check_world(monkeypatch, rank):
-    """A stage's caches registered with check mode on, rows read on the CPU."""
-    from unittest.mock import patch
-
-    from vllm.distributed import parallel_state
-
-    from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
-        _stage_caches,
-    )
-    from vllm_torchtpu.models.qwen4_exp.experimental.offload import pool_regions
-    from vllm_torchtpu.offload import raiden_store
-    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
-
-    cfg, _, stages, kvc = _served(monkeypatch)
-    _spec(monkeypatch, cfg, stages, kvc)
-    stage = stages[rank]
-    spec = raiden_store.TPURaidenStoreOffloadingSpec(
-        _spec_config(kvc, stages), _vllm_config(cfg), stage
-    )
-    gen = torch.Generator().manual_seed(rank)
-    shape = (stage.num_blocks, 3200, 1, 4, 256)
-    regions = [
-        torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen).view(
-            torch.float8_e4m3fn
-        )
-        for _ in range(pool_regions(stage))
-    ]
-    caches, _ = _stage_caches(stage, regions)
-    connector = NS(
-        _vllm_config=spec.vllm_config,
-        connector_worker=NS(
-            kv_cache_config=stage, _init_worker=lambda c: None, spec=spec
-        ),
-    )
-    with patch.object(
-        parallel_state, "get_world_group", return_value=NS(rank_in_group=rank)
-    ):
-        TPURaidenOffloadingConnector.register_kv_caches(connector, caches)
-    return connector, regions, spec.tier_plan
-
-
-def test_check_mode_counts_a_load_that_returns_other_bytes(monkeypatch):
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.core.kv_cache_utils import KVCacheBlock
-    from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.outputs import KVConnectorOutput
-
-    from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import BLOCK
-    from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_host_tier import (
-        _request as request,
-    )
-    from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import (
-        _Blocks,
-        _tokens,
-    )
-    from vllm_torchtpu.offload.raiden_connector import (
-        RaidenOffloadingWorkerMetadata,
-        TPURaidenOffloadingConnector,
-    )
-
-    monkeypatch.setenv("VLLM_TPU_OFFLOAD_TIER_CHECK", "1")
-    sched, kvc, stores = _tier_scheduler(monkeypatch)
-    first, table, meta = _turn_one(sched, kvc)
-    assert not meta.tier_check_stores  # nothing saved yet
-    _ack_fences(sched, meta)
-    for store in stores:
-        store.complete_save([h for c in store.calls_named("save") for h in c.args[0]])
-    saved = sched.build_connector_meta(SchedulerOutput.make_empty())
-    # every saved entry with its class and source block
-    source = {}
-    for gid in kvc.prefix_cacheable_group_ids:
-        if isinstance(kvc.kv_cache_groups[gid].kv_cache_spec, MambaSpec):
-            source[bytes(make_offload_key(bytes(first.block_hashes[2]), gid))] = table[
-                gid
-            ][2]
-        else:
-            for c in range(3):
-                key = make_offload_key(bytes(first.block_hashes[c]), gid)
-                source[bytes(key)] = table[gid][c]
-    assert {k: b for _, k, b in saved.tier_check_stores} == source
-    names = {k: n for n, k, _ in saved.tier_check_stores}
-    assert names[bytes(make_offload_key(bytes(first.block_hashes[0]), KEYS))] == "keys"
-
-    second = request("r2", first.prompt_token_ids + _tokens(2000, 1))
-    sched.on_new_request(second)
-    assert sched.get_num_new_matched_tokens(second, 0) == (3 * BLOCK, True)
-    blocks = _Blocks()
-    blocks.next_id = 30
-    alloc = []
-    for group in kvc.kv_cache_groups:
-        if isinstance(group.kv_cache_spec, CircularBufferSpec):
-            ids = blocks.take(1)
-        elif isinstance(group.kv_cache_spec, MambaSpec):
-            ids = [0, 0, *blocks.take(1)]
-        else:
-            ids = blocks.take(3)
-        alloc.append([KVCacheBlock(i, is_null=i == 0) for i in ids])
-    sched.update_state_after_alloc(second, KVCacheBlocks(tuple(alloc)), 3 * BLOCK)
-    sched.build_connector_meta(SchedulerOutput.make_empty())
-    for store in stores:
-        for call in store.calls_named("load"):
-            store.complete_load(call.args[0])
-    landed = sched.build_connector_meta(SchedulerOutput.make_empty())
-    assert len(landed.tier_check_loads) == len(source)
-
-    # Stage 1's worker hashes what was saved, the bytes land (one load gets
-    # other bytes), and it compares.
-    rank = 1
-    connector, regions, plan = _check_world(monkeypatch, rank)
-    check = connector._tier_check
-    check._read = _cpu_rows
-    connector._get_connector_metadata = lambda: saved
-    TPURaidenOffloadingConnector._run_tier_check(connector)
-    by_name = {c.name: c for c in plan.classes}
-    wrong = None
-    for name, key, dst in landed.tier_check_loads:
-        own = by_name[name].worker_regions[rank]
-        for r in own:
-            regions[r].view(torch.uint8)[dst].copy_(
-                regions[r].view(torch.uint8)[source[key]]
-            )
-        if wrong is None and name == "gdn-c" and own:
-            wrong = (own[0], dst)
-    regions[wrong[0]].view(torch.uint8)[wrong[1], 7] ^= (
-        1  # a load that returns other bytes
-    )
-    connector._get_connector_metadata = lambda: landed
-    TPURaidenOffloadingConnector._run_tier_check(connector)
-    counts = check.take_counts()
-    assert counts["gdn-c"][:3] == [1, 1, 0]
-    assert all(v[1] == 0 for n, v in counts.items() if n != "gdn-c")
-    assert counts["main"][0] == 3  # one comparison a key, over the class's regions
-    assert "ple" not in counts  # stage 1 has no PLE region
-
-    # The counts reach the scheduler's telemetry line.
-    report = RaidenOffloadingWorkerMetadata(completed_jobs={}, tier_check=counts)
-    merged = report.aggregate(
-        RaidenOffloadingWorkerMetadata(completed_jobs={}, tier_check=counts)
-    )
-    assert merged.tier_check["gdn-c"][:2] == [2, 2]
-    sched.update_connector_output(KVConnectorOutput(kv_connector_worker_meta=merged))
-    line = sched.telemetry_line()
-    assert "tier_check[gdn-c] compared=2 mismatched=2 missing=0 errors=0" in line
-
-
-def test_check_mode_off_issues_no_checksum(monkeypatch):
-    from vllm.v1.core.sched.output import SchedulerOutput
-
-    from vllm_torchtpu.offload import tier_check
-
-    monkeypatch.delenv("VLLM_TPU_OFFLOAD_TIER_CHECK", raising=False)
-    built = []
-    monkeypatch.setattr(
-        tier_check.TierCheck, "__init__", lambda *a, **k: built.append(a)
-    )
-    sched, kvc, stores = _tier_scheduler(monkeypatch)
-    first, table, meta = _turn_one(sched, kvc)
-    _ack_fences(sched, meta)
-    for store in stores:
-        store.complete_save([h for c in store.calls_named("save") for h in c.args[0]])
-    done = sched.build_connector_meta(SchedulerOutput.make_empty())
-    assert done.tier_check_stores == [] and done.tier_check_loads == []
-    assert "tier_check[" not in sched.telemetry_line()
-    connector, _, _ = _check_world(monkeypatch, 0)
-    assert "_tier_check" not in vars(connector) and not built
-
-
 def test_class_ports_stay_out_of_the_ephemeral_range(monkeypatch):
     from vllm_torchtpu.offload import raiden_store
 
@@ -1110,32 +938,6 @@ def test_single_store_port_stays_out_of_the_ephemeral_range(monkeypatch):
         inside.get_manager()
     with pytest.raises(ValueError, match=r"controller ports \[51515\]"):
         inside.get_worker(None)
-
-
-def test_check_reads_rows_byte_for_byte_through_the_dma_gather():
-    import jax.numpy as jnp
-    import numpy as np
-
-    from vllm_torchtpu.offload import tier_check
-
-    gen = np.random.default_rng(0)
-    region = gen.integers(
-        0, 256, (4, 8, 1, 4, 256), dtype=np.uint8
-    )  # 4 pages of 8 rows
-    read = tier_check.read_rows_fn(interpret=True)
-    pool = jnp.asarray(region).view(jnp.float8_e4m3fn)
-    idx = jnp.arange(16, 18, dtype=jnp.int32)  # page 2, its first two rows
-    got = np.asarray(read(pool, idx))
-    assert got.dtype == np.uint8 and got.shape == (2, 4, 256)
-    assert np.array_equal(got, region.reshape(-1, 4, 256)[16:18])  # NaN bytes included
-
-
-def test_check_read_op_builds():
-    pytest.importorskip("torch_tpu._internal.pallas")
-    from vllm_torchtpu.offload import tier_check
-
-    op = tier_check.read_rows_op()
-    assert callable(op)
 
 
 @pytest.mark.parametrize("classes", [True, False])

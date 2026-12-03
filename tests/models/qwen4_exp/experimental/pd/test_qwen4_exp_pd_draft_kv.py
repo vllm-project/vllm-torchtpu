@@ -50,15 +50,11 @@ def producer_env(monkeypatch):
         monkeypatch.setenv(name, value)
     for name in (
         "QWEN4_EXP_PD_DRAFT_KV",
-        "QWEN4_EXP_PD_ZERO_DRAFT_KV",
         "VLLM_TPU_QSA_MAIN_KV_DCP",
         "VLLM_TPU_QSA_MTP_KV_DCP",
         "QWEN4_EXP_PD_SYNC_REPACK",
-        "QWEN4_EXP_PD_SYNC_REPACK_AB_S",
-        "QWEN4_EXP_PD_SHARED_COMPRESSED",
         "QWEN4_EXP_PD_ROUTED_DST",
         "QWEN4_EXP_PD_DIVERGENT_HITS",
-        "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -85,6 +81,7 @@ def producer_config(k=1, tp=1, pp=8, prefix_caching=False, role="kv_producer"):
         offload_config,
     )
     from tests.models.qwen4_exp.experimental.test_mtp import spec_config
+
     from vllm_torchtpu.models.qwen4_exp.experimental import config as qconfig
 
     cfg = offload_config()  # TP8/EP8, FP8 KV, MTP K=3
@@ -363,18 +360,6 @@ def test_flag_is_off_by_default_and_out_of_the_compile_key():
     assert "QWEN4_EXP_PD_DRAFT_KV" not in _tpu_compile_env_factors()
     assert (
         "QWEN4_EXP_PD_DRAFT_KV" not in plan.compile_key_factors()["model_plan_features"]
-    )
-
-
-def test_force_gap_is_off_by_default_and_out_of_the_compile_key():
-    from vllm_torchtpu.compilation.tpu_compiler import _tpu_compile_env_factors
-    from vllm_torchtpu.models.qwen4_exp.experimental import envs, plan
-
-    assert envs.environment_variables["QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP"]() == 0.0
-    assert "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP" not in _tpu_compile_env_factors()
-    assert (
-        "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP"
-        not in plan.compile_key_factors()["model_plan_features"]
     )
 
 

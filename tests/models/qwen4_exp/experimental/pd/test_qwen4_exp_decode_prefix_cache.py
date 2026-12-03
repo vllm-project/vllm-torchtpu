@@ -30,7 +30,6 @@ written shows up as a mismatch.
 """
 
 import math
-import os
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
@@ -69,8 +68,6 @@ def served_decode_env(monkeypatch):
     for name in (
         "QWEN4_EXP_PD_DRAFT_KV",
         "VLLM_TPU_QSA_MTP_KV_DCP",
-        "QWEN4_EXP_PD_ZERO_DRAFT_KV",
-        "QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP",
         "VLLM_TPU_QSA_COMPRESSED_DCP",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -176,10 +173,10 @@ class Decode:
     """One decode engine: scheduler, connector and 8 ranks' emulated pools."""
 
     def __init__(self, cfg, *, divergent=True):
+        from tests.distributed.test_tpu_connector import _make_vllm_config
         from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
         from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-        from tests.distributed.test_tpu_connector import _make_vllm_config
         from vllm_torchtpu.models.qwen4_exp.experimental import pd_staging
         from vllm_torchtpu.models.qwen4_exp.experimental.pd import build_transfer_groups
         from vllm_torchtpu.models.qwen4_exp.experimental.pd_connector import (
@@ -502,14 +499,11 @@ class Decode:
         return owners
 
     def draft_gap(self, meta):
-        """[lo, hi): the draft tokens this load must read as zero (q38 F2
-        option (a)), derived here from the load alone: above the decode's
-        local hit, below the producer's hit raised to the forced gap
-        (QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP of the tokens, down to a pair)."""
+        """[lo, hi): the draft tokens this load must read as zero: above the
+        decode's local hit, below the producer's hit."""
         n = meta.num_tokens
         lo = int(meta.skip_tokens or 0)
-        fraction = float(os.environ.get("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP") or 0)
-        hi = min(max(self.hp.get(meta.uuid, 0), int(fraction * n) // 8 * 8), n)
+        hi = min(self.hp.get(meta.uuid, 0), n)
         return (lo, max(lo, hi)) if self.draft_kv else (lo, lo)
 
     def read_draft(self, rank, conv, meta, full_tables):
@@ -687,6 +681,7 @@ def pd_consumer_mtp_config(prefix_caching, mode, role="kv_consumer"):
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_offload import (
         offload_config,
     )
+
     from vllm_torchtpu.models.qwen4_exp.experimental import config as qconfig
 
     cfg = offload_config()  # TP8/EP8, FP8 KV, MTP K=3
@@ -783,35 +778,6 @@ def test_other_conversations_never_hit_and_the_off_switch_restores_state_hits():
 
 
 @pytest.mark.usefixtures("engine_patches")
-@pytest.mark.parametrize("zero", [False, True])
-def test_zero_draft_kv_option_clears_only_the_landed_draft_rows(monkeypatch, zero):
-    """QWEN4_EXP_PD_ZERO_DRAFT_KV=1: the draft's landed rows read zero."""
-    if zero:
-        monkeypatch.setenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", "1")
-    decode = Decode(decode_config())
-    stale = -7
-    for pool in decode.pools:
-        pool[:] = stale
-    conv = "conv-z"
-    prompt = tokens(9000, 7)
-    req, _, _, _, _ = serve(decode, conv, prompt)
-    decode.decode(req, steps=2)
-    decode.finish(req)
-    prompt = prompt + tokens(5000, 8)
-    req, meta, hit, ext, tables = serve(decode, conv, prompt)
-    assert hit == (9000 - 1) // ENTRY * ENTRY
-    draft = victim_group(decode.kvc, "draft")
-    n = meta.num_tokens
-    for rank in range(TP):
-        pool = decode.pools[rank]
-        rows = [tables[draft][t // PAGE] * PAGE + t % PAGE for t in range(n)]
-        values = pool[rows]
-        # Rows the first turn landed (adopted now) and this turn's suffix.
-        assert (values == (0 if zero else stale)).all()
-    assert logical_mismatches(decode, conv, prompt, meta, tables) == [[]] * TP
-
-
-@pytest.mark.usefixtures("engine_patches")
 def test_staged_clips_count_destination_pages_by_live_bytes():
     """dst_skip_bytes must be a whole multiple of the destination page's live
     bytes (Raiden controller): a trimmed compressed-key page counts 409,600."""
@@ -896,13 +862,6 @@ def test_draft_kv_hit_after_partial_eviction_reads_no_unwritten_draft_rows(kind)
     them) that lost a tail block still bounds the hit, and every rank reads
     the producer's draft rows."""
     test_hit_is_the_shortest_token_group_hit_after_partial_eviction(kind)
-
-
-@pytest.mark.usefixtures("engine_patches", "draft_kv")
-def test_draft_kv_refuses_zero_draft_kv(monkeypatch):
-    monkeypatch.setenv("QWEN4_EXP_PD_ZERO_DRAFT_KV", "1")
-    with pytest.raises(ValueError, match="QWEN4_EXP_PD_ZERO_DRAFT_KV=1 would zero"):
-        Decode(decode_config())
 
 
 @pytest.mark.usefixtures("engine_patches")
@@ -1016,25 +975,6 @@ def test_draft_kv_producer_hit_above_the_decode_hit_zero_fills_the_gap(case):
         (1, hp - hd) if case == "above" else (0, 0)
     )
     assert (stats["rows_zeroed"] > 0) == (case == "above") and stats["rows_landed"] > 0
-
-
-@pytest.mark.usefixtures("engine_patches", "draft_kv")
-def test_draft_kv_forced_gap_zero_fills_exactly_the_requested_span(monkeypatch):
-    """QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP=0.3 with no producer hit: the draft rows
-    of the first 5,992 of 19,999 tokens (int(0.3 n) down to a pair) read zero,
-    the rest the producer's values."""
-    monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV_FORCE_GAP", "0.3")
-    decode = Decode(decode_config())
-    conv, prompt = "conv-gap", tokens(20000, 23)
-    req, meta, hit, _, tables = serve(decode, conv, prompt)
-    assert (hit, meta.num_tokens) == (0, 19999)
-    assert decode.draft_gap(meta) == (0, 5992)
-    assert [decode.read_draft(r, conv, meta, tables) for r in range(TP)] == [[]] * TP
-    assert logical_mismatches(decode, conv, prompt, meta, tables) == [[]] * TP
-    stats = decode.ranks[0].draft_stats()
-    assert (stats["gap_loads"], stats["gap_tokens"]) == (1, 5992) and stats[
-        "rows_zeroed"
-    ] > 0
 
 
 @pytest.mark.usefixtures("engine_patches")

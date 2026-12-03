@@ -21,30 +21,6 @@ from typing import Any
 import torch
 
 
-def build_pd_shared_scatter_op(fn: Callable[..., Any]) -> Any:
-    """Register the donating shared-scatter custom op for P/D pool staging."""
-    import jax
-    from torch_tpu._internal import pallas
-
-    # pallas.jax_op verifies that every argument is annotated; an unannotated
-    # function is refused at registration.
-    def scatter_fn(
-        pool: jax.Array, gathered: jax.Array, src: jax.Array, dst: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
-        return fn(pool, gathered, src, dst), src[0]
-
-    op = pallas.jax_op(
-        "pallas::qwen4_exp_pd_shared_scatter", scatter_fn, donate_argnums=(0,)
-    )
-    op.register_fake(
-        lambda pool, gathered, src, dst: (
-            torch.empty_like(pool),
-            torch.empty((), dtype=src.dtype, device=src.device),
-        )
-    )
-    return op
-
-
 def build_pd_verify_split_keys_op(
     gather: Callable[..., Any], row_sublanes: int, row_lanes: int
 ) -> Any:

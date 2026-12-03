@@ -29,7 +29,6 @@ from vllm_torchtpu.models.qwen4_exp.experimental.pd_connector import (
     Qwen4ExpRaidenConnector,
     Qwen4ExpRaidenWorker,
     sync_repack_enabled,
-    sync_repack_on,
 )
 
 
@@ -60,7 +59,6 @@ def worker(sync: bool, rank: int = 0) -> Qwen4ExpRaidenWorker:
     w._stage3_submitted_load_metas = {}
     w._pending_repacks = {}
     w._sync_repack = sync
-    w._sync_on = lambda: sync
     w.tp_rank = rank
     return w
 
@@ -237,46 +235,11 @@ def test_lockstep_on_every_rank_repacks_once_in_the_same_step():
     assert {s[0] for s in steps} == {8}, steps  # the step after the last rank (7)
 
 
-# --- wall-clock A/B (QWEN4_EXP_PD_SYNC_REPACK_AB_S) ---------------------------
-
-
-def test_ab_mode_alternates_by_period(monkeypatch):
+def test_sync_repack_enabled_env(monkeypatch):
     monkeypatch.delenv("QWEN4_EXP_PD_SYNC_REPACK", raising=False)
-    monkeypatch.setenv("QWEN4_EXP_PD_SYNC_REPACK_AB_S", "300")
-    assert sync_repack_enabled()
-    assert [sync_repack_on(t) for t in (0, 299.9, 300, 599.9, 600, 900)] == [
-        False,
-        False,
-        True,
-        True,
-        False,
-        True,
-    ]
-    monkeypatch.setenv("QWEN4_EXP_PD_SYNC_REPACK_AB_S", "0")
-    assert not sync_repack_enabled() and not sync_repack_on(300)
+    assert not sync_repack_enabled()
     monkeypatch.setenv("QWEN4_EXP_PD_SYNC_REPACK", "1")
-    assert sync_repack_enabled() and sync_repack_on(0)
-
-
-def test_ab_off_period_repacks_on_landing_and_flushes_deferred_loads():
-    w = worker(sync=True)
-    mode = {"on": True}
-    w._sync_on = lambda: mode["on"]
-    submit(w, "a", 11)
-    submit(w, "b", 12)
-    w._staging.step = 1
-    w._stage3_finish_destination("a", True)  # on period: deferred
-    assert w._staging.repacks == []
-    mode["on"] = False
-    w._staging.step = 2
-    w._stage3_finish_destination("b", True)  # off period: repacked on landing
-    assert [r[:2] for r in w._staging.repacks] == [(2, 12)]
-    w._staging.step = 3
-    w.repack_landed([])  # first step of the off period flushes "a" unnamed
-    assert [r[:2] for r in w._staging.repacks] == [(2, 12), (3, 11)]
-    assert w._pending_repacks == {}
-    w.repack_landed(["a", "b"])  # late names are no-ops
-    assert len(w._staging.repacks) == 2
+    assert sync_repack_enabled()
 
 
 def test_sync_repack_knobs_stay_out_of_the_compile_key():
@@ -284,6 +247,6 @@ def test_sync_repack_knobs_stay_out_of_the_compile_key():
     from vllm_torchtpu.compilation.tpu_compiler import _tpu_compile_env_factors
     from vllm_torchtpu.models.qwen4_exp.experimental import plan
 
-    knobs = {"QWEN4_EXP_PD_SYNC_REPACK", "QWEN4_EXP_PD_SYNC_REPACK_AB_S"}
+    knobs = {"QWEN4_EXP_PD_SYNC_REPACK"}
     assert not knobs & set(_tpu_compile_env_factors())
     assert not knobs & set(plan.compile_key_factors()["model_plan_features"])

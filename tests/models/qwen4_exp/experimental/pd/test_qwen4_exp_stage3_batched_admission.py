@@ -364,21 +364,15 @@ class _LoadMeta(types.SimpleNamespace):
 
 def test_connector_pass_wiring(monkeypatch):
     """The connector side, real code: candidates are exactly the loads the loop sends
-    to admission; flag off and no A/B builds nothing; the A/B flips off -> on every N
-    passes; the inline check compares the batched decisions with the per-load ones."""
+    to admission; flag off builds nothing; flag on reserves/parks identically."""
     names = [
         "_stage3_batched_admission",
         "_stage3_admission_period_note",
         "_stage3_admission_after_pass",
         "_stage3_admission_compare",
-        "_stage3_admission_reference",
         "_stage3_admission_stats_extra",
     ]
-    envs_ns = types.SimpleNamespace(
-        QWEN4_EXP_PD_BATCHED_ADMISSION=False,
-        QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES=0,
-        QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK=0,
-    )
+    envs_ns = types.SimpleNamespace(QWEN4_EXP_PD_BATCHED_ADMISSION=False)
     logs = []
     ns = {
         "time": time,
@@ -403,26 +397,12 @@ def test_connector_pass_wiring(monkeypatch):
     w.tp_rank = 0
     w._stage3_batched_admission_settings = lambda: (
         bool(envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION),
-        int(envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES),
-        int(envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK),
+        0,
+        0,
     )
     w._stage3_destination_waits = {}
     w._stage3_submitted_loads = {"done": 7}
     w._stage3_admission_free_map = lambda: st.free
-    w._stage3_admission_snapshot = lambda: (
-        st.free.clone(),
-        dict(st.reservations),
-        dict(st.skips),
-    )
-
-    def restore(saved):
-        st.free.copy_(saved[0])
-        st.reservations.clear()
-        st.reservations.update(saved[1])
-        st.skips.clear()
-        st.skips.update(saved[2])
-
-    w._stage3_admission_restore = restore
     w._stage3_reserve_destination = lambda d, m, g: st.reserve(
         m.uuid, m.num_tokens, g, skip_tokens=0
     )
@@ -438,14 +418,8 @@ def test_connector_pass_wiring(monkeypatch):
     assert W._stage3_batched_admission(w, loads, None) is None  # default: today's path
     assert getattr(w, "_stage3_pass_meta", None) is None
     envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION = True
-    envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK = 1
     a = W._stage3_batched_admission(w, loads, None)
     assert list(a.not_expired) == ["a", "b"]  # only what reaches admission
-    assert a.reference == [("a", "reserved"), ("b", "parked")]
-    assert (
-        torch.equal(st.free, torch.tensor([0] + [1] * 15, dtype=torch.int32))
-        and not st.reservations
-    )
     ok_a = a.reserve(
         "a",
         loads[0][1],
@@ -461,46 +435,3 @@ def test_connector_pass_wiring(monkeypatch):
     assert (ok_a, ok_b) == (True, False)
     a.expired("b", loads[4][1], w._stage3_destination_waits)
     W._stage3_admission_after_pass(w, a)
-    assert any("compared 2 mismatches 0" in m for m in logs), logs
-    # Positive control: the check reports a decision that differs.
-    a.reference = [("a", "parked"), ("b", "parked")]
-    w._stage3_admission_checks_left = 1
-    W._stage3_admission_compare(w, a)
-    assert any(
-        "compared 2 mismatches 1" in m and "conservative 0 permissive 1 expiry 0" in m
-        for m in logs
-    ), logs
-    # ... and the other directions: batched parked what the reference admitted;
-    # parked vs expired.
-    a.reference = [("a", "reserved"), ("b", "reserved")]
-    w._stage3_admission_checks_left = 1
-    W._stage3_admission_compare(w, a)
-    assert any(
-        "mismatches 1" in m and "conservative 1 permissive 0 expiry 0" in m
-        for m in logs
-    ), logs
-    a.reference = [("a", "reserved"), ("b", "expired")]
-    w._stage3_admission_checks_left = 1
-    W._stage3_admission_compare(w, a)
-    assert any(
-        "mismatches 1" in m and "conservative 0 permissive 0 expiry 1" in m
-        for m in logs
-    ), logs
-    # A/B: off for 2 passes, on for 2, off ... counted per pass
-    (
-        envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION,
-        envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES,
-    ) = False, 2
-    w._stage3_admission_passes = 0
-    modes = []
-    for _ in range(6):
-        modes.append(W._stage3_batched_admission(w, loads[4:5], None) is not None)
-        W._stage3_admission_after_pass(w, None)
-    assert modes == [False, False, True, True, False, False]
-    assert sum("Stage-3 batched admission ON from pass 3" in m for m in logs) == 1
-    # Parked loads are reported with pass time (one parked load, "b", per pass).
-    stats = [m for m in logs if "A/B stats" in m]
-    assert stats and all(
-        "parked/pass=1.00" in m and "passes_with_parked=" in m for m in stats
-    ), stats
-    assert any("mode=ON" in m for m in stats) and any("mode=OFF" in m for m in stats)

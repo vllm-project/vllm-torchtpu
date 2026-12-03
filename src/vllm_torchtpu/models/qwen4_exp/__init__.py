@@ -30,15 +30,7 @@ _MTP_MODEL = f"{_EXPERIMENTAL}.mtp:Qwen4ExpMTP"
 _RUNNER = f"{_EXPERIMENTAL}.runner.runner:Qwen38Runner"
 _OFFLOAD_HOOKS = f"{_EXPERIMENTAL}.offload:get_offload_hooks"
 _DMA_ROW_GATHER = f"{_EXPERIMENTAL}.pd_staging:dma_row_gather"
-
-
-def register_pcp_hooks() -> None:
-    """Register whole-step PCP architectures without importing experimental code."""
-    from vllm_torchtpu.distributed.pcp import (  # noqa: PLC0415
-        register_whole_step_pcp_architectures,
-    )
-
-    register_whole_step_pcp_architectures(*ARCHITECTURES)
+_KV_GROUP_SIZE_HOOK = f"{_EXPERIMENTAL}.config:ensure_kv_group_size_rule"
 
 
 def register_offload_hooks() -> None:
@@ -54,6 +46,38 @@ def register_offload_hooks() -> None:
     register_dma_row_gather(_DMA_ROW_GATHER)
 
 
+def register_kv_connectors() -> None:
+    """Register lazy KV connector specs without importing experimental code."""
+    from vllm_torchtpu.distributed.kv_transfer import (  # noqa: PLC0415
+        connector_names,
+    )
+
+    register_connector = getattr(
+        connector_names, "register_supported_tpu_kv_connector", None
+    )
+    if register_connector is None:
+        return
+    try:
+        register_connector(
+            "Qwen4ExpRaidenConnector",
+            module_path=f"{_EXPERIMENTAL}.pd_connector",
+            class_name="Qwen4ExpRaidenConnector",
+        )
+    except TypeError:
+        register_connector("Qwen4ExpRaidenConnector")
+
+
+def register_kv_group_size_hook() -> None:
+    """Register lazy KV group-size hook without importing experimental code."""
+    try:
+        from vllm_torchtpu import kv_group_size  # noqa: PLC0415
+    except ImportError:
+        return
+    register_hook = getattr(kv_group_size, "register_kv_group_size_hook", None)
+    if callable(register_hook):
+        register_hook(ARCHITECTURES, _KV_GROUP_SIZE_HOOK)
+
+
 def register() -> None:
     """Register Qwen4Exp architectures, config hook, MTP draft, and runner."""
     from vllm.model_executor.models import ModelRegistry  # noqa: PLC0415
@@ -62,19 +86,13 @@ def register() -> None:
         VerifyAndUpdateConfig,
     )
 
-    from vllm_torchtpu.distributed.kv_transfer import (  # noqa: PLC0415
-        connector_names,
-    )
     from vllm_torchtpu.runner.model_runner_registry import (  # noqa: PLC0415
         register_model_runner,
     )
 
     register_offload_hooks()
-    register_connector = getattr(
-        connector_names, "register_supported_tpu_kv_connector", None
-    )
-    if register_connector is not None:
-        register_connector("Qwen4ExpRaidenConnector")
+    register_kv_connectors()
+    register_kv_group_size_hook()
 
     class TPUQwen4ExpConfigHook(VerifyAndUpdateConfig):
         """Runs the experimental tier's config hook, imported on first use."""

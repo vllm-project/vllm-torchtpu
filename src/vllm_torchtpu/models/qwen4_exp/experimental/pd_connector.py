@@ -75,26 +75,36 @@ logger = init_logger(__name__)
 
 
 def sync_repack_enabled() -> bool:
-    """QWEN4_EXP_PD_SYNC_REPACK, or its wall-clock A/B, is configured."""
-    return (
-        bool(envs.QWEN4_EXP_PD_SYNC_REPACK)
-        or int(envs.QWEN4_EXP_PD_SYNC_REPACK_AB_S) > 0
-    )
-
-
-def sync_repack_on(now: float | None = None) -> bool:
-    """Whether a load landing now waits for the scheduler-named step.
-
-    QWEN4_EXP_PD_SYNC_REPACK_AB_S > 0 alternates by wall clock (off in even
-    periods, on in odd ones), so one serving job holds both arms. Every
-    process of an engine reads the same host clock; a load deferred in an on
-    period is flushed at the first step of the next off period.
-    """
-    period = int(envs.QWEN4_EXP_PD_SYNC_REPACK_AB_S)
-    if period > 0:
-        t = time.time() if now is None else now
-        return int(t // period) % 2 == 1
+    """QWEN4_EXP_PD_SYNC_REPACK is configured."""
     return bool(envs.QWEN4_EXP_PD_SYNC_REPACK)
+
+
+# QWEN4_EXP_PD_LANDX_DEFER_REPACK: on a staged decode, the repack of a load
+# that landed on every rank normally runs in start_load_kv, before the forward
+# of the step whose scheduler names it, because that step also admits the
+# request. With this flag on, the scheduler holds the load out of vLLM's
+# finished_recving for one step and names it in qwen_landx_repack_req_ids;
+# every rank repacks it in submit_deferred_loads, after the step's forward and
+# sampling dispatch; the scheduler releases it at its next
+# update_connector_output, so the request is first scheduled one step later.
+# Device order (the repack enqueued before that later step's forward) keeps the
+# request reading its repacked pages; the staging quarantine already covers a
+# repack enqueued after the forward.
+_LANDX_STATS_EVERY = 2000  # worker steps between rank-0 LANDX stats lines
+_LANDX_SCHED_EVERY = 100  # landed loads between scheduler LANDX stats lines
+
+
+def landx_enabled() -> bool:
+    """QWEN4_EXP_PD_LANDX_DEFER_REPACK is set (read once, at connector build)."""
+    return bool(envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK)
+
+
+def landx_refusals(sync_repack: bool) -> list[str]:
+    """Why QWEN4_EXP_PD_LANDX_DEFER_REPACK cannot run on this consumer."""
+    why = []
+    if not sync_repack:
+        why.append("needs QWEN4_EXP_PD_SYNC_REPACK=1 on a staged consumer")
+    return why
 
 
 # A hybrid pool's block IDs are only unique within a group, so vLLM rejects
@@ -143,17 +153,9 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             and parallel.pipeline_parallel_size == 1
             and parallel.tensor_parallel_size > 1
         )
-        # A PCP producer (TP1, PCP ranks splitting main KV by token) ships one
-        # transfer unit per PCP rank; its decode stages them (pd_staging).
-        pcp_producer = (
-            parallel.prefill_context_parallel_size > 1
-            and transfer is not None
-            and transfer.is_kv_producer
-            and parallel.tensor_parallel_size == 1
-        )
         producer_mtp = pd_prefill_mtp_producer(vllm_config)
         if (
-            (parallel.prefill_context_parallel_size != 1 and not pcp_producer)
+            parallel.prefill_context_parallel_size != 1
             or parallel.decode_context_parallel_size != 1
             or (
                 vllm_config.speculative_config is not None
@@ -161,9 +163,9 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             )
         ):
             raise NotImplementedError(
-                "Qwen PD first requires DCP1, PCP only on a TP1 producer, and MTP "
-                "only on a staged TP>1 decode (or prefill-only MTP K=1 on a TP1 "
-                "pipeline producer with QWEN4_EXP_PD_DRAFT_KV=1)"
+                "Qwen PD first requires CP1 and MTP only on a staged TP>1 decode "
+                "(or prefill-only MTP K=1 on a TP1 pipeline producer with "
+                "QWEN4_EXP_PD_DRAFT_KV=1)"
             )
         # A pipeline producer (Qwen3.5's prefill shape): each TP1 stage ships
         # its own layers' pages whole, paired with a TP1 consumer's pools by
@@ -178,9 +180,8 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
                 "Qwen PD pipeline stages produce only, at TP1, with "
                 "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1 on both peers"
             )
-        if (
-            shared_envs.TPU_KV_RESHARD_TRANSPORT != "raiden"  # experimental-env-read: deployment config
-        ):  # experimental-env-read: shared PD transport
+        transport = shared_envs.TPU_KV_RESHARD_TRANSPORT  # experimental-env-read: pd
+        if transport != "raiden":
             raise ValueError("Qwen PD requires the Raiden Stage-3 transport")
         if any(
             (
@@ -208,16 +209,20 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             transfer is not None and transfer.is_kv_producer
         )
         self._deferred_load_submit: tuple[tuple, dict] | None = None
-        # The aborted-while-landing guard (``_guards_landing``): whenever L1
-        # names loads, the scheduler names only a load whose request still
-        # waits for it (3eeddf339's rule) and drops a name whose request
-        # finished before the metadata went out: its blocks may already
-        # belong to another request, so repacking (L1) or gathering (S4,
-        # QWEN4_EXP_PD_SHARED_COMPRESSED) into them would corrupt it.
-        # req id -> request.
-        from .pd_shared_compressed import enabled as _shared_enabled
-
-        self._shared_compressed = self._sync_repack and _shared_enabled()
+        # The aborted-while-landing guard (``_guards_landing``): whenever sync
+        # repack names loads, the scheduler names only a load whose request
+        # still waits for it and drops a name whose request finished before the
+        # metadata went out (its blocks may already belong to another request,
+        # so repacking into them would corrupt it). req id -> request.
+        self._landx = landx_enabled() and not (
+            transfer is not None and transfer.is_kv_producer
+        )
+        if self._landx:
+            why = landx_refusals(self._sync_repack)
+            if why:
+                raise ValueError(
+                    "QWEN4_EXP_PD_LANDX_DEFER_REPACK is refused: " + "; ".join(why)
+                )
         self._load_requests: dict[str, Any] = {}
         self._qwen_divergent_hits = bool(
             cache.enable_prefix_caching
@@ -233,8 +238,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
     # --- QWEN4_EXP_PD_SYNC_REPACK -----------------------------------------
 
     def _guards_landing(self) -> bool:
-        """The aborted-while-landing guard is on whenever L1 names loads
-        (QWEN4_EXP_PD_SYNC_REPACK, which S4 requires)."""
+        """The aborted-while-landing guard is on whenever sync repack names loads."""
         return bool(getattr(self, "_sync_repack", False))
 
     def _loads(self) -> dict[str, Any]:
@@ -313,10 +317,11 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         finished = set(connector_output.finished_recving or ())
         failed = set(getattr(connector_output, "failed_recving", None) or ())
         guard = self._guards_landing()
+        n0 = len(self._landed_on_all_ranks)
         for req_id in sorted(finished - failed):
             if guard and not self._still_waiting(req_id):
-                # Aborted while landing: naming it would repack (or gather)
-                # into blocks vLLM freed; every rank frees its staged pages.
+                # Aborted while landing: naming it would repack into blocks
+                # vLLM freed; every rank frees its staged pages.
                 self._failed_on_some_rank.append(req_id)
                 self._loads().pop(req_id, None)
                 continue
@@ -325,6 +330,59 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             self._failed_on_some_rank.append(req_id)
             if guard:
                 self._loads().pop(req_id, None)
+        if getattr(self, "_landx", False) or self.__dict__.get("_landx_named"):
+            self._landx_hold_and_release(
+                connector_output, self._landed_on_all_ranks[n0:]
+            )
+
+    def _landx_hold_and_release(
+        self, connector_output: Any, landed_now: list[str]
+    ) -> None:
+        """QWEN4_EXP_PD_LANDX_DEFER_REPACK, scheduler side.
+
+        Hold: loads that landed on every rank in this output leave
+        finished_recving, so vLLM keeps their requests in
+        WAITING_FOR_REMOTE_KVS; the next build_connector_meta names them for
+        the deferred repack. Release: loads an earlier build_connector_meta
+        named (kept or dropped) go back into finished_recving, so their
+        requests are scheduled (or, if aborted meanwhile, their blocks freed)
+        from the next schedule() on, after the step whose workers repack them.
+        """
+        st = self.__dict__
+        held = st.setdefault("_landx_held", set())
+        release = st.get("_landx_named") or []
+        hold = list(landed_now) if getattr(self, "_landx", False) else []
+        if not hold and not release:
+            return
+        recving = set(connector_output.finished_recving or ())
+        c = self._landx_sched_counts()
+        if hold:
+            recving.difference_update(hold)
+            held.update(hold)
+            c["held"] += len(hold)
+        if release:
+            recving.update(release)
+            st["_landx_named"] = []
+            c["released"] += len(release)
+        connector_output.finished_recving = recving or None
+        before = c["held"] - len(hold)
+        if hold and (
+            before == 0
+            or before // _LANDX_SCHED_EVERY != c["held"] // _LANDX_SCHED_EVERY
+        ):
+            logger.info(
+                "q38 LANDX sched held=%d released=%d sync=%d dropped=%d holding=%d",
+                c["held"],
+                c["released"],
+                c["sync"],
+                c["dropped"],
+                len(held),
+            )
+
+    def _landx_sched_counts(self) -> dict[str, int]:
+        return self.__dict__.setdefault(
+            "_landx_sched", dict(held=0, released=0, sync=0, dropped=0)
+        )
 
     def _still_waiting(self, req_id: str) -> bool:
         """A recorded load whose request still waits for it. A load with no
@@ -340,6 +398,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         self._record_producer_hits(scheduler_output)
         if self._sync_repack:
             named = self._landed_on_all_ranks
+            named_all = list(named)
             if self._guards_landing():
                 loads = self._loads()
                 keep = []
@@ -353,7 +412,24 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
                 # Requests that finished before landing never get named.
                 for req_id in [r for r, q in loads.items() if q.is_finished()]:
                     loads.pop(req_id)
+            # QWEN4_EXP_PD_LANDX_DEFER_REPACK: held loads are repacked after
+            # this step's forward; every held load named here (kept or dropped
+            # by the guard) is released at the next update_connector_output.
+            deferred: list[str] = []
+            held = self.__dict__.get("_landx_held")
+            if held:
+                deferred = [r for r in named if r in held]
+                named = [r for r in named if r not in held]
+                released = [r for r in named_all if r in held]
+                held.difference_update(released)
+                self.__dict__.setdefault("_landx_named", []).extend(released)
+                c = self._landx_sched_counts()
+                c["dropped"] += len(released) - len(deferred)
+            if getattr(self, "_landx", False):
+                self._landx_sched_counts()["sync"] += len(named)
             meta.qwen_repack_req_ids = named
+            if deferred or getattr(self, "_landx", False):
+                meta.qwen_landx_repack_req_ids = deferred
             meta.qwen_drop_req_ids = self._failed_on_some_rank
             self._landed_on_all_ranks, self._failed_on_some_rank = [], []
         return meta
@@ -366,6 +442,20 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             # Staging pages released QWEN4_EXP_PD_STAGING_QUARANTINE_STEPS steps
             # ago are free again, before this step's repacks and admission.
             advance()
+        if (
+            self._sync_repack
+            and worker is not None
+            and (
+                getattr(self, "_landx", False)
+                or hasattr(self._connector_metadata, "qwen_landx_repack_req_ids")
+                or self.__dict__.get("_landx_pending")
+            )
+        ):
+            # QWEN4_EXP_PD_LANDX_DEFER_REPACK: keep this step's deferred names
+            # for submit_deferred_loads (and flush names an earlier step left
+            # behind). A worker obeys the scheduler's metadata, whatever its
+            # own copy of the flag reads.
+            self._landx_take(worker)
         if self._sync_repack and worker is not None:
             # Before this step's forward, so a request admitted in this step
             # reads its repacked pages.
@@ -391,13 +481,86 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         submit-time failure still reaches the same step's output. Every rank
         reaches both call sites in the same order, so the submit's CPU-group
         collectives stay paired across ranks.
+
+        Under QWEN4_EXP_PD_LANDX_DEFER_REPACK, loads this step's metadata named
+        for the deferred repack are repacked here first, on every rank at the
+        same point, so their programs follow this step's forward on the device.
         """
+        if self.__dict__.get("_landx_pending"):
+            self._landx_run()
         pending = self._deferred_load_submit
         if pending is None:
             return
         self._deferred_load_submit = None
         args, kwargs = pending
         super().start_load_kv(*args, **kwargs)
+
+    # --- QWEN4_EXP_PD_LANDX_DEFER_REPACK, worker side -------------------------
+
+    def _landx_stats(self) -> dict[str, int]:
+        return self.__dict__.setdefault(
+            "_landx_counts",
+            dict(
+                steps=0,
+                deferred_steps=0,
+                deferred_loads=0,
+                post_loads=0,
+                fallback_loads=0,
+                presync_loads=0,
+                post_ns=0,
+            ),
+        )
+
+    def _landx_take(self, worker) -> None:
+        """start_load_kv, before the pre-forward repack: keep this step's
+        deferred names for submit_deferred_loads. Names a previous step left
+        behind (its post-forward point never ran) are repacked now, before this
+        step's forward: their requests are released only after the step that
+        named them, so they cannot be in an earlier forward, and this keeps
+        them ahead of any later one."""
+        st = self.__dict__
+        c = self._landx_stats()
+        left = st.get("_landx_pending")
+        if left:
+            st["_landx_pending"] = None
+            worker.repack_landed(left)
+            c["fallback_loads"] += len(left)
+        meta = self._connector_metadata
+        names = list(getattr(meta, "qwen_landx_repack_req_ids", None) or ())
+        st["_landx_pending"] = names or None
+        c["steps"] += 1
+        c["presync_loads"] += len(getattr(meta, "qwen_repack_req_ids", None) or ())
+        if names:
+            c["deferred_steps"] += 1
+            c["deferred_loads"] += len(names)
+        if c["steps"] % _LANDX_STATS_EVERY == 0 and getattr(worker, "tp_rank", 0) == 0:
+            logger.info(
+                "q38 LANDX rank0 steps=%d deferred_steps=%d share=%.4f "
+                "deferred_loads=%d post_loads=%d fallback_loads=%d "
+                "presync_loads=%d post_repack_ms_mean=%.3f",
+                c["steps"],
+                c["deferred_steps"],
+                c["deferred_steps"] / c["steps"],
+                c["deferred_loads"],
+                c["post_loads"],
+                c["fallback_loads"],
+                c["presync_loads"],
+                c["post_ns"] / max(1, c["post_loads"]) / 1e6,
+            )
+
+    def _landx_run(self) -> bool:
+        """submit_deferred_loads: this step's deferred repacks, once."""
+        names = self.__dict__.get("_landx_pending")
+        worker = self.connector_worker
+        if not names or worker is None:
+            return False
+        self._landx_pending = None
+        t0 = time.perf_counter_ns()
+        worker.repack_landed(names)
+        c = self._landx_stats()
+        c["post_loads"] += len(names)
+        c["post_ns"] += time.perf_counter_ns() - t0
+        return True
 
     @staticmethod
     def _build_stage3_transfer_groups(
@@ -485,14 +648,11 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         # QWEN4_EXP_PD_ROUTED_DST (pd_route): set at admission on a pipeline
         # producer and on a staged consumer; None broadcasts as before.
         self._qwen_route = None
-        # QWEN4_EXP_PD_SHARED_COMPRESSED (pd_shared_compressed) on either leg.
-        self._qwen_shared = None
         self.last_failed_recving: set[str] = set()
         # QWEN4_EXP_PD_SYNC_REPACK: destination req id -> (uuid, group tables,
         # tokens) of a load whose bytes landed on this rank and whose repack
         # waits for the step the scheduler names it in (repack_landed).
         self._sync_repack = sync_repack_enabled()
-        self._sync_on = sync_repack_on
         self._pending_repacks: dict[str, tuple[int, list[list[int]], int]] = {}
 
     def get_finished(self, finished_req_ids: set[str] | None = None):
@@ -534,7 +694,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             )
         if cache.native_config != runner.kv_cache_config:
             raise ValueError("Qwen PD scheduler and materialized cache plans differ")
-        if hasattr(self, "_raiden_stage3_enabled") and not self._raiden_stage3_enabled():
+        if (
+            hasattr(self, "_raiden_stage3_enabled")
+            and not self._raiden_stage3_enabled()
+        ):
             raise ValueError("Qwen PD requires the Raiden Stage-3 transport")
         self._validate_stage3_transfer_parallelism(self._raiden_transfer_parallelism())
         if self._staged_consumer():
@@ -563,21 +726,17 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             materialize_storages(manifest)
             plan_groups = self._staging.src_groups
             self._qwen_route = self._staging.route
-            self._qwen_shared = self._staging.shared
-            if self._qwen_shared is not None:
-                self._enable_shared_compressed()
             self._log_hbm_after_staging(runner)
         else:
             from .config import pd_prefill_mtp_producer
 
             if pd_prefill_mtp_producer(self.vllm_config):
-                # q38 F2 option (a): the draft's groups stay out of this
-                # producer's prefix cache, as the decode's model of it assumes.
+                # Draft groups stay out of this producer's prefix cache, as the
+                # decode's model of it assumes.
                 from .pd_staging import warn_draft_groups
 
                 warn_draft_groups(cache.native_config.kv_cache_groups, "producer")
             self._qwen_route = self._producer_route(cache.layout)
-            self._qwen_shared = self._producer_shared(self._qwen_route)
             manifest = build_transfer_manifest(
                 cache.native_config, cache.materialized, cache.layout
             )
@@ -677,24 +836,11 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         """Work that needs the native manager to hold the carrier already.
 
         A staged consumer compiles its repack programs (null chunk, pool null
-        page only), so no served load pays the first-call compile.
-        QWEN4_EXP_PD_SHARED_COMPRESSED: also compile the landing gather for the
-        staging carrier's shape (read-only). Collective, like the self-test:
-        every TP worker reaches the end of register_runner at the same point."""
+        page only), so no served load pays the first-call compile."""
         staging = getattr(self, "_staging", None)
         if staging is None:
             return
         staging.warm_repack()
-        if getattr(self, "_qwen_shared", None) is None:
-            return
-        seconds = staging.warm_shared()
-        if seconds is not None:
-            logger.info(
-                "Qwen PD shared compressed keys rank%d: landing gather warmed for the "
-                "carrier shape in %.1f s",
-                self.tp_rank,
-                seconds,
-            )
 
     def _producer_route(self, layout):
         """QWEN4_EXP_PD_ROUTED_DST on a TP1 pipeline producer: its staged
@@ -718,56 +864,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             layout,
             SimpleNamespace(block_size=block, token_bytes=layout.token_bytes),
             SimpleNamespace(tp_size=tp, main_dcp=dcp),
-        )
-
-    @staticmethod
-    def _producer_shared(route):
-        """QWEN4_EXP_PD_SHARED_COMPRESSED on a producer: its routed decode's
-        shared geometry (the decode must run it too; the fingerprint pins
-        it), else None."""
-        from . import pd_shared_compressed
-
-        if not pd_shared_compressed.enabled():
-            return None
-        if route is None:
-            raise ValueError(
-                "QWEN4_EXP_PD_SHARED_COMPRESSED routes compressed keys over "
-                "QWEN4_EXP_PD_ROUTED_DST; set it on both legs"
-            )
-        return pd_shared_compressed.geometry_for(route)
-
-    def _tp_cpu_group(self):
-        return get_tp_group().cpu_group
-
-    def _enable_shared_compressed(self) -> None:
-        """The decode half of QWEN4_EXP_PD_SHARED_COMPRESSED: refuse a decode
-        without L1, then allocate the landing buffers and compile and check
-        the all-gather of every bucket. Collective: every TP worker reaches
-        register_runner at the same point of its startup (3eeddf339's
-        head-unique setup relies on the same)."""
-        import faulthandler
-
-        from . import pd_shared_compressed
-
-        parallel = self.vllm_config.parallel_config
-        pd_shared_compressed.check_admissible(
-            tp_size=int(parallel.tensor_parallel_size),
-            sync_repack=bool(envs.QWEN4_EXP_PD_SYNC_REPACK),
-            sync_repack_ab_s=int(envs.QWEN4_EXP_PD_SYNC_REPACK_AB_S),
-        )
-        # A peer that never arrives would hang the self-test's all-gather:
-        # dump every stack and exit instead.
-        faulthandler.dump_traceback_later(600, exit=True)
-        try:
-            self._staging.enable_shared(get_tp_group(), int(self.tp_rank))
-        finally:
-            faulthandler.cancel_dump_traceback_later()
-        logger.info(
-            "Qwen PD shared compressed keys rank%d: landing buffers %.1f MiB, "
-            "buckets %s self-tested",
-            self.tp_rank,
-            self._staging.landing.buffer_bytes / 2**20,
-            list(pd_shared_compressed.GATHER_PAGE_BUCKETS),
         )
 
     def _staged_consumer(self) -> bool:
@@ -835,11 +931,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         return bool(envs.QWEN4_EXP_PD_FAST_ADMIT)
 
     def _stage3_batched_admission_settings(self) -> tuple[bool, int, int]:
-        return (
-            bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION),
-            int(envs.QWEN4_EXP_PD_BATCHED_ADMISSION_AB_PASSES),
-            int(envs.QWEN4_EXP_PD_BATCHED_ADMISSION_CHECK),
-        )
+        return (bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION), 0, 0)
 
     def _stage3_admission_free_map(self):
         staging = getattr(self, "_staging", None)
@@ -889,7 +981,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             staging.free.clone(),
             dict(staging.reservations),
             dict(staging.skips),
-            dict(getattr(staging, "tokens", {})),
             dict(staging.__dict__.get("draft_zero", {})),
         )
 
@@ -903,13 +994,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging.reservations.update(reservations)
         staging.skips.clear()
         staging.skips.update(skips)
-        if len(saved) > 3 and hasattr(staging, "tokens"):
-            staging.tokens.clear()
-            staging.tokens.update(saved[3])
-        if len(saved) > 4:
+        if len(saved) > 3:
             draft_zero = staging.__dict__.setdefault("draft_zero", {})
             draft_zero.clear()
-            draft_zero.update(saved[4])
+            draft_zero.update(saved[3])
 
     def _stage3_finish_destination(self, destination_req_id, ok) -> None:
         staging = getattr(self, "_staging", None)
@@ -926,7 +1014,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         if req_meta is None or int(req_meta.uuid) not in staging.reservations:
             return
         uuid = int(req_meta.uuid)
-        if ok and self._sync_repack and self._sync_on():
+        if ok and self._sync_repack:
             # Keep the staged pages; every rank repacks in the step the
             # scheduler names this load in, after it landed on all of them.
             self._pending_repacks[destination_req_id] = (
@@ -953,75 +1041,18 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             pending = self._pending_repacks.pop(req_id, None)
             if pending is not None:
                 staging.release(pending[0])
-        names = list(req_ids)
-        if getattr(staging, "shared", None) is not None:
-            self._repack_landed_shared(staging, names)
-            return
-        if not self._sync_on():
-            # An off period of the A/B: loads deferred in the last on period
-            # repack now, before any of them can be scheduled.
-            names += [r for r in self._pending_repacks if r not in names]
-        for req_id in names:
+        for req_id in req_ids:
             pending = self._pending_repacks.pop(req_id, None)
             if pending is None:
-                # Repacked on landing (an off period of the A/B), never staged
-                # on this rank, or cleaned up first: not this repack's pages.
-                if int(envs.QWEN4_EXP_PD_SYNC_REPACK_AB_S) <= 0:
-                    logger.warning(
-                        "Qwen4ExpRaidenWorker rank%d --> no staged load "
-                        "to repack for %s",
-                        self.tp_rank,
-                        req_id,
-                    )
+                logger.warning(
+                    "Qwen4ExpRaidenWorker rank%d --> no staged load to repack for %s",
+                    self.tp_rank,
+                    req_id,
+                )
                 continue
             uuid, tables, num_tokens = pending
             try:
                 staging.repack(uuid, tables, num_tokens)
-            finally:
-                staging.release(uuid)
-
-    def _repack_landed_shared(self, staging, names) -> None:
-        """``repack_landed`` under QWEN4_EXP_PD_SHARED_COMPRESSED, whose
-        landing runs TP all-gathers: every rank must run the same loads'
-        passes in the same order. So (1) the ranks agree, in one CPU MIN
-        all-reduce, on which named loads all of them still hold, and drop the
-        rest on every rank; (2) every load's passes and chunks are planned
-        before the first collective; (3) the landings run in name order."""
-        from . import pd_shared_compressed
-
-        present = [name in self._pending_repacks for name in names]
-        agreed = pd_shared_compressed.agree_named_loads(present, self._tp_cpu_group())
-        loads = []
-        for name, keep in zip(names, agreed):
-            pending = self._pending_repacks.pop(name, None)
-            if keep:
-                loads.append((name, pending))
-                continue
-            if pending is not None:
-                staging.release(pending[0])
-            logger.error(
-                "Qwen4ExpRaidenWorker rank%d --> %s is not staged on every "
-                "rank (here: %s); ",
-                "dropped on all ranks without its landing gather",
-                self.tp_rank,
-                name,
-                "staged" if pending is not None else "absent",
-            )
-        plans = []
-        try:
-            for name, (uuid, tables, num_tokens) in loads:
-                plans.append((uuid, staging.plan_repack(uuid, tables, num_tokens)))
-        except BaseException:
-            for _, (uuid, _, _) in loads:
-                staging.release(uuid)
-            raise
-        for i, (uuid, plan) in enumerate(plans):
-            try:
-                staging.run_repack(plan)
-            except BaseException:
-                for later, _ in plans[i + 1 :]:
-                    staging.release(later)
-                raise
             finally:
                 staging.release(uuid)
 
@@ -1035,7 +1066,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
 
         model = runner.model_adapter.cache.model
         if (
-            model.pd_gdn_qk_pair_layout != shared_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT  # experimental-env-read: deployment config
+            model.pd_gdn_qk_pair_layout
+            != shared_envs.TPU_GDN_CONV_QK_PAIR_LAYOUT  # experimental-env-read: gdn
         ):  # experimental-env-read: layout guard
             raise ValueError("Qwen PD GDN layout changed since model construction")
         scales = []
@@ -1135,7 +1167,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 layout=_routed_layout(
                     _owner_invariant_layout(layout),
                     self._qwen_route,
-                    shared=getattr(self, "_qwen_shared", None) is not None,
                 ),
                 semantics=_owner_invariant_semantics(self._qwen_semantics),
             )
@@ -1151,10 +1182,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             for g in self._page_plan().groups
             if g.extent is TransferExtent.TOKEN_PAGES
         }
-        if len(token_sizes) == 2 and max(token_sizes) % min(token_sizes) == 0:
-            # A PCP producer's (or its decode's staged) split main KV: entries of
-            # P pages over P ranks, each rank's page as long as every other's.
-            token_sizes = {min(token_sizes)}
         if len(token_sizes) != 1:
             raise ValueError("Qwen PD requires one native token-page size")
         fingerprint = canonical_layout_fingerprint(payload)
@@ -1178,12 +1205,9 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         pp = int(parallel.pipeline_parallel_size or 1)
         pcp = int(parallel.prefill_context_parallel_size or 1)
         if pp > 1:
-            # A pipeline producer: one transfer unit per TP1 stage, and per PCP
-            # rank of a stage (tpu_connector._local_raiden_transfer_rank).
+            # A pipeline producer: one transfer unit per TP1 stage.
             units = (
-                self.is_producer
-                and self.tp_size == 1
-                and transfer_parallelism == pp * pcp
+                self.is_producer and self.tp_size == 1 and transfer_parallelism == pp
             )
         elif _use_per_layer_pool_tags() and not self.is_producer:
             # A consumer of pipeline stages pulls every stage's layers: whole
@@ -1194,7 +1218,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             units = transfer_parallelism == self.tp_size
         if (
             not units
-            or (pcp != 1 and not (self.is_producer and self.tp_size == 1))
+            or pcp != 1
             or parallel.decode_context_parallel_size != 1
             or (
                 self.vllm_config.speculative_config is not None
@@ -1252,9 +1276,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         # at i * stride, which the controller splits at destination pages and
         # can clip at a decode-local prefix (dst_skip_bytes). Request-state
         # pages stay page-indexed (version 0) and always move whole.
-        clippable = (
-            int(shared_envs.TPU_RAIDEN_HANDOFF_ALIGN_TOKENS) > 0  # experimental-env-read: deployment config
-        )  # experimental-env-read: shared handoff align
+        align = shared_envs.TPU_RAIDEN_HANDOFF_ALIGN_TOKENS  # experimental-env-read: pd
+        clippable = int(align) > 0
         # An unpacked compressed-key page holds one layer's keys for the page's
         # tokens in its first block_size / 128 kernel pages (12% of a TP1
         # stage's 3200-token page); the rest is padding. Send only the keys.
@@ -1264,9 +1287,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         adapter = getattr(runner, "model_adapter", None)
         cache = getattr(adapter, "cache", None)
         layout = getattr(cache, "layout", None)
-        compressed_bytes = (
-            compressed_live_bytes(layout) if layout is not None else None
-        )
+        compressed_bytes = compressed_live_bytes(layout) if layout is not None else None
         trim_compressed = compressed_bytes is not None
         if self._qwen_route is not None:
             return pages, self._routed_spans(
@@ -1338,19 +1359,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             if translate is not None:
                 ids = translate(group_index, ids)
             kind = owner_kind(pool.layer_name)
-            shared = getattr(self, "_qwen_shared", None)
-            if (
-                kind == "compressed"
-                and shared is not None
-                and shared.shared(num_tokens)
-            ):
-                # QWEN4_EXP_PD_SHARED_COMPRESSED: page b of the pair space to
-                # rank b % TP only (the decode all-gathers at landing).
-                from .pd_shared_compressed import shared_spans
-
-                routed = shared_spans(num_tokens, len(ids), shared, pd_route.ROW_BYTES)
-            else:
-                routed = pd_route.producer_spans(kind, num_tokens, len(ids), route)
+            routed = pd_route.producer_spans(kind, num_tokens, len(ids), route)
             spans = tuple(
                 PoolByteSpan(
                     src_block_ordinal=src,
@@ -1478,22 +1487,16 @@ def _owner_invariant_layout(layout: dict[str, Any]) -> dict[str, Any]:
         torch_tpu=layout["torch_tpu"],
         libtpu=layout["libtpu"],
         carriers=unique(layout["carriers"]),
-        # Compressed-key pools are left out: merged keys
-        # (QWEN4_EXP_MERGE_COMPRESSED_K) are listed by a PCP producer's rank 0
-        # only, so its other units would otherwise encode different pages;
-        # unmerged keys share the page stride the other pools already pin.
+        # Compressed-key pools share the page stride the other pools already pin.
         pages=unique(
             dict(block_stride_bytes=p["block_stride_bytes"], dtype_tag=p["dtype_tag"])
             for p in layout["pools"]
-            # Split keys are tagged "<owner>.compressed_k.pcp<r>".
             if ".compressed_k" not in p["tag"]
         ),
     )
 
 
-def _routed_layout(
-    layout: dict[str, Any], route, shared: bool = False
-) -> dict[str, Any]:
+def _routed_layout(layout: dict[str, Any], route) -> dict[str, Any]:
     """The routed page encoding (QWEN4_EXP_PD_ROUTED_DST): the producer's
     pages and the decode's compact staging pages differ in rows per page, so
     both describe a carrier per 1,024-byte row and name the routing geometry
@@ -1517,9 +1520,6 @@ def _routed_layout(
         carriers=[json.loads(c) for c in sorted(encoded)],
         pages=[json.loads(t) for t in sorted(tags)],
         routed=route.key(),
-        # QWEN4_EXP_PD_SHARED_COMPRESSED changes where compressed pairs land:
-        # a peer on the other side of the flag fails closed.
-        **({"shared_compressed": 1} if shared else {}),
     )
 
 
@@ -1558,33 +1558,14 @@ class QwenPagePlan:
             for group in self.groups
             for name in group.layer_names
         }
-        from .pd_manifest import merged_key_owner
-
-        # QWEN4_EXP_MERGE_COMPRESSED_K: a layer's keys are a pool of their own
-        # in its main-KV carrier, on the main-KV group's block IDs.
-        merged = {}
-        for pool in self.manifest.pools:
-            main = merged_key_owner(pool.layer_name, owners)
-            if main is not None:
-                merged[pool.layer_name] = owners[main]
-        names = [
-            pool.layer_name
-            for pool in self.manifest.pools
-            if pool.layer_name not in merged
-        ]
+        names = [pool.layer_name for pool in self.manifest.pools]
         tags = [pool.tag for pool in self.manifest.pools]
-        from vllm_torchtpu.distributed.pcp import get_pcp_rank
-
-        # A PCP rank past 0 lists only its split main-KV owners
-        # (pd_manifest.build_transfer_manifest); every other unit lists all.
-        covered = (
-            set(names) <= set(owners)
-            if get_pcp_rank() > 0
-            else set(names) == set(owners)
-        )
-        if len(names) != len(set(names)) or len(tags) != len(set(tags)) or not covered:
+        if (
+            len(names) != len(set(names))
+            or len(tags) != len(set(tags))
+            or set(names) != set(owners)
+        ):
             raise ValueError("Qwen PD page plan must cover every owner exactly once")
-        owners = owners | merged
         return tuple((pool, owners[pool.layer_name]) for pool in self.manifest.pools)
 
     def request_pages(
@@ -1602,7 +1583,7 @@ class QwenPagePlan:
         pages = handoff_block_ids(
             self.groups, tables, committed_tokens=num_tokens, computed_tokens=num_tokens
         )
-        occupied: set[tuple[int, int]] = set()
+        occupied: set[tuple[int, int, int]] = set()
         for pool, group_index in self.pool_groups():
             ids = pages[group_index]
             if translate is not None:
@@ -1610,8 +1591,6 @@ class QwenPagePlan:
             for page in ids:
                 if page >= pool.num_blocks:
                     raise ValueError("Qwen PD page is outside its native carrier")
-                # Merged keys share their main-KV pages' IDs in another byte
-                # region of the carrier (base offset past the pages).
                 key = (pool.storage_index, pool.base_offset_bytes, page)
                 if key in occupied:
                     raise ValueError("Qwen PD groups overlap a physical carrier page")

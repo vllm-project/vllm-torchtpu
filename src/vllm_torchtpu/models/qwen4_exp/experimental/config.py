@@ -188,8 +188,8 @@ def pd_prefill_mtp_producer(cfg) -> bool:
 
     if not envs.QWEN4_EXP_PD_DRAFT_KV:
         return False
-    if (
-        not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: deployment config
+    if not (
+        shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: tags
     ):  # experimental-env-read: shared Raiden pool tags
         return False
     spec = getattr(cfg, "speculative_config", None)
@@ -212,15 +212,12 @@ _DEFAULT_KV_GROUP_SIZE_RULE = "gcd"
 
 
 def _auto_kv_group_size_rule(cfg) -> str:
-    from .pool_layout import merge_compressed_k_enabled, pack_compressed_k_enabled
+    from .pool_layout import pack_compressed_k_enabled
 
     p = getattr(cfg, "parallel_config", None)
-    if p is not None and (
-        int(getattr(p, "pipeline_parallel_size", 1) or 1) > 1
-        or int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1
-    ):
+    if p is not None and int(getattr(p, "pipeline_parallel_size", 1) or 1) > 1:
         return "gcd"
-    if not merge_compressed_k_enabled() and pack_compressed_k_enabled(cfg):
+    if pack_compressed_k_enabled(cfg):
         return "min"
     return "gcd"
 
@@ -559,18 +556,6 @@ def native_cache_capacity(cfg, specs=None):
     max_pool_bytes = 48 * 1024**3 if max_pool_bytes is None else int(max_pool_bytes)
     if bytes_per_block > 0 and max_pool_bytes > 0:
         max_pages = max_pool_bytes // bytes_per_block
-        from .pool_layout import merge_compressed_k_enabled, pooled_cache_specs
-
-        if merge_compressed_k_enabled():
-            layout = pooled_cache_specs(cfg)[0]
-            total = max_pages
-            max_pages = (
-                total
-                * layout.compressed_columns_per_page
-                // (layout.compressed_columns_per_page + 1)
-            )
-            while max_pages + layout.compressed_region_pages(max_pages) > total:
-                max_pages -= 1
         if max_pages > 1:
             if int(envs.QWEN4_EXP_STATIC_POOL_FILL) > 0:
                 pages = max(pages, max_pages)
@@ -772,6 +757,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             _apply_tail_fold_unit(
                 vllm_config.cache_config, layout.block_size, vllm_config
             )
+            ensure_kv_group_size_rule(vllm_config)
             if hbm_pool_sizing(vllm_config):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
@@ -971,39 +957,18 @@ def validate_config(cfg):
     # hook. TPU's existing platform_activation patch disables it afterward;
     # rejecting that intermediate property would block every mixed TP/DP.
     pp = int(p.pipeline_parallel_size or 1)
-    pcp = int(getattr(p, "prefill_context_parallel_size", 1) or 1)
     if (
-        p.decode_context_parallel_size != 1
+        p.prefill_context_parallel_size != 1
+        or p.decode_context_parallel_size != 1
         or p.enable_dbo
         or p.enable_eplb
         or p.expert_placement_strategy != "linear"
         or p.enable_elastic_ep
     ):
         raise ValueError(
-            "Qwen4Exp TPU requires DCP1, "
+            "Qwen4Exp TPU requires PCP1/DCP1, "
             "linear expert placement and no DBO/EPLB/elastic EP"
         )
-    if pcp > 1:
-        from .pool_layout import (
-            main_kv_dcp,
-            pack_compressed_k_enabled,
-            pack_main_kv_enabled,
-        )
-
-        if (
-            tp != 1
-            or not p.enable_expert_parallel
-            or not pooled
-            or main_kv_dcp() > 1
-            or pack_compressed_k_enabled(cfg)
-            or pack_main_kv_enabled()
-            or cfg.speculative_config is not None
-        ):
-            raise ValueError(
-                "Qwen4Exp PCP requires TP1, --enable-expert-parallel, the unified "
-                "pool, no VLLM_TPU_QSA_MAIN_KV_DCP, unpacked compressed keys "
-                "(merged is allowed), unpacked main KV and speculative decoding off"
-            )
     if pp != 1:
         from .pool_layout import pack_compressed_k_enabled
 
