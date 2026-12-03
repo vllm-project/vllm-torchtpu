@@ -694,6 +694,7 @@ class TPUWorker(WorkerBase):
         # accounting misses those bytes, so subtract them from the KV-cache
         # budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
+        pp_handoff_hbm_reserve = reserves.pp_handoff
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
         # takes (e.g. sized by profiling on a scratch pool). That number is
@@ -708,6 +709,12 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
+            if pp_handoff_hbm_reserve:
+                # The adapter sized its pool from HBM before the hand-off's
+                # buffers exist. The pool may take at most what is left once
+                # they are reserved; a pool already capped below that (e.g. by
+                # QWEN4_EXP_MAX_POOL_BYTES) keeps its size.
+                local_available = min(sized, budget.available - sum(reserves))
         # Same budget as an earlier start with the same compile hash, so the
         # KV block count and the backbone compile hash do not move with HBM
         # measurement noise and a restored compile cache is used. Before the
