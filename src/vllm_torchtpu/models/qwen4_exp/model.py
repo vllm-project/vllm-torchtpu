@@ -129,6 +129,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         elif self.layer_type == "indexed_attention":
             # The checkpoint's full_attention (QSA) layers; see config.py.
+            additional = vllm_config.additional_config or {}
             self.self_attn = Qwen4ExpAttention(
                 config,
                 model_config=vllm_config.model_config,
@@ -136,6 +137,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=vllm_config.quant_config,
                 prefix=f"{prefix}.self_attn",
                 reduce_results=not self.sequence_parallel,
+                attn_w8a8=bool(additional.get("tpu_attn_w8a8", False)),
             )
         else:
             raise ValueError(f"Unsupported Qwen4Exp layer type {self.layer_type!r}")

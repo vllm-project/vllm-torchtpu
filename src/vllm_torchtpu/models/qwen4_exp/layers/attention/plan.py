@@ -49,6 +49,27 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
+_HD64_HEAD_DIM = 64
+_TPU_LANE_SIZE = 128
+
+
+def _batched_rpa_supported(desc: AttentionDesc) -> bool:
+    """Whether tokamax Batched RPA matches vLLM's allocated 5D NHD KV pool.
+
+    Tokamax folds 8-bit KV caches with head_dim > 128 across sublanes, whereas
+    vLLM allocates an unfolded 5D pool; exclude folded FP8 KV here so planning
+    falls back until the pool allocator matches.
+    """
+    is_folded_fp8_kv = (
+        desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE
+    )
+    return (
+        not desc.sparse
+        and desc.kv_layout is KVCacheLayout.LBNHC
+        and desc.head_dim != _HD64_HEAD_DIM
+        and not is_folded_fp8_kv
+    )
+
 
 @dataclass(frozen=True)
 class AttentionDesc:
@@ -124,8 +145,9 @@ class CoreAttn(enum.StrEnum):
             case CoreAttn.RPA_V3:
                 return () if desc.sparse else (unfused_qkv(desc.dtype),)
             case CoreAttn.BATCHED_RPA:
-                # Wired in a follow-up PR alongside ops/dense_attn.py.
-                return ()
+                return (
+                    (unfused_qkv(desc.dtype),) if _batched_rpa_supported(desc) else ()
+                )
             case CoreAttn.QSA:
                 return (
                     qsa_input_layouts(desc.dtype, desc.kv_layout) if desc.sparse else ()
@@ -136,7 +158,7 @@ class CoreAttn(enum.StrEnum):
             case CoreAttn.RPA_V3:
                 return () if desc.sparse else (unfused_o(desc.dtype),)
             case CoreAttn.BATCHED_RPA:
-                return ()
+                return (unfused_o(desc.dtype),) if _batched_rpa_supported(desc) else ()
             case CoreAttn.QSA:
                 return (
                     qsa_output_layouts(desc.dtype, desc.kv_layout)
