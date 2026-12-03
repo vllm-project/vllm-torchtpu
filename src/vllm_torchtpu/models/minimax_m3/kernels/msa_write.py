@@ -518,13 +518,19 @@ def _fp4_kernel(*refs, row0: int, **kw):
 
     def stage(staging, lane_window):
         copies = [
-            pltpu.make_async_copy(src, dst, sem.at[0])
+            pltpu.make_async_copy(
+                src,
+                dst if src.shape[0] == dst.shape[0] else dst.at[pl.ds(0, src.shape[0])],
+                sem.at[0],
+            )
             for src, dst in ((k_hbm, k_buf), (v_hbm, v_buf), (ik_hbm, ik_buf))
         ]
         for c in copies:
             c.start()
         for c in copies:
             c.wait()
+        # Staged rows: the batch, plus (stage16) unwritten rows up to a whole
+        # bf16 tile. Rows past the batch are quantized but no run selects them.
         num_tokens, width = ik_buf.shape
         h = _hadamard(width)
         rows = pl.ds(page_size, num_tokens)
@@ -548,13 +554,15 @@ def _fp4_kernel(*refs, row0: int, **kw):
     _kernel(*run_tables, *caches, *refs[10:], stage=stage, **kw)
 
 
-def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
+def fp4_fits(kv_cache, scale_pages, row0, k, v, index_k, multiple: int = 16) -> bool:
     """Whether `write_fp4_runs` takes these writes: a decode-sized batch of
-    whole bf16 tiles, 128-wide bf16 heads, the K/V scale rows inside the page."""
+    whole bf16 tiles (`multiple` = 8: whole 32-bit tiles, the odd-T batches
+    of TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS), 128-wide bf16 heads, the K/V
+    scale rows inside the page."""
     num_tokens, num_heads, width = k.shape
     return (
         0 < num_tokens <= _FP4_MAX_TOKENS
-        and num_tokens % 16 == 0
+        and num_tokens % multiple == 0
         and width == index_k.shape[-1] == _LANES
         and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
         and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
@@ -574,30 +582,40 @@ def write_fp4_runs(
     *,
     max_runs: int,
     interpret: bool = False,
+    multiple: int = 16,
+    stage_rows: int | None = None,
 ) -> list[jax.Array]:
     """`write_runs` of `msa.write_fp4`'s targets (``Rows(kv_cache, K/V
     nibbles)``, ``Rows(index_cache, index nibbles, 4, index scales)``,
     ``SlotValues(scale_pages, K/V scales, row0)``) from the bf16 ``k`` / ``v``
     ``[T, G, D]`` and ``index_k [T, D]``, rotated and quantized in the kernel:
-    the same cache bytes. For a batch that `fp4_fits`."""
+    the same cache bytes. For a batch that `fp4_fits` (with `multiple`).
+
+    ``stage_rows``: the kernel's VMEM key staging rounds the batch up to a
+    multiple of it (16 = whole bf16 tiles for an odd-T batch); the copies
+    fill the first ``T`` rows and no run selects the rest, so the cache bytes
+    are unchanged and no padded operand exists in HBM."""
     num_tokens, num_heads, width = k.shape
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
-    if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k):
+    if not fp4_fits(kv_cache, scale_pages, row0, k, v, index_k, multiple):
         raise ValueError(
-            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
-            f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
+            f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of "
+            f"{multiple}) of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
         )
+    staged_tokens = num_tokens
+    if stage_rows:
+        staged_tokens = -(-num_tokens // stage_rows) * stage_rows
     specs = (
         _RowsSpec(4, 2 * num_heads, rows_per_page, None),
         _RowsSpec(4, 1, msa_fp4.data_rows(index_cache.shape[1]), _LANES - 1),
         _ValuesSpec(2 * num_heads, row0),
     )
     caches = [kv_cache, index_cache, scale_pages]
-    buffer_rows = 2 * page_size + num_tokens + 8
+    buffer_rows = 2 * page_size + staged_tokens + 8
     inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]
     pages_scratch = [pltpu.VMEM((_DEPTH,) + c.shape[1:], c.dtype) for c in caches]
-    scratch = [pltpu.VMEM(x.shape, x.dtype) for x in inputs]
+    scratch = [pltpu.VMEM((staged_tokens,) + x.shape[1:], x.dtype) for x in inputs]
     scratch += [pltpu.SemaphoreType.DMA((1,))]
     scratch += [
         pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
@@ -606,7 +624,7 @@ def write_fp4_runs(
     ]
     scratch += pages_scratch + pages_scratch
     scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
-    vmem_bytes = sum(x.size * x.dtype.itemsize for x in inputs)
+    vmem_bytes = sum(staged_tokens * x[0].size * x.dtype.itemsize for x in inputs)
     vmem_bytes += (2 * num_heads + 2) * buffer_rows * _LANES * 4
     vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
     kernel = functools.partial(
@@ -614,8 +632,8 @@ def write_fp4_runs(
         row0=row0,
         specs=specs,
         page_size=page_size,
-        num_tokens=num_tokens,
-        window=num_tokens,
+        num_tokens=staged_tokens,
+        window=staged_tokens,
         has_lanes=True,
     )
     # XLA's run tables: every layer's write of a step shares one computation
@@ -641,6 +659,80 @@ def write_fp4_runs(
         interpret=interpret,
         name="minimax_m3_msa_write_runs",
     )(num_runs[None], *run_tables, *inputs, *caches)
+
+
+# Rows `write_fp4_runs` stages per bf16 tile: a padded batch rounds up to it.
+_FP4_TOKEN_TILE = 16
+# Page of a padding token: `token_runs` writes no token whose page is < 0.
+_PAD_PAGE = -1
+
+
+def fp4_padded_tokens(num_tokens: int) -> int:
+    """Tokens `write_fp4_runs_padded` stages for a batch of `num_tokens`."""
+    return -(-num_tokens // _FP4_TOKEN_TILE) * _FP4_TOKEN_TILE
+
+
+def fp4_fits_padded(kv_cache, scale_pages, row0, k, v, index_k) -> bool:
+    """`fp4_fits` of the batch padded to whole 16-row tiles."""
+    num_tokens, num_heads, width = k.shape
+    return (
+        0 < num_tokens
+        and fp4_padded_tokens(num_tokens) <= _FP4_MAX_TOKENS
+        and v.shape == k.shape
+        and index_k.shape == (num_tokens, _LANES)
+        and width == _LANES
+        and all(x.dtype == jnp.bfloat16 for x in (k, v, index_k))
+        and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
+    )
+
+
+def _pad_rows(x: jax.Array, rows: int, value) -> jax.Array:
+    """``x`` with ``rows`` rows of ``value`` appended on axis 0."""
+    pad = [(0, rows)] + [(0, 0)] * (x.ndim - 1)
+    return jnp.pad(x, pad, constant_values=value)
+
+
+def write_fp4_runs_padded(
+    kv_cache: jax.Array,
+    index_cache: jax.Array,
+    scale_pages: jax.Array,
+    row0: int,
+    k: jax.Array,
+    v: jax.Array,
+    index_k: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """`write_fp4_runs` of a batch of any size up to `_FP4_MAX_TOKENS`
+    (TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS): K / V / index keys padded with
+    zero rows to whole 16-row tiles, the padding tokens on page -1, which no
+    token run covers, so the kernel quantizes them and writes none of them.
+    The same cache bytes as the unpadded write; `max_runs` bounds the real
+    tokens' runs (padding starts none)."""
+    num_tokens = k.shape[0]
+    extra = fp4_padded_tokens(num_tokens) - num_tokens
+    if extra:
+        k = _pad_rows(k, extra, 0)
+        v = _pad_rows(v, extra, 0)
+        index_k = _pad_rows(index_k, extra, 0)
+        pages = _pad_rows(pages, extra, _PAD_PAGE)
+        slots = _pad_rows(slots, extra, 0)
+    return write_fp4_runs(
+        kv_cache,
+        index_cache,
+        scale_pages,
+        row0,
+        k,
+        v,
+        index_k,
+        pages,
+        slots,
+        max_runs=max_runs,
+        interpret=interpret,
+    )
 
 
 def token_runs(pages: jax.Array, slots: jax.Array, num_pages: int, max_runs: int):

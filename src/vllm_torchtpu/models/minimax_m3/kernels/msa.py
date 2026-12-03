@@ -138,6 +138,24 @@ def _runs_in_kernel(num_tokens: int) -> bool:
     return 0 < num_tokens <= envs.TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS
 
 
+def _fp4_any8(num_tokens: int) -> bool:
+    from vllm_torchtpu import envs
+
+    return 0 < num_tokens <= envs.TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS
+
+
+def _fp4_any8_stage_rows() -> int | None:
+    from vllm_torchtpu import envs
+
+    return 16 if envs.TPU_MINIMAX_M3_FP4_WRITE_ANY8_STAGE16 else None
+
+
+def _actq_fused(num_tokens: int) -> bool:
+    from vllm_torchtpu import envs
+
+    return 0 < num_tokens <= envs.TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS
+
+
 def write_rows(
     cache: jax.Array,
     rows: jax.Array,
@@ -189,6 +207,52 @@ def write_fp4(
         kv_cache, scale_pages, row0, k, v, index_k
     ):  # rotate and quantize in the write kernel
         kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            k,
+            v,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    if (
+        _fp4_any8(num_tokens)
+        and num_tokens % 16
+        and msa_write.fp4_fits(kv_cache, scale_pages, row0, k, v, index_k, 8)
+    ):  # the same for an odd-T (T % 16 == 8) batch: no padded operands
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            k,
+            v,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+            multiple=8,
+            stage_rows=_fp4_any8_stage_rows(),
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    if _actq_fused(num_tokens) and msa_write.fp4_fits_padded(
+        kv_cache, scale_pages, row0, k, v, index_k
+    ):  # the same, the batch padded to whole 16-row tiles
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_runs_padded(
             kv_cache,
             index_cache,
             scale_pages,

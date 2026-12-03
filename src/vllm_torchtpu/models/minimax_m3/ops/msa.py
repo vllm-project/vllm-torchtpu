@@ -1336,6 +1336,24 @@ def _get_msa_dcp_fp4_op(
             )
 
         score_hm_op.register_fake(_score_hm_fake)
+    if envs.TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS and not torch.compiler.is_compiling():
+        logger.info_once(
+            "MiniMax M3 MSA: 4-bit cache writes of <= %d tokens rotate and "
+            "quantize the keys in the write kernel, padded to 16-row tiles "
+            "(TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS)",
+            envs.TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS,
+        )
+    if (
+        envs.TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS
+        and not torch.compiler.is_compiling()
+    ):
+        logger.info_once(
+            "MiniMax M3 MSA: 4-bit cache writes of <= %d tokens (T %% 16 == 8) "
+            "rotate and quantize the keys in the write kernel, stage rows %s "
+            "(TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS)",
+            envs.TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS,
+            16 if envs.TPU_MINIMAX_M3_FP4_WRITE_ANY8_STAGE16 else "T",
+        )
     attend_merge_op = (
         _get_msa_dcp_attend_merge_op(
             sm_scale, topk, dcp, True, suffix, scale_row0=scale_row0

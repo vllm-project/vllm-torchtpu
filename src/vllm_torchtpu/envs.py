@@ -384,6 +384,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_REUSE: bool = False
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_FP4_WRITE_ANY8_STAGE16: bool = False
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
@@ -2701,6 +2704,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`kernels.msa_write.write_fp4_runs`). 0 (default) = off.
     "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 4-bit MSA cache writes of at most this many tokens that
+    # TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS does not take (it is
+    # off, or the batch is not a multiple of 16 tokens: c4/c16 decode T4, T8,
+    # T24, T40) rotate and quantize the keys in the write kernel
+    # (`kernels.msa_write.write_fp4_runs_padded`: the batch padded to 16-row
+    # tiles with unwritten tokens) instead of XLA's per-layer quantize and
+    # pack (the "act-quant" abs_reduce fusions of the c4 profile). The same
+    # cache bytes; non-4-bit writes are untouched. 0 (default) = off.
+    "TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_ACTQ_FUSE_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 4-bit MSA cache writes of at most this many tokens whose
+    # batch is a multiple of 8 but not of 16 (c4/c16 decode T8, T24, T40)
+    # rotate and quantize the keys in `kernels.msa_write.write_fp4_runs`
+    # with no padded operand (the abs_reduce + pack chain of XLA's quantize
+    # goes away; the cache bytes are the same). Checked after
+    # TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS (whole 16-row
+    # batches). 0 (default) = off.
+    "TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS", 0
+    ),
+    # With TPU_MINIMAX_M3_FP4_WRITE_ANY8_MAX_TOKENS: stage the keys in VMEM
+    # buffers rounded up to whole 16-row bf16 tiles (the copies fill the
+    # first T rows) instead of T-row buffers.
+    "TPU_MINIMAX_M3_FP4_WRITE_ANY8_STAGE16": env_bool(
+        "TPU_MINIMAX_M3_FP4_WRITE_ANY8_STAGE16", False
     ),
     # MiniMax M3 4-bit DCP decode steps of at most this many tokens score the
     # index keys split over the DCP groups (`kernels.msa_dcp.split_candidates`):
