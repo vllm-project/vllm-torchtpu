@@ -29,11 +29,13 @@ the ids it could and could not see, rather than letting a caller build a mesh
 that silently addresses the wrong device.
 """
 
+import os
 from typing import Any
 
 import torch
 from vllm.distributed import parallel_state
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.mesh_utils import (
     _collect_rank_to_device_id,
     _get_current_global_rank,
@@ -225,3 +227,31 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     )
     _MESH_CACHE[cache_key] = mesh
     return mesh
+
+
+def mesh_on_one_host(mesh) -> bool:
+    """Whether every device of mesh is on one host.
+
+    A mesh over jax.devices() of one process is. get_pallas_mesh gives every
+    torch.distributed rank its own process_index and spans the whole world
+    (build_ep_mesh checks that), so for it the world must fit the chips this
+    server binds on its host: LOCAL_WORLD_SIZE less TPU_LOCAL_RANK_OFFSET, as
+    the worker binding sets them. Unset, LOCAL_WORLD_SIZE counts no chips.
+    """
+    if len({d.process_index for d in mesh.devices.flat}) == 1:
+        return True
+    host_chips = int(os.environ.get("LOCAL_WORLD_SIZE") or 0)
+    return mesh.size <= host_chips - envs.TPU_LOCAL_RANK_OFFSET
+
+
+def ep_mesh_on_one_host() -> bool | None:
+    """mesh_on_one_host of the EP mesh build_ep_mesh built in this process;
+    None before it built one, or without EP.
+
+    The fused EP MoE takes the direct routing gather only on one host, so the
+    compile cache key hashes this flag (compute_tpu_compilation_hash): an
+    executable compiled on one host is never replayed by a server whose EP
+    mesh spans hosts.
+    """
+    meshes = [mesh for (axis, _), mesh in _MESH_CACHE.items() if axis == EP_AXIS_NAME]
+    return mesh_on_one_host(meshes[0]) if meshes else None

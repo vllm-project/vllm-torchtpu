@@ -26,8 +26,6 @@ from jax import lax
 
 from vllm_torchtpu.kernels.fused_moe.v2.direct_all_gather import (
     direct_all_gather,
-    log_exchange_choice,
-    mesh_on_one_host,
     supports_direct_all_gather,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
@@ -82,6 +80,9 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
@@ -390,6 +391,7 @@ def fused_ep_moe_v2(
     gather_positions=None,
     preprocess_topology: PreprocessTopology | None = None,
     plan_kernel: bool = False,
+    single_host: bool | None = None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -434,6 +436,12 @@ def fused_ep_moe_v2(
     plan_kernel builds that sharded plan in one Pallas kernel (plan_kernel.py)
     where plan_kernel_fits admits the shape, with the same kernel operands;
     other shapes, and the SparseCore pair scatter, keep the XLA plan.
+
+    single_host says every shard of mesh is on one host, which the direct
+    routing gather needs (direct_all_gather.supports_direct_all_gather).
+    None takes a mesh of one process as one host, as a mesh over
+    jax.devices() is; torch_tpu's serving mesh has one process per rank, so
+    the serving adapter passes ep_mesh.mesh_on_one_host.
 
     token_replica_groups lists ordered groups of device-mesh indices whose
     x and gating rows are identical (for example, a TP group). Each member
@@ -566,7 +574,8 @@ def fused_ep_moe_v2(
                 )
     (ax,) = mesh.axis_names
     ep = mesh.shape[ax]
-    single_host = mesh_on_one_host(mesh)
+    if single_host is None:
+        single_host = len({d.process_index for d in mesh.devices.flat}) == 1
     if mesh_ep_ranks is not None:
         mesh_ep_ranks = tuple(int(rank) for rank in mesh_ep_ranks)
         if tuple(sorted(mesh_ep_ranks)) != tuple(range(ep)):
@@ -1285,7 +1294,13 @@ def fused_ep_moe_v2(
         direct = supports_direct_all_gather(
             ep, packed.size * packed.dtype.itemsize, single_host
         )
-        log_exchange_choice(direct, ep, single_host)
+        logger.info_once(
+            "fused EP MoE v2 routing exchange: %s (ep=%d, one host=%s)",
+            "direct SparseCore all-gather" if direct else "lax.all_gather",
+            ep,
+            single_host,
+            scope="process",
+        )
         if direct:
             gathered = direct_all_gather(packed, ax, ep)
         else:

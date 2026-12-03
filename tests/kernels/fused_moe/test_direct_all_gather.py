@@ -21,6 +21,7 @@ from jax import lax
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.distributed import ep_mesh
 from vllm_torchtpu.kernels.fused_moe.v2 import direct_all_gather as gather
 from vllm_torchtpu.kernels.fused_moe.v2 import layer
 
@@ -57,6 +58,7 @@ def test_needs_a_peer(tpu7x):
 
 def test_stays_within_the_measured_shard_count(tpu7x):
     assert _supports(ep=gather.MAX_SHARDS)
+    assert not _supports(ep=gather.MAX_SHARDS + 1)
     assert not _supports(ep=16)
 
 
@@ -66,37 +68,64 @@ def test_needs_every_shard_on_one_host(tpu7x):
 
 def _pallas_mesh(ranks):
     """The mesh get_pallas_mesh builds in serving: one process_index per rank."""
-    from torch_tpu._internal.pallas._mock_device import _PallasDevice
+    from torch_tpu._internal.pallas import pallas
 
-    devices = [_PallasDevice(id=i, process_index=i) for i in range(ranks)]
+    devices = [
+        pallas._PallasDevice(id=i, process_index=i, device_kind="TPU v7")
+        for i in range(ranks)
+    ]
     return Mesh(np.array(devices), axis_names=(AXIS,))
 
 
 def test_one_process_mesh_is_on_one_host(monkeypatch):
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
     devices = [SimpleNamespace(process_index=0) for _ in range(8)]
-    assert gather.mesh_on_one_host(SimpleNamespace(devices=np.array(devices)))
+    assert ep_mesh.mesh_on_one_host(SimpleNamespace(devices=np.array(devices)))
 
 
 def test_serving_mesh_of_one_host_is_on_one_host(monkeypatch):
     """DP8 EP on one 2x2 TPU7x host: 8 ranks, each with its own process_index."""
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
     monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
-    assert gather.mesh_on_one_host(_pallas_mesh(8))
+    assert ep_mesh.mesh_on_one_host(_pallas_mesh(8))
 
 
 def test_serving_mesh_over_two_hosts_is_not(monkeypatch):
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
     monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
-    assert not gather.mesh_on_one_host(_pallas_mesh(16))
+    assert not ep_mesh.mesh_on_one_host(_pallas_mesh(16))
+
+
+def test_serving_mesh_without_a_worker_binding_is_not(monkeypatch):
+    """Without LOCAL_WORLD_SIZE the host holds no chips this server binds."""
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
+    assert not ep_mesh.mesh_on_one_host(_pallas_mesh(2))
 
 
 def test_serving_mesh_counts_only_the_chips_after_the_offset(monkeypatch):
     """A server bound to chips 4-7 of a host: LOCAL_WORLD_SIZE=8, offset 4."""
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
     monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", "4")
-    assert gather.mesh_on_one_host(_pallas_mesh(4))
-    assert not gather.mesh_on_one_host(_pallas_mesh(8))
+    assert ep_mesh.mesh_on_one_host(_pallas_mesh(4))
+    assert not ep_mesh.mesh_on_one_host(_pallas_mesh(8))
+
+
+def test_compile_key_flag_is_the_built_ep_mesh_host_check(monkeypatch):
+    """compute_tpu_compilation_hash hashes ep_mesh_on_one_host: the host check
+    of the EP mesh this process built, None before one is built."""
+    monkeypatch.setattr(ep_mesh, "_MESH_CACHE", {})
+    assert ep_mesh.ep_mesh_on_one_host() is None
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.delenv("TPU_LOCAL_RANK_OFFSET", raising=False)
+    monkeypatch.setitem(ep_mesh._MESH_CACHE, ("other", (0,)), _pallas_mesh(16))
+    assert ep_mesh.ep_mesh_on_one_host() is None
+    monkeypatch.setitem(
+        ep_mesh._MESH_CACHE, (ep_mesh.EP_AXIS_NAME, tuple(range(8))), _pallas_mesh(8)
+    )
+    assert ep_mesh.ep_mesh_on_one_host() is True
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    assert ep_mesh.ep_mesh_on_one_host() is False
 
 
 def test_stays_within_the_measured_row_size(tpu7x):
@@ -108,6 +137,7 @@ def test_stays_within_the_measured_row_size(tpu7x):
 
 def test_needs_whole_128_lane_int32_rows(tpu7x):
     assert not _supports(local_bytes=DECODE_ROW_BYTES + 4)
+    assert not _supports(local_bytes=DECODE_ROW_BYTES + 64)
 
 
 def test_every_admitted_exchange_fits_the_shared_memory():

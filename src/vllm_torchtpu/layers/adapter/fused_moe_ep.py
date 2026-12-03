@@ -59,6 +59,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
     ep_token_replica_groups,
+    mesh_on_one_host,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
@@ -206,6 +207,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
+    single_host=False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -223,13 +225,20 @@ def _build_op(
     per shape. A `shared_limit` adds the layer's FP8 shared expert (w13, s13,
     w2, s2; replicated) as four trailing operands, computed inside the op
     (push only), and the op returns (routed, shared).
+
+    `single_host` is `ep_mesh.mesh_on_one_host(mesh)`: v2 takes its direct
+    routing gather only on one host. The push build has no such gather.
     """
     from vllm_torchtpu.compilation.moe_preprocessing import prepare_moe_preprocessing
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
     moe_layer = fused_ep_moe_v2
-    # v2's own knob, read here like the push build's below.
-    impl_kw: dict[str, Any] = {"plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL}
+    # v2's own knob, read here like the push build's below, and the caller's
+    # host check, which v2's direct routing gather needs.
+    impl_kw: dict[str, Any] = {
+        "plan_kernel": envs.MOE_FUSED_EP_V2_PLAN_KERNEL,
+        "single_host": single_host,
+    }
     if envs.MOE_FUSED_EP_KERNEL_IMPL == "push":
         # Same operands and admission as v2; only the dispatch differs. The
         # push build's own knobs are read here, never inside kernels/.
@@ -1047,6 +1056,7 @@ def prebuild_fused_moe_ep(
         row_score_bias=row_score_bias,
         dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
         shared_limit=shared_limit,
+        single_host=mesh_on_one_host(mesh),
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "

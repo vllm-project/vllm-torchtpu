@@ -73,6 +73,23 @@ class TestTpuCompilerCache:
 
         assert disabled != enabled
 
+    def test_tpu_hash_covers_the_ep_mesh_host_check(self):
+        """The fused EP MoE's routing gather differs by whether the EP mesh is
+        on one host, so a one-host executable is never replayed over hosts."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.distributed import ep_mesh
+
+        hashes = []
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            for flag in (None, True, False):
+                with patch.object(ep_mesh, "ep_mesh_on_one_host", return_value=flag):
+                    hashes.append(compute_tpu_compilation_hash(self._config()))
+
+        assert len(set(hashes)) == 3
+
     def test_tpu_hash_ignores_the_phased_profiler_switch(self):
         """Selecting a profiler must not bust the compile cache: otherwise a
         profiled run recompiles everything, and so does the next plain one."""
