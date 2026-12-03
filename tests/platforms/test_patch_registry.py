@@ -276,6 +276,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_mamba_checkpoint_retention",
         "patch_divergent_hybrid_hits",
         "patch_prefix_lookup_log",
+        "patch_gc_at_waits",
+        "patch_engine_core_gc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_zero_schedule_diag",
         "patch_kv_coord",
