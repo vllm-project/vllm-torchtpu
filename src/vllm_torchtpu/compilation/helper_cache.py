@@ -13,8 +13,15 @@
 # limitations under the License.
 """Persistent compile cache for the runner's helper graphs.
 
-The runner's helpers (logits, sampling, logprobs, placeholder substitution) are
-`torch.compile`d per input shape on first call. With the plain "tpu" backend
+The runner's compiled helpers (logits, sampling, logprobs, placeholder
+substitution, rejection sampling, min_tokens, repetition penalty, thinking
+budget, structured decoding, trace replay, pooling, state/slot/draft-probs
+copies, attention-metadata walk, spec-boundary pairs, spec seed rows,
+lookback/async spec glue, and DFlash/DFlash2/DSpark/EAGLE3 draft helpers;
+excluding `kernels/`, MM/audio encoder forwards, the megakernel driver, and
+experimental `qwen4_exp` helpers, which stay on plain `torch.compile` or
+`tpu_compile`) are `torch.compile`d per input shape on first call via
+`helper_compile(name)`. With the plain "tpu" backend
 nothing persists them across starts but torch_tpu's XLA binary cache, so every
 start traces, lowers and loads each graph again, and every rank compiles every
 graph on a cold start.

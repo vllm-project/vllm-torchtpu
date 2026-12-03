@@ -17,7 +17,7 @@ import jax
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 
 # A JAX op so the q buffer can be donated and updated in place, as the LoRA
@@ -44,7 +44,7 @@ _draft_probs_update_op.register_fake(
 )
 
 
-@tpu_compile
+@helper_compile("write_draft_probs_rows")
 def _write_draft_probs_rows(
     buffer: torch.Tensor, rows: torch.Tensor, start: torch.Tensor
 ) -> None:

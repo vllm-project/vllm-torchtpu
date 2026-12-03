@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu import utils
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -139,8 +139,12 @@ def slice_lookback_token_ids(
 # Compiled on TPU so async-spec lookback shift/slice each run as one cached
 # program keyed on input shapes alone (warmed in `_precompile_async_spec_glue`,
 # matching `compiled_subtract_num_rejected_tokens` in `tpu_runner_async_output`).
-_shift_lookback_token_ids_tpu = tpu_compile(shift_lookback_token_ids)
-_slice_lookback_token_ids_tpu = tpu_compile(slice_lookback_token_ids)
+_shift_lookback_token_ids_tpu = helper_compile("shift_lookback_token_ids")(
+    shift_lookback_token_ids
+)
+_slice_lookback_token_ids_tpu = helper_compile("slice_lookback_token_ids")(
+    slice_lookback_token_ids
+)
 
 
 def compiled_shift_lookback_token_ids(

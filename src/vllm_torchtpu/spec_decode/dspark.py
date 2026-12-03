@@ -42,7 +42,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter.custom_ops.draft_probs_update_op import (
     write_draft_probs_rows,
 )
@@ -63,7 +63,7 @@ class DraftConfidences(NamedTuple):
     spans: list[tuple[int, int]]
 
 
-@tpu_compile
+@helper_compile("dspark_gather_draft_probs")
 def _gather_draft_probs(
     buffer: torch.Tensor,
     request_rows: torch.Tensor,
@@ -475,7 +475,7 @@ class DSparkProposer(DFlashProposer):
             group_indices,
         )
 
-    @tpu_compile
+    @helper_compile("dspark_markov_sample_probs")
     def _markov_sample_probs(
         self,
         logits: torch.Tensor,
@@ -545,7 +545,7 @@ class DSparkProposer(DFlashProposer):
         greedy_chain: bool = True,
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]: ...
 
-    @tpu_compile
+    @helper_compile("dspark_forward_and_sample")
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,
