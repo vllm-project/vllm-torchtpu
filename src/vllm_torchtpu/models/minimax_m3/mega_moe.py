@@ -34,9 +34,10 @@ With TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS (the served split-e4m3 shared expert)
 the kernel still computes the shared expert on bf16 activations: at least the
 split's precision, not its bits.
 
-TPU_MINIMAX_M3_MEGA_MOE_WDMA: the router and shared-expert weights reach the
-kernel as HBM refs and are DMA'd at kernel entry, under the barrier and the
-first all-reduce (kernel.mega_moe wdma). Same operands, same bits.
+TPU_MINIMAX_M3_MEGA_MOE_OPTS: kernel options (OPTIONS), each the same bits:
+gate_pre casts the router weight under the first all-reduce; shot1 / shot2 run
+the first / second all-reduce as one round; wdma fetches the router and
+shared-expert weights in-kernel at entry (measured slower, j-5ac21e88).
 
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
 all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
@@ -114,7 +115,9 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
 def _jax_body(n, statics):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
-    plus_one, gate_ek, topk, routed_scale, eps, bd2, wdma = statics
+    plus_one, gate_ek, topk, routed_scale, eps, bd2, opts = statics
+    kw = dict(wdma="wdma" in opts, gate_pre="gate_pre" in opts,
+              ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0))
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
              rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
@@ -126,7 +129,7 @@ def _jax_body(n, statics):
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek, wdma=wdma)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, **kw)
 
     return body
 
@@ -162,6 +165,18 @@ def _build_op(mesh, n: int, statics: tuple):
     return op
 
 
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma")
+
+
+def options() -> tuple[str, ...]:
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS as a sorted tuple; an unknown name raises."""
+    raw = [o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split(",") if o.strip()]
+    bad = [o for o in raw if o not in OPTIONS]
+    if bad:
+        raise ValueError(f"TPU_MINIMAX_M3_MEGA_MOE_OPTS: unknown {bad}; known {OPTIONS}")
+    return tuple(sorted(set(raw)))
+
+
 def arm(model: torch.nn.Module) -> int:
     """Arm every qualifying MoE decoder layer; returns the count. Needs the
     Pallas all-reduce armed on a rank-ordered mesh (its mesh and rank)."""
@@ -195,11 +210,11 @@ def arm(model: torch.nn.Module) -> int:
         statics = (getattr(norm, norm_hoist._WEIGHT, None) is None, int(g.shape[1]) == h,
                    int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
                    float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2),
-                   bool(envs.TPU_MINIMAX_M3_MEGA_MOE_WDMA))
+                   options())
         layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
         count += 1
-    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s", MAX_TOKENS,
-                   count, f" (not armed: {reasons})" if reasons else "")
+    logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s (opts %s)",
+                   MAX_TOKENS, count, f" (not armed: {reasons})" if reasons else "", ",".join(options()) or "-")
     return count
 
 

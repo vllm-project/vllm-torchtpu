@@ -163,7 +163,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DENSE_FP4_BD2: bool = False
     TPU_MOE_TP_DENSE_FUSED_PROLOGUE: bool = False
     TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: int = 0
-    TPU_MINIMAX_M3_MEGA_MOE_WDMA: bool = False
+    TPU_MINIMAX_M3_MEGA_MOE_OPTS: str = ""
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
@@ -1620,10 +1620,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", 0
     ),
-    # With TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: the kernel fetches the router and
-    # shared-expert weights itself at entry (DMA under the barrier and the first
-    # all-reduce) instead of taking them as XLA-prefetched VMEM operands. Same bits.
-    "TPU_MINIMAX_M3_MEGA_MOE_WDMA": env_bool("TPU_MINIMAX_M3_MEGA_MOE_WDMA"),
+    # With TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: comma-separated Kernel A options,
+    # all the same bits as the default ("" = none): gate_pre (router weight cast
+    # under the first all-reduce), shot1 / shot2 (first / second all-reduce as
+    # one round), wdma (router / shared weights fetched in-kernel at entry).
+    "TPU_MINIMAX_M3_MEGA_MOE_OPTS": lambda: os.getenv("TPU_MINIMAX_M3_MEGA_MOE_OPTS", ""),
     # With redundant experts: the same copy assignment from a leaner kernel
     # (copy table flattened with each copy's rank at load, no per-step init
     # input or table reshape, branch-free scalar loops). Same output.

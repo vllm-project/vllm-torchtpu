@@ -217,9 +217,9 @@ def test_flat_table_under_moves_is_caught(padded_step, monkeypatch):
         _check(padded_step, "moves")
 
 
-def test_wdma_flag_keeps_placeholders(padded_step, monkeypatch):
-    """TPU_MINIMAX_M3_MEGA_MOE_WDMA changes only the kernel's operand memory space: the torch subgraph's inputs
-    are the same with it off and on."""
+def test_opts_flag_keeps_placeholders(padded_step, monkeypatch):
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS changes only the kernel's statics: the torch subgraph's inputs are the same
+    with it off and on."""
     from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
 
     _set_mode(monkeypatch, "moves")
@@ -231,5 +231,15 @@ def test_wdma_flag_keeps_placeholders(padded_step, monkeypatch):
     def make_args(t):
         return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, H))
 
-    assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_WDMA", monkeypatch,
-                                   num_tokens=(4, 8, 24))
+    assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", monkeypatch,
+                                   num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2"))
+
+
+def test_opts_parse(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "shot2, gate_pre,shot2", raising=False)
+    assert mega_moe.options() == ("gate_pre", "shot2")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gatepre", raising=False)
+    with pytest.raises(ValueError, match="unknown"):
+        mega_moe.options()
