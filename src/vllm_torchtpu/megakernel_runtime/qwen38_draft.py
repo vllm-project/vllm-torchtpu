@@ -223,6 +223,9 @@ def build_draft_call(
             pool, rows, [(k_norm, ik_norm)], [(ring, main, comp)], [layer], positions, trig,
             starts, context, compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim,
             max_query_len=T, num_requests=M // T, dcp=dcp,
+            # Step 0 runs only on uniform verify steps (4 rows per request) and loop
+            # steps at one row per request.
+            uniform_rows=T,
             compressed_dcp=dcp if dcp is not None and compressed_dcp() else None,
             ring_tags=(qsa_ring, tags), trig_rows=rope_rows,
         )
