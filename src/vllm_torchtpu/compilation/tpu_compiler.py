@@ -226,6 +226,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PREP_LAZY_INPUT_IDS",
     # Host-only: direct graph calls of glue regions (same graphs).
     "VLLM_TPU_DIRECT_DISPATCH",
+    # Host-only: torch_tpu split pieces called without nn.Module.__call__.
+    "VLLM_TPU_SPLIT_DIRECT_CALL",
     "VLLM_TPU_MK_STEP_MIX_INTERVAL_S",
     "VLLM_TPU_PY_SAMPLER_DELAY_S",
     "VLLM_TPU_PY_SAMPLER_INTERVAL_MS",

@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_GDN_REC_BATCHED: bool = False
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
     VLLM_TPU_DIRECT_DISPATCH: bool = False
+    VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     VLLM_TPU_MK_WHOLE_L47: bool = False
     VLLM_TPU_MK_WHOLE_L45: bool = False
     VLLM_TPU_MK_WHOLE_EXPORT_SELECTION: bool = False
@@ -1488,6 +1489,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without Dynamo's entry, for inputs they have already seen (regions under our
     # DirectCall keep plain torch.compile).
     "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
+    # T10 port, default off, exact: torch_tpu's split pieces call forward() without
+    # nn.Module.__call__ when no hooks are set (compilation/split_direct_call.py).
+    "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
     # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
     # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
     # the stock L47 attention core and last segment kernel are skipped.
