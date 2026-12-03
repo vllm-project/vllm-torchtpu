@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 if TYPE_CHECKING:
     from vllm import SamplingParams
@@ -232,7 +232,7 @@ def apply_stop_table(
     return masked
 
 
-@tpu_compile
+@helper_compile("mask_stop_tokens")
 def mask_stop_tokens(logits: torch.Tensor, stop_ids: torch.Tensor) -> torch.Tensor:
     return _mask_stop_tokens(logits, stop_ids)
 
@@ -252,7 +252,7 @@ def _mask_stop_tokens(logits: torch.Tensor, stop_ids: torch.Tensor) -> torch.Ten
     return logits.scatter(1, index, values)
 
 
-@tpu_compile
+@helper_compile("restore_all_masked_rows")
 def restore_all_masked_rows(
     logits: torch.Tensor, masked: torch.Tensor, restore: torch.Tensor
 ) -> torch.Tensor:

@@ -20,7 +20,7 @@ table write them back with ``scatter_slot_rows``.
 
 import torch
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 
 def scatter_slot_rows(
@@ -54,7 +54,7 @@ def scatter_slot_rows(
     return table.index_put((targets,), torch.where(keep, rows, table[0]))
 
 
-@tpu_compile
+@helper_compile("seed_slot_rows")
 def seed_slot_rows(
     table: torch.Tensor,
     seed_slots: torch.Tensor,

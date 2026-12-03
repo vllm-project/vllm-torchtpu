@@ -19,7 +19,7 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 
 # Without this op, vLLM's activate_adapter writes an adapter one stacked tensor
@@ -76,7 +76,7 @@ _slot_update_op.register_fake(
 )
 
 
-@tpu_compile
+@helper_compile("write_adapter_to_slot")
 def _write_adapter_to_slot(
     stacked_weights: list[torch.Tensor],
     slot_weights: torch.Tensor,
