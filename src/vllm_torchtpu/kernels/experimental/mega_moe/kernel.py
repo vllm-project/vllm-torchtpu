@@ -82,8 +82,10 @@ AUTO_BD2_MIN_ROWS = 32
 # residual add / RMSNorm (the AR1 result is the normed rows); "router_off<N>" no router and no hit-list build (the
 # hit list is experts 0..N-1, constant routing weights); "empty" barrier only (launch + setup); "wany" the router /
 # shared-expert weights as HBM operands (no XLA prefetch; only with "empty"). Probes combine with "+".
+# "nobarrier" / "inany" / "outany" (only with "empty"): no barrier; every input / output an HBM ref (no XLA copy to
+# or from VMEM around the call).
 PROBES = ("ar_local", "loop_off", "shared_off_t", "ar1_local", "ar2_local", "stream_off", "norm_off", "router_off",
-          "empty", "wany")
+          "empty", "wany", "nobarrier", "inany", "outany")
 
 
 def parse_probe(probe):
@@ -196,11 +198,14 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     cw = h // n
     f2 = 2 * fs
 
-    barrier = pltpu.get_barrier_semaphore()
-    for d in range(n):
-        pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-    pl.semaphore_wait(barrier, n)
+    if "nobarrier" not in probe:
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
     if "empty" in probe:
+        if probe & {"inany", "outany", "nobarrier"} and probe - {"empty", "inany", "outany", "nobarrier", "wany"}:
+            raise ValueError(probe)
         if wdma:
             for c in wcp:
                 c.wait()
@@ -484,12 +489,13 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2,
-            out_specs=tuple([vmem] * len(outs)),
+            in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
+                      [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2),
+            out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID,
+            collective_id=None if "nobarrier" in parse_probe(probe)[0] else COLLECTIVE_ID,
             vmem_limit_bytes=min(max(used + (12 << 20), 32 << 20), 60 << 20)),
         name=f"mega_moe{'_bd2' if bd2 else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
     )

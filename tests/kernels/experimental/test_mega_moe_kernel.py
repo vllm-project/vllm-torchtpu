@@ -291,7 +291,7 @@ def test_wsplit_is_bitwise():
 
 
 @pytest.mark.parametrize("probe", ["ar1_local", "ar2_local", "stream_off", "norm_off", "router_off5",
-                                   "loop_off+shared_off_t+ar_local+norm_off+router_off5", "empty", "empty+wany"])
+                                   "loop_off+shared_off_t+ar_local+norm_off+router_off5", "empty", "empty+wany", "empty+nobarrier+inany+outany"])
 def test_probe_arms_run(probe):
     """The microbench's timing-only decomposition arms trace and run (their numbers are wrong by design)."""
     _run(8, _weights(seed=10), mk_kw=dict(probe=probe))
