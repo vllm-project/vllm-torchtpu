@@ -256,6 +256,47 @@ def symint_permutation(
     return perm
 
 
+def _symint_bucket_plan(
+    old: tuple[tuple, tuple],
+    new: tuple[tuple, tuple],
+    size: int,
+) -> list[tuple[bool, int]] | None:
+    """Map `new` args to `old` args when only SymInt placeholder counts differ.
+
+    Returns a list of ``(is_arg_index, value)`` entries aligned with ``old``:
+    non-SymInt tensor inputs must match 1-to-1 in order; each old SymInt either
+    reads a matching new SymInt by source or evaluates its symbolic expression
+    at the fixed bucket ``size``.
+    """
+    (old_sig, old_srcs), (new_sig, new_srcs) = old, new
+    old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
+    new_rest = [i for i, v in enumerate(new_sig) if v != "SymInt"]
+    if [old_sig[i] for i in old_rest] != [new_sig[i] for i in new_rest]:
+        return None
+    old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
+    new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
+    new_by_key = {new_srcs[i]: i for i in new_ints if new_srcs[i] is not None}
+    root_name = sympy.Symbol("root", integer=True)
+    plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
+    for o, n in zip(old_rest, new_rest):
+        plan[o] = (True, n)
+    for o in old_ints:
+        src = old_srcs[o]
+        if src is None:
+            return None
+        if src in new_by_key:
+            plan[o] = (True, new_by_key[src])
+            continue
+        try:
+            val = sympy.sympify(src[1]).subs(root_name, int(size))
+            if not val.is_number:
+                return None
+            plan[o] = (False, int(val))
+        except Exception:
+            return None
+    return plan
+
+
 def graph_signature(graph: fx.GraphModule) -> tuple:
     """:func:`_signature`, for callers outside this module.
 
@@ -289,7 +330,11 @@ class BucketExecutables:
         self.traces = 0
 
     def get(
-        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+        self,
+        cache_dir: str | None,
+        key: str,
+        graph: fx.GraphModule,
+        size: int | None = None,
     ) -> Callable[..., Any] | None:
         found = self._runnables.get((cache_dir, key))
         if found is None:
@@ -320,6 +365,27 @@ class BucketExecutables:
                 return runnable(*[args[n] for n in resolved_perm], **kwargs)
 
             return adopted
+        if size is not None:
+            plan = _symint_bucket_plan(
+                (signature, sources), (new_signature, new_sources), size
+            )
+            if plan is not None:
+                logger.info(
+                    "[shape-variants] %s adopted by trace %d with %d->%d SymInt "
+                    "placeholders bound for bucket %d",
+                    key,
+                    self.traces,
+                    sum(1 for v in signature if v == "SymInt"),
+                    sum(1 for v in new_signature if v == "SymInt"),
+                    size,
+                )
+
+                def adapted(*args: Any, **kwargs: Any) -> Any:
+                    return runnable(
+                        *[args[v] if is_arg else v for is_arg, v in plan], **kwargs
+                    )
+
+                return adapted
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
             f"inputs differ ({signature} vs {new_signature}). The "
@@ -384,7 +450,7 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
-    ready = _session.get(cache_dir, key, graph) if _session else None
+    ready = _session.get(cache_dir, key, graph, size=size) if _session else None
     if ready is not None:
         logger.info("[shape-variants] %s handed over by an earlier trace", key)
         return ready
