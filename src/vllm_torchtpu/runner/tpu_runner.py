@@ -2505,6 +2505,18 @@ class TPUModelRunner(GPUModelRunner):
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
 
+        if envs.VLLM_TPU_GDN_SEED_COPY_PACKED:
+            self._apply_gdn_seed_copies_packed(
+                spec_seed,
+                spec_dsts,
+                log_offset_pairs,
+                offset_pairs,
+                {},
+                per_raw,
+                window,
+            )
+            return
+
         if spec_seed and log_offset_pairs:
             # Writes only new checkpoint 0 blocks, which no other crossing
             # reads, so it is free to run before the reset.
@@ -2554,6 +2566,148 @@ class TPUModelRunner(GPUModelRunner):
                 self, torch.tensor(self._pad_to_bucket(dsts), dtype=torch.int32)
             )
             self._pending_mamba_state_copies.append((raws, src_t, dst_t))
+
+    def _gdn_seed_uploads(
+        self,
+        spec_seed: bool,
+        spec_dsts: list[int],
+        log_offset_pairs: list[tuple[int, int]],
+        offset_pairs: list[tuple[int, int]],
+        per_raw_spec: dict[tuple[int, ...], tuple[list[torch.Tensor], list[list[int]]]],
+        per_raw: dict[tuple[int, ...], tuple[list[torch.Tensor], list[int], list[int]]],
+        window: int,
+    ) -> list[tuple[Any, torch.Tensor]]:
+        """Build host index arrays for packed mamba seed-copy uploads."""
+        ups: list[tuple[Any, torch.Tensor]] = []
+        if spec_seed and log_offset_pairs:
+            log_pairs = self._pad_to_bucket(log_offset_pairs, pad=(0, 0))
+            ups.append(
+                (
+                    "log_mig_src",
+                    torch.tensor([s for s, _ in log_pairs], dtype=torch.long),
+                )
+            )
+            ups.append(
+                (
+                    "log_mig_dst",
+                    torch.tensor([d for _, d in log_pairs], dtype=torch.long),
+                )
+            )
+        if spec_seed and spec_dsts:
+            ups.append(
+                (
+                    "seed_dst",
+                    torch.tensor(self._pad_to_bucket(spec_dsts), dtype=torch.long),
+                )
+            )
+        elif self.mamba_slot_read_offsets is not None and offset_pairs:
+            pairs = self._pad_to_bucket(offset_pairs, pad=(0, 0))
+            ups.append(
+                ("mig_src", torch.tensor([s for s, _ in pairs], dtype=torch.long))
+            )
+            ups.append(
+                ("mig_dst", torch.tensor([d for _, d in pairs], dtype=torch.long))
+            )
+        for i, (_raws, rows) in enumerate(per_raw_spec.values()):
+            rows = self._pad_to_bucket(rows, pad=[0, 1, 0, 0] + [0] * window)
+            ups.append((("spec", i), torch.tensor(rows, dtype=torch.long)))
+        for i, (_raws, srcs, dsts) in enumerate(per_raw.values()):
+            ups.append(
+                (
+                    ("raw_src", i),
+                    torch.tensor(self._pad_to_bucket(srcs), dtype=torch.int32),
+                )
+            )
+            ups.append(
+                (
+                    ("raw_dst", i),
+                    torch.tensor(self._pad_to_bucket(dsts), dtype=torch.int32),
+                )
+            )
+        return ups
+
+    def _gdn_packed_upload(
+        self, ups: list[tuple[Any, torch.Tensor]]
+    ) -> dict[Any, torch.Tensor]:
+        """One H2D per dtype: concatenate flattened arrays, upload once, and
+        return a device view per array with its original shape."""
+        by_dtype: dict[torch.dtype, list[tuple[Any, torch.Tensor]]] = {}
+        for key, t in ups:
+            by_dtype.setdefault(t.dtype, []).append((key, t))
+        out: dict[Any, torch.Tensor] = {}
+        for items in by_dtype.values():
+            flat = torch.cat([t.reshape(-1) for _, t in items])
+            dev = stage_h2d_upload(self, flat)
+            off = 0
+            for key, t in items:
+                n = t.numel()
+                out[key] = dev[off : off + n].view(t.shape)
+                off += n
+        return out
+
+    def _apply_gdn_seed_copies_packed(
+        self,
+        spec_seed: bool,
+        spec_dsts: list[int],
+        log_offset_pairs: list[tuple[int, int]],
+        offset_pairs: list[tuple[int, int]],
+        per_raw_spec: dict[tuple[int, ...], tuple[list[torch.Tensor], list[list[int]]]],
+        per_raw: dict[tuple[int, ...], tuple[list[torch.Tensor], list[int], list[int]]],
+        window: int,
+    ) -> None:
+        """Upload a step's mamba seed-copy index tensors once per dtype."""
+        ups = self._gdn_seed_uploads(
+            spec_seed,
+            spec_dsts,
+            log_offset_pairs,
+            offset_pairs,
+            per_raw_spec,
+            per_raw,
+            window,
+        )
+        dev = self._gdn_packed_upload(ups)
+        check = envs.VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK
+        if check and getattr(self, "_gdn_packed_checked", 0) < check:
+            self._gdn_packed_checked = getattr(self, "_gdn_packed_checked", 0) + 1
+            for key, t in ups:
+                got = dev[key].cpu()
+                if (
+                    got.dtype != t.dtype
+                    or got.shape != t.shape
+                    or not torch.equal(got, t)
+                ):
+                    raise RuntimeError(
+                        f"GDN seed copy packed check mismatch at {key}: "
+                        f"packed {got.tolist()} != per-tensor {t.tolist()}"
+                    )
+        if "log_mig_src" in dev:
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_migrate(
+                self.mamba_slot_read_offsets, dev["log_mig_src"], dev["log_mig_dst"]
+            )
+        if "seed_dst" in dev:
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_seed(self.mamba_slot_read_offsets, dev["seed_dst"])
+        elif "mig_src" in dev:
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_migrate(
+                self.mamba_slot_read_offsets, dev["mig_src"], dev["mig_dst"]
+            )
+        for i, (raws, _rows) in enumerate(per_raw_spec.values()):
+            offsets = self.mamba_slot_read_offsets
+            assert offsets is not None
+            packed = dev[("spec", i)]
+            fn = globals()[
+                "_spec_seed_rows_compiled"
+                if packed.device.type == "tpu"
+                else "_spec_seed_rows_impl"
+            ]
+            src_t, dst_t = fn(offsets, packed, self._pool_block_split)
+            self._pending_mamba_state_copies.append((raws, src_t, dst_t))
+        for i, (raws, _srcs, _dsts) in enumerate(per_raw.values()):
+            self._pending_mamba_state_copies.append(
+                (raws, dev[("raw_src", i)], dev[("raw_dst", i)])
+            )
 
     @staticmethod
     def _bucket_len(n: int) -> int:
