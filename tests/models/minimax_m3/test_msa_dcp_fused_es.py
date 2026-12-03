@@ -62,6 +62,21 @@ def test_pk_sh_match_unfused_bitwise(opt, ctx, pad, control):
     _run("fp4", ctx, pad, control, "shared,maxfree,opt=" + opt)
 
 
+@pytest.mark.parametrize(
+    "ctx,pad,control",
+    [("5000", "0", "1"), ("5000,3000,700", "8", "0"), ("6000,2600,4100,900,3300", "8", "0")],
+)
+def test_rp_matches_unfused_bitwise(ctx, pad, control):
+    """``rp`` (early table-row windows; a 1024-page table a sequence, past
+    one window): bit for bit the unfused call's."""
+    _run("fp4", ctx, pad, control, "shared,maxfree,bigtable,opt=rows+mt+pk+rp")
+
+
+def test_rp_mutation_detected():
+    """`msa_dcp_fused._MUTATE_RP`: the window lands one table row off."""
+    _run("fp4", "5000", "0", "0", "maxfree,bigtable,opt=rows+mt+pk+rp,mutrp")
+
+
 def test_pk_mutation_detected():
     """`msa_dcp_fused._MUTATE_PK`: the own-page column read as the limit."""
     _run("fp4", "5000,3000,700", "8", "0", "maxfree,opt=rows+mt+pk,mutpk")
@@ -137,7 +152,8 @@ def _compile(tokens, seqs, pps=4096, pages=8192):
     [(t, 4) for t in (8, 16, 24, 32)] + [(t, 16) for t in (8, 16, 24, 32, 40, 48)],
 )
 @pytest.mark.parametrize(
-    "opt", ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu"]
+    "opt",
+    ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu", "rows+mt+pk+rp"],
 )
 def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     """c4 buckets 8..32 (max_num_seqs 4), c16 8..48 (16): the fused call with

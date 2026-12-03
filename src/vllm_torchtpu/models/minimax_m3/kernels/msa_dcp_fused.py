@@ -87,13 +87,17 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #   wu: the work list's per-tile unions reduce over sublanes only
 #     (`msa_attention_lse._dense_union_row_sub`: no [n, n] lane reductions on
 #     the XLU). The same unions: bitwise.
+#   rp (with pk and rows): each table-row ring slot's first window (from its
+#     tile's table base) is copied at the call's entry, under the barrier
+#     and the exchanges, instead of after the work list; a first group whose
+#     pages fit it adopts it. Same table words: bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu", "rp")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -121,11 +125,13 @@ def fused_opt(spec: str | None = None) -> frozenset:
 #   nomerge: this rank's own candidates as the selection; wl2: the work list
 #     twice; noattn: no attention (zero partials); nop / nopd / nos: the
 #     attention's page copies with no work / neither / work with no copies;
-#   nolse: no LSE merge (own partials out); nohad: no inverse rotation.
+#   nolse: no LSE merge (own partials out); nohad: no inverse rotation;
+#   wlk2 / sm2: the work-list kernel / its VMEM->SMEM copy twice; rw2: one
+#     extra table-row window copy waited before the attention ("rows").
 PROBE_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_PROBE"
 _PROBE_ITEMS = (
     "empty", "noxin", "noxout", "nobar", "nomerge", "wl2", "noattn", "nop",
-    "nopd", "nos", "nolse", "nohad",
+    "nopd", "nos", "nolse", "nohad", "wlk2", "sm2", "rw2",
 )
 
 
@@ -163,6 +169,8 @@ _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
 _MUTATE_ES = False
 # Tests: "pk" splits the own page into the limit column (a fault).
 _MUTATE_PK = False
+# Tests: "rp" copies its window one table row past the start it records.
+_MUTATE_RP = False
 # CPU interpret mode (tests); the TPU-semantic interpreter lacks ref bitcasts.
 _INTERPRET: object = True
 
@@ -233,11 +241,15 @@ def _sylvester(n: int, dtype) -> jax.Array:
     return jnp.where((x & 1) == 0, 1.0, -1.0).astype(dtype)
 
 
-def _kernel_packed(*refs, fp4: bool, rows: bool = False, **kwargs):
+def _kernel_packed(
+    *refs, fp4: bool, rows: bool = False, rows_ahead: int = 0, **kwargs
+):
     """`_kernel` with the "pk" operands: one scalar prefetch ``[rank, 0, 0,
     0]`` (then the table unless `rows`), the per-token words as one ``[T,
     3]`` input in place of three ``[T, 1]`` ones, no hadamard input, and
-    three ``[T, 1]`` scratch refs last that the words are split into."""
+    three ``[T, 1]`` scratch refs last that the words are split into.
+    `rows_ahead` ("rp"): the scalar prefetch also holds, from word 4, the
+    table word of each table-row ring slot's early window copy (-1 none)."""
     lp_s, ll_s, base_s = refs[-3:]
     refs = refs[:-3]
     sp = refs[0]
@@ -257,6 +269,8 @@ def _kernel_packed(*refs, fp4: bool, rows: bool = False, **kwargs):
         sp.at[pl.ds(0, 1)], *table, sp.at[pl.ds(1, 2)], sp.at[pl.ds(3, 1)],
         q_ref, cand_ref, lp_s, ll_s, base_s, *tail_in, *had, *rest,
     )  # fmt: skip
+    if rows_ahead:
+        kwargs["rows_ahead"] = sp.at[pl.ds(4, rows_ahead)]
     if rows:  # `_kernel`'s rows order: prefetch (3), then the inputs
         std = (std[0], std[1], std[2], *std[3:])
     return _kernel(*std, fp4=fp4, rows=rows, **kwargs)
@@ -346,6 +360,7 @@ def _body(
     hadamard_gen: bool = False,
     static_head: bool = False,
     union_sub: bool = False,
+    rows_ahead=None,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -360,6 +375,31 @@ def _body(
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
     other = 1 - me
+    if rows_ahead is not None:
+        # "rp": each first group's table-row window, from its tile's table
+        # base, starts copying now (under the barrier and the exchanges);
+        # the attention adopts it when the group's pages fit.
+        rows_buf, rows_sems, _ = table_rows
+        window = pages_per_step * msa_attention_lse._TABLE_ROW
+        for d in range(rows_ahead.shape[0]):
+            start = rows_ahead[d]
+
+            @pl.when(start >= 0)
+            def _ahead(d=d, start=start):
+                pltpu.make_async_copy(
+                    page_table_ref.at[
+                        pl.ds(
+                            pl.multiple_of(
+                                start + (msa_attention_lse._TABLE_ROW if _MUTATE_RP else 0),
+                                msa_attention_lse._TABLE_ROW,
+                            ),
+                            window,
+                        )
+                    ],
+                    rows_buf.at[pl.ds(d * window, window)],
+                    rows_sems.at[d],
+                ).start()
+
     if "empty" in probes:
         o_ref[...] = jnp.zeros_like(o_ref)
         if sel_out_ref is not None:
@@ -440,18 +480,28 @@ def _body(
             t : t + 1, :
         ]
     for _ in range(2 if "wl2" in probes else 1):
-        msa_attention_lse._work_list_kernel(
-            rows_ref,
-            work_v,
-            block_q=_BLOCK_Q,
-            pages_per_step=pages_per_step,
-            tiles_per_step=tiles,
-            offsets=offsets,
-            **({"union_sub": True} if union_sub else {}),
+        for _ in range(2 if "wlk2" in probes else 1):
+            msa_attention_lse._work_list_kernel(
+                rows_ref,
+                work_v,
+                block_q=_BLOCK_Q,
+                pages_per_step=pages_per_step,
+                tiles_per_step=tiles,
+                offsets=offsets,
+                **({"union_sub": True} if union_sub else {}),
+            )
+        for _ in range(2 if "sm2" in probes else 1):
+            to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
+            to_smem.start()
+            to_smem.wait()
+    if "rw2" in probes and table_rows is not None:
+        rows_buf, rows_sems, _ = table_rows
+        n = min(pages_per_step * 128, page_table_ref.shape[0]) // 128 * 128
+        extra = pltpu.make_async_copy(
+            page_table_ref.at[pl.ds(0, n)], rows_buf.at[pl.ds(0, n)], rows_sems.at[0]
         )
-        to_smem = pltpu.make_async_copy(work_v, work_s, local_sem.at[0])
-        to_smem.start()
-        to_smem.wait()
+        extra.start()
+        extra.wait()
 
     # 3. The served attention body over all the step's tiles in one grid step.
     work = work_s.at[0]
@@ -539,6 +589,7 @@ def _body(
             pair=pair,
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
             **({"static_head": True} if static_head else {}),
+            **({"rows_prefetched": rows_ahead} if rows_ahead is not None else {}),
         )
     if on_write is not None and attn_write is None:
         for t in range(tiles):
@@ -728,6 +779,26 @@ def fused_attend_and_merge(
         else []
     )
     packed = "pk" in opt
+    window = pages_per_step * msa_attention_lse._TABLE_ROW
+    rows_ahead = (
+        ring
+        if "rp" in opt
+        and packed
+        and stream_rows
+        and not page_table_lib.is_packed(table)
+        and table.shape[0] >= window
+        else 0
+    )
+    if "rp" in opt and not rows_ahead:
+        raise ValueError(f"{FUSED_OPT_ENV}: rp needs pk, rows and an unpacked table")
+    ahead = []
+    for d in range(rows_ahead):
+        if d < tiles:
+            b = base[d * _BLOCK_Q]
+            start = jnp.minimum(b // msa_attention_lse._TABLE_ROW * msa_attention_lse._TABLE_ROW, table.shape[0] - window)
+            ahead.append(jnp.where(b >= 0, start, -1))
+        else:
+            ahead.append(jnp.asarray(-1, jnp.int32))
     if packed:
         num_sp = 1 if stream_rows else 2
         in_specs = (
@@ -789,6 +860,7 @@ def fused_attend_and_merge(
     res = tight_vmem.pallas_call(
         functools.partial(
             _kernel_packed if packed else _kernel,
+            **({"rows_ahead": rows_ahead} if rows_ahead else {}),
             fp4=fp4,
             selection=selection,
             rows=stream_rows,
@@ -817,7 +889,10 @@ def fused_attend_and_merge(
         name="minimax_m3_msa_dcp_fused_decode",
     )(*(
         (
-            jnp.concatenate([rank, jnp.zeros((3,), jnp.int32)]),
+            jnp.concatenate(
+                [rank, jnp.zeros((3,), jnp.int32)]
+                + ([jnp.stack(ahead).astype(jnp.int32)] if ahead else [])
+            ),
             *(() if stream_rows else (table,)),
             q,
             cand_in,
