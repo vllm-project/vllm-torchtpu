@@ -1660,8 +1660,9 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None, rs_fast=False):
     sum of y [rows, h] bf16. With `rs_table` (rotated_collectives.peer_table
     "reduce_scatter") and `rank` (this core's mesh index, int32 [1]) it runs as
     rotated_collectives.reduce_scatter on the TensorCore when that takes y's
-    shape (TPU_MOE_PREFILL_ROTATED_COLLECTIVES); the same bf16 terms, added in
-    another order."""
+    shape (TPU_MOE_PREFILL_ROTATED_COLLECTIVES); `rs_fast` selects its
+    VMEM-staged fast schedule when the buffer fits (bit-identical to default);
+    the same bf16 terms, added in another order."""
     if (
         rs_table is not None
         and y.dtype == jnp.bfloat16

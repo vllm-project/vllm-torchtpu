@@ -216,6 +216,8 @@ def _barrier(peers, axis, dict_ids):
     pl.semaphore_wait(sem, len(peers))
 
 
+# 64 MiB scoped vmem_limit_bytes cap minus the 8 MiB Mosaic headroom (below)
+# and 2 MiB safety margin for compiler scratch and tiling overhead.
 _RS_FAST_VMEM_MAX = 54 << 20
 _RS_FAST_ORDER = (7, 6, 3, 5, 2, 4, 1, 0)
 

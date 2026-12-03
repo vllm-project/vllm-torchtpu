@@ -2478,9 +2478,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # HBM loads overlapping the entry barrier and mate ICI transfers, then eager
     # halving-doubling in fast order (falls back to default when VMEM exceeds
     # 54 MiB). Bit-identical to the default schedule. Default off.
-    "TPU_PREFILL_ROTATED_RS_FAST": env_bool(
-        "TPU_PREFILL_ROTATED_RS_FAST", default=False
-    ),
+    "TPU_PREFILL_ROTATED_RS_FAST": env_bool("TPU_PREFILL_ROTATED_RS_FAST"),
     # With TPU_PREFILL_SEQ_PARALLEL: the q and kv latent RMSNorms run on each
     # core's rows before the latents' all-gather instead of on every row after
     # it (1/16 of the rows per core); the norm works on each row alone.

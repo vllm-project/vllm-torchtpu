@@ -132,7 +132,7 @@ def rotated_fn(mesh, kind: str, places):
             jnp.asarray(table),
             axis=axis,
             chunk=chunk,
-            fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
+            fast=envs.TPU_PREFILL_ROTATED_RS_FAST,
         )
 
     def gather(x, rank):
@@ -339,7 +339,7 @@ def fused_projection_fn(mesh, places):
                     jnp.asarray(table),
                     axis=axis,
                     chunk=chunk,
-                    fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
+                    fast=envs.TPU_PREFILL_ROTATED_RS_FAST,
                 )
             return scatter_rows(partial, axis)
         x_q, x_scale = quantize_tensor(x, w_q.dtype)
