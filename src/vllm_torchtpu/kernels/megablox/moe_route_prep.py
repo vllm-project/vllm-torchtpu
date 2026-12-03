@@ -123,7 +123,7 @@ def route_prep(
     experts_start: jax.Array,
     *,
     num_groups: int,
-    interpret: bool = False,
+    interpret: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``ids`` int32 [T, topk] physical expert ids (negative = no route),
     ``weights`` bf16 [T, topk], ``experts_start`` int32 scalar: this rank's
@@ -131,7 +131,8 @@ def route_prep(
     int32 [G] (see the module docstring)."""
     num_tokens, topk = ids.shape
     rows = num_tokens * topk
-    interpret = interpret or jax.default_backend() != "tpu"
+    if interpret is None:  # CPU tests run it interpreted; False forces Mosaic (deviceless AOT)
+        interpret = jax.default_backend() != "tpu"
     mp = pl.cdiv(rows, _LANE) * _LANE
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
