@@ -15,7 +15,7 @@
 
 import enum
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -195,6 +195,75 @@ def quantize_native_fp4_kmajor(
         )
         _quantize_native_fp4_kmajor_ops[key] = op
     return op(w)
+
+
+def compute_routed_rows_per_decode_step(
+    topk: int,
+    *,
+    max_num_seqs: int,
+    data_parallel_size: int,
+    num_speculative_tokens: int,
+    compile_sizes: Sequence[int] | None,
+) -> int:
+    """Compute routed rows per EP MoE call for a full decode step.
+
+    A full decode step pads ``max_num_seqs * (1 + num_speculative_tokens)`` to
+    its compile bucket on every DP rank, and EP dispatch gathers all DP ranks.
+
+    Args:
+        topk: Number of experts routed per token.
+        max_num_seqs: Maximum concurrent sequences per engine.
+        data_parallel_size: Number of data-parallel ranks.
+        num_speculative_tokens: Draft tokens appended per sequence.
+        compile_sizes: Configured compile bucket sizes, or None.
+
+    Returns:
+        Routed rows seen by one EP MoE call in a full decode step.
+    """
+    tokens = max_num_seqs * (1 + num_speculative_tokens)
+    if tokens <= 0:
+        return 0
+    buckets = sorted(int(size) for size in (compile_sizes or ()) if size > 0)
+    if buckets:
+        tokens = min(tokens, buckets[-1])
+        tokens = next(bucket for bucket in buckets if bucket >= tokens)
+    return tokens * data_parallel_size * topk
+
+
+def routed_rows_per_decode_step(topk: int) -> int:
+    """Return routed rows one EP MoE call sees in a full decode step, or 0.
+
+    Args:
+        topk: Number of experts routed per token.
+
+    Returns:
+        Routed rows per full decode step, or 0 when no VllmConfig is active.
+    """
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return 0
+    max_num_seqs = cfg.scheduler_config.max_num_seqs
+    if max_num_seqs is None:
+        return 0
+    spec = cfg.speculative_config
+    num_speculative_tokens = (
+        spec.num_speculative_tokens
+        if spec is not None and spec.num_speculative_tokens is not None
+        else 0
+    )
+    raw_compile_sizes = cfg.compilation_config.compile_sizes
+    compile_sizes = (
+        [int(size) for size in raw_compile_sizes]
+        if raw_compile_sizes is not None
+        else None
+    )
+    return compute_routed_rows_per_decode_step(
+        topk,
+        max_num_seqs=max_num_seqs,
+        data_parallel_size=cfg.parallel_config.data_parallel_size,
+        num_speculative_tokens=num_speculative_tokens,
+        compile_sizes=compile_sizes,
+    )
 
 
 def _allocate_kernel_instance_id() -> int:
