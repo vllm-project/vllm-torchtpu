@@ -220,13 +220,14 @@ def substitute_fresh_ids(
             and next_src.dtype == torch.int32
         ):
             # The adapter's input program substitutes and gathers the drafts;
-            # `input_ids` only sizes the step until then.
+            # until then the step is only sized, by a cached device tensor
+            # (no upload of the host ids).
             runner._pending_substitution = (next_src, *req)
             logger.info_once(
                 "Steady-decode input ids and verified drafts come from "
                 "the model adapter's input program"
             )
-            return input_ids
+            return runner._sizing_input_ids_for(n, input_ids.dtype)
         ids, drafts = subst_prefix_extract_compiled(next_src, n, input_ids.dtype, *req)
         runner._subst_extract_out = drafts
         logger.info_once(

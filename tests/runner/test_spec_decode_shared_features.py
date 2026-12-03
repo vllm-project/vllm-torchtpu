@@ -123,6 +123,7 @@ def _subst_runner(next_tokens_tpu):
         _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens_tpu),
         _subst_extract_out=None,
         model_adapter=None,
+        device=torch.device("cpu"),
     )
     return _bind(
         runner, "_apply_async_token_substitution", "_substitution_in_step_inputs"
