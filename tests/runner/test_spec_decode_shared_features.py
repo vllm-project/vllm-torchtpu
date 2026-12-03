@@ -206,6 +206,7 @@ def _subst_runner(next_tokens_tpu):
         _is_async_drafter=True,
         _pre_async_results=SimpleNamespace(next_tokens_tpu=next_tokens_tpu),
         _subst_extract_out=None,
+        device=torch.device("cpu"),
     )
     return _bind(runner, "_apply_async_token_substitution", "_substitute_fresh_ids")
 

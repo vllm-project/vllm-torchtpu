@@ -3169,13 +3169,14 @@ class TPUModelRunner(GPUModelRunner):
                 and self._substitution_in_step_inputs()
             ):
                 # The adapter's input program substitutes and gathers the
-                # drafts; `input_ids` only sizes the step until then.
+                # drafts; until then the step is only sized, by a cached
+                # device tensor (no upload of the host ids).
                 self._pending_substitution = (next_src, *req)
                 logger.info_once(
                     "Steady-decode input ids and verified drafts come from "
                     "the model adapter's input program"
                 )
-                return input_ids
+                return self._sizing_input_ids_for(n, input_ids.dtype)
             ids, drafts = _subst_prefix_extract_compiled(
                 next_src, n, input_ids.dtype, *req
             )
@@ -3189,6 +3190,17 @@ class TPUModelRunner(GPUModelRunner):
                 )
             return ids
         return _subst_prefix_compiled(next_src, n, input_ids.dtype)
+
+    def _sizing_input_ids_for(self, length: int, dtype: torch.dtype) -> torch.Tensor:
+        """A device tensor of `length` ids that only sizes a step whose input
+        program substitutes every id (its values are never read)."""
+        # Lazily: runners built without __init__ (tests) have none yet.
+        cache = self.__dict__.setdefault("_sizing_input_ids", {})
+        key = (length, dtype)
+        ids = cache.get(key)
+        if ids is None:
+            ids = cache[key] = torch.zeros(length, dtype=dtype, device=self.device)
+        return ids
 
     def _substitution_in_step_inputs(self) -> bool:
         """The steady-decode substitution runs inside the model adapter's
@@ -3228,9 +3240,11 @@ class TPUModelRunner(GPUModelRunner):
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
         extract_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Apply async token substitution if needed. `extract_indices`
-        (subst_extract_fused): the step's final/target logits indices, for
-        `_substitute_fresh_ids` to gather the verified drafts with the ids."""
+        """Apply async token substitution if needed. `input_ids` are the
+        step's host ids: they are uploaded here unless the fresh-ids path
+        replaces every one of them. `extract_indices` (subst_extract_fused):
+        the step's final/target logits indices, for `_substitute_fresh_ids`
+        to gather the verified drafts with the ids."""
         if model_features.current().subst_fresh_ids:
             fresh = self._substitute_fresh_ids(
                 input_ids,
@@ -3240,6 +3254,7 @@ class TPUModelRunner(GPUModelRunner):
             )
             if fresh is not None:
                 return fresh
+        input_ids = input_ids.to(self.device, non_blocking=True)
         if len(token_in_tpu_cur_input_indices) == 0:
             return input_ids
 
@@ -4341,9 +4356,10 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
+        # The host ids; `_apply_async_token_substitution` uploads them only
+        # on the paths that read them (a steady step substituted in the
+        # model adapter's input program reads none).
+        self._step_input_ids_cpu = self.input_ids_cpu[local_token_slice]
         if self.uses_mrope:
             if zero_pad_tail:
                 self.mrope_positions.cpu[
@@ -5415,12 +5431,14 @@ class TPUModelRunner(GPUModelRunner):
                     spec_decode_metadata.target_logits_indices,
                 )
             pending_extract = None
+            assert self._step_input_ids_cpu is not None
             input_ids = self._apply_async_token_substitution(
-                self.input_ids,
+                self._step_input_ids_cpu,
                 cur_input_indices,
                 pre_next_tokens_indices,
                 extract_indices,
             )
+            self._step_input_ids_cpu = None
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
