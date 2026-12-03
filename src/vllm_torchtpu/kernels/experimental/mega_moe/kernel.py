@@ -255,8 +255,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         With shot (an [n, mp, h] VMEM ref, flat only): one round instead of two, every rank sends its whole
         partial to every peer and sums the n partials in rank order in f32 (the reduce-scatter's bits). under: vector
         work with no dependence on the reduction, issued once the first round's sends are in flight."""
-        (d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv, fwd_send, fwd_recv) = (
-            sems.at[i] for i in range(8))
+        if hier is None:  # the flat protocol's 4 semaphore rows only (no hier rows allocated)
+            rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
+        else:
+            (d2d_send, d2d_recv, rs_send, rs_recv, ag_send, ag_recv, fwd_send, fwd_recv) = (
+                sems.at[i] for i in range(8))
         if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
             if under is not None:
@@ -607,6 +610,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         c.wait_send()
 
 
+def _no_tab(kern, rank_ref, *refs, **kw):
+    """The kernel without the layout-table operand (hier off): tab_ref is never read on the flat path."""
+    return kern(rank_ref, None, *refs, **kw)
+
+
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
@@ -649,7 +657,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     if wdma:
         scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
                     pltpu.VMEM((is2 // 2, h), sw_dtype)]
-    scratch += [pltpu.SemaphoreType.DMA((8, n)), pltpu.SemaphoreType.DMA((8, n)),
+    nsem = 8 if hier else 4  # the two-level protocol's rows only when it can run
+    scratch += [pltpu.SemaphoreType.DMA((nsem, n)), pltpu.SemaphoreType.DMA((nsem, n)),
                 pltpu.SemaphoreType.DMA((1,)), pltpu.SemaphoreType.DMA((slots, 2))]
     if wdma:
         scratch += [pltpu.SemaphoreType.DMA((3,))]
@@ -660,11 +669,15 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     used += ((ar_shot & 1) + (ar_shot >> 1 & 1)) * _nbytes((n, mp, h), BF16)
     used += _nbytes((e, h), BF16) if gate_pre else 0
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
+    if not hier:
+        kern = functools.partial(_no_tab, kern)
     return pl.pallas_call(
         kern, **extra,
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            # The layout table is a second scalar-prefetch operand only with hier: without it the call has the
+            # flat kernel's operand list (an extra SMEM operand per call measured ~+1.4 us/layer, L1 twin c4).
+            num_scalar_prefetch=2 if hier else 1,
             in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
                       [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2),
             out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
@@ -725,7 +738,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     else:
         mask = jnp.pad((row_mask.reshape(-1) != 0).astype(F32), (0, mp - t)).reshape(mp, 1)
     hier_mode = None
-    tab = jnp.zeros((hier_ar._TAB_ROWS, n), jnp.int32)
+    tab = None
     if hier is not None:
         h_tab, h_mode, h_min, h_max = hier
         if h_mode not in hier_ar.MODES:
@@ -737,7 +750,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
                   None if ar2l is None or hier_mode is not None else int(ar2l))
-    outs = call(rank.reshape(1).astype(jnp.int32), tab, xa, res, norm_w.reshape(1, h).astype(F32),
+    pre = (rank.reshape(1).astype(jnp.int32),) + ((tab,) if hier_mode else ())
+    outs = call(*pre, xa, res, norm_w.reshape(1, h).astype(F32),
                 bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
                 sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
     outs = [o[:t] for o in outs]
