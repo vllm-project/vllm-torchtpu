@@ -334,7 +334,8 @@ def warm(model, config, buckets=BUCKETS) -> int:
     with set_current_vllm_config(config), shape_variants.warmup() as tracked:
         for num_tokens in buckets:
             if tracked.needs_retrace(num_tokens):
-                shape_variants.retrace(model, config)
+                # The runner names the refused bucket (_precompile_backbone).
+                shape_variants.retrace(model, config, num_tokens)
                 retraces += 1
             run(model, config, num_tokens)
     return retraces
@@ -458,7 +459,7 @@ def _warm_start_reuses_the_cache(cache_root):
     # Second start, same cache dir: nothing is compiled, and the ladder still
     # splits at the same bucket -- the first graph must refuse 4096 on the load
     # path too, or it would adopt an executable it cannot call (on TPU:
-    # "Donation requested for invalid buffer", job j-14584b09).
+    # "Donation requested for invalid buffer").
     torch._dynamo.reset()
     backend.compiled.clear()
     model = build(WaveModel, config)

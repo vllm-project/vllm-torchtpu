@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter import token_padding
@@ -211,3 +212,115 @@ def test_mask_router_logits_for_padding():
     finally:
         token_padding.set_padding_state(None)
     assert token_padding.mask_router_logits_for_padding(logits) is logits
+
+
+def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
+    state_off = TokenPaddingState.create(8, "cpu")
+    assert state_off.local_valid_tokens is None
+    token_padding.set_padding_state(state_off)
+    try:
+        state_off.update(3, 8)
+        assert state_off.local_valid_tokens is None
+        assert token_padding.get_local_valid_tokens() is None
+    finally:
+        token_padding.set_padding_state(None)
+
+    state_on = TokenPaddingState.create(8, "cpu", track_valid_tokens=True)
+    assert state_on.local_valid_tokens is not None
+    assert state_on.local_valid_tokens.shape == (1,)
+    assert state_on.local_valid_tokens.dtype == torch.int32
+    token_padding.set_padding_state(state_on)
+    try:
+        state_on.update(5, 8)
+        count = token_padding.get_local_valid_tokens()
+        assert count is state_on.local_valid_tokens
+        assert count is not None and count.tolist() == [5]
+        state_on.update(0, 8)
+        assert count.tolist() == [0]
+    finally:
+        token_padding.set_padding_state(None)
+    assert token_padding.get_local_valid_tokens() is None
+
+
+def _sequence_parallel_state(rank: int) -> TokenPaddingState:
+    """A 12-row step with 7 valid rows, split over 4 TP ranks (3 rows each):
+    rank 0 [F, F, F], rank 1 [F, F, F], rank 2 [F, T, T], rank 3 [T, T, T]."""
+    state = TokenPaddingState.create(
+        12, device="cpu", sequence_parallel_rank=rank, sequence_parallel_size=4
+    )
+    state.update(local_valid_tokens=7, local_padded_tokens=12)
+    return state
+
+
+@pytest.mark.parametrize(
+    "rank, padded", [(0, [False] * 3), (2, [False, True, True]), (3, [True] * 3)]
+)
+def test_sequence_parallel_masks_this_rank_shard(rank, padded):
+    """Both local-row maskers read this TP rank's rows of the step mask."""
+    token_padding.set_padding_state(_sequence_parallel_state(rank))
+    try:
+        ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+        _, weights = token_padding.zero_routing_weights_for_padding(
+            ids, torch.ones((3, 2)), is_local_tensor=True, is_sequence_parallel=True
+        )
+        logits = token_padding.mask_router_logits_for_padding(
+            torch.ones((3, 2)), is_sequence_parallel=True
+        )
+    finally:
+        token_padding.set_padding_state(None)
+    assert (weights == 0).all(dim=1).tolist() == padded
+    assert torch.isnan(logits).all(dim=1).tolist() == padded
+
+
+def test_sequence_parallel_mask_is_one_graph_for_every_rank():
+    """The rank is tensor data, so each TP rank compiles the same graph and
+    graph fingerprint (a Python-int rank would bake a different slice into each)."""
+    from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+
+    graphs = []
+    fingerprints = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm.code)
+        fingerprints.append(_graph_fingerprint(gm))
+        return gm.forward
+
+    def masked_weights(ids, weights):
+        return token_padding.zero_routing_weights_for_padding(
+            ids, weights, is_local_tensor=True, is_sequence_parallel=True
+        )[1]
+
+    ids = torch.arange(6, dtype=torch.int32).reshape(3, 2)
+    try:
+        for rank, padded in ((0, [False] * 3), (2, [False, True, True])):
+            token_padding.set_padding_state(_sequence_parallel_state(rank))
+            torch._dynamo.reset()
+            compiled = torch.compile(masked_weights, backend=backend, fullgraph=True)
+            weights = compiled(ids, torch.ones((3, 2)))
+            assert (weights == 0).all(dim=1).tolist() == padded
+    finally:
+        token_padding.set_padding_state(None)
+        torch._dynamo.reset()
+    assert len(graphs) == 2
+    assert graphs[0] == graphs[1]
+    assert fingerprints[0] is not None
+    assert fingerprints[0] == fingerprints[1]
+
+
+def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.ones((4, 2))
+    # 12 mask rows cannot cover 4 ranks * 4 rows: raise, do not read rank 0's rows.
+    token_padding.set_padding_state(_sequence_parallel_state(1))
+    try:
+        with pytest.raises(ValueError, match="cannot cover"):
+            token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True, is_sequence_parallel=True
+            )
+        token_padding.set_padding_state(TokenPaddingState.create(16, device="cpu"))
+        with pytest.raises(ValueError, match="sequence_parallel_rank"):
+            token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True, is_sequence_parallel=True
+            )
+    finally:
+        token_padding.set_padding_state(None)
