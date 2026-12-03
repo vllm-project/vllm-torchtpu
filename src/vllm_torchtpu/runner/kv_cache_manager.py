@@ -86,6 +86,7 @@ from vllm_torchtpu.kv_cache_spec_normalizer import (
     normalize_kv_cache_specs_for_tpu,
     resolve_subpage_packing_block_size,
 )
+from vllm_torchtpu.kv_group_size import kv_cache_group_size
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -996,12 +997,11 @@ class KVCacheManager:
         # allocator landed.
         num_attn = len(attn_modules)
         num_mamba = len(mamba_modules)
-        min_count = min(num_attn, num_mamba)
-        max_count = max(num_attn, num_mamba)
-
-        # Match vLLM exactly: float comparison, no int() truncation (matters
-        # at e.g. min=3, max=4, where 4 < 4.5 but 4 < int(4.5)==4 differs).
-        group_size = max_count if max_count < min_count * 1.5 else min_count
+        # Share the group-sizing rule with _patch_vllm_kv_cache_group_size so
+        # uniform page padding and compact-mamba sizing match vLLM's groups.
+        group_size = kv_cache_group_size(
+            [num_attn, num_mamba], envs.TPU_KV_CACHE_GROUP_SIZE_RULE
+        )
 
         num_attn_groups = (num_attn + group_size - 1) // group_size
         num_mamba_groups = (num_mamba + group_size - 1) // group_size
