@@ -207,6 +207,10 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
+    VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
+    VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
+    VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 2
+    VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
 
 
 def env_with_choices(
@@ -320,6 +324,20 @@ def env_nonnegative_int(env_name: str, default: int) -> Callable[[], int]:
         return value
 
     return _get_nonnegative_int_env
+
+
+def env_positive_int(env_name: str, default: int) -> Callable[[], int]:
+    """Integer knob that must be greater than zero, for sizes and steps that
+    always have a value. A value of zero or less raises."""
+    parse_int = env_int(env_name, default)
+
+    def _get_positive_int_env() -> int:
+        value = parse_int()
+        if value <= 0:
+            raise ValueError(f"Invalid value '{value}' for {env_name}: must be > 0.")
+        return value
+
+    return _get_positive_int_env
 
 
 def env_float(env_name: str, default: float) -> Callable[[], float]:
@@ -1312,6 +1330,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DP_PROMPT_BACKLOG": env_bool("VLLM_TPU_DP_PROMPT_BACKLOG", default=False),
     "VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN": env_nonnegative_float(
         "VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN", 1.0
+    ),
+    # Data-parallel front end: send a request to the least loaded engine that
+    # took its longest remembered prompt prefix (core/dp_prefix_affinity.py),
+    # so that engine's prefix cache serves it, unless that engine is more than
+    # LOAD_MARGIN requests busier than the least loaded one.
+    "VLLM_TPU_DP_PREFIX_AFFINITY": env_bool(
+        "VLLM_TPU_DP_PREFIX_AFFINITY", default=False
+    ),
+    "VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS": env_positive_int(
+        "VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS", 4096
+    ),
+    "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN": env_nonnegative_int(
+        "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN", 2
+    ),
+    "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_positive_int(
+        "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
     ),
 }
 
