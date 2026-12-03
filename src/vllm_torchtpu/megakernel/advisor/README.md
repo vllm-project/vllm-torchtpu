@@ -8,7 +8,7 @@ records (`load_measurements`) without requiring TPU hardware or serving imports.
 
 ## Supported Models
 
-Five locked basis models are shipped in `data/presets/models.json`, each verified
+Six locked basis models are shipped in `data/presets/models.json`, each verified
 against a pinned HuggingFace `config.json` snapshot and Hub parameter manifest:
 
 - `qwen3.5-397b` (`Qwen/Qwen3.5-397B-A17B-FP8`)
@@ -16,6 +16,7 @@ against a pinned HuggingFace `config.json` snapshot and Hub parameter manifest:
 - `glm-5.2` (`zai-org/GLM-5.2-FP8`)
 - `qwen3.8-flash-next` (`Qwen/Qwen3.8-Flash-Next-FP8`)
 - `deepseek-v4.1-flash` (`deepseek-ai/DeepSeek-V4.1-Flash`)
+- `minimax-m3.1-flash` (`MiniMaxAI/MiniMax-M3.1-Flash`)
 
 Any HuggingFace config whose architecture does not match a validated preset raises
 `UnsupportedArchitectureError`.

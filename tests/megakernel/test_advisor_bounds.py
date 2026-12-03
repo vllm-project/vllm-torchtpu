@@ -24,7 +24,7 @@ import math
 import pkgutil
 import types
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import pytest
 
@@ -119,23 +119,35 @@ def _out_of_scope_params(
         "qwen3_5_moe",
         "qwen4_exp",
         "deepseek_v41_vision",
+        "clip_vision_model",
     ):
         vision_hidden = int(vision_config["hidden_size"])
         vision_inter = int(vision_config["intermediate_size"])
         vision_depth = int(
             vision_config.get("depth") or vision_config.get("num_hidden_layers") or 0
         )
-        in_ch = int(vision_config.get("in_channels", 3))
-        is_deepseek_vision = (
-            str(vision_config.get("model_type", "")) == "deepseek_v41_vision"
+        in_ch = int(
+            vision_config.get("in_channels", vision_config.get("num_channels", 3))
+        )
+        vision_model_type = str(vision_config.get("model_type", ""))
+        is_deepseek_vision = vision_model_type == "deepseek_v41_vision"
+        is_clip_vision = vision_model_type == "clip_vision_model"
+        mlp_matrices = (
+            2 if str(vision_config.get("hidden_act", "")).lower() == "gelu" else 3
         )
         temporal_patch_size = int(
-            vision_config.get("temporal_patch_size", 1 if is_deepseek_vision else 2)
+            vision_config.get(
+                "temporal_patch_size",
+                1 if (is_deepseek_vision or is_clip_vision) else 2,
+            )
         )
         patch_size = int(vision_config.get("patch_size", 16))
         extra += (
             vision_depth
-            * (4 * vision_hidden * vision_hidden + 3 * vision_hidden * vision_inter)
+            * (
+                4 * vision_hidden * vision_hidden
+                + mlp_matrices * vision_hidden * vision_inter
+            )
             + vision_hidden * in_ch * temporal_patch_size * patch_size * patch_size
         )
         if is_deepseek_vision:
@@ -145,6 +157,37 @@ def _out_of_scope_params(
                 * downsample_ratio
                 * downsample_ratio
                 * profile.hidden_size
+            )
+        elif is_clip_vision:
+            # projection_dim and top-level projector_hidden_size both equal 6144
+            # on MiniMax-M3.1-Flash; projector modules sum:
+            # 1) visual_projection linear: vision_hidden * proj_dim
+            # 2) paired patch_merge MLP (spatial_merge_size^2 * temporal_patch_size
+            #    * vision_hidden merged tokens -> proj_dim gate/up):
+            #    2 * merge_in * proj_dim
+            # 3) two-stage multimodal adapter into text hidden_size:
+            #    2 * proj_dim * hidden_size
+            proj_dim = int(
+                vision_config.get("projection_dim")
+                or cfg.get("projector_hidden_size")
+                or profile.hidden_size
+            )
+            compression_cfg = vision_config.get("img_token_compression_config")
+            spatial_merge = (
+                int(compression_cfg.get("spatial_merge_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            temporal_merge = (
+                int(compression_cfg.get("temporal_patch_size", 1))
+                if isinstance(compression_cfg, dict)
+                else 1
+            )
+            merge_in = vision_hidden * spatial_merge * spatial_merge * temporal_merge
+            extra += (
+                vision_hidden * proj_dim
+                + 2 * merge_in * proj_dim
+                + 2 * proj_dim * profile.hidden_size
             )
         else:
             spatial_merge_size = int(vision_config.get("spatial_merge_size", 2))
@@ -184,23 +227,71 @@ def _out_of_scope_params(
     return extra
 
 
+def _expected_minimax_vision_and_projector_params(
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
+) -> int:
+    """Derive MiniMax CLIP vision tower plus patch-merge projector parameters."""
+    cfg = raw_config["config"]
+    assert isinstance(cfg, dict)
+    vision_cfg = cfg["vision_config"]
+    assert isinstance(vision_cfg, dict)
+    vision_hidden = int(vision_cfg["hidden_size"])
+    vision_inter = int(vision_cfg["intermediate_size"])
+    vision_layers = int(vision_cfg["num_hidden_layers"])
+    patch_size = int(vision_cfg["patch_size"])
+    in_channels = int(vision_cfg["num_channels"])
+    vision_backbone = (
+        vision_layers
+        * (4 * vision_hidden * vision_hidden + 2 * vision_hidden * vision_inter)
+        + vision_hidden * in_channels * patch_size * patch_size
+    )
+    proj_dim = int(vision_cfg["projection_dim"])
+    assert proj_dim == int(cfg["projector_hidden_size"])
+    compression_cfg = vision_cfg["img_token_compression_config"]
+    assert isinstance(compression_cfg, dict)
+    merge_in = (
+        vision_hidden
+        * int(compression_cfg["spatial_merge_size"]) ** 2
+        * int(compression_cfg["temporal_patch_size"])
+    )
+    projector_params = (
+        vision_hidden * proj_dim
+        + 2 * merge_in * proj_dim
+        + 2 * proj_dim * profile.hidden_size
+    )
+    return vision_backbone + projector_params
+
+
 def test_hub_safetensors_param_closure_oracle() -> None:
     """Verify decoder params plus out-of-scope heads close Hub totals within 0.1%."""
     hub_data = json.loads(
         (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
     max_rel_err = 0.001
+    max_minimax_rel_err = 1e-4
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
         decoder_params = roofline.compute_decoder_param_count(profile)
-        predicted_total = decoder_params + _out_of_scope_params(profile, raw_config)
+        out_of_scope = _out_of_scope_params(profile, raw_config)
+        predicted_total = decoder_params + out_of_scope
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
         assert rel_err < max_rel_err, (
             f"{slug}: decoder={decoder_params}, total={predicted_total}, "
             f"hub={safetensors_total}, rel_err={rel_err:.6f}"
         )
+        if slug == "minimax-m3.1-flash":
+            cfg_obj = raw_config["config"]
+            assert isinstance(cfg_obj, dict)
+            text_obj = cfg_obj["text_config"]
+            assert isinstance(text_obj, dict)
+            embed_lm_head_params = 2 * int(text_obj["vocab_size"]) * profile.hidden_size
+            actual_vision_and_projector = out_of_scope - embed_lm_head_params
+            assert actual_vision_and_projector == (
+                _expected_minimax_vision_and_projector_params(profile, raw_config)
+            )
+            assert rel_err < max_minimax_rel_err
 
 
 def _single_layer_profile(
@@ -4659,3 +4750,187 @@ def test_pipeline_stage_totals_assign_final_hc_mixer_only_to_last_stage() -> Non
         pp2_totals_final.e2e_bound_us - pp2_totals_plain.e2e_bound_us
         == pytest.approx(pp1_delta_us, abs=4.0 * ROUND_HALF_UNIT_US)
     )
+
+
+_IDENTITY_OVERRIDE_ROLES: tuple[str, ...] = (
+    "weight_dtype",
+    "expert_dtype",
+    "act_dtype",
+    "kv_dtype",
+    "state_dtype",
+    "all_flags",
+)
+_SINGLE_DTYPE_OVERRIDE_ROLES: tuple[str, ...] = (
+    "weight_dtype",
+    "expert_dtype",
+    "act_dtype",
+    "kv_dtype",
+    "state_dtype",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PresetBaselineBundle:
+    """Cached baseline profile, workload, chip, and serialized advise outputs."""
+
+    profile: models.ModelProfile
+    workload: specs.WorkloadSpec
+    chip: advisor.ChipSpec
+    report_json: str
+    summary_text: str
+
+
+def _dtype_overrides_from_mapping(
+    overrides: dict[str, str],
+) -> models.DtypeOverrides:
+    """Build a typed `DtypeOverrides` dict from string override flags."""
+    return models.DtypeOverrides(
+        weight_dtype=overrides.get("weight_dtype"),
+        expert_dtype=overrides.get("expert_dtype"),
+        act_dtype=overrides.get("act_dtype"),
+        kv_dtype=overrides.get("kv_dtype"),
+        state_dtype=overrides.get("state_dtype"),
+    )
+
+
+def _toggled_override_value(base_profile: models.ModelProfile, flag_name: str) -> str:
+    """Return a distinct supported dtype for single-flag cross-role isolation."""
+    cur_weight = base_profile.weight_dtype.strip().lower()
+    cur_expert = (base_profile.expert_dtype or cur_weight).strip().lower()
+    cur_act = base_profile.act_dtype.strip().lower()
+    cur_kv = base_profile.kv_dtype.strip().lower()
+    cur_state = base_profile.state_dtype.strip().lower()
+    toggles = {
+        "weight_dtype": "bf16" if cur_weight != "bf16" else "fp8",
+        "expert_dtype": "bf16" if cur_expert != "bf16" else "fp8",
+        "act_dtype": "bf16" if cur_act != "bf16" else "fp8",
+        "kv_dtype": "bf16" if cur_kv != "bf16" else "fp8",
+        "state_dtype": "fp32" if cur_state != "fp32" else "bf16",
+    }
+    return toggles[flag_name]
+
+
+@pytest.fixture(scope="module")
+def preset_baseline_bundles() -> dict[str, _PresetBaselineBundle]:
+    """Compute one cached baseline advise report per shipped preset."""
+    chip = advisor.resolve_chip_spec("tpu7x")
+    bundles: dict[str, _PresetBaselineBundle] = {}
+    for slug in sorted(advisor.MODEL_PRESETS):
+        profile = models.resolve_model_profile(slug)
+        decode_layout = models.DEPLOYMENT_PRESETS[slug].decode
+        workload = specs.WorkloadSpec(
+            phase="decode",
+            batch=16,
+            context=4096,
+        ).with_layout(decode_layout)
+        report = advisor.advise(profile, workload, chip)
+        bundles[slug] = _PresetBaselineBundle(
+            profile=profile,
+            workload=workload,
+            chip=chip,
+            report_json=json.dumps(report.to_dict(), sort_keys=True),
+            summary_text=advisor.format_advisor_summary(report),
+        )
+    return bundles
+
+
+@pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
+@pytest.mark.parametrize("override_role", _IDENTITY_OVERRIDE_ROLES)
+def test_six_presets_every_dtype_identity_override_invariance(
+    preset_slug: str,
+    override_role: str,
+    preset_baseline_bundles: dict[str, _PresetBaselineBundle],
+) -> None:
+    """Verify setting dtype overrides to a preset's current values is invariant."""
+    bundle = preset_baseline_bundles[preset_slug]
+    base_profile = bundle.profile
+    current_values = {
+        "weight_dtype": base_profile.weight_dtype.strip().lower(),
+        "expert_dtype": (base_profile.expert_dtype or base_profile.weight_dtype)
+        .strip()
+        .lower(),
+        "act_dtype": base_profile.act_dtype.strip().lower(),
+        "kv_dtype": base_profile.kv_dtype.strip().lower(),
+        "state_dtype": base_profile.state_dtype.strip().lower(),
+    }
+    overrides = (
+        dict(current_values)
+        if override_role == "all_flags"
+        else {override_role: current_values[override_role]}
+    )
+    typed_overrides = _dtype_overrides_from_mapping(overrides)
+    resolved_via_slug = models.resolve_model_profile(
+        preset_slug,
+        **typed_overrides,
+    )
+    resolved_via_fn = models.resolve_precision(base_profile, typed_overrides)
+    assert resolved_via_slug == base_profile
+    assert resolved_via_fn == base_profile
+    report = advisor.advise(resolved_via_slug, bundle.workload, bundle.chip)
+    assert json.dumps(report.to_dict(), sort_keys=True) == bundle.report_json
+    assert advisor.format_advisor_summary(report) == bundle.summary_text
+
+
+@pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
+@pytest.mark.parametrize("flag_name", _SINGLE_DTYPE_OVERRIDE_ROLES)
+def test_six_presets_single_dtype_flag_cross_role_isolation(
+    preset_slug: str,
+    flag_name: str,
+    preset_baseline_bundles: dict[str, _PresetBaselineBundle],
+) -> None:
+    """Verify toggling one dtype flag alters only its owned roles across presets."""
+    bundle = preset_baseline_bundles[preset_slug]
+    base_profile = bundle.profile
+    cur_weight = base_profile.weight_dtype.strip().lower()
+    cur_expert = (base_profile.expert_dtype or cur_weight).strip().lower()
+    distinct_expert = bool(base_profile.expert_dtype and cur_expert != cur_weight)
+    new_val = _toggled_override_value(base_profile, flag_name)
+    typed_overrides = _dtype_overrides_from_mapping({flag_name: new_val})
+    updated = models.resolve_model_profile(preset_slug, **typed_overrides)
+
+    expected_weight = new_val if flag_name == "weight_dtype" else cur_weight
+    expected_expert = (
+        new_val
+        if flag_name == "expert_dtype"
+        or (flag_name == "weight_dtype" and not distinct_expert)
+        else cur_expert
+    )
+    expected_weight_block_k = (
+        constants.CANONICAL_WEIGHT_BLOCK_K[expected_weight]
+        if expected_weight != cur_weight
+        else base_profile.weight_block_k
+    )
+    expected_expert_block_k = (
+        models.CANONICAL_EXPERT_BLOCK_K_BY_DTYPE[expected_expert]
+        if expected_expert != cur_expert
+        else base_profile.expert_weight_block_k
+    )
+    expected_act = (
+        new_val if flag_name == "act_dtype" else base_profile.act_dtype.strip().lower()
+    )
+    expected_expert_act = (
+        ""
+        if flag_name == "act_dtype"
+        or expected_expert not in models.QUANT_SUB_8BIT_WEIGHT_DTYPES
+        else base_profile.expert_act_dtype.strip().lower()
+    )
+    expected_kv = (
+        new_val if flag_name == "kv_dtype" else base_profile.kv_dtype.strip().lower()
+    )
+    expected_state = (
+        new_val
+        if flag_name == "state_dtype"
+        else base_profile.state_dtype.strip().lower()
+    )
+
+    assert updated.weight_dtype == expected_weight
+    assert updated.weight_block_k == expected_weight_block_k
+    assert updated.expert_dtype == expected_expert
+    assert updated.expert_weight_block_k == expected_expert_block_k
+    assert updated.act_dtype == expected_act
+    assert updated.expert_act_dtype == expected_expert_act
+    assert updated.kv_dtype == expected_kv
+    assert updated.state_dtype == expected_state
+    assert flag_name in updated.dtype_source
+    report = advisor.advise(updated, bundle.workload, bundle.chip)
+    assert len(report.scopes) == len(get_args(specs.FusionScope))

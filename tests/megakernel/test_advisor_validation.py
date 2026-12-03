@@ -31,6 +31,7 @@ from tests.megakernel.advisor_test_helpers import (
     ADVISOR_DATA_DIR,
     ROUND_HALF_UNIT_US,
     build_preset_workload,
+    load_all_hf_snapshots,
     minimal_valid_core_layout,
     scope_by_name,
 )
@@ -3991,3 +3992,77 @@ def test_core_layout_pipeline_vmem_and_cli_invariants(
     _assert_vmem_monotonic_masked_moe()
     _assert_canonical_sharding_helpers()
     _assert_cli_explicit_zero_and_exempt_defaults(monkeypatch)
+
+
+EXPECTED_HF_SNAPSHOT_TOTAL = 9
+_ADDITIONAL_SNAPSHOT_INVARIANTS: dict[str, dict[str, object]] = {
+    "kimi-k3.1-pro": {
+        "num_layers": 93,
+        "num_linear_layers": 69,
+        "num_attention_layers": 24,
+        "hidden_size": 7168,
+        "num_experts": 896,
+        "weight_dtype": "bf16",
+        "expert_dtype": "mxfp4",
+        "state_dtype": "fp32",
+        "expert_weight_block_k": constants.MXFP4_BLOCK_K,
+        "has_attn_output_gate": True,
+        "layer_families": ("dsa", "kda", "moe", "dense_mlp", "dense_prefix_moe"),
+        "has_dsa": True,
+    },
+    "qwen3.8-2.4t": {
+        "num_layers": 92,
+        "num_linear_layers": 69,
+        "num_attention_layers": 23,
+        "hidden_size": 8192,
+        "num_experts": 512,
+        "weight_dtype": "bf16",
+        "expert_dtype": "bf16",
+        "state_dtype": "bf16",
+        "expert_weight_block_k": None,
+        "has_attn_output_gate": True,
+        "layer_families": ("gqa", "gdn", "moe"),
+        "has_dsa": False,
+    },
+}
+
+
+def test_all_nine_locked_hf_snapshots_parse_and_validate_invariants() -> None:
+    """Verify all 9 locked HF snapshots against preset parity and rejection guards."""
+    snapshots = load_all_hf_snapshots()
+    assert len(snapshots) == EXPECTED_HF_SNAPSHOT_TOTAL
+    expected_extra = frozenset({"deepseek-v3", *_ADDITIONAL_SNAPSHOT_INVARIANTS})
+    assert set(snapshots) == set(models.MODEL_PRESETS) | expected_extra
+
+    ignored_fields = {"name", "dtype_source"}
+    for preset_slug in sorted(models.MODEL_PRESETS):
+        raw_cfg = snapshots[preset_slug]["config"]
+        assert isinstance(raw_cfg, dict)
+        resolved = models.model_profile_from_hf_config(raw_cfg)
+        preset = models.MODEL_PRESETS[preset_slug]
+        assert resolved.name == preset_slug
+        for profile_field in dataclasses.fields(models.ModelProfile):
+            if profile_field.name in ignored_fields:
+                continue
+            assert getattr(resolved, profile_field.name) == getattr(
+                preset, profile_field.name
+            ), f"{preset_slug}.{profile_field.name}"
+
+    dsv3_cfg = snapshots["deepseek-v3"]["config"]
+    assert isinstance(dsv3_cfg, dict)
+    with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+        models.parse_hf_config_profile(dsv3_cfg, name="deepseek-v3")
+    with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+        models.model_profile_from_hf_config(dsv3_cfg)
+
+    for extra_slug, expected_fields in _ADDITIONAL_SNAPSHOT_INVARIANTS.items():
+        extra_cfg = snapshots[extra_slug]["config"]
+        assert isinstance(extra_cfg, dict)
+        parsed = models.parse_hf_config_profile(extra_cfg, name=extra_slug)
+        for field_name, expected_val in expected_fields.items():
+            if field_name == "has_dsa":
+                assert models.has_dsa_profile(parsed) is expected_val
+            else:
+                assert getattr(parsed, field_name) == expected_val
+        with pytest.raises(models.UnsupportedArchitectureError):
+            models.model_profile_from_hf_config(extra_cfg)

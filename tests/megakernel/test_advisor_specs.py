@@ -30,10 +30,13 @@ from jax.experimental.pallas import tpu as pltpu
 
 from tests.megakernel.advisor_test_helpers import (
     HF_CONFIG_DIR,
+    ROUND_HALF_UNIT_US,
+    UNBOUNDED_RATE,
     load_all_hf_snapshots,
     load_hf_snapshot,
     load_hf_snapshot_config,
     load_preset_hf_snapshots,
+    scope_by_name,
 )
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.megakernel import advisor
@@ -42,7 +45,9 @@ from vllm_torchtpu.megakernel.advisor import (
     cli,
     constants,
     models,
+    roofline,
     specs,
+    verdict,
 )
 from vllm_torchtpu.megakernel.advisor.models import _resolve_linear_schedule
 from vllm_torchtpu.megakernel.core import errors
@@ -57,7 +62,7 @@ if TYPE_CHECKING:
 SOURCE_PREFIXES = ("FACT:", "DERIVED:", "ASSUMED:", "CHOSEN:")
 
 
-SHIPPED_PRESET_COUNT = 5
+SHIPPED_PRESET_COUNT = 6
 NEGATIVE_CONTROL_SNAPSHOTS = frozenset({"kimi-k3.1-pro", "qwen3.8-2.4t", "deepseek-v3"})
 
 
@@ -222,6 +227,7 @@ def test_preset_models_json_schema() -> None:
         "glm-5.2",
         "qwen3.8-flash-next",
         "deepseek-v4.1-flash",
+        "minimax-m3.1-flash",
     ):
         assert models_data["presets"][moe_slug]["moe_intermediate_size"] > 0
     deployments_data = json.loads(deployments_json.read_text(encoding="utf-8"))
@@ -591,6 +597,7 @@ RUNTIME_DTYPE_OVERRIDES: dict[str, dict[str, str]] = {
     "glm-5.2": {"kv_dtype": "fp8"},
     "qwen3.8-flash-next": {"kv_dtype": "fp8", "state_dtype": "fp32"},
     "deepseek-v4.1-flash": {"kv_dtype": "fp8"},
+    "minimax-m3.1-flash": {"kv_dtype": "fp8"},
 }
 
 
@@ -818,6 +825,7 @@ def test_shipped_presets_match_expected_models() -> None:
         "glm-5.2",
         "qwen3.8-flash-next",
         "deepseek-v4.1-flash",
+        "minimax-m3.1-flash",
     }
     expected_aliases = {
         "qwen3.5-397b": "qwen3.5-397b",
@@ -832,6 +840,8 @@ def test_shipped_presets_match_expected_models() -> None:
         "qwen3.8-flash": "qwen3.8-flash-next",
         "deepseek-v4.1-flash": "deepseek-v4.1-flash",
         "deepseek-v41-flash": "deepseek-v4.1-flash",
+        "minimax-m3.1-flash": "minimax-m3.1-flash",
+        "minimax-m3.1-flash-fp8": "minimax-m3.1-flash",
     }
     assert set(models.MODEL_PRESETS) == expected_presets
     assert dict(models.REGISTERED_MODEL_ALIASES) == expected_aliases
@@ -852,6 +862,7 @@ def test_unsupported_authentic_config_fails_closed() -> None:
         "zai-org/GLM-5.2-FP8",
         "Qwen/Qwen3.8-Flash-Next-FP8",
         "deepseek-ai/DeepSeek-V4.1-Flash",
+        "MiniMaxAI/MiniMax-M3.1-Flash",
     )
     for neg_name in ("kimi-k3.1-pro", "qwen3.8-2.4t", "deepseek-v3"):
         snapshot = load_hf_snapshot(neg_name)
@@ -910,10 +921,17 @@ def test_perturbed_supported_config_fails_closed(
                 "none" if current_output_gate != "none" else "sigmoid"
             )
         else:
-            gate_key = (
-                "mla_use_output_gate"
-                if "mla_use_output_gate" in target_cfg
-                else "attn_output_gate"
+            gate_key = next(
+                (
+                    candidate
+                    for candidate in (
+                        "mla_use_output_gate",
+                        "attention_output_gate",
+                        "attn_output_gate",
+                    )
+                    if candidate in target_cfg
+                ),
+                "attn_output_gate",
             )
             target_cfg[gate_key] = not bool(target_cfg.get(gate_key, False))
     else:
@@ -1719,7 +1737,7 @@ def test_quant_scheme_without_snapshot_fixture_is_rejected() -> None:
                 str(raw_format).strip().lower() if raw_format is not None else None,
             )
         )
-    assert snapshot_schemes | {("mxfp8", None)} == models.SUPPORTED_QUANT_SCHEMES
+    assert snapshot_schemes == models.SUPPORTED_QUANT_SCHEMES
 
     unsupported_qconfigs: tuple[dict[str, object], ...] = (
         {"quant_method": "awq", "bits": 4},
@@ -1738,7 +1756,7 @@ def test_quant_scheme_without_snapshot_fixture_is_rejected() -> None:
         for bad_weight_dtype in ("int8", "int4", "mxfp4", "nvfp4", "fp16"):
             with pytest.raises(models.UnsupportedArchitectureError):
                 models.resolve_model_profile(slug, weight_dtype=bad_weight_dtype)
-        for bad_expert_dtype in ("int8", "int4", "nvfp4", "fp16"):
+        for bad_expert_dtype in ("int8", "int4", "fp16"):
             with pytest.raises(models.UnsupportedArchitectureError):
                 models.resolve_model_profile(slug, expert_dtype=bad_expert_dtype)
 
@@ -2050,3 +2068,447 @@ def test_workload_with_layout_preserves_caller_layer_groups() -> None:
     assert preserved.layer_groups == (4, 4)
     overridden = wl.with_layout(models.ParallelLayout(tp=8, ep=8, layer_groups=(8,)))
     assert overridden.layer_groups == (8,)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_match"),
+    [
+        pytest.param(
+            {"moe_quant_algo": "AWQ"},
+            "Unsupported mxfp8 moe_quant_algo",
+            id="algo-awq",
+        ),
+        pytest.param(
+            {"moe_quant_algo": ""},
+            "Unsupported mxfp8 moe_quant_algo",
+            id="algo-empty",
+        ),
+        pytest.param({"group_size": 0}, "group_size must be >= 1", id="group-zero"),
+        pytest.param(
+            {"group_size": -16},
+            "group_size must be >= 1",
+            id="group-negative",
+        ),
+        pytest.param(
+            {"weight_block_size": [128, 128]},
+            "requires weight_block_size",
+            id="block-size-128",
+        ),
+        pytest.param(
+            {"weight_block_size": [1, 16]},
+            "requires weight_block_size",
+            id="block-size-16",
+        ),
+    ],
+)
+def test_mxfp8_rejects_invalid_fields(
+    mutation: dict[str, object],
+    expected_match: str,
+) -> None:
+    """Verify invalid mxfp8 quant fields fail closed with specific diagnostics."""
+    bad_config = load_hf_snapshot_config("minimax-m3.1-flash")
+    quant_cfg = bad_config["quantization_config"]
+    assert isinstance(quant_cfg, dict)
+    quant_cfg.update(mutation)
+    with pytest.raises(models.UnsupportedArchitectureError, match=expected_match):
+        models.parse_hf_config_profile(bad_config, name="invalid-mxfp8")
+
+
+def test_mxfp8_missing_group_size_and_ignored_layers() -> None:
+    """Verify mxfp8 missing group_size rejects and ignored_layers skips attention."""
+    missing_group_config = load_hf_snapshot_config("minimax-m3.1-flash")
+    missing_quant_cfg = missing_group_config["quantization_config"]
+    assert isinstance(missing_quant_cfg, dict)
+    missing_quant_cfg.pop("group_size", None)
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="requires positive group_size",
+    ):
+        models.parse_hf_config_profile(missing_group_config, name="missing-group")
+
+    skipped_attn_config = load_hf_snapshot_config("minimax-m3.1-flash")
+    skipped_quant_cfg = skipped_attn_config["quantization_config"]
+    assert isinstance(skipped_quant_cfg, dict)
+    skipped_quant_cfg["ignored_layers"] = [r"re:.*\.self_attn\.q_proj$"]
+    parsed_skipped = models.parse_hf_config_profile(
+        skipped_attn_config, name="ignored-attn"
+    )
+    assert parsed_skipped.weight_dtype == "bf16"
+    assert parsed_skipped.expert_dtype == "nvfp4"
+
+
+def test_expert_weight_block_k_none_inherits_zero_disables() -> None:
+    """Verify omitted expert_weight_block_k inherits weight_block_k while 0 disables."""
+    dense_block_k = 128
+    inherited_profile = models.finalize_model_profile(
+        models.ModelProfile(
+            name="moe-block-k-contract",
+            num_layers=8,
+            hidden_size=2048,
+            num_attention_heads=16,
+            num_kv_heads=4,
+            head_dim=128,
+            intermediate_size=4096,
+            num_experts=64,
+            top_k=4,
+            moe_intermediate_size=1024,
+            weight_dtype="fp8",
+            expert_dtype="fp8",
+            weight_block_k=dense_block_k,
+        )
+    )
+    explicit_zero_profile = models.finalize_model_profile(
+        dataclasses.replace(inherited_profile, expert_weight_block_k=0)
+    )
+    unblocked_profile = models.finalize_model_profile(
+        dataclasses.replace(
+            inherited_profile, weight_block_k=0, expert_weight_block_k=0
+        )
+    )
+    assert inherited_profile.expert_weight_block_k is None
+    assert explicit_zero_profile.expert_weight_block_k == 0
+
+    vector_only_chip = dataclasses.replace(
+        chips.resolve_chip_spec("tpu7x"),
+        bf16_flops_per_s=UNBOUNDED_RATE,
+        fp8_flops_per_s=UNBOUNDED_RATE,
+        int8_flops_per_s=UNBOUNDED_RATE,
+        hbm_bw_bytes_per_s=UNBOUNDED_RATE,
+    )
+    workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=16,
+        context=4096,
+        tp=8,
+        ep=8,
+        dispatch_regime="zero_floor",
+    )
+    inherited_us = scope_by_name(
+        advisor.evaluate_scopes(inherited_profile, workload, vector_only_chip),
+        "per_op",
+    ).compute_us
+    explicit_zero_us = scope_by_name(
+        advisor.evaluate_scopes(explicit_zero_profile, workload, vector_only_chip),
+        "per_op",
+    ).compute_us
+    unblocked_us = scope_by_name(
+        advisor.evaluate_scopes(unblocked_profile, workload, vector_only_chip),
+        "per_op",
+    ).compute_us
+    _, _, _, per_layer_attn_params = roofline.compute_attention_params(
+        inherited_profile, workload.tp, 1
+    )
+    base_dense_params = float(inherited_profile.num_layers) * per_layer_attn_params
+    expected_dense_delta_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                streamed_elems=base_dense_params,
+                block_k=dense_block_k,
+                weight_bytes=constants.DTYPE_BYTES["fp8"],
+            ),
+            constants.SUBCHANNEL_VPU_OPS_PER_BLOCK * workload.batch * base_dense_params,
+            vector_only_chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        * verdict.MICROSECONDS_PER_SECOND
+    )
+    assert (explicit_zero_us - unblocked_us) == pytest.approx(
+        expected_dense_delta_us, abs=2.0 * ROUND_HALF_UNIT_US
+    )
+    experts_local = inherited_profile.num_experts // workload.ep
+    miss_prob = (
+        1.0 - min(1.0, inherited_profile.top_k / inherited_profile.num_experts)
+    ) ** workload.batch
+    experts_hit = max(1.0, experts_local * (1.0 - miss_prob))
+    routed_expert_params = (
+        3 * inherited_profile.moe_intermediate_size * inherited_profile.hidden_size
+    )
+    routed_elems = (
+        float(inherited_profile.num_layers) * experts_hit * routed_expert_params
+    )
+    flops_moe = (
+        2.0
+        * inherited_profile.num_layers
+        * workload.batch
+        * inherited_profile.top_k
+        * routed_expert_params
+        * experts_local
+        / inherited_profile.num_experts
+    )
+    expected_expert_delta_us = (
+        roofline.subchannel_dequant_time_s(
+            roofline.SubchannelDequantSpec(
+                streamed_elems=routed_elems,
+                block_k=dense_block_k,
+                weight_bytes=constants.DTYPE_BYTES["fp8"],
+            ),
+            flops_moe,
+            vector_only_chip.vector_f32_ops_per_s,
+            strict=False,
+        )
+        * verdict.MICROSECONDS_PER_SECOND
+    )
+    assert (inherited_us - explicit_zero_us) == pytest.approx(
+        expected_expert_delta_us, abs=2.0 * ROUND_HALF_UNIT_US
+    )
+
+    omitted_hf_cfg = load_hf_snapshot_config("qwen3.5-397b")
+    assert (
+        models.parse_hf_config_profile(
+            omitted_hf_cfg, name="qwen-omitted"
+        ).expert_weight_block_k
+        is None
+    )
+    explicit_zero_hf_cfg = copy.deepcopy(omitted_hf_cfg)
+    explicit_zero_qcfg = explicit_zero_hf_cfg["quantization_config"]
+    assert isinstance(explicit_zero_qcfg, dict)
+    explicit_zero_qcfg["expert_weight_block_k"] = 0
+    assert (
+        models.parse_hf_config_profile(
+            explicit_zero_hf_cfg, name="qwen-explicit-zero"
+        ).expert_weight_block_k
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("section_key", "mutation_mode", "updates", "expected_match"),
+    [
+        pytest.param(
+            "quantization_config",
+            "replace",
+            {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 128],
+                "moe_quant_algo": "nvfp4",
+            },
+            "only valid with quant_method",
+            id="fp8-moe-algo",
+        ),
+        pytest.param(
+            "quantization_config",
+            "replace",
+            {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 128],
+                "moe_quant_format": "nvfp4-pack-quantized",
+            },
+            "only valid with quant_method",
+            id="fp8-moe-format",
+        ),
+        pytest.param(
+            "quantization_config",
+            "update",
+            {"expert_dtype": "fp8"},
+            "Conflicting expert_dtype",
+            id="conflict-quant",
+        ),
+        pytest.param(
+            "text_config",
+            "update",
+            {"expert_dtype": "fp8"},
+            "Conflicting expert_dtype",
+            id="conflict-text",
+        ),
+    ],
+)
+def test_moe_quant_algo_rejected_outside_mxfp8_and_on_expert_dtype_conflict(
+    section_key: str,
+    mutation_mode: str,
+    updates: dict[str, object],
+    expected_match: str,
+) -> None:
+    """Verify moe_quant_algo rejects non-mxfp8 quant methods and dtype conflicts."""
+    bad_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    if mutation_mode == "replace":
+        bad_cfg[section_key] = dict(updates)
+    else:
+        section = bad_cfg[section_key]
+        assert isinstance(section, dict)
+        section.update(updates)
+    with pytest.raises(models.UnsupportedArchitectureError, match=expected_match):
+        models.parse_hf_config_profile(bad_cfg, name=f"reject-{section_key}")
+
+
+@pytest.mark.parametrize(
+    ("updates", "pop_keys", "expected_match"),
+    [
+        pytest.param(
+            {"group_size": 32},
+            (),
+            "requires group_size=16, got 32",
+            id="bad-nvfp4-group",
+        ),
+        pytest.param(
+            {"expert_weight_block_k": 32},
+            (),
+            "requires expert_weight_block_k=16, got 32",
+            id="bad-exp-block-k",
+        ),
+        pytest.param(
+            {"moe_quant_format": "bogus-format"},
+            (),
+            "Unsupported mxfp8 moe_quant_format",
+            id="bad-moe-fmt-bogus",
+        ),
+        pytest.param(
+            {"moe_quant_format": ""},
+            (),
+            "Unsupported mxfp8 moe_quant_format",
+            id="bad-moe-fmt-empty",
+        ),
+        pytest.param(
+            {"moe_quant_format": None},
+            (),
+            "Unsupported mxfp8 moe_quant_format",
+            id="bad-moe-fmt-none",
+        ),
+        pytest.param(
+            {"moe_quant_format": 123},
+            (),
+            "Unsupported mxfp8 moe_quant_format",
+            id="bad-moe-fmt-int",
+        ),
+        pytest.param(
+            {"expert_dtype": "fp8"},
+            ("moe_quant_algo", "moe_quant_format"),
+            "group_size is only valid for nvfp4 experts",
+            id="unused-group-size",
+        ),
+        pytest.param(
+            {"expert_weight_block_k": -16},
+            (),
+            "expert_weight_block_k must be >= 0",
+            id="neg-exp-block-k",
+        ),
+        pytest.param(
+            {"moe_quant_format": "nvfp4-pack-quantized", "expert_dtype": "fp8"},
+            ("moe_quant_algo", "group_size"),
+            "requires nvfp4 experts",
+            id="fmt-non-nvfp4-experts",
+        ),
+        pytest.param(
+            {"moe_quant_algo": 123},
+            (),
+            "moe_quant_algo must be a string",
+            id="non-str-moe-algo",
+        ),
+        pytest.param(
+            {"expert_weight_block_k": None},
+            (),
+            "expert_weight_block_k must be >= 0, got None",
+            id="none-exp-block-k",
+        ),
+    ],
+)
+def test_mxfp8_nvfp4_rejects_invalid_quant_fields(
+    updates: dict[str, object],
+    pop_keys: tuple[str, ...],
+    expected_match: str,
+) -> None:
+    """Verify mxfp8/nvfp4 rejects invalid group_size, moe_quant_format, and block_k."""
+    bad_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    quant_cfg = bad_cfg["quantization_config"]
+    assert isinstance(quant_cfg, dict)
+    for key in pop_keys:
+        quant_cfg.pop(key, None)
+    quant_cfg.update(updates)
+    with pytest.raises(models.UnsupportedArchitectureError, match=expected_match):
+        models.parse_hf_config_profile(bad_cfg, name="invalid-mxfp8-nvfp4")
+
+
+def test_mxfp8_nvfp4_block_format_and_explicit_block_k() -> None:
+    """Verify valid mxfp8/nvfp4 format, explicit weight_block_k, and finalize guard."""
+    valid_format_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    valid_qcfg = valid_format_cfg["quantization_config"]
+    assert isinstance(valid_qcfg, dict)
+    valid_qcfg["moe_quant_format"] = "nvfp4-pack-quantized"
+    parsed_valid = models.parse_hf_config_profile(valid_format_cfg, name="valid-fmt")
+    assert parsed_valid.expert_weight_block_k == constants.NVFP4_BLOCK_K
+
+    base_preset = models.resolve_model_profile("minimax-m3.1-flash")
+    with pytest.raises(errors.MegakernelConfigError, match="must be >= 0"):
+        models.finalize_model_profile(
+            dataclasses.replace(base_preset, expert_weight_block_k=-1)
+        )
+
+    explicit_dense_cfg = load_hf_snapshot_config("minimax-m3.1-flash")
+    explicit_dense_qcfg = explicit_dense_cfg["quantization_config"]
+    assert isinstance(explicit_dense_qcfg, dict)
+    explicit_dense_block_k = 64
+    explicit_dense_qcfg["weight_block_k"] = explicit_dense_block_k
+    parsed_explicit_dense = models.parse_hf_config_profile(
+        explicit_dense_cfg, name="explicit-dense-block-k"
+    )
+    assert parsed_explicit_dense.weight_block_k == explicit_dense_block_k
+
+
+@pytest.mark.parametrize(
+    ("apply_override", "expected_match"),
+    [
+        pytest.param(
+            lambda profile: dataclasses.replace(profile, weight_block_k=-1),
+            r"weight_block_k must be >= 0, got -1",
+            id="neg-weight-block-k",
+        ),
+    ],
+)
+def test_finalize_rejects_negative_weight_block_k(
+    apply_override: Callable[[models.ModelProfile], models.ModelProfile],
+    expected_match: str,
+) -> None:
+    """Verify finalize_model_profile rejects negative weight_block_k."""
+    base_preset = models.resolve_model_profile("minimax-m3.1-flash")
+    with pytest.raises(errors.MegakernelConfigError, match=expected_match):
+        models.finalize_model_profile(apply_override(base_preset))
+
+
+def test_canonical_expert_block_k_coverage_and_fail_closed_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CANONICAL_EXPERT_BLOCK_K_BY_DTYPE covers overrides and fails closed."""
+    assert models.SUPPORTED_EXPERT_OVERRIDE_DTYPES.issubset(
+        models.CANONICAL_EXPERT_BLOCK_K_BY_DTYPE
+    )
+    trimmed_mapping = {
+        dtype_name: block_k
+        for dtype_name, block_k in models.CANONICAL_EXPERT_BLOCK_K_BY_DTYPE.items()
+        if dtype_name != "fp8"
+    }
+    monkeypatch.setattr(models, "CANONICAL_EXPERT_BLOCK_K_BY_DTYPE", trimmed_mapping)
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="missing canonical block_k entry",
+    ):
+        models.resolve_model_profile("minimax-m3.1-flash", expert_dtype="fp8")
+
+
+def test_minimax_attention_output_gate_true_fails_closed() -> None:
+    """Verify MiniMax text_config.attention_output_gate=True fails closed."""
+    gated_config = load_hf_snapshot_config("minimax-m3.1-flash")
+    text_config = gated_config["text_config"]
+    assert isinstance(text_config, dict)
+    assert text_config["attention_output_gate"] is False
+    text_config["attention_output_gate"] = True
+    parsed_gated = models.parse_hf_config_profile(gated_config, name="minimax-gated")
+    assert parsed_gated.has_attn_output_gate is True
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="matches no validated preset by geometry and config dtypes",
+    ):
+        models.model_profile_from_hf_config(gated_config)
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="matches no validated preset by geometry and config dtypes",
+    ):
+        advisor.resolve_model_profile(gated_config)
+
+    non_bool_config = load_hf_snapshot_config("minimax-m3.1-flash")
+    non_bool_text = non_bool_config["text_config"]
+    assert isinstance(non_bool_text, dict)
+    non_bool_text["attention_output_gate"] = "true"
+    with pytest.raises(
+        models.UnsupportedArchitectureError,
+        match="must be a boolean, got str",
+    ):
+        models.parse_hf_config_profile(non_bool_config, name="minimax-nonbool-gate")
