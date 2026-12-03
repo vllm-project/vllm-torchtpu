@@ -140,6 +140,7 @@ def _fused_head_reason(weight, vllm_config) -> str | None:
         DSparkDeepseekV41ForCausalLM,
     )
     from vllm_torchtpu.runner.utils import MIN_NUM_SEQS
+    from vllm_torchtpu.spec_decode import dspark as dspark_proposer
 
     spec = vllm_config.speculative_config
     if spec is None or spec.method != "dspark":
@@ -155,11 +156,13 @@ def _fused_head_reason(weight, vllm_config) -> str | None:
     )
     if rows is not None:
         return f"the fused greedy head reads the whole vocab for {rows} rows"
+    anchor = dspark_proposer.sample_from_anchor(spec)
     if DSparkDeepseekV41ForCausalLM.serves_fused_draft_sampler(
         weight,
         vllm_config.parallel_config.tensor_parallel_size,
         max_num_seqs,
-        spec.num_speculative_tokens,
+        dspark_proposer.query_block_size(spec.num_speculative_tokens, anchor),
+        anchor,
     ):
         return "the fused DSpark draft sampler reads the whole vocab"
     return None

@@ -340,8 +340,10 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
     SAMPLER_HEAD = (129280, 5120)
 
     @classmethod
-    def _sampler_runs(cls, tp_size: int, block_size: int) -> bool:
-        return tp_size == 1 and block_size == cls.SAMPLER_BLOCK
+    def _sampler_runs(
+        cls, tp_size: int, block_size: int, sample_from_anchor: bool
+    ) -> bool:
+        return tp_size == 1 and sample_from_anchor and block_size == cls.SAMPLER_BLOCK
 
     @classmethod
     def _sampler_takes_head(cls, weight) -> bool:
@@ -351,13 +353,18 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
     @classmethod
     def serves_fused_draft_sampler(
-        cls, weight, tp_size: int, max_reqs: int, block_size: int
+        cls,
+        weight,
+        tp_size: int,
+        max_reqs: int,
+        block_size: int,
+        sample_from_anchor: bool,
     ) -> bool:
         """Whether the fused draft sampler serves full draft batches of
         ``max_reqs`` requests over the whole head ``weight``."""
         return (
             max_reqs == cls.SAMPLER_REQS
-            and cls._sampler_runs(tp_size, block_size)
+            and cls._sampler_runs(tp_size, block_size, sample_from_anchor)
             and cls._sampler_takes_head(weight)
         )
 
@@ -423,7 +430,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
         self._decode_samples = None
         self._decode_logits = None
-        if not (sample_from_anchor and self._sampler_runs(tp_size, block_size)):
+        if not self._sampler_runs(tp_size, block_size, sample_from_anchor):
             return None
         assert self.lm_head is not None
         if vocab_parallel_head.is_vocab_parallel(self.lm_head):

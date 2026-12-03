@@ -107,7 +107,11 @@ def _head_setup(monkeypatch, vocab=VOCAB, width=WIDTH, device="cpu", **changes):
     )
     config = SimpleNamespace(
         parallel_config=parallel,
-        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=5),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=5,
+            draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(to_dict=dict)),
+        ),
         scheduler_config=SimpleNamespace(max_num_seqs=64),
         lora_config=None,
     )
@@ -127,6 +131,9 @@ def _head_setup(monkeypatch, vocab=VOCAB, width=WIDTH, device="cpu", **changes):
             lm_head.bias = torch.nn.Parameter(torch.zeros(vocab), requires_grad=False)
         elif name == "max_num_seqs":
             config.scheduler_config.max_num_seqs = value
+        elif name == "sample_from_anchor":
+            draft = config.speculative_config.draft_model_config
+            draft.hf_config.to_dict = lambda value=value: {"sample_from_anchor": value}
         elif hasattr(parallel, name):
             setattr(parallel, name, value)
         else:
@@ -182,6 +189,31 @@ def test_head_stays_whole_where_a_fused_head_reads_the_whole_vocab(monkeypatch, 
 
     head = _head_setup(monkeypatch, **flash)
     assert vocab_parallel_head.whole_head_reason(*head) is None
+
+
+def test_speculators_draft_layout_splits_the_head(monkeypatch):
+    """A speculators-format checkpoint (sample_from_anchor=False) drafts
+    blocks of 1 + K rows, which the fused draft sampler never serves, so with
+    48 requests and K=5 the head is split; the sampler agrees."""
+    import torch
+
+    from vllm_torchtpu.kernels import fused_greedy_head
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.dspark import (
+        DSparkDeepseekV41ForCausalLM,
+    )
+
+    monkeypatch.setattr(fused_greedy_head, "get_device_name", lambda: "cpu")
+    flash = dict(vocab=129280, width=5120, device="meta")
+    head = _head_setup(monkeypatch, max_num_seqs=48, **flash)
+    assert "draft sampler" in vocab_parallel_head.whole_head_reason(*head)
+    head = _head_setup(monkeypatch, max_num_seqs=48, sample_from_anchor=False, **flash)
+    assert vocab_parallel_head.whole_head_reason(*head) is None
+    model = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    sampler = model.prepare_tpu_draft_sampler(
+        tp_size=1, block_size=6, sample_from_anchor=False
+    )
+    assert sampler is None
 
 
 def test_fused_head_gates_come_from_their_owners(monkeypatch):
