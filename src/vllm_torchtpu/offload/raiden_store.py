@@ -144,6 +144,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _fp4_slot_layout() -> dict[str, tuple[int, int]]:
+    from vllm_torchtpu.offload.fp4 import configured_slot_layout
+
+    return configured_slot_layout()
+
+
 # Upper bound (seconds) on a scheduler-side drain of in-flight store/load
 # jobs whose source/destination blocks are about to be reused.
 _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
@@ -4172,11 +4179,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.tier_plan = self._build_tier_plan(
                 config, vllm_config, int(cpu_bytes_to_use)
             )
-        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS or envs.VLLM_TPU_OFFLOAD_FP4:
             raise ValueError(
-                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS is a "
-                "mode of the host tier classes and needs "
-                "VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_KEY_ROWS and "
+                "VLLM_TPU_OFFLOAD_FP4 are modes of the host tier classes and "
+                "need VLLM_TPU_OFFLOAD_TIER_CLASSES=1"
             )
 
         self._manager: OffloadingManager | None = None
@@ -4213,6 +4220,16 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 f"model {vllm_config.model_config.architecture!r} "
                 "(no registered offload hooks)"
             )
+        if envs.VLLM_TPU_OFFLOAD_FP4:
+            from vllm_torchtpu.offload import victim as _victim
+
+            if _victim.host_tier_policy() != "victim":
+                refused.append(
+                    "VLLM_TPU_OFFLOAD_FP4 without the victim policy "
+                    "(VLLM_TPU_OFFLOAD_TIER_POLICY=victim)"
+                )
+        elif envs.VLLM_TPU_OFFLOAD_FP4_GDN:
+            refused.append("VLLM_TPU_OFFLOAD_FP4_GDN without VLLM_TPU_OFFLOAD_FP4")
         if refused:
             raise ValueError(
                 "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_CLASSES serves "
@@ -4227,8 +4244,25 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             )
         key_row_bytes = None
         merged_key_row_bytes = self._merged_key_row_bytes(vllm_config)
-        if merged_key_row_bytes is None and envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
+        if merged_key_row_bytes is not None:
+            # Merged compressed keys: no compressed-key group; a mirror of the
+            # main class carries each block's keys from the carriers' key region.
+            if envs.VLLM_TPU_OFFLOAD_FP4:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: merged compressed keys are not "
+                    "combined with VLLM_TPU_OFFLOAD_FP4"
+                )
+        elif envs.VLLM_TPU_OFFLOAD_TIER_KEY_ROWS:
             key_row_bytes = self._compressed_key_live_bytes(vllm_config)
+        main_row_bytes = None
+        gdn_row_bytes = None
+        if envs.VLLM_TPU_OFFLOAD_FP4:
+            from vllm_torchtpu.offload.fp4 import fp4_gdn_page_bytes, fp4_page_bytes
+
+            page = worker_configs[0].kv_cache_groups[0].kv_cache_spec.page_size_bytes
+            main_row_bytes = fp4_page_bytes(page)
+            if envs.VLLM_TPU_OFFLOAD_FP4_GDN:
+                gdn_row_bytes = fp4_gdn_page_bytes(page)
         assert hooks is not None
         plan = build_tier_plan(
             worker_configs,
@@ -4237,6 +4271,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             budget,
             envs.VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO,
             key_row_bytes=key_row_bytes,
+            main_row_bytes=main_row_bytes,
+            gdn_row_bytes=gdn_row_bytes,
             merged_key_row_bytes=merged_key_row_bytes,
         )
         check_served_plan(plan)
@@ -4335,7 +4371,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     store_types=store_types,
                 )
             )
-        return TieredOffloadingManager(plan, managers)
+        return TieredOffloadingManager(
+            plan,
+            managers,
+            fp4_slots=_fp4_slot_layout() if envs.VLLM_TPU_OFFLOAD_FP4 else None,
+        )
 
     def _tier_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         """A class worker for every class this worker has regions for."""
@@ -4389,6 +4429,40 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if tier_class.rows_per_page > 1 or tier_class.mirror
                 else None
             )
+            fp4_kind = None
+            if envs.VLLM_TPU_OFFLOAD_FP4 and tier_class.kind == "main":
+                fp4_kind = "main"
+            elif envs.VLLM_TPU_OFFLOAD_FP4_GDN and tier_class.kind == "gdn":
+                fp4_kind = "gdn"
+            if fp4_kind is not None:
+                # VLLM_TPU_OFFLOAD_FP4(_GDN): the class registers its kind's transcoder
+                # staging buffers (one a region, rows of one FP4 page), not the pool.
+                # The gdn classes share one set: a slot is one key's whichever class.
+                import torch
+                from vllm.v1.kv_offload.base import CanonicalKVCacheTensor
+
+                from vllm_torchtpu.offload.fp4 import transcoder
+
+                t = transcoder(fp4_kind)
+                assert t is not None, f"VLLM_TPU_OFFLOAD_FP4: no {fp4_kind} transcoder"
+                assert set(indices) <= set(t.staging), (sorted(t.staging), indices)
+                assert t.row_bytes == tier_class.row_bytes, (
+                    t.row_bytes,
+                    tier_class.row_bytes,
+                )
+                row_bytes = tier_class.row_bytes
+                class_caches = CanonicalKVCaches(
+                    tensors=[
+                        CanonicalKVCacheTensor(
+                            tensor=t.staging[r]
+                            .view(torch.int8)
+                            .view(t.slots, row_bytes),
+                            page_size_bytes=row_bytes,
+                        )
+                        for r in indices
+                    ],
+                    group_data_refs=class_caches.group_data_refs,
+                )
             workers[tier_class.name] = RaidenStoreOffloadingWorker(
                 class_caches,
                 vllm_config=self.vllm_config,

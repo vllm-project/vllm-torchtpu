@@ -194,6 +194,10 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_FP4: bool = False
+    VLLM_TPU_OFFLOAD_FP4_SLOTS: int = 256
+    VLLM_TPU_OFFLOAD_FP4_GDN: bool = False
+    VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS: int = 0
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
@@ -1305,6 +1309,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
         "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
     ),
+    # With the tier classes and the victim policy: the main-KV class keeps FP4 (MXFP4:
+    # e2m1 values, one power-of-two scale per 32) on the host instead of the FP8 pool
+    # bytes. Each worker quantizes a victim block into an HBM staging slot before
+    # the step's forward and Raiden saves the slot; a load lands in a slot and is
+    # dequantized into the pool block before the request runs (offload/fp4.py).
+    # Lossy. Host-only.
+    "VLLM_TPU_OFFLOAD_FP4": env_bool("VLLM_TPU_OFFLOAD_FP4", default=False),
+    # HBM staging slots per main-KV region for VLLM_TPU_OFFLOAD_FP4 (one FP4 page each).
+    "VLLM_TPU_OFFLOAD_FP4_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_SLOTS", 256),
+    # With VLLM_TPU_OFFLOAD_FP4: the GDN state classes (gdn-*) keep MXFP4 on the host
+    # too, quantized from the pages' FP32 state words (13% of the page). Lossy:
+    # the recurrent state resumes from the dequantized values. Host-only.
+    "VLLM_TPU_OFFLOAD_FP4_GDN": env_bool("VLLM_TPU_OFFLOAD_FP4_GDN", default=False),
+    # HBM staging slots per GDN region for VLLM_TPU_OFFLOAD_FP4_GDN (0: as
+    # VLLM_TPU_OFFLOAD_FP4_SLOTS).
+    "VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS": env_int("VLLM_TPU_OFFLOAD_FP4_GDN_SLOTS", 0),
     # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
     # report "divergent local hybrid hits", so the local prefix hit is the
     # attention groups' cached run even when HBM keeps no recurrent-state
