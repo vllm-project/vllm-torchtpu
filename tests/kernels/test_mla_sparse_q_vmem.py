@@ -154,9 +154,7 @@ def test_sparse_attention_chunk_q_vmem_tpu7x_export_unpins_q():
         with mock.patch.object(
             tpu_info,
             "get_tpu_info",
-            return_value=tpu_info.get_tpu_info_for_chip(
-                tpu_info.ChipVersion.TPU_7X, 1
-            ),
+            return_value=tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1),
         ):
             exported = jax.export.export(jax.jit(fn), platforms=["tpu"])(
                 S((tokens, heads, 512), jnp.bfloat16),
@@ -196,10 +194,206 @@ def test_sparse_attention_chunk_q_vmem_tpu7x_export_unpins_q():
     assert _input_hbm_indices(mlir_on) == {5, 6}
 
 
-def test_sparse_ragged_paged_attention_static_argname_includes_q_vmem():
-    # Verify q_vmem is declared static on the JIT wrapper and gated by out_vmem.
-    import inspect
+def _attention_input_hbm_indices(mlir: str) -> set[int]:
+    for m in re.finditer(r'backend_config = "(.*?)"', mlir):
+        raw = m.group(1).replace(r"\22", '"')
+        if "output_memory_space_colors" not in raw:
+            continue
+        cfg = json.loads(raw)
+        return {
+            entry["operand_index"]
+            for entry in cfg["custom_call_config"].get("input_memory_space_colors", [])
+            if entry.get("color") == 0
+        }
+    raise AssertionError(
+        "attention custom_call with output_memory_space_colors not found"
+    )
 
-    sig = inspect.signature(sparse_mla.sparse_ragged_paged_attention)
-    assert "q_vmem" in sig.parameters
-    assert sig.parameters["q_vmem"].default is False
+
+def test_sparse_ragged_paged_attention_q_vmem_static_and_gating():
+    """Real `jax.export.export` through `sparse_ragged_paged_attention` verifies
+    `q_vmem` is in `static_argnames` and gated by `out_vmem > 0` and single-chunk."""
+    tokens, heads, topk, cap = 64, 32, 2048, 512
+    pages, page_size = 32, 256
+    S = jax.ShapeDtypeStruct
+
+    def _export_wrapper(*, out_vmem: int, q_vmem: bool, chunk_size: int = 512) -> str:
+        def fn(q, nope, rope, topk_idx, block_tables, cu_q_lens, dist, q_pe):
+            return sparse_mla.sparse_ragged_paged_attention(
+                q,
+                nope,
+                rope,
+                topk_idx,
+                block_tables,
+                cu_q_lens,
+                dist,
+                sm_scale=0.125,
+                k_scale=0.75,
+                return_lse=True,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=chunk_size,
+                topk_cap=cap,
+                small_chunk_batch_size=4,
+                small_chunk_tokens=32,
+                q_pe=q_pe,
+                lse_lane_dense=True,
+                lse_mask_empty=True,
+                is_dcp_mode=True,
+                fused_window_prep=True,
+                decode_row_widths=(128, 256, 384),
+                decode_body_levers=sparse_mla.DECODE_BODY_DEFAULT,
+                out_vmem=out_vmem,
+                q_vmem=q_vmem,
+            )
+
+        from jax._src import tpu_info as jax_tpu_info
+
+        info_7x = tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1)
+        with (
+            mock.patch.object(jax_tpu_info, "get_tpu_info", return_value=info_7x),
+            mock.patch.object(jax_tpu_info, "is_tpu_device", return_value=True),
+            mock.patch.object(tpu_info, "get_tpu_info", return_value=info_7x),
+            mock.patch.object(tpu_info, "is_tpu_device", return_value=True),
+            mock.patch.object(pltpu, "get_tpu_info", return_value=info_7x),
+        ):
+            exported = jax.export.export(jax.jit(fn), platforms=["tpu"])(
+                S((tokens, heads, 512), jnp.bfloat16),
+                S((pages, page_size, 128), jnp.uint32),
+                S((pages, page_size // 4, 128), jnp.uint32),
+                S((tokens, topk), jnp.int32),
+                S((pages * 16,), jnp.int32),
+                S((17,), jnp.int32),
+                S((3,), jnp.int32),
+                S((tokens, heads, 64), jnp.bfloat16),
+            )
+            return exported.mlir_module()
+
+    ov = 32 * 1024 * 1024
+    mlir_ov_off = _export_wrapper(out_vmem=ov, q_vmem=False)
+    mlir_ov_on = _export_wrapper(out_vmem=ov, q_vmem=True)
+    mlir_no_ov = _export_wrapper(out_vmem=0, q_vmem=True)
+    mlir_multi = _export_wrapper(out_vmem=ov, q_vmem=True, chunk_size=32)
+
+    assert "-ov" in mlir_ov_off and "-ov-qv" not in mlir_ov_off
+    assert "-ov-qv" in mlir_ov_on
+    assert "-ov" not in mlir_no_ov and "-ov-qv" not in mlir_no_ov
+    assert "-ov" not in mlir_multi and "-ov-qv" not in mlir_multi
+    # q and q_pe are unpinned when q_vmem=True under single-chunk out_vmem.
+    assert len(_attention_input_hbm_indices(mlir_ov_on)) == (
+        len(_attention_input_hbm_indices(mlir_ov_off)) - 2
+    )
+
+
+def test_sparse_mla_attention_dcp_forwards_q_vmem(monkeypatch):
+    """`sparse_mla_attention_dcp` forwards `q_vmem` gated by
+    `TPU_DCP_MLA_Q_VMEM_MAX_TOKENS` and warns once if it exceeds
+    `TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS`."""
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    from vllm_torchtpu.kernels.deepseek_v4 import streamindex_topk
+    from vllm_torchtpu.kernels.mla import kv_cache_utils
+    from vllm_torchtpu.layers.core import attention_interface
+
+    tokens, dcp_size, heads, topk = 64, 2, 16, 128
+    pages, page_size = 8, 256
+    nope_spec = kv_cache_utils.SparseMLAKVCacheSpec.create(
+        kv_cache_utils.KVCacheType.NOPE,
+        kv_cache_utils.KVCacheLayout.SPARSECORE,
+        num_pages=pages,
+        page_size=page_size,
+        head_dim=512,
+    )
+    rope_spec = kv_cache_utils.SparseMLAKVCacheSpec.create(
+        kv_cache_utils.KVCacheType.ROPE,
+        kv_cache_utils.KVCacheLayout.SPARSECORE,
+        num_pages=pages,
+        page_size=page_size,
+        head_dim=64,
+    )
+    dcp_axis = streamindex_topk.DCP_AXIS_NAME
+    mesh = jax.sharding.AbstractMesh((dcp_size,), (dcp_axis,))
+    sharded = NamedSharding(mesh, PartitionSpec(dcp_axis))
+    replicated = NamedSharding(mesh, PartitionSpec())
+    S = jax.ShapeDtypeStruct
+
+    recorded: list[dict] = []
+    warnings: list[tuple] = []
+
+    def _fake_attn(q, *args, **kwargs):
+        recorded.append({"out_vmem": kwargs["out_vmem"], "q_vmem": kwargs["q_vmem"]})
+        out = jnp.zeros((q.shape[0], q.shape[1], 512), q.dtype)
+        lse = jnp.zeros((q.shape[0], q.shape[1]), jnp.float32)
+        return (out, lse)
+
+    monkeypatch.setattr(
+        attention_interface.sparse_mla_kernel,
+        "sparse_ragged_paged_attention",
+        _fake_attn,
+    )
+    monkeypatch.setattr(
+        attention_interface,
+        "update_sparse_mla_kv_cache_dcp",
+        lambda nope, rope, *a, **kw: (nope, rope),
+    )
+    monkeypatch.setattr(
+        attention_interface.logger, "warning_once", lambda *a: warnings.append(a)
+    )
+    monkeypatch.setenv("TPU_MLA_KV_WRITE_IN_GATHER", "0")
+    monkeypatch.setenv("TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS", "64")
+
+    def _trace(q_vmem_max: int):
+        recorded.clear()
+        monkeypatch.setenv("TPU_DCP_MLA_Q_VMEM_MAX_TOKENS", str(q_vmem_max))
+        jax.eval_shape(
+            lambda ql, qp, kvc, kpe, cn, cr, ti, sl, bt, qsl, dist: (
+                attention_interface.sparse_mla_attention_dcp(
+                    ql,
+                    qp,
+                    kvc,
+                    kpe,
+                    cn,
+                    cr,
+                    ti,
+                    sl,
+                    bt,
+                    qsl,
+                    dist,
+                    mesh=mesh,
+                    nope_spec=nope_spec,
+                    rope_spec=rope_spec,
+                    dcp_size=dcp_size,
+                    interleave_size=1,
+                )
+            ),
+            S((tokens, heads, 512), jnp.bfloat16, sharding=replicated),
+            S((tokens, heads, 64), jnp.bfloat16, sharding=replicated),
+            S((tokens, 512), jnp.bfloat16, sharding=replicated),
+            S((tokens, 64), jnp.bfloat16, sharding=replicated),
+            S(
+                (dcp_size * nope_spec.shape[0], *nope_spec.shape[1:]),
+                nope_spec.jax_dtype,
+                sharding=sharded,
+            ),
+            S(
+                (dcp_size * rope_spec.shape[0], *rope_spec.shape[1:]),
+                rope_spec.jax_dtype,
+                sharding=sharded,
+            ),
+            S((dcp_size * tokens, topk), jnp.int32, sharding=sharded),
+            S((16,), jnp.int32, sharding=replicated),
+            S((pages * 16,), jnp.int32, sharding=replicated),
+            S((17,), jnp.int32, sharding=replicated),
+            S((3,), jnp.int32, sharding=replicated),
+        )
+        assert len(recorded) == 1
+        return recorded[0]
+
+    assert _trace(0)["q_vmem"] is False
+    assert _trace(64)["q_vmem"] is True
+    assert _trace(32)["q_vmem"] is False
+    assert warnings == []
+
+    # Setting q_vmem cutoff above out_vmem cutoff triggers warning_once.
+    assert _trace(128)["q_vmem"] is True
+    assert len(warnings) == 1
+    assert warnings[0][1:3] == (128, 64)
