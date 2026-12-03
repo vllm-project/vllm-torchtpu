@@ -14,9 +14,9 @@
 # Provenance: model-owned copy of
 #   src/vllm_torchtpu/kernels/sparse_core/ragged_gather_reduce_v3.py
 #   (reference at 2da662afb2f6a7). Qwen3.8 non-EP changes:
-#   dense_runs static run-table accumulation (dense_mode reg/addupdate),
-#   bench_mode attribution controls, x_packed / unpack_rows / packed
-#   column-partitioning, and explicit static args (no global envs read).
+#   dense_runs static run-table accumulation (dense_mode="reg"),
+#   x_packed / packed column-partitioning, presorted metadata fast path,
+#   and explicit static args (no global envs read).
 """Experimental destination-major SparseCore gather-reduce.
 
 The v2 kernel streams valid routes and scatters FP32 partial rows.  This
@@ -37,9 +37,8 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
-from vllm_torchtpu.logger import init_logger
 
-logger = init_logger(__name__)
+from .gmm_v2 import unpack_halves
 
 _TOKEN_SUBCHUNK = 16
 _NUM_TOKEN_SUBCHUNKS = 4
@@ -48,37 +47,13 @@ _ROUTE_INDEX_BITS = 20
 _ROUTE_INDEX_MASK = (1 << _ROUTE_INDEX_BITS) - 1
 
 
-_VALID_BENCH_MODES = frozenset(
-    {"", "skip_math", "half_cols", "dense_pairadd", "dense_forcegate"}
-)
-
-
-def _bench_mode(mode: str = "") -> str:
-    """Bench-only attribution knob (``bench_mode``): "skip_math" keeps the row
-    gathers and drops the scatter-adds, "half_cols" scatter-adds the first half
-    of each column partition. With ``dense_mode="reg"``, "dense_pairadd"
-    reassociates each run's sums and "dense_forcegate" sends partial blocks
-    through the run table: must-fail controls of the hash comparison. Must stay
-    unset in serving (the output is then wrong)."""
-    normalized = mode.strip()
-    if normalized not in _VALID_BENCH_MODES:
-        raise ValueError(
-            f"bench_mode={normalized!r}: expected one of {sorted(_VALID_BENCH_MODES)}"
-        )
-    return normalized
-
-
 def _dense_mode(mode: str = "") -> str:
     """``dense_mode``: accumulate all-valid blocks with a static run table
-    instead of indexed scatter-adds. "reg" sums each destination's consecutive
-    routes in registers (one load and one store per run); "addupdate" keeps the
-    memory-side add but as contiguous row updates. Unset = the indexed
-    scatter-add for every block. Same additions in the same order either way."""
+    instead of indexed scatter-adds ("reg" sums consecutive routes per
+    destination in registers; "" uses indexed scatter-add for every block)."""
     normalized = mode.strip()
-    if normalized not in ("", "reg", "addupdate"):
-        raise ValueError(
-            f"dense_mode={normalized!r}: expected 'reg', 'addupdate', or ''"
-        )
+    if normalized not in ("", "reg"):
+        raise ValueError(f"dense_mode={normalized!r}: expected 'reg' or ''")
     return normalized
 
 
@@ -190,7 +165,6 @@ def _main_kernel(
     num_column_partitions: int,
     blocks_per_row_partition: int,
     topk: int,
-    bench_mode: str = "",
     dense_mode: str = "",
     x_packed: bool = False,
 ):
@@ -402,15 +376,9 @@ def _main_kernel(
                             mask=scatter_mask,
                         )
 
-            if bench_mode == "skip_math":
-                return
-            math_col_size = (
-                gather_cols // 2 if bench_mode == "half_cols" else gather_cols
-            )
-
             @pl.when(fixed_two_routes)
             def run_fixed_two_route_path():
-                plsc.parallel_loop(0, math_col_size, step=_TOKEN_SUBCHUNK)(
+                plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                     fixed_two_route_column_loop
                 )
 
@@ -419,19 +387,14 @@ def _main_kernel(
             # scatter-adds. Each destination's routes are added in lane order
             # starting from the stored value (the zeroed +0.0 or the carried
             # partial sum), exactly the scatter-add's sequence.
-            use_dense = dense_mode in ("reg", "addupdate") and topk != 2
+            use_dense = dense_mode == "reg" and topk != 2
             dense = jnp.bool_(False)
             if use_dense:
                 n_phase, tok_per_period, table = dense_runs(topk)
                 dense = valid_route_count == metadata_block_size
-                if (
-                    bench_mode == "dense_forcegate"
-                ):  # must-fail control: partial blocks too
-                    dense = valid_route_count > 0
                 period = route_chunk // n_phase
                 phase = route_chunk - period * n_phase
                 base_token = period * tok_per_period
-                pair_add = bench_mode == "dense_pairadd"  # must-fail control
 
                 def weighted(route_lane, col_slice):
                     value_i32 = gather_ref[route_lane, col_slice]
@@ -452,56 +415,21 @@ def _main_kernel(
                             lo_slice = pl.ds(col_offset + gather_cols, _TOKEN_SUBCHUNK)
                             for tok, first, length in runs:
                                 row = base_token + tok
-                                if dense_mode == "addupdate":
-                                    for route_lane in range(first, first + length):
-                                        high, low = packed_halves(route_lane, col_slice)
-                                        plsc.addupdate(
-                                            accum_vmem_ref.at[row, col_slice], high
-                                        )
-                                        plsc.addupdate(
-                                            accum_vmem_ref.at[row, lo_slice], low
-                                        )
-                                    continue
                                 acc_hi = accum_vmem_ref[row, col_slice]
                                 acc_lo = accum_vmem_ref[row, lo_slice]
-                                lanes = range(first, first + length)
-                                if pair_add:
-                                    lanes = list(lanes)
-                                    while len(lanes) >= 2:
-                                        h0, l0 = packed_halves(lanes[0], col_slice)
-                                        h1, l1 = packed_halves(lanes[1], col_slice)
-                                        acc_hi = acc_hi + (h0 + h1)
-                                        acc_lo = acc_lo + (l0 + l1)
-                                        lanes = lanes[2:]
-                                for route_lane in lanes:
+                                for route_lane in range(first, first + length):
                                     high, low = packed_halves(route_lane, col_slice)
                                     acc_hi = acc_hi + high
                                     acc_lo = acc_lo + low
                                 accum_vmem_ref[row, col_slice] = acc_hi
                                 accum_vmem_ref[row, lo_slice] = acc_lo
-                            return
-                        for tok, first, length in runs:
-                            row = base_token + tok
-                            lanes = range(first, first + length)
-                            if dense_mode == "addupdate":
-                                for route_lane in lanes:
-                                    plsc.addupdate(
-                                        accum_vmem_ref.at[row, col_slice],
-                                        weighted(route_lane, col_slice),
-                                    )
-                                continue
-                            acc = accum_vmem_ref[row, col_slice]
-                            if pair_add:
-                                lanes = list(lanes)
-                                while len(lanes) >= 2:
-                                    acc = acc + (
-                                        weighted(lanes[0], col_slice)
-                                        + weighted(lanes[1], col_slice)
-                                    )
-                                    lanes = lanes[2:]
-                            for route_lane in lanes:
-                                acc = acc + weighted(route_lane, col_slice)
-                            accum_vmem_ref[row, col_slice] = acc
+                        else:
+                            for tok, first, length in runs:
+                                row = base_token + tok
+                                acc = accum_vmem_ref[row, col_slice]
+                                for route_lane in range(first, first + length):
+                                    acc = acc + weighted(route_lane, col_slice)
+                                accum_vmem_ref[row, col_slice] = acc
 
                     return body
 
@@ -509,7 +437,7 @@ def _main_kernel(
 
                     @pl.when(jnp.logical_and(dense, phase == k))
                     def run_dense_path(runs=runs):
-                        plsc.parallel_loop(0, math_col_size, step=_TOKEN_SUBCHUNK)(
+                        plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                             dense_column_loop(runs)
                         )
 
@@ -519,7 +447,7 @@ def _main_kernel(
                 )
             )
             def run_generic_path():
-                plsc.parallel_loop(0, math_col_size, step=_TOKEN_SUBCHUNK)(
+                plsc.parallel_loop(0, gather_cols, step=_TOKEN_SUBCHUNK)(
                     packed_generic_column_loop if x_packed else generic_column_loop
                 )
 
@@ -598,106 +526,27 @@ def _main_kernel(
     )
 
 
-def unpack_rows(x: jax.Array) -> jax.Array:
-    """uint32 [rows, h] packed by gmm_v2 pack_out -> bf16 [rows, 2h] (exact)."""
-    hi = jax.lax.bitcast_convert_type(
-        jnp.bitwise_and(x, jnp.uint32(0xFFFF0000)), jnp.float32
-    )
-    lo = jax.lax.bitcast_convert_type(jnp.left_shift(x, jnp.uint32(16)), jnp.float32)
-    return jnp.concatenate([hi.astype(jnp.bfloat16), lo.astype(jnp.bfloat16)], axis=-1)
+def blocks_presorted(valid_blocks: jax.Array) -> jax.Array:
+    """Whether every block's valid routes form a prefix (valid never rises along
+    a block); then the stable partition argsort(~valid) is the identity."""
+    v8 = valid_blocks.astype(jnp.int8)
+    return jnp.all(v8[:, 1:] <= v8[:, :-1])
 
 
-@functools.partial(
-    jax.jit,
-    static_argnames=("reduce_group_size", "x_packed", "dense_mode", "bench_mode"),
-)
-def ragged_gather_reduce(
-    x: jax.Array,
+def build_route_metadata(
     indices: jax.Array,
     topk_weights: jax.Array,
     valid_rows_mask: jax.Array,
     reduce_group_size: int,
-    x_packed: bool = False,
-    dense_mode: str = "",
-    bench_mode: str = "",
-) -> jax.Array:
-    """Destination-major prototype for MoE output combine.
+    num_row_partitions: int,
+    presorted: str = "",
+) -> tuple[jax.Array, jax.Array, jax.Array, int, int]:
+    """Build destination-major route metadata (pure JAX).
 
-    x_packed: x is gmm_v2's pack_out layout, uint32 [rows, hidden / 2]; the
-    result is the same bf16 [tokens, hidden] as for the unpacked rows."""
-    bench_mode = _bench_mode(bench_mode)
-    dense_mode = _dense_mode(dense_mode)
-    if bench_mode:
-        logger.warning_once(
-            "ragged_gather_reduce_v3 running with bench_mode=%r; "
-            "outputs are intentionally altered for benchmarking.",
-            bench_mode,
-        )
-    sc_info = get_sparse_core_info()
-    if x_packed:
-        assert x.dtype == jnp.uint32, x.dtype
-        hidden = 2 * x.shape[-1]
-        num_column_partitions = (
-            partition_counts(hidden, pltpu.get_tpu_info(), packed=True)[0]
-            if sc_info is not None
-            else 1
-        )
-        if (
-            sc_info is None
-            or (hidden // 2) % (num_column_partitions * pltpu.get_tpu_info().num_lanes)
-            != 0
-            or jnp.size(x) * 4 * 2 < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6
-        ):
-            return _fallback_implementation(
-                unpack_rows(x),
-                indices,
-                topk_weights,
-                valid_rows_mask,
-                reduce_group_size,
-            )
-    if not x_packed and (
-        sc_info is None
-        or x.dtype != jnp.bfloat16
-        or x.shape[-1] % pltpu.get_tpu_info().num_lanes != 0
-    ):
-        return _fallback_implementation(
-            x,
-            indices,
-            topk_weights,
-            valid_rows_mask,
-            reduce_group_size,
-        )
-    dtype_bytes = jax.dtypes.itemsize_bits(x.dtype) // 8
-    if (
-        not x_packed
-        and jnp.size(x) * dtype_bytes * 2
-        < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6
-    ):
-        return _fallback_implementation(
-            x,
-            indices,
-            topk_weights,
-            valid_rows_mask,
-            reduce_group_size,
-        )
-
-    input_size = indices.size
-    if input_size % reduce_group_size != 0:
-        raise ValueError(f"{input_size=} must be divisible by {reduce_group_size=}")
-    # SparseCore row-packing views BF16 as pairs of rows.
-    if x.shape[0] % 2 and not x_packed:
-        x = jnp.pad(x, ((0, 1), (0, 0)))
-    num_tokens = input_size // reduce_group_size
-    hidden_size = 2 * x.shape[-1] if x_packed else x.shape[-1]
-    if x.shape[0] > 1 << _ROUTE_INDEX_BITS:
-        raise ValueError(
-            f"destination-major prototype supports at most "
-            f"{1 << _ROUTE_INDEX_BITS} source rows, got {x.shape[0]}"
-        )
-    num_column_partitions, num_row_partitions = partition_counts(
-        hidden_size, pltpu.get_tpu_info(), packed=x_packed
-    )
-
+    Returns (route_metadata, route_weights, route_counts, padded_num_tokens,
+    num_blocks).
+    """
+    num_tokens = indices.size // reduce_group_size
     token_alignment = num_row_partitions * _TOKEN_BLOCK
     padded_num_tokens = _align_to(num_tokens, token_alignment)
     token_padding = padded_num_tokens - num_tokens
@@ -718,15 +567,31 @@ def ragged_gather_reduce(
         jnp.arange(_TOKEN_BLOCK, dtype=jnp.int32), reduce_group_size
     )
     destination_blocks = jnp.broadcast_to(destination_template, indices_blocks.shape)
+    weights_blocks = weights_2d.reshape(num_blocks, metadata_block_size)
 
     # A stable boolean partition keeps routes for each destination adjacent
     # while placing the exact valid prefix first in every destination block.
-    route_order = jnp.argsort(~valid_blocks, axis=1, stable=True)
-    compact_valid = jnp.take_along_axis(valid_blocks, route_order, axis=1)
-    route_indices = jnp.take_along_axis(indices_blocks, route_order, axis=1)
-    route_destinations = jnp.take_along_axis(destination_blocks, route_order, axis=1)
-    weights_blocks = weights_2d.reshape(num_blocks, metadata_block_size)
-    route_weights = jnp.take_along_axis(weights_blocks, route_order, axis=1)
+    def partition(valid_b, indices_b, destinations_b, weights_b):
+        route_order = jnp.argsort(~valid_b, axis=1, stable=True)
+        return tuple(
+            jnp.take_along_axis(a, route_order, axis=1)
+            for a in (valid_b, indices_b, destinations_b, weights_b)
+        )
+
+    operands = (valid_blocks, indices_blocks, destination_blocks, weights_blocks)
+    if presorted == "static":
+        compact_valid, route_indices, route_destinations, route_weights = operands
+    elif presorted == "check":
+        compact_valid, route_indices, route_destinations, route_weights = jax.lax.cond(
+            blocks_presorted(valid_blocks), lambda *a: tuple(a), partition, *operands
+        )
+    elif presorted:
+        raise ValueError(f"presorted={presorted!r}: expected '', 'static', or 'check'")
+    else:
+        compact_valid, route_indices, route_destinations, route_weights = partition(
+            *operands
+        )
+
     route_indices = jnp.where(compact_valid, route_indices, 0).astype(jnp.int32)
     route_destinations = jnp.where(compact_valid, route_destinations, 0).astype(
         jnp.int32
@@ -757,6 +622,87 @@ def ragged_gather_reduce(
     route_counts = jnp.broadcast_to(
         route_counts[:, None], (num_blocks, _TOKEN_SUBCHUNK)
     ).reshape(-1)
+    return route_metadata, route_weights, route_counts, padded_num_tokens, num_blocks
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("reduce_group_size", "x_packed", "dense_mode", "presorted"),
+)
+def ragged_gather_reduce(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    reduce_group_size: int,
+    x_packed: bool = False,
+    dense_mode: str = "",
+    presorted: str = "",
+) -> jax.Array:
+    """Destination-major prototype for MoE output combine.
+
+    x_packed: x is gmm_v2's pack_out layout, uint32 [rows, hidden / 2]; the
+    result is the same bf16 [tokens, hidden] as for the unpacked rows.
+
+    presorted: skip the per-block stable partition sort when every destination
+    block's valid routes already form a prefix ("check" verifies at runtime via
+    lax.cond; "static" assumes it; "" always sorts)."""
+    dense_mode = _dense_mode(dense_mode)
+    if presorted not in ("", "check", "static"):
+        raise ValueError(f"presorted={presorted!r}: expected '', 'static', or 'check'")
+    sc_info = get_sparse_core_info()
+    hidden_size = 2 * x.shape[-1] if x_packed else x.shape[-1]
+    if x_packed:
+        assert x.dtype == jnp.uint32, x.dtype
+    use_fallback = sc_info is None
+    if not use_fallback:
+        tpu_info = pltpu.get_tpu_info()
+        vmem_bytes = jnp.size(x) * (jax.dtypes.itemsize_bits(x.dtype) // 8) * 2
+        if x_packed:
+            num_col_parts = partition_counts(hidden_size, tpu_info, packed=True)[0]
+            use_fallback = (hidden_size // 2) % (
+                num_col_parts * tpu_info.num_lanes
+            ) != 0 or vmem_bytes < tpu_info.vmem_capacity_bytes * 0.6
+        else:
+            use_fallback = (
+                x.dtype != jnp.bfloat16
+                or hidden_size % tpu_info.num_lanes != 0
+                or vmem_bytes < tpu_info.vmem_capacity_bytes * 0.6
+            )
+    if use_fallback:
+        return _fallback_implementation(
+            unpack_halves(x) if x_packed else x,
+            indices,
+            topk_weights,
+            valid_rows_mask,
+            reduce_group_size,
+        )
+
+    input_size = indices.size
+    if input_size % reduce_group_size != 0:
+        raise ValueError(f"{input_size=} must be divisible by {reduce_group_size=}")
+    # SparseCore row-packing views BF16 as pairs of rows.
+    if x.shape[0] % 2 and not x_packed:
+        x = jnp.pad(x, ((0, 1), (0, 0)))
+    num_tokens = input_size // reduce_group_size
+    if x.shape[0] > 1 << _ROUTE_INDEX_BITS:
+        raise ValueError(
+            f"destination-major prototype supports at most "
+            f"{1 << _ROUTE_INDEX_BITS} source rows, got {x.shape[0]}"
+        )
+    num_column_partitions, num_row_partitions = partition_counts(
+        hidden_size, pltpu.get_tpu_info(), packed=x_packed
+    )
+    route_metadata, route_weights, route_counts, padded_num_tokens, num_blocks = (
+        build_route_metadata(
+            indices,
+            topk_weights,
+            valid_rows_mask,
+            reduce_group_size,
+            num_row_partitions,
+            presorted,
+        )
+    )
 
     col_size = hidden_size // num_column_partitions
     blocks_per_row_partition = num_blocks // num_row_partitions
@@ -776,7 +722,6 @@ def ragged_gather_reduce(
             num_column_partitions=num_column_partitions,
             blocks_per_row_partition=blocks_per_row_partition,
             topk=reduce_group_size,
-            bench_mode=bench_mode,
             dense_mode=dense_mode,
             x_packed=x_packed,
         ),
@@ -793,7 +738,6 @@ def ragged_gather_reduce(
         ),
         mesh=vector_mesh,
         name="sc_ragged_gather_reduce_v3"
-        + (f"_{bench_mode}" if bench_mode else "")
         + (f"_dense_{dense_mode}" if dense_mode else "")
         + ("_packed" if x_packed else ""),
     )(x, route_metadata, route_weights, route_counts)
