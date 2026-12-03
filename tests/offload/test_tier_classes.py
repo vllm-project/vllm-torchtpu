@@ -483,6 +483,100 @@ def test_prepare_load_merges_key_sources_and_forwards_request_lifecycle():
     assert all("req-life" not in m._live_req_ids for m in tier.managers)
 
 
+def test_tiered_fp4_slots_and_run_fp4_sync(monkeypatch):
+    from vllm_torchtpu.offload import fp4, raiden_connector
+    from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+    from vllm_torchtpu.offload.tier_classes import (
+        TierClass,
+        TieredOffloadingManager,
+        TierPlan,
+    )
+
+    one = ((0,),)
+    classes = (
+        TierClass("main", 0, "main", (MAIN,), one, 100),
+        TierClass("ple", 1, "ple", (PLE,), one, 100),
+    )
+    plan = TierPlan(classes, budget=0, ratio=2.0, token_blocks=8, checkpoints=4)
+    stores = {c.name: FakeKVCacheStore() for c in classes}
+    managers = [
+        RaidenOffloadingManager(
+            kernel_physical_blocks_capacity=plan.capacity(c),
+            offload_logical_blocks_capacity=plan.capacity(c),
+            device_block_size_factor=1,
+            world_size=1,
+            raiden_controller_port=0,
+            raiden_job_name=f"test-{c.name}",
+            track_held=True,
+            store=stores[c.name],
+            store_types=FAKE_STORE_TYPES,
+        )
+        for c in classes
+    ]
+    tier = TieredOffloadingManager(plan, managers, fp4_slots={"main": (0, 2)})
+    m1, m2, p1 = _key(1, MAIN), _key(2, MAIN), _key(1, PLE)
+
+    # Store binding uses staging slots and refuses when exhausted.
+    slots = tier.fp4_bind_store(10, [m1, m2])
+    assert slots is not None and len(slots) == 2
+    assert tier.fp4_bind_store(11, [_key(3, MAIN)]) is None
+    tier.submit_store_job(10, [m1, m2], [20, 21])
+    stores["main"].complete_save([_sub(m1), _sub(m2)])
+    (done,) = tier.poll_finished_jobs()
+    assert done.success and tier.fp4_free_by_kind() == {"main": 2}
+
+    # Load into FP4 class lands in staging slots and emits dequant pairs on finish.
+    _resident(stores["ple"], p1)
+    spec = tier.prepare_load([m1, p1], _ctx("r1"))
+    assert spec.pinned
+    tier.submit_load_job(12, spec.keys, [30, 31], "r1")
+    stores["main"].complete_load([_sub(m1)])
+    stores["ple"].complete_load([_sub(p1)])
+    (done,) = tier.poll_finished_jobs()
+    assert done.success
+    dequant, release = tier.take_fp4_dequant()
+    assert len(dequant) == 1 and dequant[0][1] == 30 and release == [dequant[0][0]]
+    tier.fp4_give(release)
+    assert tier.fp4_free_by_kind() == {"main": 2}
+
+    # _run_fp4 must dispatch deferred writes before recording the fence event.
+    events = []
+    pool_t = torch.zeros(1)
+    stage_t = torch.zeros(1)
+    fake_t = NS(
+        owns=lambda s: 0 <= s < 2,
+        staging={0: stage_t},
+        pools={0: pool_t},
+        quantize=lambda pairs: events.append(("quant", list(pairs))),
+        dequantize=lambda pairs: events.append(("dequant", list(pairs))),
+    )
+    monkeypatch.setattr(fp4, "transcoders", lambda: [fake_t])
+    monkeypatch.setattr(
+        raiden_connector,
+        "_enqueue_pool_writes",
+        lambda ts: events.append(("sync", list(ts))),
+    )
+    monkeypatch.setattr(
+        raiden_connector,
+        "_record_fence_event",
+        lambda: events.append(("event",)) or "evt",
+    )
+    conn = object.__new__(raiden_connector.TPURaidenOffloadingConnector)
+    conn._get_connector_metadata = lambda: (
+        raiden_connector.RaidenOffloadingConnectorMetadata(
+            load_jobs={},
+            store_jobs={},
+            fp4_quant=[(5, 0)],
+            fp4_dequant=[(1, 6)],
+            fp4_token=42,
+        )
+    )
+    conn._run_fp4()
+    assert [e[0] for e in events] == ["quant", "dequant", "sync", "event"]
+    assert events[2][1] == [stage_t, pool_t]
+    assert conn._fp4_pending == [(42, "evt")]
+
+
 def test_tier_worker_indexes_group_data_refs_by_offloading_group_id(monkeypatch):
     """A non-prefix-cacheable group at index 0 shifts group_data_refs indices relative
     to kv_cache_groups; _tier_worker must map refs by get_offloading_group_ids."""
@@ -564,6 +658,8 @@ def test_tier_worker_indexes_group_data_refs_by_offloading_group_id(monkeypatch)
 
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: NS(rank_in_group=0))
     monkeypatch.setattr(raiden_store, "RaidenStoreOffloadingWorker", _FakeWorker)
+    monkeypatch.setattr(raiden_store.envs, "VLLM_TPU_OFFLOAD_FP4", False)
+    monkeypatch.setattr(raiden_store.envs, "VLLM_TPU_OFFLOAD_FP4_GDN", False)
 
     spec._tier_worker(kv_caches)
     assert list(created) == ["main"]
