@@ -195,6 +195,18 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
                 "PCP x DCP needs --cp-kv-cache-interleave-size to be a multiple of "
                 f"{WORD_BYTES}, got {interleave_size}."
             )
+        if vllm_config.kv_transfer_config is not None:
+            raise NotImplementedError("HeadTail PCP does not support KV connectors.")
+        if parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "HeadTail PCP does not support pipeline parallelism."
+            )
+        if parallel_config.data_parallel_size != 1:
+            raise NotImplementedError("HeadTail PCP does not support data parallelism.")
+        if vllm_config.speculative_config is not None:
+            raise NotImplementedError(
+                "HeadTail PCP does not support speculative decoding."
+            )
     else:
         interleave_size = int(parallel_config.cp_kv_cache_interleave_size)
         if pcp_size > 1:
@@ -202,6 +214,16 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
                 model_config.architecture, interleave_size
             )
         validate_interleaved_pcp_params(pcp_size, dcp_size, interleave_size)
+        spec_cfg = vllm_config.speculative_config
+        if spec_cfg is not None:
+            if spec_cfg.method != "mtp":
+                raise NotImplementedError(
+                    "PCP speculative decoding currently requires method=mtp."
+                )
+            if spec_cfg.num_speculative_tokens != 1:
+                raise NotImplementedError(
+                    "PCP MTP currently requires num_speculative_tokens=1."
+                )
 
     if model_config.is_multimodal_model and not (
         plan is PcpShardingPlanName.INTERLEAVED
@@ -219,21 +241,11 @@ def validate_pcp_manager_config(vllm_config: Any) -> PcpShardingPlanName:
 
     if model_config.runner_type == "pooling":
         raise NotImplementedError("PCP manager does not support pooling models.")
-    if vllm_config.kv_transfer_config is not None:
-        raise NotImplementedError("PCP manager does not support KV connectors.")
     _validate_moe_expert_parallel(
         parallel_config.is_moe_model is True,
         bool(parallel_config.enable_expert_parallel),
         pcp_size,
     )
-    if parallel_config.pipeline_parallel_size != 1:
-        raise NotImplementedError("PCP manager does not support pipeline parallelism.")
-    if parallel_config.data_parallel_size != 1:
-        raise NotImplementedError("PCP manager does not support data parallelism.")
-    if vllm_config.speculative_config is not None:
-        raise NotImplementedError(
-            "PCP manager does not support speculative decoding yet."
-        )
     if vllm_config.lora_config is not None:
         raise NotImplementedError("PCP manager does not support LoRA.")
     return plan
