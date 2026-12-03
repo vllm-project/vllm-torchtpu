@@ -170,7 +170,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
-            act, probe, wsplit=1):
+            act, probe, wsplit=1, wdma=False):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -178,7 +178,19 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     (recv1, red1, y1, recv2, red2, part, xn_v, g_v, gcol_v, acc, wv, sv, hl_v, hit_s, nh_s, *rest) = rest
     if bd2:
         xbd, hbd, *rest = rest
-    (ar1_sems, ar2_sems, hsem, esem) = rest
+    if wdma:
+        # The router / shared-expert weights arrive as HBM operands: fetch them now, under the barrier and the
+        # first all-reduce (the HBM stream is idle until the hit list exists), instead of XLA prefetching them
+        # into VMEM operands (a copy that shares HBM bandwidth with the previous call's expert stream).
+        gate_hbm, w1s_hbm, w2s_hbm = gate_v, w1s_v, w2s_v
+        gate_v, w1s_v, w2s_v, *rest = rest
+        (ar1_sems, ar2_sems, hsem, esem, wsem) = rest
+        wcp = [pltpu.make_async_copy(src, dst, wsem.at[i])
+               for i, (src, dst) in enumerate(((gate_hbm, gate_v), (w1s_hbm, w1s_v), (w2s_hbm, w2s_v)))]
+        for c in wcp:
+            c.start()
+    else:
+        (ar1_sems, ar2_sems, hsem, esem) = rest
     me = rank_ref[0]
     mp, h = xa_ref.shape
     cw = h // n
@@ -189,6 +201,9 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
     pl.semaphore_wait(barrier, n)
     if "empty" in probe:
+        if wdma:
+            for c in wcp:
+                c.wait()
         return
 
     def chunk(ref, t):
@@ -244,6 +259,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     xn_v[...] = xn
 
     lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+    if wdma:
+        wcp[0].wait()
     if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
         row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
         g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
@@ -326,6 +343,9 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
             issue(i, jnp.sum(jnp.where(klane == i, hitlist, 0)))
 
     # 4. shared expert (under the first expert DMAs).
+    if wdma:
+        wcp[1].wait()
+        wcp[2].wait()
     is2 = w1s_v.shape[1]
     isz = is2 // 2
     if "shared_off_t" in probe:
@@ -417,7 +437,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
 
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
-           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, wsplit=1):
+           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, wsplit=1, wdma=False):
     fs = f2 // 2
     k = h
     nch = (rows - k) // fs
@@ -428,7 +448,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     kern = functools.partial(
         _kernel, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
-        wsplit=wsplit)
+        wsplit=wsplit, wdma=wdma)
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
@@ -448,18 +468,23 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     ]
     if bd2:
         scratch += [pltpu.VMEM((k // QB // 2, 2 * mp, 2 * QB), BF16), pltpu.VMEM((2 * mp, 2 * QB), BF16)]
+    if wdma:
+        scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
+                    pltpu.VMEM((is2 // 2, h), sw_dtype)]
     scratch += [pltpu.SemaphoreType.DMA((4, n)), pltpu.SemaphoreType.DMA((4, n)),
                 pltpu.SemaphoreType.DMA((1,)), pltpu.SemaphoreType.DMA((slots, 2))]
+    if wdma:
+        scratch += [pltpu.SemaphoreType.DMA((3,))]
     # The scoped limit covers blocks and scratch only: a limit that also counted the 9.75 MiB of weight operands
     # left XLA no room to prefetch the next layer's weights under this call (chain HLO: serialized copies).
-    used = vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype, w_dtype, sw_dtype, weights=False)
+    used = vmem_bytes(mp, h, e, n, is2, rows, srows, f2, slots, bd2, gate_dtype, w_dtype, sw_dtype, weights=wdma)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern, **extra,
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem] * 7 + [hbm if "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2,
+            in_specs=[vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2,
             out_specs=tuple([vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
@@ -472,7 +497,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
 
 def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
-             act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, wsplit=1):
+             act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, wsplit=1,
+             wdma=False):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -488,7 +514,9 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     ROW_PACK (the single-block body pads its LHS to ROW_PACK rows and pops their results, the bd2 body's 2 x rows
     do not pad; 40 rows), else the single-block one (fewer instructions where nothing is padded or the body is not
     pop-bound). auto_bd2=False takes bd2 as given. probe: a timing-only removal arm (PROBES), never for
-    production."""
+    production. wsplit: each expert record as that many row-slice DMAs (same bytes). wdma: the router and
+    shared-expert weights are HBM operands the kernel DMAs into VMEM scratch at entry, under the barrier and the
+    first all-reduce (same bits)."""
     t, h = x_attn.shape
     e = gate_w.shape[0] if gate_ek else gate_w.shape[1]
     mp = padded_rows(t)
@@ -510,7 +538,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     call = _build(n, mp, h, e, topk, int(sh_w1.shape[1]), rows, int(ts.shape[1]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
-                  int(wsplit))
+                  int(wsplit), bool(wdma))
     outs = call(rank.reshape(1).astype(jnp.int32), xa, res, norm_w.reshape(1, h).astype(F32),
                 bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
                 sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)

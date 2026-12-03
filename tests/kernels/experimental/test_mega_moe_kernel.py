@@ -295,3 +295,20 @@ def test_wsplit_is_bitwise():
 def test_probe_arms_run(probe):
     """The microbench's timing-only decomposition arms trace and run (their numbers are wrong by design)."""
     _run(8, _weights(seed=10), mk_kw=dict(probe=probe))
+
+
+@pytest.mark.parametrize("t", [8, 40])
+def test_wdma_is_bitwise(t):
+    """wdma (router / shared-expert weights DMA'd in-kernel at entry) gives the same bits as VMEM operands."""
+    wts = _weights(seed=11)
+    base, _ = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(wdma=True))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+def test_wdma_shared_off_is_caught():
+    """The oracle still turns red on the wdma path (shared expert dropped)."""
+    got, want = _run(8, _weights(seed=5), mutate="shared_off", mk_kw=dict(wdma=True))
+    rec = _report(got, want)
+    assert rec["out"]["rel_l2"] > 2e-2, rec
