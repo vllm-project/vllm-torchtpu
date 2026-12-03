@@ -13,7 +13,7 @@
 # limitations under the License.
 """Kernel A call-overhead options in Pallas TPU interpret mode over 8 CPU devices: rank_axis (rank from the device
 id, no scalar-prefetch operand) and the x2 timing probe (two MoE tails in one call) are bitwise against the
-default call; faults the comparison must catch (wrong rank, a mutated second layer).
+default call; faults the comparison must catch (a zeroed shared expert, a mutated second layer).
 
 Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
@@ -58,10 +58,10 @@ def _inputs(t, seed):
     return xa, jnp.broadcast_to(res, (N, t, H))
 
 
-def _per_rank(fn, t, wts_list, inputs, rank_shift=0):
+def _per_rank(fn, t, wts_list, inputs):
     """fn(xas, ress, ws, rank) per rank under shard_map over ("x",); returns (out, residual) as f32 numpy."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
-    ranks = (jnp.arange(N, dtype=jnp.int32).reshape(N, 1) + rank_shift) % N
+    ranks = jnp.arange(N, dtype=jnp.int32).reshape(N, 1)
     nl = len(wts_list)
 
     def body(ranks, *flat):
@@ -93,8 +93,10 @@ def test_rank_axis_bitwise(t):
                     t, [wts], inp)
     for a, b in zip(got, base):
         np.testing.assert_array_equal(a, b)
-    # Fault: the rank operand shifted by one (the rank_axis call ignores it) -> the default call's sums move.
-    bad = _per_rank(lambda x, r, w, rk: _one(x[0], r[0], w[0], rk), t, [wts], inp, rank_shift=1)
+    # Fault: the same rank_axis call with the shared expert zeroed -> the comparison turns red. (A wrong rank
+    # operand cannot be the fault: the all-reduce's semaphore protocol deadlocks on a non-identity rank map.)
+    bad = _per_rank(lambda x, r, w, rk: _one(x[0], r[0], w[0], rk, rank_axis="x", mutate="shared_off"),
+                    t, [wts], inp)
     assert not np.array_equal(bad[0], base[0])
 
 
