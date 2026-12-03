@@ -39,6 +39,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.core.dp_load_budget import Level, LoadBudget
 from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SrptPrefillScheduler
 from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 
@@ -61,6 +62,8 @@ def _build_real_scheduler(
     long_prefill_token_threshold: int = 0,
     scheduler_reserve_full_isl: bool = False,
     policy: str = "fcfs",
+    parallel_config: ParallelConfig | None = None,
+    expert_parallel: bool = False,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -82,7 +85,7 @@ def _build_real_scheduler(
             cache_dtype="auto",
             enable_prefix_caching=True,
         ),
-        parallel_config=ParallelConfig(),
+        parallel_config=parallel_config or ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
     )
     kv_cache_config = KVCacheConfig(
@@ -101,6 +104,8 @@ def _build_real_scheduler(
         ],
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
+    # Set after validation: the test model has no experts.
+    vllm_config.parallel_config.enable_expert_parallel = expert_parallel
     register_all_kvcache_specs(vllm_config)
     scheduler = scheduler_cls(
         vllm_config=vllm_config,
@@ -517,3 +522,63 @@ def test_max_consecutive_holds_env_var_and_compile_cache(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS"
         not in tpu_compiler._tpu_compile_env_factors()
     )
+
+
+def test_load_budget_caps_the_step(shared_model_config):
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=64
+    )
+    scheduler._load_budget = LoadBudget(0, 1, None, levels=(Level(1.0, 32),))
+    scheduler.add_request(_make_real_request("req", 64, hasher, seed=1))
+    assert scheduler.schedule().num_scheduled_tokens == {"req": 32}
+    # The cap holds for the step only.
+    assert scheduler.max_num_scheduled_tokens == 64
+    assert scheduler.scheduler_config.max_num_batched_tokens == 64
+
+
+def test_load_budget_only_under_ep_dp_lockstep(
+    shared_model_config, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.dp_load_budget.block_path",
+        lambda pc: str(tmp_path / "board"),
+    )
+
+    def build(expert_parallel: bool):
+        dp = ParallelConfig(
+            data_parallel_size=2, data_parallel_size_local=2, data_parallel_rank_local=0
+        )
+        return _build_real_scheduler(
+            shared_model_config, parallel_config=dp, expert_parallel=expert_parallel
+        )[0]
+
+    assert build(expert_parallel=True)._load_budget is not None
+    # DP engines without expert parallelism step independently.
+    assert build(expert_parallel=False)._load_budget is None
+    monkeypatch.setenv("VLLM_TPU_SRPT_LOAD_BUDGET", "0")
+    assert build(expert_parallel=True)._load_budget is None
+    assert "VLLM_TPU_SRPT_LOAD_BUDGET" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_no_load_budget_keeps_max_num_batched_tokens(shared_model_config):
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=64
+    )
+    assert scheduler._load_budget is None
+    scheduler.add_request(_make_real_request("req", 64, hasher, seed=1))
+    assert scheduler.schedule().num_scheduled_tokens == {"req": 64}
+
+
+def test_load_budget_never_delays_a_decode(shared_model_config):
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_batched_tokens=64
+    )
+    for i in range(8):
+        scheduler.add_request(_make_real_request(f"d{i}", 4, hasher, seed=i))
+    assert sum(scheduler.schedule().num_scheduled_tokens.values()) == 32
+    scheduler.add_request(_make_real_request("prompt", 64, hasher, seed=9))
+    scheduler._load_budget = LoadBudget(0, 1, None, levels=(Level(1.0, 4),))
+    out = scheduler.schedule()
+    # Eight decodes need eight tokens, above the 4-token level: they all run,
+    # and the prompt gets nothing in this step.
+    assert out.num_scheduled_tokens == {f"d{i}": 1 for i in range(8)}
