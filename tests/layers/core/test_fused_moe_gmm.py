@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the local-routing fused MoE GMM wrapper."""
 
+import dataclasses
 import types
 from unittest.mock import patch
 
@@ -21,17 +22,37 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, gmm_v2, interleave_lane
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    SCATTER_FULL_COLLECTIVE_ID,
+    SCATTER_ROW_SUBLANES,
+    MlpWeights,
+    apply_act_fn,
+    gmm_v2,
+    interleave_lane,
+)
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     ExpertMlpOptions,
     ExpertMlpWeights,
+    LocalRoutesInputs,
+    LocalRoutesOptions,
+    PlannedScatterInputs,
+    PlannedScatterOptions,
+    ScatterMoESupportConfig,
+    ScatterMoEWeights,
+    ScatterRoutePlan,
     expert_mlp,
     fused_moe_func,
+    fused_moe_scatter_planned,
     moe_gmm,
+    onehot_moe_local_routes,
+    onehot_permute,
     prepare_routed_gmm_inputs,
+    scatter_moe_supported,
 )
 
 
@@ -1862,4 +1883,762 @@ def test_expert_mlp_fallback_and_fused_dispatch_match_two_call_gmm() -> None:
         sizes_bf16,
         expect_fused=True,
         maybe_quantize_lhs=False,
+    )
+
+
+def _make_scatter_weight_specs(
+    num_groups: int,
+    hidden_size: int,
+    inter_size: int,
+    *,
+    dtype: jnp.dtype = jnp.float4_e2m1fn,
+    block_size: int = 256,
+) -> ScatterMoEWeights:
+    """Build abstract ``ScatterMoEWeights`` specs for boundary checks.
+
+    Args:
+        num_groups: Number of local experts.
+        hidden_size: Model hidden width.
+        inter_size: Intermediate MLP width.
+        dtype: Weight storage dtype.
+        block_size: Contracting-axis scale block size.
+
+    Returns:
+        ``ScatterMoEWeights`` backed by ``ShapeDtypeStruct`` leaves.
+    """
+    return ScatterMoEWeights(
+        w1=jax.ShapeDtypeStruct((num_groups, hidden_size, 2 * inter_size), dtype),
+        w2=jax.ShapeDtypeStruct((num_groups, inter_size, hidden_size), dtype),
+        w1_scale=jax.ShapeDtypeStruct(
+            (num_groups, hidden_size // block_size, 1, 2 * inter_size), jnp.float32
+        ),
+        w2_scale=jax.ShapeDtypeStruct(
+            (num_groups, inter_size // block_size, 1, hidden_size), jnp.float32
+        ),
+    )
+
+
+def _make_fp4_scatter_weights(
+    num_groups: int,
+    hidden_size: int,
+    inter_size: int,
+    *,
+    block_size: int = 256,
+    seed: int = 19,
+) -> MlpWeights:
+    """Create concrete block-scaled FP4 weights for planned scatter parity tests.
+
+    Args:
+        num_groups: Number of local experts.
+        hidden_size: Model hidden width.
+        inter_size: Intermediate MLP width.
+        block_size: Contracting-axis scale block size.
+        seed: PRNG seed.
+
+    Returns:
+        ``MlpWeights`` with FP4 weights and FP32 4-D block scales.
+    """
+    k_w1, k_w2, k_s1, k_s2 = jax.random.split(jax.random.key(seed), 4)
+    w1 = jax.random.uniform(
+        k_w1, (num_groups, hidden_size, 2 * inter_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w2 = jax.random.uniform(
+        k_w2, (num_groups, inter_size, hidden_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w1_scale = jax.random.uniform(
+        k_s1,
+        (num_groups, hidden_size // block_size, 1, 2 * inter_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    w2_scale = jax.random.uniform(
+        k_s2,
+        (num_groups, inter_size // block_size, 1, hidden_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    return MlpWeights(w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale)
+
+
+def test_scatter_moe_supported_boundaries() -> None:
+    """Verify CPU prechecks in scatter_moe_supported reject invalid configs."""
+    hidden_size = 2048
+    inter_size = 512
+    num_groups = 4
+    num_tokens = 64
+    num_routes = 256
+    hidden_spec = jax.ShapeDtypeStruct((num_tokens, hidden_size), jnp.bfloat16)
+    base_weights = _make_scatter_weight_specs(num_groups, hidden_size, inter_size)
+    base_cfg = ScatterMoESupportConfig(
+        num_routes=num_routes,
+        max_local_routes=num_routes,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=512,
+    )
+
+    # Unscaled BF16 weights must be rejected.
+    bf16_weights = ScatterMoEWeights(
+        w1=jax.ShapeDtypeStruct(
+            (num_groups, hidden_size, 2 * inter_size), jnp.bfloat16
+        ),
+        w2=jax.ShapeDtypeStruct((num_groups, inter_size, hidden_size), jnp.bfloat16),
+    )
+    assert not scatter_moe_supported(hidden_spec, bf16_weights, base_cfg)
+
+    # Weights with biases must be rejected.
+    bias_w1 = jax.ShapeDtypeStruct((num_groups, 1, 2 * inter_size), jnp.bfloat16)
+    bias_w2 = jax.ShapeDtypeStruct((num_groups, 1, hidden_size), jnp.bfloat16)
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w1_bias=bias_w1), base_cfg
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w2_bias=bias_w2), base_cfg
+    )
+
+    # Oversized local rows (> 4096) and rows above onehot threshold must be rejected.
+    over_cap = 4097
+    assert not scatter_moe_supported(
+        hidden_spec,
+        base_weights,
+        dataclasses.replace(
+            base_cfg,
+            num_routes=over_cap,
+            max_local_routes=over_cap,
+            onehot_moe_permute_threshold=over_cap,
+        ),
+    )
+    assert not scatter_moe_supported(
+        hidden_spec,
+        base_weights,
+        dataclasses.replace(base_cfg, onehot_moe_permute_threshold=num_routes - 1),
+    )
+
+    # Disabled SparseCore, misaligned hidden width, and mismatched weight dtypes.
+    assert not scatter_moe_supported(
+        hidden_spec, base_weights, dataclasses.replace(base_cfg, use_sparse_core=False)
+    )
+    misaligned_hidden = jax.ShapeDtypeStruct((num_tokens, 1024), jnp.bfloat16)
+    misaligned_weights = _make_scatter_weight_specs(num_groups, 1024, inter_size)
+    assert not scatter_moe_supported(misaligned_hidden, misaligned_weights, base_cfg)
+    mixed_w2 = jax.ShapeDtypeStruct(
+        (num_groups, inter_size, hidden_size), jnp.float8_e4m3fn
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w2=mixed_w2), base_cfg
+    )
+    fp32_hidden = jax.ShapeDtypeStruct((num_tokens, hidden_size), jnp.float32)
+    assert not scatter_moe_supported(fp32_hidden, base_weights, base_cfg)
+
+    # Non-3D weights (2-D and 4-D) must return False without raising IndexError.
+    w1_2d = jax.ShapeDtypeStruct((hidden_size, 2 * inter_size), jnp.float4_e2m1fn)
+    w2_2d = jax.ShapeDtypeStruct((inter_size, hidden_size), jnp.float4_e2m1fn)
+    w1_4d = jax.ShapeDtypeStruct(
+        (1, num_groups, hidden_size, 2 * inter_size), jnp.float4_e2m1fn
+    )
+    w2_4d = jax.ShapeDtypeStruct(
+        (1, num_groups, inter_size, hidden_size), jnp.float4_e2m1fn
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w1=w1_2d), base_cfg
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w2=w2_2d), base_cfg
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w1=w1_4d), base_cfg
+    )
+    assert not scatter_moe_supported(
+        hidden_spec, dataclasses.replace(base_weights, w2=w2_4d), base_cfg
+    )
+
+
+def _build_test_scatter_route_plan(
+    route_arrays: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    local_num_experts: int,
+    max_local_routes: int,
+    *,
+    skip_padded_tokens: bool = False,
+) -> ScatterRoutePlan:
+    """Build a real ``ScatterRoutePlan`` in tests by sorting local routes in JAX.
+
+    Args:
+        route_arrays: ``(topk_weights, topk_ids, experts_start, row_member,
+            row_dest)`` arrays for one rank.
+        local_num_experts: Number of experts hosted locally.
+        max_local_routes: Maximum local routes materialized.
+        skip_padded_tokens: Whether zero-weight routes are dropped.
+
+    Returns:
+        Expert-ordered ``ScatterRoutePlan`` with bounded ``group_sizes``.
+    """
+    topk_weights, topk_ids, experts_start, row_member, row_dest = route_arrays
+    topk = topk_ids.shape[1]
+    num_routes = topk_ids.shape[0] * topk
+    finite_w = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+    local_ids = topk_ids.astype(jnp.int32) - experts_start.astype(jnp.int32).reshape(())
+    in_shard = (local_ids >= 0) & (local_ids < local_num_experts)
+    ids = jnp.where(in_shard, local_ids, -1).reshape(-1)
+    valid = (ids >= 0) & (finite_w.reshape(-1) != 0) if skip_padded_tokens else ids >= 0
+    route_bits = max(1, (num_routes - 1).bit_length())
+    keys = jnp.where(valid, ids, local_num_experts)
+    packed = jax.lax.sort(
+        jnp.left_shift(keys, route_bits) | jnp.arange(num_routes, dtype=jnp.int32)
+    )[:max_local_routes]
+    route_sorted = jnp.bitwise_and(packed, (1 << route_bits) - 1)
+    kept_experts = jnp.right_shift(packed, route_bits)
+    token_sorted = route_sorted // topk
+    group_sizes = jnp.bincount(kept_experts, length=local_num_experts + 1)[
+        :local_num_experts
+    ].astype(jnp.int32)
+    return ScatterRoutePlan(
+        token_sorted=token_sorted,
+        group_sizes=group_sizes,
+        dest_member=row_member[token_sorted],
+        dest_row=row_dest.reshape(-1)[route_sorted],
+    )
+
+
+def test_onehot_permute_on_cpu() -> None:
+    """Verify onehot_permute gathers valid rows, zeros out-of-range, isolates NaN."""
+    hidden = jnp.array(
+        [[1.0, 2.0], [3.0, 4.0], [jnp.nan, 5.0], [7.0, 8.0]], dtype=jnp.bfloat16
+    )
+    permuted = onehot_permute(hidden, jnp.array([0, 1, 3, 99], dtype=jnp.int32))
+    assert bool(jnp.all(jnp.isfinite(permuted.astype(jnp.float32))))
+    np.testing.assert_array_equal(
+        np.asarray(permuted[:3]), np.asarray(hidden[jnp.array([0, 1, 3])])
+    )
+    np.testing.assert_array_equal(
+        np.asarray(permuted[3]), np.zeros((2,), dtype=np.float32)
+    )
+
+
+def _reference_bounded_local_routes(
+    hidden: jax.Array,
+    weights: ExpertMlpWeights,
+    local_ids: jax.Array,
+    topk_weights: jax.Array,
+    max_local_routes: int,
+) -> np.ndarray:
+    """Compute reference output for bounded local routes using two-call gmm_v2."""
+    num_tokens, hidden_size = hidden.shape
+    num_experts, topk = weights.w1.shape[0], local_ids.shape[1]
+    ids_np = np.asarray(local_ids, dtype=np.int32)
+    weights_np = np.asarray(topk_weights, dtype=np.float32)
+    kept: list[tuple[int, int, int, float]] = []
+    for tok_idx in range(num_tokens):
+        for k_idx in range(topk):
+            exp_id = int(ids_np[tok_idx, k_idx])
+            w_val = float(weights_np[tok_idx, k_idx])
+            if 0 <= exp_id < num_experts and w_val != 0.0:
+                kept.append((exp_id, tok_idx * topk + k_idx, tok_idx, w_val))
+    kept.sort(key=lambda entry: (entry[0], entry[1]))
+    kept = kept[:max_local_routes]
+    token_order = [entry[2] for entry in kept]
+    if len(token_order) < max_local_routes:
+        token_order.extend([0] * (max_local_routes - len(token_order)))
+    group_counts = np.zeros((num_experts,), dtype=np.int32)
+    for exp_id, _, _, _ in kept:
+        group_counts[exp_id] += 1
+    permuted = hidden[jnp.asarray(token_order, dtype=jnp.int32)]
+    mlp_out = np.asarray(
+        expert_mlp(
+            permuted,
+            weights,
+            jnp.asarray(group_counts, dtype=jnp.int32),
+            jnp.array([0], dtype=jnp.int32),
+            ExpertMlpOptions(activation="silu"),
+        ),
+        dtype=np.float32,
+    )
+    expected = np.zeros((num_tokens, hidden_size), dtype=np.float32)
+    for out_idx, (_, _, tok_idx, w_val) in enumerate(kept):
+        expected[tok_idx] += w_val * mlp_out[out_idx]
+    return expected
+
+
+@pytest.mark.tpu_test
+def test_onehot_moe_local_routes_and_fused_moe_func_bounded_routes() -> None:
+    """Verify bounded local routes cap group_sizes and row_info bypasses fast path."""
+    _require_tpu()
+    num_tokens = 8
+    topk = 2
+    num_experts = 4
+    hidden_size = 2048
+    inter_size = 512
+    rng = np.random.default_rng(29)
+    hidden = jnp.asarray(
+        rng.standard_normal((num_tokens, hidden_size)) * 0.2, dtype=jnp.bfloat16
+    )
+    mlp_w = _make_fp4_scatter_weights(num_experts, hidden_size, inter_size, seed=31)
+    expert_w = ExpertMlpWeights(
+        w1=mlp_w.w1,
+        w1_scale=mlp_w.w1_scale,
+        w1_bias=None,
+        w2=mlp_w.w2,
+        w2_scale=mlp_w.w2_scale,
+        w2_bias=None,
+    )
+    # 12 valid local routes (tokens 0..5 hit local experts 0..3; tokens 6..7 non-local).
+    topk_ids = jnp.array(
+        [[0, 1], [1, 2], [2, 3], [3, 0], [0, 2], [1, 3], [5, 6], [6, 7]],
+        dtype=jnp.int32,
+    )
+    local_ids = jnp.where(topk_ids < num_experts, topk_ids, -1)
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.bfloat16)
+
+    # 1. valid_routes (12) > max_local_routes (8): group_sizes stays bounded <= 8.
+    capped_routes = 8
+    capped_out = onehot_moe_local_routes(
+        LocalRoutesInputs(
+            hidden_states=hidden,
+            topk_weights=topk_weights,
+            topk_ids=local_ids,
+        ),
+        expert_w,
+        LocalRoutesOptions(
+            max_local_routes=capped_routes,
+            padded_hidden_size=hidden_size,
+            activation="silu",
+            skip_padded_tokens=True,
+        ),
+    )
+    expected_capped = _reference_bounded_local_routes(
+        hidden, expert_w, local_ids, topk_weights, capped_routes
+    )
+    np.testing.assert_allclose(
+        np.asarray(capped_out, dtype=np.float32),
+        expected_capped,
+        rtol=2e-2,
+        atol=1e-2,
+    )
+
+    # 2. fused_moe_func with max_local_routes=12 dispatches through
+    # onehot_moe_local_routes and matches baseline max_local_routes=0.
+    experts_start = jnp.array(0, dtype=jnp.int32)
+    bounded_cap = 12
+    common = {
+        "experts_start": experts_start,
+        "topk": topk,
+        "activation": "silu",
+        "use_ep": True,
+        "use_sparse_core": True,
+        "onehot_moe_permute_threshold": 64,
+        "skip_padded_tokens": True,
+    }
+    with patch.object(
+        fused_moe_gmm,
+        "onehot_moe_local_routes",
+        wraps=fused_moe_gmm.onehot_moe_local_routes,
+    ) as local_routes_spy:
+        bounded_out = fused_moe_func(
+            hidden,
+            mlp_w.w1,
+            mlp_w.w2,
+            mlp_w.w1_scale,
+            mlp_w.w2_scale,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            max_local_routes=bounded_cap,
+            **common,
+        )
+    assert local_routes_spy.call_count == 1
+    assert any(
+        isinstance(arg, LocalRoutesOptions) and arg.max_local_routes == bounded_cap
+        for arg in (
+            *local_routes_spy.call_args.args,
+            *local_routes_spy.call_args.kwargs.values(),
+        )
+    )
+    baseline_out = fused_moe_func(
+        hidden,
+        mlp_w.w1,
+        mlp_w.w2,
+        mlp_w.w1_scale,
+        mlp_w.w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        max_local_routes=0,
+        **common,
+    )
+    np.testing.assert_allclose(
+        np.asarray(bounded_out, dtype=np.float32),
+        np.asarray(baseline_out, dtype=np.float32),
+        rtol=2e-2,
+        atol=1e-2,
+    )
+
+    # 2b. num_routes (16) > threshold (12) >= max_local_routes (12) still enters
+    # onehot_moe_local_routes and matches the bounded reference.
+    tight_common = {**common, "onehot_moe_permute_threshold": bounded_cap}
+    with patch.object(
+        fused_moe_gmm,
+        "onehot_moe_local_routes",
+        wraps=fused_moe_gmm.onehot_moe_local_routes,
+    ) as tight_spy:
+        tight_out = fused_moe_func(
+            hidden,
+            mlp_w.w1,
+            mlp_w.w2,
+            mlp_w.w1_scale,
+            mlp_w.w2_scale,
+            None,
+            None,
+            topk_weights,
+            topk_ids,
+            max_local_routes=bounded_cap,
+            **tight_common,
+        )
+    assert tight_spy.call_count == 1
+    assert any(
+        isinstance(arg, LocalRoutesOptions) and arg.max_local_routes == bounded_cap
+        for arg in (
+            *tight_spy.call_args.args,
+            *tight_spy.call_args.kwargs.values(),
+        )
+    )
+    expected_tight = _reference_bounded_local_routes(
+        hidden, expert_w, local_ids, topk_weights, bounded_cap
+    )
+    np.testing.assert_allclose(
+        np.asarray(tight_out, dtype=np.float32),
+        expected_tight,
+        rtol=2e-2,
+        atol=1e-2,
+    )
+
+    # 3. row_info must bypass local_routes_path and mask rows >= row_info[0].
+    row_info = jnp.array([3], dtype=jnp.int32)
+    masked_bounded = fused_moe_func(
+        hidden,
+        mlp_w.w1,
+        mlp_w.w2,
+        mlp_w.w1_scale,
+        mlp_w.w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        row_info=row_info,
+        max_local_routes=12,
+        **common,
+    )
+    masked_baseline = fused_moe_func(
+        hidden,
+        mlp_w.w1,
+        mlp_w.w2,
+        mlp_w.w1_scale,
+        mlp_w.w2_scale,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        row_info=row_info,
+        max_local_routes=0,
+        **common,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(masked_bounded), np.asarray(masked_baseline)
+    )
+    assert float(jnp.max(jnp.abs(masked_bounded[3:].astype(jnp.float32)))) == 0.0
+    assert float(jnp.max(jnp.abs(masked_bounded[:3].astype(jnp.float32)))) > 0.0
+
+
+@pytest.mark.tpu_test
+def test_scatter_moe_supported_tpu_boundaries() -> None:
+    """Verify scatter_moe_supported accepts block-256 FP4 and rejects block-16."""
+    _require_tpu()
+    hidden_size = 2048
+    inter_size = 512
+    num_groups = 4
+    hidden_spec = jax.ShapeDtypeStruct((64, hidden_size), jnp.bfloat16)
+    cfg = ScatterMoESupportConfig(
+        num_routes=256,
+        max_local_routes=256,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=512,
+    )
+    valid_weights = _make_scatter_weight_specs(
+        num_groups, hidden_size, inter_size, block_size=256
+    )
+    assert scatter_moe_supported(hidden_spec, valid_weights, cfg)
+    block16_weights = _make_scatter_weight_specs(
+        num_groups, hidden_size, inter_size, block_size=16
+    )
+    assert not scatter_moe_supported(hidden_spec, block16_weights, cfg)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PlannedScatterCase:
+    """Workload case for ``test_fused_moe_scatter_planned_parity``."""
+
+    num_tokens: int
+    topk: int
+    skip_padded: bool = False
+    zero_expert_mask: bool = False
+    max_local_routes: int | None = None
+
+
+def _build_planned_scatter_fixture(
+    case: _PlannedScatterCase,
+    num_ranks: int,
+    local_num_experts: int,
+    hidden_size: int,
+) -> tuple[tuple[jax.Array, ...], list[fused_moe_gmm.ScatterRoutePlan]]:
+    """Build per-rank inputs, expected remote counts, and host route plans.
+
+    Args:
+        case: Workload geometry and padding flags.
+        num_ranks: Active mesh rank count.
+        local_num_experts: Local expert count per rank.
+        hidden_size: Model hidden dimension.
+
+    Returns:
+        Pair ``(shard_inputs_tuple, plans_host)``.
+    """
+    total_experts = local_num_experts * num_ranks
+    num_routes = case.num_tokens * case.topk
+    max_local_routes = case.max_local_routes or num_routes
+    rng = np.random.default_rng(13 + case.num_tokens)
+    hidden_all = jnp.asarray(
+        rng.standard_normal((num_ranks, case.num_tokens, hidden_size)) * 0.25,
+        dtype=jnp.bfloat16,
+    )
+    ids_np = np.zeros((num_ranks, case.num_tokens, case.topk), dtype=np.int32)
+    weights_np = np.full((num_ranks, case.num_tokens, case.topk), 0.5, dtype=np.float32)
+    for rank_id in range(num_ranks):
+        for tok_idx in range(case.num_tokens):
+            for k_idx in range(case.topk):
+                exp_id = (rank_id + tok_idx + k_idx) % total_experts
+                if case.zero_expert_mask and (exp_id % local_num_experts) == 1:
+                    exp_id = (exp_id // local_num_experts) * local_num_experts
+                ids_np[rank_id, tok_idx, k_idx] = exp_id
+        if case.skip_padded and case.num_tokens > 1:
+            weights_np[rank_id, -1, :] = 0.0
+    ids_all = jnp.asarray(ids_np, dtype=jnp.int32)
+    weights_all = jnp.asarray(weights_np, dtype=jnp.bfloat16)
+    row_member_all = jnp.asarray(
+        np.broadcast_to(
+            np.arange(case.num_tokens, dtype=np.int32)[None, :] % num_ranks,
+            (num_ranks, case.num_tokens),
+        )
+    )
+    row_dest_all = jnp.asarray(
+        np.stack(
+            [
+                (r * num_routes + np.arange(num_routes, dtype=np.int32)).reshape(
+                    case.num_tokens, case.topk
+                )
+                for r in range(num_ranks)
+            ],
+            axis=0,
+        )
+    )
+    experts_start_all = jnp.arange(num_ranks, dtype=jnp.int32) * local_num_experts
+    expected_recv_np = np.zeros((num_ranks, 1), dtype=np.int32)
+    plans_host: list[ScatterRoutePlan] = []
+    for rank_id in range(num_ranks):
+        plan_r = _build_test_scatter_route_plan(
+            (
+                weights_all[rank_id],
+                ids_all[rank_id],
+                experts_start_all[rank_id],
+                row_member_all[rank_id],
+                row_dest_all[rank_id],
+            ),
+            local_num_experts,
+            max_local_routes,
+            skip_padded_tokens=case.skip_padded,
+        )
+        plans_host.append(plan_r)
+        active = int(jnp.sum(plan_r.group_sizes))
+        for idx in range(active):
+            target = int(plan_r.dest_member[idx])
+            if target != rank_id:
+                expected_recv_np[target, 0] += 1
+    bundle = (
+        hidden_all,
+        weights_all,
+        ids_all,
+        experts_start_all,
+        row_member_all,
+        row_dest_all,
+        jnp.arange(num_ranks, dtype=jnp.int32)[:, None],
+        jnp.asarray(expected_recv_np, dtype=jnp.int32),
+    )
+    return bundle, plans_host
+
+
+def _verify_planned_scatter_outputs(
+    actual_2d: np.ndarray,
+    hidden_all: jax.Array,
+    per_rank_weights: list[MlpWeights],
+    plans_host: list[fused_moe_gmm.ScatterRoutePlan],
+) -> None:
+    """Assert every scattered output row matches two-call ``gmm_v2`` bitwise.
+
+    Args:
+        actual_2d: Received outputs ``[num_ranks, num_recv_rows, hidden_size]``.
+        hidden_all: Per-rank input activations ``[num_ranks, tokens, hidden]``.
+        per_rank_weights: Per-rank block-scaled FP4 weights.
+        plans_host: Expected expert-ordered route plans per rank.
+    """
+    checked = 0
+    for rank_id, plan_r in enumerate(plans_host):
+        active = int(jnp.sum(plan_r.group_sizes))
+        if active == 0:
+            continue
+        x_perm = onehot_permute(hidden_all[rank_id], plan_r.token_sorted)
+        inter_ref = gmm_v2(
+            x_perm,
+            per_rank_weights[rank_id].w1,
+            plan_r.group_sizes,
+            rhs_scale=per_rank_weights[rank_id].w1_scale,
+            group_offset=jnp.int32(0),
+            fuse_act="silu",
+            maybe_quantize_lhs=False,
+            zero_initialize=False,
+        )
+        ref_out = np.asarray(
+            gmm_v2(
+                inter_ref,
+                per_rank_weights[rank_id].w2,
+                plan_r.group_sizes,
+                rhs_scale=per_rank_weights[rank_id].w2_scale,
+                group_offset=jnp.int32(0),
+                maybe_quantize_lhs=False,
+                zero_initialize=False,
+                preferred_element_type=jnp.bfloat16,
+            )
+        )
+        assert np.abs(ref_out[:active].astype(np.float32)).max() > 0
+        for row_idx in range(active):
+            target_rank = int(plan_r.dest_member[row_idx])
+            target_row = int(plan_r.dest_row[row_idx])
+            np.testing.assert_array_equal(
+                actual_2d[target_rank, target_row].view(np.uint16),
+                ref_out[row_idx].view(np.uint16),
+            )
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.multichip
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "case",
+    [
+        _PlannedScatterCase(1, 2, skip_padded=False, zero_expert_mask=False),
+        _PlannedScatterCase(16, 2, skip_padded=False, zero_expert_mask=False),
+        _PlannedScatterCase(
+            16, 2, skip_padded=False, zero_expert_mask=False, max_local_routes=12
+        ),
+        _PlannedScatterCase(33, 2, skip_padded=True, zero_expert_mask=True),
+    ],
+    ids=[
+        "m1_single_token",
+        "m32_routes",
+        "m32_capped_max_local_routes",
+        "m66_skip_padded_zero_expert",
+    ],
+)
+def test_fused_moe_scatter_planned_parity(case: _PlannedScatterCase) -> None:
+    """Verify fused_moe_scatter_planned matches two-call gmm_v2 bitwise.
+
+    Args:
+        case: Token count, top-k, route cap, padded-skip, and zero-expert flags.
+    """
+    _require_tpu()
+    devices = jax.devices()
+    min_ranks = 2
+    if len(devices) < min_ranks:
+        pytest.skip(f"requires at least {min_ranks} TPU devices, got {len(devices)}")
+    num_ranks = min_ranks
+    mesh = Mesh(np.asarray(devices[:num_ranks]), ("ep",))
+    hidden_size = 2048
+    inter_size = 512
+    local_num_experts = 3
+    num_routes = case.num_tokens * case.topk
+    max_local_routes = case.max_local_routes or num_routes
+    num_recv_rows = num_ranks * num_routes
+
+    per_rank_weights = [
+        _make_fp4_scatter_weights(
+            local_num_experts, hidden_size, inter_size, seed=7 + r
+        )
+        for r in range(num_ranks)
+    ]
+    stacked_weights = jax.tree_util.tree_map(
+        lambda *arrs: jnp.stack(arrs, axis=0), *per_rank_weights
+    )
+    inputs_bundle, plans_host = _build_planned_scatter_fixture(
+        case, num_ranks, local_num_experts, hidden_size
+    )
+    if case.max_local_routes is not None:
+        assert all(
+            int(jnp.sum(plan_r.group_sizes)) == max_local_routes
+            for plan_r in plans_host
+        )
+    scatter_opts = PlannedScatterOptions(
+        activation="silu",
+        num_recv_rows=num_recv_rows,
+        axes=("ep",),
+        axis_sizes=(num_ranks,),
+        collective_id=SCATTER_FULL_COLLECTIVE_ID,
+    )
+
+    def _run_planned(
+        shard_bundle: tuple[jax.Array, ...],
+        weights_shard: MlpWeights,
+    ) -> jax.Array:
+        """Build route plan and invoke ``fused_moe_scatter_planned`` on one shard."""
+        hs, tw, tid, es, rm, rd, me, exp = (arr[0] for arr in shard_bundle)
+        unbatched_w = jax.tree_util.tree_map(lambda arr: arr[0], weights_shard)
+        plan = _build_test_scatter_route_plan(
+            (tw, tid, es, rm, rd),
+            local_num_experts,
+            max_local_routes,
+            skip_padded_tokens=case.skip_padded,
+        )
+        out = fused_moe_scatter_planned(
+            PlannedScatterInputs(
+                hidden_states=hs,
+                route_plan=plan,
+                member_id=me,
+                expected_recv=exp,
+            ),
+            unbatched_w,
+            options=scatter_opts,
+        )
+        assert isinstance(out, jax.Array)
+        return out[None]
+
+    spec = P("ep")
+    actual = jax.jit(
+        jax.shard_map(
+            _run_planned,
+            mesh=mesh,
+            in_specs=(spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )(inputs_bundle, stacked_weights)
+    expected_shape = (
+        num_ranks,
+        num_recv_rows,
+        SCATTER_ROW_SUBLANES,
+        hidden_size // SCATTER_ROW_SUBLANES,
+    )
+    assert actual.shape == expected_shape
+    actual_2d = np.asarray(actual).reshape(num_ranks, num_recv_rows, hidden_size)
+    _verify_planned_scatter_outputs(
+        actual_2d, inputs_bundle[0], per_rank_weights, plans_host
     )
