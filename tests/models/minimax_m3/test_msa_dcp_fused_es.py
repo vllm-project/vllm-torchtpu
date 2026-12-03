@@ -54,6 +54,8 @@ def test_es_matches_unfused_bitwise(ctx, pad, control):
         ("rows+mt+wu", "5000", "0", "1"),
         ("rows+mt+wu", "6000,2600,4100,900,3300", "8", "0"),
         ("rows+mt+pk+sh+wu", "5000,3000,700", "8", "0"),
+        ("rows+mt+et", "5000", "0", "1"),
+        ("rows+mt+et", "6000,2600,4100,900,3300", "8", "0"),
     ],
 )
 def test_pk_sh_match_unfused_bitwise(opt, ctx, pad, control):
@@ -75,6 +77,12 @@ def test_rp_matches_unfused_bitwise(ctx, pad, control):
 def test_rp_mutation_detected():
     """`msa_dcp_fused._MUTATE_RP`: the window lands one table row off."""
     _run("fp4", "5000", "0", "0", "maxfree,bigtable,opt=rows+mt+pk+rp,mutrp")
+
+
+def test_et_mutation_detected():
+    """`msa_dcp_fused._MUTATE_ES` under ``et``: each tile sends this rank's
+    own heads' rows in place of the partner's."""
+    _run("fp4", "5000,3000,700", "8", "0", "maxfree,opt=rows+mt+et,mutes")
 
 
 def test_pk_mutation_detected():
@@ -153,7 +161,8 @@ def _compile(tokens, seqs, pps=4096, pages=8192):
 )
 @pytest.mark.parametrize(
     "opt",
-    ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu", "rows+mt+pk+rp"],
+    ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu", "rows+mt+pk+rp",
+     "rows+mt+pk+rp+et"],
 )
 def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     """c4 buckets 8..32 (max_num_seqs 4), c16 8..48 (16): the fused call with

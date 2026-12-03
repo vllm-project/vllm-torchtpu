@@ -91,13 +91,17 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     tile's table base) is copied at the call's entry, under the barrier
 #     and the exchanges, instead of after the work list; a first group whose
 #     pages fit it adopts it. Same table words: bitwise.
+#   et: early tile send. Each tile's partial rows of the partner's heads
+#     and its lse row go to the partner as soon as the tile is stored (under
+#     the later tiles' attention), not after the whole attention; no head
+#     split. Bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu", "rp")
+_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et")
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -357,6 +361,7 @@ def _body(
     merge_t: bool = False,
     probes: frozenset = frozenset(),
     early_send: bool = False,
+    tile_send: bool = False,
     hadamard_gen: bool = False,
     static_head: bool = False,
     union_sub: bool = False,
@@ -513,7 +518,7 @@ def _body(
         "k16:" + x for x in ("nop", "nopd", "nos") if x in probes
     )
     on_write = None
-    if early_send and xout:
+    if (early_send or tile_send) and xout:
 
         def send_tile(tile):
             """The partner's half of a tile's rows and the tile's lse row."""
@@ -588,6 +593,7 @@ def _body(
             table_rows=table_rows,
             pair=pair,
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
+            **({"on_write": attn_write} if tile_send else {}),
             **({"static_head": True} if static_head else {}),
             **({"rows_prefetched": rows_ahead} if rows_ahead is not None else {}),
         )
@@ -596,7 +602,7 @@ def _body(
             send_tile(t)
 
     # 4. The partner's heads' partial and every LSE go to the partner.
-    if xout and not early_send:
+    if xout and not (early_send or tile_send):
         _remote(
             part_o.at[theirs],
             recv_o,
@@ -747,8 +753,8 @@ def fused_attend_and_merge(
     pair = "pair" in opt
     if "sh" in opt and kv_cache.shape[-1] != 2 * head_dim:
         raise ValueError(f"{FUSED_OPT_ENV}: sh needs one KV head in the cache rows")
-    if pair and "es" in opt:
-        raise ValueError(f"{FUSED_OPT_ENV}: es does not run with pair")
+    if pair and ("es" in opt or "et" in opt):
+        raise ValueError(f"{FUSED_OPT_ENV}: es / et do not run with pair")
     if pair:  # `_pair_loop`: two running groups + two in flight
         ring = 4
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
@@ -867,6 +873,7 @@ def fused_attend_and_merge(
             pair=pair,
             merge_t="mt" in opt,
             **({"early_send": True} if "es" in opt else {}),
+            **({"tile_send": True} if "et" in opt and "es" not in opt else {}),
             **({"static_head": True} if "sh" in opt else {}),
             **({"union_sub": True} if "wu" in opt else {}),
             **({"probes": probes} if probes else {}),
