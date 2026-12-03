@@ -15,6 +15,8 @@
 the XLA path's group sizes, permute and combine one-hots bit for bit, and
 `fused_moe_func` with the flag on returns the same bits as with it off."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -25,6 +27,8 @@ from vllm_torchtpu.kernels.megablox import moe_route_prep as R
 from vllm_torchtpu.layers.core import fused_moe_gmm as F
 
 _ROUTE_PREP = R.route_prep
+# ROUTE_PREP_ON_TPU=1 runs the kernel compiled (on a TPU host) instead of interpreted.
+_INTERPRET = os.environ.get("ROUTE_PREP_ON_TPU", "0") != "1"
 
 
 def _case(num_tokens, topk, groups, ep, start, seed, bad=True):
@@ -75,7 +79,7 @@ CASES = [  # tokens, topk, local groups, ep, start
 @pytest.mark.parametrize("t,k,g,ep,start", CASES)
 def test_route_prep_bitwise(t, k, g, ep, start):
     ids, w, s = _case(t, k, g, ep, start, seed=t + start)
-    perm, comb, sizes = R.route_prep(ids, w, s, num_groups=g, interpret=True)
+    perm, comb, sizes = R.route_prep(ids, w, s, num_groups=g, interpret=_INTERPRET)
     rp, rc, rs = jax.jit(_reference, static_argnums=3)(ids, w, s, g)
     assert perm.shape == rp.shape == (t, t * k) and comb.dtype == jnp.bfloat16
     np.testing.assert_array_equal(np.asarray(sizes), np.asarray(rs))
@@ -89,7 +93,7 @@ def test_route_prep_fault_control():
     the same expert moves rows of the permute."""
     t, k, g, ep, start = 24, 4, 18, 8, 36
     ids, w, s = _case(t, k, g, ep, start, seed=1)
-    perm, _, _ = R.route_prep(ids, w, s, num_groups=g, interpret=True)
+    perm, _, _ = R.route_prep(ids, w, s, num_groups=g, interpret=_INTERPRET)
     rev = ids[::-1]  # same multiset per expert, other route order
     rp, _, _ = jax.jit(_reference, static_argnums=3)(rev, w[::-1], s, g)
     assert not np.array_equal(_bits(perm), _bits(rp[::-1]))
