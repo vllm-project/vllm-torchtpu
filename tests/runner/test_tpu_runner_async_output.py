@@ -466,3 +466,26 @@ def test_get_output_hands_each_requests_sampled_tokens_to_routed_experts():
 
     routed_experts.process_output.assert_called_once_with([[5], [], [7]])
     assert out.aux_output_connector_output is routed_experts.process_output.return_value
+
+
+def test_packed_rejected_subtract_matches_unpacked():
+    """seq_lens and positions packed in one tensor give the same corrected
+    values as the two-tensor subtract."""
+    from vllm_torchtpu.runner.tpu_runner_async_output import (
+        compiled_subtract_rejected_packed,
+        subtract_num_rejected_tokens,
+    )
+
+    seq_lens = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
+    positions = torch.arange(8, dtype=torch.int32) + 5
+    num_rejected = torch.tensor([2, 0, 1, 0, 0, 0], dtype=torch.int32)
+    seq_idx = torch.tensor([0, 2, -1, -1], dtype=torch.int32)
+    pos_idx = torch.tensor([0, 0, 2, 2, 2, -1, -1, -1], dtype=torch.int32)
+    want = subtract_num_rejected_tokens(
+        seq_lens, positions, num_rejected, seq_idx, pos_idx
+    )
+    got = compiled_subtract_rejected_packed(
+        torch.cat([seq_lens, positions]), 4, num_rejected, seq_idx, pos_idx
+    )
+    assert all(torch.equal(g, w) for g, w in zip(got, want))
+    assert [g.dtype for g in got] == [torch.int32, torch.int32]
