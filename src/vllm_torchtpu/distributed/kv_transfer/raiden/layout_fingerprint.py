@@ -237,6 +237,7 @@ def measured_kimi_k3_layout_fingerprint(
     package_version: Callable[[str], str] | None = None,
     sub_blocks: int = 1,
     ring: Any = None,
+    fp8_ring: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Normalize the existing packed-row fingerprint across Kimi TP sizes.
 
@@ -245,6 +246,8 @@ def measured_kimi_k3_layout_fingerprint(
     ``ring``: where the DSpark ring is when it leaves the KDA blocks' draft
     rows (packed KDA states, or a PP8 prefill's slots in the last MLA pool)
     (``pool_manifest.KimiRingSites``), the same for every stage and peer.
+    ``fp8_ring``: the DSpark ring's rows hold its FP8 format
+    (``megakernel.kimi_k3.kernels.dspark.pack_ring_fp8``), not BF16.
     """
     if state_fragment_heads <= 0:
         raise ValueError("state_fragment_heads must be positive")
@@ -291,6 +294,8 @@ def measured_kimi_k3_layout_fingerprint(
     payload["gdn_state_layouts"] = state_layouts
     payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-fp32-v1"
     payload["state_fragment_heads"] = int(state_fragment_heads)
+    if fp8_ring:
+        payload["draft_ring"] = "dspark-fp8-e4m3-per-token-kv-scales-v1"
     if ring is not None:
         if ring.index_rows:
             # The ring's first index_rows rows of a page move as one byte range:

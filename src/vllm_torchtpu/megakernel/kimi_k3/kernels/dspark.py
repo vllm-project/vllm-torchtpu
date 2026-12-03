@@ -517,6 +517,140 @@ def _f32(x):
     return x.astype(jnp.float32)
 
 
+# --------------------------------------------------------------------------
+# The FP8 ring (KernelConfig.draft_ring_fp8)
+#
+# The draft's KV cache as E4M3 values with per-token scales, the K half (lanes
+# 0..63) and the V half (64..127) of each row scaled separately (amax / 448).
+# A ring is uint8 ``[layers, window + RING_FP8_SCALE_ROWS, 128]`` (uint8: XLA
+# moves the bytes as they are): rows below ``window`` hold the slots' FP8
+# values; the rest hold the scales as FP32 ``[32, 128]`` in the native tiling
+# (``tpu.bitcast``: FP32 row i is the bytes of uint8 rows 4 i .. 4 i + 3), FP32
+# row 2 i the K scales and row 2 i + 1 the V scales of slots 128 i .. 128 i +
+# 127. One 32-row uint8 tile holds the scales of RING_FP8_TILE_SLOTS slots.
+
+FP8_MAX = 448.0
+RING_FP8_SCALE_ROWS = 128
+RING_FP8_TILE_ROWS = 32  # uint8 rows of one native tile
+RING_FP8_TILE_SLOTS = 512  # slots whose scales one tile holds
+
+
+def ring_cache_rows(c: DraftConfig, fp8: bool) -> int:
+    """Rows of one layer of a decoder's ring (:func:`ring_cache_shape`)."""
+    return c.window + (RING_FP8_SCALE_ROWS if fp8 else 0)
+
+
+def ring_cache_shape(c: DraftConfig, fp8: bool) -> tuple[int, int, int]:
+    """One request's ring on a rank: ``[layers, rows, 2 head_dim]``."""
+    return (c.layers, ring_cache_rows(c, fp8), 2 * c.head_dim)
+
+
+def ring_cache_dtype(fp8: bool):
+    return jnp.uint8 if fp8 else jnp.bfloat16
+
+
+def quantize_rows_fp8(x32):
+    """FP32 ``[..., 128]`` packed K | V rows -> ``(values float8_e4m3fn [...,
+    128], k_scale [..., 1], v_scale [..., 1])`` FP32, x ~ values * scale (a zero
+    half has scale 0). Pallas-safe: the kernels and the prefill share it."""
+    k_lane = jax.lax.broadcasted_iota(jnp.int32, x32.shape, x32.ndim - 1) < x32.shape[-1] // 2
+    magnitude = jnp.abs(x32)
+    k_max = jnp.max(jnp.where(k_lane, magnitude, 0.0), axis=-1, keepdims=True)
+    v_max = jnp.max(jnp.where(k_lane, 0.0, magnitude), axis=-1, keepdims=True)
+    inverse = jnp.where(k_lane, jnp.where(k_max > 0, FP8_MAX / k_max, 0.0),
+                        jnp.where(v_max > 0, FP8_MAX / v_max, 0.0))
+    values = jnp.clip(x32 * inverse, -FP8_MAX, FP8_MAX).astype(jnp.float8_e4m3fn)
+    return values, k_max * (1.0 / FP8_MAX), v_max * (1.0 / FP8_MAX)
+
+
+def fp8_bytes_to_f32(u8):
+    """uint8 FP8 bytes -> their FP32 values (exact)."""
+    return jax.lax.bitcast_convert_type(u8, jnp.float8_e4m3fn).astype(jnp.float32)
+
+
+def f32_to_fp8_bytes(x32):
+    """FP32 values on the FP8 grid -> their uint8 bytes."""
+    return jax.lax.bitcast_convert_type(x32.astype(jnp.float8_e4m3fn), jnp.uint8)
+
+
+def _scale_rows_of(k_scale, v_scale):
+    """FP32 ``[..., window]`` K / V scales -> the ring's scale rows, uint8
+    ``[..., RING_FP8_SCALE_ROWS, 128]`` (XLA; the kernels' ``tpu.bitcast`` view)."""
+    *lead, window = k_scale.shape
+    words = jnp.stack((k_scale.reshape(*lead, window // 128, 128), v_scale.reshape(*lead, window // 128, 128)),
+                      axis=-2).reshape(*lead, 2 * window // 128, 128)  # [..., 32, 128] FP32
+    words = jnp.pad(words, [(0, 0)] * len(lead) + [(0, RING_FP8_SCALE_ROWS // 4 - words.shape[-2]), (0, 0)])
+    parts = jax.lax.bitcast_convert_type(words, jnp.uint8)  # [..., 32, 128, 4]: byte k is row 4 i + k
+    return jnp.swapaxes(parts, -1, -2).reshape(*lead, RING_FP8_SCALE_ROWS, 128)
+
+
+def _scales_of_rows(rows_u8, window: int):
+    """Inverse of :func:`_scale_rows_of`: ``(k_scale, v_scale)`` FP32 ``[..., window]``."""
+    *lead, count, lanes = rows_u8.shape
+    parts = jnp.swapaxes(rows_u8.reshape(*lead, count // 4, 4, lanes), -1, -2)
+    words = jax.lax.bitcast_convert_type(parts, jnp.float32)[..., : 2 * window // 128, :]
+    words = words.reshape(*lead, window // 128, 2, 128)
+    return words[..., 0, :].reshape(*lead, window), words[..., 1, :].reshape(*lead, window)
+
+
+def ring_to_fp8(ring):
+    """A BF16 ring ``[..., layers, window, 128]`` -> the FP8 ring ``[..., layers,
+    window + RING_FP8_SCALE_ROWS, 128]`` uint8 (XLA)."""
+    values, k_scale, v_scale = quantize_rows_fp8(ring.astype(jnp.float32))
+    data = jax.lax.bitcast_convert_type(values, jnp.uint8)
+    return jnp.concatenate((data, _scale_rows_of(k_scale[..., 0], v_scale[..., 0])), axis=-2)
+
+
+def ring_from_fp8(cache, window: int, dtype=jnp.bfloat16):
+    """Inverse of :func:`ring_to_fp8`: the dequantized ring ``[..., layers,
+    window, 128]`` (XLA)."""
+    values = fp8_bytes_to_f32(cache[..., :window, :])
+    k_scale, v_scale = _scales_of_rows(cache[..., window:, :], window)
+    k_lane = jnp.arange(values.shape[-1]) < values.shape[-1] // 2
+    return (values * jnp.where(k_lane, k_scale[..., None], v_scale[..., None])).astype(dtype)
+
+
+def _ring_scale_vectors(scale_rows_u8, window: int):
+    """(Pallas) A ring's scale rows ``[RING_FP8_SCALE_ROWS, 128]`` uint8 -> its K and
+    V scales as lane vectors ``[1, window]`` FP32."""
+    words = tpu.bitcast(scale_rows_u8, jnp.float32)  # [32, 128]
+    tiles = window // 128
+    k = jnp.concatenate([words[2 * i:2 * i + 1] for i in range(tiles)], axis=1)
+    v = jnp.concatenate([words[2 * i + 1:2 * i + 2] for i in range(tiles)], axis=1)
+    return k, v
+
+
+def _ring_tile_bf16(data_u8):
+    """(Pallas) FP8 slot rows (uint8) -> the exact BF16 attention operand."""
+    return jax.lax.bitcast_convert_type(data_u8, jnp.float8_e4m3fn).astype(jnp.bfloat16)
+
+
+def _merge_fp8_rows(slab_u8, first, slots, values32):
+    """(Pallas) ``slab_u8`` ``[n, 128]`` ring rows from slot ``first`` with row
+    ``k`` of ``values32`` (FP8-valued FP32 ``[len(slots), 128]``) at slot
+    ``slots[k]`` (rows outside the slab: no change) -> the new slab, uint8."""
+    slab = fp8_bytes_to_f32(slab_u8)
+    rows = jax.lax.broadcasted_iota(jnp.int32, slab.shape, 0) + first
+    for k, slot in enumerate(slots):
+        slab = jnp.where(rows == slot, values32[k:k + 1], slab)
+    return f32_to_fp8_bytes(slab)
+
+
+def _merge_fp8_scales(tile_u8, tile, slots, k_scale, v_scale):
+    """(Pallas) Scale tile ``tile`` (``[RING_FP8_TILE_ROWS, 128]`` uint8, the scales
+    of slots ``RING_FP8_TILE_SLOTS * tile ..``) with slot ``slots[k]``'s K and V
+    scales ``k_scale[k]`` / ``v_scale[k]`` (``[len(slots), 1]`` FP32) -> the new
+    tile, uint8."""
+    words = tpu.bitcast(tile_u8, jnp.float32)  # [8, 128]
+    row = jax.lax.broadcasted_iota(jnp.int32, words.shape, 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, words.shape, 1)
+    slot_of = tile * RING_FP8_TILE_SLOTS + row // 2 * 128 + lane
+    odd = row % 2 == 1
+    for k, slot in enumerate(slots):
+        words = jnp.where(slot_of == slot, jnp.where(odd, v_scale[k:k + 1], k_scale[k:k + 1]), words)
+    return tpu.bitcast(words, jnp.uint8)
+
+
 def _rms_norm(x_bf16, weight_bf16, eps):
     """Qwen3RMSNorm as the reference computes it: FP32 statistics, BF16 cast, BF16 scale."""
     x32 = _f32(x_bf16)
@@ -571,7 +705,8 @@ def _fused_rows(requests: int, block: int) -> int:
     return 4 if block <= 4 and requests > 1 else ROWS
 
 
-def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sampled: bool = False):
+def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sampled: bool = False,
+               fp8: bool = False):
     """One call covers ``requests`` sequences: their block rows fold into the row
     axis of every projection, so the weights cross HBM to VMEM once per call,
     while each request keeps its own ring, positions, anchor and sampling chain.
@@ -580,7 +715,11 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
     written back. From eight requests the FC stages one request's aux features.
     The cross-host partial sums travel as BF16 pairs. ``sampled``: Gumbel-max
     drafts from a second scalar operand (temperature bits, then seeds), and the
-    drafts' scores as a fourth output."""
+    drafts' scores as a fourth output. ``fp8``: the rings are FP8 (uint8, see
+    :func:`ring_cache_shape`): slices stream in as bytes, the attention runs on
+    their exact BF16 values with the K scales on the scores and the V scales on
+    the probabilities, and new rows are quantized per row into the slabs and
+    scale tiles that go back."""
     layers = c.layers
     window = c.window
     R = requests
@@ -1010,10 +1149,27 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
             kv = jnp.where(lane_index < c.head_dim, k_scaled, kv)
             return _rope(kv, small["rot_kv"][...], cos32, sin32)  # sin is 0 on V lanes
 
+        def scale_tiles(j):
+            """(FP8) The first rows of the two scale tiles holding request j's new slots."""
+            return [pl.multiple_of(window + new_slots[j][k] // RING_FP8_TILE_SLOTS * RING_FP8_TILE_ROWS,
+                                   RING_FP8_TILE_ROWS) for k in (0, block - 1)]
+
         def write_context_rows(j, b):
             """Request j's new rows into the resident ring slice (buffer ``b``):
             two aligned 128-row slabs cover the consecutive slots even across
             the wrap."""
+            if fp8:
+                values, k_scale, v_scale = quantize_rows_fp8(_f32(newkv_buf[j * rows:j * rows + block, :]))
+                values = values.astype(jnp.float32)
+                slots = new_slots[j][:block]
+                for slab_start in (new_slots[j][0] // 128 * 128, new_slots[j][block - 1] // 128 * 128):
+                    slab_ref = ring_vmem.at[b, pl.ds(pl.multiple_of(slab_start, 128), 128)]
+                    slab_ref[...] = _merge_fp8_rows(slab_ref[...], slab_start, slots, values)
+                for start in scale_tiles(j):
+                    tile_ref = ring_vmem.at[b, pl.ds(start, RING_FP8_TILE_ROWS)]
+                    tile = (start - window) // RING_FP8_TILE_ROWS
+                    tile_ref[...] = _merge_fp8_scales(tile_ref[...], tile, slots, k_scale, v_scale)
+                return
             for slab_start in (new_slots[j][0] // 128 * 128, new_slots[j][block - 1] // 128 * 128):
                 slab_start = pl.multiple_of(slab_start, 128)
                 slab_ref = ring_vmem.at[b, pl.ds(slab_start, 128)]
@@ -1076,13 +1232,20 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                     ring["in"][b].wait()
                 ring["in"][b] = None
                 write_context_rows(j, b)
-                ring_tile = ring_vmem[b]  # [window, 128] bf16
+                if fp8:
+                    ring_tile = _ring_tile_bf16(ring_vmem[b, pl.ds(0, window)])
+                    k_scales, v_scales = _ring_scale_vectors(ring_vmem[b, pl.ds(window, RING_FP8_SCALE_ROWS)],
+                                                             window)  # [1, window] each
+                else:
+                    ring_tile = ring_vmem[b]  # [window, 128] bf16
                 q_rows = q[j * rows:(j + 1) * rows]
                 # The rank's three query heads share the KV head: one pass over the slice for all of them (head-major
                 # rows), each row's scores, softmax and context sum as a head's own (the same values).
                 heads_q = jnp.concatenate(
                     [_bf16(_dot(q_rows, small["head_select"][head])) for head in range(3)], axis=0)  # [3 rows, 128]
                 s_ctx = _attention_scores(heads_q, ring_tile) * scale  # [3 rows, window]
+                if fp8:
+                    s_ctx = s_ctx * k_scales
                 s_blk = _attention_scores(heads_q, block_tile[j]) * scale  # [3 rows, 16]
                 s_ctx = jnp.where(context_allowed[j], s_ctx, NEG)
                 s_blk = jnp.where(block_allowed3, s_blk, NEG)
@@ -1091,7 +1254,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                 p_blk = jnp.exp(s_blk - maximum)
                 denominator = jnp.sum(p_ctx, axis=1, keepdims=True) + jnp.sum(p_blk, axis=1, keepdims=True)
                 inverse = 1.0 / denominator
-                out = _dot(_bf16(p_ctx * inverse), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile[j])  # [3 rows, 128]
+                p_values = p_ctx * inverse * v_scales if fp8 else p_ctx * inverse
+                out = _dot(_bf16(p_values), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile[j])  # [3 rows, 128]
                 attended_j = jnp.zeros((rows, q_width), jnp.float32)
                 for head in range(3):
                     attended_j = attended_j + _dot(_bf16(out[head * rows:(head + 1) * rows]),
@@ -1106,6 +1270,12 @@ def _make_body(c: DraftConfig, block: int, eps: float, requests: int = 1, sample
                                 SEM_RING + 2 + b)
                     item.start()
                     outs.append(item)
+                if fp8:  # the scale tiles of the new slots
+                    for start in scale_tiles(j):
+                        item = copy(ring_vmem.at[b, pl.ds(start, RING_FP8_TILE_ROWS)],
+                                    cache_out.at[j, layer, pl.ds(start, RING_FP8_TILE_ROWS)], SEM_RING + 2 + b)
+                        item.start()
+                        outs.append(item)
                 ring["out"][b] = tuple(outs)
                 ring["done"] += 1
                 if v + 2 < layers * R:
@@ -1280,7 +1450,6 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
     window, hidden = c.window, c.hidden
     R, T = requests, requests * rows
     packed = T * CHUNK // 256  # FP32 rows holding one BF16 [T, 896] chunk
-    body = _make_body(c, block, eps, requests, sampled)
 
     def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, noise=None):
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
@@ -1297,7 +1466,9 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
             aux = aux.reshape(aux.shape[0], R, ROWS, aux.shape[-1])[:, :, :rows, :]
             aux = aux.reshape(aux.shape[0], T, aux.shape[-1])
             logits = logits[:, :rows, :]
-        # [R, layers, window, 128], [R, window], [R, rows, vocab], [R, 128]
+        fp8 = cache.dtype == jnp.uint8  # an FP8 ring (ring_cache_shape)
+        body = _make_body(c, block, eps, requests, sampled, fp8)
+        # [R, layers, window (+ scale rows), 128], [R, window], [R, rows, vocab], [R, 128]
         scalars = jnp.stack((position, forced_count, forced_anchor)).reshape(3 * R).astype(jnp.int32)  # [3R]
         small_shapes = {"aux": aux, "positions": positions, "logits": logits, "previous": previous, **weights}
         if R >= 8:
@@ -1324,7 +1495,7 @@ def make_fused_draft(c: DraftConfig, mesh, block: int, *, eps: float | None = No
             tpu.VMEM((16, hidden), jnp.bfloat16),  # embed_blk
             tpu.VMEM((R, ROW_PACKED, 128), jnp.float32),  # bcast_buf
             tpu.VMEM((2, R, 16, 2 * c.head_dim), jnp.float32),  # rope_blk: rows at the anchor / new rows
-            tpu.VMEM((2, window, 2 * c.head_dim), jnp.bfloat16),  # ring_vmem: the ring slice stream, double-buffered
+            tpu.VMEM((2, ring_cache_rows(c, fp8), 2 * c.head_dim), ring_cache_dtype(fp8)),  # ring_vmem: the ring slice stream, double-buffered
             tpu.VMEM((R, rows, c.vocab // RANKS), jnp.float32),  # logits_vmem: the verify logits, then the draft's
             tpu.VMEM((T, CHUNK), jnp.float32),  # fc_part
             tpu.VMEM((R, 128), jnp.int32),  # tokens_v
@@ -1481,6 +1652,90 @@ def unpack_ring(c: DraftConfig, own, partner, parity, length, cap=None):
     if cap is not None:
         first = jnp.maximum(first, cap)
     return ring, jnp.stack((jnp.asarray(length, jnp.int32), first.astype(jnp.int32)))
+
+
+RING_MAGIC_FP8 = 0x44535238  # "DSR8": an FP8 ring (pack_ring_fp8)
+RING_ROW_WORDS = 640  # int32 words per 2560-byte pool row
+
+
+def ring_rows_fp8(c: DraftConfig) -> int:
+    """Pool rows an FP8 ring's bytes take (:func:`ring_cache_shape`, uint8),
+    rounded up to an even count (two halves)."""
+    rows = -(-int(np.prod(ring_cache_shape(c, True))) // (4 * RING_ROW_WORDS))
+    return rows + rows % 2
+
+
+def ring_half_rows(c: DraftConfig, fp8: bool) -> int:
+    """Pool rows a rank's packed half takes with its header row."""
+    return (ring_rows_fp8(c) if fp8 else ring_rows(c)) // 2 + 1
+
+
+def pack_ring_fp8(ring, meta, parity):
+    """:func:`pack_ring` of the FP8 ring: ``ring`` ``[n, layers, window, 2
+    head_dim]`` BF16 is quantized (:func:`ring_to_fp8`), and half ``parity`` of
+    its bytes as int32 words, then a header row (``RING_MAGIC_FP8``, length,
+    first position), zero padded -> ``[n, RING_STATE_LAYERS, RING_BLOCK_ROWS,
+    RING_ROW_WORDS]`` int32 (words: XLA and the pool copies move them as they
+    are)."""
+    cache = ring_to_fp8(ring)  # [n, layers, window + scale rows, 128] uint8
+    n, size = cache.shape[0], int(np.prod(cache.shape[1:]))
+    count = -(-size // (4 * RING_ROW_WORDS))
+    half = (count + count % 2) // 2
+    words = jax.lax.bitcast_convert_type(cache.reshape(n, size // 4, 4), jnp.int32)
+    words = jnp.pad(words, ((0, 0), (0, 2 * half * RING_ROW_WORDS - size // 4)))
+    rows = words.reshape(n, 2, half, RING_ROW_WORDS)
+    rows = jnp.where(jnp.asarray(parity) == 0, rows[:, 0], rows[:, 1])
+    header = jnp.concatenate((jnp.full((n, 1), RING_MAGIC_FP8, jnp.int32), meta.astype(jnp.int32)), axis=1)
+    header = jnp.pad(header, ((0, 0), (0, RING_ROW_WORDS - header.shape[-1])))[:, None]
+    total = RING_STATE_LAYERS * RING_BLOCK_ROWS
+    if half + 1 > total:
+        raise ValueError(f"half an FP8 ring needs {half + 1} rows, {RING_STATE_LAYERS} blocks hold {total}")
+    packed = jnp.concatenate((rows, header), axis=1)
+    packed = jnp.pad(packed, ((0, 0), (0, total - packed.shape[1]), (0, 0)))
+    packed = jax.lax.optimization_barrier(packed)  # as pack_ring
+    return packed.reshape(n, RING_STATE_LAYERS, RING_BLOCK_ROWS, RING_ROW_WORDS)
+
+
+def _ring_header_fp8(c: DraftConfig, packed, length):
+    header = packed.reshape(-1, RING_ROW_WORDS)[ring_rows_fp8(c) // 2, :3]
+    return (header[0] == RING_MAGIC_FP8) & (header[1] == length), header[2]
+
+
+def unpack_ring_fp8(c: DraftConfig, own, partner, parity, length, cap=None):
+    """Inverse of :func:`pack_ring_fp8` (as :func:`unpack_ring`): ``own`` and
+    ``partner`` int32 halves -> ``(ring [layers, window + RING_FP8_SCALE_ROWS,
+    128] uint8, meta [2])``, the decoder's FP8 ring (:func:`ring_from_fp8`
+    dequantizes it)."""
+    half = ring_rows_fp8(c) // 2
+    shape = ring_cache_shape(c, True)
+    mine = own.reshape(-1, RING_ROW_WORDS)[:half]
+    other = partner.reshape(-1, RING_ROW_WORDS)[:half]
+    odd = jnp.asarray(parity) == 1
+    rows = jnp.concatenate((jnp.where(odd, other, mine), jnp.where(odd, mine, other)), axis=0)
+    size = int(np.prod(shape))
+    data = jax.lax.bitcast_convert_type(rows.reshape(-1)[: size // 4], jnp.uint8).reshape(shape)
+    own_valid, first = _ring_header_fp8(c, own, length)
+    partner_valid, partner_first = _ring_header_fp8(c, partner, length)
+    valid = own_valid & partner_valid & (first == partner_first)
+    first = jnp.where(valid, first, length)
+    if cap is not None:
+        first = jnp.maximum(first, cap)
+    return data, jnp.stack((jnp.asarray(length, jnp.int32), first.astype(jnp.int32)))
+
+
+def pack_ring_halves(ring, meta, parity, fp8: bool):
+    """:func:`pack_ring` (BF16 lanes) or :func:`pack_ring_fp8` (int32 words)."""
+    return (pack_ring_fp8 if fp8 else pack_ring)(ring, meta, parity)
+
+
+def unpack_ring_bf16(c: DraftConfig, own, partner, parity, length, cap=None, fp8: bool = False):
+    """:func:`unpack_ring`, or the dequantized :func:`unpack_ring_fp8` (the
+    prefill's own BF16 ring after a prefix hit): ``(ring [layers, window, 2
+    head_dim] bf16, meta)``."""
+    if not fp8:
+        return unpack_ring(c, own, partner, parity, length, cap)
+    data, meta = unpack_ring_fp8(c, own, partner, parity, length, cap)
+    return ring_from_fp8(data, c.window), meta
 
 
 def ring_partner(ring_halves, axis: str):

@@ -852,8 +852,16 @@ def _index_rows(index, ids, split: int):
     return ids // split, ids % split * page_rows
 
 
+def _fp8_ring_key() -> tuple:
+    """Export key suffix of an op over the FP8 ring (none for BF16)."""
+    from vllm_torchtpu.megakernel.kimi_k3.config import active
+
+    return ("fp8_ring",) if active().draft_ring_fp8 else ()
+
+
 def write_ring(raws: list, index, sites, packed, ids_of, split: int = 1):
-    """(inside an op) packed rings ``[n, rows, lanes]`` bf16 into ``sites``
+    """(inside an op) packed rings ``[n, rows, lanes]`` (bf16 lanes, or the
+    FP8 ring's int32 words: ``kernels.dspark.pack_ring_fp8``) into ``sites``
     (``ids_of(column)``: the ``n`` decode block ids, ``split`` per KV cache
     block); rows past the sites' capacity are padding and stay out. Index-key
     sites leave the null page as it is. Returns ``(raws, index)``."""
@@ -870,7 +878,7 @@ def write_ring(raws: list, index, sites, packed, ids_of, split: int = 1):
             shape = jax.eval_shape(
                 lambda raw=raws[site.raw], ids=ids, rows=rows, first=site.first: (
                     pool_adapters.gather_region(
-                        raw, ids, tok0=first, ntok=rows, out_dtype=jnp.bfloat16
+                        raw, ids, tok0=first, ntok=rows, out_dtype=packed.dtype
                     )
                 )
             ).shape
@@ -908,9 +916,12 @@ def write_ring(raws: list, index, sites, packed, ids_of, split: int = 1):
     return raws, index
 
 
-def read_ring(raws, index, sites, ids_of, rows: int, split: int = 1):
-    """(inside an op) ``write_ring`` 's rings back: ``[n, rows, lanes]`` bf16,
-    zero past the sites' capacity."""
+def read_ring(
+    raws, index, sites, ids_of, rows: int, split: int = 1, dtype=jnp.bfloat16
+):
+    """(inside an op) ``write_ring`` 's rings back: ``[n, rows, lanes]``
+    ``dtype`` (bf16, or int32 for the FP8 ring), zero past the sites'
+    capacity."""
     from vllm_torchtpu.kernels import pool_adapters
 
     parts = []
@@ -922,7 +933,7 @@ def read_ring(raws, index, sites, ids_of, rows: int, split: int = 1):
                 ids,
                 tok0=site.first,
                 ntok=site.rows,
-                out_dtype=jnp.bfloat16,
+                out_dtype=dtype,
             )
         else:
             blocks, firsts = _index_rows(index, ids, split)
@@ -933,7 +944,8 @@ def read_ring(raws, index, sites, ids_of, rows: int, split: int = 1):
                 )
             )(blocks, firsts)
             part = jax.lax.bitcast_convert_type(
-                part.reshape(ids.shape[0], site.rows, -1, 2), jnp.bfloat16
+                part.reshape(ids.shape[0], site.rows, -1, jnp.dtype(dtype).itemsize),
+                dtype,
             )
         parts.append(part.reshape(ids.shape[0], site.rows, -1))
     out = jnp.concatenate(parts, axis=1)[:, :rows]
@@ -1238,13 +1250,17 @@ class KdaImporter:
                 old.set_(fresh)  # keep vLLM's and the connector's tensor identity
 
     def _ring_body(self, draft_config: Any) -> Callable[..., tuple[Any, Any]]:
-        """``(raws, index, kda_blocks, length) -> (ring [layers, window, 128],
-        meta)`` (inside an op, per rank): :meth:`import_ring` 's ring."""
+        """``(raws, index, kda_blocks, length) -> (ring, meta)`` (inside an op,
+        per rank): :meth:`import_ring` 's ring, ``[layers, window, 128]`` bf16
+        or the FP8 ring (``kernels.dspark.ring_cache_shape``, uint8) with
+        ``KernelConfig.draft_ring_fp8``."""
+        from vllm_torchtpu.megakernel.kimi_k3.config import active
         from vllm_torchtpu.megakernel.kimi_k3.program import kernel_modules
 
         (dspark,) = kernel_modules("dspark")
         perm, c, sites = self._state_perm, draft_config, self.ring_sites
         shape = (dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
+        fp8 = active().draft_ring_fp8
 
         def body(raws, index, kda_blocks, length):
             packed = read_ring(
@@ -1253,11 +1269,13 @@ class KdaImporter:
                 sites,
                 lambda column: kda_blocks[column : column + 1],
                 dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+                dtype=jnp.int32 if fp8 else jnp.bfloat16,
             )[0].reshape(shape)
             if perm is not None:  # pools hold TP-rank order (see the KDA import)
                 packed = jax.lax.ppermute(packed, MESH_AXIS, perm)
             parity = jax.lax.axis_index(MESH_AXIS) % 2
-            return dspark.unpack_ring(
+            unpack = dspark.unpack_ring_fp8 if fp8 else dspark.unpack_ring
+            return unpack(
                 c, packed, dspark.ring_partner(packed, MESH_AXIS), parity, length[0]
             )
 
@@ -1295,7 +1313,10 @@ class KdaImporter:
                 body,
                 (P(MESH_AXIS),) * num_pools + (P(), P()),
                 (P(MESH_AXIS), P()),
-                export_key=repr(("import_ring", sites, perm, dataclasses.astuple(c))),
+                export_key=repr(
+                    ("import_ring", sites, perm, dataclasses.astuple(c))
+                    + _fp8_ring_key()
+                ),
             )
         return self._ring_op(
             *pools,
@@ -1369,6 +1390,7 @@ class KdaImporter:
                         vector_lanes,
                         dp2,
                     )
+                    + _fp8_ring_key()
                 ),
             )
         ids = np.concatenate(

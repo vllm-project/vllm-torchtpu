@@ -657,11 +657,22 @@ class DsparkDraft:
         """A cold draft state whose next verify is ``anchor`` followed by
         ``anchor`` repeated as placeholder drafts (they are simply rejected)."""
         c = self.config
-        cache = torch.zeros(
-            (1, c.layers, c.window, 2 * c.head_dim), dtype=torch.bfloat16
-        ).to("tpu")
+        cache = torch.zeros(self.ring_shape(1), dtype=self.ring_dtype).to("tpu")
         positions = torch.full((1, c.window), -1, dtype=torch.int32).to("tpu")
         return _settled(DraftState(cache, positions, self._vector(anchor)))
+
+    @property
+    def ring_dtype(self) -> torch.dtype:
+        """A ring's dtype: uint8 for the FP8 ring (KernelConfig.draft_ring_fp8,
+        ``kernels.dspark.ring_cache_shape``), else bf16."""
+        return torch.uint8 if kernel_config.active().draft_ring_fp8 else torch.bfloat16
+
+    def ring_shape(self, *lead: int) -> tuple[int, ...]:
+        """``lead`` then one request's ring on a rank, ``[layers, window (+ the
+        FP8 ring's scale rows), 128]``."""
+        (dspark,) = kernel_modules("dspark")
+        fp8 = kernel_config.active().draft_ring_fp8
+        return (*lead, *dspark.ring_cache_shape(self.config, fp8))
 
     def from_ring(
         self,
@@ -962,9 +973,7 @@ class DsparkDraft:
 
         c = self.config
         weights = tuple(self.weights[n] for n in self.names)
-        cache = torch.empty(
-            (1, c.layers, c.window, 2 * c.head_dim), dtype=torch.bfloat16
-        )
+        cache = torch.empty(self.ring_shape(1), dtype=self.ring_dtype)
         positions = torch.empty((1, c.window), dtype=torch.int32)
         vector = torch.empty((1, 128), dtype=torch.int32)
         state = torch.empty(control.size, dtype=torch.int32)
@@ -1086,9 +1095,7 @@ class DsparkDraft:
         for verified, spec_rows in spec_shapes:
             R, rows = verified, verified * spec_rows
             stacked = {
-                "cache": torch.empty(
-                    (1, R, c.layers, c.window, 2 * c.head_dim), dtype=torch.bfloat16
-                ),
+                "cache": torch.empty(self.ring_shape(1, R), dtype=self.ring_dtype),
                 "positions": torch.empty((1, R, c.window), dtype=torch.int32),
                 "vector": torch.empty((1, R, 128), dtype=torch.int32),
             }

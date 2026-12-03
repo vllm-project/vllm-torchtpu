@@ -59,6 +59,9 @@ from .dspark import (
     OUT_MARGINS,
     OUT_TARGETS,
     RANKS,
+    RING_FP8_SCALE_ROWS,
+    RING_FP8_TILE_ROWS,
+    RING_FP8_TILE_SLOTS,
     ROW_PACKED,
     ROWS,
     SEM_BCAST,
@@ -71,12 +74,19 @@ from .dspark import (
     _bf16,
     _f32,
     _grouped_sumsq,
+    _merge_fp8_rows,
+    _merge_fp8_scales,
+    _ring_scale_vectors,
+    _ring_tile_bf16,
     _rms_norm,
     _rope,
     _rope_rows,
     _rotation,
     _select_rows,
     pack,
+    quantize_rows_fp8,
+    ring_cache_dtype,
+    ring_cache_rows,
     unpack,
 )
 
@@ -380,7 +390,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                batched_head_dots: bool = False, new_row_tiles: bool = False, ring_buffers: int = 2,
                late_anchor_sends: bool = False, double_embed_fetch: bool = False, paired_visits: bool = False,
                field_rows: bool = False, lent_projections: bool = False, ring_in_place: bool = False,
-               split_reductions: bool = False, split_attention: bool = False, slab_height: int = 128):
+               split_reductions: bool = False, split_attention: bool = False, slab_height: int = 128,
+               fp8: bool = False):
     """``slab_outputs``: the third output is the group's new-row slabs ``[R, layers, 2, slab_height, 2 head_dim]``
     (:func:`_commit_slabs` writes them), not the ring cache. ``whole_projections``: ``o_buf`` and ``down_buf``
     hold a layer's whole weight, fetched a layer ahead, not its first 896-column chunk. ``eager_mlp_refills``:
@@ -415,8 +426,14 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
     attends the first half of the requests, projects their rows through o and sends that row half's partials,
     then attends the second half, so the first half's reduce-scatter flies under the second half's visits.
     ``slab_height``: the rows of the aligned slab that carries a request's new rows out (two slabs hold its first
-    and last)."""
+    and last). ``fp8`` (with ``ring_in_place``): the ring is FP8 (``dspark.ring_cache_shape``, uint8): a visit
+    attends the slice's exact BF16 values with its K scales on the scores and its V scales on the probabilities,
+    and writes its new rows quantized into ``dspark.RING_FP8_TILE_ROWS``-row tiles and their scales into the
+    scale tiles of their slots (slab buffers 2 and 3)."""
     layers, window, hidden = c.layers, c.window, c.hidden
+    if fp8 and not (ring_in_place and new_row_tiles):
+        raise ValueError("the FP8 ring is written in place by new-row tiles")
+    tile_rows = RING_FP8_TILE_ROWS if fp8 else SLAB_COMMIT_ROWS  # rows of a new-row tile
     if slab_height % 16 or window % slab_height or block > slab_height:
         raise ValueError("a new-row slab is whole BF16 tiles dividing the window, at least a block")
     RT = total
@@ -732,7 +749,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
 
         def slab_out(b, i, request=0, layer=0, start=0):
             if ring_in_place:  # ``start``: the tile's first ring row
-                return copy(slab_buf.at[b, i], cache_in.at[first + request, layer, pl.ds(start, SLAB_COMMIT_ROWS)],
+                return copy(slab_buf.at[b, i], cache_in.at[first + request, layer, pl.ds(start, tile_rows)],
                             SEM_SLAB + b)
             if new_row_tiles:  # ``start``: the tile's first row in the slab
                 tile = pl.ds(start, SLAB_COMMIT_ROWS)
@@ -1089,7 +1106,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             ring_in(j, layer, b).wait()
 
             def wait_slabs():
-                for i in range(2):
+                for i in range(4 if fp8 else 2):  # FP8: two new-row tiles, two scale tiles
                     slab_out(b, i).wait()
 
             if layer > 0 or (isinstance(jp, int) and 2 * jp >= ring_buffers):
@@ -1100,9 +1117,25 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             base = scalars[first + j]  # the verify step's first position
             slots = [(base + k) % window for k in range(block)]
             # _commit_slabs writes only the new rows' tiles: a slab's other rows stay the ring's own.
-            span = SLAB_COMMIT_ROWS if new_row_tiles else slab_height
+            span = tile_rows if new_row_tiles else slab_height
             starts = [pl.multiple_of(slots[k] // span * span, span) for k in (0, block - 1)]
-            for i, slab_start in enumerate(starts):
+            scale_starts = [pl.multiple_of(window + slots[k] // RING_FP8_TILE_SLOTS * RING_FP8_TILE_ROWS,
+                                           RING_FP8_TILE_ROWS) for k in (0, block - 1)] if fp8 else []
+            if fp8:
+                values, k_scale, v_scale = quantize_rows_fp8(_f32(new_rows[:block]))
+                values = values.astype(jnp.float32)
+                for i, slab_start in enumerate(starts):
+                    slab_ref = ring_vmem.at[b, pl.ds(slab_start, span)]
+                    slab = _merge_fp8_rows(slab_ref[...], slab_start, slots, values)
+                    slab_ref[...] = slab
+                    slab_buf[b, i] = slab
+                for i, start in enumerate(scale_starts):
+                    tile_ref = ring_vmem.at[b, pl.ds(start, RING_FP8_TILE_ROWS)]
+                    tile = _merge_fp8_scales(tile_ref[...], slots[0 if i == 0 else block - 1] // RING_FP8_TILE_SLOTS,
+                                             slots, k_scale, v_scale)
+                    tile_ref[...] = tile
+                    slab_buf[b, 2 + i] = tile
+            for i, slab_start in enumerate([] if fp8 else starts):
                 slab_ref = ring_vmem.at[b, pl.ds(slab_start, span)]
                 slab = slab_ref[...]
                 slab_rows = jax.lax.broadcasted_iota(jnp.int32, slab.shape, 0) + slab_start
@@ -1110,7 +1143,11 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                     slab = jnp.where(slab_rows == slots[k], _bf16(new_rows[k:k + 1]), slab)
                 slab_ref[...] = slab
                 slab_buf[b, i] = slab
-            ring_tile = ring_vmem[b]
+            if fp8:
+                ring_tile = _ring_tile_bf16(ring_vmem[b, pl.ds(0, window)])
+                k_scales, v_scales = _ring_scale_vectors(ring_vmem[b, pl.ds(window, RING_FP8_SCALE_ROWS)], window)
+            else:
+                ring_tile = ring_vmem[b]
             if batched_head_dots:
                 heads_q = _bf16(q_rows)
             else:
@@ -1121,6 +1158,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             mask_row = jnp.sum(jnp.where(jax.lax.broadcasted_iota(jnp.int32, mask_rows.shape, 0) == j % 8, mask_rows, 0),
                                axis=0, keepdims=True)
             s_ctx = _attention_scores(heads_q, ring_tile) * scale
+            if fp8:
+                s_ctx = s_ctx * k_scales
             s_blk = _attention_scores(heads_q, block_tile) * scale
             s_ctx = jnp.where(mask_row != 0, s_ctx, NEG)
             s_blk = jnp.where(block_allowed6, s_blk, NEG)
@@ -1129,7 +1168,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             p_blk = jnp.exp(s_blk - maximum)
             denominator = jnp.sum(p_ctx, axis=1, keepdims=True) + jnp.sum(p_blk, axis=1, keepdims=True)
             inverse = 1.0 / denominator
-            out = _dot(_bf16(p_ctx * inverse), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile)
+            p_values = p_ctx * inverse * v_scales if fp8 else p_ctx * inverse
+            out = _dot(_bf16(p_values), ring_tile) + _dot(_bf16(p_blk * inverse), block_tile)
             if batched_head_dots:
                 attended_j = out
             else:
@@ -1138,6 +1178,8 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
             for i, slab_start in enumerate(starts):
                 in_slab = new_row_tiles and not ring_in_place
                 slab_out(b, i, j, layer, pl.multiple_of(slab_start % slab_height, span) if in_slab else slab_start).start()
+            for i, start in enumerate(scale_starts):  # FP8: the new slots' scale tiles
+                slab_out(b, 2 + i, j, layer, start).start()
             if layer + 1 < layers:
                 # The buffer's next visit: ring_buffers requests on, else the next layer's request of this buffer.
                 wrap = j + ring_buffers >= R
@@ -1389,7 +1431,7 @@ def _make_body(c: DraftConfig, block: int, eps: float, total: int, slab_outputs:
                     for item in anchor_sends(j):
                         item.wait_send()
         for b in range(min(R, ring_buffers)):
-            for i in range(2):
+            for i in range(4 if fp8 else 2):
                 slab_out(b, i).wait()
         tokens_copy.wait()
         positions_copy.wait()
@@ -1654,6 +1696,9 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     # request's window); at these shapes it returns only the new-row slabs and a local kernel writes them.
     slab_outputs = (requests, block) in _config().draft_slab_commit_shapes
     ring_in_place = (requests, block) in _config().draft_ring_in_place_shapes
+    fp8 = _config().draft_ring_fp8
+    if fp8:  # the FP8 ring's tiles and scales are written in place (no slab commit kernel)
+        slab_outputs, ring_in_place = False, True
     whole_projections = (requests, block) in _config().draft_whole_projection_shapes
     eager_mlp_refills = (requests, block) in _config().draft_eager_mlp_refill_shapes
     double_fc = (requests, block) in _config().draft_double_fc_shapes
@@ -1661,7 +1706,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     row_logits = (requests, block) in _config().draft_row_logits_shapes
     unchecked = (requests, block) in _config().draft_unchecked_shapes and not _config().bounds_checks
     batched_head_dots = (requests, block) in _config().draft_batched_head_dot_shapes
-    new_row_tiles = (requests, block) in _config().draft_new_row_tile_shapes
+    new_row_tiles = (requests, block) in _config().draft_new_row_tile_shapes or fp8
     ring_buffers = DEEP_RING_BUFFERS if (requests, block) in _config().draft_deep_ring_shapes else 2
     late_anchor_sends = (requests, block) in _config().draft_late_anchor_send_shapes
     double_embed_fetch = (requests, block) in _config().draft_double_embed_fetch_shapes
@@ -1690,7 +1735,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
                                                   null_period, row_pair_wires, batched_head_dots, new_row_tiles,
                                                   ring_buffers, late_anchor_sends, double_embed_fetch, paired_visits,
                                                   field_rows, lent_projections, ring_in_place, split_reductions,
-                                                  split_attention, slab_height)
+                                                  split_attention, slab_height, fp8)
     fc_slots = (2,) if double_fc and not lent_projections else ()  # lent: the second piece in the down slots
     projection_columns = c.hidden if whole_projections else CHUNK
     RT, window, hidden = requests, c.window, c.hidden
@@ -1700,6 +1745,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
     def local(weights, cache, positions, aux, logits, previous, position, forced_count, forced_anchor, *commit):
         weights = {name: weights[name][0] for name in WEIGHT_NAMES}
         cache = cache[0]
+        if cache.dtype != ring_cache_dtype(fp8) or cache.shape[-2] != ring_cache_rows(c, fp8):
+            raise ValueError(f"the DP2 draft (draft_ring_fp8={fp8}) got a {cache.dtype} ring of {cache.shape[-2]} rows")
         positions = positions[0].reshape(2, R, window)  # group-major: the group on an untiled axis
         logits = (logits[0] if row_logits else logits[0][:, :rows]).astype(jnp.float32).reshape(TT, SHARD_VOCAB)
         previous = previous[0].reshape(2, R, 128)
@@ -1747,7 +1794,7 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             tpu.VMEM((2, 16, hidden) if double_embed_fetch else (16, hidden), jnp.bfloat16),  # embed_blk
             tpu.VMEM((R, ROW_PACKED, 128), jnp.float32),  # bcast_buf
             tpu.VMEM((2, R, 16, 2 * c.head_dim), jnp.float32),  # rope_blk
-            tpu.VMEM((ring_buffers, window, 2 * c.head_dim), jnp.bfloat16),  # ring_vmem
+            tpu.VMEM((ring_buffers, ring_cache_rows(c, fp8), 2 * c.head_dim), ring_cache_dtype(fp8)),  # ring_vmem
             # logits_vmem: verify logits, then LM logits (rows half T + r); raw with lent_projections
             tpu.VMEM((TT * SHARD_VOCAB * 4 // 128, 128), jnp.uint8) if lent_projections
             else tpu.VMEM((TT, SHARD_VOCAB), jnp.float32),
@@ -1769,6 +1816,8 @@ def make_fused_draft_dp2(c: DraftConfig, mesh, block: int, *, requests: int, eps
             tpu.VMEM(query_rows, jnp.float32),  # att_ref: attention outputs
             tpu.VMEM((-(-R // 8) * 8, window), jnp.int32),  # allowed_ref: context mask (whole 8-row blocks)
             # slab_buf: new-row slabs (with new_row_tiles their tiles) on their way out
+            # (FP8: uint8 tiles, then the two scale tiles)
+            tpu.VMEM((ring_buffers, 4, RING_FP8_TILE_ROWS, 2 * c.head_dim), jnp.uint8) if fp8 else
             tpu.VMEM((ring_buffers, 2, SLAB_COMMIT_ROWS if new_row_tiles else slab_height, 2 * c.head_dim), jnp.bfloat16),
             tpu.SemaphoreType.DMA((dma_sems,)),
             tpu.SemaphoreType.DMA((len(SMALL_NAMES),)),

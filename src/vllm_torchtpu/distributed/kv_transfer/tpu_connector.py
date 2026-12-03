@@ -3563,7 +3563,10 @@ class TPURaidenConnectorWorker:
             total_heads = int(config.linear_attn_config.get("num_heads", 0))
             # KDA state fragments follow the decoder head shards; a PP8
             # producer's transfer parallelism (64 units) is not that count.
-            source_tp = int(tpu_envs.TPU_RAIDEN_DST_SHARDS or tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
+            source_tp = int(
+                tpu_envs.TPU_RAIDEN_DST_SHARDS
+                or tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM
+            )
             local_tp = self.tp_size
             if self.is_producer and _engine_is_pipeline(self.vllm_config):
                 # A PP x PCP rank's state blocks stack those of the decode
@@ -3588,6 +3591,7 @@ class TPURaidenConnectorWorker:
                 state_fragments=source_tp // local_tp,
                 sub_blocks=_kimi_stage_fan_out(self.vllm_config),
                 ring=megakernel.ring_sites(self.vllm_config),
+                fp8_ring=megakernel.draft_ring_fp8(self.vllm_config),
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():

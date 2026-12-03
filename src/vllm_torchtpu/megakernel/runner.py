@@ -166,6 +166,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
         or not config.routed_expert_fp8_activations
         or config.prefill_moe_v2
         or config.prefill_moe_v2_preexpand_scales
+        or config.draft_ring_fp8
     ):
         from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 
@@ -186,6 +187,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
                 # The replicas' larger expert_gu join runs right after its parts.
                 load_sync_joins=bool(config.routed_expert_replica_shapes),
                 routed_expert_narrow_shapes=config.routed_expert_narrow_shapes,
+                draft_ring_fp8=config.draft_ring_fp8,
                 **(kernel_config.AGGREGATE_PREFILL if aggregate else {}),
             )
         )
@@ -206,8 +208,7 @@ def build_program(vllm_config: Any, tp_rank: int) -> MegakernelProgram:
             raise NotImplementedError(
                 "the K3 prefill stages hold layers "
                 f"{', '.join(f'{a}-{b - 1}' for a, b in layers)}: set "
-                "VLLM_PP_LAYER_PARTITION="
-                + ",".join(str(b - a) for a, b in layers)
+                "VLLM_PP_LAYER_PARTITION=" + ",".join(str(b - a) for a, b in layers)
             )
         return k3.build_stage(
             config,

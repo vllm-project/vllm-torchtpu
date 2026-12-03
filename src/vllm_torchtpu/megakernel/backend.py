@@ -46,6 +46,7 @@ _LOADER_KEYS = {
         "indexer_seed",
         "prefill_moe_v2",
         "prefill_moe_v2_preexpand_scales",
+        "draft_kv_cache_dtype",
     },
     "decode": {
         "presharded",
@@ -324,6 +325,38 @@ def synthetic_indexer(vllm_config: Any) -> tuple[str, int] | None:
             f"synthetic indexer {mode!r} is not one of {SYNTHETIC_INDEXERS}"
         )
     return str(mode), int(value.get("indexer_seed", 0))
+
+
+FP8_CACHE_DTYPES = ("fp8", "fp8_e4m3", "float8_e4m3fn")
+
+
+def draft_ring_fp8(vllm_config: Any) -> bool:
+    """Whether the DSpark draft's KV ring is FP8 (``kernels.dspark``'s FP8
+    ring: E4M3 values with per-token K and V scales). The decoder and the
+    aggregate engine take it from ``kv_cache_dtype`` in --speculative-config,
+    the prefill from ``draft_kv_cache_dtype`` in its loader config; unset is
+    BF16 (the draft does not inherit --kv-cache-dtype). The peers' layout
+    fingerprints differ unless both agree."""
+    selected = role(vllm_config)
+    if selected == "prefill":
+        value = _loader_config(vllm_config, "prefill").get("draft_kv_cache_dtype")
+    elif selected in ("decode", "aggregate"):
+        spec = vllm_config.speculative_config
+        value = getattr(spec, "kv_cache_dtype", None) if spec is not None else None
+    else:
+        return False
+    if value is None or str(value) in ("auto", "bfloat16", "bf16"):
+        return False
+    if str(value) not in FP8_CACHE_DTYPES:
+        raise ValueError(
+            f"DSpark draft KV cache dtype {value!r}: the ring is bfloat16 or fp8"
+        )
+    if not draft_ring_rows(vllm_config):
+        raise ValueError(
+            "an fp8 draft KV cache needs the DSpark ring draft (the prefill's "
+            "draft, or --speculative-config method dspark with the ring draft)"
+        )
+    return True
 
 
 def draft_ring_rows(vllm_config: Any) -> int:

@@ -434,11 +434,14 @@ class StageRing(PrefillRing):
         128]`` of ``n`` sequences and their metas ``[n, 2]`` -> each held TP32
         rank's packed half ``[n, held, RING_STATE_LAYERS, RING_BLOCK_ROWS,
         RING_ROW_LANES]`` (rank ``held * core + g``: head ``g // share``'s
-        half ``g % 2``)."""
+        half ``g % 2``; FP8 ring: ``RING_ROW_WORDS`` int32)."""
+        from vllm_torchtpu.megakernel.kimi_k3.config import active
+
         share = self.dspark.RANKS // self.config.kv_heads
+        fp8 = active().draft_ring_fp8  # int32 words of the FP8 ring (pack_ring_fp8)
         return jnp.stack(
             [
-                self.dspark.pack_ring(caches[:, g // share], metas, g % 2)
+                self.dspark.pack_ring_halves(caches[:, g // share], metas, g % 2, fp8)
                 for g in range(self.held)
             ],
             axis=1,

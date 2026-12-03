@@ -552,3 +552,25 @@ class TestGatherScatterBlocksFp8:
         # pure roundtrip: bytes unchanged everywhere (incl. the
         # copied-through third kernel block of each manager block)
         assert jnp.array_equal(new_pool.view(jnp.uint8), pool.view(jnp.uint8))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("pool_dtype", [jnp.bfloat16, jnp.float8_e4m3fn])
+def test_int32_words_region_roundtrip_on_kimi_pool(pool_dtype):
+    """The DSpark FP8 ring's int32 words in a Kimi pool's draft rows (rows
+    81..115 of a [128, packing, 640] block) come back as they are."""
+    packing = 2 if pool_dtype == jnp.bfloat16 else 4
+    rng = np.random.default_rng(3)
+    pool = jnp.asarray(rng.standard_normal((4, 128, packing, 640)), dtype=pool_dtype)
+    before = np.asarray(pool.view(jnp.uint16 if packing == 2 else jnp.uint8))
+    words = jnp.asarray(rng.integers(-(2**31), 2**31 - 1, (2, 35, 640)), jnp.int32)
+    idx = jnp.asarray([3, 1], dtype=jnp.int32)
+    pool = pool_adapters.scatter_region(pool, words, idx, tok0=81, ntok=35)
+    got = pool_adapters.gather_region(pool, idx, tok0=81, ntok=35, out_dtype=jnp.int32)
+    np.testing.assert_array_equal(
+        np.asarray(got).reshape(words.shape), np.asarray(words)
+    )
+    after = np.asarray(pool.view(jnp.uint16 if packing == 2 else jnp.uint8))
+    keep = np.ones(before.shape[:2], bool)
+    keep[np.asarray(idx)[:, None], np.arange(81, 116)[None]] = False
+    np.testing.assert_array_equal(after[keep], before[keep])

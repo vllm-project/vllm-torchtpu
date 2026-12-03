@@ -1324,6 +1324,7 @@ class PoolWriter:
             num_pools = len(self._ring_pools())
             columns, sites = self.kda_columns, self.ring_sites
             (dspark,) = kernel_modules("dspark")
+            fp8 = active_config().draft_ring_fp8
 
             def body(*args):
                 raws = list(args[:num_raw])
@@ -1333,7 +1334,7 @@ class PoolWriter:
                 metas = args[num_pools + 1 + count :]
                 caches = jnp.stack([cache[0] for cache in caches])
                 parity = jax.lax.axis_index(AXIS) % 2  # kernel rank order
-                packed = dspark.pack_ring(caches, jnp.stack(metas), parity)
+                packed = dspark.pack_ring_halves(caches, jnp.stack(metas), parity, fp8)
                 if perm is not None:
                     packed = jax.lax.ppermute(packed, AXIS, perm)
                 raws, index = write_ring(
@@ -1352,7 +1353,10 @@ class PoolWriter:
                 (P(AXIS),) * num_pools + (P(),) + (P(AXIS),) * count + (P(),) * count,
                 (P(AXIS),) * num_pools,
                 donate_argnums=tuple(range(num_pools)),
-                export_key=repr(("write_rings", self.layout, count, sites, self._perm)),
+                export_key=repr(
+                    ("write_rings", self.layout, count, sites, self._perm)
+                    + (("fp8_ring",) if fp8 else ())
+                ),
             )
         return self._ops[key]
 
@@ -1379,6 +1383,7 @@ class PoolWriter:
             num_pools = len(self._ring_pools())
             columns, sites = self.kda_columns, self.ring_sites
             shape = (sequences, dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
+            fp8 = active_config().draft_ring_fp8
             perm = (
                 None
                 if self._perm is None
@@ -1396,13 +1401,16 @@ class PoolWriter:
                     sites,
                     lambda column: blocks[:, column],
                     dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
+                    dtype=jnp.int32 if fp8 else jnp.bfloat16,
                 ).reshape(shape)
                 if perm is not None:
                     packed = jax.lax.ppermute(packed, AXIS, perm)
                 partner = dspark.ring_partner(packed, AXIS)
                 parity = jax.lax.axis_index(AXIS) % 2
                 out = [
-                    dspark.unpack_ring(c, packed[s], partner[s], parity, lengths[s])
+                    dspark.unpack_ring_bf16(
+                        c, packed[s], partner[s], parity, lengths[s], fp8=fp8
+                    )
                     for s in range(sequences)
                 ]
                 caches = jnp.stack([cache for cache, _ in out])
@@ -1419,6 +1427,7 @@ class PoolWriter:
                 (P(AXIS),) * sequences + (P(),) * sequences,
                 export_key=repr(
                     ("read_rings", sequences, sites, perm, dataclasses.astuple(c))
+                    + (("fp8_ring",) if fp8 else ())
                 ),
             )
         return self._ops[key]

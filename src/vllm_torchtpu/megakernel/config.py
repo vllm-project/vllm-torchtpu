@@ -99,6 +99,8 @@ class MegakernelEngineConfig:
     # DSpark ring slots in the last MLA layer's pool (PP8 prefill and its
     # decodes; ``backend.ring_pool_slots``).
     ring_pool_slots: int = 0
+    # The DSpark ring stored as FP8 with per-token scales (backend.draft_ring_fp8).
+    draft_ring_fp8: bool = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> MegakernelEngineConfig:
@@ -163,6 +165,7 @@ class MegakernelEngineConfig:
             presharded_indexer=_presharded_indexer(vllm_config),
             block_verification=_block_verification(spec),
             ring_pool_slots=backend.ring_pool_slots(vllm_config),
+            draft_ring_fp8=backend.draft_ring_fp8(vllm_config),
         )
 
 

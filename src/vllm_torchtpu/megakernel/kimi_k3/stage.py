@@ -54,6 +54,7 @@ from vllm_torchtpu.megakernel.bridge import (
     stream_to_device,
 )
 from vllm_torchtpu.megakernel.config import MegakernelEngineConfig
+from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.draft_mla_prefill import is_snapshot
 from vllm_torchtpu.megakernel.kimi_k3.dsa import (
     STAGE_DSA_FAMILIES,
@@ -786,8 +787,6 @@ class KimiPrefillStage:
             stages=self.stages,
         )
         self.last = bool(self.program.plan["final"])
-        from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
-
         # The "rows" sparse attention runs a window's cached prefixes in arena
         # groups (prefill_stage.make_mla_layer_stage), so a step never splits.
         self.arena_groups = (
@@ -796,9 +795,7 @@ class KimiPrefillStage:
         )
         # Taps of stages before the last ride the hand-offs to it: each
         # entry's layer.
-        last_plan = self.program._stage_kernels.stage_plan(
-            self.stages - 1, self.stages
-        )
+        last_plan = self.program._stage_kernels.stage_plan(self.stages - 1, self.stages)
         self.handoff_taps = handoff_taps(taps, last_plan)
         self.handoff_snapshots = handoff_snapshots(last_plan["first"])
         self.draft = None
@@ -1587,6 +1584,7 @@ class KimiPrefillStage:
                 donate_argnums=tuple(range(num_pools)),
                 export_key=repr(
                     ("stage_write_rings", self.stage, count, sites, num_pools)
+                    + (("fp8_ring",) if kernel_config.active().draft_ring_fp8 else ())
                 ),
             )
         new = self._ops[key](
@@ -1609,6 +1607,7 @@ class KimiPrefillStage:
             split = STAGE_SPLIT
             sites = self._ring_sites
             shape = (split, dspark.RING_STATE_LAYERS, dspark.RING_BLOCK_ROWS, -1)
+            fp8 = kernel_config.active().draft_ring_fp8
 
             def body(*args):
                 pools = args[:num_raw]
@@ -1623,11 +1622,17 @@ class KimiPrefillStage:
                     + jnp.arange(split, dtype=jnp.int32),
                     dspark.RING_STATE_LAYERS * dspark.RING_BLOCK_ROWS,
                     split,
+                    dtype=jnp.int32 if fp8 else jnp.bfloat16,
                 ).reshape(shape)  # [held, layers, rows, lanes]
                 share = dspark.RANKS // c.kv_heads
                 out = [
-                    dspark.unpack_ring(
-                        c, packed[share * h], packed[share * h + 1], 0, length[0]
+                    dspark.unpack_ring_bf16(
+                        c,
+                        packed[share * h],
+                        packed[share * h + 1],
+                        0,
+                        length[0],
+                        fp8=fp8,
                     )
                     for h in range(ring.heads)
                 ]
@@ -1642,6 +1647,7 @@ class KimiPrefillStage:
                 (P(AXIS), P()),
                 export_key=repr(
                     ("stage_read_ring", self.stage, sites, dataclasses.astuple(c))
+                    + (("fp8_ring",) if fp8 else ())
                 ),
             )
         return self._ops[key](

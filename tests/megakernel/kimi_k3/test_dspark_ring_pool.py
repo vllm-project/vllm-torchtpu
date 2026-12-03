@@ -718,3 +718,144 @@ def test_backend_slots_import_no_kernel_module():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout
     assert out.strip().splitlines()[-1] == "[]"
+
+
+# ------------------------------------------------------------ the FP8 ring
+@pytest.fixture
+def fp8_ring(monkeypatch):
+    """KernelConfig.draft_ring_fp8 on (rings as dspark.pack_ring_fp8 words)."""
+    from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
+
+    fp8 = kernel_config.KernelConfig(draft_ring_fp8=True)
+    monkeypatch.setattr(kernel_config, "active", lambda: fp8)
+
+
+def _fp8_round_trip(ring):
+    return dspark.ring_from_fp8(dspark.ring_to_fp8(ring), CONFIG.window)
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
+def test_fp8_ring_halves_land_in_the_bf16_rings_rows(host_ops, fp8_ring, dtype):
+    """The FP8 ring's halves take the first rows of the same sites (PP4 and
+    PP8 placements write the same bytes), and a resumed request reads back its
+    dequantized ring."""
+    n, blocks = 2, 12
+    rings, metas, _ = _rings(n, 3)
+    groups = _group_blocks(n)
+    packed = jnp.stack(
+        [dspark.pack_ring_fp8(rings[:, g // SHARE], metas, g % 2) for g in range(HELD)],
+        axis=1,
+    )  # [n, held, 15, 35, words]
+    want = _packed_bytes(packed)
+    used = dspark.ring_half_rows(CONFIG, True)
+    slots = {}
+    for stages in (4, 8):
+        st = _stage(host_ops, stages, dtype, blocks, 30 + stages)
+        _write(st, rings, metas, groups)
+        kda = len(st._kda_raw)
+        for i in range(n):
+            got = _stage_slots(st, groups[i]).reshape(HELD, -1, ROW_BYTES)
+            np.testing.assert_array_equal(
+                got[:, :used], want[i].reshape(HELD, -1, ROW_BYTES)[:, :used]
+            )
+            slots[stages, i] = got
+            cache, meta = st._read_ring(
+                _finals(groups[i : i + 1], kda)[0], int(metas[i, 0])
+            )
+            np.testing.assert_array_equal(
+                cache[0].view(torch.int16).numpy(),
+                _as_torch(_fp8_round_trip(rings[i])).view(torch.int16).numpy(),
+            )
+            np.testing.assert_array_equal(meta.numpy(), np.asarray(metas[i]))
+    for i in range(n):
+        np.testing.assert_array_equal(slots[8, i], slots[4, i])
+
+
+def _decode_ring_fp8(ranks, dtype, dst_groups, length, pool_slots, rank):
+    """:func:`_decode_ring` of the FP8 ring: the words read as int32 and joined
+    into the decoder's ring (uint8)."""
+
+    def raws(r):
+        return [
+            jnp.asarray(ranks[r][t].reshape(16, ROWS, -1))
+            .view(jnp.uint8)
+            .reshape(16, ROWS, PACKING[dtype], -1)
+            .view(jnp.dtype(dtype))
+            .reshape(16, ROWS, PACKING[dtype], 640)
+            for t in range(24)
+        ]
+
+    blocks = jnp.asarray(
+        [[dst_groups[k % 3] for k in range(pools.KDA_LAYERS)]], jnp.int32
+    )
+    kda_raw = [k // 3 for k in range(pools.KDA_LAYERS)]
+    groups = [k % 3 for k in range(pools.KDA_LAYERS)]
+    sites = pools.ring_sites(
+        kda_raw, groups, False, 23, [], 0, dspark, CONFIG, pool_slots
+    )
+    halves = {
+        r: pools.read_ring(
+            raws(r),
+            None,
+            sites,
+            lambda column: blocks[:, column],
+            RING * DRAFT_ROWS,
+            dtype=jnp.int32,
+        ).reshape(RING, DRAFT_ROWS, dspark.RING_ROW_WORDS)
+        for r in (rank, rank ^ 1)
+    }
+    return dspark.unpack_ring_fp8(
+        CONFIG, halves[rank], halves[rank ^ 1], rank % 2, length
+    )
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
+def test_decoder_reads_the_transferred_fp8_ring(
+    host_ops, per_layer_tags, fp8_ring, dtype
+):
+    """A stage core's FP8 rings, through the manifests' fan-out of its four
+    TP32 ranks (PP4, and PP8 with the pool slots), are the decoders' FP8 rings
+    byte for byte; a decoder expecting the BF16 ring finds none."""
+    rings, metas, _ = _rings(1, 4)
+    src = _group_blocks(1)[0]
+    dst = np.array([13, 4, 9], np.int32)
+    length = int(metas[0, 0])
+    for stages, sites in ((4, None), (8, SITES)):
+        st = _stage(host_ops, stages, dtype, 8, 40 + stages)
+        _write(st, rings, metas, src[None])
+        producer, fakes = _producer(stages, dtype, sites)
+        consumer, consumer_fakes = _consumer(dtype, sites)
+        ranks = _transfer(st, producer, fakes, consumer, consumer_fakes, src, dst)
+        slots = st.ring_pool_slots
+        for i in range(HELD):
+            rank = 4 * CORE + i
+            cache, meta = _decode_ring_fp8(ranks, dtype, dst, length, slots, rank)
+            np.testing.assert_array_equal(
+                np.asarray(cache), np.asarray(dspark.ring_to_fp8(rings[0, i // SHARE]))
+            )
+            np.testing.assert_array_equal(np.asarray(meta), np.asarray(metas[0]))
+        _, meta = _decode_ring(ranks, dtype, dst, length, slots, 4 * CORE)
+        assert np.asarray(meta).tolist() == [length, length]
+
+
+def test_fp8_ring_fingerprints_pair_only_with_an_fp8_ring():
+    pp8, _ = _producer(8, "bfloat16", SITES)
+    decode, _ = _consumer("bfloat16", SITES)
+
+    def fingerprint(manifest, fragments, sub_blocks, fp8):
+        return measured_kimi_k3_layout_fingerprint(
+            manifest,
+            page_tokens=ROWS * sub_blocks * 2,
+            state_fragment_heads=3,
+            state_fragments=fragments,
+            layout_getter=lambda tensor: ([3, 2, 1, 0], [[2, 128], [2, 1]], 0),
+            package_version=lambda package: "test",
+            sub_blocks=sub_blocks,
+            ring=SITES,
+            fp8_ring=fp8,
+        )
+
+    stage = {fp8: fingerprint(pp8, 4, STAGE_SPLIT, fp8)[0] for fp8 in (False, True)}
+    consumer = {fp8: fingerprint(decode, 1, 1, fp8)[0] for fp8 in (False, True)}
+    assert stage == consumer and stage[True] != stage[False]
+    assert stage[False] == _fingerprint(pp8, 4, SITES, STAGE_SPLIT)[0]
