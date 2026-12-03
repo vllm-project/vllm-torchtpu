@@ -85,6 +85,10 @@ def _stage_round_count(cp: collectives.CommParams) -> int:
     """Count intermediate BF16 roundings inside one `AllReduceRing.allreduce`."""
     if cp.HIER == 6:
         return 2 if cp.R == 8 else 3
+    if cp.HIER == collectives.HIER_AR2D:
+        return 3
+    if cp.HIER == collectives.HIER_EXACT_WIDTH:
+        return 1
     if cp.HIER == 3:
         return cp.N_HIER3 - 1
     if cp.HIER == 2:
@@ -126,6 +130,7 @@ def _execute_2layer_2slot_ring(
     traced_slot: bool = False,
     detect_races: bool = False,
     interpret: bool = True,
+    ar2d_any16: bool = False,
     skip: frozenset[str] = frozenset(),
     ring_cls: type[AllReduceRing] = AllReduceRing,
 ):
@@ -136,7 +141,9 @@ def _execute_2layer_2slot_ring(
         f"Expected >= {R} {backend.upper()} devices, found {len(devs)}"
     )
 
-    tiles = dataclasses.replace(_TINY_TILES, hier=hier, rsag=rsag, war=war, mb8=2)
+    tiles = dataclasses.replace(
+        _TINY_TILES, hier=hier, rsag=rsag, war=war, mb8=2, ar2d_any16=ar2d_any16
+    )
     ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=interpret)
     pc = H // 2 if war == 0 else None
     cp = collectives.comm_params(ex, tiles, H=H, PC=pc)
@@ -474,6 +481,44 @@ def test_allreduce_ring_r1_and_skip_comm():
     assert float(np.max(np.abs(out_skip[0] - host_sum_skip))) <= bound_skip
 
 
+def _check_r8_e7_modes_in_process() -> None:
+    """Verify `HIER_EXACT_WIDTH=5` (uneven tiles) and `HIER_AR2D=4` (`ar2d_any16`)."""
+    cases = [
+        (collectives.HIER_EXACT_WIDTH, 1280, 8, False),  # [256x2, 128x6] uneven
+        (collectives.HIER_EXACT_WIDTH, 2560, 8, False),  # [384x4, 256x4] Qwen3.8 H
+        (collectives.HIER_AR2D, 1024, 64, False),  # MR%64==0
+        (collectives.HIER_AR2D, 1024, 48, True),  # ar2d_any16 MR=48 (padded halves/q)
+    ]
+    for hier, H, B, any16 in cases:
+        x0_f64, x1_f64, out_f64, _, cp, _ = _execute_2layer_2slot_ring(
+            8,
+            hier=hier,
+            rsag=False,
+            war=1,
+            H=H,
+            B=B,
+            seed=71 + hier + B,
+            heavy_tail=True,
+            ar2d_any16=any16,
+        )
+        host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+        bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+        for r in range(8):
+            max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+            assert max_abs <= bound, (
+                f"hier={hier} H={H} B={B} any16={any16} rank={r}: "
+                f"max_abs={max_abs:.4e} > bound={bound:.4e}"
+            )
+
+
+def test_allreduce_ring_e7_hier5_and_ar2d_vs_float64():
+    """Verify `HIER_EXACT_WIDTH=5` and `HIER_AR2D=4` (`ar2d_any16`) at R=8."""
+    if len(jax.devices("cpu")) < 8:
+        _spawn_with_cpu_devices(8, "r8_e7")
+        return
+    _check_r8_e7_modes_in_process()
+
+
 def test_allreduce_ring_modes_vs_float64_host_sum():
     """Verify flat, RS+AG, and hier 1/2/3/6 at R=4 and R=8 against `numpy.float64`."""
     if len(jax.devices("cpu")) < 8:
@@ -605,7 +650,29 @@ def test_comm_params_hier6_auto_war(
         (4, 1, False, 1, 1024, None, None, "unsupported all-reduce"),
         (4, 2, False, 1, 1024, None, None, "unsupported all-reduce"),
         (8, -1, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (8, 6, False, 1, 1024, None, None, "unsupported all-reduce"),
         (8, 99, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (
+            8,
+            collectives.HIER_EXACT_WIDTH,
+            False,
+            1,
+            512,
+            None,
+            None,
+            "divisible by 128",
+        ),
+        (8, collectives.HIER_AR2D, False, 1, 512, None, None, "aligned"),
+        (
+            4,
+            collectives.HIER_AR2D,
+            False,
+            1,
+            1024,
+            None,
+            None,
+            "unsupported all-reduce",
+        ),
         (8, 2, False, 1, 128, None, None, "hier=2 requires HC2=64 divisible by 128"),
         (8, 0, False, 1, 512, None, 300, "divisible by column chunk PC=300"),
         (8, 0, False, 0, 1024, 4, 512, "folded rows PR=4 must be >= B \\* HPC = 8"),
@@ -637,3 +704,5 @@ if __name__ == "__main__":
             _check_r2_traced_slot_and_group_copies_in_process()
         elif sys.argv[1] == "r32_hier6":
             _check_r16_r32_hier6_in_process()
+        elif sys.argv[1] == "r8_e7":
+            _check_r8_e7_modes_in_process()
