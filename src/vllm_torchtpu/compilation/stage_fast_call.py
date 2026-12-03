@@ -73,7 +73,7 @@ _REGISTER = (
 )
 # Every this many fast calls the fixed inputs are read again and must be the
 # same objects; a module whose weights are replaced in place of the old ones
-# fails loudly instead of running stale tensors.
+# raises within this many calls instead of running stale tensors from then on.
 REVERIFY_EVERY = 4096
 
 
@@ -230,7 +230,7 @@ def split_bytecode(
 class FastCall:
     """One traced bytecode's compiled call, with its fixed inputs read once."""
 
-    def __init__(self, module: Any, code: CodeType, sources: list[str], forward):
+    def __init__(self, code: CodeType, sources: list[str], forward):
         self.code = code
         self.sources = sources
         self.globals = forward.__globals__
@@ -272,7 +272,6 @@ class FastCall:
                              f"    {fn}(*r{k})", f"    a.append(r{k})")
             ],
         )  # fmt: skip
-        self.registers = len(registers)
         self.read_fixed = _compile(
             "read_fixed", [f"    a = [{', '.join(sources[i] for i in self.fixed)}]"]
         )
@@ -414,14 +413,14 @@ def _compile(name: str, body: list[str]):
     return namespace[name]
 
 
-_local = threading.local()
+class _Compiling(threading.local):
+    """Per thread, the modules whose first call is compiling, innermost last."""
+
+    def __init__(self) -> None:
+        self.stack: list[Any] = []
 
 
-def _compiling() -> list[Any]:
-    stack = getattr(_local, "stack", None)
-    if stack is None:
-        stack = _local.stack = []
-    return stack
+_compiling = _Compiling()
 
 
 def install() -> None:
@@ -439,15 +438,16 @@ def install() -> None:
     if getattr(TorchCompileWithNoGuardsWrapper.__call__, "_tpu_stage_fast_call", False):
         return
     if not vllm_envs.VLLM_USE_BYTECODE_HOOK:
-        logger.info(
-            "Stage fast call off: vLLM does not run compiled bytecode directly."
+        logger.warning(
+            "VLLM_TPU_STAGE_FAST_CALL has no effect: vLLM does not run compiled "
+            "bytecode directly (VLLM_USE_BYTECODE_HOOK=0)."
         )
         return
     original_call = TorchCompileWithNoGuardsWrapper.__call__
     original_backend = VllmBackend.__call__
 
     def backend_call(self, graph, example_inputs):
-        stack = _compiling()
+        stack = _compiling.stack
         if stack:
             stack[-1]._tpu_fast_sources = [
                 (n.meta.get("grapharg") and n.meta["grapharg"].source)
@@ -457,19 +457,23 @@ def install() -> None:
         return original_backend(self, graph, example_inputs)
 
     def call(self, *args, **kwargs):
-        code = getattr(self, "_compiled_bytecode", None)
         fast = getattr(self, "_tpu_fast_call", None)
-        if fast and fast.code is code and fast.learned:
+        if fast and fast.code is self._compiled_bytecode and fast.learned:
             return fast(self, args, kwargs)
+        # vLLM keeps no compiled bytecode in stock torch.compile mode.
+        if (
+            fast is False
+            or self.vllm_config.compilation_config.mode
+            == CompilationMode.STOCK_TORCH_COMPILE
+        ):
+            return original_call(self, *args, **kwargs)
+        code = self._compiled_bytecode
         if code is None:
-            stack = _compiling()
-            stack.append(self)
+            _compiling.stack.append(self)
             try:
                 return original_call(self, *args, **kwargs)
             finally:
-                stack.pop()
-        if fast is False or (fast and fast.code is code):
-            return original_call(self, *args, **kwargs)
+                _compiling.stack.pop()
         return _first_call(self, code, args, kwargs)
 
     def _first_call(self, code, args, kwargs):
@@ -481,30 +485,30 @@ def install() -> None:
             sources = getattr(self, "_tpu_fast_sources", None)
             if sources is None or not all(sources):
                 raise NotFast("no recorded source for every graph input")
-            if (
-                self.vllm_config.compilation_config.mode
-                == CompilationMode.STOCK_TORCH_COMPILE
-            ):
-                raise NotFast("stock torch.compile mode")
-            if getattr(self, "layerwise_nvtx_tracing_enabled", False):
+            if self.layerwise_nvtx_tracing_enabled:
                 raise NotFast("layer-wise NVTX tracing")
-            fast = FastCall(self, code, [s.name for s in sources], type(self).forward)
+            fast = FastCall(code, [s.name for s in sources], type(self).forward)
         except NotFast as e:
             self._tpu_fast_call = False
-            logger.info(
+            # Same outputs at vLLM's speed; once per module class and reason.
+            logger.warning_once(
                 "Stage fast call: %s keeps vLLM's path: %s; bytecode has %s",
-                name, e, _non_gather(list(dis.get_instructions(code))),
+                name, str(e), _non_gather(list(dis.get_instructions(code))),
             )  # fmt: skip
             return stock()
         try:
             result = fast.learn(self, args, kwargs, stock)
         except NotFast as e:  # raised before the stock call ran
             self._tpu_fast_call = False
-            logger.info("Stage fast call: %s keeps vLLM's path: %s", name, e)
+            logger.warning_once(
+                "Stage fast call: %s keeps vLLM's path: %s", name, str(e)
+            )
             return stock()
         if fast.failure is not None:
             self._tpu_fast_call = False
-            logger.info("Stage fast call: %s keeps vLLM's path: %s", name, fast.failure)
+            logger.warning_once(
+                "Stage fast call: %s keeps vLLM's path: %s", name, fast.failure
+            )
             return result
         self._tpu_fast_call = fast
         total, fixed = len(fast.sources), len(fast.fixed)

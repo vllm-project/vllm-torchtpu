@@ -206,10 +206,13 @@ class TestTpuCompilerCache:
             "RAIDEN_DISABLE_SINGLETON_WORKER",
             "RAIDEN_SHM_KEY",
             "SPEC_WARMUP",
+            "VLLM_TPU_STAGE_FAST_CALL",
             "TORCH_TPU_BASE_PORT",
             "TORCH_TPU_MP_RENDEZVOUS_PORT",
+            "VLLM_TPU_SHM_DP_ALLREDUCE",
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
+            "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM",
             "VLLM_TORCHTPU_IPC_KEY",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
@@ -227,6 +230,9 @@ class TestTpuCompilerCache:
             "VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN",
             "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
             "VLLM_TPU_DETOK_PRIME_SUFFIX",
+            "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+            "VLLM_TPU_ENGRAM_GATHER_THREADS",
+            "VLLM_TPU_PACKED_PROMPT_IDS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

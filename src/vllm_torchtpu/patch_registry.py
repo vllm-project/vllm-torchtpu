@@ -140,7 +140,7 @@ PATCHES = (
     Patch("vllm_torchtpu.distributed.dp_step:install_admission_gate", ("engine_core",)),
     # Engine-core prefix hits adopt the kept sliding-window pages instead of
     # replaying them (VLLM_TPU_PREFIX_KEEP_SWA_TAIL).
-    Patch("vllm_torchtpu.core.prefix_swa_tail:install", ("engine_core",)),
+    Patch("vllm_torchtpu.core.prefix_swa_tail:install", _ENGINE),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
@@ -150,9 +150,6 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
-    # Prompt ids as 1 packed array across the engine hand-off, encoded in the
-    # API server and decoded in the engine core (VLLM_TPU_PACKED_PROMPT_IDS).
-    Patch("vllm_torchtpu.core.packed_prompt_ids:install", _ENGINE),
     # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
@@ -163,6 +160,10 @@ PATCHES = (
     # After the backlog choice, which it wraps and falls back to
     # (VLLM_TPU_DP_PREFIX_AFFINITY); the API server's client routes.
     Patch("vllm_torchtpu.core.dp_prefix_affinity:install_if_enabled", _ACTIVE),
+    # Prompt ids as 1 packed array across the engine hand-off: encoded in API
+    # servers (platform activation) when VLLM_TPU_PACKED_PROMPT_IDS is set, and
+    # decoded in every engine core.
+    Patch("vllm_torchtpu.core.packed_prompt_ids:install", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

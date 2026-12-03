@@ -223,13 +223,16 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_prompt_prepack",
         "install_admission_gate",
         "install",  # prefix_swa_tail
-        "install",  # packed_prompt_ids
         "install_if_enabled",
+        "install",  # packed_prompt_ids
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )
     assert stages["model_load"] == ["maybe_patch_qwen3_vl"]
+    # An in-process engine core gets only platform activation.
+    swa_tail = "vllm_torchtpu.core.prefix_swa_tail:install"
+    assert next(p for p in reg.PATCHES if p.target == swa_tail).stages == reg._ENGINE
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     backlog = "vllm_torchtpu.core.dp_prompt_backlog:install_if_enabled"
     assert {"platform_activation", "engine_core"} <= set(
@@ -242,6 +245,9 @@ def test_manifest_preserves_lifecycle_dependencies():
         assert names.index("_patch_vllm_force_v1_runner_tpu") < names.index(
             "_patch_vllm_config_triton_tpu"
         )
+    # API servers and an in-process engine core get only platform activation.
+    packed = "vllm_torchtpu.core.packed_prompt_ids:install"
+    assert next(p for p in reg.PATCHES if p.target == packed).stages == reg._ENGINE
 
 
 def test_plugin_import_sets_environment_before_jax():

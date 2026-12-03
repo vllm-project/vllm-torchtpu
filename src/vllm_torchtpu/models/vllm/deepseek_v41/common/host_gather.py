@@ -13,15 +13,20 @@ from numba import njit
 
 from vllm_torchtpu import envs
 
-# Below this many tokens a pool thread's wake-up (~0.15 ms) costs more than the
-# rows it would copy (~4 us per token), so the caller copies them all.
+# Decode-sized steps (fewer tokens) copy every row on the calling thread; larger
+# steps split the rows across the copy pool. Not a measured crossover: splitting
+# saves ~2 us per token (~4 us per row copied) against a ~0.15 ms wake-up.
 _POOL_MIN_TOKENS = 128
 
 
 @cache
-def _gather_pool(workers: int) -> ThreadPoolExecutor:
+def _gather_pool() -> ThreadPoolExecutor:
     # The caller copies the last token range; persistent workers copy the rest.
-    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="engram-gather")
+    # A gather of fewer tokens than threads submits fewer ranges to this pool.
+    return ThreadPoolExecutor(
+        max_workers=envs.VLLM_TPU_ENGRAM_GATHER_THREADS - 1,
+        thread_name_prefix="engram-gather",
+    )
 
 
 os.register_at_fork(after_in_child=_gather_pool.cache_clear)
@@ -85,29 +90,31 @@ def gather_weight_scale(
         raw_array = _host_array(raw_out, np.dtype(np.uint8))
         scale_out_array = _host_array(scale_out, np.dtype(np.uint8))
         tokens, heads = index_array.shape
-        parts = max(1, min(envs.VLLM_TPU_ENGRAM_GATHER_THREADS, tokens))
-        if parts == 1 or (
-            envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM and tokens < _POOL_MIN_TOKENS
-        ):
+        parts = min(envs.VLLM_TPU_ENGRAM_GATHER_THREADS, tokens)
+        min_tokens = _POOL_MIN_TOKENS if envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM else 2
+        if parts < 2 or tokens < min_tokens:
             _gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )
             return
-        # Contiguous token ranges; with 2 parts the split is tokens // 2 as before.
+        # Contiguous token ranges; 2 parts split at tokens // 2.
         bounds = [tokens * part // parts for part in range(parts + 1)]
-        pool = _gather_pool(parts - 1)
-        futures = [
-            pool.submit(
-                _gather_weight_scale,
-                weight_array,
-                scale_array,
-                index_array[start:end],
-                raw_array[start * heads : end * heads],
-                scale_out_array[start * heads : end * heads],
-            )
-            for start, end in zip(bounds[:-2], bounds[1:-1])
-        ]
+        pool = _gather_pool()
+        futures = []
         try:
+            # Submitted inside the try: a failed submit still waits for the
+            # ranges already running.
+            for start, end in zip(bounds[:-2], bounds[1:-1]):
+                futures.append(
+                    pool.submit(
+                        _gather_weight_scale,
+                        weight_array,
+                        scale_array,
+                        index_array[start:end],
+                        raw_array[start * heads : end * heads],
+                        scale_out_array[start * heads : end * heads],
+                    )
+                )
             _gather_weight_scale(
                 weight_array,
                 scale_array,

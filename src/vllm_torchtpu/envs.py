@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ENGINE_ARRAY_PROMPT: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
     VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
+    VLLM_TPU_SHM_DP_ALLREDUCE: bool = False
 
 
 def env_with_choices(
@@ -1626,25 +1627,45 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Engine core, SWA bounded replay: keep the sliding-window pages before each
     # prompt's last block boundary, so the next turn's prefix hit there adopts
-    # them and skips the replay (core/prefix_swa_tail.py).
+    # them and skips the replay (core/prefix_swa_tail.py). Off by default until a
+    # per-change eval and A/B validate it.
     "VLLM_TPU_PREFIX_KEEP_SWA_TAIL": env_bool("VLLM_TPU_PREFIX_KEEP_SWA_TAIL"),
-    # Copy threads per host Engram row gather, the caller included.
-    "VLLM_TPU_ENGRAM_GATHER_THREADS": env_int("VLLM_TPU_ENGRAM_GATHER_THREADS", 2),
+    # Copy threads per host Engram row gather, the caller included
+    # (deepseek_v41/common/host_gather.py). Must be > 0; the default 2 keeps
+    # the previous split, the caller plus 1 pool thread.
+    "VLLM_TPU_ENGRAM_GATHER_THREADS": env_positive_int_or_none(
+        "VLLM_TPU_ENGRAM_GATHER_THREADS", 2
+    ),
     # API server -> engine core: send prompt ids as 1 packed 32-bit array instead
-    # of a msgpack list of ints (core/packed_prompt_ids.py). Same ids. A rollout
-    # switch: remove it and keep the packed path once serving runs confirm it.
+    # of a msgpack list of ints (core/packed_prompt_ids.py). Same ids. Read by
+    # the API servers' encoder; every engine core decodes both forms. Off by
+    # default until serving runs on this branch confirm a hand-off saving.
     "VLLM_TPU_PACKED_PROMPT_IDS": env_bool("VLLM_TPU_PACKED_PROMPT_IDS"),
-    # With VLLM_TPU_PACKED_PROMPT_IDS: the engine core's Request keeps the received
-    # int32 array as its prompt instead of a list (core/packed_prompt_ids.py).
-    # Same ids. A rollout switch like the one above.
+    # Engine core: a request whose prompt ids arrived packed (an API server with
+    # VLLM_TPU_PACKED_PROMPT_IDS) keeps the received int32 array as its prompt
+    # instead of a list (core/packed_prompt_ids.py). Same ids. A rollout switch
+    # like the one above.
     "VLLM_TPU_ENGINE_ARRAY_PROMPT": env_bool("VLLM_TPU_ENGINE_ARRAY_PROMPT"),
     # Workers: call a compiled stage's program with its parameters and buffers read
     # once instead of re-gathering every graph input through Dynamo's bytecode on
     # each call (compilation/stage_fast_call.py). Same program, same inputs.
+    # Default off until A/B data beyond DeepSeek-V4.1 decode; needs vLLM's
+    # VLLM_USE_BYTECODE_HOOK (on by default).
     "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
     # Host Engram round trip: copy rows of small steps on the calling thread and
     # wait slot consumers inside the hash download's device sync. Same bytes.
+    # Default off until each of the 2 parts has its own A/B data
+    # (deepseek_v41/common/host_gather.py, host_transfer.py).
     "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
+    # EP-DP workers: agree every lockstep step's shape before its launch by a
+    # blocking all-reduce through a shared-memory table (distributed/
+    # shm_allreduce.py) instead of two steps ahead on the gloo group
+    # (distributed/dp_step.py); the scheduler then admits new work on any step.
+    # Every DP rank must be a process of 1 x86_64 host, or the workers raise.
+    # Same integers. Default off until n >= 2 A/B data at 64+ concurrent
+    # requests, where host CPU contention can make the waiting ranks' polling
+    # cost more than gloo.
+    "VLLM_TPU_SHM_DP_ALLREDUCE": env_bool("VLLM_TPU_SHM_DP_ALLREDUCE"),
 }
 
 

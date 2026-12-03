@@ -236,3 +236,25 @@ def _run(rank: int) -> None:
 
 def test_sixteen_ranks_agree_each_step_two_steps_ahead(tmp_path):
     mp.spawn(_worker, args=((tmp_path / "gloo").as_uri(),), nprocs=RANKS)
+
+
+def test_blocking_reduce_agrees_every_step_before_its_launch():
+    """With a blocking transport (the shared-memory table) each step reduces
+    its own shape, with the re-layout fields of the step before it, and runs no
+    background all-reduce."""
+    seen = []
+
+    def blocking_reduce(t: torch.Tensor) -> None:
+        seen.append(t.tolist())
+        t[0] += 8  # Another rank runs more tokens.
+
+    agreement = dp_step.StepAgreement(None, blocking_reduce)
+    for step in range(3):
+        local = dp_step.StepShape.local(10 + step, 1, 2, proposals=True)
+        agreed = agreement.begin(local)
+        assert agreement.synchronous and local.fits(agreed)
+        assert agreed.tokens == local.tokens + 8
+        assert agreement.relayout == ((0, 0, 0) if step == 0 else (step, 0, -step))
+        agreement.end(None, (step + 1, 0, -step - 1))
+    assert [values[: len(local.encode())] for values in seen][-1] == local.encode()
+    assert not agreement._in_flight

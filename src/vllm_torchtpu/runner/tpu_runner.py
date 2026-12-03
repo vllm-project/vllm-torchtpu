@@ -8,6 +8,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import functools
 import math
 import os
 import time
@@ -3982,8 +3983,16 @@ class TPUModelRunner(GPUModelRunner):
         if self._dp_agreement is None:
             from vllm.distributed.parallel_state import get_dp_group
 
-            # vLLM's CPU DP group.
-            self._dp_agreement = dp_step.StepAgreement(get_dp_group().cpu_group)
+            group = get_dp_group()
+            blocking_reduce = None
+            if envs.VLLM_TPU_SHM_DP_ALLREDUCE:
+                from vllm_torchtpu.distributed.shm_allreduce import dp_all_reduce_max
+
+                blocking_reduce = functools.partial(
+                    dp_all_reduce_max, group=group, site="step_start"
+                )
+            # vLLM's CPU DP group, or every step on its shared-memory table.
+            self._dp_agreement = dp_step.StepAgreement(group.cpu_group, blocking_reduce)
         return self._dp_agreement
 
     def _dp_bound_next_step(

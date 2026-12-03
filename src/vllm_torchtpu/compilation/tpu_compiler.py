@@ -216,6 +216,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_XLA_CHECK_RECOMPILATION",
     "TPU_PARALLEL_PRECOMPILE",
     "TPU_RECLAIM_COMPILE_MEMORY",
+    # Calls the same compiled programs with the same inputs; only the host-side
+    # input gathering changes.
+    "VLLM_TPU_STAGE_FAST_CALL",
     # KV-transfer wiring: ports, socket paths, staging pool, pool sizes,
     # timeouts. Same reasoning as the Raiden group above. Every registry
     # entry not named here joins the cache key, so omitting these would
@@ -281,6 +284,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+    # Host-side Engram row copies and slot syncs around the compiled stages.
+    "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # Host-side call path into the same compiled graphs.
@@ -292,6 +297,17 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_MOE_EPLB_WINDOW_STEPS",
     "TPU_MOE_EPLB_MIN_GAIN",
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB",
+    # Engine-core prefix caching only: an adopted tail changes which tokens a
+    # step computes, not the compiled programs.
+    "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
+    # Threads of a host-side row copy into the upload buffer; the bytes and the
+    # compiled programs are unchanged.
+    "VLLM_TPU_ENGRAM_GATHER_THREADS",
+    # Wire format of prompt ids between the API server and the engine core;
+    # the engine receives the same ids.
+    "VLLM_TPU_PACKED_PROMPT_IDS",
+    # Host transport of the per-step DP scheduling all-reduces; same integers.
+    "VLLM_TPU_SHM_DP_ALLREDUCE",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

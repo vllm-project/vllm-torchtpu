@@ -6,6 +6,9 @@ from dataclasses import dataclass, replace
 import torch
 from vllm.distributed import get_dp_group
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.shm_allreduce import dp_all_reduce_max
+
 
 def prefix_replay_enabled(vllm_config) -> bool:
     """Whether prefix caching runs through SWA bounded replay.
@@ -54,6 +57,12 @@ def start_decoder_replay_coordination(
         dtype=torch.int64,
         device="cpu",
     )
+    if envs.VLLM_TPU_SHM_DP_ALLREDUCE:
+        # Every lockstep step is agreed before its launch on the shared-memory
+        # table (dp_step.StepAgreement); this count takes the same transport.
+        dp_all_reduce_max(count, group, "decoder_replay")
+        agreed = replace(plan, padded_num_tokens=int(count.item())) if plan else None
+        return lambda: agreed
     work = torch.distributed.all_reduce(
         count, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group, async_op=True
     )

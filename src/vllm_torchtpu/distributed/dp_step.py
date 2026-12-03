@@ -34,6 +34,11 @@ nothing, or an idle engine iteration that runs no schedule, publishes the
 bound of the schedule before it, whose admissions the gate history still
 holds. And an engine that empties its last request schedules once more with
 nothing running, so the bound an idle rank publishes is the empty one.
+
+With VLLM_TPU_SHM_DP_ALLREDUCE the ranks instead agree every step's shape
+before its launch (ahead 0) through a shared-memory table
+(`shm_allreduce.py`), which needs every DP rank on one x86_64 host; the
+scheduler then admits new work on any step.
 """
 
 import collections
@@ -171,10 +176,22 @@ class StepAgreement:
 
     Every step calls `begin` before its first launch and `end` after its last,
     in the same order on every rank.
+
+    With `blocking_reduce`, an in-place MAX all-reduce that returns once every
+    rank has contributed (the shared-memory table), every step agrees its own
+    shape in `begin` (ahead 0), and `end` only keeps the re-layout fields for
+    the next step's reduction.
     """
 
-    def __init__(self, group: Any) -> None:
+    def __init__(
+        self,
+        group: Any,
+        blocking_reduce: Callable[[torch.Tensor], None] | None = None,
+    ) -> None:
         self._group = group
+        self._blocking_reduce = blocking_reduce
+        # Ahead 0: the re-layout fields the last `end` published.
+        self._relayout_out: tuple[int, ...] = (0, 0, 0)
         # The closing all-reduces of the last AHEAD steps, oldest first.
         self._in_flight: collections.deque[_Reduction] = collections.deque()
         # Whether the last `begin` agreed its shape before launch.
@@ -189,6 +206,15 @@ class StepAgreement:
             RuntimeError: this rank's step exceeds the shape agreed AHEAD
                 steps earlier; its collectives would not pair with its peers'.
         """
+        if self._blocking_reduce is not None:
+            operand = torch.tensor(
+                [*local.encode(), *self._relayout_out], dtype=torch.int64
+            )
+            self._blocking_reduce(operand)
+            values = operand.tolist()
+            self.relayout = tuple(values[_WIDTH:])
+            self.synchronous = True
+            return StepShape.decode(values[:_WIDTH])
         agreed = None
         if len(self._in_flight) == AHEAD:
             values = self._in_flight.popleft().wait()
@@ -208,6 +234,9 @@ class StepAgreement:
     def end(self, bound: StepShape | None, relayout: Sequence[int]) -> None:
         """Start agreeing the step AHEAD steps on from every rank's `bound`
         (None: unbounded); the all-reduce runs while the host goes on."""
+        if self._blocking_reduce is not None:
+            self._relayout_out = tuple(int(v) for v in relayout)
+            return
         values = [int(bound is None), *(bound or _IDLE).encode(), *relayout]
         self._in_flight.append(self._all_reduce(values))
 
@@ -336,7 +365,14 @@ def install_admission_gate() -> None:
 
     @functools.wraps(original)
     def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if not lockstep_enabled(self.vllm_config.parallel_config):
+        from vllm_torchtpu import envs
+
+        # Steps agreed before their launch (VLLM_TPU_SHM_DP_ALLREDUCE) take new
+        # work on any step.
+        if (
+            not lockstep_enabled(self.vllm_config.parallel_config)
+            or envs.VLLM_TPU_SHM_DP_ALLREDUCE
+        ):
             return original(self, *args, **kwargs)
         return gated_schedule(self, original, *args, **kwargs)
 

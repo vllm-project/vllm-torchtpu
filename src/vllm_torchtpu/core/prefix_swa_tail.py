@@ -16,20 +16,23 @@ This patch caches, at the last block boundary ``X`` of each prompt, the
 sliding-window pages of the ``prefix_replay_tokens`` tokens before ``X``, under
 keys derived from the hash of the prefix ending at ``X``.
 They stay cached after the window passes them, like any freed cached block. A
-hit at ``X`` adopts them when every replaying group still holds them and the
-prompt extends at least one window past ``X``; it then computes from ``X`` with
-no replay. Any other hit replays as before.
+hit at ``X`` adopts them when every replaying group still holds them, an earlier
+step wrote them, and the prompt extends at least one window past ``X``; it then
+computes from ``X`` with no replay. Any other hit, and every hit of a preempted
+request resuming, takes vLLM's bounded replay.
 
-What the model computes: the adopted rows are the ones the earlier request
-wrote for the same token prefix. Positions below ``X`` are read only by the
-encoder layers' sliding window, which the writer computed for every prompt
-position: the CED decoder masks keys below ``prompt - window >= X``, so its
-rows there, which the writer never computed, are not read. To the worker the
-request looks like the second chunk of a chunked prefill whose block table
-holds the first chunk's pages. The replay instead rebuilds those rows with
-their windows cut at the replay start.
+What the model computes: the adopted rows are the ones an earlier request
+computed for the same token prefix. Their windows reach back to that request's
+own replay start, at or below ``X - prefix_replay_tokens``, or to the prompt
+start if it did not replay; a replay instead rebuilds them with their windows
+cut at ``X - prefix_replay_tokens``. Positions below ``X`` are read only by the
+encoder layers' sliding window: the CED decoder masks keys below
+``prompt - window >= X``, so its rows there are not read, whatever they hold.
+To the worker the request looks like the second chunk of a chunked prefill
+whose block table holds the first chunk's pages.
 
-Installed in the engine-core process (patch_registry's ``engine_core`` stage).
+Installed in every process that can run the engine core (patch_registry's
+``_ENGINE`` stages).
 """
 
 import collections
@@ -72,19 +75,17 @@ class SwaTails:
             boundary // self.page_tokens,
         )
 
-    def keys(self, request: "Request", block_pool, boundary: int, group_id: int):
-        """Cache keys of the window pages before ``boundary``, or None when the
-        request has no hash for the prefix ending there."""
-        from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
+    def hashes(self, request: "Request", block_pool, boundary: int):
+        """Block hashes of the window pages before ``boundary``, or None when
+        the request has no hash for the prefix ending there."""
+        from vllm.v1.core.kv_cache_utils import BlockHash
 
         index = boundary // block_pool.hash_block_size - 1
         if index < 0 or index >= len(request.block_hashes):
             return None
         parent = request.block_hashes[index]
         return [
-            make_block_hash_with_group_id(
-                BlockHash(parent + _TAG + page.to_bytes(4, "big")), group_id
-            )
+            BlockHash(parent + _TAG + page.to_bytes(4, "big"))
             for page in range(len(self.pages(boundary)))
         ]
 
@@ -97,7 +98,7 @@ class SwaTails:
         if self.lookups % _LOG_EVERY == 0:
             logger.info(
                 "SWA tails: %d of %d prefix hits adopted the window (no replay); "
-                "%d tails stored; replayed: %s.",
+                "%d group tails stored; replayed: %s.",
                 self.adopted,
                 self.lookups,
                 self.stored,
@@ -120,16 +121,28 @@ def store_tails(manager, request: "Request", num_tokens: int) -> None:
     boundary = request.num_prompt_tokens // state.boundary * state.boundary
     if request_id in done or boundary < state.window or num_tokens < boundary:
         return
+    from vllm.v1.request import RequestStatus
+
+    if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+        # vLLM caches an async KV load's blocks before rewinding it to replay
+        # this window: store the tail once that replay is scheduled.
+        return
     done.add(request_id)
+    if getattr(request, _HIT, 0) == boundary:
+        # It adopted this very tail, whose pages already carry these keys.
+        return
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
     # The window manager nulls pages only below the scheduled chunk's own
     # window, so the chunk that reaches the boundary still holds these pages;
     # a hit past the boundary left them null, and nothing is stored.
     blocks = manager.req_to_blocks.get(request_id, ())
     pages = [blocks[i] for i in state.pages(boundary) if i < len(blocks)]
-    keys = state.keys(request, manager.block_pool, boundary, manager.kv_cache_group_id)
-    if keys is None or len(pages) != len(keys) or any(p.is_null for p in pages):
+    hashes = state.hashes(request, manager.block_pool, boundary)
+    if hashes is None or len(pages) != len(hashes) or any(p.is_null for p in pages):
         return
-    for key, page in zip(keys, pages):
+    for block_hash, page in zip(hashes, pages):
+        key = make_block_hash_with_group_id(block_hash, manager.kv_cache_group_id)
         manager.block_pool._insert_block_hash(key, page, num_tokens=None)
     state.stored += 1
 
@@ -137,25 +150,35 @@ def store_tails(manager, request: "Request", num_tokens: int) -> None:
 def adopt_tails(kv_cache_manager, request: "Request", blocks, num_hit_tokens: int):
     """Return ``(blocks with each replaying group's window pages before the
     hit, None)``, or ``(None, why the hit must replay)``."""
+    from vllm.v1.request import RequestStatus
+
     state = _state(kv_cache_manager)
     assert state is not None, "adopt_tails runs only with SWA tails on"
+    if request.status == RequestStatus.PREEMPTED:
+        # A resumed request reaches the runner without its replay start, and
+        # the runner takes its computed-token count for one
+        # (TPUModelRunner._record_replay_starts), so it must replay.
+        return None, "resumed"
     if num_hit_tokens % state.boundary:
         return None, "unaligned"
     if request.num_prompt_tokens - num_hit_tokens < state.window:
         return None, "short suffix"
-    coordinator = kv_cache_manager.coordinator
-    block_pool = coordinator.block_pool
+    block_pool = kv_cache_manager.coordinator.block_pool
+    hashes = state.hashes(request, block_pool, num_hit_tokens)
+    if hashes is None:
+        return None, "no hash"
+    # Through get_cached_block, so the engine's same-step patch
+    # (_patch_vllm_same_step_prefix_hits) hides pages hashed this step, which
+    # their writer's forward has not filled yet.
+    group_ids = list(state.group_ids)
+    pages = [block_pool.get_cached_block(h, group_ids) for h in hashes]
+    if not all(pages):
+        return None, "no tail"
     lists = [list(group) for group in blocks.blocks]
-    for group_id in state.group_ids:
-        keys = state.keys(request, block_pool, num_hit_tokens, group_id)
-        if keys is None:
-            return None, "no hash"
-        pages = [block_pool.cached_block_hash_to_block.get_one_block(k) for k in keys]
-        if not all(pages):
-            return None, f"no tail in group {group_id}"
+    null_pages = num_hit_tokens // state.page_tokens - len(pages)
+    for i, group_id in enumerate(group_ids):
         assert not lists[group_id], "replaying groups take no prefix-cache hits"
-        null_pages = num_hit_tokens // state.page_tokens - len(pages)
-        lists[group_id] = [block_pool.null_block] * null_pages + pages
+        lists[group_id] = [block_pool.null_block] * null_pages + [p[i] for p in pages]
     return kv_cache_manager.create_kv_cache_blocks(tuple(lists)), None
 
 
@@ -200,14 +223,25 @@ def _patch_kv_cache_manager(manager_cls) -> None:
         windows = {groups[i].kv_cache_spec.prefix_replay_tokens for i in replaying}
         page_tokens = {manager.block_size for manager in managers}
         boundary = coordinator.scheduler_block_size
+        hash_block = block_pool.hash_block_size
         window, page = max(windows), max(page_tokens)
         reason = None
         if len(windows) != 1 or len(page_tokens) != 1:
             reason = f"windows {sorted(windows)}, page sizes {sorted(page_tokens)}"
         elif block_pool.enable_kv_cache_events:
             reason = "KV cache events are on"
-        elif window % page or boundary % page or boundary % block_pool.hash_block_size:
-            reason = f"window {window}, page {page}, boundary {boundary}"
+        # A tail fits in one scheduler block, so no later tail spans pages a
+        # request adopted at an earlier boundary.
+        elif (
+            window > boundary
+            or window % page
+            or boundary % page
+            or boundary % hash_block
+        ):
+            reason = (
+                f"window {window}, page {page}, boundary {boundary}, "
+                f"hash block {hash_block}"
+            )
         if reason is not None:
             logger.warning("SWA tails stay off: %s.", reason)
             return
