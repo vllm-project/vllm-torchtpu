@@ -732,7 +732,8 @@ def pooled_ple_uniform(
             jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
             jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         ),
-        # The output rows take the residual's HBM buffer (read before they are written).
+        # The output rows alias the residual's buffer (read before they are written);
+        # XLA reuses it in place when the residual is dead after the call.
         input_output_aliases={6: 0, 7 + len(operands): 1},
         name="pooled_ple_uniform",
     )(

@@ -380,7 +380,7 @@ def ngram_ids_kernel(
     )(*[x.astype(jnp.int32) for x in operands])
 
 
-# ``head_embed_rows``'s ``bounds`` operand, int32 [BOUND_COUNT]: the PLE shard's
+# ``head_embed_rows``'s ``bounds``, BOUND_COUNT int32 SMEM scalars: the PLE shard's
 # first row, then ``get_masked_input_and_mask``'s arguments after the ids.
 BOUND_COUNT = 6
 (
