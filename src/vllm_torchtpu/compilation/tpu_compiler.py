@@ -184,12 +184,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_ADVERTISE_HOST",
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
-    # RL Raiden weight-sync transport/debug knobs; consumed out-of-band by
-    # the RL weight-sync path and never affect compiled XLA graphs.
-    "RAIDEN_BIND_IP",
-    "RAIDEN_PARALLELISM",
-    "VERIFY_WEIGHTS",
-    "WEIGHT_SYNC_PARALLEL_H2H",
     "TPU_WORKER_ID",
     # Host VFIO device node selection; does not change the compiled XLA program.
     "TPU_VISIBLE_DEVICE_PATHS",

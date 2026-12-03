@@ -170,6 +170,7 @@ def test_check_bindable_valid_and_invalid_tensors() -> None:
             is_contiguous=lambda: contiguous,
             storage_offset=lambda: offset,
             dim=lambda: len(shape),
+            numel=lambda: math.prod(shape),
             data_ptr=lambda: ptr,
         )
 
@@ -204,24 +205,24 @@ def test_check_bindable_valid_and_invalid_tensors() -> None:
     with pytest.raises(ValueError, match="contiguous root view"):
         raiden_worker_sync._check_bindable(_var(_fake_tensor(offset=4)))
 
-    # 0-D and empty shapes.
+    # 0-D and empty shapes (including zero-size higher-rank dims).
     with pytest.raises(ValueError, match="empty or 0-D"):
         raiden_worker_sync._check_bindable(_var(_fake_tensor(shape=())))
     with pytest.raises(ValueError, match="empty or 0-D"):
         raiden_worker_sync._check_bindable(_var(_fake_tensor(shape=(0, 8))))
+    with pytest.raises(ValueError, match="empty or 0-D"):
+        raiden_worker_sync._check_bindable(_var(_fake_tensor(shape=(4, 0))))
 
     # Unmaterialized tensor (data_ptr == 0).
     with pytest.raises(ValueError, match="unmaterialized tensor"):
         raiden_worker_sync._check_bindable(_var(_fake_tensor(ptr=0)))
 
 
-def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums() -> None:
     model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=2, moe_tp_size=1)
     with (
         _patched_ws() as (ws_cls, ws_inst),
-        patch.object(torch.accelerator, "synchronize") as mock_sync,
+        patch("vllm_torchtpu.utils.synchronize_device") as mock_sync,
     ):
         sync = raiden_worker_sync.RaidenWorkerSync(
             "replica_rollout-0",
@@ -289,16 +290,8 @@ def test_raiden_worker_sync_lifecycle_metadata_h2d_and_checksums(
         assert not sync.bound
         assert ws_inst.shutdown.call_count == 2
 
-    # Env override warning on resolve_parallelism.
-    monkeypatch.setenv("RAIDEN_PARALLELISM", "8")
-    with patch.object(raiden_worker_sync.logger, "warning_once") as mock_warn:
-        assert raiden_worker_sync.RaidenWorkerSync.resolve_parallelism(4) == 8
-        mock_warn.assert_called_once()
-    monkeypatch.delenv("RAIDEN_PARALLELISM", raising=False)
-    assert raiden_worker_sync.RaidenWorkerSync.resolve_parallelism(4) == 4
 
-
-def test_topology_and_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_topology_and_config_validation() -> None:
     with pytest.raises(ValueError, match="worker_index"):
         raiden_worker_sync.RaidenWorkerSync("rollout", worker_index=-1)
     with pytest.raises(ValueError, match="tp_rank"):
@@ -307,9 +300,10 @@ def test_topology_and_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         raiden_worker_sync.RaidenWorkerSync("rollout", dp_rank=1, dp_size=1)
     with pytest.raises(ValueError, match="parallelism"):
         raiden_worker_sync.RaidenWorkerSync("rollout", parallelism=0)
+    with pytest.raises(ValueError, match="parallelism"):
+        raiden_worker_sync.RaidenWorkerSync("rollout", parallelism=True)  # type: ignore[arg-type]
 
-    monkeypatch.setenv("RAIDEN_BIND_IP", "2001:db8::1")
-    assert raiden_worker_sync.local_ip() == "[2001:db8::1]"
+    assert raiden_worker_sync.local_ip("2001:db8::1") == "[2001:db8::1]"
     assert (
         raiden_worker_sync._routable_endpoint("127.0.0.1:19500", "10.0.0.9")
         == "10.0.0.9:19500"
@@ -318,21 +312,49 @@ def test_topology_and_env_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         raiden_worker_sync._routable_endpoint("[::1]:19500", "10.0.0.9")
         == "10.0.0.9:19500"
     )
-    monkeypatch.delenv("RAIDEN_BIND_IP", raising=False)
+
+    assert (
+        raiden_worker_sync.get_raiden_sync_config(None)
+        == raiden_worker_sync.RaidenSyncConfig()
+    )
+    valid_cfg = SimpleNamespace(
+        additional_config={
+            raiden_worker_sync.RAIDEN_RL_AUTO_H2D_KEY: False,
+            raiden_worker_sync.RAIDEN_RL_PARALLELISM_KEY: 8,
+            raiden_worker_sync.RAIDEN_RL_BIND_IP_KEY: " 10.0.0.5 ",
+            raiden_worker_sync.RAIDEN_RL_VERIFY_WEIGHTS_KEY: True,
+        }
+    )
+    assert raiden_worker_sync.get_raiden_sync_config(valid_cfg) == (
+        raiden_worker_sync.RaidenSyncConfig(
+            auto_h2d=False,
+            parallelism=8,
+            bind_ip="10.0.0.5",
+            verify_weights=True,
+        )
+    )
+    for bad_extra in (
+        {raiden_worker_sync.RAIDEN_RL_AUTO_H2D_KEY: "false"},
+        {raiden_worker_sync.RAIDEN_RL_PARALLELISM_KEY: 0},
+        {raiden_worker_sync.RAIDEN_RL_PARALLELISM_KEY: True},
+        {raiden_worker_sync.RAIDEN_RL_BIND_IP_KEY: 123},
+        {raiden_worker_sync.RAIDEN_RL_VERIFY_WEIGHTS_KEY: "true"},
+    ):
+        with pytest.raises(ValueError, match="additional_config"):
+            raiden_worker_sync.get_raiden_sync_config(
+                SimpleNamespace(additional_config=bad_extra)
+            )
 
 
-def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h() -> None:
     model = Qwen3_5MoeForCausalLM(tp_size=2, ep_size=4, moe_tp_size=1)
-    monkeypatch.setenv("WEIGHT_SYNC_PARALLEL_H2H", "1")
     with (
         _patched_ws(
             listener_port=0,
             endpoints=[{"endpoint": "127.0.0.1:19500", "shards": [0]}],
         ) as (_, ws_inst),
         patch.object(raiden_worker_sync, "local_ip", return_value="10.0.0.7"),
-        patch.object(torch.accelerator, "synchronize") as mock_sync,
+        patch("vllm_torchtpu.utils.synchronize_device") as mock_sync,
     ):
         sync = raiden_worker_sync.RaidenWorkerSync(
             "replica_rollout-0",
@@ -341,6 +363,7 @@ def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h(
             tp_size=2,
             dp_rank=1,
             dp_size=2,
+            auto_h2d=False,
         )
         sync.bind(model)
         meta = sync.metadata_dict()
@@ -354,12 +377,11 @@ def test_dp_metadata_mesh_shape_listener_port_zero_and_parallel_h2h(
         assert ep_var["sharding_spec"] == ["dp,tp", "", ""]
         assert ep_var["global_shard_indices"] == [3]  # dp_rank*tp_size + tp_rank
 
-        # With auto_h2d=False (WEIGHT_SYNC_PARALLEL_H2H=1), h2d() must call sync.h2d().
+        # With auto_h2d=False, h2d() must call sync.h2d() explicitly.
         sync.h2d(uuid=7)
         ws_inst.wait_for_transfer_completion.assert_called_once_with(7)
         ws_inst.h2d.assert_called_once_with()
         mock_sync.assert_called_once()
-    monkeypatch.delenv("WEIGHT_SYNC_PARALLEL_H2H", raising=False)
 
 
 def test_h2d_rejects_rebound_or_realiased_parameter_storage() -> None:
@@ -377,6 +399,6 @@ def test_h2d_rejects_rebound_or_realiased_parameter_storage() -> None:
 
         # Re-binding refreshes _bound_ptrs and allows h2d() to proceed.
         sync.bind(model)
-        with patch.object(torch.accelerator, "synchronize"):
+        with patch("vllm_torchtpu.utils.synchronize_device"):
             sync.h2d(uuid=2)
         ws_inst.wait_for_transfer_completion.assert_called_once_with(2)

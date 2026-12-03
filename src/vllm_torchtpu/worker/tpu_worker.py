@@ -311,6 +311,7 @@ class TPUWorker(WorkerBase):
         self._dp_rank: int = 0
         self._dp_size: int = 1
         self._raiden_rl_weight_sync: Any = None
+        self._raiden_verify_weights: bool = False
         self._weight_update_active: bool = False
         self._weight_update_failed: bool = False
 
@@ -1180,8 +1181,9 @@ class TPUWorker(WorkerBase):
     # ------------------------------------------------------------------
 
     def _shutdown_raiden_sync(self) -> None:
-        sync = self._raiden_rl_weight_sync
+        sync = getattr(self, "_raiden_rl_weight_sync", None)
         self._raiden_rl_weight_sync = None
+        self._raiden_verify_weights = False
         if sync is not None:
             sync.shutdown()
 
@@ -1190,11 +1192,15 @@ class TPUWorker(WorkerBase):
         info = init_info or {}
         auto_h2d = info.get("auto_h2d")
         raw_parallelism = info.get("parallelism")
+        raw_bind_ip = info.get("bind_ip")
+        raw_verify = info.get("verify_weights")
         self.bind_raiden_sync(
             worker_index=int(info.get("worker_index", 0)),
             parallelism=None if raw_parallelism is None else int(raw_parallelism),
             job_name=str(info.get("job_name", "rollout")),
             auto_h2d=None if auto_h2d is None else bool(auto_h2d),
+            bind_ip=None if raw_bind_ip is None else str(raw_bind_ip),
+            verify_weights=None if raw_verify is None else bool(raw_verify),
         )
 
     def shutdown_weight_transfer_engine(self) -> None:
@@ -1270,8 +1276,11 @@ class TPUWorker(WorkerBase):
         parallelism: int | None = None,
         job_name: str = "rollout",
         auto_h2d: bool | None = None,
+        bind_ip: str | None = None,
+        verify_weights: bool | None = None,
     ) -> dict[str, Any]:
         """Bind live TPU model parameters on this worker to Raiden."""
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
         from vllm_torchtpu.rl import raiden_worker_sync
 
         if self._weight_update_active:
@@ -1279,8 +1288,25 @@ class TPUWorker(WorkerBase):
                 "Cannot bind or recreate Raiden synchronizer during an active "
                 "weight update; call finish_weight_update first."
             )
-        if parallelism is None:
-            parallelism = raiden_worker_sync.DEFAULT_RAIDEN_PARALLELISM
+        guard_weight_update(self.model_runner)
+
+        raiden_cfg = raiden_worker_sync.get_raiden_sync_config(self.vllm_config)
+        eff_parallelism = (
+            int(parallelism)
+            if parallelism is not None
+            else (
+                raiden_cfg.parallelism
+                if raiden_cfg.parallelism is not None
+                else raiden_worker_sync.DEFAULT_RAIDEN_PARALLELISM
+            )
+        )
+        eff_auto_h2d = raiden_cfg.auto_h2d if auto_h2d is None else bool(auto_h2d)
+        eff_bind_ip = raiden_cfg.bind_ip if bind_ip is None else bind_ip
+        eff_verify = (
+            raiden_cfg.verify_weights
+            if verify_weights is None
+            else bool(verify_weights)
+        )
 
         coords = _resolve_sharding_coords(self)
 
@@ -1292,8 +1318,9 @@ class TPUWorker(WorkerBase):
             tp_size=coords.tp_size,
             dp_rank=coords.dp_rank,
             dp_size=coords.dp_size,
-            parallelism=int(parallelism),
-            auto_h2d=auto_h2d,
+            parallelism=eff_parallelism,
+            bind_ip=eff_bind_ip,
+            auto_h2d=eff_auto_h2d,
         ):
             self._shutdown_raiden_sync()
             sync = None
@@ -1307,8 +1334,9 @@ class TPUWorker(WorkerBase):
                 tp_size=coords.tp_size,
                 dp_rank=coords.dp_rank,
                 dp_size=coords.dp_size,
-                parallelism=int(parallelism),
-                auto_h2d=auto_h2d,
+                parallelism=eff_parallelism,
+                bind_ip=eff_bind_ip,
+                auto_h2d=eff_auto_h2d,
             )
 
         try:
@@ -1324,7 +1352,8 @@ class TPUWorker(WorkerBase):
                 sync.shutdown()
             raise
         self._raiden_rl_weight_sync = sync
-        if envs.VERIFY_WEIGHTS:
+        self._raiden_verify_weights = eff_verify
+        if eff_verify:
             logger.info_once("[raiden_sync] Bound variables:\n%s", sync.describe())
         return meta
 
@@ -1334,7 +1363,11 @@ class TPUWorker(WorkerBase):
     def get_raiden_metadata(self) -> dict[str, Any]:
         return self._require_raiden_sync("get_raiden_metadata").metadata_dict()
 
-    def raiden_h2d(self, uuid: int) -> dict[str, float | int]:
+    def raiden_h2d(
+        self,
+        uuid: int,
+        verify_weights: bool | None = None,
+    ) -> dict[str, float | int]:
         if not self._weight_update_active:
             raise RuntimeError("start_weight_update must be called before raiden_h2d.")
         sync = self._require_raiden_sync("raiden_h2d")
@@ -1344,7 +1377,12 @@ class TPUWorker(WorkerBase):
             self._weight_update_failed = True
             raise
         self._weight_update_failed = False
-        return sync.checksums() if envs.VERIFY_WEIGHTS else {}
+        should_verify = (
+            self._raiden_verify_weights
+            if verify_weights is None
+            else bool(verify_weights)
+        )
+        return sync.checksums() if should_verify else {}
 
     def raiden_metrics(self) -> dict[str, Any]:
         return self._require_raiden_sync("raiden_metrics").metrics()

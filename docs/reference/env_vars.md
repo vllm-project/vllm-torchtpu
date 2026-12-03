@@ -169,11 +169,6 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
-| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) used by `tpu_sync` to resolve NUMA-local data endpoints for Raiden KV and RL weight transfers. |
-| `WEIGHT_SYNC_PARALLEL_H2H` | `False` | Shared with Tunix/MaxText RL launchers; separates host-to-host Raiden weight transfer from the device H2D barrier (`auto_h2d=False`). |
-| `RAIDEN_PARALLELISM` | `None` | Shared with Tunix/MaxText RL launchers; overrides the parallel stream count used by RL `RaidenWorkerSync` (must be `>= 1` when set; falls back to caller's `parallelism` when unset). |
-| `RAIDEN_BIND_IP` | `""` | Explicit IP address bound and advertised by RL `RaidenWorkerSync` (when empty, falls back to `get_ip()` and `tpu_sync` NIC resolution via `TPU_RAIDEN_DATA_NICS`). |
-| `VERIFY_WEIGHTS` | `False` | Shared with Tunix/MaxText RL launchers; logs bound parameter layouts on bind and returns L1 checksums after `raiden_h2d`. |
 
 ---
 
@@ -219,3 +214,22 @@ structured outputs, `min_tokens`, `repetition_penalty`, or
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.
+
+---
+
+## 8. RL Weight Synchronization
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery (no Python constructor parameter exists on `tpu_sync.WeightSynchronizer` to pass a NIC allowlist, so it must travel via the worker process environment). |
+
+### `--additional-config` & RPC options
+
+Runtime knobs for `RaidenWorkerSync` are passed through `init_weight_transfer_engine(init_info)` / `bind_raiden_sync(...)` or defaulted via `--additional-config` (all four keys are excluded from the TPU compile cache key):
+
+| `--additional-config` key | Type / Default | Description |
+| :--- | :--- | :--- |
+| `tpu_raiden_rl_auto_h2d` | `bool` (`True`) | When `True`, `tpu_sync` runs H2D automatically on transfer arrival; set `False` for explicit two-phase H2H + H2D (`sync.h2d()`). |
+| `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when the RPC caller leaves `parallelism=None`. |
+| `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when the RPC caller leaves `bind_ip=None` (falls back to `get_ip()`). |
+| `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `bind_raiden_sync` and returns per-worker L1 checksums from `raiden_h2d`. |
