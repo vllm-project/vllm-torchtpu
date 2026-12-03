@@ -33,7 +33,11 @@ P = pytest.param
         P(3, 4, 12, 512, 128, 256, 16384, True, 12, True, id="few-runner-reqs-cropped"),
         P(16, 4, 20, 512, 128, 512, 16384, True, 12, True, id="positions-past-rows"),
         P(16, 4, 8, 512, 128, 2048, 16384, True, 1, True, id="one-layer-tail-draft"),
-        P(16, 12, 40, 512, 128, 512, 16384, True, 12, True, id="wholerows48"),
+        P(16, 8, 24, 512, 128, 512, 16384, True, 11, True, id="M32-L11"),
+        P(16, 12, 40, 512, 128, 512, 16384, True, 12, True, id="M48-L12"),
+        P(16, 16, 64, 512, 128, 512, 16384, True, 12, True, id="M64-L12"),
+        P(16, 16, 60, 512, 128, 512, 16384, True, 1, True, id="M64-L1"),
+        P(16, 8, 32, 512, 128, 2048, 16384, True, 1, True, id="M32-L1-draft-cap"),
         P(16, 4, 8, 64, 260, 64, 8192, True, 12, False, id="32k-cap-keeps-xla"),
     ],
 )
