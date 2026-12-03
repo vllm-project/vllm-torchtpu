@@ -1080,8 +1080,9 @@ def upload_with_priority(
     steps would take the keys and labels of every other generation's.
 
     `pr_tpu_concurrency_group` is the author's group. The upload's TPU steps go
-    in `tpu_generation`'s own group (pr_concurrency_group), capped at
-    `pr_tpu_jobs_per_author`.
+    in `tpu_generation`'s own group (pr_concurrency_group), capped at the
+    generation's own `pr_tpu_jobs_per_author` if it sets one, and at
+    `pr_tpu_jobs_per_author` otherwise.
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1141,6 +1142,9 @@ def upload_with_priority(
     # each generation's in a group of its own. If that fails the file goes up
     # uncapped rather than failing the build.
     group = pr_concurrency_group(pr_tpu_concurrency_group, tpu_generation)
+    jobs_per_author = pr_tpu_jobs_per_author
+    if tpu_generation and tpu_generation.pr_tpu_jobs_per_author is not None:
+        jobs_per_author = tpu_generation.pr_tpu_jobs_per_author
     if group:
         capped = None
         if pipeline is not None:
@@ -1150,7 +1154,7 @@ def upload_with_priority(
                 cap_pr_tpu_concurrency.cap(
                     candidate.get("steps") or [],
                     group,
-                    pr_tpu_jobs_per_author,
+                    jobs_per_author,
                 )
             except Exception as exc:
                 print(
@@ -1315,16 +1319,12 @@ def upload_stages(
             ):
                 print(f"Skipping {upload} (already uploaded for {stage_key})")
                 continue
-            jobs_per_author = PR_TPU_JOBS_PER_AUTHOR
-            if generation and generation.pr_tpu_jobs_per_author is not None:
-                jobs_per_author = generation.pr_tpu_jobs_per_author
             upload_with_priority(
                 lane_file,
                 repo_root=repo_root,
                 job_priority=job_priority,
                 nightly=nightly,
                 pr_tpu_concurrency_group=concurrency_group,
-                pr_tpu_jobs_per_author=jobs_per_author,
                 env=child_env,
                 tpu_generation=generation,
             )
