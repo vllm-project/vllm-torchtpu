@@ -45,3 +45,24 @@ steps:
       ARTIFACTS_DIR: "perf_eval_results"
     commands:
       - .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh gemma-4-26b-fp8-dp4-tp2-multimodal
+
+  # The three Multichip tests that failed on TPU startup in release builds
+  # 12277 and 12641, with the same pytest flags as "Unit Tests - Multichip".
+  - label: "Multichip: entry_barrier, partial_hnd, hier_reduce_scatter (TPU v7x-8)"
+    key: multichip_flaky_tests
+    depends_on: build_docker
+    timeout_in_minutes: 1440
+    agents:
+      queue: "kube"
+    plugins:
+      - kubernetes:
+          podTemplate: tpu-launcher
+    env:
+      SHAPE: "tpu7x-standard-4t/2x2x1"
+    commands:
+      - |
+        .buildkite/kubernetes/run.sh bash -c '
+          pytest -sv --timeout=600 -m multichip \
+            tests/kernels/experimental/pcp_streaming_rpa/test_entry_barrier.py \
+            tests/kernels/experimental/pcp_streaming_rpa/test_partial_hnd.py \
+            tests/distributed/test_hier_reduce_scatter_multichip.py'
