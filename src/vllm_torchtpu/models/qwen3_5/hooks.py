@@ -194,12 +194,18 @@ def fused_qk_norm_rope(vllm_config: VllmConfig, log: bool = True) -> bool:
 
 def fused_kernel_cache_factors(vllm_config: VllmConfig) -> dict[str, bool]:
     """The fused kernels' on/off decisions for this engine, for the TPU
-    compile-cache key. Each layer takes its decision when it is built, outside
-    tracing, so the traced program depends on it while neither the config
-    hash nor the traced files show it. Empty for other models."""
+    compile-cache key. Each decision is taken outside tracing: an attention
+    layer's when it is built (:func:`fused_qk_norm_rope`), the GDN layers'
+    when vLLM's loader finishes the model (:func:`fused_gdn_norm_quant`, in
+    ``ops/gated_norm_quant_op.route_loaded_model``). The traced program
+    depends on them while neither the config hash nor the traced files show
+    them. Empty for other models."""
     if not settings.is_qwen3_5(vllm_config.model_config):
         return {}
-    return {"fused_qk_norm_rope": fused_qk_norm_rope(vllm_config, log=False)}
+    return {
+        "fused_gdn_norm_quant": fused_gdn_norm_quant(vllm_config, log=False),
+        "fused_qk_norm_rope": fused_qk_norm_rope(vllm_config, log=False),
+    }
 
 
 def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
@@ -240,16 +246,17 @@ def _refuse_fused_gdn_norm_quant_with_lora(
         )
 
 
-def fused_gdn_norm_quant(vllm_config: VllmConfig) -> bool:
+def fused_gdn_norm_quant(vllm_config: VllmConfig, log: bool = True) -> bool:
     """Whether the engine runs the fused GDN gated norm + FP8 output
     projection (setting ``fused_gdn_norm_quant``; unset:
     :func:`is_fused_kernel_leg`). An engine with LoRA does not: unset, the
     setting is then off; set to true, it is refused
-    (:func:`_refuse_fused_gdn_norm_quant_with_lora`, at engine start)."""
+    (:func:`_refuse_fused_gdn_norm_quant_with_lora`, at engine start).
+    ``log=False`` skips the log lines that say the kernel is off."""
     chosen = settings.get(vllm_config).fused_gdn_norm_quant
     _refuse_fused_gdn_norm_quant_with_lora(vllm_config, chosen)
     if vllm_config.lora_config is not None:
-        if chosen is None and settings.is_qwen3_5(vllm_config.model_config):
+        if log and chosen is None and settings.is_qwen3_5(vllm_config.model_config):
             logger.info_once(
                 "Qwen3.5 fused GDN gated norm + FP8 output projection off: the "
                 "engine serves LoRA adapters, which the fused projection would "
@@ -261,6 +268,7 @@ def fused_gdn_norm_quant(vllm_config: VllmConfig) -> bool:
         chosen,
         "fused_gdn_norm_quant",
         "fused GDN gated norm + FP8 output projection",
+        log,
     )
 
 
