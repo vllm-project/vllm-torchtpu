@@ -244,8 +244,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
-    # The chunk scheduler's waiting-order aging rate (engine side): it changes
-    # which requests/buckets a step carries, not the compiled programs.
+    # The chunk scheduler's spread and waiting-order aging rate (engine side):
+    # they change which requests/buckets a step carries, not the compiled programs.
+    "TPU_PP_SPREAD_MAX_PREFIX",
     "TPU_PP_WARM_FIRST_AGING",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a

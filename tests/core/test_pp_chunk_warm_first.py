@@ -110,6 +110,7 @@ def _scheduler(
     )
     # schedule() state the warm-first order does not read.
     scheduler._lone_prompt = False
+    scheduler._spread_max_prefix = 0
     scheduler._granularity = None
     scheduler._cost = None
     scheduler._pp_size = 8
