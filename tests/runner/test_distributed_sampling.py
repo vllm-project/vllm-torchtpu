@@ -1076,6 +1076,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",
+        "_finish_sampled_step",
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
