@@ -462,10 +462,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 class HostScheduleModel:
     """Mixin for models that read ``AttentionMetadata.host_schedule``.
 
-    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
-    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
-    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
-    subclasses ``HostScheduleModel``.
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
     """
 
 

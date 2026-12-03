@@ -169,8 +169,8 @@ def test_budget_within_compile_sizes_is_accepted(
             8192,
             id="pcp4",
         ),
-        # Interleave 1: the hint rounds up, since 4096 rows x 4 = 16384
-        # tokens would still be short of 16385.
+        # Interleave 1: the hint rounds up to the 512-token streamed PCP compile
+        # multiple (4097 rank-0 rows -> 4608).
         pytest.param(
             [4096],
             16385,
@@ -179,21 +179,20 @@ def test_budget_within_compile_sizes_is_accepted(
             None,
             "--max-num-batched-tokens (16385)",
             16384,
-            4097,
+            4608,
             id="pcp4-budget-not-divisible",
         ),
         # Chunks of 256 tokens from rank 0: a 10000-token step puts
-        # 9 x 256 + 256 = 2560 rows on rank 0, not 10000 / 4 = 2500. A largest
-        # size of 2500 (9 full chunks + 196) fits a 9 x 1024 + 196 = 9412-token
-        # step.
+        # 9 x 256 + 256 = 2560 rows on rank 0 (which is a 512 multiple). A
+        # largest 512-aligned size of 2048 fits 8 x 1024 = 8192 tokens.
         pytest.param(
-            [2500],
+            [2048],
             10000,
             4,
             256,
             None,
             "--max-num-batched-tokens (10000)",
-            9412,
+            8192,
             2560,
             id="pcp4-interleave256-uneven",
         ),
@@ -237,14 +236,17 @@ def test_budget_above_compile_sizes_raises(
 def test_hinted_compile_size_is_the_smallest_that_fits(
     check_budget, pcp, interleave, budget
 ):
-    """The hint is exactly the smallest largest-compile-size that passes."""
-    cfg = _budget_config([1], budget, pcp=pcp, interleave=interleave)
+    """The hint is the smallest valid largest-compile-size that passes."""
+    step = 512 if pcp > 1 else 1
+    cfg = _budget_config([step], budget, pcp=pcp, interleave=interleave)
     with pytest.raises(ValueError) as excinfo:
         check_budget(cfg)
     need = int(re.search(r"at least (\d+)\.", str(excinfo.value)).group(1))
     check_budget(_budget_config([need], budget, pcp=pcp, interleave=interleave))
     with pytest.raises(ValueError):
-        check_budget(_budget_config([need - 1], budget, pcp=pcp, interleave=interleave))
+        check_budget(
+            _budget_config([need - step], budget, pcp=pcp, interleave=interleave)
+        )
 
 
 @pytest.mark.parametrize(
@@ -253,10 +255,10 @@ def test_hinted_compile_size_is_the_smallest_that_fits(
 )
 def test_hint_matches_runner_rank_local_rows(check_budget, pcp, interleave, budget):
     """The hint equals the most rows the runner's PCP layout puts on one rank
-    for a full-budget step, whether it is one request or several."""
+    for a full-budget step, rounded up to the 512 compile multiple."""
     pcp_local_token_counts = _load_pcp_local_token_counts()
     with pytest.raises(ValueError) as excinfo:
-        check_budget(_budget_config([1], budget, pcp=pcp, interleave=interleave))
+        check_budget(_budget_config([512], budget, pcp=pcp, interleave=interleave))
     need = int(re.search(r"at least (\d+)\.", str(excinfo.value)).group(1))
     # The runner assigns a step's requests as one flat token stream, so the
     # split into requests does not change the per-rank counts.
@@ -265,7 +267,8 @@ def test_hint_matches_runner_rank_local_rows(check_budget, pcp, interleave, budg
         counts = pcp_local_token_counts(
             q_lens, pcp, interleave, token_owner_start_offsets_per_req=starts
         )
-        assert int(counts.max()) == need
+        max_rows = int(counts.max())
+        assert ((max_rows + 511) // 512) * 512 == need
 
 
 @pytest.mark.parametrize("sizes", [[], None])
@@ -273,12 +276,7 @@ def test_no_compile_sizes_is_skipped(check_budget, sizes):
     check_budget(_budget_config(sizes, 16384))
 
 
-def test_interleaved_pcp_manager_requires_512_multiple_compile_size(
-    check_budget, monkeypatch
-):
-    from vllm_torchtpu import envs
-
-    monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", True)
+def test_interleaved_pcp_requires_512_multiple_compile_size(check_budget):
     cfg = _budget_config([1000, 3000], 8192, pcp=4, interleave=128)
     with pytest.raises(ValueError, match="divisible by 512") as excinfo:
         check_budget(cfg)
