@@ -1989,10 +1989,7 @@ class TPUModelRunner(GPUModelRunner):
         output.kv_connector_output = kv_connector_output
         return output
 
-    def _init_speculative_decoding(self) -> None:
-        self.drafter = None
-        self.rejection_sampler = None
-        self.warmup_done = False
+    def _init_vps_state(self) -> None:
         self._vps_head: vps_wiring.VpsHead | None = None
         self._vps_fb_path = vps_wiring.fallback_path()
         self._vps_fb_max = vps_wiring.fallback_max()
@@ -2004,9 +2001,6 @@ class TPUModelRunner(GPUModelRunner):
         self._vps_fb_chunks = 0
         self._samp_snap = _l4_vpshost.SampSnap()
         self._vps_fb_async = _l4_vpshost.AsyncCounts()
-        self._num_reqs_device: dict[int, torch.Tensor] = {}
-        self._fused_read_offsets: tuple[list[torch.Tensor] | None, int] = (None, 0)
-        self._fused_read_offsets_applied = False
         self._fused_read_offsets_row_vals: torch.Tensor | None = None
         self._vps_ro_fold = envs.VLLM_TPU_VPS_FUSED_READ_OFFSETS
         self._vps_ro_folds = 0
@@ -2014,6 +2008,15 @@ class TPUModelRunner(GPUModelRunner):
         self._vfy: _vfy_one.VfyOne | None = _vfy_one.from_env(envs)
         if self._vfy is not None:
             _l4agree.register(self, self._vfy)
+
+    def _init_speculative_decoding(self) -> None:
+        self.drafter = None
+        self.rejection_sampler = None
+        self.warmup_done = False
+        self._num_reqs_device: dict[int, torch.Tensor] = {}
+        self._fused_read_offsets: tuple[list[torch.Tensor] | None, int] = (None, 0)
+        self._fused_read_offsets_applied = False
+        self._init_vps_state()
         # Full speculative verify windows (1 + K tokens) lead the verify
         # segment and their count goes into request_distribution[1]
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
@@ -7666,6 +7669,8 @@ class TPUModelRunner(GPUModelRunner):
                         return_device=is_async,
                         device_seed=device_seed,
                     )
+        if self.__dict__.pop("_vfy_seed", None) is not None and self._vfy is not None:
+            self._vfy.note("seed_unused")
         if self._adaptive_verification is not None:
             self._record_draft_confidences()
 
