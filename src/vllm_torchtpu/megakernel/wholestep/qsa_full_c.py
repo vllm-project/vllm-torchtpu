@@ -1398,7 +1398,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                         # last live one under `skip_idle`).
                         (jax.lax.rem(q, npr) == npr - 1) | (q == n_loop - 1),
                         # Its first chunks went out in `_early_loads`.
-                        issued=self._early_now & (q == self._run(ctx) * npr),
+                        issued=(q == self._run(ctx) * npr) if self._early_now else False,
                     )
 
                 if bal:

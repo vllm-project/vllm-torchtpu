@@ -2428,11 +2428,14 @@ def test_early_loads_wrong_chunk_is_caught(monkeypatch):
     import inspect
 
     def wrong(self, ctx, qbase, c, s):  # noqa: ANN001
-        early = any(f.function == "_early_loads" for f in inspect.stack()[1:4])
+        early = any(f.function == "_early_loads" for f in inspect.stack(0)[1:40])
+        hits.append(early)
         return orig(self, ctx, qbase, c + 1 if early else c, s)
 
+    hits = []
     monkeypatch.setattr(qb.QSAFullIndexedBlock, "_key_copies", wrong)
     run = _run_c(**run_kw, early_loads=True)
+    assert any(hits), "the early key copies were not reached"
     with pytest.raises(AssertionError):
         _assert_skip_ids_identical(base, run)
         np.testing.assert_array_equal(run[7], base[7])
