@@ -1655,7 +1655,7 @@ def gather_routes(weights, ids, scale, axis_name):
     )
 
 
-def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
+def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None, rs_fast=False):
     """lax.psum_scatter(y, tiled=True) over `axis_name`: this core's block of the
     sum of y [rows, h] bf16. With `rs_table` (rotated_collectives.peer_table
     "reduce_scatter") and `rank` (this core's mesh index, int32 [1]) it runs as
@@ -1668,7 +1668,7 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
         and rotated_collectives.reduce_scatter_supports(*y.shape)
     ):
         return rotated_collectives.reduce_scatter(
-            y, rank, jnp.asarray(rs_table), axis=axis_name
+            y, rank, jnp.asarray(rs_table), axis=axis_name, fast=rs_fast
         )
     return lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True)
 
@@ -1682,6 +1682,7 @@ def combine(
     scatter=False,
     rank=None,
     rs_table=None,
+    rs_fast=False,
     cs_table=None,
 ):
     """Each token's sum of its slab rows times their coefficients, over the
@@ -1728,7 +1729,9 @@ def combine(
         if outs:
             y, _ = lax.optimization_barrier((y, outs[-1]))
         if scatter and c == chunks - 1:
-            outs.append(reduce_scatter_rows(y, axis_name, rank, rs_table))
+            outs.append(
+                reduce_scatter_rows(y, axis_name, rank, rs_table, rs_fast=rs_fast)
+            )
         elif scatter:
             outs.append(lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True))
         else:
@@ -1785,6 +1788,7 @@ def fused_moe_prefill(
     core_major=False,
     rank=None,
     rs_table=None,
+    rs_fast=False,
     cs_table=None,
 ):
     """fused_moe_prefill_kernel.fused_moe_prefill's op with per-row activation
@@ -1947,7 +1951,7 @@ def fused_moe_prefill(
         shared_w2_scale.reshape(1, 1, h).astype(jnp.float32),
     )
     if sum_cols and core_major:
-        return reduce_scatter_rows(out, axis_name, rank, rs_table)
+        return reduce_scatter_rows(out, axis_name, rank, rs_table, rs_fast=rs_fast)
     if sum_cols:
         return scatter_rows(out, axis_name) if scatter else _psum_rows(out, axis_name)
     shared_row = routes + jnp.arange(tokens, dtype=jnp.int32)[:, None]
@@ -1966,6 +1970,7 @@ def fused_moe_prefill(
         scatter=scatter,
         rank=rank,
         rs_table=rs_table,
+        rs_fast=rs_fast,
         cs_table=cs_table,
     )
 

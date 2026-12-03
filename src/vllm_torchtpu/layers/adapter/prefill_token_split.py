@@ -127,7 +127,12 @@ def rotated_fn(mesh, kind: str, places):
         if not rotated_collectives.reduce_scatter_supports(chunk, x.shape[1]):
             return scatter_rows(x, axis)
         return rotated_collectives.reduce_scatter_chunks(
-            x, rank, jnp.asarray(table), axis=axis, chunk=chunk
+            x,
+            rank,
+            jnp.asarray(table),
+            axis=axis,
+            chunk=chunk,
+            fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
         )
 
     def gather(x, rank):
