@@ -51,6 +51,9 @@ from torch_tpu._internal import pallas
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental import rotated_collectives
+from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
+    fused_moe_prefill_kernel_v2 as _v2,
+)
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill.fused_moe_prefill_kernel_v2 import (  # noqa: E501
     gather_rows,
     own_rows,
@@ -303,6 +306,88 @@ def _quantized_gather_op(mesh, places, projections: int):
     return op
 
 
+def projection_scatter_fn(mesh):
+    """The JAX function (x, w_q, w_s) over the MoE op's mesh -> this core's
+    rows of the sum over the cores of the per-channel fp8 projection of x
+    (``xla_quantized_matmul``), the rows `scatter_rows` gives. With several
+    combine chunks, x is quantized once for the whole step, then each chunk
+    is projected on its own and reduce-scattered as soon as it exists, so the
+    reduce-scatter runs under the next chunk's matmul and no chunk is copied
+    out of a whole-step product. The optimization barrier keeps the chunking
+    below the quantized rows: without it XLA carried the row split up into
+    the attention output that feeds o_proj (copies and relayouts there). The
+    activation quantization works on each row alone and each chunk runs
+    ``xla_quantized_matmul``'s operations on its rows, so the result has the
+    same bits as the whole-step projection."""
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor,
+        xla_prequantized_matmul,
+        xla_quantized_matmul,
+    )
+
+    axis = mesh.axis_names[0]
+    ranks = int(mesh.size)
+
+    def local(x, w_q, w_s):
+        chunks = token_chunks(x.shape[0])
+        if chunks == 1:
+            # project_reduce_scatter calls the op only above one combine chunk;
+            # this branch keeps the function whole for direct callers and tests.
+            return scatter_rows(xla_quantized_matmul(x, w_q, w_s), axis)
+        chunk = x.shape[0] // chunks
+        logger.info(
+            "prefill token split: o_proj per combine chunk (%d chunks) "
+            "traced for %d tokens",
+            chunks,
+            x.shape[0],
+        )
+        x_q, x_scale = quantize_tensor(x, w_q.dtype)
+        x_q, x_scale = jax.lax.optimization_barrier((x_q, x_scale))
+        outs = []
+        for r in range(0, x.shape[0], chunk):
+            out = xla_prequantized_matmul(
+                x_q[r : r + chunk], x_scale[r : r + chunk], w_q, w_s, x.dtype
+            )
+            outs.append(scatter_rows(out, axis))
+        return jnp.concatenate(outs, 0)
+
+    specs = (P(axis), P(axis), P(axis))
+    sharded = jax.shard_map(
+        local, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    def fn(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> jax.Array:
+        return sharded(
+            *(
+                jax.device_put(a, NamedSharding(mesh, s))
+                for a, s in zip((x, w_q, w_s), specs)
+            )
+        )
+
+    return fn, specs, lambda n: n // ranks
+
+
+def _projection_scatter_op(mesh):
+    """The torch op of `projection_scatter_fn(mesh)`."""
+    run, specs, rows = projection_scatter_fn(mesh)
+    axis = mesh.axis_names[0]
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array, w_q: jax.Array, w_s: jax.Array) -> jax.Array:
+        return run(x, w_q, w_s)
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        "pallas::prefill_token_split_projection_scatter",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(lambda x, w_q, w_s: x.new_empty((rows(x.shape[0]), w_q.shape[1])))
+    return op
+
+
 def fused_projection_fn(mesh, places):
     """TPU_PREFILL_FUSED_OPROJ_RS: the JAX function (x, w_q, w_s, rank) over
     the MoE op's mesh -> this core's rows of the sum over the cores of the
@@ -474,9 +559,18 @@ class TokenSplit:
         self._gather = _token_op(mesh, "gather")
         self._scatter = _token_op(mesh, "scatter")
         self.rotated = places is not None
+        self.chunked_projection = not self.rotated and envs.TPU_PREFILL_OPROJ_PER_CHUNK
+        if envs.TPU_PREFILL_OPROJ_PER_CHUNK and self.rotated:
+            logger.warning_once(
+                "TPU_PREFILL_OPROJ_PER_CHUNK has no effect: the rotated collectives "
+                "(TPU_PREFILL_ROTATED_COLLECTIVES) run o_proj's reduce-scatter on "
+                "this mesh"
+            )
         if self.rotated:
             self._rotated_scatter = _rotated_op(mesh, "scatter", places)
             self._rotated_gather = _rotated_op(mesh, "gather", places)
+        elif self.chunked_projection:
+            self._projection_scatter = _projection_scatter_op(mesh)
         self.fused_projection = self.rotated and envs.TPU_PREFILL_FUSED_OPROJ_RS
         self.quantized_gather = self.rotated and envs.TPU_PREFILL_LATENT_GATHER_FP8
         if self.quantized_gather:
@@ -538,14 +632,31 @@ class TokenSplit:
 
     def project_reduce_scatter(self, x: torch.Tensor, projection) -> torch.Tensor:
         """This core's rows of the row-parallel `projection` of x, summed
-        over the cores. `retain` lifts the buffers today's all-reduce lifts."""
+        over the cores. `retain` lifts the buffers today's all-reduce lifts.
+        With TPU_PREFILL_OPROJ_PER_CHUNK and without the rotated collectives,
+        a per-channel fp8 projection of a step with several combine chunks
+        runs one chunk at a time (`projection_scatter_fn`); one chunk keeps
+        the path below."""
         weights = None
-        if self.fused_projection:
+        if self.fused_projection or self.chunked_projection:
             weights = _fused_projection_weights(projection, x)
-        if weights is not None:
+        if weights is not None and self.rotated:
             return self._fused_projection(
                 small_all_reduce_op.retain(x), *weights, small_all_reduce_op._RANK
             )
+        # For every n >= 1 (this path only sees n > edge), token_chunks(n) > 1
+        # holds exactly when n > _COMBINE_CHUNK_TOKENS. The range test stays a
+        # guard on vLLM's dynamic token dim under torch.compile, and
+        # shape_variants splits the buckets by it; token_chunks' loop over n
+        # would specialize the dim.
+        if (
+            self.chunked_projection
+            and weights is not None
+            and x.shape[0] > _v2._COMBINE_CHUNK_TOKENS
+        ):
+            # The zero rides on the sum, not on the partial as below: added
+            # after the reduce-scatter it leaves the same values.
+            return small_all_reduce_op.retain(self._projection_scatter(x, *weights))
         partial = projection.quant_method.apply(projection, x, None)
         if self.rotated:
             return self._rotated_scatter(
@@ -629,7 +740,14 @@ def maybe_patch_deepseek_v2(*args: object, **kwargs: object) -> None:
     """Install the split-aware DeepseekV2Model.forward under
     TPU_PREFILL_SEQ_PARALLEL; it is today's forward until `arm` runs."""
     global _UPSTREAM_MODEL_FORWARD
-    if not envs.TPU_PREFILL_SEQ_PARALLEL or _UPSTREAM_MODEL_FORWARD is not None:
+    if not envs.TPU_PREFILL_SEQ_PARALLEL:
+        if envs.TPU_PREFILL_OPROJ_PER_CHUNK:
+            logger.warning_once(
+                "TPU_PREFILL_OPROJ_PER_CHUNK has no effect without "
+                "TPU_PREFILL_SEQ_PARALLEL"
+            )
+        return None
+    if _UPSTREAM_MODEL_FORWARD is not None:
         return None
     from vllm.model_executor.models import deepseek_v2
 
@@ -817,4 +935,19 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
         first,
         len(backbone.layers),
     )
+    if split.chunked_projection:
+        from vllm_torchtpu.layers.adapter.linear_common import is_xla_fp8_projection
+
+        layers = backbone.layers[first:]
+        per_chunk = sum(
+            is_xla_fp8_projection(cast(Any, layer.self_attn).mla_attn.o_proj)
+            for layer in layers
+        )
+        logger.info(
+            "TPU_PREFILL_OPROJ_PER_CHUNK: o_proj can run per combine chunk on steps "
+            "with several chunks in %d of %d split layers (the rest: not an XLA "
+            "per-channel fp8 projection; each call also checks its operands)",
+            per_chunk,
+            len(layers),
+        )
     return True
