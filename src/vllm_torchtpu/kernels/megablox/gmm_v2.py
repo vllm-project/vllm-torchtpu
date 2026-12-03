@@ -28,6 +28,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels.megablox import scale_pairs
 
 
 # Util.
@@ -338,6 +339,16 @@ def fp8_rhs_feed_dtype(
     ):
         return fp8
     return None
+
+
+def _f32_scale(rhs_scale: jax.Array, rhs: jax.Array) -> jax.Array:
+    """Scales stored as bf16 pairs (scale_pairs) unpacked to gmm_v2's f32 layout:
+    one pass over the scales per call, which the decode stream kernel avoids."""
+    if scale_pairs.is_packed(rhs_scale):
+        # Only the NVFP4 requant writes bf16 pairs; no other scale is int32.
+        assert rhs.dtype == jnp.float4_e2m1fn, (rhs.dtype, rhs_scale.dtype)
+        return scale_pairs.unpack_experts(rhs_scale)
+    return rhs_scale
 
 
 def requantize_fp8_colscale(
@@ -2290,6 +2301,8 @@ def gmm_v2(
 
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+    if rhs_scale is not None:
+        rhs_scale = _f32_scale(rhs_scale, rhs)
 
     cfgs = make_gmm_configs(
         lhs,
@@ -2563,6 +2576,9 @@ def gmm_v2_mlp(
             )[:size_m]
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    # Past the streamed kernel, the scales are read as f32.
+    rhs1_scale = None if rhs1_scale is None else _f32_scale(rhs1_scale, rhs1)
+    rhs2_scale = None if rhs2_scale is None else _f32_scale(rhs2_scale, rhs2)
     common = dict(
         tile_info=calculate_tiling,
         vmem_limit_bytes=vmem_limit_bytes,

@@ -29,7 +29,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
-from vllm_torchtpu.kernels.megablox import pair_combine
+from vllm_torchtpu.kernels.megablox import pair_combine, scale_pairs
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
@@ -267,14 +267,19 @@ def tp_slices_from_received(
 
 
 def requant_unpack_kmajor(
-    w_packed: jax.Array, scale_f: jax.Array, block: int
+    w_packed: jax.Array,
+    scale_f: jax.Array,
+    block: int,
+    scale_dtype: jnp.dtype = jnp.float32,
 ) -> tuple[jax.Array, jax.Array]:
     """W4A8 requantization in JAX: unpack the checkpoint block-16 fp4 weight,
     dequantize with its fused scale, requantize to ``block`` fp4, and lay out
     K-major for gmm_v2. Input is checkpoint layout ``[..., N, K/2]`` packed
     uint8 with fused fp32 block-16 ``scale_f`` ``[..., N, K/16]``; output is
     native fp4 ``[..., K, N]`` plus the fp32 kernel scale ``[..., K/block, 1,
-    N]``. Requantizing in JAX (not torch) keeps the dequantized weight off the
+    N]``; with ``scale_dtype`` bfloat16 the scale is rounded to bf16 before the
+    weight is quantized against it and returned as bf16 pairs (scale_pairs).
+    Requantizing in JAX (not torch) keeps the dequantized weight off the
     host and rounds to fp4 with the cast the kernel expects."""
     fp4 = jax.lax.bitcast_convert_type(w_packed, jnp.float4_e2m1fn)
     fp4 = fp4.reshape(*w_packed.shape[:-1], -1)  # [..., N, K]
@@ -289,14 +294,15 @@ def requant_unpack_kmajor(
     fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
     blocked = dequant.reshape(*dequant.shape[:-1], size_k // block, block)
     scale = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True) * (1.0 / fp4_max)
+    scale = scale.astype(scale_dtype).astype(jnp.float32)
     scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
     requant = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(jnp.float4_e2m1fn)
     requant = requant.reshape(*dequant.shape[:-1], size_k)  # [..., N, K]
-    scale = scale.squeeze(-1).astype(jnp.float32)  # [..., N, K/block]
-    return (
-        jnp.swapaxes(requant, -1, -2),
-        jnp.expand_dims(jnp.swapaxes(scale, -1, -2), -2),
-    )
+    scale = scale.squeeze(-1)  # [..., N, K/block]
+    scale = jnp.expand_dims(jnp.swapaxes(scale, -1, -2), -2)  # [..., K/block, 1, N]
+    if scale_dtype == jnp.bfloat16:
+        scale = scale_pairs.pack(scale)
+    return jnp.swapaxes(requant, -1, -2), scale
 
 
 def quantize_to_native_fp4_kmajor(

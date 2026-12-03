@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
+    MOE_REQUANTIZE_SCALE_DTYPE: str = "float32"
     TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: bool | None = None
     TPU_USE_RAIDEN_KV_CACHE_MANAGER: bool = False
     TPU_RAIDEN_QWEN35_ADMISSION: bool = False
@@ -811,6 +812,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
+    # Storage dtype of the block scales MOE_REQUANTIZE_BLOCK_SIZE produces for
+    # NVFP4 experts on the GMM path. bfloat16 halves the scale bytes every
+    # decode step streams per hit expert (two columns per int32 word,
+    # kernels/megablox/scale_pairs.py); the fp4 values are requantized against
+    # the bf16-rounded scale, so the result is close to, not bit-equal with,
+    # float32 scales. The decode MoE kernels widen the scales in VMEM; gmm_v2
+    # calls (prefill) unpack them per call.
+    "MOE_REQUANTIZE_SCALE_DTYPE": env_with_choices(
+        "MOE_REQUANTIZE_SCALE_DTYPE", "float32", ["float32", "bfloat16"]
+    ),
     # TPU unified block-pool cache layout. Tri-state: an explicit 0/1 always
     # wins; unset defers to
     # platforms.tpu_block_size_utils.unified_kv_layout_enabled, which selects
