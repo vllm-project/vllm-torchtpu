@@ -250,6 +250,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
+        "patch_gc_at_waits",
+        "patch_engine_core_gc",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
