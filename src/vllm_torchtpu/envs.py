@@ -132,6 +132,9 @@ if TYPE_CHECKING:
     TPU_PP_HANDOFF: str = "wave"
     TPU_PP_RING_DEPTH: int = 2
     TPU_PP_EXTRA_STEPS_IN_FLIGHT: int = -1
+    TPU_PP_RING_VERIFY: int = 0
+    TPU_PP_RING_VERIFY_MUTANT: int = -1
+    TPU_PP_LAZY_PUSH: bool = False
     TPU_PP_WARM_FIRST: bool = False
     TPU_PP_WARM_FIRST_AGING: float = 10000.0
     TPU_PP_WARM_FIRST_TIER: bool = False
@@ -1008,6 +1011,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # either hand-off (distributed/pp_push.py extra_steps_in_flight). -1 keeps
     # each hand-off's default: 0 for the wave, stages // 2 for the ring.
     "TPU_PP_EXTRA_STEPS_IN_FLIGHT": env_int("TPU_PP_EXTRA_STEPS_IN_FLIGHT", -1),
+    # With TPU_PP_HANDOFF=ring: check the first N sampled transfers byte for
+    # byte. The sender and the receiver each log an integer digest of the
+    # activations of every 64th transfer (distributed/pp_ring.py); equal
+    # digests on both ends show the hand-off moved the bytes unchanged.
+    # Each check syncs the host with the device once on both ends. 0: off.
+    "TPU_PP_RING_VERIFY": env_int("TPU_PP_RING_VERIFY", 0),
+    # Test control for TPU_PP_RING_VERIFY: the receiving stage of this rank
+    # digests a copy of what it received with one bit flipped, so its link
+    # must report mismatches; the forward reads the unchanged tensor. -1: off.
+    "TPU_PP_RING_VERIFY_MUTANT": env_int("TPU_PP_RING_VERIFY_MUTANT", -1),
+    # With TPU_PP_HANDOFF=wave: let the engine core time wave pushes itself
+    # when stage 0 would otherwise idle (core/pp_lazy_step.py).
+    "TPU_PP_LAZY_PUSH": env_bool("TPU_PP_LAZY_PUSH", default=False),
     # Pipeline chunk scheduler: the head of the waiting queue is ordered by
     # uncached prompt tokens, fewest first, less TPU_PP_WARM_FIRST_AGING tokens
     # for every second a request has waited, then by arrival (core/
