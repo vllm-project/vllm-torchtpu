@@ -635,17 +635,41 @@ def _random_rejection_sample_with_segment_impl(
     draft_token_ids = draft_token_ids.to(torch.int64)
     valid_draft_token_ids = draft_token_ids >= 0
 
+    from vllm_torchtpu import envs
+
+    # TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: under synthetic acceptance, do
+    # the full verify work of real serving (argmax, target probabilities and
+    # the accept-test gather on every row, recovery on every row); only the
+    # accept decision comes from the schedule. The results feed the output
+    # (recovery) or the accept mask through a no-op OR, so XLA keeps them.
+    full_sampler = synthetic_mode and envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER
     target_probs = None
     target_logits_argmax = None
     if synthetic_mode:
-        # The schedule alone decides acceptance, so the target distribution
-        # is needed only to recover the first rejected slot of each request.
+        # The schedule alone decides acceptance.
         if synthetic_conditional_rates is None:
             raise ValueError(
                 "synthetic rejection sampling requires synthetic_conditional_rates"
             )
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
+        if full_sampler:
+            target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
+            target_probs = _target_probs(
+                target_logits,
+                temperatures,
+                top_k,
+                top_p,
+                topk_candidates,
+                apply_topk_topp,
+                apply_top_k,
+            )
+            target_token_probs = target_probs.gather(
+                -1, draft_token_ids.clamp(min=0).unsqueeze(-1)
+            ).squeeze(-1)
+            # A probability is never negative (and NaN < 0 is False), so this
+            # leaves `accepted` unchanged while keeping the gather live.
+            accepted = accepted | (target_token_probs < 0)
     else:
         is_greedy = temperatures.squeeze(-1) == 0
         target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
@@ -728,7 +752,7 @@ def _random_rejection_sample_with_segment_impl(
         at_rejection = valid_slot_mask & (
             group_indices == first_rejection_idx_broadcast
         )
-        if synthetic_mode:
+        if synthetic_mode and not full_sampler:
             # Recover on one row per request instead of all draft rows: the
             # vocabulary-wide work (top-k/top-p bisections, softmax, noise)
             # drops by the draft length. Each row's result depends only on
