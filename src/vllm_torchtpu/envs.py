@@ -247,6 +247,12 @@ if TYPE_CHECKING:
     VLLM_TPU_KV_COORD_GROUP_REPLAY: bool = False
     VLLM_TPU_PAW_SKIP_FULL: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
+    VLLM_TPU_GDN_WINDOW_LOG: bool = False
+    TPU_QWEN4_HC_UP_ROW_MAJOR: bool = False
+    VLLM_TPU_MTP_DRAFT_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
+    VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: bool = False
+    VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
 
 
 def env_with_choices(
@@ -1583,6 +1589,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pieces' forward directly when no nn.Module hook could run
     # (compilation/split_direct_call.py).
     "VLLM_TPU_SPLIT_DIRECT_CALL": env_bool("VLLM_TPU_SPLIT_DIRECT_CALL"),
+    # Pooled GDN with MTP: keep the state after verify window position 0 in
+    # checkpoint block 0 and log draft positions 1..K in that block's spare
+    # rows; the runner copies checkpoint 0 and migrates the read offset on
+    # block crossings.
+    "VLLM_TPU_GDN_WINDOW_LOG": env_bool("VLLM_TPU_GDN_WINDOW_LOG", default=False),
+    # Materialize each hyper-connection's input_mix_weight_up with a row-major
+    # ({1,0}) device layout at load (runner/utils.py).
+    "TPU_QWEN4_HC_UP_ROW_MAJOR": env_bool("TPU_QWEN4_HC_UP_ROW_MAJOR", default=False),
+    # MTP draft step 0 on a draft declaring `supports_draft_rows`: evaluate
+    # only at each request's last token.
+    "VLLM_TPU_MTP_DRAFT_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_ROWS", default=False),
+    # With VLLM_TPU_MTP_DRAFT_ROWS: run a decode-row step-0 program when
+    # request count fits within decode_rows_count(T, K + 1).
+    "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool(
+        "VLLM_TPU_MTP_DRAFT_DECODE_ROWS", default=False
+    ),
+    # MTP draft attending shared selection: skip indexer cache writes in draft.
+    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
+        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES", default=False
+    ),
+    # With TPU_MOE_SKIP_PADDED_TOKENS: write the MoE padding mask for draft
+    # row-evaluated forwards before launching them.
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool(
+        "VLLM_TPU_MTP_DRAFT_PADDING_MASK", default=False
+    ),
 }
 
 
