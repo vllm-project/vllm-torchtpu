@@ -44,6 +44,9 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from vllm_torchtpu import (  # experimental-env-read: shared spec-decode flag
+    envs as tpu_envs,
+)
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -905,7 +908,10 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
                     self._shared_main_kv_op = None  # _attach_mtp_tail refuses DCP
-                    if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
+                    skip_idx = getattr(  # experimental-env-read: shared flag
+                        tpu_envs, "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES", False
+                    )
+                    if skip_idx:
                         self._shared_skip_ops = tuple(
                             partial(op, indexer_writes=False) for op in self._shared_ops
                         )

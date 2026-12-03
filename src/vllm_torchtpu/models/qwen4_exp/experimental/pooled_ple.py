@@ -114,7 +114,9 @@ def channel_shard_spec(
         > 1
     ):
         reasons.append("prefill context parallelism is on")
-    if plan.value("QWEN4_EXP_PREFILL_SP"):
+    if plan.value("QWEN4_EXP_PREFILL_SP") and not (
+        transfer is not None and getattr(transfer, "kv_role", None) == "kv_consumer"
+    ):
         reasons.append("QWEN4_EXP_PREFILL_SP is set")
     if getattr(getattr(cfg, "cache_config", None), "kv_cache_layout", None) == "HND":
         reasons.append("the HND pool layout is not supported")
