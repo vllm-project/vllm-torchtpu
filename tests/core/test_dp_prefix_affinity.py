@@ -68,6 +68,8 @@ def request(request_id: str, token_ids: list[int], **fields) -> EngineCoreReques
 
 @pytest.fixture
 def routed(monkeypatch):
+    """The prefix choice alone: VLLM_TPU_DP_PROMPT_BACKLOG off."""
+    monkeypatch.delenv("VLLM_TPU_DP_PROMPT_BACKLOG", raising=False)
     stock = DPLBAsyncMPClient.get_core_engine_for_request
     monkeypatch.setattr(
         DPLBAsyncMPClient,
