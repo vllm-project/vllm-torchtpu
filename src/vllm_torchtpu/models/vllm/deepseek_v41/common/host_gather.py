@@ -13,6 +13,10 @@ from numba import njit
 
 from vllm_torchtpu import envs
 
+# Decode-sized steps (fewer tokens) copy every row on the calling thread; larger
+# steps split the rows across the copy pool. Not a measured crossover: splitting
+# saves ~2 us per token (~4 us per row copied) against a ~0.15 ms wake-up.
+_POOL_MIN_TOKENS = 128
 
 @cache
 def _gather_pool() -> ThreadPoolExecutor:
@@ -86,7 +90,8 @@ def gather_weight_scale(
         scale_out_array = _host_array(scale_out, np.dtype(np.uint8))
         tokens, heads = index_array.shape
         parts = min(envs.VLLM_TPU_ENGRAM_GATHER_THREADS, tokens)
-        if parts < 2:
+        min_tokens = _POOL_MIN_TOKENS if envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM else 2
+        if parts < 2 or tokens < min_tokens:
             _gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )

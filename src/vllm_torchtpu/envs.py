@@ -217,6 +217,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ENGRAM_GATHER_THREADS: int = 2
     VLLM_TPU_PACKED_PROMPT_IDS: bool = False
     VLLM_TPU_STAGE_FAST_CALL: bool = False
+    VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
 
 
 def env_with_choices(
@@ -1385,6 +1386,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default off until A/B data beyond DeepSeek-V4.1 decode; needs vLLM's
     # VLLM_USE_BYTECODE_HOOK (on by default).
     "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
+    # Host Engram round trip: copy rows of small steps on the calling thread and
+    # wait slot consumers inside the hash download's device sync. Same bytes.
+    # Default off until each of the 2 parts has its own A/B data
+    # (deepseek_v41/common/host_gather.py, host_transfer.py).
+    "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
 }
 
 

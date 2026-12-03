@@ -197,3 +197,81 @@ def test_gather_weight_scale_rejects_nonpositive_threads(
             torch.empty((2, 32), dtype=torch.uint8),
             torch.empty((2, 1), dtype=torch.uint8),
         )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("trim", [False, True])
+@pytest.mark.parametrize("tokens", [2, 16, 127, 128, 300])
+def test_round_trip_trim_copies_small_steps_on_the_caller(
+    monkeypatch, trim: bool, tokens: int
+) -> None:
+    monkeypatch.setenv("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM", str(int(trim)))
+    pool = host_gather._gather_pool()
+    submits = []
+
+    def submit(*args):
+        submits.append(args[3].shape[0])
+        return pool.submit(*args)
+
+    monkeypatch.setattr(
+        host_gather,
+        "_gather_pool",
+        lambda: type("Pool", (), {"submit": submit}),
+    )
+    generator = torch.Generator().manual_seed(tokens)
+    weight = torch.randint(256, (4096, 64), dtype=torch.uint8, generator=generator)
+    scales = torch.randint(256, (4096, 4), dtype=torch.uint8, generator=generator)
+    indices = torch.randint(4096, (tokens, 3), dtype=torch.int32, generator=generator)
+    raw_out = torch.full((tokens * 3, 64), 7, dtype=torch.uint8)
+    scale_out = torch.full((tokens * 3, 4), 7, dtype=torch.uint8)
+
+    gather_weight_scale(weight, scales, indices, raw_out, scale_out)
+
+    flat = indices.flatten().long()
+    assert torch.equal(raw_out, weight[flat])
+    assert torch.equal(scale_out, scales[flat])
+    assert submits == ([] if trim and tokens < 128 else [tokens // 2])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "tokens,expected_submits",
+    [
+        (16, []),
+        (127, []),
+        (128, [32, 32, 32]),
+        (300, [75, 75, 75]),
+    ],
+)
+def test_round_trip_trim_with_gather_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+    expected_submits: list[int],
+) -> None:
+    monkeypatch.setenv("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM", "1")
+    monkeypatch.setenv("VLLM_TPU_ENGRAM_GATHER_THREADS", "4")
+    pool = host_gather._gather_pool()
+    submits: list[int] = []
+
+    def submit(*args):
+        submits.append(args[3].shape[0])
+        return pool.submit(*args)
+
+    monkeypatch.setattr(
+        host_gather,
+        "_gather_pool",
+        lambda: type("Pool", (), {"submit": submit}),
+    )
+    generator = torch.Generator().manual_seed(tokens + 1000)
+    weight = torch.randint(256, (4096, 64), dtype=torch.uint8, generator=generator)
+    scales = torch.randint(256, (4096, 4), dtype=torch.uint8, generator=generator)
+    indices = torch.randint(4096, (tokens, 3), dtype=torch.int32, generator=generator)
+    raw_out = torch.full((tokens * 3, 64), 7, dtype=torch.uint8)
+    scale_out = torch.full((tokens * 3, 4), 7, dtype=torch.uint8)
+
+    gather_weight_scale(weight, scales, indices, raw_out, scale_out)
+
+    flat = indices.flatten().long()
+    assert torch.equal(raw_out, weight[flat])
+    assert torch.equal(scale_out, scales[flat])
+    assert submits == expected_submits

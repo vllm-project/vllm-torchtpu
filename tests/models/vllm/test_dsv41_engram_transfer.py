@@ -87,6 +87,7 @@ def transport():
     sync = types.SimpleNamespace(
         synchronize=lambda tensors, wait: events.append(("sync", wait, tensors))
     )
+    envs = types.SimpleNamespace(VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM=False)
     module = load_nodes(
         SOURCE / "common/host_transfer.py",
         {
@@ -105,6 +106,7 @@ def transport():
             dataclass=dataclass,
             cached_property=cached_property,
             sync=sync,
+            envs=envs,
             tpu_torch_compile=layout,
             raw_transfer=types.SimpleNamespace(
                 RawHostBuffer=HostBuffer, PreparedTorchRawTransfer=Transfer
@@ -118,6 +120,7 @@ def transport():
         return original_host_words(buffer, num_words)
 
     original_host_words.__globals__["_host_words"] = host_words
+    module.envs = envs
     return module, events, layout
 
 
@@ -512,3 +515,86 @@ def test_prediction_excludes_decode_and_short_tail(prompt_inputs):
     )
     assert module.next_prompt_inputs(runner, 2, decode) is None
     assert not current.matches(decode)
+
+
+class _DeviceHashes:
+    device = torch.device("xla:0")
+    dtype = torch.int32
+
+    def __init__(self, values):
+        self.data = values
+        self.shape = values.shape
+        self.ndim = values.ndim
+
+    def numel(self):
+        return self.data.numel()
+
+
+def _consumer_syncs(events):
+    return [[id(t) for t in event[2]] for event in events if event[0] == "sync"]
+
+
+def _used_slot(module, consumers):
+    slot = module.PreparedEngramUpload(4, torch.device("cpu"))
+    slot.acquire().fill_(17)
+    slot.start()
+    slot.activate()
+    slot.record_consumers(consumers)
+    return slot
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_hash_download_waits_recorded_consumers_once(transport, trim):
+    # With the trim on, the download's sync also waits every recorded consumer
+    # (each tensor once), so those slots reuse without a synchronize; a slot
+    # recorded after the download still waits its own consumers.
+    module, events, _ = transport
+    module.envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM = trim
+    shared, own, later = torch.tensor([1]), torch.tensor([2]), torch.tensor([3])
+    first = _used_slot(module, [shared])
+    second = _used_slot(module, [shared, own])
+    hashes = _DeviceHashes(torch.arange(48, dtype=torch.int32).view(3, 2, 8))
+    events.clear()
+    out = module.EngramHashDownload().copy_to_host(hashes)
+    assert torch.equal(out, hashes.data)
+    waited = [hashes, shared, own] if trim else [hashes]
+    assert _consumer_syncs(events) == [[id(t) for t in waited]]
+    third = _used_slot(module, [later])
+    events.clear()
+    for slot in (first, second, third):
+        slot.acquire().fill_(29)
+        slot.start()
+        slot.wait()
+        assert slot.device.tolist() == [29] * 4
+    reused = [[id(later)]] if trim else [[id(shared)], [id(shared), id(own)]]
+    assert _consumer_syncs(events) == reused + ([] if trim else [[id(later)]])
+    assert not module.PreparedEngramUpload.unwaited
+
+
+@pytest.mark.parametrize("trim", [False, True])
+def test_slot_reused_before_the_download_is_not_waited_again(transport, trim):
+    # A slot reused before the download waits its own consumers and leaves the
+    # registry. A download of host hashes returns before any sync, so a recorded
+    # slot stays registered and keeps its consumers until a device download.
+    module, events, _ = transport
+    module.envs.VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM = trim
+    early, kept = torch.tensor([4]), torch.tensor([5])
+    reused = _used_slot(module, [early])
+    pending = _used_slot(module, [kept])
+    events.clear()
+    reused.acquire()
+    reused.start()
+    reused.wait()
+    download = module.EngramHashDownload()
+    host = torch.arange(6, dtype=torch.int32).view(3, 2)
+    assert download.copy_to_host(host) is host
+    assert _consumer_syncs(events) == [[id(early)]]
+    registered = list(module.PreparedEngramUpload.unwaited.values())
+    assert registered == ([pending] if trim else [])
+    assert [id(t) for t in pending.consumers] == [id(kept)]
+    hashes = _DeviceHashes(torch.arange(48, dtype=torch.int32).view(3, 2, 8))
+    events.clear()
+    download.copy_to_host(hashes)
+    waited = [hashes, kept] if trim else [hashes]
+    assert _consumer_syncs(events) == [[id(t) for t in waited]]
+    assert [id(t) for t in pending.consumers] == ([] if trim else [id(kept)])
