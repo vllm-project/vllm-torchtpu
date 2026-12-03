@@ -173,10 +173,11 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.platforms import prefill_only_buckets
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.runner import greedy_top_tokens, row_sharded_hidden
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
-from vllm_torchtpu.runner import row_sharded_hidden
 from vllm_torchtpu.runner import utils as runner_utils
+from vllm_torchtpu.runner.bucket_stats import BucketStats
+from vllm_torchtpu.runner.host_path import GuardEvalSkipper
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -190,8 +191,6 @@ from vllm_torchtpu.runner.speculative_decoding_manager import (
     coarse_pad_enabled,
     verify_logits_paddings,
 )
-from vllm_torchtpu.runner.bucket_stats import BucketStats
-from vllm_torchtpu.runner.host_path import GuardEvalSkipper
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_pooling import (
     StaticPoolerChunkOutput,
@@ -3666,7 +3665,8 @@ class TPUModelRunner(GPUModelRunner):
         local_padded_total_num_scheduled_tokens = layout_plan.local_padded_num_tokens
         if (bucket_stats := getattr(self, "_bucket_stats", None)) is not None:
             bucket_stats.record(
-                local_padded_total_num_scheduled_tokens, local_total_num_scheduled_tokens
+                local_padded_total_num_scheduled_tokens,
+                local_total_num_scheduled_tokens,
             )
         local_token_slice = layout_plan.token_slice
         if layout_plan.kind is SequenceLayoutKind.ALL:
@@ -6713,9 +6713,10 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_LM_HEAD_E4M3:
             from vllm_torchtpu.layers.adapter import lm_head_e4m3
 
-            if lm_head_e4m3.arm(
-                self.model, getattr(self.drafter, "draft_model", None)
-            ) and envs.TPU_LM_HEAD_E4M3_DUMP:
+            if (
+                lm_head_e4m3.arm(self.model, getattr(self.drafter, "draft_model", None))
+                and envs.TPU_LM_HEAD_E4M3_DUMP
+            ):
                 self._lm_head_dump = lm_head_e4m3.HeadDump.maybe_create(
                     self.model.lm_head, envs.TPU_LM_HEAD_E4M3_DUMP
                 )
@@ -8034,16 +8035,21 @@ class TPUModelRunner(GPUModelRunner):
                 if num_reqs >= min(num_tokens, self.max_num_reqs):
                     break
         head_pairs = list(pairs)
-        # A synthetic verify that splits its rows over the TP ranks samples
-        # with collectives (the tokens' all-gather): every rank warms those
-        # shapes last, in the same order, after its rotated share.
-        rotated, split_pairs = [], []
-        for pair in pairs:
-            split = self.rejection_sampler.synthetic_mode and (
-                self._synthetic_rows_split(pair[1])
-            )
-            (split_pairs if split else rotated).append(pair)
-        pairs = _rotate_precompile_sweep(rotated, "rejection_sampler") + split_pairs
+        if self.rejection_sampler.verify_row_split is not None:
+            # TPU_SPEC_VERIFY_ROW_SPLIT: the non-greedy verify graphs hold the
+            # per-row all-gather, so every rank walks the shapes in one order.
+            logger.info("rejection_sampler precompile sweep not rotated (row split).")
+        else:
+            # A synthetic verify that splits its rows over the TP ranks samples
+            # with collectives (the tokens' all-gather): every rank warms those
+            # shapes last, in the same order, after its rotated share.
+            rotated, split_pairs = [], []
+            for pair in pairs:
+                split = self.rejection_sampler.synthetic_mode and (
+                    self._synthetic_rows_split(pair[1])
+                )
+                (split_pairs if split else rotated).append(pair)
+            pairs = _rotate_precompile_sweep(rotated, "rejection_sampler") + split_pairs
         # Steps that can take the synthetic one-row verify never reach the
         # full rejection sampler, so with TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY
         # only the synthetic verify programs are warmed. A step that falls
@@ -8552,9 +8558,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
             synchronize_tensors(out)
 
-    def _precompile_synthetic_verify_heads(
-        self, pairs: list[tuple[int, int]]
-    ) -> None:
+    def _precompile_synthetic_verify_heads(self, pairs: list[tuple[int, int]]) -> None:
         """synthetic_verify_head (synthetic_verify_head_rows at the shapes
         whose rows split over the TP ranks) at every (padded_logits_length,
         padded_num_reqs) pair of the rejection-sampler sweep, on
@@ -8670,7 +8674,13 @@ class TPUModelRunner(GPUModelRunner):
                 for dtype in (torch.int64, torch.int32):
                     drafts = torch.zeros((rows, k), dtype=dtype).to(self.device)
                     out = spec_substitution_glue(
-                        next_tokens, drafts, num_draft, rows, None, src_len, rejected_len
+                        next_tokens,
+                        drafts,
+                        num_draft,
+                        rows,
+                        None,
+                        src_len,
+                        rejected_len,
                     )
                     synchronize_tensors(out)
             if envs.TPU_SPEC_SUBST_EXTRACT_FUSION:
