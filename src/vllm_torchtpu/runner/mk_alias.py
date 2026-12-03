@@ -92,7 +92,17 @@ def writes_hook(op, inputs: dict[str, Any]):
     names, rev = list(inputs["order"]), inputs["rev"]
 
     def hook(closed):
-        rec = writes.record(through_placement(closed), names, rev=rev)
+        try:
+            rec = writes.record(through_placement(closed), names, rev=rev)
+        except Exception as e:  # noqa: BLE001
+            # A record the builder could not make leaves the field out, so the
+            # role rules judge the export; the bind goes on.
+            why = f"the builder's record failed ({type(e).__name__}: {e}): role rules"
+            op.info["operand_writes"] = why
+            logger.warning(
+                "MK_OPWRITES %s", json.dumps(dict(head, record=None, why=why))
+            )
+            return None
         n = len(rec.get("written") or {})
         op.info["operand_writes"] = (
             f"the build's record (rev {rev}): {n} of {len(names)} operands written"

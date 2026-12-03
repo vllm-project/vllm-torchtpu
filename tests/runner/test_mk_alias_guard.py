@@ -397,6 +397,23 @@ def test_a_writes_record_with_unrooted_writes_falls_back_to_the_roles():
     }
 
 
+def test_a_failing_builder_record_leaves_the_field_out(monkeypatch):
+    """A builder whose record raises does not stop the bind: the hook gives
+    None, so the sidecar leaves operand_writes out and the role rules judge."""
+    fake = types.ModuleType(mk_alias.BUILDER_WRITES)
+
+    def boom(*a, **k):
+        raise TypeError("unhashable type: 'NDIndexer'")
+
+    fake.record = boom
+    monkeypatch.setitem(__import__("sys").modules, mk_alias.BUILDER_WRITES, fake)
+    op = types.SimpleNamespace(rank=0, rows=64, info={})
+    hook = mk_alias.writes_hook(op, {"order": ["a"], "rev": "r"})
+    monkeypatch.setattr(mk_alias, "through_placement", lambda c: c)
+    assert hook(object()) is None
+    assert "failed (TypeError" in op.info["operand_writes"]
+
+
 def test_read_only_roles_hold_the_digest_checks_roles():
     """The roles the read-only digest check takes as read only (Ruling
     244.4) are read-only here too, and no role is in both sets."""
