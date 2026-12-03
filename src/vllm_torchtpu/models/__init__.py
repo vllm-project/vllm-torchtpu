@@ -22,7 +22,7 @@ import importlib
 # directory is listed here when it takes over its model's registration; until
 # then `models/vllm.register_models()` registers the model. Later entries win
 # when two register the same architecture.
-MODEL_DIRECTORIES: tuple[str, ...] = ("beam", "bailing_moe_v3")
+MODEL_DIRECTORIES: tuple[str, ...] = ("beam", "bailing_moe_v3", "ergo")
 
 
 def register_model_directories() -> None:
