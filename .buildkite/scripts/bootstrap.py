@@ -1316,7 +1316,7 @@ def upload_stages(
                 print(f"Skipping {upload} (already uploaded for {stage_key})")
                 continue
             jobs_per_author = PR_TPU_JOBS_PER_AUTHOR
-            if generation and generation.pr_tpu_jobs_per_author:
+            if generation and generation.pr_tpu_jobs_per_author is not None:
                 jobs_per_author = generation.pr_tpu_jobs_per_author
             upload_with_priority(
                 lane_file,

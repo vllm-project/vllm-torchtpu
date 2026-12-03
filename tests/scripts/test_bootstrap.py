@@ -2969,15 +2969,21 @@ class TestBootstrapUnits(unittest.TestCase):
             "tests:v7x": v7x,
         }
         self.assertEqual(stage1({"PR_TPU_CONCURRENCY_GROUP": group}), expected)
-        # A generation's own cap applies to its group alone.
-        small_v6e = replace(gens.TPU_V6E, pr_tpu_jobs_per_author=8)
-        with mock.patch.dict(
-            gens.TPU_GENERATION_FILES,
-            {path: (small_v6e, gens.TPU_V7X) for path in gens.TPU_GENERATION_FILES},
-        ):
-            capped = stage1({"PR_TPU_CONCURRENCY_GROUP": group})
-        self.assertEqual(capped["tests:v6e"], {(f"{group}/v6e", 8)})
-        self.assertEqual(capped["tests:v7x"], v7x)
+        # A generation's own cap applies to its group alone. Only None is the
+        # default: a cap of 0 is passed on as written, not replaced by it.
+        for own_cap in (8, 0):
+            with self.subTest(own_cap=own_cap):
+                own_v6e = replace(gens.TPU_V6E, pr_tpu_jobs_per_author=own_cap)
+                with mock.patch.dict(
+                    gens.TPU_GENERATION_FILES,
+                    {
+                        path: (own_v6e, gens.TPU_V7X)
+                        for path in gens.TPU_GENERATION_FILES
+                    },
+                ):
+                    capped = stage1({"PR_TPU_CONCURRENCY_GROUP": group})
+                self.assertEqual(capped["tests:v6e"], {(f"{group}/v6e", own_cap)})
+                self.assertEqual(capped["tests:v7x"], v7x)
         # No group (e.g. the merge queue): nothing is capped.
         self.assertEqual(
             stage1({}),
