@@ -299,15 +299,10 @@ def _tq_load_q(
     bq_pe_x2_ref: Any,
     load_bq: Callable[[jax.Array, Any], jax.Array],
     load_q_pe: Callable[[jax.Array, Any], jax.Array] | None,
-    bq_stage_ref: Any = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`(q_nope [heads, 512], q_pe_128 [heads, 128])` of one batch entry."""
     if split_q:
-        q_nope = (
-            bq_stage_ref.at[batch_idx][...]
-            if bq_stage_ref is not None
-            else bq_x2_ref.at[bi_sem_idx, batch_idx][...]
-        )
+        q_nope = bq_x2_ref.at[bi_sem_idx, batch_idx][...]
         if load_q_pe is not None:
             return q_nope, load_q_pe(bi_sem_idx, batch_idx)
         assert bq_pe_x2_ref is not None
@@ -345,7 +340,6 @@ def run_tq_batch(
     rows: int | None = None,
     store_out: Callable[[jax.Array, jax.Array, jax.Array], None] | None = None,
     load_q_pe: Callable[[jax.Array, jax.Array], jax.Array] | None = None,
-    bq_stage_ref: Any = None,
     fuse_qk: bool | None = None,
 ) -> None:
     """Runs `tq_split_entry` across `batch_size` query tokens with bounded unroll."""
@@ -362,7 +356,6 @@ def run_tq_batch(
             bq_pe_x2_ref=bq_pe_x2_ref,
             load_bq=load_bq,
             load_q_pe=load_q_pe,
-            bq_stage_ref=bq_stage_ref,
         )
         out, l_sum, m = tq_split_entry(
             bkv_nope_x2_ref.at[bi_sem_idx, batch_idx],
@@ -411,7 +404,6 @@ def run_tq_batch_pipelined(
     rows: int | None = None,
     store_out: Callable[[jax.Array, Any, jax.Array], None] | None = None,
     load_q_pe: Callable[[jax.Array, Any], jax.Array] | None = None,
-    bq_stage_ref: Any = None,
     pace: bool | None = None,
     fuse_pv: bool | None = None,
     fuse_qk: bool | None = None,
@@ -468,7 +460,6 @@ def run_tq_batch_pipelined(
             bq_pe_x2_ref=bq_pe_x2_ref,
             load_bq=load_bq,
             load_q_pe=load_q_pe,
-            bq_stage_ref=bq_stage_ref,
         )
         if pace and prev_out is not None:
             dep = prev_out[:, :1]

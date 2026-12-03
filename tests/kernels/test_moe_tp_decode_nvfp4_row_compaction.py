@@ -527,7 +527,7 @@ def cpu_kernel(monkeypatch):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
     orig_bitcast = pltpu.bitcast
     monkeypatch.setattr(
-        pl, "when", lambda cond: lambda fn: fn() if bool(np.asarray(cond)) else None
+        pl, "when", lambda cond: (lambda fn: fn() if bool(np.asarray(cond)) else None)
     )
     monkeypatch.setattr(lax, "fori_loop", _fake_fori_loop)
     monkeypatch.setattr(
@@ -652,17 +652,7 @@ def _rg_routing(cfg: dict, m: int, mode: str, nv: int, seed: int):
 
 
 def _run_cpu_kernel(
-    cfg,
-    weights,
-    routing,
-    m,
-    nv,
-    *,
-    row_gather,
-    fast,
-    w2_n_chunk,
-    compact=False,
-    compact_rows=nvfp4_kernel_impl._COMPACT_ROWS,
+    cfg, weights, routing, m, nv, *, row_gather, fast, w2_n_chunk, compact=False
 ):
     """One rank's ``_kernel`` on CPU: (out bf16, owner f32 [m, h], routed DMAs).
     Scratch the kernel must overwrite before reading starts as NaN (or -7)."""
@@ -672,9 +662,7 @@ def _run_cpu_kernel(
     nb = nvfp4_kernel_impl._NUM_BUFFERS
     row_gather = row_gather and not compact
     rows = m + 8 if row_gather or compact else m
-    owner_rows = (
-        m + nvfp4_kernel_impl.compact_fixed_rows(m, compact_rows) if compact else rows
-    )
+    owner_rows = m + nvfp4_kernel_impl.compact_fixed_rows(m) if compact else rows
     x_bf16, scores_pad, bias_pad = routing
     out = np.array(jnp.full((m, h), -1.0, dtype=BF16), copy=True)
     owner = np.full((owner_rows, h), np.nan, np.float32)
@@ -684,9 +672,8 @@ def _run_cpu_kernel(
     sched = []
     sched_sem = _FakeSem((1,))
     if compact:
-        r_slab = compact_rows
-        tab_slots = nvfp4_kernel_impl._COMPACT_ROWS
-        tab = (tab_slots + 1, nvfp4_kernel_impl._compact_table_width(el, 128))
+        r_slab = nvfp4_kernel_impl._COMPACT_ROWS
+        tab = (r_slab + 1, nvfp4_kernel_impl._compact_table_width(el, 128))
         sched = [
             _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
             _FakeRef(np.full(tab, -7, np.int32)),
@@ -814,7 +801,6 @@ def _cp_parity(
     nv=None,
     fast=True,
     w2_n_chunk=256,
-    compact_rows=nvfp4_kernel_impl._COMPACT_ROWS,
     matmul=_exact_matmul,
     seed=0,
 ):
@@ -838,7 +824,6 @@ def _cp_parity(
                 fast=fast,
                 w2_n_chunk=w2_n_chunk,
                 compact=compact,
-                compact_rows=compact_rows,
             )
         )
     (out_d, own_d, dma_d), (out_c, own_c, dma_c) = results
@@ -1425,133 +1410,3 @@ def test_compact_env_and_admission(monkeypatch, flag, min_rows, want):
     monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", "-1")
     with pytest.raises(ValueError, match="COMPACT_MIN_ROWS"):
         _ = env.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS
-
-
-@pytest.mark.parametrize(
-    "cfg_name, m, mode, fast, w2_n_chunk",
-    [
-        ("ep2tp4", 64, "uniform", True, 256),
-        ("ep2tp4", 64, "warm", True, 256),
-        ("ep4tp4", 96, "warm", True, 256),
-        ("ep2tp4", 112, "uniform", True, 256),
-        ("ep4tp4", 112, "hot", True, 256),
-        ("ep2tp4", 96, "warm", True, 1024),
-        ("ep4tp4", 64, "warm", False, 256),
-        ("ep2tp4", 96, "remote_only", True, 256),
-    ],
-)
-def test_compact16_bitwise_vs_dense(cpu_kernel, cfg_name, m, mode, fast, w2_n_chunk):
-    """compact_rows=16 matches the dense schedule bit for bit across cold
-    (<= 16 rows), warm (17..32 rows -> second_slab_pass), hot (> 32 rows ->
-    dense_pass), m=112 (fixed_rows=8), w2_n_chunk=1024, and fast=False."""
-    _cp_parity(
-        cpu_kernel,
-        cfg_name,
-        m,
-        mode,
-        fast=fast,
-        w2_n_chunk=w2_n_chunk,
-        compact_rows=16,
-        seed=13 * m + (1 if fast else 2),
-    )
-
-
-def test_compact16_second_slab_and_dense_pass_geometry(cpu_kernel):
-    """Under compact_rows=16:
-    - warm routing at m=96 (3 experts with 31 rows each, 17..32) triggers
-      second_slab_pass (16-row matmuls) and zero m-row dense passes;
-    - hot routing at m=64 (1 expert with 61 > 32 rows) triggers one m-row
-      dense pass beside 16-row slabs."""
-    log_d_w, log_c_w = _cp_parity(
-        cpu_kernel, "ep4tp4", 96, "warm", compact_rows=16, seed=31
-    )
-    cfg = _RG_CFGS["ep4tp4"]
-    per_expert = cfg["h"] // 512 + cfg["b2"] * (cfg["h"] // 256)
-    assert {r for r, _, _ in log_c_w} == {16}
-    assert len(log_c_w) == len(log_d_w) + 3 * per_expert
-
-    log_d_h, log_c_h = _cp_parity(
-        cpu_kernel, "ep4tp4", 64, "hot", compact_rows=16, seed=22
-    )
-    assert {r for r, _, _ in log_c_h} == {16, 64}
-    assert sum(r == 64 for r, _, _ in log_c_h) == per_expert
-    assert len(log_c_h) == len(log_d_h) + per_expert
-
-
-def test_k3_adapter_admission_and_dispatch(monkeypatch):
-    """K3 env knobs (compact_rows=16, decode w2_n_chunk=1024, rs_pairs=16,
-    ar_wire=int16) flow through _admit -> _OpStatics -> _op_body while keeping
-    prefill's w2_n_chunk=2048 intact."""
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_AG_PAIRS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_EXCHANGE_PIECES", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_RS_PAIRS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_AR_WIRE", "int16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64", "1")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT", "1")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", "64")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK", "1024")
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
-
-    rt = _load_runtime_modules(monkeypatch)
-    t = rt.torch
-    adapter = rt.adapter
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    shared_tensors = (
-        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
-        t.zeros(512, dtype=t.float32),
-        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
-        t.zeros(6144, dtype=t.float32),
-    )
-    monkeypatch.setattr(
-        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
-    )
-    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
-    assert not isinstance(adm, str), adm
-    st = adm.statics
-    assert st.ag_pairs == 16
-    assert st.rs_pairs == 16
-    assert st.ar_wire == "int16"
-    assert st.compact is True
-    assert st.compact_rows == 16
-    assert st.decode_w2_n_chunk == 1024
-    assert st.w2_n_chunk == 2048  # prefill default untouched
-    assert 112 in adm.rows and 128 in adm.rows
-
-    seen: list[dict[str, Any]] = []
-
-    def _spy(x_in, *_a, **kw):
-        seen.append({"m": int(x_in.shape[0]), **kw})
-        return jnp.zeros_like(x_in)
-
-    monkeypatch.setattr(adapter.kernel, "moe_tp_decode_nvfp4", _spy)
-    body = adapter._op_body(st, n_ranks=N_RANKS, axis="d")
-    weights = (
-        jnp.zeros((16, 2048, 1024), FP4),
-        jnp.zeros((16, 512, 2048), FP4),
-        jnp.ones((16, 4, 1, 1024), F32),
-        jnp.ones((16, 1, 1, 2048), F32),
-        jnp.zeros((2048, 256), FP8),
-        jnp.ones((256,), F32),
-        jnp.zeros((128, 2048), FP8),
-        jnp.ones((2048,), F32),
-    )
-    ops = (
-        jnp.zeros((112, 2048), BF16),
-        jnp.zeros((112, 16), F32),
-        jnp.zeros((16,), F32),
-        jnp.zeros((128,), dtype=jnp.bool_),
-        *weights,
-        jnp.zeros((1, 1), jnp.int32),
-        jnp.zeros((1, 1), jnp.int32),
-    )
-    jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
-    assert len(seen) == 1
-    assert seen[0]["m"] == 112
-    assert seen[0]["compact"] is True
-    assert seen[0]["compact_rows"] == 16
-    assert seen[0]["w2_n_chunk"] == 1024
-    assert seen[0]["ag_pairs"] == 16
-    assert seen[0]["rs_pairs"] == 16
-    assert seen[0]["ar_wire"] == "int16"

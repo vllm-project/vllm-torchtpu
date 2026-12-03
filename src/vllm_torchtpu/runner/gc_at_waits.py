@@ -25,6 +25,7 @@ message ready; engine core and workers, patched here) and, on workers,
 
 import functools
 import gc
+import os
 import threading
 
 from vllm_torchtpu import envs
@@ -32,7 +33,9 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENABLED = envs.VLLM_TPU_GC_AT_WAITS
+ENABLED = (
+    envs.VLLM_TPU_GC_AT_WAITS if "VLLM_TPU_GC_AT_WAITS" in os.environ else True
+)
 _PATCH_FLAG = "_tpu_gc_at_waits_patch"
 _MAIN = threading.main_thread()
 # Collections run here, by generation.

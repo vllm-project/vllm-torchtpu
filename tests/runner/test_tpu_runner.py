@@ -2577,30 +2577,14 @@ def test_torch_tpu_wrapper_accelerator_aliases(monkeypatch):
         assert torch.cuda.synchronize() == "synchronized"
 
 
-@pytest.mark.parametrize(
-    "prev_req, cur_req, committed, mapped, output, row",
-    [
-        # A partial prefill chunk: nothing committed, nothing to roll back.
-        ("req-prefill", "req-prefill", False, {}, [-1], [0, 0, 0, 0]),
-        # The previous request left: unmapped, not rolled back (vLLM rebuilds
-        # its outputs if it returns), and the new request's row is untouched.
-        ("req-done", "req-new", True, {}, [-1], [0, 0, 0, 0]),
-        # Continued: stays mapped and is rolled back, row included.
-        ("req-a", "req-a", True, {"req-a": 0}, [7], [7, 0, 0, 0]),
-    ],
-    ids=["committed_nothing", "left_the_batch", "continues"],
-)
-def test_unmap_keeps_async_results_until_sample_tokens_waits(
-    prev_req, cur_req, committed, mapped, output, row
-):
-    """The previous step's D2H copy may still be in flight.
+def test_flush_keeps_zero_token_async_results_until_waited():
+    """A step that committed no tokens still leaves its D2H copy in flight.
 
     On TP ranks other than the executor's output rank, vLLM may drop the
     AsyncTPUModelRunnerOutput when the RPC returns, so _pre_async_results is
     the copy's only owner. execute_model() must neither free it before the
-    copy is waited on nor block on it ahead of the forward; only a request this
-    step continues stays mapped and keeps its rollback. sample_tokens() waits
-    on the copy in _modify_prev_results() and rolls back what is left.
+    copy is waited on (#985) nor block on it ahead of the forward;
+    sample_tokens() waits on it in _modify_prev_results() before replacing it.
     """
     events = []
 
@@ -2610,38 +2594,43 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
         def wait(self):
             events.append("wait")
 
-    req_state = SimpleNamespace(output_token_ids=[-1])  # the optimistic placeholder
     copy_state = FakeCopyState()
     weakref.finalize(copy_state, events.append, "freed")
     runner = SimpleNamespace(
-        input_batch=SimpleNamespace(
-            num_reqs=1,
-            req_ids=[cur_req],
-            req_id_to_index={cur_req: 0},
-            num_tokens_no_spec=np.ones(1, dtype=np.int64),
-            token_ids_cpu=np.zeros((1, 4), dtype=np.int32),
-        ),
+        input_batch=SimpleNamespace(num_reqs=1, req_ids=["req-prefill"]),
         _pre_async_results=AsyncPreResults(
-            req_ids=[prev_req],
+            req_ids=["req-prefill"],
             next_tokens_tpu=torch.tensor([7], dtype=torch.int32),
-            request_seq_lens=[(0, req_state, 1, prev_req)] if committed else [],
-            discard_sampled_tokens_req_indices=[] if committed else [0],
-            req_id_to_index_copy={prev_req: 0} if committed else {},
+            request_seq_lens=[],
+            discard_sampled_tokens_req_indices=[0],
+            req_id_to_index_copy={},
             copy_state=copy_state,
         ),
     )
+    # A flush that rolls back calls self._modify_prev_results().
+    runner._modify_prev_results = lambda: TPUModelRunner._modify_prev_results(runner)
     del copy_state  # The runner now holds the only reference.
 
     # execute_model(): neither wait on the copy nor free it.
-    TPUModelRunner._unmap_disjoint_async_results(runner)
+    TPUModelRunner._flush_disjoint_async_results(runner)
     assert events == []
-    assert runner._pre_async_results.req_id_to_index_copy == mapped
 
-    # sample_tokens(): wait on the copy, then roll back.
+    # sample_tokens(): wait on the copy before the results are replaced.
     TPUModelRunner._modify_prev_results(runner)
     assert events == ["wait"]
-    assert req_state.output_token_ids == output
-    assert runner.input_batch.token_ids_cpu[0].tolist() == row
+
+
+def test_flush_disjoint_async_results_still_flushes_nonempty_prev_batch():
+    """A disjoint previous batch that sampled tokens must still be rolled back."""
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=1, req_ids=["req-new"]),
+        _pre_async_results=SimpleNamespace(req_id_to_index_copy={"req-old": 0}),
+        _modify_prev_results=MagicMock(),
+    )
+
+    TPUModelRunner._flush_disjoint_async_results(runner)
+    runner._modify_prev_results.assert_called_once()
+    assert runner._pre_async_results is None
 
 
 @pytest.mark.parametrize("max_logprobs", [0, 2])

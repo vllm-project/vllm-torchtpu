@@ -156,6 +156,7 @@ def install_decode_skip_prompt_copy(
     *,
     speculative_config: SpeculativeConfig | None = None,
     tail_keep: int = TAIL_KEEP_TOKENS,
+    enable: bool | None = None,
 ) -> bool:
     """Install O(1) prompt-prefix copy skipping on ``input_batch`` when enabled.
 
@@ -163,7 +164,10 @@ def install_decode_skip_prompt_copy(
     when ``VLLM_TPU_DECODE_SKIP_PROMPT_COPY`` is off or the model configuration
     requires full host prompt token copies.
     """
-    if not envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY:
+    is_enabled = (
+        envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY if enable is None else bool(enable)
+    )
+    if not is_enabled:
         return False
     if input_batch.is_pooling_model or not spec_method_eligible(speculative_config):
         return False
@@ -186,7 +190,9 @@ def install_decode_skip_prompt_copy(
 
     def _can_skip_for_request(request: CachedRequestState) -> int:
         """Return ``copy_start > 0`` when skipping ``[0, copy_start)`` is safe."""
-        if not envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY:
+        if not (
+            envs.VLLM_TPU_DECODE_SKIP_PROMPT_COPY if enable is None else bool(enable)
+        ):
             return 0
         prompt_ids = request.prompt_token_ids
         if (

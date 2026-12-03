@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -215,10 +216,12 @@ class _PrefixAffinityRouter:
                 self.session_rank[old_sid] = None
                 self.evicted += 1
 
-    def rebind(self, old: int, new: int) -> None:
+    def rebind(self, old: int, new: int, hs: list[bytes] | None = None) -> None:
         """Moves a routed request that is not running yet from ``old`` to
         ``new`` (a decode admitted after its prefill, to whichever leg has
-        room). The conversation's chunks keep their owner."""
+        room). When ``hs`` is given (e.g. a cold first turn rebound to a
+        different decode replica), transfers those chunks and their session to
+        ``new`` so later turns stick to the replica that actually decoded it."""
         if old == new:
             return
         with self._lock:
@@ -226,6 +229,15 @@ class _PrefixAffinityRouter:
             self.inflight[new] += 1
             self.placed[new] += 1
             self.rebound += 1
+            if hs:
+                sid: int | None = None
+                for d in hs:
+                    if self.owners.get(d) == old:
+                        self.owners[d] = new
+                    if sid is None:
+                        sid = self.session_of.get(d)
+                if sid is not None and self.session_rank.get(sid) == old:
+                    self._touch_session(sid, new)
 
     def start_running(self, rank: int) -> None:
         """Counts a request routed to ``rank`` as running there."""
@@ -619,6 +631,50 @@ class _AsciiSafeStreamEncoder:
         return _json_escape_non_ascii(text)
 
 
+# vLLM sends a request carrying this header to that data-parallel rank of the
+# engine, and rejects a rank outside [0, data_parallel_size).
+_DP_RANK_HEADER = "X-data-parallel-rank"
+
+
+def _expand_decode_clients(
+    instances: list[tuple[str, int]],
+    dp_size: int,
+    make_client: Callable[[str], Any],
+) -> list[dict]:
+    """The decode clients for ``instances``, one per (server, DP rank).
+
+    With ``dp_size`` > 1 every decode server fronts that many data-parallel
+    engine ranks, and each rank becomes its own client: ``dp_size`` entries
+    per server that share the server's HTTP client and differ in
+    ``dp_rank``, so routing, prefix affinity and admission work per rank.
+    With ``dp_size`` 1 this is one entry per server, with no ``dp_rank``.
+    """
+    clients: list[dict] = []
+    for leg, (host, port) in enumerate(instances):
+        client = make_client(f"http://{host}:{port}")
+        for dp_rank in range(dp_size):
+            entry = {
+                "client": client,
+                "host": host,
+                "port": port,
+                "id": len(clients),
+                "leg": leg,
+            }
+            if dp_size > 1:
+                entry["dp_rank"] = dp_rank
+            clients.append(entry)
+    return clients
+
+
+def _decode_hop_headers(forwarded: dict, client_info: dict) -> dict:
+    """``forwarded``, plus the DP rank of a per-rank decode client, which
+    overrides any rank the caller sent."""
+    dp_rank = client_info.get("dp_rank")
+    if dp_rank is None:
+        return forwarded
+    return {**forwarded, _DP_RANK_HEADER: str(dp_rank)}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -657,19 +713,20 @@ async def lifespan(app: FastAPI):
             }
         )
 
-    # Create decode clients
-    for i, (host, port) in enumerate(global_args.decoder_instances):
-        decoder_base_url = f"http://{host}:{port}"
-        app.state.decode_clients.append(
-            {
-                "client": httpx.AsyncClient(
-                    timeout=None, base_url=decoder_base_url, limits=limits
-                ),
-                "host": host,
-                "port": port,
-                "id": i,
-            }
-        )
+    # Create decode clients. PROXY_DECODE_DP_SIZE=N (default 1) declares that
+    # every decode server fronts N data-parallel engine ranks: the proxy then
+    # keeps one client per (server, DP rank), so the routing, prefix affinity
+    # and admission budgets below all work per DP rank, and the decode hop
+    # pins its rank with X-data-parallel-rank (_decode_hop_headers).
+    decode_dp_size = max(1, _env_int("PROXY_DECODE_DP_SIZE", 1))
+    app.state.decode_dp_size = decode_dp_size
+    app.state.decode_clients = _expand_decode_clients(
+        global_args.decoder_instances,
+        decode_dp_size,
+        lambda base_url: httpx.AsyncClient(
+            timeout=None, base_url=base_url, limits=limits
+        ),
+    )
 
     # Initialize round-robin iterators
     app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill_clients)))
@@ -690,7 +747,18 @@ async def lifespan(app: FastAPI):
         )
     else:
         app.state.prefill_router = None
-    decode_routing = os.getenv("PROXY_DECODE_ROUTING", "round_robin").strip().lower()
+    # Under decode DP the routing defaults to prefix_hash: the DP ranks of one
+    # decode server run each step in lockstep, so the rank with the most
+    # running requests sets every rank's step time, and round robin does not
+    # balance running requests. PROXY_DECODE_ROUTING=round_robin still applies.
+    decode_routing = (
+        os.getenv(
+            "PROXY_DECODE_ROUTING",
+            "prefix_hash" if decode_dp_size > 1 else "round_robin",
+        )
+        .strip()
+        .lower()
+    )
     # Decode prefix routing keeps a conversation on its leg while that leg runs
     # at most PROXY_DECODE_HASH_SLACK more requests than the least-loaded leg,
     # and otherwise picks the leg with the fewest running requests.
@@ -711,6 +779,8 @@ async def lifespan(app: FastAPI):
             chunk=_env_int("PROXY_PREFIX_HASH_CHUNK", 1024),
             min_frac=_env_float("PROXY_PREFIX_HASH_MIN_FRAC", 0.5),
             slack=_env_int("PROXY_DECODE_HASH_SLACK", decode_slack_default),
+            max_sessions=_env_int("PROXY_DECODE_MAX_SESSIONS", 0),
+            saturated_inflight=_env_int("PROXY_DECODE_SATURATED_INFLIGHT", 0),
             load_metric=decode_load_metric,
         )
     else:
@@ -727,6 +797,8 @@ async def lifespan(app: FastAPI):
     # prefill hop with a byte-based prompt estimate (corrected after prefill);
     # after_prefill takes it between the prefill hop and the decode hop with
     # the real prompt length, so only decode-side work counts against it.
+    # Under decode DP every DP rank is a decode here, with its own KV cache and
+    # its own budget: both caps then count per DP rank.
     decode_cap = _env_int("PROXY_DECODE_MAX_INFLIGHT", 0)
     decode_cap_tokens = _env_int("PROXY_DECODE_MAX_INFLIGHT_TOKENS", 0)
     admit_point = (
@@ -738,6 +810,7 @@ async def lifespan(app: FastAPI):
             f"got {admit_point!r}"
         )
     app.state.decode_admit_point = admit_point
+    app.state.decode_rebind_sticky = bool(_env_int("PROXY_DECODE_REBIND_STICKY", 1))
     # One condition over every decode's budget: a request admitted after its
     # prefill waits for whichever decode has room first (_acquire_any_budget).
     decode_budget_cond = asyncio.Condition()
@@ -780,26 +853,38 @@ async def lifespan(app: FastAPI):
     decode_router = app.state.decode_router
     decode_route_desc = (
         f"prefix_hash load_metric={decode_router.load_metric} "
-        f"slack={decode_router.slack}"
+        f"slack={decode_router.slack} "
+        f"saturated_inflight={decode_router.saturated_inflight or 'off'}"
         if decode_router
         else "round_robin"
     )
     print(
         f"Decode routing={decode_route_desc} "
+        f"rebind_sticky={int(app.state.decode_rebind_sticky)} "
         f"max_inflight_per_decode={decode_cap or 'unlimited'} "
         f"max_inflight_tokens_per_decode={decode_cap_tokens or 'unlimited'} "
         f"admit_point={admit_point}",
         flush=True,
     )
+    if decode_dp_size > 1:
+        print(
+            f"Decode DP: {len(global_args.decoder_instances)} decode servers x "
+            f"{decode_dp_size} DP ranks = {len(app.state.decode_clients)} decode "
+            f"clients; {_DP_RANK_HEADER} goes on the decode hop only.",
+            flush=True,
+        )
 
     yield
 
-    # Shutdown: Close all clients
+    # Shutdown: Close all clients (the DP ranks of a decode server share one).
     for client_info in app.state.prefill_clients:
         await client_info["client"].aclose()
 
-    for client_info in app.state.decode_clients:
-        await client_info["client"].aclose()
+    decode_http_clients = {
+        id(c["client"]): c["client"] for c in app.state.decode_clients
+    }
+    for client in decode_http_clients.values():
+        await client.aclose()
 
 
 # Update FastAPI app initialization to use lifespan
@@ -993,10 +1078,14 @@ async def _handle_completions(api: str, request: Request):
         request_id = str(uuid.uuid4())
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
-        # to one prefill replica and one decode replica.
+        # to one prefill replica and one decode replica. Under decode DP
+        # (PROXY_DECODE_DP_SIZE > 1) the proxy picks the decode DP rank itself
+        # and only the decode hop carries one (_decode_hop_headers): the
+        # caller's header is dropped, as a DP1 prefill rejects any rank but 0.
         forwarded = {}
-        if (dp_rank := request.headers.get("X-data-parallel-rank")) is not None:
-            forwarded["X-data-parallel-rank"] = dp_rank
+        dp_rank = request.headers.get(_DP_RANK_HEADER)
+        if dp_rank is not None and getattr(request.app.state, "decode_dp_size", 1) <= 1:
+            forwarded[_DP_RANK_HEADER] = dp_rank
         print(
             f"PERF PROXY req_received req_id={request_id} ts={time.time():.6f}",
             flush=True,
@@ -1011,6 +1100,7 @@ async def _handle_completions(api: str, request: Request):
         prefill_idx: int | None = None
         prefill_sticky = False
         decode_idx: int | None = None
+        decode_sticky = False
         hs: list[bytes] = []
         if router is not None or decode_router is not None:
             hasher = router if router is not None else decode_router
@@ -1020,7 +1110,7 @@ async def _handle_completions(api: str, request: Request):
         # conversation keeps its decode leg, so a later turn hits that leg's
         # own prefix cache and pulls only the new tokens' KV from the prefill.
         if decode_router is not None:
-            decode_idx, _ = decode_router.route(hs)
+            decode_idx, decode_sticky = decode_router.route(hs)
         else:
             decode_idx = next(request.app.state.decode_iterator)
         decode_client_info = request.app.state.decode_clients[decode_idx]
@@ -1074,11 +1164,17 @@ async def _handle_completions(api: str, request: Request):
             nonlocal decode_held, decode_idx, decode_client_info, decode_budget
             if not decode_budget.enabled:
                 return
-            if point == "after_prefill" and len(state.decode_budgets) > 1:
-                # Admitted after its prefill, a request holds no decode yet:
-                # it takes whichever decode has room first instead of queueing
-                # behind the one routed at arrival. Decodes cache nothing
-                # (--no-enable-prefix-caching), so no affinity is lost.
+            can_rebind = not decode_sticky or getattr(
+                state, "decode_rebind_sticky", True
+            )
+            if (
+                point == "after_prefill"
+                and len(state.decode_budgets) > 1
+                and can_rebind
+            ):
+                # Cold turns (and legacy rebind_sticky=1) take whichever decode
+                # has room first; with PROXY_DECODE_REBIND_STICKY=0, warm turns
+                # queue for their owner decode so prefix-cached KV stays hot.
                 routed = decode_idx
                 decode_idx, wait_ms = await _acquire_any_budget(
                     state.decode_budgets, decode_idx, decode_tokens
@@ -1087,7 +1183,11 @@ async def _handle_completions(api: str, request: Request):
                 decode_client_info = request.app.state.decode_clients[decode_idx]
                 if decode_idx != routed:
                     if decode_router is not None:
-                        decode_router.rebind(routed, decode_idx)
+                        decode_router.rebind(
+                            routed,
+                            decode_idx,
+                            hs=hs if not decode_sticky else None,
+                        )
                     print(
                         f"PERF PROXY decode_rebind req_id={request_id} "
                         f"from={routed} to={decode_idx} ts={time.time():.6f}",
@@ -1215,14 +1315,26 @@ async def _handle_completions(api: str, request: Request):
                         decode_running = True
                     t_decode_send = time.time()
                     t_decode_send_perf = time.perf_counter()
+                    # After admission, which may have moved the request to
+                    # another decode (and DP rank).
+                    decode_dp_rank = decode_client_info.get("dp_rank")
+                    dp_rank_log = (
+                        f" decode_dp_rank={decode_dp_rank}"
+                        if decode_dp_rank is not None
+                        else ""
+                    )
                     print(
                         f"PERF PROXY decode_send req_id={request_id} "
-                        f"ts={t_decode_send:.6f}{kv_uuid_log}",
+                        f"ts={t_decode_send:.6f}{kv_uuid_log}{dp_rank_log}",
                         flush=True,
                     )
                     first = True
                     async for chunk in stream_from_decode(
-                        decode_client_info, api, req_data, request_id, forwarded
+                        decode_client_info,
+                        api,
+                        req_data,
+                        request_id,
+                        _decode_hop_headers(forwarded, decode_client_info),
                     ):
                         if first:
                             t_first = time.time()
@@ -1305,6 +1417,7 @@ async def healthcheck():
         "status": "ok",
         "prefill_instances": len(app.state.prefill_clients),
         "decode_instances": len(app.state.decode_clients),
+        "decode_dp_size": getattr(app.state, "decode_dp_size", 1),
     }
     if router is not None:
         res["prefill_router"] = router.stats()

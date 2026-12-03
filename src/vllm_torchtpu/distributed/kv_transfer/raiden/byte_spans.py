@@ -23,7 +23,7 @@ from .tags import TAG_GDN_CONV, TAG_GDN_SSM
 _TPU_PHYSICAL_TOKEN_BYTES = 1024
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PoolByteSpan:
     """One byte copy between a registered source and destination block."""
 
@@ -40,7 +40,7 @@ class PoolByteSpan:
     dst_unit_ordinal: int | None = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class PoolSpanRegistration:
     """One rank's byte declarations for one exact pool tag."""
 
@@ -52,6 +52,12 @@ class PoolSpanRegistration:
     # compact destination byte space (FA) — the controller splits at
     # destination pages (T3.4).
     dst_space_version: int = 0
+
+
+def _as_block_ids_tuple(block_ids: Sequence[int]) -> tuple[int, ...]:
+    if type(block_ids) is tuple and all(type(b) is int for b in block_ids):
+        return block_ids
+    return tuple(int(block_id) for block_id in block_ids)
 
 
 def owned_token_ranges(
@@ -463,23 +469,26 @@ def lower_glm_row_spans(
     # Full pages, then a tail rounded up to whole rows.
     tail_tokens = num_tokens - (num_pages - 1) * page_tokens
     tail_bytes = ((tail_tokens + tokens_per_row - 1) // tokens_per_row) * row_bytes
+    last_page = num_pages - 1
     spans = tuple(
         PoolByteSpan(
-            src_block_ordinal=page,
-            src_offset_bytes=0,
-            dst_block_index=0,
-            dst_offset_bytes=page * live_bytes_per_block,
-            size_bytes=(tail_bytes if page == num_pages - 1 else live_bytes_per_block),
+            page,
+            0,
+            0,
+            page * live_bytes_per_block,
+            tail_bytes if page == last_page else live_bytes_per_block,
         )
-        for page in range(num_pages)
-        if page % parallelism == transfer_rank
+        for page in range(transfer_rank, num_pages, parallelism)
+    )
+    declared_bytes = (
+        (len(spans) - 1) * live_bytes_per_block + spans[-1].size_bytes if spans else 0
     )
     return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=spans,
-        declared_bytes=sum(span.size_bytes for span in spans),
-        dst_space_version=1,
+        tag,
+        _as_block_ids_tuple(block_ids),
+        spans,
+        declared_bytes,
+        1,
     )
 
 
@@ -559,25 +568,39 @@ def lower_glm_dcp_row_spans(
     chunks_per_page = page_tokens // interleave_tokens
     last_chunk = (num_tokens - 1) // interleave_tokens
     chunks_per_rank = last_chunk // dst_dcp_size + 1
-    spans = []
-    for chunk in range(chunks_per_rank * dst_dcp_size):
-        src_page, src_chunk = divmod(min(chunk, last_chunk), chunks_per_page)
-        spans.append(
+    total_chunks = chunks_per_rank * dst_dcp_size
+    if dst_dcp_size > 1:
+        spans = tuple(
             PoolByteSpan(
-                src_block_ordinal=src_page,
-                src_offset_bytes=src_chunk * chunk_bytes,
-                dst_block_index=0,
-                dst_offset_bytes=chunk // dst_dcp_size * chunk_bytes,
-                size_bytes=chunk_bytes,
-                dst_unit_ordinal=chunk % dst_dcp_size if dst_dcp_size > 1 else None,
+                (c := chunk if chunk < last_chunk else last_chunk) // chunks_per_page,
+                (c % chunks_per_page) * chunk_bytes,
+                0,
+                (chunk // dst_dcp_size) * chunk_bytes,
+                chunk_bytes,
+                0,
+                0,
+                1,
+                chunk % dst_dcp_size,
             )
+            for chunk in range(total_chunks)
+        )
+    else:
+        spans = tuple(
+            PoolByteSpan(
+                (c := chunk if chunk < last_chunk else last_chunk) // chunks_per_page,
+                (c % chunks_per_page) * chunk_bytes,
+                0,
+                chunk * chunk_bytes,
+                chunk_bytes,
+            )
+            for chunk in range(total_chunks)
         )
     return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=tuple(spans),
-        declared_bytes=len(spans) * chunk_bytes,
-        dst_space_version=1,
+        tag,
+        _as_block_ids_tuple(block_ids),
+        spans,
+        len(spans) * chunk_bytes,
+        1,
     )
 
 
@@ -622,25 +645,29 @@ def lower_glm_dcp_identity_spans(
             f"got {len(block_ids)}, expected {num_pages} for {num_tokens} "
             f"tokens at {page_tokens} per page and DCP {dcp_size}"
         )
+    dst_unit_ord = (
+        (dcp_rank if dst_unit is None else dst_unit) if dcp_size > 1 else None
+    )
     spans = tuple(
         PoolByteSpan(
-            src_block_ordinal=page,
-            src_offset_bytes=0,
-            dst_block_index=0,
-            dst_offset_bytes=page * live_bytes_per_block,
-            size_bytes=live_bytes_per_block,
-            dst_unit_ordinal=(dcp_rank if dst_unit is None else dst_unit)
-            if dcp_size > 1
-            else None,
+            page,
+            0,
+            0,
+            page * live_bytes_per_block,
+            live_bytes_per_block,
+            0,
+            0,
+            1,
+            dst_unit_ord,
         )
         for page in range(num_pages)
     )
     return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=spans,
-        declared_bytes=num_pages * live_bytes_per_block,
-        dst_space_version=1,
+        tag,
+        _as_block_ids_tuple(block_ids),
+        spans,
+        num_pages * live_bytes_per_block,
+        1,
     )
 
 
@@ -687,21 +714,24 @@ def lower_dsv4_row_spans(
     tail_tokens = num_tokens - (num_pages - 1) * page_tokens
     tail_rows = -(-tail_tokens * rows_per_page // page_tokens)
     tail_bytes = tail_rows * row_bytes
+    last_page = num_pages - 1
     spans = tuple(
         PoolByteSpan(
-            src_block_ordinal=page,
-            src_offset_bytes=0,
-            dst_block_index=0,
-            dst_offset_bytes=page * live_bytes_per_block,
-            size_bytes=(tail_bytes if page == num_pages - 1 else live_bytes_per_block),
+            page,
+            0,
+            0,
+            page * live_bytes_per_block,
+            tail_bytes if page == last_page else live_bytes_per_block,
         )
-        for page in range(num_pages)
-        if page % parallelism == transfer_rank
+        for page in range(transfer_rank, num_pages, parallelism)
+    )
+    declared_bytes = (
+        (len(spans) - 1) * live_bytes_per_block + spans[-1].size_bytes if spans else 0
     )
     return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=spans,
-        declared_bytes=sum(span.size_bytes for span in spans),
-        dst_space_version=1,
+        tag,
+        _as_block_ids_tuple(block_ids),
+        spans,
+        declared_bytes,
+        1,
     )

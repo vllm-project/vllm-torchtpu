@@ -23,6 +23,7 @@ replacement character, as vLLM did before native prefill; a prompt without one
 from __future__ import annotations
 
 import copy
+import os
 
 from vllm_torchtpu.logger import init_logger
 
@@ -57,7 +58,12 @@ def patch_detokenizer_suffix_prime() -> None:
     (VLLM_TPU_DETOK_SUFFIX_PRIME)."""
     from vllm_torchtpu import envs
 
-    if not envs.VLLM_TPU_DETOK_SUFFIX_PRIME:
+    enabled = (
+        envs.VLLM_TPU_DETOK_SUFFIX_PRIME
+        if "VLLM_TPU_DETOK_SUFFIX_PRIME" in os.environ
+        else True
+    )
+    if not enabled:
         return
     from vllm.v1.engine.detokenizer import FastIncrementalDetokenizer
 

@@ -40,6 +40,44 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
+_multihost_topology_tag: str = ""
+
+
+def format_multihost_topology_tag(entries: list[Any] | tuple[Any, ...]) -> str:
+    """Format a deterministic short tag for a multi-host rank->device topology.
+
+    Each entry is ``(rank, device_id, coords, core_on_chip)`` (or a prefix).
+    Sorting by ``rank`` makes the tag invariant to gather order and identical
+    across every rank of the pod, while separating ``z=0``-first vs ``z=1``-first
+    multi-host slices whose PjRt ``DeviceAssignment`` differs under identical
+    ``TPU_CHIPS_PER_HOST_BOUNDS``.
+    """
+    if not entries:
+        return ""
+    canonical = []
+    for item in entries:
+        rank = int(item[0])
+        dev_id = int(item[1])
+        coords = [int(c) for c in (item[2] if len(item) > 2 else ())]
+        core = int(item[3]) if len(item) > 3 else 0
+        canonical.append([rank, dev_id, coords, core])
+    canonical.sort(key=lambda x: x[0])
+    digest = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":")).encode()
+    ).hexdigest()[:8]
+    return f"mh_{digest}"
+
+
+def set_multihost_topology_tag(tag: str) -> None:
+    """Record the active pod's multi-host rank->device topology tag (or ``""``)."""
+    global _multihost_topology_tag
+    _multihost_topology_tag = str(tag or "")
+
+
+def get_multihost_topology_tag() -> str:
+    """Return the active pod's multi-host rank->device topology tag (or ``""``)."""
+    return _multihost_topology_tag
+
 
 @dataclasses.dataclass
 class TpuCompilationHandle:
@@ -68,6 +106,7 @@ class TpuCompilationHandle:
     signature: tuple | None = None
     was_wrapped: bool = False
     fingerprint: str | None = None
+    device_topology: str = ""
 
 
 _tpu_backend = TpuBackend()
@@ -293,8 +332,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
     # Offloading tier entries and hit length only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
-    # Order of the scheduler's waiting queue only.
-    "TPU_PREFIX_AWARE_RANK_WITH_TIER",
     # Offloading tier LRU order only.
     "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
@@ -495,6 +532,8 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             else None,
         },
     }
+    if topo_tag := get_multihost_topology_tag():
+        factors["multihost_device_topology"] = topo_tag
 
     repo_root = Path(__file__).resolve().parents[2]
     hash_obj = hashlib.sha256(
@@ -696,6 +735,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 signature=shape_variants.graph_signature(graph),
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                device_topology=get_multihost_topology_tag(),
             )
             # Write-then-rename: a crash or a full disk partway through
             # pickling a 400 MB entry would otherwise leave a truncated file
@@ -756,6 +796,12 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
         elif payload.was_wrapped != was_wrapped:
             reason = "output-tuple wrapping differs from the saved graph"
+        elif getattr(payload, "device_topology", "") != get_multihost_topology_tag():
+            reason = (
+                "multi-host device topology differs from the saved graph "
+                f"({getattr(payload, 'device_topology', '')!r} vs "
+                f"{get_multihost_topology_tag()!r})"
+            )
         elif fingerprint is not None and payload.fingerprint != fingerprint:
             reason = (
                 f"built from a different graph ({payload.fingerprint} vs {fingerprint})"

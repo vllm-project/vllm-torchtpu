@@ -1669,14 +1669,8 @@ def reduce_scatter_rows(y, axis_name, rank=None, rs_table=None):
             *y.shape, cores=rotated_collectives.cores_of_table(rs_table)
         )
     ):
-        from vllm_torchtpu import envs
-
         return rotated_collectives.reduce_scatter(
-            y,
-            rank,
-            jnp.asarray(rs_table),
-            axis=axis_name,
-            fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
+            y, rank, jnp.asarray(rs_table), axis=axis_name
         )
     return lax.psum_scatter(y, axis_name, scatter_dimension=0, tiled=True)
 
@@ -1704,15 +1698,8 @@ def rotated_scatter_rows(x, rank, table, axis_name):
         or not cores
     ):
         return scatter_rows(x, axis_name)
-    from vllm_torchtpu import envs
-
     return rotated_collectives.reduce_scatter_chunks(
-        x,
-        rank,
-        jnp.asarray(table),
-        axis=axis_name,
-        chunk=chunk,
-        fast=bool(envs.TPU_PREFILL_ROTATED_RS_FAST),
+        x, rank, jnp.asarray(table), axis=axis_name, chunk=chunk
     )
 
 
@@ -1731,15 +1718,8 @@ def rotated_gather_rows(x, rank, table, axis_name):
         or not cores
     ):
         return gather_rows(x, axis_name)
-    from vllm_torchtpu import envs
-
     return rotated_collectives.all_gather_chunks(
-        x,
-        rank,
-        jnp.asarray(table),
-        axis=axis_name,
-        chunk=chunk,
-        vmem=bool(envs.TPU_PREFILL_ROTATED_AG_VMEM),
+        x, rank, jnp.asarray(table), axis=axis_name, chunk=chunk
     )
 
 
@@ -1750,8 +1730,6 @@ def rotated_gather_words(w, rank, table, axis_name):
     rows of 128 lanes, padded with zero words to a multiple of 16 rows and
     with zero columns to the kernel's narrowest width; the receiver drops the
     padding. The same words, copied."""
-    from vllm_torchtpu import envs
-
     spec = rotated_collectives.spec_for_table(table)
     ranks = lax.axis_size(axis_name)
     chunk = w.shape[0] // token_chunks(w.shape[0] * ranks)
@@ -1761,13 +1739,12 @@ def rotated_gather_words(w, rank, table, axis_name):
     packed_rows = -(-words // tile) * 16
     width = spec.nsub * lanes
     table = jnp.asarray(table)
-    use_vmem = bool(envs.TPU_PREFILL_ROTATED_AG_VMEM)
 
     def call(c):
         flat = jnp.pad(c.reshape(-1), (0, packed_rows * lanes - words))
         packed = jnp.pad(flat.reshape(packed_rows, lanes), ((0, 0), (0, width - lanes)))
         (out,) = rotated_collectives.all_gather_many(
-            (packed,), rank, table, axis=axis_name, vmem=use_vmem
+            (packed,), rank, table, axis=axis_name
         )
         out = out[:, :lanes].reshape(ranks, packed_rows * lanes)[:, :words]
         return out.reshape(ranks * chunk, w.shape[1])
@@ -1786,7 +1763,6 @@ def combine(
     rank=None,
     rs_table=None,
     cs_table=None,
-    live=None,
 ):
     """Each token's sum of its slab rows times their coefficients, over the
     cores: all-reduced, or with `scatter` this core's rows only, one
@@ -1810,25 +1786,14 @@ def combine(
     for c in range(chunks):
         rows = slice(c * chunk, (c + 1) * chunk)
         if fused:
-            if live is not None:
-                y = combine_scatter.combine_scatter_sparse(
-                    slab,
-                    coeff[rows],
-                    slab_row[rows],
-                    live[rows],
-                    rank,
-                    jnp.asarray(cs_table),
-                    axis=axis_name,
-                )
-            else:
-                y = combine_scatter.combine_scatter(
-                    slab,
-                    coeff[rows],
-                    slab_row[rows],
-                    rank,
-                    jnp.asarray(cs_table),
-                    axis=axis_name,
-                )
+            y = combine_scatter.combine_scatter(
+                slab,
+                coeff[rows],
+                slab_row[rows],
+                rank,
+                jnp.asarray(cs_table),
+                axis=axis_name,
+            )
             if outs:
                 y, _ = lax.optimization_barrier((y, outs[-1]))
             outs.append(y)
@@ -2075,16 +2040,9 @@ def fused_moe_prefill(
     slab_row = jnp.where(route_valid, slab_row, shared_row)
     slab_row = jnp.concatenate([slab_row, shared_row], 1)
     coeff = jnp.concatenate([coeff, gate], 1)
-    live = (
-        jnp.concatenate([route_valid, jnp.ones((tokens, 1), dtype=jnp.bool_)], 1)
-        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
-        else None
-    )
     if core_major:
         ranks = lax.axis_size(axis_name)
         slab_row, coeff = in_token_order(slab_row, ranks), in_token_order(coeff, ranks)
-        if live is not None:
-            live = in_token_order(live, ranks)
     return combine(
         out,
         slab_row,
@@ -2095,7 +2053,6 @@ def fused_moe_prefill(
         rank=rank,
         rs_table=rs_table,
         cs_table=cs_table,
-        live=live,
     )
 
 

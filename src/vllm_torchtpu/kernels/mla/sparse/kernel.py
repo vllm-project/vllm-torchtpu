@@ -1941,10 +1941,6 @@ def _attention_kernel(
         # [2, 2, bkv_sz, head_dim] unpacked KV ring ("quad": [1, bsz, ...])
         kv_stage_ref = refs[-1]
         refs = refs[:-1]
-    bq_stage_ref = None
-    if q_hbm_ref.ndim == 2:
-        bq_stage_ref = refs[-1]  # [bsz, num_q_heads, o_dim]
-        refs = refs[:-1]
     q_pe_hbm_ref = None
     bq_pe_x2_ref = None
     bq_pe_stage_ref = None
@@ -1954,7 +1950,7 @@ def _attention_kernel(
         q_pe_hbm_ref = refs[0]  # [max_num_tokens, num_q_heads, rope_dim] or flat 2D
         if q_pe_hbm_ref.ndim == 2:
             bq_pe_stage_ref = refs[-1]  # [bsz, num_q_heads, 128]
-            bq_pe_x2_ref = refs[-2]  # [2, bsz, num_q_heads * (128 or 256)]
+            bq_pe_x2_ref = refs[-2]  # [2, bsz, num_q_heads * 256]
             refs = refs[1:-2]
         else:
             bq_pe_x2_ref = refs[-1]  # [2, bsz, num_q_heads, rope_dim]
@@ -2098,13 +2094,9 @@ def _attention_kernel(
         blse_x2_ref = None
 
     assert o_hbm_ref is not None
-    if q_hbm_ref.ndim == 2:
-        num_tokens = q_hbm_ref.shape[0]
-        _, num_q_heads, head_dim = o_hbm_ref.shape
-        assert q_hbm_ref.shape[1] == num_q_heads * head_dim
-    else:
-        assert q_hbm_ref.shape[1:] == o_hbm_ref.shape[1:]
-        num_tokens, num_q_heads, head_dim = q_hbm_ref.shape
+    assert q_hbm_ref.shape[1:] == o_hbm_ref.shape[1:]
+
+    num_tokens, num_q_heads, head_dim = q_hbm_ref.shape
     # "nofill" (decode levers): the one grid step stores every row's lse.
     nofill = (
         "nofill" in body_levers and lse_fill and not send and num_tokens <= batch_size
@@ -2118,10 +2110,7 @@ def _attention_kernel(
     # A 128-lane q_pe with the in-kernel rope is the tail of each raw head
     # (lanes 128:256), handed over already narrowed: read as "q128" reads.
     pe_narrow = (
-        bool(q_rope)
-        and q_pe_hbm_ref is not None
-        and q_pe_hbm_ref.ndim == 3
-        and q_pe_hbm_ref.shape[-1] == 128
+        bool(q_rope) and q_pe_hbm_ref is not None and q_pe_hbm_ref.shape[-1] == 128
     )
     nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
     assert kv_lens_ref.shape[0] == num_tokens
@@ -2527,18 +2516,13 @@ def _attention_kernel(
         bq_vmem_ref = bq_x2_ref.at[bq_sem_idx, :]
 
         if not wait:
-            q_row = (
-                pl.multiple_of(seq_idx_start, 8 * get_dtype_packing(bq_stage_ref.dtype))
-                if bq_stage_ref is not None
-                else seq_idx_start
-            )
             _async_copy(
-                q_hbm_ref.at[pl.ds(q_row, batch_size)],
+                q_hbm_ref.at[pl.ds(seq_idx_start, batch_size)],
                 bq_vmem_ref,
                 sem,
                 wait,
             )
-            if split_q and bq_pe_stage_ref is None and (q128 or pe_narrow):
+            if split_q and (q128 or pe_narrow):
                 # "q128": only lanes 128:256 of the raw head, the lanes
                 # `load_bq` reads, into the 128-lane q_pe buffer.
                 _async_copy(
@@ -2708,9 +2692,7 @@ def _attention_kernel(
     def load_q_pe_128(bq_sem_idx, batch_idx):
         assert split_q and bq_pe_x2_ref is not None
         if q_rope:
-            if bq_pe_stage_ref is not None:
-                raw = bq_pe_stage_ref.at[batch_idx][...]
-            elif q128 or pe_narrow:
+            if q128 or pe_narrow:
                 raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][...]
             else:
                 raw = bq_pe_x2_ref.at[bq_sem_idx, batch_idx][:, 128:Q_ROPE_HEAD_DIM]
@@ -2722,11 +2704,7 @@ def _attention_kernel(
         return q_pe_raw[:, :128]
 
     def load_bq(bq_sem_idx, batch_idx):
-        q = (
-            bq_stage_ref.at[batch_idx][...]
-            if bq_stage_ref is not None
-            else bq_x2_ref.at[bq_sem_idx, batch_idx][...]
-        )
+        q = bq_x2_ref.at[bq_sem_idx, batch_idx][...]
         if q_rope:
             # The caller's rope + concat + zero pad, rebuilt in VMEM: lanes
             # 128:256 of the raw head are one aligned vreg column.
@@ -3472,37 +3450,17 @@ def _attention_kernel(
 
         # Wait for cur blocks if not ready yet
         wait_fetch_bq_batch(batch_start_seq_idx, bi_sem_idx)
-        if bq_stage_ref is not None:
-            q_head_step = min(
-                num_q_heads, 8 * get_dtype_packing(bq_stage_ref.dtype)
-            )
-            for h0 in range(0, num_q_heads, q_head_step):
-                for c0 in range(0, o_dim, 128):
-                    q_htd = jnp.stack(
-                        [
-                            bq_x2_ref[
-                                bi_sem_idx,
-                                :,
-                                h * o_dim + c0 : h * o_dim + c0 + 128,
-                            ]
-                            for h in range(h0, h0 + q_head_step)
-                        ]
-                    )
-                    q_staged = pltpu.einshape("htd->thd", q_htd)
-                    bq_stage_ref[:, h0 : h0 + q_head_step, c0 : c0 + 128] = q_staged
         if bq_pe_stage_ref is not None:
             pe_head_step = min(
                 num_q_heads, 8 * get_dtype_packing(bq_pe_stage_ref.dtype)
             )
-            pe_stride = bq_pe_x2_ref.shape[-1] // num_q_heads
-            pe_off = pe_stride - 128
             for h0 in range(0, num_q_heads, pe_head_step):
                 raw_htd = jnp.stack(
                     [
                         bq_pe_x2_ref[
                             bi_sem_idx,
                             :,
-                            h * pe_stride + pe_off : (h + 1) * pe_stride,
+                            h * Q_ROPE_HEAD_DIM + 128 : (h + 1) * Q_ROPE_HEAD_DIM,
                         ]
                         for h in range(h0, h0 + pe_head_step)
                     ]
@@ -3725,7 +3683,6 @@ def _attention_kernel(
                     rows=rows,
                     store_out=store_out,
                     load_q_pe=load_q_pe_128 if split_q else None,
-                    bq_stage_ref=bq_stage_ref,
                     fuse_qk=True if turboquant_fuse_qk else None,
                 )
                 return
@@ -4082,7 +4039,6 @@ def prepare_outputs(
         "packed_rope",
         "packed_gather",
         "out_vmem",
-        "q_vmem",
         "gather_window_cache",
         "out_pieces_order",
         "turboquant",
@@ -4150,7 +4106,6 @@ def sparse_ragged_paged_attention(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
-    q_vmem: bool = False,
     gather_window_cache: bool = False,
     out_pieces_order: str = "barrier",
     turboquant: bool = False,
@@ -4446,28 +4401,7 @@ def sparse_ragged_paged_attention(
             "NOPE and ROPE caches must have matching page counts and page geometry"
         )
 
-    q_flat_input = (
-        q.ndim == 2
-        and q_rope_table is not None
-        and q_pe is not None
-        and send_world == 0
-        and send_exchange is None
-    )
-    if q_flat_input:
-        nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
-        if q.shape[1] == 0 or q.shape[1] % nope_dim != 0:
-            raise ValueError(
-                f"2D split q {q.shape} width must be a positive multiple of {nope_dim}"
-            )
-        actual_num_q_heads = q.shape[1] // nope_dim
-        actual_head_dim = nope_dim
-    else:
-        if q.ndim != 3:
-            raise ValueError(
-                "q must be 3D [tokens, heads, dim] (or 2D split q with "
-                f"q_rope_table), got {q.shape}"
-            )
-        _, actual_num_q_heads, actual_head_dim = q.shape
+    _, actual_num_q_heads, actual_head_dim = q.shape
 
     if prologue_fault not in PROLOGUE_FAULTS + SEND_FAULTS[1:] + (
         SEND_EXCHANGE_FAULTS if send_exchange is not None else ()
@@ -4484,11 +4418,7 @@ def sparse_ragged_paged_attention(
         q_rope_table is not None
         and q_pe is not None
         and q_pe.ndim == 2
-        and q_pe.shape
-        in (
-            (q.shape[0], actual_num_q_heads * Q_ROPE_HEAD_DIM),
-            (q.shape[0], actual_num_q_heads * 128),
-        )
+        and q_pe.shape == (q.shape[0], actual_num_q_heads * Q_ROPE_HEAD_DIM)
     )
     if q_rope_table is not None:
         if q_pe is None or (
@@ -4509,11 +4439,7 @@ def sparse_ragged_paged_attention(
             )
     if q_pe is not None:
         if (
-            not q_pe_flat_ok
-            and (
-                q_pe.ndim != 3
-                or q_pe.shape[:2] != (q.shape[0], actual_num_q_heads)
-            )
+            not q_pe_flat_ok and (q_pe.ndim != 3 or q_pe.shape[:2] != q.shape[:2])
         ) or q_pe.dtype != q.dtype:
             raise ValueError(
                 f"q_pe {q_pe.shape}/{q_pe.dtype} must match q_nope "
@@ -4528,7 +4454,7 @@ def sparse_ragged_paged_attention(
 
     page_size = cache_kv_nope.shape[1] * nope_tokens_per_row
 
-    num_q_heads = actual_num_q_heads if q.ndim == 2 else q.shape[1]
+    _, num_q_heads, _ = q.shape
 
     if topk_indices.dtype != jnp.int32 or topk_indices.ndim != 2:
         raise ValueError("topk_indices must be int32[num_tokens, topk]")
@@ -4870,21 +4796,6 @@ def sparse_ragged_paged_attention(
                 "out_pieces needs return_lse, lse_lane_dense and lse_mask_empty"
             )
         piece_rows = max(q.shape[0] // out_pieces, gather_and_attention_chunk_size)
-    elif q.ndim == 2:
-        q_sublane_tile = 8 * get_dtype_packing(q.dtype)
-        if (
-            return_lse
-            and lse_lane_dense
-            and not lse_fill
-            and not send_world
-            and kv_write is None
-            and q.shape[0] % q_sublane_tile == 0
-            and uniform_chunk % q_sublane_tile == 0
-            and actual_num_q_heads % 8 == 0
-        ):
-            piece_rows = q.shape[0]
-        else:
-            q = q.reshape(q.shape[0], actual_num_q_heads, actual_head_dim)
     out_vmem_applies = (
         return_lse
         and lse_lane_dense
@@ -4974,7 +4885,6 @@ def sparse_ragged_paged_attention(
             packed_rope=packed_rope,
             packed_gather=packed_gather and group_tab is not None,
             out_vmem=out_vmem,
-            q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
             turboquant=turboquant,
             turboquant_pipeline=turboquant and turboquant_pipeline,
@@ -4990,9 +4900,7 @@ def sparse_ragged_paged_attention(
     # call, so the merge's SparseCore reduce-scatter is not queued behind
     # gathers the schedule still holds open.
     pre = [None] * num_chunks
-    gather_first = (
-        bool(piece_rows) and piece_rows < q.shape[0] and out_pieces_gather_first
-    )
+    gather_first = bool(piece_rows) and out_pieces_gather_first
     if gather_first:
         pre = [run_chunk(i, None, gather_only=True) for i in range(num_chunks)]
     chunks_per_piece = max(1, piece_rows // gather_and_attention_chunk_size)
@@ -5013,13 +4921,8 @@ def sparse_ragged_paged_attention(
             offset = start_pos // piece_rows * piece_rows
             carried = None
             if start_pos == offset:
-                # The piece's first chunk: fresh output, fresh sentinel lse rows.
-                lse_init = (
-                    -jnp.inf if lse_mask_empty else jnp.finfo(jnp.float32).min
-                )
-                piece_lse = jnp.full(
-                    (piece_rows, num_q_heads), lse_init, jnp.float32
-                )
+                # The piece's first chunk: fresh output, fresh -inf lse rows.
+                piece_lse = jnp.full((piece_rows, num_q_heads), -jnp.inf, jnp.float32)
             else:
                 piece_lse = piece_lses.pop()
                 carried = piece_outs.pop()
@@ -5029,7 +4932,6 @@ def sparse_ragged_paged_attention(
             extra["pre_gathered"] = pre[i]
         if (
             piece_rows
-            and piece_rows < q.shape[0]
             and i
             and (
                 out_pieces_order == "barrier"
@@ -5041,7 +4943,7 @@ def sparse_ragged_paged_attention(
             # incumbent's order -- the merge's chunk order -- by handing call
             # i its (read-only) q through a barrier with call i-1's output.
             extra["q_in"], _ = lax.optimization_barrier((q, prev_out))
-        elif piece_rows and piece_rows < q.shape[0] and i and start_pos == offset:
+        elif piece_rows and i and start_pos == offset:
             # A piece's later chunks already read its lse; order its first.
             if edge:
                 extra["order_dep"] = _order_zero(piece_lses[-1])
@@ -5064,11 +4966,8 @@ def sparse_ragged_paged_attention(
     if piece_rows:
         if out_pieces_fault == "swap":
             piece_outs[0], piece_outs[1] = piece_outs[1], piece_outs[0]
-        if len(piece_outs) == 1:
-            q, lse = piece_outs[0], piece_lses[0]
-        else:
-            q = jnp.concatenate(piece_outs, axis=0)
-            lse = jnp.concatenate(piece_lses, axis=0)
+        q = jnp.concatenate(piece_outs, axis=0)
+        lse = jnp.concatenate(piece_lses, axis=0)
 
     # [max_num_tokens, actual_num_q_heads, actual_head_dim]
     out = prepare_outputs(q, actual_num_q_heads, actual_head_dim)
@@ -5208,7 +5107,6 @@ def sparse_attention_chunk(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
-    q_vmem: bool = False,
     gather_window_cache: bool = False,
     order_dep: jax.Array | None = None,
     turboquant: bool = False,
@@ -5316,25 +5214,18 @@ def sparse_attention_chunk(
         raise ValueError("send_world needs lse_fill and split q")
     if preserve_suffix and (return_lse or sparsecore_layout):
         raise ValueError("Prefix stores require TensorCore caches without LSE")
+    _, num_q_heads, head_dim = q.shape
+    split_q = q_pe is not None
+    if split_q:
+        head_dim = align_to(head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128)
+    chunk_size = end_pos - start_pos
+    capped_windows = None if topk_cap is None else topk // topk_cap
     nope_words, nope_tokens_per_row = _nope_words_and_packing(
         turboquant=turboquant, sparsecore_layout=sparsecore_layout
     )
-    if q.ndim == 2:
-        out_head_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
-        num_q_heads = q.shape[1] // out_head_dim
-    else:
-        _, num_q_heads, out_head_dim = q.shape
-    head_dim = out_head_dim
-    split_q = q_pe is not None
-    if split_q:
-        head_dim = align_to(
-            out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128
-        )
-    chunk_size = end_pos - start_pos
-    capped_windows = None if topk_cap is None else topk // topk_cap
 
     def run_mla_kernel(
-        q: jax.Array,  # [max_num_tokens, num_q_heads, head_dim] or flat 2D
+        q: jax.Array,  # [max_num_tokens, num_q_heads, head_dim]
         # [num_tokens, topk * WORD_BYTES, TILE_LANE_BYTES] (gathered raw tiles)
         cache_kv_nope: jax.Array,
         cache_kv_rope: jax.Array,  # [num_tokens, topk, rope_dim] (gathered)
@@ -5405,35 +5296,6 @@ def sparse_attention_chunk(
         if out_carried is not None:
             in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # piece out (in)
 
-        q_arg = q
-        q_flat = False
-        if q_arg.ndim == 2:
-            q_sublane_tile = 8 * get_dtype_packing(q_arg.dtype)
-            if (
-                (
-                    out_piece is not None
-                    or (
-                        start_pos == 0
-                        and end_pos == q_arg.shape[0]
-                        and return_lse
-                        and not lse_fill
-                    )
-                )
-                and not small_chunk
-                and send_world == 0
-                and send_exchange is None
-                and q_arg.shape[0] % q_sublane_tile == 0
-                and batch_size % q_sublane_tile == 0
-                and start_pos % q_sublane_tile == 0
-                and num_q_heads % 8 == 0
-                and (
-                    num_q_heads <= q_sublane_tile or num_q_heads % q_sublane_tile == 0
-                )
-            ):
-                q_flat = True
-            else:
-                q_arg = q_arg.reshape(q_arg.shape[0], num_q_heads, out_head_dim)
-
         # One batch entry's worth of gathered top-k rows, per cache.
         nope_tile = cache_kv_nope.shape[1:]
         rope_tile = cache_kv_rope.shape[1:]
@@ -5446,28 +5308,14 @@ def sparse_attention_chunk(
             cache_kv_rope.dtype,
         )
 
-        bq_double_buf = (
-            pltpu.VMEM(
-                (2, batch_size, num_q_heads * out_head_dim),
-                q_arg.dtype,
-            )
-            if q_flat
-            else pltpu.VMEM(
-                (2, batch_size, num_q_heads, out_head_dim),
-                q_arg.dtype,
-            )
+        bq_double_buf = pltpu.VMEM(
+            (2, batch_size, num_q_heads, q.shape[-1]),
+            q.dtype,
         )
 
-        bo_double_buf = (
-            pltpu.VMEM(
-                (2, batch_size, num_q_heads, out_head_dim),
-                q_arg.dtype,
-            )
-            if q_flat
-            else bq_double_buf
-        )
+        bo_double_buf = bq_double_buf
         # Multi-step exchange: one bo (and blse) slot per grid step.
-        bo_slots = max(2, q_arg.shape[0] // batch_size) if xchg_steps else 2
+        bo_slots = max(2, q.shape[0] // batch_size) if xchg_steps else 2
         if send_world:
             # Destination-major partial tile: W slabs of bsz * L rows (fused
             # exchange on one step: SEND_SLAB_ROW0 head rows first, the lse
@@ -5479,14 +5327,12 @@ def sparse_attention_chunk(
                     send_world,
                     (SEND_SLAB_ROW0 if slab_head else 0)
                     + batch_size * num_q_heads // send_world,
-                    out_head_dim,
+                    q.shape[-1],
                 ),
                 jnp.int16,
             )
         send_lanes = (
-            send_layout_lanes(q_arg.shape[0], num_q_heads, send_world)
-            if send_world
-            else 0
+            send_layout_lanes(q.shape[0], num_q_heads, send_world) if send_world else 0
         )
 
         scratch_shapes = [
@@ -5525,15 +5371,12 @@ def sparse_attention_chunk(
             # blocks (lse word row last) and their DMA semaphore.
             scratch_shapes += [
                 pltpu.VMEM(
-                    (q_arg.shape[0] // batch_size, batch_size, send_lanes),
-                    jnp.float32,
+                    (q.shape[0] // batch_size, batch_size, send_lanes), jnp.float32
                 ),
                 # Fused exchange: (send, recv, local) DMA semaphores instead.
                 pltpu.SemaphoreType.DMA((3,))
                 if send_exchange is not None and not xchg_steps
-                else pltpu.VMEM(
-                    (send_world, SEND_PAD_ROWS, out_head_dim), jnp.int16
-                ),
+                else pltpu.VMEM((send_world, SEND_PAD_ROWS, q.shape[-1]), jnp.int16),
                 # Multi-step exchange: the head rows and the DMA semaphores.
                 *([pltpu.SemaphoreType.DMA((2,))] if xchg_steps else []),
                 pltpu.SemaphoreType.DMA(()),
@@ -5559,13 +5402,12 @@ def sparse_attention_chunk(
         if split_q and q_pe_arg.ndim == 2:
             assert q_rope, "2D flat q_pe requires q_rope_table"
             pe_sublane_tile = 8 * get_dtype_packing(q_pe_arg.dtype)
-            pe_stride = q_pe_arg.shape[-1] // num_q_heads
             if (
                 not small_chunk
                 and send_world == 0
                 and send_exchange is None
-                and ("q128" not in stage_levers or pe_stride == 128)
-                and q_arg.shape[0] % pe_sublane_tile == 0
+                and "q128" not in stage_levers
+                and q.shape[0] % pe_sublane_tile == 0
                 and batch_size % pe_sublane_tile == 0
                 and start_pos % pe_sublane_tile == 0
                 and num_q_heads % 8 == 0
@@ -5575,9 +5417,9 @@ def sparse_attention_chunk(
             ):
                 q_pe_flat = True
             else:
-                q_pe_arg = q_pe_arg.reshape(q_arg.shape[0], num_q_heads, pe_stride)
+                q_pe_arg = q_pe_arg.reshape(q.shape[0], num_q_heads, Q_ROPE_HEAD_DIM)
         if split_q:
-            # q_pe double buffer; the last scratch ref (but for bq_stage_ref / "pair").
+            # q_pe double buffer; the last scratch ref (but for "pair"'s ring).
             # "q128": only the 128 lanes `load_bq` reads.
             if q_pe_flat:
                 scratch_shapes.append(
@@ -5591,19 +5433,13 @@ def sparse_attention_chunk(
                 scratch_shapes.append(
                     pltpu.VMEM((2, batch_size, num_q_heads, pe_lanes), q_pe_arg.dtype)
                 )
-        if q_flat:
-            scratch_shapes.append(
-                pltpu.VMEM((batch_size, num_q_heads, out_head_dim), q_arg.dtype)
-            )
         if "pair" in stage_levers or "quad" in stage_levers:
             # Body lever "pair": unpacked KV of a token pair, two pair slots
             # ("quad": one slot of the whole step's tokens).
             pair_head_dim = (
-                align_to(
-                    out_head_dim + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128
-                )
+                align_to(q.shape[-1] + (Q_ROPE_DIM if q_rope else q_pe.shape[-1]), 128)
                 if split_q
-                else out_head_dim
+                else q.shape[-1]
             )
             assert sparsecore_layout
             scratch_shapes.append(
@@ -5619,13 +5455,12 @@ def sparse_attention_chunk(
             # The merge weights, the merged rows and the receive scratch (the
             # send blocks' layout), the last scratch refs.
             assert send_recv_in is None, "merge mode has no receive buffer"
-            send_rows = q_arg.shape[0] * num_q_heads // send_world
+            send_rows = q.shape[0] * num_q_heads // send_world
             scratch_shapes += [
                 pltpu.VMEM((small_all_to_all.LANES,) * 2, jnp.float32),
-                pltpu.VMEM((send_rows, out_head_dim), jnp.int16),
+                pltpu.VMEM((send_rows, q.shape[-1]), jnp.int16),
                 pltpu.VMEM(
-                    (send_world, SEND_PAD_ROWS + send_rows, out_head_dim),
-                    jnp.int16,
+                    (send_world, SEND_PAD_ROWS + send_rows, q.shape[-1]), jnp.int16
                 ),
             ]
         elif xchg_merge:
@@ -5636,7 +5471,7 @@ def sparse_attention_chunk(
                     (
                         send_world,
                         SEND_SLAB_ROW0 + batch_size * num_q_heads // send_world,
-                        out_head_dim,
+                        q.shape[-1],
                     ),
                     jnp.int16,
                 )
@@ -5710,7 +5545,7 @@ def sparse_attention_chunk(
         if send_exchange is not None:
             scope_name += "-xa2a"
         if out_vmem:
-            scope_name += "-ov-qv" if q_vmem else "-ov"
+            scope_name += "-ov"
         if turboquant:
             scope_name += "-tqp" if turboquant_pipeline else "-tq"
             if turboquant_fuse_qk:
@@ -5734,7 +5569,7 @@ def sparse_attention_chunk(
         if out_vmem:
             assert lse_shape is not None
             out_vmem_outputs = [
-                pltpu.VMEM((out_rows, num_q_heads, out_head_dim), q_arg.dtype),
+                pltpu.VMEM(q.shape, q.dtype),
                 pltpu.VMEM(lse_shape, jnp.float32),
             ]
         kernel = jax.named_scope(scope_name)(
@@ -5774,15 +5609,11 @@ def sparse_attention_chunk(
                     if out_vmem
                     else [
                         jax.ShapeDtypeStruct(
-                            shape=(out_rows, num_q_heads, out_head_dim),
-                            dtype=q_arg.dtype,
+                            shape=(out_rows, *q.shape[1:]), dtype=q.dtype
                         ),
                         jax.ShapeDtypeStruct(
                             # Merge mode: the merged rows' words [T * L, V].
-                            shape=(
-                                q_arg.shape[0] * num_q_heads // send_world,
-                                out_head_dim,
-                            ),
+                            shape=(q.shape[0] * num_q_heads // send_world, q.shape[-1]),
                             dtype=jnp.int16,
                         )
                         if xchg_merge
@@ -5792,24 +5623,21 @@ def sparse_attention_chunk(
                                 int(
                                     np.prod(
                                         send_layout_shape(
-                                            q_arg.shape[0],
+                                            q.shape[0],
                                             num_q_heads,
                                             send_world,
-                                            out_head_dim,
+                                            q.shape[-1],
                                         )[:2]
                                     )
                                 ),
-                                out_head_dim,
+                                q.shape[-1],
                             ),
                             dtype=jnp.int16,
                         )
                         if send_exchange is not None
                         else jax.ShapeDtypeStruct(
                             shape=send_layout_shape(
-                                q_arg.shape[0],
-                                num_q_heads,
-                                send_world,
-                                out_head_dim,
+                                q.shape[0], num_q_heads, send_world, q.shape[-1]
                             ),
                             dtype=jnp.int16,
                         )
@@ -5817,14 +5645,11 @@ def sparse_attention_chunk(
                         else jax.ShapeDtypeStruct(shape=lse_shape, dtype=jnp.float32),
                     ]
                     if return_lse
-                    else jax.ShapeDtypeStruct(
-                        shape=(out_rows, num_q_heads, out_head_dim),
-                        dtype=q_arg.dtype,
-                    )
+                    else jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype)
                 ),
                 input_output_aliases=(
                     piece_aliases
-                    if out_piece is not None or out_vmem or q_flat
+                    if out_piece is not None or out_vmem
                     else {num_prefetch: 0, lse_operand: 1}
                     if lse_fill and send_recv_in is not None
                     else {num_prefetch: 0}
@@ -5847,7 +5672,7 @@ def sparse_attention_chunk(
                 name=scope_name,
             )
         )
-        operands = [q_arg, cache_kv_nope, cache_kv_rope]
+        operands = [q, cache_kv_nope, cache_kv_rope]
         roles = ["q", "kv", "kv"]
         if split_q:
             operands.append(q_pe_arg)
@@ -5879,9 +5704,8 @@ def sparse_attention_chunk(
                 for x, r in zip(operands, roles)
             ]
         if out_vmem:
-            unpinned = ("lse", "q", "q_pe") if q_vmem else ("lse",)
             operands = [
-                x if r in unpinned else pltpu.with_memory_space_constraint(x, pltpu.HBM)
+                x if r == "lse" else pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x, r in zip(operands, roles)
             ]
         return kernel(*scalar_prefetches, *operands)

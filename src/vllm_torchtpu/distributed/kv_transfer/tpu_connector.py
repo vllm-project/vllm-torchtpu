@@ -4722,16 +4722,17 @@ class TPURaidenConnectorWorker:
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
             if dcp_identity:
+                dcp_rank = transfer_rank % dst_dcp_size
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
                         tag=tag,
                         num_tokens=num_tokens,
                         page_tokens=page_tokens,
                         dcp_size=dst_dcp_size,
-                        dcp_rank=transfer_rank % dst_dcp_size,
+                        dcp_rank=dcp_rank,
                         dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
@@ -4743,7 +4744,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                         dst_dcp_size=dst_dcp_size,
                         interleave_tokens=dst_interleave_tokens,
                     )
@@ -4759,7 +4760,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]

@@ -1776,21 +1776,33 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     counter = itertools.count()
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
-        if not compile_prefix and not is_encoder:
-            prefix = getattr(self, "prefix", None)
-            if prefix:
-                compile_prefix = prefix
-            else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
-                compile_prefix = f"_tpu_instance_{next(counter)}"
-                logger.warning(
-                    "compile_prefix isolation: %s has no self.prefix; using "
-                    "non-deterministic fallback %s (its on-disk compile "
-                    "cache will not persist across restarts).",
-                    type(self).__name__,
-                    compile_prefix,
-                )
+        if not is_encoder:
+            if not compile_prefix:
+                prefix = getattr(self, "prefix", None)
+                if prefix:
+                    compile_prefix = prefix
+                else:
+                    # No self.prefix: fall back to a counter. Stable within a
+                    # process but not across restarts, so the cache won't persist.
+                    compile_prefix = f"_tpu_instance_{next(counter)}"
+                    logger.warning(
+                        "compile_prefix isolation: %s has no self.prefix; using "
+                        "non-deterministic fallback %s (its on-disk compile "
+                        "cache will not persist across restarts).",
+                        type(self).__name__,
+                        compile_prefix,
+                    )
+            from vllm_torchtpu.compilation.tpu_compiler import (
+                get_multihost_topology_tag,
+            )
+
+            topo_tag = get_multihost_topology_tag()
+            if topo_tag:
+                suffix = f"__{topo_tag}"
+                if not compile_prefix.endswith(suffix):
+                    compile_prefix = (
+                        f"{compile_prefix}{suffix}" if compile_prefix else topo_tag
+                    )
         original_init(self, compile_prefix=compile_prefix, is_encoder=is_encoder)
 
     patched_init._tpu_compile_prefix_isolation_patch = True

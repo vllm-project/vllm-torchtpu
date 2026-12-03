@@ -24,10 +24,12 @@ class _PendingTiming:
 class RunnerStageTiming:
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 
-    def __init__(self, rank: int, enabled: bool = True):
+    def __init__(self, rank: int, enabled: bool = True, sample_interval: int = 1):
         self._rank = str(rank)
         self._cpu_samples: list[tuple[str, str, float]] = []
         self._device_samples: list[tuple[str, str, float]] = []
+        self._sample_interval = max(1, int(sample_interval))
+        self._stage_calls: dict[str, int] = {}
         # Disabled: every stage is a no-op (no TpuEvent records, no collector
         # thread) and take_samples() stays empty. Used when nothing consumes the
         # samples, so serving pays no per-step event records or GIL wakeups.
@@ -66,6 +68,12 @@ class RunnerStageTiming:
         if not self._enabled:
             yield
             return
+        if self._sample_interval > 1:
+            call_idx = self._stage_calls.get(stage, 0) + 1
+            self._stage_calls[stage] = call_idx
+            if (call_idx - 1) % self._sample_interval != 0:
+                yield
+                return
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
@@ -75,9 +83,18 @@ class RunnerStageTiming:
         if not self._enabled:
             yield
             return
-        if not self._slots.acquire(blocking=False):
-            with self.host_stage(stage):
+        if self._sample_interval > 1:
+            call_idx = self._stage_calls.get(stage, 0) + 1
+            self._stage_calls[stage] = call_idx
+            if (call_idx - 1) % self._sample_interval != 0:
                 yield
+                return
+        if not self._slots.acquire(blocking=False):
+            cpu_start = time.perf_counter()
+            yield
+            self._cpu_samples.append(
+                (self._rank, stage, time.perf_counter() - cpu_start)
+            )
             return
 
         start = TpuEvent()

@@ -4,19 +4,14 @@
 # especially torch_tpu which might read them at import time.
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
-import ctypes
-import gc
 import os
 import time
-import types
 from typing import Any, cast
 from urllib.parse import urlparse
 
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
-from torch._dynamo.utils import counters as dynamo_counters
-from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer import (
@@ -70,50 +65,6 @@ def _configure_tpu_process_env(
         os.environ["WORLD_SIZE"] = str(world_size)
     else:
         os.environ.pop("WORLD_SIZE", None)
-
-
-def _release_free_host_heap() -> None:
-    """Return free allocator pages from model loading and compilation to the OS."""
-    process = ctypes.CDLL(None)
-    if hasattr(process, "MallocExtension_ReleaseFreeMemory"):
-        process.MallocExtension_ReleaseFreeMemory()
-        logger.info("Released free host heap via tcmalloc.")
-    elif hasattr(process, "malloc_trim"):
-        process.malloc_trim(0)
-        logger.info("Released free host heap via glibc malloc_trim.")
-
-
-# TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
-# _drop_traced_module_refs(), and its call in compile_or_warm_up_model() once
-# torch's aot_module_simplified stops attaching the traced module's zero_grad,
-# named_parameters and named_buffers to the forward it returns.
-_AOT_TRACED_MODULE_ATTRS = ("zero_grad", "named_parameters", "named_buffers")
-
-
-def _drop_traced_module_refs() -> None:
-    """Drop the traced modules that aot_autograd leaves on compiled forwards.
-
-    `aot_module_simplified` hangs the traced GraphModule's `zero_grad`,
-    `named_parameters` and `named_buffers` on the forward it returns, and
-    Dynamo's `disable()` wrapper copies them along with the forward's
-    `__qualname__`. Inference never calls them, but they keep every
-    compile-time graph, with its fake tensors and stack traces, in host memory
-    for the life of the worker.
-    """
-    if not dynamo_counters["aot_autograd"]["ok"]:
-        return
-    dropped = 0
-    for obj in gc.get_objects():
-        if type(obj) is not types.FunctionType or not obj.__qualname__.endswith(
-            "aot_module_simplified.<locals>.forward"
-        ):
-            continue
-        attrs = obj.__dict__
-        for name in _AOT_TRACED_MODULE_ATTRS:
-            if name in attrs:
-                del attrs[name]
-                dropped += 1
-    logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
 class TPUWorker(WorkerBase):
@@ -828,10 +779,6 @@ class TPUWorker(WorkerBase):
 
         patch_registry.apply("model_load", model_config=self.model_config)
         self.model_runner.load_model()
-        # The host buffers the weights were staged in are freed, but the
-        # allocator keeps their pages. Return them before initialize_from_config,
-        # where a KV connector may allocate its host store.
-        _release_free_host_heap()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
@@ -839,17 +786,11 @@ class TPUWorker(WorkerBase):
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
         set_torch_threads_for_runtime()
-        # torch records every compile artifact for save_cache_artifacts(), which
-        # vLLM never calls; drop the record so its memory can be freed.
-        CacheArtifactManager.clear()
-        # Before freeze_gc_heap(), whose collection then frees the graphs.
-        _drop_traced_module_refs()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
-        _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

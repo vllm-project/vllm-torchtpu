@@ -39,7 +39,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
     fused_moe_prefill_kernel_v2 as prefill_v2,
 )
@@ -1251,17 +1250,10 @@ def fused_moe_prefill_nvfp4(
     slab_row = jnp.where(route_valid, slab_row, shared_row)
     slab_row = jnp.concatenate([slab_row, shared_row], 1)
     coeff = jnp.concatenate([coeff, gate], 1)
-    live = (
-        jnp.concatenate([route_valid, jnp.ones((tokens, 1), dtype=jnp.bool_)], 1)
-        if envs.TPU_MOE_PREFILL_COMBINE_SCATTER_SPARSE and expert_start is not None
-        else None
-    )
     if core_major:
         ranks = lax.axis_size(axis_name)
         slab_row = prefill_v2.in_token_order(slab_row, ranks)
         coeff = prefill_v2.in_token_order(coeff, ranks)
-        if live is not None:
-            live = prefill_v2.in_token_order(live, ranks)
     return prefill_v2.combine(
         slab,
         slab_row,
@@ -1272,7 +1264,6 @@ def fused_moe_prefill_nvfp4(
         rank=rank,
         rs_table=rs_table,
         cs_table=cs_table,
-        live=live,
     )
 
 

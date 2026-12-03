@@ -28,7 +28,6 @@ instead of a TensorCore kernel of its own.
 from __future__ import annotations
 
 import functools
-import math
 from typing import Any
 
 import jax
@@ -1063,10 +1062,7 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
     ``live_vec`` itself uses these, so its live bound cannot drift from the
     one this module would derive from ``num_live_indices``.
     """
-    try:
-        tpu_info = pltpu.get_tpu_info()
-    except ValueError:
-        tpu_info = None
+    tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
     num_cores = sc_info.num_cores if sc_info is not None else NUM_CORES
     num_subcores = sc_info.num_subcores if sc_info is not None else NUM_SUBCORES
@@ -1075,12 +1071,6 @@ def live_vec_geometry(out_size: int, atoms_per_batch: int) -> tuple[int, ...]:
     max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
     if atoms_per_batch > max_possible_atoms > 0:
         atoms_per_batch = max_possible_atoms
-    if (
-        atoms_per_batch > 0
-        and max_possible_atoms > 0
-        and out_size % (num_owners * OCCURRENCES_PER_ATOM) == 0
-    ):
-        atoms_per_batch = math.gcd(max_possible_atoms, atoms_per_batch)
     if atoms_per_batch <= 0:
         raise ValueError(
             f"atoms_per_batch ({atoms_per_batch}) must be > 0 "

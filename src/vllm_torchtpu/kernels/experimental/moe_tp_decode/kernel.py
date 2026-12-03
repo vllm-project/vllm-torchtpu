@@ -283,9 +283,6 @@ def kernel_name(
     gather_down=False,
     mxu_order=False,
     packed_fp4=False,
-    rs_pair_rows=0,
-    wire="bf16",
-    ar_fast_pairs=False,
 ) -> str:
     name = (
         f"moe_tp_decode-e_{experts}-m_{m}-h_{h}-i_{i}-fs_{shared_inter}"
@@ -300,15 +297,6 @@ def kernel_name(
         name += f"-ne_{num_experts}"
     if fast:
         name += "-fast"
-    if rs_pair_rows:
-        tag = (
-            f"-rspairs_{rs_pair_rows}"
-            if wire == "bf16"
-            else f"-rspairs_{rs_pair_rows}_{wire}"
-        )
-        if ar_fast_pairs:
-            tag += "_fp"
-        name += tag
     if pair_rows:
         name += f"-pairs_{pair_rows}"
     if piece_rows:
@@ -339,11 +327,6 @@ def can_use_moe_tp_decode(
     n_ranks: int,
     gather_down: bool = False,
     mxu_order: bool = False,
-    ag_pairs: int = 0,
-    exchange_pieces: int = 0,
-    rs_pairs: int = 0,
-    ar_wire: str = "bf16",
-    ar_fast_pairs: bool = False,
 ) -> bool:
     """Trace-time admission; False means the caller keeps its own path.
 
@@ -414,19 +397,7 @@ def can_use_moe_tp_decode(
         return False
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
-    try:
-        spec = all_reduce.make_spec(
-            n_ranks,
-            m,
-            h,
-            ag_pairs,
-            exchange_pieces,
-            rs_pairs,
-            ar_wire,
-            fast_pairs=ar_fast_pairs,
-        )
-    except ValueError:
-        return False
+    spec = all_reduce.make_spec(n_ranks, m, h)
     plan = _vmem_plan(
         m,
         h,
@@ -1139,9 +1110,6 @@ def _kernel(
         "hbm_operands",
         "ag_pairs",
         "exchange_pieces",
-        "rs_pairs",
-        "ar_wire",
-        "ar_fast_pairs",
         "half_n_chunk",
         "gather_down",
         "mxu_order",
@@ -1170,9 +1138,6 @@ def moe_tp_decode(
     hbm_operands: bool = False,
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
-    rs_pairs: int = 0,
-    ar_wire: str = "bf16",
-    ar_fast_pairs: bool = False,
     half_n_chunk: bool = False,
     gather_down: bool = False,
     mxu_order: bool = False,
@@ -1211,11 +1176,6 @@ def moe_tp_decode(
       exchange_pieces: the all-reduce's trim and full paths that exchange at
         least this many rows exchange by lane-group piece, overlapping the
         reduce-scatter and the all-gather (0: none). Same output bits.
-      rs_pairs: the all-reduce's trim and full paths that exchange at least
-        this many rows reduce-scatter by chip pairs in two stages (0: none);
-        needs mesh indices 2i and 2i + 1 on one chip.
-      ar_wire: wire encoding for stage-2 inter-chip reduce-scatter
-        (``"bf16"``, ``"int16"``, or ``"int8"``); ignored when ``rs_pairs == 0``.
       half_n_chunk: above 64 rows, second-matmul output chunks of
         _N_CHUNK // 2 columns (TPU_MOE_TP_DECODE_HALF_N_CHUNK). Same output
         bits.
@@ -1248,16 +1208,7 @@ def moe_tp_decode(
     num_experts = scores.shape[1]
     shared_inter = shared_w2.shape[0]
     info = pltpu.get_tpu_info()
-    ar_spec = all_reduce.make_spec(
-        n_ranks,
-        m,
-        h,
-        ag_pairs,
-        exchange_pieces,
-        rs_pairs,
-        ar_wire,
-        fast_pairs=ar_fast_pairs,
-    )
+    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
     ic = _i_chunk(i)
     plan = _vmem_plan(
         m,
@@ -1394,9 +1345,6 @@ def moe_tp_decode(
             gather_down,
             mxu_order,
             packed_fp4,
-            ar_spec.rs_pair_rows,
-            ar_spec.wire,
-            ar_spec.fast_pairs,
         ),
     )(
         *metas,

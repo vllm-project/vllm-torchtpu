@@ -61,6 +61,7 @@ import bisect
 import contextlib
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -618,13 +619,31 @@ def patch_renderer_segment_tokenize() -> None:
         return
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
-    max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
-    use_fastokens = envs.VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS
-    shared_dir = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
-    if shared_dir:
-        # A path that cannot be a directory fails here, at startup.
-        os.makedirs(shared_dir, exist_ok=True)
-        trim_piece_files(shared_dir, _SHARED_WRITTEN_BYTES)
+    max_prompts = (
+        envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+        if "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS" in os.environ
+        else 256
+    )
+    use_fastokens = (
+        envs.VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS
+        if "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS" in os.environ
+        else (importlib.util.find_spec("fastokens") is not None)
+    )
+    if "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR" in os.environ:
+        shared_dir = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
+        if shared_dir:
+            # A path that cannot be a directory fails here, at startup.
+            os.makedirs(shared_dir, exist_ok=True)
+            trim_piece_files(shared_dir, _SHARED_WRITTEN_BYTES)
+    elif os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+        shared_dir = "/dev/shm/vllm-tpu-pieces"
+        try:
+            os.makedirs(shared_dir, exist_ok=True)
+            trim_piece_files(shared_dir, _SHARED_WRITTEN_BYTES)
+        except OSError:
+            shared_dir = ""
+    else:
+        shared_dir = ""
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()

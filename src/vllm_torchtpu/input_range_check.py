@@ -22,6 +22,7 @@ for every prompt.
 
 from __future__ import annotations
 
+import os
 import threading
 from collections import OrderedDict
 
@@ -61,7 +62,12 @@ def patch_skip_tokenizer_id_range_check() -> None:
     """Skip the prompt id range check for the renderer's own tokenizer output."""
     from vllm_torchtpu import envs
 
-    if not envs.VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK:
+    enabled = (
+        envs.VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK
+        if "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK" in os.environ
+        else True
+    )
+    if not enabled:
         return
     from vllm.renderers.base import BaseRenderer
     from vllm.v1.engine.input_processor import InputProcessor

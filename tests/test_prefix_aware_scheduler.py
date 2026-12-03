@@ -96,8 +96,6 @@ def _make_scheduler(
     s._init_tier_warmth(tier_warmth)
     s._init_aging(max_wait_s)
     s.connector = connector
-    s._tier = None
-    s._tier_prefix_by_request = {}
 
     coordinator = MagicMock()
 

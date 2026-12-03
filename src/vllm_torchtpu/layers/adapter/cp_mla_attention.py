@@ -45,10 +45,6 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
-from vllm_torchtpu.kernels.mla.project_uv import (
-    can_use_fused_project_uv,
-    fused_project_uv,
-)
 from vllm_torchtpu.layers.core.quantization import quantize_tensor
 from vllm_torchtpu.logger import init_logger
 
@@ -95,55 +91,6 @@ def all_gather_q_nope_pe_heads(
     )
 
 
-_PROJECT_UV_OPS: dict[tuple[torch.dtype, bool], Any] = {}
-
-
-def _register_project_uv_op(out_name: str, scaled: bool) -> None:
-    j_dtype = jnp.dtype(out_name)
-    t_dtype = getattr(torch, out_name)
-
-    if scaled:
-
-        def fn(
-            partial: jax.Array, w_uv: jax.Array, w_uv_scale: jax.Array
-        ) -> jax.Array:
-            return fused_project_uv(
-                partial, w_uv, w_uv_scale, out_dtype=j_dtype
-            )
-
-        def fake(
-            partial: torch.Tensor, w_uv: torch.Tensor, w_uv_scale: torch.Tensor
-        ) -> torch.Tensor:
-            del w_uv_scale
-            t, h, _ = partial.shape
-            return torch.empty(
-                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
-            )
-
-    else:
-
-        def fn(partial: jax.Array, w_uv: jax.Array) -> jax.Array:
-            return fused_project_uv(partial, w_uv, None, out_dtype=j_dtype)
-
-        def fake(partial: torch.Tensor, w_uv: torch.Tensor) -> torch.Tensor:
-            t, h, _ = partial.shape
-            return torch.empty(
-                (t, h, w_uv.shape[2]), dtype=t_dtype, device=partial.device
-            )
-
-    op_name = f"pallas::mla_project_uv_{out_name}" + (
-        "_scaled" if scaled else ""
-    )
-    op = pallas.jax_op(op_name, fn)
-    op.register_fake(fake)
-    _PROJECT_UV_OPS[(t_dtype, scaled)] = op
-
-
-for _uv_out_name in ("bfloat16", "float32"):
-    for _uv_scaled in (False, True):
-        _register_project_uv_op(_uv_out_name, _uv_scaled)
-
-
 def project_uv_heads(
     partial: torch.Tensor,
     w_uv: torch.Tensor,
@@ -156,33 +103,6 @@ def project_uv_heads(
     W_UV is linear and the merge weights are per (token, head), so projecting
     each partial before the merge gives the same result as projecting after.
     """
-    if (
-        envs.TPU_FUSED_PROJECT_UV
-        and partial.device.type == "tpu"
-        and partial.ndim == 3
-        and w_uv.ndim == 3
-        and partial.dtype == torch.bfloat16
-        and w_uv.dtype in (torch.float8_e4m3fn, torch.bfloat16)
-        and out_dtype in (torch.bfloat16, torch.float32)
-        and can_use_fused_project_uv(
-            partial.shape[0],
-            partial.shape[1],
-            partial.shape[2],
-            w_uv.shape[2],
-        )
-    ):
-        op = _PROJECT_UV_OPS[(out_dtype, w_uv_scale is not None)]
-        p_c = partial if partial.is_contiguous() else partial.contiguous()
-        w_c = w_uv if w_uv.is_contiguous() else w_uv.contiguous()
-        if w_uv_scale is None:
-            return op(p_c, w_c)
-        s_c = (
-            w_uv_scale
-            if w_uv_scale.is_contiguous()
-            else w_uv_scale.contiguous()
-        )
-        return op(p_c, w_c, s_c)
-
     if out_dtype != torch.float32 and w_uv_scale is None:
         # One MXU pass that writes the narrow dtype directly.
         out = torch.bmm(partial.transpose(0, 1), w_uv.to(partial.dtype))
@@ -632,26 +552,6 @@ def _merge_chunks(num_tokens: int) -> int:
     return chunks
 
 
-def _lse_ag_groups(chunks: int) -> int:
-    """How many equal LSE all-gather groups `_merge_chunked` runs across
-    `chunks` merge chunks when `_lse_gathered_once` is False
-    (`TPU_DCP_MERGE_LSE_AG_BY_PIECE`).
-
-    `0` (default) keeps one gather per merge chunk (`chunks` gathers). `1`
-    derives the group count from `TPU_DCP_MLA_MERGE_PIECES` (`2` equal groups
-    when `>= 2`, else `1` whole-bucket gather). `k >= 2` requests `k` equal
-    groups explicitly. Falls back to `chunks` when `groups >= chunks` or
-    `chunks % groups != 0`.
-    """
-    cfg = int(envs.TPU_DCP_MERGE_LSE_AG_BY_PIECE)
-    if cfg <= 0:
-        return chunks
-    groups = (2 if envs.TPU_DCP_MLA_MERGE_PIECES >= 2 else 1) if cfg == 1 else cfg
-    if 1 <= groups < chunks and chunks % groups == 0:
-        return groups
-    return chunks
-
-
 def _merge_chunked(
     output: torch.Tensor,
     lse: torch.Tensor,
@@ -678,51 +578,23 @@ def _merge_chunked(
         return _merge_chunked_lse_gathered(
             output, lse, group, chunks, rs_dtype, vspace=vspace
         )
-    groups = _lse_ag_groups(chunks)
-    if (
-        envs.TPU_DCP_MERGE_RS_BF16
-        or envs.TPU_DCP_MERGE_WEIGHTED_HM
-        or vspace
-        or groups < chunks
-    ):
+    if envs.TPU_DCP_MERGE_RS_BF16 or envs.TPU_DCP_MERGE_WEIGHTED_HM or vspace:
         # `cp_lse_ag_out_rs` op for op, except the scatter-sum's wire dtype
-        # (RS_BF16), the heads-major operand (WEIGHTED_HM), V-space fusion,
-        # and/or grouped LSE all-gathers across chunks (LSE_AG_BY_PIECE).
+        # (RS_BF16) and/or the heads-major operand (WEIGHTED_HM).
         lse_f32 = lse.to(torch.float32)
         gather_lse = _gather_lse_row_pairs if _lse_row_pairs(vspace) else _gather_lse
         pieces: list[torch.Tensor] = []
-        if groups < chunks:
-            chunks_per_group = chunks // groups
-            group_step = chunks_per_group * step
-            for g in range(groups):
-                g_start = g * group_step
-                lses_group = gather_lse(
-                    lse_f32[g_start : g_start + group_step], group
+        for c in range(chunks):
+            pieces.append(
+                _weighted_reduce_scatter(
+                    output[c * step : (c + 1) * step],
+                    lse_f32[c * step : (c + 1) * step],
+                    gather_lse(lse_f32[c * step : (c + 1) * step], group),
+                    group,
+                    rs_dtype,
+                    vspace=vspace,
                 )
-                for j in range(chunks_per_group):
-                    c = g * chunks_per_group + j
-                    pieces.append(
-                        _weighted_reduce_scatter(
-                            output[c * step : (c + 1) * step],
-                            lse_f32[c * step : (c + 1) * step],
-                            lses_group[:, j * step : (j + 1) * step],
-                            group,
-                            rs_dtype,
-                            vspace=vspace,
-                        )
-                    )
-        else:
-            for c in range(chunks):
-                pieces.append(
-                    _weighted_reduce_scatter(
-                        output[c * step : (c + 1) * step],
-                        lse_f32[c * step : (c + 1) * step],
-                        gather_lse(lse_f32[c * step : (c + 1) * step], group),
-                        group,
-                        rs_dtype,
-                        vspace=vspace,
-                    )
-                )
+            )
         return torch.cat(pieces, dim=0)
     pieces = [
         cp_lse_ag_out_rs(
@@ -2325,6 +2197,72 @@ def _resolve_online_combine_mode(mesh: Any, group: Any | None = None) -> str:
     return "flat"
 
 
+# Scoped VMEM limits (ascending) that `_run_combine` may give a decode step's
+# `dcp_online_lse_combine` so that it runs as ONE kernel instead of chunks.
+# Measured on TPU7x (8-rank pairs, 64 heads x 512, VMEM-resident partials): each
+# extra chunk costs ~10 us (a second barrier'd kernel, HBM output + concat),
+# while the scoped limit itself costs ~0 us at 40 MiB but ~3-6 us at 48 MiB and
+# ~9 us at 56 MiB (XLA can no longer keep its own VMEM-resident operands). So
+# only 40 MiB pays: T=160 runs in 76.6 us single-pass vs 87.7 us as 2 chunks,
+# while T=192 at 48 MiB only ties 2 chunks and T=224 at 56 MiB loses to them.
+ONLINE_COMBINE_SINGLE_PASS_VMEM_LIMITS: tuple[int, ...] = (40 * 1024 * 1024,)
+# Smallest per-core VMEM those measurements hold for (TPU7x has 64 MiB).
+_ONLINE_COMBINE_RAISE_MIN_VMEM_CAPACITY = 64 * 1024 * 1024
+
+
+def online_combine_vmem_limit_bytes(
+    tokens: int,
+    num_heads: int,
+    world: int,
+    vdim: int,
+    mode: str,
+    max_single_pass_tokens: int,
+) -> int:
+    """Scoped VMEM limit for one ``dcp_online_lse_combine`` step of ``tokens``
+    tokens (static: the traced bucket's).
+
+    The kernel's default, unless the default would split the step into chunks
+    and the smallest of ``ONLINE_COMBINE_SINGLE_PASS_VMEM_LIMITS`` that fits it
+    in a single pass (within ``max_single_pass_tokens``) does; then that limit.
+    On TPU7x this turns DCP16/DCP8 x 64 heads x 512 buckets in (128, 160] tokens
+    into one pass and leaves every other bucket's kernel unchanged.
+    """
+    from vllm_torchtpu.kernels.experimental.small_collectives.dcp_lse_combine import (
+        DEFAULT_VMEM_LIMIT_BYTES,
+        combine_token_chunks,
+    )
+
+    default = DEFAULT_VMEM_LIMIT_BYTES
+
+    def chunks_at(limit: int) -> int:
+        return len(
+            combine_token_chunks(
+                tokens,
+                num_heads,
+                world,
+                vdim,
+                mode=mode,
+                vmem_limit_bytes=limit,
+                max_single_pass_tokens=max_single_pass_tokens,
+            )
+        )
+
+    if chunks_at(default) <= 1:
+        return default
+    try:
+        from jax.experimental.pallas import tpu as pltpu
+
+        capacity = int(pltpu.get_tpu_info().vmem_capacity_bytes)
+    except Exception:  # noqa: BLE001 - no TPU info: keep the default
+        return default
+    if capacity < _ONLINE_COMBINE_RAISE_MIN_VMEM_CAPACITY:
+        return default
+    for limit in ONLINE_COMBINE_SINGLE_PASS_VMEM_LIMITS:
+        if default < limit <= capacity and chunks_at(limit) == 1:
+            return limit
+    return default
+
+
 def _ensure_online_lse_combine_op(
     world: int,
     *,
@@ -2358,12 +2296,6 @@ def _ensure_online_lse_combine_op(
         envs.TPU_DCP_ONLINE_LSE_COMBINE_MAX_SINGLE_PASS_TOKENS
         or MAX_SINGLE_PASS_TOKENS
     )
-    # The int8 inter-chip wire and fast_pairs schedule exist only in pairs mode.
-    wire = (envs.TPU_DCP_ONLINE_LSE_COMBINE_WIRE or "bf16").strip().lower()
-    fast_pairs = bool(envs.TPU_DCP_ONLINE_LSE_COMBINE_FAST_PAIRS)
-    if mode != "pairs":
-        wire = "bf16"
-        fast_pairs = False
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     assert len(lane_axes) <= 1, mesh.axis_names
@@ -2375,7 +2307,7 @@ def _ensure_online_lse_combine_op(
     if multi_lane and _DCP_LANE is None:
         _DCP_LANE = dcp_lane_operand(torch.device("tpu"))
 
-    key = (world, mode, use_live, out_vmem, max_single_pass_tokens, wire, fast_pairs)
+    key = (world, mode, use_live, out_vmem, max_single_pass_tokens)
     cached = _ONLINE_COMBINE_OPS.get(key)
     if cached is not None:
         return cached
@@ -2385,14 +2317,17 @@ def _ensure_online_lse_combine_op(
     def _run_combine(o, lse_in, rank, lane=None, live=None):
         tokens, heads, vdim = o.shape
         lse_f32 = lse_in.astype(jnp.float32)
+        vmem_limit_bytes = online_combine_vmem_limit_bytes(
+            tokens, heads, world, vdim, mode, max_single_pass_tokens
+        )
         if not online_lse_combine_supported(
             tokens,
             heads,
             world,
             vdim,
             mode=mode,
+            vmem_limit_bytes=vmem_limit_bytes,
             max_single_pass_tokens=max_single_pass_tokens,
-            fast_pairs=fast_pairs,
         ):
             logger.warning_once(
                 "dcp_online_lse_combine unsupported at trace shape "
@@ -2410,27 +2345,6 @@ def _ensure_online_lse_combine_op(
                 weighted, DCP_AXIS_NAME, scatter_dimension=1, tiled=True
             )
             return merged.astype(o.dtype)
-        trace_wire = wire
-        if wire != "bf16" and not online_lse_combine_supported(
-            tokens,
-            heads,
-            world,
-            vdim,
-            mode=mode,
-            max_single_pass_tokens=max_single_pass_tokens,
-            wire=wire,
-            fast_pairs=fast_pairs,
-        ):
-            logger.warning_once(
-                "TPU_DCP_ONLINE_LSE_COMBINE_WIRE=%s unsupported at trace shape "
-                "(tokens=%d, heads=%d, world=%d, vdim=%d); this bucket keeps bf16.",
-                wire,
-                tokens,
-                heads,
-                world,
-                vdim,
-            )
-            trace_wire = "bf16"
         return dcp_online_lse_combine(
             o,
             lse_f32,
@@ -2442,9 +2356,8 @@ def _ensure_online_lse_combine_op(
             lane=None if lane is None else jnp.reshape(lane, (1,)),
             live_tokens=None if live is None else jnp.reshape(live, (1,)),
             out_vmem=out_vmem,
+            vmem_limit_bytes=vmem_limit_bytes,
             max_single_pass_tokens=max_single_pass_tokens,
-            wire=trace_wire,
-            fast_pairs=fast_pairs,
         )
 
     def fake(output: torch.Tensor, lse: torch.Tensor, *_) -> torch.Tensor:
@@ -2453,8 +2366,6 @@ def _ensure_online_lse_combine_op(
 
     op_tag = (
         f"pallas::dcp_online_lse_combine_{mode}_{world}"
-        + ("_q8" if wire == "int8" else "")
-        + ("_fp" if fast_pairs else "")
         + ("_live" if use_live else "")
         + ("_ov" if out_vmem else "")
     )

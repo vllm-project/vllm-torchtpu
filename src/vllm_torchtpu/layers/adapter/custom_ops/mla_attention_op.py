@@ -86,7 +86,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
     _retain_buffers,
-    fused_qb_flat_q_enabled,
     sparse_flat_q_enabled,
     uses_query_replication,
     uv_before_merge_runs,
@@ -137,8 +136,6 @@ def _standalone_fused_qb_absorb_jax(
     w_qb: jax.Array,
     s_qb: jax.Array,
     w_uk_t: jax.Array,
-    *,
-    flat_out: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Standalone `q_b_proj + absorb_q_head` for prefill layers without a
     token split (e.g. dense MLP layers 0..2 or when TPU_PREFILL_SEQ_PARALLEL=0)."""
@@ -156,28 +153,10 @@ def _standalone_fused_qb_absorb_jax(
 
     q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
     w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
-    if can_use_fused_qb_absorb(
-        q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out
-    ):
-        return fused_qb_absorb(
-            q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out
-        )
+    if can_use_fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16):
+        return fused_qb_absorb(q_q, q_scale, w_qb, s_qb, w_uk_bf16)
     q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
-    ql_nope, q_pe = absorb_q_head(q_proj, w_uk_bf16)
-    if flat_out:
-        return ql_nope.reshape(ql_nope.shape[0], -1), q_pe.reshape(q_pe.shape[0], -1)
-    return ql_nope, q_pe
-
-
-def _standalone_fused_qb_absorb_flat_jax(
-    q_c: jax.Array,
-    w_qb: jax.Array,
-    s_qb: jax.Array,
-    w_uk_t: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    return _standalone_fused_qb_absorb_jax(
-        q_c, w_qb, s_qb, w_uk_t, flat_out=True
-    )
+    return absorb_q_head(q_proj, w_uk_bf16)
 
 
 def _fake_standalone_fused_qb_absorb(
@@ -195,33 +174,10 @@ def _fake_standalone_fused_qb_absorb(
     )
 
 
-def _fake_standalone_fused_qb_absorb_flat(
-    q_c: torch.Tensor,
-    w_qb: torch.Tensor,
-    s_qb: torch.Tensor,
-    w_uk_t: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    del w_qb, s_qb
-    t = q_c.shape[0]
-    heads, _, rank_dim = w_uk_t.shape
-    return (
-        q_c.new_empty((t, heads * rank_dim)),
-        q_c.new_empty((t, heads * HEAD_TAIL_LANES)),
-    )
-
-
 _STANDALONE_FUSED_QB_ABSORB_OP = pallas.jax_op(
     "pallas::mla_standalone_fused_qb_absorb", _standalone_fused_qb_absorb_jax
 )
 _STANDALONE_FUSED_QB_ABSORB_OP.register_fake(_fake_standalone_fused_qb_absorb)
-
-_STANDALONE_FUSED_QB_ABSORB_FLAT_OP = pallas.jax_op(
-    "pallas::mla_standalone_fused_qb_absorb_flat",
-    _standalone_fused_qb_absorb_flat_jax,
-)
-_STANDALONE_FUSED_QB_ABSORB_FLAT_OP.register_fake(
-    _fake_standalone_fused_qb_absorb_flat
-)
 
 
 def _standalone_prequant_fused_qb_absorb_jax(
@@ -1242,8 +1198,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta,
                 kv_cache_mode,
                 verify_share_cfg,
-                envs.TPU_SC_TOPK_COOP_V2,
-                envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
             ),
             build_op,
         )
@@ -3389,14 +3343,6 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
-    def _want_fused_qb_flat_q(self) -> bool:
-        return (
-            bool(getattr(self, "is_sparse", False))
-            and bool(getattr(self, "dcp_q_replicate", False))
-            and bool(envs.TPU_MLA_SPARSE_SPLIT_Q)
-            and fused_qb_flat_q_enabled(self.mla_attn)
-        )
-
     def _norm_and_gather_latents(
         self, qkv_lora, hidden_states, tokens, token_split, llama_4_scaling=None
     ):
@@ -3432,20 +3378,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
         if count and (w_uk_t is not None or want_quant):
             projections = self._q_latent_projection_modules()
-            flat_kw = (
-                {"flat_out": True}
-                if (
-                    w_uk_t is not None
-                    and getattr(token_split, "fused_qb_absorb_flat", False)
-                    and self._want_fused_qb_flat_q()
-                )
-                else {}
-            )
             if count == 1:
                 if w_uk_t is not None:
                     ql_nope, q_pe, kv_c_normed, k_pe = (
                         token_split.gather_quantized_absorb_columns(
-                            tokens, projections, w_uk_t, *parts, **flat_kw
+                            tokens, projections, w_uk_t, *parts
                         )
                     )
                     return None, kv_c_normed, k_pe, {}, q_pe, ql_nope
@@ -3460,7 +3397,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if w_uk_t is not None:
                 ql_nope, q_pe, q_index, kv_c_normed, k_pe, kw = (
                     token_split.gather_quantized_absorb_columns(
-                        tokens, projections, w_uk_t, *parts, **flat_kw
+                        tokens, projections, w_uk_t, *parts
                     )
                 )
                 return (
@@ -3783,12 +3720,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                         else None
                     )
                     if w_uk_t_standalone is not None:
-                        standalone_op = (
-                            _STANDALONE_FUSED_QB_ABSORB_FLAT_OP
-                            if self._want_fused_qb_flat_q()
-                            else _STANDALONE_FUSED_QB_ABSORB_OP
-                        )
-                        ql_nope_absorbed, q = standalone_op(
+                        ql_nope_absorbed, q = _STANDALONE_FUSED_QB_ABSORB_OP(
                             q_c,
                             cast(torch.Tensor, self.q_b_proj.weight),
                             cast(torch.Tensor, self.q_b_proj.weight_scale),
@@ -3824,9 +3756,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
         )
-        fused_qb = ql_nope_absorbed is not None and (
-            q.dim() == 3 or ql_nope_absorbed.dim() == 2
-        )
+        fused_qb = ql_nope_absorbed is not None and q.dim() == 3
         # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
         # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
         # XLA runs for whichever op reads that view; here none does: absorb_q
@@ -3848,9 +3778,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # path takes q_dcp_replicated); no per-head view of q exists.
             q_nope = q_pe = q
         elif fused_qb:
-            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the 128 tail lanes
-            # per head ([T, H, 128] or flat [T, H * 128]) and ql_nope_absorbed
-            # holds [T, H, kv_lora_rank] or flat [T, H * kv_lora_rank].
+            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the [T, H, 128]
+            # tail lanes and ql_nope_absorbed holds [T, H, kv_lora_rank].
             q_nope = q_pe = q
         else:
             q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
@@ -3916,10 +3845,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if q_rope_table is not None:
                 # The raw q head view (q_pe un-roped) + the rope table; under
                 # TPU_MLA_ABSORB_FULL_Q or TPU_MLA_SPARSE_FLAT_Q, q [T, H * 256]
-                # twice (2-D marks it), while TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q
-                # hands 2-D [T, H * 128] q and [T, H * 512] ql_nope_absorbed on
-                # both FP8 and turboquant_4bit_nc prefill. Decode prologue keeps
-                # 3-D q on TurboQuant: sparse_flat_q_enabled is False there.
+                # twice (2-D marks it). A TurboQuant KV cache layer keeps the
+                # per-head view: sparse_flat_q_enabled is False there.
                 if (
                     not absorb_full_q
                     and not fused_qb

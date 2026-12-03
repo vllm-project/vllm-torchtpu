@@ -176,29 +176,11 @@ def _kernel(
         w_copy(j).wait()
         slot = j % nbuf
         xt = xq_v[:, pl.ds(j * t, t)]
-        if t != TILE_K and q_rank > 512 and q_rank % 512 == 0:
-            for q0 in range(0, q_rank, 512):
-                p = jax.lax.dot_general(
-                    xt,
-                    wbuf[slot, pl.ds(q0, 512), :],
-                    dn,
-                    preferred_element_type=jnp.float32,
-                )
-                sl_q = pl.ds(q0, 512)
-                if j == 0:
-                    acc_q[:, sl_q] = p
-                else:
-                    acc_q[:, sl_q] += p
-            parts = (
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
-            )
-        else:
-            parts = (
-                (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
-            )
+        parts = (
+            (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
+            (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
+            (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
+        )
         for acc, w in parts:
             p = jax.lax.dot_general(xt, w, dn, preferred_element_type=jnp.float32)
             if j == 0:
@@ -209,43 +191,20 @@ def _kernel(
             w_copy(j + nbuf).start()
 
     # Dequant exactly as xla_quantized_matmul: (acc * x_scale) * w_scale.
-    if t != TILE_K:
-        ws_q = ws_ref[:, pl.ds(0, q_rank)]
-        ws_kv = ws_ref[:, pl.ds(q_rank, kv_rank)]
-        ws_pe = ws_ref[:, pl.ds(kv_end, rope)]
-        qaw = qaw_ref[...]
-        kvaw = kvaw_ref[...]
-        for start in range(0, rows, slice_rows):
-            n = min(slice_rows, rows - start)
-            sl = pl.ds(start, n)
-            xs_s = xs_v[sl, :]
-            q = (acc_q[sl, :] * xs_s * ws_q).astype(dtype)
-            kv = (acc_kv[sl, :] * xs_s * ws_kv).astype(dtype)
-            pe = (acc_pe[sl, :] * xs_s * ws_pe).astype(dtype)
-            q_c = _rms(q.astype(jnp.float32), qaw, q_eps, dtype)
-            qc_ref[sl, :] = q_c
-            if q8_ref is not None:
-                assert qs_ref is not None
-                q8, q_scale = _quant_rows(q_c.astype(jnp.float32), q_max, q8_ref.dtype)
-                q8_ref[sl, :] = q8
-                qs_ref[sl, :] = q_scale
-            kvc_ref[sl, :] = _rms(kv.astype(jnp.float32), kvaw, kv_eps, dtype)
-            kpe_ref[sl, :] = pe
-    else:
-        xs = xs_v[...]
-        q = (acc_q[...] * xs * ws_ref[:, pl.ds(0, q_rank)]).astype(dtype)
-        kv = (acc_kv[...] * xs * ws_ref[:, pl.ds(q_rank, kv_rank)]).astype(dtype)
-        pe = (acc_pe[...] * xs * ws_ref[:, pl.ds(kv_end, rope)]).astype(dtype)
-        q_c = _rms(q.astype(jnp.float32), qaw_ref[...], q_eps, dtype)
-        qc_ref[...] = q_c
-        if q8_ref is not None:
-            # q_b_proj's own activation quant, for its XLA matmul above 16 rows.
-            assert qs_ref is not None  # emit_q8 binds both refs
-            q8, q_scale = _quant_rows(q_c.astype(jnp.float32), q_max, q8_ref.dtype)
-            q8_ref[...] = q8
-            qs_ref[...] = q_scale
-        kvc_ref[...] = _rms(kv.astype(jnp.float32), kvaw_ref[...], kv_eps, dtype)
-        kpe_ref[...] = pe
+    xs = xs_v[...]
+    q = (acc_q[...] * xs * ws_ref[:, pl.ds(0, q_rank)]).astype(dtype)
+    kv = (acc_kv[...] * xs * ws_ref[:, pl.ds(q_rank, kv_rank)]).astype(dtype)
+    pe = (acc_pe[...] * xs * ws_ref[:, pl.ds(kv_end, rope)]).astype(dtype)
+    q_c = _rms(q.astype(jnp.float32), qaw_ref[...], q_eps, dtype)
+    qc_ref[...] = q_c
+    if q8_ref is not None:
+        # q_b_proj's own activation quant, for its XLA matmul above 16 rows.
+        assert qs_ref is not None  # emit_q8 binds both refs
+        q8, q_scale = _quant_rows(q_c.astype(jnp.float32), q_max, q8_ref.dtype)
+        q8_ref[...] = q8
+        qs_ref[...] = q_scale
+    kvc_ref[...] = _rms(kv.astype(jnp.float32), kvaw_ref[...], kv_eps, dtype)
+    kpe_ref[...] = pe
 
     y_out.wait()
     r_out.wait()
@@ -410,15 +369,6 @@ def fused_norm_qkva(
         raise ValueError(f"{x.shape=} {w_q.shape=} {q_rank=} {kv_rank=}")
     if w_q.shape[0] != hidden or residual.shape != x.shape:
         raise ValueError(f"{x.shape=} {residual.shape=} {w_q.shape=}")
-    from vllm_torchtpu import envs
-
-    env_t = int(envs.TPU_FUSED_NORM_QKVA_TILE_K)
-    tile_k = (
-        env_t
-        if env_t > 0 and hidden % env_t == 0 and env_t % 128 == 0
-        else TILE_K
-    )
-    nbuf = 2 if tile_k >= 2048 else NBUF
     call = _build(
         rows,
         hidden,
@@ -431,8 +381,8 @@ def fused_norm_qkva(
         q_rank,
         kv_rank,
         rope,
-        tile_k,
-        nbuf,
+        TILE_K,
+        NBUF,
         bool(emit_q8),
         bool(interpret),
     )
