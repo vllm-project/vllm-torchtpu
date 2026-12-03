@@ -75,6 +75,11 @@ def _vmem_storage_bytes(
         sh2: tuple[int, ...] = (1, 1)
     elif len(shape) == 1:
         sh2 = (1, shape[0])
+    elif shape[-2] == 1:
+        # Mosaic uses single-sublane (1, 128) tiling for 1-row VMEM buffers
+        # (e.g. `sm`, `fn`, `es`, `qgl_recv`) rather than 8-sublane (8, 128)
+        # tiling; each 128-lane chunk occupies one 32-bit sublane word (4 B).
+        return math.prod(shape[:-1]) * round_up(shape[-1], 128) * 4
     elif packed and len(shape) >= 3 and packing > 1 and shape[-2] == packing:
         if len(shape) >= 4 and shape[-3] == 1:
             sh2 = (*shape[:-4], shape[-4] * shape[-2], shape[-1])
