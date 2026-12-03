@@ -293,6 +293,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Draft ASM host-only check/window switches (VLLM_TPU_DRAFT_ASM_FOLD,
+    # _CARRY_LOOP, _ONE, and _CAP alter compiled programs and remain hashed).
+    "VLLM_TPU_DRAFT_ASM_CHECK_STEPS",
+    "VLLM_TPU_DRAFT_ASM_AB",
+    "VLLM_TPU_DRAFT_ASM_CARRY_LOOP_AB",
+    "VLLM_TPU_DRAFT_ASM_ONE_AB",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
