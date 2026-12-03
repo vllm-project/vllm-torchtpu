@@ -25,6 +25,7 @@ import math
 import os
 import re
 import types
+import typing
 
 import jax
 import jax.numpy as jnp
@@ -183,10 +184,42 @@ def _fp4_scales(scale_ref, k_row, v_row):
     return jnp.where(jnp.isfinite(sk), sk, 0.0), jnp.where(jnp.isfinite(sv), sv, 0.0)
 
 
+class _FullPage(typing.NamedTuple):
+    """DECODE_OPT "fullpage": a page slot holding every KV head of the page
+    ``[1, S / 8, 4, heads * 2D]`` (one contiguous page DMA) and the KV head
+    a group reads. Only `_fp4_kv_words` reads it (any other reader fails at
+    trace time instead of reading the wrong head)."""
+
+    ref: typing.Any
+    head: typing.Any
+    heads: int
+
+
 def _fp4_kv_words(kv_ref, mode: str):
     """K and V words ``[S / 8, D]`` u32 of a 4-bit page ``[1, S / 8, 4, 2D]``
     (`_fp4_ints`' rows, unbitcast), read through a 2D view of the page so
-    no vector relayout assembles the rows (K16 "rl<mode>")."""
+    no vector relayout assembles the rows (K16 "rl<mode>"). A `_FullPage`
+    (mode "s") reads its head's rows of the whole page: the [S / 8, heads *
+    2D] words as [S / 8 * 2 * heads, D] rows (row ``r * 2 * heads + 2 * h``
+    head h's K, ``+ 1`` its V), every head's rows loaded and the group's
+    selected (static strided loads; the same values bit for bit)."""
+    if isinstance(kv_ref, _FullPage):
+        assert mode == "s", mode
+        words = kv_ref.ref.bitcast(jnp.uint32)
+        rows, width = words.shape[1], words.shape[3]
+        heads = kv_ref.heads
+        half = width // (2 * heads)
+        flat = words.reshape(rows * 2 * heads, half)
+        k = v = None
+        for h in range(heads):
+            k_h = flat[pl.ds(2 * h, rows, stride=2 * heads), :]
+            v_h = flat[pl.ds(2 * h + 1, rows, stride=2 * heads), :]
+            if k is None:
+                k, v = k_h, v_h
+            else:
+                k = jnp.where(kv_ref.head == h, k_h, k)
+                v = jnp.where(kv_ref.head == h, v_h, v)
+        return k, v
     words = kv_ref.bitcast(jnp.uint32)
     rows, width = words.shape[1], words.shape[3]
     half = width // 2
@@ -707,6 +740,7 @@ def _kernel(
     pair: bool = False,
     table_rows=None,
     carry_full_width: bool = False,
+    full_page: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -1088,6 +1122,9 @@ def _kernel(
                 """Key, page ref and scale page ref of the group's slot `g`."""
                 page = work_page_ref[msa_attention._slot(meta, pages_per_step, g)]
                 scale_ref = scale_buf_ref.at[half, g] if fp4 else None
+                if full_page:
+                    heads = kv_hbm_ref.shape[-1] // (2 * q_ref.shape[-1])
+                    return page, _FullPage(buf_ref.at[half, g], group_head(w), heads), scale_ref
                 return page, buf_ref.at[half, g], scale_ref
 
         else:
@@ -1953,6 +1990,7 @@ def _kernel(
             if table_rows is None
             else (copy_rows, wait_rows, row_page, table_rows[2], row_slots)
         ),
+        full_page=full_page,
     )
 
 
@@ -1960,7 +1998,7 @@ def _pair_loop(
     group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
-    group_head, o_ref, rows=None,
+    group_head, o_ref, rows=None, full_page=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them two at a time, both
@@ -1980,13 +2018,23 @@ def _pair_loop(
     call's start, group ``g + 2``'s when group ``g``'s page copies start
     (after they read their own rows), so every group's rows are in flight
     for a group's start before they are waited on. The page copies are the
-    same: the same pages into the same slots."""
+    same: the same pages into the same slots.
+
+    With `full_page` (DECODE_OPT "fullpage"), each page visit copies the
+    whole page (every KV head, one contiguous DMA) into a slot as wide, and
+    the group reads its head's rows of it (`_FullPage`), instead of a
+    strided copy of its head's slice."""
     ring = sem_ref.shape[0]
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
 
     def copies(slot, sem_slot, page, kv_head, n=1, g=0):
-        src = kv_hbm_ref.at[pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)]
+        if full_page:
+            src = kv_hbm_ref.at[pl.ds(page, n)]
+        else:
+            src = kv_hbm_ref.at[
+                pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)
+            ]
         out = [
             pltpu.make_async_copy(
                 src, buf_ref.at[slot, pl.ds(g, n), 0], sem_ref.at[sem_slot, 0]
@@ -2190,6 +2238,7 @@ def _attention_call(
     pair=False,
     carry_full_width=False,
     pair_rows=False,
+    full_page=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2290,6 +2339,20 @@ def _attention_call(
         not cache_size and (not pair or bool(pair_rows)) and not packed_short
     )
     row_slots = ring
+    # DECODE_OPT "fullpage": paired streamed 4-bit decode calls read through
+    # the K16 "rls" view (the only reader of `_FullPage`) over a cache of
+    # more than one KV head; elsewhere the head-slice copies stay.
+    full_page = bool(
+        full_page and pair and pair_rows and table_rows and fp4
+        and "k16:rls" in k16 and kv_cache.shape[-1] > row_width
+    )
+    if full_page:
+        _proof(
+            DECODE_OPT_ENV + ":fullpage",
+            f"MSA decode pair+rows copies whole {kv_cache.shape[-1] // row_width}-head"
+            f" pages ({rows_per_page * packing * kv_cache.shape[-1]} B a DMA)",
+        )
+    slot_width = kv_cache.shape[-1] if full_page else row_width
     if table_rows and rows_short:
         page_table = jnp.pad(page_table, (0, _TABLE_ROW - rows_short))
     # Page buffers: a ring of groups, or (page cache) one flat array of
@@ -2354,7 +2417,7 @@ def _attention_call(
                 ]
             ),
             pltpu.VMEM(
-                buffers + (1, rows_per_page, packing, row_width), kv_cache.dtype
+                buffers + (1, rows_per_page, packing, slot_width), kv_cache.dtype
             ),
             pltpu.SemaphoreType.DMA(semaphores),
             *scale_scratch,
@@ -2390,6 +2453,7 @@ def _attention_call(
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
             pair=pair,
             carry_full_width=carry_full_width,
+            full_page=full_page,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -2421,7 +2485,7 @@ def _attention_call(
                     msa_attention._VMEM_LIMIT_BYTES,
                     min(
                         63 * 1024 * 1024,
-                        buffers[0] * (rows_per_page * packing * row_width + (
+                        buffers[0] * (rows_per_page * packing * slot_width + (
                             scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
                         )) + 16 * 1024 * 1024,
                     ),
@@ -3106,7 +3170,11 @@ def decode_opt() -> dict:
     the paired calls keep the page table out of SMEM and copy each group's
     table rows into an SMEM ring, as streamed unpaired calls do
     (`_pair_loop`), instead of scalar-prefetching the whole table (~8.5 us a
-    call at 512 KiB). Empty = off (the defaults)."""
+    call at 512 KiB); ``fullpage`` (with ``pair`` and ``rows``): those calls
+    copy each page whole (every KV head of the cache, one contiguous DMA)
+    instead of a strided slice per KV head, and each group reads its head's
+    rows of the slot (`_FullPage`; DCP 4: 32 KB instead of 16 KB, same
+    values). Empty = off (the defaults)."""
     spec = os.environ.get(DECODE_OPT_ENV, "").strip()
     opt = {}
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
@@ -3119,6 +3187,8 @@ def decode_opt() -> dict:
             opt["pair"] = True
         elif key == "rows" and not val:
             opt["rows"] = True
+        elif key == "fullpage" and not val:
+            opt["fullpage"] = True
         else:
             raise ValueError(f"{DECODE_OPT_ENV}: unknown item {item!r} in {spec!r}")
     if opt:
@@ -3139,6 +3209,11 @@ def decode_pair() -> bool:
 def decode_pair_rows() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
     return {"pair", "rows"} <= _decode_items()
+
+
+def decode_full_page() -> bool:
+    """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair``, ``rows`` and ``fullpage``."""
+    return {"pair", "rows", "fullpage"} <= _decode_items()
 
 
 # 4-bit prefill calls with a page cache pick their tiles per call from the
@@ -3398,7 +3473,9 @@ def _chunked_call(
             "MSA decode tiles run two at a time (pair"
             + (", table rows streamed)" if rows else ")"),
         )
-        call = functools.partial(call, pair=True, pair_rows=rows)
+        call = functools.partial(
+            call, pair=True, pair_rows=rows, full_page=decode_full_page()
+        )
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         return _one_call_heads(

@@ -22,6 +22,8 @@ TensorCore, per variant:
   nopd       K16 "nopd" probe: no copies, no attention work (wrong output)
   pair       TPU_MINIMAX_M3_MSA_DECODE_OPT=pair (table scalar-prefetched)
   pairrows   TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows
+  pairrowsfp TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows+fullpage (whole-page
+             DMAs of both KV heads)
 
 L chained layers in one program (each layer's selection depends on the
 previous output through a zero add); per-layer cost = (t_L - t_1) / (L - 1)
@@ -68,6 +70,7 @@ VARIANTS = {
     "nopd": {"K16": K16 + "+nopd", "OPT": ""},
     "pair": {"K16": K16, "OPT": "pair"},
     "pairrows": {"K16": K16, "OPT": "pair+rows"},
+    "pairrowsfp": {"K16": K16, "OPT": "pair+rows+fullpage"},
 }
 
 
@@ -211,20 +214,25 @@ def main():
                 line[name] = round(per, 2)
                 line[name + "_t1"] = round(t1, 2)
                 line[name + "_compile_s"] = round(cs, 1)
-                if name == "base":
+                if ref is None:  # the first variant run is the bitwise reference
                     ref = res
-                elif ref is not None and name in ("pair", "pairrows"):
+                    line["ref"] = name
+                elif name in ("pair", "pairrows", "pairrowsfp"):
                     a = jax.tree.leaves(ref)
                     b = jax.tree.leaves(res)
                     line[name + "_bitwise"] = all(
                         bool(jnp.array_equal(x, y)) for x, y in zip(a, b)
                     )
             if isinstance(line.get("base"), float):
-                for name in ("pair", "pairrows"):
+                for name in ("pair", "pairrows", "pairrowsfp"):
                     if isinstance(line.get(name), float):
                         line[name + "_save_ms_x60"] = round(
                             (line["base"] - line[name]) * 60 / 1000, 3
                         )
+            if isinstance(line.get("pairrows"), float) and isinstance(
+                line.get("pairrowsfp"), float
+            ):
+                line["fp_vs_pairrows_us"] = round(line["pairrows"] - line["pairrowsfp"], 2)
             print("MSADEC " + json.dumps(line), flush=True)
 
 
