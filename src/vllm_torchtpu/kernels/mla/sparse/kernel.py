@@ -3882,6 +3882,7 @@ def prepare_outputs(
         "packed_rope",
         "packed_gather",
         "out_vmem",
+        "q_vmem",
         "gather_window_cache",
     ),
 )
@@ -3944,6 +3945,7 @@ def sparse_ragged_paged_attention(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
+    q_vmem: bool = False,
     gather_window_cache: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
@@ -4669,6 +4671,7 @@ def sparse_ragged_paged_attention(
             packed_rope=packed_rope,
             packed_gather=packed_gather and group_tab is not None,
             out_vmem=out_vmem,
+            q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
             **extra,
         )
@@ -4871,6 +4874,7 @@ def sparse_attention_chunk(
     packed_rope: bool = False,
     packed_gather: bool = False,
     out_vmem: int = 0,
+    q_vmem: bool = False,
     gather_window_cache: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
@@ -5261,7 +5265,7 @@ def sparse_attention_chunk(
         if send_exchange is not None:
             scope_name += "-xa2a"
         if out_vmem:
-            scope_name += "-ov"
+            scope_name += "-ov-qv" if q_vmem else "-ov"
         num_prefetch = len(scalar_prefetches)
         # Merge pieces: q is read-only; the lse input (and the carried piece
         # output, the operand after it) alias the two outputs.
@@ -5416,8 +5420,9 @@ def sparse_attention_chunk(
                 for x, r in zip(operands, roles)
             ]
         if out_vmem:
+            unpinned = ("lse", "q", "q_pe") if q_vmem else ("lse",)
             operands = [
-                x if r == "lse" else pltpu.with_memory_space_constraint(x, pltpu.HBM)
+                x if r in unpinned else pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x, r in zip(operands, roles)
             ]
         return kernel(*scalar_prefetches, *operands)
