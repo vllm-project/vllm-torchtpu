@@ -691,10 +691,10 @@ def _max_window(
         - _WIDTHS[-1] * (num_heads + 8) * head_dim * 4
     )
     # Halved, not trimmed, for the key (a step's tokens split into whole
-    # windows), down to the 1,024 tokens of the first version: larger page
-    # tables go to the tiles (`supports`).
+    # windows), down to 512 tokens so 1M DCP4 round-factor-2 buffers (16,384
+    # keys) still fit the 24-bit (page, token) field beside the 7-bit limit.
     keys = ((_NO_PAIR >> _LIMIT_BITS) - 1) // max(num_keys, 1)
-    while 1 << _token_bits(window) > keys and window > 1024:
+    while 1 << _token_bits(window) > keys and window > 512:
         window //= 2
     align = 128 if return_lse else 8
     return min(window, max(budget, 0) // token_bytes) // align * align
