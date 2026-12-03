@@ -40,7 +40,9 @@ the first / second all-reduce as one round (measured slower, j-bc81d93d); hier
 runs both all-reduces in-kernel with the served two-level protocol on the
 served TPU_TP_PALLAS_ALL_REDUCE_HIER_* rows, hier<N> from N padded rows (same
 bits as the served two-level kernel there, not the flat one); wdma fetches the router and
-shared-expert weights in-kernel at entry (measured slower, j-5ac21e88).
+shared-expert weights in-kernel at entry (measured slower, j-5ac21e88);
+gate_bf16 registers a bf16 copy of the router weight on each armed layer that
+both the served router and the kernel read (persist_bf16_router).
 
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
 all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
@@ -168,7 +170,25 @@ def _build_op(mesh, n: int, statics: tuple, hier=None):
     return op
 
 
-OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier")
+OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "hier", "gate_bf16")
+
+
+def persist_bf16_router(moe: Any) -> None:
+    """gate_bf16: register the bf16 copy of the router weight on the gate (moe.ROUTER_BF16). The layer's served
+    router (MiniMaxM3MoE._router_logits) and Kernel A both read it, so the two decode subgraphs keep the same
+    operand list; the served logits keep their bits (default-precision f32 matmul rounds the weight to bf16)."""
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    g = moe.gate.weight
+    moe.gate.register_buffer(ROUTER_BF16, g.detach().to(torch.bfloat16), persistent=False)
+
+
+def router_weight(moe: Any) -> torch.Tensor:
+    """The router operand Kernel A takes: the bf16 copy when gate_bf16 registered one, else the f32 weight."""
+    from vllm_torchtpu.models.minimax_m3.moe import ROUTER_BF16
+
+    w16 = moe.gate._buffers.get(ROUTER_BF16)
+    return moe.gate.weight if w16 is None else w16
 
 
 def options() -> tuple[str, ...]:
@@ -228,6 +248,8 @@ def arm(model: torch.nn.Module) -> int:
                    float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2),
                    options())
         layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics, hier)
+        if "gate_bf16" in opts:
+            persist_bf16_router(moe)
         count += 1
     logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s%s (opts %s)",
                    MAX_TOKENS, count, f" (not armed: {reasons})" if reasons else "",
@@ -316,6 +338,6 @@ def forward(layer: Any, positions: torch.Tensor, hidden_states: torch.Tensor, re
     if start is None:
         start = torch.zeros((), dtype=torch.int32, device=partial.device)
     return layer.__dict__[OP_ATTR](
-        partial, residual, rank, norm_w, moe.gate.weight, gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
+        partial, residual, rank, norm_w, router_weight(moe), gu.weight, gu.weight_scale, dn.weight, dn.weight_scale,
         moe.e_score_correction_bias, is_padding, rx, routed.w13_weight, routed.w2_weight,
         routed.w13_weight_scale, routed.w2_weight_scale, start, routed._tpd_w, routed._tpd_s)

@@ -391,3 +391,17 @@ def test_hier_from_small_rows_matches_served(t):
     # Fault control: the flat protocol is not the two-level one at these rows.
     flat, _ = _run(t, _weights(seed=7), hier_spec=spec)
     assert _report(flat, want)["residual"]["ndiff"] > 0
+
+
+def test_bf16_router_operand_is_bitwise():
+    """gate_bf16: the kernel on the persisted bf16 router copy gives the bits of the f32 weight (the kernel casts it
+    to bf16 for the router matmul either way). Fault: a perturbed copy changes the routing."""
+    wts = _weights(seed=14)
+    base, _ = _run(8, wts)
+    w16 = dict(wts, gate_w=wts["gate_w"].astype(BF16))
+    got, _ = _run(8, w16)
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+    bad = dict(wts, gate_w=w16["gate_w"].at[:, :64].multiply(-1))
+    got, _ = _run(8, bad)
+    assert not np.array_equal(got[3], base[3])
