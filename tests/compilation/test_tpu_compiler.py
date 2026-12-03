@@ -206,6 +206,7 @@ class TestTpuCompilerCache:
             "RAIDEN_DISABLE_SINGLETON_WORKER",
             "RAIDEN_SHM_KEY",
             "SPEC_WARMUP",
+            "VLLM_TPU_STAGE_FAST_CALL",
             "TORCH_TPU_BASE_PORT",
             "TORCH_TPU_MP_RENDEZVOUS_PORT",
             "TPU_LOCAL_RANK_OFFSET",
