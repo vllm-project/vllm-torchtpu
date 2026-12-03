@@ -5308,6 +5308,34 @@ class TPUModelRunner(GPUModelRunner):
             [get_tensor_model_parallel_rank()], dtype=torch.int32, device=self.device
         )
 
+    def _verify_row_split(self) -> tuple[torch.Tensor, int] | None:
+        """TPU_SPEC_VERIFY_ROW_SPLIT: (this rank as a device tensor, TP size)
+        for the rejection sampler, which then runs the non-greedy verify's
+        vocabulary-wide row work on 1/tp of the rows and all-gathers the
+        per-row results; None when off or the TP group does not span the
+        step."""
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        tp = get_tensor_model_parallel_world_size()
+        if not (
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT
+            and self.speculative_config is not None
+            and self._pp_is_last
+            and not self.is_pooling_model
+            and tp > 1
+            # An idle lockstep engine replays the busy ranks' collectives.
+            and not self._dp_lockstep_enabled()
+        ):
+            return None
+        logger.info("Spec verify: sampler rows split over %d TP ranks.", tp)
+        rank = torch.tensor(
+            [get_tensor_model_parallel_rank()], dtype=torch.int32, device=self.device
+        )
+        return rank, tp
+
     def _synthetic_verify_logits(
         self,
         hidden_states: torch.Tensor,
@@ -6583,6 +6611,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.model, self._dp_lockstep_enabled()
             )
         self._synthetic_row_rank = self._synthetic_row_split_rank()
+        if self.rejection_sampler is not None:
+            self.rejection_sampler.verify_row_split = self._verify_row_split()
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
