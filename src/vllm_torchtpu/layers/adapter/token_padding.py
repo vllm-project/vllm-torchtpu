@@ -24,20 +24,57 @@ class TokenPaddingState:
     """Track token padding."""
 
     local_padding_mask: torch.Tensor
+    # This rank's valid-token count as a 1-element int32 device tensor, read by
+    # every MoE layer; allocated and updated only with track_valid_tokens=True.
+    local_valid_tokens: torch.Tensor | None = None
+    # Sequence-parallel MoE only: this rank's TP rank as a 1-element int64
+    # device tensor, and the TP group size. The mask covers the DP rank's whole
+    # step and TP rank r owns rows [r * n, (r + 1) * n) of it.
+    sequence_parallel_rank: torch.Tensor | None = None
+    sequence_parallel_size: int = 1
 
     @classmethod
-    def create(cls, max_local_tokens: int, device) -> "TokenPaddingState":
+    def create(
+        cls,
+        max_local_tokens: int,
+        device,
+        *,
+        track_valid_tokens: bool = False,
+        sequence_parallel_rank: int | None = None,
+        sequence_parallel_size: int = 1,
+    ) -> "TokenPaddingState":
         local_padding_mask = torch.zeros(
             max_local_tokens, dtype=torch.bool, device=device
         )
-        return cls(local_padding_mask=local_padding_mask)
+        local_valid_tokens = (
+            torch.zeros(1, dtype=torch.int32, device=device)
+            if track_valid_tokens
+            else None
+        )
+        rank = (
+            None
+            if sequence_parallel_rank is None
+            else torch.tensor(
+                [sequence_parallel_rank], dtype=torch.int64, device=device
+            )
+        )
+        return cls(
+            local_padding_mask=local_padding_mask,
+            local_valid_tokens=local_valid_tokens,
+            sequence_parallel_rank=rank,
+            sequence_parallel_size=sequence_parallel_size,
+        )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
-        """Write this rank's token padding mask."""
+        """Write this rank's token padding mask (and valid count if enabled)."""
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
         self.local_padding_mask.copy_(host)
+        if self.local_valid_tokens is not None:
+            self.local_valid_tokens.copy_(
+                torch.tensor([local_valid_tokens], dtype=torch.int32)
+            )
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]
@@ -46,6 +83,13 @@ class TokenPaddingState:
 def set_padding_state(state: "TokenPaddingState | None") -> None:
     global _padding_state
     _padding_state = state
+
+
+def get_local_valid_tokens() -> torch.Tensor | None:
+    """Return this rank's 1-element int32 valid-row count tensor, or None."""
+    if _padding_state is None:
+        return None
+    return _padding_state.local_valid_tokens
 
 
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
@@ -59,8 +103,40 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def _local_padding_mask(
+    state: TokenPaddingState, num_tokens: int, is_sequence_parallel: bool
+) -> torch.Tensor:
+    """The padding mask of this rank's `num_tokens` local rows.
+
+    Under sequence-parallel MoE the rows are this TP rank's shard of the step.
+    The shard is selected with the rank as a device tensor, not a Python int,
+    so every TP rank traces the same graph.
+    """
+    if not is_sequence_parallel:
+        return state.get_local_padding_mask(num_tokens)
+    if state.sequence_parallel_rank is None:
+        raise ValueError(
+            "Sequence-parallel MoE needs a TokenPaddingState created with "
+            "sequence_parallel_rank."
+        )
+    tp_size = state.sequence_parallel_size
+    mask_len = state.local_padding_mask.shape[0]
+    if mask_len < tp_size * num_tokens:
+        raise ValueError(
+            f"Sequence-parallel MoE padding mask length ({mask_len}) cannot "
+            f"cover tp_size ({tp_size}) * num_tokens ({num_tokens})."
+        )
+    shards = state.local_padding_mask[: tp_size * num_tokens].reshape(
+        tp_size, num_tokens
+    )
+    return shards.index_select(0, state.sequence_parallel_rank)[0]
+
+
 def zero_routing_weights_for_padding(
-    topk_ids: torch.Tensor, topk_weights: torch.Tensor, is_local_tensor: bool = False
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    is_local_tensor: bool = False,
+    is_sequence_parallel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Set routing weights to 0 for padded tokens.
 
@@ -71,7 +147,11 @@ def zero_routing_weights_for_padding(
         topk_ids: Selected expert IDs for each token.
         topk_weights: Routing weights for each token.
         is_local_tensor: Whether topk_ids and topk_weights are local tensors
-            (i.e. not gathered across DP ranks). If True, skips DP all_gather.
+            (i.e. not yet gathered across ranks). If True, skips DP/PCP
+            all_gather, and under sequence-parallel MoE slices this TP rank's
+            shard of ``local_padding_mask``.
+        is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
+            across the TP group (sequence parallel).
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: The (topk_ids, topk_weights) tensors
@@ -81,7 +161,9 @@ def zero_routing_weights_for_padding(
         return topk_ids, topk_weights
     num_tokens = topk_ids.shape[0]
     if is_local_tensor:
-        is_padding = _padding_state.get_local_padding_mask(num_tokens)
+        is_padding = _local_padding_mask(
+            _padding_state, num_tokens, is_sequence_parallel
+        )
     else:
         from vllm.distributed.parallel_state import get_dp_group
 
@@ -109,7 +191,9 @@ def zero_routing_weights_for_padding(
     return topk_ids, topk_weights
 
 
-def mask_router_logits_for_padding(router_logits: torch.Tensor) -> torch.Tensor:
+def mask_router_logits_for_padding(
+    router_logits: torch.Tensor, is_sequence_parallel: bool = False
+) -> torch.Tensor:
     """Replace padded rows of local router_logits with NaN.
 
     Used by the fused EP MoE path (`fused_moe_ep`), which takes this rank's
@@ -119,8 +203,13 @@ def mask_router_logits_for_padding(router_logits: torch.Tensor) -> torch.Tensor:
     row as unrouted (`topk_weights = 0.0`, `topk_idx = e_total`) so it is
     skipped by the routing histogram, slab scatters, cross-chip DMAs, and
     expert matmuls.
+
+    `is_sequence_parallel` says the rows are this TP rank's shard of the step
+    (a sequence-parallel MoE layer).
     """
     if _padding_state is None:
         return router_logits
-    is_padding = _padding_state.get_local_padding_mask(router_logits.shape[0])
+    is_padding = _local_padding_mask(
+        _padding_state, router_logits.shape[0], is_sequence_parallel
+    )
     return torch.where(is_padding[:, None], float("nan"), router_logits)

@@ -40,6 +40,16 @@ steps:
     commands:
       - bash .buildkite/scripts/publish_nightly_images.sh
 
+  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+    key: publish_nightly_experimental_gar
+    depends_on: nightly_images
+    if: build.branch == "main"
+    soft_fail: true
+    agents:
+      queue: release-vllm-torchtpu
+    commands:
+      - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
+
   # --- A release ------------------------------------------------------------
 
   - label: ":clipboard: Preflight: version, CI, PyPI"
@@ -78,12 +88,7 @@ steps:
     agents:
       queue: release-vllm-torchtpu
     commands:
-      - |
-        set -euo pipefail
-        VERSION="$$(buildkite-agent meta-data get release-version)"
-        bash .buildkite/scripts/build_vllm_torchtpu.sh "$$VERSION"
-        buildkite-agent artifact upload "dist/vllm_torchtpu-*.whl"
-        buildkite-agent artifact upload "dist/vllm_torchtpu-*.tar.gz"
+      - bash .buildkite/release/build_vllm_torchtpu_wheel.sh
 
   - label: ":mag: Check the wheels install from PyPI"
     key: check_wheels

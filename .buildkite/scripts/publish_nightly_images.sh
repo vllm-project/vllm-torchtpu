@@ -151,6 +151,9 @@ for TARGET in "${TARGETS[@]}"; do
   echo "--- :docker: Pushing ${DATE_IMAGE} and ${LATEST_IMAGE} to Artifact Registry"
   docker push "${DATE_IMAGE}"
   docker push "${LATEST_IMAGE}"
+  if [[ "${TARGET}" == "dev" && -n "${BUILDKITE:-}" ]]; then
+    buildkite-agent meta-data set nightly_date_tag "${DATE_TAG}" || true
+  fi
 
   echo "--- :docker: Pushing extra images ${EXTRA_DATE_IMAGE} and ${EXTRA_LATEST_IMAGE} to Artifact Registry"
   docker push "${EXTRA_DATE_IMAGE}"
