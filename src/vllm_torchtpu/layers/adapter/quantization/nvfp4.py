@@ -215,11 +215,14 @@ def _prepare_moe_weights(
         requant_block = int(requant_block)
         hidden, inter = w13.shape[-1] * 2, w2.shape[-1] * 2
         if hidden % requant_block == 0 and inter % requant_block == 0:
+            # Only pass the TPU_MOE_FP4_SCALE_BF16 option when set: the default
+            # call keeps the 3-argument form.
+            extra = {"bf16_scale": True} if bf16_scale else {}
             w13, s13 = requant_load_kmajor_fp4(
-                fresh_buffer(w13), w13_scale_f, requant_block, bf16_scale
+                fresh_buffer(w13), w13_scale_f, requant_block, **extra
             )
             w2, s2 = requant_load_kmajor_fp4(
-                fresh_buffer(w2), w2_scale_f, requant_block, bf16_scale
+                fresh_buffer(w2), w2_scale_f, requant_block, **extra
             )
             return (w13, w2, s13, s2), f"FP4 (jax requant block-{requant_block})"
         # Pad each gate/up half and w2's contracting dimension together.
