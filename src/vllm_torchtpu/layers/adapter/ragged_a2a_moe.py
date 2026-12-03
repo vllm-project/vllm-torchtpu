@@ -38,6 +38,10 @@ from vllm.distributed.parallel_state import get_dp_group, get_ep_group, get_tp_g
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+from vllm_torchtpu.kernels.megablox.exchange_plan import (
+    ExchangePlanGeometry,
+    exchange_plan_supported,
+)
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.fused_moe import routed_rows_per_decode_step
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -611,8 +615,38 @@ def capacity_factors(dp_size: int, *, placed: bool) -> tuple[float, float]:
     return _LARGE_FACTORS_PLACED if placed else _LARGE_FACTORS_LINEAR
 
 
+def supports_replica_balance(*, topk: int, slots_per_rank: int) -> bool:
+    """Return whether ``exchange_plan`` can run per-step replica balancing.
+
+    Args:
+        topk: Active experts routed per token.
+        slots_per_rank: Physical expert slots hosted per EP rank.
+
+    Returns:
+        True iff the active ``(dp, tp)`` mesh and slot geometry satisfy
+        ``exchange_plan_supported`` for decode token buckets.
+    """
+    mesh = get_dp_tp_mesh()
+    return exchange_plan_supported(
+        ExchangePlanGeometry(
+            num_members=int(mesh.shape[DP_AXIS]),
+            tp_size=int(mesh.shape[TP_AXIS]),
+            num_tokens=1,
+            topk=topk,
+            slots_per_rank=slots_per_rank,
+            order_bits=ROUTE_ORDER_BITS,
+        )
+    )
+
+
 def _validate_replica_spec(spec: RaggedA2AOpSpec) -> None:
     """Reject unsupported replica or replica-plan op specifications."""
+    if spec.copies_per_rank < 0:
+        msg = f"copies_per_rank must be non-negative, got {spec.copies_per_rank}"
+        raise ValueError(msg)
+    if spec.copies_per_rank > 0 and not spec.replicas:
+        msg = "copies_per_rank > 0 requires replicas on the layer"
+        raise ValueError(msg)
     if spec.replicas and not spec.scaled:
         msg = "Expert replicas require scaled experts"
         raise ValueError(msg)
@@ -783,7 +817,8 @@ def _get_op(spec: RaggedA2AOpSpec) -> Callable[..., torch.Tensor]:
     _OPS[spec] = op
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | "
-        "use_sparse_core=%s onehot_threshold=%d step_routed_rows=%d | shared=%s",
+        "use_sparse_core=%s onehot_threshold=%d step_routed_rows=%d | "
+        "shared=%s replicas=%s balanced=%s copies_per_rank=%d",
         spec.topk,
         spec.activation,
         mesh.shape[DP_AXIS],
@@ -792,6 +827,9 @@ def _get_op(spec: RaggedA2AOpSpec) -> Callable[..., torch.Tensor]:
         spec.onehot_moe_permute_threshold,
         step_routed_rows,
         spec.shared,
+        spec.replicas,
+        spec.balanced,
+        spec.copies_per_rank,
     )
     _log_capacity(mesh, config, step_routed_rows)
     return op
@@ -957,6 +995,7 @@ def run_ragged_a2a_layer(
 def _validate_call_tensors(
     batch: RaggedA2ABatch,
     weights: RaggedA2AWeightTensors,
+    copies_per_rank: int,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Validate runtime tensors and return ``(experts_start, scales)``."""
     if batch.experts_start is None:
@@ -967,6 +1006,12 @@ def _validate_call_tensors(
         raise ValueError(msg)
     if batch.replica_plan is not None and batch.replicas is None:
         msg = "replica_plan needs replicas on the layer"
+        raise ValueError(msg)
+    if copies_per_rank < 0:
+        msg = f"copies_per_rank must be non-negative, got {copies_per_rank}"
+        raise ValueError(msg)
+    if copies_per_rank > 0 and batch.replicas is None:
+        msg = "copies_per_rank > 0 requires replicas on the layer"
         raise ValueError(msg)
     scales: tuple[torch.Tensor, ...] = (
         (weights.w1_scale, weights.w2_scale)
@@ -995,7 +1040,9 @@ def ragged_a2a_fused_moe_gmm(
     Returns:
         Output tensor matching ``batch.hidden_states.shape``.
     """
-    experts_start, scales = _validate_call_tensors(batch, weights)
+    experts_start, scales = _validate_call_tensors(
+        batch, weights, options.copies_per_rank
+    )
     use_sparse_core = (
         options.use_sparse_core
         if options.use_sparse_core is not None

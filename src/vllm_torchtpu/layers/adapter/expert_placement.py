@@ -20,12 +20,12 @@ what slot order:
      "layers": {"3": [[17, 250, ...24 ids...], ...16 ranks...],
                 "7": [[94, 13, ...24 ids...], ...16 ranks...], ...}}
 
-A listed layer is a PERMUTATION of its experts: one list per EP rank, each
-holding experts / shards of them (24 above), and every expert appears exactly
-once. Placement only moves
-experts between ranks; it never replicates one, so every rank keeps the
-checkpoint's expert count and memory. Layers that are not listed keep the
-checkpoint's contiguous blocks.
+A listed layer is a PERMUTATION of its experts in its first experts / shards
+slots per rank (24 above), where every expert appears exactly once. Optionally,
+a table may specify ``"copies_per_rank": C`` (default 0) so each rank appends
+``C`` trailing copy slots holding redundant copies of other ranks' primaries
+(up to ``REPLICA_INSTANCES`` total instances per expert across distinct ranks).
+Layers that are not listed keep the checkpoint's contiguous blocks.
 
 A placed layer is renumbered at load: expert `ranks[r][j]` becomes expert
 `r * (experts / shards) + j`, its SLOT.
@@ -52,12 +52,23 @@ within a few dozen tokens; a tie carries no router preference, so quality does
 not move.
 """
 
+from __future__ import annotations
+
 import functools
+import hashlib
+import importlib
+import inspect
 import json
+import operator
 import re
 import subprocess
+import sys
+import threading
+import types
 from dataclasses import dataclass
+from typing import Protocol, cast
 
+import numpy as np
 import torch
 
 from vllm_torchtpu import envs
@@ -76,11 +87,25 @@ _DRAFTER_RE = re.compile(r"(?:^|\.)mtp\.(?:layers\.)?(\d+)\.")
 # A stalled GCS or metadata endpoint must not hang model init on every rank.
 _GCS_READ_TIMEOUT_S = 120
 
-# The attribute a placed RoutedExperts layer holds its slot order under:
-# entry s is the checkpoint's id of the expert in slot s.
+# The attribute a placed RoutedExperts layer holds its primary slot order under:
+# entry s is the checkpoint's id of the primary expert in slot s.
 EXPERT_ORDER_ATTR = "_tpu_expert_order"
 # Set on a placed RoutedExperts layer once its router is in slot order.
 ROUTER_RENUMBERED_ATTR = "_tpu_router_renumbered"
+
+_COPY_SLOT_HOOK_ATTR = "_tpu_copy_slot_hook"
+_FACTORY_NAME = "FusedMoEFactory"
+_CALC_MAPS_NAME = "_calculate_expert_maps"
+_EXPERT_MAP_ATTR = "_expert_map"
+_LOCAL_EXPERTS_ATTR = "_local_num_experts"
+_HOST_MAP_SOURCE_ATTR = "_tpu_expert_map_source"
+_HOST_MAP_VERSION_ATTR = "_tpu_expert_map_version"
+_HOST_MAP_CACHE_ATTR = "_tpu_expert_map_host"
+_REPLICA_TABLE_ROWS = 3
+_TENSOR_VERSION = operator.attrgetter("_version")
+
+# Thread-local layer prefix captured while FusedMoEFactory builds a layer.
+_FACTORY_STATE = threading.local()
 
 # Layer index -> the EP rank whose slots this process's expert map holds, for
 # every layer whose expert map follows the placement. The fetch-time filter
@@ -95,31 +120,291 @@ _PERMUTED_LAYERS: set[int] = set()
 
 @dataclass(frozen=True)
 class Placement:
+    """Validated per-layer expert placement with optional trailing copy slots."""
+
     experts: int
     shards: int
     layers: dict[int, tuple[tuple[int, ...], ...]]
+    copies_per_rank: int = 0
+
+    @property
+    def per_rank(self) -> int:
+        """Primary expert slots hosted per EP rank (``experts // shards``)."""
+        return self.experts // self.shards
+
+    @property
+    def slots_per_rank(self) -> int:
+        """Total physical slots per EP rank (primaries followed by copies)."""
+        return self.per_rank + self.copies_per_rank
+
+    @property
+    def placed_layers(self) -> tuple[int, ...]:
+        """Sorted layer indices listed in this placement table."""
+        return tuple(sorted(self.layers))
 
     def ranks(self, layer: int) -> tuple[tuple[int, ...], ...] | None:
         """Per rank, the global experts it holds in slot order; None if unlisted."""
         return self.layers.get(layer)
 
+    def primary_order(self, layer: int) -> tuple[int, ...]:
+        """Return primary checkpoint expert IDs in router slot order ``0..E-1``.
+
+        Args:
+            layer: Placed layer index.
+
+        Returns:
+            Tuple of length ``experts`` holding the first ``per_rank`` entries
+            of each rank in rank order.
+        """
+        per_rank = self.per_rank
+        return tuple(
+            expert for held in self.layers[layer] for expert in held[:per_rank]
+        )
+
     def slot_order(self, layer: int) -> tuple[int, ...]:
-        """Entry s: the expert in slot s, r * (experts / shards) + j."""
-        return tuple(e for held in self.layers[layer] for e in held)
+        """Return all checkpoint expert IDs in physical weight-load slot order.
+
+        Args:
+            layer: Placed layer index.
+
+        Returns:
+            Tuple of length ``shards * slots_per_rank`` spanning every rank's
+            primaries followed by its trailing copy slots.
+        """
+        return tuple(expert for held in self.layers[layer] for expert in held)
 
     def slot_table(self, layer: int) -> list[int]:
-        """Entry e: the slot holding expert e."""
+        """Entry e: the primary slot holding expert e."""
         slot = [0] * self.experts
-        for s, e in enumerate(self.slot_order(layer)):
-            slot[e] = s
+        for primary_slot, expert in enumerate(self.primary_order(layer)):
+            slot[expert] = primary_slot
         return slot
+
+    def replica_slots_array(self, layer: int) -> np.ndarray:
+        """Build the ``[3, shards * copies_per_rank]`` int32 replica slot table.
+
+        Row 0 holds each copy slot's own physical slot, row 1 holds its
+        primary's physical slot, and row 2 holds its 1-based contiguous replica
+        index among that primary's copies.
+
+        Args:
+            layer: Placed layer index.
+
+        Returns:
+            Int32 NumPy array of shape ``(3, shards * copies_per_rank)``.
+        """
+        copies = self.copies_per_rank
+        if copies == 0:
+            return np.empty((_REPLICA_TABLE_ROWS, 0), dtype=np.int32)
+        per_rank = self.per_rank
+        slots_per_rank = self.slots_per_rank
+        primary_phys = {
+            expert: (primary_slot // per_rank) * slots_per_rank
+            + (primary_slot % per_rank)
+            for primary_slot, expert in enumerate(self.primary_order(layer))
+        }
+        own_slots: list[int] = []
+        prim_slots: list[int] = []
+        replica_indices: list[int] = []
+        seen: dict[int, int] = {}
+        for rank_idx, held in enumerate(self.layers[layer]):
+            base_slot = rank_idx * slots_per_rank + per_rank
+            for copy_offset, expert in enumerate(held[per_rank:]):
+                own_slots.append(base_slot + copy_offset)
+                prim_slots.append(primary_phys[expert])
+                next_idx = seen.get(expert, 0) + 1
+                seen[expert] = next_idx
+                replica_indices.append(next_idx)
+        return np.asarray([own_slots, prim_slots, replica_indices], dtype=np.int32)
+
+    def replica_plan_for_layer(self, layer: int) -> np.ndarray:
+        """Build the ``[40, 128]`` int32 ``exchange_plan`` replica table.
+
+        Args:
+            layer: Placed layer index.
+
+        Returns:
+            Int32 replica plan lookup table consumed by ``exchange_plan``.
+        """
+        exchange_plan = importlib.import_module(
+            "vllm_torchtpu.kernels.megablox.exchange_plan"
+        )
+        return exchange_plan.replica_plan_table(
+            self.replica_slots_array(layer),
+            slots_per_rank=self.slots_per_rank,
+            ep_size=self.shards,
+        )
+
+    def copy_compile_digest(self) -> str:
+        """Compute a canonical SHA-256 digest for copy-slot compile cache keys.
+
+        Captures table geometry, placed layer indices, and per-layer
+        ``replica_plan_table`` balance eligibility so same-geometry balanced
+        tables reuse compiled executables while balance fallbacks split cleanly.
+
+        Returns:
+            Hexadecimal SHA-256 digest string.
+        """
+        balanced_flags: list[bool] = []
+        for layer_idx in self.placed_layers:
+            try:
+                self.replica_plan_for_layer(layer_idx)
+            except ValueError:
+                balanced_flags.append(False)
+            else:
+                balanced_flags.append(True)
+        payload = {
+            "experts": self.experts,
+            "shards": self.shards,
+            "copies_per_rank": self.copies_per_rank,
+            "placed_layers": list(self.placed_layers),
+            "balanced_flags": balanced_flags,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+
+def _check_copies(
+    source: str,
+    layer_key: str,
+    ranks: tuple[tuple[int, ...], ...],
+    experts: int,
+    per_rank: int,
+) -> None:
+    """Validate trailing copy slots on one layer.
+
+    Each copy must name a valid expert ID in ``0..experts - 1``, no rank may
+    hold two instances of the same expert (primary + copy or duplicate copies),
+    and total instances (primary + copies) per expert must not exceed
+    ``REPLICA_INSTANCES``.
+
+    Args:
+        source: Human-readable placement source path for error context.
+        layer_key: Original layer key string from the JSON object.
+        ranks: Per-rank tuples of length ``per_rank + copies_per_rank``.
+        experts: Total logical experts in the layer.
+        per_rank: Primary expert count per EP rank.
+
+    Raises:
+        ValueError: If any copy ID is out of range, duplicates a slot on the
+            same rank, or exceeds ``REPLICA_INSTANCES`` total instances.
+    """
+    exchange_plan = importlib.import_module(
+        "vllm_torchtpu.kernels.megablox.exchange_plan"
+    )
+    max_instances = int(exchange_plan.REPLICA_INSTANCES)
+    instance_counts = dict.fromkeys(range(experts), 1)
+    for rank_idx, held in enumerate(ranks):
+        primaries = set(held[:per_rank])
+        seen_on_rank = set(primaries)
+        for expert in held[per_rank:]:
+            if not 0 <= expert < experts:
+                msg = (
+                    f"expert placement {source}: layer {layer_key} rank {rank_idx} "
+                    f"copies expert {expert}, outside 0..{experts - 1}"
+                )
+                raise ValueError(msg)
+            if expert in primaries:
+                msg = (
+                    f"expert placement {source}: layer {layer_key} rank {rank_idx} "
+                    f"copies its own primary expert {expert}"
+                )
+                raise ValueError(msg)
+            if expert in seen_on_rank:
+                msg = (
+                    f"expert placement {source}: layer {layer_key} rank {rank_idx} "
+                    f"holds duplicate copy of expert {expert}"
+                )
+                raise ValueError(msg)
+            seen_on_rank.add(expert)
+            instance_counts[expert] += 1
+            if instance_counts[expert] > max_instances:
+                msg = (
+                    f"expert placement {source}: layer {layer_key} expert {expert} "
+                    f"has {instance_counts[expert]} instances, exceeding limit "
+                    f"{max_instances}"
+                )
+                raise ValueError(msg)
+
+
+def _parse_layer_ranks(
+    source: str,
+    layer_key: str,
+    raw_ranks: object,
+    shards: int,
+    slots_per_rank: int,
+) -> tuple[tuple[int, ...], ...]:
+    """Validate and convert one layer's per-rank expert slot lists.
+
+    Rejects non-sequence containers and boolean entries (which JSON/Python
+    otherwise coerce to ``0``/``1``).
+
+    Args:
+        source: Placement source path for error messages.
+        layer_key: Original layer key string from the JSON object.
+        raw_ranks: Raw ``layers[layer_key]`` value.
+        shards: Expected number of EP ranks.
+        slots_per_rank: Expected slot count per rank (primaries + copies).
+
+    Returns:
+        Tuple of per-rank expert ID tuples.
+
+    Raises:
+        ValueError: If container shapes or element types are invalid.
+    """
+    if type(raw_ranks) not in (list, tuple):
+        msg = (
+            f"expert placement {source}: layer {layer_key} must list {shards} "
+            f"ranks of {slots_per_rank} experts each"
+        )
+        raise ValueError(msg)
+    rank_seq = cast("list[object] | tuple[object, ...]", raw_ranks)
+    if len(rank_seq) != shards:
+        msg = (
+            f"expert placement {source}: layer {layer_key} must list {shards} "
+            f"ranks of {slots_per_rank} experts each"
+        )
+        raise ValueError(msg)
+    parsed: list[tuple[int, ...]] = []
+    for raw_held in rank_seq:
+        if type(raw_held) not in (list, tuple):
+            msg = (
+                f"expert placement {source}: layer {layer_key} must list {shards} "
+                f"ranks of {slots_per_rank} experts each"
+            )
+            raise ValueError(msg)
+        held = cast("list[object] | tuple[object, ...]", raw_held)
+        if len(held) != slots_per_rank:
+            msg = (
+                f"expert placement {source}: layer {layer_key} must list {shards} "
+                f"ranks of {slots_per_rank} experts each"
+            )
+            raise ValueError(msg)
+        if any(type(expert) is not int for expert in held):
+            msg = (
+                f"expert placement {source}: layer {layer_key} must contain "
+                "integer expert IDs"
+            )
+            raise ValueError(msg)
+        parsed.append(tuple(cast("tuple[int, ...]", tuple(held))))
+    return tuple(parsed)
 
 
 def parse(table: dict, source: str = "<dict>") -> Placement:
-    """Validate a placement table: each listed layer permutes its experts over
-    the ranks, experts / shards to a rank."""
-    experts = int(table["experts"])
-    shards = int(table["shards"])
+    """Validate a placement table with optional trailing copy slots per rank."""
+    if type(table) is not dict:
+        msg = f"expert placement {source}: root must be a JSON object"
+        raise ValueError(msg)
+    raw_experts = table["experts"]
+    raw_shards = table["shards"]
+    if type(raw_experts) is not int or type(raw_shards) is not int:
+        msg = (
+            f"expert placement {source}: experts and shards must be integers, "
+            f"not {raw_experts!r} and {raw_shards!r}"
+        )
+        raise ValueError(msg)
+    experts = raw_experts
+    shards = raw_shards
     if experts <= 0 or shards <= 0:
         raise ValueError(
             f"expert placement {source}: experts and shards must be positive, "
@@ -131,8 +416,20 @@ def parse(table: dict, source: str = "<dict>") -> Placement:
             f"{shards} ranks"
         )
     per_rank = experts // shards
-    layers = {}
-    for key, ranks in table["layers"].items():
+    copies = table.get("copies_per_rank", 0)
+    if type(copies) is not int or copies < 0:
+        msg = (
+            f"expert placement {source}: copies_per_rank must be a non-negative "
+            f"integer, not {copies!r}"
+        )
+        raise ValueError(msg)
+    raw_layers = table["layers"]
+    if type(raw_layers) is not dict:
+        msg = f"expert placement {source}: layers must be a JSON object"
+        raise ValueError(msg)
+    slots_per_rank = per_rank + copies
+    layers: dict[int, tuple[tuple[int, ...], ...]] = {}
+    for key, raw_ranks in raw_layers.items():
         try:
             layer = int(key)
         except ValueError:
@@ -145,19 +442,21 @@ def parse(table: dict, source: str = "<dict>") -> Placement:
             raise ValueError(
                 f"expert placement {source}: layer {layer} is listed twice"
             )
-        if len(ranks) != shards or any(len(held) != per_rank for held in ranks):
-            raise ValueError(
-                f"expert placement {source}: layer {key} must list {shards} "
-                f"ranks of {per_rank} experts each"
-            )
-        ranks = tuple(tuple(int(e) for e in held) for held in ranks)
-        if sorted(e for held in ranks for e in held) != list(range(experts)):
+        ranks = _parse_layer_ranks(source, str(key), raw_ranks, shards, slots_per_rank)
+        if sorted(e for held in ranks for e in held[:per_rank]) != list(range(experts)):
             raise ValueError(
                 f"expert placement {source}: layer {key} must hold each of the "
                 f"{experts} experts exactly once"
             )
+        if copies > 0:
+            _check_copies(source, str(key), ranks, experts, per_rank)
         layers[layer] = ranks
-    return Placement(experts=experts, shards=shards, layers=layers)
+    return Placement(
+        experts=experts,
+        shards=shards,
+        layers=layers,
+        copies_per_rank=copies,
+    )
 
 
 def _read(uri: str) -> str:
@@ -256,6 +555,83 @@ def has_applied_layers() -> bool:
     return bool(_APPLIED_LAYERS)
 
 
+class _NamedLayer(Protocol):
+    """Minimal protocol for a MoE layer exposing ``layer_name``."""
+
+    layer_name: str
+
+
+class _CopyMapManager(Protocol):
+    """Minimal protocol for vLLM's ``ExpertMapManager`` during copy sizing."""
+
+    use_ep: bool
+    ep_size: int
+    ep_rank: int
+    global_num_experts: int
+    num_fused_shared_experts: int
+
+
+class _ReplicaParallelConfig(Protocol):
+    """Minimal protocol for a MoE layer's parallel config."""
+
+    use_ep: bool
+    tp_size: int
+
+
+class _ReplicaMoEConfig(Protocol):
+    """Minimal protocol for a MoE layer's ``FusedMoEConfig``."""
+
+    is_sequence_parallel: bool
+    pcp_size: int
+    has_bias: bool
+    experts_per_token: int
+    moe_parallel_config: _ReplicaParallelConfig
+
+
+class _ReplicaQuantMethod(Protocol):
+    """Minimal protocol for a MoE quant method."""
+
+    supports_expert_replicas: bool
+    allow_fused_ep: bool
+    min_replica_requant_block_size: int | None
+
+
+class _ReplicaLayer(Protocol):
+    """Minimal protocol for a MoE layer validated for copy slots."""
+
+    moe_config: _ReplicaMoEConfig
+    quant_method: _ReplicaQuantMethod | None
+
+
+class _ReplicaRunner(Protocol):
+    """Minimal protocol for a MoE runner validated for copy slots."""
+
+    routed_experts: _ReplicaLayer
+
+
+def applied_layer_placement(layer: _NamedLayer) -> tuple[Placement, int, int] | None:
+    """Return ``(placement, layer_idx, ep_rank)`` when ``apply`` placed ``layer``.
+
+    Args:
+        layer: RoutedExperts module inspected after ``apply`` ran.
+
+    Returns:
+        Tuple ``(placement, layer_idx, ep_rank)`` if ``layer`` is placed,
+        otherwise ``None``.
+    """
+    if not _APPLIED_LAYERS:
+        return None
+    placement = current()
+    if placement is None:
+        return None
+    idx = layer_index(str(layer.layer_name))
+    if idx is None or idx not in _APPLIED_LAYERS:
+        return None
+    if placement.ranks(idx) is None:
+        return None
+    return placement, idx, _APPLIED_LAYERS[idx]
+
+
 def fetch_filter_ids(name: str) -> frozenset[int] | None:
     """The experts the fetch-time filter keeps for this tensor's layer.
 
@@ -286,6 +662,159 @@ def _unsupported_routing(runner) -> str | None:
     if layer.custom_routing_function is not None:
         return "routes with a custom routing function"
     return None
+
+
+def _validate_replica_quant_method(layer: _ReplicaLayer, name: str) -> bool:
+    """Reject layers whose quant method does not serve Ragged A2A copy slots.
+
+    Args:
+        layer: RoutedExperts layer being placed.
+        name: Layer prefix for error messages.
+
+    Returns:
+        ``True`` (the validated ``allow_fused_ep`` flag on the NVFP4 quant method).
+
+    Raises:
+        ValueError: If ``layer`` lacks a replica-capable quant method,
+            disables fused EP kernels, or violates its minimum weight block size.
+    """
+    quant_method = layer.quant_method
+    if quant_method is None:
+        msg = (
+            f"expert placement: {name} has no quant_method; copy slots require "
+            "a replica-capable Ragged A2A quant method"
+        )
+        raise ValueError(msg)
+    nvfp4_mod = importlib.import_module(
+        "vllm_torchtpu.layers.adapter.quantization.nvfp4"
+    )
+    is_supported = isinstance(quant_method, nvfp4_mod.VllmNvfp4MoEMethod)
+    if not is_supported:
+        msg = (
+            f"expert placement: {name} quant method "
+            f"{type(quant_method).__name__} does not support Ragged A2A copy slots"
+        )
+        raise ValueError(msg)
+    if not quant_method.allow_fused_ep:
+        msg = (
+            f"expert placement: {name} quant method disables fused EP "
+            "(allow_fused_ep=False), so copy slots cannot be served"
+        )
+        raise ValueError(msg)
+    min_requant_block = quant_method.min_replica_requant_block_size
+    requant_block = envs.MOE_REQUANTIZE_BLOCK_SIZE
+    if min_requant_block is not None and (
+        requant_block is None or int(requant_block) < int(min_requant_block)
+    ):
+        msg = (
+            f"expert placement: {name} quant method "
+            f"{type(quant_method).__name__} requires "
+            f"MOE_REQUANTIZE_BLOCK_SIZE >= {int(min_requant_block)} "
+            f"for copy slots (got {requant_block!r})"
+        )
+        raise ValueError(msg)
+    return bool(quant_method.allow_fused_ep)
+
+
+def _validate_replica_runtime_env(name: str, placement: Placement) -> None:
+    """Verify copy-slot-specific flags and packed physical slot bounds."""
+    if not envs.TPU_MOE_RAGGED_A2A:
+        msg = (
+            f"expert placement: {name} configures {placement.copies_per_rank} "
+            "copy slot(s) per rank, which requires TPU_MOE_RAGGED_A2A=1"
+        )
+        raise ValueError(msg)
+    if envs.MOE_FUSED_EP_KERNEL_IMPL is not None:
+        msg = (
+            f"expert placement: {name} copy slots conflict with "
+            f"MOE_FUSED_EP_KERNEL_IMPL={envs.MOE_FUSED_EP_KERNEL_IMPL!r}"
+        )
+        raise ValueError(msg)
+    if envs.USE_MOE_FUSED_EP_KERNEL:
+        msg = (
+            f"expert placement: {name} copy slots conflict with "
+            "USE_MOE_FUSED_EP_KERNEL=1"
+        )
+        raise ValueError(msg)
+    pipelined_mod = importlib.import_module(
+        "vllm_torchtpu.layers.adapter.pipelined_fused_moe"
+    )
+    if pipelined_mod.enable_pipelined_collective_and_compute():
+        msg = (
+            f"expert placement: {name} copy slots conflict with "
+            "TPU_MOE_COLLECTION_CHUNK_SIZE pipelined collectives"
+        )
+        raise ValueError(msg)
+    exchange_plan = importlib.import_module(
+        "vllm_torchtpu.kernels.megablox.exchange_plan"
+    )
+    core_ragged = importlib.import_module("vllm_torchtpu.layers.core.ragged_a2a_moe")
+    max_slots = int(exchange_plan.max_packed_slots(int(core_ragged.ROUTE_ORDER_BITS)))
+    total_slots = placement.shards * placement.slots_per_rank
+    if total_slots > max_slots:
+        msg = (
+            f"expert placement: {name} physical slot count {total_slots} exceeds "
+            f"packed Ragged A2A route limit {max_slots}"
+        )
+        raise ValueError(msg)
+
+
+def _validate_replica_layer(
+    runner: _ReplicaRunner, name: str, placement: Placement
+) -> None:
+    """Fail closed when copy slots target a layer that cannot arm Ragged A2A.
+
+    Args:
+        runner: MoE runner being initialized by ``apply``.
+        name: Layer prefix for error messages.
+        placement: Active validated placement with ``copies_per_rank > 0``.
+
+    Raises:
+        ValueError: If ``TPU_MOE_RAGGED_A2A`` is off or any Ragged A2A invariant fails.
+    """
+    _validate_replica_runtime_env(name, placement)
+    layer = runner.routed_experts
+    allow_fused_ep = _validate_replica_quant_method(layer, name)
+    vllm_config_mod = importlib.import_module("vllm.config")
+    parity_mod = importlib.import_module("vllm_torchtpu.moe_reference_parity")
+    topk_weights_float32 = bool(
+        parity_mod.get_moe_reference_parity(
+            vllm_config_mod.get_current_vllm_config_or_none()
+        ).topk_weights_float32
+    )
+    ragged_mod = importlib.import_module("vllm_torchtpu.layers.adapter.ragged_a2a_moe")
+    admission = ragged_mod.admission_from_layer(
+        layer,
+        has_bias=bool(layer.moe_config.has_bias),
+        topk_weights_float32=topk_weights_float32,
+        allow_fused_ep=allow_fused_ep,
+    )
+    reason = ragged_mod.ragged_a2a_refusal_reason(layer, admission)
+    if reason is not None:
+        msg = (
+            f"expert placement: {name} cannot arm Ragged A2A for copy slots ({reason})"
+        )
+        raise ValueError(msg)
+
+
+def _warm_target_layers() -> None:
+    """Cache target depth on the main thread when a model config is active."""
+    vllm_config_mod = importlib.import_module("vllm.config")
+    cfg = vllm_config_mod.get_current_vllm_config_or_none()
+    if cfg is not None and cfg.model_config is not None:
+        _target_layers()
+
+
+def _sync_host_expert_map_cache(
+    manager: object,
+    device_map: torch.Tensor,
+    host_map: torch.Tensor,
+) -> None:
+    """Keep host expert-map cache synchronized when the host-lookup patch is active."""
+    if _HOST_MAP_CACHE_ATTR in manager.__dict__:
+        setattr(manager, _HOST_MAP_SOURCE_ATTR, device_map)
+        setattr(manager, _HOST_MAP_VERSION_ATTR, int(_TENSOR_VERSION(device_map)))
+        setattr(manager, _HOST_MAP_CACHE_ATTR, host_map.tolist())
 
 
 def apply(runner) -> bool:
@@ -332,11 +861,14 @@ def apply(runner) -> bool:
             f"expert placement: {name} {unsupported}, so renumbering its "
             "experts would change which ones its tokens select"
         )
-    _target_layers()  # cached under the model config, for the loader's threads
+    if placement.copies_per_rank > 0:
+        _validate_replica_layer(runner, name, placement)
+    _warm_target_layers()  # cached under the model config, for the loader's threads
     rank = manager.ep_rank
     held = ranks[rank]
     if len(held) != manager.local_num_experts:
-        # A permutation keeps every rank's expert count, so only the map moves.
+        # A permutation keeps every rank's expert count, so only the map moves;
+        # copy slots add to it, which patch_copy_slot_hook sizes before load.
         raise ValueError(
             f"expert placement: {name} holds {manager.local_num_experts} "
             f"experts on rank {rank}, the placement {len(held)}"
@@ -351,9 +883,11 @@ def apply(runner) -> bool:
         if manager.expert_map is not None
         else torch.get_default_device()
     )
-    manager._expert_map = expert_map.to(device)
+    device_map = expert_map.to(device)
+    setattr(manager, _EXPERT_MAP_ATTR, device_map)
+    _sync_host_expert_map_cache(manager, device_map, expert_map)
     layer.update_expert_map_info()
-    setattr(layer, EXPERT_ORDER_ATTR, placement.slot_order(layer_idx))
+    setattr(layer, EXPERT_ORDER_ATTR, placement.primary_order(layer_idx))
     _APPLIED_LAYERS[layer_idx] = rank
     logger.info_once(
         "Expert placement %s applied: rank %d of %d, %d placed layers",
@@ -363,6 +897,120 @@ def apply(runner) -> bool:
         len(placement.layers),
     )
     return True
+
+
+def _size_copy_slots(manager: _CopyMapManager, prefix: str) -> None:
+    """Size a placed layer's local slot count and expert map before weight alloc.
+
+    Args:
+        manager: ``ExpertMapManager`` whose maps were just computed by vLLM.
+        prefix: Layer prefix captured from ``FusedMoEFactory``.
+
+    Raises:
+        ValueError: If the active placement table's mesh disagrees with
+            ``manager`` or ``manager`` fuses shared experts into its map.
+    """
+    if not envs.TPU_MOE_RAGGED_A2A:
+        return
+    placement = current()
+    if (
+        placement is None
+        or not placement.copies_per_rank
+        or not prefix
+        or not manager.use_ep
+    ):
+        return
+    ranks = placed_ranks(prefix)
+    if ranks is None:
+        return
+    if (
+        manager.ep_size != placement.shards
+        or manager.global_num_experts != placement.experts
+    ):
+        msg = (
+            f"expert placement {envs.TPU_EXPERT_PLACEMENT} is for "
+            f"{placement.shards} ranks x {placement.experts} experts; {prefix} "
+            f"has {manager.ep_size} x {manager.global_num_experts}"
+        )
+        raise ValueError(msg)
+    if int(manager.num_fused_shared_experts) > 0:
+        msg = (
+            f"expert placement: {prefix} fuses shared experts into its expert "
+            "map, which copy slots do not support"
+        )
+        raise ValueError(msg)
+    held = ranks[manager.ep_rank]
+    existing_map = manager.__dict__.get(_EXPERT_MAP_ATTR)
+    device = existing_map.device if existing_map is not None else torch.device("cpu")
+    expert_map = torch.full((placement.experts,), -1, dtype=torch.int32, device="cpu")
+    expert_map[list(held)] = torch.arange(len(held), dtype=torch.int32, device="cpu")
+    device_map = expert_map.to(device)
+    setattr(manager, _EXPERT_MAP_ATTR, device_map)
+    setattr(manager, _LOCAL_EXPERTS_ATTR, len(held))
+    _sync_host_expert_map_cache(manager, device_map, expert_map)
+
+
+def install_copy_slot_hook() -> bool:
+    """Install the idempotent factory hook allocating trailing copy slots.
+
+    No-op when ``TPU_EXPERT_PLACEMENT`` or ``TPU_MOE_RAGGED_A2A`` is unset.
+    Defers reading the placement table until ``_size_copy_slots`` runs so
+    platform activation performs no file or GCS I/O.
+
+    Returns:
+        True when the copy-slot hook is active, False when not needed.
+    """
+    if not (envs.TPU_EXPERT_PLACEMENT and envs.TPU_MOE_RAGGED_A2A):
+        return False
+    fused_pkg = importlib.import_module("vllm.model_executor.layers.fused_moe")
+    emm = importlib.import_module(
+        "vllm.model_executor.layers.fused_moe.expert_map_manager"
+    )
+    fused_layer = importlib.import_module("vllm.model_executor.layers.fused_moe.layer")
+
+    original_calc = emm.ExpertMapManager.__dict__[_CALC_MAPS_NAME]
+    if bool(original_calc.__dict__.get(_COPY_SLOT_HOOK_ATTR, False)):
+        return True
+    original_factory = fused_layer.FusedMoEFactory
+    signature = inspect.signature(original_factory)
+
+    @functools.wraps(original_factory)
+    def wrapped_factory(*args: object, **kwargs: object) -> object:
+        """Capture the layer prefix while ``FusedMoEFactory`` builds the layer."""
+        bound = signature.bind_partial(*args, **kwargs)
+        prev_prefix = _FACTORY_STATE.__dict__.get("prefix", "")
+        _FACTORY_STATE.prefix = str(bound.arguments.get("prefix", "") or "")
+        try:
+            return original_factory(*args, **kwargs)
+        finally:
+            _FACTORY_STATE.prefix = prev_prefix
+
+    @functools.wraps(original_calc)
+    def wrapped_calculate_expert_maps(self: _CopyMapManager) -> None:
+        """Run upstream map calculation, then extend placed layers for copy slots."""
+        original_calc(self)
+        _size_copy_slots(self, str(_FACTORY_STATE.__dict__.get("prefix", "")))
+
+    setattr(wrapped_calculate_expert_maps, _COPY_SLOT_HOOK_ATTR, True)
+    setattr(fused_layer, _FACTORY_NAME, wrapped_factory)
+    setattr(fused_pkg, _FACTORY_NAME, wrapped_factory)
+    for module in list(sys.modules.values()):
+        if (
+            issubclass(type(module), types.ModuleType)
+            and module.__dict__.get(_FACTORY_NAME) is original_factory
+        ):
+            setattr(module, _FACTORY_NAME, wrapped_factory)
+    setattr(emm.ExpertMapManager, _CALC_MAPS_NAME, wrapped_calculate_expert_maps)
+    logger.info(
+        "Installed expert placement copy-slot hook for %s.",
+        envs.TPU_EXPERT_PLACEMENT,
+    )
+    return True
+
+
+def patch_copy_slot_hook() -> None:
+    """Patch-registry callback installing the copy-slot allocation hook."""
+    install_copy_slot_hook()
 
 
 @functools.cache

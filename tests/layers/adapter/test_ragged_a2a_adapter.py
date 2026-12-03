@@ -573,6 +573,26 @@ def _assert_mesh_layout_rejections() -> None:
 def _assert_op_spec_cache_and_replica_validation() -> None:
     """Verify op-spec cache keys, monotonic op naming, prebuild resolution, replicas."""
     validate_replica = ragged_a2a_module.__dict__["_validate_replica_spec"]
+    with pytest.raises(ValueError, match="non-negative"):
+        validate_replica(
+            RaggedA2AOpSpec(
+                topk=2,
+                activation="silu",
+                scaled=True,
+                replicas=True,
+                copies_per_rank=-1,
+            )
+        )
+    with pytest.raises(ValueError, match="copies_per_rank > 0 requires replicas"):
+        validate_replica(
+            RaggedA2AOpSpec(
+                topk=2,
+                activation="silu",
+                scaled=True,
+                replicas=False,
+                copies_per_rank=1,
+            )
+        )
     with pytest.raises(ValueError, match="scaled"):
         validate_replica(
             RaggedA2AOpSpec(topk=2, activation="silu", scaled=False, replicas=True)
@@ -648,6 +668,18 @@ def _assert_validation_errors() -> None:
             RaggedA2ABatch(hidden, weights, ids, start, replica_plan=ids),
             RaggedA2AWeightTensors(w1, w2),
             options,
+        )
+    with pytest.raises(ValueError, match="non-negative"):
+        ragged_a2a_fused_moe_gmm(
+            RaggedA2ABatch(hidden, weights, ids, start),
+            RaggedA2AWeightTensors(w1, w2),
+            RaggedA2ACallOptions(topk=2, activation="silu", copies_per_rank=-1),
+        )
+    with pytest.raises(ValueError, match="copies_per_rank > 0 requires replicas"):
+        ragged_a2a_fused_moe_gmm(
+            RaggedA2ABatch(hidden, weights, ids, start),
+            RaggedA2AWeightTensors(w1, w2),
+            RaggedA2ACallOptions(topk=2, activation="silu", copies_per_rank=1),
         )
 
 
