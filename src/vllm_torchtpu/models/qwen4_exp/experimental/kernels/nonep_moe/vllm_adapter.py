@@ -30,17 +30,7 @@ import torch
 from torch_tpu._internal import pallas
 
 from .fused_moe_gmm import fused_moe_func, resolve_onehot_permute_threshold
-from .ragged_gather_reduce_v3 import _bench_mode, _dense_mode
-
-_VALID_PERMUTE = frozenset({"sorts", "two_sorts", "counting"})
-_VALID_GATHER = frozenset({"xla", "xla_colchunk", "xla_chunked", "sc", "sc_padded"})
-_VALID_COMBINE_SPLIT = frozenset({1, 2})
-_VALID_GMM_TILE_M = frozenset({0, 256, 512, 1024, 2048})
-_VALID_GMM2_RHS_SPLIT = frozenset({1, 2, 5})
-_VALID_GMM_EPV = frozenset({1, 2, 4})
-_VALID_GMM2_EPV = frozenset({0, 1, 2, 4})
-_VALID_GMM_BUCKET = frozenset({0, 32, 64})
-_VALID_OWNER_OUTPUT_MODE = frozenset({"off", "on"})
+from .ragged_gather_reduce_v3 import _dense_mode
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,86 +43,44 @@ class NonepMoEConfig:
 
     permute: str = "sorts"
     gather: str = "xla"
-    gather_cols: int = 0
-    gather_chunk: int = 16384
-    combine_split: int = 1
-    gmm_tile_m: int = 0
-    gmm_hoist_quant: bool = False
-    gmm2_rhs_split: int = 1
+    dispatch_chunks: int = 1
+    gmm_bucket: int = 0
     gmm_experts_per_visit: int = 1
-    gmm2_experts_per_visit: int = 0
     fused_mlp: bool = False
     combine_packed: bool = False
-    gmm_bucket: int = 0
+    combine_presorted: bool = False
     sc_combine_dense: str = ""
-    sc_combine_bench: str = ""
     use_sparse_core: bool = True
     onehot_permute_threshold: int | None = None
     dense_expert_threshold: int = 0
-    owner_output_mode: str = "off"
 
     def __post_init__(self) -> None:
         permute = self.permute.lower()
         gather = self.gather.lower()
-        owner_output_mode = self.owner_output_mode.lower()
         sc_combine_dense = _dense_mode(self.sc_combine_dense)
-        sc_combine_bench = _bench_mode(self.sc_combine_bench)
         object.__setattr__(self, "permute", permute)
         object.__setattr__(self, "gather", gather)
-        object.__setattr__(self, "owner_output_mode", owner_output_mode)
         object.__setattr__(self, "sc_combine_dense", sc_combine_dense)
-        object.__setattr__(self, "sc_combine_bench", sc_combine_bench)
 
-        if permute not in _VALID_PERMUTE:
+        if permute not in ("sorts", "packed_onehot"):
             raise ValueError(
-                f"permute={permute!r}: expected one of {sorted(_VALID_PERMUTE)}"
+                f"permute={permute!r}: expected 'sorts' or 'packed_onehot'"
             )
-        if gather not in _VALID_GATHER:
+        if gather not in ("xla", "sc_padded", "sc_fp8"):
             raise ValueError(
-                f"gather={gather!r}: expected one of {sorted(_VALID_GATHER)}"
+                f"gather={gather!r}: expected 'xla', 'sc_padded', or 'sc_fp8'"
             )
-        if self.gather_cols < 0:
-            raise ValueError(f"gather_cols={self.gather_cols}: must be >= 0")
-        if self.gather_chunk <= 0:
-            raise ValueError(f"gather_chunk={self.gather_chunk}: must be > 0")
-        if self.combine_split not in _VALID_COMBINE_SPLIT:
+        if self.dispatch_chunks < 1:
+            raise ValueError(f"dispatch_chunks={self.dispatch_chunks}: must be >= 1")
+        if self.gmm_bucket < 0:
+            raise ValueError(f"gmm_bucket={self.gmm_bucket}: must be >= 0")
+        if self.gmm_experts_per_visit not in (1, 2):
             raise ValueError(
-                f"combine_split={self.combine_split}: expected one of "
-                f"{sorted(_VALID_COMBINE_SPLIT)}"
-            )
-        if self.gmm_tile_m not in _VALID_GMM_TILE_M:
-            raise ValueError(
-                f"gmm_tile_m={self.gmm_tile_m}: expected one of "
-                f"{sorted(_VALID_GMM_TILE_M)}"
-            )
-        if self.gmm2_rhs_split not in _VALID_GMM2_RHS_SPLIT:
-            raise ValueError(
-                f"gmm2_rhs_split={self.gmm2_rhs_split}: expected one of "
-                f"{sorted(_VALID_GMM2_RHS_SPLIT)}"
-            )
-        if self.gmm_experts_per_visit not in _VALID_GMM_EPV:
-            raise ValueError(
-                f"gmm_experts_per_visit={self.gmm_experts_per_visit}: "
-                f"expected one of {sorted(_VALID_GMM_EPV)}"
-            )
-        if self.gmm2_experts_per_visit not in _VALID_GMM2_EPV:
-            raise ValueError(
-                f"gmm2_experts_per_visit={self.gmm2_experts_per_visit}: "
-                f"expected one of {sorted(_VALID_GMM2_EPV)}"
-            )
-        if self.gmm_bucket not in _VALID_GMM_BUCKET:
-            raise ValueError(
-                f"gmm_bucket={self.gmm_bucket}: expected one of "
-                f"{sorted(_VALID_GMM_BUCKET)}"
+                f"gmm_experts_per_visit={self.gmm_experts_per_visit}: expected 1 or 2"
             )
         if self.dense_expert_threshold < 0:
             raise ValueError(
                 f"dense_expert_threshold={self.dense_expert_threshold}: must be >= 0"
-            )
-        if owner_output_mode not in _VALID_OWNER_OUTPUT_MODE:
-            raise ValueError(
-                f"owner_output_mode={owner_output_mode!r}: expected one of "
-                f"{sorted(_VALID_OWNER_OUTPUT_MODE)}"
             )
 
     @property
@@ -141,17 +89,13 @@ class NonepMoEConfig:
         return (
             self.permute != "sorts"
             or self.gather != "xla"
-            or self.combine_split != 1
-            or self.gmm_tile_m != 0
-            or self.gmm_hoist_quant
-            or self.gmm2_rhs_split != 1
+            or self.dispatch_chunks != 1
+            or self.gmm_bucket != 0
             or self.gmm_experts_per_visit != 1
-            or self.gmm2_experts_per_visit != 0
             or self.fused_mlp
             or self.combine_packed
-            or self.gmm_bucket != 0
+            or self.combine_presorted
             or bool(self.sc_combine_dense)
-            or bool(self.sc_combine_bench)
         )
 
 
@@ -198,21 +142,14 @@ def _build_fused_moe_custom_op(
         return_rows=return_rows,
         nonep_permute=config.permute,
         nonep_gather=config.gather,
-        nonep_gather_cols=config.gather_cols,
-        nonep_gather_chunk=config.gather_chunk,
-        nonep_combine_split=config.combine_split,
-        nonep_gmm_tile_m=config.gmm_tile_m,
-        nonep_gmm_hoist_quant=config.gmm_hoist_quant,
-        nonep_gmm2_rhs_split=config.gmm2_rhs_split,
+        nonep_dispatch_chunks=config.dispatch_chunks,
         nonep_gmm_experts_per_visit=config.gmm_experts_per_visit,
         nonep_combine_packed=config.combine_packed,
         nonep_gmm_bucket=config.gmm_bucket,
-        nonep_gmm2_experts_per_visit=config.gmm2_experts_per_visit,
         nonep_fused_mlp=config.fused_mlp,
+        combine_presorted=config.combine_presorted,
         sc_combine_dense=config.sc_combine_dense,
-        sc_combine_bench=config.sc_combine_bench,
         dense_expert_threshold=config.dense_expert_threshold,
-        owner_output_mode=config.owner_output_mode,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
