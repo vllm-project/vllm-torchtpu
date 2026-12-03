@@ -131,7 +131,9 @@ class SharedFeatures:
 
     # Runner (async spec decode): build a one-chunk step's substitution
     # source and rejected count in one compiled program (_spec_tail), warmed
-    # for every live request count.
+    # for every live request count. A drafter that returns its K draft
+    # columns unstacked (DraftColumns) has them stacked inside that program
+    # (_spec_tail_columns) when nothing else reads the drafts first.
     # Off by default: it warms one program per live request count, timed only
     # on the models that ask for it. TODO(DRZDONG): make it the default and
     # remove this field once a same-rig TPU run of a second async spec-decode

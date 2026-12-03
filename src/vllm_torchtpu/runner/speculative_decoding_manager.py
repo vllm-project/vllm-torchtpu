@@ -22,6 +22,7 @@ from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.utils import DraftColumns
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -161,7 +162,8 @@ class SpeculativeDecodingManager:
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
         device_seed: torch.Tensor | list[torch.Tensor] | None = None,
-    ) -> torch.Tensor | list[torch.Tensor] | None:
+        return_columns: bool = False,
+    ) -> torch.Tensor | list[torch.Tensor] | DraftColumns | None:
         """Proposes draft token IDs based on the speculative decoding method.
 
         The single dispatch point for all draft proposing. eagle3 is called
@@ -195,6 +197,9 @@ class SpeculativeDecodingManager:
             verify step).
           device_seed: on-device just-sampled tokens (prefill / non-spec
             step): a flat batch tensor, or one bucketed tensor per chunk.
+          return_columns: with return_device, ask a drafter that sets
+            ``returns_draft_columns`` for its K draft columns unstacked
+            (`DraftColumns`); passed to the drafter only when True.
 
         Returns:
           The raw device drafts when return_device=True; otherwise None (the
@@ -245,6 +250,7 @@ class SpeculativeDecodingManager:
                 )
             else:
                 assert device_seed is None or isinstance(device_seed, torch.Tensor)
+                columns_kwarg = {"return_columns": True} if return_columns else {}
                 result = drafter.propose(
                     sampled,
                     discard,
@@ -253,9 +259,10 @@ class SpeculativeDecodingManager:
                     return_device=return_device,
                     next_tokens_per_chunk=next_tokens_per_chunk,
                     device_seed=device_seed,
+                    **columns_kwarg,
                 )
             if return_device:
-                assert isinstance(result, torch.Tensor | list)
+                assert isinstance(result, torch.Tensor | list | DraftColumns)
                 return result
             assert isinstance(result, list)
             draft_token_ids = cast("list[list[int]]", result)
