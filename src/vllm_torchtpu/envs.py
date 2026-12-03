@@ -134,6 +134,8 @@ if TYPE_CHECKING:
     TPU_PP_WARM_FIRST_AGING: float = 10000.0
     TPU_PP_WARM_FIRST_TIER: bool = False
     TPU_PP_WARM_FIRST_WINDOW: int = 128
+    TPU_PP_WARMUP_BARRIER: bool = False
+    TPU_PP_MTP_WARMUP_BARRIER: bool = False
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = False
     TPU_MOE_HASH_TABLE_ROW_MAJOR: bool = False
@@ -1036,6 +1038,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step. Positive values scan up to that many waiting requests (default 128);
     # -1 scans the full waiting queue (unbounded). Host-only.
     "TPU_PP_WARM_FIRST_WINDOW": env_int("TPU_PP_WARM_FIRST_WINDOW", 128),
+    # Pipeline parallelism: meet every stage on the world CPU barrier before
+    # the hand-off warmup so cross-host compile skew does not time out the
+    # first hand-off transfer (runner/tpu_runner.py _pp_warmup_barrier).
+    "TPU_PP_WARMUP_BARRIER": env_bool("TPU_PP_WARMUP_BARRIER", default=False),
+    # Pipeline parallelism: meet every stage on the world CPU barrier before
+    # each prompt length of MTP prefill warmup so stages enter hand-off
+    # together (runner/tpu_runner.py _pp_warmup_barrier).
+    "TPU_PP_MTP_WARMUP_BARRIER": env_bool("TPU_PP_MTP_WARMUP_BARRIER", default=False),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,
