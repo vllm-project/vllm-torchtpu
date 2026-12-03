@@ -1619,7 +1619,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS", 0
     ),
-    # With TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: comma-separated Kernel A options,
+    # With TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS: "," or "+" separated Kernel A options,
     # all the same bits as the default ("" = none): gate_pre (router weight cast
     # under the first all-reduce), shot1 / shot2 (first / second all-reduce as
     # one round), wdma (router / shared weights fetched in-kernel at entry).
