@@ -263,6 +263,26 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_SEED_FUSED: bool = False
     VLLM_TPU_DRAFT_SEED_DEVICE_INDICES: bool = False
     VLLM_TPU_PROPOSE_DEVICE_CONSTANTS: bool = False
+    VLLM_TPU_VPS_VERIFY: bool = False
+    VLLM_TPU_VPS_VFY_ONE: bool = False
+    VLLM_TPU_VPS_DRAWS: str = "full"
+    VLLM_TPU_VPS_WARM_DRAWS: int = 0
+    VLLM_TPU_VPS_FALLBACK_ROWS: int = 0
+    VLLM_TPU_VPS_FUSED_READ_OFFSETS: bool = False
+    VLLM_TPU_VPS_INGRAPH_RNG: bool = False
+    VLLM_TPU_VPS_TOPK_CUTOFF: bool = False
+    VLLM_TPU_VPS_TOPK_KEYS: bool = False
+    VLLM_TPU_VPS_STATS_EVERY: int = 1000
+    VLLM_TPU_VFY_WARM_ALIAS: bool = False
+    VLLM_TPU_L4_SAMP_FB_ORDER: bool = False
+    VLLM_TPU_L4_SAMP_SNAP: bool = False
+    VLLM_TPU_L4_VPS_STATS_ASYNC: bool = False
+    VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY: bool = False
+    VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS: int = 0
+    VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS: int = 0
+    VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
+    VLLM_TPU_PD_PROMPT_TAIL: int = 0
+    VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
 
 
 def env_with_choices(
@@ -1639,6 +1659,84 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP propose: upload per-request-count constants once and reuse them.
     "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS": env_bool(
         "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS", default=False
+    # Vocab-parallel speculative-decode verify (VPS): keep per-rank vocab shards
+    # of target logits and exchange top-KC candidates across TP ranks instead of
+    # all-gathering full logits.
+    "VLLM_TPU_VPS_VERIFY": env_bool("VLLM_TPU_VPS_VERIFY", default=False),
+    # Fuse local logit selection, local LM head, VPS verify, folded read offsets,
+    # and stats accumulation into one compiled program (0=off, 1=verify+RO,
+    # 2=also fold drafter seed when supported). Compile cache keys on bool(val).
+    "VLLM_TPU_VPS_VFY_ONE": lambda: vfy_one_value() > 0,
+    # VPS uniform draw mode: "full"/"vpbx" (full-vocab draws gathered at
+    # candidate IDs) or "candidate"/"vpb" (per-candidate draws).
+    "VLLM_TPU_VPS_DRAWS": env_with_choices(
+        "VLLM_TPU_VPS_DRAWS",
+        "full",
+        ["full", "vpbx", "candidate", "vpb"],
+        case_sensitive=False,
+    ),
+    # Rounds of scratch uniform draws issued during VPS precompile to warm
+    # torch_tpu's eager RNG programs (0 disables). Host-only.
+    "VLLM_TPU_VPS_WARM_DRAWS": env_nonnegative_int("VLLM_TPU_VPS_WARM_DRAWS", 0),
+    # Maximum per-chunk rows served by the VPS per-row full-vocab fallback
+    # (0 disables the fallback).
+    "VLLM_TPU_VPS_FALLBACK_ROWS": env_nonnegative_int("VLLM_TPU_VPS_FALLBACK_ROWS", 0),
+    # Fold Mamba read-offset scatter operand computation into the VPS verify
+    # compiled program.
+    "VLLM_TPU_VPS_FUSED_READ_OFFSETS": env_bool(
+        "VLLM_TPU_VPS_FUSED_READ_OFFSETS", default=False
+    ),
+    # Compute VPS uniform draws in-graph from a device int32 counter instead of
+    # eager torch.rand programs.
+    "VLLM_TPU_VPS_INGRAPH_RNG": env_bool("VLLM_TPU_VPS_INGRAPH_RNG", default=False),
+    # Replace the 32-step float32 bisection in VPS candidate top-k masking with
+    # a single descending top-k cutoff (bitwise identical).
+    "VLLM_TPU_VPS_TOPK_CUTOFF": env_bool("VLLM_TPU_VPS_TOPK_CUTOFF", default=False),
+    # Use tie-free int32 key top-k in VPS local candidate preselection for bf16
+    # logits (exact match to stable descending sort).
+    "VLLM_TPU_VPS_TOPK_KEYS": env_bool("VLLM_TPU_VPS_TOPK_KEYS", default=False),
+    # Log VPS_FALLBACK stats every N fallback chunks (0 disables). Host-only.
+    "VLLM_TPU_VPS_STATS_EVERY": env_nonnegative_int("VLLM_TPU_VPS_STATS_EVERY", 1000),
+    # Warm VFY-ONE seed programs with serving's draft_lengths tensor aliasing.
+    # Host-only.
+    "VLLM_TPU_VFY_WARM_ALIAS": env_bool("VLLM_TPU_VFY_WARM_ALIAS", default=False),
+    # Skip the redundant top-k candidate check on the VPS fallback path where
+    # fallback eligibility decides VPS routing. Host-only.
+    "VLLM_TPU_L4_SAMP_FB_ORDER": env_bool("VLLM_TPU_L4_SAMP_FB_ORDER", default=False),
+    # Cache per-batch VPS verify host-built inputs across steady decode steps.
+    # Host-only.
+    "VLLM_TPU_L4_SAMP_SNAP": env_bool("VLLM_TPU_L4_SAMP_SNAP", default=False),
+    # Copy VPS_FALLBACK stats counters to host non-blockingly behind an event.
+    # Host-only.
+    "VLLM_TPU_L4_VPS_STATS_ASYNC": env_bool(
+        "VLLM_TPU_L4_VPS_STATS_ASYNC", default=False
+    ),
+    # Precompile only the served VPS verify path (at its in-range fallback
+    # width) during rejection-sampler warmup. Host-only.
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY": env_bool(
+        "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_SERVED_ONLY", default=False
+    ),
+    # Cap request buckets precompiled in _precompile_rejection_sampler (0=no cap).
+    # Host-only.
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS": env_nonnegative_int(
+        "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS", 0
+    ),
+    # Extend VPS served-only precompile with full-draft (n*(K+1)) buckets up to
+    # N requests beyond VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS (0=off). Host-only.
+    "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS": env_nonnegative_int(
+        "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS", 0
+    ),
+    # Pad async spec_num_rejected to max_num_reqs so downstream substitution
+    # sees a fixed rejected-count shape across request counts.
+    "VLLM_TPU_SPEC_TAIL_REJ_PAD": env_bool("VLLM_TPU_SPEC_TAIL_REJ_PAD", default=False),
+    # Ship only the trailing W prompt tokens (from num_computed_tokens - W) in
+    # NewRequestData on kv_consumer decode engines (0=off, >=16 to engage).
+    # Host-only.
+    "VLLM_TPU_PD_PROMPT_TAIL": env_nonnegative_int("VLLM_TPU_PD_PROMPT_TAIL", 0),
+    # Demote superseded hit-on align-mode Mamba checkpoints to the evict-first
+    # end of the cached free-block queue under memory pressure. Host-only.
+    "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT": env_bool(
+        "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", default=False
     ),
 }
 
@@ -1724,3 +1822,17 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def vfy_one_value() -> int:
+    """Mode of ``VLLM_TPU_VPS_VFY_ONE``: 0 (off), 1 (verify+RO), or 2 (+seed)."""
+    raw = (os.getenv("VLLM_TPU_VPS_VFY_ONE") or "").strip().lower()
+    if raw in ("", "0", "false", "no", "off"):
+        return 0
+    if raw in ("1", "true", "yes", "on"):
+        return 1
+    if raw == "2":
+        return 2
+    raise ValueError(
+        f"Invalid value '{raw}' for VLLM_TPU_VPS_VFY_ONE. Valid options: 0, 1, 2."
+    )
