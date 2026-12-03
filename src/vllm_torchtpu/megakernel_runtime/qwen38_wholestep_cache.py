@@ -61,7 +61,7 @@ from vllm_torchtpu.kernels.qwen4_exp.step_cache_write import (
     write_verify_step_cache,
 )
 
-from .qwen38_wholestep_inputs import ring_page_ids, select_stack
+from .qwen38_wholestep_inputs import ring_page_ids, select_stack, writer_page_lookups
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,6 +100,7 @@ def wholestep_qsa_writes(
     ring_ids: Any = None,
     trig_rows: Any = None,
     uniform_rows: int = 0,
+    step_pages: Any = None,
 ) -> Any:
     """Write every QSA layer's step tokens, in layer order; returns the pool.
 
@@ -131,6 +132,8 @@ def wholestep_qsa_writes(
       already gathered it (`qsa_step_inputs`' `rope_rows`). Stacked writer only.
     uniform_rows: T > 0 for a uniform verify step (`uniform_token_meta`: the live
       requests are the first rows, T tokens each). Stacked writer only.
+    step_pages: `writer_page_lookups(tables, context, num_requests, block)` when the
+      caller has it (`qsa_step_inputs(writer_pages=True)`); the verify writer's.
     """
     n = len(context)
     nreq = n if num_requests is None else min(n, num_requests)
@@ -142,8 +145,11 @@ def wholestep_qsa_writes(
             )
             for x in ring_tags
         )
+    if uniform_rows:
+        if step_pages is None:
+            step_pages = writer_page_lookups(tables, context, nreq, pool.shape[1])
+        step_pages = step_pages[:, :, :nreq]
     context, starts = context[:nreq], starts[: nreq + 1]
-    flat_tables = tables
     if ring_ids is None:
         ring_ids = ring_page_ids([r for r, _, _ in tables], n, nreq)
     tables = [
@@ -157,7 +163,7 @@ def wholestep_qsa_writes(
                 compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
                 dcp=dcp, compressed_dcp=compressed_dcp, ring_tags=ring_tags,
                 trig_rows=None if trig_rows is None else trig_rows[: len(positions)],
-                uniform_rows=uniform_rows, flat_tables=flat_tables,
+                uniform_rows=uniform_rows, step_pages=step_pages,
             )
         return _batched_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
@@ -356,7 +362,7 @@ def _stacked_ok(pool, layers, count: int) -> bool:
 
 def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, context, *,
                     compress_ratio, norm_eps, rotary_dim, dcp=None, compressed_dcp=None,
-                    ring_tags=None, trig_rows=None, uniform_rows=0, flat_tables=None):
+                    ring_tags=None, trig_rows=None, uniform_rows=0, step_pages=None):
     """`_batched_writes` with every per-layer writer stacked over the layer axis.
 
     For decode-sized steps (not a multiple of 128 tokens) the stock main K/V writer is
@@ -373,7 +379,7 @@ def _stacked_writes(pool, rows, norms, tables, layers, positions, trig, starts, 
         return _verify_writes(
             pool, rows, norms, tables, layers, positions, trig, starts, context,
             compress_ratio=compress_ratio, norm_eps=norm_eps, rotary_dim=rotary_dim,
-            ring_tags=ring_tags, trig_rows=trig_rows, flat_tables=flat_tables,
+            ring_tags=ring_tags, trig_rows=trig_rows, step_pages=step_pages,
         )
     nreq, L = len(context), len(layers)
     active = starts[1:] > starts[:-1]
@@ -506,25 +512,6 @@ def _iota_ints(values, shape, axis):
     return out
 
 
-def _stack_rows(xs):
-    """`jnp.stack(xs)` the way `select_stack` builds it, masks from an iota."""
-    index = jax.lax.broadcasted_iota(jnp.int32, (len(xs),) + (1,) * xs[0].ndim, 0)
-    out = jnp.zeros((len(xs),) + xs[0].shape, xs[0].dtype)
-    for i, x in enumerate(xs):
-        out = jnp.where(index == i, x[None], out)
-    return out
-
-
-def _columns(tables, cols, col):
-    """`[len(tables), R]`: entry `[q, col[q]]` of the flat `[rows * cols]` tables for
-    the first `R = len(col)` rows, the column clamped as a gather clamps it: a one-hot
-    sum (one nonzero term) over the whole tables, so no slice of them is shared with
-    (and materialised for) the inputs' table prep."""
-    at = jnp.arange(len(col)) * cols + jnp.minimum(col, cols - 1)
-    hit = jnp.arange(tables[0].size)[None] == at[:, None]
-    return jnp.sum(jnp.where(hit[None], _stack_rows(tables)[:, None], 0), axis=2)
-
-
 def _conflicts(pages, used, pair):
     """int32 `[1]`: bit 1 when used pages of two of the phases `pages` (main, pair,
     ring) meet, bit 0 when two used pairs (`pair`, the pair phase's rows) are one row;
@@ -572,7 +559,7 @@ def _verify_writes(
     rotary_dim,
     ring_tags,
     trig_rows=None,
-    flat_tables=None,
+    step_pages=None,
 ):
     """`_stacked_writes`' bytes for a uniform verify step whose window is one
     compression group (`T == compress_ratio`, `uniform_token_meta`'s contract).
@@ -707,11 +694,8 @@ def _verify_writes(
 
     lead = [g[0] for g in groups.values()]
     last = ctx - rem(ctx, ratio) + ratio - 1  # the completed group's last position
-    col, cols = div(ctx, block), tables[0][1].shape[1]
-    mains = [flat_tables[i][1].reshape(-1) for i in lead]
-    main_pages = jnp.stack([_columns(mains, cols, col), _columns(mains, cols, col + 1)])
-    comps = [t[2].reshape(-1) for t in flat_tables]
-    comp_pages = _columns(comps, tables[0][2].shape[1], div(last, block))
+    main_pages = _take_layers(step_pages[:2].swapaxes(0, 1), lead).swapaxes(0, 1)
+    comp_pages = step_pages[2]
     # main_pages [2, G, R], comp_pages [L, R]
     layer_pairs = block // (2 * ratio)
     for lay in layers:  # `compressed_pairs`' slot bound (block pairs per page)

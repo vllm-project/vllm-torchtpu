@@ -88,6 +88,7 @@ def fused_step_inputs(
     group: int,
     ring_elements: int,
     tag_elements: int,
+    writer_pages: bool = False,
 ) -> dict[str, Any]:
     """`{name: array}`: `mtab [layers, nreq, pages_per_seq]`, `cktab [layers, nreq,
     n_ck]` (column c's kernel pages `comp * physical + cslot * lp + j`), `ring
@@ -96,6 +97,7 @@ def fused_step_inputs(
     `ctx [nreq]`,
     `rope_rows` (`trig` at the positions, then at each request's group start) as BF16
     and `rope` as F32. Tables: `tables[o]` = layer o's flat `(ring, main, compressed)`.
+    `writer_pages`: also `writer_pages [3, layers, nreq]` (`writer_page_lookups`).
     """
     assert fused_inputs_supported(
         pool,
@@ -115,11 +117,14 @@ def fused_step_inputs(
     main_w, comp_w = (t.size // n_req // LANES for t in tables[0][1:])
     ring_tokens, ring_rows = region_rows(pool, ring_elements, jnp.bfloat16)
     lane_rows = pool.shape[-1] // LANES  # ring rows as [.., 128] lanes
+    block_rows = pool.shape[1]
+    n_out = 9 + writer_pages
     n_rope = M + nreq
     count = L * nreq
 
     def kernel(pos_ref, starts_ref, ctx_ref, pool_ref, trig_ref, *refs):
         ring_t, main_t, comp_t = refs[:L], refs[L : 2 * L], refs[2 * L : 3 * L]
+        outs, scratch = refs[3 * L : 3 * L + n_out], refs[3 * L + n_out :]
         (
             ck_out,
             mt_out,
@@ -130,16 +135,9 @@ def fused_step_inputs(
             nvis_out,
             tail_out,
             ctx_out,
-            ids_s,
-            main_v,
-            comp_v,
-            stage,
-            trig_v,
-            ck_v,
-            mt_v,
-            ring_v,
-            sems,
-        ) = refs[3 * L :]
+            *pages_out,
+        ) = outs
+        ids_s, main_v, comp_v, stage, trig_v, ck_v, mt_v, ring_v, sems = scratch
 
         def ring_tab_copy(o):
             n = rows_avail * ring_cols
@@ -238,6 +236,25 @@ def fused_step_inputs(
             for o in range(L):
                 dst[o, :, pl.ds(b * LANES, LANES)] = x[o * nreq : (o + 1) * nreq]
 
+        if writer_pages:
+            # `writer_page_lookups` from the tables in VMEM: per row (layer, request) a
+            # one-hot sum over the column blocks (one nonzero term).
+            c = jnp.zeros((count, LANES), jnp.int32)
+            for q in range(nreq):
+                c = jnp.where(row % nreq == q, ctx[q], c)
+
+            def lookup(src, w, col):
+                col = jnp.minimum(col, w * LANES - 1)
+                acc = jnp.zeros((count, 1), jnp.int32)
+                for b in range(w):
+                    x = jnp.where(lane + b * LANES == col, block(src, w, b), 0)
+                    acc += jnp.sum(x, 1, keepdims=True)
+                return acc
+
+            col, last = c // block_rows, c - c % group + group - 1
+            pages_out[0][0] = lookup(main_v, main_w, col)
+            pages_out[0][1] = lookup(main_v, main_w, col + 1)
+            pages_out[0][2] = lookup(comp_v, comp_w, last // block_rows)
         for b in range(pages_per_seq // LANES):
             store(mt_v, b, block(main_v, main_w, b))
         first = lane % lp
@@ -303,16 +320,16 @@ def fused_step_inputs(
         jax.ShapeDtypeStruct((M,), i32),
         jax.ShapeDtypeStruct((M,), i32),
         jax.ShapeDtypeStruct((nreq,), i32),
-    )
+    ) + ((jax.ShapeDtypeStruct((3, count, 1), i32),) if writer_pages else ())
     flat = [pool, trig] + [t[0].astype(i32) for t in tables]
     flat += [t[i].astype(i32).reshape(-1, LANES) for i in (1, 2) for t in tables]
-    cktab, mtab, ring, rope, rope_rows, tags, nvis, tail, ctx = pl.pallas_call(
+    cktab, mtab, ring, rope, rope_rows, tags, nvis, tail, ctx, *pages = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(),
             in_specs=[hbm] * len(flat),
-            out_specs=[hbm] * 3 + [vmem] * 3 + [smem] * 3,
+            out_specs=[hbm] * 3 + [vmem] * 3 + [smem] * 3 + [vmem] * writer_pages,
             scratch_shapes=[
                 pltpu.SMEM((L * nreq * ring_cols,), i32),
                 pltpu.VMEM((count * main_w, LANES), i32),
@@ -343,4 +360,5 @@ def fused_step_inputs(
         "nvis": nvis,
         "tail": tail,
         "ctx": ctx,
+        **({"writer_pages": pages[0].reshape(3, L, nreq)} if writer_pages else {}),
     }

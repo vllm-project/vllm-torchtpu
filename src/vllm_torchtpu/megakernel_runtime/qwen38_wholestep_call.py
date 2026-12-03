@@ -582,26 +582,31 @@ def build_wholestep_call(
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
             manager_pages=KEY_MP,
             ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
+            writer_pages=write,
         )
-        return tuple(d[n] for n in names) + (d["ring_tags"], d["rope_rows"])
+        return tuple(d[n] for n in names) + (d["ring_tags"], d["rope_rows"]) + (
+            (d["writer_pages"],) if write else ()
+        )
 
     # Kernel extras, then the ring tags and rope rows the cache writer reuses. Its ring
     # rows are the kernel's own `qsa_ring` operand (an HBM input the kernel only reads):
     # the raw rows differ only where the context is empty, which every ring update
     # masks, and keeping them across the kernel cost two copies.
     assert "qsa_ring" in hbm, "the writer reuses the per-rank qsa_ring operand"
+    # ... and, when the call writes, the writer's page lookups (`writer_page_lookups`).
+    writer_specs = (tp, tp) + ((tp,) if write else ())
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp),
+        out_specs=out_specs_in + writer_specs,
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
         in_specs=(tp, rep, rep, rep, rep, rep),
-        out_specs=out_specs_in + (tp, tp),
+        out_specs=out_specs_in + writer_specs,
         check_vma=False,
     )
 
@@ -613,6 +618,7 @@ def build_wholestep_call(
 
     def per_rank_writes(pool, ckpts, kv, kr, ir, tables_flat, positions, starts,
                         context, trig, norms_flat, ring, tags, rope_rows, *rest):
+        pages, rest = (rest[0], rest[1:]) if write else (None, rest)
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
             kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
@@ -642,13 +648,14 @@ def build_wholestep_call(
             compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
             num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
             ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
-            trig_rows=rope_rows, uniform_rows=T,
+            trig_rows=rope_rows, uniform_rows=T, step_pages=pages,
         )
 
     writes = jax.shard_map(
         per_rank_writes,
         mesh=mesh,
         in_specs=(tp, ckpt_specs, tp, tp, tp, rep, rep, rep, rep, rep, rep, tp, tp, tp)
+        + ((tp,) if write else ())
         + ((tp, tp, tp, tp, tp) if tail else ())
         + ((tp,) if dcp_size > 1 else ()),
         out_specs=tp,
@@ -680,7 +687,8 @@ def build_wholestep_call(
             rb, wb, hi = given_blocks(meta, write)
         else:
             rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
-        *xin, tags, rope_rows = inputs(pool, tables, positions, starts, context, trig)
+        xin = inputs(pool, tables, positions, starts, context, trig)
+        (tags, rope_rows, *pages), xin = xin[len(names) :], xin[: len(names)]
         xs = dict(zip(names, xin, strict=True))
         ring = xs["qsa_ring"]
         # The kernel's flat block-id tables.
@@ -696,13 +704,15 @@ def build_wholestep_call(
             pool = outs[-1]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
-            *xin_t, tags_t, _ = inputs_t(pool, tables, positions, starts, context, trig)
+            xin_t = inputs_t(pool, tables, positions, starts, context, trig)
+            (tags_t, _, *pages_t), xin_t = xin_t[len(names) :], xin_t[: len(names)]
+            pages = [jnp.concatenate([a, b], axis=1) for a, b in zip(pages, pages_t)]
             xt = dict(zip(names, xin_t, strict=True))
             ring_t = xt["qsa_ring"]
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
         pool = writes(pool, ckpts, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, ring, tags, rope_rows, *extra, *rank)
+                      trig, norms, ring, tags, rope_rows, *pages, *extra, *rank)
         # The final HC mixer after the call reads `res`; released only with the
         # written pool, it runs after the cache writes, which hide its weight prefetch.
         res, pool = jax.lax.optimization_barrier((res, pool))

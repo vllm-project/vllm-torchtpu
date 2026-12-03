@@ -76,6 +76,31 @@ def select_stack(xs: list[Any]) -> Any:
     return out
 
 
+def writer_page_lookups(tables: list[tuple[Any, Any, Any]], context: Any, nreq: int,
+                        block: int) -> Any:
+    """int32 `[3, layers, nreq]`: per layer and request row `q`, the main table's
+    entries at block columns `context // block` and the next one, then the compressed
+    table's at the column of `context // T * T + T - 1` (the position that completes
+    the request's group in a verify window of T = GROUP), each column clamped as a
+    gather clamps it; rows past the runner's are 0. The verify writer's page lookups
+    (`qwen38_wholestep_cache._verify_writes`): a one-hot sum over the whole flat tables
+    (one nonzero term), so no slice of them is shared with the prep above."""
+    n_req = len(context)
+    ctx = _fit(context.astype(jnp.int32), nreq)
+    last = ctx - ctx % GROUP + GROUP - 1
+
+    def lookup(tabs, col):
+        width = tabs[0].size // n_req
+        at = jnp.arange(nreq) * width + jnp.minimum(col, width - 1)
+        hit = jnp.arange(tabs[0].size)[None] == at[:, None]
+        stacked = select_stack([t.astype(jnp.int32) for t in tabs])
+        return jnp.sum(jnp.where(hit[None], stacked[:, None], 0), axis=2)
+
+    mains, comps = [t[1] for t in tables], [t[2] for t in tables]
+    return jnp.stack([lookup(mains, ctx // block), lookup(mains, ctx // block + 1),
+                      lookup(comps, last // block)])
+
+
 def ring_page_ids(ring_tables: list[Any], n_req: int, rows: int) -> Any:
     """Column 0 of the first `rows` requests of each layer's `[n_req * cols]` ring table
     (flat, as the runner hands it over), `[layers, rows]` int32: `select_stack`, then
@@ -159,6 +184,7 @@ def qsa_step_inputs(
     layer_major_tables: bool = False,
     manager_pages: int = 0,
     ring_ids: Any = None,
+    writer_pages: bool = False,
 ) -> dict[str, Any]:
     """`{name: array}` of the stage-C QSA extras for `len(tables)` QSA layers.
 
@@ -179,6 +205,7 @@ def qsa_step_inputs(
     `ring_tags` (not a kernel input): the tags read with `qsa_ring`'s rows, as
     `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
     null page.
+    `writer_pages` (not a kernel input, when asked for): `writer_page_lookups`.
     """
     n_req = len(context)
     nreq = M // T
@@ -227,6 +254,7 @@ def qsa_step_inputs(
             lp=lp,
             physical=carrier_pages_per_block(pool),
             group=GROUP,
+            writer_pages=writer_pages,
             **ring_kw,
         )
         mtab, cktab, ring, ring_tags = (
@@ -290,7 +318,14 @@ def qsa_step_inputs(
         # f32[262144,128]); same values.
         rope_rows = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])]
         rope = rope_rows.astype(jnp.float32)
+    extra = {}
+    if writer_pages:
+        extra["writer_pages"] = (
+            fused["writer_pages"] if kernel
+            else writer_page_lookups(tables, context, nreq, pool.shape[1])
+        )
     return {
+        **extra,
         "qsa_pool": pool,
         "qsa_ck": pool.reshape(-1, 128 // GROUP // 2, pool.shape[-2], pool.shape[-1]),
         "qsa_cktab": cktab,
