@@ -37,7 +37,6 @@ selectable_steps:
     - integration_qwen35_pcp4_dp4_disagg_correctness
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
     - integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness
-    - presubmit_disagg_single_host
     - integration_qwen35_apc_correctness
     - integration_qwen35_gpc_global_dram_pool
     - integration_compilation_cache_e2e
@@ -55,6 +54,12 @@ cpu_only:
   - .buildkite/pipeline_coverage.yml
   - .buildkite/pipeline_dev.yml
   - .buildkite/pipeline_nightly_image.yml
+  # Bootstrap skips CI only when every changed file is docs, so a docs edit
+  # inside a code PR would otherwise need every TPU step.
+  - docs/
+  - README.md
+  # Read only by the CPU typecheck step.
+  - .pyrefly-baseline-full.json
 
 # Integration scripts run by exactly these steps. The scripts and manifests
 # they call are not listed, so a change to those runs the full build.

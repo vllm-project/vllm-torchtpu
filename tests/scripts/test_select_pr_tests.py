@@ -457,8 +457,17 @@ class SelectPrTestsTest(unittest.TestCase):
 
     def test_cpu_only_paths_are_not_read_by_pr_tpu_steps(self) -> None:
         config = sp.load_config(_REPO_ROOT)
+        # Comments are left out: they mention files like README.md that no
+        # step reads.
         lane_text = "".join(
-            (_REPO_ROOT / f".buildkite/pipeline_{lane}.yml").read_text(encoding="utf-8")
+            re.sub(
+                r"(^|\s)#.*",
+                "",
+                (_REPO_ROOT / f".buildkite/pipeline_{lane}.yml").read_text(
+                    encoding="utf-8"
+                ),
+                flags=re.M,
+            )
             for lane in ("build", "tests", "integration", "verify")
         )
         for entry in config.cpu_only:
@@ -489,12 +498,14 @@ class SelectPrTestsTest(unittest.TestCase):
         )
         self.assertIn("-m 'not tpu_test and not multichip and not nightly'", cpu_cmd)
         # The rule reads markers from the changed file itself, so none may be
-        # applied from a conftest.
+        # applied from a conftest. Reading one (get_closest_marker) is fine.
+        applies = re.compile(
+            r"mark\.(tpu_test|multichip)\b"
+            r"|add_marker\(\s*[^)]*\b(tpu_test|multichip)\b"
+        )
         for conftest in (_REPO_ROOT / "tests").rglob("conftest.py"):
             text = conftest.read_text(encoding="utf-8")
-            self.assertIsNone(
-                re.search(r"\b(tpu_test|multichip)\b", text), str(conftest)
-            )
+            self.assertIsNone(applies.search(text), str(conftest))
 
 
 if __name__ == "__main__":
