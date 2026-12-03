@@ -489,6 +489,22 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self._decode_rows_model: torch.nn.Module | None = None
         self._decode_rows_warm = False
         self._draft_step0_warm = False
+        self._draft_asm: Any = None
+        if getattr(
+            shared_envs, "VLLM_TPU_DRAFT_ASM_FOLD", False
+        ):  # experimental-env-read: draft_asm
+            from vllm_torchtpu.spec_decode import draft_asm
+
+            if getattr(
+                shared_envs, "VLLM_TPU_DRAFT_ASM_CARRY_LOOP", False
+            ) or getattr(  # experimental-env-read: asm
+                shared_envs, "VLLM_TPU_DRAFT_ASM_ONE", False
+            ):  # experimental-env-read: asm
+                from vllm_torchtpu.spec_decode import draft_one
+
+                self._draft_asm = draft_one.DraftOne(self)
+            else:
+                self._draft_asm = draft_asm.DraftAsm(self)
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -2240,6 +2256,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 "in eagle3, or no hidden_states were captured). "
                 "Ensure target verify step correctly recorded state."
             )
+        if self._draft_asm is not None:
+            self._draft_asm.begin(
+                chunks, next_tokens_per_chunk, scheduler_output, return_device
+            )
         # First pass, per chunk — mirrors the target's chunked verify forward.
         # _prepare_draft_inputs returns last_token_indices padded to the chunk's
         # loop bucket p, so the per-request gathers/carries below are
@@ -2341,26 +2361,48 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 positions_carry_per_chunk.append(positions_carry)
                 draft_tokens_per_chunk.append([fused_token0])
                 continue
-            last_hidden, hidden = self._forward_draft_step0(
-                chunk=chunk,
-                input_ids=input_ids,
-                positions=positions,
-                target_hidden_states=target_hidden_states,
-                num_rejected_np=rejected_np_per_chunk[ci],
-                last_token_indices=last_token_indices,
-            )
+            if (
+                self._draft_asm is not None
+                and getattr(self._draft_asm, "forward0", None) is not None
+                and (
+                    asm_fwd0 := self._draft_asm.forward0(
+                        chunk, input_ids, positions, target_hidden_states
+                    )
+                )
+                is not None
+            ):
+                last_hidden, hidden = asm_fwd0
+            else:
+                last_hidden, hidden = self._forward_draft_step0(
+                    chunk=chunk,
+                    input_ids=input_ids,
+                    positions=positions,
+                    target_hidden_states=target_hidden_states,
+                    num_rejected_np=rejected_np_per_chunk[ci],
+                    last_token_indices=last_token_indices,
+                )
             untrimmed = None
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
                 rows = last_token_indices.shape[0]
                 if (
-                    envs.VLLM_TPU_DRAFT_CARRY_ROWS_FRESH
+                    (
+                        envs.VLLM_TPU_DRAFT_CARRY_ROWS_FRESH
+                        or self._draft_asm is not None
+                    )
                     and last_hidden.shape[0] > rows
                     and hidden.shape[0] > rows
                 ):
                     untrimmed = (last_hidden, hidden, rows)
-                last_hidden = self._fit_draft_rows_output(last_hidden, rows)
-                hidden = self._fit_draft_rows_output(hidden, rows)
+                if (
+                    self._draft_asm is not None
+                    and getattr(self._draft_asm, "keep_rows", None) is not None
+                    and self._draft_asm.keep_rows(chunk, last_hidden, hidden, rows)
+                ):
+                    pass
+                else:
+                    last_hidden = self._fit_draft_rows_output(last_hidden, rows)
+                    hidden = self._fit_draft_rows_output(hidden, rows)
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
@@ -2378,6 +2420,23 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
             fused_token0 = None
             if (
+                self._draft_asm is not None
+                and (
+                    asm_carry := self._draft_asm.carry(
+                        chunk,
+                        positions,
+                        last_token_indices,
+                        untrimmed,
+                        hidden,
+                        last_hidden,
+                    )
+                )
+                is not None
+            ):
+                positions_carry, fused_token0, hidden_carry, last_hidden_carry = (
+                    asm_carry
+                )
+            elif (
                 self._draft_rows
                 and envs.VLLM_TPU_DRAFT_CARRY_FUSED
                 and not has_non_default_layout
@@ -2530,7 +2589,15 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     )
                 loop_hidden[ci] = hidden
 
-            if self._mtp_fused_loop is not None and not runner._dp_lockstep_enabled():
+            if self._draft_asm is not None and self._draft_asm.loop(
+                chunks,
+                draft_tokens_per_chunk,
+                loop_hidden,
+                loop_qsl_per_chunk,
+                loop_reqdist_per_chunk,
+            ):
+                pass
+            elif self._mtp_fused_loop is not None and not runner._dp_lockstep_enabled():
                 # Fused: each chunk's steps 1..K-1 in one dispatch. Chunk-major
                 # is fine here: the separate path is step-major only for
                 # IndexShare's shared top-k buffer, which the fused program
@@ -2571,6 +2638,19 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # VLLM_TPU_CANDIDATE_VERIFY_SEED: a seed the step's propose did not
         # take must not pin its chunk's buffers past the step.
         self._verify_seeds.clear()
+        if (
+            self._draft_asm is not None
+            and (
+                folded := self._draft_asm.result(
+                    chunks,
+                    draft_tokens_per_chunk,
+                    positions_carry_per_chunk,
+                    return_device,
+                )
+            )
+            is not None
+        ):
+            return folded
         # Assemble [total_num_reqs, K]. Each chunk's tokens are padded to p; slice
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
@@ -2700,6 +2780,17 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     for rid in req_ids
                 ]
                 num_draft = torch.from_numpy(num_draft_np).to(runner.device)
+            ov_i = sorted(overrides)
+            if (
+                self._draft_asm is not None
+                and (
+                    asm_seed := self._draft_asm.seed(
+                        chunk, nt, num_draft, num_reqs, ov_i
+                    )
+                )
+                is not None
+            ):
+                return asm_seed
             # qsl_end already lives on-device in the chunk's attn context (the
             # same tensor _build_draft_attn_metadata reads at step_idx=0); it is
             # sized by the chunk's request cap, which can sit below the
@@ -2717,7 +2808,13 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 and envs.VLLM_TPU_FUSED_DRAFT_SEED_PARTIAL
             ):
                 seed_override = self._seed_override(overrides, width)
-            if _use_fused_async_draft_seed(
+            vfy_seed_ready = (
+                not ov_i
+                and seed_override is None
+                and nt.device.type == "tpu"
+                and self.runner.__dict__.get("_vfy_seed") is not None
+            )
+            if vfy_seed_ready or _use_fused_async_draft_seed(
                 nt, overrides if seed_override is None else {}
             ):
                 # Seed, input shift/scatter and gather pad in one program.
@@ -2728,12 +2825,19 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     # this program on `nt` with the same arguments.
                     del self._verify_seeds[id(chunk)]
                     seed_out = verified[2]
+                elif vfy_seed_ready:
+                    seed_out = self._vfy_seed_or_run(
+                        nt,
+                        self._vfy_seed_args(
+                            num_draft, query_start_loc, num_reqs, chunk.input_ids
+                        ),
+                    )
                 else:
                     seed_out = _async_seed_inputs_compiled(
                         nt, *self._fused_seed_args(chunk, num_draft, seed_override)
                     )
                 draft_input_ids, gather_indices, num_rejected_out = seed_out[:3]
-                if num_rows:
+                if num_rows and len(seed_out) >= 5:
                     self._seed_extras[id(chunk)] = (seed_out[3], seed_out[4])
                 if self._seed_checks_done < 0:
                     self._check_seed_fused(
@@ -3544,6 +3648,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self._precompile_compute_logits()
         if envs.VLLM_TPU_DRAFT_CARRY_FUSED and self._draft_rows:
             self._precompile_draft_rows_carry_and_token()
+        if self._draft_asm is not None:
+            self._draft_asm.precompile()
 
     def _draft_hidden_size(self) -> int:
         """Width of the hidden state the draft's lm_head consumes.
