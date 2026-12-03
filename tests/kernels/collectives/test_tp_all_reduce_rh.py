@@ -513,6 +513,11 @@ def test_flag_default_off(monkeypatch):
         (520, "i8", 160, ("qar", 520)),  # padded size above RH_MAX_ROWS
         (100, "i8", 64, ("psum", 100)),  # rows not a multiple of 8
         (288, "bf16", 160, ("rh", 288)),  # bf16 (the draft op's mode): no padding
+        (144, "i8", 136, ("rh", 192)),  # c32/c64 K-retune buckets with MIN=136
+        (168, "i8", 136, ("rh", 192)),
+        (136, "i8", 136, ("rh", 192)),
+        (128, "i8", 136, ("rh", 128)),  # multiple of 64: int8 kernel as is
+        (144, "i8", 160, ("rh", 144)),  # MIN=160 leaves 144 on RH bf16
     ],
 )
 def test_rh_pad64_routing(monkeypatch, rows, mode, pad_min, want):
@@ -550,8 +555,8 @@ def test_rh_pad64_flag_default_off(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", rh.Q_MODES)
-@pytest.mark.parametrize("rows", [160, 288])
-def test_rh_pad64_bits(interpret, mode, rows):
+@pytest.mark.parametrize("rows,pad_min", [(160, 160), (288, 160), (144, 136), (168, 136)])
+def test_rh_pad64_bits(interpret, mode, rows, pad_min):
     """The padded route returns, on every core, the bits of the int8 kernel on
     the zero-padded input sliced back (== the host q-tree model of the
     padded input), and the pad rows do not leak into the real rows."""
@@ -559,7 +564,7 @@ def test_rh_pad64_bits(interpret, mode, rows):
     padded = -(-rows // 64) * 64
     tab = rh.layout_table(_devices(ORDERS[1]))
     body = par._body(N, 589824, "x", direct_rows=16, rh_tab=tab, rh_min_rows=64,
-                     rh_mode=mode, rh_parts=2, rh_max_rows=512, rh_pad64_min_rows=160)
+                     rh_mode=mode, rh_parts=2, rh_max_rows=512, rh_pad64_min_rows=pad_min)
     parts = np.array(_random_parts(rows, H, seed=rows + 3))
     parts[:, : rows // 3, :128] *= 32.0  # rows of very different scale (bf16-exact)
     out = _shard(body, 2)(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
