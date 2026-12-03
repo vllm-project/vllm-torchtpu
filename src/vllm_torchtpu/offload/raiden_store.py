@@ -76,6 +76,7 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import bisect
 import collections
 import enum
 import hashlib
@@ -532,6 +533,7 @@ class _LoadStats:
     def _reset(self) -> None:
         self.pieces = self.sub_blocks = self.runs = self.capped = 0
         self.submitted = self.device_runs = self.host_runs = 0
+        self.packed_copies = self.sorted_copies = 0
         self.since = time.monotonic()
 
     def add(self, sub_blocks: int, runs: int) -> None:
@@ -545,6 +547,12 @@ class _LoadStats:
         self.device_runs += sum(_run_starts(device_ids, [-1] * len(device_ids)))
         self.host_runs += sum(_run_starts(host_ids, [-1] * len(host_ids)))
 
+    def add_packing(self, sorted_copies: int, packed_copies: int) -> None:
+        """A load's fresh blocks, handed out by `pack_host_runs`: the copies
+        (per key) it makes, and those a sorted hand-out would have made."""
+        self.sorted_copies += sorted_copies
+        self.packed_copies += packed_copies
+
     def maybe_log(self) -> None:
         now = time.monotonic()
         if now - self.since < self.PERIOD_S:
@@ -553,7 +561,8 @@ class _LoadStats:
             logger.info(
                 "TPURaidenOffloadingConnector: load pacing %.0fs: %d pieces, %d "
                 "sub-blocks, %d copies (%.1f sub-blocks/copy), %d capped polls; "
-                "submitted %d sub-blocks in %d HBM runs, %d host runs",
+                "submitted %d sub-blocks in %d HBM runs, %d host runs; "
+                "packed fresh blocks: %d key copies (sorted: %d)",
                 now - self.since,
                 self.pieces,
                 self.sub_blocks,
@@ -563,6 +572,8 @@ class _LoadStats:
                 self.submitted,
                 self.device_runs,
                 self.host_runs,
+                self.packed_copies,
+                self.sorted_copies,
             )
         self._reset()
 
@@ -584,6 +595,64 @@ def _dma_order(
         [device_ids[i] for i in order],
         [host_ids[i] for i in order],
     )
+
+
+def _id_runs(ids: list[int], step: int = 1) -> list[list[int]]:
+    """Indices of `ids` in id order, split where the next id is not `step` on."""
+    order = sorted(range(len(ids)), key=ids.__getitem__)
+    runs: list[list[int]] = []
+    for i in order:
+        if runs and ids[i] == ids[runs[-1][-1]] + step:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    return runs
+
+
+def load_copies(host_ids: list[int], device_ids: list[int], host_step: int = 1) -> int:
+    """Copies Raiden makes for keys at `host_ids` landing in `device_ids`
+    (`_dma_order`, `_run_starts`), counted per key: a key's host block is
+    `host_step` past the previous key's when they are consecutive."""
+    copies = 0
+    prev = None
+    for i in sorted(range(len(host_ids)), key=host_ids.__getitem__):
+        if (
+            prev is None
+            or host_ids[i] != host_ids[prev] + host_step
+            or device_ids[i] != device_ids[prev] + 1
+        ):
+            copies += 1
+        prev = i
+    return copies
+
+
+def pack_host_runs(
+    host_ids: list[int], device_ids: list[int], host_step: int = 1
+) -> list[int]:
+    """Assign the free `device_ids` to keys at `host_ids` (index-aligned result)
+    so that each run of consecutive host blocks lands, where it fits, inside
+    one run of consecutive device ids."""
+    assert len(host_ids) == len(device_ids)
+    segments = sorted((len(r), device_ids[r[0]]) for r in _id_runs(device_ids))
+    host_runs = sorted(
+        _id_runs(host_ids, host_step), key=lambda r: (-len(r), host_ids[r[0]])
+    )
+    assigned = [0] * len(host_ids)
+    for run in host_runs:
+        pos = 0
+        while pos < len(run):
+            need = len(run) - pos
+            idx = bisect.bisect_left(segments, (need, -1))
+            if idx == len(segments):
+                idx = len(segments) - 1
+            length, first = segments.pop(idx)
+            take = min(need, length)
+            for k in range(take):
+                assigned[run[pos + k]] = first + k
+            if length > take:
+                bisect.insort(segments, (length - take, first + take))
+            pos += take
+    return assigned
 
 
 @dataclass
@@ -1791,6 +1860,11 @@ class RaidenOffloadingManager(OffloadingManager):
     def is_job_launched(self, job_id: int) -> bool:
         """Whether a job has been admitted+launched and is not yet terminal."""
         return job_id in self._admissions or job_id in self._store_jobs
+
+    def note_load_packing(self, sorted_copies: int, packed_copies: int) -> None:
+        """Count a load whose fresh blocks the scheduler handed out by
+        `pack_host_runs`, for the once-a-minute load pacing line."""
+        self._load_stats.add_packing(sorted_copies, packed_copies)
 
     # -- finalizer --------------------------------------------------------
 
