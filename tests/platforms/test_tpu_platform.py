@@ -530,7 +530,7 @@ class TestTpuPlatform:
             ),
             kv_role="kv_consumer",
         )
-        with pytest.raises(NotImplementedError, match="PCP runner path"):
+        with pytest.raises(NotImplementedError, match="PCP does not support DCP"):
             TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
@@ -582,6 +582,10 @@ class TestTpuPlatform:
         monkeypatch.setattr(tpu_platform.envs, "USE_TPU_PCP_MANAGER", pcp > 1)
         vllm_config.model_config.get_total_num_kv_heads = lambda: kv_heads
         vllm_config.model_config.use_mla = use_mla
+        # The PCP manager takes sparse MLA (GLM-5.2's indexer keeps the top
+        # 2048 keys) and text-only models.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+        vllm_config.model_config.is_multimodal_model = False
         pc = vllm_config.parallel_config
         pc.tensor_parallel_size = tp
         pc.prefill_context_parallel_size = pcp
