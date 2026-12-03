@@ -249,6 +249,10 @@ def _pallas_sums(rows: int, hidden: int) -> bool:
 
     armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
     n = get_tp_group().world_size
+    if envs.TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL:
+        # The armed op's choice of kernel for these rows (two-level "full",
+        # RH, qar: other sum orders) decides, not the byte cap alone.
+        return pallas_all_reduce.flat_sums(armed.op_args, rows, hidden)
     return 0 < tp_all_reduce.view_bytes(rows, hidden, n) <= armed.max_bytes
 
 
