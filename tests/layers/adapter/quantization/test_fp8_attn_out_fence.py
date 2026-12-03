@@ -36,7 +36,6 @@ from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_op,
 )
-from vllm_torchtpu.layers.adapter.linear_common import _get_quantized_matmul_op
 from vllm_torchtpu.layers.adapter.quantization import fp8
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     ATTN_OUT_FENCE_OP_ATTR,
@@ -215,8 +214,6 @@ def test_apply_fences_only_a_tagged_layer(monkeypatch, cpu_vllm_config, tagged):
 def test_tagged_apply_traces_through_the_real_ops(cpu_vllm_config):
     layer = _meta_o_proj()
     setattr(layer, ATTN_OUT_FENCE_OP_ATTR, optimization_barrier_op())
-    # Built before tracing, as the runner does: Dynamo cannot trace its lock.
-    _get_quantized_matmul_op()
     assert isinstance(layer.quant_method, VllmFp8LinearMethodTPU)
     compiled = torch.compile(
         lambda x: layer.quant_method.apply(layer, x),
@@ -281,7 +278,6 @@ def test_tagged_apply_matches_untagged_bytes_on_tpu(rows):
     layer.weight_scale.data.fill_(1.0)
     layer.quant_method.process_weights_after_loading(layer)
     layer.to(device)
-    _get_quantized_matmul_op()
     head_major = (
         (torch.randn((_KV_HEADS, rows, _K // _KV_HEADS), generator=generator) * 3.0)
         .to(torch.bfloat16)
