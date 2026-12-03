@@ -1522,7 +1522,11 @@ class TpuCompilerAdaptor(CompilerInterface):
             _graph_fingerprint(graph)
             if compiled_fn is None
             and caching
-            and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled or rank_dependent)
+            and (
+                envs.TPU_PRECOMPILE_PEER_REPLAY
+                or self._store_enabled
+                or rank_dependent
+            )
             else None
         )
         store_path = (
