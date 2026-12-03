@@ -308,6 +308,7 @@ ignore-missing-imports = [
     "prometheus_client", "prometheus_client.*",
     "ray", "ray.*",
     "requests", "requests.*",
+    "safetensors", "safetensors.*",
     "sympy", "sympy.*",
     "tokamax", "tokamax.*",
     "torch", "torch.*",

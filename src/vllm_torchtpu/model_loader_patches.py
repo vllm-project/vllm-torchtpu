@@ -169,6 +169,88 @@ _EXPERT_WEIGHT_SUFFIXES = (
 _unused_weight_predicate: Callable[[str], bool] | None = None
 
 
+@typing.runtime_checkable
+class _HasStackedExpertWeight(typing.Protocol):
+    def is_stacked_expert_weight(self, weight_name: str) -> bool: ...
+
+
+def _stacked_expert_predicate_for(
+    model: object | None,
+) -> Callable[[str], bool] | None:
+    if isinstance(model, _HasStackedExpertWeight):
+        return model.is_stacked_expert_weight
+    return None
+
+
+# Set to the loading model's ``is_stacked_expert_weight`` while
+# ``DefaultModelLoader.load_weights`` runs. It names the checkpoint tensors that
+# stack one row per routed expert (``[experts, ...]``, no expert id in the
+# name), of which an EP rank reads only its own rows.
+_stacked_expert_predicate: Callable[[str], bool] | None = None
+
+
+def _is_stacked_expert_weight(name: str) -> bool:
+    return _stacked_expert_predicate is not None and _stacked_expert_predicate(name)
+
+
+def _reject_stacked_expert_placement(name: str) -> None:
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    if expert_placement.fetch_filter_ids(name) is not None:
+        raise NotImplementedError(
+            f"TPU_EXPERT_PLACEMENT is not supported with stacked expert tensor {name!r}"
+        )
+
+
+def _local_expert_rows(local_expert_ids: set[int]) -> tuple[int, int]:
+    """The ``[start, stop)`` rows of a stacked expert tensor this rank keeps."""
+    if not local_expert_ids:
+        raise ValueError(
+            "local_expert_ids must be non-empty when slicing stacked expert tensors"
+        )
+    start, stop = min(local_expert_ids), max(local_expert_ids) + 1
+    if stop - start != len(local_expert_ids):
+        raise NotImplementedError(
+            "Reading this rank's rows of a stacked expert tensor needs "
+            "contiguous expert ids (linear expert placement); got "
+            f"{sorted(local_expert_ids)}"
+        )
+    return start, stop
+
+
+def _validate_stacked_expert_shape(
+    name: str, shape: list[int], start: int, stop: int
+) -> int:
+    """Validate stacked expert tensor shape and row bounds; return ``num_experts``."""
+    if not shape or shape[0] <= 0:
+        raise ValueError(f"Stacked expert tensor {name!r} has invalid shape {shape!r}")
+    num_experts = shape[0]
+    if start < 0 or stop > num_experts or start >= stop:
+        raise ValueError(
+            f"Local expert rows [{start}, {stop}) exceed {name!r} "
+            f"leading dimension {num_experts}"
+        )
+    return num_experts
+
+
+def _stacked_row_byte_range(
+    name: str,
+    shape: list[int],
+    size: int,
+    start: int,
+    stop: int,
+) -> tuple[int, int]:
+    """Return ``(row_offset, slice_size)`` in bytes for rows ``[start, stop)``."""
+    num_experts = _validate_stacked_expert_shape(name, shape, start, stop)
+    if size % num_experts != 0:
+        raise ValueError(
+            f"Stacked expert tensor {name!r} byte size {size} is "
+            f"not divisible by {num_experts} experts"
+        )
+    row_bytes = size // num_experts
+    return start * row_bytes, (stop - start) * row_bytes
+
+
 def _should_skip(name: str, local_expert_ids: set[int]) -> bool:
     from vllm.model_executor.model_loader.ep_weight_filter import parse_expert_id
 
@@ -339,6 +421,32 @@ class _OnlineFp8LayerFinisher:
         logger.info("[sharded-ep-load] completed online FP8 for %s", prefix)
 
 
+def _slice_stacked_tensor_meta(
+    sp_module: typing.Any,
+    tensor_meta: typing.Any,
+    size: int,
+    start: int,
+    stop: int,
+) -> tuple[typing.Any, int, int, int]:
+    """Return ``(sliced_meta, row_offset, slice_size, num_experts)``."""
+    shape = list(tensor_meta.shape)
+    row_offset, slice_size = _stacked_row_byte_range(
+        tensor_meta.name, shape, size, start, stop
+    )
+    num_experts = shape[0]
+    if start == 0 and stop == num_experts:
+        return tensor_meta, 0, size, num_experts
+    sliced_meta = sp_module.SafetensorMetadata(
+        tensor_meta.name,
+        {
+            "shape": [stop - start, *shape[1:]],
+            "dtype": tensor_meta.dtype,
+            "data_offsets": [0, slice_size],
+        },
+    )
+    return sliced_meta, row_offset, slice_size, num_experts
+
+
 def _sharded_runai_weights_iterator(
     hf_weights_files: list[str],
     local_expert_ids: set[int],
@@ -350,11 +458,13 @@ def _sharded_runai_weights_iterator(
 
     Reads each file's safetensors header (via the Run:AI streamer, so
     ``gs://`` and local paths both work), drops non-local expert tensors
-    (and any checkpoint weights rejected by ``is_unused_weight``)
-    from the request plan, and streams the surviving byte ranges as
-    contiguous runs. The skipped bytes are never requested from storage.
-    With ``model``, each decoder layer's online-FP8 linears are quantized
-    as soon as the layer's tensors have been delivered.
+    (and any checkpoint weights rejected by ``is_unused_weight``) and
+    non-local rows of stacked expert tensors (when the loading model
+    defines ``is_stacked_expert_weight``) from the request plan, and
+    streams the surviving byte ranges as contiguous runs. The skipped
+    bytes are never requested from storage. With ``model``, each decoder
+    layer's online-FP8 linears are quantized as soon as the layer's
+    tensors have been delivered.
     """
     import runai_model_streamer.safetensors_streamer.safetensors_pytorch as sp
     from runai_model_streamer.file_streamer import FileChunks
@@ -363,6 +473,9 @@ def _sharded_runai_weights_iterator(
     )
     from tqdm.auto import tqdm
     from vllm.model_executor.model_loader.weight_utils import enable_tqdm
+
+    is_stacked = _stacked_expert_predicate_for(model)
+    stacked_rows: tuple[int, int] | None = None
 
     with SafetensorsStreamer() as streamer:
         fs = streamer.file_streamer
@@ -411,6 +524,25 @@ def _sharded_runai_weights_iterator(
                 elif size == 0:
                     kept += 1
                     zero_size_tensors.append(tensor_meta)
+                elif is_stacked is not None and is_stacked(tensor_meta.name):
+                    _reject_stacked_expert_placement(tensor_meta.name)
+                    if stacked_rows is None:
+                        stacked_rows = _local_expert_rows(local_expert_ids)
+                    start, stop = stacked_rows
+                    sliced_meta, row_offset, slice_size, num_experts = (
+                        _slice_stacked_tensor_meta(sp, tensor_meta, size, start, stop)
+                    )
+                    if start > 0:
+                        _flush(path)
+                    kept += 1
+                    kept_bytes += slice_size
+                    skipped_bytes += size - slice_size
+                    if run_start is None:
+                        run_start = pos + row_offset
+                    run_sizes.append(slice_size)
+                    run_tensors.append(sliced_meta)
+                    if stop < num_experts:
+                        _flush(path)
                 else:
                     kept += 1
                     kept_bytes += size
@@ -423,7 +555,8 @@ def _sharded_runai_weights_iterator(
 
         logger.info(
             "[sharded-ep-load] fetching %d tensors (%.1f GB) in %d ranges; "
-            "skipping %d non-local expert tensors (%.1f GB) before fetch",
+            "skipping %d whole tensors (%.1f GB non-local expert bytes) "
+            "before fetch",
             kept,
             kept_bytes / 1e9,
             len(requests),
@@ -755,6 +888,12 @@ def patch_default_loader_ep_weight_filter() -> None:
     every tensor of the shards it keeps. ``safetensors_weights_iterator``
     does not take the hook, so ``_get_weights_iterator`` is wrapped to hold
     it in ``_unused_weight_predicate`` while its iterator runs.
+
+    For models that stack all routed experts into one ``[experts, ...]``
+    tensor (declared via ``model.is_stacked_expert_weight``),
+    ``DefaultModelLoader.load_weights`` is wrapped to capture that predicate
+    so lazy and prefetch safetensors reads slice only this EP rank's contiguous
+    expert rows.
     """
     from vllm.model_executor.model_loader import (
         default_loader,
@@ -787,9 +926,10 @@ def patch_default_loader_ep_weight_filter() -> None:
             _start_ep_range_prefetch(
                 sorted(hf_weights_files, key=weight_utils._natural_sort_key),
                 local_expert_ids,
-                # The loading model's unused-tensor test, read now: the
-                # iterator resets it when the load ends, and the prefetch
-                # computes its ranges in the background.
+                # The loading model's unused-tensor and stacked-expert tests,
+                # captured by value now: the loader resets both globals when
+                # the load ends, and the prefetch computes ranges in a
+                # background thread.
                 _unused_weight_predicate,
                 kwargs.get(
                     "safetensors_prefetch_num_threads",
@@ -799,12 +939,23 @@ def patch_default_loader_ep_weight_filter() -> None:
                     "safetensors_prefetch_block_size",
                     weight_utils.DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
                 ),
+                is_stacked=_stacked_expert_predicate,
             )
             safetensors_load_strategy = "lazy"
         elif safetensors_load_strategy is None and _unused_weight_predicate is not None:
             # Auto mode prefetches whole files on NFS/Lustre, unused tensors
             # included. Lazy reads only the tensors that are not skipped.
             safetensors_load_strategy = "lazy"
+        if (
+            local_expert_ids is not None
+            and _stacked_expert_predicate is not None
+            and safetensors_load_strategy in (None, "lazy")
+        ):
+            return _iter_local_expert_rows(
+                sorted(hf_weights_files, key=weight_utils._natural_sort_key),
+                local_expert_ids,
+                use_tqdm_on_load=use_tqdm_on_load,
+            )
         return original_iterator(
             hf_weights_files,
             use_tqdm_on_load,
@@ -834,15 +985,81 @@ def patch_default_loader_ep_weight_filter() -> None:
 
         return _iter_skipping_unused()
 
+    original_load_weights = typing.cast(
+        Callable[..., None], default_loader.DefaultModelLoader.load_weights
+    )
+
+    @functools.wraps(original_load_weights)
+    def load_weights(self, model, model_config):
+        global _stacked_expert_predicate
+        prev = _stacked_expert_predicate
+        # An optional hook of the model class, like is_unused_checkpoint_weight.
+        _stacked_expert_predicate = _stacked_expert_predicate_for(model)
+        try:
+            return original_load_weights(self, model, model_config)
+        finally:
+            _stacked_expert_predicate = prev
+
     weight_utils.safetensors_weights_iterator = safetensors_weights_iterator
     default_loader.safetensors_weights_iterator = safetensors_weights_iterator
     default_loader.DefaultModelLoader._get_weights_iterator = _get_weights_iterator
+    default_loader.DefaultModelLoader.load_weights = load_weights
     weight_utils._tpu_ep_filter_patch = True
     logger.info(
         "Applied TPU patch: EP weight filter covers %s, skips unused "
-        "checkpoint tensors before read, and prefetch reads only local "
+        "checkpoint tensors before read, wraps DefaultModelLoader.load_weights "
+        "to slice stacked expert rows, and prefetch reads only local "
         "tensors (DefaultModelLoader).",
         "/".join(_EXPERT_WEIGHT_SUFFIXES),
+    )
+
+
+def _iter_local_expert_rows(
+    sorted_files: list[str],
+    local_expert_ids: set[int],
+    use_tqdm_on_load: bool = False,
+) -> Generator[tuple[str, torch.Tensor], None, None]:
+    """Lazy safetensors iteration that reads, of each stacked expert tensor,
+    only this rank's rows.
+
+    vLLM's EP weight filter keys on an expert id in the tensor name, so it
+    keeps a ``[experts, ...]`` tensor whole on every rank. A row range of the
+    leading axis is one contiguous byte range of the file.
+    """
+    from safetensors import safe_open
+    from tqdm.auto import tqdm
+    from vllm.model_executor.model_loader.weight_utils import enable_tqdm
+
+    start, stop = _local_expert_rows(local_expert_ids)
+    sliced_bytes = 0
+    file_iter = tqdm(
+        sorted_files,
+        desc="Loading safetensors checkpoint shards",
+        disable=not enable_tqdm(use_tqdm_on_load),
+    )
+    for st_file in file_iter:
+        with safe_open(st_file, framework="pt") as f:
+            for name in f.keys():  # noqa: SIM118
+                if _should_skip_weight_tpu(name, local_expert_ids):
+                    continue
+                if not _is_stacked_expert_weight(name):
+                    yield name, f.get_tensor(name)
+                    continue
+                _reject_stacked_expert_placement(name)
+                tensor_slice = f.get_slice(name)
+                _validate_stacked_expert_shape(
+                    name, list(tensor_slice.get_shape()), start, stop
+                )
+                rows = tensor_slice[start:stop]
+                sliced_bytes += rows.numel() * rows.element_size()
+                yield name, rows
+    logger.info(
+        "[sharded-ep-load] read expert rows [%d, %d) of the stacked expert "
+        "tensors: %.1f GiB from %d files",
+        start,
+        stop,
+        sliced_bytes / 2**30,
+        len(sorted_files),
     )
 
 
@@ -850,23 +1067,40 @@ def _local_tensor_ranges(
     path: str,
     local_expert_ids: set[int],
     is_unused: Callable[[str], bool] | None = None,
+    is_stacked: Callable[[str], bool] | None = None,
 ) -> list[tuple[int, int]]:
     """Merged [start, end) file offsets of the tensors this rank keeps.
 
     Skips what the lazy iterator skips (``_should_skip_weight_tpu``): the
-    loading model's unused tensors and the other ranks' experts.
+    loading model's unused tensors and the other ranks' experts. Stacked
+    expert tensors (when ``is_stacked`` matches) are cut down to this
+    rank's expert rows.
     """
     with open(path, "rb") as f:
         (header_len,) = struct.unpack("<Q", f.read(8))
         header = json.loads(f.read(header_len))
     base = 8 + header_len
-    spans = sorted(
-        (base + v["data_offsets"][0], base + v["data_offsets"][1])
-        for name, v in header.items()
-        if name != "__metadata__"
-        and not (is_unused is not None and is_unused(name))
-        and not _should_skip(name, local_expert_ids)
-    )
+    stacked_rows: tuple[int, int] | None = None
+    spans = []
+    for name, v in header.items():
+        if (
+            name == "__metadata__"
+            or (is_unused is not None and is_unused(name))
+            or _should_skip(name, local_expert_ids)
+        ):
+            continue
+        lo, hi = v["data_offsets"]
+        if is_stacked is not None and is_stacked(name):
+            _reject_stacked_expert_placement(name)
+            if stacked_rows is None:
+                stacked_rows = _local_expert_rows(local_expert_ids)
+            start, stop = stacked_rows
+            row_offset, slice_size = _stacked_row_byte_range(
+                name, list(v["shape"]), hi - lo, start, stop
+            )
+            lo, hi = lo + row_offset, lo + row_offset + slice_size
+        spans.append((base + lo, base + hi))
+    spans.sort()
     merged: list[list[int]] = []
     for start, end in spans:
         if merged and start <= merged[-1][1]:
@@ -882,6 +1116,7 @@ def _start_ep_range_prefetch(
     is_unused: Callable[[str], bool] | None,
     num_threads: int,
     block_size: int,
+    is_stacked: Callable[[str], bool] | None = None,
 ) -> None:
     """Read this rank's tensors into the page cache in a background thread.
 
@@ -899,7 +1134,9 @@ def _start_ep_range_prefetch(
     )
     _start_prefetch(
         sorted_files,
-        lambda path: _local_tensor_ranges(path, local_expert_ids, is_unused),
+        lambda path: _local_tensor_ranges(
+            path, local_expert_ids, is_unused, is_stacked
+        ),
         num_threads,
         block_size,
         "ep-prefetch",

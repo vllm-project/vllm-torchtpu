@@ -18,12 +18,17 @@ predicate, and the construction of the byte-range request plan from
 safetensors metadata. No TPU, no network: the Run:AI streamer is faked.
 """
 
+import json
+import math
+import struct
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
+from vllm_torchtpu import model_loader_patches
 from vllm_torchtpu.model_loader_patches import (
     _compute_local_expert_ids,
     _sharded_runai_weights_iterator,
@@ -639,3 +644,330 @@ def test_real_safetensors_streamer_uses_floored_auto_memory_limit(
     assert buffer_size == largest_bytes
     assert num_buffers == 1
     assert num_buffers * buffer_size < total_bytes
+
+
+# ---------------------------------------------------------------------------
+# Stacked-expert row slicing in _sharded_runai_weights_iterator
+# ---------------------------------------------------------------------------
+
+
+def _read_safetensors_header(path: str) -> tuple[int, dict]:
+    with open(path, "rb") as f:
+        (header_len,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(header_len))
+    return 8 + header_len, header
+
+
+def _make_file_backed_streamer(captured: dict, *, chunk_type: str = "bytes"):
+    """Build a fake SafetensorsStreamer reading requested byte ranges."""
+
+    class FakeStreamer:
+        def __init__(self):
+            self.file_streamer = self
+            self._chunks: list[tuple[int, int, bytes | torch.Tensor]] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def stream_files(
+            self,
+            requests,
+            credentials=None,
+            device="cpu",
+            is_distributed=False,
+            **kwargs,
+        ):
+            captured["requests"] = requests
+            self._chunks = []
+            for req in requests:
+                with open(req.path, "rb") as f:
+                    for idx, (off, sz) in enumerate(zip(req.offsets, req.sizes)):
+                        f.seek(off)
+                        buf = f.read(sz)
+                        assert len(buf) == sz
+                        chunk: bytes | torch.Tensor = (
+                            torch.frombuffer(bytearray(buf), dtype=torch.uint8)
+                            if chunk_type == "tensor"
+                            else buf
+                        )
+                        self._chunks.append((req.id, idx, chunk))
+
+        def get_chunks(self):
+            return iter(self._chunks)
+
+    return FakeStreamer
+
+
+def _install_fake_runai_modules(monkeypatch, captured: dict) -> None:
+    """Install lightweight file-backed ``runai_model_streamer`` fakes."""
+    st_dtypes = {"F32": (torch.float32, 4), "BF16": (torch.bfloat16, 2)}
+
+    class FakeFileChunks:
+        def __init__(self, req_id, path, offsets, sizes):
+            self.id, self.path, self.offsets, self.sizes = req_id, path, offsets, sizes
+
+        @classmethod
+        def contiguous(cls, req_id, path, start, sizes):
+            offsets, cur = [], start
+            for sz in sizes:
+                offsets.append(cur)
+                cur += sz
+            return cls(req_id, path, offsets, list(sizes))
+
+    class FakeSafetensorMetadata:
+        def __init__(self, name, meta):
+            self.name = name
+            self.shape = list(meta["shape"])
+            self.dtype = meta["dtype"]
+            self.data_offsets = list(meta["data_offsets"])
+            lo, hi = self.data_offsets
+            expected = math.prod(self.shape) * st_dtypes[self.dtype][1]
+            if hi - lo != expected:
+                raise ValueError(
+                    f"{name}: span {hi - lo} != {expected} bytes for {self.shape}"
+                )
+
+        def get_storage_shape(self):
+            return self.shape
+
+        def get_item_count(self):
+            return math.prod(self.shape)
+
+        def get_torch_dtype(self):
+            return st_dtypes[self.dtype][0]
+
+    class FakeSafetensorsMetadata:
+        @staticmethod
+        def from_files(fs, files, credentials):
+            metas = []
+            for path in files:
+                base, header = _read_safetensors_header(path)
+                entries = sorted(
+                    ((k, v) for k, v in header.items() if k != "__metadata__"),
+                    key=lambda kv: kv[1]["data_offsets"][0],
+                )
+                metas.append(
+                    SimpleNamespace(
+                        offset=base,
+                        tensors_metadata=[
+                            FakeSafetensorMetadata(n, i) for n, i in entries
+                        ],
+                        read_sizes=[
+                            i["data_offsets"][1] - i["data_offsets"][0]
+                            for _, i in entries
+                        ],
+                    )
+                )
+            return metas
+
+    def fake_create_torch_tensor(buffer, meta):
+        dtype = meta.get_torch_dtype()
+        assert len(buffer) == meta.get_item_count() * dtype.itemsize
+        return torch.frombuffer(bytearray(buffer), dtype=dtype).reshape(
+            meta.get_storage_shape()
+        )
+
+    FakeStreamer = _make_file_backed_streamer(captured, chunk_type="bytes")
+
+    root = ModuleType("runai_model_streamer")
+    root.__path__ = []
+    file_streamer_mod = ModuleType("runai_model_streamer.file_streamer")
+    file_streamer_mod.FileChunks = FakeFileChunks
+    st_pkg = ModuleType("runai_model_streamer.safetensors_streamer")
+    st_pkg.__path__ = []
+    st_streamer_mod = ModuleType(
+        "runai_model_streamer.safetensors_streamer.safetensors_streamer"
+    )
+    st_streamer_mod.SafetensorsStreamer = FakeStreamer
+    sp_mod = ModuleType("runai_model_streamer.safetensors_streamer.safetensors_pytorch")
+    sp_mod.SafetensorMetadata = FakeSafetensorMetadata
+    sp_mod.SafetensorsMetadata = FakeSafetensorsMetadata
+    sp_mod.create_torch_tensor = fake_create_torch_tensor
+
+    for mod_name, mod in (
+        ("runai_model_streamer", root),
+        ("runai_model_streamer.file_streamer", file_streamer_mod),
+        ("runai_model_streamer.safetensors_streamer", st_pkg),
+        (
+            "runai_model_streamer.safetensors_streamer.safetensors_streamer",
+            st_streamer_mod,
+        ),
+        (
+            "runai_model_streamer.safetensors_streamer.safetensors_pytorch",
+            sp_mod,
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(model_loader_patches.envs, "TPU_SHARDED_LOAD_SYNC_EVERY", 0)
+
+
+def _save_ordered_stacked_shard(tmp_path):
+    """Save a shard whose file byte order is dense -> stacked -> dense."""
+    from safetensors.torch import save_file
+
+    tensors = {
+        "a_dense.weight": torch.arange(6, dtype=torch.bfloat16).reshape(2, 3),
+        "b_stacked.feed_forward.up_proj": torch.arange(
+            96, dtype=torch.bfloat16
+        ).reshape(8, 4, 3),
+        "c_dense.router_bias": torch.arange(8, dtype=torch.bfloat16),
+    }
+    shard = str(tmp_path / "model-00001-of-00001.safetensors")
+    save_file(tensors, shard)
+    return shard, tensors
+
+
+def _is_stacked_weight(name: str) -> bool:
+    return name.endswith(".feed_forward.up_proj")
+
+
+def _make_stacked_model(has_hook: bool = True) -> torch.nn.Module:
+    if has_hook:
+
+        class _HookedModel(torch.nn.Module):
+            is_stacked_expert_weight = staticmethod(_is_stacked_weight)
+
+        return _HookedModel()
+    return torch.nn.Module()
+
+
+@pytest.mark.parametrize(
+    ("expert_ids", "expected_run_count"),
+    [
+        ({0, 1}, 2),  # start == 0 coalesces with a_dense; flushes before tail
+        ({2, 3}, 3),  # middle slice sits in its own contiguous range
+        ({6, 7}, 2),  # stop == n_experts coalesces with c_dense
+        (set(range(8)), 1),  # all experts keep the whole file in one run
+    ],
+)
+def test_runai_iterator_slices_stacked_expert_rows(
+    tmp_path, monkeypatch, expert_ids, expected_run_count
+):
+    shard, tensors = _save_ordered_stacked_shard(tmp_path)
+    base, header = _read_safetensors_header(shard)
+    stacked = "b_stacked.feed_forward.up_proj"
+    lo, hi = header[stacked]["data_offsets"]
+    row_bytes = (hi - lo) // 8
+    start, stop = min(expert_ids), max(expert_ids) + 1
+
+    captured: dict = {}
+    _install_fake_runai_modules(monkeypatch, captured)
+    loaded = dict(
+        _sharded_runai_weights_iterator(
+            [shard],
+            local_expert_ids=expert_ids,
+            use_tqdm_on_load=False,
+            model=_make_stacked_model(),
+        )
+    )
+
+    requests = captured["requests"]
+    assert len(requests) == expected_run_count
+    fetched = {
+        pos
+        for req in requests
+        for off, sz in zip(req.offsets, req.sizes)
+        for pos in range(off, off + sz)
+    }
+    kept_stacked = set(
+        range(base + lo + start * row_bytes, base + lo + stop * row_bytes)
+    )
+    skipped_stacked = set(range(base + lo, base + hi)) - kept_stacked
+    assert kept_stacked <= fetched
+    assert not (fetched & skipped_stacked)
+
+    assert set(loaded) == set(tensors)
+    torch.testing.assert_close(
+        loaded[stacked], tensors[stacked][start:stop], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        loaded["a_dense.weight"], tensors["a_dense.weight"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        loaded["c_dense.router_bias"], tensors["c_dense.router_bias"], rtol=0, atol=0
+    )
+
+
+def test_runai_iterator_stacked_edge_cases(tmp_path, monkeypatch):
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    shard, _ = _save_ordered_stacked_shard(tmp_path)
+    stacked = "b_stacked.feed_forward.up_proj"
+    model = _make_stacked_model()
+
+    captured: dict = {}
+    _install_fake_runai_modules(monkeypatch, captured)
+    loaded = dict(
+        _sharded_runai_weights_iterator(
+            [shard],
+            local_expert_ids={2, 3},
+            use_tqdm_on_load=False,
+            model=_make_stacked_model(has_hook=False),
+        )
+    )
+    assert loaded[stacked].shape == (8, 4, 3)
+
+    with pytest.raises(NotImplementedError, match="contiguous expert ids"):
+        list(
+            _sharded_runai_weights_iterator(
+                [shard], local_expert_ids={0, 2}, use_tqdm_on_load=False, model=model
+            )
+        )
+
+    with pytest.raises(ValueError, match="leading dimension"):
+        list(
+            _sharded_runai_weights_iterator(
+                [shard], local_expert_ids={7, 8}, use_tqdm_on_load=False, model=model
+            )
+        )
+
+    monkeypatch.setattr(
+        expert_placement,
+        "fetch_filter_ids",
+        lambda name: frozenset({0, 2}) if name == stacked else None,
+    )
+    with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
+        list(
+            _sharded_runai_weights_iterator(
+                [shard], local_expert_ids={2, 3}, use_tqdm_on_load=False, model=model
+            )
+        )
+
+
+def test_runai_iterator_slices_stacked_expert_rows_real_safetensors_pytorch(
+    tmp_path, monkeypatch
+):
+    """Exercise the real ``runai_model_streamer.safetensors_pytorch``
+    (``SafetensorsMetadata``, ``SafetensorMetadata``, ``create_torch_tensor``)
+    with only the file streamer faked."""
+    pytest.importorskip("runai_model_streamer")
+    from runai_model_streamer.safetensors_streamer import safetensors_streamer
+
+    shard, tensors = _save_ordered_stacked_shard(tmp_path)
+    stacked = "b_stacked.feed_forward.up_proj"
+    captured: dict = {}
+
+    monkeypatch.setattr(model_loader_patches.envs, "TPU_SHARDED_LOAD_SYNC_EVERY", 0)
+    fake_streamer = _make_file_backed_streamer(captured, chunk_type="tensor")
+    with patch.object(safetensors_streamer, "SafetensorsStreamer", fake_streamer):
+        loaded = dict(
+            _sharded_runai_weights_iterator(
+                [shard],
+                local_expert_ids={2, 3},
+                use_tqdm_on_load=False,
+                model=_make_stacked_model(),
+            )
+        )
+
+    assert len(captured["requests"]) == 3
+    assert set(loaded) == set(tensors)
+    torch.testing.assert_close(loaded[stacked], tensors[stacked][2:4], rtol=0, atol=0)
+    torch.testing.assert_close(
+        loaded["a_dense.weight"], tensors["a_dense.weight"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        loaded["c_dense.router_bias"], tensors["c_dense.router_bias"], rtol=0, atol=0
+    )
