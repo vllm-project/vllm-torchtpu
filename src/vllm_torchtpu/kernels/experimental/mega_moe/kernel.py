@@ -77,8 +77,30 @@ SHARED_CN = 1536
 AUTO_BD2_MIN_ROWS = 32
 # Timing-only removal arms for the microbench (wrong numbers, never in production): "ar_local" skips both
 # all-reduces' remote transfers (each rank reduces only its own partial); "loop_off" keeps the expert DMAs and
-# skips the expert compute; "shared_off_t" skips the shared expert compute.
-PROBES = ("ar_local", "loop_off", "shared_off_t")
+# skips the expert compute; "shared_off_t" skips the shared expert compute. Decomposition arms (also timing only):
+# "ar1_local" / "ar2_local" one all-reduce local; "stream_off" no expert DMA and no expert loop; "norm_off" no
+# residual add / RMSNorm (the AR1 result is the normed rows); "router_off<N>" no router and no hit-list build (the
+# hit list is experts 0..N-1, constant routing weights); "empty" barrier only (launch + setup); "wany" the router /
+# shared-expert weights as HBM operands (no XLA prefetch; only with "empty"). Probes combine with "+".
+PROBES = ("ar_local", "loop_off", "shared_off_t", "ar1_local", "ar2_local", "stream_off", "norm_off", "router_off",
+          "empty", "wany")
+
+
+def parse_probe(probe):
+    """'a+b+router_off21' -> (frozenset of names, router_off hit count or 0)."""
+    if not probe:
+        return frozenset(), 0
+    names, nfix = set(), 0
+    for tok in probe.split("+"):
+        if tok.startswith("router_off"):
+            nfix = int(tok[len("router_off"):] or 0)
+            tok = "router_off"
+        if tok not in PROBES:
+            raise ValueError(probe)
+        names.add(tok)
+    if "ar_local" in names:
+        names |= {"ar1_local", "ar2_local"}
+    return frozenset(names), nfix
 
 
 def _chunk(total: int, want: int) -> int:
@@ -148,7 +170,8 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
-            act, probe):
+            act, probe, wsplit=1):
+    probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
         rest = rest[4:]
@@ -165,14 +188,16 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     for d in range(n):
         pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
     pl.semaphore_wait(barrier, n)
+    if "empty" in probe:
+        return
 
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
 
-    def all_reduce(src, recv, red, dst, sems):
+    def all_reduce(src, recv, red, dst, sems, local=False):
         """tp_all_reduce's protocol on src [mp, h] (a VMEM ref) into dst; returns the sends to wait."""
         rs_send, rs_recv, ag_send, ag_recv = (sems.at[i] for i in range(4))
-        if probe == "ar_local":  # timing only: no remote transfer, own partial only
+        if local:  # timing only: no remote transfer, own partial only
             dst[...] = src[...]
             return []
 
@@ -204,69 +229,88 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         return sends
 
     # 1. all-reduce of the o_proj partial.
-    sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems)
+    sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, "ar1_local" in probe)
 
     # 2. residual add (rounded) + Gemma RMSNorm in f32.
-    rn = (y1[...].astype(F32) + res_ref[...].astype(F32)).astype(BF16)
-    resout_ref[...] = rn
-    rf = rn.astype(F32)
-    var = jnp.mean(rf * rf, axis=-1, keepdims=True)
-    xn = ((rf * lax.rsqrt(var + eps)) * nw_ref[...]).astype(BF16)
+    if "norm_off" in probe:
+        xn = y1[...]
+        resout_ref[...] = xn
+    else:
+        rn = (y1[...].astype(F32) + res_ref[...].astype(F32)).astype(BF16)
+        resout_ref[...] = rn
+        rf = rn.astype(F32)
+        var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+        xn = ((rf * lax.rsqrt(var + eps)) * nw_ref[...]).astype(BF16)
     xn_v[...] = xn
 
-    # 3. router.
-    if router_prec == "f32":
-        xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
+    lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+    if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
+        row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
+        g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
+        g_v[...] = g
+        hitrow = jnp.where(lax.broadcasted_iota(jnp.int32, (1, e), 1) < nfix, 1, 0)
+        hitlist = lax.broadcasted_iota(jnp.int32, (1, e), 1)
     else:
-        xg, wg, prec = xn, gate_v[...].astype(BF16), None
-    dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
-    logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
-    scores = jax.nn.sigmoid(logits)
-    choice = scores + bias_ref[...]
-    lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-    cur = jnp.where(choice > _NEG, choice, _NEG)
-    masked = jnp.finfo(F32).min
-    picks, vals = [], []
-    for _ in range(topk):
-        m = jnp.max(cur, axis=1, keepdims=True)
-        if mutate == "tie_high":
-            idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
+        # 3. router.
+        if router_prec == "f32":
+            xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
         else:
-            idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
-        pick = lane == idx
-        vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
-        picks.append(pick)
-        cur = jnp.where(pick, masked, cur)
-    tot = vals[0]
-    for v in vals[1:]:
-        tot = tot + v
-    tot = jnp.maximum(tot, 1e-20)
-    scale = 1.0 if mutate == "no_scale" else routed_scale
-    rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
-    g = jnp.zeros((mp, e), F32)
-    for pick, v in zip(picks, vals):
-        w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
-        g = jnp.where(pick, w, g)
-    g_v[...] = g
-    # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
-    hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
-    sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
-    lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
-    cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
-    hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
-    # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
-    # count cross from the vector unit to the scalar core directly.
+            xg, wg, prec = xn, gate_v[...].astype(BF16), None
+        dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
+        logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
+        scores = jax.nn.sigmoid(logits)
+        choice = scores + bias_ref[...]
+        lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+        cur = jnp.where(choice > _NEG, choice, _NEG)
+        masked = jnp.finfo(F32).min
+        picks, vals = [], []
+        for _ in range(topk):
+            m = jnp.max(cur, axis=1, keepdims=True)
+            if mutate == "tie_high":
+                idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
+            else:
+                idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
+            pick = lane == idx
+            vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
+            picks.append(pick)
+            cur = jnp.where(pick, masked, cur)
+        tot = vals[0]
+        for v in vals[1:]:
+            tot = tot + v
+        tot = jnp.maximum(tot, 1e-20)
+        scale = 1.0 if mutate == "no_scale" else routed_scale
+        rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
+        g = jnp.zeros((mp, e), F32)
+        for pick, v in zip(picks, vals):
+            w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
+            g = jnp.where(pick, w, g)
+        g_v[...] = g
+        # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
+        hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
+        sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
+        lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
+        cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
+        hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
+        # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
+        # count cross from the vector unit to the scalar core directly.
     hl_v[...] = hitlist
     hl_cp = pltpu.make_async_copy(hl_v, hit_s, hsem.at[0])
     hl_cp.start()
-    nh_s[0] = jnp.sum(hitrow)
+    nh_s[0] = 0 if "stream_off" in probe else jnp.sum(hitrow)
     nh = nh_s[0]
     klane = lax.broadcasted_iota(jnp.int32, (1, e), 1)
     elane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
 
+    rows_w = wv.shape[1]
+    wq = rows_w // wsplit
+
     def copies(slot, ex):
-        return (pltpu.make_async_copy(w_hbm.at[ex], wv.at[slot], esem.at[slot, 0]),
-                pltpu.make_async_copy(s_hbm.at[ex], sv.at[slot], esem.at[slot, 1]))
+        if wsplit == 1:
+            ws = [pltpu.make_async_copy(w_hbm.at[ex], wv.at[slot], esem.at[slot, 0])]
+        else:  # wsplit row slices of the record, one descriptor each on the same semaphore
+            ws = [pltpu.make_async_copy(w_hbm.at[ex, pl.ds(j * wq, wq)], wv.at[slot, pl.ds(j * wq, wq)],
+                                        esem.at[slot, 0]) for j in range(wsplit)]
+        return (*ws, pltpu.make_async_copy(s_hbm.at[ex], sv.at[slot], esem.at[slot, 1]))
 
     def issue(slot, ex):
         for c in copies(slot, ex):
@@ -284,7 +328,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
     # 4. shared expert (under the first expert DMAs).
     is2 = w1s_v.shape[1]
     isz = is2 // 2
-    if probe == "shared_off_t":
+    if "shared_off_t" in probe:
         for c0 in range(0, h, _chunk(h, SHARED_CN)):
             cn = _chunk(h, SHARED_CN)
             part[:, c0:c0 + cn] = jnp.zeros((mp, cn), BF16)
@@ -336,7 +380,7 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         for c in copies(slot, hit_s[0, t]):
             c.wait()
         nxt = jnp.where(slot == slots - 1, 0, slot + 1)
-        if probe == "loop_off":
+        if "loop_off" in probe:
             return nxt
         w = wv.at[slot]
         s = sv.at[slot]
@@ -366,14 +410,14 @@ def _kernel(rank_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_ref, s2_re
         dbg_rt[...] = routed
 
     # 6. all-reduce of shared + routed into the output.
-    sends += all_reduce(part, recv2, red2, out_ref, ar2_sems)
+    sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, "ar2_local" in probe)
     for c in sends:
         c.wait_send()
 
 
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
-           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None):
+           mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, wsplit=1):
     fs = f2 // 2
     k = h
     nch = (rows - k) // fs
@@ -383,7 +427,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     kern = functools.partial(
         _kernel, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
-        gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe)
+        gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
+        wsplit=wsplit)
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
@@ -414,7 +459,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         out_shape=tuple(outs),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[vmem] * 10 + [hbm] * 2,
+            in_specs=[vmem] * 7 + [hbm if "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2,
             out_specs=tuple([vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
@@ -427,7 +472,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
 
 def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
-             act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None):
+             act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, wsplit=1):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -449,8 +494,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     mp = padded_rows(t)
     if mutate is not None and mutate not in MUTATIONS:
         raise ValueError(mutate)
-    if probe is not None and probe not in PROBES:
-        raise ValueError(probe)
+    parse_probe(probe)
     _, rows, f2 = tw.shape
     bd2_ok = (h // QB) % 2 == 0 and f2 // 2 // QB >= 2
     if auto_bd2:
@@ -465,7 +509,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
         mask = jnp.pad((row_mask.reshape(-1) != 0).astype(F32), (0, mp - t)).reshape(mp, 1)
     call = _build(n, mp, h, e, topk, int(sh_w1.shape[1]), rows, int(ts.shape[1]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
-                  jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe)
+                  jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
+                  int(wsplit))
     outs = call(rank.reshape(1).astype(jnp.int32), xa, res, norm_w.reshape(1, h).astype(F32),
                 bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
                 sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
