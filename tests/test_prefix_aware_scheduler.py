@@ -517,10 +517,8 @@ def test_decode_leg_levers_only_on_a_kv_consumer(monkeypatch, role, consumer):
 
 @pytest.mark.parametrize("role", [None, "kv_producer", "kv_both"])
 def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, role):
-    """No decoders first, only the first non-empty waiting queue promoted, no
-    packed prompt ids and no resend trim."""
-    from vllm.v1.core.sched.output import CachedRequestData
-
+    """No decoders first, only the first non-empty waiting queue promoted and
+    no packed prompt ids."""
     s = _init_with(monkeypatch, _kv_transfer_config(role))
     now = time.time()
     queued = [
@@ -562,23 +560,9 @@ def test_off_a_decode_leg_schedule_is_the_warmest_first_admission(monkeypatch, r
         seen["running"] = [r.request_id for r in self.running]
         return out
 
-    def fake_cached(self, *args, **kwargs):
-        return CachedRequestData(
-            req_ids=["a"],
-            resumed_req_ids=set(),
-            new_token_ids=[],
-            all_token_ids={"a": [1, 2, 3, 4, 5]},
-            new_block_ids=[None],
-            num_computed_tokens=[3],
-            num_output_tokens=[2],
-        )
-
     monkeypatch.setattr(AsyncScheduler, "schedule", fake_schedule, raising=False)
-    monkeypatch.setattr(AsyncScheduler, "_make_cached_request_data", fake_cached)
     assert s.schedule() is out
     assert seen["running"] == ["p1", "d1"]
     assert [r.request_id for r in s.kv_holding_waiting] == ["hold_warm", "hold_cold"]
     assert [r.request_id for r in s.waiting] == ["cold", "warm"]
     assert new_req.prompt_token_ids is prompt
-    cached = s._make_cached_request_data([], [], {}, {}, {})
-    assert cached.all_token_ids == {"a": [1, 2, 3, 4, 5]}

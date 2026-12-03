@@ -28,8 +28,8 @@ On a prefill/decode-disaggregated decode leg (``kv_role`` ``kv_consumer``)
 it also runs decoding requests ahead of partial prefills, promotes the
 warmest request of both waiting queues (``kv_holding_waiting`` and
 ``waiting``), memoises ``find_longest_cache_hit`` across steps, ships long
-prompts to the workers as packed int32, trims re-sent token ids and logs
-per-minute admission telemetry. Every other engine (no KV transfer, a KV
+prompts to the workers as packed int32 and logs per-minute admission
+telemetry. Every other engine (no KV transfer, a KV
 producer, or ``kv_both``) keeps the warmest-first admission alone.
 
 Enable with:
@@ -86,42 +86,6 @@ def _hit_signature(result) -> tuple:
     except TypeError:
         ids = None
     return (result[1], result[2] if len(result) > 2 else None, ids)
-
-
-def trim_resend_token_ids(cached_reqs) -> int:
-    """Shrink ``CachedRequestData.all_token_ids`` to what the worker reads.
-
-    vLLM 0.33's ``Scheduler._make_cached_request_data`` re-sends the
-    request's *full* token list for every running request that was not
-    scheduled in the previous step; it is pickled into the SchedulerOutput
-    and unpickled by every worker. The only reader on our path is
-    ``GPUModelRunner._update_states`` (reached through
-    ``TPUModelRunner._update_states``), and only when the request is not in
-    the persistent batch, async scheduling is on and ``num_output_tokens > 0``::
-
-        req_state.output_token_ids = all_token_ids[req_id][-num_output_tokens:]
-
-    so ``toks[-n:]`` with the same ``n`` is exactly what it consumes (for
-    ``n == 0`` it reads nothing). Requests resumed from preemption keep the
-    full list (rare; left exactly as upstream). Returns token ids removed.
-    """
-    all_ids = getattr(cached_reqs, "all_token_ids", None)
-    if not all_ids:
-        return 0
-    resumed = cached_reqs.resumed_req_ids or ()
-    num_output_tokens = cached_reqs.num_output_tokens
-    saved = 0
-    for i, req_id in enumerate(cached_reqs.req_ids):
-        toks = all_ids.get(req_id)
-        if toks is None or req_id in resumed:
-            continue
-        n = num_output_tokens[i]
-        if n >= len(toks):
-            continue
-        trimmed = toks[-n:] if n > 0 else []
-        saved += len(toks) - len(trimmed)
-        all_ids[req_id] = trimmed
-    return saved
 
 
 _WAITING_STATUS_NAMES = frozenset(("WAITING", "PREEMPTED"))
@@ -315,37 +279,6 @@ class PrefixAwareScheduler(AsyncScheduler):
                 "PrefixAwareScheduler: prompt-id packing failed; disabling it."
             )
             self._pack_ids = False
-
-    def _make_cached_request_data(self, *args, **kwargs):
-        cached = super()._make_cached_request_data(*args, **kwargs)
-        if not self._is_kv_consumer:
-            return cached
-        if getattr(self, "_trim_resend", None) is None:
-            self._trim_resend = True
-            self._trim_resend_n = 0
-            self._trim_resend_saved = 0
-            self._trim_resend_log_t = time.monotonic()
-        if self._trim_resend and cached.all_token_ids:
-            try:
-                saved = trim_resend_token_ids(cached)
-            except Exception:
-                logger.exception(
-                    "PrefixAwareScheduler: all_token_ids trim failed; disabling it."
-                )
-                self._trim_resend = False
-                return cached
-            if saved:
-                self._trim_resend_n += 1
-                self._trim_resend_saved += saved
-                now = time.monotonic()
-                if now - self._trim_resend_log_t >= 60.0:
-                    self._trim_resend_log_t = now
-                    logger.info(
-                        "resend-trim telemetry: steps=%d token_ids_not_sent=%d",
-                        self._trim_resend_n,
-                        self._trim_resend_saved,
-                    )
-        return cached
 
     def schedule(self, *args, **kwargs):
         if not self._is_kv_consumer:
