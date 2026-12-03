@@ -40,7 +40,7 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 
 
 class PromptTokenIdsTensor(torch.Tensor):
@@ -492,7 +492,7 @@ def _static_pool_impl(
     return pooled
 
 
-_static_pool_compiled = tpu_compile(_static_pool_impl)
+_static_pool_compiled = helper_compile("static_pool")(_static_pool_impl)
 
 
 @dataclass
