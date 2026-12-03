@@ -113,6 +113,7 @@ def omni_with_audio(
     )
     model.model.audio_tower = encoder
     model._max_model_len = max_model_len
+    model._audio_sample_rate = 24000
     model._max_audio_items = max_audio_items
     model._audio_batch_tokens = max_batch_tokens
     return model
@@ -382,6 +383,17 @@ def test_audio_warmup_compiles_every_serving_shape(encoder, max_items):
 
     assert warmed == len(reachable_audio_shapes(64, max_items, 128))
     assert len(graphs) == warmed
+
+
+def test_audio_warmup_stops_at_the_audio_decode_limit(encoder, monkeypatch):
+    """The warmup stops at the tokens VLLM_MAX_AUDIO_DECODE_DURATION_S holds."""
+    monkeypatch.setenv("VLLM_MAX_AUDIO_DECODE_DURATION_S", "1")
+    model = omni_with_audio(encoder, max_model_len=4096, max_audio_items=1)
+    model._audio_sample_rate = 20 * PATCH_SIZE
+    buckets = []
+    model._encode_audio = lambda wavs: buckets.append(wavs[0].numel() // PATCH_SIZE)
+    model.precompile_audio_encoder(max_step_tokens=4096)
+    assert max(buckets) == 32
 
 
 def _tpu_encoder(reference: AutoEncoder) -> AutoEncoder:

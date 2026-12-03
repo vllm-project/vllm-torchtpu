@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import torch
+import vllm.envs as vllm_envs
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
@@ -45,6 +46,7 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.models.muse_spark.common.omni import OMNI_WEIGHTS_MAPPER, MuseSparkOmniMixin
 from vllm.models.muse_spark.common.processor import (
+    AUDIO_TARGET_SAMPLE_RATE,
     MuseSparkOmniDummyInputsBuilder,
     MuseSparkOmniMultiModalProcessor,
     MuseSparkOmniProcessingInfo,
@@ -171,6 +173,9 @@ class MuseSparkForConditionalGeneration(
         dense = VllmUnquantizedConfig()
         audio_limit = mm_config.get_limit_per_prompt("audio")
         self._max_model_len = model_config.max_model_len
+        self._audio_sample_rate = processor.get("feature_extractor", {}).get(
+            "sampling_rate", AUDIO_TARGET_SAMPLE_RATE
+        )
         scheduler_config = vllm_config.scheduler_config
         self._max_audio_items = scheduler_config.max_num_seqs * audio_limit
         # The runner's encoder budget replaces it in precompile_audio_encoder.
@@ -355,18 +360,22 @@ class MuseSparkForConditionalGeneration(
         )
 
     def precompile_audio_encoder(self, max_step_tokens: int) -> None:
-        """Run every audio bucket and batch shape before serving.
+        """Run every audio bucket and batch shape decoded requests can reach.
 
-        Called by the runner's warmup. A waveform's encoder tokens fit both the
-        encoder budget (``max_step_tokens``) and the context; one call holds up
-        to ``max_num_seqs`` times the per-prompt audio limit, in forwards of at
-        most ``max_step_tokens`` padded tokens.
+        A waveform fits the encoder budget, the context and
+        ``VLLM_MAX_AUDIO_DECODE_DURATION_S``; one call holds up to
+        ``max_num_seqs`` times the per-prompt audio limit.
         """
         tower = self.model.audio_tower
         if not isinstance(tower, AutoEncoder):
             return
         self._audio_batch_tokens = max_step_tokens
-        max_tokens = min(max_step_tokens, self._max_model_len)
+        max_samples = (
+            vllm_envs.VLLM_MAX_AUDIO_DECODE_DURATION_S * self._audio_sample_rate
+        )
+        max_tokens = min(
+            max_step_tokens, self._max_model_len, -(-max_samples // tower.patch_size)
+        )
         for bucket, batch in reachable_audio_shapes(
             max_tokens, self._max_audio_items, max_step_tokens
         ):
