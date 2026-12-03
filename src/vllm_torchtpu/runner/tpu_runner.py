@@ -6816,14 +6816,29 @@ class TPUModelRunner(GPUModelRunner):
                     # there drops all but one query token per sequence (MTP
                     # acceptance ~0.5% on Qwen3.5 DCP4 + MTP3). Loop steps (one
                     # token) are fine in a K+1 tile.
-                    # A REPLICATED (tp=1) draft moves to the LOCAL (non-shard_map)
-                    # kernel, which is 1-wide; its width is folded into the
-                    # threshold below.
+                    # A REPLICATED (tp=1) draft moves to the LOCAL
+                    # (non-shard_map) kernel, which is 1-wide; its width is
+                    # folded into the threshold below. The local kernel takes
+                    # no kv_layout or block_major, so it refuses a
+                    # seq-along-lane (HND) or block-major pool when it is
+                    # built. Under a tp=1 target the draft is not replicated
+                    # relative to the target, and on such a pool it keeps the
+                    # target's kernel, which reads the pool as allocated.
                     replicated_draft = False
                     if is_draft:
                         assert self.speculative_config is not None
+                        keeps_target_kernel = (
+                            self.parallel_config.tensor_parallel_size == 1
+                            and (
+                                impl._pool_is_seq_along_lane
+                                # Unreachable while the block-major pool refuses
+                                # speculative decoding; right once it admits it.
+                                or impl._bm_kernel
+                            )
+                        )
                         replicated_draft = (
                             self.speculative_config.draft_tensor_parallel_size == 1
+                            and not keeps_target_kernel
                         )
                     if replicated_draft:
                         impl.decode_query_size = 1
@@ -8496,7 +8511,7 @@ class TPUModelRunner(GPUModelRunner):
                 for num_tokens in self._backbone_token_paddings():
                     logger.info("  -- num_tokens: %d", num_tokens)
                     if buckets.needs_retrace(num_tokens):
-                        shape_variants.retrace(self.model, self.vllm_config)
+                        shape_variants.retrace(self.model, self.vllm_config, num_tokens)
                     self._backbone_dummy_runs(num_tokens)
                 if buckets.refused:
                     # A refusal that no trace picked up leaves a raising
