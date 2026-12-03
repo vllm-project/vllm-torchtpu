@@ -348,6 +348,41 @@ def extract_draft_token_ids(
     return input_ids[logits_indices[target_logits_indices + 1]]
 
 
+def subtract_substitute_extract(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run subtract_num_rejected_tokens, async token substitution, and
+    extract_draft_token_ids as one compiled program.
+    """
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+    mask = pre_next_tokens_indices > -1
+    safe_idx = torch.clamp_min(pre_next_tokens_indices, 0)
+    new_token_values = next_tokens.reshape(-1)[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[cur_input_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    input_ids = input_ids.scatter(0, cur_input_indices, update_values)
+    draft_token_ids = extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices
+    )
+    return seq_lens, positions, input_ids, draft_token_ids
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:

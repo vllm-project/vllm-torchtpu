@@ -316,6 +316,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-only decode scheduler, engine-core, runner, GC, and precompile
     # orchestration knobs; none of these affect the compiled device program.
     "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
     "VLLM_TPU_DEFER_FIN",
     "VLLM_TPU_FANIN_LATE",
     "VLLM_TPU_PREPROC_IN_WAIT",

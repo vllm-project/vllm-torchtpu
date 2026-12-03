@@ -227,6 +227,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    subtract_num_rejected_tokens,
+    subtract_substitute_extract,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -475,6 +477,29 @@ def _substitute_placeholder_token(
     input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
     return input_ids
 
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _postfwd_subst_compiled(
+    *args: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """VLLM_TPU_POSTFWD_FUSED: subtract_substitute_extract as one program."""
+    return subtract_substitute_extract(*args)
+
+
+def _postfwd_subst_fused(
+    *args: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Call _postfwd_subst_compiled with mark_dynamic stamps stripped if available."""
+    strip = globals().get("static_shape_args_owned")
+    fn = (
+        strip(_postfwd_subst_compiled) if strip is not None else _postfwd_subst_compiled
+    )
+    return fn(*args)
+
+
+_d98_fastcall = None
+if envs.VLLM_TPU_FAST_COMPILED_CALL:
+    from vllm_torchtpu.compilation import fast_compiled_call as _d98_fastcall
 
 logger = init_logger(__name__)
 
@@ -1254,6 +1279,9 @@ class TPUModelRunner(GPUModelRunner):
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+        if _d98_fastcall is not None:
+            _d98_fastcall.set_rank(profiler_rank)
+            self._d98_step_tick = _d98_fastcall.step_tick
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -2952,6 +2980,94 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
+    def _postfwd_subst_indices(
+        self, input_len: int, cur_np: np.ndarray, pre_np: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build padded device substitution indices cached by value."""
+        key = (input_len, cur_np.tobytes(), pre_np.tobytes())
+        cached = self.__dict__.get("_postfwd_subst_cache")
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        missing = np.ones(input_len, dtype=bool)
+        missing[cur_np] = False
+        cur = np.concatenate((cur_np, np.flatnonzero(missing).astype(np.int32)))
+        pre = np.pad(
+            pre_np, (0, input_len - len(pre_np)), mode="constant", constant_values=-1
+        )
+        cur_dev = torch.from_numpy(cur).to(self.device, non_blocking=True)
+        pre_dev = torch.from_numpy(pre).to(self.device, non_blocking=True)
+        self._postfwd_subst_cache = (key, cur_dev, pre_dev)
+        return cur_dev, pre_dev
+
+    def _postfwd_fused_prepare(
+        self,
+        seq_lens: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+        spec_decode_metadata: Any,
+    ) -> torch.Tensor:
+        """Run deferred rejected-draft subtraction, substitution, and draft
+        extraction as one compiled program; fall back to separate calls if
+        unwarmed during serving.
+        """
+        num_rejected, seq_idx, pos_idx = pending
+        pre = self._pre_async_results
+        cur_np, pre_np = self._prepare_async_token_substitution_indices(
+            start_index, num_reqs, num_scheduled_tokens_per_req
+        )
+        args = None
+        if (
+            spec_decode_metadata is not None
+            and len(cur_np) > 0
+            and pre is not None
+            and pre.next_tokens_tpu is not None
+            and pre.next_tokens_tpu.dim() == 1
+        ):
+            cur_dev, pre_dev = self._postfwd_subst_indices(
+                int(self.input_ids.shape[0]), cur_np, pre_np
+            )
+            args = (
+                seq_lens,
+                self.position_ids,
+                num_rejected,
+                seq_idx,
+                pos_idx,
+                self.input_ids,
+                cur_dev,
+                pre_dev,
+                pre.next_tokens_tpu,
+                spec_decode_metadata.final_logits_indices,
+                spec_decode_metadata.target_logits_indices,
+            )
+            key = tuple((tuple(a.shape), a.dtype) for a in args)
+            warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
+            if key not in warm and getattr(self, "warmup_done", False):
+                args = None
+        stats = self.__dict__.setdefault("_postfwd_stats", [0, 0])
+        if args is None:
+            stats[1] += 1
+            seq_lens, self.position_ids = subtract_num_rejected_tokens(
+                seq_lens, self.position_ids, num_rejected, seq_idx, pos_idx
+            )
+        else:
+            seq_lens, self.position_ids, input_ids, draft_token_ids = (
+                _postfwd_subst_fused(*args)
+            )
+            warm.add(key)
+            stats[0] += 1
+            self._postfwd_fused_out = (start_index, input_ids, draft_token_ids)
+        n = stats[0] + stats[1]
+        if n == 1 or n % 5000 == 0:
+            logger.info(
+                "POSTFWD_FUSED: %d fused, %d separate; %d warmed shapes",
+                stats[0],
+                stats[1],
+                len(self.__dict__.get("_postfwd_warm_keys", ())),
+            )
+        return seq_lens
+
     def _apply_async_token_substitution(
         self,
         input_ids: torch.Tensor,
@@ -4039,17 +4155,33 @@ class TPUModelRunner(GPUModelRunner):
                     seq_idx_np[i] = pos
                     pos_idx_np[acc : acc + n_sched] = pos
                 acc += n_sched
-            seq_lens, self.position_ids = subtract_num_rejected_tokens(
-                seq_lens,
-                self.position_ids,
-                self._pre_async_results.spec_decode_num_rejected_tokens,
-                self._upload_unless_unchanged(
-                    "rejected_seq_idx", torch.from_numpy(seq_idx_np)
-                ),
-                self._upload_unless_unchanged(
-                    "rejected_pos_idx", torch.from_numpy(pos_idx_np)
-                ),
-            )
+            if envs.VLLM_TPU_POSTFWD_FUSED and self.position_ids.ndim == 1:
+                postfwd_pending: (
+                    tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+                ) = (
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    self._upload_unless_unchanged(
+                        "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+                    ),
+                    self._upload_unless_unchanged(
+                        "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                    ),
+                )
+            else:
+                postfwd_pending = None
+                seq_lens, self.position_ids = subtract_num_rejected_tokens(
+                    seq_lens,
+                    self.position_ids,
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    self._upload_unless_unchanged(
+                        "rejected_seq_idx", torch.from_numpy(seq_idx_np)
+                    ),
+                    self._upload_unless_unchanged(
+                        "rejected_pos_idx", torch.from_numpy(pos_idx_np)
+                    ),
+                )
+        else:
+            postfwd_pending = None
 
         # For decode-only case, cache constant device tensors to skip H2D.
         # query_start_loc, logits_indices, and request_distribution don't
@@ -4221,6 +4353,15 @@ class TPUModelRunner(GPUModelRunner):
             request_distribution = combined_device[0:3]
             mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
+        if postfwd_pending is not None:
+            seq_lens = self._postfwd_fused_prepare(
+                seq_lens,
+                postfwd_pending,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+                spec_decode_metadata,
+            )
 
         prefill_ckpt_offsets = None
         if self._prefill_ckpt_units is not None:
@@ -4679,6 +4820,9 @@ class TPUModelRunner(GPUModelRunner):
             )
         if hostdiet.any_enabled():
             hostdiet.step()
+        _d98_tick = self.__dict__.get("_d98_step_tick")
+        if _d98_tick is not None:
+            _d98_tick()
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
@@ -4903,13 +5047,25 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
-            )
+            postfwd_out = self.__dict__.pop("_postfwd_fused_out", None)
+            if (
+                postfwd_out is not None
+                and spec_decode_metadata is not None
+                and postfwd_out[0] == start_index
+            ):
+                input_ids = postfwd_out[1]
+                spec_decode_metadata.draft_token_ids = postfwd_out[2]
+            else:
+                postfwd_out = None
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids, cur_input_indices, pre_next_tokens_indices
+                )
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
-            if (
+            if postfwd_out is not None:
+                pass
+            elif (
                 self.scheduler_config.async_scheduling
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0

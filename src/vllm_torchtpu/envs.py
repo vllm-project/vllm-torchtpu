@@ -213,6 +213,11 @@ if TYPE_CHECKING:
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
     VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_POSTFWD_FUSED: bool = False
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
     VLLM_TPU_DEFER_FIN: bool = False
     VLLM_TPU_FANIN_LATE: bool = False
     VLLM_TPU_PREPROC_IN_WAIT: int = 0
@@ -1384,6 +1389,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Max remote-KV admissions run during the engine core's token wait between
     # schedule() passes (0 disables).
     "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Fuse deferred rejected-draft subtraction, placeholder substitution, and
+    # draft-token extraction into one compiled program per chunk.
+    "VLLM_TPU_POSTFWD_FUSED": env_bool("VLLM_TPU_POSTFWD_FUSED", default=False),
+    # Direct cache-entry dispatch for eligible torch.compile(backend="tpu") helpers.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool(
+        "VLLM_TPU_FAST_COMPILED_CALL", default=False
+    ),
+    # Memoize fast-call cache entry per argument signature ("", "1", or "check").
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Compile eligible helpers without Dynamo's GLOBAL_STATE guard.
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # Log fast-call engagement every N runner steps (0 = off).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
     # Defer finished-request KV block frees and Request deallocation from
     # update_from_output() to the engine core's message-queue waits.
     "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
