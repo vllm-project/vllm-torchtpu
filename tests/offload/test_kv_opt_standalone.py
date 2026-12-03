@@ -28,6 +28,7 @@ from __future__ import annotations
 import ast
 import enum
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -602,12 +603,16 @@ class TestEnvsAndSyntax(unittest.TestCase):
                         typed_names.add(stmt.target.id)
 
         expected = {
+            "VLLM_TPU_OFFLOAD_TIER_CLASSES": False,
+            "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": 4.7,
+            "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": False,
             "VLLM_TPU_OFFLOAD_DIVERGENT_HITS": False,
             "VLLM_TPU_OFFLOAD_TIER_POLICY": "write_through",
             "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": "",
             "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": 0.25,
             "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": False,
             "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": 0,
+            "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": False,
         }
         mod = _load_module_direct("_test_envs", "vllm_torchtpu/envs.py")
         try:
@@ -651,10 +656,12 @@ class TestEnvsAndSyntax(unittest.TestCase):
         files = (
             "vllm_torchtpu/envs.py",
             "vllm_torchtpu/distributed/kv_transfer/tpu_multi_connector.py",
+            "vllm_torchtpu/offload/model_hooks.py",
             "vllm_torchtpu/offload/slru.py",
             "vllm_torchtpu/offload/victim.py",
             "vllm_torchtpu/offload/raiden_store.py",
             "vllm_torchtpu/offload/raiden_connector.py",
+            "vllm_torchtpu/offload/tier_classes.py",
         )
         for rel in files:
             path = SRC_ROOT / rel
@@ -849,6 +856,7 @@ class TestSlruWithRaidenManager(unittest.TestCase):
                 world_size=1,
                 raiden_controller_port=0,
                 raiden_job_name="lru",
+                track_held=True,
                 store=lru_store,
                 store_types=store_types,
             )
@@ -871,6 +879,7 @@ class TestSlruWithRaidenManager(unittest.TestCase):
                 world_size=1,
                 raiden_controller_port=0,
                 raiden_job_name="slru",
+                track_held=True,
                 slru_probation_frac=0.25,
                 store=slru_store,
                 store_types=store_types,
@@ -931,14 +940,20 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertFalse(mgr._slru.contains(k1))
             self.assertGreaterEqual(mgr.slru_stats().pruned, 1)
 
-    def test_slru_victim_rehit_touch_and_unwind(self):
+    def test_slru_victim_rehit_touch_unwind_and_tiered_telemetry(self):
         with _StubEnv():
             import vllm_torchtpu.offload.raiden_store as rs
+            from vllm_torchtpu.offload.tier_classes import (
+                TierClass,
+                TieredOffloadingManager,
+                TierPlan,
+            )
 
             store_types = SimpleNamespace(
                 BlockStatus=_FakeBlockStatus, RaidenBlockId=_FakeRaidenBlockId
             )
             store_m = CapacityLRUStore(capacity=8)
+            store_c = CapacityLRUStore(capacity=4)
             main_mgr = rs.RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=8,
                 offload_logical_blocks_capacity=8,
@@ -946,13 +961,39 @@ class TestSlruWithRaidenManager(unittest.TestCase):
                 world_size=1,
                 raiden_controller_port=0,
                 raiden_job_name="main",
+                track_held=True,
                 slru_probation_frac=0.25,
                 store=store_m,
                 store_types=store_types,
             )
+            ckpt_mgr_lru = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=4,
+                offload_logical_blocks_capacity=4,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="gdn-c",
+                track_held=True,
+                slru_probation_frac=None,
+                store=store_c,
+                store_types=store_types,
+            )
+            c_main = TierClass("main", 0, "main", (4,), ((0,),), row_bytes=1024)
+            c_ckpt = TierClass("gdn-c", 1, "gdn", (2,), ((0,),), row_bytes=1024)
+            plan = TierPlan(
+                (c_main, c_ckpt),
+                budget=12 * 1024,
+                ratio=2.0,
+                token_blocks=8,
+                checkpoints=4,
+            )
+            tiered = TieredOffloadingManager(plan, [main_mgr, ckpt_mgr_lru])
 
+            # Store one key in main, one checkpoint key in gdn-c.
             km0, km1 = _block_key(0, group=4), _block_key(1, group=4)
+            kc0 = _block_key(0, group=2)
             self._store_batch(main_mgr, store_m, 1, [km0, km1])
+            self._store_batch(ckpt_mgr_lru, store_c, 2, [kc0])
             self.assertTrue(main_mgr._slru.is_probation(km0))
             self.assertTrue(main_mgr._slru.is_probation(km1))
 
@@ -963,7 +1004,7 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertEqual(store_m.pinned_counts(), {})
 
             # touch() promotes km0 to protected with zero leaked pins.
-            main_mgr.touch([km0], _new_req_ctx("t"))
+            tiered.touch([km0], _new_req_ctx("t"))
             self.assertTrue(main_mgr._slru.is_protected(km0))
             self.assertEqual(store_m.pinned_counts(), {})
 
@@ -974,9 +1015,71 @@ class TestSlruWithRaidenManager(unittest.TestCase):
             self.assertTrue(main_mgr._slru.is_protected(km1))
             self.assertEqual(store_m.pinned_counts(), {})
 
-            # demote_keys moves km0 back to probation.
-            self.assertEqual(main_mgr.demote_keys([km0]), 1)
+            # demote_keys moves km0 back to probation; gdn-c (plain LRU) returns 0.
+            self.assertEqual(tiered.demote_keys([km0, kc0]), 1)
             self.assertTrue(main_mgr._slru.is_probation(km0))
+
+            # Telemetry line contains slru= for main ONLY (not for plain-LRU gdn-c!).
+            line = tiered.telemetry_line(now=100.0)
+            self.assertIn("tier[main]", line)
+            self.assertIn("slru=1/1(", line)
+            ckpt_part = line.split("tier[gdn-c]")[1]
+            self.assertNotIn("slru=", ckpt_part)
+
+    def test_tiered_manager_host_resident_prefix_and_probe(self):
+        with _StubEnv():
+            import vllm_torchtpu.offload.raiden_store as rs
+            from vllm_torchtpu.offload.tier_classes import (
+                TierClass,
+                TieredOffloadingManager,
+                TierPlan,
+            )
+
+            store_types = SimpleNamespace(
+                BlockStatus=_FakeBlockStatus, RaidenBlockId=_FakeRaidenBlockId
+            )
+            store_m = CapacityLRUStore(capacity=8)
+            store_c = CapacityLRUStore(capacity=4)
+            main_mgr = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=8,
+                offload_logical_blocks_capacity=8,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="main",
+                store=store_m,
+                store_types=store_types,
+            )
+            ckpt_mgr = rs.RaidenOffloadingManager(
+                kernel_physical_blocks_capacity=4,
+                offload_logical_blocks_capacity=4,
+                device_block_size_factor=1,
+                world_size=1,
+                raiden_controller_port=0,
+                raiden_job_name="gdn-c",
+                store=store_c,
+                store_types=store_types,
+            )
+            c_main = TierClass("main", 0, "main", (4,), ((0,),), row_bytes=1024)
+            c_ckpt = TierClass("gdn-c", 1, "gdn", (2,), ((0,),), row_bytes=1024)
+            plan = TierPlan(
+                (c_main, c_ckpt),
+                budget=12 * 1024,
+                ratio=2.0,
+                token_blocks=8,
+                checkpoints=4,
+            )
+            tiered = TieredOffloadingManager(plan, [main_mgr, ckpt_mgr])
+            km0, km1, km2 = (_block_key(i, group=4) for i in range(3))
+            kc0 = _block_key(0, group=2)
+            self._store_batch(main_mgr, store_m, 1, [km0, km1])
+            self._store_batch(ckpt_mgr, store_c, 2, [kc0])
+            self.assertEqual(tiered.host_resident_prefix([km0, km1, km2]), 2)
+            self.assertEqual(tiered.host_resident_prefix([km0, kc0, km2]), 2)
+            probed = tiered._probe(tiered._sub_hashes(km0) + tiered._sub_hashes(kc0))
+            self.assertEqual(len(probed), 2)
+            self.assertEqual(store_m.pinned_counts(), {})
+            self.assertEqual(store_c.pinned_counts(), {})
 
 
 class TestSupersededCheckpointTracker(unittest.TestCase):
@@ -1170,3 +1273,137 @@ class TestDivergentHybridHits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLookupLog(unittest.TestCase):
+    def test_lookup_log_factor2_partial_subhash_is_miss(self):
+        with _StubEnv():
+            from vllm_torchtpu.offload import lookup_log
+
+            mgr = SimpleNamespace(
+                _sub_hashes=lambda k: [k + b"0", k + b"1"],
+                _block_status=SimpleNamespace(HOST="H", HOST_AND_HBM="HH"),
+                _probe=lambda hs: [
+                    (h, SimpleNamespace(status="H")) for h in hs if h == b"k0"
+                ],
+            )
+            self.assertFalse(lookup_log.is_key_host_resident(mgr, b"k"))
+
+    def test_per_key_probe_survives_gaps_and_zero_pins(self):
+        with _StubEnv():
+            from vllm_torchtpu.offload import lookup_log
+
+            pins_seen: list[bool] = []
+
+            class _PrefixStoppingStore:
+                def __init__(self, resident: set[str]):
+                    self.resident = resident
+
+                def probe(self, hs):
+                    pins_seen.append(False)
+                    out = []
+                    for h in hs:
+                        if h not in self.resident:
+                            break
+                        out.append((h, SimpleNamespace(status="H")))
+                    return out
+
+            in_tier = {"a4", "a5", "s5"}
+            store = _PrefixStoppingStore(in_tier)
+            lines: list[str] = []
+            orig_logger = lookup_log.logger
+            lookup_log.logger = SimpleNamespace(
+                info=lambda fmt, *a: lines.append(fmt % a)
+            )
+            try:
+                mgr = SimpleNamespace(
+                    _sub_hashes=lambda k: [k],
+                    _block_status=SimpleNamespace(HOST="H", HOST_AND_HBM="HH"),
+                    _probe=store.probe,
+                )
+                configs = [
+                    SimpleNamespace(
+                        tokens_per_chunk=16, kv_cache_spec=_new_mamba_spec()
+                    ),
+                    SimpleNamespace(
+                        tokens_per_chunk=16, kv_cache_spec=_new_attn_spec()
+                    ),
+                ]
+                sched = SimpleNamespace(
+                    config=SimpleNamespace(kv_group_configs=configs),
+                    _raiden_manager=mgr,
+                    _req_status={
+                        "r": SimpleNamespace(
+                            group_states=(
+                                SimpleNamespace(
+                                    offload_keys=[f"s{i}" for i in range(6)]
+                                ),
+                                SimpleNamespace(
+                                    offload_keys=[f"a{i}" for i in range(6)]
+                                ),
+                            )
+                        )
+                    },
+                )
+                req = SimpleNamespace(
+                    request_id="r",
+                    num_tokens=6 * 16 + 1,
+                    shared_prefix_boundary=4 * 16,
+                    _tpu_hbm_lookup=(
+                        [True, True, True, True, False, False],
+                        [False] * 6,
+                    ),
+                )
+                lookup_log.log_lookup(
+                    sched, req, local_tokens=4 * 16, tier_tokens=2 * 16
+                )
+            finally:
+                lookup_log.logger = orig_logger
+
+            self.assertEqual(len(lines), 1)
+            data = json.loads(lines[0].split(" ", 1)[1])
+            self.assertEqual(data["tier_attn"], 6)
+            self.assertEqual(data["tier_attn_any"], 2)
+            self.assertEqual(data["tier_ckpts"], [6])
+            self.assertEqual(data["union_attn"], 6)
+            self.assertEqual(data["union_ckpt"], 6)
+
+    def test_tiered_manager_class_runs_and_presence(self):
+        with _StubEnv():
+            from vllm_torchtpu.offload import lookup_log
+
+            class _ClassMgr:
+                def __init__(self, held: set[bytes]):
+                    self.held = held
+
+                def host_resident_prefix(self, keys):
+                    n = 0
+                    for k in keys:
+                        if k not in self.held:
+                            break
+                        n += 1
+                    return n
+
+            main_held = {b"m2", b"m3", b"m5"}
+            ckpt_held = {b"c3", b"c5"}
+            c_main = SimpleNamespace(name="main", groups=(4,), per_checkpoint=False)
+            c_ckpt = SimpleNamespace(name="gdn-c", groups=(2,), per_checkpoint=True)
+            mgr = SimpleNamespace(
+                classes=(c_main, c_ckpt),
+                managers=[_ClassMgr(main_held), _ClassMgr(ckpt_held)],
+                class_of=lambda k: 0 if k.startswith(b"m") else 1,
+            )
+            self.assertFalse(lookup_log.is_key_host_resident(mgr, b"m0"))
+            self.assertTrue(lookup_log.is_key_host_resident(mgr, b"m3"))
+            self.assertTrue(lookup_log.is_key_host_resident(mgr, b"c5"))
+
+            keys_of = {
+                4: [f"m{i}".encode() for i in range(6)],
+                2: [f"c{i}".encode() for i in range(6)],
+            }
+            self.assertEqual(
+                lookup_log.class_presence(mgr, keys_of, 0), {"main": 0, "gdn-c": [4, 6]}
+            )
+            self.assertEqual(
+                lookup_log.class_runs(mgr, keys_of), {"main": [[2, 4], [5, 6]]}
+            )

@@ -200,12 +200,16 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_OFFLOAD_TELEMETRY_S: float = 60.0
     VLLM_TPU_PREFIX_LOOKUP_LOG: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CLASSES: bool = False
+    VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO: float = 4.7
+    VLLM_TPU_OFFLOAD_TIER_KEY_ROWS: bool = False
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
     VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
     VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
+    VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
@@ -1421,6 +1425,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and tier hits and what each level held of its blocks
     # (offload/lookup_log.py). Host-only.
     "VLLM_TPU_PREFIX_LOOKUP_LOG": env_bool("VLLM_TPU_PREFIX_LOOKUP_LOG", default=False),
+    # Host tier in size classes: one Raiden store for each set of pool regions
+    # a group of offloaded caches uses, so an entry moves only the rows its
+    # group occupies (offload/tier_classes.py). Local host DRAM tier only.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASSES": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_CLASSES", default=False
+    ),
+    # Token-blocks held per checkpoint when the tier classes split the byte
+    # budget: attention classes hold this many entries per state-class entry.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO", 4.7
+    ),
+    # With the tier classes: the compressed-key class keeps only the keys'
+    # leading bytes of each page, registering each region as a view of
+    # finer rows. Needs a Raiden build that accepts that view. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_KEY_ROWS", default=False
+    ),
     # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
     # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
     # scan-resistant Segmented LRU on attention (token-block) classes / flat
@@ -1471,6 +1494,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) off. Scheduler-only; device programs unchanged.
     "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
         "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: exclusive restore. Once a load
+    # from the host tier lands, its local host copy is evicted via
+    # KVCacheStore.evict (which erases only unpinned host entries), so the tier
+    # does not hold a duplicate of a block HBM now holds; HBM's later eviction
+    # stores it again. Needs a Raiden build with KVCacheStore.evict. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE", default=False
     ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
