@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     TPU_MOE_DECODE_STREAM_ZERO_TAIL: bool = False
     TPU_MOE_DECODE_STREAM_ROW_MASK: bool = False
     TPU_HBM_PIN_OPERANDS: bool = True
+    TPU_MOE_ROUTE_PREP: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1311,6 +1312,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # attention) to HBM, so XLA does not copy them into VMEM ahead of the call
     # (kernels/hbm_pin.py). Placement only, same values. Default on.
     "TPU_HBM_PIN_OPERANDS": env_bool("TPU_HBM_PIN_OPERANDS", True),
+    # EP decode one-hot MoE: the local-id remap, counting sort, group sizes
+    # and the permute/combine one-hot matrices run as one kernel
+    # (kernels/megablox/moe_route_prep.py) instead of ~20 small XLA ops.
+    # Same values. Default off.
+    "TPU_MOE_ROUTE_PREP": env_bool("TPU_MOE_ROUTE_PREP"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane
