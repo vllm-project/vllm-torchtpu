@@ -29,6 +29,7 @@ import torch
 from jax.sharding import PartitionSpec
 from torch_tpu._internal import pallas
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.candidate_sampling import candidate_verify
 from vllm_torchtpu.logger import init_logger
 
@@ -78,6 +79,12 @@ def get_tp_mesh():
 @functools.cache
 def _get_op(vocab_size: int, synthetic: bool):
     mesh = get_tp_mesh()
+    # T10 ports, default off, same outputs: the shard top-kc by digit search,
+    # the five candidate exchanges as one packed all-gather, and that exchange
+    # by a one-shot remote-DMA all-gather (implies the packed gather).
+    digits = bool(envs.VLLM_TPU_CANDIDATE_TOPK_DIGITS)
+    oneshot = bool(envs.VLLM_TPU_CANDIDATE_ONESHOT_GATHER)
+    packed = bool(envs.VLLM_TPU_CANDIDATE_PACKED_GATHER) or oneshot
     run = functools.partial(
         candidate_verify,
         mesh=mesh,
@@ -85,6 +92,9 @@ def _get_op(vocab_size: int, synthetic: bool):
         kc=CANDIDATES_PER_SHARD,
         vocab_size=vocab_size,
         synthetic=synthetic,
+        topk_digits=digits,
+        packed_gather=packed,
+        oneshot_gather=oneshot,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -125,7 +135,8 @@ def _get_op(vocab_size: int, synthetic: bool):
 
     spec = PartitionSpec(TP_AXIS)
     op = pallas.jax_op(
-        f"pallas::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}",
+        f"pallas::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
+        + (f"_d{int(digits)}p{int(packed)}o{int(oneshot)}" if digits or packed else ""),
         fn,
         mesh=mesh,
         input_partition_specs=(spec,) * NUM_OPERANDS,
@@ -133,12 +144,16 @@ def _get_op(vocab_size: int, synthetic: bool):
     )
     logger.info(
         "Candidate sampling armed | vocab=%d tp=%d candidates per shard=%d "
-        "max top_k=%d synthetic=%s",
+        "max top_k=%d synthetic=%s topk digits=%s packed gather=%s "
+        "one-shot gather=%s",
         vocab_size,
         mesh.size,
         CANDIDATES_PER_SHARD,
         MAX_TOP_K,
         synthetic,
+        digits,
+        packed,
+        oneshot,
     )
     return op
 

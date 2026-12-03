@@ -493,6 +493,9 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_V3_SINGLE_LAUNCH: bool = False
     VLLM_TPU_GDN_STEP_KERNEL_METADATA: bool = False
     VLLM_TPU_CANDIDATE_SAMPLING: bool = False
+    VLLM_TPU_CANDIDATE_TOPK_DIGITS: bool = False
+    VLLM_TPU_CANDIDATE_PACKED_GATHER: bool = False
+    VLLM_TPU_CANDIDATE_ONESHOT_GATHER: bool = False
     VLLM_TPU_CANDIDATE_VERIFY_PROGRAM: bool = False
     VLLM_TPU_CANDIDATE_VERIFY_RO: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
@@ -3153,6 +3156,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SAMPLER_TOPK_CANDIDATES on the steps it serves; logprob, grammar
     # and all-greedy steps keep their paths.
     "VLLM_TPU_CANDIDATE_SAMPLING": env_bool("VLLM_TPU_CANDIDATE_SAMPLING"),
+    # With VLLM_TPU_CANDIDATE_SAMPLING (T10 ports, default off, same outputs):
+    # TOPK_DIGITS finds each shard's top-64 by a 4-bit digit search (4 dependent
+    # count passes instead of 16) with the cumsums as triangular matmuls;
+    # PACKED_GATHER exchanges the five candidate arrays as int32 bits in one
+    # all-gather; ONESHOT_GATHER does that exchange with a one-shot remote-DMA
+    # all-gather (kernels/collectives/oneshot_all_gather.py; implies PACKED).
+    "VLLM_TPU_CANDIDATE_TOPK_DIGITS": env_bool("VLLM_TPU_CANDIDATE_TOPK_DIGITS"),
+    "VLLM_TPU_CANDIDATE_PACKED_GATHER": env_bool("VLLM_TPU_CANDIDATE_PACKED_GATHER"),
+    "VLLM_TPU_CANDIDATE_ONESHOT_GATHER": env_bool(
+        "VLLM_TPU_CANDIDATE_ONESHOT_GATHER"
+    ),
     # With VLLM_TPU_CANDIDATE_SAMPLING: a candidate verify chunk is one
     # compiled program fed by one flat float32 uniform draw (the draw split,
     # the logits row gathers, the per-slot sampling-parameter gathers, the

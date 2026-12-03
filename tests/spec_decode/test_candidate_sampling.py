@@ -70,6 +70,7 @@ def _case(
     ties=0,
     synthetic=False,
     force_full=False,
+    **flags,
 ):
     rng = np.random.default_rng(seed)
     vocab = tp * shard
@@ -143,6 +144,7 @@ def _case(
         synthetic=synthetic,
         force_full=force_full,
         full_uniforms=(_to_jax(u_b), _to_jax(u_r)),
+        **flags,
     )
     run = jax.jit(jax.vmap(local, axis_name="tp"))
 
@@ -263,6 +265,122 @@ def test_shard_candidates_are_the_shard_top_kc(kind):
         assert rest.max() <= vals[r].min() == float(boundary[r])
         assert int(first[r]) - start == int(np.argmax(xs[r]))
         assert float(top[r]) == xs[r].max()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("digits", [False, True])
+@pytest.mark.parametrize("kind", ["uniform", "ties", "extremes"])
+def test_select_top_picks_the_k_largest_keys_in_position_order(kind, digits):
+    """The bit search and the digit search find the k-th largest key, and the
+    one-hot holds the k largest keys (ties to the lowest positions) in position
+    order."""
+    rng = np.random.default_rng(3)
+    for n in (7, 243, 1024):
+        if kind == "uniform":
+            keys = rng.integers(-(1 << 15), 1 << 15, (4, n))
+        elif kind == "ties":
+            keys = rng.integers(-3, 3, (4, n))
+        else:
+            keys = rng.choice([-(1 << 15), (1 << 15) - 1, 0, -1], (4, n))
+        for k in sorted({1, min(64, n), n}):
+            jkeys = jnp.asarray(keys, jnp.int32)
+            got = np.asarray(cs._kth_largest_key(jkeys, k, digits))
+            np.testing.assert_array_equal(got, -np.sort(-keys, axis=1)[:, k - 1])
+            onehot = np.asarray(cs._select_top(jkeys, k, digits))
+            for r in range(keys.shape[0]):
+                chosen = np.sort(np.argsort(-keys[r], kind="stable")[:k])
+                want = np.zeros((k, n), bool)
+                want[np.arange(k), chosen] = True
+                np.testing.assert_array_equal(onehot[r], want)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(),
+        dict(top_k=48),
+        dict(greedy_frac=0.5),
+        dict(synthetic=True),
+        dict(ties=30),
+        dict(ties=70),
+        dict(top_k=0),
+    ],
+)
+@pytest.mark.parametrize(
+    "flags",
+    [
+        dict(topk_digits=True),
+        dict(packed_gather=True),
+        dict(topk_digits=True, packed_gather=True),
+    ],
+)
+def test_verify_lean_flags_are_bitwise(seed, kwargs, flags):
+    """VLLM_TPU_CANDIDATE_TOPK_DIGITS / _PACKED_GATHER on == off: same exact
+    flag, bonus ids and rejection output (and both still match the reference)."""
+    _, _, bonus0, out0, exact0 = _case(seed, **kwargs)
+    ref_bonus, ref_out, bonus1, out1, exact1 = _case(seed, **kwargs, **flags)
+    assert exact1 == exact0
+    torch.testing.assert_close(bonus1, bonus0, rtol=0, atol=0)
+    torch.testing.assert_close(out1, out0, rtol=0, atol=0)
+    torch.testing.assert_close(bonus1.long(), ref_bonus.long(), rtol=0, atol=0)
+    torch.testing.assert_close(out1, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("kind", ["normal", "ties"])
+def test_shard_candidates_digits_match_bit_search(kind):
+    """`shard_candidates(topk_digits=True)` == the bit search, every output."""
+    rng = np.random.default_rng(9)
+    x = rng.normal(size=(6, 31040)).astype(np.float32) * 3
+    if kind == "ties":
+        x[:, ::97] = x.max()
+    logits = jnp.asarray(x, jnp.bfloat16)
+    bounds = jnp.asarray([0, 31000], jnp.int32)
+    off = cs.shard_candidates(logits, bounds, 64)
+    on = cs.shard_candidates(logits, bounds, 64, topk_digits=True)
+    for a, b in zip(on, off):
+        a, b = np.asarray(a), np.asarray(b)
+        if a.dtype == jnp.bfloat16:
+            a, b = a.view(np.int16), b.view(np.int16)
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.cpu_test
+def test_gather_candidates_matches_one_gather_per_array():
+    tp, rows, kc = 4, 5, 8
+    rng = np.random.default_rng(5)
+    vals = jnp.asarray(rng.normal(size=(tp, rows, kc)), jnp.bfloat16)
+    vals = vals.at[0, 0, 0].set(-0.0)  # a bit pattern a float compare would miss
+    ids = jnp.asarray(rng.integers(0, 1 << 20, (tp, rows, kc)), jnp.int32)
+    boundary = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
+    top = jnp.asarray(rng.normal(size=(tp, rows)), jnp.bfloat16)
+    first = jnp.asarray(rng.integers(0, 1 << 20, (tp, rows)), jnp.int32)
+
+    def separate(v, i, b, t, f):
+        def gather(a):
+            return jax.lax.all_gather(a, "tp", axis=1, tiled=True)
+
+        return (
+            gather(v),
+            gather(i),
+            gather(b[:, None]),
+            gather(t[:, None]),
+            gather(f[:, None]),
+        )
+
+    def packed(v, i, b, t, f):
+        return cs._gather_candidates(v, i, b, t, f, "tp")
+
+    args = (vals, ids, boundary, top, first)
+    want = jax.vmap(separate, axis_name="tp")(*args)
+    got = jax.vmap(packed, axis_name="tp")(*args)
+    for g, w in zip(got, want):
+        assert g.dtype == w.dtype and g.shape == w.shape
+        if g.dtype == jnp.bfloat16:
+            g, w = (jax.lax.bitcast_convert_type(a, jnp.int16) for a in (g, w))
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))
 
 
 @pytest.mark.cpu_test

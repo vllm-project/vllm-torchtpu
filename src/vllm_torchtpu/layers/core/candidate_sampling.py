@@ -288,7 +288,7 @@ def _order_key(x: jax.Array) -> jax.Array:
     return jnp.where(bits < 0, bits ^ 0x7FFF, bits)
 
 
-def _kth_largest_key(keys: jax.Array, k: int) -> jax.Array:
+def _kth_largest_key_bits(keys: jax.Array, k: int) -> jax.Array:
     """Per row, the k-th largest key (counting repeats): 16 count passes."""
     t = jnp.full(keys.shape[:-1], -(1 << 15), jnp.int32)
     for bit in range(15, -1, -1):
@@ -298,15 +298,51 @@ def _kth_largest_key(keys: jax.Array, k: int) -> jax.Array:
     return t
 
 
-def _select_top(keys: jax.Array, k: int) -> jax.Array:
+def _kth_largest_key(keys: jax.Array, k: int, digits: bool = False) -> jax.Array:
+    """Per row, the k-th largest key (counting repeats). ``digits=False``: the
+    bit-at-a-time search (`_kth_largest_key_bits`). Otherwise the largest t with at
+    least k keys >= t, found one 4-bit digit per pass from 15 trial counts
+    (4 dependent passes instead of 16 for a bit-at-a-time search)."""
+    if not digits:
+        return _kth_largest_key_bits(keys, k)
+    t = jnp.full(keys.shape[:-1], -(1 << 15), jnp.int32)
+    digits = 1 + lax.broadcasted_iota(
+        jnp.int32, (1,) * (keys.ndim - 1) + (15,), keys.ndim - 1
+    )
+    for shift in (12, 8, 4, 0):
+        trial = t[..., None] + (digits << shift)
+        count = jnp.sum(
+            (keys[..., None, :] >= trial[..., None]).astype(jnp.int32), axis=-1
+        )
+        t = t + (jnp.sum((count >= k).astype(jnp.int32), axis=-1) << shift)
+    return t
+
+
+def _cumsum01(x: jax.Array) -> jax.Array:
+    """Inclusive cumsum of 0/1 int32 [R, N] along N, as one matmul with an
+    upper-triangular ones matrix (exact: the counts are far below 2**24).
+    The matrix is N x N; the selection levels have N <= 1024 at TP >= 2 for
+    vocabularies up to 262144."""
+    n = x.shape[-1]
+    i = lax.broadcasted_iota(jnp.int32, (n, n), 0)
+    j = lax.broadcasted_iota(jnp.int32, (n, n), 1)
+    upper = (i <= j).astype(jnp.bfloat16)
+    out = jnp.dot(x.astype(jnp.bfloat16), upper, preferred_element_type=jnp.float32)
+    return out.astype(jnp.int32)
+
+
+def _select_top(keys: jax.Array, k: int, digits: bool = False) -> jax.Array:
     """[R, k, N] one-hot of k positions per row holding the k largest keys:
-    every key above the k-th largest, then its repeats in position order."""
-    t = _kth_largest_key(keys, k)[:, None]
+    every key above the k-th largest, then its repeats in position order.
+    ``digits`` (VLLM_TPU_CANDIDATE_TOPK_DIGITS): the 4-bit digit search and the
+    matmul cumsums; else the bit search and ``jnp.cumsum``. Same one-hot."""
+    t = _kth_largest_key(keys, k, digits)[:, None]
+    cumsum = _cumsum01 if digits else functools.partial(jnp.cumsum, axis=-1)
     above = keys > t
     need = k - jnp.sum(above.astype(jnp.int32), axis=-1, keepdims=True)
     tie = keys == t
-    chosen = above | (tie & (jnp.cumsum(tie.astype(jnp.int32), axis=-1) <= need))
-    slot = jnp.cumsum(chosen.astype(jnp.int32), axis=-1) - 1
+    chosen = above | (tie & (cumsum(tie.astype(jnp.int32)) <= need))
+    slot = cumsum(chosen.astype(jnp.int32)) - 1
     slots = lax.broadcasted_iota(jnp.int32, (1, k, 1), 1)
     return chosen[:, None, :] & (slot[:, None, :] == slots)
 
@@ -327,7 +363,7 @@ def _gather_chunks(onehot: jax.Array, chunks: jax.Array) -> jax.Array:
     return out.astype(jnp.bfloat16)
 
 
-def shard_candidates(logits, bounds, kc):
+def shard_candidates(logits, bounds, kc, topk_digits=False):
     """Per row of this rank's shard [R, Vl]: the ``kc`` largest logits [R, kc]
     with their token ids, the smallest of them, and the shard's (max, first
     id) pair. Every logit left out is no larger than the smallest candidate.
@@ -356,14 +392,14 @@ def shard_candidates(logits, bounds, kc):
     # Level 1: kc of the width / 128 lane chunks.
     m1 = width // _LANES
     x1 = x.reshape(rows, m1, _LANES)
-    oh1 = _select_top(jnp.max(_order_key(x1), axis=-1), kc)
+    oh1 = _select_top(jnp.max(_order_key(x1), axis=-1), kc, topk_digits)
     chunk1 = _pick(oh1, lax.broadcasted_iota(jnp.int32, (rows, m1), 1), -1)
     s1 = _gather_chunks(oh1, x1)  # [R, kc, 128]
     # Level 2: kc of the 8 kc sub-chunks of 16 lanes.
     per = _LANES // _SUB
     m2 = kc * per
     x2 = s1.reshape(rows, m2, _SUB)
-    oh2 = _select_top(jnp.max(_order_key(x2), axis=-1), kc)
+    oh2 = _select_top(jnp.max(_order_key(x2), axis=-1), kc, topk_digits)
     chunk2 = _pick(oh2, lax.broadcasted_iota(jnp.int32, (rows, m2), 1), -1)
     s2 = _gather_chunks(oh2, x2).reshape(rows, kc * _SUB)
     parent = jnp.max(
@@ -380,7 +416,7 @@ def shard_candidates(logits, bounds, kc):
         base[:, :, None] + lax.broadcasted_iota(jnp.int32, (1, 1, _SUB), 2)
     ).reshape(rows, kc * _SUB)
     # Level 3: the kc largest of the 16 kc logits left.
-    oh3 = _select_top(_order_key(s2), kc)
+    oh3 = _select_top(_order_key(s2), kc, topk_digits)
     vals = _pick(oh3, s2, floor)
     ids = start + _pick(oh3, pos2, -1)
     return x[:, :width0], vals, ids, jnp.min(vals, axis=-1), top, start + first
@@ -409,6 +445,9 @@ def verify_local(
     synthetic: bool,
     force_full: bool = False,
     full_uniforms=None,
+    topk_digits: bool = False,
+    packed_gather: bool = False,
+    oneshot_gather: bool = False,
 ):
     """Per-rank body. In: this rank's shard of the bonus rows [B, Vl] and of
     the verified rows [T, Vl]. Out (replicated over the TP group): bonus ids
@@ -418,20 +457,32 @@ def verify_local(
     bonus_u [B, C] / recover_u [T, C] are the draws for the candidate columns
     (C = kc x tp, shard-major); the full-vocabulary path draws its own from
     ``seed``, or uses ``full_uniforms`` = (bonus [B, V], recover [T, V]).
+
+    Same outputs with any of (T10 ports): ``topk_digits`` (the shard top-kc
+    by a 4-bit digit search and matmul cumsums), ``packed_gather`` (the five
+    candidate exchanges as one int32 all-gather), ``oneshot_gather`` (that
+    exchange by ``oneshot_all_gather``; implies ``packed_gather``).
     """
     num_bonus = bonus_logits.shape[0]
     rows = jnp.concatenate([bonus_logits, target_logits], axis=0)
-    x, vals, ids, boundary, top, first = shard_candidates(rows, bounds, kc)
+    x, vals, ids, boundary, top, first = shard_candidates(
+        rows, bounds, kc, topk_digits
+    )
 
     def gather(a):
         return lax.all_gather(a, axis, axis=1, tiled=True)
 
-    c_vals, c_ids = gather(vals), gather(ids)
-    c_bound, c_top, c_first = (
-        gather(boundary[:, None]),
-        gather(top[:, None]),
-        gather(first[:, None]),
-    )
+    if packed_gather or oneshot_gather:
+        c_vals, c_ids, c_bound, c_top, c_first = _gather_candidates(
+            vals, ids, boundary, top, first, axis, oneshot_gather
+        )
+    else:
+        c_vals, c_ids = gather(vals), gather(ids)
+        c_bound, c_top, c_first = (
+            gather(boundary[:, None]),
+            gather(top[:, None]),
+            gather(first[:, None]),
+        )
     # First shard holding the row maximum: its first id is the global argmax.
     shard_ids = lax.broadcasted_iota(jnp.int32, c_top.shape, 1)
     best = jnp.max(c_top, axis=-1, keepdims=True)
@@ -505,6 +556,51 @@ def verify_local(
     return out_bonus, out_acc, out_rec, exact.astype(jnp.int32), ib, it
 
 
+def _bf16_bits(x: jax.Array) -> jax.Array:
+    return lax.bitcast_convert_type(x, jnp.int16).astype(jnp.int32)
+
+
+def _bits_bf16(x: jax.Array) -> jax.Array:
+    return lax.bitcast_convert_type(x.astype(jnp.int16), jnp.bfloat16)
+
+
+def _gather_candidates(vals, ids, boundary, top, first, axis, oneshot=False):
+    """Every rank's candidates (vals / ids [R, kc] -> [R, kc x tp], shard-
+    major) and per-row scalars (boundary / top / first [R] -> [R, tp]),
+    exchanged as their int32 bits in one all-gather. The payloads are a few
+    KiB, so each collective costs its latency: one gather instead of five.
+    ``oneshot``: the exchange by ``oneshot_all_gather`` (remote DMA, one round)."""
+    assert ids.dtype == first.dtype == jnp.int32, (ids.dtype, first.dtype)
+    kc = vals.shape[1]
+    packed = jnp.concatenate(
+        [
+            _bf16_bits(vals),
+            ids,
+            _bf16_bits(boundary)[:, None],
+            _bf16_bits(top)[:, None],
+            first[:, None],
+        ],
+        axis=1,
+    )
+    if oneshot:
+        from vllm_torchtpu.kernels.collectives.oneshot_all_gather import (
+            oneshot_all_gather,
+        )
+
+        size = lax.axis_size(axis)
+        g = oneshot_all_gather(packed, axis, size).transpose(1, 0, 2)
+    else:
+        g = lax.all_gather(packed, axis, axis=1)  # [R, tp, 2 kc + 3]
+    rows = g.shape[0]
+    return (
+        _bits_bf16(g[:, :, :kc]).reshape(rows, -1),
+        g[:, :, kc : 2 * kc].reshape(rows, -1),
+        _bits_bf16(g[:, :, 2 * kc]),
+        _bits_bf16(g[:, :, 2 * kc + 1]),
+        g[:, :, 2 * kc + 2],
+    )
+
+
 def full_vocab_uniforms(seed, num_bonus, num_targets, vocab_size, bonus_dtype):
     """The full-vocabulary path's draws: bonus [B, V], recovery [T, V]."""
     key = jax.random.fold_in(jax.random.fold_in(jax.random.key(0), seed[0]), seed[1])
@@ -514,12 +610,29 @@ def full_vocab_uniforms(seed, num_bonus, num_targets, vocab_size, bonus_dtype):
     return u_b, u_r
 
 
-def candidate_verify(*operands, mesh, axis, kc, vocab_size, synthetic):
+def candidate_verify(
+    *operands,
+    mesh,
+    axis,
+    kc,
+    vocab_size,
+    synthetic,
+    topk_digits=False,
+    packed_gather=False,
+    oneshot_gather=False,
+):
     """Global-view entry: every operand is the ranks' local arrays stacked on
     one leading axis [tp, ...], and so are the six results."""
     spec = P(axis)
     local = functools.partial(
-        verify_local, axis=axis, kc=kc, vocab_size=vocab_size, synthetic=synthetic
+        verify_local,
+        axis=axis,
+        kc=kc,
+        vocab_size=vocab_size,
+        synthetic=synthetic,
+        topk_digits=topk_digits,
+        packed_gather=packed_gather,
+        oneshot_gather=oneshot_gather,
     )
 
     def body(*args):
