@@ -253,7 +253,7 @@ def test_opts_flag_keeps_placeholders(padded_step, monkeypatch):
         return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, H))
 
     assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", monkeypatch,
-                                   num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2", "gate_bf16"))
+                                   num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2", "gate_bf16", "hier24+gate_bf16"))
 
 
 def test_opts_parse(monkeypatch):
@@ -261,6 +261,10 @@ def test_opts_parse(monkeypatch):
 
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "shot2, gate_pre,shot2", raising=False)
     assert mega_moe.options() == ("gate_pre", "shot2")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "hier24+gate_bf16", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "hier24")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "hier24,gate_bf16+shot1", raising=False)
+    assert mega_moe.options() == ("gate_bf16", "hier24", "shot1")
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MEGA_MOE_OPTS", "gatepre", raising=False)
     with pytest.raises(ValueError, match="unknown"):
         mega_moe.options()

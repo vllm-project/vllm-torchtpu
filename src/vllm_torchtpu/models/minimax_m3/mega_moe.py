@@ -54,6 +54,7 @@ XLA's fusions (tests/kernels/experimental/test_mega_moe_kernel.py).
 """
 
 import contextlib
+import re
 from typing import Any
 
 import jax
@@ -192,8 +193,9 @@ def router_weight(moe: Any) -> torch.Tensor:
 
 
 def options() -> tuple[str, ...]:
-    """TPU_MINIMAX_M3_MEGA_MOE_OPTS as a sorted tuple; an unknown name raises."""
-    raw = [o.strip() for o in envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS.split(",") if o.strip()]
+    """TPU_MINIMAX_M3_MEGA_MOE_OPTS ("," or "+" separated) as a sorted tuple; an unknown name raises."""
+    # "," or "+" separated ("+" fits inside a comma-separated env list such as a recipe's EXTRA_SERVER_ENV).
+    raw = [o.strip() for o in re.split(r"[,+]", envs.TPU_MINIMAX_M3_MEGA_MOE_OPTS) if o.strip()]
     bad = [o for o in raw if o not in OPTIONS and not (o.startswith("hier") and o[4:].isdigit())]
     if bad:
         raise ValueError(f"TPU_MINIMAX_M3_MEGA_MOE_OPTS: unknown {bad}; known {OPTIONS}")
