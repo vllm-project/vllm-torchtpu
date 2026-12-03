@@ -279,3 +279,19 @@ def test_c16_rows_supported_and_fit_vmem():
             # The 9.75 MiB of router / shared-expert weight operands sit outside the scoped limit.
             assert used - scoped == 128 * h * 4 + h * is2 + is2 // 2 * h
     assert not mk.supported(49, h, n)
+
+
+def test_wsplit_is_bitwise():
+    """wsplit (the expert record fetched as several row-slice DMAs on one semaphore) moves the same bytes."""
+    wts = _weights(seed=9)
+    base, _ = _run(8, wts)
+    got, _ = _run(8, wts, mk_kw=dict(wsplit=2))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
+@pytest.mark.parametrize("probe", ["ar1_local", "ar2_local", "stream_off", "norm_off", "router_off5",
+                                   "loop_off+shared_off_t+ar_local+norm_off+router_off5", "empty", "empty+wany"])
+def test_probe_arms_run(probe):
+    """The microbench's timing-only decomposition arms trace and run (their numbers are wrong by design)."""
+    _run(8, _weights(seed=10), mk_kw=dict(probe=probe))
