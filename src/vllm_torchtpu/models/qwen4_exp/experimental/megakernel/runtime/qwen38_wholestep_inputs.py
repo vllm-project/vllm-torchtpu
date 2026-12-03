@@ -38,9 +38,13 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import (
+    compressed_kernel_pages,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+    read_ring_and_tags,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.pooled_qsa import compressed_kernel_pages
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import read_ring_and_tags
 
 RING_ROWS = 8  # newest positions kept per request (lane = position % 8), >= ratio
 IDX_DIM = 128
@@ -77,32 +81,44 @@ def carrier_pages_per_block(pool: Any) -> int:
 
 
 def manager_page_table(cktab: Any, mp: int, lp: int, physical: int) -> Any:
-    """The per-kernel-page key table `[..., n_ck]` as a table of runs of `mp` consecutive
+    """The per-kernel-page key table `[..., n_ck]` as a table of runs of `mp`
+    consecutive
     kernel pages: entry m = `cktab[..., m * mp] // mp`, and the kernel copies pages
-    `[entry * mp, entry * mp + mp)`. Exact when `mp` divides the `lp` kernel pages of a block
-    column (`compressed_kernel_pages`: page `block * physical + slot * lp + j`, j < lp, so a
-    column's pages are consecutive) and the block stride `physical`; refused otherwise (two
+    `[entry * mp, entry * mp + mp)`. Exact when `mp` divides the `lp` kernel pages of a
+    block
+    column (`compressed_kernel_pages`: page `block * physical + slot * lp + j`, j < lp,
+    so a
+    column's pages are consecutive) and the block stride `physical`; refused otherwise
+    (two
     block columns are not adjacent in general)."""
     assert mp > 0 and lp % mp == 0 and physical % mp == 0, (mp, lp, physical)
     assert cktab.shape[-1] % mp == 0, (cktab.shape, mp)
     return cktab[..., ::mp] // mp
 
 
-def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp):
+def _layer_batched_tables(
+    pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp
+):
     """`qsa_step_inputs`' per-layer table and ring prep for all layers at once
     (VLLM_TPU_MK_WHOLE_BATCHED_INPUTS): `[layers, nreq, cols]` page tables and one ring
-    read for every layer's requests. Same values as the per-layer loop; 11 ring-read calls
-    and ~200 small ops per step become a few (xprof j-30c70bee: ~216 us of the head).
+    read for every layer's requests. Same values as the per-layer loop; 11 ring-read
+    calls
+    and ~200 small ops per step become a few (bench: ~216 us of the head).
     """
+
     def stacked(i, cols):
-        t = jnp.stack([_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables])
+        t = jnp.stack(
+            [_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables]
+        )
         return jnp.pad(t, ((0, 0), (0, 0), (0, max(0, cols - t.shape[2]))))[:, :, :cols]
 
     mtab = stacked(1, pages_per_seq)
     cols = -(-n_ck // lp)
     comp = stacked(2, cols)
     # `compressed_kernel_pages` with each layer's slot offset.
-    first = jnp.asarray([[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32)
+    first = jnp.asarray(
+        [[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32
+    )
     physical = carrier_pages_per_block(pool)
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
@@ -143,8 +159,10 @@ def qsa_step_inputs(
     rows: head-pair offset 0). `layer_major_tables`: page tables `[layers, requests,
     cols]`
     (the indexer's `hbm_tables` form) instead of `[layers * requests, cols]`.
-    `manager_pages` = N > 0: `qsa_cktab` holds one entry per run of N consecutive kernel pages,
-    `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's pages.
+    `manager_pages` = N > 0: `qsa_cktab` holds one entry per run of N consecutive kernel
+    pages,
+    `first page // N` (`QSAFullIndexedBlock.manager_pages`); N divides a block column's
+    pages.
     `ring_raw` (not a kernel input): the `(ring, tags)` rows read for `qsa_ring`, as
     `read_ring_and_tags` returns them, `[layers * nreq, ...]`; idle requests read the
     null page.
@@ -180,7 +198,8 @@ def qsa_step_inputs(
             comp = _fit(comp.reshape(n_req, -1).astype(jnp.int32), nreq)
             ids = _fit(ring_ids.reshape(n_req, -1)[:, 0].astype(jnp.int32), nreq)
             ids = jnp.where(live, ids, 0)
-            # Columns past `pages_per_seq` / the compressed width only address contexts past
+            # Columns past `pages_per_seq` / the compressed width only address contexts
+            # past
             # `wholecap`, which the driver routes to stock (`_whole_eligible`); padding
             # covers
             # tables narrower than the cap.
@@ -199,19 +218,23 @@ def qsa_step_inputs(
                 read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
             )
             ring = raws[-1][0].reshape(nreq, RING_ROWS, IDX_DIM)
-            rings.append(jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16))
+            rings.append(
+                jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16)
+            )
         stack = jnp.stack if layer_major_tables else jnp.concatenate
         mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
         ring_raw = tuple(jnp.concatenate(x) for x in zip(*raws, strict=True))
 
     if manager_pages:
-        cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
+        cktab = manager_page_table(
+            cktab, manager_pages, lp, carrier_pages_per_block(pool)
+        )
     pos = _fit(positions.astype(jnp.int32), M)
     # First position of the group a verify window of T = 4 completes (stock: the group's
     # first member's position, from the step or from the ring tags).
     j0 = ctx + (GROUP - 1 - ctx % GROUP) % GROUP - (GROUP - 1)
     # Both rope row sets in one gather, then widen: converting the whole
-    # [max_model_len, 128] table every step cost 64 us (xprof j-1e002dca, convert
+    # [max_model_len, 128] table every step cost 64 us (bench, convert
     # f32[262144,128]); same values.
     rope = trig[jnp.concatenate([pos, jnp.maximum(j0, 0)])].astype(jnp.float32)
     return {
@@ -229,3 +252,33 @@ def qsa_step_inputs(
         "qsa_rope_ck": rope[M:, None, :],
         "ring_raw": ring_raw,
     }
+
+
+def idx_manager_table(
+    cktab: Any, pool: Any, slots: list[tuple[int, int]], max_groups: int, mp: int
+) -> Any:
+    """Manager-page key table (`VLLM_TPU_MK_SCORE_MP`): `cktab[..., ::mp] // mp`."""
+    mp = int(mp)
+    lp = pool.shape[1] // 128
+    n_ck = max_groups // (128 // GROUP)
+    phys = carrier_pages_per_block(pool)
+    assert mp > 0 and lp % mp == 0 and n_ck % mp == 0, (
+        "manager pages must divide a block's pages",
+        mp,
+        lp,
+        n_ck,
+    )
+    assert phys % mp == 0, (
+        "a block's physical pages must be a multiple of MP",
+        phys,
+        mp,
+    )
+    for _, cslot in slots:
+        assert (cslot * lp) % mp == 0, (
+            "the layer's first page in a block must be MP-aligned",
+            cslot,
+            lp,
+            mp,
+        )
+    assert cktab.shape[-1] == n_ck, (cktab.shape, n_ck)
+    return (cktab[..., ::mp] // mp).astype(jnp.int32)

@@ -104,11 +104,12 @@ import math
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.megakernel.core.ops import BF16 as REC
+
 # The reference `kernels/pool_adapters` region helpers (interpret flag, HND check).
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     pool_regions as pool_adapters,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.ops import REC
 
 F32 = jnp.float32
 BF16 = jnp.bfloat16

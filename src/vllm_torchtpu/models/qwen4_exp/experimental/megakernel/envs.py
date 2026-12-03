@@ -1,5 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the tpu-inference project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Environment knobs the Qwen3.8 megakernel reads.
 
 The served reference tree read these through the shared
@@ -113,6 +124,24 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
     return _get_str_env
 
 
+def env_with_choices(
+    env_name: str, default: str, choices: list[str]
+) -> Callable[[], str]:
+    """String knob constrained to a closed set of allowed choices."""
+
+    def _get_choice_env() -> str:
+        value = os.getenv(env_name)  # experimental-env-read: MK knob
+        if value is None or value.strip() == "":
+            return default
+        value = value.strip()
+        if value not in choices:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}. Valid options: {choices}."
+            )
+        return value
+
+    return _get_choice_env
+
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen4-exp pooled QSA: write compressed keys with the run-based writer
@@ -141,7 +170,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With the stacked writes: the compressed keys of all layers go out in one
     # kernel step with concurrent DMAs (`write_compressed_pairs_unique`) instead
     # of one ordered grid step per row. Same pool bytes.
-    "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool("VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"),
+    "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": env_bool(
+        "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE"
+    ),
     # Whole-step megakernel: the target model's HC mix weights (layers 3..46, HC of
     # the mixer and the MoE) stream as FP8 E4M3 with per-output-column scales. The
     # draft (MTP) and the layers outside the whole-step kernel keep BF16 HC.
@@ -152,16 +183,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whole-step GDN checkpoint scatter: 16 staging slots / 12 loads in flight from 64
     # checkpoints (the default deep ring starts at 144). Same pool bytes.
     "VLLM_TPU_MK_SCATTER_DEEP": env_bool("VLLM_TPU_MK_SCATTER_DEEP"),
-    # Whole-step megakernel with VLLM_TPU_STAGED_WALK_STACKED: the GDN layers' metadata go
+    # Whole-step megakernel with VLLM_TPU_STAGED_WALK_STACKED: the GDN layers' metadata
+    # go
     # to the call as the walk's two stacks + a row index + the shared read offsets /
     # query_start_loc / seq_lens (6 operands instead of 5 per GDN layer). Same values.
-    "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS": env_bool("VLLM_TPU_MK_STACKED_MAMBA_OPERANDS"),
-    # Whole-step megakernel: per-row-bucket tile / tunable overrides (BUCKET_TUNE in
-    # qwen38_wholestep_call). Layout-only entries keep the bytes; see its comments.
-    "VLLM_TPU_MK_BUCKET_TUNE": env_bool("VLLM_TPU_MK_BUCKET_TUNE"),
-    # Whole-step megakernel: routed-row bucketing in the PIPE_EP expert loop (each
-    # expert's e13 / e2 on its gathered routed rows; MoETunables.row_bucket).
-    "VLLM_TPU_MK_ROW_BUCKET": env_bool("VLLM_TPU_MK_ROW_BUCKET"),
+    "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS": env_bool(
+        "VLLM_TPU_MK_STACKED_MAMBA_OPERANDS"
+    ),
     # Whole-step megakernel: MTP draft step 0 (draft layer, final mixer, lm_head,
     # greedy pick, carry) as one kernel call (megakernel_runtime.qwen38_draft). Draft
     # weights at checkpoint precision (FP8 routed experts, BF16 elsewhere; no HC FP8).
@@ -169,7 +197,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_DRAFT": env_bool("VLLM_TPU_MK_DRAFT"),
     # With VLLM_TPU_MK_DRAFT: the fused loop's steps 1..K-1 through the MK draft call
     # too (else only draft step 0). Off: at T=1 the call is slower than stock
-    # (16 request slots per kernel tile; j-1767564a).
+    # (16 request slots per kernel tile).
     "VLLM_TPU_MK_DRAFT_LOOP": env_bool("VLLM_TPU_MK_DRAFT_LOOP"),
     # With VLLM_TPU_MK_DRAFT and VLLM_TPU_FUSED_DRAFT_LOOP (not MK_DRAFT_LOOP): MK
     # draft step 0 and the stock loop steps 1..K-1 in one compiled program
@@ -179,77 +207,83 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # device order, and only that flag puts the draft MoE's EP mesh in the MK
     # draft kernel's (rank) order; without it the program fails to compile.
     "VLLM_TPU_MK_DRAFT_FUSED_LOOP": env_bool("VLLM_TPU_MK_DRAFT_FUSED_LOOP"),
-    # With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and the MTP tail kernel
-    # (VLLM_TPU_MEGAKERNEL=...,mtp=1): the draft's fused-loop steps write main K/V
-    # only, not the indexer's ring rows, tags and compressed keys. Those steps attend
-    # the carried selection, and every position they write is a verify row of the
-    # next step, whose draft step 0 rewrites it before any indexer reads it.
+    # With VLLM_TPU_QSA_DRAFT_SHARED_SELECTION: draft loop main-KV-only writes.
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
-    # Whole-step QSA selection: the per-row id copies into SMEM and the new group's
-    # loads / stores are issued together and waited once instead of in start-wait
-    # pairs (distinct destinations; same bytes).
-    "VLLM_TPU_MK_QSEL_ASYNC": env_bool("VLLM_TPU_MK_QSEL_ASYNC"),
-    # Whole-step QSA cross-request prefetch (exact: same copies and math, only the DMA
-    # schedule changes). Bit mask. 1: the union attention's tile stream continues across
-    # requests (request q+1's ids staged and its first tiles issued while request q's last
-    # tiles compute; exos: +10..+113 us per call, the stream is issue-bound). 2: the request
-    # loop's per-request loads (raw ring row, RoPE row, recent tile's pool rows) are issued one
-    # request ahead (`wholeloop=1`). 2 is the useful setting; 3 = both. The main whole-step
-    # call adds bit 0 to 2 from VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS rows on.
-    "VLLM_TPU_MK_QSA_XREQ_PREFETCH": env_int("VLLM_TPU_MK_QSA_XREQ_PREFETCH", 0),
-    # Whole-step main call with VLLM_TPU_MK_QSA_XREQ_PREFETCH bit 1: from this many rows on,
-    # bit 0 too (the union tile stream across requests). tpu_bench_wholestep_call, served
-    # env: scoped kernel -21 / -49 / -105 us at b16 / b32 / b64, +6 us at b8. 0 = never.
-    "VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS": env_int("VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS", 16),
-    # Whole-step QSA selection: the threshold bisection and the per-row compaction scan
-    # only the score rows that hold visible groups (n_vis) instead of all max_groups / 128
-    # (exact: the rows past n_vis are invisible and add nothing). 2: also the union
-    # compaction of union attention (slot windows past the union skipped).
-    "VLLM_TPU_MK_QSA_SELECT_NVIS": env_int("VLLM_TPU_MK_QSA_SELECT_NVIS", 0),
     # Whole-step megakernel: the sublayer all-reduce of buckets up to 8 rows runs hier=1
-    # (2 rounds, full-width pair sum) instead of hier=2 (3 rounds). Exact: both round each
-    # pair sum to bf16 and add the 4 pair sums in f32 in pair order; the consumer
-    # (HCBlock._combine) rounds the total to bf16, which hier=2 already did
-    # (tests/megakernel/test_stream_comm.py). exos c16 env ctx 20K: b4 -29, b8 -43 us per
-    # call, same output hash; b16 +44, b32 +241 (kept on hier=2).
+    # (2 rounds, full-width pair sum) instead of hier=2 (3 rounds).
     "VLLM_TPU_MK_AR_HIER_SMALL": env_bool("VLLM_TPU_MK_AR_HIER_SMALL"),
-    # Whole-step megakernel MoE: each rank also holds copies of N experts of the other
-    # ranks per layer (owner (r + 1 + k % 7) % 8, `default_eplb_cores`), and every layer
-    # moves hit experts that have a copy from loaded to less loaded ranks (R - 1 rounds
-    # of pairwise balancing, `MoETunables.copy_rounds`), so the busiest rank streams
-    # fewer expert weights. N x 4.9 MB per layer and rank, allocated after the KV pool.
-    # Not bit-identical: a moved expert's output joins another rank's partial, which is
-    # rounded to BF16 before the all-reduce (tolerance-level change, like any change of
-    # the reduction grouping). 0: no copies; at most E / R - 1.
-    "VLLM_TPU_MK_EXPERT_COPIES": env_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
-    # Whole-step megakernel QSA (sharded selection + union attention, not compressed-key
-    # DCP): the selection exchange and the union exchange of each QSA layer go out as one
-    # all-gather (`QSAFullIndexedBlock.xmerge`). Exact: same int32 payloads, one transfer.
-    "VLLM_TPU_MK_QSA_XMERGE": env_bool("VLLM_TPU_MK_QSA_XMERGE"),
-    # Whole-step megakernel (main call, with `wholeloop=1`): the QSA request loops stop
-    # after the last live request (`skip_idle`, as the MK draft already does), so the idle
-    # request slots of a bucket's tile do no work. Live rows are byte-identical.
-    "VLLM_TPU_MK_WHOLE_SKIP_IDLE": env_bool("VLLM_TPU_MK_WHOLE_SKIP_IDLE"),
-    # Whole-step megakernel QSA union attention without main-KV DCP: 2 or 4 ranks sharing a
-    # KV head split each request's union tiles and combine their partials by LSE
-    # (`QSAFullIndexedBlock.union_split`; the main-KV DCP combine's math). 0 = off. Not
-    # bit-exact: f32 rounding of the combine.
-    "VLLM_TPU_MK_QSA_UNION_SPLIT": env_int("VLLM_TPU_MK_QSA_UNION_SPLIT", 0),
-    # Whole-step megakernel (main call): each QSA layer copies its table rows before its HC
-    # mix and issues the request loop's first loads before the projection
-    # (`QSAFullStepBlock.early_loads`). Exact: scheduling only.
-    "VLLM_TPU_MK_QSA_EARLY_LOADS": env_bool("VLLM_TPU_MK_QSA_EARLY_LOADS", default=True),
-    # Whole-step megakernel (main call), at most R / 2 request slots: a core pair scores each
-    # request, half its key chunks each (`QSAFullStepBlock.pair_score`). Exact with the
-    # served replicated indexer state.
-    "VLLM_TPU_MK_QSA_PAIR_SCORE": env_bool("VLLM_TPU_MK_QSA_PAIR_SCORE", default=True),
     # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
     # (`Qwen38PoolGDN.state_prefetch`). Exact: scheduling only.
     "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool(
         "VLLM_TPU_MK_GDN_STATE_PREFETCH", default=True
     ),
-    # Whole-step megakernel: also run the last QSA layer (model layer 47) in the whole-step
-    # call, as a one-layer kernel after layers 3..46, its step tokens written with theirs;
+    # Active target-curve QSA whole-step lean/idx/write-all knobs (conc 4..64).
+    "VLLM_TPU_MK_UNION_BOUNDED": env_bool("VLLM_TPU_MK_UNION_BOUNDED"),
+    "VLLM_TPU_MK_UNION_LEAN": env_bool("VLLM_TPU_MK_UNION_LEAN"),
+    "VLLM_TPU_MK_SLOT_BATCH": env_bool("VLLM_TPU_MK_SLOT_BATCH"),
+    "VLLM_TPU_MK_SCORE_CHUNK": env_with_choices(
+        "VLLM_TPU_MK_SCORE_CHUNK", "0", ["0", "32", "64", "128"]
+    ),
+    "VLLM_TPU_MK_SCORE_LANES": env_with_choices(
+        "VLLM_TPU_MK_SCORE_LANES", "0", ["0", "128", "256"]
+    ),
+    "VLLM_TPU_MK_SCORE_MP": env_with_choices(
+        "VLLM_TPU_MK_SCORE_MP", "0", ["0", "2", "4"]
+    ),
+    "VLLM_TPU_MK_SELECT_RADIX": env_with_choices(
+        "VLLM_TPU_MK_SELECT_RADIX", "1", ["1", "2"]
+    ),
+    "VLLM_TPU_MK_UNION_QSPLIT": env_with_choices(
+        "VLLM_TPU_MK_UNION_QSPLIT", "0", ["0", "1", "2"]
+    ),
+    "VLLM_TPU_MK_TABLE_SLIM": env_with_choices(
+        "VLLM_TPU_MK_TABLE_SLIM", "0", ["0", "1", "2"]
+    ),
+    "VLLM_TPU_MK_SELECT_OWNED": env_with_choices(
+        "VLLM_TPU_MK_SELECT_OWNED", "0", ["0", "1", "2"]
+    ),
+    "VLLM_TPU_MK_DCP_QX_EARLY": env_with_choices(
+        "VLLM_TPU_MK_DCP_QX_EARLY", "0", ["0", "1"]
+    ),
+    "VLLM_TPU_MK_INDEXER_FAST_THR": env_bool("VLLM_TPU_MK_INDEXER_FAST_THR"),
+    "VLLM_TPU_MK_QSA_WRITE_ALL": env_bool("VLLM_TPU_MK_QSA_WRITE_ALL"),
+    "VLLM_TPU_MK_QSA_WRITE_KVAL": env_bool("VLLM_TPU_MK_QSA_WRITE_KVAL"),
+    # Active target-curve GDN/HC/MoE/ring/draft knobs (conc 4..64).
+    "VLLM_TPU_MK_GDN_INK": env_str("VLLM_TPU_MK_GDN_INK", "0"),
+    "VLLM_TPU_MK_GDN_META_DEDUP": env_bool("VLLM_TPU_MK_GDN_META_DEDUP"),
+    "VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS", 0
+    ),
+    "VLLM_TPU_MK_GDN_VEC_REC": env_bool("VLLM_TPU_MK_GDN_VEC_REC"),
+    "VLLM_TPU_MK_HC_MOE_FUSED": env_bool("VLLM_TPU_MK_HC_MOE_FUSED"),
+    "VLLM_TPU_MK_MOE_E7": env_bool("VLLM_TPU_MK_MOE_E7"),
+    "VLLM_TPU_MK_MOE_AR2D": env_bool("VLLM_TPU_MK_MOE_AR2D"),
+    "VLLM_TPU_MK_MOE_AR2D_MIN_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_MK_MOE_AR2D_MIN_TOKENS", 64
+    ),
+    "VLLM_TPU_MK_MOE_AR2D_ANY16": env_bool("VLLM_TPU_MK_MOE_AR2D_ANY16"),
+    "VLLM_TPU_MK_MOE_EXACT_WIDTH": env_bool("VLLM_TPU_MK_MOE_EXACT_WIDTH"),
+    "VLLM_TPU_MK_MOE_SKIP_PAD": env_bool("VLLM_TPU_MK_MOE_SKIP_PAD"),
+    "VLLM_TPU_MK_MOE_DIRECT_STORE": env_bool("VLLM_TPU_MK_MOE_DIRECT_STORE"),
+    "VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC": env_bool("VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC"),
+    "VLLM_TPU_MK_MOE_TOPK_LANES": env_bool("VLLM_TPU_MK_MOE_TOPK_LANES"),
+    "VLLM_TPU_MK_MOE_LOCAL_WN": env_bool("VLLM_TPU_MK_MOE_LOCAL_WN"),
+    "VLLM_TPU_MK_GDN_HM": env_bool("VLLM_TPU_MK_GDN_HM", default=True),
+    "VLLM_TPU_MK_HIER": env_str("VLLM_TPU_MK_HIER", ""),
+    "VLLM_TPU_MK_RINGS": env_str("VLLM_TPU_MK_RINGS", ""),
+    "VLLM_TPU_MK_RING_S1": env_str("VLLM_TPU_MK_RING_S1", ""),
+    "VLLM_TPU_MK_XLAYER_PREFETCH": env_bool("VLLM_TPU_MK_XLAYER_PREFETCH"),
+    "VLLM_TPU_MK_DRAFT_ATTN": env_bool("VLLM_TPU_MK_DRAFT_ATTN"),
+    "VLLM_TPU_MK_DRAFT_CLEAN_OPERANDS": env_bool("VLLM_TPU_MK_DRAFT_CLEAN_OPERANDS"),
+    "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE": env_bool("VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE"),
+    "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION": env_bool(
+        "VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"
+    ),
+    "VLLM_TPU_QSA_MAIN_KV_DCP": env_nonnegative_int("VLLM_TPU_QSA_MAIN_KV_DCP", 0),
+    # Whole-step megakernel: also run the last QSA layer (model layer 47) in the
+    # whole-step
+    # call, as a one-layer kernel after layers 3..46, its step tokens written with
+    # theirs;
     # the stock L47 attention core and last segment kernel are skipped.
     "VLLM_TPU_MK_WHOLE_L47": env_bool("VLLM_TPU_MK_WHOLE_L47"),
     # Whole-step megakernel: layers 3..47 in ONE kernel (L = 45, a partial last cycle of
@@ -263,15 +297,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_FUSED_KV_WRITE": env_bool(
         "VLLM_TPU_QSA_FUSED_KV_WRITE", default=False
     ),
-    # Qwen3.8 megakernel with PLE CPU offload: the segment / whole-step programs take the
-    # PLE layer's rows from the host lookup instead of refusing to run (the kernels never
+    # Qwen3.8 megakernel with PLE CPU offload: the segment / whole-step programs take
+    # the
+    # PLE layer's rows from the host lookup instead of refusing to run (the kernels
+    # never
     # read the PLE table; only apply_ple before the PLE layer's head group does).
     "VLLM_TPU_MK_HOST_PLE": env_bool("VLLM_TPU_MK_HOST_PLE"),
     # Qwen4Exp PLE decode trim, same bytes: on steps of <= 8 tokens the head
     # groups' n-gram rows ride the token-embedding all-reduce as integer-valued
     # BF16 lanes (one collective instead of two).
     "VLLM_TPU_MK_PLE_TRIM": env_bool("VLLM_TPU_MK_PLE_TRIM"),
-    # Qwen3.8 whole-step megakernel: build the QSA layers' page tables and read their rings
+    # Qwen3.8 whole-step megakernel: build the QSA layers' page tables and read their
+    # rings
     # for all layers at once (one ring-read call) instead of per layer; same values.
     "VLLM_TPU_MK_WHOLE_BATCHED_INPUTS": env_bool("VLLM_TPU_MK_WHOLE_BATCHED_INPUTS"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
