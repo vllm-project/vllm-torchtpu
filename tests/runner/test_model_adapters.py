@@ -144,11 +144,13 @@ def test_forward_model_passes_adapter_kwargs(model_kwargs):
         seen.update(kwargs)
         return torch.zeros(2, 4)
 
-    out, aux = TPUModelRunner.forward_model(
+    out, aux = TPUModelRunner._forward_model_with_kwargs(
         NS(model=model),
-        input_ids=torch.zeros(2, dtype=torch.int32),
-        positions=torch.zeros(2, dtype=torch.int32),
-        model_kwargs=model_kwargs,
+        torch.zeros(2, dtype=torch.int32),
+        torch.zeros(2, dtype=torch.int32),
+        None,
+        None,
+        model_kwargs,
     )
     assert out.shape == (2, 4) and aux is None
     assert seen.get("extra") == (None if model_kwargs is None else 7)
@@ -384,3 +386,24 @@ def test_load_model_rejects_an_unsupported_adapter_configuration(monkeypatch):
         TPUModelRunner.load_model(runner)
     assert reached == []
     assert runner.kv_cache_manager.model_adapter is None
+
+
+def test_forward_model_signature_is_unchanged():
+    """forward_model keeps main's signature (overrides such as the omni
+    runner's stay valid); adapter kwargs go through _forward_model_with_kwargs."""
+    import inspect
+
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    params = list(inspect.signature(TPUModelRunner.forward_model).parameters)
+    assert params == [
+        "self",
+        "input_ids",
+        "positions",
+        "inputs_embeds",
+        "intermediate_tensors",
+    ]
+    assert (
+        "model_kwargs"
+        in inspect.signature(TPUModelRunner._forward_model_with_kwargs).parameters
+    )

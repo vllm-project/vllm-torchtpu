@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Warmup/compile shared features (default off == main): warm_serving_threads,
+"""Warmup/compile shared features (default off == main):
 warm_spec_logits_lengths and the runner's direct_dispatch regions."""
 
 import contextlib
@@ -35,23 +35,9 @@ def _features(monkeypatch, **kwargs) -> None:
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_precompile_timed_runs_at_serving_threads(monkeypatch, enabled):
-    _features(monkeypatch, warm_serving_threads=enabled)
-    saved = torch.get_num_threads()
-    torch.set_num_threads(2)
-    try:
-        runner = SimpleNamespace(_update_num_xla_graphs=lambda name: None)
-        with TPUModelRunner._precompile_timed(runner, "pass"):
-            inside = torch.get_num_threads()
-        assert inside == (1 if enabled else 2)
-        assert torch.get_num_threads() == 2
-    finally:
-        torch.set_num_threads(saved)
-
-
-def _logits_runner(warmed: set):
+def _logits_runner(warmed: set, prefill_only: bool = False):
     runner = SimpleNamespace(
+        _mtp_prefill_only=prefill_only,
         model_config=SimpleNamespace(get_hidden_size=lambda: 4),
         _hidden_states_dtype=torch.float32,
         device=torch.device("cpu"),
@@ -89,12 +75,25 @@ def test_warm_spec_logits_lengths(monkeypatch, enabled):
     assert (1024, 384) in extra and (256, 384) not in extra
 
 
+def test_warm_spec_logits_lengths_skips_prefill_only_mtp(monkeypatch):
+    """Prefill-only MTP verifies no drafts: no verify lengths to warm."""
+    _features(monkeypatch, warm_spec_logits_lengths=True)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    warmed: set = set()
+    TPUModelRunner._precompile_compute_selected_logits(
+        _logits_runner(warmed, prefill_only=True)
+    )
+    assert all(r in (8, 16, 32, 48) for _, r in warmed)
+
+
 def test_direct_dispatch_rebinds_runner_regions(monkeypatch):
     names = (
         "_update_read_offsets_compiled",
         "_spec_seed_rows_compiled",
         "_subst_prefix_compiled",
         "_subst_prefix_extract_compiled",
+        "_spec_tail_compiled",
+        "_spec_tail_columns_compiled",
     )
     for name in names:
         monkeypatch.setattr(tpu_runner, name, getattr(tpu_runner, name))

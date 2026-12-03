@@ -20,8 +20,9 @@ selection returns None and the ordinary runner and cache paths are unchanged.
 `ModelHooks` holds the runner's generic hook points, each a no-op by default
 and named for where it runs, never for a model: `on_load`, `before_capture`,
 `after_warmup`, `try_forward`, `on_kv_cache_config`, `on_dynamo_reset`,
-`warmup_failure_is_fatal`, `sample_verify_chunk`,
-`verify_logits`, `precompile` and `accepts_substitution`. A factory may return
+`warmup_failure_is_fatal`, `sample_verify_chunk`, `verify_logits`,
+`sample_from_logits`, `precompile_verify`, `precompile` and
+`accepts_substitution`. A factory may return
 a bare `ModelHooks` (the runner keeps its own inputs and cache; only the hooks
 apply) or a `ModelAdapter`, which subclasses it. `runner.model_hooks` is
 always set (`ModelHooks()` with no registration), so call sites do not branch.
@@ -103,9 +104,10 @@ class VerifyChunk:
     top_tokens: bool = False
     min_toks: Any = None
     processors: Sequence[Any] = ()
-    # From sample_tokens' verify loop: the chunk's mamba slot groups and
-    # request count (the post-verify read-offset update) and the drafter
-    # chunk it verifies (None when the step has no per-chunk drafter inputs).
+    # Set by sample_tokens' verify loop (None/0 elsewhere, e.g. warmup): the
+    # chunk's mamba slot groups and request count (the post-verify read-offset
+    # update) and the drafter chunk it verifies (None when the step has no
+    # per-chunk drafter inputs).
     mamba_indices: Any = None
     num_reqs: int = 0
     draft_chunk: Any = None
@@ -138,10 +140,11 @@ class ModelHooks:
     def sample_verify_chunk(self, runner: Any, chunk: VerifyChunk) -> Any | None:
         """Top of `_sample_spec_verify_chunk`: the chunk's
         [num_reqs, 1 + K] selected tokens when the model samples it, else
-        None (the stock rejection sampler). Inside `sample_tokens` the model
-        may return (tokens, read_offsets) when its verify also wrote the
-        chunk's post-verify mamba read offsets; the runner then skips its own
-        update and uses these offsets."""
+        None (the stock rejection sampler). When `chunk.mamba_indices` is set
+        (sample_tokens' verify loop) the model may return (tokens,
+        read_offsets) instead, if its verify program also wrote the chunk's
+        post-verify mamba read offsets; the runner then skips its own update
+        and uses these offsets."""
         return None
 
     def verify_logits(
@@ -150,12 +153,45 @@ class ModelHooks:
         scheduler_output: Any,
         hidden_states: torch.Tensor,
         logits_indices: torch.Tensor,
+        md: Any = None,
+        cur_start_idx: int = 0,
+        cur_end_idx: int = 0,
     ) -> Any | None:
         """A spec-verify chunk's logits (any object `sample_verify_chunk`
         understands) when the model computes them, else None (the stock
-        `compute_logits`). Not called for top-tokens or distributed-sampling
-        chunks."""
+        `compute_logits`). ``md`` is the chunk's spec-decode metadata and
+        [cur_start_idx, cur_end_idx) its input-batch rows. Not called for
+        top-tokens or distributed-sampling chunks."""
         return None
+
+    def sample_from_logits(
+        self,
+        runner: Any,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        u: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        *,
+        all_greedy: bool = False,
+        topk_candidates: int = 0,
+        apply_topk_topp: bool = True,
+        precompile: bool = False,
+    ) -> torch.Tensor | None:
+        """`TPUModelRunner.sample_from_logits_func`'s default: the [rows, 1]
+        sampled token ids when the model samples ``logits`` itself, else None
+        (the stock `sample_from_logits`). ``precompile`` is True on the stock
+        `_precompile_sample_from_logits` sweep, where a model may also warm
+        its own variants at that shape."""
+        return None
+
+    def precompile_verify(self, runner: Any) -> bool:
+        """`capture_model`, in place of the stock rejection-sampler
+        precompile sweep: True when the model warmed its verify programs
+        itself (it may run the stock sweep, `_precompile_rejection_sampler`,
+        from here), so the runner skips that sweep; False (the default) runs
+        it."""
+        return False
 
     def on_dynamo_reset(self, runner: Any) -> None:
         """Right after `profile_run`'s `torch._dynamo.reset()`: drop whatever

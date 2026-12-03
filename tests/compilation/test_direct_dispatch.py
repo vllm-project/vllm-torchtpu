@@ -175,16 +175,31 @@ def test_reset_forgets_direct_calls():
     assert not region._entries
 
 
-def test_feature_off_is_plain_torch_compile(monkeypatch):
+def test_tpu_compile_picks_the_path_at_first_call(monkeypatch):
+    """The region follows the feature as configured at its first call, not
+    at the time it was built (module import)."""
     from vllm_torchtpu import model_features
 
+    seen = []
+
+    def fake_compile(fn, **kw):
+        seen.append(kw)
+        return fn
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
+    region = direct_dispatch.tpu_compile(_scatter)
+    assert seen == []
     monkeypatch.setattr(
         model_features, "_current", model_features.SharedFeatures(direct_dispatch=True)
     )
-    assert isinstance(direct_dispatch.tpu_compile(_scatter), DirectDispatch)
+    a = torch.zeros(4, dtype=torch.int64)
+    region(a, torch.tensor([1, 2]), torch.tensor([5, 6]))
+    assert isinstance(region._compiled, DirectDispatch)
+    # Feature off at the first call: plain torch.compile, kept afterwards.
+    seen.clear()
     monkeypatch.setattr(model_features, "_current", model_features.SharedFeatures())
-    monkeypatch.setattr(torch, "compile", lambda fn, **kw: (fn, kw))
-    assert direct_dispatch.tpu_compile(_scatter) == (
-        _scatter,
-        dict(backend="tpu", fullgraph=True, dynamic=False),
-    )
+    region = direct_dispatch.tpu_compile(_scatter)
+    region(a, torch.tensor([1, 2]), torch.tensor([5, 6]))
+    assert seen == [dict(backend="tpu", fullgraph=True, dynamic=False)]
+    assert region._compiled is _scatter

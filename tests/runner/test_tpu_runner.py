@@ -2441,7 +2441,7 @@ class TestMambaSlotReadOffsets:
                 actual,
                 groups,
                 next_tokens,
-                torch.tensor(num_reqs, dtype=torch.int64),
+                torch.tensor(num_reqs, dtype=torch.int32),
             )
             assert torch.equal(actual, expected)
 

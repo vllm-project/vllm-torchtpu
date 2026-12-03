@@ -481,7 +481,7 @@ def test_update_read_offsets_compiled_matches_eager(
         expected,
         groups_cpu,
         next_tokens_cpu,
-        torch.tensor(num_reqs, dtype=torch.int64),
+        torch.tensor(num_reqs, dtype=torch.int32),
     )
 
     actual = torch.full((num_blocks,), 7, dtype=torch.int32, device=device)
@@ -492,6 +492,6 @@ def test_update_read_offsets_compiled_matches_eager(
         actual,
         [g.to(device) for g in groups_cpu],
         next_tokens_cpu.to(device),
-        torch.tensor(num_reqs, dtype=torch.int64, device=device),
+        torch.tensor(num_reqs, dtype=torch.int32, device=device),
     )
     assert actual.cpu().tolist() == expected.tolist()

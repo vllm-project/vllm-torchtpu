@@ -50,8 +50,10 @@ def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
 # SharedFeatures.pinned_token_copy: per (shape, dtype) a ring of preallocated
 # pinned host buffers the sampled tokens are copied into, instead of a fresh
 # pageable tensor whose pages the driver would have to pin and map on every
-# step. A buffer is reused after _PINNED_RING steps; `sampled_token_ids_cpu`
-# copies out of it at wait time, well within that window.
+# step. Only one-chunk steps use it, so a buffer is reused after
+# _PINNED_RING steps; `sampled_token_ids_cpu` copies out of it at wait time,
+# well within that window. A step with several chunks takes a fresh tensor
+# per chunk: its chunks would otherwise advance the ring within the step.
 _PINNED_RING = 8
 
 
@@ -170,7 +172,7 @@ class AsyncTPUCopyState:
         logprobs: list[LogprobsChunk] | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
-        pinned = model_features.current().pinned_token_copy
+        pinned = model_features.current().pinned_token_copy and len(chunks_tpu) == 1
         if pinned:
             chunks_cpu = [
                 _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu

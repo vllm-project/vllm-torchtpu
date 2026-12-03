@@ -144,7 +144,11 @@ def test_bare_hooks_leave_the_runner_inputs_alone(monkeypatch):
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    return NS(model=model, model_hooks=hooks)
+    runner = NS(model=model, model_hooks=hooks)
+    runner._forward_model_with_kwargs = (
+        TPUModelRunner._forward_model_with_kwargs.__get__(runner)
+    )
+    return runner
 
 
 def test_try_forward_runs_first_and_can_take_the_forward():
@@ -203,6 +207,7 @@ def test_substitution_left_to_the_adapter(monkeypatch):
     source = _TpuSource()
     runner = NS(
         _fast_token_substitution=True,
+        _is_async_drafter=True,
         _pre_async_results=NS(next_tokens_tpu=source),
         _subst_extract_out=None,
         _pending_substitution=None,
@@ -215,10 +220,9 @@ def test_substitution_left_to_the_adapter(monkeypatch):
     )
     n = 4
     li = torch.arange(n, dtype=torch.int32)
-    runner._subst_extract_req = (li, li)
     input_ids = torch.zeros(n, dtype=torch.int32)
     idx = np.arange(n, dtype=np.int32)
-    out = TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx)
+    out = TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
     assert out is input_ids
     assert runner._pending_substitution[0] is source
     assert runner._subst_extract_out is None
@@ -228,7 +232,62 @@ def test_substitution_left_to_the_adapter(monkeypatch):
     monkeypatch.setattr(
         tpu_runner, "_subst_prefix_extract_compiled", lambda *a: ("ids", "drafts")
     )
-    runner._subst_extract_req = (li, li)
     runner._pending_substitution = None
-    assert TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx) == "ids"
+    out = TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
+    assert out == "ids"
     assert runner._pending_substitution is None
+
+
+def test_sample_verify_chunk_gets_the_chunk_context_and_can_own_offsets():
+    """sample_tokens' verify loop hands the hook the chunk's mamba slot
+    groups, request count and drafter chunk; a (tokens, read_offsets) return
+    replaces the runner's own read-offset update."""
+    from runner_input_test_utils import _make_sample_runner
+    from test_thinking_budget import (
+        _reasoning_config,
+        _request_state,
+        _run_sample_tokens,
+        _set_exec_state,
+        _verify_md,
+    )
+    from vllm import SamplingParams
+
+    reqs = {
+        f"r{i}": _request_state(f"r{i}", [1, 2], SamplingParams(temperature=0.0))
+        for i in range(2)
+    }
+    runner = _make_sample_runner(
+        _reasoning_config(None, None, enabled=False),
+        ["r0", "r1"],
+        reqs,
+        all_greedy=True,
+        spec_k=2,
+    )
+    drafts = [[5, 6], [7, 8]]
+    _set_exec_state(
+        runner,
+        [torch.zeros(8, 256)],
+        {"r0": 3, "r1": 3},
+        md_list=[_verify_md(drafts, pad_tokens=8)],
+        spec_tokens={"r0": drafts[0], "r1": drafts[1]},
+    )
+    slots, draft_chunk = [torch.arange(4)], object()
+    runner.execute_model_state.mamba_state_indices_list = [slots]
+    runner.execute_model_state.draft_chunks = [draft_chunk]
+    offsets = torch.tensor([1, 0, 0, 0])
+    tokens = torch.tensor([[5, 6, 9], [7, 3, -1]])
+    seen = []
+
+    class _OwnsVerify(ModelHooks):
+        def sample_verify_chunk(self, runner, chunk):
+            seen.append((chunk.mamba_indices, chunk.num_reqs, chunk.draft_chunk))
+            return tokens, offsets
+
+    def no_runner_update(*_args):
+        raise AssertionError("the model wrote the read offsets")
+
+    runner.model_hooks = _OwnsVerify()
+    runner._update_mamba_slot_read_offsets = no_runner_update
+    out = _run_sample_tokens(runner)
+    assert seen == [(slots, 2, draft_chunk)]
+    assert out.sampled_token_ids == [[5, 6, 9], [7, 3]]

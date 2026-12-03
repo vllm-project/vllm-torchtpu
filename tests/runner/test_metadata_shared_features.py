@@ -15,6 +15,7 @@
 (runner/steady_decode_metadata.py), zero_padded_seq_lens,
 block_table_upload_reuse and the stage timing variants."""
 
+import dataclasses
 import random
 import types
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ import numpy as np
 import pytest
 import torch
 from runner_input_test_utils import _make_runner, _scheduler_output
+from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.runner import stage_timing
@@ -55,7 +57,7 @@ def _quiet(scheduled):
     so = _scheduler_output(scheduled)
     so.scheduled_new_reqs = []
     so.finished_req_ids = set()
-    so.scheduled_cached_reqs = SimpleNamespace(resumed_req_ids=set())
+    so.preempted_req_ids = None
     return so
 
 
@@ -234,23 +236,15 @@ def test_key_rejects_non_steady_chunks():
 
 
 def test_scheduler_output_is_quiet():
-    quiet = SimpleNamespace(
-        scheduled_new_reqs=[],
-        finished_req_ids=set(),
-        scheduled_cached_reqs=SimpleNamespace(resumed_req_ids=set()),
-    )
+    quiet = SchedulerOutput.make_empty()
     assert steady_md.scheduler_output_is_quiet(quiet)
+    # A resumed request comes back in scheduled_new_reqs.
     for field, value in (
         ("scheduled_new_reqs", [object()]),
         ("finished_req_ids", {"x"}),
         ("preempted_req_ids", {"x"}),
-        ("scheduled_cached_reqs", SimpleNamespace(resumed_req_ids={"x"})),
-        (
-            "scheduled_cached_reqs",
-            SimpleNamespace(resumed_from_preemption=[False, True]),
-        ),
     ):
-        noisy = SimpleNamespace(**{**vars(quiet), field: value})
+        noisy = dataclasses.replace(quiet, **{field: value})
         assert not steady_md.scheduler_output_is_quiet(noisy), field
 
 

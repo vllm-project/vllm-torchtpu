@@ -307,7 +307,9 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
         output = runner.sample_tokens(None)
 
     runner._run_dp_dummy_chunk.assert_called_once_with(2)
-    forwarded = [c.kwargs["model_kwargs"] for c in runner.forward_model.call_args_list]
+    forwarded = [
+        c.kwargs.get("model_kwargs") for c in runner.forward_model.call_args_list
+    ]
     if with_adapter:
         # One begin_step per step, then one snapshot per forward chunk, whose
         # kwargs reach forward_model.

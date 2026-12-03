@@ -22,7 +22,6 @@ import torch
 from vllm_torchtpu import model_features
 from vllm_torchtpu.runner import sampling_copies
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.runner.vllm_v1 import utils as v1_utils
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_input_batch
 
 
@@ -134,30 +133,82 @@ def test_copy_slice_whole_falls_back_on_cpu_and_mismatch():
     assert sampling_copies.copy_slice_whole(src, short, 2).tolist() == [0.0, 1.0]
 
 
+class _DeviceBuffer:
+    """Stand-in for a 1-D TPU buffer that records what `copy_` receives."""
+
+    def __init__(self, n):
+        self.device = SimpleNamespace(type="tpu")
+        self.shape = torch.Size([n])
+        self.dtype = torch.float32
+        self.data = torch.zeros(n)
+        self.copied = []
+
+    def dim(self):
+        return 1
+
+    def copy_(self, src, non_blocking=False):
+        self.copied.append(src.clone())
+        self.data.copy_(src)
+        return self
+
+    def __getitem__(self, idx):
+        return self.data[idx]
+
+
 def test_copy_slice_whole_copies_whole_device_buffer():
     src = torch.arange(6, dtype=torch.float32)
-    dst = torch.empty(6, dtype=torch.float32, device="meta")
+    dst = _DeviceBuffer(6)
     out = sampling_copies.copy_slice_whole(src, dst, 3)
-    assert out.shape == (3,)
-    assert out.device.type == "meta"
+    assert len(dst.copied) == 1
+    assert dst.copied[0].tolist() == src.tolist()
+    assert out.tolist() == [0.0, 1.0, 2.0]
 
 
-def test_install_routes_input_batch_copies(monkeypatch):
-    monkeypatch.setattr(gpu_input_batch, "copy_slice", v1_utils.copy_slice)
-    assert sampling_copies.install()
-    assert gpu_input_batch.copy_slice is sampling_copies.copy_slice_whole
+def _input_batch_buffers(dev_value=0.0, cpu_value=1.0, n=4):
+    names = (
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalties",
+        "presence_penalties",
+        "repetition_penalties",
+    )
+    buffers = {}
+    for name in names:
+        buffers[name] = torch.full((n,), dev_value)
+        buffers[f"{name}_cpu_tensor"] = torch.full((n,), cpu_value)
+    return buffers
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_make_sampling_metadata_routes_copies(monkeypatch, enabled):
+    _features(monkeypatch, sampling_copies_whole=enabled)
+    used = []
+
+    def _record(kind):
+        def copy(src, dst, length):
+            used.append((kind, dst is ib.temperature, length))
+            raise _Stop  # the first refresh is enough
+
+        return copy
+
+    monkeypatch.setattr(gpu_input_batch, "copy_slice_whole", _record("whole"))
+    monkeypatch.setattr(gpu_input_batch, "copy_slice", _record("slice"))
+    ib = SimpleNamespace(num_reqs=2, all_greedy=False, **_input_batch_buffers())
+    with pytest.raises(_Stop):
+        gpu_input_batch.InputBatch._make_sampling_metadata(ib)
+    assert used == [("whole" if enabled else "slice", True, 2)]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_precompile_sampling_copies(monkeypatch, enabled):
     _features(monkeypatch, sampling_copies_whole=enabled)
     calls = []
-    input_batch = SimpleNamespace(
-        temperature=torch.zeros(4),
-        temperature_cpu_tensor=torch.ones(4),
-        top_p=torch.zeros(4),
-        top_p_cpu_tensor=torch.ones(4),
-    )
+    input_batch = SimpleNamespace(**_input_batch_buffers())
     runner = SimpleNamespace(input_batch=input_batch)
 
     class _Timed:
@@ -172,8 +223,8 @@ def test_precompile_sampling_copies(monkeypatch, enabled):
     runner._precompile_sampling_copies()
     assert calls == (["timed"] if enabled else [])
     expected = 1.0 if enabled else 0.0
-    assert input_batch.temperature.tolist() == [expected] * 4
-    assert input_batch.top_p.tolist() == [expected] * 4
+    for dev, _ in sampling_copies.warm_pairs(input_batch):
+        assert dev.tolist() == [expected] * 4
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -362,13 +362,38 @@ def reset() -> None:
         region._entries.clear()
 
 
+class _CallTimeCompile:
+    """`tpu_compile`'s region: picks `DirectDispatch` or plain
+    `torch.compile` on its first call, by `SharedFeatures.direct_dispatch`
+    then, so a region built at module import (before
+    `model_features.configure`) still follows the configured feature."""
+
+    def __init__(self, fn: Callable):
+        functools.update_wrapper(self, fn)
+        self._fn = fn
+        self._compiled: Callable | None = None
+
+    def __get__(self, obj, objtype=None):
+        return self if obj is None else types.MethodType(self, obj)
+
+    def __call__(self, *args, **kwargs):
+        compiled = self._compiled
+        if compiled is None:
+            if model_features.current().direct_dispatch:
+                compiled = DirectDispatch(self._fn)
+            else:
+                compiled = torch.compile(
+                    self._fn, backend="tpu", fullgraph=True, dynamic=False
+                )
+            self._compiled = compiled
+        return compiled(*args, **kwargs)
+
+
 def tpu_compile(fn: Callable | None = None) -> Any:
     """`torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)`, with
-    direct graph calls when `SharedFeatures.direct_dispatch` is on at the time
-    `fn` is compiled (module import after `model_features.configure`); also
-    a decorator."""
+    direct graph calls when `SharedFeatures.direct_dispatch` is on at the
+    region's first call (so after `model_features.configure`, even for a
+    region built at module import); also a decorator."""
     if fn is None:
         return tpu_compile
-    if model_features.current().direct_dispatch:
-        return DirectDispatch(fn)
-    return torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)
+    return _CallTimeCompile(fn)

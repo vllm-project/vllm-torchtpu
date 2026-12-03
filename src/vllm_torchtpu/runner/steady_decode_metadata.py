@@ -52,9 +52,12 @@ without a device.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
 
 
 def steady_decode_key(
@@ -100,38 +103,19 @@ def steady_decode_key(
     )
 
 
-def scheduler_output_is_quiet(scheduler_output: Any) -> bool:
+def scheduler_output_is_quiet(scheduler_output: SchedulerOutput) -> bool:
     """No request admitted, resumed, preempted or finished by this schedule.
 
     The batch key alone already changes on add/finish/reorder; this also
     turns away a step that swaps a request out and back in under the same id
-    (its block table rows and computed-token count are replaced).
+    (its block table rows and computed-token count are replaced). The
+    scheduler re-sends a resumed request in full in `scheduled_new_reqs`.
     """
-    if getattr(scheduler_output, "scheduled_new_reqs", None):
-        return False
-    if getattr(scheduler_output, "finished_req_ids", None):
-        return False
-    if getattr(scheduler_output, "preempted_req_ids", None):
-        return False
-    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
-    if cached is not None:
-        if getattr(cached, "resumed_req_ids", None):
-            return False
-        resumed = getattr(cached, "resumed_from_preemption", None)
-        if resumed is not None and any(resumed):
-            return False
-    return True
-
-
-def general_path_indices(
-    arange_np: np.ndarray, start_index: int, num_scheduled: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """`_prepare_inputs`'s mixed-path `req_indices` and batched `arange`
-    (e.g. [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]); identical math."""
-    n = len(num_scheduled)
-    req_indices = np.repeat(arange_np[start_index : start_index + n], num_scheduled)
-    arange = np.concatenate([arange_np[:k] for k in num_scheduled])
-    return req_indices, arange
+    return not (
+        scheduler_output.scheduled_new_reqs
+        or scheduler_output.finished_req_ids
+        or scheduler_output.preempted_req_ids
+    )
 
 
 def walk_seq_bounds(

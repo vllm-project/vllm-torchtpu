@@ -129,7 +129,9 @@ class SharedFeatures:
 
     # Runner (async spec decode): build a one-chunk step's substitution
     # source and rejected count in one compiled program (_spec_tail), warmed
-    # for every live request count.
+    # for every live request count. A drafter that returns its K draft
+    # columns unstacked (DraftColumns) has them stacked inside that program
+    # (_spec_tail_columns) when nothing else reads the drafts first.
     spec_tail_compiled: bool = False
 
     # Runner (async spec decode, fast token substitution): a 1:1 steady-decode
@@ -176,11 +178,6 @@ class SharedFeatures:
     # no TpuEvent pair per stage.
     stage_timing_needs_sink: bool = False
     stage_timing_host_only: bool = False
-
-    # Runner precompile passes run at serving's torch thread count (Dynamo
-    # guards on it); passes run before compile_or_warm_up_model drops the
-    # threads otherwise compile again on the first served step.
-    warm_serving_threads: bool = False
 
     # Runner (spec decode): also warm compute_selected_logits at every verify
     # logits length (token buckets up to max_num_reqs * (1 + K)).

@@ -25,18 +25,12 @@ reader indexes is the one `copy_slice` writes; only slots past ``length``,
 which no reader indexes, change.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 
-# InputBatch's (device, pinned CPU) 1-D sampling buffer pairs that
-# `_make_sampling_metadata` refreshes with copy_slice.
-SAMPLING_COPY_PAIRS = (
-    ("temperature", "temperature_cpu_tensor"),
-    ("top_p", "top_p_cpu_tensor"),
-    ("top_k", "top_k_cpu_tensor"),
-    ("frequency_penalties", "frequency_penalties_cpu_tensor"),
-    ("presence_penalties", "presence_penalties_cpu_tensor"),
-    ("repetition_penalties", "repetition_penalties_cpu_tensor"),
-)
+if TYPE_CHECKING:
+    from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
 
 
 def copy_slice_whole(
@@ -56,26 +50,18 @@ def copy_slice_whole(
     return to_tensor[:length]
 
 
-def install() -> bool:
-    """Point the in-tree InputBatch's `copy_slice` at `copy_slice_whole`
-    (process-global, idempotent). Returns False if the InputBatch no longer
-    imports copy_slice."""
-    from vllm_torchtpu.runner.vllm_v1.worker import gpu_input_batch
-
-    if not hasattr(gpu_input_batch, "copy_slice"):
-        return False
-    gpu_input_batch.copy_slice = copy_slice_whole
-    return True
-
-
-def warm_pairs(input_batch: object) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """`input_batch`'s (device, CPU) sampling buffer pairs that exist."""
-    pairs = [
-        (getattr(input_batch, dev, None), getattr(input_batch, cpu, None))
-        for dev, cpu in SAMPLING_COPY_PAIRS
-    ]
+def warm_pairs(
+    input_batch: "InputBatch",
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """InputBatch's (device, pinned CPU) 1-D sampling buffer pairs that
+    `_make_sampling_metadata` refreshes with copy_slice (copy_slice_whole
+    with `SharedFeatures.sampling_copies_whole`)."""
+    ib = input_batch
     return [
-        (d, c)
-        for d, c in pairs
-        if isinstance(d, torch.Tensor) and isinstance(c, torch.Tensor)
+        (ib.temperature, ib.temperature_cpu_tensor),
+        (ib.top_p, ib.top_p_cpu_tensor),
+        (ib.top_k, ib.top_k_cpu_tensor),
+        (ib.frequency_penalties, ib.frequency_penalties_cpu_tensor),
+        (ib.presence_penalties, ib.presence_penalties_cpu_tensor),
+        (ib.repetition_penalties, ib.repetition_penalties_cpu_tensor),
     ]
