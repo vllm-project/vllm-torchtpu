@@ -25,6 +25,8 @@ from ...ops import col_chunk, round_up
 
 logger = logging.getLogger(__name__)
 
+# Row-bucketed experts (`row_bucket`): rows of the small block (one bf16 sublane tile).
+RB_SMALL = 16
 # Sentinel first-pick position of an expert no row picked (`dedup_vec`); exact in f32.
 DEDUP_BIG = 1 << 20
 
@@ -74,6 +76,13 @@ class MoEParams:
     skip_pad: bool = False
     exact_width: bool = False
     local_wn: bool = False
+    # Routed-row bucketing on the PIPE_EP expert path (`MoETunables.row_bucket`,
+    # resolved): each expert's matmuls run on its gathered routed rows, in one
+    # `rb_small`-row block or in `rb_chunk`-row chunks.
+    RB: bool = False
+    rb_small: int = RB_SMALL
+    rb_chunk: int = 16
+    RB_HOIST: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +112,12 @@ class MoETunables:
     exact_width: bool = False
     # Rank-local 128-lane `wn` scratch and wcol scan on EP.
     local_wn: bool = False
+    # PIPE_EP experts: gather each expert's routed rows into a 16-row block
+    # (or 16/32-row chunks), run e13/e2 on those rows only, and scatter-add
+    # weighted rows into `part` (`VLLM_TPU_MK_ROW_BUCKET`).
+    row_bucket: bool = False
+    # Hoist row-bucket gather row / small one-hot gather matrix outside the K-tile loop.
+    rb_hoist: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -120,6 +135,8 @@ class MoETunables:
         "skip_pad": "approx",  # masks padded rows >= n_valid (exact on real rows)
         "exact_width": "approx",  # slices active MR rows when MR < MB
         "local_wn": "approx",  # rank-local 128-lane wn scratch/reduction on EP
+        "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
+        "rb_hoist": "exact",  # hoist gather_mat/rbpreT load outside K-tile loop
     }
 
 
@@ -295,6 +312,13 @@ def derive_moe_params(
         and g.TOPK <= 128
         and ex.B * g.TOPK < DEDUP_BIG
     )
+    rb = bool(
+        tt.row_bucket
+        and pipe_ep
+        and ex.MB > RB_SMALL  # one RB_SMALL-row block is the dense path
+        and ex.MR <= 128  # per-expert row codes fit one lane row
+        and g.E % 128 == 0  # 128-lane rows of the per-expert row counts
+    )
     local_wn = bool(
         tt.local_wn
         and not moe_tp
@@ -341,4 +365,9 @@ def derive_moe_params(
         skip_pad=bool(tt.skip_pad),
         exact_width=bool(tt.exact_width),
         local_wn=local_wn,
+        RB=rb,
+        rb_small=RB_SMALL,
+        # Chunks tile MB exactly, so a chunk never runs past the [MB, .] buffers.
+        rb_chunk=32 if ex.MB % 32 == 0 else 16,
+        RB_HOIST=bool(rb and tt.rb_hoist),
     )
