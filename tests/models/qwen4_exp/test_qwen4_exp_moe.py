@@ -202,8 +202,23 @@ def _make_stub_block(
         )
         return fn, moe_output_complete
 
+    def _fake_softmax_topk(
+        router_logits: torch.Tensor,
+        *,
+        k: int,
+        renormalize: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scores = router_logits.float().softmax(dim=-1)
+        weights, ids = torch.topk(scores, k=k, dim=-1)
+        if renormalize:
+            weights = weights / torch.clamp(
+                weights.sum(dim=-1, keepdim=True), min=1e-20
+            )
+        return weights, ids.to(torch.int32)
+
     monkeypatch.setattr(moe_layer, "build_mesh", _fake_build_mesh)
     monkeypatch.setattr(moe_layer, "build_moe", _fake_build_moe)
+    monkeypatch.setattr(moe_layer, "softmax_topk", _fake_softmax_topk)
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -442,13 +457,14 @@ def test_moe_block_router_capture_and_scale_forwarding(
     expected_w, expected_ids = torch.topk(expected_scores, k=2, dim=-1)
     if renormalize:
         expected_w = expected_w / expected_w.sum(dim=-1, keepdim=True)
+    expected_ids_i32 = expected_ids.to(torch.int32)
     assert kw["topk_weights"].dtype == torch.bfloat16
     torch.testing.assert_close(
         kw["topk_weights"], expected_w.to(torch.bfloat16), rtol=0, atol=0
     )
-    torch.testing.assert_close(kw["topk_ids"], expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(kw["topk_ids"], expected_ids_i32, rtol=0, atol=0)
     assert len(captured_ids) == 1
-    torch.testing.assert_close(captured_ids[0], expected_ids, rtol=0, atol=0)
+    torch.testing.assert_close(captured_ids[0], expected_ids_i32, rtol=0, atol=0)
     if fp8:
         assert kw["w1_scale"] is block.experts.routed_experts.w13_weight_scale_inv
         assert kw["w2_scale"] is block.experts.routed_experts.w2_weight_scale_inv

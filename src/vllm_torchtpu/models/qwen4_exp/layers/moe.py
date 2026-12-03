@@ -31,6 +31,7 @@ from vllm.model_executor.models.qwen3_next import (
 )
 
 from vllm_torchtpu.models.qwen4_exp.adapter.moe import build_moe
+from vllm_torchtpu.models.qwen4_exp.adapter.router import softmax_topk
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 
 if TYPE_CHECKING:
@@ -201,14 +202,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 
         # Keep routing local to stay independent of vllm_torchtpu.envs.
         router_logits, _ = self.gate(x)
-        scores = router_logits.float().softmax(dim=-1)
-        topk_weights, topk_ids = torch.topk(
-            scores, k=experts.moe_config.experts_per_token, dim=-1
+        topk_weights, topk_ids = softmax_topk(
+            router_logits,
+            k=experts.moe_config.experts_per_token,
+            renormalize=experts.renormalize,
         )
-        if experts.renormalize:
-            topk_weights = topk_weights / torch.clamp(
-                topk_weights.sum(dim=-1, keepdim=True), min=1e-20
-            )
         if (capture_fn := self.experts_capture_fn) is not None:
             capture_fn(topk_ids)
 
