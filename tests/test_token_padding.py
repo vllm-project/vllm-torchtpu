@@ -324,3 +324,18 @@ def test_sequence_parallel_mask_rejects_a_short_mask_and_a_missing_rank():
             )
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_local_valid_count_counts_unpadded_prefix():
+    state = TokenPaddingState.create(16, device="cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(local_valid_tokens=5, local_padded_tokens=8)
+        count = token_padding.local_valid_count(8)
+        assert count.shape == (1,) and count.dtype == torch.int32
+        assert count.tolist() == [5]
+        assert token_padding.local_valid_count(4).tolist() == [4]
+    finally:
+        token_padding.set_padding_state(None)
+    with pytest.raises(AssertionError, match="padding state"):
+        token_padding.local_valid_count(4)

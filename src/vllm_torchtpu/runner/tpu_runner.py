@@ -376,6 +376,27 @@ def _rollback_offsets_migrate(
     fn(read_offsets, src_t, dst_t)
 
 
+def gdn_window_log_group_ids(kv_cache_config, ckpt_window: int) -> frozenset[int]:
+    """Mamba groups whose state is checkpoint block 0 plus the GDN draft log.
+
+    Under VLLM_TPU_GDN_WINDOW_LOG the GDN kernel keeps the state after window
+    position 0 in checkpoint block 0 and the operands of draft positions 1..K
+    in that block's spare rows; the read offset counts the logged positions
+    to apply. Other mamba groups keep one checkpoint block per window position.
+    Empty without speculative checkpoints.
+    """
+    if ckpt_window <= 1:
+        return frozenset()
+    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+    return frozenset(
+        gid
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+        if isinstance(group.kv_cache_spec, MambaSpec)
+        and group.kv_cache_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+    )
+
+
 def _spec_logprob_row_tokens(
     next_tokens: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
@@ -720,8 +741,11 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
-    # Default for a runner built without __init__.
+    # Defaults for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
+    # Mamba group ids whose state lives in checkpoint block 0 plus the GDN
+    # draft log (VLLM_TPU_GDN_WINDOW_LOG); see `_build_mamba_copy_plan`.
+    _mamba_window_log_gids: frozenset[int] = frozenset()
     _dp_step_other_decode: bool = False
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
@@ -1425,6 +1449,15 @@ class TPUModelRunner(GPUModelRunner):
         else:
             kv_connector.start_load_kv(None)
 
+    def _submit_deferred_kv_loads(self) -> None:
+        """Submits any KV loads held back by the connector until after this
+        step's forward; a no-op when the connector does not defer loads."""
+        if not has_kv_transfer_group():
+            return
+        submit = getattr(get_kv_transfer_group(), "submit_deferred_loads", None)
+        if submit is not None:
+            submit()
+
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
@@ -1437,6 +1470,7 @@ class TPUModelRunner(GPUModelRunner):
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
             return None, None, set(), None, set(), None, None
+        self._submit_deferred_kv_loads()
         kv_connector = get_kv_transfer_group()
         # get_transfer_results, not get_finished: only it carries
         # failed_recving, the per-request failure channel that multi-group
@@ -1596,6 +1630,8 @@ class TPUModelRunner(GPUModelRunner):
             runner_utils.relayout_rope_caches(model)
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(model)
+        if envs.TPU_QWEN4_HC_UP_ROW_MAJOR:
+            runner_utils.relayout_hc_up_weights(model)
 
     def _truncate_rope_caches(self, model: torch.nn.Module) -> None:
         """Slice rotary cos_sin caches to max_model_len (plus speculative slack)
@@ -2244,6 +2280,10 @@ class TPUModelRunner(GPUModelRunner):
             self._mamba_copy_plan = []
             self._mamba_state_block_size = None
             return
+        if envs.VLLM_TPU_GDN_WINDOW_LOG:
+            self._mamba_window_log_gids = gdn_window_log_group_ids(
+                kv_cache_config, self._mamba_ckpt_window
+            )
         plan: list[tuple[int, list[torch.Tensor]]] = []
         state_block_size: int | None = None
         manager_page_bytes: int | None = None
@@ -2371,8 +2411,14 @@ class TPUModelRunner(GPUModelRunner):
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
         # the device-side gather in `_spec_seed_sources`.
+        # A window-log GDN group (VLLM_TPU_GDN_WINDOW_LOG) slides the same way,
+        # but only checkpoint 0 holds a state: the resumed state is checkpoint
+        # 0 with the first read-offset draft positions of its log applied.
+        # Its copy is checkpoint 0 of the old group, whole block rows with the
+        # log, and the offset moves with it rather than resetting.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
+        log_gids = getattr(self, "_mamba_window_log_gids", ())
 
         # Keyed by the set of raw buffers a group lives on; groups sharing
         # the same buffers are seeded by one program.
@@ -2388,9 +2434,13 @@ class TPUModelRunner(GPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
+        # Window-log groups: (old checkpoint 0, new checkpoint 0) whose read
+        # offset migrates.
+        log_offset_pairs: list[tuple[int, int]] = []
         for gid, raws in self._mamba_copy_plan:
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
+            window_log = gid in log_gids
             pairs: list[tuple[int, int]] = []
             state_srcs: list[int] = []
             new_owners: list[bool] = []
@@ -2402,8 +2452,20 @@ class TPUModelRunner(GPUModelRunner):
                     continue
                 pairs.append((src, dst))
                 if spec_seed:
+                    new_owner = req_ids[row] not in self._mamba_offset_seeded
                     state_srcs.append(src)
-                    new_owners.append(req_ids[row] not in self._mamba_offset_seeded)
+                    new_owners.append(new_owner)
+                    if window_log:
+                        # Every column names checkpoint 0, so the device-side
+                        # selection copies it whatever the offset. A new
+                        # owner's offset is 0: a recycled source block can
+                        # carry another request's offset.
+                        ckpt_rows.append([src] * window)
+                        if new_owner:
+                            spec_dsts.append(dst)
+                        else:
+                            log_offset_pairs.append((src, dst))
+                        continue
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -2416,11 +2478,11 @@ class TPUModelRunner(GPUModelRunner):
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
                     ckpt_rows.append(row_ckpts)
+                    spec_dsts.append(dst)
             if not pairs:
                 continue
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
-                spec_dsts.extend(dsts_g)
                 src_t = self._spec_seed_sources(state_srcs, ckpt_rows, new_owners)
                 dst_t = stage_h2d_upload(self, torch.tensor(dsts_g, dtype=torch.int32))
                 src_t, dst_t = self._expand_pool_split(src_t, dst_t)
@@ -2442,6 +2504,21 @@ class TPUModelRunner(GPUModelRunner):
             entry = per_raw.setdefault(key, (raws, [], []))
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
+
+        if spec_seed and log_offset_pairs:
+            # Writes only new checkpoint 0 blocks, which no other crossing
+            # reads, so it is free to run before the reset.
+            log_offset_pairs = self._pad_to_bucket(log_offset_pairs, pad=(0, 0))
+            src_t = stage_h2d_upload(
+                self,
+                torch.tensor([s for s, _ in log_offset_pairs], dtype=torch.long),
+            )
+            dst_t = stage_h2d_upload(
+                self,
+                torch.tensor([d for _, d in log_offset_pairs], dtype=torch.long),
+            )
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_migrate(self.mamba_slot_read_offsets, src_t, dst_t)
 
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
@@ -6156,6 +6233,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
+        if has_kv_transfer_group():
+            self._submit_deferred_kv_loads()
         if self.scheduler_config.async_scheduling:
             self._modify_prev_results()
 
@@ -6509,6 +6588,8 @@ class TPUModelRunner(GPUModelRunner):
             runner_utils.relayout_rope_caches(self.model)
         if envs.TPU_MOE_HASH_TABLE_ROW_MAJOR:
             runner_utils.relayout_hash_tables(self.model)
+        if envs.TPU_QWEN4_HC_UP_ROW_MAJOR:
+            runner_utils.relayout_hc_up_weights(self.model)
         vp_sampling = distributed_sampling.get_vocab_parallel_sampling_config(
             self.vllm_config
         )

@@ -103,6 +103,15 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def local_valid_count(num_tokens: int) -> torch.Tensor:
+    """The rows before this rank's padding among its first `num_tokens`, as
+    int32 [1]: the mask marks a suffix of the rows (TokenPaddingState.update).
+    Needs a padding state."""
+    assert _padding_state is not None, "local_valid_count needs a padding state"
+    padding = _padding_state.get_local_padding_mask(num_tokens)
+    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
+
+
 def _local_padding_mask(
     state: TokenPaddingState, num_tokens: int, is_sequence_parallel: bool
 ) -> torch.Tensor:
