@@ -203,6 +203,53 @@ def _clone_head(head: torch.nn.Module) -> torch.nn.Module:
     return clone
 
 
+# Vocab rows quantized at a time: bounds the float32 transient at load to
+# 4096 x hidden x 4 bytes (100 MB at 6144) instead of the whole shard.
+_QUANT_CHUNK_ROWS = 4096
+
+
+def _chunked_rows(fn, weight: torch.Tensor, scale_dim: int):
+    """``fn`` (a per-row quantizer) over row chunks of ``weight``; exact,
+    since every row's scale depends on that row alone."""
+    if weight.shape[0] <= _QUANT_CHUNK_ROWS:
+        return fn(weight)
+    parts = [fn(c) for c in torch.split(weight, _QUANT_CHUNK_ROWS, dim=0)]
+    return (
+        torch.cat([p[0] for p in parts], dim=0),
+        torch.cat([p[1] for p in parts], dim=scale_dim),
+    )
+
+
+def _describe_head(head: torch.nn.Module) -> dict:
+    return {
+        "dtype": str(head.weight.dtype),
+        "weight_id": id(head.weight),
+        "module_id": id(head),
+        "method": type(head.quant_method).__name__,
+    }
+
+
+def head_report(
+    model: torch.nn.Module, draft: torch.nn.Module | None
+) -> dict[str, dict | None]:
+    """The target's and the draft's LM head: weight dtype, weight / module
+    object ids and quant method. The draft's head is its ``lm_head`` or, for
+    an MTP draft, the head bound deeper (``shared_head.head``); None when
+    the draft holds no head."""
+    head = model.lm_head
+    out: dict[str, dict | None] = {"target": _describe_head(head), "draft": None}
+    if draft is None:
+        return out
+    # By name: a draft's embed_tokens has the head's geometry too.
+    for name, m in draft.named_modules():
+        if name.rsplit(".", 1)[-1] in ("lm_head", "head") and isinstance(
+            getattr(m, "weight", None), torch.Tensor
+        ):
+            out["draft"] = _describe_head(m)
+            break
+    return out
+
+
 def arm_target_only(
     model: torch.nn.Module, draft: torch.nn.Module | None, mode: int
 ) -> bool:
@@ -229,14 +276,14 @@ def arm_target_only(
     if mode == 1:
         from vllm_torchtpu.layers.adapter.quantization import fp8_lm_head
 
-        q, scale = fp8_lm_head.quantize(weight)
+        q, scale = _chunked_rows(fp8_lm_head.quantize, weight, scale_dim=1)
         target_head.weight = torch.nn.Parameter(q, requires_grad=False)
         target_head.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
         target_head.quant_method = fp8_lm_head.Fp8LMHeadMethod()
         tensors = [target_head.weight, target_head.weight_scale]
         path = "e4m3 head Pallas kernel"
     else:
-        q, scale = quantize_rows(weight)
+        q, scale = _chunked_rows(quantize_rows, weight, scale_dim=0)
         target_head.weight = torch.nn.Parameter(q, requires_grad=False)
         target_head.register_buffer("weight_row_scale", scale, persistent=False)
         target_head.quant_method = E4m3RowLMHeadMethod()
@@ -258,16 +305,28 @@ def arm_target_only(
         # The draft's head must still be the image-default bf16 head.
         assert head.weight.dtype == torch.bfloat16
         assert type(head.quant_method) is UnquantizedEmbeddingMethod
+    report = head_report(model, draft)
+    if draft is not None and report["draft"] is not None:
+        # The proof the stacks grep: two distinct weight tensors, the draft's
+        # still the image-default bf16.
+        assert report["draft"]["weight_id"] != report["target"]["weight_id"]
+        assert report["draft"]["dtype"] == "torch.bfloat16"
     logger.info(
         "%s: target LM head shard %s stored as an e4m3 copy with a per-row "
         "scale (%s); the draft keeps its bf16 head (shared with the target "
-        "before: %s, draft head dtype %s, +%.1f MB per rank)",
+        "before: %s, +%.1f MB per rank). target head weight %s id=%#x "
+        "method=%s; draft head weight %s id=%#x method=%s",
         flag,
         tuple(q.shape),
         path,
         shared,
-        head.weight.dtype if shared else "n/a",
         (q.numel() + scale.numel() * 4) / 2**20 if shared else 0.0,
+        report["target"]["dtype"],
+        report["target"]["weight_id"],
+        report["target"]["method"],
+        (report["draft"] or {}).get("dtype", "n/a"),
+        (report["draft"] or {}).get("weight_id", 0),
+        (report["draft"] or {}).get("method", "n/a"),
     )
     return True
 
