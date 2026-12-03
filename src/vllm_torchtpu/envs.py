@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = True
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 32
     TPU_DCP_LSE_SMALL_AG: bool = False
+    TPU_DCP_LSE_SMALL_AG_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_DCP_MLA_SMALL_CHUNK_BATCH: int = 4
     TPU_DCP_MLA_UV_BEFORE_MERGE: bool = False
@@ -599,15 +600,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # faster. Only the backbone uses the all-to-all; the MTP drafter, traced
     # once for every bucket, always takes the reduce-scatter.
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 32),
-    # Backbone DCP steps of at most 64 padded tokens that take the
-    # reduce-scatter LSE merge: gather the f32 lse with one Pallas remote-DMA
-    # kernel (kernels/experimental/small_collectives/all_gather.py) instead of
-    # XLA's all-gather. Same bytes, so the same merge. Needs
+    # Backbone DCP steps of at most TPU_DCP_LSE_SMALL_AG_MAX_TOKENS (default 64)
+    # padded tokens that take the reduce-scatter LSE merge: gather the f32 lse
+    # with one Pallas remote-DMA kernel
+    # (kernels/experimental/small_collectives/all_gather.py) instead of XLA's
+    # all-gather. Same bytes, so the same merge. Needs
     # TPU_DCP_RANK_OPERAND, TPU_DCP_INDEXER_SMALL_AG and
     # TPU_SC_TOPK_DCP_MERGE_FLAT (model build raises otherwise). Off by
     # default: its decode gain was measured on one model and topology only
     # (GLM-5.2, DCP8), together with another decode change.
     "TPU_DCP_LSE_SMALL_AG": env_bool("TPU_DCP_LSE_SMALL_AG", default=False),
+    # With TPU_DCP_LSE_SMALL_AG: the largest backbone step (tokens) whose
+    # reduce-scatter merge takes the Pallas lse gather. 64 covers the 48 / 64
+    # buckets; 96 adds the 80 / 96 buckets. A cap, not a list: the gate is
+    # `tokens <= cap` on the symbolic token dim. 0 = no step takes it.
+    "TPU_DCP_LSE_SMALL_AG_MAX_TOKENS": env_nonnegative_int(
+        "TPU_DCP_LSE_SMALL_AG_MAX_TOKENS", 64
+    ),
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),

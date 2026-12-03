@@ -1058,12 +1058,12 @@ _SEND_GROUP_OPS: dict = {}
 _SEND_SMALL_OPS: dict = {}
 _SEND_SMALL_MERGE_OPS: dict = {}
 _LSE_SMALL_AG_OPS: dict = {}
-# Largest step whose reduce-scatter merge gathers the lse with the Pallas small
-# all-gather (TPU_DCP_LSE_SMALL_AG). Measured only at the 48 / 64-token decode
-# buckets, the steps that reach the reduce-scatter below it with the default
-# all-to-all cap (32 tokens). The bound also admits smaller steps that reach the
-# reduce-scatter when that cap is lowered or the all-to-all is off; those were
-# not measured. A bound, not a list: the forward traces with the token dim
+# Default of TPU_DCP_LSE_SMALL_AG_MAX_TOKENS: the largest step whose reduce-scatter
+# merge gathers the lse with the Pallas small all-gather (TPU_DCP_LSE_SMALL_AG).
+# The default 64 was measured at the 48 / 64-token decode buckets, the steps that
+# reach the reduce-scatter below it with the default all-to-all cap (32 tokens);
+# smaller steps reach it when that cap is lowered or the all-to-all is off (not
+# measured). A bound, not a list: the forward traces with the token dim
 # symbolic, and an equality test would specialize it.
 LSE_SMALL_AG_MAX_TOKENS = 64
 
@@ -1094,7 +1094,7 @@ def lse_small_ag_applies(num_tokens: int, world: int) -> bool:
         envs.TPU_DCP_LSE_SMALL_AG
         and not _lse_small_ag_missing()
         and world >= 2
-        and num_tokens <= LSE_SMALL_AG_MAX_TOKENS
+        and num_tokens <= envs.TPU_DCP_LSE_SMALL_AG_MAX_TOKENS
     )
 
 
