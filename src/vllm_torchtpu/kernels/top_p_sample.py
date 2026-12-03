@@ -83,8 +83,14 @@ def _full(x: jax.Array, op) -> jax.Array:
     return op(op(x, axis=first, keepdims=True), axis=1 - first, keepdims=True)
 
 
-def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed):
-    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab."""
+def _slab_token(
+    r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed, full=False
+):
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab.
+
+    With ``full`` (TPU_SPEC_FULL_VERIFY_KERNEL) also the row's argmax and the
+    accept test's p(draft) under the top-p distribution (draft -1 reads id 0,
+    as the XLA path's clamped gather does): ``(token, argmax, p_draft)``."""
     temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
     x = logits_ref[r].astype(jnp.float32)
     if valid is not None:
@@ -105,7 +111,8 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
         top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
     )
     kept = jnp.where(p >= threshold, e, 0.0)
-    q = jnp.where(ids == draft, 0.0, kept / _full(kept, jnp.sum))
+    kept_sum = _full(kept, jnp.sum)
+    q = jnp.where(ids == draft, 0.0, kept / kept_sum)
     u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
     u = jnp.clip(u, _TINY, 1.0 - _EPS)
     score = q / (-jnp.log(u) + _TINY)
@@ -113,7 +120,22 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
         score = jnp.where(valid, score, 0.0)  # whatever the padding's u
     token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
     sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
-    return jnp.where(sampled, token, argmax)
+    result = jnp.where(sampled, token, argmax)
+    if not full:
+        return result
+    p_draft = (
+        _full(jnp.where(ids == jnp.maximum(draft, 0), kept, 0.0), jnp.sum) / kept_sum
+    )
+    return result, argmax, p_draft
+
+
+def _full_lanes(result) -> jax.Array:
+    """``[1, 128]`` int32 of a ``full`` row result: lane 0 the token, lane 1
+    the argmax, lane 2 p(draft)'s float32 bits."""
+    token, argmax, p_draft = result
+    lane = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+    p_bits = lax.bitcast_convert_type(p_draft, jnp.int32)
+    return jnp.where(lane == 0, token, jnp.where(lane == 1, argmax, p_bits))
 
 
 def _kernel(
@@ -129,6 +151,7 @@ def _kernel(
     vocab,
     keyed,
     skip_pad=False,
+    full=False,
 ):
     """``u_ref``: the uniforms ``[rows, G, W]`` in VMEM, or with ``keyed``
     each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
@@ -154,21 +177,26 @@ def _kernel(
         ids=ids,
         valid=valid,
         keyed=keyed,
+        full=full,
     )
+
+    def lanes(r):
+        result = token(r)
+        return _full_lanes(result) if full else jnp.broadcast_to(result, (1, 128))
+
     if skip_pad:
         out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
         for r in range(rows):
 
             @pl.when(params_ref[1, r] < _PAD_TEST)
             def _(r=r):
-                out_ref[pl.ds(r, 1), :] = jnp.broadcast_to(token(r), (1, 128))
+                out_ref[pl.ds(r, 1), :] = lanes(r)
 
         return
     sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
     out = jnp.zeros((ROWS, 128), jnp.int32)
     for r in range(rows):
-        result = token(r)
-        out = jnp.where(sublane == r, jnp.broadcast_to(result, (ROWS, 128)), out)
+        out = jnp.where(sublane == r, jnp.broadcast_to(lanes(r), (ROWS, 128)), out)
     out_ref[...] = out
 
 
@@ -185,6 +213,7 @@ def top_p_rows(
     row_width: int | None = None,
     vocab: int | None = None,
     skip_pad: bool = False,
+    full: bool = False,
 ) -> jax.Array:
     """Token per row of ``logits`` ``[rows, G, W]`` (rows <= 8, W a multiple
     of 128), sampling with uniforms ``recover_u`` f32 ``[rows, G, W]``, or
@@ -197,7 +226,9 @@ def top_p_rows(
     ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
     `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
-    Returns int32 ``[8, 128]``, row r's token in sublane r."""
+    Returns int32 ``[8, 128]``, row r's token in sublane r. With ``full``
+    (TPU_SPEC_FULL_VERIFY_KERNEL) row r's sublane holds the token in lane 0,
+    the argmax in lane 1 and p(draft)'s float32 bits in lane 2."""
     rows, groups, lanes = logits.shape
     if lanes % 128 or not supports(rows, groups * lanes):
         raise ValueError(f"top_p_rows does not take logits {logits.shape}")
@@ -214,6 +245,7 @@ def top_p_rows(
             vocab=groups * width if vocab is None else vocab,
             keyed=keyed,
             skip_pad=skip_pad,
+            full=full,
         ),
         in_specs=[smem, smem, vmem, smem if keyed else vmem],
         out_specs=vmem,

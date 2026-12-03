@@ -233,6 +233,8 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
     TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
+    TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
+    TPU_SPEC_FULL_VERIFY_ROW_SPLIT: bool = True
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -1932,6 +1934,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # synthetic schedule. 0 restores the one-row recovery shortcut.
     "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER": env_bool(
         "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", default=True
+    ),
+    # The full verify (TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER) on the
+    # dense-row top-p kernel (needs TPU_SAMPLER_TOP_P_KERNEL; top-p only, no
+    # top-k, no draft probabilities): one kernel pass per row gives the
+    # recovered token, the argmax and the accept test's p(draft), instead of
+    # XLA's [rows, vocab] temperature/top-p bisection, softmax, gather and
+    # recovery. Same tokens; the per-row sums run in another order.
+    "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
+        "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
+    ),
+    # With TPU_SPEC_FULL_VERIFY_KERNEL: split the verify rows over the TP
+    # ranks (every rank holds the gathered logits and the same uniforms),
+    # each rank runs the kernel on its block and the ranks all-gather the
+    # per-row results. Every row is still verified, once instead of on every
+    # rank. Needs the row count to be a multiple of the TP size.
+    "TPU_SPEC_FULL_VERIFY_ROW_SPLIT": env_bool(
+        "TPU_SPEC_FULL_VERIFY_ROW_SPLIT", default=True
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's

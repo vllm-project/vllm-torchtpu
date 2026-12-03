@@ -5308,6 +5308,36 @@ class TPUModelRunner(GPUModelRunner):
             [get_tensor_model_parallel_rank()], dtype=torch.int32, device=self.device
         )
 
+    def _arm_full_verify_row_split(self) -> None:
+        """TPU_SPEC_FULL_VERIFY_ROW_SPLIT: hand the rejection sampler this
+        rank's TP rank, so the full verify's kernel rows split over the TP
+        group (every rank holds the gathered logits and the same uniforms)."""
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        assert self.rejection_sampler is not None
+        tp = get_tensor_model_parallel_world_size()
+        split = (
+            envs.TPU_SPEC_FULL_VERIFY_ROW_SPLIT
+            and tp > 1
+            and self._pp_is_last
+            # An idle lockstep engine replays the busy ranks' collectives.
+            and not self._dp_lockstep_enabled()
+        )
+        if split:
+            self.rejection_sampler.full_verify_rank = torch.tensor(
+                [get_tensor_model_parallel_rank()], dtype=torch.int32, device=self.device
+            )
+            self.rejection_sampler.full_verify_tp = tp
+        logger.info(
+            "TPU_SPEC_FULL_VERIFY_KERNEL armed: full verify on the dense-row "
+            "top-p kernel, row split over %d TP ranks: %s",
+            tp,
+            split,
+        )
+
     def _synthetic_verify_logits(
         self,
         hidden_states: torch.Tensor,
@@ -5790,6 +5820,10 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = _verify_rows_uniform(
                 md, tuple(target_logits.shape), target_logits.device, sampling_generator
             )
+        if envs.TPU_SPEC_FULL_VERIFY_KERNEL:
+            self._log_full_verify_kernel_once(
+                target_logits, topk_candidates, md.draft_token_ids.shape[0]
+            )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -5807,6 +5841,48 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates=topk_candidates,
             apply_topk_topp=self._sampler_applies_topk_topp(),
             apply_top_k=self._sampler_applies_top_k(),
+        )
+
+    def _log_full_verify_kernel_once(
+        self, target_logits: torch.Tensor, topk_candidates: int, rows: int
+    ) -> None:
+        """Proof line, once per verify row count, that the full verify runs
+        on the dense-row kernel (TPU_SPEC_FULL_VERIFY_KERNEL) and whether
+        its rows split over the TP ranks."""
+        from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+            _full_verify_kernel_applies,
+        )
+
+        key = f"TPU_SPEC_FULL_VERIFY_KERNEL:{rows}"
+        if key in self._spec_glue_logged:
+            return
+        self._spec_glue_logged.add(key)
+        sampler = self.rejection_sampler
+        assert sampler is not None
+        armed = (
+            (not sampler.synthetic_mode or envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
+            and _full_verify_kernel_applies(
+                target_logits,
+                topk_candidates,
+                self._sampler_applies_topk_topp(),
+                None,
+                self._sampler_applies_top_k(),
+            )
+        )
+        split = (
+            armed
+            and sampler.full_verify_rank is not None
+            and rows % sampler.full_verify_tp == 0
+        )
+        logger.info(
+            "TPU_SPEC_FULL_VERIFY_KERNEL: verify rows=%d synthetic=%s kernel=%s "
+            "row_split=%s (tp=%d, %d rows/rank)",
+            rows,
+            sampler.synthetic_mode,
+            armed,
+            split,
+            sampler.full_verify_tp,
+            rows // sampler.full_verify_tp if split else rows,
         )
 
     def _keyed_real_verify(self) -> bool:
@@ -6608,6 +6684,8 @@ class TPUModelRunner(GPUModelRunner):
             if envs.TPU_SAMPLER_SHARD_LAYOUT:
                 self._sampler_shard_geometry = self._sampler_shard_geometry_of_model()
             top_p_sample.arm(self._sampler_shard_geometry)
+            if top_p_sample.full_armed() and self.rejection_sampler is not None:
+                self._arm_full_verify_row_split()
 
         # After the drafter, which shares the target's LM head.
         if envs.TPU_LM_HEAD_E4M3:

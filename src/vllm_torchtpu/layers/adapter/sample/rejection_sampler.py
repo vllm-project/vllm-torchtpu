@@ -54,6 +54,10 @@ class RejectionSampler:
                 device=device,
             )
         self.synthetic_mode = self.synthetic_conditional_rates is not None
+        # TPU_SPEC_FULL_VERIFY_ROW_SPLIT: this rank's TP rank (device tensor)
+        # and the TP size, set by the runner when the split applies.
+        self.full_verify_rank: torch.Tensor | None = None
+        self.full_verify_tp: int = 1
 
     def __call__(
         self,
@@ -210,6 +214,8 @@ class RejectionSampler:
                 apply_topk_topp,
                 draft_probs,
                 apply_top_k,
+                self.full_verify_rank,
+                self.full_verify_tp,
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -600,6 +606,78 @@ def _recover_tokens(
     )
 
 
+def _full_verify_kernel_applies(
+    target_logits: torch.Tensor,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    draft_probs: torch.Tensor | None,
+    apply_top_k: bool,
+) -> bool:
+    """Whether the full verify runs on the dense-row kernel
+    (TPU_SPEC_FULL_VERIFY_KERNEL): the cases `_recover_tokens` sends to the
+    kernel (top-p only, greedy drafting, the full vocabulary)."""
+    from vllm_torchtpu import envs
+
+    return (
+        envs.TPU_SPEC_FULL_VERIFY_KERNEL
+        and draft_probs is None
+        and topk_candidates == 0
+        and not (apply_topk_topp and apply_top_k)
+        and top_p_sample.full_armed()
+        and top_p_sample.applies(target_logits)
+    )
+
+
+def _full_verify_rows(
+    target_logits: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    recover_u: torch.Tensor,
+    apply_topk_topp: bool,
+    rank: torch.Tensor | None,
+    tp: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per verify row: the recovered token, the target argmax and p(draft)
+    (`top_p_sample.recover_full`). With ``rank`` (TPU_SPEC_FULL_VERIFY_ROW_SPLIT)
+    and the row count a multiple of ``tp``, this rank runs its block of rows
+    and the ranks all-gather the results: every rank holds the same logits
+    and uniforms, and each row's result depends only on that row."""
+    rows = target_logits.shape[0]
+    args = (target_logits, draft_token_ids, temperatures, top_p, recover_u)
+    split = rank is not None and tp > 1 and rows % tp == 0
+    if split:
+        per_rank = rows // tp
+
+        def block(x: torch.Tensor) -> torch.Tensor:
+            blocks = x.reshape(-1, per_rank, *x.shape[1:])
+            return blocks.index_select(0, rank.view(-1)).view(per_rank, *x.shape[1:])
+
+        args = tuple(block(x) for x in args)
+    logits, drafts, temps, row_top_p, u = args
+    token, argmax, p_draft = top_p_sample.recover_full(
+        logits,
+        drafts,
+        temps,
+        row_top_p if apply_topk_topp else None,
+        u,
+        top_p_marks=row_top_p,
+    )
+    if not split:
+        return token, argmax, p_draft
+    from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
+
+    # Ids below 2**24 are exact in float32, as the vocab-parallel argmax
+    # exchanges them.
+    packed = torch.stack([token.float(), argmax.float(), p_draft.float()], dim=1)
+    gathered = tp_all_gather(packed, dim=0)
+    return (
+        gathered[:, 0].to(torch.int32),
+        gathered[:, 1].to(torch.int32),
+        gathered[:, 2],
+    )
+
+
 def _random_rejection_sample_with_segment_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -619,6 +697,8 @@ def _random_rejection_sample_with_segment_impl(
     apply_topk_topp: bool = True,
     draft_probs: torch.Tensor | None = None,
     apply_top_k: bool = True,
+    full_verify_rank: torch.Tensor | None = None,
+    full_verify_tp: int = 1,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -645,6 +725,7 @@ def _random_rejection_sample_with_segment_impl(
     full_sampler = synthetic_mode and envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER
     target_probs = None
     target_logits_argmax = None
+    kernel_recovered = None
     if synthetic_mode:
         # The schedule alone decides acceptance.
         if synthetic_conditional_rates is None:
@@ -653,7 +734,26 @@ def _random_rejection_sample_with_segment_impl(
             )
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
-        if full_sampler:
+        if full_sampler and _full_verify_kernel_applies(
+            target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k
+        ):
+            # TPU_SPEC_FULL_VERIFY_KERNEL: the same per-row work (argmax,
+            # top-p distribution, p(draft), recovery on every row) on the
+            # dense-row kernel, the rows split over the TP ranks.
+            kernel_recovered, target_logits_argmax, target_token_probs = (
+                _full_verify_rows(
+                    target_logits,
+                    draft_token_ids,
+                    temperatures,
+                    top_p,
+                    recover_u,
+                    apply_topk_topp,
+                    full_verify_rank,
+                    full_verify_tp,
+                )
+            )
+            accepted = accepted | (target_token_probs < 0)
+        elif full_sampler:
             target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
             target_probs = _target_probs(
                 target_logits,
@@ -670,6 +770,29 @@ def _random_rejection_sample_with_segment_impl(
             # A probability is never negative (and NaN < 0 is False), so this
             # leaves `accepted` unchanged while keeping the gather live.
             accepted = accepted | (target_token_probs < 0)
+    elif _full_verify_kernel_applies(
+        target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k
+    ):
+        # TPU_SPEC_FULL_VERIFY_KERNEL on the real verify: the kernel's argmax
+        # and p(x) make the accept test below (greedy drafting: u < p(x)).
+        is_greedy = temperatures.squeeze(-1) == 0
+        kernel_recovered, target_logits_argmax, target_token_probs = (
+            _full_verify_rows(
+                target_logits,
+                draft_token_ids,
+                temperatures,
+                top_p,
+                recover_u,
+                apply_topk_topp,
+                full_verify_rank,
+                full_verify_tp,
+            )
+        )
+        accepted = torch.where(
+            is_greedy,
+            draft_token_ids == target_logits_argmax,
+            accept_u < target_token_probs,
+        )
     else:
         is_greedy = temperatures.squeeze(-1) == 0
         target_logits_argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
@@ -783,6 +906,8 @@ def _random_rejection_sample_with_segment_impl(
                 apply_top_k=apply_top_k,
             )
             recovered_token_ids = recovered_per_request[safe_segment_ids]
+        elif kernel_recovered is not None:
+            recovered_token_ids = kernel_recovered
         else:
             assert target_probs is not None and target_logits_argmax is not None
             recovered_token_ids = _recover_tokens(
