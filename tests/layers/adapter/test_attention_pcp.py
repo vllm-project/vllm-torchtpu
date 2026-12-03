@@ -1104,6 +1104,87 @@ def test_build_rpa_kernel_keys_the_registry_on_block_major(
     assert bm_fn.func is impl._kernel_entry
 
 
+def _build_capturing_prefill_stage(monkeypatch, impl):
+    """Build the layer's kernel, returning each wrapped entry it registers."""
+    registered = []
+
+    class FakeOp:
+        def register_fake(self, _fake_impl):
+            pass
+
+    def fake_jax_op(_name, wrapped_fn, **_kwargs):
+        registered.append(wrapped_fn)
+        return FakeOp()
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pallas.jax_op", fake_jax_op
+    )
+    with set_vllm_model_wrapper_context(
+        mesh=_mesh(), vllm_config=_vllm_config(pcp_size=1)
+    ):
+        impl.rpa_kernel = impl._build_rpa_kernel(None, None, None)
+    return registered
+
+
+@pytest.mark.parametrize(
+    "kernel_entry", [None, _pallas_rpa_kernel_local], ids=["v3_sharded", "v3_local"]
+)
+def test_build_rpa_kernel_binds_the_prefill_stage(
+    monkeypatch, cpu_vllm_config_context, kernel_entry
+):
+    # DFlash routes rows to the PREFILL stage when `fixed_length_stage` says
+    # so; the kernel must be bound with that same size, or RPA v3 skips them.
+    impl = _impl()
+    if kernel_entry is not None:
+        impl._kernel_entry = kernel_entry
+    impl.chunk_prefill_size = 16
+    _reset_kernel_registry(monkeypatch)
+
+    (fn,) = _build_capturing_prefill_stage(monkeypatch, impl)
+
+    assert fn.keywords["chunk_prefill_size"] == 16
+    assert impl.fixed_length_stage(16) == "prefill"
+    assert impl.fixed_length_stage(5) is None
+
+
+@pytest.mark.parametrize(
+    "make_impl",
+    [_batched_impl, lambda: _impl(head_size=64)],
+    ids=["batched", "hd64"],
+)
+def test_build_rpa_kernel_binds_no_prefill_stage_without_support(
+    monkeypatch, cpu_vllm_config_context, make_impl
+):
+    impl = make_impl()
+    impl.chunk_prefill_size = 16
+    _reset_kernel_registry(monkeypatch)
+
+    (fn,) = _build_capturing_prefill_stage(monkeypatch, impl)
+
+    assert "chunk_prefill_size" not in fn.keywords
+    assert impl.fixed_length_stage(16) is None
+
+
+def test_build_rpa_kernel_keys_the_registry_on_the_prefill_stage(
+    monkeypatch, cpu_vllm_config_context
+):
+    impl = _impl()
+    _reset_kernel_registry(monkeypatch)
+
+    impl.chunk_prefill_size = 16
+    first = _build_capturing_prefill_stage(monkeypatch, impl)
+    impl.chunk_prefill_size = None
+    second = _build_capturing_prefill_stage(monkeypatch, impl)
+
+    # A kernel without the stage is a different op.
+    assert len(first) == len(second) == 1
+    assert "chunk_prefill_size" not in second[0].keywords
+    assert impl.fixed_length_stage(16) is None
+    impl.chunk_prefill_size = 16
+    assert _build_capturing_prefill_stage(monkeypatch, impl) == []  # cache hit
+    assert impl.fixed_length_stage(16) == "prefill"
+
+
 @pytest.mark.parametrize("pcp", [4, 16])
 @pytest.mark.parametrize("max_num_seqs", [32, 64, 128])
 def test_pcp_streaming_does_not_apply_smem_page_table_bound(pcp, max_num_seqs):

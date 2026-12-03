@@ -17,7 +17,7 @@ import functools
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast
 
 import jax
 import torch
@@ -953,9 +953,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # request (DFlash: one draft block). None leaves the stage out of the
     # kernel, and RPA v3 then skips requests routed to it.
     chunk_prefill_size: int | None = None
-    # What the last-built layer-major kernel actually got: only RPA v3 entries
-    # take chunk_prefill_size. Routing must check this, not the request above.
-    _rpa_kernel_chunk_prefill_size: int | None = None
 
     # Bundled (block-major) RPA kernel entry: accepts the full KV cache bundle
     # and a dynamic scalar layer_idx. Registered under a dedicated prefix to avoid
@@ -1080,8 +1077,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self, use_pcp_streaming: bool, entry_params: Mapping[str, Any]
     ) -> int | None:
         """The chunk_prefill_size the layer-major kernel gets: only RPA v3
-        entries declare it (`entry_params` is the entry's signature), and hd64
-        reroutes to a kernel without the PREFILL stage."""
+        entries declare it (`entry_params` is the entry's signature)."""
+        # TODO: the hd64 kernel has a PREFILL stage too, but
+        # `sharded_ragged_paged_attention` does not pass chunk_prefill_size to
+        # it yet, so head_dim 64 layers get none.
         if (
             use_pcp_streaming
             or self.head_size == 64
@@ -1089,6 +1088,20 @@ class PallasAttentionBackendImpl(AttentionImpl):
         ):
             return None
         return self.chunk_prefill_size
+
+    def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
+        """The stage of the built layer-major kernel that takes requests of
+        exactly `q_len` queries, or None if only MIXED does.
+
+        A request routed to a stage the kernel lacks is skipped silently, so
+        callers that route rows by stage must ask this. RPA v3 has a PREFILL
+        stage of `chunk_prefill_size` queries when that is set.
+        """
+        if self.rpa_kernel is None:
+            return None
+        entry_params = inspect.signature(self._kernel_entry).parameters
+        built = self._kernel_chunk_prefill_size(self._pcp_streaming, entry_params)
+        return "prefill" if built == q_len else None
 
     def _build_rpa_kernel(
         self,
@@ -1112,11 +1125,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming
             else batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
         )
-        entry_params = inspect.signature(self._kernel_entry).parameters
-        chunk_prefill_size = self._kernel_chunk_prefill_size(
-            use_pcp_streaming, entry_params
-        )
-        self._rpa_kernel_chunk_prefill_size = chunk_prefill_size
         config_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1130,11 +1138,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.decode_query_size,
             block_major,
             self._subpage_split,
-            chunk_prefill_size,
+            # The requested size: the size the kernel gets follows from it, the
+            # entry, PCP streaming (both in this key) and per-layer constants.
+            self._kernel_entry,
+            self.chunk_prefill_size,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
             return existing
+        entry_params = inspect.signature(self._kernel_entry).parameters
+        chunk_prefill_size = self._kernel_chunk_prefill_size(
+            use_pcp_streaming, entry_params
+        )
 
         # Reuse an existing custom op if one with the same config already exists.
         # `_kernel_op_prefix` is included so subclasses (e.g. the batched RPA
@@ -1868,6 +1883,16 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
         # head_dim 64 is rerouted to the hd64 kernel.
         if spec is not None and self.head_size != 64:
             self.decode_query_size = spec.num_speculative_tokens + 1
+
+    def fixed_length_stage(self, q_len: int) -> Literal["decode", "prefill"] | None:
+        """Batched RPA's DECODE stage takes exactly `decode_query_size` queries
+        per request. The runner may rebind a replicated draft to the local RPA
+        v3 entry, which falls back to the base class."""
+        if self._kernel_entry is not _pallas_rpa_kernel_batched:
+            return super().fixed_length_stage(q_len)
+        if self.rpa_kernel is None or self.decode_query_size != q_len:
+            return None
+        return "decode"
 
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN_MLA)
