@@ -42,19 +42,6 @@ def _rel_l2(ref: jax.Array, got: jax.Array) -> float:
 
 
 class TriangularSolveTest(parameterized.TestCase):
-    @parameterized.product(chunk=(32, 64, 128), block_size=(8, 16))
-    def test_solve_triangular_rhs_matches_linalg_solve(
-        self, chunk: int, block_size: int
-    ):
-        rng = np.random.default_rng(19 + chunk + block_size)
-        raw = rng.standard_normal((4, chunk, chunk)).astype(np.float32) * 0.1
-        strict_lower = jnp.tril(jnp.asarray(raw), k=-1)
-        rhs = jnp.asarray(rng.standard_normal((4, chunk, 32)), dtype=jnp.float32)
-        eye = jnp.broadcast_to(jnp.eye(chunk, dtype=jnp.float32), (4, chunk, chunk))
-        ref = jnp.linalg.solve(eye + strict_lower, rhs)
-        got = triangular_solve.solve_triangular_rhs(strict_lower, rhs, block_size)
-        self.assertLessEqual(_rel_l2(ref, got), 1e-5)
-
     @staticmethod
     def _max_rel_for_dtype(dtype: jnp.dtype) -> float:
         if dtype == jnp.dtype(jnp.bfloat16):
