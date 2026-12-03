@@ -232,6 +232,7 @@ if TYPE_CHECKING:
     TPU_SPEC_GATHER_IN_BOUNDS: bool = False
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
+    TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -1923,6 +1924,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in the same order; the step's logits stay inside the program.
     "TPU_SPEC_SYNTHETIC_HEAD_FUSION": env_bool(
         "TPU_SPEC_SYNTHETIC_HEAD_FUSION", default=False
+    ),
+    # Synthetic acceptance on the full rejection sampler: still compute the
+    # target argmax, the target probabilities (temperature/top-k/top-p) and the
+    # accept-test gather on every verify row, as real serving must, and
+    # recover from the full rows; only the accept decision comes from the
+    # synthetic schedule. 0 restores the one-row recovery shortcut.
+    "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER": env_bool(
+        "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", default=True
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's

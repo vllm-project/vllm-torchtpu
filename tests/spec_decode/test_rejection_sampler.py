@@ -1211,3 +1211,74 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
     assert torch.equal(output, expected)
     log.warning_once.assert_called_once()
     assert "ignored" in log.warning_once.call_args.args[0]
+
+
+
+def _synthetic_mixed_batch(seed=0):
+    g = torch.Generator().manual_seed(seed)
+    counts = [3, 1, 4, 2]
+    total, vocab = sum(counts), 64
+    segment_ids, group_indices = _segment_info(counts, torch.device("cpu"))
+    draft = torch.randint(0, vocab, (total,), generator=g, dtype=torch.int32)
+    draft[5] = -1  # a placeholder draft slot
+    rates = torch.tensor([0.7, 0.5, 0.3, 0.2])
+    return dict(
+        draft_token_ids=draft,
+        target_logits=torch.randn(total, vocab, generator=g) * 3,
+        num_draft_tokens=torch.tensor(counts, dtype=torch.int32),
+        bonus_token_ids=torch.randint(0, vocab, (4,), generator=g, dtype=torch.int32),
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=max(counts),
+        # Greedy, plain-sampling, top-k and top-p rows, per request.
+        temperatures=torch.tensor([0.0, 0.0, 0.0, 1.0, 0.7, 0.7, 0.7, 0.7, 1.3, 1.3]).view(-1, 1),
+        top_k=torch.tensor([0, 0, 0, 0, 5, 5, 5, 5, 0, 0], dtype=torch.int32).view(-1, 1),
+        top_p=torch.tensor([1.0, 1.0, 1.0, 0.9, 1.0, 1.0, 1.0, 1.0, 0.8, 0.8]).view(-1, 1),
+        accept_u=torch.rand(total, generator=g),
+        recover_u=torch.rand(total, vocab, generator=g),
+        synthetic_conditional_rates=rates,
+        synthetic_mode=True,
+    )
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_synthetic_full_verify_sampler_matches_one_row(monkeypatch, seed):
+    """TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER computes argmax / target probs on
+    every verify row; the tokens must equal the one-row recovery shortcut's.
+    Runs the eager impl on CPU (the compiled wrapper needs a TPU)."""
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+    outs = {}
+    for full in ("0", "1"):
+        monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", full)
+        outs[full] = rs._random_rejection_sample_with_segment_impl(**_synthetic_mixed_batch(seed))
+    assert torch.equal(outs["0"], outs["1"])
+
+
+def test_synthetic_full_verify_sampler_computes_all_rows(monkeypatch):
+    """The default is on, and the full sampler runs _target_probs on all
+    verify rows (the shortcut ran vocab-wide work on one row per request)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+    monkeypatch.delenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", raising=False)
+    assert envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER is True
+    batch = _synthetic_mixed_batch()
+    calls = {"probs": [], "argmax": 0}
+    real_probs, real_argmax = rs._target_probs, torch.argmax
+
+    def spy_probs(logits, *a, **k):
+        calls["probs"].append(logits.shape[0])
+        return real_probs(logits, *a, **k)
+
+    def spy_argmax(x, *a, **k):
+        if x.dim() == 2 and x.shape[0] == batch["draft_token_ids"].shape[0]:
+            calls["argmax"] += 1
+        return real_argmax(x, *a, **k)
+
+    with mock.patch.object(rs, "_target_probs", spy_probs), mock.patch.object(
+        rs.torch, "argmax", spy_argmax
+    ):
+        rs._random_rejection_sample_with_segment_impl(**batch)
+    assert batch["draft_token_ids"].shape[0] in calls["probs"]
+    assert calls["argmax"] >= 1
