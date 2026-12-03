@@ -72,11 +72,14 @@ class TriangularSolveTest(parameterized.TestCase):
         target_block_size: int = 64,
         seed: int = 31,
         check_zero_lw_fails: bool = False,
+        use_jit: bool = False,
     ) -> None:
         rng = np.random.default_rng(seed + chunk)
         heads = [0, 1]
         v_dim = 64
         dt = jnp.dtype(dtype)
+        # Built outside any jit on purpose: with `use_jit`, the pipeline below
+        # runs under jax.jit, so the solver must not hold device buffers.
         solver = triangular_solve.BlockDoublingSolver(
             chunk,
             dt,
@@ -84,12 +87,39 @@ class TriangularSolveTest(parameterized.TestCase):
             target_block_size=target_block_size,
         )
 
-        d_init: dict[int, jax.Array] = {}
-        cs_map: dict[int, dict[int, jax.Array]] = {}
-        lw_map: dict[int, jax.Array | None] = {}
-        rhs_bf16_map: dict[int, jax.Array] = {}
-        refs: dict[int, jax.Array] = {}
+        def solve(strict_lower_map, rhs_map, *, zero_lw: bool):
+            """Runs the whole block-doubling pipeline; returns per-head `u`."""
+            d_init, cs_map, lw_map, rhs_bf16_map = {}, {}, {}, {}
+            for v in heads:
+                strict_lower = strict_lower_map[v]
+                coef = solver.select_block_diag(strict_lower)
+                d_init[v] = solver.invert_base_blocks(coef)
+                l_s = (strict_lower * jnp.float32(triangular_solve.S_L)).astype(
+                    jnp.bfloat16
+                )
+                cs_map[v], lw = solver.slice_coupling(l_s)
+                # zero_lw is a control: without cross-block coupling the solve
+                # must miss the reference.
+                lw_map[v] = (
+                    None if lw is None else (jnp.zeros_like(lw) if zero_lw else lw)
+                )
+                rhs_bf16_map[v] = rhs_map[v].astype(jnp.bfloat16)
+            d_inv_map = solver.double_inverses(d_init, cs_map, heads)
+            solved = solver.solve_blocks(d_inv_map, lw_map, rhs_bf16_map, heads)
+            out = {}
+            for v in heads:
+                u_scaled = sum(
+                    limb.astype(jnp.float32) for limb in solved.pop_u_limbs(v)
+                )
+                out[v] = u_scaled / jnp.float32(triangular_solve.S_D)
+            return out
 
+        if use_jit:
+            solve = jax.jit(solve, static_argnames="zero_lw")
+
+        strict_lower_map: dict[int, jax.Array] = {}
+        rhs_map: dict[int, jax.Array] = {}
+        refs: dict[int, jax.Array] = {}
         eye = jnp.eye(chunk, dtype=jnp.float32)
         row = np.arange(chunk)[:, None]
         col = np.arange(chunk)[None, :]
@@ -98,49 +128,21 @@ class TriangularSolveTest(parameterized.TestCase):
         decay = np.exp(-0.03 * np.maximum(0, row - col)).astype(np.float32)
         for v in heads:
             raw = rng.standard_normal((chunk, chunk)).astype(np.float32) * 0.06
-            strict_lower = jnp.tril(jnp.asarray(raw * decay), k=-1)
-            rhs = jnp.asarray(rng.standard_normal((chunk, v_dim)), dtype=jnp.float32)
-            refs[v] = jnp.linalg.solve(eye + strict_lower, rhs)
-
-            coef = solver.select_block_diag(strict_lower)
-            d_init[v] = solver.invert_base_blocks(coef)
-            l_s = (strict_lower * jnp.float32(triangular_solve.S_L)).astype(
-                jnp.bfloat16
+            strict_lower_map[v] = jnp.tril(jnp.asarray(raw * decay), k=-1)
+            rhs_map[v] = jnp.asarray(
+                rng.standard_normal((chunk, v_dim)), dtype=jnp.float32
             )
-            cs_map[v], lw_map[v] = solver.slice_coupling(l_s)
-            rhs_bf16_map[v] = rhs.astype(jnp.bfloat16)
+            refs[v] = jnp.linalg.solve(eye + strict_lower_map[v], rhs_map[v])
 
-        d_inv_map = solver.double_inverses(d_init, cs_map, heads)
         max_rel = self._max_rel_for_dtype(dt)
-
         if check_zero_lw_fails:
-            lw_zero = {
-                v: None if lw is None else jnp.zeros_like(lw)
-                for v, lw in lw_map.items()
-            }
-            solved_zero = solver.solve_blocks(
-                dict(d_inv_map),
-                lw_zero,
-                dict(rhs_bf16_map),
-                heads,
-            )
+            u_zero = solve(strict_lower_map, rhs_map, zero_lw=True)
             for v in heads:
-                u_zero = sum(
-                    limb.astype(jnp.float32) for limb in solved_zero.pop_u_limbs(v)
-                ) / jnp.float32(triangular_solve.S_D)
-                self.assertGreater(_rel_l2(refs[v], u_zero), max_rel)
+                self.assertGreater(_rel_l2(refs[v], u_zero[v]), max_rel)
 
-        solved = solver.solve_blocks(
-            d_inv_map,
-            lw_map,
-            rhs_bf16_map,
-            heads,
-        )
+        got = solve(strict_lower_map, rhs_map, zero_lw=False)
         for v in heads:
-            u_limbs = solved.pop_u_limbs(v)
-            u_scaled = sum(limb.astype(jnp.float32) for limb in u_limbs)
-            u_got = u_scaled / jnp.float32(triangular_solve.S_D)
-            self.assertLessEqual(_rel_l2(refs[v], u_got), max_rel)
+            self.assertLessEqual(_rel_l2(refs[v], got[v]), max_rel)
 
     @parameterized.product(
         chunk=(32, 64, 128, 256),
@@ -152,6 +154,26 @@ class TriangularSolveTest(parameterized.TestCase):
             dtype=dtype,
             check_zero_lw_fails=(chunk == 128),
         )
+
+    @parameterized.parameters(jnp.bfloat16, jnp.float8_e4m3fn)
+    def test_block_doubling_solver_built_outside_jit_runs_inside_jit(self, dtype):
+        self._run_block_doubling_case(
+            chunk=128, dtype=dtype, check_zero_lw_fails=True, use_jit=True
+        )
+
+    def test_block_doubling_init_traces_no_jax_ops(self):
+        def construct(x):
+            triangular_solve.BlockDoublingSolver(
+                128,
+                jnp.dtype(jnp.float8_e4m3fn),
+                tpu_info=_tpu_info(),
+                target_block_size=64,
+            )
+            return x
+
+        # Any array built in __init__ would show up as an equation here.
+        jaxpr = jax.make_jaxpr(construct)(jnp.float32(0))
+        self.assertEmpty(jaxpr.jaxpr.eqns)
 
     @parameterized.parameters(
         (64, 32, jnp.bfloat16),

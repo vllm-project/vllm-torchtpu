@@ -369,27 +369,10 @@ class BlockDoublingSolver:
         self.lm_dtype = lm_dtype
         self.fp8_dtype = lm_dtype if lm_dtype.itemsize == 1 else None
         self._bf16_tile_rows = tpu_info.get_sublane_tiling(jnp.dtype(jnp.bfloat16))
-        self._iota_r = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
-        self._iota_c = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
-
-        # Pack strip // base_block_size independent diagonal blocks side-by-side
-        # into [base_block_size, strip] (strip <= num_lanes) so _gather_idx[j]
-        # broadcasts column j of each block across its lanes in parallel.
-        strip = min(chunk, num_lanes)
-        self._strip = strip
-        shape = (base_block_size, strip)
-        lanes = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
-        rows = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
-        lane_block = lanes // base_block_size
-        self._block_masks = tuple(
-            lane_block == i for i in range(strip // base_block_size)
-        )
-        self._identity = jnp.where(
-            lanes % base_block_size == rows, jnp.float32(S_D), jnp.float32(0.0)
-        )
-        self._gather_idx = tuple(
-            lane_block * base_block_size + j for j in range(base_block_size - 1)
-        )
+        # A strip holds strip // base_block_size diagonal blocks side by side in
+        # one [base_block_size, strip] array (strip <= num_lanes), so the base
+        # block inversion runs on all of them at once across the lanes.
+        self._strip = min(chunk, num_lanes)
 
     def _stage_sizes(self) -> list[int]:
         sizes = []
@@ -413,49 +396,86 @@ class BlockDoublingSolver:
             return jnp.dtype(jnp.bfloat16)
         return jnp.dtype(jnp.float32)
 
-    def _select_block_diag_strip(self, strict_lower: jax.Array) -> jax.Array:
+    # The index arrays below are built when a method runs, not in __init__, so
+    # they are traced inside whichever jit or Pallas kernel uses the solver
+    # instead of being captured as device buffers from outside it.
+
+    def _chunk_index_grids(self) -> tuple[jax.Array, jax.Array]:
+        """Row and column index grids of one `[chunk, chunk]` matrix."""
+        shape = (self.chunk, self.chunk)
+        return (
+            jax.lax.broadcasted_iota(jnp.int32, shape, 0),
+            jax.lax.broadcasted_iota(jnp.int32, shape, 1),
+        )
+
+    def _strip_index_grids(self) -> tuple[jax.Array, jax.Array]:
+        """Row and lane index grids of one `[base_block_size, strip]` strip."""
+        shape = (self.base_block_size, self._strip)
+        return (
+            jax.lax.broadcasted_iota(jnp.int32, shape, 0),
+            jax.lax.broadcasted_iota(jnp.int32, shape, 1),
+        )
+
+    def _select_block_diag_strip(
+        self, strict_lower: jax.Array, block_masks: Sequence[jax.Array]
+    ) -> jax.Array:
         base = self.base_block_size
         coef = strict_lower[:base, :]
-        for i in range(1, len(self._block_masks)):
+        for i in range(1, len(block_masks)):
             coef = jnp.where(
-                self._block_masks[i],
-                strict_lower[i * base : (i + 1) * base, :],
-                coef,
+                block_masks[i], strict_lower[i * base : (i + 1) * base, :], coef
             )
         return coef
 
     def select_block_diag(self, mat: jax.Array) -> jax.Array:
         """Extracts side-by-side `[base_block_size, chunk]` diagonal blocks."""
-        if self.chunk == self._strip:
-            return self._select_block_diag_strip(mat)
+        base, strip = self.base_block_size, self._strip
+        _, lanes = self._strip_index_grids()
+        # block_masks[i] marks the lanes that belong to block i of the strip.
+        block_masks = tuple(lanes // base == i for i in range(strip // base))
+        if self.chunk == strip:
+            return self._select_block_diag_strip(mat, block_masks)
         return jnp.concat(
             [
                 self._select_block_diag_strip(
-                    mat[s : s + self._strip, s : s + self._strip]
+                    mat[s : s + strip, s : s + strip], block_masks
                 )
-                for s in range(0, self.chunk, self._strip)
+                for s in range(0, self.chunk, strip)
             ],
             axis=1,
         )
 
-    def _invert_strip(self, coef: jax.Array) -> jax.Array:
+    def _invert_strip(
+        self,
+        coef: jax.Array,
+        identity: jax.Array,
+        gather_idx: Sequence[jax.Array],
+    ) -> jax.Array:
         # Forward substitution on all (strip // base_block_size) diagonal blocks in
         # parallel across TPU lanes, starting from S_D * I so the output is
         # S_D * (I + L)^-1.
-        x = self._identity
+        x = identity
         for j in range(self.base_block_size - 1):
-            coef_j = jnp.take_along_axis(coef, self._gather_idx[j], axis=1)
+            coef_j = jnp.take_along_axis(coef, gather_idx[j], axis=1)
             x = x - coef_j * x[j : j + 1, :]
         return x
 
     def invert_base_blocks(self, coef_full: jax.Array) -> jax.Array:
         """Returns `S_D * M_base` (`[base_block_size, chunk]`) for all blocks."""
-        if self.chunk == self._strip:
-            return self._invert_strip(coef_full)
+        base, strip = self.base_block_size, self._strip
+        rows, lanes = self._strip_index_grids()
+        # S_D on every block's diagonal, zero elsewhere.
+        identity = jnp.where(lanes % base == rows, jnp.float32(S_D), jnp.float32(0.0))
+        # gather_idx[j] points every lane at column j of its own block, so one
+        # take_along_axis broadcasts that column across the block's lanes.
+        lane_block = lanes // base
+        gather_idx = tuple(lane_block * base + j for j in range(base - 1))
+        if self.chunk == strip:
+            return self._invert_strip(coef_full, identity, gather_idx)
         return jnp.concat(
             [
-                self._invert_strip(coef_full[:, s : s + self._strip])
-                for s in range(0, self.chunk, self._strip)
+                self._invert_strip(coef_full[:, s : s + strip], identity, gather_idx)
+                for s in range(0, self.chunk, strip)
             ],
             axis=1,
         )
@@ -579,7 +599,7 @@ class BlockDoublingSolver:
         """
         chunk, tb, lm_dtype = self.chunk, self.tb, self.lm_dtype
         tile_rows = self.tile_rows
-        iota_r, iota_c = self._iota_r, self._iota_c
+        iota_r, iota_c = self._chunk_index_grids()
         neg_ly_inv = -LY_INV
         cur = dict(d_map)
         d_inv_out: dict[int, jax.Array] = {}
