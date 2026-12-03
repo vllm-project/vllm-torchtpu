@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter import token_padding
@@ -239,3 +240,53 @@ def test_valid_tokens_allocation_is_gated_by_track_valid_tokens():
     finally:
         token_padding.set_padding_state(None)
     assert token_padding.get_local_valid_tokens() is None
+
+
+@pytest.mark.parametrize("budget", [256, 512, 2048])
+def test_padding_mask_keeps_the_largest_bucket_dynamic(budget):
+    """A trace at the largest bucket keeps its token count symbolic next to a
+    ``tokens >= budget`` branch of the same step (with a budget of 512, an
+    unpadded mask slice bounded the count at <= 512 while a ``tokens >= 512``
+    gate pinned the trace to a constant and raised ConstraintViolationError)."""
+    state = TokenPaddingState.create(budget, torch.device("cpu"))
+    assert state.local_padding_mask.shape[0] == budget + 1
+    state.update(budget - 3, budget)
+    symints = []
+
+    def backend(gm, example_inputs):
+        symints.extend(
+            node
+            for node in gm.graph.nodes
+            if node.op == "placeholder"
+            and isinstance(node.meta.get("example_value"), torch.SymInt)
+        )
+        return gm
+
+    def step(weights):
+        if weights.shape[0] >= budget:
+            weights = weights + 1
+        is_padding = state.get_local_padding_mask(weights.shape[0])
+        return torch.where(is_padding[:, None], 0.0, weights)
+
+    weights = torch.ones(budget, 2)
+    torch._dynamo.reset()
+    torch._dynamo.mark_dynamic(weights, 0)
+    out = torch.compile(step, backend=backend, fullgraph=True)(weights)
+    torch._dynamo.reset()
+    assert symints
+    assert out[: budget - 3].eq(2.0).all() and out[budget - 3 :].eq(0.0).all()
+
+
+def test_local_valid_count_counts_unpadded_prefix():
+    state = TokenPaddingState.create(16, device="cpu")
+    token_padding.set_padding_state(state)
+    try:
+        state.update(local_valid_tokens=5, local_padded_tokens=8)
+        count = token_padding.local_valid_count(8)
+        assert count.shape == (1,) and count.dtype == torch.int32
+        assert count.tolist() == [5]
+        assert token_padding.local_valid_count(4).tolist() == [4]
+    finally:
+        token_padding.set_padding_state(None)
+    with pytest.raises(AssertionError, match="padding state"):
+        token_padding.local_valid_count(4)

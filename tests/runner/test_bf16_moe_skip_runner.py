@@ -76,7 +76,7 @@ def test_every_step_updates_padding_state_including_full_buckets():
     for valid, padded in [(15, 16), (16, 16), (255, 256), (256, 256), (3, 32)]:
         _step(runner, valid, padded)
         assert state.local_valid_tokens.tolist() == [valid]
-        expected_mask = [False] * 256
+        expected_mask = [False] * state.local_padding_mask.shape[0]
         expected_mask[valid:padded] = [True] * (padded - valid)
         assert state.local_padding_mask.tolist() == expected_mask
 
