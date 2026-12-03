@@ -78,15 +78,18 @@ def _requests(prompts=()):
 
 
 def _new(rid, computed, prompt_len):
+    # vLLM 0.34 sends a fresh request's prompt list as its prefill ids too.
+    prompt = [0] * prompt_len
     return NewRequestData(
         req_id=rid,
-        prompt_token_ids=[0] * prompt_len,
+        prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
         block_ids=([],),
         num_computed_tokens=computed,
         lora_request=None,
+        prefill_token_ids=prompt,
     )
 
 
