@@ -260,6 +260,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-side diagnostic readback of staged block-table uploads only.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

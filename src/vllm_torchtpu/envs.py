@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
+    VLLM_TPU_BLOCK_TABLE_STAGE_CHECK: int = 0
 
 
 def env_with_choices(
@@ -1317,6 +1318,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tile).
     "VLLM_TPU_SRPT_ATTN_TILE_TOKENS": env_nonnegative_int(
         "VLLM_TPU_SRPT_ATTN_TILE_TOKENS", 32
+    ),
+    # Debug: read back the previous staged block-table upload and compare with
+    # its host source; logs every N checks (0: off). Host-only.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_CHECK", 0
     ),
 }
 

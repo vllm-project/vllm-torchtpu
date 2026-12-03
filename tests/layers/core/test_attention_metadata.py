@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import jax
 import jax.numpy as jnp
@@ -932,6 +933,55 @@ class TestAttentionMetadataBuilderPlumbing:
 
         stage_block_table_uploads(runner, make_ctx(mamba_ckpt_window=3), 4)
         assert walk_counts == [3, 4]
+
+    def _staging_ctx(self, runner, num_reqs=2):
+        ctx = AttentionMetadataBuilderContext(
+            num_reqs=num_reqs,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.ones((4,), dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+        )
+        runner._attn_metadata_builder_ctx = ctx
+        return ctx
+
+    def _staging_runner(self):
+        runner = self._make_runner_mock(num_groups=2)
+        runner._block_table_stage_cpu = None
+        builders = [
+            self._make_builder(runner, kv_cache_group_id=gid) for gid in range(2)
+        ]
+        self._make_attn_groups(runner, builders)
+        return runner
+
+    @patch.dict(os.environ, {"VLLM_TPU_BLOCK_TABLE_STAGE_CHECK": "1"})
+    def test_stage_check_counts_bad_readbacks_and_unfenced_packs(self):
+        runner = self._staging_runner()
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        stats = runner._block_table_stage_check_stats
+        assert stats == {
+            "checks": 0,
+            "bad_uploads": 0,
+            "bad_entries": 0,
+            "unfenced_packs": 0,
+        }
+
+        # Vary num_reqs so the walk repacks and records a fresh upload while
+        # checking the previous upload's readback.
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=3), 4)
+        assert stats["checks"] == 1 and stats["bad_uploads"] == 0
+
+        # A device copy that differs from its host copy in two entries.
+        host, _ = runner._block_table_stage_check_last
+        torn = host.clone()
+        torn[:2] += 1
+        runner._block_table_stage_check_last = (host, torn)
+        runner._input_staging_fence = object()
+        stage_block_table_uploads(runner, self._staging_ctx(runner, num_reqs=2), 4)
+        assert stats["checks"] == 2
+        assert stats["bad_uploads"] == 1 and stats["bad_entries"] == 2
+        assert stats["unfenced_packs"] == 1
 
 
 class TestPrefillCheckpointIds:
