@@ -156,6 +156,10 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
+    # The serving gc policy also owns the engine core's heap (gc_policy.py);
+    # the runner arms its own at the end of warmup. Declared for _ENGINE like
+    # every engine-core patch; in a worker it wraps an engine loop that never runs.
+    Patch("vllm_torchtpu.gc_policy:install_engine_core", _ENGINE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),

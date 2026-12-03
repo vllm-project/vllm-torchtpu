@@ -51,7 +51,7 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, gc_policy, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
@@ -974,6 +974,8 @@ class TPUWorker(WorkerBase):
         # from scanning those objects mid-step.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
+        # TPU_GC_POLICY: optionally take collection off CPython's cadence.
+        gc_policy.arm_after_warmup()
         _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
