@@ -444,11 +444,15 @@ _rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl
 _spec_seed_rows_compiled = _tpu_compile(_spec_seed_rows_impl)
 
 
-def _spec_tail(next_tokens, drafts, draft_lengths, rows, num_reqs, bound):
+def _spec_tail(
+    next_tokens, drafts, draft_lengths, rows, num_reqs, bound, park_rows=None
+):
     """One async-spec step's substitution source, padded to `bound`, and its
     per-request rejected count: `assemble_spec_next_tokens`,
     `compute_num_rejected`, the row fits and the source pad in one function
-    (`SharedFeatures.spec_tail_compiled`)."""
+    (`SharedFeatures.spec_tail_compiled`). With `park_rows` the rejected count
+    comes out zero-padded to the length `_park_async_spec_source` parks, so
+    that park pads nothing in an eager program of its own."""
     from vllm_torchtpu.runner.tpu_runner_async_output import (
         assemble_spec_next_tokens,
         compute_num_rejected,
@@ -458,6 +462,10 @@ def _spec_tail(next_tokens, drafts, draft_lengths, rows, num_reqs, bound):
     num_rejected = compute_num_rejected(next_tokens, fit_rows(draft_lengths, rows))
     if src.shape[0] < bound:
         src = torch.nn.functional.pad(src, (0, bound - src.shape[0]))
+    if park_rows is not None and num_rejected.shape[0] < park_rows:
+        num_rejected = torch.nn.functional.pad(
+            num_rejected, (0, park_rows - num_rejected.shape[0])
+        )
     return src, num_rejected
 
 
@@ -490,13 +498,17 @@ def _subst_prefix_extract_impl(
     return ids.clone(), drafts
 
 
-def _spec_tail_columns(next_tokens, draft_lengths, num_reqs, bound, *columns):
+def _spec_tail_columns(
+    next_tokens, draft_lengths, num_reqs, bound, park_rows, *columns
+):
     """`_spec_tail` of one chunk's exact-count drafts given as the drafter's
     K token columns (`DraftColumns`, top-level arguments so that
     `_static_shape_args` sees them): stacked and cut to `num_reqs` rows in
     this program instead of by eager ops before it."""
     drafts = torch.stack(columns, dim=1)[:num_reqs]
-    return _spec_tail(next_tokens, drafts, draft_lengths, num_reqs, num_reqs, bound)
+    return _spec_tail(
+        next_tokens, drafts, draft_lengths, num_reqs, num_reqs, bound, park_rows
+    )
 
 
 _spec_tail_compiled = _static_shape_args(_tpu_compile(_spec_tail))
@@ -3901,12 +3913,15 @@ class TPUModelRunner(GPUModelRunner):
             bound = self.max_num_reqs * (
                 1 + self.speculative_config.num_speculative_tokens
             )
+            # The rejected count at the length `_park_async_spec_source`
+            # parks, so that it pads nothing eagerly.
+            park_rows = self._async_spec_source_rows()
             if columns is not None:
                 spec_tail_columns_fn = (
                     _spec_tail_columns_compiled if on_tpu else _spec_tail_columns
                 )
                 src, num_rejected = spec_tail_columns_fn(
-                    nt_chunk, md0.draft_lengths, num_reqs, bound, *columns
+                    nt_chunk, md0.draft_lengths, num_reqs, bound, park_rows, *columns
                 )
             else:
                 spec_tail_fn = _spec_tail_compiled if on_tpu else _spec_tail
@@ -3917,6 +3932,7 @@ class TPUModelRunner(GPUModelRunner):
                     nt_chunk.shape[0] if bucketed else num_reqs,
                     None if bucketed else num_reqs,
                     bound,
+                    park_rows,
                 )
             return (
                 [src],
@@ -9866,6 +9882,7 @@ class TPUModelRunner(GPUModelRunner):
             return
         k = self.speculative_config.num_speculative_tokens
         bound = self.max_num_reqs * (1 + k)
+        park_rows = self._async_spec_source_rows()
         bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
         # Draft-column lengths of a drafter that returns `DraftColumns`: one
         # per request capacity its draft rows take.
@@ -9899,6 +9916,7 @@ class TPUModelRunner(GPUModelRunner):
                         rows if bucketed else num_reqs,
                         None if bucketed else num_reqs,
                         bound,
+                        park_rows,
                     )
                 )
                 for capacity in column_rows:
@@ -9910,7 +9928,12 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     synchronize_tensors(
                         _spec_tail_columns_compiled(
-                            next_tokens, draft_lengths, num_reqs, bound, *columns
+                            next_tokens,
+                            draft_lengths,
+                            num_reqs,
+                            bound,
+                            park_rows,
+                            *columns,
                         )
                     )
         if column_rows:
