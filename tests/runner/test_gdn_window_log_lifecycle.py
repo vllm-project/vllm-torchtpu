@@ -15,8 +15,8 @@
 
 The runner's own metadata and copy paths run on CPU: the seed-copy collector
 and flush (`_collect_mamba_state_seed_copies`, `_flush_mamba_state_seed_copies`),
-the staged metadata walk (`attention_metadata._staged_walk_products`),
-the new-owner offset reset, the post-sampling offset scatter and the
+the staged metadata walk (`attention_metadata._staged_walk_products`, class
+gather), the new-owner offset reset, the post-sampling offset scatter and the
 copy-on-write path (`_apply_kv_cache_block_copies`). The pool copy is the
 Pallas block copy (`pool_adapters.copy_blocks`) in TPU interpret mode, or a
 whole-row torch copy where the test says so.
@@ -295,9 +295,7 @@ class Engine:
         r._pad_to_bucket = TPUModelRunner._pad_to_bucket
         r._dp_lockstep_enabled = lambda: False
         for name in (
-            "_pad_dev_to_bucket",
-            "_expand_pool_split",
-            "_spec_seed_sources",
+            "_spec_seed_copies",
             "_flush_mamba_state_seed_copies",
             "_copy_mamba_state_blocks",
             "_collect_mamba_state_seed_copies",
@@ -475,9 +473,11 @@ class Engine:
             table_geom,
             mamba_geom,
             K + 1,
+            include_tables=False,
+            class_gather=True,
         )
-        states = dict(zip(MAMBA_GIDS, products[3:6]))
-        ckpts = dict(zip(MAMBA_GIDS, products[6:9]))
+        states = dict(zip(MAMBA_GIDS, products[:3]))
+        ckpts = dict(zip(MAMBA_GIDS, products[3:]))
         # Padded request slots name the null block only, so the kernel's
         # zero-size DMAs read and write no state page for them.
         assert n < width
@@ -837,13 +837,8 @@ def _crossing_runner(offsets, rows_by_gid, *, log_gids, seeded=True, computed=8)
     )
     r._bucket_len = TPUModelRunner._bucket_len
     r._pad_to_bucket = TPUModelRunner._pad_to_bucket
-    for name in (
-        "_pad_dev_to_bucket",
-        "_expand_pool_split",
-        "_spec_seed_sources",
-        "_mamba_column_stride",
-    ):
-        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    r._spec_seed_copies = TPUModelRunner._spec_seed_copies.__get__(r)
+    r._mamba_column_stride = TPUModelRunner._mamba_column_stride.__get__(r)
     return r
 
 
@@ -917,8 +912,6 @@ def test_cow_copy_keeps_log_rows_and_offset(monkeypatch):
         _pool_block_split=1,
         bm_pool_layout=None,
         device=torch.device("cpu"),
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
     )
     r._pad_to_bucket = TPUModelRunner._pad_to_bucket
     r._bucket_len = TPUModelRunner._bucket_len

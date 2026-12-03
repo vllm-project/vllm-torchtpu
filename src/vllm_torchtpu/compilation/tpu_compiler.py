@@ -111,18 +111,64 @@ _peer_wait = threading.local()
 
 
 @contextlib.contextmanager
-def wait_for_peer_artifact(timeout_s: float):
+def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = None):
     """Within this block, `compile` waits up to `timeout_s` for another rank
     of this host to save the bucket, and replays it, before compiling it.
 
-    Outside it, `compile` still replays an artifact a peer has already saved,
-    but does not wait for one.
+    If `allowed_dirs` is given (e.g. `{"rank_0_1"}`), only artifacts from those
+    rank directories are considered. Outside this block, `compile` still
+    replays an artifact a peer has already saved, but does not wait for one.
     """
+    prev_timeout = getattr(_peer_wait, "timeout_s", 0.0)
+    prev_allowed = getattr(_peer_wait, "allowed_dirs", None)
     _peer_wait.timeout_s = timeout_s
+    _peer_wait.allowed_dirs = allowed_dirs
     try:
         yield
     finally:
-        _peer_wait.timeout_s = 0.0
+        _peer_wait.timeout_s = prev_timeout
+        _peer_wait.allowed_dirs = prev_allowed
+
+
+def replay_peer_group(
+    graph: fx.GraphModule,
+    rank_dir: str | None = None,
+) -> list[tuple[int, int, str | None]] | None:
+    """Return ``(global_rank, host_slot, rank_dir)`` for peers on this host
+    whose ``graph`` matches this rank's fingerprint, in host-slot order.
+
+    Uses an ``all_gather_object`` over the world CPU group, so every rank must
+    call it for the same subgraph; returns ``None`` if distributed grouping is
+    unavailable or the graph cannot be fingerprinted.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+        fingerprint = _graph_fingerprint(graph)
+        if fingerprint is None:
+            return None
+        slot = int(os.environ.get("LOCAL_RANK", "0")) - envs.TPU_LOCAL_RANK_OFFSET
+        host = os.uname().nodename
+        mine = (dist.get_rank(), slot, host, fingerprint, rank_dir)
+        gathered: list[Any] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(gathered, mine, group=group)
+    except Exception as e:  # noqa: BLE001 - grouping is an optimization only
+        logger.warning("[TpuCompilerAdaptor] peer grouping unavailable: %s", e)
+        return None
+    peers = [
+        (int(r), int(lr), rd)
+        for item in gathered
+        if item is not None
+        for r, lr, h, fp, rd in (item,)
+        if h == host and fp == fingerprint
+    ]
+    peers.sort(key=lambda pair: pair[1])
+    return peers or None
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -326,6 +372,28 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS",
     "VLLM_TPU_PD_PROMPT_TAIL",
     "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT",
+    # Host-only decode scheduler, engine-core, runner, GC, and precompile
+    # orchestration knobs; none of these affect the compiled device program.
+    "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_DEFER_FIN",
+    "VLLM_TPU_FANIN_LATE",
+    "VLLM_TPU_PREPROC_IN_WAIT",
+    "VLLM_TPU_NEWREQ_BLKARR",
+    "VLLM_TPU_PAM_INCR",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
+    "VLLM_TPU_L6_SEED_SPEC",
+    "VLLM_TPU_PEER_REPLAY_CLAIMS",
+    "VLLM_TPU_PEER_REPLAY_GROUPS",
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK",
+    "VLLM_TPU_PINNED_TOKEN_COPY",
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT",
+    "VLLM_TPU_STAGE_ENTRIES_CACHE",
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE",
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -339,6 +407,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
+    "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
@@ -713,6 +782,33 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """Return per-bucket XLA code-layout options for ``size``.
+
+    Disables XLA deduplicated call outlining when the static token bucket is at
+    most ``TPU_NO_CODE_FUNCTIONS_MAX_TOKENS`` tokens.
+    """
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """Context manager applying ``code_layout_overrides(size)`` during compile."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -753,6 +849,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -792,7 +889,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        with torch._guards.tracing(tracing_ctx), code_layout_options(size):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -873,6 +970,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -883,7 +981,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -964,7 +1062,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(
+            fallback_graph, example_inputs, size=size
+        )
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1087,7 +1187,19 @@ class TpuCompilerAdaptor(CompilerInterface):
             )
             return None
 
-    def _peer_paths(self, key: str) -> list[str]:
+    @staticmethod
+    def parse_cache_dir(cache_dir: str | None) -> tuple[str, str, str] | None:
+        """Return `(cache_hash_dir, rank_dir, prefix)` for a `rank_<r>_<dp>` dir."""
+        if not cache_dir:
+            return None
+        own = os.path.normpath(cache_dir)
+        rank_path, prefix = os.path.split(own)
+        rank_dir = os.path.basename(rank_path)
+        if re.fullmatch(r"rank_\d+_\d+", rank_dir) is None:
+            return None
+        return os.path.dirname(rank_path), rank_dir, prefix
+
+    def _peer_paths(self, key: str, allowed_dirs: set[str] | None = None) -> list[str]:
         """Where the other ranks have saved their artifact for `key`.
 
         vLLM gives each rank its own `<hash>/rank_<rank>_<dp_rank>/<prefix>`
@@ -1097,18 +1209,25 @@ class TpuCompilerAdaptor(CompilerInterface):
         fingerprint check decides whether its artifact fits. Only dirs on this
         host's disk are seen unless the cache root is shared.
         """
-        assert self.cache_dir is not None
-        own = os.path.normpath(self.cache_dir)
-        rank_dir, prefix = os.path.split(own)
-        if re.fullmatch(r"rank_\d+_\d+", os.path.basename(rank_dir)) is None:
+        parsed = self.parse_cache_dir(self.cache_dir)
+        if parsed is None:
             return []
+        cache_hash_dir, _, prefix = parsed
+        assert self.cache_dir is not None
+        mine = os.path.join(os.path.normpath(self.cache_dir), key)
+        if allowed_dirs is not None:
+            return sorted(
+                p
+                for rank_dir in allowed_dirs
+                for p in (os.path.join(cache_hash_dir, rank_dir, prefix, key),)
+                if p != mine and os.path.exists(p)
+            )
         pattern = os.path.join(
-            glob.escape(os.path.dirname(rank_dir)),
+            glob.escape(cache_hash_dir),
             "rank_*_*",
             glob.escape(prefix),
             glob.escape(key),
         )
-        mine = os.path.join(own, key)
         return sorted(p for p in glob.glob(pattern) if p != mine)
 
     def _mark_failed(self, key: str, fingerprint: str) -> None:
@@ -1138,9 +1257,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         with contextlib.suppress(OSError):
             os.remove(os.path.join(self.cache_dir, key + _FAILED_SUFFIX))
 
-    def _peer_failed(self, key: str, fingerprint: str) -> str | None:
+    def _peer_failed(
+        self,
+        key: str,
+        fingerprint: str,
+        allowed_dirs: set[str] | None = None,
+    ) -> str | None:
         """A marker another rank tracing this graph left this run for `key`."""
-        for path in self._peer_paths(key + _FAILED_SUFFIX):
+        for path in self._peer_paths(key + _FAILED_SUFFIX, allowed_dirs=allowed_dirs):
             with contextlib.suppress(OSError):
                 if os.path.getmtime(path) < _PROCESS_START:
                     continue
@@ -1165,9 +1289,10 @@ class TpuCompilerAdaptor(CompilerInterface):
         do not trace the same program and waiting on would not help.
         """
         deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
-        paths = self._peer_paths(key)
+        allowed = getattr(_peer_wait, "allowed_dirs", None)
+        paths = self._peer_paths(key, allowed_dirs=allowed)
         while not paths and time.monotonic() < deadline:
-            failed = self._peer_failed(key, fingerprint)
+            failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
             if failed is not None:
                 logger.info(
                     "[TpuCompilerAdaptor] %s: its owner could not save it; "
@@ -1176,7 +1301,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 )
                 return None
             time.sleep(_PEER_POLL_S)
-            paths = self._peer_paths(key)
+            paths = self._peer_paths(key, allowed_dirs=allowed)
         if not paths:
             return None
         compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
@@ -1311,6 +1436,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             example_inputs=example_inputs,
             was_wrapped=was_wrapped,
             fingerprint=fingerprint,
+            size=size,
         )
         handle = (key, save_path, was_wrapped) if saved else None
 
@@ -1410,6 +1536,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
 
         if was_wrapped:

@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -39,6 +40,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -246,16 +250,22 @@ def _staged_walk_products(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    include_tables: bool = True,
+    class_gather: bool = False,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
-    derives unified-pool mamba state and checkpoint indices."""
+    derives unified-pool mamba state and checkpoint indices. Without
+    `include_tables` only the mamba indices are returned (the caller still
+    holds the tables of an identical earlier upload)."""
     outs = []
-    for off, n, t in table_geom:
-        outs.append(staged_dev[off : off + n * t].clone())
-    states = []
-    ckpts = []
-    prefill_ckpts = []
-    if mamba_geom:
+    if include_tables:
+        for off, n, t in table_geom:
+            outs.append(staged_dev[off : off + n * t].clone())
+    if mamba_geom and not class_gather:
+        # One gather per mamba group (VLLM_TPU_STAGED_WALK_CLASS_GATHER off).
+        states_g = []
+        ckpts_g = []
+        prefill_ckpts_g = []
         active = seq_lens > 0
         for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
@@ -264,19 +274,19 @@ def _staged_walk_products(
                 torch.int64
             )
             gathered = torch.gather(tbl, 1, state_offsets.unsqueeze(1)).squeeze(1)
-            states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
+            states_g.append(torch.where(active, gathered, torch.zeros_like(gathered)))
             if ckpt_window > 1:
                 ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
                     ckpt_window, device=seq_lens.device, dtype=torch.int64
                 ).unsqueeze(0)
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
-                ckpts.append(torch.gather(tbl, 1, safe) * in_row)
+                ckpts_g.append(torch.gather(tbl, 1, safe) * in_row)
             if (
                 prefill_ckpt_offsets is not None
                 and prefill_ckpt_spec_blocks is not None
             ):
-                prefill_ckpts.append(
+                prefill_ckpts_g.append(
                     _gather_prefill_ckpt_ids(
                         tbl,
                         state_offsets,
@@ -284,6 +294,68 @@ def _staged_walk_products(
                         prefill_ckpt_spec_blocks,
                     )
                 )
+        return tuple(outs) + tuple(states_g) + tuple(ckpts_g) + tuple(prefill_ckpts_g)
+    states: list = [None] * len(mamba_geom)
+    ckpts: list = [None] * len(mamba_geom)
+    prefill_ckpts_slots: list = [None] * len(mamba_geom)
+    if mamba_geom:
+        active = seq_lens > 0
+        device = seq_lens.device
+        # Groups sharing (num_blocks, block_size) share every row offset, so
+        # each such class is one gather over the flat staged buffer instead
+        # of one gather per group.
+        classes: dict[tuple[int, int], list[int]] = {}
+        for j, (_, t, bs, _) in enumerate(mamba_geom):
+            classes.setdefault((t, bs), []).append(j)
+        for (t, bs), members in classes.items():
+            n = table_geom[mamba_geom[members[0]][0]][1]
+            # Flat offset of row r of member g: table offset + r * t.
+            bases = torch.tensor(
+                [table_geom[mamba_geom[j][0]][0] for j in members],
+                device=device,
+                dtype=torch.int64,
+            ).unsqueeze(1) + (
+                torch.arange(n, device=device, dtype=torch.int64) * t
+            ).unsqueeze(0)
+            state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
+                torch.int64
+            )
+            gathered = staged_dev[bases + state_offsets.unsqueeze(0)]
+            gathered = torch.where(
+                active.unsqueeze(0), gathered, torch.zeros_like(gathered)
+            )
+            ck: torch.Tensor | None = None
+            if ckpt_window > 1:
+                ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
+                    ckpt_window, device=device, dtype=torch.int64
+                ).unsqueeze(0)
+                in_row = (ckpt_offsets < t) & active.unsqueeze(1)
+                safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
+                ck = staged_dev[bases.unsqueeze(2) + safe.unsqueeze(0)] * in_row
+            # Clone each slice: a sliced graph output is a view into the
+            # class's [G, ...] buffer, and the model programs compiled for a
+            # standalone [n] input reject the larger backing buffer
+            # (RuntimeProgramInputMismatch).
+            for k, j in enumerate(members):
+                states[j] = gathered[k].clone()
+                if ck is not None:
+                    ckpts[j] = ck[k].clone()
+                prefill_ckpt_spec_blocks = mamba_geom[j][3]
+                if (
+                    prefill_ckpt_offsets is not None
+                    and prefill_ckpt_spec_blocks is not None
+                ):
+                    off = table_geom[mamba_geom[j][0]][0]
+                    tbl = staged_dev[off : off + n * t].view(n, t)
+                    prefill_ckpts_slots[j] = _gather_prefill_ckpt_ids(
+                        tbl,
+                        state_offsets,
+                        prefill_ckpt_offsets,
+                        prefill_ckpt_spec_blocks,
+                    )
+    if ckpt_window <= 1:
+        ckpts = []
+    prefill_ckpts = [p for p in prefill_ckpts_slots if p is not None]
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
@@ -295,6 +367,8 @@ def _staged_walk_products_compiled(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    include_tables: bool = True,
+    class_gather: bool = False,
 ) -> tuple:
     """Fused device program for per-group block-table splits and unified-pool
     mamba state/checkpoint gathers.
@@ -317,6 +391,8 @@ def _staged_walk_products_compiled(
         mamba_geom,
         ckpt_window,
         prefill_ckpt_offsets,
+        include_tables,
+        class_gather,
     )
 
 
@@ -705,31 +781,93 @@ def stage_block_table_uploads(
         # groups exist; each build() synthesizes its own table there.
         return
 
-    # Walk in the same order the builds will, deduping shared group ids.
-    entries: list[tuple[int, Any, int]] = []
-    entry_builders: list[Any] = []
-    seen: set[int] = set()
-    for group_list in runner.attn_groups:
-        for group in group_list:
-            builder = group.metadata_builders[0]
-            gid = builder.kv_cache_group_id
-            if gid in seen or (gids is not None and gid not in gids):
-                continue
-            seen.add(gid)
-            block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
-            entries.append((gid, block_table_obj, target_num_blocks))
-            entry_builders.append(builder)
+    # Walk in the same order the builds will, deduping shared group ids. The
+    # result depends only on the groups and the walk's geometry inputs, so
+    # VLLM_TPU_STAGE_ENTRIES_CACHE keeps it instead of re-walking every step.
+    entries_key = (
+        id(runner.attn_groups),
+        id(runner.input_batch),
+        ctx.use_max_model_len,
+        ctx.mamba_ckpt_window,
+        None if gids is None else frozenset(gids),
+    )
+    cached_entries = (
+        runner.__dict__.get("_stage_entries_cache")
+        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE
+        else None
+    )
+    if cached_entries is not None and cached_entries[0] == entries_key:
+        entries, entry_builders = cached_entries[1], cached_entries[2]
+    else:
+        entries = []
+        entry_builders = []
+        seen: set[int] = set()
+        for group_list in runner.attn_groups:
+            for group in group_list:
+                builder = group.metadata_builders[0]
+                gid = builder.kv_cache_group_id
+                if gid in seen or (gids is not None and gid not in gids):
+                    continue
+                seen.add(gid)
+                block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
+                entries.append((gid, block_table_obj, target_num_blocks))
+                entry_builders.append(builder)
+        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE:
+            runner._stage_entries_cache = (entries_key, entries, entry_builders)
     if not entries:
         return
 
+    # In steady decode most steps change no table at all. When no BlockTable
+    # was mutated since the last staged walk and the walk's geometry is the
+    # same, the previous upload is still exact: skip re-packing and the H2D.
+    table_geom: list[tuple[int, int, int]] = []
+    offset = 0
+    for _, _, target_num_blocks in entries:
+        table_geom.append((offset, num_reqs_padded, target_num_blocks))
+        offset += num_reqs_padded * target_num_blocks
+    stage_key = (
+        tuple((id(bt), getattr(bt, "version", 0)) for _, bt, _ in entries),
+        ctx.start_index,
+        ctx.num_reqs,
+        tuple(table_geom),
+    )
+    prev = runner.__dict__.get("_block_table_stage_prev")
+    reused_key = None
+    if (
+        envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE
+        and ctx.position_ids_override is None
+        and prev is not None
+        and prev[3] == stage_key
+    ):
+        staged_dev = prev[2]
+        reused_key = stage_key
+    else:
+        staged_dev = _pack_and_upload(
+            runner, ctx, entries, num_reqs_padded, table_geom, stage_key
+        )
+    _issue_walk_products(
+        runner,
+        ctx,
+        entries,
+        entry_builders,
+        num_reqs_padded,
+        table_geom,
+        staged_dev,
+        reused_key,
+    )
+
+
+def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_key):
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
     # drains, so a later chunk or draft walk must not refill a shared scratch
     # (see `stage_h2d_upload`).
     flat = zeros_h2d_source(runner, total)
 
-    # The PCP manager's layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and runner.pcp_manager is None:
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
         offset = 0
         for _, block_table_obj, target_num_blocks in entries:
             rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
@@ -742,17 +880,41 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = stage_h2d_upload(runner, flat)
+    # In steady decode the tables change only when a request crosses a block,
+    # so most steps would re-upload the same buffer and the walk program would
+    # wait on it. Reuse the previous upload when geometry and contents match;
+    # the device copy is read-only (every consumer gets the walk program's
+    # outputs).
+    prev = runner.__dict__.get("_block_table_stage_prev")
+    if (
+        envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE
+        and prev is not None
+        and prev[0] == table_geom
+        and torch.equal(prev[1], flat)
+    ):
+        staged_dev = prev[2]
+    else:
+        staged_dev = stage_h2d_upload(runner, flat)
+    if envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE:
+        # Dummy runs (zero-filled) never key a reuse.
+        key = stage_key if ctx.position_ids_override is None else None
+        runner._block_table_stage_prev = (table_geom, flat.clone(), staged_dev, key)
+    return staged_dev
 
+
+def _issue_walk_products(
+    runner,
+    ctx,
+    entries,
+    entry_builders,
+    num_reqs_padded,
+    table_geom,
+    staged_dev,
+    reused_key=None,
+):
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
     # (replaces one micro-program per group per step).
-    table_geom: list[tuple[int, int, int]] = []
-    offset = 0
-    for _, _, target_num_blocks in entries:
-        table_geom.append((offset, num_reqs_padded, target_num_blocks))
-        offset += num_reqs_padded * target_num_blocks
-
     # Mirror of build()'s branch order: the compact path
     # (ctx.mamba_state_indices) wins, otherwise the unified layout derives
     # per-group indices — which is what this precompute batches.
@@ -786,7 +948,7 @@ def stage_block_table_uploads(
         if staged_dev.device.type == "tpu"
         else _staged_walk_products
     )
-    products = walk(
+    args = (
         staged_dev,
         ctx.seq_lens,
         tuple(table_geom),
@@ -794,12 +956,33 @@ def stage_block_table_uploads(
         ctx.mamba_ckpt_window,
         ctx.mamba_prefill_ckpt_offsets,
     )
-
-    n_tables = len(entries)
+    # The upload was reused outright, so the previous walk's table outputs
+    # (read-only device tensors) are still exact: derive only the mamba
+    # indices, which follow seq_lens, instead of re-emitting every table.
+    cached = runner.__dict__.get("_block_table_stage_tables")
+    if (
+        reused_key is not None
+        and mamba_geom
+        and cached is not None
+        and cached[0] == reused_key
+    ):
+        ctx.staged_block_tables = cached[1]
+        products = walk(*args, False, envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER)
+        n_tables = 0
+    else:
+        products = walk(*args, True, envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER)
+        n_tables = len(entries)
+        ctx.staged_block_tables = {
+            gid: products[i] for i, (gid, _, _) in enumerate(entries)
+        }
+        if envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE:
+            prev = runner.__dict__.get("_block_table_stage_prev")
+            if ctx.position_ids_override is None and prev is not None:
+                runner._block_table_stage_tables = (prev[3], ctx.staged_block_tables)
+            elif mamba_geom:
+                # Dummy runs warm the tables-free variant serving reuses.
+                walk(*args, False, envs.VLLM_TPU_STAGED_WALK_CLASS_GATHER)
     n_mamba = len(mamba_geom)
-    ctx.staged_block_tables = {
-        gid: products[i] for i, (gid, _, _) in enumerate(entries)
-    }
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
         rest = products[n_tables + n_mamba :]

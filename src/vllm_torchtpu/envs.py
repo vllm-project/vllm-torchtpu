@@ -283,6 +283,30 @@ if TYPE_CHECKING:
     VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
     VLLM_TPU_PD_PROMPT_TAIL: int = 0
     VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT: bool = False
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_DEFER_FIN: bool = False
+    VLLM_TPU_FANIN_LATE: bool = False
+    VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_NEWREQ_BLKARR: bool = False
+    VLLM_TPU_PAM_INCR: bool = False
+    VLLM_TPU_GC_WORKER: int = 0
+    VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_HD_REQVEC: bool = False
+    VLLM_TPU_HD_STAGE_CPU: bool = False
+    VLLM_TPU_L6_SEED_SPEC: bool = False
+    TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
+    VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
+    VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
+    VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS: bool = True
+    VLLM_TPU_PINNED_TOKEN_COPY: bool = False
+    VLLM_TPU_SAMPLING_PARAMS_REUSE: bool = False
+    VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
+    VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
+    VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
+    VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
+    VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
+    VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
+    VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
 
 
 def env_with_choices(
@@ -1393,6 +1417,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # is re-armed behind them (runner/pp_last_async_drafter.py). Host-only.
     "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER": env_bool(
         "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER", default=False
+    ),
     # Scheduler: at most this many remote KV loads start in one schedule
     # pass of a KV-consumer engine; the other waiting requests keep their
     # queue order for the next pass (core/kv_load_pacing.py). 0 = no cap.
@@ -1644,6 +1669,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # index file is present (model_loader_patches.py).
     "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS": env_bool(
         "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", default=False
+    ),
     # Greedy draft tokens come from the vocabulary-parallel argmax
     # (runner/greedy_top_tokens.py) without gathering full draft logits.
     "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),
@@ -1659,6 +1685,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MTP propose: upload per-request-count constants once and reuse them.
     "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS": env_bool(
         "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS", default=False
+    ),
     # Vocab-parallel speculative-decode verify (VPS): keep per-rank vocab shards
     # of target logits and exchange top-KC candidates across TP ranks instead of
     # all-gathering full logits.
@@ -1737,6 +1764,99 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # end of the cached free-block queue under memory pressure. Host-only.
     "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT": env_bool(
         "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", default=False
+    ),
+    # High-concurrency decode host-cycle, scheduler, and compiler optimizations
+    # (all default-OFF):
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Defer finished-request KV block frees and Request deallocation from
+    # update_from_output() to the engine core's message-queue waits.
+    "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
+    # Read non-output ranks' step RPC replies one call late in
+    # MultiprocExecutor.collective_rpc.
+    "VLLM_TPU_FANIN_LATE": env_bool("VLLM_TPU_FANIN_LATE", default=False),
+    # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
+    # hashing into the engine core's token waits (0 disables).
+    "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
+    "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
+    # Row-incremental target-walk block-table packing into two dedicated host
+    # buffers.
+    "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
+    # Worker lockstep generation-2 GC period in steps (0 disables policy).
+    "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Install worker GC counters and periodic stats logging without changing GC
+    # policy.
+    "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
+    # Vectorize per-request input-preparation, async substitution, and
+    # previous-results commit loops when batch size >= 48.
+    "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
+    # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
+    # TpuEvent pairs.
+    "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
+    # Stage canonical block-edge GDN seed copies speculatively without waiting
+    # on the previous step's sampled-token D2H copy.
+    "VLLM_TPU_L6_SEED_SPEC": env_bool("VLLM_TPU_L6_SEED_SPEC", default=False),
+    # Disable XLA deduplicated call outlining for static token buckets with
+    # size <= limit (0 disables).
+    "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
+    # Enable dynamic claim-based peer replay scheduling during parallel
+    # precompile.
+    "VLLM_TPU_PEER_REPLAY_CLAIMS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_CLAIMS", default=False
+    ),
+    # Group same-host ranks by graph fingerprint during static snake-deal peer
+    # replay so ranks only wait on peers tracing the same subgraph.
+    "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
+    ),
+    # Precompile compute_selected_logits under no_grad and at spec-verify
+    # logits lengths (num_tokens_paddings up to max_num_reqs * (K + 1)).
+    "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": env_bool(
+        "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS", default=True
+    ),
+    # Copy sampled tokens into reused pinned host buffers instead of a fresh
+    # pageable tensor every step (runner/tpu_runner_async_output.py).
+    "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY", default=False),
+    # Reuse padded per-request temperature / top-k / top-p uploads while their
+    # values repeat (tpu_runner._build_padded_sampling_params).
+    "VLLM_TPU_SAMPLING_PARAMS_REUSE": env_bool(
+        "VLLM_TPU_SAMPLING_PARAMS_REUSE", default=False
+    ),
+    # Cache the per-group (block table, width) list built by the staged
+    # metadata walk instead of re-walking every KV cache group each step.
+    "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool(
+        "VLLM_TPU_STAGE_ENTRIES_CACHE", default=False
+    ),
+    # Async scheduling: wait for the previous step's sampled-token copy after
+    # launching this step's draft rather than before it (sample_tokens).
+    "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
+        "VLLM_TPU_DEFER_PREV_RESULTS_WAIT", default=False
+    ),
+    # Spec decode on hybrid models: scatter post-verify mamba read offsets of
+    # all groups in one compiled program.
+    "VLLM_TPU_FUSED_READ_OFFSET_UPDATE": env_bool(
+        "VLLM_TPU_FUSED_READ_OFFSET_UPDATE", default=False
+    ),
+    # Metadata walk: reuse the previous step's staged block-table upload when
+    # its geometry and contents are unchanged.
+    "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", default=False
+    ),
+    # Record stage-timing device events only when a KV connector consumes them.
+    "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK": env_bool(
+        "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK", default=False
+    ),
+    # Staged walk: one gather per mamba geometry class instead of per group.
+    "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
+        "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
+    ),
+    # Async substitution: pad next_tokens to a precompiled source length.
+    "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE": env_bool(
+        "VLLM_TPU_WARMED_SUBSTITUTE_SOURCE", default=False
     ),
 }
 
