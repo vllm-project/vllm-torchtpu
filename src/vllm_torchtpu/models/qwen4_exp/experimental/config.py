@@ -1191,7 +1191,7 @@ def _validate_offload_transfer(cfg, transfer, pooled: bool) -> None:
             "Qwen4Exp host offload moves one pool page per block "
             "(leave blocks_per_chunk=1 and block_size unset)"
         )
-    if int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR) != 1:
+    if int(getattr(envs, "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1)) != 1:
         raise ValueError(
             "Qwen4Exp host offload does not support "
             "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR != 1"
