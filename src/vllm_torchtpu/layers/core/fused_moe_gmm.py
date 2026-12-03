@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
+from vllm_torchtpu.kernels.megablox import moe_route_plan
 from vllm_torchtpu.kernels.megablox import pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
@@ -145,6 +146,13 @@ if _VALID_COUNT_FROM_SORT:
     logger.warning(
         "TPU_MOE_VALID_COUNT_FROM_SORT=1 on: the MoE combine's computed-row "
         "count comes from the counting sort's bucket bases"
+    )
+# Fixed at import: the EP one-hot decode routing metadata from one kernel.
+_ROUTE_PLAN_KERNEL = envs.TPU_MOE_ROUTE_PLAN_KERNEL
+if _ROUTE_PLAN_KERNEL:
+    logger.warning(
+        "TPU_MOE_ROUTE_PLAN_KERNEL=1 on: EP one-hot MoE routing metadata from "
+        "the moe_route_plan kernel"
     )
 # Routed-row cap for the one-hot EP permute and non-EP paths. Up to here the
 # counting sort (or, where it declines, the packed single sort) replaces the
@@ -757,61 +765,22 @@ def moe_gmm(
     True) and keeps the single code path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
-    group_offset = jnp.array([0], dtype=jnp.int32)
-
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
-    if (
-        _is_fp4_weight(w1)
-        and _is_fp4_weight(w2)
-        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
-        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
-        and w1_bias is None
-        and w2_bias is None
-    ):
-        # One kernel for both gmms (gmm_v2_mlp): down's first weight block
-        # loads under gate_up's last step instead of after it. Packing
-        # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
-        gmm2_res = gmm_v2_mlp(
-            x,
-            w1,
-            w2,
-            group_sizes,
-            rhs1_scale=w1_scale,
-            rhs2_scale=w2_scale,
-            group_offset=group_offset,
-            fuse_act=activation,
-            preferred_element_type=x.dtype,
-            maybe_quantize_lhs=False,
-            max_group_size=num_tokens,
-        )
-    else:
-        gmm1_res = gmm_wrapper(
-            x,
-            w1,
-            w1_scale,
-            w1_bias,
-            group_sizes,
-            group_offset,
-            zero_initialize=False,
-            fuse_act=activation,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
-        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-        gmm2_res = gmm_wrapper(
-            gmm1_res,
-            w2,
-            w2_scale,
-            w2_bias,
-            group_sizes,
-            group_offset,
-            zero_initialize=False,
-            preferred_element_type=x.dtype,
-            rhs_quant_dtype=rhs_quant_dtype,
-        )
+    gmm2_res = _routed_mlp(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        activation=activation,
+        num_tokens=num_tokens,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
     if (
         envs.TPU_MOE_PAIR_COMBINE
         and not use_ep
@@ -1060,6 +1029,75 @@ def moe_gmm(
 # Mixed / prefill-sized steps only: decode and drafter buckets keep one
 # combine call, and with 2 pieces every piece keeps >= 2048 tokens, like the
 # SP row pieces it feeds (TPU_MINIMAX_M3_SP_FFN_PIECES_MIN_TOKENS).
+def _routed_mlp(
+    x: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    *,
+    activation: str,
+    num_tokens: int,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> jax.Array:
+    """The grouped gate_up + activation + down over expert-sorted rows ``x``."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    if (
+        _is_fp4_weight(w1)
+        and _is_fp4_weight(w2)
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and get_packing_factor(w2.dtype, rhs_quant_dtype) == 1
+        and w1_bias is None
+        and w2_bias is None
+    ):
+        # One kernel for both gmms (gmm_v2_mlp): down's first weight block
+        # loads under gate_up's last step instead of after it. Packing
+        # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
+        gmm2_res = gmm_v2_mlp(
+            x,
+            w1,
+            w2,
+            group_sizes,
+            rhs1_scale=w1_scale,
+            rhs2_scale=w2_scale,
+            group_offset=group_offset,
+            fuse_act=activation,
+            preferred_element_type=x.dtype,
+            maybe_quantize_lhs=False,
+            max_group_size=num_tokens,
+        )
+    else:
+        gmm1_res = gmm_wrapper(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            fuse_act=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+        gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+
+        gmm2_res = gmm_wrapper(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            group_offset,
+            zero_initialize=False,
+            preferred_element_type=x.dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+    return gmm2_res
+
+
 _COMBINE_PIECES_MIN_TOKENS = 4096
 
 
@@ -1271,6 +1309,7 @@ def fused_moe_func(
         # states, see prepare_routed_gmm_inputs).
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
+    physical_ids, routed_weights = topk_ids, topk_weights
     if use_ep and experts_start is not None:
         local_ids = topk_ids - experts_start
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
@@ -1380,6 +1419,22 @@ def fused_moe_func(
         if onehot_permute and w1_bias is None and w2_bias is None
         else None
     )
+    # One-hot steps never combine on the TensorCore (_tc_shared_applies), so
+    # the shared expert is added after the combine, as on moe_gmm's path.
+    if (
+        _ROUTE_PLAN_KERNEL
+        and fold is None
+        and onehot_permute
+        and experts_start is not None
+        and _route_plan_applies(hidden_states, routed_weights, topk, w1.shape[0])
+    ):
+        out = _route_plan_moe(
+            hidden_states, w1, w1_scale, w1_bias, w2, w2_scale, w2_bias,
+            physical_ids, routed_weights, experts_start,
+            activation=activation, skip_padded_tokens=skip_padded_tokens,
+            rhs_quant_dtype=rhs_quant_dtype, padded_hidden_size=padded_hidden_size,
+        )
+        return _with_shared(out, shared)
     (
         x,
         group_sizes,
@@ -1465,6 +1520,57 @@ def fused_moe_func(
     )
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
+
+
+def _route_plan_applies(
+    hidden_states: jax.Array, topk_weights: jax.Array, topk: int, local_num_experts: int
+) -> bool:
+    """Whether TPU_MOE_ROUTE_PLAN_KERNEL takes an EP one-hot step: the step
+    would otherwise run the dense one-hot permute and combine (not the
+    bounded kernels or the owner-output combine), with the combine matrix in
+    the routed rows' dtype, at a shape the kernel lays out."""
+    num_tokens = hidden_states.shape[0]
+    return (
+        moe_route_plan.supported(num_tokens, topk, local_num_experts)
+        and not _use_bounded_onehot(num_tokens, num_tokens * topk, hidden_states)
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and topk_weights.dtype == hidden_states.dtype
+    )
+
+
+def _route_plan_moe(
+    hidden_states, w1, w1_scale, w1_bias, w2, w2_scale, w2_bias, topk_ids,
+    topk_weights, experts_start, *, activation, skip_padded_tokens,
+    rhs_quant_dtype, padded_hidden_size,
+) -> jax.Array:
+    """prepare_routed_gmm_inputs' dense one-hot permute, the grouped MLP and
+    moe_gmm's dense one-hot combine, with the routing metadata from
+    moe_route_plan (TPU_MOE_ROUTE_PLAN_KERNEL). Same values.
+
+    ``topk_ids`` are physical (before the EP remap): the kernel remaps them
+    against ``experts_start`` itself."""
+    num_tokens, hidden_size = hidden_states.shape
+    group_sizes, dispatch, combine, computed = moe_route_plan.route_plan(
+        topk_ids,
+        # bf16 values, exact in f32: the f32 operand needs no relayout.
+        topk_weights.astype(jnp.float32),
+        experts_start,
+        num_experts=w1.shape[0],
+        skip_padded=skip_padded_tokens,
+        dispatch_dtype=hidden_states.dtype,
+        combine_dtype=hidden_states.dtype,
+    )
+    x = dispatch.T @ _zero_non_finite(hidden_states)
+    x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
+    gmm2_res = _routed_mlp(
+        x, w1, w1_scale, w1_bias, w2, w2_scale, w2_bias, group_sizes,
+        activation=activation, num_tokens=num_tokens,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    # Rows past the computed prefix are never written by the GMM: zero them
+    # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
+    gmm2_res = jnp.where(computed > 0, gmm2_res, 0)
+    return (combine @ gmm2_res).astype(x.dtype)[:num_tokens, :hidden_size]
 
 
 def _fold_spec() -> int | None:
