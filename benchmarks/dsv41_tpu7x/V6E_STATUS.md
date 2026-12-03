@@ -80,7 +80,7 @@ engine.
 | Receive slab kept in main memory (`VLLM_TPU_MOE_PUSH_FROM_VMEM=0`) | No effect |
 | Batched transfers to other ranks (coalesced push) | No effect on one host |
 | Tile-height ladder off | 1.10 vs 1.68 ms per layer at 48 tokens/rank, 1.30 vs 1.90 at 192; +20–25% throughput in the 32-chip engine. Adopted |
-| 256-row tiles | Kernel halts the chip on the first call. Not usable as is |
+| 256-row tiles | Inconclusive: the test was invalid. It lifted the 128-row clamp in `layer.py` but not the second one in `kernel.py`, so the routing tables and the kernel were built for different tile sizes, and the chip halted. Needs a consistent retry |
 
 Profile at 32 seqs/rank after these changes (192-token program, 14 steps): about 153 ms of device time per
 step, of which the MoE kernel is about 93 ms (2.16 ms per layer; the same kernel takes 1.30 ms on one host
@@ -99,8 +99,8 @@ layer for twice the chips, so per-chip throughput would most likely fall.
 
 ## Open questions
 
-- **Tile limit of 128 rows.** Lifting it is the change most likely to help large batches on v6e; the kernel
-  crashes at 256 and the cause is not known.
+- **Tile limit of 128 rows.** Lifting it is the change most likely to help large batches on v6e. It has not
+  had a valid test yet (see the table above).
 - **64 seqs/rank** has no measured throughput yet.
 - **Tiny requests on an idle engine take about 25 s each.** Not investigated.
 - **Host-side time.** About 35 ms of the 189 ms step at 32 seqs/rank is outside device execution.
@@ -111,7 +111,7 @@ layer for twice the chips, so per-chip throughput would most likely fall.
 
 | Option | What it is | Expected effect | Cost |
 |---|---|---|---|
-| A | Make the MoE kernel work with tiles above 128 rows | Fewer weight passes at 32+ seqs/rank; size of gain unknown | Kernel debugging on one 8-chip host, then an hour of 32 chips |
+| A | Retest tiles above 128 rows with every clamp lifted consistently | Fewer weight passes at 32+ seqs/rank; size of gain unknown | Kernel debugging on one 8-chip host, then an hour of 32 chips |
 | B | Run prefill-to-decode gates on v6e and write a v6e recipe at today's performance | A reproducible v6e recipe | One 8-chip host plus 32 chips for about two hours |
 | C | Stop here | None | None |
 
