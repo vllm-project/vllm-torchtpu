@@ -19,11 +19,73 @@ from typing import TYPE_CHECKING
 
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
+from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
+
+ONLINE_FP8_KEY = "tpu_online_fp8"
+# The FP8 checkpoint keeps the QSA projections in BF16
+# (`modules_to_not_convert`). On chips whose MXU multiplies FP8 natively,
+# `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's
+# `index_qk_proj` and every GDN projection stay BF16.
+QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
+# `pltpu.ChipVersion` values of the chips with a native FP8 MXU.
+_NATIVE_FP8_CHIPS = frozenset({"7", "7x", "8i"})
+
+
+def qsa_online_fp8_config() -> dict[str, object]:
+    """The `tpu_online_fp8` setting that converts only the QSA projections."""
+    return {
+        "enabled": True,
+        "targets": list(QSA_ONLINE_FP8_TARGETS),
+        "weight_scheme": "per_channel",
+    }
+
+
+def native_fp8_tpu_type(tpu_type: str | None) -> bool:
+    """Whether an accelerator type names a chip with a native FP8 MXU.
+
+    Accepts the forms `tpu_info.parse_chip_version` does ("tpu7x-8",
+    "v7x-16", "tpu8i-4") and normalizes the same way, but answers False for a
+    type it does not know instead of raising.
+    """
+    if not tpu_type:
+        return False
+    name = tpu_type.strip().lower().split("-")[0].removeprefix("tpu")
+    return {"v7x": "7x"}.get(name, name) in _NATIVE_FP8_CHIPS
+
+
+def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
+    """Turns on load-time FP8 for the QSA projections of an FP8 checkpoint.
+
+    Only on a chip with a native FP8 MXU, and never over an explicit
+    `tpu_online_fp8` setting (including a disabled one). The chip comes from
+    the accelerator type, so this host-side check never opens the TPU.
+    """
+    additional_config = vllm_config.additional_config
+    if (
+        vllm_config.model_config.quantization != "fp8"
+        or not isinstance(additional_config, dict)
+        or ONLINE_FP8_KEY in additional_config
+    ):
+        return
+    tpu_type = tpu_info.get_tpu_type()
+    if not native_fp8_tpu_type(tpu_type):
+        return
+    additional_config[ONLINE_FP8_KEY] = qsa_online_fp8_config()
+    logger.info(
+        "Qwen4Exp FP8 checkpoint on %s: quantizing the BF16 QSA qkv_proj and "
+        "o_proj to FP8 at load (set --additional-config "
+        '\'{"%s": {"enabled": false}}\' to keep them BF16).',
+        tpu_type,
+        ONLINE_FP8_KEY,
+    )
 
 
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
@@ -87,3 +149,4 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             raise NotImplementedError(
                 "Qwen4Exp on TPU does not support context parallelism yet."
             )
+        default_qsa_online_fp8(vllm_config)
