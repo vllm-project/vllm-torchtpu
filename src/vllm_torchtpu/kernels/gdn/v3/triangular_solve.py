@@ -18,14 +18,9 @@ from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import fp8_matmul
-
-# Base diagonal block inverted on the vector unit (VPU, 8 rows) and target block
-# size reached via matrix-unit (MXU) Schur block doubling (adapting Bao et al.,
-# FlyWheel, https://arxiv.org/abs/2611.01426).
-BASE_BLOCK_SIZE = 8
-TARGET_BLOCK_SIZE = 64
 
 # Fixed power-of-two scales keeping bounded coupling entries L and block
 # inverses M inside the float8_e4m3fn normal range without per-element divides:
@@ -37,31 +32,84 @@ S_D = 8.0
 LY_INV = 1.0 / (S_L * S_D)
 
 _MM_DIMS = (((1,), (0,)), ((), ()))
-_SUPPORTED_FP8_DTYPES = frozenset(
+# Storage dtypes for `L` and the block inverses: bfloat16 runs the 16-bit
+# matrix-unit path, the FP8 dtypes run the two-limb FP8 path.
+_SUPPORTED_DTYPES = frozenset(
     {
+        jnp.dtype(jnp.bfloat16),
         jnp.dtype(jnp.float8_e4m3fn),
         jnp.dtype(jnp.float8_e5m2),
     }
 )
 
 
-def _block_doubling_geometry_error(chunk: int, target_block_size: int) -> str | None:
-    """Returns a validation error for `(chunk, target_block_size)`, or `None`."""
-    if chunk < 32 or chunk % 32 or (chunk > 128 and chunk % 128):
-        return (
-            "Block-doubling GDN requires chunk_size >= 32, divisible by 32, and"
-            f" divisible by 128 when > 128; got chunk_size={chunk}."
+def _check_storage_dtype(dtype: jnp.dtype) -> jnp.dtype:
+    """Returns `dtype`, which must be one of `_SUPPORTED_DTYPES`."""
+    dtype = jnp.dtype(dtype)
+    if dtype not in _SUPPORTED_DTYPES:
+        raise ValueError(
+            f"dtype must be bfloat16, float8_e4m3fn, or float8_e5m2; got {dtype}."
         )
-    if target_block_size < 16 or (target_block_size & (target_block_size - 1)):
+    return dtype
+
+
+def _admission_tile_rows(tpu_info: pltpu.TpuInfo) -> int:
+    """Rows of the taller of the two storage tiles (FP8 or bfloat16).
+
+    Chunk admission uses this for both modes, so a chunk that is accepted in
+    one mode is accepted in the other.
+    """
+    return max(
+        tpu_info.get_sublane_tiling(jnp.dtype(dtype))
+        for dtype in (jnp.bfloat16, jnp.float8_e4m3fn)
+    )
+
+
+def _block_doubling_geometry_error(
+    chunk: int,
+    *,
+    tpu_info: pltpu.TpuInfo,
+    target_block_size: int,
+) -> str | None:
+    """Returns a validation error for block-doubling geometry, or `None`.
+
+    The hardware sizes (sublanes, lanes, rows per vector tile) come from
+    `tpu_info`; see `BlockDoublingSolver.__init__`.
+    """
+    base_block_size = tpu_info.num_sublanes
+    num_lanes = tpu_info.num_lanes
+    tile_rows = _admission_tile_rows(tpu_info)
+    if base_block_size < 2 or (base_block_size & (base_block_size - 1)):
         return (
-            "target_block_size must be a power of two >= 16; got"
+            "num_sublanes must be a power of two >= 2; got"
+            f" num_sublanes={base_block_size}."
+        )
+    if num_lanes < base_block_size or (num_lanes & (num_lanes - 1)):
+        return (
+            "num_lanes must be a power of two >= num_sublanes; got"
+            f" num_lanes={num_lanes}, num_sublanes={base_block_size}."
+        )
+    if (
+        chunk < tile_rows
+        or chunk % tile_rows
+        or (chunk > num_lanes and chunk % num_lanes)
+    ):
+        return (
+            f"Block-doubling GDN requires chunk_size >= {tile_rows}, divisible by"
+            f" {tile_rows}, and divisible by {num_lanes} when > {num_lanes}; got"
+            f" chunk_size={chunk}."
+        )
+    min_target = 2 * base_block_size
+    if target_block_size < min_target or (target_block_size & (target_block_size - 1)):
+        return (
+            f"target_block_size must be a power of two >= {min_target}; got"
             f" target_block_size={target_block_size}."
         )
     tb = min(target_block_size, chunk)
-    if tb & (tb - 1):
+    if tb < min_target or (tb & (tb - 1)):
         return (
             "Effective target block size min(target_block_size, chunk_size)="
-            f"{tb} must be a power of two (chunk_size={chunk}, "
+            f"{tb} must be a power of two >= {min_target} (chunk_size={chunk}, "
             f"target_block_size={target_block_size})."
         )
     if chunk % tb:
@@ -72,10 +120,18 @@ def _block_doubling_geometry_error(chunk: int, target_block_size: int) -> str | 
 
 
 def supports_block_doubling_chunk(
-    chunk: int, target_block_size: int = TARGET_BLOCK_SIZE
+    chunk: int,
+    *,
+    tpu_info: pltpu.TpuInfo,
+    target_block_size: int,
 ) -> bool:
-    """Returns whether `BlockDoublingSolver` supports `chunk`."""
-    return _block_doubling_geometry_error(chunk, target_block_size) is None
+    """Whether `BlockDoublingSolver` admits `chunk` on `tpu_info`, in any mode."""
+    return (
+        _block_doubling_geometry_error(
+            chunk, tpu_info=tpu_info, target_block_size=target_block_size
+        )
+        is None
+    )
 
 
 def solve_triangular_rhs(
@@ -181,6 +237,11 @@ def _interleave_odd_blocks(
     return jnp.concat(parts, axis=0)
 
 
+def _repeat_rows(x: jax.Array, reps: int) -> jax.Array:
+    """Stacks `reps` copies of `x` on top of each other."""
+    return x if reps == 1 else jnp.concat([x] * reps, axis=0)
+
+
 def _residual_high_low(
     rhs_bf16: jax.Array, ly_raw: jax.Array, fp8_dtype: jnp.dtype | None
 ) -> list[jax.Array]:
@@ -254,73 +315,88 @@ class DoubledSolveState:
 class BlockDoublingSolver:
     """Stage-major matrix-unit Schur block-doubling triangular solver.
 
-    Inverts 8-row diagonal blocks on the vector unit (VPU), doubles them to
-    `min(target_block_size, chunk)` rows on the matrix unit (MXU) via Schur
-    complements, and solves `(I + L) @ u = rhs` across a group of heads.
+    Inverts `base_block_size`-row diagonal blocks on the vector unit (VPU),
+    doubles them to `min(target_block_size, chunk)` rows on the matrix unit
+    (MXU) via Schur complements (adapting Bao et al.,
+    https://arxiv.org/abs/2611.01426), and solves `(I + L) @ u = rhs` across a
+    group of heads.
 
     Attributes:
       chunk: Chunk length in tokens.
+      base_block_size: Base diagonal block size inverted on the vector unit (the
+        TPU sublane count).
+      tile_rows: Rows in one vector tile of `lm_dtype`. Smaller blocks are padded
+        up to this height before the matrix-unit dots.
       tb: Effective doubled diagonal block size (`min(target_block_size, chunk)`).
-      fp8_dtype: 8-bit FP8 operand dtype, or `None` for bfloat16 mode.
-      lm_dtype: Storage dtype for `L` and doubled diagonal inverses (`fp8_dtype`
-        or `bfloat16`).
+      lm_dtype: Storage dtype for `L` and the doubled diagonal inverses: bfloat16,
+        or an FP8 dtype.
+      fp8_dtype: `lm_dtype` in FP8 mode, else `None`; the form the `fp8_matmul`
+        helpers take.
     """
 
     def __init__(
         self,
         chunk: int,
-        fp8_dtype: jnp.dtype | None,
-        target_block_size: int = TARGET_BLOCK_SIZE,
+        dtype: jnp.dtype,
+        *,
+        tpu_info: pltpu.TpuInfo,
+        target_block_size: int,
     ):
-        """Initializes block-size geometry and 8-row diagonal-inverse constants.
+        """Initializes block-size geometry and base diagonal-inverse constants.
 
         Args:
-          chunk: Chunk length in tokens (must be >= 32, divisible by 32, divisible
-            by 128 when > 128, and divisible by `min(target_block_size, chunk)`).
-          fp8_dtype: 8-bit FP8 operand dtype, or `None` for 16-bit bfloat16 mode.
-          target_block_size: Maximum diagonal block size reached by doubling (must
-            be a power of two >= 16).
+          chunk: Chunk length in tokens. Must be a multiple of the FP8 tile height
+            and of `min(target_block_size, chunk)`, and of the lane count when
+            larger than it.
+          dtype: Storage dtype for `L` and the block inverses. bfloat16 runs the
+            16-bit matrix-unit path; an FP8 dtype runs the two-limb FP8 path.
+          tpu_info: The target TPU (`pltpu.get_tpu_info()`, or
+            `pltpu.get_tpu_info_for_chip` off-device). Supplies the sublane count
+            (the base block size), the lane count, and the rows per vector tile
+            of the storage dtype and of bfloat16.
+          target_block_size: Largest diagonal block size reached by doubling
+            (power of two >= twice the sublane count).
         """
-        err = _block_doubling_geometry_error(chunk, target_block_size)
+        lm_dtype = _check_storage_dtype(dtype)
+        err = _block_doubling_geometry_error(
+            chunk, tpu_info=tpu_info, target_block_size=target_block_size
+        )
         if err is not None:
             raise ValueError(err)
-        tb = min(target_block_size, chunk)
-        if fp8_dtype is not None:
-            fp8_dtype = jnp.dtype(fp8_dtype)
-            if fp8_dtype not in _SUPPORTED_FP8_DTYPES:
-                raise ValueError(
-                    "fp8_dtype must be None, float8_e4m3fn, or float8_e5m2; got"
-                    f" {fp8_dtype}."
-                )
+        base_block_size = tpu_info.num_sublanes
+        num_lanes = tpu_info.num_lanes
         self.chunk = chunk
-        self.tb = tb
-        self.fp8_dtype = fp8_dtype
-        self.lm_dtype = fp8_dtype if fp8_dtype is not None else jnp.dtype(jnp.bfloat16)
+        self.base_block_size = base_block_size
+        self.tile_rows = tpu_info.get_sublane_tiling(lm_dtype)
+        self.tb = min(target_block_size, chunk)
+        self.lm_dtype = lm_dtype
+        self.fp8_dtype = lm_dtype if lm_dtype.itemsize == 1 else None
+        self._bf16_tile_rows = tpu_info.get_sublane_tiling(jnp.dtype(jnp.bfloat16))
         self._iota_r = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 0)
         self._iota_c = jax.lax.broadcasted_iota(jnp.int32, (chunk, chunk), 1)
 
-        # Pack strip // 8 independent 8x8 diagonal blocks side-by-side into
-        # [8, strip] (strip <= 128 lanes) so _gather_idx[j] broadcasts column j
-        # of each block across its 8 lanes in parallel.
-        strip = min(chunk, 128)
+        # Pack strip // base_block_size independent diagonal blocks side-by-side
+        # into [base_block_size, strip] (strip <= num_lanes) so _gather_idx[j]
+        # broadcasts column j of each block across its lanes in parallel.
+        strip = min(chunk, num_lanes)
         self._strip = strip
-        shape = (BASE_BLOCK_SIZE, strip)
+        shape = (base_block_size, strip)
         lanes = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
         rows = jax.lax.broadcasted_iota(jnp.int32, shape, 0)
-        lane_block = lanes // BASE_BLOCK_SIZE
+        lane_block = lanes // base_block_size
         self._block_masks = tuple(
-            lane_block == i for i in range(strip // BASE_BLOCK_SIZE)
+            lane_block == i for i in range(strip // base_block_size)
         )
         self._identity = jnp.where(
-            lanes % BASE_BLOCK_SIZE == rows, jnp.float32(S_D), jnp.float32(0.0)
+            lanes % base_block_size == rows, jnp.float32(S_D), jnp.float32(0.0)
         )
         self._gather_idx = tuple(
-            lane_block * BASE_BLOCK_SIZE + j for j in range(BASE_BLOCK_SIZE - 1)
+            lane_block * base_block_size + j for j in range(base_block_size - 1)
         )
 
     def _stage_sizes(self) -> list[int]:
         sizes = []
-        b = BASE_BLOCK_SIZE
+        b = self.base_block_size
         while b < self.tb:
             sizes.append(b)
             b *= 2
@@ -329,18 +405,30 @@ class BlockDoublingSolver:
     def _pack_mask(self, mask: jax.Array) -> _PackedBitMask:
         return _pack_bitmask(mask, self.lm_dtype)
 
+    def _stage_dtype(self, rows: int) -> jnp.dtype:
+        """Returns the dtype a float32 block with `rows` rows is kept in.
+
+        In FP8 mode a block is cast to bfloat16 as soon as its rows fill whole
+        bfloat16 tiles; casting a partial tile straight from float32 to FP8 costs
+        extra shuffles. Everything else stays float32.
+        """
+        if self.fp8_dtype is not None and rows % self._bf16_tile_rows == 0:
+            return jnp.dtype(jnp.bfloat16)
+        return jnp.dtype(jnp.float32)
+
     def _select_block_diag_strip(self, strict_lower: jax.Array) -> jax.Array:
-        coef = strict_lower[:BASE_BLOCK_SIZE, :]
+        base = self.base_block_size
+        coef = strict_lower[:base, :]
         for i in range(1, len(self._block_masks)):
             coef = jnp.where(
                 self._block_masks[i],
-                strict_lower[i * BASE_BLOCK_SIZE : (i + 1) * BASE_BLOCK_SIZE, :],
+                strict_lower[i * base : (i + 1) * base, :],
                 coef,
             )
         return coef
 
     def select_block_diag(self, mat: jax.Array) -> jax.Array:
-        """Extracts side-by-side `[8, chunk]` diagonal blocks across all strips."""
+        """Extracts side-by-side `[base_block_size, chunk]` diagonal blocks."""
         if self.chunk == self._strip:
             return self._select_block_diag_strip(mat)
         return jnp.concat(
@@ -354,16 +442,17 @@ class BlockDoublingSolver:
         )
 
     def _invert_strip(self, coef: jax.Array) -> jax.Array:
-        # Forward substitution on all (strip // 8) 8-row diagonal blocks in parallel
-        # across TPU lanes, starting from S_D * I so the output is S_D * (I + L)^-1.
+        # Forward substitution on all (strip // base_block_size) diagonal blocks in
+        # parallel across TPU lanes, starting from S_D * I so the output is
+        # S_D * (I + L)^-1.
         x = self._identity
-        for j in range(BASE_BLOCK_SIZE - 1):
+        for j in range(self.base_block_size - 1):
             coef_j = jnp.take_along_axis(coef, self._gather_idx[j], axis=1)
             x = x - coef_j * x[j : j + 1, :]
         return x
 
     def invert_base_blocks(self, coef_full: jax.Array) -> jax.Array:
-        """Returns `S_D * M_8` (`[8, chunk]`) from pre-selected diagonal blocks."""
+        """Returns `S_D * M_base` (`[base_block_size, chunk]`) for all blocks."""
         if self.chunk == self._strip:
             return self._invert_strip(coef_full)
         return jnp.concat(
@@ -393,9 +482,10 @@ class BlockDoublingSolver:
         cs_map: dict[int, jax.Array] = {}
         lw: jax.Array | None = None
         hb = tb // 2
-        if chunk == 2 * tb and hb == 32:
-            # Single conversion feeds both the 32 -> 64 doubling strip and the
-            # lower-left [64, 64] block of L used in the 2-block solve.
+        if chunk == 2 * tb and hb % self.tile_rows == 0:
+            # The slices below start on tile boundaries, so one conversion of the
+            # tail of L serves both the last doubling strip and the lower-left
+            # [tb, tb] block used by the 2-block solve.
             ltail = l_s[hb:, :].astype(lm_dtype)
             cs_map[hb] = jnp.concat([ltail[:hb, :], ltail[2 * hb :, :]], axis=0)
             lw = ltail[hb:, :tb]
@@ -425,27 +515,17 @@ class BlockDoublingSolver:
     ) -> tuple[jax.Array, jax.Array]:
         """Converts `d_v` to `lm_dtype` and tiles even-block RHS for `p1`."""
         chunk, lm_dtype = self.chunk, self.lm_dtype
-        use_fp8 = self.fp8_dtype is not None
-        if b < 32:
+        tile_rows = self.tile_rows
+        if b < tile_rows:
             assert z_b is not None
-            # Stage narrow tiles through bfloat16 before FP8 conversion to avoid extra
-            # float32-to-FP8 packing shuffles on sub-32-row blocks.
-            if use_fp8 and b == 16:
-                d_arr = jnp.concat([d_v.astype(jnp.bfloat16), z_b], axis=0).astype(
-                    lm_dtype
-                )
-            elif use_fp8 and b == 8:
-                pair_bf16 = jnp.concat([d_v, z_b], axis=0).astype(jnp.bfloat16)
-                d_arr = jnp.concat([pair_bf16] * 2, axis=0).astype(lm_dtype)
-            else:
-                pair = jnp.concat([d_v, z_b], axis=0)
-                tile32 = (
-                    pair
-                    if 2 * b == 32
-                    else jnp.concat([pair] * (32 // (2 * b)), axis=0)
-                )
-                d_arr = tile32.astype(lm_dtype)
-            rep = d_arr if chunk == 32 else jnp.concat([d_arr] * (chunk // 32), axis=0)
+            # Stack the block on top of its zero partner, then repeat that pair until
+            # it fills one tile. `_stage_dtype` decides at which of these two steps
+            # FP8 mode switches to bfloat16; `z_b` was created in the matching dtype.
+            d_v = d_v.astype(self._stage_dtype(d_v.shape[0]))
+            pair = jnp.concat([d_v, z_b], axis=0)
+            pair = pair.astype(self._stage_dtype(pair.shape[0]))
+            d_arr = _repeat_rows(pair, tile_rows // (2 * b)).astype(lm_dtype)
+            rep = _repeat_rows(d_arr, chunk // tile_rows)
             rhs_even = rep if rhs_even_mask is None else rhs_even_mask.apply(rep)
             return d_arr, rhs_even
 
@@ -472,11 +552,8 @@ class BlockDoublingSolver:
         lm_dtype = self.lm_dtype
         if z_rhs_mask is not None:
             assert z_b is not None
-            z_src = (
-                z_raw.astype(jnp.bfloat16)
-                if (self.fp8_dtype is not None and b == 16)
-                else z_raw
-            )
+            # Use the zero block's dtype so stacking the two does not upcast.
+            z_src = z_raw.astype(z_b.dtype)
             stacked = _interleave_odd_blocks(z_src, z_b, b, m).astype(lm_dtype)
             return z_rhs_mask.apply(stacked)
 
@@ -491,10 +568,11 @@ class BlockDoublingSolver:
         cs_map: dict[int, dict[int, jax.Array]],
         heads: Sequence[int],
     ) -> dict[int, jax.Array]:
-        """Stage-major Schur block doubling of `S_D * M` from 8 rows up to `tb`.
+        """Stage-major Schur block doubling of `S_D * M` up to `tb` rows.
 
         Args:
-          d_map: Per-head base 8-row block inverses `S_D * M_8` (`[8, chunk]`).
+          d_map: Per-head base block inverses `S_D * M_base`
+            (`[base_block_size, chunk]`).
           cs_map: Per-head pre-sliced coupling strips from `slice_coupling`; popped
             per stage to free live buffers early.
           heads: Head indices to process stage-major.
@@ -503,6 +581,7 @@ class BlockDoublingSolver:
           Per-head doubled block inverse `[tb, chunk]` in `self.lm_dtype`.
         """
         chunk, tb, lm_dtype = self.chunk, self.tb, self.lm_dtype
+        tile_rows = self.tile_rows
         iota_r, iota_c = self._iota_r, self._iota_c
         neg_ly_inv = -LY_INV
         cur = dict(d_map)
@@ -521,11 +600,11 @@ class BlockDoublingSolver:
             is_last = 2 * b == tb
             even_col = ((iota_c[:b, :] // b) % 2) == 0
 
-            # Blocks smaller than 32 rows are tiled to 32-row strips and masked in
-            # place (rhs_even_mask keeps even diagonal (2p, 2p) blocks; z_rhs_mask
-            # keeps subdiagonal (2p + 1, 2p) blocks); 32-row blocks already fill
-            # full matrix tiles without tiling.
-            if b < 32:
+            # Blocks shorter than one tile are padded to full tiles and the unwanted
+            # rows are masked off (rhs_even_mask keeps the even diagonal (2p, 2p)
+            # blocks; z_rhs_mask keeps the (2p + 1, 2p) blocks just below them).
+            # Blocks that already fill whole tiles need no padding.
+            if b < tile_rows:
                 rb, cb = iota_r // b, iota_c // b
                 rhs_even_mask = (
                     self._pack_mask(((rb % 2) == 0) & (cb == rb)) if m > 1 else None
@@ -533,12 +612,7 @@ class BlockDoublingSolver:
                 z_rhs_mask = self._pack_mask(((rb % 2) == 1) & (cb == rb - 1))
                 even_mask = None
                 rhs_strip_masks = None
-                z_dtype = (
-                    jnp.bfloat16
-                    if (self.fp8_dtype is not None and b == 16)
-                    else jnp.float32
-                )
-                z_b = jnp.zeros((b, chunk), dtype=z_dtype)
+                z_b = jnp.zeros((b, chunk), dtype=self._stage_dtype(b))
             else:
                 half_r, half_c = iota_r[: chunk // 2, :], iota_c[: chunk // 2, :]
                 rhs_even_mask = None
@@ -573,7 +647,7 @@ class BlockDoublingSolver:
             # On the final stage, mask out the upper-right odd columns after casting
             # to lm_dtype so the final [tb, chunk] inverse is strictly block-lower.
             if is_last:
-                if b >= 32:
+                if b >= tile_rows:
                     fuse_mask = self._pack_mask(even_col)
                 else:
                     fuse_mask = self._pack_mask(
@@ -585,14 +659,14 @@ class BlockDoublingSolver:
             # Assemble 2b-row inverse [[M_even, 0], [-M_odd @ C @ M_even, M_odd]].
             for v in heads:
                 d_v = cur[v]
-                p2 = p2_map[v][:b, :] if b < 32 else p2_map[v]
+                p2 = p2_map[v][:b, :] if b < tile_rows else p2_map[v]
                 bl_packed = p2 * neg_ly_inv
                 if fuse_mask is not None:
                     d_bot = jnp.where(even_col, bl_packed, d_v)
                     raw = jnp.concat([d_v, d_bot], axis=0).astype(lm_dtype)
                     d_inv_out[v] = (
                         jnp.concat([fuse_mask.apply(raw[:b, :]), raw[b:, :]], axis=0)
-                        if b >= 32
+                        if b >= tile_rows
                         else fuse_mask.apply(raw)
                     )
                     del cur[v]

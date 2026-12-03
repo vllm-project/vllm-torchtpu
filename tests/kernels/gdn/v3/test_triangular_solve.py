@@ -13,12 +13,26 @@
 # limitations under the License.
 """CPU unit tests for GDN triangular solvers."""
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import triangular_solve
+
+# TPU7x's chip table (8 sublanes: 32-row FP8 and 16-row bfloat16 tiles) stands
+# in for the device. A 16-sublane variant (64- and 32-row tiles) is built from
+# it by overriding `num_sublanes`.
+_TPU_7X = pltpu.ChipVersion.TPU_7X
+
+
+def _tpu_info(num_sublanes: int = 8, **overrides) -> pltpu.TpuInfo:
+    """TPU7x chip table with `num_sublanes`; `overrides` build invalid cases."""
+    info = pltpu.get_tpu_info_for_chip(_TPU_7X, 1)
+    return dataclasses.replace(info, num_sublanes=num_sublanes, **overrides)
 
 
 def _rel_l2(ref: jax.Array, got: jax.Array) -> float:
@@ -42,10 +56,10 @@ class TriangularSolveTest(parameterized.TestCase):
         self.assertLessEqual(_rel_l2(ref, got), 1e-5)
 
     @staticmethod
-    def _max_rel_for_dtype(fp8_dtype: jnp.dtype | None) -> float:
-        if fp8_dtype is None:
+    def _max_rel_for_dtype(dtype: jnp.dtype) -> float:
+        if dtype == jnp.dtype(jnp.bfloat16):
             return 5e-3
-        if fp8_dtype == jnp.dtype(jnp.float8_e4m3fn):
+        if dtype == jnp.dtype(jnp.float8_e4m3fn):
             return 1.5e-2
         return 2.5e-2
 
@@ -53,8 +67,9 @@ class TriangularSolveTest(parameterized.TestCase):
         self,
         *,
         chunk: int,
-        fp8_dtype,
-        target_block_size: int = triangular_solve.TARGET_BLOCK_SIZE,
+        dtype,
+        num_sublanes: int = 8,
+        target_block_size: int = 64,
         num_heads: int = 2,
         seed: int = 31,
         check_zero_lw_fails: bool = False,
@@ -62,9 +77,12 @@ class TriangularSolveTest(parameterized.TestCase):
         rng = np.random.default_rng(seed + chunk)
         heads = [0, 1]
         v_dim = 64
-        dt = None if fp8_dtype is None else jnp.dtype(fp8_dtype)
+        dt = jnp.dtype(dtype)
         solver = triangular_solve.BlockDoublingSolver(
-            chunk, dt, target_block_size=target_block_size
+            chunk,
+            dt,
+            tpu_info=_tpu_info(num_sublanes),
+            target_block_size=target_block_size,
         )
 
         d_init: dict[int, jax.Array] = {}
@@ -131,71 +149,120 @@ class TriangularSolveTest(parameterized.TestCase):
 
     @parameterized.product(
         chunk=(32, 64, 128, 256),
-        fp8_dtype=(None, jnp.float8_e4m3fn, jnp.float8_e5m2),
+        dtype=(jnp.bfloat16, jnp.float8_e4m3fn, jnp.float8_e5m2),
     )
-    def test_block_doubling_matches_linalg_solve(self, chunk: int, fp8_dtype):
+    def test_block_doubling_matches_linalg_solve(self, chunk: int, dtype):
         self._run_block_doubling_case(
             chunk=chunk,
-            fp8_dtype=fp8_dtype,
+            dtype=dtype,
             check_zero_lw_fails=(chunk == 128),
         )
 
     @parameterized.parameters(
-        (128, 64, 32, None),
+        (128, 64, 32, jnp.bfloat16),
         (128, 64, 32, jnp.float8_e4m3fn),
-        (64, 32, 2, None),
+        (64, 32, 2, jnp.bfloat16),
         (64, 32, 2, jnp.float8_e4m3fn),
-        (128, 128, 2, None),
+        (128, 128, 2, jnp.bfloat16),
         (128, 128, 2, jnp.float8_e4m3fn),
     )
     def test_block_doubling_non_default_block_and_padded_paths(
-        self, chunk: int, target_block_size: int, num_heads: int, fp8_dtype
+        self, chunk: int, target_block_size: int, num_heads: int, dtype
     ):
         self._run_block_doubling_case(
             chunk=chunk,
-            fp8_dtype=fp8_dtype,
+            dtype=dtype,
             target_block_size=target_block_size,
             num_heads=num_heads,
             seed=73,
             check_zero_lw_fails=(chunk == 2 * target_block_size),
         )
 
+    @parameterized.product(
+        geometry=((64, 64), (128, 64), (256, 64), (128, 128), (256, 128)),
+        dtype=(jnp.bfloat16, jnp.float8_e4m3fn),
+    )
+    def test_block_doubling_16_sublane_matches_linalg_solve(
+        self, geometry: tuple[int, int], dtype
+    ):
+        # 16 sublanes double the tile height, so each geometry mirrors an
+        # 8-sublane case at twice the chunk and target block size.
+        chunk, target_block_size = geometry
+        self._run_block_doubling_case(
+            chunk=chunk,
+            dtype=dtype,
+            num_sublanes=16,
+            target_block_size=target_block_size,
+            check_zero_lw_fails=(chunk == 2 * target_block_size),
+        )
+
     @parameterized.parameters(
-        (16, 64, False),
-        (32, 64, True),
-        (48, 64, False),
-        (64, 64, True),
-        (96, 64, False),
-        (96, 128, False),
-        (128, 64, True),
-        (160, 64, False),
-        (192, 64, False),
-        (256, 64, True),
-        (384, 512, False),
-        (128, 8, False),
-        (128, 48, False),
+        # 8 sublanes: 32-row FP8 tiles set the chunk rule for both storage dtypes.
+        dict(chunk=16, want=False),
+        dict(chunk=32, want=True),
+        dict(chunk=48, want=False),
+        dict(chunk=64, want=True),
+        dict(chunk=96, want=False),
+        dict(chunk=96, target_block_size=128, want=False),
+        dict(chunk=128, want=True),
+        dict(chunk=160, want=False),
+        dict(chunk=192, want=False),
+        dict(chunk=256, want=True),
+        dict(chunk=384, target_block_size=512, want=False),
+        dict(chunk=128, target_block_size=8, want=False),
+        dict(chunk=128, target_block_size=48, want=False),
+        dict(chunk=16, dtype=jnp.bfloat16, want=False),
+        dict(chunk=32, dtype=jnp.bfloat16, want=True),
+        # Invalid hardware sizes.
+        dict(chunk=128, num_sublanes=1, want=False),
+        dict(chunk=128, num_sublanes=6, want=False),
+        dict(chunk=128, num_lanes=96, want=False),
+        dict(chunk=32, num_sublanes=32, want=False),
+        # 16 sublanes: 64-row FP8 tiles.
+        dict(chunk=32, num_sublanes=16, want=False),
+        dict(chunk=64, num_sublanes=16, want=True),
+        dict(chunk=96, num_sublanes=16, want=False),
+        dict(chunk=128, num_sublanes=16, want=True),
+        dict(chunk=32, num_sublanes=16, dtype=jnp.bfloat16, want=False),
     )
     def test_supports_block_doubling_chunk_matches_solver_init(
-        self, chunk: int, target_block_size: int, want: bool
+        self,
+        chunk: int,
+        want: bool,
+        target_block_size: int = 64,
+        dtype=jnp.float8_e4m3fn,
+        **info_overrides,
     ):
+        info = _tpu_info(**info_overrides)
+        dt = jnp.dtype(dtype)
         self.assertEqual(
-            triangular_solve.supports_block_doubling_chunk(chunk, target_block_size),
+            triangular_solve.supports_block_doubling_chunk(
+                chunk, tpu_info=info, target_block_size=target_block_size
+            ),
             want,
         )
         if not want:
             with self.assertRaises(ValueError):
                 triangular_solve.BlockDoublingSolver(
-                    chunk, None, target_block_size=target_block_size
+                    chunk, dt, tpu_info=info, target_block_size=target_block_size
                 )
         else:
             solver = triangular_solve.BlockDoublingSolver(
-                chunk, None, target_block_size=target_block_size
+                chunk, dt, tpu_info=info, target_block_size=target_block_size
             )
             self.assertEqual(solver.tb, min(target_block_size, chunk))
+            self.assertEqual(solver.base_block_size, info.num_sublanes)
+            self.assertEqual(solver.tile_rows, info.get_sublane_tiling(dt))
 
-    def test_block_doubling_invalid_fp8_dtype_raises(self):
-        with self.assertRaisesRegex(ValueError, "fp8_dtype"):
-            triangular_solve.BlockDoublingSolver(64, jnp.dtype(jnp.float32))
+    @parameterized.parameters(jnp.float32, jnp.float16, jnp.int8, jnp.uint8)
+    def test_block_doubling_invalid_dtype_raises(self, bad_dtype):
+        with self.assertRaisesRegex(ValueError, "dtype must be"):
+            triangular_solve.BlockDoublingSolver(
+                64,
+                jnp.dtype(bad_dtype),
+                tpu_info=_tpu_info(),
+                target_block_size=64,
+            )
 
 
 if __name__ == "__main__":

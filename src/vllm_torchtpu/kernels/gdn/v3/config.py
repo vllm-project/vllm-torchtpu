@@ -249,6 +249,9 @@ class GDNConfig:
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
+    # Target diagonal block size reached via matrix-unit (MXU) Schur block
+    # doubling (adapting Bao et al., https://arxiv.org/abs/2611.01426).
+    BLOCK_DOUBLING_TARGET_BLOCK_SIZE: ClassVar[int] = 64
 
     @classmethod
     def get_vmem_limit_bytes(
