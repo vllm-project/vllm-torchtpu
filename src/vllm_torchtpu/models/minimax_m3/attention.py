@@ -228,7 +228,7 @@ def cache_dtype(cache_config: CacheConfig | None) -> torch.dtype:
 
 
 def norm_rope_heads(
-    qkv: torch.Tensor,
+    qkv: torch.Tensor | list[torch.Tensor],
     positions: torch.Tensor,
     num_heads: int,
     num_kv_heads: int,
@@ -265,8 +265,11 @@ def norm_rope_heads(
             + 1.0
         )
     assert all(n.variance_epsilon == q_norm.variance_epsilon for n in norms)
-    cos_sin = rotary_emb._match_cos_sin_cache_dtype(qkv)
+    first = qkv[0] if isinstance(qkv, list) else qkv
+    cos_sin = rotary_emb._match_cos_sin_cache_dtype(first)
     cos_sin = cos_sin.index_select(0, positions.flatten())
+    if isinstance(qkv, list):
+        return op(*qkv, cos_sin, weight)
     return op(qkv, cos_sin, weight)
 
 
@@ -495,6 +498,18 @@ class MiniMaxM3SparseAttention(nn.Module):
             eps,
             self.q_head_major,
         )
+        self.pieces_norm_rope_op = (
+            get_qk_norm_rope_op(
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                eps,
+                self.q_head_major,
+                piece_ranks=tp_size,
+            )
+            if tp_size > 1
+            else None
+        )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -565,10 +580,15 @@ class MiniMaxM3SparseAttention(nn.Module):
         ``project=False`` returns this rank's heads before o_proj. ``qkv``
         (with hidden_states None) is qkv_proj's output, already computed
         (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+        norm_rope_op = self.norm_rope_op
         if qkv is None and isinstance(hidden_states, list):
             # An SP step's gathered row pieces (TPU_MINIMAX_M3_SP_ATTN_PIECES):
-            # project each as it lands, then put the rows in step order.
-            qkv = _step_rows([self._qkv(p) for p in hidden_states])
+            # project each as it lands, and read two pieces in place.
+            qkv = [self._qkv(p) for p in hidden_states]
+            if len(qkv) == 2 and self.pieces_norm_rope_op is not None:
+                norm_rope_op = self.pieces_norm_rope_op
+            else:
+                qkv = _step_rows(qkv)
         elif qkv is None:
             qkv = self._qkv(hidden_states)
         q, k, v, index_q, index_k = norm_rope_heads(
@@ -579,10 +599,12 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
-            self.norm_rope_op,
+            norm_rope_op,
             getattr(self, norm_hoist.QK_TABLE, None),
         )
-        num_tokens = qkv.shape[0]
+        num_tokens = (
+            sum(x.shape[0] for x in qkv) if isinstance(qkv, list) else qkv.shape[0]
+        )
         if not self.q_head_major:
             q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
