@@ -754,6 +754,23 @@ def test_engram_module_staging_and_forward(monkeypatch: pytest.MonkeyPatch) -> N
         ),
     )
     assert eng_off._ready_rows(2).shape == (2, 8, 32)
+    # Without EP, DP ranks are not in lockstep: a 0-token rank must still join
+    # the Engram DP all-gather (inside embed) that its peers enter.
+    gather_calls: list[torch.Size] = []
+
+    def _counting_gather(x: torch.Tensor, dim: int) -> torch.Tensor:
+        gather_calls.append(x.shape)
+        return torch.cat([x, x], dim=dim)
+
+    monkeypatch.setattr(
+        engram_mod,
+        "get_engram_dp_group",
+        lambda: SimpleNamespace(
+            world_size=2, rank_in_group=0, all_gather=_counting_gather
+        ),
+    )
+    assert eng_off(h_in[:0], hashes[:0]).shape == (0, 4, 32)
+    assert len(gather_calls) == 1
     eng_off.embed_tokens.dp_size = 1
     eng_off.embed_tokens.tp_size = 2
     monkeypatch.setattr(

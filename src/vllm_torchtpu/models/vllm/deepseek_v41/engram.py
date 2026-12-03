@@ -908,17 +908,17 @@ class Engram(upstream.Engram):
         Returns:
             Updated ``[num_tokens, hc_mult, dim]`` residual stream tensor (Created).
         """
-        if hidden_states.shape[0] == 0:
-            # Return before embedding to skip the gather and projection work.
-            # This is safe on TPU because Engram DP runs in lockstep (every rank
-            # pads to the same token bucket), so all ranks skip the collectives
-            # together.
-            return torch.empty_like(hidden_states)
+        # Embed before the empty-batch return, as upstream does: with Engram DP a
+        # 0-token rank must still join the group's all-gather inside embed().
+        # DP ranks are only in lockstep under expert parallelism, so a peer may
+        # have tokens while this rank has none.
         projected_kv = (
             self.wkv(self.embed(hash_ids).flatten(-2))
             .unflatten(-1, (self.hc_mult + 1, self.dim))
             .float()
         )
+        if hidden_states.shape[0] == 0:
+            return torch.empty_like(hidden_states)
         hidden_f32 = hidden_states.float()
         keys = projected_kv[:, : self.hc_mult]
         values = projected_kv[:, self.hc_mult :]
