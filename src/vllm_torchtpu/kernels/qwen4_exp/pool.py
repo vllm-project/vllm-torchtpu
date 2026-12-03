@@ -615,13 +615,19 @@ def pooled_ple_uniform(
 
     def kernel(*refs):
         scalars = refs[:6]
-        (h_ref, k_ref, kinv_ref, v_ref, kw_ref, qw_ref, nw_ref, cw_ref, pool_in) = refs[
+        (h_hbm, k_ref, kinv_ref, v_ref, kw_ref, qw_ref, nw_ref, cw_ref, pool_in) = refs[
             6:15
         ]
-        out_ref, pool_out = refs[15:17]
-        x_ref, gated_ref, rows_v, conv_v, flags_r = refs[17:22]
+        out_hbm, pool_out = refs[15:17]
+        h_ref, out_ref, io_sems, x_ref, gated_ref, rows_v, conv_v, flags_r = refs[17:25]
+        # The residual rows move between HBM and VMEM here, under the history reads
+        # and the checkpoint writes, instead of as XLA copies around the call.
+        h_copy = pltpu.make_async_copy(h_hbm, h_ref, io_sems.at[0])
+        out_copy = pltpu.make_async_copy(out_ref, out_hbm, io_sems.at[1])
+        h_copy.start()
 
         def gate():
+            h_copy.wait()
             v = v_ref[...]
             v_f32 = v.astype(jnp.float32)
             for stream in range(streams):
@@ -677,22 +683,24 @@ def pooled_ple_uniform(
                     h_ref[:, cols].astype(jnp.float32) + jnp.where(kept, added, 0.0)
                 ).astype(jnp.bfloat16)
 
+            out_copy.start()
+
         _uniform_conv_steps(
             g,
             scalars,
             x_ref,
             pool_in,
             pool_out,
-            *refs[22:],
+            *refs[25:],
             emit,
             between=gate,
             after=residual,
             rows_ref=rows_v,
         )
+        out_copy.wait()
 
     any_space = pl.BlockSpec(memory_space=pltpu.HBM)
     operands = (
-        hidden,
         key,
         key_inv.astype(jnp.float32),
         value,
@@ -706,9 +714,12 @@ def pooled_ple_uniform(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             grid=(1,),
-            in_specs=[_whole(o.shape) for o in operands] + [any_space],
-            out_specs=[_whole(hidden.shape), any_space],
+            in_specs=[any_space] + [_whole(o.shape) for o in operands] + [any_space],
+            out_specs=[any_space, any_space],
             scratch_shapes=[
+                pltpu.VMEM(hidden.shape, hidden.dtype),
+                pltpu.VMEM(hidden.shape, hidden.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
                 pltpu.VMEM(hidden.shape, jnp.bfloat16),
                 pltpu.VMEM((token_count, g.step_rows, g.lanes), jnp.bfloat16),
@@ -721,10 +732,13 @@ def pooled_ple_uniform(
             jax.ShapeDtypeStruct(hidden.shape, hidden.dtype),
             jax.ShapeDtypeStruct(pool.shape, pool.dtype),
         ),
-        input_output_aliases={6 + len(operands): 1},
+        # The output rows take the residual's HBM buffer (read before they are written).
+        input_output_aliases={6: 0, 7 + len(operands): 1},
         name="pooled_ple_uniform",
     )(
         *_uniform_scalars(starts, ids, initial, read_ids, ckpt_ids, windowed),
+        # In HBM, where the kernel's DMAs read it and write the output rows.
+        pltpu.with_memory_space_constraint(hidden, pltpu.HBM),
         *operands,
         pool,
     )
