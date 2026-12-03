@@ -48,6 +48,10 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.driver import (
+    MegakernelSetupError,
+)
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -66,7 +70,6 @@ from vllm_torchtpu.utils import synchronize_tensors
 from .. import envs
 from ..compilation.direct_dispatch import tpu_compile
 from ..megakernel import envs as mk_envs
-from ..megakernel.errors import MegakernelConfigError, MegakernelSetupError
 from .shard_argmax import attach_fp8_head, greedy_draft_token
 
 # Sentinel for rejected / padding slots in the rejection-sampler output (and the
