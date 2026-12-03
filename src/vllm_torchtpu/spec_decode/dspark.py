@@ -132,6 +132,9 @@ class DSparkProposer(DFlashProposer):
 
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
+        split = getattr(self.draft_model.model, "split_mlp_columns", None)
+        if envs.TPU_DSPARK_DRAFT_MLP_COL_CHUNKS > 1 and callable(split):
+            split(envs.TPU_DSPARK_DRAFT_MLP_COL_CHUNKS)
         for attr in (
             "compute_draft_logits",
             "markov_embed",
