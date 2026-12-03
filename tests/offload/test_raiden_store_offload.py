@@ -5560,7 +5560,7 @@ class TestExternalPrefixProbe(unittest.TestCase):
         return SimpleNamespace(
             num_tokens=num_tokens,
             block_hashes=[_key(n) for n in range(num_hashes)],
-            skip_reading_prefix_cache=skip,
+            skip_reading_external_kv=skip,
         )
 
     def test_peek_counts_from_local_boundary(self):
@@ -5597,6 +5597,25 @@ class TestExternalPrefixProbe(unittest.TestCase):
         seed_host_entries(self.store, _group_key(0, 1))
         two = self._scheduler([self._group(), self._group(1)])
         self.assertEqual(two.peek_external_prefix_tokens(req, 0), 128)
+
+    def test_peek_takes_a_vllm_request(self):
+        # The probe reads the scheduler's own Request type: a field vLLM drops
+        # or renames must fail here, not silently disable the probe.
+        from vllm import SamplingParams
+        from vllm.v1.request import Request
+
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+
+        def request(**params):
+            req = Request("r", list(range(4 * 128 + 5)), SamplingParams(**params), None)
+            req.block_hashes = [_key(n) for n in range(4)]
+            return req
+
+        self.assertEqual(sched.peek_external_prefix_tokens(request(), 0), 4 * 128)
+        skip = request(skip_reading_prefix_cache=True)
+        self.assertEqual(sched.peek_external_prefix_tokens(skip, 0), 0)
 
     def test_connector_implements_protocol(self):
         from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe

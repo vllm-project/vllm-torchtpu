@@ -1039,7 +1039,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         sliding-window group is offloaded the estimate is 0, since its hit is
         a suffix window that this probe does not model.
         """
-        if request.skip_reading_prefix_cache:
+        # vLLM >= 0.34 bounds cache reads per request (prefix_cache_hit_limit:
+        # 0 for skip_reading_prefix_cache, the first scored row for prompt
+        # scoring); a bounded request reads no external KV, as upstream
+        # connectors check.
+        if request.skip_reading_external_kv:
             return 0
         block_hashes = request.block_hashes
         limit = max(request.num_tokens - 1, 0)
