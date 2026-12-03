@@ -296,6 +296,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "MOE_ADAPTIVE_2D_CHANNEL_SCALES": env_bool("MOE_ADAPTIVE_2D_CHANNEL_SCALES"),
     "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
+    # Qwen3.8-Flash FP4: requantize the routed experts from the checkpoint's
+    # block-128 FP8 to native FP4 (float4_e2m1fn, fp32 scale per
+    # QWEN4_EXP_MOE_FP4_BLOCK contraction rows, K-major) at load. Default off.
+    "QWEN4_EXP_MOE_FP4": env_bool("QWEN4_EXP_MOE_FP4"),
+    "QWEN4_EXP_MOE_FP4_BLOCK": env_int("QWEN4_EXP_MOE_FP4_BLOCK", 128),
     "MOE_ADAPTIVE_SC_FUSED_GATHER": env_bool("MOE_ADAPTIVE_SC_FUSED_GATHER"),
     "MOE_ADAPTIVE_SC_SLAB_SCATTER": env_bool("MOE_ADAPTIVE_SC_SLAB_SCATTER"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
