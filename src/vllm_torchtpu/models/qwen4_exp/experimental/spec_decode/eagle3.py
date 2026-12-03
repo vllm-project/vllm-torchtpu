@@ -489,9 +489,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self._decode_rows_model: torch.nn.Module | None = None
         self._decode_rows_warm = False
         self._draft_step0_warm = False
-        # The draft's QSA modules with a no-indexer-writes op
-        # (VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES); found on first use.
-        self._skip_write_modules: list[torch.nn.Module] | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -769,6 +766,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         last_token_indices: torch.Tensor,
         program: str = "auto",
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        del program
         """Draft step 0 of one chunk on the program that serves it.
 
         Row-selected step 0 evaluates the chunk's request capacity of rows on
@@ -821,8 +819,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
         decode = getattr(self, "_decode_rows_model", None)
         if (
-            program == "capacity"
-            or decode is None
+            decode is None
             or not self._decode_rows_serves(tokens)
             or chunk.num_reqs > decode_rows_count(tokens, K + 1)
         ):
@@ -840,28 +837,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             run(tokens, decode, serves)
             self._decode_rows_warm = True
         return run(tokens, decode, serves)
-
-    def _set_skip_indexer_writes(self, skip: bool) -> None:
-        """Pick the draft QSA ops traced next: without (``skip``) or with the
-        indexer cache writes. Only a program's first call reads it."""
-        modules = getattr(self, "_skip_write_modules", None)
-        if modules is None:
-            assert self.draft_model is not None
-            modules_fn = getattr(self.draft_model, "modules", None)
-            modules = [
-                m
-                for m in (modules_fn() if callable(modules_fn) else ())
-                if getattr(m, "_shared_skip_ops", None) is not None
-            ]
-            self._skip_write_modules = modules
-            if envs.VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES:
-                logger.info(
-                    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES: %d draft QSA layer(s) "
-                    "write their main KV only.",
-                    len(modules),
-                )
-        for m in modules:
-            m.skip_indexer_writes = skip
 
     def _validate_mtp_layer_count(self) -> None:
         """One nextn layer only: the proposer's per-step wiring assumes it.
@@ -2104,6 +2079,50 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
         return self._draft_rows_carry_and_token_impl(positions, indices, last_hidden)
 
+    def _draft_rows_carry_token_fresh_impl(
+        self,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+        last_hidden: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``VLLM_TPU_DRAFT_CARRY_ROWS_FRESH``: trim untrimmed ``[capacity, h]``
+        step-0 outputs inside the carry program and return the hidden carry as
+        a fresh buffer, avoiding eager ``[:rows]`` ``execute_as_strided`` copies."""
+        rows = indices.shape[0]
+        positions_carry, token = self._draft_rows_carry_and_token_impl(
+            positions, indices, last_hidden[:rows]
+        )
+        return positions_carry, token, hidden[:rows].clone()
+
+    @_static_shape_args
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _draft_rows_carry_token_fresh_compiled(
+        self,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+        last_hidden: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self._draft_rows_carry_token_fresh_impl(
+            positions, indices, last_hidden, hidden
+        )
+
+    def _draft_rows_carry_token_fresh(
+        self,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+        last_hidden: torch.Tensor,
+        hidden: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if positions.device.type == "tpu":
+            return self._draft_rows_carry_token_fresh_compiled(
+                positions, indices, last_hidden, hidden
+            )
+        return self._draft_rows_carry_token_fresh_impl(
+            positions, indices, last_hidden, hidden
+        )
+
     @_static_shape_args
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _draft_combine_hidden_states(
@@ -2330,9 +2349,16 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 num_rejected_np=rejected_np_per_chunk[ci],
                 last_token_indices=last_token_indices,
             )
+            untrimmed = None
             if self._draft_rows:
                 # Back from the fixed draft_rows length to the p carry rows.
                 rows = last_token_indices.shape[0]
+                if (
+                    envs.VLLM_TPU_DRAFT_CARRY_ROWS_FRESH
+                    and last_hidden.shape[0] > rows
+                    and hidden.shape[0] > rows
+                ):
+                    untrimmed = (last_hidden, hidden, rows)
                 last_hidden = self._fit_draft_rows_output(last_hidden, rows)
                 hidden = self._fit_draft_rows_output(hidden, rows)
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
@@ -2358,10 +2384,35 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             ):
                 # Position carry + first draft token in one program.
                 hidden_carry, last_hidden_carry = hidden, last_hidden
-                with set_model_tag("eagle_head"):
-                    positions_carry, fused_token0 = self._draft_rows_carry_and_token(
-                        positions, last_token_indices, last_hidden
-                    )
+                if (
+                    envs.VLLM_TPU_DRAFT_CARRY_ROWS_FRESH
+                    and untrimmed is not None
+                    and untrimmed[2] == last_token_indices.shape[0]
+                ):
+                    with set_model_tag("eagle_head"):
+                        positions_carry, fused_token0, hidden_carry = (
+                            self._draft_rows_carry_token_fresh(
+                                positions,
+                                last_token_indices,
+                                untrimmed[0],
+                                untrimmed[1],
+                            )
+                        )
+                    if not getattr(self, "_carry_rows_fresh_logged", False):
+                        self._carry_rows_fresh_logged = True
+                        logger.info(
+                            "DRAFT_CARRY_ROWS_FRESH: step 0 carry, token and "
+                            "hidden trimmed in one program (%d of %d rows)",
+                            untrimmed[2],
+                            untrimmed[0].shape[0],
+                        )
+                else:
+                    with set_model_tag("eagle_head"):
+                        positions_carry, fused_token0 = (
+                            self._draft_rows_carry_and_token(
+                                positions, last_token_indices, last_hidden
+                            )
+                        )
                 if self._carry_checks_done < 0:
                     self._check_carry_fused(
                         positions,
@@ -3706,6 +3757,40 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     ).to(runner.device)
                     out = self._draft_rows_carry_and_token(positions, idx, hid)
                     synchronize_tensors(out)
+            if envs.VLLM_TPU_DRAFT_CARRY_ROWS_FRESH:
+                # Step 0's untrimmed outputs are [capacity, hidden_size] and
+                # [capacity, carry_hidden_size]; carry rows p are below cap.
+                carry_hidden_size = self._draft_target_hidden_size()
+                caps = {
+                    int(c)
+                    for c in (
+                        runner.num_reqs_max_model_len,
+                        runner.num_reqs_most_model_len,
+                    )
+                    if c is not None
+                }
+                for cap in sorted(caps):
+                    full_last = torch.zeros(
+                        (cap, hidden_size), dtype=runner._hidden_states_dtype
+                    ).to(runner.device)
+                    # Distinct tensor from full_last so Dynamo does not compile
+                    # an aliased-input graph that serving never hits.
+                    full_carry = torch.zeros(
+                        (cap, carry_hidden_size), dtype=runner._hidden_states_dtype
+                    ).to(runner.device)
+                    for T in runner.num_tokens_paddings:
+                        for p in idx_sizes:
+                            if p > T or p >= cap:
+                                continue
+                            positions = torch.zeros(T, dtype=torch.int32).to(
+                                runner.device
+                            )
+                            idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                            synchronize_tensors(
+                                self._draft_rows_carry_token_fresh(
+                                    positions, idx, full_last, full_carry
+                                )
+                            )
 
     def _precompile_compute_logits(self) -> None:
         from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len

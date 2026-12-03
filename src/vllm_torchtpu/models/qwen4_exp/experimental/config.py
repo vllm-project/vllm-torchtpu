@@ -213,31 +213,40 @@ def _stage_bytes_per_block(cfg, groups, specs) -> int:
     return worst
 
 
-def pp_logical_block_factor(cfg) -> int:
-    """Scheduler block IDs per physical pool page on each pipeline stage.
+def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
+    """Install the TPU KV cache group size rule in this process now.
 
-    Greater than 1 only for a pipeline engine with the unified pool, static
-    pool sizing and prefix caching, where a stage writes only its own groups'
-    pages of the shared block-ID space (``stage_pages.py``).
+    The platform installs it at activation, but the config hook and pooled cache
+    can plan groups earlier. Under pipeline parallelism without multi-owner
+    packed compressed/main KV, Qwen4Exp relies on the ``"gcd"`` rule so its
+    lone PLE layer does not collapse group size to 1; default
+    ``TPU_KV_CACHE_GROUP_SIZE_RULE`` to ``"gcd"`` when unset (respecting any
+    explicit override) before applying the vLLM planner patch.
     """
-    factor = int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR)
-    if factor < 1:
-        raise ValueError("QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR must be at least 1")
-    if (
-        factor == 1
-        or int(getattr(cfg.parallel_config, "pipeline_parallel_size", 1) or 1) <= 1
-        or not use_unified_pool()
-        or not cfg.cache_config.enable_prefix_caching
-        or hbm_pool_sizing(cfg)
-    ):
-        return 1
-    return factor
+    from vllm_torchtpu import _patch_vllm_kv_cache_group_size
+
+    pp = (
+        int(
+            getattr(getattr(cfg, "parallel_config", None), "pipeline_parallel_size", 1)
+            or 1
+        )
+        if cfg is not None
+        else 1
+    )
+    multi_packed = layout is not None and (
+        len({owner for _, owner, _ in getattr(layout, "compressed_owners", ())}) > 1
+        or len({owner for _, owner, _ in getattr(layout, "main_owners", ())}) > 1
+    )
+    if pp > 1 and not multi_packed:
+        envs.ensure_default_kv_group_size_rule("gcd")
+    _patch_vllm_kv_cache_group_size()
 
 
 def native_cache_capacity(cfg, specs=None):
     """Size scheduler block IDs with the same upstream planner used at runtime."""
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
+    ensure_kv_group_size_rule(cfg)
     specs = native_cache_specs(cfg) if specs is None else specs
     groups = get_kv_cache_groups(cfg, specs)
     blocks_per_request = sum(
@@ -419,6 +428,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             from .pool_layout import pooled_cache_specs
 
             layout, specs = pooled_cache_specs(vllm_config)
+            ensure_kv_group_size_rule(vllm_config, layout)
             vllm_config.cache_config.block_size = layout.block_size
             # Upstream reserves this override for prefix caching. The model's
             # native pool specs carry the physical state-page span themselves.
@@ -435,9 +445,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
                 return
-            pages = native_cache_capacity(vllm_config, specs) * pp_logical_block_factor(
-                vllm_config
-            )
+            pages = native_cache_capacity(vllm_config, specs)
         else:
             pages = native_cache_capacity(vllm_config)
         if vllm_config.cache_config.num_gpu_blocks_override not in (None, pages):

@@ -171,6 +171,15 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
     return _get_str_env
 
 
+def _env_hc_prefill_tile() -> str | int | None:
+    raw = env_str("VLLM_TPU_HC_PREFILL_TILE", "")()
+    if not raw:
+        return None
+    if raw.lower() == "auto":
+        return "auto"
+    return env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
+
+
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
     """
     Same parsing as ``env_bool``, but an unset variable reads as ``None`` so
@@ -251,9 +260,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_ADAPTIVE_AG_LEAD_AXIS": env_bool("MOE_ADAPTIVE_AG_LEAD_AXIS"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
-    "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR": env_int(
-        "QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR", 1
-    ),
     "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL": env_bool(
         "QWEN4_EXP_PREFILL_SP_EXIT_ALL_TO_ALL"
     ),
@@ -286,9 +292,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CANDIDATE_VERIFY_SEED": env_bool("VLLM_TPU_CANDIDATE_VERIFY_SEED"),
     "VLLM_TPU_DIRECT_DISPATCH": env_bool("VLLM_TPU_DIRECT_DISPATCH"),
     "VLLM_TPU_DRAFT_CARRY_FUSED": env_bool("VLLM_TPU_DRAFT_CARRY_FUSED"),
+    "VLLM_TPU_DRAFT_CARRY_ROWS_FRESH": env_bool("VLLM_TPU_DRAFT_CARRY_ROWS_FRESH"),
     "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX": env_bool(
         "VLLM_TPU_DRAFT_CARRY_SHARD_ARGMAX", default=False
     ),
+    "VLLM_TPU_DRAFT_EMBED_H8": env_bool("VLLM_TPU_DRAFT_EMBED_H8", default=False),
+    "VLLM_TPU_DRAFT_EMBED_REPL": env_bool("VLLM_TPU_DRAFT_EMBED_REPL", default=False),
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": env_bool("VLLM_TPU_DRAFT_LM_HEAD_FP8", default=False),
     "VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD": env_bool("VLLM_TPU_DRAFT_SEED_BOOTSTRAP_PAD"),
     "VLLM_TPU_DRAFT_SEED_EXTRAS": env_bool("VLLM_TPU_DRAFT_SEED_EXTRAS"),
@@ -315,16 +324,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_GDN_V3_WINDOW_VERIFY": env_bool("VLLM_TPU_GDN_V3_WINDOW_VERIFY"),
     "VLLM_TPU_HC_PREFILL_COMBINE_MIX": env_bool("VLLM_TPU_HC_PREFILL_COMBINE_MIX"),
     "VLLM_TPU_HC_PREFILL_INJECT": env_bool("VLLM_TPU_HC_PREFILL_INJECT"),
-    "VLLM_TPU_HC_PREFILL_TILE": lambda: (
-        None
-        if not (
-            os.getenv("VLLM_TPU_HC_PREFILL_TILE") or ""  # experimental-env-read: served reference flags  # noqa: E501
-        ).strip()  # experimental-env-read: served reference flags
-        else "auto"
-        if os.getenv("VLLM_TPU_HC_PREFILL_TILE", "").strip().lower()  # experimental-env-read: served reference flags  # noqa: E501
-        == "auto"  # experimental-env-read: served reference flags
-        else env_nonnegative_int("VLLM_TPU_HC_PREFILL_TILE", 0)()
-    ),
+    "VLLM_TPU_HC_PREFILL_TILE": _env_hc_prefill_tile,
     "VLLM_TPU_HC_PREFILL_UP_T": env_bool("VLLM_TPU_HC_PREFILL_UP_T"),
     "VLLM_TPU_HC_PREFILL_WIDE_TILE": env_nonnegative_int(
         "VLLM_TPU_HC_PREFILL_WIDE_TILE", 0
@@ -334,6 +334,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         default=env_bool("TPU_QWEN4_HC_DECODE_FUSED")(),
     )(),
     "VLLM_TPU_HOST_TOKEN_LISTS": env_bool("VLLM_TPU_HOST_TOKEN_LISTS"),
+    "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT": env_bool("VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT"),
     "VLLM_TPU_MAMBA_TAIL_FOLD": env_bool("VLLM_TPU_MAMBA_TAIL_FOLD", default=False),
     "VLLM_TPU_MAMBA_TAIL_FOLD_DCP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_DCP", default=False
@@ -344,9 +345,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_DECODE_ROWS"),
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
-    "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
-        "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES"
-    ),
     "VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY": env_bool("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"),
     "VLLM_TPU_PINNED_TOKEN_COPY": env_bool("VLLM_TPU_PINNED_TOKEN_COPY"),
     "VLLM_TPU_PLE_CONV_HISTORY_FAST": env_bool("VLLM_TPU_PLE_CONV_HISTORY_FAST"),
@@ -425,6 +423,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_DECODE_SLOT_READ": env_bool(
         "VLLM_TPU_QSA_DECODE_SLOT_READ", default=False
     ),
+    "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE": env_bool("VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE"),
     "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE": env_bool(
         "VLLM_TPU_QSA_DRAFT_SELECTION_SLICE"
     ),
@@ -610,6 +609,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SUBST_EXTRACT_FUSED": env_bool("VLLM_TPU_SUBST_EXTRACT_FUSED"),
     "VLLM_TPU_SUBST_FRESH_IDS": env_bool("VLLM_TPU_SUBST_FRESH_IDS"),
     "VLLM_TPU_SUBST_IN_STEP_INPUTS": env_bool("VLLM_TPU_SUBST_IN_STEP_INPUTS"),
+    "VLLM_TPU_TARGET_EMBED_REPL": env_bool("VLLM_TPU_TARGET_EMBED_REPL", default=False),
     "VLLM_TPU_TOKEN_PADDING_REUSE": env_bool("VLLM_TPU_TOKEN_PADDING_REUSE"),
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
         "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0
@@ -651,6 +651,13 @@ def freeze_reads() -> None:
 
     _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
     __getattr__ = _getattr_and_keep
+
+
+def ensure_default_kv_group_size_rule(default: str = "gcd") -> None:
+    """Set TPU_KV_CACHE_GROUP_SIZE_RULE when unset, honoring explicit values."""
+    os.environ.setdefault(  # experimental-env-read: Qwen4Exp PP needs GCD grouping
+        "TPU_KV_CACHE_GROUP_SIZE_RULE", default
+    )
 
 
 def __dir__() -> list[str]:

@@ -89,6 +89,38 @@ from .pp import is_first_stage, is_last_stage, pipeline_size, stage_layers
 
 logger = init_logger(__name__)
 
+_VLLM_VOCAB_PARALLEL_EMBEDDING = VocabParallelEmbedding
+
+
+def replicated_lookup(table: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    """TP-summed vocab-parallel embedding lookup from one replicated table.
+
+    ``VocabParallelEmbedding`` returns the owner rank's row for every id in
+    ``[0, table.shape[0])`` and an exact zero row for every other id (negative
+    or vocab padding). Looking up the assembled full table gives the same
+    values without a TP all-reduce.
+    """
+    ids = input_ids.long()
+    valid = (ids >= 0) & (ids < table.shape[0])
+    rows = torch.nn.functional.embedding(ids * valid, table)
+    return rows.masked_fill(~valid.unsqueeze(-1), 0)
+
+
+class _ReplicatedTargetEmbedding(VocabParallelEmbedding):
+    """VocabParallelEmbedding that reads ``_q38_repl_table`` when bound.
+
+    Used by ``Qwen4ExpBackbone`` when ``VLLM_TPU_TARGET_EMBED_REPL=1`` so every
+    target forward path (stock, segment, whole-step, megakernel) skips the
+    embedding all-reduce once ``Qwen4ExpMTP.bind_replicated_embedding`` binds
+    the shared replicated table onto this module.
+    """
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        table = getattr(self, "_q38_repl_table", None)
+        if table is not None:
+            return replicated_lookup(table, input_)
+        return super().forward(input_)
+
 
 def _attn_out_full_name(layer, family: str, relative: str) -> str | None:
     """The ``attn_out_full`` parameter (relative to the layer) that checkpoint
@@ -840,8 +872,14 @@ class Qwen4ExpBackbone(nn.Module):
         # global index and name); the first stage embeds, the last mixes.
         self.stage = stage_layers(cfg)
         self.first_stage, self.last_stage = is_first_stage(cfg), is_last_stage(cfg)
+        embed_cls = (
+            _ReplicatedTargetEmbedding
+            if envs.VLLM_TPU_TARGET_EMBED_REPL
+            and VocabParallelEmbedding is _VLLM_VOCAB_PARALLEL_EMBEDDING
+            else VocabParallelEmbedding
+        )
         self.embed_tokens = (
-            VocabParallelEmbedding(t.vocab_size, t.hidden_size)
+            embed_cls(t.vocab_size, t.hidden_size)
             if self.first_stage
             else PPMissingLayer()
         )
@@ -890,6 +928,13 @@ class Qwen4ExpBackbone(nn.Module):
             else PPMissingLayer()
         )
         self.hidden_width = self.hc_count * t.hidden_size
+
+    def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        emb = self.embed_tokens
+        table = getattr(emb, "_q38_repl_table", None)
+        if table is not None:
+            return replicated_lookup(table, input_ids)
+        return emb(input_ids)
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -997,7 +1042,7 @@ class Qwen4ExpBackbone(nn.Module):
         if first_stage:
             hidden = inputs_embeds
             if hidden is None and not (sequence_parallel and self._sp_embed_rs()):
-                hidden = self.embed_tokens(input_ids)
+                hidden = self._embed_tokens(input_ids)
             if sequence_parallel:
                 sp.check_divisible(num_tokens)
                 if sp.microbatch_groups() > 1:
@@ -1069,6 +1114,7 @@ class Qwen4ExpBackbone(nn.Module):
         emb = self.embed_tokens
         return bool(
             envs.VLLM_TPU_QWEN4_EXP_SP_EMBED_RS
+            and getattr(emb, "_q38_repl_table", None) is None
             and getattr(emb, "tp_size", 1) > 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results`
             # field; its forward always all-reduces.
@@ -1133,6 +1179,7 @@ class Qwen4ExpBackbone(nn.Module):
         emb = self.embed_tokens
         if (
             not mk_envs.VLLM_TPU_MK_PLE_TRIM
+            or getattr(emb, "_q38_repl_table", None) is not None
             or emb.tp_size == 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results` field
             # (newer releases do): its forward always all-reduces, so a missing field
@@ -1220,7 +1267,7 @@ class Qwen4ExpBackbone(nn.Module):
             else None
         )
         combined = {} if merged is None else merged[1]
-        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        embedding = self._embed_tokens(input_ids) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         qsa_layers = [
@@ -1356,7 +1403,7 @@ class Qwen4ExpBackbone(nn.Module):
             input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups
         )
         combined = {} if merged is None else merged[1]
-        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        embedding = self._embed_tokens(input_ids) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         for h, group in enumerate(segment_call.head_groups):
@@ -1960,7 +2007,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
             return self.model(input_ids, positions, inputs_embeds, **kwargs)
 
     def embed_input_ids(self, input_ids):
-        return self.model.embed_tokens(input_ids)
+        return self.model._embed_tokens(input_ids)
 
     # compute_logits is exactly lm_head + logits_processor, so the
     # vocabulary-parallel greedy argmax (TPU_GREEDY_TOP_TOKENS) reproduces it.

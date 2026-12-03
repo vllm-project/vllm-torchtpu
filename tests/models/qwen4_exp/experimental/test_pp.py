@@ -1040,3 +1040,45 @@ def test_adapter_dummy_forward_uses_pp_forward_handoff(monkeypatch):
         through_handoff=True,
     )
     assert events == [("start", 4), ("end", False, 4)]
+
+
+def test_ensure_kv_group_size_rule_defaults_pp_to_gcd_and_respects_override(
+    monkeypatch,
+):
+    """ensure_kv_group_size_rule defaults unset TPU_KV_CACHE_GROUP_SIZE_RULE to
+    'gcd' for unpacked PP > 1, honors explicit overrides, and leaves PP=1 alone."""
+    import os
+
+    import vllm.v1.core.kv_cache_planning as kcp
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import config as qconfig
+
+    orig_fn = kcp._get_kv_cache_groups_uniform_page_size
+    unpacked_layout = NS(compressed_owners=(), main_owners=())
+    pp_cfg = NS(parallel_config=NS(pipeline_parallel_size=8))
+    pp1_cfg = NS(parallel_config=NS(pipeline_parallel_size=1))
+
+    # PP=1 leaves unset env untouched (stays "min", patch stays inert).
+    monkeypatch.delenv("TPU_KV_CACHE_GROUP_SIZE_RULE", raising=False)
+    monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig_fn)
+    monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    qconfig.ensure_kv_group_size_rule(pp1_cfg, unpacked_layout)
+    assert "TPU_KV_CACHE_GROUP_SIZE_RULE" not in os.environ
+    assert kcp._get_kv_cache_groups_uniform_page_size is orig_fn
+
+    # Explicit "min" override is respected even under PP > 1.
+    monkeypatch.setenv("TPU_KV_CACHE_GROUP_SIZE_RULE", "min")
+    monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig_fn)
+    monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    qconfig.ensure_kv_group_size_rule(pp_cfg, unpacked_layout)
+    assert os.environ["TPU_KV_CACHE_GROUP_SIZE_RULE"] == "min"
+    assert kcp._get_kv_cache_groups_uniform_page_size is orig_fn
+
+    # Unset under unpacked PP > 1 defaults to "gcd" and installs the patch.
+    monkeypatch.delenv("TPU_KV_CACHE_GROUP_SIZE_RULE", raising=False)
+    monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig_fn)
+    monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    qconfig.ensure_kv_group_size_rule(pp_cfg, unpacked_layout)
+    assert os.environ["TPU_KV_CACHE_GROUP_SIZE_RULE"] == "gcd"
+    assert kcp._get_kv_cache_groups_uniform_page_size is not orig_fn
+    assert getattr(kcp, "_tpu_group_size_patch", False) is True
