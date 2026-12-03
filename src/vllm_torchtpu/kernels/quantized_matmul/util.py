@@ -13,6 +13,8 @@
 # limitations under the License.
 """Utility functions for quantized matmul kernel."""
 
+import functools
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -62,6 +64,120 @@ def quantize_tensor(
         return x_q, scale.transpose(1, 2, 0).astype(jnp.float32)
     data_q, scale = quantize_block(x, axis=dim, target_dtype=dtype)
     return data_q, scale.astype(jnp.float32)
+
+
+# The FP8 dense-linear dot on TPU generations before 7.
+#
+# Those chips have no native float8_e4m3fn matmul format. With excess
+# precision not allowed, which is torch_tpu's default, XLA's e4m3fn x e4m3fn
+# dot_general there costs a time proportional to the WEIGHT on every call,
+# whatever the row count: 240 us for a [64, 5120] @ [5120, 4608] linear on
+# v6e. (Measured; why XLA does it was not traced.) A single-block Mosaic
+# kernel doing the same dot takes 23 us and returns the same result bit for
+# bit: 45 cases over the three DeepSeek-V4.1 linear shapes, 1 to 384 rows,
+# compared on the compiled bf16 output inside torch.compile(backend="tpu").
+#
+# Generation 7 keeps the XLA dot: its fp8 path is native and already fast.
+# VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 turns the kernel off everywhere.
+FP8_PALLAS_DOT_ENV = "VLLM_TPU_FP8_LINEAR_PALLAS_DOT"
+# The kernel holds both operands and the f32 result in VMEM at once, so it is
+# used only where they fit well inside the limit it is compiled with; larger
+# shapes keep the XLA dot.
+FP8_PALLAS_DOT_VMEM_LIMIT_BYTES = 100 << 20
+FP8_PALLAS_DOT_MAX_OPERAND_BYTES = 64 << 20
+# The shapes the kernel has been checked on: rows a whole number of 8 (the
+# callers pad to that already) and both feature axes whole lane blocks.
+_FP8_PALLAS_DOT_ROW_MULTIPLE = 8
+_FP8_PALLAS_DOT_LANES = 128
+_FP8_PALLAS_DOT_MAX_GENERATION = 6
+
+
+@functools.cache
+def _tpu_generation() -> int | None:
+    """This chip's TPU generation, or None where there is no TPU to ask."""
+    try:
+        from jax.experimental.pallas import tpu as pltpu
+
+        return int(pltpu.get_tpu_info().generation)
+    except Exception:  # noqa: BLE001 - no TPU, or a jax without the record
+        return None
+
+
+def fp8_dot_uses_pallas(x_q, w_q) -> bool:
+    """Whether `fp8_dot` runs this contraction in the single-block kernel.
+
+    Reads only `.shape` and `.dtype`, so a `jax.ShapeDtypeStruct` standing in
+    for an activation that has not been quantized yet is enough.
+    """
+    if os.environ.get(FP8_PALLAS_DOT_ENV, "1") == "0":
+        return False
+    fp8 = jnp.dtype(jnp.float8_e4m3fn)
+    if jnp.dtype(x_q.dtype) != fp8 or jnp.dtype(w_q.dtype) != fp8:
+        return False
+    if len(x_q.shape) != 2 or len(w_q.shape) != 2:
+        return False
+    m, k = x_q.shape
+    n = w_q.shape[1]
+    if (
+        m == 0
+        or m % _FP8_PALLAS_DOT_ROW_MULTIPLE
+        or k % _FP8_PALLAS_DOT_LANES
+        or n % _FP8_PALLAS_DOT_LANES
+    ):
+        return False
+    if k * n + m * k + 4 * m * n > FP8_PALLAS_DOT_MAX_OPERAND_BYTES:
+        return False
+    generation = _tpu_generation()
+    return generation is not None and generation <= _FP8_PALLAS_DOT_MAX_GENERATION
+
+
+def fp8_dot(x_q: jax.Array, w_q: jax.Array) -> jax.Array:
+    """`(m, k) @ (k, n)` on float8_e4m3fn operands, accumulated in f32.
+
+    The XLA dot_general everywhere except where `fp8_dot_uses_pallas` says
+    otherwise; see the note above for why and what was measured.
+    """
+    if not fp8_dot_uses_pallas(x_q, w_q):
+        return jax.lax.dot_general(
+            x_q,
+            w_q,
+            dimension_numbers=(((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    def kernel(x_ref, w_ref, o_ref):
+        o_ref[...] = jnp.dot(
+            x_ref[...], w_ref[...], preferred_element_type=jnp.float32
+        )
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((x_q.shape[0], w_q.shape[1]), jnp.float32),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=FP8_PALLAS_DOT_VMEM_LIMIT_BYTES
+        ),
+        name="fp8_linear_dot",
+    )(x_q, w_q)
+
+
+def fp8_dot_quantized_matmul(
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    """`xla_quantized_matmul` with quantized activations, on `fp8_dot`.
+
+    The same steps in the same order -- quantize the rows, contract, apply the
+    row scale, apply the channel scale, cast back -- with the contraction
+    alone handed to `fp8_dot`. Kept beside `xla_quantized_matmul` rather than
+    folded into it: that function is the reference other kernels are checked
+    against and several callers run it where a Pallas call is not wanted.
+    """
+    x_q, x_scale = quantize_tensor(x, w_q.dtype)
+    out = fp8_dot(x_q, w_q).astype(jnp.float32)
+    out *= x_scale
+    out *= jnp.expand_dims(w_scale, 0)
+    return out.astype(x.dtype)
 
 
 def next_multiple(x, multiple):

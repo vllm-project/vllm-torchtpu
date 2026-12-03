@@ -22,6 +22,7 @@ import torch
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 
+from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
 from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization import fp8
@@ -29,6 +30,17 @@ from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantLinearCon
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
 _K, _N = 256, 128
+
+
+@pytest.fixture(autouse=True)
+def _xla_fp8_dot(monkeypatch):
+    """Pin the FP8 dot to XLA: these tests assert WHICH XLA helper is called.
+
+    On a TPU generation before 7 the per-channel FP8 path contracts in a
+    single-block kernel instead (kernels/quantized_matmul/util.fp8_dot), which
+    would make the outcome depend on the host the suite runs on.
+    """
+    monkeypatch.setenv(quantized_matmul_util.FP8_PALLAS_DOT_ENV, "0")
 
 
 def _weights(seed=0):
@@ -215,3 +227,41 @@ def test_w8a16_skips_activation_rounding():
     err_w8a8 = np.abs(w8a8 - ref).max()
     err_w8a16 = np.abs(w8a16 - ref).max()
     assert err_w8a16 <= err_w8a8
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "generation,rows,max_rows,expect_kernel",
+    [
+        (6, 16, 0, True),  # v6e, W8A8: the single-block kernel
+        (6, 13, 0, True),  # rows are padded to 8 before the choice is made
+        (6, 16, 16, False),  # W8A16 keeps bf16 activations, so XLA
+        (7, 16, 0, False),  # tpu7x keeps the XLA dot
+    ],
+)
+def test_fp8_dot_kernel_serves_w8a8_below_generation_seven(
+    monkeypatch, generation, rows, max_rows, expect_kernel
+):
+    seen = []
+    k, n = 256, 128
+    monkeypatch.setenv(quantized_matmul_util.FP8_PALLAS_DOT_ENV, "1")
+    monkeypatch.setattr(quantized_matmul_util, "_tpu_generation", lambda: generation)
+
+    def kernel_path(x, w_q, w_s):
+        seen.append("kernel")
+        return jnp.zeros((x.shape[0], w_q.shape[1]), x.dtype)
+
+    def xla_path(x, w_q, w_s, quantize_activation=True):
+        seen.append("xla")
+        return jnp.zeros((x.shape[0], w_q.shape[1]), x.dtype)
+
+    monkeypatch.setattr(linear_common, "fp8_dot_quantized_matmul", kernel_path)
+    monkeypatch.setattr(linear_common, "xla_quantized_matmul", xla_path)
+    out = _quantized_matmul_jax(
+        jnp.ones((rows, k), jnp.bfloat16),
+        jnp.zeros((k, n), jnp.float8_e4m3fn),
+        jnp.ones((n,), jnp.float32),
+        w8a16_max_rows=max_rows,
+    )
+    assert out.shape == (rows, n)
+    assert seen == ["kernel" if expect_kernel else "xla"]

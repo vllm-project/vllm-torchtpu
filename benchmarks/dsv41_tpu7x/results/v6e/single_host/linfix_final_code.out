@@ -1,0 +1,83 @@
+#### dump off (subset)
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 generation=6 allow_excess_precision=False
+DUMP prequant_A_5           dot=xla |y|mean=1.1472 finite=True (30.0s)
+DUMP prequant_A_16          dot=xla |y|mean=1.1419 finite=True (29.8s)
+DUMP prequant_A_64          dot=xla |y|mean=1.1421 finite=True (27.0s)
+DUMP prequant_A_192         dot=xla |y|mean=1.1406 finite=True (23.0s)
+DUMP prequant_A_384         dot=xla |y|mean=1.141 finite=True (23.6s)
+DUMP prequant_B_13          dot=xla |y|mean=0.76507 finite=True (21.3s)
+DUMP prequant_B_192         dot=xla |y|mean=0.76484 finite=True (24.7s)
+DUMP prequant_C_13          dot=xla |y|mean=1.1392 finite=True (16.0s)
+DUMP prequant_C_192         dot=xla |y|mean=1.1406 finite=True (19.8s)
+DUMP quant_A_5              dot=xla |y|mean=1.1422 finite=True (28.3s)
+DUMP quant_A_16             dot=xla |y|mean=1.1473 finite=True (37.4s)
+DUMP quant_A_48             dot=xla |y|mean=1.1408 finite=True (38.0s)
+DUMP quant_A_64             dot=xla |y|mean=1.1408 finite=True (29.5s)
+DUMP quant_A_192            dot=xla |y|mean=1.1411 finite=True (18.0s)
+DUMP quant_A_384            dot=xla |y|mean=1.1409 finite=True (23.5s)
+DUMP quant_B_13             dot=xla |y|mean=0.76171 finite=True (28.6s)
+DUMP quant_B_64             dot=xla |y|mean=0.76514 finite=True (30.7s)
+DUMP quant_B_192            dot=xla |y|mean=0.76526 finite=True (26.4s)
+DUMP quant_C_13             dot=xla |y|mean=1.1389 finite=True (15.5s)
+DUMP quant_C_64             dot=xla |y|mean=1.1412 finite=True (17.6s)
+DUMP quant_C_192            dot=xla |y|mean=1.1418 finite=True (20.7s)
+#### dump on (default env)
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=None generation=6 allow_excess_precision=False
+DUMP prequant_A_5           dot=pallas |y|mean=1.1472 finite=True (1.5s)
+DUMP prequant_A_16          dot=pallas |y|mean=1.1419 finite=True (1.1s)
+DUMP prequant_A_64          dot=pallas |y|mean=1.1421 finite=True (1.3s)
+DUMP prequant_A_192         dot=pallas |y|mean=1.1406 finite=True (3.0s)
+DUMP prequant_A_384         dot=pallas |y|mean=1.141 finite=True (5.3s)
+DUMP prequant_B_13          dot=pallas |y|mean=0.76507 finite=True (0.7s)
+DUMP prequant_B_192         dot=pallas |y|mean=0.76484 finite=True (1.4s)
+DUMP prequant_C_13          dot=pallas |y|mean=1.1392 finite=True (0.6s)
+DUMP prequant_C_192         dot=pallas |y|mean=1.1406 finite=True (1.0s)
+DUMP quant_A_5              dot=pallas |y|mean=1.1422 finite=True (1.0s)
+DUMP quant_A_16             dot=pallas |y|mean=1.1473 finite=True (1.0s)
+DUMP quant_A_48             dot=pallas |y|mean=1.1408 finite=True (1.4s)
+DUMP quant_A_64             dot=pallas |y|mean=1.1408 finite=True (1.3s)
+DUMP quant_A_192            dot=pallas |y|mean=1.1411 finite=True (3.3s)
+DUMP quant_A_384            dot=pallas |y|mean=1.1409 finite=True (4.8s)
+DUMP quant_B_13             dot=pallas |y|mean=0.76171 finite=True (0.6s)
+DUMP quant_B_64             dot=pallas |y|mean=0.76514 finite=True (0.8s)
+DUMP quant_B_192            dot=pallas |y|mean=0.76526 finite=True (1.3s)
+DUMP quant_C_13             dot=pallas |y|mean=1.1389 finite=True (0.5s)
+DUMP quant_C_64             dot=pallas |y|mean=1.1412 finite=True (0.6s)
+DUMP quant_C_192            dot=pallas |y|mean=1.1418 finite=True (1.4s)
+#### compare off vs on
+CMP prequant_A_5           kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_A_16          kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_A_64          kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_A_192         kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_A_384         kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_B_13          kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_B_192         kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_C_13          kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP prequant_C_192         kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_5              kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_16             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_48             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_64             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_192            kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_A_384            kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_B_13             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_B_64             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_B_192            kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_C_13             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_C_64             kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP quant_C_192            kernel(off/on)=xla/pallas finite=True BITEXACT
+CMP total cases=21 differing=0 missing=[]
+#### time on (default env)
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=None generation=6 allow_excess_precision=False
+TIME prequant A rows= 64 dot=pallas:    23.0 us/matmul (from medians    23.1; t40=1.38 ms t120=3.22 ms; warmup 3s/6s)
+TIME prequant A rows=192 dot=pallas:    33.9 us/matmul (from medians    33.9; t40=1.75 ms t120=4.46 ms; warmup 4s/13s)
+TIME prequant B rows= 64 dot=pallas:    12.8 us/matmul (from medians    12.6; t40=1.03 ms t120=2.05 ms; warmup 2s/6s)
+TIME prequant C rows= 64 dot=pallas:     9.8 us/matmul (from medians     9.4; t40=0.86 ms t120=1.65 ms; warmup 2s/5s)
+TIME prequant A rows= 16 dot=pallas:    20.9 us/matmul (from medians    20.8; t40=1.29 ms t120=2.96 ms; warmup 2s/5s)
+TIME prequant A rows=384 dot=pallas:    50.0 us/matmul (from medians    49.9; t40=2.41 ms t120=6.41 ms; warmup 11s/22s)
+TIME quant    A rows= 64 dot=pallas:    23.1 us/matmul (from medians    22.9; t40=1.36 ms t120=3.20 ms; warmup 3s/5s)
+TIME quant    B rows= 64 dot=pallas:    12.4 us/matmul (from medians    12.8; t40=1.00 ms t120=1.99 ms; warmup 2s/5s)
+#### gate test
+#### w8a16 tests
+#### quantized_matmul kernel tests, fix on
+#### quantized_matmul kernel tests, fix off
