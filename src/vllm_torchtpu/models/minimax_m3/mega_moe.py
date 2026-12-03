@@ -34,6 +34,10 @@ With TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS (the served split-e4m3 shared expert)
 the kernel still computes the shared expert on bf16 activations: at least the
 split's precision, not its bits.
 
+TPU_MINIMAX_M3_MEGA_MOE_WDMA: the router and shared-expert weights reach the
+kernel as HBM refs and are DMA'd at kernel entry, under the barrier and the
+first all-reduce (kernel.mega_moe wdma). Same operands, same bits.
+
 Numerics: both all-reduces and the residual are bitwise with the flat Pallas
 all-reduce (within a bf16 ulp of the RH one, TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, and of the
 two-level one, whose pair sums round twice: TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS); the routed experts
@@ -110,7 +114,7 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
 def _jax_body(n, statics):
     from vllm_torchtpu.kernels.experimental.mega_moe import mega_moe
 
-    plus_one, gate_ek, topk, routed_scale, eps, bd2 = statics
+    plus_one, gate_ek, topk, routed_scale, eps, bd2, wdma = statics
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
              rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s):
@@ -122,7 +126,7 @@ def _jax_body(n, statics):
         # (kernel.mega_moe auto_bd2), both bodies giving the same bits.
         return mega_moe(x_attn, residual, nw, gate_w, bias, gu_w, gu_s, dn_w, dn_s, tpd_w, tpd_s, rank,
                         valid, n=n, topk=topk, routed_scale=routed_scale,
-                        eps=eps, bd2=bd2, gate_ek=gate_ek)
+                        eps=eps, bd2=bd2, gate_ek=gate_ek, wdma=wdma)
 
     return body
 
@@ -190,7 +194,8 @@ def arm(model: torch.nn.Module) -> int:
         h = int(norm.weight.shape[0])
         statics = (getattr(norm, norm_hoist._WEIGHT, None) is None, int(g.shape[1]) == h,
                    int(routed.top_k if hasattr(routed, "top_k") else runner.moe_config.experts_per_token),
-                   float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2))
+                   float(routed.routed_scaling_factor), float(norm.variance_epsilon), bool(moe_tp_dense.BD2),
+                   bool(envs.TPU_MINIMAX_M3_MEGA_MOE_WDMA))
         layer.__dict__[OP_ATTR] = _build_op(armed.mesh, tp.world_size, statics)
         count += 1
     logger.warning("[mega-moe] TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS=%d: Kernel A armed on %d layers%s", MAX_TOKENS,

@@ -215,3 +215,21 @@ def test_flat_table_under_moves_is_caught(padded_step, monkeypatch):
     monkeypatch.setattr(moe_redundant, "served_table", pre_fix)
     with pytest.raises(AssertionError, match="placeholder lists differ"):
         _check(padded_step, "moves")
+
+
+def test_wdma_flag_keeps_placeholders(padded_step, monkeypatch):
+    """TPU_MINIMAX_M3_MEGA_MOE_WDMA changes only the kernel's operand memory space: the torch subgraph's inputs
+    are the same with it off and on."""
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+
+    _set_mode(monkeypatch, "moves")
+    layer = _fake_layer()
+
+    def kernel_a(positions, x, residual):
+        return mega_moe.forward(layer, positions, x, residual, None)
+
+    def make_args(t):
+        return (torch.zeros(t, dtype=torch.int64), torch.ones(t, H), torch.ones(t, H))
+
+    assert_flag_keeps_placeholders(kernel_a, make_args, "TPU_MINIMAX_M3_MEGA_MOE_WDMA", monkeypatch,
+                                   num_tokens=(4, 8, 24))
