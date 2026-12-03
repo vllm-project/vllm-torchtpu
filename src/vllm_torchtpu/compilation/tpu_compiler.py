@@ -186,6 +186,16 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Startup, diagnostics, and orchestration only; these do not affect the
     # compiled model or custom-kernel lowering.
     "DP_SCHED_ENABLED",
+    # Engine-core / runner host-cycle scheduling only (core/defer_fin.py,
+    # core/fanin_late.py, core/preproc_in_wait.py, runner/gc_worker.py,
+    # runner/hostdiet.py).
+    "VLLM_TPU_DEFER_FIN",
+    "VLLM_TPU_FANIN_LATE",
+    "VLLM_TPU_PREPROC_IN_WAIT",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS",
     "VLLM_TPU_SRPT_ATTN_WORK_CAP",
     "VLLM_TPU_SRPT_ATTN_TILE_TOKENS",

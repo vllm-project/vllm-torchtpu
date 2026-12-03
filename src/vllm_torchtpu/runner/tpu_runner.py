@@ -161,6 +161,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
+    SequenceLayoutPlan,
     create_sequence_layout_planner,
 )
 from vllm_torchtpu.logger import init_logger
@@ -170,7 +171,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.runner import greedy_top_tokens
+from vllm_torchtpu.runner import gc_worker, greedy_top_tokens, hostdiet
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
@@ -919,6 +920,7 @@ class TPUModelRunner(GPUModelRunner):
         # wrong scope and fails silently. See `_init_phased_profiling`.
         self._profiler_rank = profiler_rank
         self._profiler_world_size = profiler_world_size
+        hostdiet.set_rank(profiler_rank)
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         self._pcp_enabled = pcp_config.enabled
         self._mtp_enabled = pcp_config.speculative_method == "mtp"
@@ -2656,11 +2658,133 @@ class TPUModelRunner(GPUModelRunner):
                     n *= 4
                 synchronize_tensors(pools)
 
+    def _hd_rejected_index(
+        self,
+        seq_idx_np: np.ndarray,
+        pos_idx_np: np.ndarray,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+    ) -> bool:
+        """Vectorized rejected-count seq/pos index build for `_prepare_inputs`.
+
+        Bitwise-identical to the per-request loop; returns False to leave the
+        arrays untouched for the stock loop.
+        """
+        if num_reqs > seq_idx_np.shape[0] or num_reqs < hostdiet.REQVEC_MIN_REQS:
+            return False
+        ids = self.input_batch.req_ids[start_index : start_index + num_reqs]
+        if len(ids) != num_reqs:
+            return False
+        n = np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int64)
+        if n.shape[0] != num_reqs:
+            return False
+        assert self._pre_async_results is not None
+        copy_map = self._pre_async_results.req_id_to_index_copy
+        try:
+            pos = np.fromiter(
+                (copy_map.get(r, -1) for r in ids), dtype=np.int64, count=num_reqs
+            )
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if pos.size and (pos.min() < -1 or pos.max() > np.iinfo(np.int32).max):
+            return False
+        hostdiet.count("reqvec_reject")
+        seq_idx_np[:num_reqs] = pos
+        rep = np.repeat(pos, n)
+        m = min(rep.shape[0], pos_idx_np.shape[0])
+        pos_idx_np[:m] = rep[:m]
+        return True
+
+    def _hd_substitution_indices(
+        self,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Vectorized `_prepare_async_token_substitution_indices` via numpy.
+
+        Returns bitwise-identical int32 index arrays, or None to run stock loop.
+        """
+        pre = self._pre_async_results
+        if pre is None or num_reqs < hostdiet.REQVEC_MIN_REQS:
+            return None
+        # PCP token sharding remaps inputs beyond the layout plan: stock loop.
+        if getattr(self, "_pcp_enabled", False):
+            return None
+        pcp_manager = getattr(self, "pcp_manager", None)
+        if pcp_manager is not None and pcp_manager.sharding_plan is not None:
+            return None
+        layout_plan = self._last_sequence_layout_plan
+        lo = hi = 0
+        remap = None
+        if layout_plan is not None:
+            if type(layout_plan) is not SequenceLayoutPlan:
+                return None
+            token_slice = layout_plan.token_slice
+            if token_slice.step not in (None, 1) or token_slice.stop is None:
+                return None
+            lo = int(token_slice.start or 0)
+            hi = int(token_slice.stop)
+            remap = layout_plan._request_major_to_packed_token_indices
+        ids = self.input_batch.req_ids[start_index : start_index + num_reqs]
+        if len(ids) != num_reqs or None in ids:
+            return None
+        stride = 1
+        if (
+            self.speculative_config is not None
+            and pre.spec_decode_num_rejected_tokens is not None
+        ):
+            stride = 1 + self.speculative_config.num_speculative_tokens
+        copy_map = pre.req_id_to_index_copy
+        n = np.asarray(num_scheduled_tokens_per_req[:num_reqs], dtype=np.int64)
+        if n.shape[0] != num_reqs:
+            return None
+        keep = np.fromiter((r in copy_map for r in ids), dtype=bool, count=num_reqs)
+        try:
+            src_pos = np.fromiter(
+                (copy_map.get(r, 0) for r in ids), dtype=np.int64, count=num_reqs
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
+        hostdiet.count("reqvec_subst")
+        starts = np.cumsum(n) - n
+        rep_n = n[keep]
+        total = int(rep_n.sum())
+        empty = (np.array([], dtype=np.int32), np.array([], dtype=np.int32))
+        if total == 0:
+            return empty
+        offs = np.arange(total, dtype=np.int64) - np.repeat(
+            np.cumsum(rep_n) - rep_n, rep_n
+        )
+        request_major = np.repeat(starts[keep], rep_n) + offs
+        src = np.repeat(src_pos[keep] * stride, rep_n) + offs
+        if layout_plan is None:
+            cur = request_major
+        else:
+            packed = (
+                request_major
+                if remap is None
+                else np.asarray(remap)[request_major].astype(np.int64)
+            )
+            inside = (packed >= lo) & (packed < hi)
+            cur = packed[inside] - lo
+            src = src[inside]
+            if cur.shape[0] == 0:
+                return empty
+        return cur.astype(np.int32), src.astype(np.int32)
+
     def _prepare_async_token_substitution_indices(
         self, start_index: int, num_reqs: int, num_scheduled_tokens_per_req: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         if self._pre_async_results is None:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
+        if hostdiet.reqvec_enabled():
+            fast = self._hd_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+            if fast is not None:
+                return fast
 
         token_in_tpu_cur_input_indices_list = []
         token_in_tpu_pre_next_tokens_indices_list = []
@@ -3054,6 +3178,8 @@ class TPUModelRunner(GPUModelRunner):
             else scheduler_output
         )
         result = super()._update_states(base_output)
+        if gc_worker.is_policy_on():
+            gc_worker.untrack_new(self.requests, scheduler_output)
         self._min_tokens.discard(scheduler_output.finished_req_ids)
         for new_req in scheduler_output.scheduled_new_reqs:
             self._min_tokens.add(new_req.req_id, new_req.sampling_params)
@@ -3081,13 +3207,37 @@ class TPUModelRunner(GPUModelRunner):
         # Wait even when there is nothing to roll back: both callers drop these
         # results afterwards, and on non-output TP ranks they can be the only
         # owner of the in-flight D2H copy (#985).
+        if gc_worker.is_log_on():
+            gc_worker.step_wait()
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
         pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
         max_gen_len = pre_next_tokens_cpu.shape[-1]
 
-        if max_gen_len == 1:
+        hd_commit = (
+            hostdiet.reqvec_enabled()
+            and max_gen_len > 1
+            and len(pre_request_seq_lens) >= hostdiet.REQVEC_MIN_REQS
+            and pre_next_tokens_cpu.device.type == "cpu"
+            and pre_next_tokens_cpu.dtype in (torch.int32, torch.int64)
+            and not pre_next_tokens_cpu.requires_grad
+        )
+        hd_rows: list[int] = []
+        hd_cols: list[int] = []
+        hd_vals: list[int] = []
+        if hd_commit:
+            hostdiet.count("reqvec_commit")
+            arr = pre_next_tokens_cpu.numpy()
+            valid_np = arr != INVALID_TOKEN_ID
+            gen_lens = valid_np.sum(axis=1).tolist()
+            flat = arr[valid_np].tolist()
+            valid_sampled_token_ids = []
+            off = 0
+            for n_ in gen_lens:
+                valid_sampled_token_ids.append(flat[off : off + n_])
+                off += n_
+        elif max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         else:
             valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
@@ -3144,7 +3294,15 @@ class TPUModelRunner(GPUModelRunner):
                 f"req {req_id}: write end {end_tok_idx} exceeds max_model_len "
                 f"{self.input_batch.token_ids_cpu.shape[1]}"
             )
+            if hd_commit and start_idx >= 0:
+                n_s = end_tok_idx - start_idx
+                hd_rows.extend([req_idx] * n_s)
+                hd_cols.extend(range(start_idx, end_tok_idx))
+                hd_vals.extend(sampled_ids)
+                continue
             self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
+        if hd_commit and hd_rows:
+            self.input_batch.token_ids_cpu[hd_rows, hd_cols] = hd_vals
 
     def _update_placeholder(
         self,
@@ -3544,9 +3702,16 @@ class TPUModelRunner(GPUModelRunner):
 
             # Get batched arange.
             # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-            arange = np.concatenate(
-                [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
-            )
+            if hostdiet.reqvec_enabled() and num_reqs >= hostdiet.REQVEC_MIN_REQS:
+                hostdiet.count("reqvec_arange")
+                n64 = num_scheduled_tokens_per_req.astype(np.int64)
+                arange = np.arange(
+                    int(n64.sum()), dtype=self.arange_np.dtype
+                ) - np.repeat(np.cumsum(n64) - n64, n64).astype(self.arange_np.dtype)
+            else:
+                arange = np.concatenate(
+                    [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+                )
 
             # Get positions.
             positions_np = self.positions_np[:total_num_scheduled_tokens]
@@ -3703,7 +3868,17 @@ class TPUModelRunner(GPUModelRunner):
             seq_idx_np = np.full(target_num_reqs, -1, dtype=np.int32)
             pos_idx_np = np.full(padded_total_num_scheduled_tokens, -1, dtype=np.int32)
             acc = 0
-            for i in range(num_reqs):
+            if hostdiet.reqvec_enabled() and self._hd_rejected_index(
+                seq_idx_np,
+                pos_idx_np,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+            ):
+                num_reqs_loop = 0
+            else:
+                num_reqs_loop = num_reqs
+            for i in range(num_reqs_loop):
                 req_id = self.input_batch.req_ids[start_index + i]
                 n_sched = int(num_scheduled_tokens_per_req[i])
                 pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
@@ -4319,6 +4494,8 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if hostdiet.any_enabled():
+            hostdiet.step()
         if self._token_copy_handoff is not None:
             self._token_copy_handoff.begin_step()
         if self._guard_eval_skipper.pending:
