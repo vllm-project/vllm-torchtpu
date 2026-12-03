@@ -1039,18 +1039,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Size lse_rescale_head_major's scoped VMEM limit to its blocks (4 x the
     # tile-padded partial + result block + 4 MiB, at most 3/4 of VMEM) at the
-    # decode token counts in lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS (64)
+    # decode token counts in lse_rescale.LSE_RESCALE_RIGHT_SIZE_TOKENS (64, 80)
     # instead of reserving 3/4 of VMEM, so the o_proj weight prefetch that follows
     # can start while it runs. Read at trace time, at the call site (dcp_comm).
     # Off by default: measured on GLM-5.2 NVFP4 DCP8 decode with the 64-token MLA
     # output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS=64) and the backbone's bf16
     # reduce-scatter wire (TPU_DCP_RS_OUT_PRECISION, on by default). The table holds
-    # 64 because a serving A/B measured it faster there against its control; 80
-    # tokens also ran faster, by less and without that check, so it is not in the
-    # table. Other models and DCP sizes are unmeasured. A serving A/B that
-    # shows the sized limit faster in another configuration adds that token count
-    # to the table and turns this on by default there; once it is on by default
-    # wherever it applies, the flag goes. A slowdown keeps it off there.
+    # 64 because a serving A/B measured it faster there against its control, and 80
+    # because the same A/B read 80-token steps faster too, by less and without a
+    # control for that count. Other models and DCP sizes are unmeasured. A serving
+    # A/B that shows the sized limit faster in another configuration adds that token
+    # count to the table and turns this on by default there; once it is on by
+    # default wherever it applies, the flag goes. A slowdown keeps it off there.
     "TPU_LSE_RESCALE_RIGHT_SIZE": env_bool("TPU_LSE_RESCALE_RIGHT_SIZE", default=False),
     # Its o_proj and all-reduce run in chunks of this many tokens (a multiple
     # of 128), pipelined: each chunk's all-reduce under the next chunk's

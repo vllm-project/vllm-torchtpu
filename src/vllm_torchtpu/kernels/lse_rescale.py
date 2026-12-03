@@ -184,8 +184,10 @@ def lse_rescale_quantize(
 # right_size (TPU_LSE_RESCALE_RIGHT_SIZE, read at the call site). Every other
 # call reserves 3/4 of VMEM. In the compiled 64-token GLM-5.2 DCP decode program
 # measured, XLA did not prefetch o_proj's weight across this kernel with the 3/4
-# reservation and did with the sized one; 64 is the count measured faster.
-LSE_RESCALE_RIGHT_SIZE_TOKENS = (64,)
+# reservation and did with the sized one; 64 is the count measured faster against
+# its control. 80 is in the table on weaker evidence: the same serving A/B read its
+# 80-token steps faster too, by less and without a control for that count.
+LSE_RESCALE_RIGHT_SIZE_TOKENS = (64, 80)
 
 
 def _head_major_vmem_limit(

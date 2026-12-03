@@ -158,7 +158,7 @@ def test_vmem_limit_off_is_three_quarters(tokens):
 
 
 @pytest.mark.parametrize(
-    "tokens,mib", [(48, 48), (64, 36), (80, 48), (96, 48), (128, 48), (4096, 48)]
+    "tokens,mib", [(48, 48), (64, 36), (80, 44), (96, 48), (128, 48), (4096, 48)]
 )
 def test_vmem_limit_at_the_decode_shapes(tokens, mib):
     # 64 heads x 512 lanes, bf16 in and out (the GLM-5.2 DCP decode): 128 KiB
