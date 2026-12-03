@@ -623,16 +623,27 @@ def _scalars(kern, has_rank, has_tab, *refs, **kw):
 _N_OPS = 12  # operands per layer after the scalar prefetch
 
 
-def _kernel_x2(rank_ref, tab_ref, *refs, **kw):
+def _kernel_x2(rank_ref, tab_ref, *refs, x2w=False, **kw):
     """x2 (timing probe, M1): two consecutive MoE tails in one call, with no attention between them. Layer 2's
     o_proj partial and residual operands get + bf16(layer-1 output * 1e-30) first (the microbench chain's glue),
     so its first all-reduce cannot start before layer 1 has finished. One barrier per call: layer 2 skips it, as
     its first all-reduce only writes buffers (recv1 / y1, the AR1 semaphores) every peer finished reading in
-    layer 1 before it sent anything for layer 2, and the two all-reduces of a layer use disjoint buffers."""
-    a, b = refs[:_N_OPS], refs[_N_OPS:2 * _N_OPS]
+    layer 1 before it sent anything for layer 2, and the two all-reduces of a layer use disjoint buffers.
+    x2w: layer 2's router / shared-expert weights are HBM operands DMA'd into VMEM scratch at entry, under layer 1
+    (no XLA prefetch of two layers' weights)."""
+    a, b = refs[:_N_OPS], list(refs[_N_OPS:2 * _N_OPS])
     out_ref, resout_ref = refs[2 * _N_OPS:2 * _N_OPS + 2]
     mid_out, mid_res, xa2v, res2v, *scr = refs[2 * _N_OPS + 2:]
+    if x2w:
+        g2, w12, w22, wsem2, *scr = scr
+        wcp = [pltpu.make_async_copy(b[7 + i], dst, wsem2.at[i]) for i, dst in enumerate((g2, w12, w22))]
+        for c in wcp:
+            c.start()
+        b[7:10] = [g2, w12, w22]
     _kernel(rank_ref, tab_ref, *a, mid_out, mid_res, *scr, **kw)
+    if x2w:
+        for c in wcp:
+            c.wait()
     d = mid_out[...] * jnp.asarray(1e-30, BF16)
     xa2v[...] = b[0][...] + d
     res2v[...] = b[1][...] + d
@@ -642,7 +653,7 @@ def _kernel_x2(rank_ref, tab_ref, *refs, **kw):
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
-           ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset()):
+           ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False):
     fs = f2 // 2
     assert layers in (1, 2) and not (layers == 2 and (debug or wdma)), (layers, debug, wdma)
     k = h
@@ -654,13 +665,17 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     kern = functools.partial(
         _kernel if layers == 1 else _kernel_x2, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
-        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis)
+        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
+        **({"x2w": x2w} if layers == 2 else {}))
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
                  jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     # x2: layer 1's (out, residual) and layer 2's glued (o_proj partial, residual), ahead of the shared scratch.
     scratch = [pltpu.VMEM((mp, h), BF16)] * (4 if layers == 2 else 0)
+    if layers == 2 and x2w:
+        scratch += [pltpu.VMEM((e, h) if gate_ek else (h, e), gate_dtype), pltpu.VMEM((h, is2), sw_dtype),
+                    pltpu.VMEM((is2 // 2, h), sw_dtype), pltpu.SemaphoreType.DMA((3,))]
     scratch += [
         pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),  # AR1
         pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),  # AR2 (+ src)
@@ -696,6 +711,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     used += ((ar_shot & 1) + (ar_shot >> 1 & 1)) * _nbytes((n, mp, h), BF16)
     used += _nbytes((e, h), BF16) if gate_pre else 0
     used += (layers - 1) * (4 * _nbytes((mp, h), BF16) + 2 * _nbytes((mp, h), BF16))  # x2 scratch + 2nd inputs
+    if layers == 2 and x2w:
+        used += _nbytes((e, h), gate_dtype) + _nbytes((h, is2), sw_dtype) + _nbytes((is2 // 2, h), sw_dtype)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     kern = functools.partial(_scalars, kern, rank_axis is None, bool(hier))
     return pl.pallas_call(
@@ -707,7 +724,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
             num_scalar_prefetch=int(bool(hier)) + int(rank_axis is None),
             in_specs=([hbm] * 12 if "inany" in parse_probe(probe)[0] else
                       [vmem] * 7 + [hbm if wdma or "wany" in parse_probe(probe)[0] else vmem] * 3 + [hbm] * 2)
-            * layers,
+            + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1),
             out_specs=tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs)),
             scratch_shapes=scratch,
         ),
@@ -727,7 +744,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
-             copts=()):
+             copts=(), x2w=False):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -793,7 +810,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
                   hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
                   None if ar2l is None or hier_mode is not None else int(ar2l), 1 if second is None else 2,
-                  rank_axis, frozenset(copts))
+                  rank_axis, frozenset(copts), bool(x2w and second is not None))
     if set(copts) - {"sdb", "dsc", "dbc"}:
         raise ValueError(copts)
     pre = (() if rank_axis is not None else (rank.reshape(1).astype(jnp.int32),)) + ((tab,) if hier_mode else ())
