@@ -169,8 +169,21 @@ class DeviceDecodeController:
             # A device step returns no routed experts.
             ("routed experts", r.vllm_config.aux_output_config.enabled),
             ("enforce_eager", r.model_config.enforce_eager),
+            # VLLM_TPU_DEVICE_DECODE_SAMPLERS and _LOGPROBS name no variant
+            # this configuration reaches, e.g. only "top" at max_logprobs 0.
+            ("no head program to compile", not self.head_variants()),
         )
         return [name for name, unsupported in checks if unsupported]
+
+    def head_variants(self) -> list[SamplerVariant]:
+        """The sampler variants the head compiles for: each one a batch can
+        need under this configuration, kept to the sampler graphs and logprob
+        widths VLLM_TPU_DEVICE_DECODE_SAMPLERS and _LOGPROBS name when set."""
+        return SamplerVariant.all_variants(
+            self.runner,
+            envs.VLLM_TPU_DEVICE_DECODE_SAMPLERS,
+            envs.VLLM_TPU_DEVICE_DECODE_LOGPROBS,
+        )
 
     def precompile_heads(self) -> None:
         """Compiles the head and the stock-path noise programs. Runs from
@@ -180,7 +193,24 @@ class DeviceDecodeController:
         if self.static_gate_failures():
             return
         r = self.runner
-        variants = SamplerVariant.all_variants(r)
+        variants = self.head_variants()
+        samplers = envs.VLLM_TPU_DEVICE_DECODE_SAMPLERS
+        logprobs = envs.VLLM_TPU_DEVICE_DECODE_LOGPROBS
+        if samplers is not None or logprobs is not None:
+            logger.info_once(
+                "VLLM_TPU_DEVICE_DECODE_SAMPLERS=%s, "
+                "VLLM_TPU_DEVICE_DECODE_LOGPROBS=%s: the device-decode head "
+                "compiles %d of the %d sampler variants this configuration "
+                "reaches (%s). A pure-decode step that needs another one runs "
+                "on the stock path.",
+                ",".join(samplers) if samplers is not None else "unset",
+                ",".join(logprobs) if logprobs is not None else "unset",
+                len(variants),
+                len(SamplerVariant.all_variants(r)),
+                ", ".join(
+                    sorted({f"{v.sampler_kind}/{v.logprob_kind}" for v in variants})
+                ),
+            )
         self.registry.update(precompile_head(r, variants, r.num_reqs_paddings))
         self.registry.update(self._precompile_stock_uniform())
 
