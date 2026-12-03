@@ -98,6 +98,7 @@ _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
+_COST_TRACED: set[int] = set()
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -150,6 +151,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
                 cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+                if 0 < cost_min_rows <= rows and rows not in _COST_TRACED:
+                    # JAX trace time (once per bucket): arming proof.
+                    _COST_TRACED.add(rows)
+                    logger.warning("tp_all_reduce: flat kernel carries the cost estimate"
+                                   " for [%d, %d] (TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS=%d)",
+                                   rows, hidden, cost_min_rows)
                 out = (
                     kernel.all_reduce(x, rank, n, direct_rows, cost_min_rows)
                     if cost_min_rows
