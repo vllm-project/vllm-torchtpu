@@ -8,10 +8,9 @@ common/host_transfer.py. Downloads rebind each producer's PJRT buffer.
 
 import ctypes
 import math
-from dataclasses import dataclass
-from functools import cached_property
 from typing import Any
 
+import numpy as np
 import torch
 from torch_tpu._internal import sync
 from torch_tpu._internal.compile import tpu_torch_compile
@@ -124,17 +123,34 @@ class PreparedEngramUpload:
         self.wait()
 
 
-@dataclass
 class _DownloadBuffer:
-    buffer: Any
-    physical_words: int
-    layout: Any
-    # Logical destination for layouts whose tiles must be reordered.
-    logical: torch.Tensor | None = None
+    """Host storage of one hash shape and layout, and the reorder into its
+    logical order, both reused by every download of that shape."""
 
-    @cached_property
-    def words(self) -> torch.Tensor:
-        return _host_words(self.buffer, self.physical_words)
+    def __init__(self, shape: tuple[int, ...], layout: Any) -> None:
+        self.shape = shape
+        self.layout = layout
+        self.physical_shape, self.permutation, self.padded = _hash_layout(shape, layout)
+        self.physical_words = math.prod(self.physical_shape)
+        self.buffer = raw_transfer.RawHostBuffer(self.physical_words * 4)
+        self.result: torch.Tensor | None = None
+        self.tiles = self.logical = None
+
+    def bind_views(self) -> None:
+        """Views of the host storage; a transfer must have bound (allocated)
+        it first."""
+        words = _host_words(self.buffer, self.physical_words)
+        tiles = words.numpy().reshape(self.physical_shape).transpose(self.permutation)
+        crop = tuple(slice(0, size) for size in self.shape)
+        if tiles.flags.c_contiguous:
+            self.result = words.view(self.padded)[crop]
+            return
+        # Reordering tiles needs a copy: into a reused destination, as numpy's
+        # strided copy rather than a chain of per-step tensor ops.
+        logical = torch.empty(self.padded, dtype=words.dtype)
+        self.tiles = tiles
+        self.logical = logical.numpy().reshape(tiles.shape)
+        self.result = logical[crop]
 
 
 class EngramHashDownload:
@@ -160,27 +176,19 @@ class EngramHashDownload:
             raise RuntimeError(
                 "Engram raw hash download requires a materialized buffer"
             )
-        shape = tuple(hashes.shape)
-        physical_shape, permutation, padded = _hash_layout(shape, layout)
-        physical_words = math.prod(physical_shape)
-        key = (hashes.device, shape)
+        key = (hashes.device, tuple(hashes.shape))
         storage = self._buffers.get(key)
         if storage is None or storage.layout != layout:
-            buffer = raw_transfer.RawHostBuffer(physical_words * 4)
-            storage = _DownloadBuffer(buffer, physical_words, layout)
-            self._buffers[key] = storage
+            storage = self._buffers[key] = _DownloadBuffer(key[1], layout)
         # Rebind each step: compiled hashes may use a new device allocation.
-        # Binding allocates RawHostBuffer before storage.words creates its view.
+        # Binding allocates RawHostBuffer before bind_views views it.
         transfer = raw_transfer.PreparedTorchRawTransfer(
             hashes, storage.buffer, unsafe_skip_buffer_lock=False
         )
+        if storage.result is None:
+            storage.bind_views()
         with torch.profiler.record_function("engram::hash_d2h"):
             transfer.d2h()
-        words = storage.words.view(physical_shape).permute(permutation)
-        if not words.is_contiguous():
-            # Reordering tiles needs a copy. Reuse its destination like the
-            # host buffer: allocating it took ~200 us per decode step.
-            if storage.logical is None:
-                storage.logical = torch.empty(padded, dtype=words.dtype)
-            words = storage.logical.view(words.shape).copy_(words)
-        return words.view(padded)[tuple(slice(0, size) for size in shape)]
+        if storage.tiles is not None:
+            np.copyto(storage.logical, storage.tiles)
+        return storage.result
