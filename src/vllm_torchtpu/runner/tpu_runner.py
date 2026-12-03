@@ -3142,22 +3142,6 @@ class TPUModelRunner(GPUModelRunner):
         else:
             return np.array([], dtype=np.int32), np.array([], dtype=np.int32)
 
-    def _spec_verify_chunk_logits(
-        self,
-        hidden_states: torch.Tensor,
-        md: SpecDecodeMetadata,
-        cur_start_idx: int,
-        cur_end_idx: int,
-    ) -> torch.Tensor | None:
-        """The logits of a spec-verify chunk computed by a model runner
-        subclass, or None (the default) for the runner's own LM head call.
-
-        Called on the last PP stage for a chunk with spec-decode metadata, no
-        greedy top-token head and no distributed sampling. A subclass that
-        returns logits must also sample them: its `_sample_spec_verify_chunk`
-        receives what this returns."""
-        return None
-
     def _substitute_fresh_ids(
         self,
         input_ids: torch.Tensor,
@@ -5743,20 +5727,6 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
-                    elif (
-                        spec_decode_metadata is not None
-                        and chunk_dist_mode is None
-                        and (
-                            verify_logits := self._spec_verify_chunk_logits(
-                                hidden_states,
-                                spec_decode_metadata,
-                                start_index,
-                                end_index,
-                            )
-                        )
-                        is not None
-                    ):
-                        logits = verify_logits
                     elif chunk_dist_mode is not None:
                         logits = self.select_sample_hidden_states(
                             hidden_states, logits_indices
