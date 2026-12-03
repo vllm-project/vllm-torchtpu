@@ -83,7 +83,6 @@ def _scheduler(
 ):
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler.connector = connector
-    scheduler._spread_max_prefix = 0
     scheduler._init_warm_first(enabled, aging, tier, window)
     scheduler.policy = policy
     scheduler.waiting = FCFSRequestQueue()

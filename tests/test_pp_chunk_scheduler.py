@@ -48,7 +48,6 @@ def _scheduler(
     schedule=None,
     lone_prompt=True,
     equal_cost=True,
-    spread_max_prefix=0,
 ) -> TpuPipelineChunkScheduler:
     """A scheduler as the engine hook leaves it: with ``cost``, after
     ``install_cost_model``; with only ``granularity``, after
@@ -56,7 +55,6 @@ def _scheduler(
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._lone_prompt = lone_prompt
     scheduler._equal_cost = equal_cost
-    scheduler._spread_max_prefix = spread_max_prefix
     scheduler._init_warm_first(False, 0.0)
     scheduler._cost = cost
     scheduler._granularity = cost.granularity if cost is not None else granularity
@@ -551,97 +549,3 @@ def test_an_unclipped_mtp_prompt_runs_whole_with_internal_checkpoints(
     assert scheduler._mamba_block_aligned_split(request, 8191) == chunk
     assert scheduler._clips == 0
     assert scheduler._step_prefill_tokens == chunk
-
-
-# Long-context sparse-attention serving shape: an 8,192-token step, a
-# 3,200-token granule, buckets at 3,200 and 6,400, and a startup cost fit
-# with prefix-free 3,200 -> 34.5 ms, 6,400 -> 72.9 ms, 8,192 -> 73.0 ms,
-# attention 2.38e-9 ms per token pair.
-_LONG_CONTEXT_BUCKETS = [3200, 6400, 8192]
-
-
-def _long_context_model():
-    linear = {3200: 34.5, 6400: 72.9, 8192: 73.0}
-    attn = 2.38e-9
-    full = linear[8192] + attn * 8192**2 / 2
-    return StepCostModel(_LONG_CONTEXT_BUCKETS, linear, attn, full * 1.1, 3200)
-
-
-def _long_context_limit(
-    monkeypatch,
-    running=(),
-    waiting=(),
-    kv_holding_waiting=(),
-    max_prefix=None,
-):
-    if max_prefix is None:
-        monkeypatch.delenv("TPU_PP_SPREAD_MAX_PREFIX", raising=False)
-    else:
-        monkeypatch.setenv("TPU_PP_SPREAD_MAX_PREFIX", str(max_prefix))
-    scheduler = _scheduler(
-        cost=_long_context_model(),
-        running=running,
-        waiting=waiting,
-        kv_holding_waiting=kv_holding_waiting,
-        spread_max_prefix=pp_chunk_scheduler.envs.TPU_PP_SPREAD_MAX_PREFIX,
-    )
-    with patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP):
-        scheduler.schedule()
-    return scheduler
-
-
-def test_spread_without_max_prefix_splits_long_context_chunks_in_halves(monkeypatch):
-    # Without TPU_PP_SPREAD_MAX_PREFIX, one 6,400-token turn behind a
-    # 102,400-token cached prefix is held to 3,200-token steps.
-    lone = [_request(102400, 108800)]
-    assert _long_context_limit(monkeypatch, running=lone)._step_limit == 3200
-    # Four such requests at once: still 3,200 (8 steps instead of 4).
-    four = [_request(102400, 108800, f"r{i}") for i in range(4)]
-    assert _long_context_limit(monkeypatch, running=four)._step_limit == 3200
-
-
-@pytest.mark.parametrize("queue_name", ["running", "waiting", "kv_holding_waiting"])
-def test_spread_max_prefix_keeps_long_context_chunks_whole(monkeypatch, queue_name):
-    lone = [_request(102400, 108800)]
-    scheduler = _long_context_limit(monkeypatch, **{queue_name: lone}, max_prefix=32768)
-    assert scheduler._step_limit is None
-    # The time budget alone then takes the whole 6,400-token turn in one step.
-    assert scheduler._mamba_block_aligned_split(lone[0], 6400) == 6400
-    four = [_request(102400, 108800, f"r{i}") for i in range(4)]
-    assert (
-        _long_context_limit(
-            monkeypatch, **{queue_name: four}, max_prefix=32768
-        )._step_limit
-        is None
-    )
-
-
-def test_spread_max_prefix_still_spreads_short_context_requests(monkeypatch):
-    # A fresh 12,800-token prompt still spreads over the stages.
-    fresh = [_request(0, 12800)]
-    assert (
-        _long_context_limit(monkeypatch, running=fresh, max_prefix=32768)._step_limit
-        == 3200
-    )
-    # A short request beside a long one sets the step limit by itself.
-    mixed = [_request(0, 12800, "short"), _request(102400, 108800, "long")]
-    assert (
-        _long_context_limit(monkeypatch, running=mixed, max_prefix=32768)._step_limit
-        == 3200
-    )
-    # The threshold is inclusive: a request at exactly max_prefix is left out.
-    edge = [_request(32768, 39168)]
-    assert (
-        _long_context_limit(monkeypatch, running=edge, max_prefix=32768)._step_limit
-        is None
-    )
-    assert (
-        _long_context_limit(monkeypatch, running=edge, max_prefix=32769)._step_limit
-        == 3200
-    )
-
-
-def test_spread_max_prefix_rejects_negative_value(monkeypatch):
-    monkeypatch.setenv("TPU_PP_SPREAD_MAX_PREFIX", "-1")
-    with pytest.raises(ValueError, match="TPU_PP_SPREAD_MAX_PREFIX"):
-        _ = pp_chunk_scheduler.envs.TPU_PP_SPREAD_MAX_PREFIX
