@@ -66,8 +66,8 @@ _RAIDEN = _connector("TPURaidenConnector", _TPU_CONNECTOR, "kv_consumer")
 _OFFLOAD = _connector(
     "TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector", "kv_both"
 )
-# TPUConnector picks its backend: ZMQ-shm unless the Raiden one is switched on.
-_TPU_ZMQ = _connector("TPUConnector", _TPU_CONNECTOR, "kv_consumer")
+# TPUConnector is the deprecated alias of TPURaidenConnector.
+_TPU_ALIAS = _connector("TPUConnector", _TPU_CONNECTOR, "kv_consumer")
 
 
 def _vllm_config(
@@ -317,32 +317,23 @@ def test_no_model_config_keeps_only_the_vllm_rule():
     assert config.total_num_kv_heads == 0
 
 
-@pytest.fixture
-def no_raiden_env(monkeypatch):
-    """TPUConnector's environment switches for its Raiden backend, unset."""
-    monkeypatch.delenv("TPU_KV_RESHARD_TRANSPORT", raising=False)
-    monkeypatch.delenv("TPU_USE_RAIDEN_CONNECTOR", raising=False)
-
-
 @pytest.mark.parametrize(
     "connector,name",
     [
         (_RAIDEN, "TPURaidenConnector"),
         (_multi("kv_producer", _RAIDEN, _OFFLOAD), "TPURaidenConnector"),
-        (
-            _connector(
-                "TPUConnector",
-                _TPU_CONNECTOR,
-                "kv_consumer",
-                {"use_raiden_connector": True},
-            ),
-            "TPUConnector",
-        ),
+        (_TPU_ALIAS, "TPURaidenConnector"),
+        (_multi("kv_consumer", _OFFLOAD, _TPU_ALIAS), "TPURaidenConnector"),
     ],
-    ids=["raiden", "raiden_in_a_multi_connector", "tpu_connector_raiden_backend"],
+    ids=[
+        "raiden",
+        "raiden_in_a_multi_connector",
+        "tpu_connector_alias",
+        "tpu_connector_alias_in_a_multi_connector",
+    ],
 )
 def test_attention_dp_with_dcp_is_refused_where_a_connector_runs_raiden(
-    no_raiden_env, connector, name
+    connector, name
 ):
     with pytest.raises(NotImplementedError, match=f"{name} runs the Raiden"):
         DcpStaticSupportValidator.validate_platform_config(
@@ -352,12 +343,10 @@ def test_attention_dp_with_dcp_is_refused_where_a_connector_runs_raiden(
 
 @pytest.mark.parametrize(
     "connector",
-    [None, _OFFLOAD, _multi("kv_both", _OFFLOAD), _TPU_ZMQ],
-    ids=["no_kv_transfer", "offload", "offload_in_a_multi_connector", "zmq_shm"],
+    [None, _OFFLOAD, _multi("kv_both", _OFFLOAD)],
+    ids=["no_kv_transfer", "offload", "offload_in_a_multi_connector"],
 )
-def test_attention_dp_with_dcp_is_admitted_without_a_raiden_connector(
-    no_raiden_env, connector
-):
+def test_attention_dp_with_dcp_is_admitted_without_a_raiden_connector(connector):
     """None of these connectors runs the Raiden layout naming."""
     config = DcpStaticSupportValidator.validate_platform_config(
         _vllm_config(tp_size=4, dcp_size=2, dp_size=2, connector=connector)
@@ -380,28 +369,17 @@ _OFFLOAD_SIZED = {
 }
 
 
-def _tpu_connector(use_raiden):
-    return _connector(
-        "TPUConnector",
-        _TPU_CONNECTOR,
-        "kv_consumer",
-        {"use_raiden_connector": use_raiden, "late_poll": True},
-    )
-
-
 @pytest.mark.parametrize(
     "connector",
     [
         _multi("kv_producer", _RAIDEN, _OFFLOAD_SIZED),
-        _multi("kv_consumer", _tpu_connector(True), _OFFLOAD),
-        _multi("kv_consumer", _tpu_connector(False), _OFFLOAD_SIZED),
+        _multi("kv_consumer", _TPU_ALIAS, _OFFLOAD_SIZED),
         _multi("kv_producer", _multi("kv_producer", _RAIDEN, _OFFLOAD), _OFFLOAD),
-        _vllm_multi("kv_consumer", _tpu_connector(True), _OFFLOAD_SIZED),
+        _vllm_multi("kv_consumer", _TPU_ALIAS, _OFFLOAD_SIZED),
     ],
     ids=[
         "raiden_and_sized_offload",
-        "tpu_connector_raiden_on",
-        "tpu_connector_raiden_off",
+        "tpu_connector_alias_and_sized_offload",
         "nested_multi",
         "vllm_multi_connector",
     ],
@@ -411,7 +389,7 @@ def test_multiconnector_children_are_the_configs_vllm_builds_them_from(connector
     config fields. vLLM's MultiConnector builds the same child configs (in its
     private _get_connector_classes_and_configs, compared here so that a change
     in vLLM fails this test rather than the check), each with its entry's own
-    extra config, where use_raiden_connector lives."""
+    extra config."""
     config = _vllm_config(connector=connector)
     ours = [child.kv_transfer_config for child in _child_configs(config)]
     vllms = [
@@ -437,16 +415,7 @@ def test_multiconnector_children_cannot_set_their_own_engine_id():
         MultiConnector._get_connector_classes_and_configs(config)
 
 
-def test_tpu_connector_raiden_transport_switch_is_refused(no_raiden_env, monkeypatch):
-    """TPU_KV_RESHARD_TRANSPORT=raiden puts every TPUConnector on Raiden."""
-    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
-    with pytest.raises(NotImplementedError, match="TPUConnector runs the Raiden"):
-        DcpStaticSupportValidator.validate_platform_config(
-            _vllm_config(tp_size=4, dcp_size=2, dp_size=2, connector=_TPU_ZMQ)
-        )
-
-
-def test_pcp_engines_leave_attention_dp_with_dcp_to_the_pcp_checks(no_raiden_env):
+def test_pcp_engines_leave_attention_dp_with_dcp_to_the_pcp_checks():
     """pcp_validation refuses DCP with PCP on the default path, and every
     Raiden admission topology refuses PCP > 1 under DP > 1, so this check
     does not."""
