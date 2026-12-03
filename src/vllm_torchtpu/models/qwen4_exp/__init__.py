@@ -69,8 +69,10 @@ def register_kv_connectors() -> None:
 
 def register_kv_group_size_hook() -> None:
     """Register lazy KV group-size hook without importing experimental code."""
+    import importlib  # noqa: PLC0415
+
     try:
-        from vllm_torchtpu import kv_group_size  # noqa: PLC0415
+        kv_group_size = importlib.import_module("vllm_torchtpu.kv_group_size")
     except ImportError:
         return
     register_hook = getattr(kv_group_size, "register_kv_group_size_hook", None)
@@ -86,6 +88,9 @@ def register() -> None:
         VerifyAndUpdateConfig,
     )
 
+    from vllm_torchtpu.distributed.pcp import (  # noqa: PLC0415
+        register_whole_step_pcp_architectures,
+    )
     from vllm_torchtpu.runner.model_runner_registry import (  # noqa: PLC0415
         register_model_runner,
     )
@@ -93,6 +98,7 @@ def register() -> None:
     register_offload_hooks()
     register_kv_connectors()
     register_kv_group_size_hook()
+    register_whole_step_pcp_architectures(*ARCHITECTURES)
 
     class TPUQwen4ExpConfigHook(VerifyAndUpdateConfig):
         """Runs the experimental tier's config hook, imported on first use."""
