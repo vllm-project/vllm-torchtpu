@@ -30,7 +30,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Concatenate, cast
+from typing import TYPE_CHECKING, Any, Concatenate, NamedTuple, cast
 
 # TODO: Remove this after jax dependency is removed
 import jax
@@ -384,6 +384,15 @@ def _fit_verify_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
         return t[:rows]
     pad = [0, 0] * (t.dim() - 1) + [0, rows - n]
     return torch.nn.functional.pad(t, pad)
+
+
+class _SplitVerifyLogits(NamedTuple):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's verify logits: every bonus row
+    ``[padded_num_reqs, vocab]`` and this rank's block of the target rows
+    ``[padded_logits_length / tp, vocab]``."""
+
+    bonus_logits: torch.Tensor
+    target_block: torch.Tensor
 
 
 def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
@@ -4455,6 +4464,11 @@ class TPUModelRunner(GPUModelRunner):
         synthetic_verify = not top_tokens and self._synthetic_verify_this_step(
             scheduler_output
         )
+        split_head = (
+            not top_tokens
+            and not synthetic_verify
+            and self._verify_split_head_this_step(scheduler_output)
+        )
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -4787,6 +4801,18 @@ class TPUModelRunner(GPUModelRunner):
                         logits = _fit_verify_rows(
                             self.compute_selected_logits(hidden_states, fine_indices),
                             logits_indices.shape[0],
+                        )
+                    elif split_head and self._verify_split_head_applies(
+                        spec_decode_metadata
+                    ):
+                        assert spec_decode_metadata is not None
+                        logits = _SplitVerifyLogits(
+                            *self.compute_verify_logits_split(
+                                hidden_states,
+                                logits_indices,
+                                spec_decode_metadata.bonus_logits_indices,
+                                spec_decode_metadata.target_logits_indices,
+                            )
                         )
                     else:
                         logits = self.compute_selected_logits(
@@ -5342,6 +5368,37 @@ class TPUModelRunner(GPUModelRunner):
         )
         return rank, tp
 
+    def _verify_split_head_this_step(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> bool:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD for this step's verify chunks: the
+        rejection sampler splits its rows (TPU_SPEC_VERIFY_ROW_SPLIT), every
+        request samples (no all-greedy batch), and nothing needs every verify
+        row's full logits (grammar masks, logprobs, min_tokens masks, the
+        keyed real verify)."""
+        return (
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
+            and self.rejection_sampler is not None
+            and self.rejection_sampler.verify_row_split is not None
+            and (
+                not self.rejection_sampler.synthetic_mode
+                or envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER
+            )
+            and not envs.TPU_SAMPLER_KEYED_RNG
+            and not envs.TPU_SPEC_VERIFY_COARSE_PAD
+            and not self.input_batch.all_greedy
+            and not scheduler_output.has_structured_output_requests
+            and self.input_batch.max_num_logprobs is None
+            and not self._min_tokens.any_in(self.input_batch.req_id_to_index)
+        )
+
+    def _verify_split_head_applies(self, md: SpecDecodeMetadata | None) -> bool:
+        """Whether this verify chunk's rows divide over the TP ranks."""
+        if md is None or self.rejection_sampler is None:
+            return False
+        split = self.rejection_sampler.verify_row_split
+        return split is not None and md.target_logits_indices.shape[0] % split[1] == 0
+
     def _synthetic_verify_logits(
         self,
         hidden_states: torch.Tensor,
@@ -5680,6 +5737,10 @@ class TPUModelRunner(GPUModelRunner):
             return self._sample_synthetic_verify(
                 logits, md, cur_start_idx, cur_end_idx, sampling_generator
             )
+        if isinstance(logits, _SplitVerifyLogits):
+            return self._sample_split_verify(
+                logits, md, cur_start_idx, cur_end_idx, sampling_generator
+            )
         if top_tokens:
             assert self.rejection_sampler is not None
             assert self.speculative_config is not None
@@ -5828,6 +5889,70 @@ class TPUModelRunner(GPUModelRunner):
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
             target_logits=target_logits,
+            bonus_token_ids=bonus_token_ids,
+            segment_ids=md.segment_ids,
+            group_indices=md.group_indices,
+            max_draft_tokens=self.speculative_config.num_speculative_tokens,
+            temperatures=req_temperatures[md.segment_ids],
+            top_k=req_top_k[md.segment_ids],
+            top_p=req_top_p[md.segment_ids],
+            accept_u=accept_u,
+            recover_u=recover_u,
+            do_sampling=True,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=self._sampler_applies_topk_topp(),
+            apply_top_k=self._sampler_applies_top_k(),
+        )
+
+    def _sample_split_verify(
+        self,
+        logits: "_SplitVerifyLogits",
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        """The non-greedy tail of `_sample_spec_verify_chunk` on
+        TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's logits: the same bonus sample and
+        the same draws in the same order (bonus, accept, recover over every
+        verify row), the rejection sampler on this rank's target block."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        assert md.draft_token_ids is not None
+        bonus_logits, target_block = logits
+        num_rows = md.target_logits_indices.shape[0]
+        req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
+            cur_start_idx, cur_end_idx, bonus_logits
+        )
+        topk_candidates = self._sampler_topk_candidates(cur_start_idx, cur_end_idx, None)
+        bonus_u = torch.rand_like(
+            bonus_logits, dtype=torch.float32, generator=sampling_generator
+        )
+        bonus_token_ids = self.sample_from_logits_func(
+            bonus_logits,
+            req_temperatures,
+            bonus_u,
+            req_top_k,
+            req_top_p,
+            all_greedy=False,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=self._sampler_applies_topk_topp(),
+            apply_top_k=self._sampler_applies_top_k(),
+        ).view(-1)
+        accept_u = _verify_rows_uniform(
+            md,
+            tuple(md.draft_token_ids.shape),
+            target_block.device,
+            sampling_generator,
+        )
+        recover_u = _verify_rows_uniform(
+            md, (num_rows, target_block.shape[1]), target_block.device,
+            sampling_generator,
+        )
+        return self.rejection_sampler(
+            draft_token_ids=md.draft_token_ids,
+            num_draft_tokens=md.draft_lengths,
+            target_logits=target_block,
             bonus_token_ids=bonus_token_ids,
             segment_ids=md.segment_ids,
             group_indices=md.group_indices,
@@ -8054,6 +8179,22 @@ class TPUModelRunner(GPUModelRunner):
                         topk_candidates=blocks,
                     )
                     synchronize_tensors(out)
+                self._precompile_split_verify(
+                    num_tokens,
+                    num_reqs,
+                    k,
+                    draft_token_ids,
+                    target_logits_indices,
+                    bonus_logits_indices,
+                    segment_ids,
+                    group_indices,
+                    draft_lengths,
+                    warm_accept_u,
+                    warm_temps,
+                    warm_top_k,
+                    warm_top_p,
+                    warm_recover_u,
+                )
                 if envs.TPU_SAMPLER_KEYED_RNG:
                     self._precompile_real_verify_keyed(
                         dummy_logits,
@@ -8082,6 +8223,73 @@ class TPUModelRunner(GPUModelRunner):
                     num_reqs,
                 )
         self._precompile_synthetic_verify_heads(head_pairs)
+
+    def _precompile_split_verify(
+        self,
+        num_tokens: int,
+        num_reqs: int,
+        k: int,
+        draft_token_ids: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        warm_accept_u: torch.Tensor,
+        warm_temps: torch.Tensor,
+        warm_top_k: torch.Tensor,
+        warm_top_p: torch.Tensor,
+        warm_recover_u: torch.Tensor,
+    ) -> None:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's programs at one (padded_logits_length,
+        padded_num_reqs) pair: the split head on padded_logits_length hidden
+        rows (a decode-only chunk, as `_precompile_synthetic_verify_heads`)
+        and the non-greedy rejection sampler on its target block, in the
+        sampler variants the full logits are warmed in."""
+        if not (
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
+            and getattr(self.rejection_sampler, "verify_row_split", None) is not None
+            and num_tokens % self.rejection_sampler.verify_row_split[1] == 0
+        ):
+            return
+        hidden = torch.zeros(
+            (num_tokens, self.model_config.get_hidden_size()),
+            dtype=self._hidden_states_dtype,
+        ).to(self.device)
+        # Serving's final_logits_indices is its own tensor (an aliased input
+        # would compile another graph).
+        final_logits_indices = torch.zeros_like(target_logits_indices)
+        bonus_logits, target_block = self.compute_verify_logits_split(
+            hidden, final_logits_indices, bonus_logits_indices, target_logits_indices
+        )
+        synchronize_tensors(target_block)
+        bonus_token_ids = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
+        variants = [
+            dict(),
+            dict(apply_topk_topp=False),
+            dict(apply_top_k=False),
+        ]
+        if blocks := self._topk_candidate_blocks():
+            variants.append(dict(topk_candidates=blocks))
+        for variant in variants:
+            out = self.rejection_sampler(
+                draft_token_ids=draft_token_ids,
+                num_draft_tokens=draft_lengths,
+                target_logits=target_block,
+                bonus_token_ids=bonus_token_ids,
+                segment_ids=segment_ids,
+                group_indices=group_indices,
+                max_draft_tokens=k,
+                temperatures=warm_temps,
+                top_k=warm_top_k,
+                top_p=warm_top_p,
+                accept_u=warm_accept_u,
+                recover_u=warm_recover_u,
+                do_sampling=True,
+                **variant,
+            )
+            synchronize_tensors(out)
+        del bonus_logits
 
     def _precompile_real_verify_keyed(
         self,
@@ -10401,6 +10609,47 @@ class TPUModelRunner(GPUModelRunner):
         if isinstance(recv, funcol.AsyncCollectiveTensor):
             recv = funcol.wait_tensor(recv)
         return recv.view(tp, num_rows // tp, lanes)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_verify_logits_split(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: ``compute_selected_logits`` then
+        ``spec_gather_bonus_and_target_logits``, without the full ``[rows,
+        vocab]`` logits on every rank. The bonus rows' LM head shards are
+        all-gathered (full vocabulary, as before); the target rows' shards go
+        out in one all-to-all, so each rank receives only its block ``rank``
+        of the target rows (``compute_selected_logit_rows``' exchange). The
+        same values: one LM head on the same rows, then data movement only."""
+        from torch.distributed import _functional_collectives as funcol
+        from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
+
+        vocab = self.model.logits_processor.org_vocab_size
+        selected = torch.index_select(hidden_states, 0, logits_indices)
+        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+        bonus = tensor_model_parallel_all_gather(
+            torch.index_select(shard, 0, bonus_logits_indices), -1
+        )[:, :vocab]
+        target = torch.index_select(shard, 0, target_logits_indices)
+        tp_group = get_tp_group()
+        tp = tp_group.world_size
+        num_rows, shard_vocab = target.shape
+        recv = funcol.all_to_all_single(
+            target.reshape(tp, num_rows // tp, shard_vocab).contiguous(),
+            None,
+            None,
+            tp_group.device_group,
+        )
+        if isinstance(recv, funcol.AsyncCollectiveTensor):
+            recv = funcol.wait_tensor(recv)
+        target_block = recv.permute(1, 0, 2).reshape(
+            num_rows // tp, tp * shard_vocab
+        )[:, :vocab]
+        return bonus, target_block
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(
