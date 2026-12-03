@@ -336,10 +336,15 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
-_rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
-_rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
+_reset_read_offsets_compiled = helper_compile("reset_read_offsets")(
+    _reset_read_offsets_impl
+)
+_rollback_offsets_seed_compiled = helper_compile("rollback_offsets_seed")(
+    _rollback_offsets_seed_impl
+)
+_rollback_offsets_migrate_compiled = helper_compile("rollback_offsets_migrate")(
+    _rollback_offsets_migrate_impl
+)
 
 
 def _reset_read_offsets(
@@ -3242,7 +3247,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("tpu_pin_drafts_to_rank0")
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -9888,13 +9893,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("select_sample_hidden_states")
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_distributed_topk_topp")
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -9916,7 +9921,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_distributed_pure_temp")
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -9931,7 +9936,7 @@ class TPUModelRunner(GPUModelRunner):
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("select_mixed_distributed_tokens")
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
