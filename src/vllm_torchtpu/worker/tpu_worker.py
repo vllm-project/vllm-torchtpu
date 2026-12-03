@@ -1219,6 +1219,11 @@ class TPUWorker(WorkerBase):
                 cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
+        if envs.VLLM_TPU_PY_SAMPLER_S > 0:
+            from vllm_torchtpu.runner import py_sampler
+
+            # Called on the step thread, which the sampler then watches.
+            py_sampler.start(self.rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
