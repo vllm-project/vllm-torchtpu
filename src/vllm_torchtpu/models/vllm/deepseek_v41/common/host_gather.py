@@ -11,6 +11,13 @@ import numpy as np
 import torch
 from numba import njit
 
+# Up to this many rows one thread copies them. A DeepSeek-V4.1 decode step
+# gathers a few hundred (token bucket x hash columns); handing half of those
+# to the pool's worker cost more busy-rank time than copying them (served
+# in-boot A/B together with the hash download change: -0.06 ms CPU per decode
+# step). Prefill chunks keep the two-thread split.
+_SERIAL_ROWS = 1024
+
 
 @cache
 def _gather_pool() -> ThreadPoolExecutor:
@@ -74,12 +81,12 @@ def gather_weight_scale(
     if indices.ndim == 1:
         index_array = index_array[:, None]
     with torch.profiler.record_function("engram::gather_weight_scale"):
-        weight_array = _host_array(weight, np.dtype(np.uint8))
-        scale_array = _host_array(scales, np.dtype(np.uint8))
+        weight_array = _table_array(weight)
+        scale_array = _table_array(scales)
         raw_array = _host_array(raw_out, np.dtype(np.uint8))
         scale_out_array = _host_array(scale_out, np.dtype(np.uint8))
         tokens, heads = index_array.shape
-        if tokens < 2:
+        if tokens < 2 or tokens * heads <= _SERIAL_ROWS:
             _gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )
@@ -105,6 +112,19 @@ def gather_weight_scale(
         finally:
             # Even on failure, no writer may outlive the borrowed tensor storage.
             future.result()
+
+
+# The host tables' byte arrays by (address, shape, strides): the tables are
+# allocated once and every step gathers from them.
+_tables: dict[tuple, np.ndarray] = {}
+
+
+def _table_array(table: torch.Tensor) -> np.ndarray:
+    key = (table.data_ptr(), tuple(table.shape), table.stride())
+    array = _tables.get(key)
+    if array is None:
+        array = _tables[key] = _host_array(table, np.dtype(np.uint8))
+    return array
 
 
 def _host_array(tensor: torch.Tensor, dtype: np.dtype) -> np.ndarray:
