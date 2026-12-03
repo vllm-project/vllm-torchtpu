@@ -693,8 +693,11 @@ def test_propose_delegates_carry_aggregation_after_gather():
 
     def record_gather(hidden, positions, last_hidden, gather_indices):
         events.append("gather")
-        assert gather_indices.cpu().tolist() == [0, 2]
-        return (hidden[:2], positions[:2], last_hidden[gather_indices])
+        # _draft_gather_carries clamps negative (unowned PCP) indices inside
+        # its compiled region rather than expecting an eager pre-clamp.
+        assert gather_indices.cpu().tolist() == [-1, 2]
+        clamped = gather_indices.clamp_min(0)
+        return (hidden[:2], positions[:2], last_hidden[clamped])
 
     proposer._draft_gather_rows = record_gather
 
@@ -3272,4 +3275,150 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+def test_async_draft_seed_and_seed_inputs_on_cpu():
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    inv = e3.INVALID_TOKEN_ID
+    # 2 real reqs padded to width=4: req0 accepts 1 of 2 drafts, req1 accepts all 2.
+    next_tokens = torch.tensor(
+        [
+            [11, 22, inv],
+            [33, 44, 55],
+            [inv, inv, inv],
+            [inv, inv, inv],
+        ],
+        dtype=torch.int32,
+    )
+    num_draft = torch.tensor([2, 2, 0, 0], dtype=torch.int32)
+    query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
+    num_reqs = torch.tensor(2, dtype=torch.int64)
+
+    last_idx, next_tok, num_rej = e3._async_draft_seed_impl(
+        next_tokens, num_draft, query_start_loc, num_reqs
+    )
+    assert last_idx.tolist() == [1, 5, 5, 5]
+    assert next_tok.tolist() == [22, 55, 55, 55]
+    assert num_rej.tolist() == [1, 0, 0, 0]
+
+    input_ids = torch.tensor(
+        [100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.int32
+    )
+    draft_ids, gather_idx, rej2 = e3._async_seed_inputs_impl(
+        next_tokens, num_draft, query_start_loc, num_reqs, input_ids, p=4
+    )
+    assert rej2.tolist() == [1, 0, 0, 0]
+    assert gather_idx.tolist() == [1, 5, 5, 5]
+    # Shifted input_ids with next_tok scattered into last_idx positions 1 and 5.
+    assert draft_ids.tolist() == [101, 22, 103, 104, 105, 55, 107, 107]
+
+
+def test_draft_seed_fused_flag_alone_triggers_compiled_seed(monkeypatch):
+    """VLLM_TPU_DRAFT_SEED_FUSED=1 alone (without any separate
+    VLLM_TPU_FUSED_ASYNC_DRAFT_SEED gate) must dispatch _prepare_draft_inputs
+    into _async_seed_inputs_compiled on TPU."""
+    import vllm_torchtpu.envs as envs
+    from vllm_torchtpu.spec_decode import eagle3 as e3
+
+    assert not hasattr(envs, "VLLM_TPU_FUSED_ASYNC_DRAFT_SEED")
+
+    inv = e3.INVALID_TOKEN_ID
+    next_tokens = torch.tensor(
+        [
+            [11, 22, inv],
+            [33, 44, 55],
+            [inv, inv, inv],
+            [inv, inv, inv],
+        ],
+        dtype=torch.int32,
+    )
+
+    class _FakeTpuTensor:
+        def __init__(self, tensor: torch.Tensor):
+            self.tensor = tensor
+            self.shape = tensor.shape
+            self.device = SimpleNamespace(type="tpu")
+
+        def __ne__(self, other):
+            return self.tensor != other
+
+        def gather(self, *args, **kwargs):
+            return self.tensor.gather(*args, **kwargs)
+
+    proposer = object.__new__(e3.Eagle3Proposer)
+    proposer.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+    )
+    proposer._loop_bucket = lambda n: 4
+    proposer._seed_overrides = lambda *args, **kwargs: torch.full(
+        (4,), inv, dtype=torch.int32
+    )
+    proposer._draft_seed_input_ids = lambda ids, lti, nti: (
+        torch.cat((ids[1:], ids[-1:]), dim=0).index_put((lti,), nti.to(ids.dtype))
+    )
+
+    chunk = SimpleNamespace(
+        num_reqs=2,
+        start_index=0,
+        query_start_loc_np=np.array([0, 3, 6], dtype=np.int32),
+        draft_lengths=torch.tensor([2, 2, 0, 0], dtype=torch.int32),
+        attn_ctx=SimpleNamespace(
+            query_start_loc=torch.tensor([0, 3, 6], dtype=torch.int32)
+        ),
+        input_ids=torch.tensor(
+            [100, 101, 102, 103, 104, 105, 106, 107], dtype=torch.int32
+        ),
+        position_ids=torch.arange(8, dtype=torch.int32),
+        sequence_layout_plan=SimpleNamespace(
+            localize_token_tensor_and_gather_indices=lambda ids, g, num_valid_gathers: (
+                ids,
+                g,
+            )
+        ),
+    )
+
+    compiled_calls = 0
+
+    def spy_compiled(nt, num_draft, qsl, n_dev, input_ids, p):
+        nonlocal compiled_calls
+        compiled_calls += 1
+        return e3._async_seed_inputs_impl(
+            nt.tensor, num_draft, qsl, n_dev, input_ids, p
+        )
+
+    monkeypatch.setattr(e3, "_async_seed_inputs_compiled", spy_compiled)
+    fake_nt = _FakeTpuTensor(next_tokens)
+
+    # Flag on alone -> fused compiled path runs.
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "1")
+    fused_ids, fused_pos, fused_gather, fused_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert fused_ids.tolist() == [101, 22, 103, 104, 105, 55, 107, 107]
+    assert fused_gather.tolist() == [1, 5, 5, 5]
+    assert fused_rej.tolist() == [1, 0, 0, 0]
+    assert torch.equal(fused_pos, chunk.position_ids)
+
+    # Flag off -> eager path runs, outputs match.
+    monkeypatch.setenv("VLLM_TPU_DRAFT_SEED_FUSED", "0")
+    eager_ids, _, eager_gather, eager_rej = proposer._prepare_draft_inputs(
+        chunk,
+        sampled_token_ids=[],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        next_tokens_device=fake_nt,
+    )
+    assert compiled_calls == 1
+    assert torch.equal(eager_ids, fused_ids)
+    assert torch.equal(eager_gather, fused_gather)
+    assert torch.equal(eager_rej, fused_rej)
 

@@ -261,6 +261,11 @@ if TYPE_CHECKING:
     VLLM_TPU_GC_GEN2_PERIOD_S: float = 0.0
     VLLM_TPU_GC_CENSUS: str = ""
     VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS: bool = False
+    VLLM_TPU_DRAFT_TOP_TOKENS: bool = False
+    VLLM_TPU_VERIFY_FUSED: bool = False
+    VLLM_TPU_DRAFT_SEED_FUSED: bool = False
+    VLLM_TPU_DRAFT_SEED_DEVICE_INDICES: bool = False
+    VLLM_TPU_PROPOSE_DEVICE_CONSTANTS: bool = False
 
 
 def env_with_choices(
@@ -1652,6 +1657,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # index file is present (model_loader_patches.py).
     "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS": env_bool(
         "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS", default=False
+    # Greedy draft tokens come from the vocabulary-parallel argmax
+    # (runner/greedy_top_tokens.py) without gathering full draft logits.
+    "VLLM_TPU_DRAFT_TOP_TOKENS": env_bool("VLLM_TPU_DRAFT_TOP_TOKENS", default=False),
+    # Non-greedy spec verify as one program (tpu_runner._verify_fused_impl).
+    "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED", default=False),
+    # Async draft seed + input shift/scatter + gather pad as one program
+    # (eagle3._async_seed_inputs_impl).
+    "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED", default=False),
+    # Build int64 seed/gather index vectors on-device from int32 H2D uploads.
+    "VLLM_TPU_DRAFT_SEED_DEVICE_INDICES": env_bool(
+        "VLLM_TPU_DRAFT_SEED_DEVICE_INDICES", default=False
+    ),
+    # MTP propose: upload per-request-count constants once and reuse them.
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS": env_bool(
+        "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS", default=False
     ),
 }
 

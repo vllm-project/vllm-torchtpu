@@ -324,6 +324,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GC_CENSUS",
     # Host-only weight-load knob: never affects compiled model graphs.
     "VLLM_TPU_DRAFT_LOAD_INDEXED_SHARDS",
+    # Host-only spec-decode staging knob: never affects compiled model graphs.
+    "VLLM_TPU_PROPOSE_DEVICE_CONSTANTS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
