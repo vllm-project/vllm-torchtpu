@@ -52,6 +52,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
@@ -1058,6 +1059,10 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
