@@ -689,6 +689,7 @@ def _split_body(statics: _OpStatics, n_ranks: int, axis: str, rotated=None):
             core_major=core_major,
             rank=rank.reshape(1) if rotated is not None and core_major else None,
             rs_table=rotated[1] if rotated is not None and core_major else None,
+            rs_fast=envs.TPU_PREFILL_ROTATED_RS_FAST,
             cs_table=rotated[2] if rotated is not None and core_major else None,
         ).astype(x.dtype)
 
