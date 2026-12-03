@@ -583,3 +583,85 @@ def test_projection_weights_only_for_an_xla_fp8_projection():
     layer = _fp8_row_parallel()
     layer.bias = torch.nn.Parameter(torch.zeros(128), requires_grad=False)
     assert prefill_token_split._fused_projection_weights(layer, x) is None
+
+
+# ---------------------------------------------------------------- TPU
+
+
+def _tpu_devices(n):
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < n:
+        pytest.skip(f"requires {n} TPU cores")
+    return devices[:n]
+
+
+def _projection_operands(tokens, k=2048, n=6144, ranks=1, seed=0):
+    """bf16 rows with per-row scales over four decades, integer fp8 weights
+    and per-channel scales: the shapes of one o_proj chunk test on TPU."""
+    rng = np.random.default_rng(seed + tokens)
+    rows = rng.standard_normal((ranks * tokens, k)) * rng.uniform(
+        0.01, 30.0, (ranks * tokens, 1)
+    )
+    x = jnp.asarray(rows, jnp.bfloat16)
+    w_q = jnp.asarray(rng.integers(-4, 5, (ranks * k, n)), F8)
+    w_s = jnp.asarray(rng.uniform(0.01, 0.03, (ranks * n,)), jnp.float32)
+    return x, w_q, w_s
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_projection_scatter_op_through_the_torch_bridge_on_tpu(tokens, compiled):
+    """The torch op `_projection_scatter_op` (the `pallas.jax_op` registration
+    and its fake shape) on one TPU core, eager and under torch.compile, at one
+    (2048) and two (4096) combine chunks: bit for bit the whole-step
+    projection (`xla_quantized_matmul`) on the same core, which is what one
+    core's reduce-scatter leaves. MXU accumulation, not CPU's."""
+    import torch
+
+    mesh = Mesh(np.asarray(_tpu_devices(1)), ("d",))
+    x, w_q, w_s = _projection_operands(tokens)
+    want = np.asarray(jax.jit(xla_quantized_matmul)(x, w_q, w_s))
+
+    def to_tpu(a, dtype, view):
+        return torch.from_numpy(np.asarray(a).view(view)).view(dtype).to("tpu")
+
+    op = prefill_token_split._projection_scatter_op(mesh)
+    run = op
+    if compiled:
+        torch._dynamo.reset()
+        run = torch.compile(lambda a, b, c: op(a, b, c), fullgraph=True, dynamic=False)
+    got = run(
+        to_tpu(x, torch.bfloat16, np.int16),
+        to_tpu(w_q, torch.float8_e4m3fn, np.uint8),
+        to_tpu(w_s, torch.float32, np.float32),
+    ).cpu()
+    assert tuple(got.shape) == want.shape
+    np.testing.assert_array_equal(
+        got.view(torch.int16).numpy().view(np.uint16), _bits(want)
+    )
+    assert np.abs(want.astype(np.float32)).max() > 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_projection_scatter_fn_on_eight_tpu_cores(tokens):
+    """`projection_scatter_fn` over the 8 cores of one 4-chip host, at one and
+    two combine chunks per core: bit for bit each core's whole-step projection
+    then `scatter_rows`, with the reduce-scatters on the chips' links."""
+    devices = _tpu_devices(8)
+    mesh = Mesh(np.asarray(devices), ("d",))
+    x, w_q, w_s = _projection_operands(tokens, ranks=8, seed=1)
+    run, specs, _ = prefill_token_split.projection_scatter_fn(mesh)
+
+    got = np.asarray(jax.jit(run)(x, w_q, w_s))
+    want = _per_core(
+        mesh,
+        lambda a, w, s: v2.scatter_rows(xla_quantized_matmul(a, w, s), "d"),
+        x,
+        w_q,
+        w_s,
+    )
+    assert got.shape == np.asarray(want).shape == (tokens, 6144)
+    np.testing.assert_array_equal(_bits(got), _bits(want))
+    assert np.abs(got.astype(np.float32)).max() > 0
