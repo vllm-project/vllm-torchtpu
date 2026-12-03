@@ -495,6 +495,32 @@ def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
     assert controller._plan_step(output, 1) == reason
 
 
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_a_kv_connector_step_turns_the_path_off(monkeypatch, tensor_parallel_size):
+    """The static gates keep KV transfer off. The slots follow a request's
+    block ids by their count alone, which holds for vLLM's own block updates
+    only, so a step that still carries KV connector metadata runs on the
+    stock path and turns device steps off, or stops a tensor parallel
+    engine. A step with encoder inputs only runs on the stock path."""
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner.parallel_config.tensor_parallel_size = tensor_parallel_size
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    output.scheduled_encoder_inputs = {"a": [0]}
+    assert controller._plan_step(output, 1) == ENCODER_OR_KV
+    assert controller.enabled
+    output.scheduled_encoder_inputs = {}
+    output.kv_connector_metadata = object()
+    if tensor_parallel_size > 1:
+        with pytest.raises(DeviceDecodeInvariantError, match="KV connector"):
+            controller._plan_step(output, 1)
+        return
+    assert controller._plan_step(output, 1) == ENCODER_OR_KV
+    assert not controller.enabled
+    assert "KV connector metadata" in controller.disabled_reason
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
 def test_a_two_chunk_step_runs_on_the_stock_path(monkeypatch, async_scheduling):
     """With 12 attention rows, 14 requests decode in two stock chunks. Once

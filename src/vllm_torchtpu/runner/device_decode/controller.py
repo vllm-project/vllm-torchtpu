@@ -410,7 +410,8 @@ class DeviceDecodeController:
         self, scheduler_output: Any, target_num_chunks: int
     ) -> str | tuple[DecodeShape, SamplerVariant]:
         """The first reason the step must run on the stock path, or its
-        device shape and sampler."""
+        device shape and sampler. A step with KV connector metadata also
+        turns device steps off."""
         r = self.runner
         assert self.slots is not None
         input_batch = r.input_batch
@@ -434,10 +435,19 @@ class DeviceDecodeController:
         thinking_budget = r._thinking_budget
         if thinking_budget and not thinking_budget.requests.keys().isdisjoint(req_ids):
             return UNSUPPORTED_SAMPLING
-        if (
-            scheduler_output.scheduled_encoder_inputs
-            or scheduler_output.kv_connector_metadata is not None
-        ):
+        if scheduler_output.scheduled_encoder_inputs:
+            return ENCODER_OR_KV
+        if scheduler_output.kv_connector_metadata is not None:
+            # The static gates keep KV transfer off, so only a lifted gate
+            # gets here. The slots follow a request's block ids by their count
+            # alone (`DecodeSlots._stage_grown_block_rows`), which holds for
+            # vLLM's own block updates; nothing checked it against a
+            # connector's. Rather than read a block row the slots may not
+            # have followed, device steps stop.
+            self._disable(
+                "a step carries KV connector metadata, and the decode slots "
+                "follow only vLLM's own block updates"
+            )
             return ENCODER_OR_KV
         mismatch = self.slots.mismatch_reason(r, num_reqs)
         if mismatch is not None:
