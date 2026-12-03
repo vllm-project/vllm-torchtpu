@@ -32,13 +32,13 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 import vllm_torchtpu.distributed.utils as dist_utils
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import envs, mk_envs, profiler_trace, utils
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.worker import auto_profile, host_memory
+from vllm_torchtpu.worker import auto_profile, hbm_account, host_memory
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -65,6 +65,17 @@ def _configure_tpu_process_env(
         os.environ["WORLD_SIZE"] = str(world_size)
     else:
         os.environ.pop("WORLD_SIZE", None)
+    if rank == 0 and mk_envs.TPU_MK_CUT_XLA_DUMP:
+        # The decode megakernel's compiled program as XLA lays it, on one
+        # rank: the flags go in before the device's first compile reads them.
+        flags = [
+            os.environ.get("XLA_FLAGS", ""),
+            f"--xla_dump_to={mk_envs.TPU_MK_CUT_XLA_DUMP}",
+            "--xla_dump_hlo_as_text",
+            f"--xla_dump_hlo_module_re={mk_envs.TPU_MK_CUT_XLA_DUMP_RE}",
+        ]
+        os.environ["XLA_FLAGS"] = " ".join(f for f in flags if f)
+        logger.info("Decode megakernel XLA dump on rank 0: %s", os.environ["XLA_FLAGS"])
 
 
 class TPUWorker(WorkerBase):
@@ -778,12 +789,29 @@ class TPUWorker(WorkerBase):
         from vllm_torchtpu import patch_registry
 
         patch_registry.apply("model_load", model_config=self.model_config)
+        if hbm_account.enabled():
+            hbm_account.snapshot(self, "load_pre", reset_peak=True)
         self.model_runner.load_model()
+        if hbm_account.enabled():
+            hbm_account.snapshot(
+                self, "load_post", tensors=True, programs=True, reset_peak=True
+            )
+        if mk_envs.TPU_EVICT_PROGRAMS_AFTER_LOAD:
+            hbm_account.clear_program_cache()
+            if hbm_account.enabled():
+                hbm_account.snapshot(
+                    self, "load_evicted", programs=True, reset_peak=True
+                )
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
         compilation_time = time.perf_counter() - start
+        if hbm_account.enabled():
+            # Before freeze_gc_heap, which hides objects from gc.get_objects.
+            hbm_account.snapshot(
+                self, "ready", tensors=True, scan=True, programs=True, reset_peak=True
+            )
         self.compilation_config.compilation_time = compilation_time
         set_torch_threads_for_runtime()
         # The warmed worker holds a large static heap (model, compiled
@@ -838,7 +866,13 @@ class TPUWorker(WorkerBase):
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        if hbm_account.enabled():
+            hbm_account.snapshot(self, "kv_pre", reset_peak=True)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        if hbm_account.enabled():
+            hbm_account.snapshot(
+                self, "kv_post", tensors=True, programs=True, reset_peak=True
+            )
 
     def get_node_kv_ip_port(self) -> tuple[int, str, int]:
         node_id = dist_utils.get_node_id()

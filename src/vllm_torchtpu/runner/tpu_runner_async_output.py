@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -86,6 +87,16 @@ class AsyncTPUCopyState:
     spec_logprobs: list[SpecLogprobsChunk] | None = None
     # Device sources of `spec_logprobs`, kept alive until the copy lands.
     _spec_logprobs_tpu: list[LogprobsTensors] | None = None
+    # Checks of other host copies the step issued before this one's event
+    # (the decode megakernel's union flags, mk_engine.attach_host_read): each
+    # runs once, in the first `wait()`, after the event; what one raises
+    # propagates from that wait.
+    after_wait: list[Callable[[], None]] = field(default_factory=list)
+    # The same, run once where the step's tokens are released
+    # (AsyncTPUModelRunnerOutput.get_output), after the wait and before the
+    # tokens go into the output: under async scheduling the worker's output
+    # thread, not the step thread.
+    before_release: list[Callable[[], None]] = field(default_factory=list)
 
     @classmethod
     def from_device_chunks(
@@ -132,6 +143,24 @@ class AsyncTPUCopyState:
         self.chunks_tpu = None
         self._spec_logprobs_tpu = None
         self.completed = True
+        while self.after_wait:
+            # (popped before it runs: the worker's output thread and the next
+            # step's wait may both wait on one copy, and a check runs once)
+            try:
+                check = self.after_wait.pop(0)
+            except IndexError:
+                break
+            check()
+
+    def release(self) -> None:
+        """Waits for the copy, then runs the checks held for the release."""
+        self.wait()
+        while self.before_release:
+            try:
+                check = self.before_release.pop(0)
+            except IndexError:
+                break
+            check()
 
     @property
     def sampled_token_ids_cpu(self) -> torch.Tensor:
@@ -192,7 +221,7 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             self._model_runner_output.sampled_token_ids = []
             return self._model_runner_output
 
-        self.copy_state.wait()
+        self.copy_state.release()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []

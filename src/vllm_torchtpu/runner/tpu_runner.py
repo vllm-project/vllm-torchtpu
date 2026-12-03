@@ -133,6 +133,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabl
 from vllm_torchtpu.runner import (
     greedy_top_tokens,
     spec_precompile_shapes,
+    step_record,
     vocab_parallel_target,
 )
 from vllm_torchtpu.runner import utils as runner_utils
@@ -652,6 +653,9 @@ class TPUModelRunner(GPUModelRunner):
     # pyrefly: ignore[bad-override-mutable-attribute]
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
+    # The decode megakernel adapter (runner/mk_engine.py), set at load_model
+    # under TPU_MK_ENGINE.
+    _mk_engine: Any = None
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1178,6 +1182,7 @@ class TPUModelRunner(GPUModelRunner):
             enabled=(profiler_rank == 0 and self._stage_timing_has_consumer()),
             sample_interval=stage_sample_interval,
         )
+        step_record.set_rank(profiler_rank)
         logger.info(
             "Decode admission switches rank=%d: "
             "TPU_RAIDEN_STAGE3_SUBMIT_AFTER_DISPATCH=%s "
@@ -2879,6 +2884,10 @@ class TPUModelRunner(GPUModelRunner):
 
         for i in pre_discard_sampled_tokens_req_indices:
             valid_sampled_token_ids[i].clear()
+        if step_record.enabled():
+            step_record.emitted(
+                self._pre_async_results, sum(len(t) for t in valid_sampled_token_ids)
+            )
 
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
@@ -4112,6 +4121,7 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        step_record.begin()
         pinner = getattr(self, "_cpu_pinner", None)
         if pinner is not None:
             pinner.maybe_pin()
@@ -4161,6 +4171,8 @@ class TPUModelRunner(GPUModelRunner):
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
         )
         self._dp_step_num_chunks = target_num_chunks
+        if self._mk_engine is not None:
+            self._mk_engine.begin_step(self, scheduler_output, target_num_chunks)
 
         # Run the multimodal (vision) encoder. vLLM's base
         # GPUModelRunner.execute_model does this; our override must do it
@@ -4351,6 +4363,11 @@ class TPUModelRunner(GPUModelRunner):
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
+            step_record.note(
+                len(scheduler_output.num_scheduled_tokens),
+                scheduler_output.total_num_scheduled_tokens,
+                num_tokens_padded,
+            )
             intermediate_tensors = None
             if self._pp_wave is not None:
                 intermediate_tensors = self._pp_wave.start_forward(num_tokens_padded)
@@ -5510,6 +5527,9 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens_real_lens,
                     spec_logprobs=spec_logprobs_chunks,
                 )
+        if self._mk_engine is not None:
+            # (the megakernel step's union flags land with the sampled tokens)
+            self._mk_engine.attach_host_read(copy_state)
 
         if self.scheduler_config.async_scheduling:
             self._modify_prev_results()
@@ -5707,6 +5727,7 @@ class TPUModelRunner(GPUModelRunner):
                     spec_decode_num_rejected_tokens=spec_num_rejected,
                     num_draft_per_req=num_draft_per_req,
                 )
+                step_record.pending(self._pre_async_results)
             else:
                 self._pre_async_results = None
 
@@ -5972,6 +5993,16 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.layers.adapter import prefill_token_split
 
             prefill_token_split.arm(self.model, self.num_tokens_paddings)
+
+        # After every arming above and before the first trace: the capture
+        # wraps the forwards those armed paths run. Logs the switch either way.
+        from vllm_torchtpu.runner import mk_capture
+
+        mk_capture.install(self)
+
+        from vllm_torchtpu.runner import mk_engine
+
+        self._mk_engine = mk_engine.maybe_create(self)
 
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
@@ -7615,6 +7646,12 @@ class TPUModelRunner(GPUModelRunner):
                     # through the real two-phase spec-decode path.
                     self._warmup_spec_decode()
 
+            # Last, so that no warmup step above is admitted before the
+            # programs are warmed.
+            if self._mk_engine is not None:
+                with self._precompile_timed("decode megakernel step programs"):
+                    self._mk_engine.warmup(self)
+
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.
 
@@ -8467,6 +8504,12 @@ class TPUModelRunner(GPUModelRunner):
     def forward_model(
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
     ):
+        if self._mk_engine is not None:
+            out = self._mk_engine.try_forward(
+                self, input_ids, positions, inputs_embeds, intermediate_tensors
+            )
+            if out is not None:
+                return out, None
         # @support_torch_compile annotations will be put on the vLLM model if it
         # supports torch.compile
         kwargs = {}

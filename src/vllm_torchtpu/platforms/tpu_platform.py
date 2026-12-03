@@ -18,7 +18,7 @@ from torch_tpu._internal import compile as _register_tpu_backend  # noqa: F401
 from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
-from vllm_torchtpu import envs, patch_registry
+from vllm_torchtpu import envs, mk_envs, patch_registry
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_config
@@ -826,6 +826,8 @@ class TpuPlatform(Platform):
             )
         else:
             compilation_config.compile_sizes = sorted(compilation_config.compile_sizes)
+        if mk_envs.TPU_MK_ENGINE and mk_envs.TPU_MK_ENGINE_BUCKETS:
+            _mk_arm_buckets(vllm_config)
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
@@ -1331,6 +1333,50 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         )
     scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
+
+
+def _mk_arm_buckets(vllm_config: VllmConfig) -> None:
+    """Lays the decode megakernel arm's buckets (TPU_MK_ENGINE_BUCKETS
+    "derived", design 23.5): the token bucket list derived from stock's and
+    the op's step times (mk_tables.derived_buckets), and the decode capped at
+    the requests of the largest megakernel bucket, so that no step exceeds
+    the largest module. Every forward of the engine pads by this list, the
+    drafter's passes included."""
+    from vllm_torchtpu.runner import mk_tables as MT
+    from vllm_torchtpu.runner.mk_engine import parse_rows
+
+    if mk_envs.TPU_MK_ENGINE_BUCKETS != "derived":
+        raise ValueError(
+            f"TPU_MK_ENGINE_BUCKETS={mk_envs.TPU_MK_ENGINE_BUCKETS!r}: "
+            "'derived' or unset"
+        )
+    cc = vllm_config.compilation_config
+    sizes = list(cc.compile_sizes or [])
+    if any(not isinstance(s, int) for s in sizes):
+        raise ValueError(
+            f"TPU_MK_ENGINE_BUCKETS: compile sizes {sizes} are not all ints"
+        )
+    mk = parse_rows(mk_envs.TPU_MK_ENGINE_ROWS)
+    stock_ms = (
+        MT.parse_ms(mk_envs.TPU_MK_ENGINE_STOCK_MS)
+        if mk_envs.TPU_MK_ENGINE_STOCK_MS
+        else dict(MT.STOCK_D127_MS)
+    )
+    op_ms = MT.parse_ms(mk_envs.TPU_MK_ENGINE_OP_MS)
+    kept, why = MT.derived_buckets(sizes, mk, stock_ms, op_ms)
+    cc.compile_sizes = cast(list[int | str], kept)
+    sc = vllm_config.scheduler_config
+    cap = max(mk) // MT.ROWS_PER_REQ
+    seqs = int(sc.max_num_seqs)
+    sc.max_num_seqs = min(seqs, cap)
+    logger.info(
+        "Decode megakernel arm: token buckets %s -> %s (%s); max_num_seqs %d -> %d",
+        sizes,
+        kept,
+        "; ".join(f"{r}: {w}" for r, w in sorted(why.items())),
+        seqs,
+        sc.max_num_seqs,
+    )
 
 
 def _get_token_paddings(
