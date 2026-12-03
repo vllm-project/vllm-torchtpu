@@ -13,7 +13,9 @@
 # limitations under the License.
 """Torch custom-op bridges for Qwen4Exp P/D pool staging kernels."""
 
-from __future__ import annotations
+# Omit `from __future__ import annotations`: pallas.jax_op resolves inner-function
+# annotations via typing.get_type_hints() against module globals, where `jax` is
+# imported lazily inside each builder.
 
 from collections.abc import Callable
 from typing import Any

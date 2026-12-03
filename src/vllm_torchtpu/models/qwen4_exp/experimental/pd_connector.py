@@ -755,9 +755,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         address = _resolved_reshard_controller_address(self.dp_rank)
         if not address:
             raise ValueError("Qwen PD requires a Raiden controller address")
-        engine = self._construct_raiden_transfer_engine(
-            list(manifest.storages), num_slots=1
-        )
+        engine = self._construct_raiden_transfer_engine(list(manifest.storages))
         # QWEN4_EXP_PD_STAGING_LEASES on a producer: bounded host staging
         # (empty kwargs register exactly as before).
         staging_kwargs = self._qwen_staging_kwargs(

@@ -682,8 +682,7 @@ def test_qwen_register_runner_admits_actual_materialized_owners(
     )
     builds = []
 
-    def construct(storages, *, num_slots):
-        assert num_slots == 1
+    def construct(storages):
         assert all(a is b for a, b in zip(storages, materialized.raw_tensors))
         builds.append(storages)
         return engine
