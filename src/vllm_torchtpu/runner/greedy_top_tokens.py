@@ -54,7 +54,12 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
     cannot be served by the vocabulary-parallel argmax.
     """
     compute_logits = getattr(type(model), "compute_logits", None)
-    if getattr(compute_logits, "__module__", "").startswith("vllm_torchtpu."):
+    # A TPU-specific compute_logits may do more than LM head + logits
+    # processor; models whose override is exactly that opt in explicitly.
+    plain_logits = getattr(type(model), "plain_compute_logits", False)
+    if not plain_logits and getattr(compute_logits, "__module__", "").startswith(
+        "vllm_torchtpu."
+    ):
         raise NotImplementedError(
             f"TPU_GREEDY_TOP_TOKENS: {type(model).__name__} computes its logits "
             "in a TPU-specific compute_logits that get_top_tokens does not "
@@ -110,6 +115,12 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         return torch.argmax(processor(head, hidden_states), dim=-1, keepdim=True)
     tokens = processor.get_top_tokens(head, hidden_states)
     return tokens.to(torch.int64).view(-1, 1)
+
+
+def top_token_ids(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The greedy token of each row, ``[rows]`` int32 like
+    ``torch.argmax(logits, dim=-1).to(torch.int32)``."""
+    return top_tokens(owner, hidden_states).view(-1).to(torch.int32)
 
 
 def log_step_path(is_spec_step: bool, req_ids: Sequence[str | None]) -> None:
