@@ -48,6 +48,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
@@ -440,6 +441,7 @@ def local_candidates(
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_tokens),
         name="minimax_m3_msa_dcp_candidates",
     )(*operands)
     if transposed:
@@ -779,6 +781,7 @@ def decode_candidates_packed(
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_rows),
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), p, scores.reshape(num_rows, num_cols))
 

@@ -25,6 +25,8 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
+from vllm_torchtpu.kernels import cost_hint
+
 # Clamp floor. Below any real routing score (softmax, sigmoid and sqrtsoftplus
 # are all >= 0) and strictly above the dtype minimum used to mask a selected
 # column, so a row's maximum is always above the mask.
@@ -293,6 +295,7 @@ def select_values(
             jax.ShapeDtypeStruct((rows, topk), jnp.int32),
         ],
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("router", rows),
         name="router_topk_values",
     )(scores, values)
 

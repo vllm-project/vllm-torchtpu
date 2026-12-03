@@ -40,6 +40,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
+
 # Routes (T * top_k) above which the kernel is not used (SMEM budget; larger
 # batches are compute bound, where whole-expert moves are the wrong lever).
 MAX_ROUTES = 2048
@@ -717,6 +719,7 @@ def replica_moves(
         out_specs=vmem,
         scratch_shapes=[pltpu.SMEM((ep,), jnp.int32)],
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("moves", num_tokens),
         name="moe_replica_moves",
     )(hit, load, moves, flat)
     return out.reshape(num_tokens, topk)
