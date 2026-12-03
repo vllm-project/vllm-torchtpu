@@ -592,6 +592,12 @@ class DecodeSlots:
         and each KV cache group has its own table and mirror count. A change
         that rewrote a row in place without changing its count would get
         past this check.
+
+        Nothing here can catch that: the mirror keeps one count per row, not
+        the block ids. So whatever drives the slots has to keep the rule. A
+        feature that changes a running request's block ids without changing
+        their number must give the request a new slot, as a re-sent request
+        gets, or run with the decode slots off.
         """
         num_reqs = input_batch.num_reqs
         if not num_reqs:
