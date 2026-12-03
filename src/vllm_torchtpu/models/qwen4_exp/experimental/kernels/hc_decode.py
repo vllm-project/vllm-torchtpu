@@ -183,9 +183,15 @@ def decode_fused_max_rows() -> tuple[int, int]:
 
 def decode_fused_allows(tokens: int, limit) -> bool:
     """Whether HCGATE allows an HC of ``tokens`` rows to take the fused decode
-    kernel."""
+    kernel.
+
+    Uses a strict ``tokens < lo`` bound to stay guard-neutral with
+    ``decode_token_tile``'s ``tokens < _SINGLE_TILE_MAX`` (128); an inclusive
+    ``tokens <= 128`` combined with ``tokens >= 128`` specializes ``tokens`` to
+    the constant 128 under Dynamo.
+    """
     lo, hi = (limit, 0) if isinstance(limit, int) else limit
-    return lo <= 0 or tokens <= lo or (hi > 0 and tokens % _SINGLE_TILE_MAX == 0)
+    return lo <= 0 or tokens < lo or (hi > 0 and tokens % _SINGLE_TILE_MAX == 0)
 
 
 def _kernel(
