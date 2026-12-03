@@ -257,7 +257,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
         for stage in get_args(reg.Stage)
     }
-    assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
+    assert stages["pre_register"] == [
+        "_patch_vllm_tpu_runner_validation",
+        "register_hf_config",
+    ]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
@@ -270,6 +273,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
         "_patch_vllm_merge_multimodal_embeddings",
+        "register_hf_config",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -289,6 +293,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     )
     assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
+    assert "register_hf_config" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
 

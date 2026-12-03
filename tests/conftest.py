@@ -245,6 +245,25 @@ def dist_ctx():
             destroy_distributed_environment()
 
 
+@pytest.fixture(scope="module")
+def _cpu_platform_without_tpu_device():
+    """Keep CPU tests off TPU when `dist_ctx` runs without a TPU device.
+
+    CPU CI registers no ``tpu`` device type with PyTorch (so ``torch.device("tpu")``
+    raises ``RuntimeError`` there), whereas TPU hosts keep the real platform.
+    Module-scoped so it is set up before ``dist_ctx``.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        try:
+            torch.device("tpu")
+        except RuntimeError:
+            from vllm.platforms import current_platform
+
+            patch.setattr(current_platform, "device_name", "cpu")
+            patch.setattr(current_platform, "device_type", "cpu")
+        yield
+
+
 @pytest.fixture
 def cpu_model_tests(monkeypatch):
     """Keep CPU-only model tests from opening the TPU.

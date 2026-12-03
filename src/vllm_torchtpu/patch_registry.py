@@ -177,6 +177,10 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    Patch(
+        "vllm_torchtpu.models.ergo.config:register_hf_config",
+        ("pre_register", *_ENGINE),
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
