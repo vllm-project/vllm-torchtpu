@@ -738,8 +738,10 @@ class DeviceDecodeController:
         next_tokens: torch.Tensor,
         logprobs: LogprobsLists | None,
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
-        """`TPUModelRunner.sample_tokens` after sampling, for one plain
-        chunk."""
+        """The runner's `_finish_sampled_step` for a device step, the same
+        bookkeeping a stock step does after sampling. `logprobs` are the host
+        logprobs of a verified step that returns the stock results, else
+        None: the copy carries them."""
         r = self.runner
         input_batch = r.input_batch
         num_reqs = input_batch.num_reqs
@@ -763,55 +765,17 @@ class DeviceDecodeController:
                     "and report this."
                 )
             request_seq_lens.append((i, req_state, seq_len, req_id))
-        async_scheduling = r.scheduler_config.async_scheduling
-        if async_scheduling:
-            r._modify_prev_results()
-        r.maybe_wait_for_kv_save(None)
-        kv_connector_output = r._build_kv_connector_output(scheduler_output)
-        if async_scheduling:
-            req_id_to_index_copy = r._update_placeholder(
-                discard_sampled_tokens_req_indices,
-                request_seq_lens,
-                {i: i for i in range(num_reqs)},
-            )
-            r._pre_async_results = AsyncPreResults(
-                req_ids=req_ids,
-                next_tokens_tpu=next_tokens,
-                request_seq_lens=request_seq_lens,
-                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-                req_id_to_index_copy=req_id_to_index_copy,
-                copy_state=copy_state,
-            )
-        with r._stage_timing.host_stage("output_assembly"):
-            model_runner_output = ModelRunnerOutput(
-                req_ids=req_ids,
-                sampled_token_ids=[],
-                logprobs=logprobs,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-                kv_connector_output=kv_connector_output,
-            )
-            # pyrefly: ignore[missing-attribute]
-            model_runner_output.other_rank_decoding = r._dp_step_other_decode
-            async_output = AsyncTPUModelRunnerOutput(
-                model_runner_output=model_runner_output,
-                copy_state=copy_state,
-                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
-            )
-        if async_scheduling:
-            return async_output
-        output = async_output.get_output()
-        for i, req_state, _seq_len, req_id in request_seq_lens:
-            valid_tokens = output.sampled_token_ids[i]
-            if not valid_tokens:
-                continue
-            req_idx = input_batch.req_id_to_index[req_id]
-            start_tok_idx = input_batch.num_tokens_no_spec[req_idx]
-            end_tok_idx = start_tok_idx + len(valid_tokens)
-            input_batch.token_ids_cpu[req_idx, start_tok_idx:end_tok_idx] = valid_tokens
-            input_batch.num_tokens_no_spec[req_idx] = end_tok_idx
-            req_state.output_token_ids.extend(valid_tokens)
-        return output
+        # The next step substitutes row i's token from row i of the step's
+        # one chunk.
+        return r._finish_sampled_step(
+            scheduler_output,
+            req_ids,
+            request_seq_lens,
+            discard_sampled_tokens_req_indices,
+            copy_state,
+            lambda: ([next_tokens], {i: i for i in range(num_reqs)}, None, None),
+            logprobs=logprobs,
+        )
 
     def _input_mismatch(self, inputs: DecodeInputs, shape: DecodeShape) -> str | None:
         """How the live part of the device-built inputs differs from what the

@@ -82,6 +82,7 @@ from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
     KVConnectorOutput,
+    LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
 )
@@ -6384,6 +6385,7 @@ class TPUModelRunner(GPUModelRunner):
         prompt_logprobs_chunks: Sequence[prompt_logprobs.PromptLogprobsChunk] = (),
         pooler_output_list: Sequence[Any] = (),
         routed_experts_output: routed_experts.PendingRoutedExperts | None = None,
+        logprobs: LogprobsLists | None = None,
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
         """Everything a step does once its tokens are sampled, for a stock
         step (`sample_tokens`) and a device-decode step
@@ -6400,7 +6402,10 @@ class TPUModelRunner(GPUModelRunner):
 
         `request_seq_lens` holds `(batch row, request state, sequence length,
         request id)` for the rows whose token is kept; the rows in
-        `discard_sampled_tokens_req_indices` drop theirs.
+        `discard_sampled_tokens_req_indices` drop theirs. `logprobs` are
+        host logprobs the step already has (a verified device step that
+        returns the stock results); by default `get_output` fills them in
+        from the copy.
         """
         async_scheduling = self.scheduler_config.async_scheduling
         if async_scheduling:
@@ -6494,7 +6499,7 @@ class TPUModelRunner(GPUModelRunner):
             model_runner_output = ModelRunnerOutput(
                 req_ids=req_ids,
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
-                logprobs=None,  # Filled in AsyncTPUModelRunnerOutput get_output
+                logprobs=logprobs,  # If None, get_output fills them in
                 prompt_logprobs_dict=prompt_logprobs.emit(
                     prompt_logprobs_chunks,
                     self.requests,
