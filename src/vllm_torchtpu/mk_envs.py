@@ -2,8 +2,9 @@
 """Switches of the decode megakernel and the tooling it reads.
 
 The decode megakernel (runner/mk_engine.py), the decode-step capture
-(runner/mk_capture.py), the per-step record (runner/step_record.py) and the
-HBM account (worker/hbm_account.py) read their switches here. Every other
+(runner/mk_capture.py), the per-step record (runner/step_record.py), the
+per-step host phases (runner/host_phases.py) and the HBM account
+(worker/hbm_account.py) read their switches here. Every other
 name reads through to `vllm_torchtpu.envs`, so `mk_envs.TPU_DCP_...` is
 `envs.TPU_DCP_...`.
 
@@ -22,7 +23,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu import envs as _envs
-from vllm_torchtpu.envs import env_bool, env_int, env_str
+from vllm_torchtpu.envs import env_bool, env_int, env_nonnegative_int, env_str
 
 if TYPE_CHECKING:
     TPU_HBM_ACCOUNT: bool = False
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     TPU_MK_RO_DIGEST: bool = False
     TPU_MK_CHAIN_RUNS: str = ""
     VLLM_TPU_STEP_RECORD: int = 0
+    VLLM_TPU_HOST_PHASES: int = 0
     TPU_MK_ENGINE: bool = False
     TPU_MK_ENGINE_ROWS: str = "128"
     TPU_MK_ENGINE_CTX_CAP: int = 131072
@@ -279,6 +281,9 @@ environment_variables: dict[str, Any] = {
     # requests, tokens, bucket, the megakernel adapter's decision, emitted
     # tokens), this many records a line; 0: off.
     "VLLM_TPU_STEP_RECORD": env_int("VLLM_TPU_STEP_RECORD", 0),
+    # Log each rank's per-step host time by runner phase every N steps
+    # (0 = off); runner/host_phases.py.
+    "VLLM_TPU_HOST_PHASES": env_nonnegative_int("VLLM_TPU_HOST_PHASES", 0),
     # The cdk job pod's output folder, set by the job launcher for each pod;
     # files written there travel with the job's outputs. Unset outside a job.
     "CDK_OUTPUT_DIR": lambda: os.getenv("CDK_OUTPUT_DIR"),

@@ -491,8 +491,14 @@ _MK_COMPILE_ENV_IGNORED = {
     # The megakernel step program's share order: the program's own graph,
     # whose compile-cache folder carries it in its name (MkEngine._build).
     "TPU_MK_CUT_SHARE_ORDER",
-    # Per-step records (runner/step_record.py).
+    # Per-step records (runner/step_record.py) and per-step host phase
+    # logging (runner/host_phases.py), from host code.
     "VLLM_TPU_STEP_RECORD",
+    "VLLM_TPU_HOST_PHASES",
+    # The HBM account's allocator and tensor logs at load, KV allocation and
+    # engine ready (worker/hbm_account.py), from host code.
+    "TPU_HBM_ACCOUNT",
+    "TPU_HBM_ACCOUNT_DETAIL_RANKS",
 }
 
 # Megakernel switches no compiled graph reads that an armed start's key holds
