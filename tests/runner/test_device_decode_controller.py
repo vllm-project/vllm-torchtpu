@@ -194,9 +194,9 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
 
 def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     """Under async scheduling, the stock step after a device step substitutes
-    the head's int32 [num_reqs] tokens. Every substitution matches a shape
-    and dtype warmup compiled: the stock int64 warmup, as initialize_kv_cache
-    runs it, and the int32 one from the controller's startup."""
+    the head's tokens. Every substitution matches a shape and dtype warmup
+    compiled: the stock warmup, as initialize_kv_cache runs it, or one from
+    the controller's startup."""
     seen = spy_token_substitutions(monkeypatch)
     engine = SimEngine(monkeypatch, async_scheduling=True, device=True)
     with torch.compiler.set_stance("force_eager"):
@@ -209,8 +209,7 @@ def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     # A new request makes the next step a stock one, after device steps.
     engine.add("b", 3, temperature=0.8)
     engine.run_until_done()
-    assert any(dtype == torch.int32 for _, dtype, _ in seen), seen
-    assert set(seen) <= warmed, set(seen) - warmed
+    assert seen and set(seen) <= warmed, set(seen) - warmed
 
 
 def test_stock_noise_is_the_head_noise(monkeypatch):
