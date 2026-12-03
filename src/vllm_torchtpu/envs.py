@@ -260,6 +260,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS: bool = False
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
     TPU_SAMPLER_KEYED_RNG: bool = False
+    TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
@@ -2151,6 +2152,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the synthetic TP row split ([padded_reqs, vocab] + row slice).
     # Distribution-exact, different random stream: needs an accuracy check.
     "TPU_SAMPLER_KEYED_RNG": env_bool("TPU_SAMPLER_KEYED_RNG", default=False),
+    # With TPU_SAMPLER_KEYED_RNG and TPU_SPEC_VERIFY_ROW_SPLIT (+_HEAD): the
+    # keyed real verify program takes the row split too (each rank's block
+    # of the verify rows, then the per-row all-gather) instead of running
+    # every row on every rank. Keys are per global row: tokens unchanged.
+    "TPU_SAMPLER_KEYED_ROW_SPLIT": env_bool(
+        "TPU_SAMPLER_KEYED_ROW_SPLIT", default=False
+    ),
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
     # relayout. Same steps; the per-row sums run in another order.
