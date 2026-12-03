@@ -592,9 +592,12 @@ def unpack_fp8_rows(
 
 @functools.partial(jax.jit, static_argnames=("q_dtype", "tile_rows"))
 def pack_fp8_rows(
-    x: jax.Array, q_dtype: jnp.dtype = jnp.float8_e4m3fn, tile_rows: int = 256
+    x: jax.Array,
+    q_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
+    tile_rows: int = 256,
 ) -> jax.Array:
     """x [m, k] -> packed f32 carrier [m, lhs_packed_width(k)]."""
+    q_dt = jnp.dtype(q_dtype)
     m, k = x.shape
     tpu_info = pltpu.get_tpu_info()
     if k % LHS_QUANT_BLOCK or k % (4 * tpu_info.num_lanes):
@@ -609,7 +612,7 @@ def pack_fp8_rows(
             f"pack_fp8_rows: {nblk=} scales or {x.dtype=} do not fit the carrier"
         )
     sub = max(
-        tpu_info.get_sublane_tiling(jnp.dtype(q_dtype)),
+        tpu_info.get_sublane_tiling(q_dt),
         tpu_info.get_sublane_tiling(x.dtype),
     )
     ma = align_to(m, sub)
@@ -625,7 +628,7 @@ def pack_fp8_rows(
         qs, ss = [], []
         for b in range(nblk):
             q, s = quantize_lhs_block(
-                xv[:, b * LHS_QUANT_BLOCK : (b + 1) * LHS_QUANT_BLOCK], q_dtype
+                xv[:, b * LHS_QUANT_BLOCK : (b + 1) * LHS_QUANT_BLOCK], q_dt
             )
             qs.append(q)
             ss.append(s.astype(jnp.float32))
