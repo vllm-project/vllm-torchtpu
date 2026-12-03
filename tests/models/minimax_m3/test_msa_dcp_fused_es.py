@@ -74,6 +74,21 @@ def test_rp_matches_unfused_bitwise(ctx, pad, control):
     _run("fp4", ctx, pad, control, "shared,maxfree,bigtable,opt=rows+mt+pk+rp")
 
 
+@pytest.mark.parametrize(
+    "ctx,pad,control",
+    [("5000", "0", "1"), ("6000,2600,4100,900,3300", "8", "0")],
+)
+def test_ai_stack_matches_unfused_bitwise(ctx, pad, control):
+    """``ai`` (inputs left in HBM) with the rest of the stack."""
+    _run("fp4", ctx, pad, control, "shared,maxfree,bigtable,opt=rows+mt+pk+rp+et+ai")
+
+
+def test_ai_mutation_detected():
+    """The per-token words copied in by ``ai`` feed the attention: the
+    `_MUTATE_PK` column fault shows through them too."""
+    _run("fp4", "5000,3000,700", "8", "0", "maxfree,opt=rows+mt+pk+ai,mutpk")
+
+
 def test_rp_mutation_detected():
     """`msa_dcp_fused._MUTATE_RP`: the window lands one table row off."""
     _run("fp4", "5000", "0", "0", "maxfree,bigtable,opt=rows+mt+pk+rp,mutrp")
@@ -162,7 +177,7 @@ def _compile(tokens, seqs, pps=4096, pages=8192):
 @pytest.mark.parametrize(
     "opt",
     ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu", "rows+mt+pk+rp",
-     "rows+mt+pk+rp+et"],
+     "rows+mt+pk+rp+et", "rows+mt+pk+rp+et+ai"],
 )
 def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     """c4 buckets 8..32 (max_num_seqs 4), c16 8..48 (16): the fused call with
