@@ -1569,7 +1569,7 @@ def _route_plan_moe(
     )
     # Rows past the computed prefix are never written by the GMM: zero them
     # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
-    gmm2_res = jnp.where(computed > 0, gmm2_res, 0)
+    gmm2_res = jnp.where(computed[:, None] > 0, gmm2_res, 0)
     return (combine @ gmm2_res).astype(x.dtype)[:num_tokens, :hidden_size]
 
 
