@@ -91,6 +91,10 @@ class LoadMeta:
     report_completion: bool = False
     # The scheduler rejected this load after allocation.
     fail_only: bool = False
+    # Tokens the producer served from its own prefix cache (0 when absent).
+    # Used by staged decode models to zero-fill draft rows the producer did not
+    # compute; the transfer itself ignores it.
+    src_cached_tokens: int = 0
 
 
 @dataclass
