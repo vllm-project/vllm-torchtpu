@@ -86,6 +86,23 @@ def gather_csa2_kv_sc(
     return _gather_sc_banked(banks, scale_banks, records)
 
 
+def _subchunks(count: int, cores: int, lanes: int, streams: int, min_steps: int) -> int:
+    """Lane-wide id groups per subcore and grid step: 512 ids, halved while
+    that leaves ``count`` padded and each stream at least ``min_steps`` steps.
+
+    Padding ids are gathered as zero rows and sliced off the output, which
+    copies the whole output (a 4 MiB slice for a 16-token gather).
+    """
+    subchunks = 512 // lanes
+    while (
+        count % (cores * lanes * subchunks)
+        and subchunks // 2 % streams == 0
+        and subchunks // 2 // streams >= min_steps
+    ):
+        subchunks //= 2
+    return subchunks if not count % (cores * lanes * subchunks) else 512 // lanes
+
+
 def _gather_sc_banked(words, scales, records):
     """Masked DMA into shared VMEM; no concatenated HBM cache.
 
@@ -100,9 +117,10 @@ def _gather_sc_banked(words, scales, records):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, subchunks = (4 if len(words) == 1 else 2), 512 // lanes
-    block = cores * lanes * subchunks
+    streams = 4 if len(words) == 1 else 2
     count = records.size
+    subchunks = _subchunks(count, cores, lanes, streams, min_steps=1)
+    block = cores * lanes * subchunks
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     mesh = plsc.VectorSubcoreMesh(
@@ -235,10 +253,15 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row_offset=0):
 
     The gather for step i + 2 is issued while step i's rows are written, so
     two gathers are in flight instead of one. Each 16-id stream is filled by
-    one masked gather per bank plus a masked gather of a zero row for negative
+    one masked gather per bank plus a masked gather of zero rows for negative
     ids, so every staged row has exactly one writer and no slot is cleared.
+    Each negative id of a core, stream and lane reads its own zero row: reads
+    that all hit one row queue behind each other.
     Copies of one slot and stream share a semaphore; with one semaphore per
     source, kind and slot, three- and four-slot versions hung on v7x.
+    Four streams with either bank count: two streams on a split pool took
+    41.3 us against 33.5 us for 128 prefill rows (65,536 ids) on v7x; eight
+    streams with four slots hung.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -248,19 +271,10 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row_offset=0):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, slots = (4 if len(words) == 1 else 2), 3
-    # A smaller per-subcore strip covers the 48-row decode chunk without
-    # scheduling pad-only stripes through the sparse DMA and the HBM stores.
-    strip_rows = 512
-    if records.shape[0] == 48:
-        while (
-            records.size % (cores * strip_rows)
-            and strip_rows // 2 >= 2 * streams * lanes
-        ):
-            strip_rows //= 2
-    subchunks = strip_rows // lanes
-    block = cores * lanes * subchunks
+    streams, slots = 4, 3
     count = records.size
+    subchunks = _subchunks(count, cores, lanes, streams, min_steps=2)
+    block = cores * lanes * subchunks
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     zero_rows = cores * streams * lanes
@@ -565,6 +579,37 @@ def _requests(starts: jax.Array, tokens: int, *, onehot: bool) -> jax.Array:
     return jnp.minimum(count, requests - 1)
 
 
+def check_swa_metadata_args(
+    block_table: jax.Array,
+    starts: jax.Array,
+    positions: jax.Array,
+    minimum_visible: jax.Array,
+    page_size: int,
+    page_stride: int,
+    row_offset: int,
+) -> int:
+    """`prepare_swa_metadata`'s shape and page checks; the table's row width."""
+    requests = starts.shape[0] - 1
+    width = block_table.size // max(requests, 1)
+    if (
+        block_table.ndim not in (1, 2)
+        or block_table.ndim == 2
+        and block_table.shape[0] != requests
+        or requests < 1
+        or width < 1
+        or block_table.size != requests * width
+        or starts.shape != (requests + 1,)
+        or minimum_visible.shape != (requests,)
+        or not positions.shape[0]
+        or page_size not in (8, 16, 32, 64)
+        and (page_size < 128 or page_size % 128)
+        or page_stride % page_size
+        or row_offset % page_size
+    ):
+        raise ValueError("CSA2 requires nonempty, whole-page aligned SWA metadata")
+    return width
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -589,32 +634,27 @@ def prepare_swa_metadata(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return request page metadata, explicit bounds, and physical write records.
 
-    Block table entries are allocator block IDs. Stride/offset are in BF16
-    512-feature record units and must preserve whole BF16 pages. Starts and
-    positions obey csa2's contiguous-request contract; noncausal requests have
-    at most 64 queries. Minimum visibility carries replay/window-start state.
-    Bounds are passed to csa2 ONLY for noncausal calls; causal visibility stays
-    query-dependent. Padding records are -1. Empty requests have empty bounds.
-    A [G,R,W] table gives [G,...] metadata and records with shared bounds; its
-    lookups index the [G*R,W] row view, since a batched gather makes XLA
-    relayout the whole table first (29 of 72 us at G=6, R=8, W=16384).
+    Block table entries are allocator block IDs, as [R, W] or as the flat
+    [R * W] table the runner uploads. Pass a flat table flat: an [R, W] view
+    of it is relaid out before every call, which at decode sizes costs more
+    than the lookups. Stride/offset are in BF16 512-feature record units and
+    must preserve whole BF16 pages. Starts and positions obey csa2's
+    contiguous-request contract; noncausal requests have at most 64 queries.
+    Minimum visibility carries replay/window-start state. Bounds are passed
+    to csa2 ONLY for noncausal calls; causal visibility stays query-dependent.
+    Padding records are -1. Empty requests have empty bounds.
     """
     tokens = positions.shape[0]
-    groups = block_table.shape[0] if block_table.ndim == 3 else 1
-    requests, width = block_table.shape[-2:]
-    if (
-        block_table.ndim not in (2, 3)
-        or width < 1
-        or starts.shape != (requests + 1,)
-        or minimum_visible.shape != (requests,)
-        or not tokens
-        or page_size not in (8, 16, 32, 64)
-        and (page_size < 128 or page_size % 128)
-        or page_stride % page_size
-        or row_offset % page_size
-    ):
-        raise ValueError("CSA2 requires nonempty, whole-page aligned SWA metadata")
-    rows = block_table.reshape(groups * requests, width)
+    requests = starts.shape[0] - 1
+    width = check_swa_metadata_args(
+        block_table,
+        starts,
+        positions,
+        minimum_visible,
+        page_size,
+        page_stride,
+        row_offset,
+    )
     first = positions[jnp.minimum(starts[:-1], tokens - 1)]
     count = starts[1:] - starts[:-1]
     left = jnp.maximum(first - (128 if non_causal else 127), 0)
@@ -625,31 +665,41 @@ def prepare_swa_metadata(
     # An unaligned first page can add one page to ceil((queries+history)/S).
     columns = (tokens + 128 + page_size - 1) // page_size + 1
     logical_pages = first_page[:, None] + jnp.arange(columns, dtype=jnp.int32)
-    blocks = jnp.take_along_axis(
-        rows, jnp.tile(jnp.minimum(logical_pages, width - 1), (groups, 1)), axis=1
-    ).reshape(groups, requests, columns)
+    req = _requests(starts, tokens, onehot=onehot_requests)
+    # One gather for the window pages and every token's current page: with
+    # two, XLA keeps the [R, W] table live between them (an HBM eviction and
+    # prefetch of the whole table) for a few hundred entries.
+    rows = jnp.concatenate(
+        (jnp.repeat(jnp.arange(requests, dtype=jnp.int32), columns), req)
+    )
+    pages = jnp.concatenate(
+        (
+            jnp.minimum(logical_pages, width - 1).reshape(-1),
+            jnp.minimum(positions // page_size, width - 1),
+        )
+    )
+    if block_table.ndim == 1:
+        looked_up = block_table[rows * width + pages]
+    else:
+        looked_up = block_table[rows, pages]
+    blocks = looked_up[: requests * columns].reshape(requests, columns)
+    current_blocks = looked_up[requests * columns :]
     physical = blocks * (page_stride // page_size) + row_offset // page_size
     visible = (
         (count[:, None] > 0)
         & (logical_pages < width)
         & (logical_pages * page_size < right[:, None])
     )
-    shared = (groups, requests, 1)
     metadata = jnp.concatenate(
         (
-            jnp.broadcast_to((first_page * page_size)[:, None], shared),
-            jnp.broadcast_to(minimum_visible[:, None], shared),
+            (first_page * page_size)[:, None],
+            minimum_visible[:, None],
             jnp.where(visible, physical, 0),
         ),
-        axis=2,
+        axis=1,
     ).astype(jnp.int32)
-    req = _requests(starts, tokens, onehot=onehot_requests)
-    row = jnp.arange(groups, dtype=req.dtype)[:, None] * requests + req
-    current_blocks = rows[row, jnp.minimum(positions // page_size, width - 1)]
     records = row_offset + current_blocks * page_stride + positions % page_size
     records = jnp.where(jnp.arange(tokens) < starts[-1], records, -1)
-    if block_table.ndim == 2:
-        metadata, records = metadata[0], records[0]
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
 
 

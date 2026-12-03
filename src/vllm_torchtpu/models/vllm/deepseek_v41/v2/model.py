@@ -21,6 +21,9 @@ from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import dp_step
 from vllm_torchtpu.kernels.experimental import decode_preparation
+from vllm_torchtpu.kernels.logits_head import (
+    is_supported_shape as is_supported_logits_head_shape,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
     initialize_shifted_mhc,
 )
@@ -31,7 +34,6 @@ from vllm_torchtpu.platforms.tpu_platform import uniform_num_tokens_across_dp
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common import vocab_parallel_head
-from ..common.engram import initialize_engram_gate
 from ..common.mhc import (
     flat_collapse,
     initialize_delayed_mhc,
@@ -61,7 +63,8 @@ from .ced import (
     prefix_replay_enabled,
     start_decoder_replay_coordination,
 )
-from .engram import Engram, NgramHashState, engram_cache_slots
+from .dspark_sampling import initialize_logits_head
+from .engram import Engram, NgramHashState, engram_cache_slots, initialize_engram_gate
 from .host_engram import (
     HOST_ENGRAM_KEY,
     HostEngramInputs,
@@ -74,6 +77,7 @@ logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from ..common.host_transfer import EngramHashDownload, PreparedEngramUpload
+    from .vocab_parallel import VocabParallelHeads
 
 
 @dataclass
@@ -299,14 +303,14 @@ def place_decoder_rows(placement, *tensors):
     return fn(placement, *tensors)
 
 
-def _flat_stream_layout(streams: torch.Tensor) -> torch.Tensor:
-    """``[T, M, D]`` HC streams as ``[T, M * D]`` for a stage boundary.
+def _stream_view(streams: torch.Tensor, hidden_size: int) -> torch.Tensor:
+    """``[T, hc, D]`` view of HC streams handed between CED stage programs.
 
-    The mHC kernels read and write the streams flat. Returned as
-    ``[T, M, D]``, XLA lays the output out in ``T(4,128)`` tiles: a relayout
-    copy of the whole residual (v7, T=2048: 105 us) per stage boundary.
+    The streams cross a program boundary as ``[T, hc * D]``, the shape the mHC
+    kernels write and read: as a ``[T, hc, D]`` program output XLA lays them
+    out by stream instead, which relays out every hand-off.
     """
-    return streams.flatten(1)
+    return streams.unflatten(1, (-1, hidden_size))
 
 
 def _mean_hc_streams(hidden_states: torch.Tensor) -> torch.Tensor:
@@ -621,14 +625,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
 
         return EngramHashDownload()
 
-    def _hbm_engrams(self) -> list:
-        """Engram layers served from HBM (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)."""
+    def _engrams(self) -> list:
         return [
             layer.engram
             for layer in islice(self.layers, self.start_layer, self.end_layer)
             if isinstance(getattr(layer, "engram", None), Engram)
-            and layer.engram.uses_hbm_lookup
         ]
+
+    def _hbm_engrams(self) -> list:
+        """Engram layers served from HBM (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)."""
+        return [engram for engram in self._engrams() if engram.uses_hbm_lookup]
 
     def _uses_hbm_engram(self) -> bool:
         if self._hbm_engram_cached is None:
@@ -900,7 +906,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     gathered_hashes = step_hashes.for_layer(engram)
                     if (
                         isinstance(engram, Engram)
-                        and engram.embed_tokens.host_offload
+                        and _stages_engram_on_host(layer)
                         and engram.embed_tokens.dp_size == 1
                     ):
                         upload = (
@@ -987,8 +993,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         engrams = [
             layer.engram
             for layer in islice(self.layers, self.start_layer, end)
-            if isinstance(layer.engram, Engram)
-            and layer.engram.embed_tokens.host_offload
+            if isinstance(layer.engram, Engram) and _stages_engram_on_host(layer)
         ]
         # Predicting work must never introduce an unmatched DP collective.
         if not engrams or any(engram.embed_tokens.dp_size != 1 for engram in engrams):
@@ -1492,9 +1497,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         stage_sp = self._stage_uses_sequence_parallel(stage)
         carry_stage = stage in ("encoder_middle", "encoder_tail")
         if stage == "decoder":
-            # Encoder outputs cross stages flat (see `_flat_stream_layout`).
-            assert encoder_pre_mix is not None
-            hidden_states = inputs_embeds.unflatten(1, (encoder_pre_mix.shape[1], -1))
+            hidden_states = _stream_view(inputs_embeds, self.config.hidden_size)
         elif carry_stage:
             hidden_states = inputs_embeds
         elif upstream.get_pp_group().is_first_rank:
@@ -1554,7 +1557,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
 
         residual, post_mix, res_mix = encoder_carry or (None, None, None)
         if residual is not None:
-            residual = residual.unflatten(1, (post_mix.shape[1], -1))
+            residual = _stream_view(residual, self.config.hidden_size)
         pre_mix: torch.Tensor | None = encoder_pre_mix
         if stage_sp and pre_mix is not None and not carry_stage:
             # CED decoder replay: encoder rows arrive unsharded.
@@ -1609,13 +1612,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 # this post fused with the Engram injection.
                 assert not aux_hidden_by_layer
                 assert isinstance(hidden_states, torch.Tensor)
-                return (
-                    hidden_states,
-                    _flat_stream_layout(residual),
-                    post_mix,
-                    res_mix,
-                    pre_mix,
-                )
+                assert residual is not None
+                # Streams flat across the program boundary (`_stream_view`).
+                return hidden_states, residual.flatten(1), post_mix, res_mix, pre_mix
             if layer is not None:
                 # The last layer has no successor to fold its post into.
                 hidden_states = post(hidden_states, residual, post_mix, res_mix)
@@ -1642,7 +1641,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     for layer_id in self.aux_hidden_state_layers
                     if layer_id in aux_hidden_by_layer
                 ]
-                hidden_states = _flat_stream_layout(hidden_states)
+                # Streams flat across the program boundary (`_stream_view`).
+                hidden_states = hidden_states.flatten(1)
                 if encoder_aux:
                     return hidden_states, pre_mix, encoder_aux
                 return hidden_states, pre_mix
@@ -1695,9 +1695,9 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         initialize_cache_ops()
         initialize_delayed_mhc()
         initialize_shifted_mhc()
-        initialize_engram_gate()
         initialize_mhc_post()
         initialize_flat_collapse()
+        initialize_engram_gate()
         initialize_paged_attention()
         with (
             device_hooks(
@@ -1879,22 +1879,137 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 "Cannot reload weights: the LM head is vocab-parallel and holds "
                 "only this rank's vocab rows"
             )
+        if any(engram._wkv_columns_op is not None for engram in self.model._engrams()):
+            # The slices are copies of the processed weights, taken once.
+            raise RuntimeError(
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 does not support "
+                "reloading weights"
+            )
         loaded = super().load_weights(weights)
         # TPU_DEEPSEEK_V41_ENGRAM_HBM: place the host Engram head shards in HBM
         # before the KV cache is sized from what remains.
         for engram in self.model._hbm_engrams():
             engram.upload_hbm_table()
-        # Split the LM head over the vocab where it can be (else it stays
-        # whole): drop the other ranks' vocab rows before the KV cache is
-        # sized, and before the drafter shares this head.
-        vocab_parallel_head.shard_lm_head(
-            self.lm_head, self.logits_processor, self._vllm_config
-        )
+        if envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS:
+            # The opt-in vocab-parallel heads (``vocab_parallel``) slice the
+            # whole head themselves, so the default split below stays off.
+            if self.vocab_parallel_heads is None:
+                self._build_vocab_parallel_heads()
+            else:  # A weight reload: the slices are copies.
+                self.vocab_parallel_heads.reload(self.lm_head.weight)
+        else:
+            # Split the LM head over the vocab where it can be (else it stays
+            # whole): drop the other ranks' vocab rows before the KV cache is
+            # sized, and before the drafter shares this head.
+            vocab_parallel_head.shard_lm_head(
+                self.lm_head, self.logits_processor, self._vllm_config
+            )
         return loaded
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def shard_engram_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: slice every Engram layer's
+        K/V projection; the runner calls this once the loader has processed
+        the weights into their runtime FP8 layout."""
+        for engram in self.model._engrams():
+            engram.shard_wkv_columns()
+
+    def pair_output_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: split every attention layer's
+        decode-step output projection with the chip-mate; the runner calls
+        this once the weights are processed."""
+        model = self.model
+        for layer in islice(model.layers, model.start_layer, model.end_layer):
+            for module in layer.modules():
+                if isinstance(module, DeepseekV41Attention):
+                    module.pair_output_projection()
+
+    def pair_q_projections(self) -> None:
+        """TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: split every attention layer's
+        decode-step Q-B projection with the chip-mate; the runner calls this
+        once the weights are processed."""
+        model = self.model
+        for layer in islice(model.layers, model.start_layer, model.end_layer):
+            for module in layer.modules():
+                if isinstance(module, DeepseekV41Attention):
+                    module.pair_q_projection()
+
+    def _build_vocab_parallel_heads(self) -> None:
+        from vllm_torchtpu.distributed.ep_mesh import get_ep_group
+
+        from . import vocab_parallel
+
+        weight = self.lm_head.weight
+        processor = self.logits_processor
+        parallel = self._parallel_config
+        group = get_ep_group()
+        reasons = [
+            reason
+            for reason, bad in (
+                ("data parallelism is 1", parallel.data_parallel_size <= 1),
+                ("tensor parallelism is > 1", parallel.tensor_parallel_size != 1),
+                ("there is no expert-parallel group", group is None),
+                (
+                    "the EP group is too small for the slices' Markov kernel tile",
+                    group is not None
+                    and not vocab_parallel.VocabParallelHeads.supports_world(
+                        int(group.world_size), weight.shape[0]
+                    ),
+                ),
+                (
+                    # The DSpark flag is checked when the draft enables its head.
+                    "TPU_DEEPSEEK_V41_PALLAS_LOGITS is off (the sharded head is "
+                    "the Pallas head)",
+                    not envs.TPU_DEEPSEEK_V41_PALLAS_LOGITS,
+                ),
+                (
+                    "the LM head or its logits are not BF16",
+                    weight.dtype != torch.bfloat16
+                    or processor.head_dtype not in (None, torch.bfloat16),
+                ),
+                (
+                    "the logits processor scales, caps or pads the logits",
+                    processor.scale != 1.0
+                    or processor.soft_cap is not None
+                    or processor.logits_as_input
+                    or processor.org_vocab_size != weight.shape[0],
+                ),
+            )
+            if bad
+        ]
+        if reasons:
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS=1 cannot apply: "
+                + "; ".join(reasons)
+            )
+        self.vocab_parallel_heads = vocab_parallel.build(weight)
+
+    def compute_logits_vocab_parallel(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """Logits of rows every EP rank passes with this same row count."""
+        assert self.vocab_parallel_heads is not None
+        return self.vocab_parallel_heads.target_logits(hidden_states)
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if vocab_parallel_head.is_vocab_parallel(self.lm_head):
             return vocab_parallel_head.logits(self.lm_head, hidden_states)
+        weight = self.lm_head.weight
+        processor = self.logits_processor
+        # What the processor would compute: the plain BF16 head, no scale, cap,
+        # or vocab padding. A TP-sharded weight is not a tuned shape.
+        if (
+            self._logits_head is not None
+            and hidden_states.dtype == weight.dtype == torch.bfloat16
+            and processor.head_dtype in (None, torch.bfloat16)
+            and not processor.logits_as_input
+            and processor.scale == 1.0
+            and processor.soft_cap is None
+            and processor.org_vocab_size == weight.shape[0]
+            and is_supported_logits_head_shape(
+                hidden_states.shape[0], tuple(weight.shape)
+            )
+        ):
+            return self._logits_head(hidden_states, weight)
         return super().compute_logits(hidden_states)
 
     def forward(self, *args, **kwargs):
@@ -1952,6 +2067,13 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         self.hf_to_vllm_mapper = upstream._make_deepseek_v4_weights_mapper(
             getattr(self.config, "expert_dtype", "fp4"), "weight_scale_inv"
         )
+        # Registered here: compute_logits runs inside compiled programs.
+        self._logits_head = (
+            initialize_logits_head() if envs.TPU_DEEPSEEK_V41_PALLAS_LOGITS else None
+        )
+        # Built after the weights load (TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS).
+        self.vocab_parallel_heads: VocabParallelHeads | None = None
+        self._parallel_config = parallel
 
 
 class DeepseekV41VLForCausalLM(upstream_vl.DeepseekV41ForCausalLM):

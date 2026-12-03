@@ -16,21 +16,30 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_TILE_SCATTER: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP: bool = True
     TPU_DEEPSEEK_V41_INDEXER_SCHEDULE: str = "identity"
+    TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE: bool = True
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY: str = ""
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
+    TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL: bool = False
+    TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = None
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
     TPU_DEEPSEEK_V41_OPROJ_VMEM_FIT: bool = False
     TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS: bool = True
+    TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_EARLY_PREP: bool = True
+    TPU_DEEPSEEK_V41_MHC_FUSED_GATES: bool = True
     TPU_DEEPSEEK_V41_MHC_SHIFTED_T16: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH: bool = False
     TPU_DEEPSEEK_V41_MHC_ENTRY_GATE_KERNEL: bool = False
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_DRAFT_VP_PICKS: bool = False
+    TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
+    TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS: bool = False
+    TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
@@ -139,6 +148,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_LIGHT_PREPUSH: int = 2
     MOE_FUSED_EP_PUSH_SINGLE_BARRIER: bool = True
     MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT: bool = False
     MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER: int = 2
     MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB: bool = True
     MOE_FUSED_EP_PUSH_PAIR_KERNEL: bool = True
@@ -533,6 +543,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_FUSED_PREP", default=True
     ),
+    # Gate the Engram value into the hc streams with one Pallas pass
+    # (kernels/deepseek_v41/engram_gate.py) instead of XLA's FP32 [T, M, D]
+    # passes; outputs can differ by one BF16 rounding step.
+    "TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE", default=True
+    ),
     # Deprecated aliases, resolved by the DSV41 serving-policy verifier.
     # v1 was removed; the verifier rejects it with a clear message.
     "TPU_DEEPSEEK_V41_INDEXER_SCHEDULE": env_with_choices(
@@ -559,22 +575,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY": env_str(
         "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY", default=""
     ),
-    # With Engram CPU offload and head-sharded host tables (dp_shared_memory
-    # off, or its /dev/shm fallback), serve Engram layers from an HBM copy of
-    # each rank's host head shard, looked up on device across the node-local
-    # DP group (common/engram_hbm.py), instead of the per-step host gather and
-    # gloo exchange. DP-shared host tables need no exchange and keep the host
-    # path. "first": only the first Engram layer (layer 1, which only layer 0
-    # can hide; later layers keep the host path, overlapped with the layers
-    # before them); "all": every Engram layer; "off": keep all layers on the
-    # host path, e.g. to give a KV-bound workload the table's HBM back; "auto"
-    # (default): "first" wherever the HBM lookup applies, else the host path.
+    # With Engram CPU offload over a node-local DP group (head-sharded or
+    # DP-shared host tables), serve Engram layers from an HBM copy of each
+    # rank's head shard, looked up on device across the group
+    # (common/engram_hbm.py), instead of the per-step hash D2H, host gather
+    # (and gloo exchange) and H2D. "first": only the first Engram layer
+    # (layer 1, which only layer 0 can hide; later layers keep the host path,
+    # overlapped with the layers before them); "all": every Engram layer;
+    # "off": keep all layers on the host path, e.g. to give a KV-bound
+    # workload the table's HBM back; "auto" (default): "first" wherever the
+    # HBM lookup applies to head-sharded host tables, else the host path.
     # Each HBM layer costs ~11.8 GiB per rank at 8 ranks per node.
     "TPU_DEEPSEEK_V41_ENGRAM_HBM": env_with_choices(
         "TPU_DEEPSEEK_V41_ENGRAM_HBM",
         "auto",
         ["auto", "off", "first", "all"],
         case_sensitive=False,
+    ),
+    # DP>1 / EP / TP1: in steps of at most 32 tokens per rank, split the
+    # Engram K/V projection's columns between the TensorCores of each chip:
+    # each multiplies both cores' rows by its slice and an on-chip all-to-all
+    # returns the columns, so a chip streams the projection weight once
+    # instead of once per core (common/engram_columns.py). Same outputs as the
+    # replicated projection on tpu7x (checked on TPU by
+    # test_dsv41_engram_columns.py); each rank also holds its half of the
+    # weight (~79 MB of HBM per Engram layer for DeepSeek-V4.1-Flash).
+    "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL", default=False
+    ),
+    # DP>1 / EP / TP1 / FP8 KV: in steps of up to 64 tokens per rank (target
+    # and lockstep DSpark draft layers), each chip's two TensorCores split the
+    # attention output projection: each runs half of the wo_a groups and half
+    # of wo_b's columns for both cores' rows, so a core streams half of the
+    # weights (fused_output_projection_pair). Same outputs as the replicated
+    # projection; no extra HBM. Every rank must run the same token bucket.
+    "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
+    ),
+    # DP>1 / EP / TP1 / FP8 KV: in target-model steps of up to 64 tokens per
+    # rank (a multiple of 16), each chip's two TensorCores split the fused
+    # Q-B projection: each projects half of the heads for both cores' rows,
+    # so a core streams half of the q_b weight (fused_qb_rope_pair). Same
+    # outputs as the replicated projection; no extra HBM. Every rank must run
+    # the same token bucket.
+    "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
     ),
     # DSv4.1 decode preparation region fusions (decode_preparation.admit).
     # "auto" (default): fuse measured decode buckets and log one warning per
@@ -604,10 +649,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS": env_bool(
         "TPU_DEEPSEEK_V41_REUSE_WINDOW_STARTS", default=True
     ),
+    # Shifted mHC: emit the next layer's gates T tokens wide (not padded to a
+    # multiple of 128) and read them as compiler-managed VMEM inputs, so the
+    # gates pass between layers without slice/transpose ops. Layout only;
+    # outputs are unchanged.
+    "TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES": env_bool(
+        "TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES", default=True
+    ),
     # Shifted mHC: build the first tile's gate coefficients while the first
     # activation tiles are still in flight (scheduling only; outputs unchanged).
     "TPU_DEEPSEEK_V41_MHC_EARLY_PREP": env_bool(
         "TPU_DEEPSEEK_V41_MHC_EARLY_PREP", default=True
+    ),
+    # Shifted mHC: compute the next layer's gates inside the seam kernel (no
+    # second gate kernel); the next seam reads them from HBM, so they are not
+    # copied back into VMEM ahead of it. Takes precedence over RESIDENT_GATES.
+    # Outputs are unchanged.
+    "TPU_DEEPSEEK_V41_MHC_FUSED_GATES": env_bool(
+        "TPU_DEEPSEEK_V41_MHC_FUSED_GATES", default=True
     ),
     # Shifted mHC: also run token counts that are a multiple of 16 but not 32
     # (the DSpark drafter's 240 rows) through the fused kernel, with 16-token
@@ -650,6 +709,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Remove the switch, keeping the slice picks, once accuracy holds in serving.
     "TPU_DEEPSEEK_V41_DRAFT_VP_PICKS": env_bool(
         "TPU_DEEPSEEK_V41_DRAFT_VP_PICKS", default=False
+    ),
+    # Target model logits: compute the LM head with the same Pallas full-K head
+    # at the row counts its is_supported_shape admits instead of the XLA dot. Changes only
+    # the logits' rounding (FP32 accumulation order).
+    "TPU_DEEPSEEK_V41_PALLAS_LOGITS": env_bool(
+        "TPU_DEEPSEEK_V41_PALLAS_LOGITS", default=True
+    ),
+    # DP>1 / EP / TP1: shard the LM head (target logits and the DSpark draft
+    # head with its Markov head) by vocabulary over the EP ranks, so a lockstep
+    # step streams the head once across the ranks instead of once per rank
+    # (kernels/vocab_parallel_head.py). Same logits and draft tokens as the
+    # replicated Pallas heads (TPU_DEEPSEEK_V41_PALLAS_LOGITS /
+    # _DSPARK_PALLAS_LOGITS); costs one 1/8 head slice of HBM per rank.
+    "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS": env_bool(
+        "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS", default=False
+    ),
+    # With the vocab-parallel heads, hold each rank's LM head slice in FP8
+    # (e4m3, one scale per vocabulary row) and exchange and multiply the head
+    # rows in FP8 (one scale per row): half the slice and row bytes. Steps
+    # that qualify then sample the target's rows on the slices
+    # (`TPUModelRunner._shard_samples_eligible`). Changes the target's logits,
+    # sampled draws and the DSpark drafts (not bit-exact).
+    "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8": env_bool(
+        "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8", default=False
     ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows
@@ -1170,6 +1253,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE": env_bool(
         "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
     ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
+    # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
+    # tokens a shard, each chip's two cores split the shared expert's
+    # gate_up projection (shared_expert.fp8_swiglu_gate_up_pair), each
+    # streaming half of w13. Same outputs; every shard must run the same step
+    # size, as the push layer's collectives already require.
+    "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT", default=False
+    ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op shared expert: the
     # activation scale-slab scatter (a SparseCore offload) is not held behind
     # the shared expert (1), nor behind the SparseCore pre-push (2), so it can
@@ -1445,6 +1537,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # API server: tokenize chat prompts piecewise between added tokens and
     # cache message-body pieces across turns (segment_tokenize.py). Exact;
     # falls back to full tokenization for ineligible tokenizers/requests.
+    # The id lists it produces skip vLLM's vocabulary validation.
     "VLLM_TPU_SEGMENT_TOKENIZE": env_bool("VLLM_TPU_SEGMENT_TOKENIZE"),
     # Token budget of that cache (~12 B/token: id pointers plus piece text).
     "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS": env_nonnegative_int(

@@ -11,10 +11,9 @@ import os
 import tempfile
 from contextlib import ExitStack
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -26,10 +25,8 @@ from vllm.models.deepseek_v41.common.mm_preprocess import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import DirectCompiled
-from vllm_torchtpu.kernels.deepseek_v41.engram_gate import engram_gate
 from vllm_torchtpu.kernels.engram_hash import engram_hash, engram_prep, hash_tables
 from vllm_torchtpu.layers.adapter.custom_ops.packed_suffix_op import packed_suffix
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.upstream_bindings import (
     bind_device_ops,
     device_hooks,
@@ -516,6 +513,60 @@ def _fused_hash_op():
     return _FUSED_HASH_OP
 
 
+_GATE_OPS: dict[bool, Any] = {}
+
+
+def initialize_engram_gate() -> None:
+    """Register the ``engram_gate`` ops (unmasked, masked) outside any trace;
+    models with Engram layers call this at init."""
+    if _GATE_OPS:
+        return
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.kernels.deepseek_v41.engram_gate import engram_gate
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        get_pallas_op_mesh,
+    )
+
+    # jax_op requires every argument named and annotated.
+    def gate(
+        hidden: jax.Array,
+        kv: jax.Array,
+        q_weight: jax.Array,
+        k_weight: jax.Array,
+        eps: float,
+        clamp: float,
+    ) -> jax.Array:
+        return engram_gate(hidden, kv, q_weight, k_weight, eps=eps, clamp=clamp)
+
+    def masked_gate(
+        hidden: jax.Array,
+        kv: jax.Array,
+        q_weight: jax.Array,
+        k_weight: jax.Array,
+        token_mask: jax.Array,
+        eps: float,
+        clamp: float,
+    ) -> jax.Array:
+        return engram_gate(
+            hidden, kv, q_weight, k_weight, token_mask, eps=eps, clamp=clamp
+        )
+
+    for masked, fn in ((False, gate), (True, masked_gate)):
+        arrays = 5 if masked else 4
+        op = pallas.jax_op(
+            "pallas::dsv41_engram_gate" + ("_masked" if masked else ""),
+            fn,
+            mesh=get_pallas_op_mesh(),
+            input_partition_specs=cast(
+                tuple[tuple[str, ...], ...], (P(),) * arrays + (None,) * 2
+            ),
+        )
+        op.register_fake(lambda hidden, *_: torch.empty_like(hidden))
+        _GATE_OPS[masked] = op
+
+
 _FUSED_PREP_OP = None
 
 
@@ -628,94 +679,6 @@ def _fused_prep_program() -> DirectCompiled:
 
         _FUSED_PREP_PROGRAM = DirectCompiled(program, backend="tpu")
     return _FUSED_PREP_PROGRAM
-
-
-_ENGRAM_GATE_OP = None
-_ENGRAM_GATE_PACKED_OP = None
-
-
-def initialize_engram_gate() -> None:
-    """Build the torch ops for ``engram_gate`` (7 arrays, then eps and clamp;
-    the packed one takes raw and scale words for rows, then the block size)
-    before tracing: dynamo cannot trace the ops' construction."""
-    global _ENGRAM_GATE_OP, _ENGRAM_GATE_PACKED_OP
-    if _ENGRAM_GATE_OP is None:
-        from torch_tpu._internal import pallas
-
-        def call(
-            x: jax.Array,
-            w: jax.Array,
-            w_scale: jax.Array,
-            hidden: jax.Array,
-            q_weight: jax.Array,
-            k_weight: jax.Array,
-            mask: jax.Array | None,
-            eps: float,
-            clamp: float,
-        ) -> jax.Array:
-            if mask is None:
-                mask = jnp.ones(x.shape[0], jnp.float32)
-            return engram_gate(
-                x, w, w_scale, hidden, q_weight, k_weight, mask, eps=eps, clamp=clamp
-            )
-
-        def fake(
-            x: torch.Tensor,
-            w: torch.Tensor,
-            w_scale: torch.Tensor,
-            hidden: torch.Tensor,
-            q_weight: torch.Tensor,
-            k_weight: torch.Tensor,
-            mask: torch.Tensor | None,
-            *_: float,
-        ) -> torch.Tensor:
-            # The row contract, stated where every trace runs it: AOT turns
-            # each int graph input into a fresh SymInt, and one that sizes a
-            # tensor only this op reads (dummy_hashes' mask) stays free unless
-            # tied here; torch_tpu's static compile then fails on it.
-            torch._check(x.shape[0] == hidden.shape[0])
-            if mask is not None:
-                torch._check(mask.shape[0] == hidden.shape[0])
-            return torch.empty_like(hidden)
-
-        def call_packed(
-            raw: jax.Array,
-            scales: jax.Array,
-            w: jax.Array,
-            w_scale: jax.Array,
-            hidden: jax.Array,
-            q_weight: jax.Array,
-            k_weight: jax.Array,
-            mask: jax.Array | None,
-            eps: float,
-            clamp: float,
-            block_size: int,
-        ) -> jax.Array:
-            if mask is None:
-                mask = jnp.ones(raw.shape[0], jnp.float32)
-            return engram_gate(
-                (raw, scales),
-                w,
-                w_scale,
-                hidden,
-                q_weight,
-                k_weight,
-                mask,
-                eps=eps,
-                clamp=clamp,
-                block_size=block_size,
-            )
-
-        def fake_packed(raw, scales, *rest):
-            torch._check(scales.shape[0] == raw.shape[0])
-            return fake(raw, *rest[:6])
-
-        # A per-rank kernel, like quantized_matmul: no mesh.
-        op = pallas.jax_op("pallas::dsv41_engram_gate", call)
-        op.register_fake(fake)
-        packed = pallas.jax_op("pallas::dsv41_engram_gate_packed", call_packed)
-        packed.register_fake(fake_packed)
-        _ENGRAM_GATE_OP, _ENGRAM_GATE_PACKED_OP = op, packed
 
 
 def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -898,6 +861,16 @@ class DPSharedEngramStorage(upstream.DPSharedEngramStorage):
         return self.weight, self.weight_scale_inv
 
 
+class HeadShard(NamedTuple):
+    """One rank's hash heads and their global table rows, over ``node_size`` ranks."""
+
+    node_size: int
+    head_start: int
+    part_cols: int
+    vocab_start: int
+    vocab_end: int
+
+
 class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
     """Reuse upstream head sharding and checkpoint loaders; support Host DRAM."""
 
@@ -922,11 +895,15 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
 
     def __init__(
         self,
+        num_embeddings: int,
+        dim: int,
+        head_sizes: tuple[int, ...],
         *args,
         cpu_offload: bool | None = None,
         dp_shared_memory: bool = False,
         **kwargs,
     ):
+        self.head_sizes = tuple(head_sizes)
         # Upstream's own `cpu_offload` means a pinned table read through UVA
         # (CUDA only) and it resets the attribute in `__init__`; keep it False
         # and track the TPU host table separately.
@@ -949,7 +926,9 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
             torch.cuda,
             get_device_properties=lambda _: SimpleNamespace(multi_processor_count=0),
         ):
-            super().__init__(*args, cpu_offload=False, **kwargs)
+            super().__init__(
+                num_embeddings, dim, head_sizes, *args, cpu_offload=False, **kwargs
+            )
         if self.tpu_dp_shared_memory:
             self.dp_size = 1
         upstream.set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
@@ -962,6 +941,43 @@ class ParallelEngramEmbedding(upstream.ParallelEngramEmbedding):
         if self.tpu_dp_shared_memory:
             return self.tp_size, upstream.get_tensor_model_parallel_rank()
         return super()._get_shard_info()
+
+    @property
+    def node_size(self) -> int:
+        """Ranks of the node-local Engram DP group the heads shard over (1: none)."""
+        if not self.tpu_dp_shared_memory:
+            return self.dp_size
+        group = upstream.get_engram_dp_group()
+        return group.world_size if group is not None else 1
+
+    def node_head_shard(self) -> HeadShard:
+        """This rank's head shard over the node-local Engram DP group.
+
+        A head-sharded host table holds exactly this shard. A DP-shared table
+        holds every head; the shard is then the one upstream's head sharding
+        would give this rank over the group (``engram_hbm`` serves it from HBM).
+        """
+        if not self.tpu_dp_shared_memory:
+            return HeadShard(
+                self.dp_size,
+                self.head_start,
+                self.part_n_hash_cols,
+                self.vocab_start_idx,
+                self.vocab_end_idx,
+            )
+        group = upstream.get_engram_dp_group()
+        assert group is not None  # dp_shared_memory requires one (see __init__)
+        part_cols = -(-self.n_hash_cols // group.world_size)
+        # Upstream's head-sharding precondition: every rank holds a head.
+        assert (group.world_size - 1) * part_cols < self.n_hash_cols
+        head_start = group.rank_in_group * part_cols
+        return HeadShard(
+            group.world_size,
+            head_start,
+            part_cols,
+            sum(self.head_sizes[:head_start]),
+            sum(self.head_sizes[: head_start + part_cols]),
+        )
 
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self.tpu_dp_shared_memory:
@@ -1177,6 +1193,9 @@ class Engram(upstream.Engram):
         # The lookup op, built with the table (it builds the EP mesh, a
         # collective that must not run first inside a trace).
         self._hbm_op = None
+        # TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL (``engram_columns``), built
+        # after the weights are processed (``shard_wkv_columns``).
+        self._wkv_columns_op = None
         if getattr(self.embed_tokens, "host_offload", False):
             # Host DRAM tables: the host only gathers raw FP8 bytes and scale
             # bytes (a memcpy-bound index_select); dequantization runs inside
@@ -1354,15 +1373,17 @@ class Engram(upstream.Engram):
         if self._uses_hbm is None:
             from .engram_hbm import should_use_hbm_lookup
 
+            emb = self.embed_tokens
             self._uses_hbm = should_use_hbm_lookup(
                 staged_raw=self._staged_raw,
-                dp_size=int(self.embed_tokens.dp_size),
+                dp_size=emb.node_size,
                 layer_hash_index=int(self.layer_hash_index),
+                dp_shared=emb.tpu_dp_shared_memory,
             )
         return self._uses_hbm
 
     def upload_hbm_table(self):
-        """Copy this rank's host head shard to HBM once; returns
+        """Copy this rank's head shard of the host table to HBM once; returns
         (table, scales, shard metadata, rows per rank)."""
         if self._hbm_table is not None:
             return self._hbm_table
@@ -1371,12 +1392,16 @@ class Engram(upstream.Engram):
         from .engram_hbm import build_lookup_op, gather_shard_meta, upload_table
 
         emb = self.embed_tokens
+        shard = emb.node_head_shard()
         weight, scales = emb._storage()
+        # Host rows start at the table's own first row (vocab_start_idx).
+        local = slice(
+            shard.vocab_start - emb.vocab_start_idx,
+            shard.vocab_end - emb.vocab_start_idx,
+        )
+        weight, scales = weight[local], scales[local]
         meta = gather_shard_meta(
-            int(emb.head_start),
-            int(emb.vocab_start_idx),
-            int(emb.vocab_end_idx),
-            int(weight.shape[0]),
+            shard.head_start, shard.vocab_start, shard.vocab_end, int(weight.shape[0])
         )
         rows = max(m[3] for m in meta)
         device = cast(torch.Tensor, self._staged_raw).device
@@ -1396,11 +1421,11 @@ class Engram(upstream.Engram):
         self._hbm_op = build_lookup_op(
             int(self.layer_hash_index),
             int(emb.n_hash_cols),
-            int(emb.part_n_hash_cols),
+            shard.part_cols,
             rows,
             int(self._host_raw.shape[-1]),
             int(emb.block_size),
-            int(emb.dp_size),
+            shard.node_size,
             meta,
         )
         logger.info(
@@ -1426,6 +1451,69 @@ class Engram(upstream.Engram):
             self._hbm_rank_index,
         )
 
+    def shard_wkv_columns(self) -> None:
+        """Keep this rank's column slice of the processed ``wkv`` weight, split
+        over the ranks of its chip, and project decode steps on it
+        (``engram_columns``)."""
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index, get_ep_group
+        from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+        from .engram_columns import build_projection_op, column_slice
+
+        assert self._wkv_columns_op is None, "wkv columns are sliced once"
+        wkv = self.wkv
+        weight, scale = wkv.weight, wkv.weight_scale
+        group = get_ep_group()
+        index, slices = (
+            column_slice(cast(int, ep_mesh_index())) if group is not None else (0, 1)
+        )
+        reasons = [
+            reason
+            for reason, bad in (
+                ("there is no expert-parallel group", group is None),
+                ("tensor parallelism is > 1", self.embed_tokens.tp_size != 1),
+                (
+                    "wkv is not a bias-free (k, n) FP8 weight with per-column scales",
+                    weight.dtype != torch.float8_e4m3fn
+                    or not getattr(wkv, WEIGHT_FLIPPED_ATTR, False)
+                    or scale.shape != (weight.shape[1],)
+                    or wkv.bias is not None,
+                ),
+                (
+                    f"wkv's {weight.shape[1]} columns do not split {slices} ways",
+                    weight.shape[1] % slices != 0,
+                ),
+            )
+            if bad
+        ]
+        if reasons:
+            raise ValueError(
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL=1 cannot apply: "
+                + "; ".join(reasons)
+            )
+        shard = weight.shape[1] // slices
+        start = index * shard
+        cols = torch.empty(
+            (weight.shape[0], shard), dtype=weight.dtype, device=weight.device
+        ).copy_(weight[:, start : start + shard])
+        col_scale = scale[start : start + shard].reshape(1, shard).clone()
+        # Buffers, so the compiled stage takes them as module state;
+        # non-persistent, so they never enter the state dict.
+        self.register_buffer("_wkv_cols", cols, persistent=False)
+        self.register_buffer("_wkv_col_scale", col_scale, persistent=False)
+        self._wkv_columns_op = build_projection_op(int(weight.shape[1]))
+
+    def _project_kv(self, x: torch.Tensor) -> torch.Tensor:
+        if self._wkv_columns_op is None:
+            return self.wkv(x)
+        return self._wkv_columns_op(
+            x,
+            self.wkv.weight,
+            self.wkv.weight_scale.reshape(1, -1),
+            self._wkv_cols,
+            self._wkv_col_scale,
+        )
+
     def _rows_for(self, hash_ids: torch.Tensor) -> torch.Tensor:
         if self._staged_raw is not None and self.uses_hbm_lookup:
             return self._hbm_lookup(hash_ids)
@@ -1444,52 +1532,19 @@ class Engram(upstream.Engram):
         num_tokens = self._active_raw.shape[0]
         _, cols, head_dim = self._host_raw.shape
         blocks = self._host_scale.shape[-1]
+        raw_words_per_tok = (cols * head_dim) // 4
+        scale_words_per_tok = -(-(cols * blocks) // 4)
         raw_bytes = num_tokens * cols * head_dim
         scale_bytes = num_tokens * cols * blocks
-        raw_words, scale_words = self._staged_words()
-        raw = _unpack_bytes(raw_words.flatten(), raw_bytes)
+        words = self._active_raw.flatten()
+        raw = _unpack_bytes(words[: num_tokens * raw_words_per_tok], raw_bytes)
+        scale_words = packed_suffix(words, num_tokens * scale_words_per_tok)
         scale = _unpack_bytes(scale_words.flatten(), scale_bytes)
         return dequant_fp8_rows(
             raw.reshape(num_tokens, cols, head_dim),
             scale.reshape(num_tokens, cols, blocks),
             self.embed_tokens.block_size,
         )[:local_num_tokens]
-
-    def _staged_words(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """This step's staging as int32 words: raw FP8 bytes, then E8M0 bytes."""
-        assert self._active_raw is not None
-        num_tokens = self._active_raw.shape[0]
-        _, cols, head_dim = self._host_raw.shape
-        blocks = self._host_scale.shape[-1]
-        raw_words_per_tok = (cols * head_dim) // 4
-        scale_words_per_tok = -(-(cols * blocks) // 4)
-        words = self._active_raw.flatten()
-        raw = words[: num_tokens * raw_words_per_tok]
-        scales = packed_suffix(words, num_tokens * scale_words_per_tok)
-        return raw, scales
-
-    def _packed_rows(self, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """``(raw [T, K / 4], scales [T, K / block / 4])`` int32 words of the
-        rows ``embed`` would dequantize, or None when the gate cannot read
-        the staging as is: HBM or SP rows, a column slice, or scale bytes
-        that do not end each token on a word."""
-        if (
-            self._staged_raw is None
-            or self.uses_hbm_lookup
-            or self.use_sequence_parallel
-            or self.embed_tokens.tp_size != 1
-        ):
-            return None
-        cols = self._host_raw.shape[1]
-        blocks = self._host_scale.shape[-1]
-        if cols != self.embed_tokens.n_hash_cols or (cols * blocks) % 4:
-            return None
-        staged = cast(torch.Tensor, self._active_raw).shape[0]
-        raw, scales = self._staged_words()
-        return (
-            raw.view(staged, -1)[:num_tokens],
-            scales.view(staged, -1)[:num_tokens],
-        )
 
     def _sp_embed(self, hash_ids):
         """Rows for this rank's SP token chunk with all hash heads.
@@ -1513,40 +1568,7 @@ class Engram(upstream.Engram):
         local = gathered[:, rank * chunk : (rank + 1) * chunk]
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
-    def _fused_gate(self, device: torch.device, k_dim: int) -> bool:
-        """Whether ``engram_gate`` runs wkv, gate and residual in one kernel:
-        a full (not column-sharded) per-channel FP8 wkv on TPU."""
-        wkv = self.wkv
-        scale = getattr(wkv, "weight_scale", None)
-        return (
-            device.type == "tpu"
-            and wkv.weight.dtype == torch.float8_e4m3fn
-            and scale is not None
-            and scale.ndim == 1
-            and not getattr(wkv, KEEP_VLLM_LAYOUT_ATTR, False)
-            and tuple(wkv.weight.shape) == (k_dim, (self.hc_mult + 1) * self.dim)
-        )
-
     def forward(self, hidden_states, hash_ids, token_mask=None):
-        packed = self._packed_rows(hash_ids.shape[0])
-        if packed is not None and self._fused_gate(
-            hidden_states.device, packed[0].shape[1] * 4
-        ):
-            # The kernel dequantizes the staged bytes itself (XLA's byte
-            # unpack and dequant cost ~0.27 ms per prefill layer).
-            assert _ENGRAM_GATE_PACKED_OP is not None, "initialize_engram_gate() first"
-            return _ENGRAM_GATE_PACKED_OP(
-                *packed,
-                self.wkv.weight,
-                self.wkv.weight_scale,
-                hidden_states,
-                self.q_weight,
-                self.k_weight,
-                token_mask,
-                self.eps,
-                self.clamp_value,
-                self.embed_tokens.block_size,
-            )
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
             chunk = -(-hash_ids.shape[0] // tp)
@@ -1560,21 +1582,23 @@ class Engram(upstream.Engram):
             embedded = self._sp_embed(hash_ids)
         else:
             embedded = self.embed(hash_ids)
-        x = embedded.flatten(-2)
-        if self._fused_gate(x.device, x.shape[-1]):
-            assert _ENGRAM_GATE_OP is not None, "initialize_engram_gate() first"
-            return _ENGRAM_GATE_OP(
-                x,
-                self.wkv.weight,
-                self.wkv.weight_scale,
-                hidden_states,
-                self.q_weight,
-                self.k_weight,
-                token_mask,
-                self.eps,
-                self.clamp_value,
+        kv = self._project_kv(embedded.flatten(-2))
+        if (
+            envs.TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE
+            and _GATE_OPS
+            and hidden_states.device.type == "tpu"
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] > 0
+            and self.dim % 128 == 0
+        ):
+            # One pass over the flat streams instead of XLA's FP32 [T, M, D] passes.
+            args = (hidden_states.flatten(1), kv, self.q_weight, self.k_weight)
+            if token_mask is not None:
+                args += (token_mask,)
+            out = _GATE_OPS[token_mask is not None](
+                *args, float(self.eps), float(self.clamp_value)
             )
-        kv = self.wkv(x)
+            return out.view_as(hidden_states)
         keys = (
             kv[:, : self.hc_mult * self.dim]
             .unflatten(-1, (self.hc_mult, self.dim))

@@ -1208,6 +1208,7 @@ class TestModelForwardStage:
         mtp: bool = False,
     ) -> DeepseekV41Model:
         model = DeepseekV41Model.__new__(DeepseekV41Model)
+        model.config = SimpleNamespace(hidden_size=64)
         model.start_layer = 0
         model.end_layer = 2
         model._ced_boundary = 1
@@ -1604,8 +1605,11 @@ class TestModelInitAndWeights:
             mock_super.assert_called_once()
             mock_pack.assert_called_once_with([])
 
+    @patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_engram_gate")
     @patch("vllm_torchtpu.models.vllm.deepseek_v41.v2.model.initialize_shifted_mhc")
-    def test_model_init_validation_and_ced_setup(self, _mock_shifted_mhc) -> None:
+    def test_model_init_validation_and_ced_setup(
+        self, _mock_shifted_mhc, _mock_engram_gate
+    ) -> None:
         def fake_super_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
             torch.nn.Module.__init__(self)
             self.use_sequence_parallel = getattr(

@@ -175,6 +175,19 @@ def test_kv_only_mode_agrees_with_full_output(tokens):
     )
 
 
+@pytest.mark.parametrize("tokens", [16, 48, 288, 2048])
+def test_kv_words_hold_the_bf16_bits(tokens):
+    _requires_tpu()
+    args = _inputs(tokens, _positions(tokens, "jumps"))
+    _, kv = jax.jit(qa_rope.fused_qa_kv_norm_rope)(*args)
+    _, words = jax.jit(functools.partial(qa_rope.fused_qa_kv_norm_rope, kv_words=True))(
+        *args
+    )
+    assert words.dtype == jnp.int32
+    bits = np.asarray(kv).view(np.uint16).astype(np.int32)
+    np.testing.assert_array_equal(np.asarray(words), bits)
+
+
 @pytest.mark.parametrize(
     ("tokens", "block"), [(2048, 128), (288, 96), (288, 48), (32, 16), (256, 128)]
 )

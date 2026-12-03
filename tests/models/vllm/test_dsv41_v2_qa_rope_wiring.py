@@ -19,11 +19,12 @@ RANK, HEAD_DIM = 8, 4
 
 
 def _attn(monkeypatch):
-    calls = SimpleNamespace(qa=[], rows=0)
+    calls = SimpleNamespace(qa=[], rows=0, kv_words=[])
 
-    def qa_rope(emit_qr, eps):
+    def qa_rope(emit_qr, eps, kv_words=False):
         def op(x, *args):
             calls.qa.append((emit_qr, eps, len(args)))
+            calls.kv_words.append(kv_words)
             kv = x[:, :HEAD_DIM] + 1
             return (x[:, :RANK], kv) if emit_qr else kv
 
@@ -41,6 +42,7 @@ def _attn(monkeypatch):
     attn = object.__new__(v2_attn.DeepseekV41Attention)
     torch.nn.Module.__init__(attn)
     attn._fused_preprocess = True
+    attn._csa2 = False
     attn.q_lora_rank, attn.head_dim = RANK, HEAD_DIM
     attn.padded_heads = attn.n_local_heads = 2
     attn.compressor = attn.indexer = None
@@ -66,6 +68,17 @@ def test_forward_runs_one_fused_qa_kv_op(monkeypatch):
     assert torch.equal(args[1], x[:, :RANK])
     assert torch.equal(args[2], x[:, :HEAD_DIM] + 1)
     assert args[3] is None and args[4] is None  # no qr scale, no kv_score
+    assert calls.kv_words == [False]
+
+
+def test_csa2_layers_take_kv_as_publisher_words(monkeypatch):
+    attn, calls = _attn(monkeypatch)
+    attn._csa2 = True
+    attn._prepare_and_attn_fn = MagicMock()
+    attn._o_proj = lambda o, pos: o
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    v2_attn.DeepseekV41Attention.forward(attn, torch.arange(3, dtype=torch.int32), x)
+    assert calls.kv_words == [True]
 
 
 def test_rope_rows_gathered_once_per_stage(monkeypatch):
@@ -84,6 +97,32 @@ def test_rope_rows_gathered_once_per_stage(monkeypatch):
     assert calls.rows == 3
     with pytest.raises(AssertionError):
         attn._rope_rows(positions.long())
+
+
+@pytest.mark.parametrize("sparse_core", [False, True])
+def test_paired_rope_rows_route(monkeypatch, sparse_core):
+    """Target layers gather paired rows on the TensorCore; layers that set
+    ``rope_rows_on_sparse_core`` (DSpark draft) fetch them on SparseCore."""
+    attn, _ = _attn(monkeypatch)
+    used = []
+
+    def paired(name):
+        def build():
+            def op(pairs, positions):
+                used.append(name)
+                return pairs[positions >> 1, :1]
+
+            return op
+
+        return build
+
+    monkeypatch.setattr(preprocess_ops, "rope_paired_rows", paired("tc"))
+    monkeypatch.setattr(preprocess_ops, "rope_paired_rows_sc", paired("sc"))
+    attn._tpu_rope_pairs = torch.arange(32.0).reshape(8, 4)
+    if sparse_core:
+        attn.rope_rows_on_sparse_core = True
+    attn._rope_rows(torch.tensor([3, 5], dtype=torch.int32))
+    assert used == ["sc" if sparse_core else "tc"]
 
 
 def test_dspark_context_kv_uses_kv_only_mode(monkeypatch):
@@ -193,8 +232,9 @@ def test_bridges_have_fully_annotated_signatures():
     functions = [
         rope_gather.gather_rows,
         rope_gather.gather_rows_blocked,
-        preprocess_ops._qa_bridge(True, 1e-6),
-        preprocess_ops._qa_bridge(False, 1e-6),
+        preprocess_ops._qa_bridge(True, 1e-6, False),
+        preprocess_ops._qa_bridge(False, 1e-6, False),
+        preprocess_ops._qa_bridge(True, 1e-6, True),
         preprocess_ops._qb,
         *(
             preprocess_ops._compress_bridge(ratio, banks, 1e-6)
@@ -207,4 +247,4 @@ def test_bridges_have_fully_annotated_signatures():
         assert all(p.default is p.empty for p in params), fn
         assert all(p.annotation is jax.Array for p in params), fn
     counts = [len(inspect.signature(fn).parameters) for fn in functions]
-    assert counts == [2, 2, 6, 6, 5, 6, 9, 10]
+    assert counts == [2, 2, 6, 6, 6, 5, 6, 9, 10]

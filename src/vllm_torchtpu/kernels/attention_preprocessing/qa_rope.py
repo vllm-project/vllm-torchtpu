@@ -60,6 +60,12 @@ def native_rms_norm(values, gamma, eps):
     return (normalized * gamma.astype(jnp.float32)).astype(jnp.bfloat16)
 
 
+def _bf16_words(values):
+    """Each BF16 value's bits, zero-extended to INT32."""
+    widened = pltpu.bitcast(values.astype(jnp.float32), jnp.int32)
+    return jax.lax.shift_right_logical(widened, 16)
+
+
 def _qa_rope_kernel(
     x_ref,
     weight_in,
@@ -136,12 +142,13 @@ def _qa_rope_kernel(
             projected_ref[:, :rank], gamma_qr_ref[...][None, :], eps
         )
     kv = native_rms_norm(projected_ref[:, kv_start:], gamma_kv_ref[...][None, :], eps)
+    store = _bf16_words if kv_out_ref.dtype == jnp.int32 else (lambda v: v)
     if kv_out_ref.shape[-1] > _LANE:
-        kv_out_ref[:, :-_LANE] = kv[:, :-_LANE]
+        kv_out_ref[:, :-_LANE] = store(kv[:, :-_LANE])
     cos, sin = rope_gather.coefficients(rope_rows_ref[...])
     tail = kv[:, -_LANE:].astype(jnp.float32)
     partner = _lane_gather(tail, jnp.arange(_LANE) ^ 1)
-    kv_out_ref[:, -_LANE:] = (tail * cos + partner * sin).astype(jnp.bfloat16)
+    kv_out_ref[:, -_LANE:] = store((tail * cos + partner * sin).astype(jnp.bfloat16))
 
 
 def _largest_divisor(n, cap, multiple):
@@ -180,13 +187,16 @@ def check_config(config: QARopeConfig, tokens: int, width: int) -> None:
         raise ValueError("Invalid QARopeConfig: " + "; ".join(problems))
 
 
-def vmem_bytes(config: QARopeConfig, hidden: int, width: int, rotary_dim: int):
-    """Upper estimate of the call's VMEM (lane padding included)."""
+def vmem_bytes(
+    config: QARopeConfig, hidden: int, width: int, rotary_dim: int, kv_widened=0
+):
+    """Upper estimate of the call's VMEM (lane padding included); ``kv_widened``
+    KV columns are emitted as 32-bit words."""
     tb = config.token_block
     weight = hidden * width  # FP8, single copy
     x_tiles = 2 * tb * hidden * 2
     projected = tb * width * 4
-    outputs = 2 * tb * width * 2
+    outputs = 2 * tb * (width + kv_widened) * 2
     rope_rows = 2 * tb * _LANE * 4  # double-buffered input tile, lane-padded
     return weight + x_tiles + projected + outputs + rope_rows + 4 * width * 4
 
@@ -201,9 +211,13 @@ def fused_qa_kv_norm_rope(
     *,
     eps: float = 1e-6,
     emit_qr: bool = True,
+    kv_words: bool = False,
     config: QARopeConfig | None = None,
 ) -> tuple[jax.Array | None, jax.Array]:
     """Return ``(qr, kv)``: BF16 ``[T, rank]`` (None if not emitted), ``[T, 512]``.
+
+    With ``kv_words``, ``kv`` is INT32: each BF16 value's bits in the low half,
+    as the SparseCore SWA publisher reads them (`paged_swa`).
 
     ``weight`` is FP8 ``[hidden, rank + head_dim]`` in the canonical (k, n)
     layout, qr columns first, with one FP32 scale per column. ``rope_rows`` is
@@ -245,7 +259,9 @@ def fused_qa_kv_norm_rope(
         rotary_dim = rope_rows.shape[1]
         vmem_limit = min(
             vmem_limit - weight_bytes,
-            vmem_bytes(config, hidden, width, rotary_dim) - weight_bytes + _VMEM_MARGIN,
+            vmem_bytes(config, hidden, width, rotary_dim, head_dim if kv_words else 0)
+            - weight_bytes
+            + _VMEM_MARGIN,
         )
     else:
         weight_spec = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -271,7 +287,8 @@ def fused_qa_kv_norm_rope(
     ]
     operands += [gamma_kv, rope_rows]
     out_specs.append(pl.BlockSpec((tb, head_dim), rows))
-    out_shape.append(jax.ShapeDtypeStruct((padded, head_dim), jnp.bfloat16))
+    kv_dtype = jnp.int32 if kv_words else jnp.bfloat16
+    out_shape.append(jax.ShapeDtypeStruct((padded, head_dim), kv_dtype))
 
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=0,
@@ -296,7 +313,9 @@ def fused_qa_kv_norm_rope(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit,
         ),
-        name=f"qa_rope_t{tb}" + ("" if emit_qr else "_kv"),
+        name=f"qa_rope_t{tb}"
+        + ("" if emit_qr else "_kv")
+        + ("_words" if kv_words else ""),
     )(*operands)
     qr, kv = outputs if emit_qr else (None, outputs[0])
     if padded != tokens:

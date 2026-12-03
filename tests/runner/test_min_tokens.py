@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
+from vllm_torchtpu.layers.adapter.sample.uniform_draws import initial_state
 from vllm_torchtpu.runner import min_tokens
 from vllm_torchtpu.runner.tpu_runner import PaddedSamplingParams, TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
@@ -690,7 +691,6 @@ def test_plain_step_masks_random_sampling_below_min_tokens(num_output, expected)
     )
     runner._sampler_topk_candidates = lambda *_args: 0
     runner._get_sampling_generator = lambda: torch.Generator().manual_seed(0)
-    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
     assert _run_sample_tokens(runner).sampled_token_ids == [[expected]]
 
@@ -961,7 +961,7 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
     runner.drafter = None
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits
-    runner._build_padded_sampling_params = lambda *_args: PaddedSamplingParams(
+    runner._build_padded_sampling_params = lambda *_args, **_kw: PaddedSamplingParams(
         temperatures=torch.full((2, 1), 0.01),
         top_k=torch.zeros((2, 1), dtype=torch.int32),
         top_p=torch.ones((2, 1)),
@@ -969,6 +969,7 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
         use_top_p=False,
     )
     runner._sampler_topk_candidates = lambda *_args: 0
+    runner._get_verify_rng_state = lambda: torch.from_numpy(initial_state(0))
     fused = MagicMock(wraps=runner.spec_bonus_and_target_token_ids)
     runner.spec_bonus_and_target_token_ids = fused
     grammar_output = None

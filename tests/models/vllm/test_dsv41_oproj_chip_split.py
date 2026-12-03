@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT gives the replicated output projection.
+
+The paired kernel runs on the two TensorCores of each tpu7x chip, so the check
+needs a tpu7x host's 8 devices and is skipped elsewhere.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh
+from jax.sharding import PartitionSpec as P
+
+from vllm_torchtpu.kernels.deepseek_v41 import output_projection
+from vllm_torchtpu.models.vllm.deepseek_v41.common.engram_columns import chip_groups
+from vllm_torchtpu.models.vllm.deepseek_v41.v2 import csa2_adapter
+
+WORLD = 8
+
+
+def _on_tpu7x() -> bool:
+    return (
+        jax.default_backend() == "tpu"
+        and len(jax.devices()) >= WORLD
+        and output_projection.get_tpu_version() == 7
+    )
+
+
+# 128 rows per rank is past PAIR_MAX_ROWS: those steps keep the replicated
+# kernel.
+@pytest.mark.parametrize("rows", [16, 48, output_projection.PAIR_MAX_ROWS, 128])
+def test_pairs_match_replicated(rows):
+    if not _on_tpu7x():
+        pytest.skip("needs the 8 TensorCores of a tpu7x host")
+    devices = jax.devices()[:WORLD]
+    mesh = Mesh(np.array(devices), ("d",))
+    groups = chip_groups(devices)
+    ids = np.zeros((WORLD, 2), np.int32)
+    for group in groups:
+        for half, rank in enumerate(group):
+            ids[rank] = (group[1 - half], half)
+    keys = jax.random.split(jax.random.PRNGKey(rows), 5)
+    x = jax.random.normal(keys[0], (WORLD * rows, 64, 512)).astype(jnp.bfloat16)
+    x = x.at[3].set(0)  # a padded row
+    wa = (jax.random.normal(keys[1], (4096, 8192)) * 64).astype(jnp.float8_e4m3fn)
+    wb = (jax.random.normal(keys[2], (8192, 5120)) * 64).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(keys[3], (1, 8192), minval=1e-4, maxval=2e-4)
+    sb = jax.random.uniform(keys[4], (1, 5120), minval=1e-4, maxval=2e-4)
+    weights = tuple(jnp.tile(w, (WORLD, 1)) for w in (wa, sa, wb, sb))
+    spec = P("d")
+
+    def run(local, *args):
+        return jax.jit(
+            jax.shard_map(
+                local,
+                mesh=mesh,
+                in_specs=(spec,) * len(args),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )(*args)
+
+    def replicated(x, wa, sa, wb, sb):
+        return csa2_adapter._project_out(x, wa, sa, wb, sb.reshape(-1))
+
+    want = run(replicated, x, *weights)
+    got = run(csa2_adapter._project_out_pairs, x, *weights, jnp.asarray(ids))
+    assert got.shape == (WORLD * rows, 5120) and got.dtype == jnp.bfloat16
+    assert np.any(np.asarray(want) != 0)
+    np.testing.assert_array_equal(
+        np.asarray(got.view(jnp.uint16)), np.asarray(want.view(jnp.uint16))
+    )

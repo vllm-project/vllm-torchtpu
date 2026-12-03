@@ -24,6 +24,7 @@ from vllm.models.deepseek_v41 import compressor as compressor_upstream
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
 from vllm_torchtpu.kernels.experimental import decode_preparation
+from vllm_torchtpu.kernels.mla import paged_swa
 from vllm_torchtpu.layers.adapter.linear_common import (
     WEIGHT_FLIPPED_ATTR,
 )
@@ -138,6 +139,17 @@ def _shift_swa_metadata(metadata, records, shift, page_size):
     metadata = torch.cat((metadata[:, :2], pages), dim=1)
     records = torch.where(records >= 0, records + shift, records)
     return metadata, records
+
+
+def _cached_swa_publish_plan(stage_cache, records):
+    """(plan, group) of a cached CSA2 write-record tensor, built once per
+    stage: every layer sharing ``records`` differs only by a page shift."""
+    plans = [] if stage_cache is None else stage_cache.setdefault("csa2_swa_plan", [])
+    plan = next((p for r, p in plans if r is records), None)
+    if plan is None:
+        plan = (csa2_adapter.swa_publish_plan_for(records[None]), 0)
+        plans.append((records, plan))
+    return plan
 
 
 def _swa_group_tables(metadata, shape):
@@ -582,6 +594,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     # once the KV cache is bound (`bind_compressor_layout`).
     _compressor_layout_fields: tuple[int, ...] | None = None
     _swa_query_group_size = 1
+    # Fetch the RoPE rows on SparseCore (`_rope_rows`). That pays only beside
+    # independent TensorCore work; at a stage program's entry the first layer
+    # consumes the rows at once, so the target layers gather on the TensorCore.
+    rope_rows_on_sparse_core = False
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads):
@@ -622,6 +638,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"local heads divisible by 8, got {self.n_local_heads}"
             )
         self._fused_wo_b = False
+        # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
+        self._oproj_pairs_op = None
+        # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
+        self._qb_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -698,7 +718,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             # One kernel projects, normalizes and rotates qr/kv; the
             # compressor projects inside its own kernel.
             assert not self._sp_sharded_input  # TP1; SP needs TP > 1
-            qr, kv = self._qa_kv_norm_rope(hidden_states, positions)
+            # CSA2 publishes take KV as the SparseCore writer's 32-bit words.
+            qr, kv = self._qa_kv_norm_rope(
+                hidden_states, positions, kv_words=self._csa2
+            )
             qr_scale = kv_score = None
             indexer_weights = (
                 _value(self.indexer.weights_proj(hidden_states))
@@ -782,13 +805,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self.kv_norm(qr_kv[:, self.q_lora_rank :]),
         )
 
-    def _qa_kv_norm_rope(self, hidden_states, positions, *, emit_qr=True):
+    def _qa_kv_norm_rope(
+        self, hidden_states, positions, *, emit_qr=True, kv_words=False
+    ):
         """Fused ``_fused_wqa_wkv_gemm`` -> ``_split_qkv_and_norm`` -> SWA ``_rotate``.
 
-        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``.
+        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``;
+        ``kv_words`` as in `preprocess_ops.qa_rope`.
         """
         layer = self.fused_wqa_wkv
-        return preprocess_ops.qa_rope(emit_qr, self.kv_norm.variance_epsilon)(
+        eps = self.kv_norm.variance_epsilon
+        return preprocess_ops.qa_rope(emit_qr, eps, kv_words)(
             hidden_states,
             layer.weight,
             layer.weight_scale,
@@ -812,7 +839,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             return cached[2]
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
         pairs = getattr(self, "_tpu_rope_pairs", None)
-        if pairs is not None:
+        if pairs is not None and self.rope_rows_on_sparse_core:
+            rows = preprocess_ops.rope_paired_rows_sc()(pairs, positions)
+        elif pairs is not None:
             rows = preprocess_ops.rope_paired_rows()(pairs, positions)
         else:
             rows = preprocess_ops.rope_rows()(table, positions)
@@ -1245,9 +1274,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         csa2_metadata = csa2_bounds = csa2_write_records = None
         swa_published = False
-        # Records at the group's first row offset: layers of one group publish
-        # the same records, so their pack plan is computed once.
-        publish_records, publish_shift = None, 0
+        swa_plan_records, swa_shift = None, 0
         if self._csa2:
             if not isinstance(swa_cache, PagedCacheRows):
                 raise ValueError("CSA2 requires a native shared word-row cache")
@@ -1282,15 +1309,22 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 tables = _swa_group_tables(metadata, swa_table.shape)
                 if len(tables) > 1 and any(t is swa.block_tables for t in tables):
                     batched, bounds, records = csa2_adapter.prepare_swa_tables(
-                        tuple(t.reshape(swa_table.shape) for t in tables),
+                        tuple(tables),
                         swa.query_start_loc,
                         positions,
                         minimum,
                         swa_cache,
                         non_causal,
                     )
+                    group_records = [records[g] for g in range(len(tables))]
+                    if records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS:
+                        # One plan program for every group's records, too.
+                        plan = csa2_adapter.swa_publish_plan_for(records)
+                        stage_cache.setdefault("csa2_swa_plan", []).extend(
+                            (r, (plan, g)) for g, r in enumerate(group_records)
+                        )
                     entries.extend(
-                        (table, 0, batched[g], bounds, records[g])
+                        (table, 0, batched[g], bounds, group_records[g])
                         for g, table in enumerate(tables)
                     )
                     cached = next(e for e in entries if e[0] is swa.block_tables)
@@ -1335,15 +1369,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                         csa2_write_records,
                     )
                 )
+                swa_plan_records = csa2_write_records
             else:
-                _, offset, csa2_metadata, csa2_bounds, csa2_write_records = cached
-                publish_records = csa2_write_records
-                publish_shift = swa_cache.row_offset - offset
+                _, offset, csa2_metadata, csa2_bounds, swa_plan_records = cached
+                swa_shift = swa_cache.row_offset - offset
                 csa2_metadata, csa2_write_records = _shift_swa_metadata(
-                    csa2_metadata,
-                    csa2_write_records,
-                    swa_cache.row_offset - offset,
-                    rows_per_page,
+                    csa2_metadata, swa_plan_records, swa_shift, rows_per_page
                 )
             swa_valid = csa2_write_records >= 0
             swa_invalid_3d = (~swa_valid)[:, None, None]
@@ -1584,7 +1615,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 if swa_row_slots is not None
                 else None
             )
-        if self._fused_preprocess:
+        if self._qb_pairs_op is not None:
+            q = self._qb_pairs_op(
+                qr,
+                self.wq_b.weight,
+                self.wq_b.weight_scale.reshape(1, -1),
+                self._wq_b_head,
+                self._rope_rows(positions),
+                self._qb_pair_ids,
+            )
+        elif self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
             q = preprocess_ops.qb_rope()(
                 qr,
@@ -1618,16 +1658,19 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             kv = self._rotate(kv, positions)
         if self._csa2:
             assert csa2_write_records is not None
-            if not swa_published:
-                if publish_records is None:
-                    publish_records = csa2_write_records
-                # The records come from `prepare_swa_metadata`.
-                csa2_adapter.publish_swa(
+            planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
+            if not swa_published and planned:
+                assert swa_plan_records is not None
+                csa2_adapter.publish_swa_planned(
                     swa_cache,
-                    publish_records,
+                    csa2_write_records,
                     kv.reshape(-1, 512),
-                    publish_shift,
-                    adjacent=True,
+                    _cached_swa_publish_plan(stage_cache, swa_plan_records),
+                    swa_shift,
+                )
+            elif not swa_published:
+                csa2_adapter.publish_swa(
+                    swa_cache, csa2_write_records, kv.reshape(-1, 512)
                 )
         else:
             _insert(swa_cache, swa_slots, kv, swa_valid)
@@ -1713,7 +1756,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                                     starts=swa.query_start_loc,
                                     positions=positions,
                                     sink=self.attn_sink,
-                                    rope_rows=self._rope_rows(positions),
+                                    rope_rows=self._rope_rows(positions.int()),
                                     metadata=csa2_metadata,
                                     bounds=csa2_bounds,
                                     topk=indexer.indexer_op.topk_tokens,
@@ -1747,6 +1790,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             )
                             output.copy_(result)
                             return None
+                        if self._fused_preprocess:
+                            # Q-B then runs while the TensorCore waits for the
+                            # SparseCore selection, not beside the KV gather
+                            # the selection feeds, which slows its weight stream.
+                            selected = preprocess_ops.after()(selected, q)
                     if stage_cache is None or not tiled:
                         # Keep the persistent buffer's physical shape across compile
                         # buckets when not sharing stage-scoped main_records directly.
@@ -1836,7 +1884,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     swa.query_start_loc,
                     positions,
                     self.attn_sink,
-                    self._rope_rows(positions),
+                    # The stage's gathered rows (Q/KV RoPE reads the same table
+                    # rows), not the table: no second gather per stage. The
+                    # stage cache hits on int32 positions (`.int()` is then a
+                    # no-op), as the Q/KV RoPE path requires.
+                    self._rope_rows(positions.int()),
                     csa2_metadata,
                     csa2_bounds,
                     self.compress_ratio,
@@ -2111,18 +2163,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
-            # A copy: rebuilt here whenever wq_b is (re)loaded.
-            head = preprocess_ops.qb_rope_head(self.wq_b.weight)
-            if head.device.type == "tpu":
-                synchronize_tensors([head])
-            self.register_buffer("_wq_b_head", head, persistent=False)
+            self._stage_qb_head()
             # Register before TorchDynamo captures the first model forward.
             eps = self.kv_norm.variance_epsilon
             preprocess_ops.rope_rows()
             preprocess_ops.rope_paired_rows()
-            preprocess_ops.qa_rope(True, eps)
+            preprocess_ops.rope_paired_rows_sc()
+            preprocess_ops.qa_rope(True, eps, kv_words=self._csa2)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
+            preprocess_ops.after()
             if self.compressor is not None:
                 ratio = self.compress_ratio
                 if ratio == 2:
@@ -2168,6 +2218,54 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and wo_b_scale.dtype == torch.float32
             and wo_b_scale.shape == (self.hidden_size,)
         )
+
+    def pair_output_projection(self) -> None:
+        """Split decode steps' fused output projection with the chip-mate
+        (``csa2_adapter.build_project_out_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_wo_b:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT=1 needs the "
+                "fused TP1 FP8 output projection (CSA2 FP8 KV)"
+            )
+        ids = torch.tensor(
+            [csa2_adapter.chip_pair_ids()],
+            dtype=torch.int32,
+            device=self.wo_a.weight.device,
+        )
+        self.register_buffer("_oproj_pair_ids", ids, persistent=False)
+        self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+
+    def pair_q_projection(self) -> None:
+        """Split decode steps' fused Q-B projection with the chip-mate
+        (``preprocess_ops.build_qb_rope_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_preprocess:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_QB_CHIP_SPLIT=1 needs the "
+                "fused TP1 Q-B projection (CSA2 FP8 KV)"
+            )
+        ids = torch.tensor(
+            [csa2_adapter.chip_pair_ids()],
+            dtype=torch.int32,
+            device=self.wq_b.weight.device,
+        )
+        self.register_buffer("_qb_pair_ids", ids, persistent=False)
+        self._qb_pairs_op = preprocess_ops.build_qb_rope_pairs()
+        self._stage_qb_head()
+
+    def _stage_qb_head(self) -> None:
+        """The Q-B kernel's ``head`` columns: a copy, rebuilt whenever wq_b is
+        (re)loaded or paired; a paired layer's covers its core's half."""
+        weight = self.wq_b.weight
+        if self._qb_pairs_op is None:
+            head = preprocess_ops.qb_rope_head(weight)
+        else:
+            half = csa2_adapter.chip_pair_ids()[1]
+            head = preprocess_ops.qb_rope_pair_head(weight, half)
+        if head.device.type == "tpu":
+            synchronize_tensors([head])
+        self.register_buffer("_wq_b_head", head, persistent=False)
 
     def _flip_compressor_weight(self):
         """Store the compressor projection as (k, n) for the fused kernel.
@@ -2243,6 +2341,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.dtype == torch.bfloat16
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
+            if self._oproj_pairs_op is not None:
+                return self._oproj_pairs_op(
+                    output,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale.reshape(1, -1),
+                    self.wo_b.weight,
+                    self.wo_b.weight_scale.reshape(1, -1),
+                    self._oproj_pair_ids,
+                )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(
                     output,

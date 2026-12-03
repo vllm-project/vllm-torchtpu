@@ -68,6 +68,8 @@ def _runner(monkeypatch, max_num_reqs, paddings, k):
         max_num_reqs=max_num_reqs,
         _dp_step_max_reqs=0,
         _dp_lockstep_enabled=lambda: True,
+        # The opt-in vocab-parallel heads (VOCAB_PARALLEL_HEADS) are off.
+        _vocab_parallel_model=None,
         device=torch.device("cpu"),
         _hidden_states_dtype=torch.float32,
         model_config=SimpleNamespace(get_hidden_size=lambda: HIDDEN),

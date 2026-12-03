@@ -2,12 +2,15 @@
 """Publish sliding-window attention into the shared INT32 word pool."""
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
+
+from vllm_torchtpu.kernels import rank_sort
 
 
 def swa_word_pages(
@@ -37,46 +40,37 @@ def swa_word_pages(
     return raw.reshape(-1, 2 * page_size, 128)
 
 
-@functools.partial(
-    jax.jit,
-    donate_argnums=(0,),
-    static_argnames=("page_size", "shift", "adjacent"),
-)
+@functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("page_size",))
 def write_swa_word_pool(
     raw: jax.Array | tuple[jax.Array, jax.Array],
     records: jax.Array,
     values: jax.Array,
     *,
     page_size: int,
-    shift: int = 0,
-    adjacent: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Publish SWA while preserving the shared flat word-row owner interface.
-
-    Each valid record lands at ``record + shift``, a whole number of pages.
-    Layers that share records and differ only in their row offset pass the
-    same ``records``, so XLA computes their sort and masks once.
-
-    ``adjacent`` promises the records of csa2's contiguous requests
-    (`prepare_swa_metadata`): no valid record repeats, and the two records of
-    a pair, when both are present, are neighbouring tokens, even record
-    first. Pairs then form from each token's neighbours, without a sort or a
-    gather of the values.
-    """
+    """Publish SWA while preserving the shared flat word-row owner interface."""
     swa_word_pages(raw, page_size)
-    return _publish_swa_sc(raw, records, values, page_size, shift, adjacent)
+    return _publish_swa_sc(raw, records, values, page_size)
 
 
-def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
-    """Publish each token pair once, preserving any unmodified BF16 half."""
-    if values.ndim != 2 or values.shape[1] != 512 or values.dtype != jnp.bfloat16:
-        raise ValueError("SWA values must be BF16 [N,512]")
+def _publish_swa_sc(raw, records, values, page_size, planned=None):
+    """Publish each token pair once, preserving any unmodified BF16 half.
+
+    ``values`` are BF16, or INT32 words holding each value's bits in the low
+    half (`qa_rope`'s ``kv_words``), which the planned writer reads as is.
+    ``planned`` (plan, group, shift) packs ``records`` from a
+    `swa_publish_plan` of the unshifted records instead of sorting them again.
+    """
+    if (
+        values.ndim != 2
+        or values.shape[1] != 512
+        or values.dtype not in (jnp.bfloat16, jnp.int32)
+    ):
+        raise ValueError("SWA values must be BF16 [N,512] or their INT32 words")
     if records.shape != values.shape[:1] or records.dtype != jnp.int32:
         raise ValueError("SWA records must be INT32 [N]")
     if not records.size:
         return raw
-    if shift % page_size:
-        raise ValueError("SWA record shift must be whole pages")
     banks = raw if isinstance(raw, tuple) else (raw,)
     capacity = sum(bank.shape[0] for bank in banks) // 2
     info = pltpu.get_tpu_info().sparse_core
@@ -90,75 +84,54 @@ def _publish_swa_sc(raw, records, values, page_size, shift=0, adjacent=False):
         tokens=records.shape[0],
         buckets=prep.SWA_PACK_TOKENS,
     ):
-        # The pack emits four segment-major rows per token, so tokens pad to a
-        # quarter block: each pipeline step then covers all four segments of
-        # a quarter of the tokens instead of one segment of all of them, and
-        # a decode step's records (72 tokens) take one read-modify-write round
-        # instead of four (v7: SparseCore publish 3.9 -> 1.9 us, with the
-        # smaller pack 27.6 -> 23.2 us per layer).
-        quarter = lanes * cores // 4
-        padded = -(-records.size // quarter) * quarter
+        padded = -(-records.size // (lanes * cores)) * (lanes * cores)
         ids, words, masks = prep.swa_word_pool_pack(
-            records, values, capacity=capacity, padded=padded
+            records, _bf16(values), capacity=capacity, padded=padded
         )
-    elif adjacent:
-        quarter = lanes * cores // 4
-        padded = -(-records.size // quarter) * quarter
-        ids, words, masks = _pack_adjacent(records, values, capacity, page_size, padded)
+    elif planned is not None:
+        return _publish_planned(banks, values, *planned, page_size, capacity, info, raw)
     else:
-        ids, words, masks = _pack_native(records, values, capacity, page_size)
-        padding = -ids.size % (lanes * cores)
+        rows = -(-4 * records.size // (lanes * cores)) * (lanes * cores)
+        ids, words, masks = _pack_native(
+            records, _bf16(values), capacity, page_size, slots=rows // 4
+        )
+        padding = rows - ids.size
         ids = jnp.pad(ids, (0, padding), constant_values=-1)
         words = jnp.pad(words, ((0, padding), (0, 0)))
         masks = jnp.pad(masks, ((0, padding), (0, 0)))
-    # A token pair spans four 128-word rows.
-    return _publish_packed(banks, ids, words, masks, info, raw, offset=2 * shift)
+    return _publish_packed(banks, ids, words, masks, info, raw)
 
 
-def _pack_adjacent(records, values, capacity, page_size, padded):
-    """Pair `adjacent` SWA records from their neighbours (see `write_swa_word_pool`).
+def _bf16(values):
+    """BF16 values from `_publish_swa_sc`'s values or INT32 words."""
+    if values.dtype == jnp.bfloat16:
+        return values
+    return jax.lax.bitcast_convert_type(values.astype(jnp.uint16), jnp.bfloat16)
 
-    The same rows and masks as `_pack_native` for such records, laid out like
-    the fused pack: row ``j * padded + t`` is 128-word segment j of token t's
-    pair and token t's mask row serves all four, so the values are read once,
-    in token order, and no mask or word row is copied per segment.
+
+def _pack_native(records, values, capacity, page_size, slots=None):
+    """XLA sort/pair of SWA records into 128-word physical rows.
+
+    ``slots`` (at least the record count) asks for that many records' rows,
+    the tail as `_publish_swa_sc` pads it (id -1, zero words and masks); the
+    rank path builds them in place, the sort path returns its rows unpadded.
     """
-    n = records.size
-    valid = (records >= page_size) & (records < capacity)
-    ids = jnp.where(valid, records, -1)
-    none = jnp.full((1,), -1, jnp.int32)
-    previous = jnp.concatenate((none, ids[:-1]))
-    following = jnp.concatenate((ids[1:], none))
-    even = valid & (ids % 2 == 0)
-    has_odd = even & (following == ids + 1)
-    # An odd record whose even partner precedes it is written by that partner.
-    writer = even | (valid & (previous != ids - 1))
-    bits = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.uint32)
-    next_bits = jnp.concatenate((bits[1:], jnp.zeros((1, 512), jnp.uint32)))
-    low = jnp.where(even[:, None], bits, jnp.uint32(0))
-    high = jnp.where(
-        even[:, None], jnp.where(has_odd[:, None], next_bits, jnp.uint32(0)), bits
-    )
-    words = jax.lax.bitcast_convert_type(low | (high << 16), jnp.int32)
-    words = jnp.pad(words, ((0, padded - n), (0, 0)))
-    words = jnp.concatenate([words[:, 128 * j : 128 * (j + 1)] for j in range(4)])
-    masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
-        has_odd | ~even, jnp.int32(-65536), jnp.int32(0)
-    )
-    masks = jnp.broadcast_to(jnp.pad(masks, (0, padded - n))[:, None], (padded, 128))
-    pairs = jnp.pad(jnp.where(writer, ids // 2, -1), (0, padded - n), constant_values=-1)
-    physical = jnp.concatenate(
-        [jnp.where(pairs >= 0, pairs * 4 + j, -1) for j in range(4)]
-    )
-    return physical, words, masks
-
-
-def _pack_native(records, values, capacity, page_size):
-    """XLA sort/pair of SWA records into 128-word physical rows (unpadded)."""
     valid = (records >= page_size) & (records < capacity)
     local = jnp.where(valid, records, capacity)
-    order = jnp.argsort(local, stable=True)
-    ids = local[order]
+    if records.size <= rank_sort.RANK_SORT_MAX:
+        slots = records.size if slots is None else slots
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(local), slots)
+        real = jnp.arange(slots) < records.size
+        # A padding slot holds `capacity`: no boundary, so its id is -1.
+        ids = jnp.where(real, rank_sort.take_ranked(hit, local), capacity)
+        words16 = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
+        bits = rank_sort.take_ranked(hit, words16).astype(jnp.uint32)
+    else:
+        real = None
+        order = jnp.argsort(local, stable=True)
+        ids = local[order]
+        bits = jax.lax.bitcast_convert_type(values[order], jnp.uint16)
+        bits = bits.astype(jnp.uint32)
     next_ids = jnp.concatenate((ids[1:], jnp.array([capacity], jnp.int32)))
     pairs = ids // 2
     boundary = (ids < capacity) & jnp.concatenate(
@@ -166,7 +139,6 @@ def _pack_native(records, values, capacity, page_size):
     )
     even = ids % 2 == 0
     has_odd = (~even) | (next_ids // 2 == pairs)
-    bits = jax.lax.bitcast_convert_type(values[order], jnp.uint16).astype(jnp.uint32)
     next_bits = jnp.concatenate((bits[1:], jnp.zeros((1, 512), jnp.uint32)))
     low = jnp.where(even[:, None], bits, jnp.uint32(0))
     high = jnp.where(even[:, None], next_bits, bits)
@@ -175,21 +147,277 @@ def _pack_native(records, values, capacity, page_size):
     masks = jnp.where(even, jnp.int32(65535), jnp.int32(0)) | jnp.where(
         has_odd, jnp.int32(-65536), jnp.int32(0)
     )
-    masks = jnp.broadcast_to(masks[:, None, None], (records.size, 4, 128)).reshape(
-        -1, 128
-    )
+    if real is not None:
+        masks = jnp.where(real, masks, 0)
+    masks = jnp.broadcast_to(masks[:, None, None], (ids.size, 4, 128)).reshape(-1, 128)
     physical = pairs[:, None] * 4 + jnp.arange(4, dtype=jnp.int32)[None, :]
     physical = jnp.where(boundary[:, None], physical, -1).reshape(-1)
     return physical, words, masks
 
 
-def _publish_packed(banks, ids, words, masks, info, raw, offset=0):
+# Larger SWA calls keep the native pack.
+SWA_PLAN_MAX_TOKENS = 1024
+
+
+class SwaPublishPlan(NamedTuple):
+    """Record-only part of SWA publishes, for G record vectors at once (one
+    per SWA block table); layers using one vector differ by a whole-page row
+    shift (see `swa_publish_plan`)."""
+
+    # [G * 3 * P], flat as the SparseCore writer reads it: per group, per
+    # sorted slot, the first pool row its pair writes before the shift
+    # (4 * pair, -1 for none), then the segment-0 rows of its low and high
+    # values in `_value_rows` (masks drop the halves the pair does not
+    # write). Value rows are -1 only in writer blocks without a record.
+    rows: jax.Array
+    masks: jax.Array  # [G * P, 128] per slot: the BF16 halves its pair writes
+
+
+def swa_plan_slots(records: int) -> int:
+    """Slots P of a plan: its 4P / L writer blocks (L lanes) split evenly
+    over the SparseCore workers."""
+    info = pltpu.get_tpu_info().sparse_core
+    assert info is not None
+    block = info.num_lanes * info.num_cores * info.num_subcores
+    return -(-4 * records // block) * block // 4
+
+
+def swa_publish_plan(records: jax.Array) -> SwaPublishPlan:
+    """Sort and pair each row of ``records`` [G, N] once for every layer that
+    publishes it.
+
+    A row shift by whole pages keeps the sort order, the pairs and their
+    parity, so only the bounds check and the row ids move per layer
+    (`write_swa_word_pool_planned`). Every non-padding record is planned here;
+    the per-layer check drops what `_pack_native` would drop for the shifted
+    records. Both slots of a pair share a page, so they share that verdict.
+    """
+    if records.ndim != 2 or records.dtype != jnp.int32:
+        raise ValueError("SWA records must be INT32 [G, N]")
+    info = pltpu.get_tpu_info().sparse_core
+    assert info is not None
+    rows, masks = jax.vmap(functools.partial(_plan_records, lanes=info.num_lanes))(
+        records
+    )
+    return SwaPublishPlan(rows.reshape(-1), masks.reshape(-1, 128))
+
+
+def _plan_records(records, lanes):
+    n = records.size
+    slots = swa_plan_slots(n)
+    padding = jnp.iinfo(jnp.int32).max
+    key = jnp.where(records >= 0, records, padding)
+    if n <= rank_sort.RANK_SORT_MAX:
+        hit = rank_sort.rank_hits(rank_sort.stable_rank(key))
+        order = rank_sort.take_ranked(hit, jnp.arange(n, dtype=jnp.int32))
+        ids = rank_sort.take_ranked(hit, key)
+    else:
+        order = jnp.argsort(key, stable=True).astype(jnp.int32)
+        ids = key[order]
+    pairs = ids // 2
+    first = (ids < padding) & jnp.concatenate(
+        (jnp.ones(1, jnp.bool_), pairs[1:] != pairs[:-1])
+    )[:n]
+    next_ids = jnp.concatenate((ids[1:], jnp.array([padding], jnp.int32)))[:n]
+    next_order = jnp.concatenate((order[1:], jnp.zeros(1, jnp.int32)))[:n]
+    even = ids % 2 == 0
+    has_odd = (~even) | (next_ids // 2 == pairs)
+    pad = (0, slots - n)
+    # Only a pair's first slot writes. Records sort first, so a writer block
+    # holds one iff its first slot does; the others are skipped. In the rest
+    # every lane gathers real value rows (ignored lanes in these gathers gave
+    # intermittently wrong words on v7x): a slot's own token stands in for a
+    # half its mask drops.
+    spare = jnp.arange(slots - n, dtype=jnp.int32) % n
+    sorted_ids = jnp.pad(ids, pad, constant_values=padding)
+    written = jnp.repeat(sorted_ids[::lanes] < padding, lanes)
+
+    def value_rows(token):
+        return jnp.where(written, _value_row(jnp.concatenate((token, spare)), 0), -1)
+
+    masks = jnp.where(even, jnp.int32(65535), 0) | jnp.where(
+        has_odd, jnp.int32(-65536), 0
+    )
+    return (
+        jnp.concatenate(
+            (
+                jnp.pad(jnp.where(first, pairs * 4, -1), pad, constant_values=-1),
+                value_rows(order),
+                value_rows(jnp.where(even & has_odd, next_order, order)),
+            )
+        ),
+        jnp.broadcast_to(jnp.pad(masks, pad)[:, None], (slots, 128)),
+    )
+
+
+def _value_row(token, segment):
+    """Row of (token, 128-word segment) in `_value_rows`."""
+    return ((token >> 3) * 4 + segment) * 8 + (token & 7)
+
+
+def _value_rows(values):
+    """Values as 32-bit words, [4T', 128] in [T, 512]'s own tiled order
+    (8-token blocks, segment-major), so no relayout feeds the writer."""
+    tokens = -(-values.shape[0] // 8) * 8
+    bits = values
+    if values.dtype == jnp.bfloat16:
+        # Integer widening keeps every BF16 bit pattern (NaN payloads, denormals).
+        bits = jax.lax.bitcast_convert_type(values, jnp.uint16).astype(jnp.int32)
+    bits = jnp.pad(bits, ((0, tokens - values.shape[0]), (0, 0)))
+    return bits.reshape(tokens // 8, 8, 4, 128).transpose(0, 2, 1, 3).reshape(-1, 128)
+
+
+@functools.partial(
+    jax.jit, donate_argnums=(0,), static_argnames=("group", "shift", "page_size")
+)
+def write_swa_word_pool_planned(
+    raw: jax.Array | tuple[jax.Array, jax.Array],
+    records: jax.Array,
+    values: jax.Array,
+    plan: SwaPublishPlan,
+    *,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """`write_swa_word_pool` of ``records``: row ``group`` of ``plan``'s
+    records moved by ``shift`` rows (``where(r >= 0, r + shift, r)``).
+
+    Where the fused TC pack is not admitted, the SparseCore writer packs the
+    values itself; the plan supplies everything that depends on records.
+    """
+    swa_word_pages(raw, page_size)
+    if records.size > SWA_PLAN_MAX_TOKENS:
+        raise ValueError(f"SWA plans cover at most {SWA_PLAN_MAX_TOKENS} records")
+    return _publish_swa_sc(raw, records, values, page_size, (plan, group, shift))
+
+
+def _publish_planned(banks, values, plan, group, shift, page_size, capacity, info, raw):
+    """Pack and read-modify-write planned, shifted SWA rows on SparseCore.
+
+    Writer block (q, j) holds 128-word segment j of the pairs of slots
+    [qL, qL + L) (L lanes); it gathers their low and high value segments by
+    row, so the TensorCore only widens the values to one 32-bit word per BF16.
+    """
+    if shift % page_size:
+        raise ValueError("SWA plans move by whole pages only")
+    lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
+    slots = swa_plan_slots(values.shape[0])
+    if plan.masks.shape[0] * 3 != plan.rows.size or plan.masks.shape[0] % slots:
+        raise ValueError("SWA plan does not match the layer's token count")
+    if not 0 <= group < plan.masks.shape[0] // slots:
+        raise ValueError(f"SWA plan has no group {group}")
+    if cores % 4:
+        raise ValueError("SWA writer workers must split into whole segment sets")
+    slot_blocks = slots // lanes  # per group
+    bits = _value_rows(values)
+    mesh = plsc.VectorSubcoreMesh(
+        num_cores=info.num_cores,
+        num_subcores=info.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    owners = tuple(jax.new_ref(bank) for bank in banks)
+
+    def kernel(
+        rows_ref, masks_ref, bits_ref, out_refs, old_ref, word_ref, high_ref, sem
+    ):
+        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        segment = core % 4  # worker w writes blocks 4q + w % 4
+
+        def gather(source, indices, target, semaphore):
+            copy = pltpu.make_async_copy(
+                source.at[plsc.Indices(indices, ignored_value=-1)], target, semaphore
+            )
+            copy.start()
+            return copy
+
+        def store(pool_ref, low_ref, hi_ref, mask_ref):
+            lows = low_ref[...]
+
+            @pl.when(lows[0] >= 0)
+            def _():
+                rows = 8 * segment  # `_value_row` steps 8 rows per segment
+                low = gather(bits_ref, lows + rows, word_ref, sem.at[len(banks)])
+                high = gather(
+                    bits_ref, hi_ref[...] + rows, high_ref, sem.at[len(banks) + 1]
+                )
+                # Shift and page are even: the pair moves by shift // 2.
+                moved = pool_ref[...] + segment + 2 * shift
+                selected = jnp.where(
+                    (pool_ref[...] >= 0)
+                    & (moved >= 2 * page_size)
+                    & (moved < 2 * capacity),
+                    moved,
+                    -1,
+                )
+                mask = mask_ref[...]
+                base = 0
+                for bank in range(len(banks)):
+                    valid = (selected >= base) & (
+                        selected < base + banks[bank].shape[0]
+                    )
+                    indices = jnp.where(valid, selected - base, -1)
+                    read = gather(out_refs[bank], indices, old_ref, sem.at[bank])
+                    if bank == 0:
+                        low.wait()
+                        high.wait()
+                        word_ref[...] = (word_ref[...] | (high_ref[...] << 16)) & mask
+                    read.wait()
+                    old_ref[...] = (old_ref[...] & ~mask) | word_ref[...]
+                    write = pltpu.make_async_copy(
+                        old_ref,
+                        out_refs[bank].at[plsc.Indices(indices, ignored_value=-1)],
+                        sem.at[bank],
+                    )
+                    write.start()
+                    write.wait()
+                    base += banks[bank].shape[0]
+
+        def slot_block(field):
+            first = (group * 3 + field) * slot_blocks
+            return pl.BlockSpec((lanes,), lambda b: (first + (b * cores + core) // 4,))
+
+        pltpu.emit_pipeline(
+            store,
+            grid=(4 * slot_blocks // cores,),
+            in_specs=(
+                slot_block(0),
+                slot_block(1),
+                slot_block(2),
+                pl.BlockSpec(
+                    (lanes, 128),
+                    lambda b: (group * slot_blocks + (b * cores + core) // 4, 0),
+                ),
+            ),
+        )(rows_ref, rows_ref, rows_ref, masks_ref)
+
+    pl.kernel(
+        kernel,
+        mesh=mesh,
+        out_type=(),
+        scratch_types=(
+            pltpu.VMEM((lanes, 128), jnp.int32),
+            pltpu.VMEM((lanes, 128), jnp.int32),
+            pltpu.VMEM((lanes, 128), jnp.int32),
+            pltpu.SemaphoreType.DMA((len(banks) + 2,)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=False,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        name="publish_swa_word_pool_planned",
+    )(plan.rows, plan.masks, bits, owners)
+    result = tuple(jax.freeze(owner) for owner in owners)
+    return result if isinstance(raw, tuple) else result[0]
+
+
+def _publish_packed(banks, ids, words, masks, info, raw):
     """Read-modify-write packed SWA rows into the word pool on SparseCore.
 
     Row r's mask is ``masks[r % len(masks)]``: the fused pack shares one mask
     row across a pair's four segment-major rows; native masks are per row.
-    Each valid id lands ``offset`` rows further on (applied in the kernel, so
-    a shifted layer needs no extra pass over the ids).
     """
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
     if ids.size % masks.shape[0] or masks.shape[0] % lanes:
@@ -207,14 +435,13 @@ def _publish_packed(banks, ids, words, masks, info, raw, offset=0):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
 
         def store(selected, word, mask):
-            rows = selected[...]
-            if offset:
-                rows = jnp.where(rows >= 0, rows + offset, rows)
             base = 0
             for bank in range(len(banks)):
-                valid = (rows >= base) & (rows < base + banks[bank].shape[0])
+                valid = (selected[...] >= base) & (
+                    selected[...] < base + banks[bank].shape[0]
+                )
                 indices = plsc.Indices(
-                    jnp.where(valid, rows - base, -1), ignored_value=-1
+                    jnp.where(valid, selected[...] - base, -1), ignored_value=-1
                 )
                 read = pltpu.make_async_copy(
                     out_refs[bank].at[indices], old_ref, sem.at[bank]

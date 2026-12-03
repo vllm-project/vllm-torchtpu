@@ -132,6 +132,10 @@ def _make_runner(
     runner._record_input_staging_fence = types.MethodType(
         TPUModelRunner._record_input_staging_fence, runner
     )
+    runner._dummy_run_inputs = types.MethodType(
+        TPUModelRunner._dummy_run_inputs, runner
+    )
+    runner._dp_idle_inputs = {}
     runner._cached_query_start_loc = None
     runner._cached_logits_indices = None
     runner._cached_request_distribution = None
@@ -449,6 +453,7 @@ def _run_dummy_run(monkeypatch, runner, *, num_tokens=256, dp_lockstep=False):
     )
 
     runner.compute_selected_logits = MagicMock()
+    runner._dp_logits_rows = lambda rows: None
     TPUModelRunner._dummy_run(
         runner,
         num_tokens,

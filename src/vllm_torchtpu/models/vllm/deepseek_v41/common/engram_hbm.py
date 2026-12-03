@@ -5,11 +5,11 @@
 With ``TPU_DEEPSEEK_V41_ENGRAM_HBM=first`` (only the first Engram layer, which
 only layer 0 can hide; later layers keep the host path, overlapped with the
 layers before them; the default ``auto`` selects it wherever the layout
-below applies) or ``all``, each DP rank uploads the head shard of the
-node-local Engram table that the host-offload path already loads into its host
-memory (``ParallelEngramEmbedding`` with ``dp_size`` = node-local Engram DP
-size) into HBM once, and every step's lookup becomes one SPMD op over the EP
-mesh:
+below applies to a head-sharded host table) or ``all``, each DP rank uploads
+its head shard of the node-local Engram table
+(``ParallelEngramEmbedding.node_head_shard``: the rows a head-sharded host
+table already holds, or the same rows of a DP-shared one) into HBM once, and
+every step's lookup becomes one SPMD op over the EP mesh:
 
 1. all-gather of the node's n-gram hashes (``axis_index_groups`` = node),
 2. each rank gathers its heads' FP8 bytes / E8M0 scale bytes for every token
@@ -18,10 +18,10 @@ mesh:
    shard order, dequantized to bf16 -- the rows ``Engram._ready_rows`` returns.
 
 The host path's D2H of the hashes, its two gloo collectives (hash all-gather,
-row all-to-all), the host gather and the H2D upload all leave the step; the
-device lookup costs ~0.1 ms per Engram layer at 288 decode tokens per rank.
-The tables take HBM away from the KV cache (~11.8 GiB per DeepSeek-V4.1-Flash
-Engram layer per rank with an 8-rank node).
+row all-to-all; none for a DP-shared table), the host gather and the H2D
+upload all leave the step; the device lookup costs ~0.1 ms per Engram layer at
+288 decode tokens per rank. The tables take HBM away from the KV cache
+(~11.8 GiB per DeepSeek-V4.1-Flash Engram layer per rank with an 8-rank node).
 """
 
 import os
@@ -43,6 +43,8 @@ logger = init_logger(__name__)
 # Single character: torch_tpu's local-shape helper iterates a spec entry.
 _AXIS = "d"
 _ENV = "TPU_DEEPSEEK_V41_ENGRAM_HBM"
+# Token buckets up to this size exchange rows and scales in one all-to-all.
+MERGED_EXCHANGE_MAX_TOKENS = 64
 
 
 def _tp_size() -> int:
@@ -59,16 +61,18 @@ def should_use_hbm_lookup(
     staged_raw: torch.Tensor | None,
     dp_size: int,
     layer_hash_index: int,
+    dp_shared: bool = False,
 ) -> bool:
     """Whether an Engram layer should serve its rows from HBM.
 
     Engram layers call this once and cache the answer. ``auto`` acts as
-    ``first``: the host path puts layer 1's lookup on every step's critical
-    path, while the table only takes HBM the KV pool could use (EP8: 14.6M ->
-    8.2M KV tokens per rank, still above the 16 GiB, ~7.5M tokens, AgentX
-    serving pins), which a KV-bound workload buys back with ``off``. An explicitly set mode that cannot apply
-    raises; the default falls back to the host path with a warning naming
-    the reason.
+    ``first`` with head-sharded host tables (``dp_shared`` tables need an
+    explicit mode): the host path puts layer 1's lookup on every step's
+    critical path, while the table only takes HBM the KV pool could use (EP8:
+    14.6M -> 8.2M KV tokens per rank, still above the 16 GiB, ~7.5M tokens,
+    AgentX serving pins), which a KV-bound workload buys back with ``off``.
+    An explicitly set mode that cannot apply raises; the default falls back
+    to the host path with a warning naming the reason.
     """
     mode = envs.TPU_DEEPSEEK_V41_ENGRAM_HBM.lower()
     explicit = _ENV in os.environ and mode != "auto"
@@ -76,6 +80,8 @@ def should_use_hbm_lookup(
 
     group = get_ep_group()
     if mode == "auto":
+        if dp_shared:
+            return False
         mode = "first"
     if mode == "off" or (mode == "first" and layer_hash_index != 0):
         return False
@@ -83,10 +89,7 @@ def should_use_hbm_lookup(
     if staged_raw is None or staged_raw.device.type != "tpu":
         reason = "Engram CPU offload with TPU staging is not active"
     elif dp_size <= 1:
-        reason = (
-            "the host tables are not head-sharded across a node-local DP "
-            "group (e.g. dp_shared_memory)"
-        )
+        reason = "there is no node-local Engram DP group to shard the table over"
     elif _tp_size() != 1:
         # The lookup groups blocks of dp_size consecutive EP mesh indices as
         # one node; that layout is only established for TP1 (DP == EP).
@@ -223,14 +226,22 @@ def make_lookup(
             node_size, num_tokens, part_cols, blocks
         )
         scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
-        raw = jax.lax.all_to_all(raw, _AXIS, 0, 0, tiled=True, axis_index_groups=groups)
-        scale = jax.lax.all_to_all(
-            scale, _AXIS, 0, 0, tiled=True, axis_index_groups=groups
-        )
-        # [source rank, T, heads, ...] -> [T, source rank * heads, ...]: the
-        # head shard order of the host exchange.
-        raw = jnp.transpose(raw, (1, 0, 2, 3)).reshape(num_tokens, cols, dim)
-        scale = jnp.transpose(scale, (1, 0, 2, 3)).reshape(num_tokens, cols, blocks)
+
+        def exchange(x):
+            # [source rank, T, heads, ...] -> [T, source rank * heads, ...]:
+            # the head shard order of the host exchange.
+            x = jax.lax.all_to_all(x, _AXIS, 0, 0, tiled=True, axis_index_groups=groups)
+            return jnp.transpose(x, (1, 0, 2, 3)).reshape(num_tokens, cols, -1)
+
+        if num_tokens <= MERGED_EXCHANGE_MAX_TOKENS:
+            # Latency-bound: one all-to-all of rows with their scales appended
+            # instead of two.
+            rows_with_scales = exchange(jnp.concatenate([raw, scale], axis=-1))
+            raw, scale = rows_with_scales[..., :dim], rows_with_scales[..., dim:]
+        else:
+            # Bandwidth-bound: appending the dim // block_size scale bytes pads
+            # every dim-byte row to the next 128-byte tile, so they go alone.
+            raw, scale = exchange(raw), exchange(scale)
         return dequant(raw, scale, block_size)
 
     def lookup(h: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:

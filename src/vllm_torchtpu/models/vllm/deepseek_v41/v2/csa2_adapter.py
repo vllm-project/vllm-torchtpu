@@ -24,7 +24,20 @@ from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline_chunks,
 )
-from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_pool
+from vllm_torchtpu.kernels.deepseek_v41.csa2.swa_metadata import (
+    prepare_swa_metadata_tables,
+)
+from vllm_torchtpu.kernels.mla.paged_swa import (
+    SwaPublishPlan,
+    swa_plan_slots,
+    swa_publish_plan,
+    swa_word_pages,
+    write_swa_word_pool,
+    write_swa_word_pool_planned,
+)
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from .cache import PagedCacheRows
@@ -58,16 +71,9 @@ def _publish_main_banked(
 
 
 def _publish_swa(
-    raw: jax.Array,
-    records: jax.Array,
-    values: jax.Array,
-    page_size: int,
-    shift: int,
-    adjacent: bool,
+    raw: jax.Array, records: jax.Array, values: jax.Array, page_size: int
 ) -> jax.Array:
-    return write_swa_word_pool(
-        raw, records, values, page_size=page_size, shift=shift, adjacent=adjacent
-    )
+    return write_swa_word_pool(raw, records, values, page_size=page_size)
 
 
 def _publish_swa_banked(
@@ -76,21 +82,68 @@ def _publish_swa_banked(
     records: jax.Array,
     values: jax.Array,
     page_size: int,
-    shift: int,
-    adjacent: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    return write_swa_word_pool(
-        (raw, high), records, values, page_size=page_size, shift=shift, adjacent=adjacent
+    return write_swa_word_pool((raw, high), records, values, page_size=page_size)
+
+
+def _swa_publish_plan(records: jax.Array) -> tuple[jax.Array, ...]:
+    return tuple(swa_publish_plan(records))
+
+
+def _fake_swa_publish_plan(records):
+    groups, slots = records.shape[0], swa_plan_slots(records.shape[1])
+    return (
+        records.new_empty((groups * 3 * slots,)),
+        records.new_empty((groups * slots, 128)),
+    )
+
+
+def _publish_swa_planned(
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> jax.Array:
+    return write_swa_word_pool_planned(
+        raw,
+        records,
+        values,
+        SwaPublishPlan(rows, masks),
+        group=group,
+        shift=shift,
+        page_size=page_size,
+    )
+
+
+def _publish_swa_planned_banked(
+    raw: jax.Array,
+    high: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    return write_swa_word_pool_planned(
+        (raw, high),
+        records,
+        values,
+        SwaPublishPlan(rows, masks),
+        group=group,
+        shift=shift,
+        page_size=page_size,
     )
 
 
 def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
-    """CSA2's inverse-rotation table from the step's ``[T, 64]`` RoPE rows.
-
-    Q/K already carry RoPE. The rows are the ones the layer's Q-A/Q-B kernels
-    read (``DeepseekV41Attention._rope_rows``), so CSA2 needs no gather of its
-    own.
-    """
+    """CSA2's small inverse-rotation table from the RoPE rows [T, 64] of the
+    query positions (Q/K already carry RoPE)."""
     table = rope_rows.astype(jnp.float32)
     tokens = table.shape[0]
     cos = jnp.concatenate(
@@ -319,10 +372,14 @@ def _select_gather_attend(
     def consume(start, selected, state, following):
         selected = mask(start, selected)
         if state is None and selected.shape[0] == tokens:
-            # The whole selection at once (no tile pipeline).
+            # The whole selection at once (no tile pipeline). Q-B then runs
+            # while the TensorCore waits for the selection's SparseCore top-k,
+            # not beside the KV gather, which slows its stream (an ordering
+            # edge only, harmless when q is not from the Q-B kernel).
+            selected, ready_q = jax.lax.optimization_barrier((selected, q))
             return (
                 _gather_attend(
-                    q,
+                    ready_q,
                     raw,
                     high,
                     scales,
@@ -455,21 +512,28 @@ def _metadata_tables(
     page_stride: int,
     non_causal: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
+    """``_metadata`` for G flat [R*W] block tables at row offset 0, in one
+    kernel: [G,...] metadata and records, with the shared bounds.
 
-    Each page lookup runs once over the stacked tables: a small TensorCore
-    gather costs ~1-2 us of fixed overhead, so G per-table lookups in every
-    stage cost more than copying G small tables once.
+    The tables stay separate, flat inputs: stacking them would copy every
+    full table each stage, and an [R, W] view would relayout each.
     """
-    return _metadata(
-        jnp.stack(tables), starts, positions, minimum, page_size, page_stride, 0,
-        non_causal,
+    return prepare_swa_metadata_tables(
+        tables,
+        starts,
+        positions,
+        minimum,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_offset=0,
+        non_causal=non_causal,
+        onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
     )
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
     columns = (positions.shape[0] + 128 + page_size - 1) // page_size + 1
-    requests = tables[0].shape[0]
+    requests = starts.shape[0] - 1
     return (
         tables[0].new_empty((len(tables), requests, 2 + columns)),
         tables[0].new_empty((requests, 2)),
@@ -499,7 +563,7 @@ def _prepare_publish_swa(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(raw, records, values, page_size=64, adjacent=True)
+    owner = write_swa_word_pool(raw, records, values, page_size=64)
     return owner, metadata, bounds, records
 
 
@@ -517,9 +581,7 @@ def _prepare_publish_swa_banked(
     metadata, bounds, records = _metadata(
         table, starts, positions, minimum, 64, page_stride, row_offset, False
     )
-    owner = write_swa_word_pool(
-        (raw, high), records, values, page_size=64, adjacent=True
-    )
+    owner = write_swa_word_pool((raw, high), records, values, page_size=64)
     return *owner, metadata, bounds, records
 
 
@@ -556,10 +618,26 @@ def _project_out(
     sa = sa.reshape(-1)
     if output_projection.is_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection(output, wa, sa, wb, sb)
-    projected = _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
-    # Every path returns the fused kernel's padded row count.
-    rows = output_projection.padded_rows(output.shape[0]) - output.shape[0]
-    return jnp.pad(projected, ((0, rows), (0, 0)))
+    return _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
+
+
+def _project_out_pairs(
+    output: jax.Array,
+    wa: jax.Array,
+    sa: jax.Array,
+    wb: jax.Array,
+    sb: jax.Array,
+    ids: jax.Array,
+) -> jax.Array:
+    # One EP rank's ``_project_out``; in decode-sized steps the work is split
+    # with the chip-mate ``ids`` names. Every rank runs the same token bucket
+    # under DP+EP lockstep, so both cores of a pair take the same branch.
+    sa, sb = sa.reshape(-1), sb.reshape(-1)
+    if output_projection.is_pair_supported(output, wa, sa, wb, sb):
+        return output_projection.fused_output_projection_pair(
+            output, wa, sa, wb, sb, ids.reshape(-1)
+        )
+    return _project_out(output, wa, sa, wb, sb)
 
 
 def _manual_bridge(function, mesh, tensor_args, out_specs):
@@ -627,13 +705,26 @@ def initialize_csa2_ops() -> None:
         (
             "publish_swa",
             _publish_swa,
-            (P(),) * 3 + (None,) * 3,
+            (P(),) * 3 + (None,),
             lambda r, *_: torch.empty_like(r),
         ),
         (
             "publish_swa_banked",
             _publish_swa_banked,
-            (P(),) * 4 + (None,) * 3,
+            (P(),) * 4 + (None,),
+            lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
+        ),
+        ("swa_publish_plan", _swa_publish_plan, (P(),), _fake_swa_publish_plan),
+        (
+            "publish_swa_planned",
+            _publish_swa_planned,
+            (P(),) * 5 + (None,) * 3,
+            lambda r, *_: torch.empty_like(r),
+        ),
+        (
+            "publish_swa_planned_banked",
+            _publish_swa_planned_banked,
+            (P(),) * 6 + (None,) * 3,
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
         (
@@ -670,9 +761,7 @@ def initialize_csa2_ops() -> None:
             "project_out",
             _project_out,
             (P(),) * 5,
-            lambda x, wa, sa, wb, sb: x.new_empty(
-                (output_projection.padded_rows(x.shape[0]), wb.shape[1])
-            ),
+            lambda x, wa, sa, wb, sb: x.new_empty((x.shape[0], wb.shape[1])),
         ),
     )
     output_counts = {
@@ -683,6 +772,8 @@ def initialize_csa2_ops() -> None:
         "publish_main": 2,
         "publish_main_banked": 4,
         "publish_swa_banked": 2,
+        "swa_publish_plan": len(SwaPublishPlan._fields),
+        "publish_swa_planned_banked": 2,
         "gather_attend": 4,
         "select_gather_attend": 5,
     }
@@ -693,6 +784,8 @@ def initialize_csa2_ops() -> None:
         "publish_main_banked": (0, 1, 2, 3),
         "publish_swa": (0,),
         "publish_swa_banked": (0, 1),
+        "publish_swa_planned": (0,),
+        "publish_swa_planned_banked": (0, 1),
     }
     for name, function, specs, fake in definitions:
         count = output_counts.get(name, 1)
@@ -738,29 +831,41 @@ def publish_main(
 
 
 def publish_swa(
-    cache: "PagedCacheRows",
-    records: torch.Tensor,
-    values: torch.Tensor,
-    shift: int = 0,
-    adjacent: bool = False,
+    cache: "PagedCacheRows", records: torch.Tensor, values: torch.Tensor
 ) -> None:
-    """Publish ``values`` at ``records + shift`` (see `write_swa_word_pool`)."""
     if cache.raw_hi is None:
         cache.raw.copy_(
-            _ops["publish_swa"](
-                cache.raw, records.int(), values, cache.shape[1], shift, adjacent
-            )
+            _ops["publish_swa"](cache.raw, records.int(), values, cache.shape[1])
         )
     else:
         low, high = _ops["publish_swa_banked"](
-            cache.raw,
-            cache.raw_hi,
-            records.int(),
-            values,
-            cache.shape[1],
-            shift,
-            adjacent,
+            cache.raw, cache.raw_hi, records.int(), values, cache.shape[1]
         )
+        cache.raw.copy_(low)
+        cache.raw_hi.copy_(high)
+
+
+def swa_publish_plan_for(records: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """`paged_swa.swa_publish_plan` of [G, N] CSA2 write records, as Torch
+    tensors."""
+    return _ops["swa_publish_plan"](records.int())
+
+
+def publish_swa_planned(
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    values: torch.Tensor,
+    plan: tuple[tuple[torch.Tensor, ...], int],
+    shift: int,
+) -> None:
+    """`publish_swa` of ``records``: those of a plan's group moved by
+    ``shift`` rows. ``plan`` is (`swa_publish_plan_for` outputs, group)."""
+    arrays, group = plan
+    args = (records.int(), values, *arrays, group, shift, cache.shape[1])
+    if cache.raw_hi is None:
+        cache.raw.copy_(_ops["publish_swa_planned"](cache.raw, *args))
+    else:
+        low, high = _ops["publish_swa_planned_banked"](cache.raw, cache.raw_hi, *args)
         cache.raw.copy_(low)
         cache.raw_hi.copy_(high)
 
@@ -970,9 +1075,75 @@ def project_out(
     sb: torch.Tensor,
 ) -> torch.Tensor:
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
-    with a per-channel ``[n]`` scale. Rows past ``output``'s are zero
-    padding (`output_projection.padded_rows`)."""
+    with a per-channel ``[n]`` scale."""
     return _ops["project_out"](output, wa, sa, wb, sb)
+
+
+def chip_pair_ids() -> tuple[int, int]:
+    """(the chip-mate's EP mesh index, this rank's half) for the ops that
+    split work over a chip's two cores (``build_project_out_pairs``,
+    ``preprocess_ops.build_qb_rope_pairs``)."""
+    from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    _, groups = ep_mesh_and_chip_groups()
+    rank = ep_mesh_index()
+    group = next(group for group in groups if rank in group)
+    if len(group) != 2:
+        raise ValueError(f"a split over a chip's cores needs chip pairs: {groups}")
+    half = group.index(rank)
+    return group[1 - half], half
+
+
+# One op for every layer and token bucket; never evicted, or a rebuilt op
+# would re-register the same op name while serving.
+@functools.cache
+def build_project_out_pairs():
+    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2]) ->
+    project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
+    splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
+    ``ids`` is the rank's ``chip_pair_ids``. Every EP rank calls it in the
+    same order. Build it outside a trace: it builds the EP mesh."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import jax_op
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    mesh, groups = ep_mesh_and_chip_groups()
+    axis = mesh.axis_names[0]
+    rows, rows3 = P(axis, None), P(axis, None, None)
+    specs = (rows3,) + (rows,) * 5
+
+    # jax_op reads the annotations.
+    def project(
+        output: jax.Array,
+        wa: jax.Array,
+        sa: jax.Array,
+        wb: jax.Array,
+        sb: jax.Array,
+        ids: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            _project_out_pairs,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=rows,
+            check_vma=False,
+        )(output, wa, sa, wb, sb, ids)
+
+    op = jax_op(
+        "pallas::dsv41v2_csa2_project_out_pairs",
+        project,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=rows,
+    )
+    op.register_fake(
+        lambda x, wa, sa, wb, sb, ids: x.new_empty((x.shape[0], wb.shape[1]))
+    )
+    logger.info("[DSV41] Output projection split over chip pairs %s", groups)
+    return op
 
 
 def prepare_swa(
@@ -1003,10 +1174,11 @@ def prepare_swa_tables(
     cache: "PagedCacheRows",
     non_causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``prepare_swa`` for G [R,W] tables at row offset 0: [G,...] metadata
-    and records, with the table-independent bounds shared."""
+    """``prepare_swa`` for G block tables at row offset 0, each passed flat
+    ([R*W], as uploaded): [G,...] metadata and records, with the
+    table-independent bounds shared."""
     return _ops["metadata_tables"](
-        tuple(table.int() for table in tables),
+        tuple(table.int().reshape(-1) for table in tables),
         starts.int(),
         positions.int(),
         minimum.int(),

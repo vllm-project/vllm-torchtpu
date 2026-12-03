@@ -280,16 +280,19 @@ def test_register_matching_signatures_donations_and_names(monkeypatch):
         preprocess_ops.compress_rope(ratio, banks, 1e-5)
     preprocess_ops.rope_rows()
     preprocess_ops.qb_rope()
+    preprocess_ops.after()
     for emit_qr in (True, False):
         for eps in (1e-6, 1e-5):
             preprocess_ops.qa_rope(emit_qr, eps)
             preprocess_ops.qa_rope(emit_qr, eps)  # cached, not re-registered
+    preprocess_ops.qa_rope(True, 1e-6, kv_words=True)
     compress = {k: v for k, v in registered.items() if "compress" in k}
     assert sorted(compress.values()) == [(6, ()), (9, (6,)), (10, (6, 7))]
     assert registered["pallas::dsv41_rope_rows"] == (2, ())
     assert registered["pallas::dsv41_qb_rope"] == (5, ())
+    assert registered["pallas::dsv41_after"] == (2, ())
     qa = [k for k in registered if "qa_kv_norm_rope" in k]
-    assert len(qa) == 4 and len(registered) == 9
+    assert len(qa) == 5 and len(registered) == 11
 
 
 @pytest.mark.parametrize("banks", [1, 2])

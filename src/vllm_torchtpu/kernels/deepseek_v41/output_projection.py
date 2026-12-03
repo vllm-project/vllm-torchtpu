@@ -117,6 +117,102 @@ def _kernel(
     _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
 
 
+def _aligned(start, size):
+    if not isinstance(start, int):
+        start = pl.multiple_of(start, size)
+    return pl.ds(start, size)
+
+
+def _accumulators(chunks: int, block_pairs: int = 2):
+    """accs[mx][p][m]: one [QUANT_ROWS, 256] f32 accumulator per MXU mx,
+    block pair p and row chunk m."""
+    return tuple(
+        tuple(
+            tuple(
+                jax.empty_ref(
+                    jax.ShapeDtypeStruct((QUANT_ROWS, MXU_TILE), jnp.float32),
+                    memory_space=pltpu.ACC(mx),
+                )
+                for _ in range(chunks)
+            )
+            for _ in range(block_pairs)
+        )
+        for mx in range(2)
+    )
+
+
+def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None):
+    """lhs(rows, ks) @ rhs(ks, cols) over all row chunks.
+
+    Every matmul is hand-scheduled, CSA2-style: with P block pairs
+    (len(accs[0])), an output window is 2 * P 256-column blocks, MXU mx
+    owning blocks P * mx + p, with one [QUANT_ROWS, 256] accumulator per row
+    chunk. K tiles stream through two RHS staging registers; one pair pops
+    while the next streams. Each output column is still one full-K MXU
+    accumulation.
+
+    epilogue(p, mx, m, value) consumes each popped [QUANT_ROWS, 256] block.
+    quant(c), c in [0, chunks), is one vector work item; the items are
+    spread evenly over the K-tile pairs of every block pair.
+    """
+    block_pairs, chunks = len(accs[0]), len(accs[0][0])
+    pairs = k_tiles // 2
+
+    def push(p, kb, stage):
+        for mx in range(2):
+            block = pl.ds((block_pairs * mx + p) * MXU_TILE, MXU_TILE)
+            pltpu.matmul_push_rhs(
+                rhs(_aligned(kb * MXU_TILE, MXU_TILE), block), stage, mx
+            )
+
+    def acc(p, kb, stage):
+        for m in range(chunks):
+            part = lhs(
+                pl.ds(m * QUANT_ROWS, QUANT_ROWS), _aligned(kb * MXU_TILE, MXU_TILE)
+            )
+            for mx in range(2):
+                pltpu.matmul_acc_lhs(
+                    accs[mx][p][m], part, load_staged_rhs=stage if m == 0 else None
+                )
+
+    def two(p, kb, following):
+        # Tiles kb (staged in 0) and kb + 1; stage `following` behind.
+        push(p, kb + 1, 1)
+        acc(p, kb, 0)
+        if following is not None:
+            fp, fkb = following
+            push(fp, fkb, 0)
+        acc(p, kb + 1, 1)
+
+    def pop(p):
+        for mx in range(2):
+            for m in range(chunks):
+                epilogue(p, mx, m, pltpu.matmul_pop(accs[mx][p][m]))
+
+    # Fully unrolled: a loop around the K-tile pairs refills the MXU
+    # pipeline every iteration (v7 T288 wo_a group, VMEM-resident: fori
+    # 2.60 us vs unrolled 2.15 us with the quantize interleaved).
+    seq = [(p, 2 * j) for p in range(block_pairs) for j in range(pairs)]
+    at = {}
+    if quant is not None:
+        for c in range(chunks):
+            at.setdefault(c * len(seq) // chunks, []).append(c)
+    # Block pair 0 pops right after pair 1's first K-tile pair, so its
+    # epilogue runs beside pair 1's MXU work (v7 T288 wo_a group,
+    # VMEM-resident, quantize interleaved: 2.11 us vs 2.51 us popping
+    # both pairs at the end).
+    push(0, 0, 0)
+    for i, (p, kb) in enumerate(seq):
+        two(p, kb, seq[i + 1] if i + 1 < len(seq) else None)
+        if quant is not None:
+            for c in at.get(i, ()):
+                quant(c)
+        if block_pairs > 1 and i == pairs:
+            pop(0)
+    for p in range(1 if block_pairs > 1 else 0, block_pairs):
+        pop(p)
+
+
 def _tile(
     x,
     wa,
@@ -212,91 +308,11 @@ def _tile(
         qa[slot, rows] = (v * inv).astype(qa.dtype)
         ia[slot, rows] = inv.astype(jnp.float32)
 
-    def aligned(start, size):
-        if not isinstance(start, int):
-            start = pl.multiple_of(start, size)
-        return pl.ds(start, size)
-
-    # Every matmul is hand-scheduled, CSA2-style: a 1024-column output is four
-    # 256-column blocks, MXU mx owning blocks 2 * mx + p for pairs p = 0, 1,
-    # with one [QUANT_ROWS, 256] accumulator per row chunk. K tiles stream
-    # through two RHS staging registers; pair 0 pops while pair 1 streams.
-    # Each output column is still one full-K MXU accumulation.
-    accs = tuple(
-        tuple(
-            tuple(
-                jax.empty_ref(
-                    jax.ShapeDtypeStruct((QUANT_ROWS, MXU_TILE), jnp.float32),
-                    memory_space=pltpu.ACC(mx),
-                )
-                for _ in range(chunks)
-            )
-            for _ in range(2)
-        )
-        for mx in range(2)
-    )
+    aligned = _aligned
+    accs = _accumulators(chunks)
 
     def mxu_matmul(lhs, rhs, k_tiles, epilogue, quant=None):
-        """lhs(rows, ks) @ rhs(ks, cols) over all row chunks.
-
-        epilogue(p, mx, m, value) consumes each popped [QUANT_ROWS, 256]
-        block. quant(c), c in [0, chunks), is one vector work item; the
-        items are spread evenly over the K-tile pairs of both block pairs.
-        """
-        pairs = k_tiles // 2
-
-        def push(p, kb, stage):
-            for mx in range(2):
-                block = pl.ds((2 * mx + p) * MXU_TILE, MXU_TILE)
-                pltpu.matmul_push_rhs(
-                    rhs(aligned(kb * MXU_TILE, MXU_TILE), block), stage, mx
-                )
-
-        def acc(p, kb, stage):
-            for m in range(chunks):
-                part = lhs(
-                    pl.ds(m * QUANT_ROWS, QUANT_ROWS), aligned(kb * MXU_TILE, MXU_TILE)
-                )
-                for mx in range(2):
-                    pltpu.matmul_acc_lhs(
-                        accs[mx][p][m], part, load_staged_rhs=stage if m == 0 else None
-                    )
-
-        def two(p, kb, following):
-            # Tiles kb (staged in 0) and kb + 1; stage `following` behind.
-            push(p, kb + 1, 1)
-            acc(p, kb, 0)
-            if following is not None:
-                fp, fkb = following
-                push(fp, fkb, 0)
-            acc(p, kb + 1, 1)
-
-        def pop(p):
-            for mx in range(2):
-                for m in range(chunks):
-                    epilogue(p, mx, m, pltpu.matmul_pop(accs[mx][p][m]))
-
-        # Fully unrolled: a loop around the K-tile pairs refills the MXU
-        # pipeline every iteration (v7 T288 wo_a group, VMEM-resident: fori
-        # 2.60 us vs unrolled 2.15 us with the quantize interleaved).
-        seq = [(p, 2 * j) for p in range(2) for j in range(pairs)]
-        at = {}
-        if quant is not None:
-            for c in range(chunks):
-                at.setdefault(c * len(seq) // chunks, []).append(c)
-        # Block pair 0 pops right after pair 1's first K-tile pair, so its
-        # epilogue runs beside pair 1's MXU work (v7 T288 wo_a group,
-        # VMEM-resident, quantize interleaved: 2.11 us vs 2.51 us popping
-        # both pairs at the end).
-        push(0, 0, 0)
-        for i, (p, kb) in enumerate(seq):
-            two(p, kb, seq[i + 1] if i + 1 < len(seq) else None)
-            if quant is not None:
-                for c in at.get(i, ()):
-                    quant(c)
-            if i == pairs:
-                pop(0)
-        pop(1)
+        _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant)
 
     def project_a(g, wslot, slot, quant=None):
         def epilogue(p, mx, m, r):
@@ -568,12 +584,7 @@ def fused_output_projection(
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
 ) -> jax.Array:
-    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``.
-
-    Returns ``padded_rows(T)`` rows: the output DMA moves whole bf16 row
-    tiles, and rows past T are zeros. Slicing them off would copy the whole
-    output (v7, T=72: 2.1 us); consumers read the first T rows.
-    """
+    """``wo_b(wo_a(x))`` for any token count, see ``is_supported``."""
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
     total = x.shape[0]
@@ -593,12 +604,8 @@ def fused_output_projection(
         start = count * tokens
         out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
     assert out is not None
-    return out
-
-
-def padded_rows(total: int) -> int:
-    """Rows of `fused_output_projection`'s output for ``total`` tokens."""
-    return -(-total // STORE_ROWS) * STORE_ROWS
+    # A no-op on the serving buckets, which are STORE_ROWS multiples.
+    return out[:total] if out.shape[0] != total else out
 
 
 def token_tiles(total: int) -> tuple[int, int, int]:
@@ -611,3 +618,360 @@ def token_tiles(total: int) -> tuple[int, int, int]:
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens
+
+
+# Chip-pair split (``fused_output_projection_pair``): the two TensorCores of a
+# chip each run half of the wo_a groups and half of wo_b's output columns for
+# both cores' rows, so each core streams half of the weights.
+# Rows per core: STORE_ROWS multiples up to PAIR_MAX_ROWS. At 16, both cores'
+# rows fill the QUANT_ROWS accumulator tile a single core's rows pad to; up to
+# 64 (128 rows) the split kernel stays weight-stream bound (v7, 8 cores, us
+# per call replicated -> split: T48 29.5 -> 18.4, T64 28.9 -> 18.0).
+PAIR_MAX_ROWS = 64
+# wo_b output columns per weight window; a core's 2560 columns are 5 of them.
+PAIR_WINDOW = 512
+# wo_a step (the group's index in this core's half) at which each wo_b window
+# starts; the last index means just before the final group's matmul.
+PAIR_B_ISSUE = (1, 1, 2, 2, 3)
+# Barrier semaphore id; distinct from the MoE kernels' (0-2).
+PAIR_COLLECTIVE_ID = 3
+
+
+def is_pair_supported(
+    x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
+) -> bool:
+    """Whether ``fused_output_projection_pair`` takes these per-core inputs."""
+    return (
+        x.shape[0] % STORE_ROWS == 0
+        and x.shape[0] <= PAIR_MAX_ROWS
+        and is_supported(x, wa, sa, wb, sb)
+    )
+
+
+def _pair_kernel(
+    ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
+    x,  # HBM [T, 64, 512] bf16, this core's rows
+    wa,  # HBM [4096, 8192] fp8
+    sa,  # HBM [1, 8192] f32
+    wb,  # HBM [8192, 5120] fp8
+    sb,  # HBM [5120] f32
+    out,  # HBM [T, 5120] bf16
+    # VMEM scratch. Rows are both cores' (2T = one QUANT_ROWS tile), half
+    # h's at rows h * T, in the same place on both cores.
+    xb,  # [G, 2T, 8, 512] bf16: this half's G wo_a groups
+    wab,  # [GROUP_DEPTH, 4096, 1024] fp8
+    qa,  # [2, 2T, 4096] fp8
+    ia,  # [2, 2T, 1] f32
+    y,  # [2T, 8192] bf16: this half's columns computed here, the rest received
+    ya,  # [2T, 1] f32
+    qb,  # [2T, 8192] fp8
+    xs,  # [2T, 1] f32
+    wbb,  # [W, 8192, PAIR_WINDOW] fp8: this half's wo_b columns
+    sav,  # [1, 8192] f32
+    sbv,  # [5120] f32
+    ob,  # [W, 2T, PAIR_WINDOW] bf16
+    xsem,  # DMA [G]
+    wsem,  # DMA [GROUP_DEPTH]
+    bsem,  # DMA [W]
+    osem,  # DMA
+    ssem,  # DMA [2]
+    xrecv,  # DMA [G]: the mate's rows of group g
+    yrecv,  # DMA: the mate's wo_a columns
+    orecv,  # DMA: the mate's wo_b columns of this core's rows
+    send,  # DMA: every copy to the mate
+):
+    tokens = x.shape[0]
+    rows_p = y.shape[0]
+    chunks = rows_p // QUANT_ROWS
+    groups, group_depth = xb.shape[0], wab.shape[0]
+    width = wab.shape[2]
+    windows, window = wbb.shape[0], wbb.shape[2]
+    mate, half = ids[0], ids[1]
+    mine = pl.multiple_of(half * tokens, STORE_ROWS)
+    theirs = pl.multiple_of(tokens - mine, STORE_ROWS)
+    first = half * groups  # this half's first wo_a group
+    mate_first = groups - first
+    col0 = half * (windows * window)  # this half's first wo_b column
+    peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
+
+    def heads(g):
+        return pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)
+
+    def x_copy(j):
+        return pltpu.make_async_copy(
+            x.at[:, heads(first + j)], xb.at[j, pl.ds(mine, tokens)], xsem.at[j]
+        )
+
+    def x_send(j):
+        # This core's rows of the mate's group j. Its wait_recv retires the
+        # mate's rows of this core's group j (same size, same semaphore).
+        return pltpu.make_async_remote_copy(
+            x.at[:, heads(mate_first + j)],
+            xb.at[j, pl.ds(mine, tokens)],
+            send,
+            xrecv.at[j],
+            **peer,
+        )
+
+    def wa_copy(j, slot):
+        return pltpu.make_async_copy(
+            wa.at[:, _aligned((first + j) * width, width)], wab.at[slot], wsem.at[slot]
+        )
+
+    def wb_copy(i):
+        return pltpu.make_async_copy(
+            wb.at[:, _aligned(col0 + i * window, window)], wbb.at[i], bsem.at[i]
+        )
+
+    def y_send(j):
+        cols = y.at[:, _aligned((first + j) * width, width)]
+        return pltpu.make_async_remote_copy(cols, cols, send, yrecv, **peer)
+
+    def out_cols(i):
+        return out.at[:, _aligned(col0 + i * window, window)]
+
+    def out_copy(i):
+        return pltpu.make_async_copy(ob.at[i, pl.ds(mine, tokens)], out_cols(i), osem)
+
+    def out_send(i):
+        return pltpu.make_async_remote_copy(
+            ob.at[i, pl.ds(theirs, tokens)], out_cols(i), send, orecv, **peer
+        )
+
+    sa_copy = pltpu.make_async_copy(sa, sav, ssem.at[0])
+    sb_copy = pltpu.make_async_copy(sb, sbv, ssem.at[1])
+
+    def quantize_a(j, slot, rows=None):
+        # _tile's quantize_a.
+        rows = pl.ds(0, rows_p) if rows is None else rows
+        v = xb[j, rows].reshape(rows.size, -1)
+        amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
+        inv = (FP8_E4M3_MAX / jnp.maximum(amax, jnp.bfloat16(1e-30))).astype(
+            jnp.bfloat16
+        )
+        qa[slot, rows] = (v * inv).astype(qa.dtype)
+        ia[slot, rows] = inv.astype(jnp.float32)
+
+    accs = _accumulators(chunks)
+
+    def project_a(j, wslot, slot, quant=None):
+        # _tile's project_a on global group first + j.
+        def epilogue(p, mx, m, r):
+            rows = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
+            cols = _aligned((first + j) * width + (2 * mx + p) * MXU_TILE, MXU_TILE)
+            v = ((r * (1.0 / ia[slot, rows])) * sav[:, cols]).astype(y.dtype)
+            y[rows, cols] = v
+            ya[rows] = jnp.maximum(
+                ya[rows],
+                jnp.max(jnp.abs(v.astype(jnp.float32)), axis=1, keepdims=True),
+            )
+
+        _mxu_matmul(
+            accs,
+            lambda r, k: qa[slot, r, k],
+            lambda k, c: wab[wslot, k, c],
+            wab.shape[1] // MXU_TILE,
+            epilogue,
+            quant,
+        )
+
+    def wait_rows(j):
+        x_copy(j).wait()
+        x_send(j).wait_recv()
+
+    def issue_b(j):
+        for i, at in enumerate(PAIR_B_ISSUE):
+            if at == j:
+                wb_copy(i).start(priority=WEIGHT_PRIORITY)
+
+    with jax.named_scope("op_start"):
+        # Both cores must be inside this call before either writes to the
+        # other's scratch or output; signal first, wait once the local
+        # copies are queued.
+        barrier = pltpu.get_barrier_semaphore()
+        pl.semaphore_signal(barrier, 1, **peer)
+        sa_copy.start()
+        x_copy(0).start()
+        wa_copy(0, 0).start()
+        for j in range(1, groups):
+            x_copy(j).start()
+        sb_copy.start()
+        for j in range(1, group_depth):
+            wa_copy(j, j).start(priority=WEIGHT_PRIORITY)
+        ya[...] = jnp.zeros(ya.shape, ya.dtype)
+        pl.semaphore_wait(barrier, 1)
+        for j in range(groups):
+            x_send(j).start()
+        wait_rows(0)
+        quantize_a(0, 0)
+        sa_copy.wait()
+
+    with jax.named_scope("op_a_first"):
+        wa_copy(0, 0).wait()
+        project_a(0, 0, 0)
+        y_send(0).start()
+        wait_rows(1)
+        quantize_a(1, 1)
+    if group_depth < groups:
+        wa_copy(group_depth, 0).start(priority=WEIGHT_PRIORITY)
+    issue_b(0)
+
+    # Step j quantizes group j + 1 between the K-tile pairs of group j's
+    # matmul, as _tile's steps do.
+    for j in range(1, groups - 1):
+        slot, cur = j % 2, j % group_depth
+        with jax.named_scope("op_a_group"):
+            wait_rows(j + 1)
+            wa_copy(j, cur).wait()
+            project_a(
+                j,
+                cur,
+                slot,
+                lambda c, j=j, slot=slot: quantize_a(
+                    j + 1, 1 - slot, _aligned(c * QUANT_ROWS, QUANT_ROWS)
+                ),
+            )
+            y_send(j).start()
+        if j + group_depth < groups:
+            wa_copy(j + group_depth, cur).start(priority=WEIGHT_PRIORITY)
+        issue_b(j)
+
+    with jax.named_scope("op_a_last"):
+        last = groups - 1
+        issue_b(last)
+        wa_copy(last, last % group_depth).wait()
+        project_a(last, last % group_depth, last % 2)
+        y_send(last).start()
+
+    block_pairs = window // (2 * MXU_TILE)
+
+    def project_b(i):
+        def epilogue(p, mx, m, z):
+            r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
+            block = (block_pairs * mx + p) * MXU_TILE
+            scale = sbv[_aligned(col0 + i * window + block, MXU_TILE)][None, :]
+            ob[i, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(out.dtype)
+
+        _mxu_matmul(
+            tuple(a[:block_pairs] for a in accs),
+            lambda r, k: qb[r, k],
+            lambda k, c: wbb[i, k, c],
+            qb.shape[1] // MXU_TILE,
+            epilogue,
+        )
+
+    with jax.named_scope("op_b_quant"):
+        for j in range(groups):
+            y_send(j).wait_recv()
+        # The row amax over the mate's columns joins this half's: exact, as
+        # max is order independent.
+        for r in range(0, rows_p, QUANT_ROWS):
+            rows = pl.ds(r, QUANT_ROWS)
+            for j in range(groups):
+                a = y[rows, _aligned((mate_first + j) * width, width)]
+                ya[rows] = jnp.maximum(
+                    ya[rows],
+                    jnp.max(jnp.abs(a.astype(jnp.float32)), axis=1, keepdims=True),
+                )
+        # _tile's op_b_quant.
+        s = ya[...] * jnp.float32(1.0 / 448.0)
+        xs[...] = jnp.where(s == 0, 1.0, s)
+        wb_copy(0).wait()
+        sb_copy.wait()
+        for r in range(0, rows_p, QUANT_ROWS):
+            rows = pl.ds(r, QUANT_ROWS)
+            scale = xs[rows]
+            for c in range(0, y.shape[1], width):
+                cols = pl.ds(c, width)
+                a = y[rows, cols].astype(jnp.float32)
+                qb[rows, cols] = jnp.clip(a / scale, -448.0, 448.0).astype(qb.dtype)
+
+    for i in range(windows):
+        with jax.named_scope("op_b_window"):
+            if i:
+                wb_copy(i).wait()
+            project_b(i)
+        out_copy(i).start()
+        out_send(i).start()
+
+    with jax.named_scope("op_drain"):
+        for i in range(windows):
+            out_copy(i).wait()
+            out_send(i).wait_recv()
+        for j in range(groups):
+            x_send(j).wait_send()
+            y_send(j).wait_send()
+        for i in range(windows):
+            out_send(i).wait_send()
+
+
+@jax.jit
+def fused_output_projection_pair(
+    x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
+    wa: jax.Array,  # [4096, 8192] fp8
+    sa: jax.Array,  # [8192] f32
+    wb: jax.Array,  # [8192, 5120] fp8
+    sb: jax.Array,  # [5120] f32
+    ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
+) -> jax.Array:
+    """``fused_output_projection(x, ...)``, bit for bit, with the work split
+    between this core and its chip-mate, which runs the same call on its own
+    rows: each takes half of the wo_a groups and half of wo_b's columns for
+    both cores' rows. Call inside ``shard_map`` over the mesh axis ``ids``
+    indexes; the two cores of a pair hold the same weights."""
+    if not is_pair_supported(x, wa, sa, wb, sb):
+        raise ValueError("Paired output projection requires qualified v7 inputs")
+    tokens, heads, head_dim = x.shape
+    reduction, features = wa.shape
+    k, n = wb.shape
+    groups = heads // HEADS_PER_GROUP // 2
+    width = features // (2 * groups)
+    windows = n // 2 // PAIR_WINDOW
+    rows = 2 * tokens
+    assert rows % QUANT_ROWS == 0 and tokens % STORE_ROWS == 0
+    assert n == 2 * windows * PAIR_WINDOW and PAIR_WINDOW % (2 * MXU_TILE) == 0
+    assert len(PAIR_B_ISSUE) == windows and max(PAIR_B_ISSUE) < groups
+    assert groups > 1
+    hbm = pltpu.HBM
+    inputs = (x, wa, sa.reshape(1, features), wb, sb)
+    inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
+    f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
+    group_depth = min(GROUP_DEPTH, groups)
+    return pl.pallas_call(
+        _pair_kernel,
+        out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[pl.BlockSpec(memory_space=hbm)] * len(inputs),
+            out_specs=pl.BlockSpec(memory_space=hbm),
+            scratch_shapes=(
+                pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+                pltpu.VMEM((group_depth, reduction, width), fp8),
+                pltpu.VMEM((2, rows, reduction), fp8),
+                pltpu.VMEM((2, rows, 1), f32),
+                pltpu.VMEM((rows, features), x.dtype),
+                pltpu.VMEM((rows, 1), f32),
+                pltpu.VMEM((rows, k), fp8),
+                pltpu.VMEM((rows, 1), f32),
+                pltpu.VMEM((windows, k, PAIR_WINDOW), fp8),
+                pltpu.VMEM((1, features), f32),
+                pltpu.VMEM((n,), f32),
+                pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
+                dma((groups,)),
+                dma((group_depth,)),
+                dma((windows,)),
+                dma,
+                dma((2,)),
+                dma((groups,)),
+                dma,
+                dma,
+                dma,
+            ),
+            grid=(),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=PAIR_COLLECTIVE_ID,
+            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES,
+        ),
+        name="fused_output_projection_pair",
+    )(ids.astype(jnp.int32).reshape(2), *inputs)

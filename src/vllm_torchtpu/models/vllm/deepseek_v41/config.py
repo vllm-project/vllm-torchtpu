@@ -159,6 +159,11 @@ def validate_environment(policy: DeepseekV41Config) -> None:
             not in (
                 "TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD",
                 "TPU_DEEPSEEK_V41_ENGRAM_HBM",
+                "TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL",
+                "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT",
+                "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT",
+                "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS",
+                "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8",
             )
         ):
             logger.warning_once(

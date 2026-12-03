@@ -64,8 +64,10 @@ class StepShape:
     """The collective shape of one lockstep step.
 
     A reduced shape holds the maximum over ranks of each field, and the minimum
-    over ranks in `min_tokens` and `min_reqs`; a rank's own shape holds its own
-    counts in both.
+    over ranks in `min_tokens`, `min_reqs` and `shard`; a rank's own shape holds
+    its own counts in both. `shard`: every rank samples its target rows on the
+    vocab-parallel head slices (`TPUModelRunner._shard_samples_eligible`). A
+    bound never promises it, so only a step agreed before its launch shards.
     """
 
     tokens: int
@@ -76,6 +78,7 @@ class StepShape:
     context: bool
     min_tokens: int
     min_reqs: int
+    shard: bool = False
 
     @classmethod
     def local(
@@ -87,9 +90,12 @@ class StepShape:
         encoder: bool = False,
         proposals: bool = False,
         context: bool = False,
+        shard: bool = False,
     ) -> "StepShape":
         """One rank's shape."""
-        return cls(tokens, chunks, reqs, encoder, proposals, context, tokens, reqs)
+        return cls(
+            tokens, chunks, reqs, encoder, proposals, context, tokens, reqs, shard
+        )
 
     def fits(self, agreed: "StepShape") -> bool:
         """Whether this rank's step runs inside the `agreed` collectives."""
@@ -100,6 +106,7 @@ class StepShape:
             and self.encoder <= agreed.encoder
             and self.proposals <= agreed.proposals
             and self.context <= agreed.context
+            and self.shard >= agreed.shard
         )
 
     def encode(self) -> list[int]:
@@ -113,14 +120,23 @@ class StepShape:
             int(self.context),
             -self.min_tokens,
             -self.min_reqs,
+            -int(self.shard),
         ]
 
     @classmethod
     def decode(cls, values: Sequence[int]) -> "StepShape":
         """The shape `encode` reduced over the ranks."""
-        tokens, chunks, reqs, encoder, proposals, context, neg_tokens, neg_reqs = (
-            int(v) for v in values
-        )
+        (
+            tokens,
+            chunks,
+            reqs,
+            encoder,
+            proposals,
+            context,
+            neg_tokens,
+            neg_reqs,
+            neg_shard,
+        ) = (int(v) for v in values)
         return cls(
             tokens,
             chunks,
@@ -130,6 +146,7 @@ class StepShape:
             bool(context),
             -neg_tokens,
             -neg_reqs,
+            bool(-neg_shard),
         )
 
 

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import itertools
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,6 +63,10 @@ def _delta_capacity(count: int) -> int:
 
 # Staging layouts kept on device (target walk, drafter walk, chunk offsets).
 MAX_LAYOUTS = 4
+# Appends a tracked table remembers (`_append_log`); a walk whose snapshot is
+# older than the retained ones diffs its rows instead. A walk reads at most two
+# entries per live request (`try_stage`), so this covers max_num_seqs up to 128.
+APPEND_LOG_CAPACITY = 256
 
 _token_counter = itertools.count(1)
 _tracked_classes: dict[type, type] = {}
@@ -75,6 +80,10 @@ def _versioned_subclass(base: type) -> type:
     writes columns `[num_blocks_per_row[row], ...)`. So a row whose version
     moved past a snapshot but whose rewrite did not changed only in the
     columns between the snapshot's and the current `num_blocks_per_row`.
+
+    Every append is also logged as `(row, first column, end column)` and every
+    other mutation counted in `_bt_rewrites`, so a walk that saw only appends
+    since its snapshot reads the new entries off the log instead of diffing.
     """
     cls = _tracked_classes.get(base)
     if cls is not None:
@@ -83,13 +92,20 @@ def _versioned_subclass(base: type) -> type:
     class _Versioned(base):  # type: ignore[valid-type, misc]
         def _rewrote(self, rows):
             self._bt_mutations += 1
+            self._bt_rewrites += 1
             self._row_version[rows] += 1
             self._row_rewrite[rows] = self._row_version[rows]
 
         def append_row(self, block_ids, row_idx):
+            first = int(self.num_blocks_per_row[row_idx])
             super().append_row(block_ids, row_idx)
             self._bt_mutations += 1
             self._row_version[row_idx] += 1
+            log = self._append_log
+            log.append((row_idx, first, int(self.num_blocks_per_row[row_idx])))
+            if len(log) > 2 * APPEND_LOG_CAPACITY:
+                del log[:APPEND_LOG_CAPACITY]
+                self._append_base += APPEND_LOG_CAPACITY
 
         def add_row(self, block_ids, row_idx):
             super().add_row(block_ids, row_idx)
@@ -117,6 +133,15 @@ def _versioned_subclass(base: type) -> type:
     return _Versioned
 
 
+def _host_array(block_table: Any) -> np.ndarray:
+    """The numpy view of `block_table`'s host tensor, made once per tensor."""
+    cpu = block_table.get_cpu_tensor()
+    cached = block_table.__dict__.get("_bt_host")
+    if cached is None or cached[0] is not cpu:
+        cached = block_table._bt_host = (cpu, cpu.numpy())
+    return cached[1]
+
+
 def ensure_tracked(block_table: Any) -> int:
     """Install row-version tracking on `block_table`; return its identity token.
 
@@ -129,6 +154,9 @@ def ensure_tracked(block_table: Any) -> int:
         block_table._row_version = np.zeros(num_rows, dtype=np.int64)
         block_table._row_rewrite = np.zeros(num_rows, dtype=np.int64)
         block_table._bt_mutations = 0
+        block_table._bt_rewrites = 0
+        block_table._append_log = []
+        block_table._append_base = 0
         block_table.__class__ = _versioned_subclass(type(block_table))
         token = next(_token_counter)
         block_table._bt_delta_token = token
@@ -170,6 +198,8 @@ class _EntryState:
     versions: np.ndarray  # source-row versions at upload, length num_reqs
     nblocks: np.ndarray  # source-row num_blocks_per_row at upload
     mutations: int  # source table's total mutation count at upload
+    rewrites: int  # source table's non-append mutation count at upload
+    log_end: int  # source table's append-log position at upload
 
 
 @dataclass
@@ -190,6 +220,8 @@ class BlockTableDeltaStager:
         self.num_full = 0
         self.num_delta = 0
         self.num_reuse = 0
+        # Group regions staged from the append log rather than a row diff.
+        self.num_logged = 0
 
     @staticmethod
     def layout_key(
@@ -208,8 +240,15 @@ class BlockTableDeltaStager:
         entries: list[tuple[int, Any, int]],
         builders: list[Any],
         num_reqs_padded: int,
+        upload: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor | None:
-        """The up-to-date device copy for `key`, or None for a full upload."""
+        """The up-to-date device copy for `key`, or None for a full upload.
+
+        `upload` moves the host delta to the device without waiting for the
+        copy (the walk's `stage_h2d_upload`): a blocking copy holds the step's
+        host thread for the transfer's round trip on every walk that changes a
+        block table.
+        """
         layout = self._layouts.get(key)
         if layout is None:
             return None
@@ -227,6 +266,45 @@ class BlockTableDeltaStager:
                 and active_cols == st.active_cols
                 and num_reqs == st.num_reqs
             ):
+                continue
+            log_end = bt._append_base + len(bt._append_log)
+            if (
+                bt._bt_rewrites == st.rewrites
+                and st.log_end >= bt._append_base
+                # A layout walked rarely (another padding or chunk) would scan
+                # many entries per group; its row diff is cheaper.
+                and log_end - st.log_end <= 2 * num_reqs
+                and active_cols == st.active_cols
+                and num_reqs == st.num_reqs
+            ):
+                # Only appends since the snapshot: stage the logged columns.
+                source = None
+                for row, first, last in bt._append_log[st.log_end - bt._append_base :]:
+                    r = row - start
+                    lo, hi = min(first, active_cols), min(last, active_cols)
+                    if not 0 <= r < num_reqs or hi <= lo:
+                        continue
+                    if source is None:
+                        source = _host_array(bt)
+                    base = st.offset + r * tnb
+                    if hi - lo == 1:  # one new block: skip the slice round trip
+                        value = int(source[row, lo])
+                        layout.mirror[base + lo] = value
+                        idx.append(base + lo)
+                        vals.append(value)
+                    else:
+                        new_row = source[row, lo:hi]
+                        layout.mirror[base + lo : base + hi] = new_row
+                        idx.extend(range(base + lo, base + hi))
+                        vals.extend(new_row.tolist())
+                    st.versions[r] = bt._row_version[row]
+                    st.nblocks[r] = last
+                st.mutations = mutations
+                st.log_end = log_end
+                self.num_logged += 1
+                if len(idx) > DELTA_CAPACITY:
+                    del self._layouts[key]
+                    return None
                 continue
             versions = bt._row_version[start:end]
             nblocks = bt.num_blocks_per_row[start:end]
@@ -279,6 +357,8 @@ class BlockTableDeltaStager:
             st.versions = versions.copy()
             st.nblocks = nblocks.copy()
             st.mutations = mutations
+            st.rewrites = bt._bt_rewrites
+            st.log_end = log_end
         self._layouts.move_to_end(key)
         count = len(idx)
         if count:
@@ -287,7 +367,7 @@ class BlockTableDeltaStager:
             update[1, :count] = vals
             update[0, count:] = idx[0]
             update[1, count:] = vals[0]
-            update_dev = torch.from_numpy(update).to(layout.dev.device)
+            update_dev = upload(torch.from_numpy(update))
             layout.dev = apply_block_table_delta(layout.dev, update_dev)
             self.num_delta += 1
         else:
@@ -318,6 +398,8 @@ class BlockTableDeltaStager:
                     bt._row_version[start : start + num_reqs].copy(),
                     bt.num_blocks_per_row[start : start + num_reqs].copy(),
                     bt._bt_mutations,
+                    bt._bt_rewrites,
+                    bt._append_base + len(bt._append_log),
                 )
             )
             offset += num_reqs_padded * tnb

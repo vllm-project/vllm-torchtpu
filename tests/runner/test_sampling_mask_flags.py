@@ -78,10 +78,8 @@ def _sampler_inputs(seed):
 
 
 def _sample(logits, temperatures, u, top_k, top_p, use_top_k, use_top_p):
-    runner = SimpleNamespace()
-    runner._apply_temperature = MethodType(TPUModelRunner._apply_temperature, runner)
     return TPUModelRunner.sample_from_logits.__wrapped__(
-        runner,
+        SimpleNamespace(),
         logits,
         temperatures,
         u,
@@ -210,15 +208,21 @@ def test_a_row_with_a_mask_is_still_searched(mask_row_top_k, mask_row_top_p):
 
 
 class _RejectionSampler:
-    """Stands in for RejectionSampler; non-greedy calls go to `fn`."""
+    """Stands in for RejectionSampler; non-greedy calls go to `fn`, and
+    single-program verifies to `verify`."""
 
     synthetic_mode = False
 
-    def __init__(self, fn):
+    def __init__(self, fn, verify=None):
         self._fn = fn
+        self._verify = verify
 
     def __call__(self, **kwargs):
         return self._fn(**kwargs)
+
+    def sample_and_verify(self, *args):
+        self._verify(*args)
+        return torch.zeros((2, 2), dtype=torch.int32), args[-1]
 
     def greedy_from_token_ids(self, **kwargs):
         return torch.zeros((2, 2), dtype=torch.int32)
@@ -232,8 +236,29 @@ def _record(calls):
     return sample_from_logits
 
 
+def _record_verify(calls):
+    """sample_and_verify takes a None top_k / top_p for a mask no row uses."""
+
+    def sample_and_verify(*args):
+        top_k, top_p = args[9:11]
+        flags = {"use_top_k": top_k is not None, "use_top_p": top_p is not None}
+        calls.append(("verify", flags))
+
+    return sample_and_verify
+
+
+def _grammar_manager():
+    """Applies no grammar mask; routes a chunk to the separate programs."""
+    return SimpleNamespace(
+        mask_spec_logits=lambda target, bonus, *args: (target, bonus)
+    )
+
+
 @pytest.mark.parametrize("use_top_k, use_top_p", MASK_FLAG_COMBINATIONS)
-def test_verify_chunk_passes_the_flags_to_both_samplers(use_top_k, use_top_p):
+@pytest.mark.parametrize("grammar", [False, True])
+def test_verify_chunk_passes_the_flags_to_both_samplers(grammar, use_top_k, use_top_p):
+    """Without grammar the chunk verifies in one program; grammar-masked chunks
+    keep the bonus sampler and the rejection sampler."""
     calls = []
     logits = torch.zeros((2, VOCAB))
     params = PaddedSamplingParams(
@@ -250,10 +275,12 @@ def test_verify_chunk_passes_the_flags_to_both_samplers(use_top_k, use_top_p):
 
     runner = SimpleNamespace(
         spec_gather_bonus_and_target_logits=lambda logits, b, t: (logits, logits),
-        _build_padded_sampling_params=lambda start, end, logits: params,
+        _build_padded_sampling_params=lambda start, end, logits, **kw: params,
         sample_from_logits_func=_record(calls),
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
-        rejection_sampler=_RejectionSampler(rejection_sampler),
+        rejection_sampler=_RejectionSampler(rejection_sampler, _record_verify(calls)),
+        _get_verify_rng_state=lambda: torch.zeros(1),
+        structured_decoding_manager=_grammar_manager(),
         drafter=None,
     )
     md = SimpleNamespace(
@@ -261,6 +288,7 @@ def test_verify_chunk_passes_the_flags_to_both_samplers(use_top_k, use_top_p):
         target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
         draft_token_ids=torch.zeros((2,), dtype=torch.int32),
         draft_lengths=torch.ones((2,), dtype=torch.int32),
+        draft_lengths_cpu=np.ones((2,), dtype=np.int32),
         segment_ids=torch.tensor([0, 1], dtype=torch.int64),
         group_indices=torch.tensor([0, 0], dtype=torch.int64),
     )
@@ -268,14 +296,15 @@ def test_verify_chunk_passes_the_flags_to_both_samplers(use_top_k, use_top_p):
         runner,
         logits,
         md,
-        grammar_output=None,
-        scheduler_output=SimpleNamespace(),
+        grammar_output=object() if grammar else None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
         cur_start_idx=0,
         cur_end_idx=2,
         all_greedy=False,
         sampling_generator=None,
     )
-    assert [kind for kind, _ in calls] == ["sample", "reject"]
+    expected = ["sample", "reject"] if grammar else ["verify"]
+    assert [kind for kind, _ in calls] == expected
     for _, kwargs in calls:
         assert (kwargs["use_top_k"], kwargs["use_top_p"]) == (use_top_k, use_top_p)
 
@@ -312,11 +341,10 @@ def _flags_of(signature):
     return signature[1]["use_top_k"], signature[1]["use_top_p"]
 
 
-def _verify_runner(top_k, top_p, samples, rejections):
+def _verify_runner(top_k, top_p, samples, rejections, verifies):
     """A runner whose samplers and gathers run eagerly and record their inputs."""
     runner = _params_runner(top_k, top_p)
     runner._build_padded_sampling_params = runner.build
-    runner._apply_temperature = MethodType(TPUModelRunner._apply_temperature, runner)
     sample = MethodType(TPUModelRunner.sample_from_logits.__wrapped__, runner)
 
     def sample_from_logits(*args, **kwargs):
@@ -329,7 +357,11 @@ def _verify_runner(top_k, top_p, samples, rejections):
         return torch.zeros((2, 2), dtype=torch.int32)
 
     runner.sample_from_logits_func = sample_from_logits
-    runner.rejection_sampler = _RejectionSampler(rejection_sampler)
+    runner.rejection_sampler = _RejectionSampler(
+        rejection_sampler, lambda *args: verifies.append(_signature(args, {}))
+    )
+    runner._get_verify_rng_state = lambda: torch.zeros(4, dtype=torch.int64)
+    runner.structured_decoding_manager = _grammar_manager()
     runner._greedy_sample = MethodType(TPUModelRunner._greedy_sample, runner)
     for name in (
         "spec_bonus_and_target_token_ids",
@@ -343,20 +375,25 @@ def _verify_runner(top_k, top_p, samples, rejections):
 
 
 def test_rejection_warmup_matches_the_verify_step_inputs(monkeypatch):
-    """Each non-greedy rejection program the precompile warms gets the dtypes,
-    shapes and flags a verify step passes, so the step finds it compiled. The
-    bonus tokens are sample_from_logits' int64, not the greedy prelude's int32.
+    """Each non-greedy verify program the precompile warms gets the dtypes,
+    shapes and flags a verify step passes, so the step finds it compiled: the
+    single-program verify, and the bonus and rejection samplers of a
+    grammar-masked chunk. The bonus tokens are sample_from_logits' int64, not
+    the greedy prelude's int32.
     """
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **kw: None)
     rows, reqs, dtype = 4, 2, torch.bfloat16
-    warm_samples, warm_rejections = [], []
-    runner = _verify_runner([0, 0], [1.0, 1.0], warm_samples, warm_rejections)
+    warm_samples, warm_rejections, warm_verifies = [], [], []
+    runner = _verify_runner(
+        [0, 0], [1.0, 1.0], warm_samples, warm_rejections, warm_verifies
+    )
     runner.__dict__.update(
         _is_async_drafter=True,
         num_tokens_paddings=[rows],
         num_reqs_paddings=[reqs],
         max_num_reqs=reqs,
         _fused_greedy_head=None,
+        _samples_on_slices=lambda: False,
         _hidden_states_dtype=dtype,
         device=torch.device("cpu"),
         _spec_verify_bucket_reachable=lambda tokens, n: True,
@@ -366,39 +403,46 @@ def test_rejection_warmup_matches_the_verify_step_inputs(monkeypatch):
     assert [_flags_of(r) for r in warm_rejections] == list(MASK_FLAG_COMBINATIONS)
     bonus_samples = [s for s in warm_samples if not s[1]["all_greedy"]]
     assert [_flags_of(s) for s in bonus_samples] == list(MASK_FLAG_COMBINATIONS)
+    assert len(warm_verifies) == len(MASK_FLAG_COMBINATIONS)
 
     md = SimpleNamespace(
         bonus_logits_indices=torch.zeros(reqs, dtype=torch.int32),
         target_logits_indices=torch.zeros(rows, dtype=torch.int32),
         draft_token_ids=torch.zeros(rows, dtype=torch.int32),
         draft_lengths=torch.zeros(reqs, dtype=torch.int32),
+        draft_lengths_cpu=np.zeros(reqs, dtype=np.int32),
         segment_ids=torch.zeros(rows, dtype=torch.int64),
         group_indices=torch.zeros(rows, dtype=torch.int32),
     )
-    for flags, warm_sample, warm_rejection in zip(
-        MASK_FLAG_COMBINATIONS, bonus_samples, warm_rejections
+    for flags, warm_sample, warm_rejection, warm_verify in zip(
+        MASK_FLAG_COMBINATIONS, bonus_samples, warm_rejections, warm_verifies
     ):
-        samples, rejections = [], []
-        runner = _verify_runner(
-            [3 if flags[0] else 0, 0],
-            [0.5 if flags[1] else 1.0, 1.0],
-            samples,
-            rejections,
-        )
-        TPUModelRunner._sample_spec_verify_chunk(
-            runner,
-            torch.zeros((rows, VOCAB), dtype=dtype),
-            md,
-            grammar_output=None,
-            scheduler_output=SimpleNamespace(),
-            cur_start_idx=0,
-            cur_end_idx=2,
-            all_greedy=False,
-            sampling_generator=None,
-        )
-        assert samples == [warm_sample]
-        assert rejections == [warm_rejection]
-        assert rejections[0][1]["bonus_token_ids"] == (torch.int64, (reqs,))
+        for grammar in (False, True):
+            samples, rejections, verifies = [], [], []
+            runner = _verify_runner(
+                [3 if flags[0] else 0, 0],
+                [0.5 if flags[1] else 1.0, 1.0],
+                samples,
+                rejections,
+                verifies,
+            )
+            TPUModelRunner._sample_spec_verify_chunk(
+                runner,
+                torch.zeros((rows, VOCAB), dtype=dtype),
+                md,
+                grammar_output=object() if grammar else None,
+                scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+                cur_start_idx=0,
+                cur_end_idx=2,
+                all_greedy=False,
+                sampling_generator=None,
+            )
+            if not grammar:
+                assert (samples, rejections, verifies) == ([], [], [warm_verify])
+                continue
+            assert samples == [warm_sample]
+            assert rejections == [warm_rejection]
+            assert rejections[0][1]["bonus_token_ids"] == (torch.int64, (reqs,))
 
 
 def _capture_warmup_requests(monkeypatch):
@@ -529,9 +573,12 @@ def _sample_tokens_runner(spec_decode_metadata_list, params_by_start, calls):
         _get_sampling_generator=lambda: None,
         # No request has min_tokens (epic's #3397 state).
         _min_tokens_batch_state=lambda: {},
-        _build_padded_sampling_params=lambda start, end, logits: params_by_start[start],
+        _build_padded_sampling_params=lambda start, end, logits, **kw: (
+            params_by_start[start]
+        ),
         sample_from_logits_func=_record(calls),
-        rejection_sampler=_RejectionSampler(rejection_sampler),
+        rejection_sampler=_RejectionSampler(rejection_sampler, _record_verify(calls)),
+        _get_verify_rng_state=lambda: torch.zeros(1),
         spec_gather_bonus_and_target_logits=lambda logits, b, t: (logits, logits),
         _update_mamba_slot_read_offsets=lambda *args: None,
         _update_num_xla_graphs=lambda *args: None,
@@ -585,6 +632,6 @@ def test_sample_tokens_passes_each_chunk_its_own_flags(
 
     seen = [(kind, (k["use_top_k"], k["use_top_p"])) for kind, k in calls]
     if spec_step:
-        assert seen == [("sample", first), ("reject", first), ("sample", second)]
+        assert seen == [("verify", first), ("sample", second)]
     else:
         assert seen == [("sample", first), ("sample", second)]

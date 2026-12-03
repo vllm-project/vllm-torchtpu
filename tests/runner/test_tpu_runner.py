@@ -216,9 +216,9 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
     runner = _lockstep_runner()
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist() == [0] * 8
+        assert tensor.tolist() == [0] * 8 + [-1]
         tensor.copy_(
-            torch.tensor([2048, 2, 1, 0] + [int(peer_needs_draft)] * 2 + [0, 0])
+            torch.tensor([2048, 2, 1, 0] + [int(peer_needs_draft)] * 2 + [0, 0, 0])
         )
         return SimpleNamespace(wait=lambda: None)
 
@@ -268,7 +268,7 @@ def test_dp_step_agrees_two_steps_on_after_its_launches():
         operands.append(tensor.tolist())
         return SimpleNamespace(wait=lambda: None)
 
-    bound = [0, 72, 1, 12, 0, 1, 1, -72, -12]
+    bound = [0, 72, 1, 12, 0, 1, 1, -72, -12, 0]
     with (
         patch.object(torch.distributed, "all_reduce", side_effect=reduce),
         patch.object(tpu_runner.gc_policy, "on_coordinated_step") as collect,
@@ -289,6 +289,119 @@ def test_dp_step_agrees_two_steps_on_after_its_launches():
     assert (bucket, chunks, runner._dp_step_max_reqs) == (72, 1, 12)
     assert runner._dp_step_agreed_ahead
     assert seen == [(42, (0x5A5A, -0x5A5A, -3), "decode")]
+
+
+@pytest.mark.parametrize("peer_eligible", [False, True])
+def test_dp_step_samples_on_the_slices_only_when_every_rank_can(peer_eligible):
+    runner = _lockstep_runner()
+
+    def reduce(tensor, **kwargs):
+        assert tensor.tolist()[8] == -1  # this rank can
+        tensor[8] = -1 if peer_eligible else 0
+        return SimpleNamespace(wait=lambda: None)
+
+    with patch.object(torch.distributed, "all_reduce", side_effect=reduce):
+        TPUModelRunner._dp_coordinated_step(runner, 12, 1, shard_samples=True)
+    assert runner._dp_step_shard_samples is peer_eligible
+
+
+def _shard_samples_runner(**batch):
+    fields = dict(
+        num_reqs=2,
+        max_num_logprobs=None,
+        all_greedy=False,
+        top_k_cpu_tensor=torch.tensor([0, 129280, 7], dtype=torch.int32),
+        top_p_cpu_tensor=torch.tensor([1.0, 1.0, 0.5]),
+    )
+    fields.update(batch)
+    runner = SimpleNamespace(
+        _vocab_parallel_model=SimpleNamespace(
+            vocab_parallel_heads=SimpleNamespace(fp8=True)
+        ),
+        rejection_sampler=SimpleNamespace(synthetic_mode=True),
+        vocab_size=129280,
+        input_batch=SimpleNamespace(**fields),
+    )
+    runner._samples_on_slices = lambda: TPUModelRunner._samples_on_slices(runner)
+    return runner
+
+
+def _spec_output(drafts=((1, 2),), structured=False):
+    return SimpleNamespace(
+        has_structured_output_requests=structured,
+        scheduled_spec_decode_tokens=dict(enumerate(drafts)),
+    )
+
+
+def test_shard_samples_need_a_verify_chunk_without_full_row_consumers():
+    """Rows sample on the (FP8) vocabulary slices only when nothing reads a
+    full logits row: no grammar, logprobs or top-k/top-p (row 2's filters are
+    outside the 2 active requests), and synthetic or greedy acceptance."""
+    eligible = TPUModelRunner._shard_samples_eligible
+    assert eligible(_shard_samples_runner(), _spec_output(), 1)
+    assert not eligible(_shard_samples_runner(), _spec_output(), 2)
+    assert not eligible(_shard_samples_runner(), _spec_output(drafts=((),)), 1)
+    assert not eligible(_shard_samples_runner(), _spec_output(structured=True), 1)
+    assert not eligible(_shard_samples_runner(max_num_logprobs=0), _spec_output(), 1)
+    assert not eligible(_shard_samples_runner(num_reqs=3), _spec_output(), 1)
+    runner = _shard_samples_runner()
+    runner.rejection_sampler.synthetic_mode = False
+    assert not eligible(runner, _spec_output(), 1)
+    runner.input_batch.all_greedy = True
+    assert eligible(runner, _spec_output(), 1)
+    runner._vocab_parallel_model.vocab_parallel_heads.fp8 = False
+    assert not eligible(runner, _spec_output(), 1)
+    runner._vocab_parallel_model = None
+    assert not eligible(runner, _spec_output(), 1)
+
+
+def test_target_row_params_follow_the_verify_rows():
+    """Each request's draft rows, then its bonus row: the request's BF16
+    temperature (0 for greedy) and the draft slot a row's draw skips (-1 for
+    a bonus row). Padding rows are greedy."""
+    runner = SimpleNamespace(
+        _target_row_params=None,
+        device="cpu",
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([9.0, 1.0, 0.0, 0.7])
+        ),
+    )
+    metadata = SimpleNamespace(draft_lengths_cpu=np.array([2, 0, 3], np.int32))
+    params = TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 8)
+    temperature = params[0].view(torch.float32)
+    bf16_07 = torch.tensor(0.7).to(torch.bfloat16).float().item()
+    assert temperature.tolist() == [1.0, 1.0, 1.0, 0.0] + [bf16_07] * 4
+    assert params[1].tolist() == [0, 1, -1, -1, 2, 3, 4, -1]
+    padded = TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 16)
+    assert padded[1, 8:].tolist() == [-1] * 8
+    assert padded[0, 8:].tolist() == [0] * 8
+    assert TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 16) is padded
+
+
+def test_dp_logits_rows_cover_every_rank_with_a_supported_head_shape():
+    """The vocab-parallel head runs one DP-wide row count: the step's max
+    per-chunk requests x (1 + K) sampled rows, padded like a logits count."""
+    heads = SimpleNamespace(supports_target_rows=lambda rows: rows in (8, 16, 32, 64))
+    runner = SimpleNamespace(
+        _vocab_parallel_model=SimpleNamespace(vocab_parallel_heads=heads),
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        num_tokens_paddings=[16, 32, 64, 128, 144, 256, 512, 1024],
+        max_num_reqs=64,
+        _dp_step_max_reqs=2,
+    )
+    rows = TPUModelRunner._dp_logits_rows
+    assert rows(runner, 16) == 16
+    runner._dp_step_max_reqs = 0  # an all-idle step still pairs one row
+    assert rows(runner, 0) == 16
+    runner._dp_step_max_reqs = 3
+    assert rows(runner, 8) == 32
+    runner._dp_step_max_reqs = 11  # 128 rows: the replicated head on every rank
+    assert rows(runner, 64) is None
+    runner._dp_step_max_reqs = 2
+    with pytest.raises(AssertionError):
+        rows(runner, 32)
+    runner._vocab_parallel_model = None
+    assert rows(runner, 16) is None
 
 
 def test_non_lockstep_partial_prefill_skips_proposals():
@@ -2657,6 +2770,7 @@ class TestInputStagingFence:
             _free_h2d_sources={},
             _registered_h2d_sources=set(),
             _token_padding_state=None,
+            _dp_idle_inputs={},
             sequence_layout_planner=SimpleNamespace(
                 prepare_dummy=lambda **kw: SimpleNamespace(
                     descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
@@ -2670,9 +2784,11 @@ class TestInputStagingFence:
             _publish_dp_agreed_rows=lambda n: None,
             forward_model=forward_model,
             compute_selected_logits=lambda out, idx, padded_rows=None: out,
+            _dp_logits_rows=lambda rows: None,
         )
         for name in (
             "_build_attention_metadata",
+            "_dummy_run_inputs",
             "_record_input_staging_fence",
             "_wait_input_staging_fence",
             "_pp_take_topk_indices",
@@ -2712,6 +2828,17 @@ class TestInputStagingFence:
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
+
+        # A later idle step of the same shape reuses the idle inputs: the same
+        # builder context and metadata, and no new staged host source.
+        idle_ctx = next(iter(runner._dp_idle_inputs.values()))[3]
+        TPUModelRunner._dummy_run(
+            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+        )
+        assert runner._attn_metadata_builder_ctx is idle_ctx
+        assert len(runner._dp_idle_inputs) == 1
+        assert runner._unfenced_h2d_sources == []
+        assert runner._fenced_h2d_sources == []
 
         # With through_handoff=True, the fence must be recorded before
         # _pp_wave.start_forward so the next wait never blocks on the receive.
@@ -3411,7 +3538,6 @@ def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
     """Uniform noise `u` in float32 preserves the upper Gumbel tail above the
     bfloat16 ceiling (-log(-log(1 - 2^-7)) ~= 4.85) when logits are bfloat16."""
     runner = SimpleNamespace()
-    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     sample_fn = TPUModelRunner.sample_from_logits.__wrapped__
 
     logits = torch.tensor([[6.0, 0.0]], dtype=torch.bfloat16)
@@ -3485,26 +3611,30 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     seen_u_dtypes.clear()
     seen_mask_flags.clear()
 
-    # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
-    seen_recover_dtypes: list[torch.dtype] = []
+    # 2. _sample_spec_verify_chunk: the fused verify draws its own uniforms
+    # (uniform_draws, float32 by construction) from the runner's RNG state
+    # and hands back the next state, which the runner keeps.
+    state = torch.zeros(4, dtype=torch.int32)
+    next_state = torch.ones(4, dtype=torch.int32)
+    seen_states: list[torch.Tensor] = []
 
-    def fake_rejection_sampler(**kwargs):
-        seen_recover_dtypes.append(kwargs["recover_u"].dtype)
-        return torch.zeros((2, 2), dtype=torch.int32)
+    def fake_sample_and_verify(*args):
+        seen_states.append(args[-1])
+        return torch.zeros((2, 2), dtype=torch.int32), next_state
 
     spec_runner = SimpleNamespace(
-        spec_gather_bonus_and_target_logits=lambda logits, b_idx, t_idx: (
-            bf16_logits,
-            bf16_logits,
+        _build_padded_sampling_params=(
+            lambda start, end, logits, padded_num_reqs=None: sampling_params
         ),
-        _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         drafter=None,
+        _get_verify_rng_state=lambda: state,
     )
-    spec_runner.rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
-    spec_runner.rejection_sampler.synthetic_mode = False
+    spec_runner.rejection_sampler = SimpleNamespace(
+        synthetic_mode=False, sample_and_verify=fake_sample_and_verify
+    )
     md = SimpleNamespace(
         bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
         target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
@@ -3524,9 +3654,9 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         scheduler_output=SimpleNamespace(),
         sampling_generator=None,
     )
-    assert seen_u_dtypes == [torch.float32]
-    assert seen_recover_dtypes == [torch.float32]
-    seen_u_dtypes.clear()
+    assert seen_states == [state]
+    assert spec_runner._verify_rng_state is next_state
+    assert seen_u_dtypes == []
 
     # 3 & 4. sample_tokens on a step without drafts, with and without a
     # speculative config (test_sampling_mask_flags.py covers a spec step).
@@ -3592,8 +3722,9 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         TPUModelRunner._sample_tokens(runner, None)
 
     assert seen_u_dtypes == [torch.float32, torch.float32]
-    # The verify chunk's bonus sampler and both steps pass the chunk's flags.
-    assert seen_mask_flags == [(False, False)] * 3
+    # Both sample_tokens steps pass the chunk's flags; the verify chunk
+    # samples inside sample_and_verify.
+    assert seen_mask_flags == [(False, False)] * 2
 
 
 def test_padded_sampling_params_reuse_the_last_upload():

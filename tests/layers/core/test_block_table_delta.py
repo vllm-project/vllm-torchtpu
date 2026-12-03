@@ -109,9 +109,13 @@ def builders():
     ]
 
 
-def test_randomized_walks_match_full_upload(builders, monkeypatch):
+# A tiny append log is trimmed every few steps, so walks also take the row
+# diff after their snapshot fell off the log.
+@pytest.mark.parametrize("log_capacity", [btd.APPEND_LOG_CAPACITY, 2])
+def test_randomized_walks_match_full_upload(builders, monkeypatch, log_capacity):
     monkeypatch.setenv("TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD", "1")
     monkeypatch.setenv("TPU_VERIFY_INCREMENTAL_BLOCK_TABLE", "0")
+    monkeypatch.setattr(btd, "APPEND_LOG_CAPACITY", log_capacity)
     runner = _make_runner(builders)
     rng = np.random.default_rng(0)
     next_block = [1000, 2000, 3000]
@@ -187,6 +191,7 @@ def test_randomized_walks_match_full_upload(builders, monkeypatch):
     assert stager.num_delta > 0
     assert stager.num_reuse > 0
     assert stager.num_delta + stager.num_reuse > 3 * stager.num_full
+    assert stager.num_logged > 0
 
 
 def test_verify_mode_and_untracked_write_detection(builders, monkeypatch):
@@ -401,3 +406,63 @@ def test_unchanged_walk_reuses_products(builders, monkeypatch):
     want = _reference(builders, 1, [5, 0, 0, 0], 4, 0)
     assert all(torch.equal(fourth[g], want[g]) for g in want)
     assert all(torch.equal(first[g], second[g]) for g in first)
+
+
+def test_delta_upload_is_staged_without_blocking(builders, monkeypatch):
+    monkeypatch.setenv("TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD", "1")
+    monkeypatch.setenv("TPU_VERIFY_INCREMENTAL_BLOCK_TABLE", "0")
+    import vllm_torchtpu.layers.core.attention_metadata as am
+
+    uploads = []
+    real = am.stage_h2d_upload
+
+    def recorded(runner, host):
+        uploads.append(host)
+        return real(runner, host)
+
+    monkeypatch.setattr(am, "stage_h2d_upload", recorded)
+    runner = _make_runner(builders)
+    for b in builders:
+        b.bt.append_row([7], 0)
+    _stage(runner, 1, [3, 0, 0, 0], 4)  # full upload
+    builders[1].bt.append_row([9], 0)
+    got = _stage(runner, 1, [9, 0, 0, 0], 4)  # delta
+    delta = uploads[-1]
+    assert len(uploads) == 2 and delta.shape[0] == 2
+    # Kept alive until the runner's next input-staging fence.
+    assert any(host is delta for host, _ in runner._unfenced_h2d_sources)
+    want = _reference(builders, 1, [9, 0, 0, 0], 4, 0)
+    assert all(torch.equal(got[g], want[g]) for g in want)
+
+
+def test_append_only_walk_reads_the_append_log(builders, monkeypatch):
+    monkeypatch.setenv("TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD", "1")
+    monkeypatch.setenv("TPU_VERIFY_INCREMENTAL_BLOCK_TABLE", "0")
+    runner = _make_runner(builders)
+    for b in builders:
+        b.bt.append_row([7, 8], 0)
+        b.bt.append_row([5], 1)
+    _stage(runner, 2, [9, 3, 0, 0], 4)  # full upload
+    stager = runner._block_table_delta_stager
+    for b in builders:
+        b.bt.append_row([9], 0)
+        b.bt.append_row([10, 12], 1)
+    got = _stage(runner, 2, [13, 11, 0, 0], 4)
+    assert stager.num_logged == len(builders)
+    want = _reference(builders, 2, [13, 11, 0, 0], 4, 0)
+    assert all(torch.equal(got[g], want[g]) for g in want)
+    builders[0].bt.clear_row(1)  # a rewrite: that group diffs its rows
+    for b in builders[1:]:
+        b.bt.append_row([11], 0)
+    got = _stage(runner, 2, [13, 0, 0, 0], 4)
+    assert stager.num_logged == 2 * len(builders) - 1
+    want = _reference(builders, 2, [13, 0, 0, 0], 4, 0)
+    assert all(torch.equal(got[g], want[g]) for g in want)
+    logged = stager.num_logged
+    for _ in range(5):  # more appends than live rows since the last walk
+        for b in builders:
+            b.bt.append_row([21], 0)
+    got = _stage(runner, 2, [33, 0, 0, 0], 4)
+    assert stager.num_logged == logged  # the row diff staged them
+    want = _reference(builders, 2, [33, 0, 0, 0], 4, 0)
+    assert all(torch.equal(got[g], want[g]) for g in want)

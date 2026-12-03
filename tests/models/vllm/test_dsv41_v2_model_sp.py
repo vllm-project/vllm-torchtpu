@@ -641,6 +641,7 @@ def test_forward_stage_decoder_and_encoder_paths(monkeypatch: pytest.MonkeyPatch
             return hidden, None, None, None, out_pre, None
 
     model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=16),
         _ced_boundary=2,
         start_layer=0,
         end_layer=4,
@@ -663,7 +664,7 @@ def test_forward_stage_decoder_and_encoder_paths(monkeypatch: pytest.MonkeyPatch
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
     )
     monkeypatch.setattr(v2_model, "post", lambda h, *a: h)
-    # The decoder takes its streams flat and views them [T, 4, D].
+    # The decoder views the flat encoder output as [T, 1, 16] streams.
     monkeypatch.setattr(v2_model, "flat_collapse", lambda h, pm: h.flatten(1))
 
     out_dec = v2_model.DeepseekV41Model._forward_stage(
@@ -933,6 +934,7 @@ def test_model_init_validation_and_ced_setup(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(v2_model, "initialize_cache_ops", lambda: None)
     monkeypatch.setattr(v2_model, "initialize_delayed_mhc", lambda: None)
     monkeypatch.setattr(v2_model, "initialize_shifted_mhc", lambda: None)
+    monkeypatch.setattr(v2_model, "initialize_engram_gate", lambda: None)
     monkeypatch.setattr(v2_model, "initialize_mhc_post", lambda: None)
     monkeypatch.setattr(v2_model, "initialize_flat_collapse", lambda: None)
     monkeypatch.setattr(v2_model, "initialize_paged_attention", lambda: None)
@@ -1398,6 +1400,7 @@ def test_early_split_preserves_delayed_carry(monkeypatch, rows):
     )
     model = object.__new__(v2_model.DeepseekV41Model)
     torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=4)
     model.start_layer, model.end_layer, model._ced_boundary = 0, 4, 3
     model._engram_split_layer = 2
     model.use_sequence_parallel = False
@@ -1433,7 +1436,7 @@ def test_early_split_preserves_delayed_carry(monkeypatch, rows):
             if self.index in (1, 2):
                 residual = residual + ids[:, None, None] / (11 + self.index)
             pre_mix = torch.sigmoid(residual.mean(-1))
-            hidden = torch.tanh(v2_model.flat_collapse(residual, pre_mix))
+            hidden = torch.tanh(v2_mhc.collapse(residual, pre_mix))
             post_mix = torch.full_like(pre_mix[..., None], 0.3)
             res_mix = torch.eye(2)[None].expand(hidden.shape[0], -1, -1) * 0.7
             return hidden, residual, post_mix, res_mix, pre_mix, None

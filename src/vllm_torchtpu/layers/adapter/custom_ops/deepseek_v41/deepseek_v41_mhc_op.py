@@ -13,50 +13,9 @@ from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms
 
 _post_pre_rms_op = None
 
-
-def _unfused(
-    x: jax.Array,
-    flat: jax.Array,
-    post: jax.Array,
-    comb: jax.Array,
-    weight: jax.Array,
-    scale: jax.Array,
-    base: jax.Array,
-    pre: jax.Array,
-    norm_weight: jax.Array,
-    rms_eps: float,
-    pre_eps: float,
-    sinkhorn_eps: float,
-    post_multiplier: float,
-    repeats: int,
-    norm_eps: float,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """The same layer as XLA ops, for shapes the kernel does not take."""
-    from vllm_torchtpu.models.vllm.deepseek_v41.common.mhc import (
-        delayed_post_pre_flat_jax,
-    )
-
-    residual, next_post, next_comb, value, next_pre = delayed_post_pre_flat_jax(
-        x,
-        flat,
-        post,
-        comb,
-        weight,
-        scale,
-        base,
-        pre,
-        rms_eps,
-        pre_eps,
-        sinkhorn_eps,
-        post_multiplier,
-        repeats,
-    )
-    normalized = value.astype(jnp.float32) * jax.lax.rsqrt(
-        jnp.mean(jnp.square(value.astype(jnp.float32)), axis=-1, keepdims=True)
-        + norm_eps
-    )
-    value = (normalized * norm_weight.astype(jnp.float32)).astype(value.dtype)
-    return residual, next_post, next_comb, value, next_pre
+# Decode-size seams take x and the gates wherever their producers left them:
+# at these sizes an eviction to HBM right before the call is not hidden.
+_VMEM_SEAM_MAX_TOKENS = 128
 
 
 def _post_pre_rms_jax(
@@ -78,23 +37,22 @@ def _post_pre_rms_jax(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     tokens, mult = pre.shape
     dim = flat.shape[1] // mult
-    # Every op is per token, so the tokens run in 32-token mix groups, padded
-    # when needed: the real rows are bitwise the kernel's rows. Up to one
-    # tile (128 rows, whole 8-row tiles) the kernel moves only the real rows.
-    # 16-token groups (240 rows: 20.8 us against 43.9 padded) round
-    # differently, so they wait for their accuracy check.
-    supported = shifted_post_pre_rms.is_supported_shape
-    padded = tokens if tokens <= 128 and tokens % 8 == 0 else -(-tokens // 32) * 32
-    if not supported(padded, mult, dim):
-        return _unfused(
-            x[:tokens],
-            flat,
-            post,
-            comb,
+    padded = -(-tokens // 16) * 16
+    if padded != tokens and _kernel_admits(padded, mult, dim):
+        # Rows are independent: zero rows (DSpark's 40-row draft bucket) run
+        # the kernel at the next whole 16-token tile and are sliced off.
+        def pad(a):
+            return jnp.pad(a, ((0, padded - tokens),) + ((0, 0),) * (a.ndim - 1))
+
+        outputs = _post_pre_rms_jax(
+            pad(x.reshape(tokens, -1)),
+            pad(flat),
+            pad(post),
+            pad(comb),
             weight,
             scale,
             base,
-            pre,
+            pad(pre),
             norm_weight,
             rms_eps,
             pre_eps,
@@ -103,26 +61,45 @@ def _post_pre_rms_jax(
             repeats,
             norm_eps,
         )
+        return cast(
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+            tuple(out[:tokens] for out in outputs),
+        )
+    if not _kernel_admits(tokens, mult, dim):
+        from vllm_torchtpu.models.vllm.deepseek_v41.common.mhc import (
+            delayed_post_pre_flat_jax,
+        )
 
-    def pad(a: jax.Array) -> jax.Array:
-        # Zero rows: the real rows come out bitwise the same as with repeated
-        # rows, without edge padding's per-row gathers (~0.14 ms per step).
-        widths = [(0, padded - tokens)] + [(0, 0)] * (a.ndim - 1)
-        return jnp.pad(a, widths)
-
-    # x may already carry padding rows (`project_out` pads to 16-row tiles).
-    x = x.reshape(x.shape[0], -1).astype(flat.dtype)
-    if x.shape[0] < padded:
-        x = jnp.pad(x, ((0, padded - x.shape[0]), (0, 0)))
-    outputs = shifted_post_pre_rms.shifted_post_pre_rms(
-        x,
-        pad(flat),
-        pad(post),
-        pad(comb),
+        residual, next_post, next_comb, value, next_pre = delayed_post_pre_flat_jax(
+            x,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            rms_eps,
+            pre_eps,
+            sinkhorn_eps,
+            post_multiplier,
+            repeats,
+        )
+        normalized = value.astype(jnp.float32) * jax.lax.rsqrt(
+            jnp.mean(jnp.square(value.astype(jnp.float32)), axis=-1, keepdims=True)
+            + norm_eps
+        )
+        value = (normalized * norm_weight.astype(jnp.float32)).astype(value.dtype)
+        return residual, next_post, next_comb, value, next_pre
+    return shifted_post_pre_rms.shifted_post_pre_rms(
+        x.reshape(flat.shape[0], -1).astype(flat.dtype),
+        flat,
+        post,
+        comb,
         weight,
         scale,
         base,
-        pad(pre),
+        pre,
         rms_eps=rms_eps,
         hc_pre_eps=pre_eps,
         hc_sinkhorn_eps=sinkhorn_eps,
@@ -130,11 +107,27 @@ def _post_pre_rms_jax(
         sinkhorn_repeat=repeats,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
-        early_prep=envs.TPU_DEEPSEEK_V41_MHC_EARLY_PREP,
+        unpinned_seam_inputs=flat.shape[0] <= _VMEM_SEAM_MAX_TOKENS,
+        **_gate_layout(),
     )
-    if padded == tokens:
-        return outputs
-    return cast(Any, tuple(out[:tokens] for out in outputs))
+
+
+def _kernel_admits(tokens: int, mult: int, dim: int) -> bool:
+    return shifted_post_pre_rms.is_supported_shape(tokens, mult, dim) and (
+        tokens % 32 == 0 or envs.TPU_DEEPSEEK_V41_MHC_SHIFTED_T16
+    )
+
+
+def _gate_layout() -> dict:
+    layout: dict = {"early_prep": envs.TPU_DEEPSEEK_V41_MHC_EARLY_PREP}
+    if envs.TPU_DEEPSEEK_V41_MHC_FUSED_GATES:
+        layout["unpadded_gates"] = True
+        layout["fused_gates"] = True
+        layout["gate_input_mode"] = shifted_post_pre_rms.GateInputMode.HBM
+    elif envs.TPU_DEEPSEEK_V41_MHC_RESIDENT_GATES:
+        layout["unpadded_gates"] = True
+        layout["gate_input_mode"] = shifted_post_pre_rms.GateInputMode.COMPILER
+    return layout
 
 
 def initialize_shifted_mhc() -> None:
