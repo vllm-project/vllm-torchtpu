@@ -472,6 +472,11 @@ def _requantize_expert_chunks(
     num_experts = weight.shape[0]
     per_expert = weight[0].numel() * 4
     per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
+    if format_kwargs.get("quant_dtype") == torch.float4_e2m1fn_x2:
+        # One chunk: torch_tpu reads a float4_e2m1fn_x2 tensor's torch shape
+        # as its element shape in torch.cat, so joined fp4 chunks come back
+        # with half their buffer (tensor_to_buffer check failure).
+        per_chunk = num_experts
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
         end = min(start + per_chunk, num_experts)
