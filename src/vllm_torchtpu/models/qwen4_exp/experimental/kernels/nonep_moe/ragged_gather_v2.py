@@ -180,6 +180,8 @@ def main_kernel_v2(
     def inner_dma(gather_ref, b_global):
         # copy_mode="dma": write gathered 32-bit rows from VMEM to HBM directly
         # with no vector copy/unpack (used for 32-bit packed FP8 rows).
+        # Wait synchronously so HBM drain completes before emit_pipeline reuses
+        # gather_ref's double-buffered VMEM slot.
         r = pl.program_id(0)
         col_id = pl.program_id(1)
         row0 = (
@@ -251,6 +253,25 @@ def main_kernel_v2(
     )(indices_hbm_ref)
 
 
+def _gather_blocking(out_size: int, sc_info) -> tuple[int, int]:
+    """Return ``(num_row_subchunks, block_size)`` for ``ragged_gather_v2``."""
+    base_block_size = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
+    # Calculate ideal num_row_subchunks to avoid too much padding overhead.
+    num_row_subchunks = max(
+        1, min(4, (out_size + base_block_size - 1) // base_block_size)
+    )
+    return num_row_subchunks, base_block_size * num_row_subchunks
+
+
+def padded_gather_rows(out_size: int) -> int:
+    """Row count returned by ``ragged_gather_v2(..., trim_rows=False)``."""
+    sc_info = get_sparse_core_info()
+    if sc_info is None:
+        return out_size
+    _, block_size = _gather_blocking(out_size, sc_info)
+    return ((out_size + block_size - 1) // block_size) * block_size
+
+
 @functools.partial(jax.jit, static_argnames=("trim_rows", "copy_mode"))
 def ragged_gather_v2(
     x: jax.Array,
@@ -299,18 +320,7 @@ def ragged_gather_v2(
 
     aligned_hidden_size = ((hidden_size + col_size - 1) // col_size) * col_size
 
-    num_simd_lanes = sc_info.num_lanes
-    num_cores = sc_info.num_cores * sc_info.num_subcores
-    base_block_size = num_simd_lanes * num_cores
-
-    # Calculate ideal num_row_subchunks to avoid too much padding overhead.
-    num_row_subchunks = max(
-        1, min(4, (out_size + base_block_size - 1) // base_block_size)
-    )
-
-    row_subchunk_size = num_simd_lanes
-    row_chunk_size = row_subchunk_size * num_row_subchunks
-    block_size = row_chunk_size * num_cores
+    num_row_subchunks, block_size = _gather_blocking(out_size, sc_info)
 
     out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
     indices = jnp.pad(indices, ((0, out_pad_size)))
