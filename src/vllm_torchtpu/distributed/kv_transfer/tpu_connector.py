@@ -69,6 +69,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -590,6 +591,14 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     return _pipeline_parallel_size(vllm_config) > 1
 
 
+def _stage3_park_fence_event() -> Any:
+    """Record a device event behind every program enqueued so far so the next
+    send drain can query completion without blocking."""
+    event = torch.tpu.Event()
+    event.record()
+    return event
+
+
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
     """PCP ranks inside each pipeline stage: a PP x PCP stage splits its
     layers' tokens and GDN heads over them; 1 without PCP or pipeline."""
@@ -783,6 +792,10 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             not self._kv_transfer_config.is_kv_producer and _prefix_aware_load_enabled()
         )
 
+    # Subclasses that own model-specific PD admission (such as experimental
+    # pooled connectors) may set this to False to skip generic validation.
+    _validate_generic_raiden_pd_config: bool = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -791,7 +804,8 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         assert vllm_config.kv_transfer_config is not None
-        validate_raiden_pd_config(vllm_config)
+        if self._validate_generic_raiden_pd_config:
+            validate_raiden_pd_config(vllm_config)
         # pyrefly: ignore[bad-override-mutable-attribute]
         self._connector_metadata: TPUConnectorMetadata | None = None
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = (
@@ -2399,6 +2413,13 @@ class TPURaidenConnectorWorker:
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
+        # Loads waiting for model-owned destination room
+        # (_stage3_reserve_destination), by destination req id -> (metadata,
+        # wall-clock deadline). Every TP rank re-drives them on each submit
+        # pass, in the same order, since the reservation is collective.
+        self._stage3_destination_waits: dict[str, tuple[Any, float]] = {}
+        self._stage3_send_park: stage3_send_park.Stage3SendParking | None = None
+        self._stage3_send_park_decided: bool = False
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -3677,6 +3698,10 @@ class TPURaidenConnectorWorker:
     ) -> None:
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
+            park = self._stage3_send_parking()
+            if park is not None:
+                self._process_send_load_parked(park, metadata)
+                return
             if self.vllm_config.speculative_config is not None and any(
                 req_meta.registered_ahead is not True
                 for req_meta in metadata.reqs_to_send.values()
@@ -3692,14 +3717,7 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if self._uses_stage3_grouped_pages():
-                self._register_stage3_request_blocks_grouped(metadata)
-            elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                self.vllm_config
-            ):
-                self._register_stage3_request_row_spans(metadata)
-            else:
-                self._register_stage3_request_blocks(metadata)
+            self._register_stage3_producer_sends(metadata)
             return
 
         # Inline mode waits for the loads below, so the coordination RPCs
@@ -3710,6 +3728,71 @@ class TPURaidenConnectorWorker:
             self._wait_for_recving(submitted_loads)
             if not report_completion:
                 self._suppress_done_recving.update(submitted_loads)
+
+    def _register_stage3_producer_sends(self, metadata: TPUConnectorMetadata) -> None:
+        if self._uses_stage3_grouped_pages():
+            self._register_stage3_request_blocks_grouped(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
+    def _stage3_send_parking(self) -> stage3_send_park.Stage3SendParking | None:
+        """Return this producer worker's send parking (decided once), or None."""
+        if self.__dict__.get("_stage3_send_park_decided"):
+            return self.__dict__.get("_stage3_send_park")
+        park: stage3_send_park.Stage3SendParking | None = None
+        if stage3_send_park.enabled():
+            if not _engine_is_pipeline(self.vllm_config):
+                logger.warning(
+                    "Stage-3 send park NOT ENGAGED: not a pipeline producer (%s)",
+                    stage3_send_park.ENV,
+                )
+            else:
+                park = stage3_send_park.Stage3SendParking(
+                    self._local_raiden_transfer_rank()
+                )
+        self._stage3_send_park = park
+        self._stage3_send_park_decided = True
+        return park
+
+    def _process_send_load_parked(
+        self,
+        park: stage3_send_park.Stage3SendParking,
+        metadata: TPUConnectorMetadata,
+    ) -> None:
+        """Producer send path with event-gated parked registration."""
+        # Every step parked by an earlier call registers first, oldest first,
+        # each once its event completed (drain waits on it otherwise).
+        park.drain(
+            self._register_stage3_producer_sends,
+            self._stage3_arm_parked_finish,
+        )
+        if self.vllm_config.speculative_config is not None and any(
+            getattr(req_meta, "registered_ahead", False) is not True
+            for req_meta in metadata.reqs_to_send.values()
+        ):
+            # Enqueue the blocking path's materialization set without waiting;
+            # the event behind it covers every write enqueued so far.
+            synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+            parked = TPUConnectorMetadata()
+            parked.reqs_to_send = dict(metadata.reqs_to_send)
+            parked.reqs_to_release = dict(metadata.reqs_to_release)
+            park.park(parked, _stage3_park_fence_event())
+            return
+        self._register_stage3_producer_sends(metadata)
+
+    def _stage3_arm_parked_finish(self, req_id: str) -> None:
+        """Apply get_finished's finish transition for a registration that was
+        parked when finished_req_ids named its request."""
+        registration = self._stage3_registered_sends.get(req_id)
+        if registration is not None and registration.finish_pending:
+            self._stage3_registered_sends[req_id] = dataclasses.replace(
+                registration,
+                finish_pending=False,
+                expiration_time=time.time()
+                + float(dist_utils.get_p2p_wait_pull_timeout()),
+            )
 
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
@@ -5116,7 +5199,29 @@ class TPURaidenConnectorWorker:
         if self._stage3_sharded_consumer():
             tp_group = get_tp_group() if self._stage3_kimi else self._stage3_tp_group()
 
-        for destination_req_id, req_meta in metadata.reqs_to_load.items():
+        # Release/fail metadata for a parked load supersedes its wait entry.
+        for d, meta in metadata.reqs_to_load.items():
+            if (
+                d in self._stage3_destination_waits
+                and isinstance(meta, LoadMeta)
+                and (meta.release_only or meta.fail_only)
+            ):
+                self._stage3_destination_waits.pop(d, None)
+        # Loads parked for destination room go first, oldest first, then
+        # this step's new ones.
+        waiting = [(d, meta) for d, (meta, _) in self._stage3_destination_waits.items()]
+        loads = waiting + [
+            (d, meta)
+            for d, meta in metadata.reqs_to_load.items()
+            if d not in self._stage3_destination_waits
+        ]
+        admission = self._stage3_batched_admission(loads, tp_group)
+        for destination_req_id, req_meta in loads:
+            if not isinstance(req_meta, LoadMeta):
+                raise TypeError(
+                    "Stage-3 consumer requires controller load metadata, got "
+                    f"{type(req_meta).__name__}"
+                )
             if req_meta.release_only:
                 if tp_group is None or self.tp_rank == 0:
                     self._stage3_release_producer_registration(
@@ -5193,6 +5298,49 @@ class TPURaidenConnectorWorker:
             self._stage3_load_start_times[destination_req_id] = time.perf_counter()
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
+            batched = admission is not None and destination_req_id in admission
+            if (
+                admission.reserve(
+                    destination_req_id,
+                    req_meta,
+                    self._stage3_reserve_destination_reduced,
+                    self._stage3_destination_pages_needed,
+                )
+                if batched
+                else self._stage3_reserve_destination(
+                    destination_req_id, req_meta, tp_group
+                )
+            ):
+                self._stage3_destination_waits.pop(destination_req_id, None)
+            elif not (
+                admission.expired(
+                    destination_req_id,
+                    req_meta,
+                    self._stage3_destination_waits,
+                    self._log_stage3_destination_expired,
+                )
+                if batched
+                else self._stage3_destination_wait_expired(
+                    destination_req_id, req_meta, tp_group
+                )
+            ):
+                # No model-owned destination room yet: park the load and
+                # re-attempt it on the next submit pass. The metadata and
+                # block list stay, so an abort while parked resolves through
+                # get_finished's cleanup like an unsubmitted load.
+                self._stage3_submitted_loads.pop(destination_req_id, None)
+                self._stage3_submitted_load_tokens.pop(destination_req_id, None)
+                self._stage3_load_start_times.pop(destination_req_id, None)
+                continue
+            else:
+                # Still no room after the wait budget: fail the load rather
+                # than waiting indefinitely on destination storage.
+                self._record_stage3_load_failure(destination_req_id, local_blocks)
+                if tp_group is None or self.tp_rank == 0:
+                    self._stage3_release_producer_registration(
+                        destination_req_id, req_meta, synchronous=synchronous
+                    )
+                continue
             if (
                 synchronous
                 and self._stage3_sharded_consumer()
@@ -5326,12 +5474,16 @@ class TPURaidenConnectorWorker:
                 first_attempt_s=now,
             )
             if tp_group is not None:
-                pending.task = self._stage_stage3_submit_task(pending, synchronous)
-                ready: list[bool | None] = [None] * int(tp_group.world_size)
-                torch.distributed.all_gather_object(
-                    ready, pending.task is not None, group=tp_group.cpu_group
+                from vllm_torchtpu.distributed.kv_transfer import (
+                    stage3_admission as adm,
                 )
-                if not all(ready):
+
+                pending.task = self._stage_stage3_submit_task(pending, synchronous)
+                if not adm.all_staged(
+                    pending.task is not None,
+                    tp_group,
+                    self._stage3_fast_admit_enabled(),
+                ):
                     self._record_stage3_load_failure(destination_req_id, local_blocks)
                     continue
             with TraceAnnotation(
@@ -5900,6 +6052,92 @@ class TPURaidenConnectorWorker:
                         time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
                     )
 
+    def _stage3_fast_admit_enabled(self) -> bool:
+        """Whether to use a single MIN all-reduce for ``adm.all_staged``."""
+        return False
+
+    def _stage3_batched_admission_enabled(self) -> bool:
+        """Whether to batch destination admission into one TP collective."""
+        return False
+
+    def _stage3_batched_admission(
+        self, loads: list[tuple[str, Any]], tp_group: Any
+    ) -> Any:
+        """Prepare one TP collective for destination admission, or None for per-load."""
+        if not self._stage3_batched_admission_enabled():
+            return None
+        candidates = [
+            (d, m)
+            for d, m in loads
+            if isinstance(m, LoadMeta)
+            and not m.release_only
+            and not m.fail_only
+            and self._stage3_submitted_loads.get(d) is None
+        ]
+        if not candidates:
+            return None
+        from vllm_torchtpu.distributed.kv_transfer import stage3_admission as adm
+
+        return adm.prepare(
+            candidates,
+            self._stage3_admission_free_map(),
+            self._stage3_destination_waits,
+            0.5 * float(dist_utils.get_p2p_wait_pull_timeout()),
+            time.time(),
+            tp_group,
+        )
+
+    def _stage3_admission_free_map(self) -> Any:
+        """The local free map of model-owned destination storage, or None."""
+        return None
+
+    def _stage3_reserve_destination_reduced(
+        self, req_meta: Any, reduced_free: Any
+    ) -> bool:
+        """Reserve destination storage against the pass's reduced free map."""
+        del req_meta, reduced_free
+        return True
+
+    def _stage3_destination_pages_needed(self, req_meta: Any) -> int:
+        del req_meta
+        return 0
+
+    def _log_stage3_destination_expired(self, destination_req_id: str) -> None:
+        logger.warning(
+            "Stage-3 load found no destination room within %.0fs; "
+            "failing load destination_req_id=%s",
+            0.5 * float(dist_utils.get_p2p_wait_pull_timeout()),
+            destination_req_id,
+        )
+
+    def _stage3_destination_wait_expired(
+        self, destination_req_id, req_meta, tp_group
+    ) -> bool:
+        """Whether a load without destination room has waited long enough.
+
+        Collective over the TP group when there is one (any rank expired
+        expires all), so every rank parks or fails it alike. The budget is
+        half the producer's registration lease, so a parked load never
+        outlives the pages it is waiting to pull.
+        """
+        now = time.time()
+        _, deadline = self._stage3_destination_waits.get(
+            destination_req_id,
+            (req_meta, now + 0.5 * float(dist_utils.get_p2p_wait_pull_timeout())),
+        )
+        self._stage3_destination_waits[destination_req_id] = (req_meta, deadline)
+        expired = now >= deadline
+        if tp_group is not None and getattr(tp_group, "world_size", 1) > 1:
+            flag = torch.tensor([int(expired)], dtype=torch.int32)
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MAX, group=tp_group.cpu_group
+            )
+            expired = bool(flag.item())
+        if expired:
+            self._stage3_destination_waits.pop(destination_req_id, None)
+            self._log_stage3_destination_expired(destination_req_id)
+        return expired
+
     def _drain_stage3_pending_submits(self, finished_req_ids: set[str] | None) -> None:
         """Re-attempts parked Stage-3 loads once per scheduler step, paced
         by the re-attempt interval."""
@@ -5949,6 +6187,19 @@ class TPURaidenConnectorWorker:
             self._new_raiden_id(self._raiden_work_unit_fields(rank))
             for rank in range(int(self.tp_size))
         ]
+
+    def _stage3_reserve_destination(
+        self, destination_req_id: str, req_meta: Any, tp_group: Any
+    ) -> bool:
+        """Reserve model-owned destination storage for one load; every rank
+        of the engine calls it in the same order (``tp_group`` is the
+        sharded consumer's TP group, else None). False fails the load."""
+        return True
+
+    def _stage3_finish_destination(self, destination_req_id: str, ok: bool) -> None:
+        """A load reached its receive terminal (``ok``: its bytes landed),
+        or was cleaned up; idempotent. Runs on the model-runner thread before
+        vLLM learns of the terminal."""
 
     def _stage3_sharded_consumer(self) -> bool:
         """A head-sharded Qwen3.5 decode engine (dp{N}tp{tp}_decode): its TP
@@ -6112,6 +6363,11 @@ class TPURaidenConnectorWorker:
                         expiration_time=now
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
+            park = self.__dict__.get("_stage3_send_park")
+            if park is not None and finished_req_ids:
+                # A finish of a still-parked send is applied right after its
+                # registration in Stage3SendParking.drain.
+                park.note_finished(finished_req_ids)
         self._poll_finished(engine)
         done_sending = self._done_sending
         if self.is_producer:
@@ -6133,6 +6389,9 @@ class TPURaidenConnectorWorker:
             for req_id in self._pending_failed_recving
             for block_id in self._load_block_ids.get(req_id, ())
         }
+        # Model-owned destination storage settles before vLLM sees the load.
+        for req_id in done_recving:
+            self._stage3_finish_destination(req_id, req_id not in self._failed_recving)
         if done_recving:
             logger.debug(
                 "TPURaidenConnectorWorker rank%d --> reporting done_recving=%s",
@@ -6145,6 +6404,8 @@ class TPURaidenConnectorWorker:
             )
         )
         for req_id in cleanup_req_ids:
+            self._stage3_destination_waits.pop(req_id, None)
+            self._stage3_finish_destination(req_id, False)
             req_meta = self._stage3_submitted_load_metas.pop(req_id, None)
             if (
                 not self.is_producer
