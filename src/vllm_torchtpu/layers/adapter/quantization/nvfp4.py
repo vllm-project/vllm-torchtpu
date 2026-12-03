@@ -74,6 +74,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.layers.adapter import (
     moe_permute,
     moe_redundant,
@@ -183,20 +184,37 @@ def _requant_moe_w4a8(
     )
 
 
-def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
+def _prepare_moe_weights(
+    layer, w13_scale_f, w2_scale_f, requant_block, scale_dtype="float32"
+):
     """Prepare a candidate weight set without replacing checkpoint tensors."""
     w13, w2 = layer.w13_weight.data, layer.w2_weight.data
     if requant_block:
         requant_block = int(requant_block)
         hidden, inter = w13.shape[-1] * 2, w2.shape[-1] * 2
+        if scale_dtype != "float32" and (
+            hidden % scale_pairs.COLUMN_ALIGN
+            or 2 * inter % scale_pairs.COLUMN_ALIGN
+            or hidden % requant_block
+            or inter % requant_block
+        ):
+            # bf16 scales pair columns half a row apart (scale_pairs), and only
+            # the JAX requant writes them.
+            raise NotImplementedError(
+                f"MOE_REQUANTIZE_SCALE_DTYPE={scale_dtype} needs hidden ({hidden}) "
+                f"and 2 x intermediate ({2 * inter}) to be multiples of "
+                f"{scale_pairs.COLUMN_ALIGN} and of MOE_REQUANTIZE_BLOCK_SIZE="
+                f"{requant_block}."
+            )
         if hidden % requant_block == 0 and inter % requant_block == 0:
             w13, s13 = requant_load_kmajor_fp4(
-                fresh_buffer(w13), w13_scale_f, requant_block
+                fresh_buffer(w13), w13_scale_f, requant_block, scale_dtype
             )
             w2, s2 = requant_load_kmajor_fp4(
-                fresh_buffer(w2), w2_scale_f, requant_block
+                fresh_buffer(w2), w2_scale_f, requant_block, scale_dtype
             )
-            return (w13, w2, s13, s2), f"FP4 (jax requant block-{requant_block})"
+            mode = f"FP4 (jax requant block-{requant_block}, {scale_dtype} scales)"
+            return (w13, w2, s13, s2), mode
         # Pad each gate/up half and w2's contracting dimension together.
         w13, s13, w2, s2 = _requant_moe_w4a8(
             w13, w13_scale_f, w2, w2_scale_f, requant_block
@@ -456,8 +474,22 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             raise NotImplementedError(
                 "VLLM_TPU_MOE_REDUNDANT_EXPERTS with an admitted fused EP MoE layer"
             )
+        scale_dtype = envs.MOE_REQUANTIZE_SCALE_DTYPE
+        if scale_dtype != "float32" and (
+            not requant_block
+            or op is not None
+            or envs.TPU_MOE_TP_DENSE_FP4_MAX_TOKENS
+            or envs.TPU_MOE_DUAL_LAYOUT_MAX_TOKENS
+        ):
+            # Those paths read the scales as f32 [..., blocks, 1, N].
+            raise NotImplementedError(
+                f"MOE_REQUANTIZE_SCALE_DTYPE={scale_dtype} serves the requantized "
+                "GMM path only: set MOE_REQUANTIZE_BLOCK_SIZE, and leave NVFP4 "
+                "fused EP W4A8, TPU_MOE_TP_DENSE_FP4_MAX_TOKENS and "
+                "TPU_MOE_DUAL_LAYOUT_MAX_TOKENS off."
+            )
         weights, mode = _prepare_moe_weights(
-            layer, w13_scale_f, w2_scale_f, requant_block
+            layer, w13_scale_f, w2_scale_f, requant_block, scale_dtype
         )
         if op is not None:
             validate_prepared = (
