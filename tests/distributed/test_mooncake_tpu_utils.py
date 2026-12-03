@@ -228,3 +228,63 @@ def test_export_and_unregister_tpu_kv_pools_and_error_cleanup():
     with pytest.raises(RuntimeError, match="Expected 1 local TPU shard"):
         mc_utils.export_tpu_kv_pools([t0], provider=object(), mc_tpu_module=bad_tpu)
     assert len(bad_tpu.unregistered) == 2
+
+
+def test_build_group_pool_indices_hybrid_ubp():
+    p0 = torch.zeros(4, 64, dtype=torch.int8)
+    p1 = torch.zeros(4, 64, dtype=torch.int8)
+    p2 = torch.zeros(4, 64, dtype=torch.int8)
+    kv_caches = {
+        "attn.0": p0.view(4, 2, 32),
+        "mamba.0": [p0.view(4, 64)],
+        "mamba.1": [p1.view(4, 64)],
+        "mamba.2": [p2.view(4, 64)],
+    }
+    pools = mc_utils.canonicalize_tpu_kv_pools(kv_caches, num_blocks=4)
+    assert len(pools) == 3
+
+    from types import SimpleNamespace
+
+    kv_cfg = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(layer_names=["attn.0"]),
+            SimpleNamespace(layer_names=["mamba.0", "mamba.1", "mamba.2"]),
+        ]
+    )
+    mapping = mc_utils.build_group_pool_indices(kv_caches, kv_cfg, pools)
+    assert mapping == {0: [0], 1: [0, 1, 2]}
+
+
+def test_acquire_and_release_shared_tpu_kv_pools_refcount():
+    base = torch.zeros(4, 64, dtype=torch.int8)
+    view_a = torch.empty(0, dtype=torch.int8).set_(base.untyped_storage()).view(4, 64)
+    view_b = torch.empty(0, dtype=torch.int8).set_(base.untyped_storage()).view(4, 64)
+
+    class _CountingMooncakeTpu(_FakeMooncakeTpu):
+        def __init__(self):
+            super().__init__(shards_per_tensor=1)
+            self.prepare_calls = 0
+
+        def prepare(self, tensors, *, provider):
+            self.prepare_calls += 1
+            return super().prepare(tensors, provider=provider)
+
+    fake_tpu = _CountingMooncakeTpu()
+    provider = object()
+
+    shards_a = mc_utils.acquire_tpu_kv_pools(
+        [view_a], provider=provider, mc_tpu_module=fake_tpu
+    )
+    shards_b = mc_utils.acquire_tpu_kv_pools(
+        [view_b], provider=provider, mc_tpu_module=fake_tpu
+    )
+    assert fake_tpu.prepare_calls == 1
+    assert shards_a == shards_b
+
+    # First release decrements refcount without unregistering.
+    mc_utils.release_tpu_kv_pools(shards_a, mc_tpu_module=fake_tpu)
+    assert fake_tpu.unregistered == []
+
+    # Final release unregisters the shared shards.
+    mc_utils.release_tpu_kv_pools(shards_b, mc_tpu_module=fake_tpu)
+    assert fake_tpu.unregistered == shards_a

@@ -468,3 +468,453 @@ def test_worker_p2p_transfer_failure_and_producer_ttl_expiry(monkeypatch):
     finally:
         d_worker.shutdown()
         p_worker.shutdown()
+
+
+def _make_hybrid_kv_cache_config(
+    num_blocks: int = 8,
+    block_size: int = 16,
+    num_speculative_blocks: int = 0,
+):
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    fa_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=32,
+        dtype=torch.float16,
+    )
+    mamba_spec = MambaSpec(
+        shapes=((3, 32), (2, 16, 16)),
+        dtypes=(torch.float32, torch.float32),
+        block_size=block_size,
+        mamba_cache_mode="align",
+        num_speculative_blocks=num_speculative_blocks,
+    )
+    return SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=["attn.0"], kv_cache_spec=fa_spec),
+            KVCacheGroupSpec(
+                layer_names=["mamba.0", "mamba.1", "mamba.2"],
+                kv_cache_spec=mamba_spec,
+            ),
+        ],
+        prefix_cacheable_group_ids=(0, 1),
+        hisparse_host_num_blocks=None,
+    )
+
+
+def test_hybrid_scheduler_truncation_partial_tail_and_mamba_handoff():
+    kv_cfg = _make_hybrid_kv_cache_config(
+        num_blocks=16, block_size=16, num_speculative_blocks=1
+    )
+    p_vllm_cfg = _make_vllm_config(is_producer=True, tp_size=2, block_size=16)
+    d_vllm_cfg = _make_vllm_config(is_producer=False, tp_size=2, block_size=16)
+    p_cfg = parse_mooncake_p2p_config(
+        p_vllm_cfg, {"local_hostname": "10.0.0.1", "ctrl_port": 27600}
+    )
+    d_cfg = parse_mooncake_p2p_config(d_vllm_cfg, {"local_hostname": "10.0.0.2"})
+    p_sched = TPUMooncakeConnectorScheduler(p_vllm_cfg, p_cfg, kv_cache_config=kv_cfg)
+    d_sched = TPUMooncakeConnectorScheduler(d_vllm_cfg, d_cfg, kv_cache_config=kv_cfg)
+
+    def _fake_grouped_blocks(groups: tuple[list[int], ...]):
+        return SimpleNamespace(get_block_ids=lambda: groups)
+
+    # 1. Producer on_new_request truncates the final prompt token (35 -> 34).
+    p_req = SimpleNamespace(
+        request_id="req-hyb-1",
+        status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        prompt_token_ids=list(range(35)),
+        _all_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        num_computed_tokens=34,
+        kv_transfer_params=None,
+    )
+    p_sched.on_new_request(p_req)
+    assert p_req.num_prompt_tokens == 34
+    assert len(p_req.prompt_token_ids) == 34
+    assert p_req.kv_transfer_params is not None
+    assert p_req.kv_transfer_params["_p_side_truncated"] is True
+    assert p_req.kv_transfer_params["_p_side_next_prompt_token_id"] == 34
+
+    # 2. Producer publishes all ceil(34/16)=3 FA blocks (incl. partial tail)
+    # and committed Mamba block at -(num_spec_blocks + 1) = -2 (block 21).
+    delay_free, params = p_sched.request_finished_all_groups(
+        p_req, ([10, 11, 12, 13], [20, 21, 22])
+    )
+    assert delay_free is True
+    assert params is not None
+    assert params["num_tokens"] == 34
+    assert params["remote_block_ids"] == [10, 11, 12]
+    assert params["remote_group_block_ids"] == {"0": [10, 11, 12], "1": [21]}
+    assert d_sched.get_loaded_kv_cache_group_ids(p_req) == (0, 1)
+
+    # 3. Cold decode pulls all 3 FA blocks + committed Mamba slot (-2 -> block 5).
+    d_req = SimpleNamespace(
+        request_id="req-hyb-1",
+        prompt_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        kv_transfer_params=dict(params),
+    )
+    d_sched.on_new_request(d_req)
+    matched, load_async = d_sched.get_num_new_matched_tokens(d_req, 0)
+    assert (matched, load_async) == (34, True)
+    d_sched.update_state_after_alloc(
+        d_req, _fake_grouped_blocks(([0, 1, 2], [4, 5, 6])), 34
+    )
+    meta = d_sched.build_connector_meta()
+    load_meta = meta.reqs_to_load["req-hyb-1"]
+    assert load_meta.release_only is False
+    assert load_meta.group_transfers == [
+        (0, [0, 1, 2], [10, 11, 12]),
+        (1, [5], [21]),
+    ]
+
+    # 4. Partial decode local prefix hit (16 tokens): skips FA block 0, pulls
+    # suffix FA blocks [1, 2] + committed Mamba slot [8].
+    d_req_hit = SimpleNamespace(
+        request_id="req-hyb-2",
+        prompt_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        kv_transfer_params=dict(params),
+    )
+    matched_hit, load_async_hit = d_sched.get_num_new_matched_tokens(d_req_hit, 16)
+    assert (matched_hit, load_async_hit) == (18, True)
+    d_sched.update_state_after_alloc(
+        d_req_hit, _fake_grouped_blocks(([99, 1, 2], [7, 8, 9])), 18
+    )
+    meta_hit = d_sched.build_connector_meta()
+    assert meta_hit.reqs_to_load["req-hyb-2"].group_transfers == [
+        (0, [1, 2], [11, 12]),
+        (1, [8], [21]),
+    ]
+
+    # 5. Missing remote_group_block_ids is rejected on hybrid consumer.
+    bad_params = dict(params)
+    bad_params.pop("remote_group_block_ids")
+    d_req_bad = SimpleNamespace(
+        request_id="req-hyb-bad",
+        prompt_token_ids=list(range(35)),
+        num_prompt_tokens=35,
+        kv_transfer_params=bad_params,
+    )
+    assert d_sched.get_num_new_matched_tokens(d_req_bad, 0) == (0, False)
+
+
+def test_hybrid_worker_group_scoped_p2p_and_offload_coexistence(monkeypatch):
+    from vllm.v1.kv_offload.base import (
+        CanonicalKVCacheRef,
+        CanonicalKVCaches,
+        CanonicalKVCacheTensor,
+    )
+
+    from vllm_torchtpu.offload.mooncake_store import (
+        MooncakeOffloadConfig,
+        MooncakeStoreOffloadingWorker,
+    )
+
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    class _CountingMooncakeTpu(_FakeMooncakeTpu):
+        def __init__(self, base_addr: int):
+            super().__init__(base_addr=base_addr)
+            self.prepare_calls = 0
+
+        def prepare(self, tensors, *, provider):
+            self.prepare_calls += 1
+            return super().prepare(tensors, provider=provider)
+
+    class _MinimalStore:
+        def __init__(self):
+            self.registered: dict[int, int] = {}
+            self.unregistered: list[int] = []
+            self.closed = False
+
+        def register_buffer(self, addr: int, size: int) -> int:
+            self.registered[addr] = size
+            return 0
+
+        def unregister_buffer(self, addr: int) -> int:
+            self.unregistered.append(addr)
+            return 0
+
+        def close(self) -> None:
+            self.closed = True
+
+    kv_cfg = _make_hybrid_kv_cache_config(num_blocks=8, block_size=16)
+    p_tpu = _CountingMooncakeTpu(0x1000_0000)
+    d_tpu = _CountingMooncakeTpu(0x5000_0000)
+    p_provider = object()
+    d_provider = object()
+    p_engine = _FakeTransferEngine(rpc_port=15101)
+    d_engine = _FakeTransferEngine(rpc_port=15102)
+    offload_store = _MinimalStore()
+
+    p_worker = TPUMooncakeConnectorWorker(
+        _make_vllm_config(is_producer=True, block_size=16),
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: p_engine,
+        provider=p_provider,
+        mc_tpu_module=p_tpu,
+    )
+    d_worker = TPUMooncakeConnectorWorker(
+        _make_vllm_config(is_producer=False, block_size=16),
+        kv_cfg,
+        _make_p2p_config(ctrl_port_base=0),
+        tp_rank=0,
+        tp_size=1,
+        engine_factory=lambda: d_engine,
+        provider=d_provider,
+        mc_tpu_module=d_tpu,
+    )
+
+    p_pools = [torch.zeros(8, 64, dtype=torch.int8) for _ in range(3)]
+    d_pools = [torch.zeros(8, 64, dtype=torch.int8) for _ in range(3)]
+    p_kv = {
+        "attn.0": p_pools[0].view(8, 2, 32),
+        "mamba.0": [p_pools[0]],
+        "mamba.1": [p_pools[1]],
+        "mamba.2": [p_pools[2]],
+    }
+    d_kv = {
+        "attn.0": d_pools[0].view(8, 2, 32),
+        "mamba.0": [d_pools[0]],
+        "mamba.1": [d_pools[1]],
+        "mamba.2": [d_pools[2]],
+    }
+
+    offload_worker = None
+    try:
+        p_worker.register_kv_caches(p_kv)
+        d_worker.register_kv_caches(d_kv)
+
+        # Coexisting MooncakeStoreOffloadingWorker on the exact same Producer UBP
+        # storages shares the TPU shard export without double-calling prepare().
+        canonical_p = CanonicalKVCaches(
+            tensors=[CanonicalKVCacheTensor(t, 64) for t in p_pools],
+            group_data_refs=[
+                [CanonicalKVCacheRef(0, 64)],
+                [CanonicalKVCacheRef(i, 64) for i in range(3)],
+            ],
+        )
+        offload_worker = MooncakeStoreOffloadingWorker(
+            canonical_p,
+            config=MooncakeOffloadConfig(
+                master_server_address="127.0.0.1:50051",
+                metadata_server="http://127.0.0.1:8080/metadata",
+                protocol="hp_tcp",
+                device_name="",
+                global_segment_size=64 * 1024 * 1024,
+                local_buffer_size=16 * 1024 * 1024,
+                tent_connections=0,
+                transfer_threads=1,
+                namespace="",
+                host_ip="127.0.0.1",
+            ),
+            key_prefix="mc_coexist",
+            rank=0,
+            group_ids=(0, 1),
+            store=offload_store,
+            provider=p_provider,
+            mc_tpu_module=p_tpu,
+        )
+        assert p_tpu.prepare_calls == 1
+        assert list(offload_store.registered.keys()) == p_worker._shard_addrs
+
+        hs = p_worker.get_handshake_metadata()
+        assert hs is not None
+        p_worker.process_send_load(
+            MooncakeP2PMetadata(
+                reqs_to_send={
+                    "req-hyb-w": MooncakeP2PSendMeta(
+                        uuid=777,
+                        local_block_ids=[0, 1, 5],
+                        expiration_time=time.time() + 30.0,
+                    )
+                }
+            )
+        )
+        d_worker.process_send_load(
+            MooncakeP2PMetadata(
+                reqs_to_load={
+                    "req-hyb-w": MooncakeP2PLoadMeta(
+                        uuid=777,
+                        local_block_ids=[2, 3],
+                        remote_block_ids=[0, 1],
+                        remote_ctrl_endpoints=[hs.ctrl_endpoint],
+                        group_transfers=[(0, [2, 3], [0, 1]), (1, [6], [5])],
+                    )
+                }
+            ),
+            wait_for_completion=True,
+        )
+
+        assert d_worker.get_transfer_results(set()).finished_recving == {"req-hyb-w"}
+        assert p_worker.get_transfer_results(set()).finished_sending == {"req-hyb-w"}
+
+        # Single batched read: 1 coalesced span for FA (pool 0 only, 2*64B) +
+        # 3 spans for Mamba (pools 0..2, 64B each) = 4 spans, 320B total.
+        assert len(d_engine.read_calls) == 1
+        _, local_ptrs, remote_ptrs, lengths = d_engine.read_calls[0]
+        assert len(local_ptrs) == 4
+        assert lengths == [128, 64, 64, 64]
+        assert sum(lengths) == 320
+        assert local_ptrs[0] == d_worker._shard_addrs[0] + 2 * 64
+        assert remote_ptrs[0] == p_worker._shard_addrs[0] + 0 * 64
+        for pool_idx in range(3):
+            assert local_ptrs[1 + pool_idx] == d_worker._shard_addrs[pool_idx] + 6 * 64
+            assert remote_ptrs[1 + pool_idx] == p_worker._shard_addrs[pool_idx] + 5 * 64
+    finally:
+        d_worker.shutdown()
+        p_worker.shutdown()
+        # Offload worker still holds a ref to p_tpu shards until it shuts down.
+        if offload_worker is not None:
+            assert p_tpu.unregistered == []
+            offload_worker.shutdown()
+    assert len(p_tpu.unregistered) == 3
+    assert len(d_tpu.unregistered) == 3
+
+
+def test_tpu_multi_connector_composes_mooncake_p2p_and_offload(monkeypatch):
+    from vllm.config.kv_transfer import KVTransferConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+        TPUMultiConnector,
+    )
+    from vllm_torchtpu.offload import mooncake_store as mc_store_mod
+
+    class _FakeManagerStore:
+        def setup(self, *args) -> int:
+            return 0
+
+        def batch_is_exist(self, keys: list[str]) -> list[int]:
+            return [0] * len(keys)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        mc_store_mod, "_create_default_store", lambda: _FakeManagerStore()
+    )
+
+    hybrid_ns = _make_hybrid_kv_cache_config(num_blocks=8, block_size=16)
+    kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=hybrid_ns.kv_cache_groups,
+    )
+    multi_mod = "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+    p2p_mod = "vllm_torchtpu.distributed.kv_transfer.mooncake_connector"
+    offload_mod = "vllm_torchtpu.offload.mooncake_connector"
+    multi_ktc = KVTransferConfig(
+        kv_connector="TPUMultiConnector",
+        kv_connector_module_path=multi_mod,
+        kv_role="kv_producer",
+        engine_id="mc-multi-test",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "TPUMooncakeConnector",
+                    "kv_connector_module_path": p2p_mod,
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {
+                        "local_hostname": "127.0.0.1",
+                        "ctrl_port": 27600,
+                    },
+                },
+                {
+                    "kv_connector": "TPUMooncakeOffloadingConnector",
+                    "kv_connector_module_path": offload_mod,
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "master_server_address": "127.0.0.1:50051",
+                        "metadata_server": "http://127.0.0.1:8080/metadata",
+                        "local_hostname": "127.0.0.1",
+                    },
+                },
+            ]
+        },
+    )
+    vllm_cfg = SimpleNamespace(
+        kv_transfer_config=multi_ktc,
+        kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
+        cache_config=SimpleNamespace(
+            block_size=16,
+            cache_dtype="fp8",
+            enable_prefix_caching=True,
+            prefix_match_unit=None,
+            prefix_cache_retention_interval=0,
+            mamba_cache_mode="align",
+            kv_cache_layout="HND",
+        ),
+        model_config=SimpleNamespace(
+            model="Qwen/Qwen3.5-35B-A3B-FP8",
+            dtype="bfloat16",
+            max_model_len=4096,
+            use_mla=False,
+            get_total_num_kv_heads=lambda: 2,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            data_parallel_size=1,
+            data_parallel_rank=0,
+            data_parallel_index=0,
+            data_parallel_rank_local=0,
+            world_size=1,
+            rank=0,
+            distributed_executor_backend="mp",
+            nnodes_within_dp=1,
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=None,
+        use_v2_model_runner=False,
+    )
+
+    assert TPUMultiConnector.all_children_support_hma(multi_ktc) is True
+    assert TPUMultiConnector.get_required_kvcache_layout(vllm_cfg) is None
+
+    multi = TPUMultiConnector(vllm_cfg, KVConnectorRole.SCHEDULER, kv_cfg)
+    try:
+        assert multi.get_finished_count() is None
+        assert multi.has_pending_push_work() is False
+
+        req = SimpleNamespace(
+            request_id="req-multi-1",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            prompt_token_ids=list(range(35)),
+            _all_token_ids=list(range(35)),
+            num_prompt_tokens=35,
+            num_computed_tokens=34,
+            block_hashes=[b"\x01" * 32, b"\x02" * 32],
+            kv_transfer_params=None,
+            kv_hints=None,
+            skip_reading_prefix_cache=False,
+            lora_request=None,
+        )
+        multi.on_new_request(req)
+        assert req.num_prompt_tokens == 34
+
+        delay_free, params = multi.request_finished_all_groups(req, ([1, 2, 3], [4, 5]))
+        assert delay_free is True
+        assert params is not None
+        assert params["num_tokens"] == 34
+        assert params["remote_group_block_ids"] == {"0": [1, 2, 3], "1": [5]}
+        assert multi.has_pending_push_work() is True
+    finally:
+        multi.shutdown()

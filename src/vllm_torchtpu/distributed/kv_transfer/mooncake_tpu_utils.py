@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -124,6 +125,45 @@ def canonicalize_tpu_kv_pools(
         pools.append(TpuKvPool(tensor=int8_view, page_size_bytes=page_size_bytes))
 
     return pools
+
+
+def build_group_pool_indices(
+    kv_caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor]],
+    kv_cache_config: Any,
+    pools: Sequence[TpuKvPool],
+) -> dict[int, list[int]]:
+    """Map each KV cache group ID to the sorted unique indices in `pools`
+    backing that group's layers.
+
+    On TPU unified block pools (UBP) for hybrid Attention+Mamba models,
+    full-attention layers share a subset of the UBP storages while Mamba
+    layers span all storages. Scoping transfers to each group's own pools
+    avoids copying unowned pool storages for attention-only blocks.
+    """
+    ptr_to_idx = {
+        pool.tensor.untyped_storage().data_ptr(): idx for idx, pool in enumerate(pools)
+    }
+    all_indices = list(range(len(pools)))
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    if not groups:
+        return {0: all_indices}
+
+    mapping: dict[int, list[int]] = {}
+    for gid, group in enumerate(groups):
+        matched: set[int] = set()
+        for layer_name in getattr(group, "layer_names", ()):
+            layer_cache = kv_caches.get(layer_name)
+            if layer_cache is None:
+                continue
+            tensors = (
+                [layer_cache] if isinstance(layer_cache, torch.Tensor) else layer_cache
+            )
+            for tensor in tensors:
+                idx = ptr_to_idx.get(tensor.untyped_storage().data_ptr())
+                if idx is not None:
+                    matched.add(idx)
+        mapping[gid] = sorted(matched) if matched else list(all_indices)
+    return mapping
 
 
 def coalesce_block_pairs(
@@ -388,6 +428,90 @@ def unregister_tpu_kv_pools(
         return
     mc_tpu = mc_tpu_module if mc_tpu_module is not None else _import_mooncake_tpu()
     mc_tpu.unregister(list(shards))
+
+
+@dataclass
+class _SharedTpuPoolExport:
+    key: tuple[Any, ...]
+    shards: list[Any]
+    refcount: int = 1
+
+
+_SHARED_EXPORT_LOCK = threading.Lock()
+_SHARED_EXPORTS: dict[tuple[Any, ...], _SharedTpuPoolExport] = {}
+_SHARD_TO_EXPORT_KEY: dict[tuple[int, tuple[int, ...]], tuple[Any, ...]] = {}
+
+
+def acquire_tpu_kv_pools(
+    pool_tensors: Sequence[torch.Tensor],
+    *,
+    provider: Any = None,
+    mc_tpu_module: Any = None,
+) -> list[Any]:
+    """Export TorchTPU KV pool tensors once per backing storage set and share
+    the resulting TENT shards across coexisting in-process connectors (e.g.
+    `TPUMultiConnector([TPUMooncakeConnector, TPUMooncakeOffloadingConnector])`).
+    """
+    mc_tpu = mc_tpu_module if mc_tpu_module is not None else _import_mooncake_tpu()
+    buf_provider = (
+        provider if provider is not None else resolve_torch_mooncake_provider()
+    )
+    storage_sig = tuple(
+        (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
+        for t in pool_tensors
+    )
+    cache_key = (id(mc_tpu), id(buf_provider), storage_sig)
+
+    with _SHARED_EXPORT_LOCK:
+        entry = _SHARED_EXPORTS.get(cache_key)
+        if entry is not None:
+            entry.refcount += 1
+            return list(entry.shards)
+
+        shards = export_tpu_kv_pools(
+            pool_tensors,
+            provider=buf_provider,
+            mc_tpu_module=mc_tpu,
+        )
+        _SHARED_EXPORTS[cache_key] = _SharedTpuPoolExport(
+            key=cache_key, shards=list(shards), refcount=1
+        )
+        shard_sig = (id(mc_tpu), tuple(id(s) for s in shards))
+        _SHARD_TO_EXPORT_KEY[shard_sig] = cache_key
+        return shards
+
+
+def release_tpu_kv_pools(
+    shards: Sequence[Any],
+    *,
+    mc_tpu_module: Any = None,
+) -> None:
+    """Release a reference acquired via `acquire_tpu_kv_pools`, unregistering
+    the underlying TPU shards only when the last in-process owner exits."""
+    if not shards:
+        return
+    mc_tpu = mc_tpu_module if mc_tpu_module is not None else _import_mooncake_tpu()
+    shard_sig = (id(mc_tpu), tuple(id(s) for s in shards))
+    to_unregister: list[Any] | None = None
+
+    with _SHARED_EXPORT_LOCK:
+        cache_key = _SHARD_TO_EXPORT_KEY.get(shard_sig)
+        if cache_key is None:
+            to_unregister = list(shards)
+        else:
+            entry = _SHARED_EXPORTS.get(cache_key)
+            if entry is None:
+                _SHARD_TO_EXPORT_KEY.pop(shard_sig, None)
+                to_unregister = list(shards)
+            else:
+                entry.refcount -= 1
+                if entry.refcount <= 0:
+                    _SHARED_EXPORTS.pop(cache_key, None)
+                    _SHARD_TO_EXPORT_KEY.pop(shard_sig, None)
+                    to_unregister = list(entry.shards)
+
+    if to_unregister:
+        unregister_tpu_kv_pools(to_unregister, mc_tpu_module=mc_tpu)
 
 
 def enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:

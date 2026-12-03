@@ -78,6 +78,7 @@ from vllm.v1.kv_offload.base import (
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.mooncake_tpu_utils import (
+    build_group_pool_indices,
     canonicalize_tpu_kv_pools,
 )
 from vllm_torchtpu.logger import init_logger
@@ -168,8 +169,12 @@ class TPUMooncakeOffloadingConnector(OffloadingConnector):
     ) -> None:
         """Register deduplicated TPU UBP storages as canonical offload tensors."""
         assert self.connector_worker is not None
-        num_blocks = self.connector_worker.kv_cache_config.num_blocks
+        kv_cache_config = self.connector_worker.kv_cache_config
+        num_blocks = kv_cache_config.num_blocks
         tpu_pools = canonicalize_tpu_kv_pools(kv_caches, num_blocks)
+        group_pool_indices = build_group_pool_indices(
+            kv_caches, kv_cache_config, tpu_pools
+        )
 
         pool_tensors = [
             CanonicalKVCacheTensor(
@@ -177,21 +182,27 @@ class TPUMooncakeOffloadingConnector(OffloadingConnector):
             )
             for pool in tpu_pools
         ]
+        all_pool_indices = list(range(len(pool_tensors)))
         group_data_refs = [
             [
                 CanonicalKVCacheRef(
-                    tensor_idx=idx, page_size_bytes=pool_tensor.page_size_bytes
+                    tensor_idx=idx, page_size_bytes=pool_tensors[idx].page_size_bytes
                 )
-                for idx, pool_tensor in enumerate(pool_tensors)
+                for idx in group_pool_indices.get(gid, all_pool_indices)
             ]
-            for _ in offloading_config_module.get_offloading_group_ids(
-                self.connector_worker.kv_cache_config
+            for gid in offloading_config_module.get_offloading_group_ids(
+                kv_cache_config
             )
         ]
 
         self.connector_worker._init_worker(
             CanonicalKVCaches(tensors=pool_tensors, group_data_refs=group_data_refs)
         )
+
+    def wait_for_save(self) -> None:
+        """No-op: `get_transfer_results` runs on every step (including
+        zero-token finish steps) and records the TPU stream fence before
+        calling `prepare_store_kv` once."""
 
     def get_transfer_results(
         self, finished_req_ids: set[str]

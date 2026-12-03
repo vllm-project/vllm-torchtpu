@@ -17,6 +17,8 @@
 (`kv_producer`) and Decode (`kv_consumer`) TPU HBM pools over Mooncake TENT's
 `TransferEngine` (`P2PHANDSHAKE` mode, requiring no external `mooncake_master`).
 
+TODO: Add support for mooncake master
+
 Enable via:
 
     # Prefill engine
@@ -42,7 +44,7 @@ Transfer lifecycle:
 1. Worker init (`register_kv_caches`): each rank deduplicates its TPU unified
    block pool (UBP) storages via `canonicalize_tpu_kv_pools`, exports them to
    `mooncake.tpu` using `tpu_sync.solutions.mooncake.torch.mooncake_provider`,
-   initializes a TENT `TransferEngine`, and registers the shard fake addresses.
+   initializes a TENT `TransferEngine`, and registers the shard synthetic `fake_addr`.
    Producer ranks also start a lightweight per-rank ZMQ ROUTER control thread.
 2. Prefill finish (`request_finished`): holds source KV blocks (`delay_free=True`)
    and returns `kv_transfer_params` containing `uuid`, `remote_block_ids`,
@@ -81,7 +83,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, SlidingWindowSpec
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
@@ -136,6 +139,38 @@ def _as_str_list(value: Any) -> list[str] | None:
             return None
         out.append(item.strip())
     return out
+
+
+def _as_group_block_ids(value: Any) -> dict[int, list[int]] | None:
+    if not isinstance(value, dict) or not value:
+        return None
+    out: dict[int, list[int]] = {}
+    for raw_gid, raw_bids in value.items():
+        if isinstance(raw_gid, bool):
+            return None
+        try:
+            gid = int(raw_gid)
+        except (TypeError, ValueError):
+            return None
+        bids = _as_int_list(raw_bids)
+        if bids is None:
+            return None
+        out[gid] = bids
+    return out
+
+
+def _select_committed_mamba_block(
+    block_ids: Sequence[int],
+    num_speculative_blocks: int,
+) -> int:
+    """Select the committed prompt-end Mamba state block at `-(K + 1)`."""
+    required = num_speculative_blocks + 1
+    if len(block_ids) < required:
+        raise ValueError(
+            "Mamba block table cannot hold committed and speculative blocks: "
+            f"blocks={len(block_ids)}, required={required}"
+        )
+    return int(block_ids[-required])
 
 
 @dataclass(frozen=True)
@@ -276,6 +311,7 @@ class MooncakeP2PLoadMeta:
     local_block_ids: list[int] | None
     remote_block_ids: list[int] | None
     remote_ctrl_endpoints: list[str]
+    group_transfers: list[tuple[int, list[int], list[int]]] | None = None
     release_only: bool = False
     report_completion: bool = True
 
@@ -322,13 +358,49 @@ def _resolve_tp_rank_and_size(vllm_config: VllmConfig) -> tuple[int, int]:
 class TPUMooncakeConnectorScheduler:
     """Scheduler half of `TPUMooncakeConnector` (Prefill and Decode roles)."""
 
-    def __init__(self, vllm_config: VllmConfig, config: MooncakeP2PConfig):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        config: MooncakeP2PConfig,
+        kv_cache_config: KVCacheConfig | None = None,
+    ):
         self.vllm_config = vllm_config
         assert vllm_config.kv_transfer_config is not None
         self.kv_transfer_config = vllm_config.kv_transfer_config
         self.config = config
         self.is_producer = bool(self.kv_transfer_config.is_kv_producer)
         self.block_size = int(vllm_config.cache_config.block_size)
+
+        self._attention_groups: list[tuple[int, int]] = []
+        self._mamba_groups: list[tuple[int, int]] = []
+        self._has_sliding_window = False
+        groups = (
+            getattr(kv_cache_config, "kv_cache_groups", None)
+            if kv_cache_config is not None
+            else None
+        )
+        if groups:
+            for gid, group in enumerate(groups):
+                spec = group.kv_cache_spec
+                if isinstance(spec, MambaSpec):
+                    spec_blocks = int(getattr(spec, "num_speculative_blocks", 0))
+                    self._mamba_groups.append((gid, spec_blocks))
+                else:
+                    group_bs = int(getattr(spec, "block_size", self.block_size))
+                    self._attention_groups.append((gid, group_bs))
+                    if isinstance(spec, SlidingWindowSpec):
+                        self._has_sliding_window = True
+        if not self._attention_groups and not self._mamba_groups:
+            self._attention_groups.append((0, self.block_size))
+
+        self._is_hybrid = bool(self._mamba_groups) or len(self._attention_groups) > 1
+        self._truncates_prompt = bool(self._mamba_groups) or self._has_sliding_window
+        self._transfer_group_ids: tuple[int, ...] = tuple(
+            sorted(
+                [gid for gid, _ in self._attention_groups]
+                + [gid for gid, _ in self._mamba_groups]
+            )
+        )
 
         pc = vllm_config.parallel_config
         self.dp_rank = int(pc.data_parallel_rank) if pc is not None else 0
@@ -343,7 +415,35 @@ class TPUMooncakeConnectorScheduler:
         self.reqs_to_send: dict[ReqId, MooncakeP2PSendMeta] = {}
         self.reqs_to_load: dict[ReqId, MooncakeP2PLoadMeta] = {}
 
+    def _maybe_truncate_prompt_for_handoff(self, request: Request) -> None:
+        """P-side: drop the final prompt token on hybrid/Mamba models so P
+        computes `h(N-1)` and D advances over token `N` exactly once."""
+        if request.num_prompt_tokens <= 1:
+            return
+        params = request.kv_transfer_params
+        if params is not None and params.get("_p_side_truncated"):
+            return
+        if request.prompt_token_ids is None:
+            return
+        next_prompt_token_id = request.prompt_token_ids.pop()
+        all_token_ids = getattr(request, "_all_token_ids", None)
+        if isinstance(all_token_ids, list) and all_token_ids:
+            all_token_ids.pop()
+        request.num_prompt_tokens -= 1
+        if request.kv_transfer_params is None:
+            request.kv_transfer_params = {}
+        request.kv_transfer_params["_p_side_truncated"] = True
+        request.kv_transfer_params["_p_side_next_prompt_token_id"] = (
+            next_prompt_token_id
+        )
+
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        del request
+        return self._transfer_group_ids
+
     def on_new_request(self, request: Request) -> None:
+        if self.is_producer and self._truncates_prompt:
+            self._maybe_truncate_prompt_for_handoff(request)
         self._admit_kv_transfer_params(request)
 
     def _reject_params(
@@ -381,6 +481,39 @@ class TPUMooncakeConnectorScheduler:
                 f"remote_ctrl_endpoints length ({len(endpoints)}) != "
                 f"local_tp_size ({self.tp_size})"
             )
+
+        raw_num_tokens = params.get("num_tokens")
+        if raw_num_tokens is not None:
+            num_tokens = _as_int(raw_num_tokens)
+            if num_tokens is None or num_tokens <= 0:
+                return f"num_tokens must be a positive int, got {raw_num_tokens!r}"
+            params["num_tokens"] = num_tokens
+
+        raw_group_blocks = params.get("remote_group_block_ids")
+        if raw_group_blocks is not None:
+            group_blocks = _as_group_block_ids(raw_group_blocks)
+            if group_blocks is None:
+                return "remote_group_block_ids must map group IDs to list[int]"
+            missing = [
+                gid for gid in self._transfer_group_ids if gid not in group_blocks
+            ]
+            if missing:
+                return (
+                    f"remote_group_block_ids missing local KV cache group(s): {missing}"
+                )
+            for mamba_gid, _ in self._mamba_groups:
+                if len(group_blocks[mamba_gid]) != 1:
+                    return (
+                        f"Mamba group {mamba_gid} must carry exactly 1 committed "
+                        f"block ID, got {len(group_blocks[mamba_gid])}"
+                    )
+            params["remote_group_block_ids"] = group_blocks
+        elif self._is_hybrid:
+            return "hybrid model requires remote_group_block_ids in kv_transfer_params"
+
+        if self._is_hybrid and "num_tokens" not in params:
+            return "hybrid model requires num_tokens in kv_transfer_params"
+
         params["uuid"] = uuid
         params["remote_block_ids"] = remote_block_ids
         params["remote_ctrl_endpoints"] = endpoints
@@ -422,6 +555,22 @@ class TPUMooncakeConnectorScheduler:
         assert num_computed_tokens % self.block_size == 0
         assert request.prompt_token_ids is not None
 
+        if "num_tokens" in params:
+            num_prompt_tokens = int(
+                getattr(request, "num_prompt_tokens", len(request.prompt_token_ids))
+            )
+            transfer_tokens = int(params["num_tokens"])
+            if transfer_tokens > num_prompt_tokens:
+                self._reject_params(
+                    request,
+                    params,
+                    f"num_tokens ({transfer_tokens}) exceeds prompt length "
+                    f"({num_prompt_tokens})",
+                )
+                return 0, False
+            count = max(transfer_tokens - num_computed_tokens, 0)
+            return (count, True) if count > 0 else (0, False)
+
         remote_blocks = len(params["remote_block_ids"])
         rounded_prompt_tokens = min(
             round_down(len(request.prompt_token_ids), self.block_size),
@@ -444,32 +593,37 @@ class TPUMooncakeConnectorScheduler:
 
         remote_endpoints: list[str] = params["remote_ctrl_endpoints"]
         if num_external_tokens > 0:
-            assert num_external_tokens % self.block_size == 0
-            local_all = list(blocks.get_block_ids()[0])
-            remote_all: list[int] = list(params["remote_block_ids"])
-            num_ext_blocks = num_external_tokens // self.block_size
-            # Skip any locally cached prefix blocks already resident on Decode.
-            prefix_total = min(len(local_all), len(remote_all))
-            start_block = max(0, prefix_total - num_ext_blocks)
-            local_slice = local_all[start_block : start_block + num_ext_blocks]
-            remote_slice = remote_all[start_block : start_block + num_ext_blocks]
-            if (
-                len(local_slice) != num_ext_blocks
-                or len(remote_slice) != num_ext_blocks
-            ):
-                raise ValueError(
-                    "Block slice mismatch in TPUMooncakeConnector: "
-                    f"num_ext_blocks={num_ext_blocks}, "
-                    f"local={len(local_all)}, remote={len(remote_all)}"
+            if "remote_group_block_ids" in params:
+                self._schedule_grouped_load(
+                    request, blocks, params, num_external_tokens, remote_endpoints
                 )
-            self.reqs_to_load[request.request_id] = MooncakeP2PLoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=local_slice,
-                remote_block_ids=remote_slice,
-                remote_ctrl_endpoints=remote_endpoints,
-                release_only=False,
-                report_completion=True,
-            )
+            else:
+                assert num_external_tokens % self.block_size == 0
+                local_all = list(blocks.get_block_ids()[0])
+                remote_all: list[int] = list(params["remote_block_ids"])
+                num_ext_blocks = num_external_tokens // self.block_size
+                # Skip any locally cached prefix blocks already resident on Decode.
+                prefix_total = min(len(local_all), len(remote_all))
+                start_block = max(0, prefix_total - num_ext_blocks)
+                local_slice = local_all[start_block : start_block + num_ext_blocks]
+                remote_slice = remote_all[start_block : start_block + num_ext_blocks]
+                if (
+                    len(local_slice) != num_ext_blocks
+                    or len(remote_slice) != num_ext_blocks
+                ):
+                    raise ValueError(
+                        "Block slice mismatch in TPUMooncakeConnector: "
+                        f"num_ext_blocks={num_ext_blocks}, "
+                        f"local={len(local_all)}, remote={len(remote_all)}"
+                    )
+                self.reqs_to_load[request.request_id] = MooncakeP2PLoadMeta(
+                    uuid=params["uuid"],
+                    local_block_ids=local_slice,
+                    remote_block_ids=remote_slice,
+                    remote_ctrl_endpoints=remote_endpoints,
+                    release_only=False,
+                    report_completion=True,
+                )
         else:
             # Full local prefix hit: release producer blocks without transferring.
             self.reqs_to_load[request.request_id] = MooncakeP2PLoadMeta(
@@ -481,6 +635,79 @@ class TPUMooncakeConnectorScheduler:
                 report_completion=False,
             )
         params[_KV_PARAMS_PROCESSED] = True
+
+    def _schedule_grouped_load(
+        self,
+        request: Request,
+        blocks: KVCacheBlocks,
+        params: dict[str, Any],
+        num_external_tokens: int,
+        remote_endpoints: list[str],
+    ) -> None:
+        num_tokens = int(params["num_tokens"])
+        if num_external_tokens > num_tokens:
+            raise ValueError(
+                "External token count exceeds published hybrid transfer extent: "
+                f"external={num_external_tokens}, num_tokens={num_tokens}"
+            )
+        skip_tokens = num_tokens - num_external_tokens
+        grouped_block_ids = blocks.get_block_ids()
+        remote_group_blocks: dict[int, list[int]] = params["remote_group_block_ids"]
+
+        group_transfers: list[tuple[int, list[int], list[int]]] = []
+        primary_local: list[int] = []
+        primary_remote: list[int] = []
+
+        for gid, group_bs in self._attention_groups:
+            if gid >= len(grouped_block_ids):
+                raise ValueError(
+                    "Attention KV cache group missing from decode allocation: "
+                    f"group={gid}, groups={len(grouped_block_ids)}"
+                )
+            if skip_tokens % group_bs != 0:
+                raise ValueError(
+                    "Local prefix hit must align to attention block size: "
+                    f"skip_tokens={skip_tokens}, block_size={group_bs}"
+                )
+            expected_pages = (num_tokens + group_bs - 1) // group_bs
+            prefix_pages = skip_tokens // group_bs
+            local_all = list(grouped_block_ids[gid])
+            remote_all = list(remote_group_blocks[gid])
+            if len(remote_all) != expected_pages or len(local_all) < expected_pages:
+                raise ValueError(
+                    "Hybrid attention block count mismatch in TPUMooncakeConnector: "
+                    f"group={gid}, expected={expected_pages}, "
+                    f"local={len(local_all)}, remote={len(remote_all)}"
+                )
+            local_slice = local_all[prefix_pages:expected_pages]
+            remote_slice = remote_all[prefix_pages:expected_pages]
+            if local_slice:
+                group_transfers.append((gid, local_slice, remote_slice))
+            if not primary_local:
+                primary_local = local_slice
+                primary_remote = remote_slice
+
+        for mamba_gid, num_spec_blocks in self._mamba_groups:
+            if mamba_gid >= len(grouped_block_ids):
+                raise ValueError(
+                    "Mamba KV cache group missing from decode allocation: "
+                    f"group={mamba_gid}, groups={len(grouped_block_ids)}"
+                )
+            local_mamba = _select_committed_mamba_block(
+                grouped_block_ids[mamba_gid], num_spec_blocks
+            )
+            remote_mamba = list(remote_group_blocks[mamba_gid])
+            group_transfers.append((mamba_gid, [local_mamba], remote_mamba))
+
+        self.reqs_to_load[request.request_id] = MooncakeP2PLoadMeta(
+            uuid=params["uuid"],
+            local_block_ids=primary_local,
+            remote_block_ids=primary_remote,
+            remote_ctrl_endpoints=remote_endpoints,
+            group_transfers=group_transfers,
+            release_only=False,
+            report_completion=True,
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput | None = None
@@ -506,6 +733,7 @@ class TPUMooncakeConnectorScheduler:
         ):
             return False, None
 
+        # check if the last block is only partially filled
         all_full = request.num_computed_tokens % self.block_size == 0
         computed_block_ids = list(block_ids) if all_full else list(block_ids[:-1])
         if not computed_block_ids:
@@ -521,6 +749,91 @@ class TPUMooncakeConnectorScheduler:
         kv_transfer_params: dict[str, Any] = {
             "uuid": uuid,
             "remote_block_ids": computed_block_ids,
+            "remote_ctrl_endpoints": list(self.ctrl_endpoints),
+            "remote_tp_size": self.tp_size,
+        }
+        return True, kv_transfer_params
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        if len(block_ids) == 1 and not self._is_hybrid:
+            return self.request_finished(request, block_ids[0])
+        if not self.is_producer:
+            return False, None
+        if request.status not in (
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_STOPPED,
+        ):
+            return False, None
+
+        computed_tokens = int(request.num_computed_tokens)
+        prompt_tokens = int(getattr(request, "num_prompt_tokens", computed_tokens))
+        finish_params = request.kv_transfer_params
+        if isinstance(finish_params, dict) and bool(
+            finish_params.get("_p_side_truncated")
+        ):
+            num_tokens = min(computed_tokens, prompt_tokens)
+        else:
+            num_tokens = min(computed_tokens, prompt_tokens - 1)
+        if num_tokens <= 0:
+            return False, {}
+
+        remote_group_block_ids: dict[str, list[int]] = {}
+        primary_attn_blocks: list[int] = []
+        all_send_blocks: list[int] = []
+
+        for gid, group_bs in self._attention_groups:
+            if gid >= len(block_ids):
+                raise ValueError(
+                    "Attention KV cache group absent from producer block tables: "
+                    f"group={gid}, groups={len(block_ids)}"
+                )
+            expected_pages = (num_tokens + group_bs - 1) // group_bs
+            group_blocks = [int(b) for b in block_ids[gid][:expected_pages]]
+            if len(group_blocks) != expected_pages:
+                logger.warning(
+                    "TPUMooncakeConnector: skipping hybrid transfer for req_id=%s "
+                    "(group %d has %d blocks, expected %d for %d tokens)",
+                    request.request_id,
+                    gid,
+                    len(group_blocks),
+                    expected_pages,
+                    num_tokens,
+                )
+                return False, {}
+            remote_group_block_ids[str(gid)] = group_blocks
+            if not primary_attn_blocks:
+                primary_attn_blocks = group_blocks
+            all_send_blocks.extend(group_blocks)
+
+        for mamba_gid, num_spec_blocks in self._mamba_groups:
+            if mamba_gid >= len(block_ids):
+                raise ValueError(
+                    "Mamba KV cache group absent from producer block tables: "
+                    f"group={mamba_gid}, groups={len(block_ids)}"
+                )
+            committed_block = _select_committed_mamba_block(
+                block_ids[mamba_gid], num_spec_blocks
+            )
+            remote_group_block_ids[str(mamba_gid)] = [committed_block]
+            all_send_blocks.append(committed_block)
+
+        if not remote_group_block_ids:
+            return False, {}
+
+        uuid = _new_uuid()
+        expiration_time = time.time() + self.config.wait_pull_timeout_s
+        self.reqs_to_send[request.request_id] = MooncakeP2PSendMeta(
+            uuid=uuid,
+            local_block_ids=list(dict.fromkeys(all_send_blocks)),
+            expiration_time=expiration_time,
+        )
+        kv_transfer_params: dict[str, Any] = {
+            "uuid": uuid,
+            "num_tokens": num_tokens,
+            "remote_block_ids": primary_attn_blocks,
+            "remote_group_block_ids": remote_group_block_ids,
             "remote_ctrl_endpoints": list(self.ctrl_endpoints),
             "remote_tp_size": self.tp_size,
         }
@@ -556,6 +869,8 @@ class TPUMooncakeConnectorWorker:
         assert vllm_config.kv_transfer_config is not None
         self.is_producer = bool(vllm_config.kv_transfer_config.is_kv_producer)
         self.config = config
+
+        # Optional test-injection hooks; production imports the real modules lazily.
         self._engine_factory = engine_factory
         self._provider = provider
         self._mc_tpu_module = mc_tpu_module
@@ -568,6 +883,7 @@ class TPUMooncakeConnectorWorker:
 
         self._pool_tensors: list[torch.Tensor] = []
         self._page_sizes: list[int] = []
+        self._group_pool_indices: dict[int, list[int]] = {}
         self._shards: list[Any] = []
         self._shard_addrs: list[int] = []
         self._engine: Any = None
@@ -579,14 +895,20 @@ class TPUMooncakeConnectorWorker:
         self._ctrl_stop = threading.Event()
         self._ctrl_thread: threading.Thread | None = None
         self._lock = threading.Lock()
+
+        # Request-state tracking
         self._sends: dict[int, _ProducerSendEntry] = {}
         self._done_sending: set[ReqId] = set()
         self._done_recving: set[ReqId] = set()
         self._failed_recving: set[ReqId] = set()
+
+        # Decode pull thread pool
         self._executor = ThreadPoolExecutor(
             max_workers=config.transfer_threads,
             thread_name_prefix=f"mc-p2p-r{self.tp_rank}",
         )
+
+        # Stats & log throttling
         self._pulls_attempted = 0
         self._pulls_succeeded = 0
         self._pulls_failed = 0
@@ -675,6 +997,9 @@ class TPUMooncakeConnectorWorker:
         pools = mc_utils.canonicalize_tpu_kv_pools(kv_caches, num_blocks)
         self._pool_tensors = [p.tensor for p in pools]
         self._page_sizes = [p.page_size_bytes for p in pools]
+        self._group_pool_indices = mc_utils.build_group_pool_indices(
+            kv_caches, self.kv_cache_config, pools
+        )
 
         mc_utils.configure_tent_tpu_env(
             protocol=self.config.protocol,
@@ -684,7 +1009,7 @@ class TPUMooncakeConnectorWorker:
             extra_tent_config=self.config.tent_extra_config,
         )
         # Export TPU buffers BEFORE initializing TransferEngine.
-        self._shards = mc_utils.export_tpu_kv_pools(
+        self._shards = mc_utils.acquire_tpu_kv_pools(
             self._pool_tensors,
             provider=self._provider,
             mc_tpu_module=self._mc_tpu_module,
@@ -790,6 +1115,9 @@ class TPUMooncakeConnectorWorker:
             "session_id": self.session_id,
             "pool_addrs": list(self._shard_addrs),
             "pool_page_sizes": list(self._page_sizes),
+            "group_pool_indices": {
+                str(gid): list(idxs) for gid, idxs in self._group_pool_indices.items()
+            },
         }
 
     def _handle_control_message(
@@ -981,16 +1309,53 @@ class TPUMooncakeConnectorWorker:
                     "Pool page size mismatch between producer and consumer: "
                     f"remote={remote_page_sizes}, local={self._page_sizes}"
                 )
-            assert meta.local_block_ids is not None
-            assert meta.remote_block_ids is not None
-            local_ptrs, remote_ptrs, lengths = mc_utils.build_p2p_transfer_plan(
-                self._shard_addrs,
-                remote_addrs,
-                self._page_sizes,
-                meta.local_block_ids,
-                meta.remote_block_ids,
-            )
-            pulled_blocks = len(meta.local_block_ids)
+            raw_remote_groups = resp.get("group_pool_indices")
+            if raw_remote_groups is not None and self._group_pool_indices:
+                remote_groups = _as_group_block_ids(raw_remote_groups)
+                if (
+                    remote_groups is not None
+                    and remote_groups != self._group_pool_indices
+                ):
+                    raise ValueError(
+                        "KV group pool layout mismatch between producer and consumer: "
+                        f"remote={remote_groups}, local={self._group_pool_indices}"
+                    )
+
+            if meta.group_transfers is not None:
+                local_ptrs = []
+                remote_ptrs = []
+                lengths = []
+                pulled_blocks = 0
+                all_pool_idxs = list(range(len(self._shard_addrs)))
+                for group_id, local_bids, remote_bids in meta.group_transfers:
+                    if not local_bids:
+                        continue
+                    pool_idxs = self._group_pool_indices.get(group_id, all_pool_idxs)
+                    g_local_addrs = [self._shard_addrs[i] for i in pool_idxs]
+                    g_remote_addrs = [remote_addrs[i] for i in pool_idxs]
+                    g_page_sizes = [self._page_sizes[i] for i in pool_idxs]
+                    lp, rp, ln = mc_utils.build_p2p_transfer_plan(
+                        g_local_addrs,
+                        g_remote_addrs,
+                        g_page_sizes,
+                        local_bids,
+                        remote_bids,
+                    )
+                    local_ptrs.extend(lp)
+                    remote_ptrs.extend(rp)
+                    lengths.extend(ln)
+                    pulled_blocks += len(local_bids)
+            else:
+                assert meta.local_block_ids is not None
+                assert meta.remote_block_ids is not None
+                local_ptrs, remote_ptrs, lengths = mc_utils.build_p2p_transfer_plan(
+                    self._shard_addrs,
+                    remote_addrs,
+                    self._page_sizes,
+                    meta.local_block_ids,
+                    meta.remote_block_ids,
+                )
+                pulled_blocks = len(meta.local_block_ids)
             pulled_spans = len(local_ptrs)
             pulled_bytes = sum(lengths)
             if local_ptrs:
@@ -1131,7 +1496,7 @@ class TPUMooncakeConnectorWorker:
 
         if self._shards:
             try:
-                mc_utils.unregister_tpu_kv_pools(
+                mc_utils.release_tpu_kv_pools(
                     self._shards, mc_tpu_module=self._mc_tpu_module
                 )
             except Exception as exc:
@@ -1144,6 +1509,8 @@ class TPUMooncakeConnectorWorker:
 
 class TPUMooncakeConnector(KVConnectorBase_V1, SupportsHMA):
     """Direct P2P disaggregated Prefill/Decode connector backed by Mooncake TENT."""
+
+    _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
@@ -1169,7 +1536,7 @@ class TPUMooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: TPUMooncakeConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = TPUMooncakeConnectorScheduler(
-                vllm_config, self.mc_config
+                vllm_config, self.mc_config, kv_cache_config=kv_cache_config
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = TPUMooncakeConnectorWorker(
@@ -1177,6 +1544,10 @@ class TPUMooncakeConnector(KVConnectorBase_V1, SupportsHMA):
             )
 
     # -- Scheduler-side hooks ----------------------------------------------
+    def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_loaded_kv_cache_group_ids(request)
+
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -1203,6 +1574,12 @@ class TPUMooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def has_pending_push_work(self) -> bool:
+        return bool(
+            self.connector_scheduler is not None
+            and self.connector_scheduler.reqs_to_send
+        )
+
     def request_finished(
         self, request: Request, block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
@@ -1213,12 +1590,7 @@ class TPUMooncakeConnector(KVConnectorBase_V1, SupportsHMA):
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-        if len(block_ids) != 1:
-            raise NotImplementedError(
-                "TPUMooncakeConnector currently supports single-group KV cache "
-                f"layouts; got {len(block_ids)} KV cache groups"
-            )
-        return self.connector_scheduler.request_finished(request, block_ids[0])
+        return self.connector_scheduler.request_finished_all_groups(request, block_ids)
 
     # -- Worker-side hooks -------------------------------------------------
     def register_kv_caches(

@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from vllm import envs as vllm_envs
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.base import (
@@ -61,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer import mooncake_tpu_utils as mc_utils
@@ -222,10 +224,15 @@ def build_mooncake_key_prefix(
     pcp = int(getattr(pc, "prefill_context_parallel_size", 1))
     dcp = int(getattr(pc, "decode_context_parallel_size", 1))
     block_major = int(bool(tpu_envs.VLLM_TPU_BLOCK_MAJOR_KV))
+    kv_layout = str(getattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", "") or "")
+    mamba_mode = str(getattr(cc, "mamba_cache_mode", "") or "")
+    ubp = tpu_envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL
+    ubp_tag = "auto" if ubp is None else str(int(bool(ubp)))
 
     fingerprint_src = (
         f"v1|model={model_name}|dtype={dtype}|kv={kv_dtype}|bs={block_size}|"
-        f"tp={tp}|pp={pp}|pcp={pcp}|dcp={dcp}|bm={block_major}|ns={namespace}"
+        f"tp={tp}|pp={pp}|pcp={pcp}|dcp={dcp}|bm={block_major}|"
+        f"layout={kv_layout}|mamba={mamba_mode}|ubp={ubp_tag}|ns={namespace}"
     )
     digest = hashlib.blake2b(fingerprint_src.encode("utf-8"), digest_size=8).hexdigest()
     return f"vllm_tpu_mc:{digest}"
@@ -430,6 +437,12 @@ class MooncakeOffloadingManager(OffloadingManager):
         self._lookup_misses += 1
         return LookupResult.MISS
 
+    def get_load_source(
+        self, key: OffloadKey, req_context: ReqContext
+    ) -> CacheHitSource:
+        del key, req_context
+        return CacheHitSource.HOST
+
     def prepare_load(
         self,
         keys: Collection[OffloadKey],
@@ -548,6 +561,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         key_prefix: str,
         rank: int,
         blocks_per_chunk: int = 1,
+        group_ids: Sequence[int] | None = None,
         store: Any = None,
         store_factory: Callable[[], Any] | None = None,
         provider: Any = None,
@@ -572,6 +586,18 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             int(entry.page_size_bytes) for entry in kv_caches.tensors
         ]
         self._bytes_per_block = sum(self._page_sizes)
+        self._group_pool_indices: dict[int, list[int]] = {}
+        if kv_caches.group_data_refs:
+            resolved_gids = (
+                [int(gid) for gid in group_ids]
+                if group_ids is not None
+                and len(group_ids) == len(kv_caches.group_data_refs)
+                else list(range(len(kv_caches.group_data_refs)))
+            )
+            for gid, refs in zip(resolved_gids, kv_caches.group_data_refs):
+                indices = list(dict.fromkeys(int(ref.tensor_idx) for ref in refs))
+                if indices:
+                    self._group_pool_indices[gid] = indices
 
         # Configure TENT and export TPU KV pools BEFORE constructing the store.
         mc_utils.configure_tent_tpu_env(
@@ -581,12 +607,20 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             tpu_enable=True,
             extra_tent_config=config.tent_extra_config,
         )
-        self._shards = mc_utils.export_tpu_kv_pools(
+        self._shards = mc_utils.acquire_tpu_kv_pools(
             self._pool_tensors,
             provider=provider,
             mc_tpu_module=mc_tpu_module,
         )
         self._shard_addrs: list[int] = [int(s.fake_addr) for s in self._shards]
+        self._group_buffers: dict[int, tuple[list[int], list[int], int]] = {
+            gid: (
+                [self._shard_addrs[idx] for idx in indices],
+                [self._page_sizes[idx] for idx in indices],
+                sum(self._page_sizes[idx] for idx in indices),
+            )
+            for gid, indices in self._group_pool_indices.items()
+        }
         self._registered_addrs: list[int] = []
         self._store: Any = None
         self._closed = False
@@ -783,6 +817,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
         store_keys: list[str] = []
         all_ptrs: list[list[int]] = []
         all_sizes: list[list[int]] = []
+        total_bytes = 0
         for idx, key in enumerate(keys):
             store_keys.append(
                 format_mooncake_block_key(self._key_prefix, self._rank, key)
@@ -790,15 +825,20 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
             chunk_blocks = block_ids[
                 idx * self._blocks_per_chunk : (idx + 1) * self._blocks_per_chunk
             ]
+            group_idx = get_offload_group_idx(key)
+            shard_addrs, page_sizes, bytes_per_block = self._group_buffers.get(
+                group_idx,
+                (self._shard_addrs, self._page_sizes, self._bytes_per_block),
+            )
             chunk_ptrs, chunk_sizes = mc_utils.build_store_block_buffers(
-                self._shard_addrs, self._page_sizes, chunk_blocks
+                shard_addrs, page_sizes, chunk_blocks
             )
             flat_ptrs = [ptr for per_block in chunk_ptrs for ptr in per_block]
             flat_sizes = [sz for per_block in chunk_sizes for sz in per_block]
             all_ptrs.append(flat_ptrs)
             all_sizes.append(flat_sizes)
+            total_bytes += len(chunk_blocks) * bytes_per_block
 
-        total_bytes = len(block_ids) * self._bytes_per_block
         return store_keys, all_ptrs, all_sizes, total_bytes
 
     def _run_store(
@@ -1049,7 +1089,7 @@ class MooncakeStoreOffloadingWorker(OffloadingWorker):
 
         if self._shards:
             try:
-                mc_utils.unregister_tpu_kv_pools(
+                mc_utils.release_tpu_kv_pools(
                     self._shards, mc_tpu_module=self._mc_tpu_module
                 )
             except Exception as exc:
@@ -1121,6 +1161,7 @@ class TPUMooncakeStoreOffloadingSpec(OffloadingSpec):
             key_prefix=self.key_prefix,
             rank=rank,
             blocks_per_chunk=self.blocks_per_chunk,
+            group_ids=tuple(group.group_id for group in self.config.groups),
             store_factory=self._store_factory,
             provider=self._provider,
             mc_tpu_module=self._mc_tpu_module,

@@ -479,3 +479,100 @@ def test_connector_register_kv_caches_and_failed_load_reporting(monkeypatch):
     assert fake_conn_worker._connector_worker_meta.completed_jobs == {42: 1}
 
     fake_conn_worker.worker.shutdown()
+
+
+def test_hybrid_group_scoped_offload_and_wait_for_save_noop(monkeypatch):
+    store = _FakeMooncakeStore()
+    fake_tpu = _FakeMooncakeTpu()
+    monkeypatch.setattr(mc_utils, "enqueue_pool_writes", lambda tensors: None)
+    monkeypatch.setattr(
+        mc_utils, "record_fence_event", lambda: _FakeFenceEvent(retired=True)
+    )
+    monkeypatch.setattr(mc_utils, "event_is_retired", lambda ev: True)
+
+    p0 = torch.zeros(4, 64, dtype=torch.int8)
+    p1 = torch.zeros(4, 64, dtype=torch.int8)
+    p2 = torch.zeros(4, 64, dtype=torch.int8)
+    kv_caches = {
+        "attn.0": p0.view(4, 2, 32),
+        "mamba.0": [p0.view(4, 64)],
+        "mamba.1": [p1.view(4, 64)],
+        "mamba.2": [p2.view(4, 64)],
+    }
+
+    canonical_captured: list[CanonicalKVCaches] = []
+    prepare_calls: list[OffloadingConnectorMetadata] = []
+
+    def _init_worker(canonical: CanonicalKVCaches) -> None:
+        canonical_captured.append(canonical)
+        fake_conn_worker.worker = MooncakeStoreOffloadingWorker(
+            canonical,
+            config=_sample_config(),
+            key_prefix="mc_hybrid",
+            rank=0,
+            group_ids=(0, 1),
+            store=store,
+            provider=object(),
+            mc_tpu_module=fake_tpu,
+        )
+
+    fake_conn_worker = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4,
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=["attn.0"]),
+                SimpleNamespace(layer_names=["mamba.0", "mamba.1", "mamba.2"]),
+            ],
+            hisparse_host_num_blocks=None,
+            prefix_cacheable_group_ids=(0, 1),
+        ),
+        worker=None,
+        _load_jobs={},
+        _unsubmitted_store_jobs=[],
+        _connector_worker_meta=OffloadingWorkerMetadata(),
+        _init_worker=_init_worker,
+        prepare_store_kv=lambda meta: prepare_calls.append(meta),
+    )
+    conn = object.__new__(TPUMooncakeOffloadingConnector)
+    conn.connector_worker = fake_conn_worker  # type: ignore[assignment]
+    conn.connector_scheduler = None
+
+    conn.register_kv_caches(kv_caches)
+    assert len(canonical_captured) == 1
+    assert [r.tensor_idx for r in canonical_captured[0].group_data_refs[0]] == [0]
+    assert [r.tensor_idx for r in canonical_captured[0].group_data_refs[1]] == [0, 1, 2]
+
+    # Submit a mixed-group store: FA key (group 0) uses 1 pool (64B),
+    # Mamba key (group 1) uses all 3 pools (192B).
+    worker = fake_conn_worker.worker
+    assert worker is not None
+    k_fa = make_offload_key(b"fa_blk", 0)
+    k_mamba = make_offload_key(b"mamba_blk", 1)
+    assert (
+        worker.submit_store(
+            77,
+            GPULoadStoreSpec([1, 2], group_sizes=[1, 1], block_indices=[0, 0]),
+            MooncakeLoadStoreSpec([k_fa, k_mamba]),
+        )
+        is True
+    )
+    results = _wait_for_results(worker, expected=1)
+    assert results[0].job_id == 77
+    assert results[0].success is True
+    assert results[0].transfer_size == 64 + 192
+    assert len(store.put_calls) == 1
+    keys_sent, ptrs_sent, sizes_sent = store.put_calls[0]
+    assert len(keys_sent) == 2
+    assert sizes_sent == [[64], [64, 64, 64]]
+    assert len(ptrs_sent[0]) == 1
+    assert len(ptrs_sent[1]) == 3
+
+    # wait_for_save() must not duplicate prepare_store_kv() on the same step.
+    meta = OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+    conn.bind_connector_metadata(meta)
+    conn.wait_for_save()
+    assert prepare_calls == []
+    conn.get_transfer_results(set())
+    assert len(prepare_calls) == 1
+
+    worker.shutdown()
