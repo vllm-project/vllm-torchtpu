@@ -1,0 +1,101 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""moe_route_plan (interpret mode) against a NumPy stable sort of the routes."""
+
+import numpy as np
+import pytest
+
+pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+
+from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp  # noqa: E402
+
+SLOTS, RANKS, TOPK = 18, 8, 4
+
+
+def _reference(ids, w, start, skip_padded):
+    """The values fused_moe_gmm's dense one-hot path derives (EP remap,
+    counting sort, one-hot permute and combine, computed-row mask)."""
+    t, topk = ids.shape
+    m = t * topk
+    w = np.where(np.isfinite(w), w, 0.0)
+    local = ids - start
+    valid = (local >= 0) & (local < SLOTS)
+    w = np.where(valid, w, 0.0)
+    if skip_padded:
+        valid &= w != 0
+    keys = np.where(valid, local, SLOTS).reshape(-1)
+    pos = np.empty(m, np.int64)
+    pos[np.argsort(keys, kind="stable")] = np.arange(m)
+    dispatch = np.zeros((t, m), np.float32)
+    combine = np.zeros((t, m), np.float32)
+    for i in range(m):
+        dispatch[i // topk, pos[i]] += 1
+        combine[i // topk, pos[i]] += w.reshape(-1)[i] * valid.reshape(-1)[i]
+    sizes = np.bincount(keys, minlength=SLOTS + 1)[:SLOTS]
+    computed = (np.arange(m) < valid.sum()).astype(np.int32)[:, None]
+    return sizes, dispatch, combine, computed
+
+
+def _inputs(t, seed, *, pad_rows=0, nonfinite=False):
+    rng = np.random.default_rng(seed)
+    # Skewed routing over every rank's slots, plus out-of-range -1 ids.
+    p = rng.dirichlet(np.full(RANKS * SLOTS, 0.3))
+    ids = rng.choice(RANKS * SLOTS, size=(t, TOPK), p=p).astype(np.int32)
+    ids[rng.random((t, TOPK)) < 0.05] = -1
+    w = rng.random((t, TOPK)).astype(np.float32) * 2
+    if pad_rows:
+        w[-pad_rows:] = 0
+    if nonfinite:
+        w[0, 1] = np.inf
+        w[1, 0] = np.nan
+    w = np.asarray(jnp.asarray(w, jnp.bfloat16).astype(jnp.float32))
+    return ids, w
+
+
+@pytest.mark.parametrize("t", [16, 32, 48, 96, 256])
+@pytest.mark.parametrize("skip_padded", [True, False])
+@pytest.mark.parametrize("rank", [0, 3, 7])
+def test_matches_reference(t, skip_padded, rank):
+    ids, w = _inputs(t, seed=t + rank, pad_rows=t // 4, nonfinite=True)
+    start = rank * SLOTS
+    got = mrp.route_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(start),
+        num_experts=SLOTS, skip_padded=skip_padded, interpret=True,
+    )
+    want = _reference(ids, w, start, skip_padded)
+    for g, r in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g).astype(np.float32), r)
+
+
+def test_fault_is_caught():
+    """A plan for the wrong rank must not pass the comparison."""
+    ids, w = _inputs(48, seed=1)
+    got = mrp.route_plan(
+        jnp.asarray(ids), jnp.asarray(w, jnp.bfloat16), jnp.int32(SLOTS),
+        num_experts=SLOTS, skip_padded=True, interpret=True,
+    )
+    want = _reference(ids, w, 0, True)
+    assert any(
+        not np.array_equal(np.asarray(g).astype(np.float32), r)
+        for g, r in zip(got, want)
+    )
+
+
+@pytest.mark.parametrize(
+    "t,ok", [(16, True), (48, True), (256, True), (8, False), (40, False), (512, False)]
+)
+def test_supported(t, ok):
+    assert mrp.supported(t, TOPK, SLOTS) is ok
