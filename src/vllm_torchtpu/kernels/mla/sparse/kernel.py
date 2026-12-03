@@ -4146,10 +4146,15 @@ def sparse_ragged_paged_attention(
         VMEM arrays, where the DCP merge's rescale reads them, instead of HBM
         arrays XLA copies into VMEM after the lse all-gather. The rest of
         VMEM is XLA's, to hold them beside the call; the call's other array
-        operands are pinned to HBM. The output no longer aliases q, so rows
-        the grid never reaches hold no defined value; their lse stays -inf,
-        so a DCP merge weights them 0. Every row the grid writes is
-        bit-identical.
+        operands are pinned to HBM (except `q` and `q_pe` when `q_vmem=True`).
+        The output no longer aliases q, so rows the grid never reaches hold no
+        defined value; their lse stays -inf, so a DCP merge weights them 0.
+        Every row the grid writes is bit-identical.
+      q_vmem: TPU_DCP_MLA_Q_VMEM_MAX_TOKENS. When `out_vmem` is active, omit
+        the HBM `with_memory_space_constraint` on `q` and `q_pe` so XLA may
+        keep small decode queries in VMEM alongside `lse` and the output
+        (appends `-ov-qv` to the kernel scope). Ignored when `out_vmem == 0`.
+        Bit-identical to `q_vmem=False`.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -4932,6 +4937,8 @@ def sparse_attention_chunk(
     `out_vmem` (with `lse`; scoped VMEM bytes): the output and lse are VMEM
     arrays and the output does not alias `q` (see
     `sparse_ragged_paged_attention`).
+    `q_vmem` (with `out_vmem`): leave `q` and `q_pe` unpinned from HBM so XLA
+    may allocate them in VMEM alongside `lse` and the output (bit-identical).
     """
     if out_vmem and (lse is None or send_world or out_piece is not None):
         raise ValueError("out_vmem needs an lse input and no send layout or piece")
