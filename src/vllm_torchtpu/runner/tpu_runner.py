@@ -530,6 +530,18 @@ def _install_direct_dispatch() -> None:
     g["_spec_tail_columns_compiled"] = _static_shape_args(
         direct_dispatch.DirectDispatch(_spec_tail_columns)
     )
+    # The async-spec glue around the verify forward (#3172).
+    from vllm_torchtpu.runner import tpu_runner_async_output as glue
+
+    glue._subtract_num_rejected_tokens_tpu = direct_dispatch.DirectDispatch(
+        glue.subtract_num_rejected_tokens
+    )
+    glue._subtract_rejected_packed_tpu = direct_dispatch.DirectDispatch(
+        glue._subtract_rejected_packed
+    )
+    glue._extract_draft_token_ids_tpu = direct_dispatch.DirectDispatch(
+        glue.extract_draft_token_ids
+    )
 
 
 def _reset_read_offsets(

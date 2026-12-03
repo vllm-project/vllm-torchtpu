@@ -23,6 +23,7 @@ import torch
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation import direct_dispatch
 from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import tpu_runner_async_output as glue
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 # A K=7 drafter at max_num_seqs 48: the served token buckets.
@@ -101,9 +102,19 @@ def test_direct_dispatch_rebinds_runner_regions(monkeypatch):
     assert not isinstance(
         tpu_runner._update_read_offsets_compiled, direct_dispatch.DirectDispatch
     )
+    glue_names = (
+        "_subtract_num_rejected_tokens_tpu",
+        "_subtract_rejected_packed_tpu",
+        "_extract_draft_token_ids_tpu",
+    )
+    for name in glue_names:
+        monkeypatch.setattr(glue, name, getattr(glue, name))
     tpu_runner._install_direct_dispatch()
     after = {name: getattr(tpu_runner, name) for name in names}
     assert all(after[n] is not before[n] for n in names)
+    assert all(
+        isinstance(getattr(glue, n), direct_dispatch.DirectDispatch) for n in glue_names
+    )
     assert isinstance(
         tpu_runner._update_read_offsets_compiled, direct_dispatch.DirectDispatch
     )
