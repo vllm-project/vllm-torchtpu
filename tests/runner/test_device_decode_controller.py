@@ -18,6 +18,7 @@ checks that turn it off."""
 import contextlib
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from device_decode_test_utils import (
@@ -25,6 +26,8 @@ from device_decode_test_utils import (
     FLAG,
     MAX_LOGPROBS,
     MAX_NUM_REQS,
+    VOCAB,
+    FakeModel,
     SimEngine,
     enable_device_decode,
     make_runner,
@@ -32,19 +35,28 @@ from device_decode_test_utils import (
 )
 from vllm import SamplingParams
 from vllm.config.aux_output import AuxOutputConfig
+from vllm.v1.outputs import LogprobsLists
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.sample.sampler_math import sample_from_logits_impl
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import CANDIDATE_BLOCK
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.device_decode import controller as controller_mod
+from vllm_torchtpu.runner.device_decode import head as head_mod
 from vllm_torchtpu.runner.device_decode.controller import (
     ENCODER_OR_KV,
     STRUCTURED_OUTPUT,
+    VERIFY_TIES,
     DeviceDecodeController,
     DeviceDecodeState,
     stock_uniform,
     stock_uniform_key,
 )
-from vllm_torchtpu.runner.device_decode.head import SamplerVariant, head_key
+from vllm_torchtpu.runner.device_decode.head import (
+    NO_LOGPROBS,
+    SamplerVariant,
+    head_key,
+)
 from vllm_torchtpu.runner.device_decode.inputs import DecodeShape
 from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
 from vllm_torchtpu.runner.device_decode.slots import (
@@ -864,16 +876,18 @@ def _sample_a_wrong_first_token(monkeypatch, engine):
     monkeypatch.setattr(controller_mod, "decode_head", wrong_first_token)
 
 
-def _return_a_wrong_first_logprob(monkeypatch):
+def _return_a_wrong_first_logprob(monkeypatch, bit: int = 22):
     """Makes every device step return a wrong logprob for its first row: one
-    bit of the sampled token's logprob value flipped in the copied buffer."""
+    bit of the sampled token's logprob value flipped in the copied buffer.
+    Bit 22, the top mantissa bit, moves it by a quarter or more; bit 0 by one
+    ULP, which verify mode allows."""
     decode_head = controller_mod.decode_head
 
     def wrong_first_logprob(*args, **kwargs):
         tokens, packed = decode_head(*args, **kwargs)
         cols = (packed.shape[1] - 3) // 2
         assert cols > 0, "the step returns no logprobs"
-        packed[0, 2 + cols] ^= 1
+        packed[0, 2 + cols] ^= 1 << bit
         return tokens, packed
 
     monkeypatch.setattr(controller_mod, "decode_head", wrong_first_logprob)
@@ -940,3 +954,309 @@ def test_verify_mode_stops_a_tensor_parallel_engine(monkeypatch):
     slots.last_token[slots.slot_of("a")] += 1
     with pytest.raises(DeviceDecodeInvariantError, match="input token"):
         engine.step()
+
+
+def test_a_wrong_sample_stops_a_tensor_parallel_engine(monkeypatch):
+    engine, _ = _verify_engine(monkeypatch)
+    engine.runner.parallel_config.tensor_parallel_size = 2
+    _sample_a_wrong_first_token(monkeypatch, engine)
+    with pytest.raises(DeviceDecodeInvariantError, match="not a tie"):
+        engine.run_until_done()
+
+
+def _tie_the_top_logit_of_every_row(monkeypatch):
+    """Gives each row's top logit a twin at another token, so that a greedy
+    row has two argmaxes."""
+    compute_logits = FakeModel.compute_logits
+
+    def tied(self, hidden_states):
+        logits = compute_logits(self, hidden_states)
+        top = logits.max(dim=-1, keepdim=True)
+        twin = (top.indices + VOCAB // 2) % VOCAB
+        return logits.scatter(-1, twin, top.values)
+
+    monkeypatch.setattr(FakeModel, "compute_logits", tied)
+
+
+def _break_ties_at_the_last_index(monkeypatch):
+    """Makes the head take the last of tied maxima, not the first as the stock
+    sampler does: the same sampler on the vocabulary reversed."""
+    sample = head_mod.sample_from_logits_impl
+
+    def last_index_on_ties(logits, temperatures, u, *args, **kwargs):
+        flipped = sample(logits.flip(-1), temperatures, u.flip(-1), *args, **kwargs)
+        return logits.shape[-1] - 1 - flipped
+
+    monkeypatch.setattr(head_mod, "sample_from_logits_impl", last_index_on_ties)
+
+
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_verify_mode_takes_a_greedy_tie(monkeypatch, tensor_parallel_size):
+    """A greedy row whose two top logits are equal may sample either. Here
+    the head takes the other one than the stock sampler on every greedy row:
+    the token, its logprob and its rank differ only by the tie, so no check
+    fails and the path stays on, with tensor parallelism too."""
+    _tie_the_top_logit_of_every_row(monkeypatch)
+    engine, _ = _verify_engine(monkeypatch)
+    engine.runner.parallel_config.tensor_parallel_size = tensor_parallel_size
+    _break_ties_at_the_last_index(monkeypatch)
+    engine.run_until_done()
+    counters = engine.controller.counters()
+    assert counters.get("verify_mismatches", 0) == 0, engine.controller.disabled_reason
+    assert counters[VERIFY_TIES] > 0, counters
+    assert engine.controller.enabled
+    # "b" is greedy. From the fourth step on the head takes the later of each
+    # row's two tied tokens, which is in the upper half of the vocabulary.
+    later = engine.tokens["b"][0][3:]
+    assert later and all(token >= VOCAB // 2 for token in later), engine.tokens
+
+
+def test_verify_mode_takes_a_logprob_one_ulp_off(monkeypatch):
+    """A device step whose sampled-token logprob is one ULP off the stock
+    one is no mismatch (`_LOGPROB_ULPS`): the device results stand and the
+    path stays on."""
+    engine, reference = _verify_engine(monkeypatch)
+    verified_before = engine.controller.counters()["verify_steps"]
+    _return_a_wrong_first_logprob(monkeypatch, bit=0)
+    for e in (engine, reference):
+        e.run_until_done()
+    assert engine.tokens == reference.tokens
+    assert engine.logprobs != reference.logprobs
+    counters = engine.controller.counters()
+    assert counters.get("verify_mismatches", 0) == 0, engine.controller.disabled_reason
+    # Every step verified after the change differs by that ULP.
+    verified = counters["verify_steps"] - verified_before
+    assert counters[VERIFY_TIES] == verified > 0, counters
+    assert engine.controller.enabled
+
+
+def test_verify_scores_draw_the_stock_noise_again(monkeypatch):
+    """On a random step, the scores verify mode checks a tie on use the
+    noise and sampling params the stock sampler got, row for row: the host
+    draws each row's noise from its slot's seed and its position."""
+    engine, _ = _verify_engine(monkeypatch)
+    runner = engine.runner
+    sample = runner.sample_from_logits_func
+    stock_inputs = []
+
+    def recording(logits, temperatures, u, top_k, top_p, **kwargs):
+        stock_inputs.append((logits, temperatures, u, top_k, top_p))
+        return sample(logits, temperatures, u, top_k, top_p, **kwargs)
+
+    monkeypatch.setattr(runner, "sample_from_logits_func", recording)
+    head_mismatch = controller_mod._head_mismatch
+    checked = []
+
+    def checking(copy_state, stock_tokens, stock_logprobs, scores):
+        if not scores.variant.all_greedy:
+            logits, temperatures, u, top_k, top_p = stock_inputs[-1]
+            rows = np.arange(stock_tokens.shape[0])
+            live = torch.from_numpy(rows)
+            want = controller_mod._sampling_scores(
+                logits[live],
+                temperatures[live],
+                u[live],
+                top_k[live],
+                top_p[live],
+                scores.variant,
+            )
+            assert torch.equal(scores.noise_rows(rows, logits.shape[-1]), u[live])
+            assert torch.equal(scores.score_rows(rows), want)
+            checked.append(rows.size)
+        return head_mismatch(copy_state, stock_tokens, stock_logprobs, scores)
+
+    monkeypatch.setattr(controller_mod, "_head_mismatch", checking)
+    engine.run_until_done()
+    assert checked and engine.controller.counters().get("verify_mismatches", 0) == 0
+
+
+# Per-row (temperature, top_k, top_p) and the variant the stock sampler picks:
+# no top-k/top-p, top-k/top-p, and top-k candidates.
+_SCORE_CASES = {
+    "random": ([(0.7, 0, 1.0), (0.0, 0, 1.0), (1.3, 0, 1.0)], (False, 0, False)),
+    "top_k_top_p": ([(0.7, 5, 1.0), (0.0, 0, 0.9), (1.0, 3, 0.8)], (False, 0, True)),
+    "candidates": ([(0.7, 1, 1.0), (1.0, 2, 0.9), (0.0, 2, 1.0)], (False, 4, True)),
+}
+
+
+@pytest.mark.parametrize("case", list(_SCORE_CASES))
+def test_sampling_scores_take_the_stock_samplers_argmax(case):
+    """`_sampling_scores` is the stock sampler's math up to its argmax."""
+    rows, flags = _SCORE_CASES[case]
+    variant = SamplerVariant(*flags, NO_LOGPROBS)
+    gen = torch.Generator().manual_seed(len(case))
+    num_rows, vocab = 48, 8 * CANDIDATE_BLOCK
+    params = [rows[i % len(rows)] for i in range(num_rows)]
+    temperatures = torch.tensor([[t] for t, _, _ in params], dtype=torch.bfloat16)
+    top_k = torch.tensor([[k] for _, k, _ in params], dtype=torch.int32)
+    top_p = torch.tensor([[p] for _, _, p in params])
+    logits = (torch.randn(num_rows, vocab, generator=gen) * 3).to(torch.bfloat16)
+    u = torch.rand(num_rows, vocab, generator=gen)
+    scores = controller_mod._sampling_scores(
+        logits, temperatures, u, top_k, top_p, variant
+    )
+    tokens = sample_from_logits_impl(
+        logits,
+        temperatures,
+        u,
+        top_k,
+        top_p,
+        all_greedy=False,
+        topk_candidates=variant.topk_candidates,
+        apply_topk_topp=variant.apply_topk_topp,
+    )
+    assert torch.equal(scores.argmax(dim=-1, keepdim=True), tokens)
+
+
+def _copied(tokens, logprobs=None):
+    """The parts of a landed device-step copy that `_head_mismatch` reads."""
+    return SimpleNamespace(
+        wait=lambda: None,
+        sampled_token_ids_cpu=torch.tensor(tokens, dtype=torch.int64).view(-1, 1),
+        packed_logprobs=lambda: logprobs,
+    )
+
+
+def _random_scores(logits, temperature=0.7):
+    """`_StockScores` of a random step without top-k/top-p over `logits`,
+    every row at `temperature`."""
+    rows = logits.shape[0]
+    scores = controller_mod._StockScores(
+        logits, SamplerVariant(False, 0, False, NO_LOGPROBS)
+    )
+    scores.set_sampler_inputs(
+        (
+            torch.full((rows, 1), temperature, dtype=logits.dtype),
+            torch.zeros((rows, 1), dtype=torch.int32),
+            torch.ones((rows, 1)),
+        ),
+        (torch.zeros(rows + 1, dtype=torch.int32),) * 2,
+        np.arange(rows, dtype=np.int32),
+        np.zeros(rows, dtype=np.int32),
+    )
+    return scores
+
+
+def test_a_sampled_row_is_a_tie_only_where_its_scores_tie(monkeypatch):
+    """A sampled row may differ where both tokens' scores, the tempered
+    logits plus the noise, equal the row's maximum: here two tokens of equal
+    logits draw equal noise. Where the noise differs, so do the scores, and
+    the row must match."""
+    vocab = 16
+    logits = torch.zeros((8, vocab), dtype=torch.bfloat16)
+    logits[0, [3, 9]] = 4.0
+    scores = _random_scores(logits)
+    u = torch.full((1, vocab), 0.5)
+    u[0, [3, 9]] = 0.999
+    monkeypatch.setattr(scores, "noise_rows", lambda rows, vocab_size: u)
+    stock = torch.tensor([[3]])
+    assert controller_mod._head_mismatch(_copied([9]), stock, None, scores) == (
+        None,
+        True,
+    )
+    assert controller_mod._head_mismatch(_copied([3]), stock, None, scores) == (
+        None,
+        False,
+    )
+    u[0, 9] = 0.998
+    mismatch, differs = controller_mod._head_mismatch(_copied([9]), stock, None, scores)
+    assert differs and "sampled token 9 on the device and 3" in mismatch
+    # A token outside the vocabulary is no tie either.
+    mismatch, _ = controller_mod._head_mismatch(_copied([vocab]), stock, None, scores)
+    assert "not a tie" in mismatch
+
+
+def _logprob_lists(ids, values, ranks):
+    return LogprobsLists(
+        logprob_token_ids=np.array(ids, dtype=np.int32),
+        logprobs=np.array(values, dtype=np.float32),
+        sampled_token_ranks=np.array(ranks, dtype=np.int32),
+    )
+
+
+def _greedy_logprob_case():
+    """One greedy row of logits with ties at 8 and at 6, its stock logprobs
+    (the sampled token 1, then the top 5) and the scores over it."""
+    logits = torch.zeros((8, 16), dtype=torch.bfloat16)
+    logits[0, 1:8] = torch.tensor([9, 8, 8, 7, 6, 6, 6], dtype=torch.bfloat16)
+    logprobs = torch.log_softmax(logits[0].float(), dim=-1).numpy()
+    ids = [1, 1, 2, 3, 4, 5]
+    stock = _logprob_lists([ids], [logprobs[ids]], [1])
+    scores = controller_mod._StockScores(logits, SamplerVariant(True, 0, True, 5))
+    return logprobs, stock, scores
+
+
+@pytest.mark.parametrize(
+    ("ids", "reason"),
+    [
+        ([1, 1, 3, 2, 4, 5], None),  # 2 and 3 tie at 8
+        ([1, 1, 2, 3, 4, 7], None),  # 5, 6 and 7 tie at 6, at the cut
+        ([1, 2, 1, 3, 4, 5], "top logprob ids"),  # 9 and 8
+        ([1, 1, 2, 3, 4, 0], "top logprob ids"),  # token 0's logit is 0
+        ([1, 1, 2, 3, 4, 99], "top logprob ids"),  # outside the vocabulary
+        ([2, 1, 2, 3, 4, 5], "the sampled token's id"),
+    ],
+)
+def test_logprob_ids_may_move_only_among_equal_logits(ids, reason):
+    logprobs, stock, scores = _greedy_logprob_case()
+    values = [logprobs[i] if i < 16 else 0.0 for i in ids]
+    dev = _logprob_lists([ids], [values], [1])
+    mismatch, differs = controller_mod._head_mismatch(
+        _copied([1], dev), torch.tensor([[1]]), stock, scores
+    )
+    assert differs
+    if reason is None:
+        assert mismatch is None
+    else:
+        assert f"logprobs differ from the stock gather_logprobs ({reason})" in mismatch
+
+
+@pytest.mark.parametrize(
+    ("shift", "rank", "reason"),
+    [
+        (2.0**-17, 1, None),
+        (-(2.0**-17), 1, None),
+        (2.0**-16, 1, "values"),
+        (0.0, 2, "the sampled token's rank"),
+    ],
+)
+def test_logprob_values_may_differ_by_a_few_ulps(shift, rank, reason):
+    """The tolerance is `_LOGPROB_ULPS` = 8 float32 ULPs at |row max| +
+    ln(vocab size) = 9 + ln 16: 8 * 2**-20 = 2**-17. A value moved by twice
+    that, or a wrong rank, is a mismatch."""
+    logprobs, stock, scores = _greedy_logprob_case()
+    values = stock.logprobs.astype(np.float64)
+    values[0, 2] += shift
+    dev = _logprob_lists(stock.logprob_token_ids, values, [rank])
+    mismatch, differs = controller_mod._head_mismatch(
+        _copied([1], dev), torch.tensor([[1]]), stock, scores
+    )
+    assert differs
+    if reason is None:
+        assert mismatch is None
+    else:
+        assert f"({reason})" in mismatch
+
+
+def test_tied_tokens_compare_logprobs_under_the_stock_normalizer(monkeypatch):
+    """Where a sampled row's tokens tie in score but not in logit, the
+    device's sampled-token logprob and rank are its own token's: the stock
+    row's normalizer applied to that token's logit, and its rank."""
+    logits = torch.zeros((8, 16), dtype=torch.bfloat16)
+    logits[0, [3, 9, 11]] = torch.tensor([5.0, 4.0, 4.5], dtype=torch.bfloat16)
+    scores = _random_scores(logits)
+    tie = torch.zeros((1, 16))
+    tie[0, [3, 9]] = 7.0
+    monkeypatch.setattr(scores, "score_rows", lambda rows: tie)
+    logprobs = torch.log_softmax(logits[0].float(), dim=-1).numpy()
+    stock = _logprob_lists([[3, 3]], [[logprobs[3], logprobs[3]]], [1])
+
+    def check(value, rank):
+        dev = _logprob_lists([[9, 3]], [[value, logprobs[3]]], [rank])
+        return controller_mod._head_mismatch(
+            _copied([9], dev), torch.tensor([[3]]), stock, scores
+        )
+
+    assert check(logprobs[9], 3) == (None, True)
+    assert "(values)" in check(logprobs[3], 3)[0]
+    assert "(the sampled token's rank)" in check(logprobs[9], 1)[0]
