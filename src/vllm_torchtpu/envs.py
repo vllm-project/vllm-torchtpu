@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
+    TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -1050,6 +1051,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # precedence over TPU_MINIMAX_M3_FP8_SPLIT_BF16. Default off.
     "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", default=False
+    ),
+    # More fp8 linears on TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM's VMEM-weight
+    # split kernel, independent of that flag: comma list of
+    # "<prefix suffix>:<max rows>", e.g. "shared_experts.down_proj:8" (the
+    # c16 T8 shared-expert down weight, 2.4 MB, is not prefetched by XLA and
+    # its dot fusion streams it at ~0.65 TB/s). Same terms and bits as the
+    # default (f32) split. Empty = off.
+    "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS", ""
     ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small

@@ -122,16 +122,49 @@ _split_e4m3_vmem.register_fake(
 )
 
 
+def _vmem_projs(spec: str) -> tuple[tuple[str, int], ...]:
+    """TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS: "<suffix>:<max rows>,..." ->
+    ((suffix, max rows), ...); an entry without ":" has no row cap."""
+    out = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        suffix, _, cap = item.partition(":")
+        out.append((suffix.strip(), int(cap) if cap.strip() else 1 << 30))
+    return tuple(out)
+
+
 def _vmem_dot_applies(layer: torch.nn.Module, w8: torch.Tensor, rows: int) -> bool:
-    """TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM on a qkv_proj whose call fits the
-    cheap VMEM limit: the 9 MiB TP8 qkv weight fits at every decode bucket,
-    TP2's 36 MiB never does."""
-    if not envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM or w8.dim() != 2:
+    """TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM on a qkv_proj, or a linear listed in
+    TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS within its row cap, whose call fits
+    the cheap VMEM limit: the 9 MiB TP8 qkv weight fits at every decode
+    bucket, TP2's 36 MiB never does."""
+    if w8.dim() != 2:
+        return False
+    prefix = getattr(layer, "prefix", "")
+    listed = envs.TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM and prefix.endswith("qkv_proj")
+    if not listed and envs.TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS:
+        listed = any(
+            prefix.endswith(suffix) and rows <= cap
+            for suffix, cap in _vmem_projs(envs.TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS)
+        )
+    if not listed:
         return False
     k, n = w8.shape
-    return getattr(layer, "prefix", "").endswith(
-        "qkv_proj"
-    ) and e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+    if e4m3_dot.vmem_limit_bytes(rows, k, n) > e4m3_dot.MAX_VMEM_LIMIT:
+        return False
+    name = ".".join(prefix.split(".")[-2:])
+    if not prefix.endswith("qkv_proj") and (name, rows) not in _VMEM_LOGGED:
+        # Trace time, once per (linear kind, bucket).
+        _VMEM_LOGGED.add((name, rows))
+        logger.warning(
+            "fp8 split VMEM dot: %s [%d, %d] at %d rows "
+            "(TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS)", name, k, n, rows)
+    return True
+
+
+_VMEM_LOGGED: set[tuple[str, int]] = set()
 
 
 def _e4m3_rows_matmul(

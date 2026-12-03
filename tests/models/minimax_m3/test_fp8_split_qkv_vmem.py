@@ -142,3 +142,73 @@ def test_split_dot_compiles_for_tpu7x(rows):
     )
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
         f.lower(x, w, s).compile()
+
+
+# TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS: more linears on the same kernel.
+_SHARED_DOWN = "model.layers.3.mlp.shared_experts.down_proj"
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_vmem_kernel_matches_default_split_shared_down(rows):
+    """TP8 shared-expert down weight [384, 6144]: same bits as the default split."""
+    x, w, s = _case(rows, 384, 6144, 100 + rows)
+    want = fp8_split.split_e4m3_matmul(x, w, s)
+    got = fp8_split.split_e4m3_dot_matmul(x, w, s, _interpret_split_dot)
+    np.testing.assert_array_equal(
+        np.asarray(got.astype(jnp.float32)), np.asarray(want.astype(jnp.float32))
+    )
+
+
+def test_vmem_projs_parse():
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    assert quant._vmem_projs("") == ()
+    assert quant._vmem_projs("shared_experts.down_proj:8, o_proj") == (
+        ("shared_experts.down_proj", 8),
+        ("o_proj", 1 << 30),
+    )
+
+
+@pytest.mark.parametrize(
+    "spec,qkv_flag,prefix,rows,want",
+    [
+        ("", False, _SHARED_DOWN, 8, False),  # default off
+        ("shared_experts.down_proj:8", False, _SHARED_DOWN, 8, True),
+        ("shared_experts.down_proj:8", False, _SHARED_DOWN, 16, False),  # row cap
+        ("shared_experts.down_proj:8", False, "model.layers.0.mlp.down_proj", 8, False),
+        ("shared_experts.down_proj:8", False, "model.layers.0.self_attn.qkv_proj", 8, False),
+        ("shared_experts.down_proj:8", True, "model.layers.0.self_attn.qkv_proj", 64, True),
+        ("", True, _SHARED_DOWN, 8, False),  # QKV flag alone keeps other linears off
+    ],
+)
+def test_vmem_dot_applies_projs(monkeypatch, spec, qkv_flag, prefix, rows, want):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3 import quant
+
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_PROJS", spec)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", qkv_flag)
+    k, n = (6144, 1536) if prefix.endswith("qkv_proj") else (384, 6144)
+    layer = _Linear(k, n, prefix)
+    assert quant._vmem_dot_applies(layer, layer.weight, rows) is want
+
+
+@pytest.mark.parametrize("rows", [4, 8])
+def test_split_dot_compiles_for_tpu7x_shared_down(rows):
+    """Mosaic lowers the VMEM split dot deviceless for tpu7x at the TP8
+    shared-expert down weight shape [384, 6144]."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    topo = _tpu7x_topology()
+    mesh = jax.sharding.Mesh(np.array(topo.devices[:1]), ("x",))
+    sh = NamedSharding(mesh, P())
+    k, n = 384, 6144
+    assert e4m3_dot.vmem_limit_bytes(rows, k, n) <= e4m3_dot.MAX_VMEM_LIMIT
+    x = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16, sharding=sh)
+    w = jax.ShapeDtypeStruct((k, n), jnp.float8_e4m3fn, sharding=sh)
+    s = jax.ShapeDtypeStruct((n,), jnp.bfloat16, sharding=sh)
+    f = jax.jit(
+        lambda x, w, s: fp8_split.split_e4m3_dot_matmul(x, w, s, e4m3_dot.split_dot)
+    )
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        f.lower(x, w, s).compile()
