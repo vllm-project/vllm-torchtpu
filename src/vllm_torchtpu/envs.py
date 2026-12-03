@@ -1046,11 +1046,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # output in VMEM (TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS=64) and the backbone's bf16
     # reduce-scatter wire (TPU_DCP_RS_OUT_PRECISION, on by default). The table holds
     # 64 because a serving A/B measured it faster there against its control, and 80
-    # because the same A/B read 80-token steps faster too, by less and without a
-    # control for that count. Other models and DCP sizes are unmeasured. A serving
-    # A/B that shows the sized limit faster in another configuration adds that token
-    # count to the table and turns this on by default there; once it is on by
-    # default wherever it applies, the flag goes. A slowdown keeps it off there.
+    # on weaker evidence: in the same A/B, whose on arm also capped the 80-token MLA
+    # decode call's scoped VMEM, the 80-token steps were faster too, by less and
+    # without a control for that count, so that reading is not this entry's alone.
+    # Other models and DCP sizes are unmeasured. A serving A/B that shows the sized
+    # limit faster in another configuration adds that token count to the table and
+    # turns this on by default there; once it is on by default wherever it applies,
+    # the flag goes. A slowdown keeps it off there.
     "TPU_LSE_RESCALE_RIGHT_SIZE": env_bool("TPU_LSE_RESCALE_RIGHT_SIZE", default=False),
     # Its o_proj and all-reduce run in chunks of this many tokens (a multiple
     # of 128), pipelined: each chunk's all-reduce under the next chunk's
