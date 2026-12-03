@@ -472,8 +472,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # path. "first": only the first Engram layer (layer 1, which only layer 0
     # can hide; later layers keep the host path, overlapped with the layers
     # before them); "all": every Engram layer; "off": keep all layers on the
-    # host path; "auto" (default): "first" when the EP group has >= 16 ranks,
-    # else "off". Each HBM layer costs ~11.8 GiB per rank at 8 ranks per node.
+    # host path, e.g. to give a KV-bound workload the table's HBM back; "auto"
+    # (default): "first" wherever the HBM lookup applies, else the host path.
+    # Each HBM layer costs ~11.8 GiB per rank at 8 ranks per node.
     "TPU_DEEPSEEK_V41_ENGRAM_HBM": env_with_choices(
         "TPU_DEEPSEEK_V41_ENGRAM_HBM",
         "auto",

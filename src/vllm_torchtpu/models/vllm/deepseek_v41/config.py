@@ -187,6 +187,7 @@ def verify_and_update_config(config: "VllmConfig") -> None:
             "deprecated; use --engram-config instead"
         )
     parallel = config.parallel_config
+    _default_head_sharded_engram(config)
     if envs.TPU_DEEPSEEK_V41_IMPL != "v2":
         raise ValueError("DSV41 serving uses v2; remove TPU_DEEPSEEK_V41_IMPL")
     if config.kernel_config.moe_backend != "auto":
@@ -232,6 +233,28 @@ def verify_and_update_config(config: "VllmConfig") -> None:
             raise ValueError("CED with prefix caching requires --swa-bounded-replay")
     validate_environment(policy)
     policy.publish(config)
+
+
+def _default_head_sharded_engram(config: "VllmConfig") -> None:
+    """Head-shard the host Engram tables when Engram layer 1 can serve from HBM.
+
+    vLLM shares one host copy across co-located DP ranks unless
+    ``dp_shared_memory`` is set; the HBM lookup (``TPU_DEEPSEEK_V41_ENGRAM_HBM``)
+    needs each rank's head shard instead. Head-sharded tables with layer 1 in
+    HBM measured 8.03 vs 8.77 ms p90 TPOT against the shared host path (AgentX
+    c256, v7x-8 DP8/EP8). An explicit ``dp_shared_memory`` is left untouched.
+    """
+    engram = config.engram_config
+    parallel = config.parallel_config
+    if (
+        engram.dp_shared_memory is None
+        and engram.cpu_offload
+        and envs.TPU_DEEPSEEK_V41_ENGRAM_HBM.lower() != "off"
+        and parallel.data_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+        and parallel.enable_expert_parallel
+    ):
+        engram.dp_shared_memory = False
 
 
 def engram_cpu_offload(config: "VllmConfig") -> bool:
