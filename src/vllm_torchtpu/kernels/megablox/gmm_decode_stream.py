@@ -132,7 +132,10 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
-        _stream(*refs, fold=None, **kw)
+        refs = list(refs)
+        # row_mask: the second output (after out_hbm, refs[7]) is the row mask.
+        mask_ref = refs.pop(8) if kw.pop("row_mask", False) else None
+        _stream(*refs, fold=None, mask_ref=mask_ref, **kw)
         return
     (gs_ref, go_ref, vc_ref, hid_hbm, rev_ref, wt_ref, w1_hbm, s1_hbm, w2_hbm,
      s2_hbm, out_hbm, x_ref, a_ref, buf_ref, comb_ref, ost_ref, w_ref, s_ref,
@@ -187,6 +190,7 @@ def _stream(
     zslab=None,  # VMEM [16, N] out dtype: zeros for the out rows past the prefix (zero_tail)
     zsem=None,  # DMA [1] (zero_tail)
     *,
+    mask_ref=None,  # VMEM [Mp, 1] int32 out: 1 on the prefix's rows (row_mask)
     num_groups: int,
     chunk: int,
     slots: int,
@@ -244,6 +248,9 @@ def _stream(
     # zero_tail: the entries write out rows [0, ceil16(total)) (the last slab's
     # rows past the groups as zeros); the 16-row slabs above it get zeros from
     # a VMEM slab, copied under the weight stream and waited for at the end.
+    if mask_ref is not None:
+        rows_iota = lax.broadcasted_iota(jnp.int32, mask_ref.shape, 0)
+        mask_ref[...] = (rows_iota < total).astype(jnp.int32)
     tail_slabs = 0 if zslab is None else out_hbm.shape[0] // _SUB
     tail_from = pl.cdiv(total, _SUB) * _SUB
 
@@ -682,11 +689,14 @@ def gmm_decode_stream_mlp(
     interpret: bool = False,
     w_load: str = "tile",
     zero_tail: bool = False,
-) -> jax.Array:
+    row_mask: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """With zero_tail, every out row past the expert-sorted prefix
     (sum(group_sizes) rows) is zero, so a consumer need not mask them
     (TPU_MOE_DECODE_STREAM_ZERO_TAIL); else rows past the prefix's last
-    16-row slab are left unwritten."""
+    16-row slab are left unwritten. With row_mask, also returns int32
+    [Mp, 1], 1 on the prefix's rows (a VMEM output the consumer masks with,
+    in place of an XLA iota < sum(group_sizes); TPU_MOE_DECODE_STREAM_ROW_MASK)."""
     size_m, k1 = lhs.shape
     g, _, n = rhs1.shape
     f = rhs2.shape[1]
@@ -713,6 +723,7 @@ def gmm_decode_stream_mlp(
         bf16_from=bf16_from,
         fuse_act=fuse_act,
         w_load=w_load,
+        row_mask=row_mask,
     )
     w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * n * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
@@ -720,11 +731,20 @@ def gmm_decode_stream_mlp(
     return call(
         kernel,
         **extra,
-        out_shape=jax.ShapeDtypeStruct((size_m, n), out_dtype),
+        out_shape=(
+            (
+                jax.ShapeDtypeStruct((size_m, n), out_dtype),
+                jax.ShapeDtypeStruct((size_m, 1), jnp.int32),
+            )
+            if row_mask
+            else jax.ShapeDtypeStruct((size_m, n), out_dtype)
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[hbm, hbm, hbm, hbm, hbm],
-            out_specs=hbm,
+            out_specs=(
+                (hbm, pl.BlockSpec(memory_space=pltpu.VMEM)) if row_mask else hbm
+            ),
             scratch_shapes=[
                 pltpu.VMEM((3, k1 // chunk_rows, mcap, chunk_rows), lhs.dtype),
                 pltpu.VMEM((2, mcap, n), jnp.float32),
@@ -749,7 +769,8 @@ def gmm_decode_stream_mlp(
             disable_bounds_checks=True,
         ),
         name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}-c_{chunk_rows}x{slots}-{w_load}"
-        f"-b_{'_'.join(map(str, buckets))}{'-zt' if zero_tail else ''}",
+        f"-b_{'_'.join(map(str, buckets))}{'-zt' if zero_tail else ''}"
+        f"{'-rm' if row_mask else ''}",
         cost_estimate=pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + size_m * (k1 + n) * 2,

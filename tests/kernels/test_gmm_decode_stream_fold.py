@@ -281,7 +281,10 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
     )
 
 
-def _zero_tail_moe(monkeypatch, zero_tail: bool, drop_zero_tail: bool = False):
+def _zero_tail_moe(
+    monkeypatch, zero_tail: bool, drop_zero_tail: bool = False,
+    row_mask: bool = False, bad_mask: bool = False,
+):
     """fused_moe_func on a c16-like EP one-hot decode step (24 tokens, top-4,
     the dense one-hot permute and combine) through the streamed kernel in
     interpret mode, with TPU_MOE_DECODE_STREAM_ZERO_TAIL as given.
@@ -292,6 +295,7 @@ def _zero_tail_moe(monkeypatch, zero_tail: bool, drop_zero_tail: bool = False):
 
     jax.clear_caches()
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_ZERO_TAIL", "1" if zero_tail else "0")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_ROW_MASK", "1" if row_mask else "0")
     monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
     monkeypatch.setattr(S, "eligible", lambda *a: None)
     # CPU: the bf16 sublane tile gmm_v2_mlp pads lhs rows to asks the TPU.
@@ -305,7 +309,10 @@ def _zero_tail_moe(monkeypatch, zero_tail: bool, drop_zero_tail: bool = False):
         seen.append(k.get("zero_tail"))
         if drop_zero_tail:
             k["zero_tail"] = False
-        return stream(*a, **k)
+        out = stream(*a, **k)
+        if bad_mask:  # the fault: a mask that keeps every row
+            out = (out[0], jnp.ones_like(out[1]))
+        return out
 
     monkeypatch.setattr(S, "gmm_decode_stream_mlp", run)
     num_tokens, topk, ep = 24, 4, 8
@@ -336,4 +343,14 @@ def test_fused_moe_func_zero_tail_same_values(monkeypatch):
     assert np.isfinite(base).all()
     assert np.array_equal(got, base)
     bad = _zero_tail_moe(monkeypatch, True, drop_zero_tail=True)
+    assert not np.array_equal(bad, base)
+
+
+def test_fused_moe_func_row_mask_same_values(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_ROW_MASK: the kernel's mask gives the same bits
+    as the XLA iota mask; a mask that keeps the unwritten rows does not."""
+    base = _zero_tail_moe(monkeypatch, False)
+    got = _zero_tail_moe(monkeypatch, False, row_mask=True)
+    assert np.array_equal(got, base)
+    bad = _zero_tail_moe(monkeypatch, False, row_mask=True, bad_mask=True)
     assert not np.array_equal(bad, base)
