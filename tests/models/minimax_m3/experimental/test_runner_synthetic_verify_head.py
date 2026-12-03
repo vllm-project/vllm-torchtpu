@@ -21,9 +21,8 @@ import types
 import pytest
 import torch
 
-from vllm_torchtpu.models.minimax_m3.experimental.runner import (
-    MiniMaxM3Runner as TPUModelRunner,
-)
+from vllm_torchtpu.models.minimax_m3.experimental import runner as mm_runner
+from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
 from vllm_torchtpu.models.minimax_m3.experimental.sample.rejection_sampler import (
     _synthetic_sample_and_assemble_rng_impl,
     _synthetic_verify_rows_rng_impl,
@@ -33,7 +32,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.sample.rejection_sampler impor
 
 
 def _head_body():
-    fn = TPUModelRunner.synthetic_verify_head
+    fn = mm_runner.synthetic_verify_head
     return getattr(fn, "_torchdynamo_orig_callable", fn)
 
 
@@ -79,7 +78,6 @@ def test_fused_head_matches_three_programs(
     gen = torch.Generator().manual_seed(num_reqs * 100 + padded_len)
     w = torch.randn(hidden, vocab, generator=gen).to(dtype)
     model = types.SimpleNamespace(compute_logits=lambda h: h @ w)
-    fake_self = types.SimpleNamespace(model=model)
     hs = torch.randn(padded_len, hidden, generator=gen).to(dtype)
     draft, lens, seg, grp, target, bonus, final = _inputs(
         num_reqs, padded_reqs, k, padded_len, gen
@@ -117,7 +115,7 @@ def test_fused_head_matches_three_programs(
             **variant,
         )
         out, c3 = _head_body()(
-            fake_self,
+            model,
             hs,
             draft,
             lens,
@@ -147,11 +145,11 @@ def test_fusion_applies_only_to_decode_only_chunks(monkeypatch):
     monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_HEAD_FUSION", True, raising=False)
     monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_INGRAPH_RNG", True, raising=False)
     md = types.SimpleNamespace(draft_token_ids=torch.zeros(24, dtype=torch.int32))
-    applies = TPUModelRunner._synthetic_head_fusion_applies
-    assert applies(None, torch.zeros(24, 4), md)
-    assert not applies(None, torch.zeros(8192, 4), md)
+    applies = MiniMaxM3Hooks._synthetic_head_fusion_applies
+    assert applies(torch.zeros(24, 4), md)
+    assert not applies(torch.zeros(8192, 4), md)
     md.draft_token_ids = None
-    assert not applies(None, torch.zeros(24, 4), md)
+    assert not applies(torch.zeros(24, 4), md)
     md.draft_token_ids = torch.zeros(24, dtype=torch.int32)
     monkeypatch.setattr(envs, "TPU_SPEC_SYNTHETIC_INGRAPH_RNG", False, raising=False)
-    assert not applies(None, torch.zeros(24, 4), md)
+    assert not applies(torch.zeros(24, 4), md)

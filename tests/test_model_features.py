@@ -53,11 +53,12 @@ def _directories(monkeypatch, **providers):
     monkeypatch.setattr(models, "MODEL_DIRECTORIES", tuple(providers))
 
 
-def test_main_has_no_directory_and_no_feature(monkeypatch):
+def test_listed_directories_ask_nothing_for_another_model(monkeypatch):
     monkeypatch.undo()
     model_features.reset()
-    assert models.MODEL_DIRECTORIES == ()
-    model_features.configure(_config())
+    model_features.configure(
+        SimpleNamespace(model_config=SimpleNamespace(architecture="Other"))
+    )
     assert model_features.current() == model_features.SharedFeatures()
 
 

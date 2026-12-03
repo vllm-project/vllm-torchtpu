@@ -13,6 +13,8 @@
 # limitations under the License.
 """MiniMax M3 registers through its model directory at plugin load."""
 
+from types import SimpleNamespace
+
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
@@ -28,7 +30,7 @@ from vllm_torchtpu.models.minimax_m3.experimental.model import (
     MiniMaxM3SparseForCausalLM,
 )
 from vllm_torchtpu.models.minimax_m3.experimental.quant import MiniMaxM3QuantConfig
-from vllm_torchtpu.runner.model_runner_registry import _RUNNERS
+from vllm_torchtpu.runner import model_adapters
 
 
 def test_minimax_m3_is_registered() -> None:
@@ -43,9 +45,14 @@ def test_minimax_m3_is_registered() -> None:
         # A lazy hook class delegating to the experimental config hook.
         hook = MODELS_CONFIG_MAP[arch]
         assert hook.__name__ == "TPUMiniMaxM3ConfigHook"
-        assert _RUNNERS[arch] == (
-            "vllm_torchtpu.models.minimax_m3.experimental.runner:MiniMaxM3Runner"
-        )
+        # The stock runner takes the experimental tier's hooks, with the
+        # runtime registrations as its setup.
+        assert arch in model_adapters._FACTORIES
+        assert arch in model_adapters._SETUPS
+    from vllm_torchtpu.models.minimax_m3.experimental.runner import MiniMaxM3Hooks
+
+    runner = SimpleNamespace(model_config=SimpleNamespace(architecture=arch))
+    assert isinstance(model_adapters.select_model_adapter(runner), MiniMaxM3Hooks)
     # The quant config registers from the model config hook (and the runner).
     hook.verify_and_update_model_config(None)
     assert _MODEL_QUANT_CONFIGS["mxfp8"] is MiniMaxM3QuantConfig
@@ -83,3 +90,34 @@ def test_int4_kv_cache_dtype_is_registered() -> None:
         cfg = SimpleNamespace(architectures=[arch])
         assert TpuPlatform.is_kv_cache_dtype_supported("int4_per_token_head", cfg)
     assert TPU_STR_DTYPE_TO_TORCH_DTYPE["int4_per_token_head"] is torch.float8_e4m3fn
+
+
+def test_shared_features_follow_the_reference_flags(monkeypatch) -> None:
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.models import minimax_m3
+    from vllm_torchtpu.models.minimax_m3.experimental import envs
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="MiniMaxM3SparseForCausalLM")
+    )
+    other = SimpleNamespace(model_config=SimpleNamespace(architecture="Other"))
+    assert minimax_m3.shared_features(other) == {}
+    flags = {
+        "TPU_SAMPLING_METADATA_FIXED_SHAPE_COPIES": "sampling_copies_whole",
+        "TPU_SKIP_DEVICE_SAMPLING_METADATA": "skip_device_sampling_metadata",
+        "TPU_HOST_SAMPLING_PARAMS_REUSE": "sampling_params_reuse",
+        "TPU_HOST_STAGE_TIMING_HOST_ONLY": "stage_timing_host_only",
+        "TPU_REUSE_UNCHANGED_BLOCK_TABLES": "block_table_upload_reuse",
+        "TPU_SPEC_GLUE_FUSION": "spec_tail_compiled",
+    }
+    for flag in (*flags, "TPU_SPEC_SUBST_EXTRACT_FUSION"):
+        monkeypatch.setattr(envs, flag, False, raising=False)
+    assert not any(minimax_m3.shared_features(cfg).values())
+    for flag, field in flags.items():
+        monkeypatch.setattr(envs, flag, True, raising=False)
+        assert minimax_m3.shared_features(cfg)[field] is True
+    monkeypatch.setattr(envs, "TPU_SPEC_SUBST_EXTRACT_FUSION", True, raising=False)
+    features = minimax_m3.shared_features(cfg)
+    assert features["subst_fresh_ids"] and features["subst_extract_fused"]
+    # Every name is a SharedFeatures field.
+    model_features.SharedFeatures(**features)

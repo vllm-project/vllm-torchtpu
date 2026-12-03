@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Give every persistent MiniMax-M3 tensor a buffer of its own shape (always
-on; MiniMaxM3Runner.load_model).
+on; MiniMaxM3Hooks.on_load).
 
 torch_tpu hands a compiled program the device buffer behind each argument. A
 parameter or buffer that is a view, or whose storage is a buffer of another

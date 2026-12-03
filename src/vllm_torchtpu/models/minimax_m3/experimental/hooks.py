@@ -39,7 +39,7 @@ def register_runtime() -> None:
     plugin load and stays import-free) cannot make them: the MXFP8 / NVFP4
     checkpoint quant config and DCP up to the TP size. Called from the model
     config hook (before vLLM validates the quant method and the DCP size) and
-    from the runner subclass (worker processes do not rerun the hook).
+    as the runner setup (worker processes do not rerun the hook).
     Idempotent."""
     from vllm_torchtpu.distributed.dcp import (
         register_kv_head_spanning_dcp_architectures,
