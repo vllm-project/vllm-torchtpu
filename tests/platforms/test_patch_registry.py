@@ -221,6 +221,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_engine_core",
         "install",  # prefix_swa_tail
         "install_if_enabled",
+        "install",  # packed_prompt_ids
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -241,6 +242,9 @@ def test_manifest_preserves_lifecycle_dependencies():
         assert names.index("_patch_vllm_force_v1_runner_tpu") < names.index(
             "_patch_vllm_config_triton_tpu"
         )
+    # API servers and an in-process engine core get only platform activation.
+    packed = "vllm_torchtpu.core.packed_prompt_ids:install"
+    assert next(p for p in reg.PATCHES if p.target == packed).stages == reg._ENGINE
 
 
 def test_plugin_import_sets_environment_before_jax():

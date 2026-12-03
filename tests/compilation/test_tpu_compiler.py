@@ -229,6 +229,7 @@ class TestTpuCompilerCache:
             "VLLM_TPU_DETOK_PRIME_SUFFIX",
             "VLLM_TPU_PREFIX_KEEP_SWA_TAIL",
             "VLLM_TPU_ENGRAM_GATHER_THREADS",
+            "VLLM_TPU_PACKED_PROMPT_IDS",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

@@ -181,6 +181,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Threads of a host-side row copy into the upload buffer; the bytes and the
     # compiled programs are unchanged.
     "VLLM_TPU_ENGRAM_GATHER_THREADS",
+    # Wire format of prompt ids between the API server and the engine core;
+    # the engine receives the same ids.
+    "VLLM_TPU_PACKED_PROMPT_IDS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

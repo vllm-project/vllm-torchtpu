@@ -142,6 +142,10 @@ PATCHES = (
     # After the backlog choice, which it wraps and falls back to
     # (VLLM_TPU_DP_PREFIX_AFFINITY); the API server's client routes.
     Patch("vllm_torchtpu.core.dp_prefix_affinity:install_if_enabled", _ACTIVE),
+    # Prompt ids as 1 packed array across the engine hand-off: encoded in API
+    # servers (platform activation) when VLLM_TPU_PACKED_PROMPT_IDS is set, and
+    # decoded in every engine core.
+    Patch("vllm_torchtpu.core.packed_prompt_ids:install", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
