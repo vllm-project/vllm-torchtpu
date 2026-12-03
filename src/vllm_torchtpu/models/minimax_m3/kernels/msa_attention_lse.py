@@ -709,6 +709,7 @@ def _kernel(
     carry_full_width: bool = False,
     on_write=None,
     static_head: bool = False,
+    rows_prefetched=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -757,6 +758,11 @@ def _kernel(
     `on_write` ``(tile, part, parts)``: called after a tile's output and lse
     rows of query-head part `part` of `parts` are stored (the fused DCP
     call starts the partner's copy of them there).
+
+    `rows_prefetched` (with `table_rows`): an SMEM ref of one table word per
+    ring slot, where the caller already started a window copy into that
+    slot (-1: none). A first group whose pages fit it adopts the window (no
+    copy of its own); one that does not waits it out and copies as usual.
 
     `static_head`: the cache rows hold one KV head, read as the static 0
     (each page copy is then the whole row width at a static offset, not a
@@ -894,6 +900,31 @@ def _kernel(
                 return carry
 
             jax.lax.fori_loop(0, work_count_ref[group], one, 0)
+
+    def adopt_rows(group):
+        """`copy_rows` of a first group whose slot holds the caller's
+        window (`rows_prefetched`) when its pages fit in it."""
+        slot = group % row_slots
+        start = rows_prefetched[slot]
+        base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
+        count = work_count_ref[group]
+        first = work_page_ref[base]
+        last = work_page_ref[base + jnp.maximum(count - 1, 0)]
+        lo = page_table_lib.word_index(page_table_ref, first)
+        hi = page_table_lib.word_index(page_table_ref, last)
+        one_half = lo - first == hi - last
+        fits = (
+            (start >= 0) & (count > 0) & one_half & (lo >= start)
+            & (hi - start < window)
+        )  # fmt: skip
+        window_ref = table_rows[2]
+        window_ref[2 * slot] = fits.astype(jnp.int32)
+        window_ref[2 * slot + 1] = start
+
+        @pl.when(jnp.logical_not(fits))
+        def _own():
+            pl.when(start >= 0)(row_copy(slot, 0, window).wait)
+            copy_rows(group)
 
     def wait_rows(group, slot, fits):
         """Waits for `copy_rows` of `group`."""
@@ -1071,8 +1102,9 @@ def _kernel(
             @pl.when(w == 0)
             def _first():
                 if table_rows is not None:
+                    take = copy_rows if rows_prefetched is None else adopt_rows
                     for d in range(row_slots):
-                        pl.when(d < num_groups)(functools.partial(copy_rows, d))
+                        pl.when(d < num_groups)(functools.partial(take, d))
                 for d in range(ring - 1):
                     pl.when(d < num_groups)(functools.partial(start_group, d, d))
 
