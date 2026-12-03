@@ -77,7 +77,8 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._uniform_layer: Callable[..., torch.Tensor] | None = None
         self._prefill_checkpoint: Callable[..., None] | None = None
         # VLLM_TPU_PLE_SHARDED_PROJ: this TP rank's key | value projection columns.
-        self._proj_columns: torch.Tensor | None = None
+        self._proj_columns: torch.Tensor | None
+        self.register_buffer("_proj_columns", None, persistent=False)
 
     @property
     def storage(self) -> ResidentPLETable:
@@ -129,9 +130,13 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             and self.parallel.tp_group.world_size > 1
             and not self.cpu_offload
         ):
-            self._proj_columns = self._rank_columns(
-                self.parallel.tp_group.rank_in_group,
-                self.parallel.tp_group.world_size,
+            self.register_buffer(
+                "_proj_columns",
+                self._rank_columns(
+                    self.parallel.tp_group.rank_in_group,
+                    self.parallel.tp_group.world_size,
+                ),
+                persistent=False,
             )
         self._finalized = True
 
@@ -139,7 +144,19 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         """TP rank ``rank``'s key and value projection rows as one weight, zero rows
         appended to a multiple of 128 (the gathered block keeps its lane layout)."""
         parts = []
-        for weight in (self.key_proj.weight, self.value_proj.weight):
+        for proj in (self.key_proj, self.value_proj):
+            weight = proj.weight.data
+            floats = (torch.bfloat16, torch.float16, torch.float32)
+            scaled = any(
+                n.startswith("weight_scale") for n, _ in proj.named_parameters()
+            )
+            if scaled or weight.dtype not in floats:
+                raise ValueError("VLLM_TPU_PLE_SHARDED_PROJ needs unquantized weights")
+            if weight.shape[0] % size:
+                raise ValueError(
+                    f"VLLM_TPU_PLE_SHARDED_PROJ: {weight.shape[0]} projection rows "
+                    f"do not split over {size} TP ranks"
+                )
             cols = weight.shape[0] // size
             parts.append(weight[rank * cols : (rank + 1) * cols])
         rows = sum(p.shape[0] for p in parts)
