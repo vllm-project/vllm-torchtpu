@@ -309,6 +309,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
         self.mlp = Qwen3NextSparseMoeBlock(vllm_config=cfg, prefix=prefix + ".mlp")
         if (
+            envs.QWEN4_EXP_PREFILL_SP_MOE
+            and envs.MOE_ADAPTIVE_SKIP_UNROUTED
+            and envs.TPU_MOE_SKIP_PADDED_TOKENS
+        ):
+            # Logged here, not in _sequence_parallel_moe: that runs inside the
+            # compiled SP graph, where a logger call is a dynamo graph break.
+            logger.info_once(
+                "MOE_ADAPTIVE_SKIP_UNROUTED: sequence-parallel MoE routes its "
+                "padding rows to no expert."
+            )
+        if (
             envs.QWEN4_EXP_PREFILL_SP_SHARED_LOCAL
             and index
             < t.num_hidden_layers  # backbone only: the MTP draft never takes SP
@@ -625,10 +636,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # and mask of VllmFp8MoEMethodTPU.apply_monolithic, on this rank's rows).
             router_logits = torch.where(
                 valid_tokens[:, None], router_logits, float("nan")
-            )
-            logger.info_once(
-                "MOE_ADAPTIVE_SKIP_UNROUTED: sequence-parallel MoE routes its "
-                "padding rows to no expert."
             )
         w1_scale, w2_scale = adaptive_moe.runtime_channel_scales(
             routed, routed.w13_weight_scale_inv, routed.w2_weight_scale_inv
