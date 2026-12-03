@@ -267,9 +267,6 @@ class DeviceDecodeController:
             )
         with r._precompile_timed("device_decode_slot_writes"):
             self.registry.update(self.slots.precompile(r))
-        if r.scheduler_config.async_scheduling:
-            # A stock step after a device step substitutes the head's tokens.
-            r._precompile_substitute_placeholder_token(torch.int32)
         if r.device.type == "tpu":
             self._dry_steps(shapes)
         self.enabled = True

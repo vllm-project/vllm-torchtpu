@@ -194,18 +194,24 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
 
 def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     """Under async scheduling, the stock step after a device step substitutes
-    the head's tokens. Every substitution matches a shape and dtype warmup
-    compiled: the stock warmup, as initialize_kv_cache runs it, or one from
-    the controller's startup."""
+    the head's tokens, which come as the stock sampler's int64 [rows, 1]. So
+    the stock warmup, as initialize_kv_cache runs it, compiles every
+    substitution, and the controller's startup compiles none."""
     seen = spy_token_substitutions(monkeypatch)
     engine = SimEngine(monkeypatch, async_scheduling=True, device=True)
+    assert seen == []
     with torch.compiler.set_stance("force_eager"):
         engine.runner._precompile_substitute_placeholder_token()
     warmed = set(seen)
     seen.clear()
     engine.add("a", 5, temperature=0.8)
-    engine.run(4)
-    assert engine.controller.counters()["device_steps"] > 0
+    engine.run(3)
+    device_steps = engine.controller.counters().get("device_steps", 0)
+    engine.step()
+    assert engine.controller.counters()["device_steps"] == device_steps + 1
+    next_tokens = engine.runner._pre_async_results.next_tokens_tpu
+    assert next_tokens.dtype == torch.int64 and next_tokens.shape[1:] == (1,)
+    assert next_tokens.shape[0] in engine.runner.num_reqs_paddings
     # A new request makes the next step a stock one, after device steps.
     engine.add("b", 3, temperature=0.8)
     engine.run_until_done()

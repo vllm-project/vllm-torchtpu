@@ -7844,22 +7844,16 @@ class TPUModelRunner(GPUModelRunner):
                 out = self.gather_logprobs(self._dummy_logits(num_tokens), row_tokens)
                 synchronize_tensors(out.logprobs)
 
-    def _precompile_substitute_placeholder_token(
-        self, next_tokens_dtype: torch.dtype = torch.int64
-    ) -> None:
-        """`next_tokens_dtype` is the previous step's token dtype: int64 from
-        the stock samplers, int32 from a device-decode step."""
+    def _precompile_substitute_placeholder_token(self) -> None:
         if not self.scheduler_config.async_scheduling:
             return
         # next_tokens source shapes the runtime produces: [num_reqs, 1] buckets
-        # from non-spec sampling (kept 2D to avoid an eager view program), or
-        # 1D int32 [num_reqs] after a device-decode step (decode_head), plus
+        # from non-spec sampling (kept 2D to avoid an eager view program), plus
         # the bounded 1D stride-(1+K) span async eagle3 parks
         # (max_num_reqs*(1+K); see sample_tokens) so spec substitute doesn't
         # recompile per real num_reqs.
         next_shapes: list[tuple[int, ...]] = [
-            (nlen,) if next_tokens_dtype == torch.int32 else (nlen, 1)
-            for nlen in self.num_reqs_paddings
+            (nlen, 1) for nlen in self.num_reqs_paddings
         ]
         if self._is_async_drafter:
             assert self.speculative_config is not None
@@ -7881,9 +7875,7 @@ class TPUModelRunner(GPUModelRunner):
                     (num_tokens,), -1, dtype=torch.int32
                 ).to(self.device)
                 for shape in next_shapes:
-                    next_tokens = torch.zeros(shape, dtype=next_tokens_dtype).to(
-                        self.device
-                    )
+                    next_tokens = torch.zeros(shape, dtype=torch.int64).to(self.device)
                     out = _substitute_placeholder_token(
                         input_ids,
                         cur_input_indices,
