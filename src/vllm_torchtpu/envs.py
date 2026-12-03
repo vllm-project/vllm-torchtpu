@@ -427,6 +427,9 @@ if TYPE_CHECKING:
     TPU_REUSE_UNCHANGED_BLOCK_TABLES: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS: bool = False
     TPU_COMPACT_NEW_REQ_TOKENS_MIN: int = 4096
+    TPU_INGEST_HASH_REUSE_PROMPTS: int = 0
+    TPU_INGEST_HASH_REUSE_MAX_TOKENS: int = 16777216
+    TPU_INGEST_STAGE_LOG: bool = False
     TPU_COMPACT_SCHED_OUTPUT: bool = False
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
@@ -3071,6 +3074,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
         "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
     ),
+    # The engine core keeps the prompt-block hashes of this many recent
+    # prompts and, for a new prompt that extends one of them (multi-turn
+    # agentic traffic), copies the shared blocks' hashes instead of
+    # re-hashing them (core/ingest_fast.py). SHA-256 block hashing is ~9 ms
+    # per 155K-token prompt on the input thread. Exact: the prefix match is
+    # checked on the token ids and the hash chain depends only on them.
+    # 0: off.
+    "TPU_INGEST_HASH_REUSE_PROMPTS": env_nonnegative_int(
+        "TPU_INGEST_HASH_REUSE_PROMPTS", 0
+    ),
+    # Token budget of those kept prompts (int32 copies, 4 B/token).
+    "TPU_INGEST_HASH_REUSE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_INGEST_HASH_REUSE_MAX_TOKENS", 16777216
+    ),
+    # One INGEST_STAGE log line per request from the engine core: arrival
+    # (frontend render start) -> input-thread preprocess -> busy-loop add.
+    "TPU_INGEST_STAGE_LOG": env_bool("TPU_INGEST_STAGE_LOG", default=False),
     # A request that the previous step did not schedule sends only its
     # output-token tail in CachedRequestData.all_token_ids, not its whole
     # context (core/compact_sched_output.py). With prefill spacing, every
