@@ -236,6 +236,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # _pp_warmup_barrier); they change no compiled program.
     "TPU_PP_WARMUP_BARRIER",
     "TPU_PP_MTP_WARMUP_BARRIER",
+    # Scheduler remote KV load pacing (host-only).
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
