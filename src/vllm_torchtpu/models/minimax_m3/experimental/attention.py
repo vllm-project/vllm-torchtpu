@@ -209,6 +209,20 @@ def _dcp_rank_tensor(rank: int, device: str) -> torch.Tensor:
 
 
 @functools.cache
+def _dcp_lane_tensor(lane: int, device: str) -> torch.Tensor:
+    """One ``int32[1]`` DCP-group tensor shared by every MSA layer's buffer,
+    as `_dcp_rank_tensor` is, but never the same object as a rank tensor.
+
+    On the ranks where the group index equals the DCP rank (TP0 and TP3 at
+    TP8 / DCP2), one shared object would make Dynamo lift both buffers as
+    one graph input, so those ranks would trace a different graph from the
+    others: they could not take the other ranks' compiled buckets, and their
+    programs could differ in collective order from their peers'.
+    """
+    return torch.tensor([lane], dtype=torch.int32, device=device)
+
+
+@functools.cache
 def _hadamard_tensor(n: int, device: str) -> torch.Tensor:
     """The bf16 Sylvester Hadamard matrix of `msa_fp4`, shared by every MSA
     layer as `_dcp_rank_tensor` is (a module buffer: built at load time,
@@ -470,7 +484,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             # would make register_buffer raise.)
             lane = None
             if self.fp4 and envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS:
-                lane = _dcp_rank_tensor(
+                lane = _dcp_lane_tensor(
                     get_tensor_model_parallel_rank() // self.dcp_size,
                     str(torch.get_default_device()),
                 )
