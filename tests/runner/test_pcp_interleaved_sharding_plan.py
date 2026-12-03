@@ -24,16 +24,11 @@ from tests.runner.runner_input_test_utils import (
     _make_runner,
     _scheduler_output,
 )
-from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_logits_indices,
     build_pcp_rank_major_token_order,
     pcp_local_token_counts,
 )
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
-from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
     PcpStaticSupportValidator,
@@ -255,9 +250,8 @@ def _attach_interleaved_manager(
     ],
 )
 def test_pcp_manager_static_validation_rejects_invalid_configs(
-    monkeypatch, cfg_kw, kv_layout, expected_err, match
+    cfg_kw, kv_layout, expected_err, match
 ):
-    monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", True)
     with pytest.raises(expected_err, match=match):
         PcpStaticSupportValidator.validate_platform_config(
             _vllm_config(**cfg_kw), kv_cache_layout=kv_layout
@@ -265,15 +259,11 @@ def test_pcp_manager_static_validation_rejects_invalid_configs(
 
 
 @pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer", "kv_both"])
-def test_pcp_manager_accepts_interleaved_features_and_selects_plans(
-    monkeypatch, kv_role
-):
-    monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", False)
+def test_pcp_manager_accepts_interleaved_features_and_selects_plans(kv_role):
     disabled = PcpStaticSupportValidator.validate_platform_config(
         _vllm_config(pcp_size=1), kv_cache_layout="NHD"
     )
     assert disabled.enabled is False
-    monkeypatch.setattr(envs, "USE_TPU_PCP_MANAGER", True)
     with pytest.raises(NotImplementedError, match="> 1"):
         PcpManager.from_vllm_config(_vllm_config(pcp_size=1))
 
@@ -304,7 +294,7 @@ def test_pcp_manager_accepts_interleaved_features_and_selects_plans(
     assert mgr.plan_name is PcpShardingPlanName.INTERLEAVED
     assert isinstance(mgr.sharding_plan, InterleavedPcpShardingPlan)
     assert mgr.uses_pcp_metadata is False
-    assert mgr.sequence_layout_descriptor == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert mgr.uses_pcp_streaming is True
     assert mgr.requires_backend_preinit is True
     assert mgr.backend_preinit_world_size == 4
 
@@ -330,7 +320,7 @@ def test_pcp_manager_accepts_interleaved_features_and_selects_plans(
     assert ht_mgr.plan_name is PcpShardingPlanName.HEADTAIL
     assert isinstance(ht_mgr.sharding_plan, HeadTailPcpShardingPlan)
     assert ht_mgr.uses_pcp_metadata is True
-    assert ht_mgr.sequence_layout_descriptor == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert ht_mgr.uses_pcp_streaming is False
     assert ht_mgr.draft_layout() is None
     ht_runner = SimpleNamespace(num_tokens_paddings=[16, 32])
     assert (
@@ -487,7 +477,7 @@ def test_interleaved_plan_packs_tokens_positions_and_logits_across_ranks(
             mgr, so, 0, len(scheduled)
         )
         md = mgr_attn["layer.0"]
-        assert md.sequence_layout_protocol == "pcp_streaming"
+        assert md.use_pcp_streaming is True
         plan = mgr.pcp_manager.sharding_plan
         local_start = rank * expected_local_padded
         local_end = local_start + expected_local_padded
@@ -733,10 +723,7 @@ def test_interleaved_logits_selection_and_dummy_step():
     assert managers[0].sharding_plan.global_padded_num_tokens == 2048
     assert managers[0].sharding_plan.local_padded_num_tokens == 512
     assert managers[0].sharding_plan.token_slice == slice(0, 512)
-    assert (
-        managers[0].sequence_layout_descriptor
-        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
+    assert managers[0].uses_pcp_streaming is True
 
 
 def test_interleaved_prepare_real_rejects_boundary_and_encoder_inputs():

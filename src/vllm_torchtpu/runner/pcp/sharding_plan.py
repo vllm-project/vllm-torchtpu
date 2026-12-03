@@ -27,10 +27,6 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.distributed.pcp import all_reduce_sum
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    SequenceLayoutDescriptor,
-)
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 
 if TYPE_CHECKING:
@@ -159,9 +155,7 @@ class PcpShardingPlan(ABC):
     requires_backend_preinit: bool = False
     local_compile_token_multiple: int = 1
     uses_pcp_metadata: bool = False
-    sequence_layout_descriptor: SequenceLayoutDescriptor = (
-        DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
+    uses_pcp_streaming: bool = False
 
     def __init__(self, pcp_size: int, pcp_rank: int, dcp_size: int) -> None:
         self.pcp_size = int(pcp_size)

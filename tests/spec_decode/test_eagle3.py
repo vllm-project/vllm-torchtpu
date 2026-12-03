@@ -22,10 +22,6 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
-from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
 from vllm_torchtpu.spec_decode.eagle3 import (
@@ -1507,9 +1503,9 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
 
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
-@pytest.mark.parametrize("pcp_streaming", [False, True])
+@pytest.mark.parametrize("use_pcp_streaming", [False, True])
 def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
-    monkeypatch, uses_mrope, pcp_streaming
+    monkeypatch, uses_mrope, use_pcp_streaming
 ):
     """Dummy positions must carry the rank the draft graph was compiled for.
 
@@ -1535,11 +1531,7 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
         _hidden_states_dtype=torch.float32,
         uses_mrope=uses_mrope,
         pcp_manager=(
-            SimpleNamespace(
-                sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-            )
-            if pcp_streaming
-            else None
+            SimpleNamespace(uses_pcp_streaming=True) if use_pcp_streaming else None
         ),
         _dp_lockstep_enabled=lambda: True,
     )
@@ -1570,12 +1562,7 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
         assert loop["positions"].shape == (16,)
     # The attn-metadata override stays 1-D either way and mirrors PCP streaming.
     assert first["chunk"].attn_ctx.position_ids_override.shape == (64,)
-    expected_desc = (
-        PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-        if pcp_streaming
-        else DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
-    assert first["chunk"].attn_ctx.sequence_layout_descriptor == expected_desc
+    assert first["chunk"].attn_ctx.use_pcp_streaming is use_pcp_streaming
 
 
 @pytest.mark.tpu_test
@@ -1614,7 +1601,7 @@ def test_build_draft_attn_metadata_loop_cache(device):
             query_start_loc="QSL",
             request_distribution="RD",
             position_ids_override=None,
-            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=False,
         ),
     )
 
@@ -1668,9 +1655,9 @@ def test_build_draft_attn_metadata_loop_cache(device):
 
 
 @pytest.mark.tpu_test
-def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(device):
-    """Rebuilding draft metadata must preserve the target chunk's sequence
-    layout descriptor; defaulting it selects an incompatible attention path."""
+def test_build_draft_attn_metadata_propagates_chunk_use_pcp_streaming(device):
+    """Rebuilding draft metadata must preserve the target chunk's PCP streaming
+    flag; defaulting it to False selects an incompatible attention path."""
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
     proposer = _make_proposer(draft_tp=1, method="mtp")
@@ -1685,20 +1672,18 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
         empty_slot_mappings={},
     )
     proposer.runner = runner
-    captured_descriptors = []
+    captured_flags = []
 
     def fake_build_attention_metadata(**_kwargs):
         ctx = runner._attn_metadata_builder_ctx
-        captured_descriptors.append(ctx.sequence_layout_descriptor)
+        captured_flags.append(ctx.use_pcp_streaming)
         md = AttentionMetadata(
             input_positions=torch.zeros(3, device=device),
             block_tables=torch.zeros(1, dtype=torch.int32, device=device),
             seq_lens=ctx.seq_lens,
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=ctx.sequence_layout_descriptor.protocol,
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         return {"draft.attn.0": md}, None
 
@@ -1717,7 +1702,7 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=None,
-            sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=True,
         ),
     )
 
@@ -1729,7 +1714,7 @@ def test_build_draft_attn_metadata_propagates_chunk_sequence_layout_descriptor(d
         num_tokens_padded=3,
     )
 
-    assert captured_descriptors == [PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR]
+    assert captured_flags == [True]
 
 
 def _target_md_chunk(device, attn_metadata, position_ids_override=None):
@@ -1750,7 +1735,7 @@ def _target_md_chunk(device, attn_metadata, position_ids_override=None):
                 [0, 2, 2], dtype=torch.int32, device=device
             ),
             position_ids_override=position_ids_override,
-            sequence_layout_descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
+            use_pcp_streaming=False,
         ),
         attn_metadata=attn_metadata,
     )

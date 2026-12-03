@@ -39,9 +39,6 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     pcp_local_token_counts,
 )
-from vllm_torchtpu.layers.core.pcp_sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.platforms.pcp_validation import (
@@ -111,7 +108,7 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
     plan_name = PcpShardingPlanName.INTERLEAVED
     requires_backend_preinit = True
     local_compile_token_multiple = PCP_STREAMING_RPA_LOCAL_COMPILE_TOKEN_MULTIPLE
-    sequence_layout_descriptor = PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    uses_pcp_streaming = True
 
     def __init__(
         self,

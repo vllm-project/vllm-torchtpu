@@ -26,8 +26,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import min_tokens, repetition_penalty
+from vllm_torchtpu.runner.pcp import PcpManager
+from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+    InterleavedPcpShardingPlan,
+)
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -54,6 +57,7 @@ def _make_runner(
     uses_mrope=False,
     mtp_enabled=False,
     pcp_size=2,
+    pcp_rank=0,
     dp_size=1,
     dp_rank=0,
     enable_ep=False,
@@ -137,9 +141,19 @@ def _make_runner(
             static_forward_context={}, fast_moe_cold_start=False
         ),
     )
-    runner.sequence_layout_planner = create_sequence_layout_planner(runner.vllm_config)
-    runner.pcp_manager = None
-    runner.get_pcp_planner = types.MethodType(TPUModelRunner.get_pcp_planner, runner)
+    runner.pcp_manager = (
+        PcpManager(
+            InterleavedPcpShardingPlan(
+                pcp_size=pcp_size,
+                pcp_rank=pcp_rank,
+                interleave_size=block_size,
+                max_num_batched_tokens=max_num_tokens * pcp_size,
+            )
+        )
+        if pcp_size > 1
+        else None
+    )
+    runner._last_non_pcp_local_num_tokens = None
     runner.cache_config = SimpleNamespace(
         block_size=block_size, num_gpu_blocks=8, num_gpu_blocks_override=None
     )
@@ -151,14 +165,19 @@ def _make_runner(
         }
     )
 
-    runner.input_ids_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
-    runner.positions_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
+    host_num_tokens = max(
+        max_num_tokens,
+        max_num_tokens * pcp_size if pcp_size > 1 else max_num_tokens,
+        sum(int(s) for s in scheduled_tokens),
+    )
+    runner.input_ids_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)
+    runner.positions_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)
     runner.positions_np = runner.positions_cpu.numpy()
     runner.query_start_loc_cpu = torch.zeros(max_num_tokens + 1, dtype=torch.int32)
     runner.query_start_loc_np = runner.query_start_loc_cpu.numpy()
     runner.seq_lens_cpu = torch.zeros(max_num_tokens, dtype=torch.int32)
     runner.seq_lens_np = runner.seq_lens_cpu.numpy()
-    runner.arange_np = np.arange(max_num_tokens, dtype=np.int64)
+    runner.arange_np = np.arange(host_num_tokens, dtype=np.int64)
     runner._request_distribution_cpu = torch.zeros(3, dtype=torch.int32)
     runner._decode_device_cache_key = None
     # The staging-tensor fence is recorded by execute_model; these tests
@@ -227,7 +246,7 @@ def _make_runner(
             return SimpleNamespace(cpu=torch.zeros((rows, cols), dtype=dtype))
 
         runner._make_buffer = make_buffer
-        runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
+        runner.mrope_positions = make_buffer(3, host_num_tokens + 1, dtype=torch.int32)
 
         def fill_mrope_positions(_scheduler_output):
             positions = torch.arange(
@@ -299,9 +318,7 @@ def _make_runner(
             query_start_loc=ctx.query_start_loc,
             request_distribution=ctx.request_distribution,
             mamba_state_indices=ctx.mamba_state_indices,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=ctx.sequence_layout_descriptor.protocol,
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         return {"layer.0": md}, None
 
