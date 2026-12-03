@@ -118,8 +118,10 @@ class DraftChunkInputs:
     num_reqs: int
     # Per-layer aux hidden states from the target forward; each is
     # [padded_chunk_tokens, aux_hidden]. Consumed when the draft declares aux
-    # hidden-state input; EP-DP lockstep replay does not populate them.
-    aux_hidden_states: list[torch.Tensor]
+    # hidden-state input; EP-DP lockstep replay does not populate them. A target
+    # returning one extra tensor for its MTP draft (Qwen4Exp's multi-stream
+    # hidden state) stores that tensor here.
+    aux_hidden_states: list[torch.Tensor] | torch.Tensor
     # Immutable per-chunk PCP draft layout; None when PCP is disabled.
     pcp_draft_layout: PcpDraftLayout | None = None
     # Chunk-local per-request draft count (device tensor, padded), a snapshot
