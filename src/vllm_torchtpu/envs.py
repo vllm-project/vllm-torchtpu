@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS: int = 0
     TPU_DCP_MLA_OUT_VMEM_MIB: int = 32
     TPU_MLA_SEND_LAYOUT_VMEM_CAP: bool = False
+    TPU_MLA_DECODE_VMEM_CAP: bool = False
     TPU_SMALL_COLL_HBM_OPERAND: bool = True
     TPU_DCP_MERGE_CHUNKED_SMALL: int = 2
     TPU_DCP_MLA_MERGE_PIECES: int = 2
@@ -818,6 +819,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MLA_SEND_LAYOUT_VMEM_CAP": env_bool(
         "TPU_MLA_SEND_LAYOUT_VMEM_CAP", default=False
     ),
+    # The plain decode MLA call (no send layout, no fused exchange, no
+    # TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS path) of exactly 80 tokens (the bucket on
+    # 4-chip DCP8; DECODE_VMEM_CAP_TOKENS in the sparse MLA kernel) takes the
+    # same capped scoped VMEM limit as TPU_MLA_SEND_LAYOUT_VMEM_CAP and keeps its
+    # array operands in HBM. Same bits; placement only. Off: unchanged kernel.
+    # The attention layer passes it to the kernel at trace time, so set it before
+    # the process starts. Off by default: on the 4-chip DCP8 decode program, the
+    # 80-token step measured faster only together with lse_rescale_head_major's
+    # sized limit (TPU_LSE_RESCALE_RIGHT_SIZE), in a serving A/B without a
+    # control for that step, and it gives up one gate_up weight placement in VMEM.
+    "TPU_MLA_DECODE_VMEM_CAP": env_bool("TPU_MLA_DECODE_VMEM_CAP", default=False),
     # The DCP small all-gather (TPU_DCP_INDEXER_SMALL_AG) and small all-to-all
     # (TPU_DCP_MLA_SEND_SMALL_A2A) take their data operand constrained to HBM.
     # Unconstrained (pl.ANY), XLA stages it into VMEM with a copy-start/-done
