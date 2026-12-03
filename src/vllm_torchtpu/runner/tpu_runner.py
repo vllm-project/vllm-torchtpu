@@ -159,6 +159,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     attention_block_table_width,
+    retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
     zeros_h2d_source,
@@ -9806,9 +9807,15 @@ class TPUModelRunner(GPUModelRunner):
             top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
         )
         if len(self._sampling_param_uploads) >= _SAMPLING_PARAM_UPLOAD_CACHE_MAX:
-            self._sampling_param_uploads.popitem(last=False)
-        # The entry keeps the host sources alive: TorchTPU may read them after
-        # the non-blocking upload returns (see stage_h2d_upload).
+            # The evicted set's upload may still be reading its host rows, so
+            # the input-staging fence keeps them alive until it has been
+            # waited on.
+            _, (_, evicted_hosts) = self._sampling_param_uploads.popitem(last=False)
+            for host in evicted_hosts:
+                retain_h2d_source(self, host)
+        # While cached, the entry keeps the host sources alive: TorchTPU may
+        # read them after the non-blocking upload returns (see
+        # stage_h2d_upload).
         self._sampling_param_uploads[key] = (
             uploaded,
             (temps_cpu, top_k_cpu, top_p_cpu),

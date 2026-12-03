@@ -14,6 +14,7 @@
 
 import contextlib
 import copy
+import gc
 import inspect
 import random
 import weakref
@@ -3485,6 +3486,9 @@ def _sampling_param_runner(max_num_reqs=64):
         ),
         vocab_size=_SAMPLING_VOCAB,
         _sampling_param_uploads=OrderedDict(),
+        _input_staging_fence=None,
+        _unfenced_h2d_sources=[],
+        _fenced_h2d_sources=[],
     )
 
 
@@ -3682,6 +3686,52 @@ def test_sampling_param_cache_evicts_the_least_recently_used_entry(h2d_uploads):
     assert uploads_for(1.5) == 3
     assert uploads_for(new[-(cache_max - 2)]) == 0
     assert uploads_for(new[-(cache_max - 1)]) == 3
+
+
+@pytest.mark.usefixtures("h2d_uploads")
+def test_sampling_param_eviction_keeps_host_rows_until_the_fence(monkeypatch):
+    """TorchTPU does not hold the host source of a non-blocking upload, and an
+    evicted entry's upload may still be reading its rows. Eviction hands them
+    to the input-staging fence: they stay registered when the next fence is
+    recorded and go only once that fence has been waited on. Hits and misses
+    that evict nothing register nothing."""
+    monkeypatch.setattr(
+        torch, "tpu", SimpleNamespace(Event=_FakeTpuEvent), raising=False
+    )
+    runner = _sampling_param_runner()
+    logits = torch.zeros(16, 4)
+    cache_max = tpu_runner._SAMPLING_PARAM_UPLOAD_CACHE_MAX
+
+    def call(temperature):
+        runner.input_batch.temperature_cpu_tensor[0] = temperature
+        _padded_sampling_params(runner, 0, 4, logits)
+
+    for i in range(cache_max):
+        call(0.1 * (i + 1))
+    call(0.1 * cache_max)
+    assert runner._unfenced_h2d_sources == []
+    _, oldest_hosts = next(iter(runner._sampling_param_uploads.values()))
+    oldest = [weakref.ref(host) for host in oldest_hosts]
+    del oldest_hosts
+
+    call(5.0)
+    assert len(runner._sampling_param_uploads) == cache_max
+    assert [id(host) for host, _ in runner._unfenced_h2d_sources] == [
+        id(ref()) for ref in oldest
+    ]
+    gc.collect()
+    assert all(ref() is not None for ref in oldest)
+
+    TPUModelRunner._record_input_staging_fence(runner)
+    assert runner._unfenced_h2d_sources == []
+    assert len(runner._fenced_h2d_sources) == len(oldest)
+    gc.collect()
+    assert all(ref() is not None for ref in oldest)
+
+    TPUModelRunner._wait_input_staging_fence(runner)
+    assert runner._fenced_h2d_sources == []
+    gc.collect()
+    assert all(ref() is None for ref in oldest)
 
 
 def test_host_bytes_tell_bf16_rows_from_their_float32_values():
