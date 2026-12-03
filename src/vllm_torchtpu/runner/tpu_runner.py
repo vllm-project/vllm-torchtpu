@@ -256,6 +256,7 @@ from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
+    DraftColumns,
     fit_rows,
     handoff_seed_tokens,
 )
@@ -3468,14 +3469,16 @@ class TPUModelRunner(GPUModelRunner):
         return placeholder_req_id_to_index
 
     def _sync_replicated_drafts_across_tp(
-        self, drafts: torch.Tensor | list[torch.Tensor] | None
-    ) -> torch.Tensor | list[torch.Tensor] | None:
+        self, drafts: torch.Tensor | list[torch.Tensor] | DraftColumns | None
+    ) -> torch.Tensor | list[torch.Tensor] | DraftColumns | None:
         """Pin a replicated drafter's device proposal to rank 0's on every rank.
 
         Broadcast emulated as mask + all_reduce (tpu_dist has no broadcast);
         tiny (num_reqs x K int32), fully on device. No-ops for a sharded
         drafter, TP=1, the sync host-list form, and empty steps. Bucketed
-        drafters hand over one tensor per chunk; each is pinned.
+        drafters hand over one tensor per chunk; each is pinned. Draft columns
+        (`DraftColumns`) pass through: only a sharded drafter's drafts go to
+        the spec tail as columns (`_spec_tail_takes_columns`).
         """
         if drafts is None:
             return None
@@ -3627,6 +3630,26 @@ class TPUModelRunner(GPUModelRunner):
         )
         return scheduler_output, num_decode_reqs, num_windowed_reqs
 
+    def _spec_tail_takes_columns(self, state, scheduler_output) -> bool:
+        """This spec step's device drafts reach only the compiled one-chunk
+        spec tail, which can take the drafter's token columns unstacked
+        (`spec_step_glue.spec_tail_columns`, `DraftColumns`): the drafter
+        returns columns, the tail is warmed for them, and no replicated-draft
+        pin, structured-output staging or KV fence reads them first."""
+        return bool(
+            self.__dict__.get("_spec_tail_column_rows")
+            and model_features.current().spec_tail_compiled
+            and isinstance(self.drafter, Eagle3Proposer)
+            and self.drafter.returns_draft_columns
+            and len(state.logits_list) == 1
+            and state.spec_decode_metadata_list[0] is not None
+            and self._adaptive_verification is None
+            and not scheduler_output.has_structured_output_requests
+            and not self._fence_spec_kv_under_token_copy
+            and self.speculative_config is not None
+            and self.speculative_config.draft_tensor_parallel_size != 1
+        )
+
     def _assemble_async_spec_substitution(self, drafts, next_tokens_per_chunk, state):
         """Async-spec substitution assembler.
 
@@ -3651,6 +3674,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         if tail is not None:
             return tail
+        if isinstance(drafts, DraftColumns):
+            # Columns the compiled tail did not take: stacked first.
+            drafts = drafts.stacked()
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
         bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
@@ -6871,6 +6897,10 @@ class TPUModelRunner(GPUModelRunner):
                         scheduler_output=scheduler_output,
                         return_device=is_async,
                         next_tokens_per_chunk=next_tokens_per_chunk,
+                        # The drafts go to the compiled spec tail unstacked.
+                        return_columns=is_async
+                        and model_features.current().spec_tail_compiled
+                        and self._spec_tail_takes_columns(state, scheduler_output),
                     )
             else:
                 # Seed = the just-sampled tokens, kept on-device (no D2H):
@@ -6967,7 +6997,9 @@ class TPUModelRunner(GPUModelRunner):
                 # The deferred grammar-bitmask will fetch these drafts via
                 # take_draft_token_ids() to replace the async scheduler's -1
                 # splaceholders. Stage after the TP pin above so the host
-                # copy matches what gets substituted on device.
+                # copy matches what gets substituted on device. Draft columns
+                # never come with structured output (_spec_tail_takes_columns).
+                assert not isinstance(eagle3_drafts, DraftColumns)
                 self.spec_decode_manager.stage_draft_token_ids_for_host(
                     eagle3_drafts, state.num_reqs_list
                 )

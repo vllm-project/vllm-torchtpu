@@ -17,7 +17,8 @@
 
 * `assemble_spec_tail` (`spec_tail_compiled`): a one-chunk verified step's
   substitution source and rejected count in one compiled program
-  (`spec_tail`), warmed by `precompile_spec_tail`.
+  (`spec_tail`, or `spec_tail_columns` for a drafter's `DraftColumns`),
+  warmed by `precompile_spec_tail`.
 * `substitute_fresh_ids` (`subst_fresh_ids`, `subst_extract_fused`): fast
   token substitution's 1:1 steady-decode source as one compiled slice,
   optionally with the verified-draft gather, warmed by
@@ -38,7 +39,7 @@ import torch
 from vllm_torchtpu import model_features
 from vllm_torchtpu.compilation import direct_dispatch
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.spec_decode.utils import fit_rows, static_shape_args
+from vllm_torchtpu.spec_decode.utils import DraftColumns, fit_rows, static_shape_args
 from vllm_torchtpu.utils import synchronize_tensors
 
 if TYPE_CHECKING:
@@ -111,9 +112,21 @@ def subst_prefix_extract_impl(
     return ids.clone(), drafts
 
 
+def spec_tail_columns(next_tokens, draft_lengths, num_reqs, bound, *columns):
+    """`spec_tail` of one chunk's exact-count drafts given as the drafter's
+    K token columns (`DraftColumns`, top-level arguments so that
+    `static_shape_args` sees them): stacked and cut to `num_reqs` rows in
+    this program instead of by eager ops before it."""
+    drafts = torch.stack(columns, dim=1)[:num_reqs]
+    return spec_tail(next_tokens, drafts, draft_lengths, num_reqs, num_reqs, bound)
+
+
 # SharedFeatures.direct_dispatch: direct calls of the compiled graphs once
 # their inputs repeat (compilation/direct_dispatch.py).
 spec_tail_compiled = static_shape_args(direct_dispatch.tpu_compile(spec_tail))
+spec_tail_columns_compiled = static_shape_args(
+    direct_dispatch.tpu_compile(spec_tail_columns)
+)
 subst_prefix_compiled = static_shape_args(
     direct_dispatch.tpu_compile(subst_prefix_impl)
 )
@@ -143,6 +156,14 @@ def assemble_spec_tail(
         and getattr(runner, "_adaptive_verification", None) is None
     ):
         return None
+    columns = None
+    if isinstance(drafts, DraftColumns):
+        if drafts.columns[0].shape[0] in runner.__dict__.get(
+            "_spec_tail_column_rows", ()
+        ):
+            columns = drafts.columns
+        else:
+            drafts = drafts.stacked()
     # Bucketed drafters keep the sampler's padded rows (an exact-count slice
     # would compile a program per request count); others keep exact rows.
     bucketed = getattr(getattr(runner, "drafter", None), "bucketed_drafts", False)
@@ -153,20 +174,28 @@ def assemble_spec_tail(
     num_reqs = state.num_reqs_list[0]
     on_tpu = nt_chunk.device.type == "tpu"
     bound = runner.max_num_reqs * (1 + runner.speculative_config.num_speculative_tokens)
-    spec_tail_fn = spec_tail_compiled if on_tpu else spec_tail
-    # One chunk: pass the drafter's tensor itself, the base tensor that
-    # `precompile_spec_tail` warms. An exact-count drafter returns exactly
-    # `[num_reqs, K]`, so `_drafts_per_chunk`'s `drafts[0:num_reqs]` would be a
-    # same-shape view, and torch_tpu runs an extra `as_strided` program for a
-    # view that enters a compiled function.
-    src, num_rejected = spec_tail_fn(
-        nt_chunk,
-        drafts[0] if isinstance(drafts, list) else drafts,
-        md0.draft_lengths,
-        nt_chunk.shape[0] if bucketed else num_reqs,
-        None if bucketed else num_reqs,
-        bound,
-    )
+    if columns is not None:
+        spec_tail_columns_fn = (
+            spec_tail_columns_compiled if on_tpu else spec_tail_columns
+        )
+        src, num_rejected = spec_tail_columns_fn(
+            nt_chunk, md0.draft_lengths, num_reqs, bound, *columns
+        )
+    else:
+        spec_tail_fn = spec_tail_compiled if on_tpu else spec_tail
+        # One chunk: pass the drafter's tensor itself, the base tensor that
+        # `precompile_spec_tail` warms. An exact-count drafter returns exactly
+        # `[num_reqs, K]`, so `_drafts_per_chunk`'s `drafts[0:num_reqs]` would
+        # be a same-shape view, and torch_tpu runs an extra `as_strided`
+        # program for a view that enters a compiled function.
+        src, num_rejected = spec_tail_fn(
+            nt_chunk,
+            drafts[0] if isinstance(drafts, list) else drafts,
+            md0.draft_lengths,
+            nt_chunk.shape[0] if bucketed else num_reqs,
+            None if bucketed else num_reqs,
+            bound,
+        )
     return (
         [src],
         {r: r for r in range(num_reqs)},
@@ -321,6 +350,7 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
     (the last pipeline stage) and not a prefill-only MTP worker, which
     never takes a decode or verify step."""
     from vllm_torchtpu.runner.tpu_runner import _get_padded_num_reqs_with_upper_limit
+    from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
     if not (
         runner.device.type == "tpu"
@@ -334,6 +364,19 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
     bound = runner.max_num_reqs * (1 + k)
     drafter = getattr(runner, "drafter", None)
     bucketed = getattr(drafter, "bucketed_drafts", False)
+    # Draft-column lengths of a drafter that returns `DraftColumns`: one
+    # per request capacity its draft rows take.
+    column_rows = (
+        {
+            n
+            for n in (runner.num_reqs_max_model_len, runner.num_reqs_most_model_len)
+            if n
+        }
+        if not bucketed
+        and isinstance(runner.drafter, Eagle3Proposer)
+        and runner.drafter.returns_draft_columns
+        else set()
+    )
     with runner._precompile_timed("async-spec substitution tail"):
         for num_reqs in range(1, runner.max_num_reqs + 1):
             rows = _get_padded_num_reqs_with_upper_limit(num_reqs, runner.max_num_reqs)
@@ -364,3 +407,17 @@ def precompile_spec_tail(runner: TPUModelRunner) -> None:
                         bound,
                     )
                 )
+            for capacity in column_rows:
+                if num_reqs > capacity:
+                    continue
+                columns = tuple(
+                    torch.zeros(capacity, dtype=torch.int32).to(runner.device)
+                    for _ in range(k)
+                )
+                synchronize_tensors(
+                    spec_tail_columns_compiled(
+                        next_tokens, draft_lengths, num_reqs, bound, *columns
+                    )
+                )
+    if column_rows:
+        runner._spec_tail_column_rows = frozenset(column_rows)

@@ -36,6 +36,8 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUModelRunnerOutput,
     extract_draft_token_ids,
 )
+from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.utils import DraftColumns
 from vllm_torchtpu.utils import synchronize_tensors
 
 K = 2
@@ -99,6 +101,78 @@ def test_spec_tail_matches_per_chunk_assembly(monkeypatch, bucketed):
     assert torch.equal(rejected[:2], t_rejected[:2])
     assert t_rejected[:2].tolist() == [0, 1]
     assert drafts == t_drafts == {0: 2, 1: 2}
+
+
+def test_spec_tail_takes_draft_columns(monkeypatch):
+    """Drafts given as the drafter's unstacked columns (DraftColumns) give the
+    same tail as the stacked drafts; columns of an unwarmed length are
+    stacked first."""
+    _features(monkeypatch, spec_tail_compiled=True)
+    _, _, rejected, _ = _assemble(monkeypatch, True)
+    stacked = _assemble(monkeypatch, True)[0][0]
+    # Four rows of capacity, two live requests.
+    columns = DraftColumns(
+        (torch.tensor([11, 13, 0, 0]), torch.tensor([12, 14, 0, 0])), num_reqs=2
+    )
+    assert torch.equal(columns.stacked(), torch.tensor([[11, 12], [13, 14]]))
+    for column_rows in (frozenset({4}), frozenset()):
+        runner = SimpleNamespace(
+            drafter=SimpleNamespace(bucketed_drafts=False),
+            max_num_reqs=4,
+            speculative_config=SimpleNamespace(num_speculative_tokens=K),
+            _adaptive_verification=None,
+            _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
+            _spec_tail_column_rows=column_rows,
+        )
+        _bind(runner, "_assemble_async_spec_substitution", "_scheduled_draft_counts")
+        md = SimpleNamespace(
+            draft_lengths=torch.tensor([2, 2], dtype=torch.int32),
+            draft_lengths_cpu=np.array([2, 2], dtype=np.int32),
+        )
+        state = SimpleNamespace(num_reqs_list=[2], spec_decode_metadata_list=[md])
+        next_tokens = torch.tensor([[5, 6, 7], [8, 9, INVALID_TOKEN_ID]])
+        (src,), _, t_rejected, _ = runner._assemble_async_spec_substitution(
+            columns, [next_tokens], state
+        )
+        assert torch.equal(src, stacked)
+        assert torch.equal(t_rejected, rejected)
+
+
+class _ColumnsDrafter(Eagle3Proposer):
+    returns_draft_columns = True
+
+
+def _takes_columns_runner(**overrides):
+    runner = SimpleNamespace(
+        _spec_tail_column_rows=frozenset({4}),
+        drafter=object.__new__(_ColumnsDrafter),
+        _adaptive_verification=None,
+        _fence_spec_kv_under_token_copy=False,
+        speculative_config=SimpleNamespace(draft_tensor_parallel_size=None),
+    )
+    runner.__dict__.update(overrides)
+    return _bind(runner, "_spec_tail_takes_columns")
+
+
+def test_spec_tail_takes_columns_only_when_nothing_else_reads_them(monkeypatch):
+    state = SimpleNamespace(logits_list=[0], spec_decode_metadata_list=[object()])
+    plain = SimpleNamespace(has_structured_output_requests=False)
+    _features(monkeypatch, spec_tail_compiled=True)
+    assert _takes_columns_runner()._spec_tail_takes_columns(state, plain)
+    for overrides in (
+        {"_spec_tail_column_rows": frozenset()},
+        {"drafter": SimpleNamespace(returns_draft_columns=True)},
+        {"drafter": object.__new__(Eagle3Proposer)},
+        {"drafter": None},
+        {"_fence_spec_kv_under_token_copy": True},
+        {"speculative_config": SimpleNamespace(draft_tensor_parallel_size=1)},
+    ):
+        runner = _takes_columns_runner(**overrides)
+        assert not runner._spec_tail_takes_columns(state, plain)
+    grammar = SimpleNamespace(has_structured_output_requests=True)
+    assert not _takes_columns_runner()._spec_tail_takes_columns(state, grammar)
+    _features(monkeypatch)
+    assert not _takes_columns_runner()._spec_tail_takes_columns(state, plain)
 
 
 def test_subst_programs_match_eager_substitution():
