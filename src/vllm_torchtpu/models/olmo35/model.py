@@ -57,8 +57,11 @@ Checkpoint names (HF safetensors), per layer `model.layers.{i}.`:
         experts.{e}.{gate_proj,up_proj,down_proj}.weight
 
 plus `model.embed_tokens.weight`, `model.embedding_norm.weight`,
-`model.norm.weight` and `lm_head.weight`. Ai2 has not published the release
-format; the loader will follow it once it is.
+`model.norm.weight` and `lm_head.weight`.
+
+Ai2's release checkpoints (`model_type: olmo3moe`) hold the same tensors under
+the names of Ai2's own modules; `_tpu_weight_name` maps those onto the names
+above, so both layouts load.
 """
 
 from __future__ import annotations
@@ -118,10 +121,50 @@ def _config(vllm_config: VllmConfig) -> Olmo35Config:
     if not isinstance(config, Olmo35Config):
         raise TypeError(
             f"OLMo 3.5 needs the TPU Olmo35Config; got {type(config).__qualname__}. "
-            "Another class may own model_type 'olmo35' (see the warning from "
-            "register_olmo35_config)."
+            "Another class may own model_type 'olmo35' or 'olmo3moe' (see the "
+            "warning from register_olmo35_config), or a release checkpoint was "
+            "loaded with --trust-remote-code, which selects Ai2's config class."
         )
     return config
+
+
+# Ai2's release layout names its modules differently; (release, TPU) name parts.
+_RELEASE_NAME_PARTS = (
+    (".embed_norm.", ".embedding_norm."),
+    (".pre_attention_layernorm.", ".attn_in_norm."),
+    (".post_attention_layernorm.", ".attn_out_norm."),
+    (".pre_feedforward_layernorm.", ".ffn_in_norm."),
+    (".post_feedforward_layernorm.", ".ffn_out_norm."),
+    (".self_attn.", ".mixer."),
+    (".beta_proj.", ".b_proj."),
+    (".f_proj_1.", ".f_a_proj."),
+    (".f_proj_2.", ".f_b_proj."),
+    (".g_proj_1.", ".g_a_proj."),
+    (".g_proj_2.", ".g_b_proj."),
+    (".mlp.router.gate.", ".moe.gate."),
+    (".mlp.latent_down_proj.", ".moe.latent_down."),
+    (".mlp.latent_up_proj.", ".moe.latent_up."),
+    (".mlp.shared_expert.", ".moe.shared_experts."),
+    (".mlp.experts.", ".moe.experts."),
+)
+# The per-head QK RMSNorm gains are modules with a `weight` in the release
+# layout and bare parameters here.
+_RELEASE_GAIN_SUFFIXES = (".mixer.q_norm.weight", ".mixer.k_norm.weight")
+
+
+def _tpu_weight_name(name: str) -> str:
+    """The checkpoint name in this module's layout (see the module docstring).
+
+    Maps a name of Ai2's release layout and leaves a name that is already in
+    this layout unchanged: the dense SwiGLU of the first layers
+    (`mlp.gate_proj` / `up_proj` / `down_proj`), the embeddings, the final
+    norm and the LM head have the same name in both.
+    """
+    for release_part, part in _RELEASE_NAME_PARTS:
+        name = name.replace(release_part, part)
+    if name.endswith(_RELEASE_GAIN_SUFFIXES):
+        name = name.removesuffix(".weight")
+    return name
 
 
 def _local_kda_heads(config: Olmo35Config, tp_size: int) -> int:
@@ -521,6 +564,7 @@ class Olmo35ForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
         def _ordinary_weights():
             for name, loaded_weight in weights:
+                name = _tpu_weight_name(name)
                 if ".moe.latent_up." in name and routed_scale != 1.0:
                     # See olmo35_moe: the top-k rescale is linear, so it is
                     # folded into the latent up-projection.

@@ -5,9 +5,14 @@ TPU model directory for Ai2's OLMo 3.5 hybrid models
 every eight layers, NoPE full attention with scalable softmax on the rest, and
 a latent mixture of experts.
 
-- OLMo 3.5 Small (72.6B total, 4.1B active). No public checkpoint yet; the
-  weights are converted from the MaxText training checkpoint
-  (`decoder_block: olmoe3`).
+- OLMo 3.5 Small (72.6B total, 4.1B active). No public checkpoint yet. Two
+  checkpoint layouts load:
+  - weights converted from the MaxText training checkpoint
+    (`decoder_block: olmoe3`), `model_type: olmo35`;
+  - Ai2's release layout (`Olmo3MoeForCausalLM`, `model_type: olmo3moe`),
+    as shipped: its config fields and tensor names are mapped at load time.
+    Serve it without `--trust-remote-code`, which would select the config
+    class shipped in the checkpoint instead of the TPU one.
 
 - **Support tier**: `Experimental`
 - **Owners**: `@sierraisland`, `@wenxindongwork`
@@ -17,7 +22,8 @@ a latent mixture of experts.
 ## Directory Layout
 
 - `config.py`: the HF config class (transformers has none for this
-  architecture yet), its `AutoConfig` registration, and `TPUOlmo35Config`,
+  architecture yet), `Olmo3MoeConfig` for Ai2's release config, their
+  `AutoConfig` registration, and `TPUOlmo35Config`,
   the vLLM config hook that turns prefix caching off and rejects the features
   the model does not support.
 - `model.py`: the model and its checkpoint loader. The KDA, latent-MoE and

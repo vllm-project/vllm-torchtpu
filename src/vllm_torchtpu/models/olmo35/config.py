@@ -16,11 +16,15 @@
 transformers has no class for this architecture yet. The fields mirror the
 MaxText `decoder_block: olmoe3` configs; the defaults are OLMo 3.5 Small
 (72.6B total, 4.1B active).
+
+Ai2's release checkpoints carry a config with other field names
+(`model_type: olmo3moe`); `Olmo3MoeConfig` reads it as an `Olmo35Config`.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, Any
 
 from transformers import PretrainedConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
@@ -131,33 +135,167 @@ class Olmo35Config(PretrainedConfig):
         self.tie_word_embeddings = tie_word_embeddings
 
 
-def register_olmo35_config() -> bool:
-    """Make `AutoConfig` (and so vLLM) resolve `model_type: olmo35`.
+# Fields of Ai2's release config that differ from an Olmo35Config field in
+# name only.
+_RELEASE_RENAMED_FIELDS = {
+    "dense_mlp_intermediate_size": "intermediate_size",
+    "latent_moe_dim": "moe_latent_size",
+    "n_routed_experts": "num_experts",
+    "scalable_softmax": "use_scalable_softmax",
+}
 
-    Runs for every model at plugin load, so a clash (e.g. a transformers
-    release that ships its own `olmo35` config) logs and skips instead of
-    failing every model. The OLMo 3.5 model itself then refuses a config that
-    is not `Olmo35Config` (`model._config`). Returns whether ours is in place.
+# Release settings the TPU model has one implementation of, with the value it
+# implements. Any other value is rejected instead of silently ignored.
+_RELEASE_FIXED_FIELDS = {
+    "use_peri_ln": True,
+    "embed_norm": True,
+    "use_rope": False,
+    "gating_function": "softmax",
+    "original_num_experts_per_tok": None,
+    "attention_gate_type": "elementwise",
+    "attention_bias": False,
+    "use_head_qk_norm": True,
+    "qk_norm_per_head_gains": True,
+    "latent_moe_bias": False,
+    "latent_moe_up_proj_input_norm": False,
+}
+
+
+def _from_release_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """`Olmo35Config` arguments for the fields of an Ai2 release config.
+
+    Only the release-only fields are translated, so a config that already
+    uses the `Olmo35Config` names (e.g. one saved from an `Olmo3MoeConfig`)
+    passes through unchanged. Fields the model does not read, such as the
+    training-time `emo_*` ones, stay on the config as plain attributes.
+
+    Raises:
+        ValueError: The release config asks for something the TPU model does
+            not implement.
     """
+    fields = dict(fields)
+    unsupported = {
+        name: fields[name]
+        for name, implemented in _RELEASE_FIXED_FIELDS.items()
+        if name in fields and fields[name] != implemented
+    }
+    if unsupported:
+        raise ValueError(
+            f"OLMo 3.5 on TPU does not implement {unsupported}; it implements "
+            f"{ {name: _RELEASE_FIXED_FIELDS[name] for name in unsupported} }"
+        )
+    for name in _RELEASE_FIXED_FIELDS:
+        fields.pop(name, None)
+    for release_name, name in _RELEASE_RENAMED_FIELDS.items():
+        if release_name in fields:
+            fields[name] = fields.pop(release_name)
+
+    if "linear_num_key_heads" in fields or "linear_num_value_heads" in fields:
+        key_heads = fields.pop("linear_num_key_heads", None)
+        value_heads = fields.pop("linear_num_value_heads", None)
+        if key_heads is None or key_heads != value_heads:
+            raise ValueError(
+                "OLMo 3.5 on TPU needs as many KDA value heads as key heads; got "
+                f"linear_num_key_heads={key_heads}, "
+                f"linear_num_value_heads={value_heads}"
+            )
+        fields["linear_num_heads"] = key_heads
+    if "linear_allow_neg_eigval" in fields:
+        # beta = 2 * sigmoid(b) lets the delta-rule transition have negative
+        # eigenvalues; without it beta = sigmoid(b).
+        fields["linear_beta_scale"] = (
+            2.0 if fields.pop("linear_allow_neg_eigval") else 1.0
+        )
+    if "dense_layers_indices" in fields:
+        dense = list(fields.pop("dense_layers_indices"))
+        if dense != list(range(len(dense))):
+            raise ValueError(
+                "OLMo 3.5 on TPU supports dense FFN layers only as the first "
+                f"layers of the model; got dense_layers_indices={dense}"
+            )
+        fields["first_k_dense_replace"] = len(dense)
+    if "normalize_expert_weights" in fields or "restore_weight_scale" in fields:
+        # The release router L`normalize_expert_weights`-normalizes the top-k
+        # weights, then multiplies them by top_k under `restore_weight_scale`.
+        norm = fields.pop("normalize_expert_weights", None)
+        restore = fields.pop("restore_weight_scale", False)
+        if norm != 1.0:
+            raise ValueError(
+                "OLMo 3.5 on TPU renormalizes the top-k router weights to sum "
+                f"to one (normalize_expert_weights=1.0); got {norm}"
+            )
+        if not restore:
+            fields["routed_scaling_factor"] = 1.0
+        # Otherwise Olmo35Config's default applies: top_k.
+    hidden_size = fields.get("hidden_size", 1536)
+    if "embed_scale" in fields:
+        embed_scale = fields.pop("embed_scale")
+        if not math.isclose(embed_scale, math.sqrt(hidden_size), rel_tol=1e-6):
+            raise ValueError(
+                "OLMo 3.5 on TPU scales the token embedding by sqrt(hidden_size)"
+                f" = {math.sqrt(hidden_size)}; got embed_scale={embed_scale}"
+            )
+    if "attention_hidden_size" in fields:
+        attention_hidden_size = fields.pop("attention_hidden_size")
+        heads = fields.get("num_attention_heads", 8) * fields.get("head_dim", 256)
+        if attention_hidden_size != heads:
+            raise ValueError(
+                f"attention_hidden_size={attention_hidden_size} is not "
+                f"num_attention_heads * head_dim = {heads}"
+            )
+    return fields
+
+
+class Olmo3MoeConfig(Olmo35Config):
+    """Ai2's release config (`model_type: olmo3moe`), read as an `Olmo35Config`.
+
+    The release checkpoints name `configuration_olmo3moe.Olmo3MoeConfig` in
+    `auto_map`. With this class registered, `AutoConfig` resolves the model
+    type locally, so they load without `--trust-remote-code`. The release
+    settings `attention_gate_full_precision` and `moe_use_core_numerics`
+    (float32 gate and expert activation in Ai2's reference code) are accepted
+    and not acted on: the TPU model computes both in the model dtype.
+    """
+
+    model_type = "olmo3moe"
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**_from_release_fields(kwargs))
+
+
+def _register_config(config_class: type[Olmo35Config]) -> bool:
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     try:
-        registered = CONFIG_MAPPING[Olmo35Config.model_type]
+        registered = CONFIG_MAPPING[config_class.model_type]
     except KeyError:
-        AutoConfig.register(Olmo35Config.model_type, Olmo35Config)
+        AutoConfig.register(config_class.model_type, config_class)
         return True
-    if registered is Olmo35Config:
+    if registered is config_class:
         # `register_models()` can run more than once per process.
         return True
     logger.warning(
-        "model_type %r is already registered to %s.%s; not registering the "
-        "TPU Olmo35Config.",
-        Olmo35Config.model_type,
+        "model_type %r is already registered to %s.%s; not registering the TPU %s.",
+        config_class.model_type,
         registered.__module__,
         registered.__qualname__,
+        config_class.__qualname__,
     )
     return False
+
+
+def register_olmo35_config() -> bool:
+    """Make `AutoConfig` (and so vLLM) resolve `model_type: olmo35` and Ai2's
+    release `model_type: olmo3moe`.
+
+    Runs for every model at plugin load, so a clash (e.g. a transformers
+    release that ships its own `olmo35` config) logs and skips instead of
+    failing every model. The OLMo 3.5 model itself then refuses a config that
+    is not `Olmo35Config` (`model._config`). Returns whether ours are in place.
+    """
+    in_place = [_register_config(cls) for cls in (Olmo35Config, Olmo3MoeConfig)]
+    return all(in_place)
 
 
 class TPUOlmo35Config(VerifyAndUpdateConfig):
