@@ -131,11 +131,11 @@ _LOGPROB_ULPS = 8
 _MAX_MIRROR_MISMATCHES = 3
 
 # HBM that the programs `initialize_and_precompile` compiles after the KV
-# cache is sized take: the prepare and slot-write programs, the int32 token
-# substitution and what the dry steps compile. `hbm_reserve_bytes` adds the
-# slot tensors, which it computes.
+# cache is sized take: the prepare and slot-write programs and what the dry
+# steps compile. `hbm_reserve_bytes` adds the slot tensors, which it computes.
 # On TPU v7x (Qwen3.5-0.8B, TP=1) flag on vs off: +5.6 MiB at max_num_seqs 32 and
-# max_model_len 4352, +15.1 MiB at 256 and 16384; plus 16 MiB for noise, rounded up.
+# max_model_len 4352, +15.1 MiB at 256 and 16384, measured when startup also
+# compiled int32 token substitution programs; plus 16 MiB for noise, rounded up.
 _PROGRAM_SCRATCH_BYTES = 32 << 20
 
 
