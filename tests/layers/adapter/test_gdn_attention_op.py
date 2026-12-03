@@ -1528,7 +1528,7 @@ _BM_POOL_INDEX = 1
 
 @pytest.mark.parametrize("block_major", [True, False])
 def test_fused_pooled_pcp_forward_remaps_state_ids_for_the_block_major_pool(
-    monkeypatch, block_major
+    block_major,
 ):
     attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
     attn.conv1d = SimpleNamespace(weight=torch.zeros(64, 1, 4), bias=None)

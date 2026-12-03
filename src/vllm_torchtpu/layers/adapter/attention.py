@@ -1682,7 +1682,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
-        use_pcp_streaming = bool(attn_metadata.use_pcp_streaming)
+        use_pcp_streaming = attn_metadata.use_pcp_streaming
         pcp_configured = (
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
@@ -1999,7 +1999,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
     Sizes and allocates the 4-D packed `uint8` indexer K cache in either
     `HEAD_ALONG_SUBLANE` (`(num_blocks, block_size // 4, 4, 256)`, 256 B/token)
     or `SEQ_ALONG_LANE` (`(num_blocks, 33, 4, block_size)`, 132 B/token) layout,
-    decided once via `indexer_kv_layout(block_size)`.
+    decided once via `indexer_kv_layout(block_size, pcp_enabled=...)`.
 
     The page size hooks below delegate to `PallasMLAttentionBackend`. They are
     not the indexer's own page size: `cache_config.block_size` is global across

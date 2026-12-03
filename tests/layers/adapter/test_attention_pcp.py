@@ -149,7 +149,7 @@ def _capture_kernel(monkeypatch):
 
 
 @pytest.mark.tpu_test
-def test_forward_routes_partial_layout_to_streaming_kernel(
+def test_forward_routes_pcp_streaming_to_streaming_kernel(
     monkeypatch, vllm_config_context
 ):
     captured = _capture_kernel(monkeypatch)
@@ -169,7 +169,7 @@ def test_forward_routes_partial_layout_to_streaming_kernel(
 
 
 @pytest.mark.tpu_test
-def test_forward_routes_fp8_partial_layout_with_kv_scales(
+def test_forward_routes_fp8_pcp_streaming_with_kv_scales(
     monkeypatch, vllm_config_context
 ):
     captured = _capture_kernel(monkeypatch)

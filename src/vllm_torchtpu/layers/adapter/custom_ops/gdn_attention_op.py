@@ -1242,7 +1242,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 slot_read_offsets = getattr(
                     attn_metadata, "mamba_slot_read_offsets", None
                 )
-                use_pcp_streaming = bool(attn_metadata.use_pcp_streaming)
+                use_pcp_streaming = attn_metadata.use_pcp_streaming
                 if not use_pcp_streaming and self.num_spec > 0:
                     assert slot_read_offsets is not None, (
                         "Speculative decoding with GDN layers requires "

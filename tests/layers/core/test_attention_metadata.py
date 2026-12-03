@@ -174,6 +174,17 @@ class TestAttentionMetadataBuilderPlumbing:
         meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
 
         assert meta.use_pcp_streaming is use_pcp_streaming
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        assert not any(isinstance(leaf, bool) for leaf in leaves)
+        assert (
+            jax.tree_util.tree_unflatten(treedef, leaves).use_pcp_streaming
+            is use_pcp_streaming
+        )
+        other = builder.build(
+            common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+        )
+        other.use_pcp_streaming = not use_pcp_streaming
+        assert jax.tree_util.tree_flatten(other)[1] != treedef
 
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)

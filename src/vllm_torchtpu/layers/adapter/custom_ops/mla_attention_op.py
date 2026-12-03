@@ -180,7 +180,8 @@ def _resolve_indexer_kv_cache_mode(
 ) -> tuple[str, KVLayout]:
     """Resolves the indexer K-cache `(writer, kv_layout)` for `cache_kv` and `k_packed`.
 
-    Layout is decided once by `indexer_kv_layout(block_size, mode=...)` and
+    Layout is decided once by
+    `indexer_kv_layout(block_size, mode=..., pcp_enabled=...)` and
     validated against `get_kv_cache_shape`. `writer` is `'pallas'` for `'has'`
     and `'sal'`, or `'xla'` for `'xla'`. XLA fallback is only permitted when
     `kv_layout == KVLayout.HEAD_ALONG_SUBLANE`; `SEQ_ALONG_LANE` on a non-TPU

@@ -143,6 +143,9 @@ class AttentionMetadata:
     seq_lens_cpu: Any = field(init=False)
 
     def __post_init__(self) -> None:
+        # Transitional bridge: derive use_pcp_streaming from legacy
+        # sequence_layout_* fields until all callers set it directly and the
+        # legacy fields are removed.
         if not self.use_pcp_streaming:
             self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
@@ -190,6 +193,9 @@ class AttentionMetadataBuilderContext:
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
+    # AttentionMetadata.__post_init__ still falls back to
+    # sequence_layout_descriptor.
     use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
