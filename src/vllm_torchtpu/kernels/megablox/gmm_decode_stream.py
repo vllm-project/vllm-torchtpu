@@ -184,6 +184,8 @@ def _stream(
     wsem,  # DMA [slots, 2]
     xsem,  # DMA [2]
     osem,  # DMA [2]
+    zslab=None,  # VMEM [16, N] out dtype: zeros for the out rows past the prefix (zero_tail)
+    zsem=None,  # DMA [1] (zero_tail)
     *,
     num_groups: int,
     chunk: int,
@@ -235,9 +237,28 @@ def _stream(
 
         return m_off + size
 
-    lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
+    total = lax.fori_loop(0, group_offset + num_groups, scan, jnp.int32(0))
     num_ent = cnt_ref[0]
     num_chunks = num_ent * ce
+
+    # zero_tail: the entries write out rows [0, ceil16(total)) (the last slab's
+    # rows past the groups as zeros); the 16-row slabs above it get zeros from
+    # a VMEM slab, copied under the weight stream and waited for at the end.
+    tail_slabs = 0 if zslab is None else out_hbm.shape[0] // _SUB
+    tail_from = pl.cdiv(total, _SUB) * _SUB
+
+    def tail_copy(b):
+        return pltpu.make_async_copy(
+            zslab, out_hbm.at[pl.ds(b * _SUB, _SUB)], zsem.at[0]
+        )
+
+    if tail_slabs:
+        zslab[...] = jnp.zeros(zslab.shape, zslab.dtype)
+        for b in range(tail_slabs):
+
+            @pl.when(b * _SUB >= tail_from)
+            def _():
+                tail_copy(b).start()
 
     def ent(j):
         m_off = ent_ref[1, j]
@@ -466,6 +487,12 @@ def _stream(
             wait_out(0)
             wait_out(1)
 
+    for b in range(tail_slabs):
+
+        @pl.when(b * _SUB >= tail_from)
+        def _():
+            tail_copy(b).wait()
+
     if fold is not None:
 
         @pl.when(num_chunks == 0)
@@ -654,7 +681,12 @@ def gmm_decode_stream_mlp(
     max_group_size: int | None = None,
     interpret: bool = False,
     w_load: str = "tile",
+    zero_tail: bool = False,
 ) -> jax.Array:
+    """With zero_tail, every out row past the expert-sorted prefix
+    (sum(group_sizes) rows) is zero, so a consumer need not mask them
+    (TPU_MOE_DECODE_STREAM_ZERO_TAIL); else rows past the prefix's last
+    16-row slab are left unwritten."""
     size_m, k1 = lhs.shape
     g, _, n = rhs1.shape
     f = rhs2.shape[1]
@@ -664,6 +696,8 @@ def gmm_decode_stream_mlp(
     out_dtype = jnp.dtype(out_dtype or lhs.dtype)
     qb = k1 // rhs1_scale.shape[1]
     need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb)
+    if zero_tail:
+        need += _SUB * n * out_dtype.itemsize
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
     vmem_limit = min(
         int(capacity * 0.9),
@@ -703,6 +737,11 @@ def gmm_decode_stream_mlp(
                 pltpu.SemaphoreType.DMA((slots, 2)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
+                *(
+                    [pltpu.VMEM((_SUB, n), out_dtype), pltpu.SemaphoreType.DMA((1,))]
+                    if zero_tail
+                    else []
+                ),
             ],
         ),
         compiler_params=pltpu.CompilerParams(
@@ -710,7 +749,7 @@ def gmm_decode_stream_mlp(
             disable_bounds_checks=True,
         ),
         name=f"gmm_decode_stream-g_{g}-m_{size_m}-k_{k1}-f_{f}-c_{chunk_rows}x{slots}-{w_load}"
-        f"-b_{'_'.join(map(str, buckets))}",
+        f"-b_{'_'.join(map(str, buckets))}{'-zt' if zero_tail else ''}",
         cost_estimate=pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + size_m * (k1 + n) * 2,

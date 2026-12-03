@@ -32,6 +32,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
 from vllm_torchtpu.kernels.megablox import pair_combine
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    decode_stream_applies,
     get_packing_factor,
     gmm_v2,
     gmm_v2_mlp,
@@ -761,6 +762,9 @@ def moe_gmm(
 
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+    # TPU_MOE_DECODE_STREAM_ZERO_TAIL: the streamed kernel zeroes the rows
+    # past the computed prefix, so the one-hot combine below needs no row mask.
+    zero_tail = False
 
     if (
         _is_fp4_weight(w1)
@@ -770,6 +774,9 @@ def moe_gmm(
         and w1_bias is None
         and w2_bias is None
     ):
+        zero_tail = envs.TPU_MOE_DECODE_STREAM_ZERO_TAIL and decode_stream_applies(
+            x, w1, w2, w1_scale, w2_scale, activation
+        )
         # One kernel for both gmms (gmm_v2_mlp): down's first weight block
         # loads under gate_up's last step instead of after it. Packing
         # factor 1 means rhs_quant_dtype carries nothing gmm_v2_mlp needs.
@@ -785,6 +792,7 @@ def moe_gmm(
             preferred_element_type=x.dtype,
             maybe_quantize_lhs=False,
             max_group_size=num_tokens,
+            zero_tail=zero_tail,
         )
     else:
         gmm1_res = gmm_wrapper(
@@ -951,8 +959,14 @@ def moe_gmm(
             # Rows past the computed prefix (non-local experts under EP,
             # skipped padded tokens) are never written by the GMM; zero them
             # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
-            computed = jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < valid_count[0]
-            gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+            # With zero_tail the kernel wrote those zeros itself: the mask (a
+            # scalar valid count and a row mask XLA keeps in HBM across the
+            # GMM, ~1.8 us per MoE layer at c16 decode) would change nothing.
+            if not zero_tail:
+                computed = (
+                    jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < valid_count[0]
+                )
+                gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
             flat_cap = envs.TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES
             if (
                 envs.TPU_MOE_ONEHOT_COMBINE_FLAT
