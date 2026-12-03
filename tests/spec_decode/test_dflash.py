@@ -427,8 +427,9 @@ def _add_request(scheduler: Scheduler, request_id: str, num_prompt_tokens: int):
     [
         # TPU block drafter: vLLM charges it no drafting slots.
         ("dspark", 40),
-        # PARD has no TPU block drafter and keeps its K-slot charge.
-        ("draft_model", 40 - NUM_SPEC_TOKENS),
+        # A draft model has no TPU block drafter and keeps vLLM's one-slot
+        # charge for its unsliced input token.
+        ("draft_model", 40 - 1),
     ],
 )
 def test_tpu_block_drafter_slots_go_to_prefill(method, expected_prefill):
@@ -936,6 +937,21 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     )
 
     assert mask == [True] * 8
+
+
+def test_dummy_kv_update_names_its_one_request():
+    """Row 0 holds every dummy token, so the distribution names one request;
+    naming `num_reqs` would point RPA at rows past the ones a small token
+    bucket keeps."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=torch.empty(1, 1)))
+    )
+
+    _, md = proposer._dummy_kv_update_inputs(num_tokens=8, num_reqs=16, num_blocks=4)
+
+    assert md.request_distribution.tolist() == [0, 0, 1]
 
 
 def test_build_draft_layer_metadata_rejects_an_unresolved_layer():
