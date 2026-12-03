@@ -724,8 +724,9 @@ def assemble_rejection_output(
     return selected_tokens[:batch_size], valid_slot_mask
 
 
-# Callers such as vocab_shard_verify trace the undecorated body inside their
-# own graph.
+# Callers such as vocab_shard_verify and the verify-fused program
+# (tpu_runner._verify_fused_impl) trace the undecorated body inside their own
+# graph.
 _random_rejection_sample_with_segment = torch.compile(
     backend="tpu", fullgraph=True, dynamic=False
 )(_random_rejection_sample_impl)
