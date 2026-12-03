@@ -268,6 +268,7 @@ def fused_ep_moe_push(
     sc_prepush=2,
     tc_exchange=False,
     height_rungs_override=0,
+    height_rungs_ladder=(),
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
@@ -299,7 +300,8 @@ def fused_ep_moe_push(
     and a value above the experts per shard is clamped to it with a warning.
     `tc_exchange` runs the routing exchange as a TensorCore remote-DMA kernel
     instead of XLA's all-gather. `height_rungs_override` is the tile-height
-    ladder's rung count (0 = the default; see kernel.tile_height_rungs).
+    ladder's rung count (0 = the default; see kernel.tile_height_rungs), and
+    `height_rungs_ladder` its explicit heights instead (empty = unset).
     `tail_barrier=False` drops the kernel's closing all-pairs barrier (see
     kernel._build_push_moe_kernel), `onehot_slots` maps the layout's
     slots without gathers (see `_to_slots`), `hbm_staging` ships result
@@ -508,6 +510,8 @@ def fused_ep_moe_push(
             "exchange_row_gather needs the TensorCore exchange (tc_exchange)"
         )
     height_rungs_override = int(height_rungs_override)
+    # A tuple of ints: hashable for the build cache and the jit key below.
+    height_rungs_ladder = tuple(int(h) for h in height_rungs_ladder)
     tail_barrier = bool(tail_barrier)
     hbm_staging = bool(hbm_staging)
     # Every window past the last visit position issues the same program.
@@ -529,6 +533,7 @@ def fused_ep_moe_push(
         push_tokens=t_local,
         sc_prepush=n_pre,
         height_rungs_override=height_rungs_override,
+        height_rungs_ladder=height_rungs_ladder,
         tail_barrier=tail_barrier,
         hbm_staging=hbm_staging,
         dispatch_ahead=dispatch_ahead,
@@ -1127,6 +1132,7 @@ def fused_ep_moe_push(
         n_pre,
         tc_exchange,
         height_rungs_override,
+        height_rungs_ladder,
         tail_barrier,
         bool(onehot_slots),
         hbm_staging,
