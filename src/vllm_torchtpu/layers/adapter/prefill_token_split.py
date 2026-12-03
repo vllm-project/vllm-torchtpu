@@ -45,6 +45,7 @@ from typing import Any, cast
 import jax
 import jax.numpy as jnp
 import torch
+from jax import Array
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
@@ -169,6 +170,105 @@ def _from_bf16_parts(parts):
     return jax.lax.bitcast_convert_type(bits, jnp.float32)
 
 
+def _pad_lanes(columns, rows):
+    used = sum(c.shape[1] for c in columns)
+    pad = -used % rotated_collectives.LANES
+    if pad:
+        columns = [*columns, jnp.zeros((rows, pad), jnp.bfloat16)]
+    return jnp.concatenate(columns, axis=1)
+
+
+def _gather_q_and_rest(q, rest, q_dtype, rank, table, axis, ranks, prequant_gather):
+    """Gather `(q_q, q_scale, rest)` via rotated or XLA all-gather."""
+    from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
+    rows, width = q.shape
+    rest_width = rest.shape[1]
+    chunk = rows // token_chunks(rows * ranks)
+    block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
+    if (
+        prequant_gather
+        and table is not None
+        and rotated_collectives.all_gather_supports(chunk, width, q_dtype)
+        and rotated_collectives.all_gather_supports(chunk, block_width)
+    ):
+        q_q, q_scale = quantize_tensor(q, q_dtype)
+        block = _pad_lanes([rest, _bf16_parts(q_scale)], rows)
+        gathered_q, block = rotated_collectives.all_gather_many_chunks(
+            (q_q, block), rank, jnp.asarray(table), axis=axis, chunk=chunk
+        )
+        scale = _from_bf16_parts(block[:, rest_width : rest_width + 2])
+        if chunk < rows:
+            gathered_q, scale = jax.lax.optimization_barrier((gathered_q, scale))
+        return gathered_q, scale, block[:, :rest_width]
+    if prequant_gather and table is None:
+        q_q, q_scale = quantize_tensor(q, q_dtype)
+        return (
+            gather_rows(q_q, axis),
+            gather_rows(q_scale, axis),
+            gather_rows(rest, axis),
+        )
+    block = (
+        _rotated_gather(_pad_lanes([q, rest], rows), rank, table, axis, ranks)
+        if table is not None
+        else gather_rows(jnp.concatenate([q, rest], axis=1), axis)
+    )
+    gathered_q, scale = quantize_tensor(block[:, :width], q_dtype)
+    return gathered_q, scale, block[:, width : width + rest_width]
+
+
+def _quantized_gather_core(
+    mesh, places, projections: int, *, absorb: bool, prequant_gather: bool
+):
+    from vllm_torchtpu.kernels.mla.absorb_q import run_fused_qb_or_fallback
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
+    axis, ranks = mesh.axis_names[0], int(mesh.size)
+    table = (
+        rotated_collectives.peer_table(places, "all_gather")
+        if places is not None
+        else None
+    )
+    n_tail = int(absorb) + int(table is not None)
+
+    def local(q, rest, *operands):
+        n_w = len(operands) - n_tail
+        weights = list(zip(operands[:n_w:2], operands[1:n_w:2]))
+        rank = operands[-1] if table is not None else None
+        gathered_q, scale, rest_out = _gather_q_and_rest(
+            q, rest, weights[0][0].dtype, rank, table, axis, ranks, prequant_gather
+        )
+        head_out = (
+            run_fused_qb_or_fallback(
+                gathered_q, scale, weights[0][0], weights[0][1], operands[-n_tail]
+            )
+            if absorb
+            else ()
+        )
+        rem_weights = weights[1:] if absorb else weights
+        return (
+            *head_out,
+            *(
+                xla_prequantized_matmul(gathered_q, scale, w_q, w_s, jnp.bfloat16)
+                for w_q, w_s in rem_weights
+            ),
+            rest_out,
+        )
+
+    specs = (P(axis),) * (2 + n_tail + 2 * projections)
+    out_specs = (P(axis),) * (projections + 1 + int(absorb))
+    sharded = jax.shard_map(
+        local, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
+    )
+
+    def fn(*args: jax.Array) -> tuple[jax.Array, ...]:
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    return fn, specs, out_specs, lambda n: n * ranks
+
+
 def quantized_gather_fn(mesh, places, projections: int = 1):
     """TPU_PREFILL_LATENT_GATHER_FP8: the JAX function (q, rest, w_q_1, w_s_1,
     ..., rank) over the MoE op's mesh -> every core's rows of
@@ -180,72 +280,22 @@ def quantized_gather_fn(mesh, places, projections: int = 1):
     buffer before the projections, so each matmul reads its fp8 tiles as they
     are. A chunk whose rows are not whole fp8 tiles gathers q in bf16 and
     quantizes it after the gather, as today."""
-    from vllm_torchtpu.kernels.quantized_matmul.util import (
-        quantize_tensor,
-        xla_prequantized_matmul,
-        xla_quantized_matmul,
+    fn, specs, _, rows = _quantized_gather_core(
+        mesh, places, projections, absorb=False, prequant_gather=True
     )
+    return fn, specs, rows
 
-    axis = mesh.axis_names[0]
-    ranks = int(mesh.size)
-    table = rotated_collectives.peer_table(places, "all_gather")
 
-    def padded(columns, rows):
-        used = sum(c.shape[1] for c in columns)
-        pad = -used % rotated_collectives.LANES
-        if pad:
-            columns = [*columns, jnp.zeros((rows, pad), jnp.bfloat16)]
-        return jnp.concatenate(columns, axis=1)
+def quantized_gather_absorb_fn(
+    mesh, places=None, projections: int = 1, *, prequant_gather: bool = True
+):
+    """Gather split latents and fuse `q_b_proj` + `absorb_q_head` in VMEM."""
+    from vllm_torchtpu.kernels.mla.absorb_q import HEAD_TAIL_LANES
 
-    def local(q, rest, *operands):
-        weights, rank = list(zip(operands[:-1:2], operands[1:-1:2])), operands[-1]
-        rows, width = q.shape
-        rest_width = rest.shape[1]
-        chunk = rows // token_chunks(rows * ranks)
-        block_width = rest_width + 2 + (-(rest_width + 2) % rotated_collectives.LANES)
-        if not (
-            rotated_collectives.all_gather_supports(chunk, width, weights[0][0].dtype)
-            and rotated_collectives.all_gather_supports(chunk, block_width)
-        ):
-            block = _rotated_gather(padded([q, rest], rows), rank, table, axis, ranks)
-            return (
-                *(
-                    xla_quantized_matmul(block[:, :width], w_q, w_s)
-                    for w_q, w_s in weights
-                ),
-                block[:, width : width + rest_width],
-            )
-        q_q, q_scale = quantize_tensor(q, weights[0][0].dtype)
-        block = padded([rest, _bf16_parts(q_scale)], rows)
-        gathered_q, block = rotated_collectives.all_gather_many_chunks(
-            (q_q, block), rank, jnp.asarray(table), axis=axis, chunk=chunk
-        )
-        scale = _from_bf16_parts(block[:, rest_width : rest_width + 2])
-        if chunk < rows:
-            gathered_q, scale = jax.lax.optimization_barrier((gathered_q, scale))
-        return (
-            *(
-                xla_prequantized_matmul(gathered_q, scale, w_q, w_s, jnp.bfloat16)
-                for w_q, w_s in weights
-            ),
-            block[:, :rest_width],
-        )
-
-    specs = (P(axis),) * (3 + 2 * projections)
-    sharded = jax.shard_map(
-        local,
-        mesh=mesh,
-        in_specs=specs,
-        out_specs=(P(axis),) * (projections + 1),
-        check_vma=False,
+    fn, specs, out_specs, rows = _quantized_gather_core(
+        mesh, places, projections, absorb=True, prequant_gather=prequant_gather
     )
-
-    def fn(*args: jax.Array) -> tuple[jax.Array, ...]:
-        return sharded(
-            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
-        )
-
-    return fn, specs, lambda n: n * ranks
+    return fn, specs, out_specs, rows, HEAD_TAIL_LANES
 
 
 def _quantized_gather_op(mesh, places, projections: int):
@@ -300,6 +350,77 @@ def _quantized_gather_op(mesh, places, projections: int):
             rest.new_empty((rows(rest.shape[0]), rest.shape[1])),
         )
     )
+    return op
+
+
+def _quantized_gather_absorb_op(
+    mesh, places, projections: int, *, prequant_gather: bool = True
+):
+    """The torch op of `quantized_gather_absorb_fn`."""
+    assert projections in (1, 2)
+    run, specs, out_specs, rows, pe_lanes = quantized_gather_absorb_fn(
+        mesh, places, projections, prequant_gather=prequant_gather
+    )
+    has_rank = places is not None
+    Out3 = tuple[Array, Array, Array]
+    Out4 = tuple[Array, Array, Array, Array]
+    if projections == 1 and has_rank:
+
+        def fn(q: Array, r: Array, w: Array, s: Array, uk: Array, rk: Array) -> Out3:
+            return cast(Out3, run(q, r, w, s, uk, rk))
+
+    elif projections == 1:
+
+        def fn(q: Array, r: Array, w: Array, s: Array, uk: Array) -> Out3:
+            return cast(Out3, run(q, r, w, s, uk))
+
+    elif has_rank:
+
+        def fn(
+            q: Array,
+            r: Array,
+            w1: Array,
+            s1: Array,
+            w2: Array,
+            s2: Array,
+            uk: Array,
+            rk: Array,
+        ) -> Out4:
+            return cast(Out4, run(q, r, w1, s1, w2, s2, uk, rk))
+
+    else:
+
+        def fn(
+            q: Array, r: Array, w1: Array, s1: Array, w2: Array, s2: Array, uk: Array
+        ) -> Out4:
+            return cast(Out4, run(q, r, w1, s1, w2, s2, uk))
+
+    suffix = ("" if has_rank else "_xla") + ("" if prequant_gather else "_bf16ag")
+    tag = "" if projections == 1 else "_2"
+    name = f"pallas::prefill_token_split_quantized_gather_absorb{tag}{suffix}"
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out_specs,
+    )
+
+    def _fake(q, rest, *operands):
+        t = rows(q.shape[0])
+        heads, _, rank_dim = operands[-2 if has_rank else -1].shape
+        return (
+            q.new_empty((t, heads, rank_dim), dtype=torch.bfloat16),
+            q.new_empty((t, heads, pe_lanes), dtype=torch.bfloat16),
+            *(
+                q.new_empty((t, w_q.shape[1]), dtype=torch.bfloat16)
+                for w_q in operands[2 : 2 * projections : 2]
+            ),
+            rest.new_empty((rows(rest.shape[0]), rest.shape[1])),
+        )
+
+    op.register_fake(_fake)
     return op
 
 
@@ -479,9 +600,16 @@ class TokenSplit:
             self._rotated_gather = _rotated_op(mesh, "gather", places)
         self.fused_projection = self.rotated and envs.TPU_PREFILL_FUSED_OPROJ_RS
         self.quantized_gather = self.rotated and envs.TPU_PREFILL_LATENT_GATHER_FP8
+        self.fused_qb_absorb = bool(envs.TPU_PREFILL_FUSED_QB_ABSORB)
         if self.quantized_gather:
             self._quantized_gather = {
                 n: _quantized_gather_op(mesh, places, n) for n in (1, 2)
+            }
+        if self.fused_qb_absorb:
+            preq = bool(envs.TPU_PREFILL_LATENT_GATHER_FP8)
+            self._quantized_gather_absorb = {
+                n: _quantized_gather_absorb_op(mesh, places, n, prequant_gather=preq)
+                for n in (1, 2)
             }
         if self.fused_projection:
             self._fused_projection = _fused_projection_op(mesh, places)
@@ -517,24 +645,37 @@ class TokenSplit:
         gathered = gathered.narrow(0, 0, tokens)
         return gathered.split([*widths, pad] if pad else widths, dim=-1)[: len(widths)]
 
+    def _gather_projected(
+        self, op, tokens: int, projs, tail, q: torch.Tensor, parts
+    ) -> tuple[torch.Tensor, ...]:
+        widths = [p.shape[-1] for p in parts]
+        *projected, rest = op(
+            q,
+            torch.cat(parts, dim=-1),
+            *(w for p in projs for w in (p.weight, p.weight_scale)),
+            *tail,
+        )
+        return (
+            *(p.narrow(0, 0, tokens) for p in projected),
+            *rest.narrow(0, 0, tokens).split(widths, dim=-1),
+        )
+
     def gather_quantized_columns(
         self, tokens: int, projections, q: torch.Tensor, *parts
     ) -> tuple[torch.Tensor, ...]:
-        """Every core's rows of (projection(q) for each per-channel fp8
-        projection, *parts), in one all-gather that moves q as fp8 rows with
-        an fp32 scale per row (``quantize_tensor``) beside the bf16 `parts`."""
-        widths = [part.shape[-1] for part in parts]
-        *projected, rest = self._quantized_gather[len(projections)](
-            q,
-            torch.cat(parts, dim=-1),
-            *(w for p in projections for w in (p.weight, p.weight_scale)),
-            small_all_reduce_op._RANK,
+        """Gather q as fp8 + row scales beside bf16 `parts` and run `projections`."""
+        op = self._quantized_gather[len(projections)]
+        return self._gather_projected(
+            op, tokens, projections, (small_all_reduce_op._RANK,), q, parts
         )
-        rest = rest.narrow(0, 0, tokens)
-        return (
-            *(p.narrow(0, 0, tokens) for p in projected),
-            *rest.split(widths, dim=-1),
-        )
+
+    def gather_quantized_absorb_columns(
+        self, tokens: int, projections, w_uk_t: torch.Tensor, q: torch.Tensor, *parts
+    ) -> tuple[torch.Tensor, ...]:
+        """`gather_quantized_columns` fusing `q_b_proj` + `absorb_q_head`."""
+        op = self._quantized_gather_absorb[len(projections)]
+        tail = (w_uk_t, small_all_reduce_op._RANK) if self.rotated else (w_uk_t,)
+        return self._gather_projected(op, tokens, projections, tail, q, parts)
 
     def project_reduce_scatter(self, x: torch.Tensor, projection) -> torch.Tensor:
         """This core's rows of the row-parallel `projection` of x, summed
@@ -714,11 +855,9 @@ def _rotated_places(mesh):
     )
 
 
-def _arm_quantized_gather(backbone) -> None:
-    """TPU_PREFILL_LATENT_GATHER_FP8: give each MLA wrapper the number of
-    projections that read its normed q latent when its split buckets can
-    gather the latent in fp8; the decision is made here, at load, outside
-    Dynamo."""
+def _arm_quantized_gather(backbone, split: TokenSplit) -> None:
+    """Record per-layer FP8 q-latent projection counts outside Dynamo for
+    TPU_PREFILL_LATENT_GATHER_FP8 / TPU_PREFILL_FUSED_QB_ABSORB."""
     from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
         VllmTPUMultiHeadLatentAttentionWrapper,
     )
@@ -730,11 +869,20 @@ def _arm_quantized_gather(backbone) -> None:
     ]
     for wrapper in wrappers:
         wrapper.fp8_q_latent_projections = wrapper.q_latent_projections()
+    fp8 = split.quantized_gather or (
+        split.fused_qb_absorb and bool(envs.TPU_PREFILL_LATENT_GATHER_FP8)
+    )
+    tag, mode = (
+        ("TPU_PREFILL_LATENT_GATHER_FP8", "gather the q latent in fp8")
+        if fp8
+        else ("TPU_PREFILL_FUSED_QB_ABSORB", "fuse q_b_proj + absorb after bf16 gather")
+    )
     logger.info(
-        "TPU_PREFILL_LATENT_GATHER_FP8: %d of %d MLA layers gather the q latent "
-        "in fp8, %d of them with their own indexer's projection",
+        "%s: %d of %d MLA layers %s, %d of them with their own indexer's projection",
+        tag,
         sum(w.fp8_q_latent_projections > 0 for w in wrappers),
         len(wrappers),
+        mode,
         sum(w.fp8_q_latent_projections == 2 for w in wrappers),
     )
 
@@ -807,8 +955,8 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
     places = _rotated_places(mesh) if envs.TPU_PREFILL_ROTATED_COLLECTIVES else None
     split = TokenSplit(mesh, first, edge, slot, rank_path, places)
     setattr(backbone, TOKEN_SPLIT_ATTR, split)
-    if split.quantized_gather:
-        _arm_quantized_gather(backbone)
+    if split.quantized_gather or split.fused_qb_absorb:
+        _arm_quantized_gather(backbone, split)
     logger.info(
         "TPU_PREFILL_SEQ_PARALLEL: buckets above %d tokens split the residual "
         "stream over %d cores from layer %d of %d",

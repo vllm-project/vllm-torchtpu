@@ -2983,7 +2983,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
         # right before `torch.bmm`.
-        if (
+        ql_nope_absorbed = kwargs.get("ql_nope_absorbed")
+        if ql_nope_absorbed is not None:
+            ql_nope = ql_nope_absorbed.to(input_dtype)
+        elif (
             envs.TPU_MLA_ABSORB_Q_FROM_HEAD
             and q_rope_table
             and q_pe.device.type == "tpu"
