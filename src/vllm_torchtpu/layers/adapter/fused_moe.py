@@ -29,6 +29,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     requant_unpack_kmajor,
     resolve_onehot_permute_threshold,
     unpack_fp4_to_e2m1,
+    unpack_packed_fp4_kmajor,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import (
@@ -46,6 +47,7 @@ _fused_moe_kernel_cache: dict[
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
+_unpack_packed_fp4_kmajor_op = None
 
 
 def resolve_activation_name(activation: Any) -> str:
@@ -199,6 +201,21 @@ def quantize_native_fp4_kmajor(
         )
         _quantize_native_fp4_kmajor_ops[key] = op
     return op(w)
+
+
+def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
+    """Packed uint8 ``[..., K/2, N]`` from ``quantize_native_fp4_kmajor`` ->
+    native ``torch.float4_e2m1fn_x2`` (logical ``[..., K, N]``).
+
+    torch_tpu cannot concatenate ``float4_e2m1fn_x2`` tensors, so chunked
+    load-time requantization joins the packed uint8 chunks and unpacks once.
+    """
+    global _unpack_packed_fp4_kmajor_op
+    if _unpack_packed_fp4_kmajor_op is None:
+        _unpack_packed_fp4_kmajor_op = pallas.jax_op(
+            "pallas::fp4_unpack_packed_kmajor", unpack_packed_fp4_kmajor
+        )
+    return _unpack_packed_fp4_kmajor_op(w_u8)
 
 
 def _allocate_kernel_instance_id() -> int:
