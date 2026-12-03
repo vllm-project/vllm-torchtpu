@@ -1670,13 +1670,746 @@ def make_repack(
     return fn
 
 
+# QWEN4_EXP_PD_REPACK_L2: one descriptor-driven Pallas program per landing.
+# Every contiguous run is issued as power-of-two DMAs (1..256 rows), staging
+# to the pool directly (HBM -> HBM) except main KV, which bounces through VMEM
+# for its head select. No XLA touches the FP8 bytes: they move by DMA and
+# in-kernel ``pltpu.bitcast`` only.
+#
+# A descriptor is 4 int32: (src flat staging row, dst flat pool row, rows,
+# kind). Row 0 of a table is the header (descriptor count). A table holds
+# L2_DCAP - 1 descriptors; a larger load runs several tables through the same
+# compiled program (destinations are disjoint, so order is free).
+L2_DCAP = 1 << 14
+L2_BLOCK = 256  # descriptors per SMEM block
+L2_COPY, L2_HEAD0, L2_HEAD1, L2_FILL, L2_ZERO = 0, 1, 2, 3, 4
+L2_KIND_NAMES = ("COPY", "HEAD0", "HEAD1", "FILL", "ZERO")
+L2_FILL_ROWS = 64  # FILL replicates one staging row from a VMEM block
+L2_ZERO_ROWS = 16  # ZERO writes from a zero VMEM block
+L2_MAX_RUN = 256
+
+
+def repack_l2_enabled() -> bool:
+    """QWEN4_EXP_PD_REPACK_L2, read when a consumer is built."""
+    from . import envs
+
+    return bool(getattr(envs, "QWEN4_EXP_PD_REPACK_L2", False))
+
+
+def l2_caps(kernel_rows: int) -> dict[int, int]:
+    """Largest run per kind: a DMA never crosses a pool kernel page."""
+    big = min(L2_MAX_RUN, int(kernel_rows))
+    return {
+        L2_COPY: big,
+        L2_HEAD0: big,
+        L2_HEAD1: big,
+        L2_FILL: min(L2_FILL_ROWS, big),
+        L2_ZERO: min(L2_ZERO_ROWS, big),
+    }
+
+
+def _l2_advances(kind) -> np.ndarray:
+    """COPY / HEAD sources advance with dst; FILL and ZERO do not."""
+    kind = np.asarray(kind)
+    return (kind == L2_COPY) | (kind == L2_HEAD0) | (kind == L2_HEAD1)
+
+
+def l2_gdn_template(src_gdn, dst_gdn, channels):
+    """One routed compact GDN owner's landing as whole-row runs, or None.
+
+    Returns ``[(src compact row, dst row, rows, kind)]`` with kind ``L2_COPY``
+    or ``L2_ZERO`` (src -1), or ``None`` when conv channels are not whole rows.
+    """
+    s, d = src_gdn, dst_gdn
+    if s is None or d is None:
+        return []
+    if (
+        s.ssm_itemsize != d.ssm_itemsize
+        or s.conv_itemsize != d.conv_itemsize
+        or s.conv_width != d.conv_width
+    ):
+        return None
+    chan = np.asarray(channels, dtype=np.int64)
+    if len(chan) != d.conv_dim:
+        return None
+    pr = ROW_SUBLANES * ROW_LANES // d.conv_itemsize
+    total = d.conv_width * d.conv_dim
+    if total % pr or total // pr > d.conv_tokens:
+        return None
+    j = np.arange(total, dtype=np.int64)
+    elem = (j // d.conv_dim) * s.conv_dim + chan[j % d.conv_dim]
+    out_rows = total // pr
+    seg = elem.reshape(out_rows, pr)
+    first = seg[:, 0]
+    if (first % pr).any() or (seg != first[:, None] + np.arange(pr)).any():
+        return None
+    if (first // pr >= s.conv_tokens).any():
+        return None
+    src_rows = d.ssm_tokens + first // pr
+    runs = [(0, 0, int(d.ssm_tokens), L2_COPY)] if d.ssm_tokens else []
+    start = 0
+    for q in range(1, out_rows + 1):
+        if q == out_rows or src_rows[q] != src_rows[q - 1] + 1:
+            runs.append(
+                (int(src_rows[start]), int(d.ssm_tokens + start), q - start, L2_COPY)
+            )
+            start = q
+    pad = d.conv_tokens - out_rows
+    if pad:
+        runs.append((-1, int(d.ssm_tokens + out_rows), int(pad), L2_ZERO))
+    return runs
+
+
+def _l2_split(runs, period: int, *, space: str, origin: int = 0) -> np.ndarray:
+    """Split runs so none crosses ``origin + k * period`` in ``space``."""
+    runs = np.asarray(runs, dtype=np.int64)
+    if runs.ndim != 2:
+        runs = runs.reshape(-1, 4)
+    if not len(runs):
+        return runs
+    out, cur = [], runs
+    while len(cur):
+        adv = _l2_advances(cur[:, 3])
+        pos = (cur[:, 1] if space == "dst" else cur[:, 0]) - origin
+        take = np.minimum(cur[:, 2], period - pos % period)
+        piece = cur.copy()
+        piece[:, 2] = take
+        out.append(piece)
+        nxt = cur.copy()
+        nxt[:, 0] = np.where(adv, cur[:, 0] + take, cur[:, 0])
+        nxt[:, 1] = cur[:, 1] + take
+        nxt[:, 2] = cur[:, 2] - take
+        cur = nxt[nxt[:, 2] > 0]
+    return np.concatenate(out)
+
+
+def l2_pieces(runs, kernel_rows: int) -> np.ndarray:
+    """Runs [k, 4] -> descriptor rows [m, 4] bounded by page and kind caps."""
+    runs = _l2_split(
+        np.asarray(runs, dtype=np.int64).reshape(-1, 4),
+        int(kernel_rows),
+        space="dst",
+    )
+    out = []
+    for kind, cap in l2_caps(kernel_rows).items():
+        r = runs[runs[:, 3] == kind]
+        if not len(r):
+            continue
+        reps = -(-r[:, 2] // cap)
+        idx = np.repeat(np.arange(len(r)), reps)
+        off = (np.arange(len(idx)) - np.repeat(np.cumsum(reps) - reps, reps)) * cap
+        p = r[idx].copy()
+        p[:, 0] += off * (1 if kind in (L2_COPY, L2_HEAD0, L2_HEAD1) else 0)
+        p[:, 1] += off
+        p[:, 2] = np.minimum(cap, r[idx, 2] - off)
+        out.append(p)
+    return np.concatenate(out) if out else np.zeros((0, 4), dtype=np.int64)
+
+
+def _l2_rle(s, d, kinds) -> np.ndarray:
+    """Run-length encode (src, dst) row pairs, dropping -1 pads and repeats."""
+    s, d, kinds = (np.asarray(x, dtype=np.int64) for x in (s, d, kinds))
+    keep = (s >= 0) & (d >= 0)
+    if len(s) > 1:
+        dup = np.zeros(len(s), dtype=bool)
+        dup[1:] = (s[1:] == s[:-1]) & (d[1:] == d[:-1])
+        keep &= ~dup
+    s, d, kinds = s[keep], d[keep], kinds[keep]
+    if not len(s):
+        return np.zeros((0, 4), dtype=np.int64)
+    step = np.where(kinds == L2_FILL, 0, 1)
+    brk = np.ones(len(s), dtype=bool)
+    brk[1:] = (
+        (kinds[1:] != kinds[:-1])
+        | (d[1:] != d[:-1] + 1)
+        | (s[1:] != s[:-1] + step[1:])
+    )
+    starts = np.flatnonzero(brk)
+    lens = np.diff(np.append(starts, len(s)))
+    return np.stack([s[starts], d[starts], lens, kinds[starts]], axis=1)
+
+
+def l2_gdn_runs(gdn_s, gdn_d, template, stage_rows: int, dst_block: int) -> np.ndarray:
+    """GDN owners' runs from ``template`` split at staging page boundaries."""
+    gdn_d = np.asarray(gdn_d, dtype=np.int64).reshape(-1)
+    if not len(gdn_d) or not template:
+        return np.zeros((0, 4), dtype=np.int64)
+    gdn_s = np.asarray(gdn_s, dtype=np.int64).reshape(len(gdn_d), -1)
+    t = np.asarray(template, dtype=np.int64).reshape(-1, 4)
+    owner = np.repeat(np.arange(len(gdn_d)), len(t))
+    tt = np.tile(t, (len(gdn_d), 1))
+    zero = tt[:, 3] == L2_ZERO
+    runs = np.stack(
+        [np.where(zero, 0, tt[:, 0]), tt[:, 1], tt[:, 2], tt[:, 3], owner], axis=1
+    )
+    runs = _l2_split(runs, int(stage_rows), space="src")
+    c, r, n, kind, o = runs.T
+    src = np.where(
+        kind == L2_ZERO,
+        -1,
+        gdn_s[o, c // stage_rows] * stage_rows + c % stage_rows,
+    )
+    return np.stack([src, gdn_d[o] * dst_block + r, n, kind], axis=1)
+
+
+def l2_reference_runs(idx, kv_head: int, template, stage_rows: int, dst_block: int):
+    """Reference builder: RLE of ``StagedConsumer.indices()`` row lists."""
+    main_s, main_d, copy_s, copy_d, gdn_s, gdn_d = idx
+    head = L2_HEAD0 if kv_head == 0 else L2_HEAD1
+    main = _l2_rle(main_s, main_d, np.full(len(main_s), head))
+    copy_s = np.asarray(copy_s, dtype=np.int64)
+    copy = _l2_rle(copy_s, copy_d, np.where(copy_s == 0, L2_FILL, L2_COPY))
+    gdn = l2_gdn_runs(gdn_s, gdn_d, template, stage_rows, dst_block)
+    return np.concatenate([main, copy, gdn])
+
+
+def l2_expand(desc):
+    """Descriptor rows [m, 4] -> (dst, kind, src) per row, sorted by dst."""
+    desc = np.asarray(desc, dtype=np.int64).reshape(-1, 4)
+    n = desc[:, 2]
+    i = np.repeat(np.arange(len(desc)), n)
+    j = np.arange(len(i)) - np.repeat(np.cumsum(n) - n, n)
+    kind = desc[i, 3]
+    src = np.where(
+        _l2_advances(kind),
+        desc[i, 0] + j,
+        np.where(kind == L2_ZERO, -1, desc[i, 0]),
+    )
+    dst = desc[i, 1] + j
+    o = np.argsort(dst, kind="stable")
+    return dst[o], kind[o], src[o]
+
+
+def l2_check_disjoint(desc) -> bool:
+    """Return True iff no destination row is written twice."""
+    desc = np.asarray(desc, dtype=np.int64).reshape(-1, 4)
+    if len(desc) < 2:
+        return True
+    o = np.argsort(desc[:, 1], kind="stable")
+    d, n = desc[o, 1], desc[o, 2]
+    return bool((d[:-1] + n[:-1] <= d[1:]).all())
+
+
+def l2_tables(desc, dcap: int = L2_DCAP) -> list[np.ndarray]:
+    """Descriptor rows -> int32 tables of ``dcap`` rows (HEAD first)."""
+    desc = np.asarray(desc, dtype=np.int64).reshape(-1, 4)
+    order = np.argsort(
+        np.where(
+            (desc[:, 3] == L2_HEAD0) | (desc[:, 3] == L2_HEAD1),
+            0,
+            1 + desc[:, 3],
+        ),
+        kind="stable",
+    )
+    desc = desc[order]
+    per = dcap - 1
+    tables = []
+    for a in range(0, max(1, len(desc)), per):
+        part = desc[a : a + per]
+        t = np.zeros((dcap, 4), dtype=np.int32)
+        t[0, 0] = len(part)
+        t[1 : 1 + len(part)] = part
+        tables.append(t)
+    return tables
+
+
+def l2_routed_runs(
+    *,
+    g,
+    rank,
+    src_pages,
+    dst_tables,
+    num_tokens: int,
+    skip: int,
+    draft_end: int,
+    dst_compressed: dict,
+    dst_owner: dict,
+    gdn_names,
+    state_entry: int,
+    dst_block: int,
+    ratio: int,
+    template,
+):
+    """Build one routed load's runs straight from its page lists, O(pages)."""
+    S, B, span, N = int(g.stage_rows), int(dst_block), 2 * int(ratio), int(num_tokens)
+    end = int(draft_end) if draft_end > skip else 0
+    head = L2_HEAD0 if rank.kv_head == 0 else L2_HEAD1
+    m = B // span if span and B % span == 0 else 0
+    if B % S or not m or (S % m and m % S):
+        raise ValueError(
+            "L2 needs staging pages, pool pages and compressed pages that nest"
+        )
+    parts, landed, zeroed, n_main, n_copy = [], 0, 0, 0, 0
+
+    def flat(pages, c):
+        pg = np.asarray(pages, dtype=np.int64)
+        return pg[c // S] * S + c % S
+
+    if dst_compressed:
+        P = math.ceil(math.ceil(N / ratio) / 2)
+        p0 = skip // span
+        c_skip = pd_route.skip_rows("compressed", skip, g)
+        m = B // span
+        for name, (gi, offset) in dst_compressed.items():
+            if p0 >= P:
+                continue
+            mtp = name.startswith("mtp.")
+            pe = -(-end // span) if (mtp and end) else -1
+            cuts = [
+                np.array([p0, P]),
+                np.arange(-(-p0 // m) * m, P, m),
+                p0 + np.arange(0, P - p0, S),
+            ]
+            if p0 < pe < P:
+                cuts.append(np.array([pe]))
+            cuts = np.unique(np.concatenate(cuts))
+            a, ln = cuts[:-1], np.diff(cuts)
+            src = flat(src_pages[name], a - c_skip)
+            t = a * span
+            dst = (
+                np.asarray(dst_tables[gi], dtype=np.int64)[t // B] * B
+                + offset
+                + (t % B) // span
+            )
+            kind = np.full(len(a), L2_COPY)
+            if mtp:
+                below = a < pe
+                kind = np.where(below, L2_FILL, L2_COPY)
+                src = np.where(below, 0, src)
+                zeroed += int(ln[below].sum())
+                landed += int(ln[~below].sum())
+            parts.append(np.stack([src, dst, ln, kind], axis=1))
+            n_copy += int(ln.sum())
+
+    dcp = int(g.dcp)
+    for name, gi in dst_owner.items():
+        kind_name = owner_kind(name)
+        if kind_name == "compressed":
+            continue
+        dst = np.asarray(dst_tables[gi], dtype=np.int64)
+        mtp = name.startswith("mtp.")
+        if kind_name == "main":
+            if rank.main_dcp != dcp:
+                raise ValueError(
+                    "L2: the rank's main-KV DCP differs from the route's"
+                )
+            c_skip = pd_route.skip_rows("main", skip, g)
+            ks = np.arange(
+                skip // B + rank.tp_rank % dcp, -(-N // B), dcp, dtype=np.int64
+            )
+            if not len(ks):
+                continue
+            ln = np.minimum(B, N - ks * B)
+            t0 = ks * B
+            c0 = (ks // dcp) * B - c_skip
+            d0 = dst[ks // dcp] * B
+            if mtp and end:
+                cut = np.clip(end - t0, 0, ln)
+                lo = cut > 0
+                hi = cut < ln
+                runs = np.concatenate(
+                    [
+                        np.stack(
+                            [
+                                c0[lo],
+                                d0[lo],
+                                cut[lo],
+                                np.full(lo.sum(), L2_FILL),
+                                np.zeros(lo.sum(), np.int64),
+                            ],
+                            1,
+                        ),
+                        np.stack(
+                            [
+                                c0[hi] + cut[hi],
+                                d0[hi] + cut[hi],
+                                ln[hi] - cut[hi],
+                                np.full(hi.sum(), head),
+                                np.ones(hi.sum(), np.int64),
+                            ],
+                            1,
+                        ),
+                    ]
+                )
+                zeroed += int(cut.sum())
+                landed += int((ln - cut).sum())
+                n_copy += int(cut.sum())
+            else:
+                runs = np.stack(
+                    [c0, d0, ln, np.full(len(ks), head), np.ones(len(ks), np.int64)],
+                    1,
+                )
+                if mtp:
+                    landed += int(ln.sum())
+            fill = runs[runs[:, 3] == L2_FILL]
+            heads = _l2_split(runs[runs[:, 3] != L2_FILL], S, space="src")
+            heads[:, 0] = flat(src_pages[name], heads[:, 0])
+            fill[:, 0] = 0
+            parts.append(np.concatenate([heads, fill])[:, :4])
+            n_main += int(ln.sum()) - (
+                int(np.clip(end - t0, 0, ln).sum()) if (mtp and end) else 0
+            )
+        elif kind_name in ("ring", "ple"):
+            entry = int(dst[state_entry]) if kind_name == "ple" else int(dst[0])
+            pr = int(g.prefix_rows)
+            q = np.arange(0, pr, S, dtype=np.int64)
+            parts.append(
+                np.stack(
+                    [
+                        flat(src_pages[name], q),
+                        entry * B + q,
+                        np.minimum(S, pr - q),
+                        np.full(len(q), L2_COPY),
+                    ],
+                    1,
+                )
+            )
+            n_copy += pr
+            if mtp:
+                landed += pr
+
+    n_gdn = getattr(g, "gdn_pages", None) or int(g.gdn_rows) // S
+    if gdn_names:
+        gdn_s = [list(src_pages[n][:n_gdn]) for n in gdn_names]
+        gdn_d = [dst_tables[dst_owner[n]][state_entry] for n in gdn_names]
+        parts.append(l2_gdn_runs(gdn_s, gdn_d, template, S, B))
+    runs = np.concatenate(parts) if parts else np.zeros((0, 4), np.int64)
+    return runs, landed, zeroed, (n_main, n_copy, len(gdn_names))
+
+
+def _l2_head_select(x, head: int, impl: str):
+    """Select rank's KV head pair into slot 0 and zero slot 1."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    dtype = x.dtype
+    if impl == "u32":
+        w = pltpu.bitcast(x, jnp.uint32)
+        w = (
+            (w & jnp.uint32(0xFFFF))
+            if head == 0
+            else jax.lax.shift_right_logical(w, jnp.uint32(16))
+        )
+        return pltpu.bitcast(w, dtype)
+    if impl == "slice":
+        u = x if dtype == jnp.uint8 else pltpu.bitcast(x, jnp.uint8)
+        pair = u[..., 2 * head : 2 * head + 2, :]
+        y = jnp.concatenate([pair, jnp.zeros_like(pair)], axis=-2)
+        return y if dtype == jnp.uint8 else pltpu.bitcast(y, dtype)
+    raise ValueError(f"unknown L2 head select {impl!r}")
+
+
+_L2_MARK: dict[str, bool] = {}
+
+
+def make_repack_l2(
+    *,
+    dcap: int = L2_DCAP,
+    block: int = L2_BLOCK,
+    interpret: bool = False,
+    head_impl: str = "u32",
+):
+    """QWEN4_EXP_PD_REPACK_L2: ``fn(pool, staging, desc) -> (pool, done)``.
+
+    One fixed-shape Pallas program for a whole landing, driven by an int32
+    ``[dcap, 4]`` descriptor table (``l2_tables``).
+    """
+    if dcap % block or dcap < 2:
+        raise ValueError("L2 tables must be a whole number of SMEM blocks")
+
+    def fn(pool, staging, desc):
+        import functools
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        row_shape = tuple(int(x) for x in pool.shape[2:])
+        kr = int(pool.shape[1])
+        if kr & (kr - 1):
+            raise ValueError(
+                f"L2 needs power-of-two pool kernel pages, got {kr} rows"
+            )
+        shift = kr.bit_length() - 1
+        big = min(L2_MAX_RUN, kr)
+        sizes = tuple(1 << b for b in range(big.bit_length() - 1, -1, -1))
+        ns = len(sizes)
+        frows, zrows = min(L2_FILL_ROWS, big), min(L2_ZERO_ROWS, big)
+        dt = pool.dtype
+        if not _L2_MARK.get("trace"):
+            _L2_MARK["trace"] = True
+            logger.info(
+                "Qwen PD staged repack L2: descriptor program traced "
+                "(dcap %d, kernel rows %d, head %s, backend %s)",
+                dcap,
+                kr,
+                head_impl,
+                jax.default_backend(),
+            )
+        stage = staging.reshape((-1,) + row_shape)
+        flat_desc = desc.reshape(-1).astype(jnp.int32)
+        blk4 = 4 * block
+        c_copy, c_vmem, c_hout, c_hseq, c_fill = 0, ns, 2 * ns, 4 * ns, 4 * ns + 1
+        nctr = 4 * ns + 2
+        chunk = min(32, big)
+
+        def zeros(n):
+            z = jnp.zeros((n,) + row_shape, jnp.uint8)
+            return z if dt == jnp.uint8 else pltpu.bitcast(z, dt)
+
+        def kernel(
+            desc_hbm,
+            stage_hbm,
+            _pool_in,
+            pool_out,
+            done_ref,
+            blk,
+            ctr,
+            csem,
+            vsem,
+            hin,
+            hout,
+            bsem,
+            fsem,
+            hbuf,
+            fbuf,
+            zbuf,
+        ):
+            for k in range(nctr):
+                ctr[k] = 0
+            zbuf[...] = zeros(zrows)
+            first = pltpu.make_async_copy(desc_hbm.at[pl.ds(0, blk4)], blk, bsem)
+            first.start()
+            first.wait()
+            n = blk[0]
+
+            def drain(count_at, make):
+                def body(_, c):
+                    make().wait()
+                    return c
+
+                jax.lax.fori_loop(0, ctr[count_at], body, 0)
+                ctr[count_at] = 0
+
+            def copy_dma(s, size):
+                return pltpu.make_async_copy(
+                    stage_hbm.at[pl.ds(0, size)],
+                    pool_out.at[0, pl.ds(0, size)],
+                    csem.at[s],
+                )
+
+            def vmem_dma(s, size):
+                return pltpu.make_async_copy(
+                    fbuf.at[pl.ds(0, size)],
+                    pool_out.at[0, pl.ds(0, size)],
+                    vsem.at[s],
+                )
+
+            def hout_dma(sl, s, size):
+                return pltpu.make_async_copy(
+                    hbuf.at[sl, pl.ds(0, size)],
+                    pool_out.at[0, pl.ds(0, size)],
+                    hout.at[sl, s],
+                )
+
+            def issue(i, carry):
+                src = blk[4 * i]
+                dst = blk[4 * i + 1]
+                ln = blk[4 * i + 2]
+                kind = blk[4 * i + 3]
+                page = jax.lax.shift_right_logical(dst, shift)
+                off = dst & (kr - 1)
+
+                def runs(limit, start):
+                    for s, size in enumerate(sizes):
+                        if size > limit:
+                            continue
+
+                        @pl.when((ln & size) != 0)
+                        def _(s=s, size=size):
+                            start(s, size, ln & ~(2 * size - 1))
+
+                @pl.when(kind == L2_COPY)
+                def _copy():
+                    def start(s, size, done):
+                        pltpu.make_async_copy(
+                            stage_hbm.at[pl.ds(src + done, size)],
+                            pool_out.at[page, pl.ds(off + done, size)],
+                            csem.at[s],
+                        ).start()
+                        ctr[c_copy + s] = ctr[c_copy + s] + 1
+
+                    runs(big, start)
+
+                def from_vmem(buf):
+                    def start(s, size, done):
+                        pltpu.make_async_copy(
+                            buf.at[pl.ds(0, size)],
+                            pool_out.at[page, pl.ds(off + done, size)],
+                            vsem.at[s],
+                        ).start()
+                        ctr[c_vmem + s] = ctr[c_vmem + s] + 1
+
+                    return start
+
+                @pl.when(kind == L2_ZERO)
+                def _zero():
+                    runs(zrows, from_vmem(zbuf))
+
+                @pl.when(kind == L2_FILL)
+                def _fill():
+                    @pl.when(ctr[c_fill] == 0)
+                    def _build():
+                        for r in range(frows):
+                            pltpu.make_async_copy(
+                                stage_hbm.at[pl.ds(src, 1)],
+                                fbuf.at[pl.ds(r, 1)],
+                                fsem,
+                            ).start()
+                        for r in range(frows):
+                            pltpu.make_async_copy(
+                                stage_hbm.at[pl.ds(src, 1)],
+                                fbuf.at[pl.ds(r, 1)],
+                                fsem,
+                            ).wait()
+                        ctr[c_fill] = 1
+
+                    runs(frows, from_vmem(fbuf))
+
+                @pl.when((kind == L2_HEAD0) | (kind == L2_HEAD1))
+                def _head():
+                    slot = ctr[c_hseq] & 1
+                    for sl in (0, 1):
+
+                        @pl.when(slot == sl)
+                        def _(sl=sl):
+                            for s, size in enumerate(sizes):
+                                drain(
+                                    c_hout + sl * ns + s,
+                                    functools.partial(hout_dma, sl, s, size),
+                                )
+
+                            def load(s, size, done):
+                                pltpu.make_async_copy(
+                                    stage_hbm.at[pl.ds(src + done, size)],
+                                    hbuf.at[sl, pl.ds(done, size)],
+                                    hin.at[s],
+                                ).start()
+
+                            def loaded(s, size, done):
+                                pltpu.make_async_copy(
+                                    stage_hbm.at[pl.ds(0, size)],
+                                    hbuf.at[sl, pl.ds(0, size)],
+                                    hin.at[s],
+                                ).wait()
+
+                            runs(big, load)
+                            runs(big, loaded)
+                            nch = (ln + chunk - 1) // chunk
+                            for h, kh in ((0, L2_HEAD0), (1, L2_HEAD1)):
+
+                                @pl.when(kind == kh)
+                                def _(h=h):
+                                    def body(j, c):
+                                        r = pl.multiple_of(j * chunk, chunk)
+                                        hbuf[sl, pl.ds(r, chunk)] = _l2_head_select(
+                                            hbuf[sl, pl.ds(r, chunk)], h, head_impl
+                                        )
+                                        return c
+
+                                    jax.lax.fori_loop(0, nch, body, 0)
+
+                            def store(s, size, done):
+                                pltpu.make_async_copy(
+                                    hbuf.at[sl, pl.ds(done, size)],
+                                    pool_out.at[page, pl.ds(off + done, size)],
+                                    hout.at[sl, s],
+                                ).start()
+                                ctr[c_hout + sl * ns + s] = (
+                                    ctr[c_hout + sl * ns + s] + 1
+                                )
+
+                            runs(big, store)
+
+                    ctr[c_hseq] = ctr[c_hseq] + 1
+
+                return carry
+
+            def do_block(b, carry):
+                @pl.when(b > 0)
+                def _load():
+                    cp = pltpu.make_async_copy(
+                        desc_hbm.at[pl.ds(b * blk4, blk4)], blk, bsem
+                    )
+                    cp.start()
+                    cp.wait()
+
+                lo = jnp.where(b == 0, 1, 0)
+                hi = jnp.minimum(block, n + 1 - b * block)
+                jax.lax.fori_loop(lo, hi, issue, 0)
+                for s, size in enumerate(sizes):
+                    drain(c_copy + s, functools.partial(copy_dma, s, size))
+                    if size <= frows:
+                        drain(c_vmem + s, functools.partial(vmem_dma, s, size))
+                return carry
+
+            jax.lax.fori_loop(0, (n + block) // block, do_block, 0)
+            for sl in (0, 1):
+                for s, size in enumerate(sizes):
+                    drain(
+                        c_hout + sl * ns + s,
+                        functools.partial(hout_dma, sl, s, size),
+                    )
+            done_ref[...] = jnp.full(done_ref.shape, n, jnp.int32)
+
+        out_pool, done = pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                grid=(1,),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
+                out_specs=[
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec((8, 128), lambda i: (0, 0)),
+                ],
+                scratch_shapes=[
+                    pltpu.SMEM((blk4,), jnp.int32),
+                    pltpu.SMEM((nctr,), jnp.int32),
+                    pltpu.SemaphoreType.DMA((ns,)),
+                    pltpu.SemaphoreType.DMA((ns,)),
+                    pltpu.SemaphoreType.DMA((ns,)),
+                    pltpu.SemaphoreType.DMA((2, ns)),
+                    pltpu.SemaphoreType.DMA,
+                    pltpu.SemaphoreType.DMA,
+                    pltpu.VMEM((2, big) + row_shape, dt),
+                    pltpu.VMEM((frows,) + row_shape, dt),
+                    pltpu.VMEM((zrows,) + row_shape, dt),
+                ],
+            ),
+            out_shape=[
+                jax.ShapeDtypeStruct(pool.shape, dt),
+                jax.ShapeDtypeStruct((8, 128), jnp.int32),
+            ],
+            input_output_aliases={2: 0},
+            name="qwen4_pd_staged_repack_l2",
+            **({"interpret": pltpu.InterpretParams()} if interpret else {}),
+        )(flat_desc, stage, pool)
+        return out_pool, done[0, 0]
+
+    fn.dcap = dcap  # type: ignore[attr-defined]
+    return fn
+
+
 @dataclasses.dataclass
 class RepackPlan:
     """One load's landing, planned before any device work: the repack chunks
     (``repack_chunks``; with QWEN4_EXP_PD_FAST_ADMIT, ``repack_chunks_packed``'s
-    vectors and shapes)."""
+    vectors and shapes; with QWEN4_EXP_PD_REPACK_L2, descriptor tables)."""
 
     chunks: list
+    l2: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1786,6 +2519,9 @@ class StagedConsumer:
     # QWEN4_EXP_PACK_MAIN_KV: main-KV owner -> its members in head-slot order
     # (layout.main_owners), set by __init__; unpaired without it.
     _main_pairs: "dict[str, tuple[str, ...]]" = types.MappingProxyType({})
+    # QWEN4_EXP_PD_REPACK_L2, set by __init__; off for shells unless set.
+    _repack_l2 = False
+    _op_l2 = None
 
     def __init__(
         self,
@@ -1986,6 +2722,7 @@ class StagedConsumer:
         gather_bulk_bind_line(rank, self._gather_bulk)
         self._staging_fold = staging_fold_enabled()
         staging_fold_bind_line(rank, self._staging_fold)
+        channels = conv_channels(src_gdn, dst_gdn, rank) if src_gdn else [0]
         repack_kwargs = dict(
             gather_bulk=self._gather_bulk,
             staging_fold=self._staging_fold,
@@ -1993,7 +2730,7 @@ class StagedConsumer:
             dst_block=self.dst_block,
             kv_head=rank.kv_head,
             v_head_start=rank.tp_rank * (dst_gdn.v_heads if dst_gdn else 0),
-            channels=conv_channels(src_gdn, dst_gdn, rank) if src_gdn else [0],
+            channels=channels,
             compact_gdn=(
                 (self.route.stage_rows, self.route.gdn_rows // self.route.stage_rows)
                 if self.route
@@ -2006,6 +2743,34 @@ class StagedConsumer:
             self._fn_rest = make_repack(src_gdn=None, dst_gdn=None, **repack_kwargs)
         self._op = None
         self._op_rest = None
+        # QWEN4_EXP_PD_REPACK_L2: one descriptor-driven program per landing.
+        self._l2_gdn = (
+            l2_gdn_template(src_gdn, dst_gdn, channels)
+            if self.route is not None
+            else None
+        )
+        self._repack_l2 = False
+        self._op_l2 = None
+        if repack_l2_enabled():
+            why = self._l2_unsupported()
+            if why:
+                logger.warning(
+                    "QWEN4_EXP_PD_REPACK_L2 set but off on rank %d (%s): "
+                    "landing with repack_chunks",
+                    rank.tp_rank,
+                    "; ".join(why),
+                )
+            else:
+                self._repack_l2 = True
+                self._l2_fn = make_repack_l2()
+                assert self._l2_gdn is not None
+                logger.info(
+                    "Qwen PD repack L2 rank%d: on (GDN template %d runs per "
+                    "owner, kernel page %d rows)",
+                    rank.tp_rank,
+                    len(self._l2_gdn),
+                    int(pool.shape[1]),
+                )
 
     # --- allocation (identical on every rank of the engine) ---
 
@@ -2734,6 +3499,10 @@ class StagedConsumer:
 
     def plan_repack(self, uuid: int, dst_tables, num_tokens: int) -> RepackPlan:
         """Every index of one load's landing, in numpy, before any device work."""
+        if getattr(self, "_repack_l2", False):
+            tables = self._l2_plan(uuid, dst_tables, num_tokens)
+            if tables is not None:
+                return RepackPlan(chunks=tables, l2=True)
         pages = self.reservations[uuid]
         skip, first = self.skips.get(uuid, (0, None))
         zero_end = self.draft_zero_end(uuid, num_tokens)
@@ -2754,7 +3523,152 @@ class StagedConsumer:
         return RepackPlan(chunks=list(chunks))
 
     def run_repack(self, plan: RepackPlan) -> None:
+        if getattr(plan, "l2", False):
+            self._run_l2(plan.chunks)
+            return
         self._run_chunks(plan.chunks)
+
+    # --- QWEN4_EXP_PD_REPACK_L2: one descriptor-driven program per landing ---
+
+    def _l2_unsupported(self) -> list[str]:
+        """Why this consumer cannot land with L2 (empty: it can)."""
+        why: list[str] = []
+        if self.route is None:
+            why.append("needs QWEN4_EXP_PD_ROUTED_DST staging")
+        if getattr(self, "_main_pairs", None):
+            why.append("not with QWEN4_EXP_PACK_MAIN_KV")
+        if getattr(self, "_l2_gdn", None) is None:
+            why.append("GDN conv channels are not whole 1 KiB rows")
+        kr = int(self.pool.shape[1])
+        if kr & (kr - 1):
+            why.append(f"pool kernel pages of {kr} rows")
+        if (
+            tuple(self.pool.shape[-2:]) != (ROW_SUBLANES, ROW_LANES)
+            or self.rank.kv_head > 1
+        ):
+            why.append("needs [K0 V0 K1 V1] rows (2 KV heads)")
+        return why
+
+    def _l2_plan(self, uuid: int, dst_tables, num_tokens: int):
+        """One load's L2 descriptor tables, or None to fall back."""
+        stats = self.__dict__.setdefault(
+            "l2_stats", dict(loads=0, fallbacks=0, descriptors=0, tables=0)
+        )
+        skip, _ = self.skips.get(uuid, (0, None))
+        zero_end = self.draft_zero_end(uuid, num_tokens)
+        try:
+            runs, landed, zeroed, rows = l2_routed_runs(
+                g=self.route,
+                rank=self.rank,
+                src_pages=self.reservations[uuid],
+                dst_tables=dst_tables,
+                num_tokens=num_tokens,
+                skip=skip,
+                draft_end=zero_end,
+                dst_compressed=self._dst_compressed,
+                dst_owner=self._dst_owner,
+                gdn_names=self._gdn_names,
+                state_entry=self._state_entry,
+                dst_block=self.dst_block,
+                ratio=self.ratio,
+                template=self._l2_gdn,
+            )
+            desc = l2_pieces(runs, int(self.pool.shape[1]))
+            if not l2_check_disjoint(desc):
+                raise ValueError("overlapping destination runs")
+        except (ValueError, IndexError) as e:
+            stats["fallbacks"] += 1
+            if stats["fallbacks"] <= 5:
+                logger.warning(
+                    "Qwen PD repack L2 rank%d: load %d lands with repack_chunks (%s)",
+                    self.rank.tp_rank,
+                    uuid,
+                    e,
+                )
+            return None
+        self.last_plan_rows = rows
+        self.last_draft_rows = (landed, zeroed)
+        self._count_draft(uuid, skip, zero_end)
+        tables = l2_tables(desc)
+        stats["loads"] += 1
+        stats["descriptors"] += len(desc)
+        stats["tables"] += len(tables)
+        now = time.monotonic()
+        if (
+            self.rank.tp_rank == 0
+            and now - self.__dict__.get("_l2_logged", -1e9) >= 60.0
+        ):
+            self._l2_logged = now
+            logger.info(
+                "Qwen PD repack L2 rank0: last load %d descriptors (%d rows) "
+                "in %d table(s) | cumulative %s",
+                len(desc),
+                int(desc[:, 2].sum()) if len(desc) else 0,
+                len(tables),
+                stats,
+            )
+        return tables
+
+    def _build_op_l2(self):
+        """Build the compiled L2 descriptor-driven repack op."""
+        import jax
+        from torch_tpu._internal import pallas
+
+        fn = self._l2_fn
+
+        def repack_l2_fn(
+            pool: jax.Array, staging: jax.Array, desc: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            return fn(pool, staging, desc)
+
+        op = pallas.jax_op(
+            getattr(self, "_l2_op_name", "pallas::qwen4_pd_staged_repack_l2"),
+            repack_l2_fn,
+            donate_argnums=(0,),
+        )
+        op.register_fake(
+            lambda pool, staging, desc: (
+                torch.empty_like(pool),
+                torch.empty((), dtype=torch.int32, device=desc.device),
+            )
+        )
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def run(pool, staging, desc):
+            new_pool, marker = op(pool, staging, desc)
+            pool.copy_(new_pool)
+            return marker
+
+        return run
+
+    def _run_l2(self, tables):
+        """Dispatch a load's L2 tables (one program each)."""
+        if self._op_l2 is None:
+            self._op_l2 = self._build_op_l2()
+        device = self.pool.device
+        marker = None
+        for table in tables:
+            marker = self._op_l2(
+                self.pool,
+                self.staging,
+                torch.from_numpy(np.ascontiguousarray(table, dtype=np.int32)).to(
+                    device
+                ),
+            )
+        return marker
+
+    @staticmethod
+    def l2_null_table(dcap: int = L2_DCAP) -> np.ndarray:
+        """One COPY of staging row 0 to pool row 0 (null pages only)."""
+        return l2_tables(np.array([[0, 0, 1, L2_COPY]], dtype=np.int64), dcap)[0]
+
+    def warm_repack_l2(self) -> float | None:
+        """Compile the L2 program before serving (None when L2 is off)."""
+        if not getattr(self, "_repack_l2", False):
+            return None
+        t0 = time.monotonic()
+        self._run_l2([self.l2_null_table()])
+        return time.monotonic() - t0
 
     def repack(self, uuid: int, dst_tables, num_tokens: int) -> None:
         self.run_repack(self.plan_repack(uuid, dst_tables, num_tokens))
