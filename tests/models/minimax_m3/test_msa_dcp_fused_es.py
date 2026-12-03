@@ -27,6 +27,8 @@ from tests.models.minimax_m3.test_msa_dcp_fused import _run
 from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_fused
 
 SERVED = "rows+mt+es"
+# The measured stack (MSA.md): packed operands, early table-row windows, per-tile early send.
+STACK = "rows+mt+pk+rp+et"
 
 
 @pytest.mark.parametrize(
@@ -212,18 +214,19 @@ def test_es_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
     # does not mark dynamic), so buckets are compared flag-off vs flag-on at
     # the same token count.
     traces = {}
-    for value in ("rows+mt", SERVED):
+    for value in ("rows+mt", SERVED, STACK):
         monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, value)
         traces[value] = trace_placeholders(
             lambda *xs: op(*xs) + 1, make_args, (16, 24), label=value
         )
     problems = [
         p
-        for a, b in zip(traces["rows+mt"], traces[SERVED])
+        for other in (SERVED, STACK)
+        for a, b in zip(traces["rows+mt"], traces[other])
         if (p := compare(a, b))
     ]
     assert not problems, "\n".join(problems)
-    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, SERVED)
+    monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, STACK)
     meta = make_args(ft.TOKENS)
     torch._dynamo.mark_dynamic(meta[1], 1)
     torch._dynamo.mark_dynamic(meta[3], 0)
