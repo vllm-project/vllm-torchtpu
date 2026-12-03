@@ -526,6 +526,7 @@ class TestPatchLifecycleAndRealTorchTpuPasses:
             ),
         )
         patch_registry.apply("worker_init")
+        patch_registry.apply("worker_init")
         assert torch._C.DispatchKey.PrivateUse1 not in while_loop_op.py_kernels
 
     def test_real_clone_mutated_returned_placeholders_pass(self, monkeypatch) -> None:
@@ -596,9 +597,7 @@ class TestPatchLifecycleAndRealTorchTpuPasses:
         assert cloned(make_gm(mut="0")) == ["kv", "w", "dirty"]
         assert cloned(make_gm(shared_mm=True)) == ["kv", "w", "dirty"]
 
-    def test_real_split_compiler_carry_validation_pickle_and_collectives(
-        self, monkeypatch
-    ) -> None:
+    def test_real_split_compiler_carry_validation_and_pickle(self, monkeypatch) -> None:
         from functorch.compile import make_boxed_func
         from torch._functorch.aot_autograd import aot_module_simplified
         from torch_tpu._internal.compile import compiler as compiler_mod
@@ -854,6 +853,49 @@ class TestMlirAstBuilder:
             and art_filtered.kernel_key != art.kernel_key
         )
 
+    def test_private_helper_calling_later_helper_preserves_refs(self) -> None:
+        cond_m = textwrap.dedent(
+            """
+            module {
+              func.func public @main(%s: tensor<i32>) -> tensor<i1> {
+                %lim = stablehlo.constant dense<4> : tensor<i32>
+                %lt = stablehlo.compare LT, %s, %lim, SIGNED
+                    : (tensor<i32>, tensor<i32>) -> tensor<i1>
+                return %lt : tensor<i1>
+              }
+            }
+            """
+        )
+        body_m = textwrap.dedent(
+            """
+            module {
+              func.func private @caller(%x: tensor<i32>) -> tensor<i32> {
+                %y = func.call @callee(%x) : (tensor<i32>) -> tensor<i32>
+                return %y : tensor<i32>
+              }
+              func.func private @callee(%x: tensor<i32>) -> tensor<i32> {
+                %one = stablehlo.constant dense<1> : tensor<i32>
+                %y = stablehlo.add %x, %one : tensor<i32>
+                return %y : tensor<i32>
+              }
+              func.func public @main(%s: tensor<i32>) -> tensor<i32> {
+                %ns = func.call @caller(%s) : (tensor<i32>) -> tensor<i32>
+                return %ns : tensor<i32>
+              }
+            }
+            """
+        )
+        art = _build_while_loop_mlir(cond_m, body_m, num_carries=1)
+        mod, text = _parse_and_verify_mlir(art.normalized_mlir_text)
+        funcs = [
+            op.sym_name.value
+            for op in mod.body.operations
+            if isinstance(op, func.FuncOp)
+        ]
+        assert len([f for f in funcs if f != "main"]) == 2
+        assert "func.call @callee(" not in text
+        assert "func.call @caller(" not in text
+
     def test_stale_sharding_stripped_and_gspmd_custom_call_rejected(
         self, installed_while_loop_patch
     ) -> None:
@@ -1006,7 +1048,7 @@ class TestDispatchLoweringContracts:
             )
 
     def test_ep_mesh_reconciliation_and_thread_safe_capture(
-        self, installed_while_loop_patch
+        self, installed_while_loop_patch, monkeypatch
     ) -> None:
         patch_mod, rig = installed_while_loop_patch
         step0 = _MockTpuTensor(torch.tensor(0, dtype=torch.int32))
@@ -1089,20 +1131,43 @@ class TestDispatchLoweringContracts:
             while_loop_op(lambda s: s < 2, lambda s: (s + 1,), (step0,), ())
         rig.default_device_assignment = [0, 1, 4, 5, 6, 7, 2, 3]
 
+        def _raising_device_assignment(_pg: Any = None) -> list[int]:
+            raise RuntimeError("no default process group")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                rig.device_mesh, "get_device_assignment", _raising_device_assignment
+            )
+            rig.mlir_queue.extend([cond_i1, body_world_ar])
+            with (
+                rig.execution_mode.set_eager_mode(
+                    rig.execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+                ),
+                pytest.raises(ValueError, match="device_assignment"),
+            ):
+                while_loop_op(lambda s: s < 2, lambda s: (s + 1,), (step0,), ())
+
         captured_by_thread: dict[str, list[list[int]]] = {}
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(2, timeout=5.0)
 
         def _worker(tag: str, da: list[int]) -> None:
-            with patch_mod._capture_inner_device_assignments(
-                rig.tpu_torch_pallas
-            ) as cap:
-                rig.tpu_torch_pallas.call_custom_kernel(
-                    tag,
-                    tag,
-                    inputs=[step0],
-                    output_shapes=[step0],
-                    device_assignment=da,
-                )
-                captured_by_thread[tag] = list(cap)
+            try:
+                with patch_mod._capture_inner_device_assignments(
+                    rig.tpu_torch_pallas
+                ) as cap:
+                    barrier.wait()
+                    rig.tpu_torch_pallas.call_custom_kernel(
+                        tag,
+                        tag,
+                        inputs=[step0],
+                        output_shapes=[step0],
+                        device_assignment=da,
+                    )
+                    barrier.wait()
+                    captured_by_thread[tag] = list(cap)
+            except BaseException as exc:
+                errors.append(exc)
 
         threads = [
             threading.Thread(target=_worker, args=("ep", ep_order)),
@@ -1114,6 +1179,7 @@ class TestDispatchLoweringContracts:
             t.start()
         for t in threads:
             t.join(timeout=5.0)
+        assert not errors
         assert captured_by_thread == {
             "ep": [ep_order],
             "pg": [rig.default_device_assignment],

@@ -372,6 +372,15 @@ class TestMaskedUpdateStepSlice:
                 [[0, 1], [2, 3], [100, 101], [200, 201], [300, 301]], dtype=torch.int32
             ),
         )
+        assert torch.equal(
+            masked_update_step_slice(
+                torch.zeros((2, 3), dtype=torch.bool),
+                torch.tensor([True, True], dtype=torch.bool),
+                torch.tensor(1, dtype=torch.int32),
+                dim=-1,
+            ),
+            torch.tensor([[False, True, False], [False, True, False]]),
+        )
         z_out = masked_update_step_slice(
             buf5,
             torch.zeros((0, 2), dtype=torch.int32),

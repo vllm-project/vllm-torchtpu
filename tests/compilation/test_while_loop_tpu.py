@@ -503,8 +503,8 @@ def _check_continue_decode_burst_parity(kv_f32_op: Any) -> None:
         samp = (h @ head_cpu).argmax(dim=-1).to(torch.int32)
         r_tok = torch.where(r_act, samp, torch.zeros_like(samp))
         r_win[r_s] = r_tok
-        r_act = r_act & (r_tok != eos_id)
         r_pos = r_pos + r_act.to(torch.int32)
+        r_act = r_act & (r_tok != eos_id)
         r_s += 1
 
     kv_tpu = kv_init.to("tpu")
@@ -641,8 +641,8 @@ def _build_permuted_ep_mesh_and_op(
     import numpy as np
     from jax.experimental import pallas as pl
     from jax.sharding import Mesh, PartitionSpec
+    from torch.tpu.pallas import get_pallas_mesh
     from torch_tpu._internal import pallas as torch_pallas
-    from torch_tpu._internal.pallas import get_pallas_mesh
 
     ranked_devs = list(get_pallas_mesh(axis_names=("d",)).devices.flat)
     ranked_ids = [int(d.id) for d in ranked_devs]

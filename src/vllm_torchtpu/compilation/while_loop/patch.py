@@ -1513,7 +1513,7 @@ def install_while_loop_patch() -> None:
     for key in (DispatchKey.PrivateUse1, DispatchKey.XLA):
         if key not in while_loop_op.py_kernels:
             while_loop_op.py_impl(key)(_handle_while_loop_impl)
-        else:
+        elif while_loop_op.py_kernels[key] is not _handle_while_loop_impl:
             logger.info(
                 "Skipping while_loop_op patch for %s: native kernel already "
                 "registered.",

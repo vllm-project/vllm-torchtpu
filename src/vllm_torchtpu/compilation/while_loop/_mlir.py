@@ -123,14 +123,19 @@ def _extract_donated_carry_indices(body_main: Any, num_carries: int) -> tuple[in
     return tuple(donated)
 
 
-def _op_is_multi_device_custom_call(raw_op: Any, short_name: str) -> bool:
-    if short_name != "custom_call" or "call_target_name" not in raw_op.attributes:
-        return False
+def _custom_call_target(raw_op: Any) -> str | None:
+    if (
+        raw_op.name.rsplit(".", 1)[-1] != "custom_call"
+        or "call_target_name" not in raw_op.attributes
+    ):
+        return None
     target_attr = raw_op.attributes["call_target_name"]
-    return (
-        isinstance(target_attr, ir.StringAttr)
-        and target_attr.value.rsplit(".", 1)[-1] in _MULTI_DEVICE_OP_NAMES
-    )
+    return target_attr.value if isinstance(target_attr, ir.StringAttr) else None
+
+
+def _op_is_multi_device_custom_call(raw_op: Any) -> bool:
+    target = _custom_call_target(raw_op)
+    return target is not None and target.rsplit(".", 1)[-1] in _MULTI_DEVICE_OP_NAMES
 
 
 def _region_has_multi_device_ops(region: Any) -> bool:
@@ -139,7 +144,7 @@ def _region_has_multi_device_ops(region: Any) -> bool:
             raw_op = op.operation
             short_name = raw_op.name.rsplit(".", 1)[-1]
             if short_name in _MULTI_DEVICE_OP_NAMES or _op_is_multi_device_custom_call(
-                raw_op, short_name
+                raw_op
             ):
                 return True
             if any(_region_has_multi_device_ops(r) for r in raw_op.regions):
@@ -190,7 +195,7 @@ def _inspect_main_implicit_multi_device_ops(region: Any) -> tuple[bool, frozense
                         continue
                     has_order_sensitive = True
                     return
-                if _op_is_multi_device_custom_call(raw_op, short_name):
+                if _op_is_multi_device_custom_call(raw_op):
                     has_order_sensitive = True
                     return
                 for child_region in raw_op.regions:
@@ -278,14 +283,8 @@ def _strip_sharding_annotations_in_region(region: Any) -> None:
                 raw_op.results[0].replace_all_uses_with(raw_op.operands[0])
                 raw_op.erase()
                 continue
-            if (
-                raw_op.name.rsplit(".", 1)[-1] == "custom_call"
-                and "call_target_name" in raw_op.attributes
-                and isinstance(raw_op.attributes["call_target_name"], ir.StringAttr)
-                and raw_op.attributes["call_target_name"].value
-                in _GSPMD_SHARDING_CUSTOM_CALLS
-            ):
-                target_name = raw_op.attributes["call_target_name"].value
+            target_name = _custom_call_target(raw_op)
+            if target_name in _GSPMD_SHARDING_CUSTOM_CALLS:
                 raise ValueError(
                     f"Unsupported GSPMD sharding custom_call '{target_name}' inside "
                     "while_loop subgraph; use Shardy (sdy) or explicit collectives."
@@ -342,6 +341,9 @@ def _import_private_helpers(
         ir.SymbolTable.replace_all_symbol_uses(old_sym, candidate, src_module.operation)
         ir.SymbolTable.set_symbol_name(helper_op, candidate)
         ir.SymbolTable.set_visibility(helper_op, "private")
+    # Clone only after every helper in src_module has been renamed so earlier
+    # helpers that call later helpers preserve updated symbol references.
+    for helper_op in helpers:
         dst_module.body.append(helper_op.operation.clone())
 
 
