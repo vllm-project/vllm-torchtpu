@@ -407,7 +407,7 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "TPUModelRunner.gather_logprobs"),
     ("runner.tpu_runner", "TPUModelRunner.sample_from_logits"),
     ("runner.tpu_runner", "TPUModelRunner.spec_gather_bonus_and_target_logits"),
-    ("spec_decode.eagle3", "Eagle3Proposer._draft_gather_carries"),
+    ("spec_decode.eagle3", "Eagle3Proposer._draft_gather_rows"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_propose_token"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_seed_input_ids"),
     (
