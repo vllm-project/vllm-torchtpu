@@ -214,7 +214,9 @@ class RejectionSampler:
                 apply_topk_topp,
                 draft_probs,
                 apply_top_k,
-                *self._row_split_args(target_logits, draft_probs),
+                *self._row_split_args(
+                    target_logits, draft_probs, draft_token_ids.shape[0]
+                ),
             )
         if draft_probs is not None:
             # As upstream, greedy verification is an argmax match; q plays no
@@ -256,22 +258,34 @@ class RejectionSampler:
 
 
     def _row_split_args(
-        self, target_logits: torch.Tensor, draft_probs: torch.Tensor | None
+        self,
+        target_logits: torch.Tensor,
+        draft_probs: torch.Tensor | None,
+        rows: int | None = None,
     ) -> tuple[torch.Tensor, int] | tuple[()]:
         """``(rank, tp)`` for `_random_rejection_sample_with_segment` when
         TPU_SPEC_VERIFY_ROW_SPLIT splits this verify's rows over the TP
         ranks: the rows divide evenly, no draft distribution (its rows would
         need the same split), and the full verify work runs (not the
-        synthetic one-row recovery). Else no extra arguments."""
+        synthetic one-row recovery). Else no extra arguments. ``rows``: the
+        verify rows (the draft ids'); ``target_logits`` may hold only this
+        rank's block of them (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD)."""
         from vllm_torchtpu import envs
 
+        if rows is None:
+            rows = target_logits.shape[0]
         split = self.verify_row_split
         if (
             split is None
             or draft_probs is not None
-            or target_logits.shape[0] % split[1] != 0
+            or rows % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
         ):
+            if target_logits.shape[0] != rows:
+                raise ValueError(
+                    f"target_logits {tuple(target_logits.shape)} holds one rank's "
+                    f"block of {rows} verify rows, but the row split does not apply"
+                )
             return ()
         return split
 
@@ -973,8 +987,12 @@ def _verify_rows_block(
     """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
     token, draft probability bits), the rank-local half of
     `_split_verify_rows`."""
-    per_rank = target_logits.shape[0] // tp
-    logits = _rank_rows(target_logits, rank, per_rank)
+    per_rank = draft_token_ids.shape[0] // tp
+    if target_logits.shape[0] == per_rank and tp > 1:
+        # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: the head delivered this block only.
+        logits = target_logits
+    else:
+        logits = _rank_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
     temps = _rank_rows(temperatures, rank, per_rank)
     row_top_k = _rank_rows(top_k, rank, per_rank)
