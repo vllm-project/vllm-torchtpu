@@ -72,6 +72,45 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
 )
 
 
+def _additional_config(vllm_config: Any) -> dict[str, Any] | None:
+    extra = vllm_config.additional_config if vllm_config is not None else None
+    return extra if isinstance(extra, dict) else None
+
+
+def peer_replay_scheduler(vllm_config: Any) -> str:
+    """Return the validated peer-replay scheduler ('static' or 'claims')."""
+    extra = _additional_config(vllm_config)
+    scheduler = None if extra is None else extra.get(PEER_REPLAY_SCHEDULER_KEY)
+    if scheduler is None:
+        if (
+            envs.VLLM_TPU_PEER_REPLAY_CLAIMS
+            and envs.TPU_PARALLEL_PRECOMPILE
+            and envs.TPU_PRECOMPILE_PEER_REPLAY
+        ):
+            return "claims"
+        return "static"
+    if scheduler not in ("static", "claims"):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY} must be 'static' or "
+            f"'claims', got {scheduler!r}"
+        )
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY}={scheduler!r} "
+            "requires TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
+        )
+    return scheduler
+
+
+def get_peer_replay_run_id(vllm_config: Any) -> str | None:
+    """Return the per-run token for claim-based peer replay, or None if unset."""
+    extra = _additional_config(vllm_config)
+    if extra is None:
+        return None
+    run_id = extra.get(PEER_REPLAY_RUN_ID_KEY)
+    return run_id if isinstance(run_id, str) and run_id else None
+
+
 class InferencePhase(Enum):
     PREFILL_HEAVY = 0
     DECODE_HEAVY = 1

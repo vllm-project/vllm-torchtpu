@@ -273,6 +273,24 @@ def _patch_jax_pallas_fori_lowering() -> None:
     _lowering._torchtpu_fori_patch_applied = True
 
 
+def _patch_fast_compiled_call() -> None:
+    """Hook torch.compile for direct cache dispatch / GLOBAL_STATE filter."""
+    if not (
+        envs.VLLM_TPU_FAST_COMPILED_CALL or envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE
+    ):
+        return
+    from vllm_torchtpu.compilation import fast_compiled_call
+
+    fast_compiled_call.install(
+        fast=envs.VLLM_TPU_FAST_COMPILED_CALL,
+        drop_global_state=envs.VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE,
+        memo=envs.VLLM_TPU_FAST_CALL_GUARD_MEMO,
+        log_every=envs.VLLM_TPU_FAST_CALL_LOG_EVERY,
+    )
+
+
+_patch_fast_compiled_call()
+
 from vllm_torchtpu import patch_registry  # noqa: E402
 
 patch_registry.apply("import")

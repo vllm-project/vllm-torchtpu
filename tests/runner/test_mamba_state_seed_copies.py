@@ -67,6 +67,7 @@ def _make_self(
     ckpt_window=1,
     read_offsets=None,
     bm_layout=None,
+    window_log_gids=frozenset(),
 ):
     """Build a minimal fake runner ``self`` for the collector.
 
@@ -107,6 +108,8 @@ def _make_self(
         # 1 = no speculative checkpoint group; > 1 takes the sliding-group
         # path exercised at the bottom of this file.
         _mamba_ckpt_window=ckpt_window,
+        # Mamba gids in the GDN window-log layout (VLLM_TPU_GDN_WINDOW_LOG).
+        _mamba_window_log_gids=frozenset(window_log_gids),
         # The collector reads the manager block size from cache_config, not
         # the runner's init-time snapshot (the executor finalizes it after
         # the runner is constructed).
@@ -125,9 +128,7 @@ def _make_self(
     ns._bucket_len = TPUModelRunner._bucket_len
     ns._pad_to_bucket = TPUModelRunner._pad_to_bucket
     for name in (
-        "_pad_dev_to_bucket",
-        "_expand_pool_split",
-        "_spec_seed_sources",
+        "_spec_seed_copies",
         "_copy_mamba_state_blocks",
         "_mamba_column_stride",
     ):
@@ -841,6 +842,7 @@ def test_async_rejections_seed_only_at_actual_state_crossing(
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([rejected]),
         wait_for_copy=lambda: sampled,
     )
@@ -872,6 +874,7 @@ def test_async_state_seed_away_from_boundary_does_not_wait():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([3]),
         wait_for_copy=unexpected_wait,
     )
@@ -894,6 +897,7 @@ def test_async_state_seed_uses_previous_request_order():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0, "b": 1},
         num_draft_per_req={0: 3, 1: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1], [77, 88, 99, 11]]),
     )
     before = fake.input_batch.num_computed_tokens_cpu.copy()
@@ -918,6 +922,7 @@ def test_async_state_seed_can_return_to_previous_column_after_rejection():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1]]),
     )
     _collect(fake, _sched({"a": 1}))
@@ -945,6 +950,7 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11]]),
     )
     _collect(fake, _sched({"a": 4}))
@@ -1051,3 +1057,54 @@ def test_prefill_checkpoint_block_is_never_a_seed_copy_operand(layout, window):
         if ckpt is not None:
             assert ckpt != 0
             assert all(ckpt not in pair for pair in pairs)
+
+
+def test_spec_seed_rows_pads_split_output_to_bucket_ladder():
+    """With split > 1, _spec_seed_rows_impl pads B * split onto the 8 * 4^k
+    seed-copy bucket ladder and traces cleanly with fullgraph=True."""
+    offsets = torch.tensor([0, 1, 0, 2, 0, 0, 0, 0], dtype=torch.int32)
+    packed = torch.zeros((8, 7), dtype=torch.long)
+    # Row 0: state=1 (offset=1), not new-owner, valid=1, dst=4, ckpts=[10, 11, 12]
+    packed[0] = torch.tensor([1, 0, 1, 4, 10, 11, 12], dtype=torch.long)
+    compiled = torch.compile(
+        runner_mod._spec_seed_rows_impl, backend="eager", fullgraph=True, dynamic=False
+    )
+    src, dst = compiled(offsets, packed, 3)
+    # 8 * 3 = 24 -> padded to next 8 * 4^k bucket = 32.
+    assert src.shape == (32,) and dst.shape == (32,)
+    assert src[:3].tolist() == [33, 34, 35]
+    assert dst[:3].tolist() == [12, 13, 14]
+    assert src[3:].tolist() == [0] * 29 and dst[3:].tolist() == [0] * 29
+
+
+def test_precompile_mamba_rollback_helpers_warms_spec_seed_rows(monkeypatch):
+    import contextlib
+
+    runner = object.__new__(TPUModelRunner)
+    runner.mamba_slot_read_offsets = torch.zeros(16, dtype=torch.int32)
+    runner._mamba_copy_plan = [(1, [])]
+    runner.kv_cache_config = None
+    runner.max_num_reqs = 4
+    runner._mamba_ckpt_window = 3
+    runner._pool_block_split = 2
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+
+    warmed: list[tuple[tuple[int, ...], int]] = []
+    monkeypatch.setattr(
+        runner_mod, "_rollback_offsets_seed_compiled", lambda o, d: None
+    )
+    monkeypatch.setattr(
+        runner_mod, "_rollback_offsets_migrate_compiled", lambda o, s, d: None
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_spec_seed_rows_compiled",
+        lambda o, p, sp: (
+            warmed.append((tuple(p.shape), sp))
+            or (torch.zeros(8, dtype=torch.int32), torch.zeros(8, dtype=torch.int32))
+        ),
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", lambda *_a, **_kw: None)
+
+    runner._precompile_mamba_rollback_helpers()
+    assert warmed == [((8, 7), 2), ((32, 7), 2), ((128, 7), 2)]

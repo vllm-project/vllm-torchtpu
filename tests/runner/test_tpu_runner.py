@@ -629,6 +629,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         _precompile_timed=lambda _label: contextlib.nullcontext(),
         _warmup_one_spec_request=one,
         _warmup_spec_batch=batch,
+        _shard_head_owner=None,
     )
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
@@ -2532,12 +2533,7 @@ class TestUnifiedReadOffsetMigration:
         runner._mamba_ckpt_window = ckpt_window
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
-        for name in (
-            "_pad_dev_to_bucket",
-            "_expand_pool_split",
-            "_spec_seed_sources",
-            "_mamba_column_stride",
-        ):
+        for name in ("_spec_seed_copies", "_mamba_column_stride"):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
         # The collector strides the mamba block tables by the mamba groups'
         # spec block size (times the cp world), not by the attention block
@@ -3719,6 +3715,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         ),
         kv_connector_no_forward=lambda _so, _config: "no-forward",
         vllm_config=None,
+        _mtp_prefill_only=False,
     )
     runner._unmap_disjoint_async_results = (
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
