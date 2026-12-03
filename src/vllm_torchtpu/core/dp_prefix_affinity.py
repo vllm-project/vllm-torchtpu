@@ -105,7 +105,7 @@ def load_scores(client) -> list[float]:
 def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
     """A get_core_engine_for_request that prefers the engine holding the
     prompt's deepest remembered prefix and otherwise calls `stock`."""
-    counts_pending_prompts = hasattr(stock, "backlog_stats")
+    from vllm_torchtpu.core import dp_prompt_backlog
 
     def get_core_engine_for_request(self, request):
         token_ids = request.prompt_token_ids
@@ -138,8 +138,7 @@ def make_router(stock, chunk_tokens: int, load_margin: int, capacity: int):
             self.lb_engines[chosen_index][0] += self.client_count
             self.reqs_in_flight[request.request_id] = chosen
             self.engine_inflight[chosen] += 1
-            if counts_pending_prompts:
-                self._lb_pending[chosen_index] += len(token_ids)
+            dp_prompt_backlog.add_pending(self, chosen_index, len(token_ids))
 
         table.remember(hashes, chosen_index)
         return chosen

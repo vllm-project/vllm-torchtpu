@@ -230,6 +230,17 @@ def make_router(stock, margin: float):
     return get_core_engine_for_request
 
 
+def add_pending(client, engine_index: int, prompt_tokens: int) -> None:
+    """Add a prompt that another choice routed to the local estimate of that
+    engine's pending prompt tokens, as this module's choice does for its own
+    requests, until the engine's next published count replaces it. Does nothing
+    unless VLLM_TPU_DP_PROMPT_BACKLOG is on."""
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_DP_PROMPT_BACKLOG:
+        client._lb_pending[engine_index] += prompt_tokens
+
+
 def install(margin: float) -> None:
     from vllm.v1.engine.core import DPEngineCoreProc
     from vllm.v1.engine.core_client import DPLBAsyncMPClient

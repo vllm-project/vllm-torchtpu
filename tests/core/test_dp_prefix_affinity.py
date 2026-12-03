@@ -181,10 +181,11 @@ def test_requests_the_stock_choice_owns(routed):
     assert client.get_core_engine_for_request(request("c", prompt)) == short
 
 
-def test_prefix_choice_falls_back_to_the_backlog_choice(monkeypatch):
-    """With both switches on, the prefix holder is kept whatever its prompt
-    backlog; a prompt without one gets the backlog choice, and the table
-    remembers the engine the request finally went to."""
+@pytest.fixture
+def both_routers(monkeypatch):
+    """VLLM_TPU_DP_PROMPT_BACKLOG and VLLM_TPU_DP_PREFIX_AFFINITY both on: the
+    prefix choice wraps the backlog choice, as install order makes it."""
+    monkeypatch.setenv("VLLM_TPU_DP_PROMPT_BACKLOG", "1")
     stock = DPLBAsyncMPClient.get_core_engine_for_request
     monkeypatch.setattr(
         DPLBAsyncMPClient,
@@ -199,6 +200,12 @@ def test_prefix_choice_falls_back_to_the_backlog_choice(monkeypatch):
             backlog.make_router(stock, margin=1.0), CHUNK, load_margin=2, capacity=4096
         ),
     )
+
+
+def test_prefix_choice_falls_back_to_the_backlog_choice(both_routers):
+    """With both switches on, the prefix holder is kept whatever its prompt
+    backlog; a prompt without one gets the backlog choice, and the table
+    remembers the engine the request finally went to."""
     client = Client()
     prompt = list(range(4 * CHUNK))
     first = client.get_core_engine_for_request(request("a", prompt))
@@ -220,22 +227,8 @@ def test_prefix_choice_falls_back_to_the_backlog_choice(monkeypatch):
     assert client.get_core_engine_for_request(request("d", other_prompt + [7])) == moved
 
 
-def test_prefix_every_engine_holds_leaves_the_backlog_choice(monkeypatch):
+def test_prefix_every_engine_holds_leaves_the_backlog_choice(both_routers):
     """A prefix all engines hold favors none, so the backlog choice decides."""
-    stock = DPLBAsyncMPClient.get_core_engine_for_request
-    monkeypatch.setattr(
-        DPLBAsyncMPClient,
-        "lb_engines",
-        property(backlog._get_lb_engines, backlog._set_lb_engines),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        DPLBAsyncMPClient,
-        "get_core_engine_for_request",
-        affinity.make_router(
-            backlog.make_router(stock, margin=1.0), CHUNK, load_margin=2, capacity=4096
-        ),
-    )
     client = Client()
     system = list(range(2 * CHUNK))
     client._prefix_table = affinity.PrefixTable(4096)
@@ -251,24 +244,10 @@ def test_prefix_every_engine_holds_leaves_the_backlog_choice(monkeypatch):
     )
 
 
-def test_prefix_choice_adds_its_prompt_to_the_backlog_estimate(monkeypatch):
+def test_prefix_choice_adds_its_prompt_to_the_backlog_estimate(both_routers):
     """With both switches on, a request the prefix choice routes adds its
     prompt to that engine's pending prompt tokens, as one the backlog choice
     routes does, and the next request's backlog choice sees it."""
-    stock = DPLBAsyncMPClient.get_core_engine_for_request
-    monkeypatch.setattr(
-        DPLBAsyncMPClient,
-        "lb_engines",
-        property(backlog._get_lb_engines, backlog._set_lb_engines),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        DPLBAsyncMPClient,
-        "get_core_engine_for_request",
-        affinity.make_router(
-            backlog.make_router(stock, margin=1.0), CHUNK, load_margin=2, capacity=4096
-        ),
-    )
     client = Client()
     prompt = list(range(8 * CHUNK))
     first = client.get_core_engine_for_request(request("a", prompt))
