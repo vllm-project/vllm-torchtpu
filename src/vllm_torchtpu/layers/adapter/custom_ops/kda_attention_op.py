@@ -396,98 +396,6 @@ def _pooled_kda_core(
     conv_shard_heads: int | None = None,
     num_spec_tokens: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
-    """One pooled KDA step: stream from `pool` when unsharded at K=0."""
-    num_heads = a_log.shape[0]
-    head_dim = norm_weight.shape[0]
-    # The pooled path uses one head width for both state axes and the conv;
-    # d_v != d_k is only supported by the dispatched (dense) op.
-    if dt_bias.shape[0] != num_heads * head_dim:
-        raise NotImplementedError(
-            "Pooled KDA requires equal key and value head widths; got key width "
-            f"{dt_bias.shape[0] // num_heads} and value width {head_dim}."
-        )
-    kernel_size = conv_weight.shape[0]
-    state_packing = 4 // jnp.dtype(pool.dtype).itemsize
-    if (
-        num_spec_tokens == 0
-        and (conv_shard_heads is None or conv_shard_heads == num_heads)
-        and pool.ndim >= 4
-        and pool.shape[-2] == state_packing
-    ):
-        geom = _kda_pool_geometry(
-            pool,
-            num_heads=num_heads,
-            head_dim=head_dim,
-            kernel_size=kernel_size,
-            pool_block_tokens=pool_block_tokens,
-        )
-        return _pooled_kda_direct(
-            mixed_qkv,
-            raw_gate,
-            beta,
-            output_gate,
-            pool,
-            conv_weight,
-            a_log,
-            dt_bias,
-            norm_weight,
-            query_start_loc,
-            state_indices,
-            seq_lens,
-            distribution if window_distribution is None else window_distribution,
-            geom=geom,
-            lower_bound=lower_bound,
-            eps=eps,
-        )
-    return _pooled_kda_gather_scatter(
-        mixed_qkv,
-        raw_gate,
-        beta,
-        output_gate,
-        pool,
-        conv_weight,
-        a_log,
-        dt_bias,
-        norm_weight,
-        query_start_loc,
-        state_indices,
-        seq_lens,
-        distribution,
-        window_distribution,
-        slot_read_offsets,
-        ckpt_indices,
-        lower_bound=lower_bound,
-        eps=eps,
-        pool_block_tokens=pool_block_tokens,
-        conv_shard_heads=conv_shard_heads,
-        num_spec_tokens=num_spec_tokens,
-    )
-
-
-def _pooled_kda_gather_scatter(
-    mixed_qkv: jax.Array,
-    raw_gate: jax.Array,
-    beta: jax.Array,
-    output_gate: jax.Array,
-    pool: jax.Array,  # (num_blocks, block_size, *payload, lanes)
-    conv_weight: jax.Array,
-    a_log: jax.Array,
-    dt_bias: jax.Array,
-    norm_weight: jax.Array,
-    query_start_loc: jax.Array,
-    state_indices: jax.Array,
-    seq_lens: jax.Array,
-    distribution: jax.Array,
-    window_distribution: jax.Array | None = None,
-    slot_read_offsets: jax.Array | None = None,
-    ckpt_indices: jax.Array | None = None,
-    *,
-    lower_bound: float | None,
-    eps: float,
-    pool_block_tokens: int,
-    conv_shard_heads: int | None = None,
-    num_spec_tokens: int = 0,
-) -> tuple[jax.Array, jax.Array]:
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
     dense_offsets = None
@@ -520,6 +428,41 @@ def _pooled_kda_gather_scatter(
             f"{dt_bias.shape[0] // num_heads} and value width {head_dim}."
         )
     kernel_size = conv_weight.shape[0]
+    state_packing = 4 // jnp.dtype(pool.dtype).itemsize
+    if (
+        num_spec_tokens == 0
+        and conv_shard_heads is None
+        and pool.ndim == 4
+        and pool.shape[-2] == state_packing
+    ):
+        geom = _kda_pool_geometry(
+            pool,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            kernel_size=kernel_size,
+            pool_block_tokens=pool_block_tokens,
+        )
+        new_pool, out = _run_kda_window_kernel(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            pool,
+            conv_weight,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            distribution if window_distribution is None else window_distribution,
+            geom=geom,
+            lower_bound=lower_bound,
+            num_spec_tokens=0,
+        )
+        output = out.reshape(mixed_qkv.shape[0], num_heads, head_dim)
+        output = _gated_output_norm(
+            output, output_gate, norm_weight, eps, mixed_qkv.dtype
+        )
+        return output, new_pool
     # The pool dtype is the attention KV dtype. The state regions keep the
     # dtypes gdn_pool_layout fixes for every reader of pool bytes (block
     # sizing, the Raiden manifest), so an fp8 pool still holds fp32 conv rows,
@@ -856,9 +799,10 @@ def build_kimi_pooled_kda_op(
 class _KdaPoolGeometry:
     """Static byte geometry of the unsharded KDA state regions in a pool block.
 
-    Read by the direct non-speculative op and the speculative verify/commit ops,
-    which stream state straight from the unified pool. `_pooled_kda_gather_scatter`
-    derives the multi-shard geometry inline when conv state is rank-sharded.
+    Read by `_pooled_kda_core` (unsharded K=0) and the speculative verify/commit
+    ops, which stream state straight from the unified pool. `_pooled_kda_core`'s
+    gather/scatter fallback derives the multi-shard geometry inline when conv
+    state is rank-sharded.
     """
 
     layout: PooledGDNStateLayout
@@ -1003,50 +947,6 @@ def _run_kda_window_kernel(
         new_logical_pool.reshape(pool.shape) if geom.split > 1 else new_logical_pool
     )
     return new_pool, out
-
-
-def _pooled_kda_direct(
-    mixed_qkv: jax.Array,
-    raw_gate: jax.Array,
-    beta: jax.Array,
-    output_gate: jax.Array,
-    pool: jax.Array,
-    conv_weight: jax.Array,
-    a_log: jax.Array,
-    dt_bias: jax.Array,
-    norm_weight: jax.Array,
-    query_start_loc: jax.Array,
-    state_indices: jax.Array,
-    seq_lens: jax.Array,
-    distribution: jax.Array,
-    *,
-    geom: _KdaPoolGeometry,
-    lower_bound: float | None,
-    eps: float,
-) -> tuple[jax.Array, jax.Array]:
-    """Non-speculative pooled KDA with in-kernel shared-pool granule streaming."""
-    num_tokens = mixed_qkv.shape[0]
-    num_heads = a_log.shape[0]
-    head_dim = norm_weight.shape[0]
-    new_pool, out = _run_kda_window_kernel(
-        mixed_qkv,
-        raw_gate,
-        beta,
-        pool,
-        conv_weight,
-        a_log,
-        dt_bias,
-        query_start_loc,
-        state_indices,
-        seq_lens,
-        distribution,
-        geom=geom,
-        lower_bound=lower_bound,
-        num_spec_tokens=0,
-    )
-    output = out.reshape(num_tokens, num_heads, head_dim)
-    output = _gated_output_norm(output, output_gate, norm_weight, eps, mixed_qkv.dtype)
-    return output, new_pool
 
 
 def supports_deferred_spec_commit(vllm_config: VllmConfig) -> bool:
