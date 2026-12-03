@@ -6620,6 +6620,16 @@ class TPUModelRunner(GPUModelRunner):
                     self.model.lm_head, envs.TPU_LM_HEAD_E4M3_DUMP
                 )
 
+        # After the drafter: a draft sharing the head keeps the bf16 module.
+        if envs.TPU_LM_HEAD_TARGET_FP8:
+            from vllm_torchtpu.layers.adapter import lm_head_e4m3
+
+            lm_head_e4m3.arm_target_only(
+                self.model,
+                getattr(self.drafter, "draft_model", None),
+                envs.TPU_LM_HEAD_TARGET_FP8,
+            )
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models

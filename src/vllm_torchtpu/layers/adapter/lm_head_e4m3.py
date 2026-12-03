@@ -30,6 +30,7 @@ two terms carry about 7 mantissa bits, as bf16 does, so the logits differ
 from the upcast-weight path by output rounding only.
 """
 
+import copy
 import math
 import os
 
@@ -186,6 +187,87 @@ def arm(model: torch.nn.Module, draft: torch.nn.Module | None) -> bool:
         tuple(q.shape),
         draft_head is head,
         envs.TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS,
+    )
+    return True
+
+
+def _clone_head(head: torch.nn.Module) -> torch.nn.Module:
+    """A second module object with the same attributes as ``head`` but its own
+    parameter / buffer / submodule tables, so replacing its weight or quant
+    method leaves ``head`` untouched."""
+    clone = copy.copy(head)
+    clone._parameters = copy.copy(head._parameters)
+    clone._buffers = copy.copy(head._buffers)
+    clone._non_persistent_buffers_set = set(head._non_persistent_buffers_set)
+    clone._modules = copy.copy(head._modules)
+    return clone
+
+
+def arm_target_only(
+    model: torch.nn.Module, draft: torch.nn.Module | None, mode: int
+) -> bool:
+    """``TPU_LM_HEAD_TARGET_FP8``: the target's logits read an e4m3 copy of
+    the LM head with a float32 scale per vocab row. A draft that holds the
+    same head module keeps it, bf16 and unquantized, so draft logits are
+    unchanged. ``mode`` 1: the e4m3 head Pallas kernel (`kernels.fp8_lm_head`);
+    2: `E4m3RowLMHeadMethod` (split-e4m3 fp8 matmul up to
+    TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS rows). Returns whether it was armed."""
+    flag = f"TPU_LM_HEAD_TARGET_FP8={mode}"
+    if mode not in (1, 2):
+        raise ValueError(f"{flag}: expected 0, 1 or 2")
+    head = getattr(model, "lm_head", None)
+    if head is None:
+        logger.warning("%s ignored: the model has no lm_head", flag)
+        return False
+    why = _blocker(head, [getattr(model, "logits_processor", None)])
+    if why is not None:
+        logger.warning("%s ignored: %s", flag, why)
+        return False
+    shared = draft is not None and any(m is head for m in draft.modules())
+    target_head = _clone_head(head) if shared else head
+    weight = head.weight.data
+    if mode == 1:
+        from vllm_torchtpu.layers.adapter.quantization import fp8_lm_head
+
+        q, scale = fp8_lm_head.quantize(weight)
+        target_head.weight = torch.nn.Parameter(q, requires_grad=False)
+        target_head.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+        target_head.quant_method = fp8_lm_head.Fp8LMHeadMethod()
+        tensors = [target_head.weight, target_head.weight_scale]
+        path = "e4m3 head Pallas kernel"
+    else:
+        q, scale = quantize_rows(weight)
+        target_head.weight = torch.nn.Parameter(q, requires_grad=False)
+        target_head.register_buffer("weight_row_scale", scale, persistent=False)
+        target_head.quant_method = E4m3RowLMHeadMethod()
+        tensors = [target_head.weight, target_head.weight_row_scale]
+        split = envs.TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS
+        path = f"split-e4m3 fp8 matmul for 1..{split} rows, upcast weight above"
+        if split == 0:
+            logger.warning(
+                "%s with TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS=0: every target logits "
+                "call upcasts the e4m3 weight (no byte saving)",
+                flag,
+            )
+    if q.device.type == "tpu":
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        synchronize_tensors(tensors)
+    if shared:
+        model.lm_head = target_head
+        # The draft's head must still be the image-default bf16 head.
+        assert head.weight.dtype == torch.bfloat16
+        assert type(head.quant_method) is UnquantizedEmbeddingMethod
+    logger.info(
+        "%s: target LM head shard %s stored as an e4m3 copy with a per-row "
+        "scale (%s); the draft keeps its bf16 head (shared with the target "
+        "before: %s, draft head dtype %s, +%.1f MB per rank)",
+        flag,
+        tuple(q.shape),
+        path,
+        shared,
+        head.weight.dtype if shared else "n/a",
+        (q.numel() + scale.numel() * 4) / 2**20 if shared else 0.0,
     )
     return True
 
