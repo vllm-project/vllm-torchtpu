@@ -384,6 +384,7 @@ def _make_sample_runner(
         requests=requests,
         num_prompt_logprobs={},
         _pre_async_results=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
