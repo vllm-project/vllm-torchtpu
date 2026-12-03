@@ -132,31 +132,35 @@ def _logits_processor_reason(lm_head, logits_processor) -> str | None:
 
 
 def _fused_head_reason(weight, vllm_config) -> str | None:
-    """Which fused kernel that reads the whole vocab serves this deployment:
-    the fused greedy head (as ``TPUModelRunner._init_fused_greedy_head``
-    builds it) or the DSpark draft sampler (48 requests of 5 draft rows,
-    ``DSparkDeepseekV41ForCausalLM._sample_decode``)."""
-    from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import (
-        FusedGreedyHead,
+    """Which fused kernel that reads the whole vocab serves this deployment,
+    asked of the modules that own them: the fused greedy head and the DSpark
+    draft sampler."""
+    from vllm_torchtpu.layers.adapter.sample import fused_greedy_head
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.dspark import (
+        DSparkDeepseekV41ForCausalLM,
     )
+    from vllm_torchtpu.runner.utils import MIN_NUM_SEQS
 
     spec = vllm_config.speculative_config
-    parallel_config = vllm_config.parallel_config
     if spec is None or spec.method != "dspark":
         return None
-    if parallel_config.tensor_parallel_size != 1:
-        return None
-    max_reqs = vllm_config.scheduler_config.max_num_seqs
-    k = spec.num_speculative_tokens
-    rows = max_reqs * (k + 1)
-    if (
-        envs.TPU_GREEDY_HEAD_BACKEND != "logits"
-        and parallel_config.pipeline_parallel_size == 1
-        and vllm_config.lora_config is None
-        and FusedGreedyHead.is_supported(weight, rows)
-    ):
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    # The runner sizes its batch at no fewer than MIN_NUM_SEQS requests.
+    rows = fused_greedy_head.deployment_rows(
+        weight,
+        vllm_config.parallel_config,
+        spec,
+        vllm_config.lora_config,
+        max(max_num_seqs, MIN_NUM_SEQS),
+    )
+    if rows is not None:
         return f"the fused greedy head reads the whole vocab for {rows} rows"
-    if (max_reqs, k) == (48, 5) and tuple(weight.shape) == (129280, 5120):
+    if DSparkDeepseekV41ForCausalLM.serves_fused_draft_sampler(
+        weight,
+        vllm_config.parallel_config.tensor_parallel_size,
+        max_num_seqs,
+        spec.num_speculative_tokens,
+    ):
         return "the fused DSpark draft sampler reads the whole vocab"
     return None
 

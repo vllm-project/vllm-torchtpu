@@ -7427,6 +7427,7 @@ class TPUModelRunner(GPUModelRunner):
         if backend == "logits":
             return
 
+        from vllm_torchtpu.layers.adapter.sample import fused_greedy_head
         from vllm_torchtpu.models.vllm.deepseek_v41.common import (
             vocab_parallel_head,
         )
@@ -7447,25 +7448,26 @@ class TPUModelRunner(GPUModelRunner):
             )
             return
         spec = self.speculative_config
-        if (
-            isinstance(model, DeepseekV41ForCausalLM)
-            and self.parallel_config.tensor_parallel_size == 1
-            and self.parallel_config.pipeline_parallel_size == 1
-            and self.lora_config is None
-            and spec is not None
-            and spec.method == "dspark"
-        ):
-            rows = self.max_num_reqs * (spec.num_speculative_tokens + 1)
-            if FusedGreedyHead.is_supported(model.lm_head.weight, rows):
-                self._fused_greedy_head = FusedGreedyHead(model.lm_head.weight, rows)
-                logger.info(
-                    "Greedy head: backend=%s, rows=%d, "
-                    "reusing original weight shape=%s",
-                    backend,
-                    rows,
-                    tuple(self._fused_greedy_head.weight.shape),
-                )
-                return
+        rows = (
+            fused_greedy_head.deployment_rows(
+                model.lm_head.weight,
+                self.parallel_config,
+                spec,
+                self.lora_config,
+                self.max_num_reqs,
+            )
+            if isinstance(model, DeepseekV41ForCausalLM)
+            else None
+        )
+        if rows is not None:
+            self._fused_greedy_head = FusedGreedyHead(model.lm_head.weight, rows)
+            logger.info(
+                "Greedy head: backend=%s, rows=%d, reusing original weight shape=%s",
+                backend,
+                rows,
+                tuple(self._fused_greedy_head.weight.shape),
+            )
+            return
         assert backend != "pallas", (
             "Forced fused greedy head requires DSV4.1, TPU v7, TP1/PP1, no LoRA, "
             "DSpark decoding and a tuned BF16 shape; "

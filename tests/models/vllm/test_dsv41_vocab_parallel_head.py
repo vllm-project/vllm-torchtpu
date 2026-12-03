@@ -182,3 +182,24 @@ def test_head_stays_whole_where_a_fused_head_reads_the_whole_vocab(monkeypatch, 
 
     head = _head_setup(monkeypatch, **flash)
     assert vocab_parallel_head.whole_head_reason(*head) is None
+
+
+def test_fused_head_gates_come_from_their_owners(monkeypatch):
+    """The head asks the fused greedy head and the DSpark draft sampler whether
+    they serve the deployment, so a change to either gate moves the split."""
+    from vllm_torchtpu.layers.adapter.sample import fused_greedy_head
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.dspark import (
+        DSparkDeepseekV41ForCausalLM,
+    )
+
+    head = _head_setup(monkeypatch)
+    assert vocab_parallel_head.whole_head_reason(*head) is None
+    monkeypatch.setattr(fused_greedy_head, "deployment_rows", lambda *args: 123)
+    assert "123 rows" in vocab_parallel_head.whole_head_reason(*head)
+    monkeypatch.setattr(fused_greedy_head, "deployment_rows", lambda *args: None)
+    monkeypatch.setattr(
+        DSparkDeepseekV41ForCausalLM,
+        "serves_fused_draft_sampler",
+        classmethod(lambda cls, *args: True),
+    )
+    assert "draft sampler" in vocab_parallel_head.whole_head_reason(*head)
