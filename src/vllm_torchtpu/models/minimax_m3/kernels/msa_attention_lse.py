@@ -2572,6 +2572,39 @@ def _dense_union_row(x):
     )
 
 
+def _dense_union_row_sub(x):
+    """`_dense_union_row` with every reduction over sublanes (elementwise
+    across the [n, n] matrix's vregs, then one in-vreg step) instead of two
+    of them across lanes on the XLU: "seen earlier" is symmetric, so the
+    column form is the row form transposed; each distinct key's slot is the
+    count of smaller distinct keys, reduced over sublanes as a row and
+    transposed. The same ascending distinct pages."""
+    n = x.shape[1]
+    no_page = msa_attention._NO_PAGE
+    i32 = jnp.int32
+    sub = jax.lax.broadcasted_iota(i32, (n, n), 0)
+    lane = jax.lax.broadcasted_iota(i32, (n, n), 1)
+
+    def col(row):  # [1, n] -> [n, 1]
+        return jnp.transpose(jnp.broadcast_to(row, (8, n)))[:, 0:1]
+
+    xc = col(x)  # [n, 1]
+    eq = (xc == x).astype(i32)  # [i, j]
+    seen_row = jnp.max(jnp.where(sub < lane, eq, 0), axis=0, keepdims=True)
+    first_row = jnp.where((x != no_page) & (seen_row == 0), 1, 0)  # [1, n]
+    first_col = col(first_row)  # [n, 1]
+    # Distinct keys below x_j: x_j's slot in the ascending union.
+    place_row = jnp.sum(
+        jnp.where(xc < x, first_col, 0), axis=0, keepdims=True
+    )  # [1, n]
+    place_col = col(place_row)
+    return jnp.min(
+        jnp.where((first_col != 0) & (place_col == lane), xc, no_page),
+        axis=0,
+        keepdims=True,
+    )
+
+
 # Calls of at most this many tiles build unions by `_dense_union_row`, more
 # by `_bitonic_sort_rows` (bench j-2ab6fa8c / j-10aec1e9: dense -2..-4 us at
 # 1-6 8-token tiles, +3..+5 at 12-16; bitonic ~ XLA at 6-24 tiles).
@@ -2579,7 +2612,8 @@ _DENSE_UNION_MAX_TILES = 6
 
 
 def _work_list_kernel(
-    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets
+    rows_ref, o_ref, *, block_q, pages_per_step, tiles_per_step, offsets,
+    union_sub: bool = False,
 ):
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
@@ -2604,8 +2638,9 @@ def _work_list_kernel(
         union = jnp.full((tiles_p, n), no_page, i32)
         for t in range(num_tiles):
             x = rows_ref[t : t + 1, :]
+            dense = _dense_union_row_sub if union_sub else _dense_union_row
             union = jnp.where(
-                row_sub == t, _dense_union_row(jnp.where(x < 0, no_page, x)), union
+                row_sub == t, dense(jnp.where(x < 0, no_page, x)), union
             )
     else:
         x = rows_ref[...]

@@ -51,6 +51,9 @@ def test_es_matches_unfused_bitwise(ctx, pad, control):
         ("rows+mt+sh", "5000,3000,700", "8", "0"),
         ("rows+mt+pk+sh", "6000,2600,4100,900,3300", "8", "0"),
         ("pk+sh", "6000,2600", "0", "0"),  # whole table in SMEM (no rows)
+        ("rows+mt+wu", "5000", "0", "1"),
+        ("rows+mt+wu", "6000,2600,4100,900,3300", "8", "0"),
+        ("rows+mt+pk+sh+wu", "5000,3000,700", "8", "0"),
     ],
 )
 def test_pk_sh_match_unfused_bitwise(opt, ctx, pad, control):
@@ -133,7 +136,9 @@ def _compile(tokens, seqs, pps=4096, pages=8192):
     "tokens,seqs",
     [(t, 4) for t in (8, 16, 24, 32)] + [(t, 16) for t in (8, 16, 24, 32, 40, 48)],
 )
-@pytest.mark.parametrize("opt", ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh"])
+@pytest.mark.parametrize(
+    "opt", ["rows+mt", SERVED, "rows+mt+pk+sh", "pair+rows+mt+pk+sh", "rows+mt+pk+sh+wu"]
+)
 def test_compiles_for_tpu7x_served_buckets(tokens, seqs, opt, monkeypatch):
     """c4 buckets 8..32 (max_num_seqs 4), c16 8..48 (16): the fused call with
     and without ``es`` lowers on tpu7x at the served table size."""
@@ -185,3 +190,27 @@ def test_es_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
     torch._dynamo.reset()
     out = torch.compile(lambda *xs: op(*xs) + 1, backend="eager", fullgraph=True)(*meta)
     assert out.shape == (ft.TOKENS, ft.HEADS * ft.HEAD_DIM)
+
+
+def test_dense_union_row_sub_matches():
+    """`_dense_union_row_sub` (``wu``) gives `_dense_union_row`'s unions on
+    random tiles with duplicates and empty slots; a perturbed key changes
+    them (the comparison can fail)."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_attention_lse
+
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        pool = rng.integers(0, 5000, rng.integers(1, 40))
+        x = rng.choice(pool, 128)
+        x[rng.random(128) < rng.random()] = msa_attention._NO_PAGE
+        x = jnp.asarray(x[None], jnp.int32)
+        want = np.asarray(msa_attention_lse._dense_union_row(x))
+        assert np.array_equal(want, np.asarray(msa_attention_lse._dense_union_row_sub(x)))
+    y = np.asarray(x).copy()
+    y[0, np.argmax(y[0] != msa_attention._NO_PAGE)] = 6000  # a new largest key
+    assert not np.array_equal(
+        want, np.asarray(msa_attention_lse._dense_union_row_sub(jnp.asarray(y)))
+    )
