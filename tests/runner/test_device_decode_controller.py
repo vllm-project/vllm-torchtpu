@@ -17,6 +17,7 @@ checks that turn it off."""
 
 import contextlib
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -41,13 +42,19 @@ from vllm_torchtpu.runner.device_decode.controller import (
     stock_uniform,
     stock_uniform_key,
 )
-from vllm_torchtpu.runner.device_decode.head import SamplerVariant, head_key
+from vllm_torchtpu.runner.device_decode.head import (
+    LOGPROB_KINDS,
+    SAMPLER_KINDS,
+    SamplerVariant,
+    head_key,
+)
 from vllm_torchtpu.runner.device_decode.inputs import DecodeShape
 from vllm_torchtpu.runner.device_decode.rng import counter_uniform_impl
 from vllm_torchtpu.runner.device_decode.slots import (
     MIRROR_MISMATCH,
     NO_SLOT,
     SLOT_NOT_READY,
+    block_append_key,
     block_write_key,
     scalar_write_key,
     write_back_key,
@@ -158,9 +165,136 @@ def test_startup_compiles_every_program_a_step_can_run(monkeypatch):
     expected |= {stock_uniform_key(rows, runner.vocab_size) for rows in paddings}
     expected |= {s.program_key for s in DecodeShape.all_decode_shapes(runner)}
     for rows in paddings:
-        expected |= {scalar_write_key(rows), block_write_key(0, rows)}
+        expected |= {scalar_write_key(rows), block_write_key(rows)}
+        expected.add(block_append_key(rows))
         expected.add(write_back_key(rows))
     assert controller.registry == expected
+
+
+SAMPLERS = "VLLM_TPU_DEVICE_DECODE_SAMPLERS"
+LOGPROBS = "VLLM_TPU_DEVICE_DECODE_LOGPROBS"
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "want"),
+    [
+        (SAMPLERS, None, None),
+        (SAMPLERS, " ", None),
+        (LOGPROBS, ",", None),
+        (SAMPLERS, " , ,", None),
+        (SAMPLERS, "random", ("random",)),
+        (SAMPLERS, "Random, greedy,random,", ("greedy", "random")),
+        (LOGPROBS, "sampled,NONE", ("none", "sampled")),
+        (SAMPLERS, ",".join(SAMPLER_KINDS), tuple(sorted(SAMPLER_KINDS))),
+        (LOGPROBS, ",".join(LOGPROB_KINDS), tuple(sorted(LOGPROB_KINDS))),
+    ],
+)
+def test_head_selection_values(monkeypatch, name, value, want):
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert getattr(envs, name) == want
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [(SAMPLERS, "candidates"), (LOGPROBS, "all"), (LOGPROBS, "0")]
+)
+def test_unknown_head_selection_names_raise(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        getattr(envs, name)
+
+
+def test_every_rank_gets_the_head_selection_outside_the_compile_key(monkeypatch):
+    """Every rank gets the selection, and it changes no compiled program, so
+    it is not one of the compile cache key's env factors."""
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    assert {SAMPLERS, LOGPROBS} <= set(TpuPlatform.additional_env_vars)
+    assert {SAMPLERS, LOGPROBS} <= tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    monkeypatch.setenv(SAMPLERS, "random")
+    monkeypatch.setenv(LOGPROBS, "sampled")
+    factors = tpu_compiler._tpu_compile_env_factors()
+    assert SAMPLERS not in factors and LOGPROBS not in factors
+
+
+# The head selection (VLLM_TPU_DEVICE_DECODE_SAMPLERS, _LOGPROBS), the
+# runner's max_logprobs, and the sampler kinds and logprob widths the head
+# compiles for. The test runner's vocabulary has no candidate graph.
+HEAD_SELECTIONS = {
+    "unset": (None, None, MAX_LOGPROBS, SAMPLER_KINDS, (-1, 0, MAX_LOGPROBS)),
+    "unset, max_logprobs 0": (None, None, 0, SAMPLER_KINDS, (-1, 0)),
+    "random, sampled logprob": ("random", "sampled", 0, ("random",), (0,)),
+    "greedy and random": ("greedy,random", None, 0, ("greedy", "random"), (-1, 0)),
+    "no logprobs": (None, "none", MAX_LOGPROBS, SAMPLER_KINDS, (-1,)),
+    "top logprobs": (
+        "top_k_top_p",
+        "top",
+        MAX_LOGPROBS,
+        ("top_k_top_p",),
+        (MAX_LOGPROBS,),
+    ),
+}
+
+
+def _start(monkeypatch, samplers, logprobs, max_logprobs):
+    """A controller after the startup precompiles, under this selection."""
+    for name, value in ((SAMPLERS, samplers), (LOGPROBS, logprobs)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    runner = make_runner(monkeypatch)
+    runner.model_config.max_logprobs = max_logprobs
+    monkeypatch.setenv(FLAG, "1")
+    controller = DeviceDecodeController.maybe_create(runner)
+    controller.precompile_heads()
+    controller.initialize_and_precompile()
+    return runner, controller
+
+
+@pytest.mark.parametrize("selection", list(HEAD_SELECTIONS))
+def test_startup_compiles_the_selected_head_programs_only(monkeypatch, selection):
+    samplers, logprobs, max_logprobs, kinds, widths = HEAD_SELECTIONS[selection]
+    runner, controller = _start(monkeypatch, samplers, logprobs, max_logprobs)
+    assert controller.slots is not None, controller.disabled_reason
+    paddings = runner.num_reqs_paddings
+    variants = controller.head_variants()
+    assert {v.sampler_kind for v in variants} == set(kinds)
+    assert {v.num_logprobs for v in variants} == set(widths)
+    assert len(variants) == len(kinds) * len(widths)
+    heads = {key for key in controller.registry if key[0] == "decode_head"}
+    assert heads == {head_key(rows, v) for rows in paddings for v in variants}
+    # The selection leaves the other startup programs as they are.
+    others = {stock_uniform_key(rows, runner.vocab_size) for rows in paddings}
+    others |= {s.program_key for s in DecodeShape.all_decode_shapes(runner)}
+    for rows in paddings:
+        others |= {scalar_write_key(rows), block_write_key(rows)}
+        others.add(block_append_key(rows))
+        others.add(write_back_key(rows))
+    assert controller.registry - heads == others
+
+
+def test_startup_logs_a_set_head_selection(monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(controller_mod, "logger", log)
+    _start(monkeypatch, "random", "sampled", 0)
+    (call,) = log.info_once.call_args_list
+    assert call.args[1:] == ("random", "sampled", 1, 6, "random/sampled")
+    log.reset_mock()
+    _start(monkeypatch, None, None, 0)
+    log.info_once.assert_not_called()
+
+
+def test_a_selection_without_a_head_program_stays_on_the_stock_path(monkeypatch):
+    """Only "top" logprobs at max_logprobs 0: no batch needs that width, so
+    no head program would compile and the path stays off, with the reason."""
+    runner, controller = _start(monkeypatch, None, "top", 0)
+    assert controller.static_gate_failures() == ["no head program to compile"]
+    assert controller.slots is None
+    assert "no head program to compile" in controller.disabled_reason
+    assert controller.registry == set()
 
 
 def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):

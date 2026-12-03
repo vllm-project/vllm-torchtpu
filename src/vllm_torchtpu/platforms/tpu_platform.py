@@ -721,6 +721,9 @@ class TpuPlatform(Platform):
         "USE_TPU_PCP_MANAGER",
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
+        # Every TP rank must compile the same device-decode head programs.
+        "VLLM_TPU_DEVICE_DECODE_SAMPLERS",
+        "VLLM_TPU_DEVICE_DECODE_LOGPROBS",
         # Every TP rank must take the same path through each decode step.
         "VLLM_TPU_DEVICE_DECODE",
     ]
