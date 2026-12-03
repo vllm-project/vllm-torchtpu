@@ -853,6 +853,7 @@ def test_async_rejections_seed_only_at_actual_state_crossing(
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([rejected]),
         wait_for_copy=lambda: sampled,
     )
@@ -884,6 +885,7 @@ def test_async_state_seed_away_from_boundary_does_not_wait():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         spec_decode_num_rejected_tokens=torch.tensor([3]),
         wait_for_copy=unexpected_wait,
     )
@@ -906,6 +908,7 @@ def test_async_state_seed_uses_previous_request_order():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0, "b": 1},
         num_draft_per_req={0: 3, 1: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1], [77, 88, 99, 11]]),
     )
     before = fake.input_batch.num_computed_tokens_cpu.copy()
@@ -930,6 +933,7 @@ def test_async_state_seed_can_return_to_previous_column_after_rejection():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, -1, -1, -1]]),
     )
     _collect(fake, _sched({"a": 1}))
@@ -957,6 +961,7 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
     fake._pre_async_results = SimpleNamespace(
         req_id_to_index_copy={"a": 0},
         num_draft_per_req={0: 3},
+        num_chunks=1,
         wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11]]),
     )
     _collect(fake, _sched({"a": 4}))
@@ -1289,3 +1294,28 @@ def test_spec_seed_source_read_before_destination_offset_reset():
     # a: offset 0 on block 10 -> source 10; b: offset 2 on block 11 -> 21.
     assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11), (21, 20)]
     assert int(fake.mamba_slot_read_offsets[11]) == 0
+
+
+def test_async_correction_refuses_a_multi_chunk_previous_step():
+    """The rejection correction indexes the previous step's draft map and
+    sampled copy by a position that counts padded rows of earlier chunks;
+    they agree only for a single-chunk step."""
+    fake, _ = _make_self(
+        ["a"],
+        [383],
+        [[[5, 6, 7, 8, 9]]],
+        state_pos={"a": 0},
+        state_block_size=384,
+        ckpt_window=4,
+        read_offsets=torch.zeros(NUM_BLOCKS, dtype=torch.int32),
+    )
+    fake.scheduler_config = SimpleNamespace(async_scheduling=True)
+    fake.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    fake._pre_async_results = SimpleNamespace(
+        req_id_to_index_copy={"a": 0},
+        num_draft_per_req={0: 3},
+        num_chunks=2,
+        wait_for_copy=lambda: torch.tensor([[77, 88, 99, 11]]),
+    )
+    with pytest.raises(AssertionError, match="single-chunk"):
+        _collect(fake, _sched({"a": 4}))
