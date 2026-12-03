@@ -683,6 +683,34 @@ def test_appends_staged_by_two_syncs_are_written_once(monkeypatch):
     assert_block_rows_match(slots, runner)
 
 
+@pytest.mark.parametrize("first", ["whole_row", "appends"])
+def test_a_whole_row_and_appends_of_one_slot_are_never_both_written(monkeypatch, first):
+    """Across two syncs without a write: ids appended to a slot whose whole
+    row is staged go with that row, and a whole row staged after appends
+    replaces them."""
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    if first == "whole_row":
+        spy = Spy(monkeypatch, runner)
+        slots.sync_from_runner(runner, sched.step(new={"a": SamplingParams()}))
+        slots.sync_from_runner(runner, sched.step(run="a", grow={"a": 1}))
+    else:
+        sync(slots, runner, sched.step(new={"a": SamplingParams()}))
+        spy = Spy(monkeypatch, runner)
+        slots.sync_from_runner(runner, sched.step(run="a", grow={"a": 2}))
+        # The row then shrinks below the appended ids' start.
+        table = runner.input_batch.block_table[0]
+        table.get_numpy_array()[0, 2:5] = 0
+        table.num_blocks_per_row[0] = 2
+        slots.sync_from_runner(runner, sched.step(run="a"))
+    slots.apply_staged_writes(runner)
+    names = [name for name, _ in spy.programs]
+    assert "_append_block_entries_impl" not in names
+    assert names.count("_write_block_rows_impl") == 1
+    assert_block_rows_match(slots, runner)
+
+
 def test_appends_of_a_freed_slot_are_dropped(monkeypatch):
     runner = make_runner(monkeypatch)
     sched = Scheduler(runner)
@@ -784,7 +812,8 @@ def test_block_rows_follow_the_input_batch_through_random_schedules(
 def test_entry_program_traces_as_one_graph(monkeypatch, backend):
     """No graph break in the entry program over every group's table, and the
     traced program writes each entry into its group; another group's entry
-    and the padding leave the null slot's 0."""
+    and the padding leave the null slot's 0. The padding comes first, so a
+    duplicate write to the null slot that is not 0 would be the last one."""
     runner, _, slots, _ = _decoding(monkeypatch, widths=(8, 4))
     a, null = slots.slot_of("a"), slots.config.null_slot
     torch._dynamo.reset()
@@ -795,7 +824,7 @@ def test_entry_program_traces_as_one_graph(monkeypatch, backend):
         dynamic=False,
     )
     entries = torch.tensor(
-        [[a, 3, 9], [a, 8 + 3, 7]] + [[null, 0, 0]] * 6, dtype=torch.int32
+        [[null, 0, 0]] * 6 + [[a, 3, 9], [a, 8 + 3, 7]], dtype=torch.int32
     )
     compiled(entries.reshape(-1), slots.block_tables)
     assert slots.block_tables[0][a].tolist() == [1, 2, 3, 9, 0, 0, 0, 0]
