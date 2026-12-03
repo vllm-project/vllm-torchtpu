@@ -46,6 +46,8 @@ from jax.sharding import PartitionSpec as P  # noqa: E402
 
 import bench_dcp_fused_decode as base_bench  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+    msa,
+    msa_dcp,
     msa_attention_lse,
     msa_dcp_fused,
     msa_fp4,
@@ -69,6 +71,8 @@ def _parse():
     p.add_argument("--arms", required=True)
     p.add_argument("--tag", default="")
     p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--scores", action="store_true",
+                   help="layers take block scores [T, 1, P]: candidates call + fused, or folded (env MSAFLOOR_FOLD=1)")
     p.add_argument("--trace-dir", default="", help="xprof trace of the L-layer program per traced arm")
     p.add_argument("--trace-arms", default="", help="comma list of arm names to trace (default all)")
     p.add_argument("--smoke", action="store_true")
@@ -91,18 +95,33 @@ def _arms(spec):
     return out
 
 
-def program(mesh, num_layers, interpret, row0):
+FOLD = dict(init_blocks=1, local_blocks=1, depth=6)
+
+
+def program(mesh, num_layers, interpret, row0, scores_mode=False):
+    fold = os.environ.get("MSAFLOOR_FOLD", "0") == "1"
+
     def body(rank, q, kv, cands, seq_lens, tables, cu, scale, had):
         outs = []
         link = None
         scale = msa_fp4.with_row0(scale, row0)
+        num_tokens = q.shape[2]
+        pos = msa.token_positions(num_tokens, seq_lens, cu)[1]
         for layer in range(num_layers):
             c = cands[layer]
             if link is not None:
                 c = c + link
+            kw = {}
+            if scores_mode and fold:
+                kw = {"from_scores": FOLD}
+            elif scores_mode:  # served: the candidates call, then the fused call
+                c = msa_dcp.decode_candidates_packed(
+                    c, pos, block_size=base_bench.PAGE, topk=TOPK, init_blocks=1,
+                    local_blocks=1, rank=rank, dcp=2, depth=6, interpret=interpret,
+                )  # fmt: skip
             out = msa_dcp_fused.fused_attend_and_merge(
                 rank, q[layer], kv, c, seq_lens, tables, cu, scale, had,
-                axis=AXIS, dcp=2, sm_scale=D**-0.5, topk=TOPK, interpret=interpret,
+                axis=AXIS, dcp=2, sm_scale=D**-0.5, topk=TOPK, interpret=interpret, **kw,
             )  # fmt: skip
             link = out[0, 0].astype(jnp.float32) * 0.0
             outs.append(out)
@@ -132,6 +151,9 @@ def main():
     for T in (int(x) for x in args.tokens.split(",")):
         rng = np.random.default_rng(args.seed + T)
         meta, num_pages, q, cands = base_bench.build_step(args, T, rng)
+        if args.scores:
+            # Per-rank block scores over the table's columns (rank r's rows r*T..).
+            cands = rng.standard_normal((args.layers, 2 * T, 1, args.table_pages)).astype(np.float32)
         inputs = base_bench.build_inputs(mesh, meta, num_pages, q, cands, rng, True)
         row = {"tag": args.tag, "tokens": T, "ctx": args.ctx, "max_seqs": args.max_seqs,
                "pages_per_rank": num_pages}  # fmt: skip
@@ -148,7 +170,7 @@ def main():
             try:
                 jax.clear_caches()
                 progs = [
-                    program(mesh, n, args.smoke, args.row0).lower(*inputs).compile()
+                    program(mesh, n, args.smoke, args.row0, args.scores).lower(*inputs).compile()
                     for n in (1, args.layers)
                 ]
                 res = np.asarray(progs[1](*inputs).astype(jnp.float32))

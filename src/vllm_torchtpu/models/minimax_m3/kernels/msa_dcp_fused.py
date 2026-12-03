@@ -253,7 +253,7 @@ def _sylvester(n: int, dtype) -> jax.Array:
 
 def _kernel_packed(
     *refs, fp4: bool, rows: bool = False, rows_ahead: int = 0,
-    async_inputs: bool = False, **kwargs,
+    async_inputs: bool = False, from_scores=None, **kwargs,
 ):
     """`_kernel` with the "pk" operands: one scalar prefetch ``[rank, 0, 0,
     0]`` (then the table unless `rows`), the per-token words as one ``[T,
@@ -261,6 +261,9 @@ def _kernel_packed(
     three ``[T, 1]`` scratch refs last that the words are split into.
     `rows_ahead` ("rp"): the scalar prefetch also holds, from word 4, the
     table word of each table-row ring slot's early window copy (-1 none)."""
+    if from_scores is not None:  # "cs": the scores in, the local top-k here
+        cand_own, *slot_scratch = refs[-8:]
+        refs = refs[:-8]
     if async_inputs:  # "ai": q, candidates and words in HBM (ANY)
         tok_v, in_sems = refs[-2:]
         refs = refs[:-2]
@@ -271,6 +274,18 @@ def _kernel_packed(
     table = () if rows else (refs[1],)
     q_ref, cand_ref, tok_ref = refs[n_sp : n_sp + 3]
     rest = refs[n_sp + 3 :]
+    if from_scores is not None:
+        pos_ref, rest = rest[0], rest[1:]
+        scores_hbm = cand_ref
+        cand_ref = cand_own
+
+        def cand_fill():
+            msa_dcp._slot_candidates_kernel(
+                sp.at[pl.ds(0, 1)], pos_ref, scores_hbm, cand_own, *slot_scratch,
+                num_rows=cand_own.shape[0], pair=1, **from_scores,
+            )  # fmt: skip
+
+        kwargs["cand_fill"] = cand_fill
 
     def split_words(tok_ref=tok_ref):
         tok = tok_ref[...]
@@ -391,6 +406,7 @@ def _body(
     union_sub: bool = False,
     rows_ahead=None,
     async_in=None,
+    cand_fill=None,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -453,7 +469,11 @@ def _body(
             device_id={axis: other},
             device_id_type=pl.DeviceIdType.MESH,
         )
+        if cand_fill is not None:  # local work under the barrier's latency
+            cand_fill()
         pl.semaphore_wait(barrier, 1)
+    elif cand_fill is not None:
+        cand_fill()
     _SC.enter("x_in")
     mine_heads = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     theirs = pl.ds(pl.multiple_of(other * num_heads, num_heads), num_heads)
@@ -775,8 +795,15 @@ def fused_attend_and_merge(
     topk: int,
     interpret: bool = False,
     selection: str = "candidates",
+    from_scores: dict | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """`msa_dcp.attend_and_merge` (DCP 2, one KV head; any of
+    """`from_scores` (``init_blocks``, ``local_blocks``, ``depth``; with
+    OPT "pk"): `candidates` is this rank's block scores ``[T, 1, P]``; the
+    call runs `msa_dcp.decode_candidates_packed`'s kernel itself, between
+    its barrier signal and wait, in place of the separate candidates call
+    (the same picks: bitwise).
+
+    `msa_dcp.attend_and_merge` (DCP 2, one KV head; any of
     `msa_dcp.SELECTIONS`: "return" also returns the merged selection
     ``[T, 1, topk]`` int32, "given" takes it as `candidates`) in one Pallas call: the same arguments inside a ``shard_map`` over
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
@@ -875,10 +902,16 @@ def fused_attend_and_merge(
     async_inputs = "ai" in opt
     if async_inputs and not (packed and selection == "candidates" and not probes):
         raise ValueError(f"{FUSED_OPT_ENV}: ai needs pk and selection candidates")
+    if from_scores is not None and not (packed and selection == "candidates"
+                                         and not async_inputs):
+        raise ValueError("from_scores needs OPT pk (not ai) and selection candidates")
     if packed:
         num_sp = 1 if stream_rows else 2
         in_specs = (
-            [hbm if async_inputs else vmem] * 3
+            [hbm if async_inputs else vmem]
+            + [hbm if (async_inputs or from_scores is not None) else vmem]
+            + [hbm if async_inputs else vmem]
+            + ([vmem] if from_scores is not None else [])
             + ([hbm] if stream_rows else [])
             + ([hbm, hbm] if fp4 else [hbm])
         )
@@ -887,6 +920,23 @@ def fused_attend_and_merge(
             pk_scratch += [
                 pltpu.VMEM((num_tokens, 3), jnp.int32),
                 pltpu.SemaphoreType.DMA((3,)),
+            ]
+        if from_scores is not None:
+            num_cols = candidates.shape[-1]
+            if not msa_dcp.slot_candidates_supported(num_cols, topk, from_scores["depth"]):
+                raise ValueError(f"from_scores: {num_cols} columns not supported")
+            if num_tokens > msa_dcp._SLOT_ROWS:
+                raise ValueError("from_scores: one 128-row block at most")
+            chunks = num_cols // msa_dcp._SLOT_CHUNK
+            pk_scratch += [
+                pltpu.VMEM((num_tokens, 2 * topk), jnp.float32),  # own candidates
+                pltpu.VMEM((chunks, msa_dcp._SLOT_ROWS, msa_dcp._SLOT_CHUNK), jnp.float32),
+                pltpu.VMEM((1, num_cols, msa_dcp._SLOT_ROWS), jnp.float32),
+                pltpu.VMEM((1, 2, topk, msa_dcp._SLOT_ROWS), jnp.float32),
+                pltpu.VMEM((1, 2, topk, msa_dcp._SLOT_ROWS), jnp.int32),
+                pltpu.SemaphoreType.DMA((chunks,)),
+                pltpu.SMEM((1,), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
             ]
     else:
         num_sp = 3 if stream_rows else 4
@@ -940,11 +990,18 @@ def fused_attend_and_merge(
         cand_in = candidates.reshape(num_tokens, topk).astype(jnp.int32)
     else:
         cand_in = candidates.astype(jnp.float32)
+        if from_scores is not None:
+            cand_in = cand_in.reshape(num_tokens, candidates.shape[-1])
     res = tight_vmem.pallas_call(
         functools.partial(
             _kernel_packed if packed else _kernel,
             **({"rows_ahead": rows_ahead} if rows_ahead else {}),
             **({"async_inputs": True} if async_inputs else {}),
+            **(
+                {"from_scores": dict(block_size=block_size, topk=topk, dcp=dcp, **from_scores)}
+                if from_scores is not None
+                else {}
+            ),
             fp4=fp4,
             selection=selection,
             rows=stream_rows,
@@ -982,6 +1039,15 @@ def fused_attend_and_merge(
             q,
             cand_in,
             jnp.stack([local_page, local_limit, base], axis=1).astype(jnp.int32),
+            *(
+                (
+                    jnp.pad(
+                        pos, (0, msa_dcp._SLOT_ROWS - num_tokens), constant_values=-block_size
+                    )[None].astype(jnp.int32),
+                )
+                if from_scores is not None
+                else ()
+            ),
             *((table,) if stream_rows else ()),
             kv_cache,
             *((scale_cache,) if fp4 else ()),
