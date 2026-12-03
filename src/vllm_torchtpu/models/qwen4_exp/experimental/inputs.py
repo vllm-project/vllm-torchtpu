@@ -19,10 +19,11 @@
 
 import math
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.forward_context import set_forward_context
+from vllm.sequence import IntermediateTensors
 
 from vllm_torchtpu.kv_cache_materializer import LayerKVCache
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -43,11 +44,13 @@ from vllm_torchtpu.utils import synchronize_tensors
 from . import plan, ple_offload
 from .cache import Qwen4ExpCache
 from .config import (
+    QSA_LAYER_TYPES,
     first_qsa_layer_index,
     mtp_layer_prefixes,
     num_speculative_tokens,
     use_unified_pool,
 )
+from .pp import stage_layers
 from .runner.metadata import build_attention_metadata
 
 if TYPE_CHECKING:
@@ -273,14 +276,30 @@ def dummy_query_lengths(num_tokens, num_reqs, max_active):
 
 
 class Qwen4ExpAdapter(ModelAdapter):
+    supports_pipeline_parallel = True
+
     def __init__(self, runner):
         self.runner = runner
         self.pooled = use_unified_pool()
         self.config = runner.model_config.hf_text_config
         self.block_size = runner.cache_config.block_size
-        self.attention_prefix = (
-            f"model.layers.{first_qsa_layer_index(self.config.layer_types)}"
-        )
+        # Every QSA layer reads the same main/compressed block tables (one
+        # scheduler group each); take them from this pipeline stage's first
+        # full-attention layer, whose metadata the stage builds.
+        vllm_config = getattr(runner, "vllm_config", None)
+        if (
+            vllm_config is not None
+            and getattr(vllm_config, "parallel_config", None) is not None
+        ):
+            stage = stage_layers(vllm_config)
+            first_qsa = next(
+                i for i in stage if self.config.layer_types[i] in QSA_LAYER_TYPES
+            )
+            self.attention_prefix = f"model.layers.{first_qsa}"
+        else:
+            self.attention_prefix = (
+                f"model.layers.{first_qsa_layer_index(self.config.layer_types)}"
+            )
         self.cache: Qwen4ExpCache | Qwen4ExpPooledCache | None = None
         self.token_store = None
         # Speculative decoding: each step's verified chunk tokens and n-gram
@@ -877,10 +896,17 @@ class Qwen4ExpAdapter(ModelAdapter):
         )
 
     def dummy_run(
-        self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep=False
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
     ):
         runner = self.runner
         if dp_lockstep:
+            assert not through_handoff
             return self._idle_run(num_tokens, num_reqs)
         assert runner.input_batch.num_reqs == 0, (
             "S1 dummy calls require no live requests"
@@ -994,6 +1020,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             num_tokens,
             profile_prefix,
             active_rows=active,
+            through_handoff=through_handoff,
         )
 
     def _idle_run(self, num_tokens, num_reqs):
@@ -1051,9 +1078,32 @@ class Qwen4ExpAdapter(ModelAdapter):
         *,
         dp_lockstep=False,
         active_rows=0,
+        through_handoff=False,
     ):
         runner = self.runner
         assert self.cache is not None
+        # Pipeline stages, as the generic runner's _dummy_run: a hand-off
+        # forward takes its input from the previous stage and passes its
+        # output on; otherwise a later stage runs on stand-in streams.
+        handoff = getattr(runner, "_pp_forward_handoff", None)
+        if handoff is None:
+            handoff = getattr(runner, "_pp_handoff", None)
+        intermediate_tensors = None
+        if through_handoff:
+            assert handoff is not None and profile_prefix is None
+            intermediate_tensors = handoff.start_forward(num_tokens)
+            take_topk = getattr(runner, "_pp_take_topk_indices", None)
+            if take_topk is not None:
+                take_topk(intermediate_tensors, num_tokens)
+        elif not getattr(runner, "_pp_is_first", True):
+            intermediate_tensors = runner._pp_intermediate_tensors(
+                num_tokens,
+                zeros=profile_prefix is None,
+                random=profile_prefix is not None,
+            )
+            take_topk = getattr(runner, "_pp_take_topk_indices", None)
+            if take_topk is not None:
+                take_topk(intermediate_tensors, num_tokens)
         per_layer = (
             cast("Qwen4ExpPooledCache", self.cache).dummy_metadata(
                 metadata, active_rows
@@ -1072,10 +1122,41 @@ class Qwen4ExpAdapter(ModelAdapter):
                 mesh=runner.mesh, vllm_config=runner.vllm_config
             ),
         ):
+            if profile_prefix is not None and intermediate_tensors is not None:
+                # The inputs reach the device before the clock starts.
+                synchronize_tensors(list(intermediate_tensors.tensors.values()))
             started = time.perf_counter()
-            out, _ = runner.forward_model(
-                input_ids=ids, positions=positions, model_kwargs=kwargs
-            )
+            forward_kwargs: dict[str, Any] = {
+                "input_ids": ids,
+                "positions": positions,
+                "model_kwargs": kwargs,
+            }
+            if intermediate_tensors is not None:
+                forward_kwargs["intermediate_tensors"] = intermediate_tensors
+            out, _ = runner.forward_model(**forward_kwargs)
+            if isinstance(out, IntermediateTensors):
+                tensors = list(out.tensors.values())
+                if through_handoff:
+                    # Leaves padded to the hand-off buffer, without waiting,
+                    # as between serving steps.
+                    assert handoff is not None
+                    handoff.end_forward(
+                        runner._pp_outgoing_tensors(out.tensors, num_tokens),
+                        num_tokens,
+                    )
+                    synchronize_tensors(None, wait=False)
+                    return None
+                # A stage before the last produces no logits.
+                synchronize_tensors(tensors)
+                runner._hidden_states_dtype = tensors[0].dtype
+                return (
+                    (time.perf_counter() - started) * 1000
+                    if profile_prefix is not None
+                    else None
+                )
+            if through_handoff:
+                assert handoff is not None
+                handoff.end_forward(None, num_tokens)
             if dp_lockstep and runner.parallel_config.tensor_parallel_size > 1:
                 # Match the generic runner's idle-DP protocol. The LM head
                 # has a TP collective even when this DP has no live tokens;

@@ -78,6 +78,7 @@ class Qwen4ExpPooledCache:
         # The page layout always describes the whole model, so every
         # pipeline stage shares one page geometry and block ID space.
         self.layout, model_specs = pooled_cache_specs(cfg)
+        ensure_kv_group_size_rule(cfg, self.layout)
         if pipeline_size(cfg) == 1:
             self.specs = model_specs
             self.groups = get_kv_cache_groups(cfg, self.specs)
