@@ -162,9 +162,39 @@ class _OpStatics:
     # least this many rows exchange by lane-group piece (reduce-scatter and
     # all-gather overlap; 0: none). Same bits.
     exchange_pieces: int = 0
+    # TPU_MOE_TP_DECODE_AR_FAST_PAIRS / AR_FAST_PAIRS_HALVES: pipelined 2-stage
+    # chip-paired bf16 RS + AG from rs_pairs rows. Unlike ag_pairs and
+    # exchange_pieces, chip-pair summation rounds each chip's pair sum to bf16
+    # before Stage-2 f32 accumulation; ar_fast_pairs_halves is 0-ULP vs
+    # single-chunk.
+    rs_pairs: int = 0
+    ar_fast_pairs: bool = False
+    ar_fast_pairs_halves: bool = False
     # TPU_MOE_TP_DECODE_PAD_ROWS: a token count between two kernel row counts
     # runs the kernel on the next one (see _kernel_rows). Same bits per row.
     pad_rows: bool = False
+
+
+_FAST_PAIRS_MIN_ROWS = 32  # measured TPU v7x cutoff (2 * tile_rows)
+
+
+def _ar_env_options() -> tuple[int, int, int, bool, bool]:
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS)
+    raw_halves = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES)
+    if not fast_pairs and raw_halves:
+        logger.warning_once(
+            "moe_tp_decode: TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES=1 "
+            "has no effect without TPU_MOE_TP_DECODE_AR_FAST_PAIRS=1."
+        )
+    return (
+        ag_pairs,
+        pieces,
+        _FAST_PAIRS_MIN_ROWS if fast_pairs else 0,
+        fast_pairs,
+        raw_halves and fast_pairs,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -349,6 +379,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         layer.w2_weight_scale_inv,
         *shared,
     )
+    ag_pairs, pieces, rs_pairs, fast_pairs, halves = _ar_env_options()
     rows = tuple(
         m
         for m in kernel.ROW_BUCKETS
@@ -358,6 +389,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             *(_sds(t) for t in weights),
             topk=topk,
             n_ranks=n_ranks,
+            ag_pairs=ag_pairs,
+            exchange_pieces=pieces,
+            rs_pairs=rs_pairs,
+            ar_fast_pairs=fast_pairs,
+            ar_fast_pairs_halves=halves,
         )
     )
     if not rows:
@@ -381,8 +417,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             else None
         ),
         fast=bool(envs.TPU_MOE_TP_DECODE_FAST),
-        ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
-        exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
+        ag_pairs=ag_pairs,
+        exchange_pieces=pieces,
+        rs_pairs=rs_pairs,
+        ar_fast_pairs=fast_pairs,
+        ar_fast_pairs_halves=halves,
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
     )
     return _Admitted(
@@ -547,6 +586,13 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
         is_pad = pad_mask[:n]  # replicated, so n_valid agrees on every rank
         n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
         weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
+        ar_kw = dict(
+            ag_pairs=statics.ag_pairs,
+            exchange_pieces=statics.exchange_pieces,
+            rs_pairs=statics.rs_pairs,
+            ar_fast_pairs=statics.ar_fast_pairs,
+            ar_fast_pairs_halves=statics.ar_fast_pairs_halves,
+        )
         m = _kernel_rows(n, statics.pad_rows)
         if m != n:
             # A decode bucket the kernel has no size for (4 and 8 from
@@ -559,7 +605,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
             if kernel.can_use_moe_tp_decode(
-                xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+                xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks, **ar_kw
             ):
                 return kernel.moe_tp_decode(
                     xp,
@@ -574,11 +620,10 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     n_ranks=n_ranks,
                     fast=statics.fast,
                     hbm_operands=statics.hbm_operands,
-                    ag_pairs=statics.ag_pairs,
-                    exchange_pieces=statics.exchange_pieces,
+                    **ar_kw,
                 )[:n]
         if kernel.can_use_moe_tp_decode(
-            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks, **ar_kw
         ):
             return kernel.moe_tp_decode(
                 x,
@@ -593,8 +638,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 n_ranks=n_ranks,
                 fast=statics.fast,
                 hbm_operands=statics.hbm_operands,
-                ag_pairs=statics.ag_pairs,
-                exchange_pieces=statics.exchange_pieces,
+                **ar_kw,
             )
         if statics.prefill_above is not None and n > statics.prefill_above:
             return _prefill_chain(
@@ -857,7 +901,14 @@ def _e0_tensor(device: torch.device, experts_start: int) -> torch.Tensor:
 
 
 def _selftest(
-    topo: _Topology, buckets, device, ag_pairs: int = 0, pieces: int = 0
+    topo: _Topology,
+    buckets,
+    device,
+    ag_pairs: int = 0,
+    pieces: int = 0,
+    rs_pairs: int = 0,
+    fast_pairs: bool = False,
+    fast_pairs_halves: bool = False,
 ) -> list[tuple[int, int, int]]:
     """Run the kernel's all-reduce alone for every armed (rows, hidden) and row
     path through the op's mesh and rank operand, with the kernel's chip-pair
@@ -869,7 +920,16 @@ def _selftest(
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for m, h in buckets:
-            spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, pieces)
+            spec = all_reduce.make_spec(
+                n_ranks,
+                m,
+                h,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                fast_pairs,
+                fast_pairs_halves,
+            )
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
             mine = torch.from_numpy(x[topo.mesh_index]).to(torch.bfloat16).to(device)
@@ -1006,15 +1066,14 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     ).hexdigest()[:16]
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
-    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
-    pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
-    if plan and ag_pairs > 0:
+    ag_pairs, pieces, rs_pairs, fast_pairs, halves = _ar_env_options()
+    if plan and (ag_pairs > 0 or rs_pairs > 0):
         assert not isinstance(topo, str)
         places = _chip_places(topo)
         all_reduce.check_chip_pairs(places)
         ids = [int(d.id) for d in topo.mesh.devices.flat]
         logger.info(
-            "moe_tp_decode: chip-pair all-gather pairs (mesh indices: device "
+            "moe_tp_decode: chip-pair all-reduce pairs (mesh indices: device "
             "ids @ chip coords): %s",
             "; ".join(
                 f"{i},{i + 1}: {ids[i]},{ids[i + 1]} @ {places[i][0]}"
@@ -1028,7 +1087,16 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     if plan and not _SELFTEST_DONE:
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
-        failures = _selftest(topo, buckets, device, ag_pairs, pieces)
+        st_kw = (
+            dict(
+                rs_pairs=rs_pairs,
+                fast_pairs=fast_pairs,
+                fast_pairs_halves=halves,
+            )
+            if fast_pairs
+            else {}
+        )
+        failures = _selftest(topo, buckets, device, ag_pairs, pieces, **st_kw)
         seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
         if any(s["failures"] for s in seen):
             raise RuntimeError(
@@ -1066,10 +1134,31 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         if plan or not envs.is_set("USE_MOE_TP_DECODE_KERNEL")
         else logger.warning
     )
+    effective_halves = halves
+    if plan and fast_pairs and halves:
+        assert not isinstance(topo, str)
+        effective_halves = any(
+            all_reduce.make_spec(
+                int(topo.mesh.size),
+                m,
+                h,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                fast_pairs,
+                halves,
+            ).fast_pairs_halves
+            for m, h in buckets
+        )
+    fp_desc = (
+        f"from {rs_pairs} rows (halves={'on' if effective_halves else 'off'})"
+        if fast_pairs
+        else "off"
+    )
     log(
         "moe_tp_decode: armed %d/%d target and %d/%d drafter MoE layers (mesh "
-        "index %d, kernel token counts %s, chip-pair all-gather %s, piece "
-        "exchange %s, sig %s); refused: %s",
+        "index %d, kernel token counts %s, chip-pair all-gather %s, fast-pairs "
+        "all-reduce %s, piece exchange %s, sig %s); refused: %s",
         len(plan) - armed_drafter,
         len(target),
         armed_drafter,
@@ -1077,6 +1166,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         mesh_index,
         sorted({m for m, _ in buckets}),
         f"from {ag_pairs} rows" if ag_pairs else "off",
+        fp_desc,
         f"from {pieces} rows" if pieces else "off",
         sig,
         refused or "none",

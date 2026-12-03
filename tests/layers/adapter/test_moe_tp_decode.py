@@ -246,7 +246,7 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(moe_tp_decode, "_get_op", get_op)
 
-    def selftest(topo, buckets, device, ag_pairs=0, pieces=0):
+    def selftest(topo, buckets, device, ag_pairs=0, pieces=0, **kwargs):
         h.selftest_calls += 1
         return h.selftest_failures
 
@@ -658,3 +658,32 @@ def test_op_body_pads_a_call_between_kernel_sizes(
         assert calls == [want]
         expected = jnp.where(rows < n_valid, 2.0, 0.0).astype(x.dtype)
     assert bool(jnp.all(out == expected[None]))
+
+
+@pytest.mark.parametrize(
+    ("mesh_size", "expected_halves"),
+    [(16, "halves=off"), (8, "halves=on")],
+)
+def test_arm_logs_effective_fast_pairs_halves(
+    harness, monkeypatch, mesh_size, expected_halves
+):
+    monkeypatch.setattr(envs, "TPU_MOE_TP_DECODE_AR_FAST_PAIRS", True)
+    monkeypatch.setattr(envs, "TPU_MOE_TP_DECODE_AR_FAST_PAIRS_HALVES", True)
+    devices = SimpleNamespace(flat=[SimpleNamespace(id=i) for i in range(mesh_size)])
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "_topology",
+        lambda: moe_tp_decode._Topology(
+            mesh=SimpleNamespace(size=mesh_size, devices=devices),
+            mesh_index=0,
+        ),
+    )
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "_chip_places",
+        lambda _topo: [((i // 2, 0, 0), i % 2) for i in range(mesh_size)],
+    )
+    assert moe_tp_decode.arm(harness.model({"tp_size": mesh_size})) == 1
+    arm_logs = [m for m in harness.logs if "moe_tp_decode: armed" in m]
+    assert len(arm_logs) == 1
+    assert expected_halves in arm_logs[0]
