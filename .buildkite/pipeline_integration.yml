@@ -103,9 +103,9 @@ steps:
       # checks that each rank came up on its own port with its own slot.
       - label: "Integration: Nightly qwen35-pcp4-2tp2dp-multiport-disagg-correctness"
         key: "integration_nightly_qwen35_pcp4_2tp2dp_multiport_disagg_correctness"
-        if: 'build.env("NIGHTLY") == "1"'
+        if: *nightly_v7x_only
         env:
-          SHAPE: *shape_8_core
+          SHAPE: *shape_multi
           TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL: "1"
           RUN_ROOT: "perf_eval_results/qwen35_pcp4_2tp2dp_multiport_disagg_ci"
         <<: *integration_step
