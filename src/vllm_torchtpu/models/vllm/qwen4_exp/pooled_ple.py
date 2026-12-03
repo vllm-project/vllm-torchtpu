@@ -76,6 +76,8 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
         self._uniform_conv: Callable[..., torch.Tensor] | None = None
         self._uniform_layer: Callable[..., torch.Tensor] | None = None
         self._prefill_checkpoint: Callable[..., None] | None = None
+        # VLLM_TPU_PLE_SHARDED_PROJ: this TP rank's key | value projection columns.
+        self._proj_columns: torch.Tensor | None = None
 
     @property
     def storage(self) -> ResidentPLETable:
@@ -122,7 +124,46 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
                     ("vocab_sizes", tuple(sizes)),
                 )
             )
+        if (
+            envs.VLLM_TPU_PLE_SHARDED_PROJ
+            and self.parallel.tp_group.world_size > 1
+            and not self.cpu_offload
+        ):
+            self._proj_columns = self._rank_columns(
+                self.parallel.tp_group.rank_in_group,
+                self.parallel.tp_group.world_size,
+            )
         self._finalized = True
+
+    def _rank_columns(self, rank: int, size: int) -> torch.Tensor:
+        """TP rank ``rank``'s key and value projection rows as one weight, zero rows
+        appended to a multiple of 128 (the gathered block keeps its lane layout)."""
+        parts = []
+        for weight in (self.key_proj.weight, self.value_proj.weight):
+            cols = weight.shape[0] // size
+            parts.append(weight[rank * cols : (rank + 1) * cols])
+        rows = sum(p.shape[0] for p in parts)
+        parts.append(parts[0].new_zeros((-rows % 128, parts[0].shape[1])))
+        return torch.cat(parts).contiguous()
+
+    def _sharded_projections(
+        self, embeddings: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(key_proj(embeddings), value_proj(embeddings))`` from every TP rank's
+        columns (``_proj_columns``), gathered in one remote-DMA round."""
+        from vllm_torchtpu.layers.adapter.custom_ops import tp_oneshot_all_gather_op
+
+        assert self._proj_columns is not None
+        num_tokens = embeddings.shape[0]
+        size = self.parallel.tp_group.world_size
+        key_cols = self.key_proj.weight.shape[0] // size
+        value_cols = self.value_proj.weight.shape[0] // size
+        local = torch.nn.functional.linear(embeddings, self._proj_columns)
+        gathered = tp_oneshot_all_gather_op.tp_oneshot_all_gather(local)
+        key = gathered[..., :key_cols].transpose(0, 1).reshape(num_tokens, -1)
+        value = gathered[..., key_cols : key_cols + value_cols]
+        value = value.transpose(0, 1).reshape(num_tokens, -1)
+        return key, value
 
     def lookup_partial(
         self, inputs: PLEInputs, valid_tokens: torch.Tensor
@@ -257,8 +298,11 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
                 )
             raw = self.parallel.combine(raw, num_tokens)
         embeddings = self.storage.decode(raw)
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
+        if self._proj_columns is not None:
+            key, value = self._sharded_projections(embeddings)
+        else:
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
         key_inv = inverse_rms(key, self.norm_key, self.hc_count, self.hidden_size)
         assert self._uniform_layer is not None
         return self._uniform_layer(
