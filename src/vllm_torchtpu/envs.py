@@ -252,6 +252,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_KEYED_RNG: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
+    TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -2055,6 +2056,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replacing it (same executables per draft bucket). Same drafts.
     "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
         "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
+    ),
+    # DSpark draft MLP: store each draft layer's bf16 gate_up / down weight
+    # as this many column blocks ([n, n_in, n_out / n], contiguous) and
+    # contract them one block at a time, so XLA can prefetch each block into
+    # VMEM under the draft's all-reduces and attention. Every output column
+    # sums the same products in the same order: same drafts. 0/1 = off.
+    "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS": env_nonnegative_int(
+        "TPU_DSPARK_DRAFT_MLP_COL_CHUNKS", 0
     ),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
