@@ -264,6 +264,7 @@ def test_dp_bootstrap_takes_the_ports_from_the_helper(monkeypatch, bootstrap):
         data_parallel_rpc_port=9000,
         data_parallel_master_ip="10.0.0.1",
         world_size=2,
+        local_world_size=2,
         cpu_distributed_timeout=None,
     )
     assert mp.prepare_mp_multihost_dp_env(config, 8)
@@ -283,7 +284,7 @@ def test_dp_bootstrap_takes_the_ports_from_the_helper(monkeypatch, bootstrap):
 )
 def test_dp_refuses_two_slices_on_one_host(bootstrap, host_ips, repeated):
     rendezvous, topology = bootstrap
-    rendezvous.return_value = (host_ips, "session")
+    rendezvous.return_value = (host_ips, host_ips, "session")
     config = SimpleNamespace(
         data_parallel_size=4,
         data_parallel_size_local=1,
