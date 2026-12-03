@@ -129,6 +129,7 @@ PATCHES = (
     # contiguous_alloc.oldest_runs through it. Changes only the pools the
     # scheduler binds with contiguous_alloc.install (off by default).
     Patch("vllm_torchtpu.offload.contiguous_alloc:patch_block_pool", _ENGINE),
+    Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
