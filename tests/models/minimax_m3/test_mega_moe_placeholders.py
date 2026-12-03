@@ -256,7 +256,7 @@ def test_opts_flag_keeps_placeholders(padded_step, monkeypatch):
                                    num_tokens=(4, 8, 24), values=("", "gate_pre,shot1,shot2", "gate_bf16", "hier24+gate_bf16",
                                                                      "gate_bf16+norank+dsc", "norank+sdb+dsc+dbc",
                                                                      "gate_bf16+wdma_ar1", "gate_bf16+wdma_bar+norank+dsc",
-                                                                     "gate_bf16+wdma+norank+dsc"))
+                                                                     "gate_bf16+wdma+norank+dsc", "gate_bf16+wdma+norank+dsc+qkvn+kscale"))
 
 
 def test_opts_parse(monkeypatch):

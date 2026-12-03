@@ -51,7 +51,8 @@ options (M1, same bits): norank takes the rank from the device id (no rank
 scalar-prefetch operand; the rank tensor stays in the op's operand list); sdb
 skips the default device barrier ahead of the call (the kernel's own barrier
 round still orders the ranks); dsc / dbc drop Mosaic's semaphore / bounds
-checks. qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
+checks. kscale (same bits) passes the shared-expert / qkvn per-channel scales in their own
+dtype and widens them in-kernel (no per-step XLA convert of the constants). qkvn (not the same bits, see kernel.mega_moe qkv_next): on a Kernel A layer
 whose next decoder layer also runs Kernel A, the call also applies that layer's
 residual add + input RMSNorm and its qkv projection, chunk by chunk under the
 second all-reduce's all-gather, and returns (next qkv, residual stream); the
@@ -143,7 +144,7 @@ def _jax_body(n, statics, hier=None, axis=None, qkvn=None):
               gate_pre="gate_pre" in opts,
               ar_shot=(1 if "shot1" in opts else 0) | (2 if "shot2" in opts else 0),
               rank_axis=axis if "norank" in opts else None,
-              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts))
+              copts=tuple(o for o in ("sdb", "dsc", "dbc") if o in opts), kscale="kscale" in opts)
 
     def body(x_attn, residual, rank, norm_w, gate_w, gu_w, gu_s, dn_w, dn_s, bias, is_padding,
              rx_table, w13, w2, w13s, w2s, start, tpd_w, tpd_s, *nxt):
@@ -224,7 +225,7 @@ def _build_qkvn_op(mesh, key, sharded, specs, spec):
 
 
 OPTIONS = ("gate_pre", "shot1", "shot2", "wdma", "wdma_bar", "wdma_ar1", "hier", "gate_bf16", "norank", "sdb", "dsc",
-           "dbc", "qkvn")
+           "dbc", "qkvn", "kscale")
 
 
 def persist_bf16_router(moe: Any) -> None:

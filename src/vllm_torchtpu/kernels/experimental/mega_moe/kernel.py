@@ -836,7 +836,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
              wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, second=None, rank_axis=None,
-             copts=(), x2w=False, wdma_at="entry", qkv_next=None):
+             copts=(), x2w=False, wdma_at="entry", qkv_next=None, kscale=False):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -901,9 +901,9 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             # copies these weights into VMEM ahead of the call (serial copy-start/done, measured c1 j-d05e4aa8) and
             # the in-kernel DMA is then VMEM -> VMEM. Pin them in HBM so the kernel's DMA is the only copy.
             gate_w, sh_w1, sh_w2 = (pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in (gate_w, sh_w1, sh_w2))
-        # wdma (the c4 served path): the per-channel scales enter in their own dtype and the kernel widens them
-        # (exact for bf16 / f32), so the step program has no per-call convert of the constant scales.
-        cast = (lambda x: x) if wdma else (lambda x: x.astype(F32))
+        # kscale: the per-channel scales enter in their own dtype and the kernel widens them (exact for bf16 / f32),
+        # so the step program has no per-call convert of the constant scales.
+        cast = (lambda x: x) if kscale else (lambda x: x.astype(F32))
         return (xa, res, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
                 cast(sh_s1.reshape(1, -1)), cast(sh_s2.reshape(1, h)), gate_w, sh_w1, sh_w2, tw, ts)
     hier_mode = None
@@ -933,7 +933,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     if qkv_next is not None:
         nw2, wq, sq, _ = qkv_next
         ops += (nw2.reshape(1, h).astype(F32), pltpu.with_memory_space_constraint(wq, pltpu.HBM),
-                sq.reshape(1, -1) if wdma else sq.reshape(1, -1).astype(F32))
+                sq.reshape(1, -1) if kscale else sq.reshape(1, -1).astype(F32))
     outs = call(*pre, *ops)
     outs = [o[:t] for o in outs]
     if debug:

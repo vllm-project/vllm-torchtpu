@@ -338,6 +338,16 @@ def test_wdma_is_bitwise(t):
         assert np.array_equal(a, b), name
 
 
+@pytest.mark.parametrize("t,wdma", [(8, True), (24, True), (8, False)])
+def test_kscale_is_bitwise(t, wdma):
+    """kscale (per-channel scales in their own dtype, widened in-kernel) gives the same bits."""
+    wts = _weights(seed=11)
+    base, _ = _run(t, wts, mk_kw=dict(wdma=wdma))
+    got, _ = _run(t, wts, mk_kw=dict(wdma=wdma, kscale=True))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+
+
 @pytest.mark.parametrize("t,at,gate_pre", [(8, "bar", False), (8, "ar1", False), (40, "ar1", False),
                                           (8, "ar1", True)])
 def test_wdma_at_is_bitwise(t, at, gate_pre):

@@ -108,10 +108,10 @@ def _rel(a, b):
     return float(np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-30))
 
 
-@pytest.mark.parametrize("t", [8, 5, 16, 24, 32])
-def test_qkvn_matches_served_chain(t):
+@pytest.mark.parametrize("t,kscale", [(8, False), (5, False), (16, False), (24, False), (32, False), (8, True)])
+def test_qkvn_matches_served_chain(t, kscale):
     wts, nxt = _weights(), _next()
-    out, rn, qkv, rnext = _run(t, wts, nxt)
+    out, rn, qkv, rnext = _run(t, wts, nxt, kscale=kscale)
     served, oracle, want_rnext = _served(out, rn, nxt)
     assert np.array_equal(rnext, want_rnext), "next residual must be the served bf16 add, bitwise"
     e_got, e_srv = _rel(qkv, oracle), _rel(served, oracle)
