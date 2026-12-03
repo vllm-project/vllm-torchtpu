@@ -289,11 +289,11 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
 
     e, inter, hidden, tokens, topk = 4, 256, 512, 16, 2
     gen = torch.Generator().manual_seed(0)
-    # bf16-exact values, so the load path (bf16 weights) and the reference
-    # quantize the same numbers.
-    w13 = (torch.randn(e, 2 * inter, hidden, generator=gen) / hidden**0.5).bfloat16()
-    w2 = (torch.randn(e, hidden, inter, generator=gen) / inter**0.5).bfloat16()
-    w13, w2 = w13.float(), w2.float()
+    # float32 weights on both paths: the load path only upcasts them, and
+    # random float32 values keep exact rounding ties (which the CPU reference
+    # and the TPU cast may break differently) out of the comparison.
+    w13 = torch.randn(e, 2 * inter, hidden, generator=gen) / hidden**0.5
+    w2 = torch.randn(e, hidden, inter, generator=gen) / inter**0.5
     x = torch.randn(tokens, hidden, generator=gen).to(torch.bfloat16)
     topk_ids = torch.randint(0, e, (tokens, topk), generator=gen, dtype=torch.int32)
     topk_weights = torch.softmax(torch.randn(tokens, topk, generator=gen), dim=-1)
@@ -314,10 +314,8 @@ def test_fp4_requant_gmm_matches_dequantized_reference(
             monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", str(block))
         monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", "1")
         layer = SimpleNamespace(
-            w13_weight=torch.nn.Parameter(
-                w13.bfloat16().to(device), requires_grad=False
-            ),
-            w2_weight=torch.nn.Parameter(w2.bfloat16().to(device), requires_grad=False),
+            w13_weight=torch.nn.Parameter(w13.to(device), requires_grad=False),
+            w2_weight=torch.nn.Parameter(w2.to(device), requires_grad=False),
         )
         w13_q, w13_s, w2_q, w2_s, name, _ = fp8_mod._quantize_bf16_moe_weights(
             layer, activation="silu"
