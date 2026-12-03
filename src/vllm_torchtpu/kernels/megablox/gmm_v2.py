@@ -2498,7 +2498,7 @@ def decode_stream_applies(lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act) -> 
 @jax.jit(
     static_argnames=[
         "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size",
-        "zero_tail",
+        "zero_tail", "row_mask",
     ]
 )
 def gmm_v2_mlp(
@@ -2515,7 +2515,8 @@ def gmm_v2_mlp(
     maybe_quantize_lhs: bool = True,
     max_group_size: int | None = None,
     zero_tail: bool = False,
-) -> jax.Array:
+    row_mask: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
     For decode-sized tiles the two run in one kernel (kernel_mlp), which loads
@@ -2525,7 +2526,9 @@ def gmm_v2_mlp(
     gmm_decode_stream instead. max_group_size bounds the rows of one group
     (the token count of a top-k routing); None means size_m. zero_tail is
     passed to gmm_decode_stream (`decode_stream_applies` says whether it
-    runs); the other kernels ignore it.
+    runs); the other kernels ignore it. row_mask (only where
+    `decode_stream_applies`): also returns gmm_decode_stream's int32
+    [size_m, 1] row mask.
     """
 
     def two_calls():
@@ -2570,7 +2573,7 @@ def gmm_v2_mlp(
             is None
         ):
             _log_stream_once(padded_size_m, chunk, slots, max_m)
-            return gmm_decode_stream.gmm_decode_stream_mlp(
+            out = gmm_decode_stream.gmm_decode_stream_mlp(
                 lhs,
                 rhs1,
                 rhs2,
@@ -2584,7 +2587,13 @@ def gmm_v2_mlp(
                 slots=slots,
                 max_group_size=max_group_size,
                 zero_tail=zero_tail,
-            )[:size_m]
+                row_mask=row_mask,
+            )
+            if row_mask:
+                return out[0][:size_m], out[1][:size_m]
+            return out[:size_m]
+    if row_mask:
+        raise ValueError("row_mask needs the gmm_decode_stream path")
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     common = dict(
