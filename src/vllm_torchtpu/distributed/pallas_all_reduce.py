@@ -99,6 +99,20 @@ _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
 _RH_EXT_TRACED: set[int] = set()
 _RH_F4_TRACED: set[int] = set()
+# The 4-bit RH modes' row floor: below it the accuracy probe failed (real AL
+# -1.7% with every decode bucket quantized vs -0.2% at 256..512 rows).
+RH_F4_MIN_ROWS_FLOOR = 256
+
+
+def rh_f4_min_rows() -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, refused below
+    RH_F4_MIN_ROWS_FLOOR (0 = off)."""
+    rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
+    if 0 < rows < RH_F4_MIN_ROWS_FLOOR:
+        raise ValueError(
+            f"TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS={rows}: the 4-bit all-reduce is"
+            f" validated only on buckets of >= {RH_F4_MIN_ROWS_FLOOR} rows")
+    return rows
 
 
 def _qdq(x: jax.Array) -> jax.Array:
@@ -124,7 +138,7 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC {f4_codec!r} not in"
                          f" {rh_ar.F4_MODES}")
     if rh_mode == "i8f4":
-        rh_mode, f4_min_rows = "i8", max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
+        rh_mode, f4_min_rows = "i8", rh_f4_min_rows()
 
     def body(x, rank):
         rows, hidden = x.shape
@@ -877,7 +891,7 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError("tp_all_gather_small: self-test failed")
             logger.info("tp_all_gather_small: armed (TPU_TP_PALLAS_SMALL_ALL_GATHER);"
                         " self-test passed")
-    f4_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS, 0)
+    f4_rows = rh_f4_min_rows()
     if f4_rows and rh_tab is not None and envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "i8":
         # The serving target op; the self-tests above ran without e2m1 (its
         # ~10% rel L2 is far off their bounds). The draft op never takes it.
