@@ -43,6 +43,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     build_routing_tables_sharded,
     expert_visit_list,
     local_slab_rows,
+    max_tile_rows,
     pair_block_hist,
     pow2_shift,
     ragged_stride_bound,
@@ -489,7 +490,13 @@ def fused_ep_moe_v2(
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
     T = ep * t_local
     P = jax.sharding.PartitionSpec
-    capacity = min(int(capacity), 128) if capacity is not None else 128
+    # The ceiling is shared with the kernel builder (host.max_tile_rows); an
+    # unset capacity stays at one lane block whatever the ceiling is.
+    capacity = (
+        min(int(capacity), max_tile_rows())
+        if capacity is not None
+        else HIDDEN_LANE_BLOCK
+    )
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
     if ragged_stride is None:
         ragged_stride = stride_bound

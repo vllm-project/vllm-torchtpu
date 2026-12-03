@@ -777,7 +777,7 @@ def _build_fused_ep_moe_kernel(
     # -O` and PYTHONOPTIMIZE are ordinary things to find in a container
     # image, and under them an assert lets the illegal configuration build
     # and be cached.
-    capacity = min(int(capacity), HIDDEN_LANE_BLOCK)
+    capacity = min(int(capacity), host.max_tile_rows())
     if capacity % ROWBLK:
         raise ValueError(
             f"tile height {capacity} is not a whole number of {ROWBLK}-row "
@@ -1012,6 +1012,9 @@ def _build_fused_ep_moe_kernel(
             "a tail tile reads a full window past the shard's last row"
         )
     tile_m = capacity  # the tile height IS the capacity
+    # One tile's wire scales travel as one row of the scale mirror; above a
+    # lane block that row needs the three-dimensional mirror layout.
+    flat_mirror = host.flat_scale_mirror(tile_m, n_wire_scales)
     tile_blocks = tile_m // ROWBLK
     # The mirror's unit is a tile, the run tables' unit is a block, and the
     # kernel converts between them with a shift.
@@ -1162,7 +1165,7 @@ def _build_fused_ep_moe_kernel(
         w2b_vm = next(it) if has_w2_bias else None
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
-        oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        oscl_vm = next(it)  # [parities, 1, (wire scales,) tile_m] f32
         token_gather_sem0, token_gather_sem1 = (next(it) for _ in range(2))
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
@@ -2095,8 +2098,8 @@ def _build_fused_ep_moe_kernel(
                     )
                     wire_scales_staged = (
                         wire_scales.reshape(1, height)
-                        if n_wire_scales == 1
-                        else wire_scales.T[None, :, :]
+                        if flat_mirror
+                        else wire_scales.reshape(height, n_wire_scales).T[None, :, :]
                     )
 
                     def store_parity(static_parity):
@@ -2107,7 +2110,7 @@ def _build_fused_ep_moe_kernel(
                             oscl_vm[static_parity] = wire_scales_staged
                         else:
                             out_vm[static_parity, pl.ds(0, height)] = wire_rows_staged
-                            if n_wire_scales == 1:
+                            if flat_mirror:
                                 oscl_vm[static_parity, :, pl.ds(0, height)] = (
                                     wire_scales_staged
                                 )
@@ -2511,7 +2514,7 @@ def _build_fused_ep_moe_kernel(
         contrib_rows = ragged_rows_alloc
         rscl_shape = (
             (host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m), tile_m)
-            if n_wire_scales == 1
+            if flat_mirror
             else (
                 host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m),
                 n_wire_scales,
@@ -2520,7 +2523,7 @@ def _build_fused_ep_moe_kernel(
         )
         cscl_shape = (
             (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m)
-            if n_wire_scales == 1
+            if flat_mirror
             else (
                 host.contrib_mirror_rows(contrib_rows, g_local, tile_m),
                 n_wire_scales,
@@ -2671,6 +2674,10 @@ def _build_fused_ep_moe_kernel(
             *biases,
         )
         recv, rscl, _contrib, _contrib_scl = res
+        if n_wire_scales == 1 and not flat_mirror:
+            # The caller's mirror is [sublanes, tile_m] wherever there is
+            # one scale a row; drop the unit axis the tall-tile layout adds.
+            rscl = rscl.reshape(rscl.shape[0], tile_m)
         return recv, rscl
 
     return fn
@@ -2696,7 +2703,7 @@ def build_fused_ep_moe_kernel(**kwargs):
     if coalesce is None:
         # P/D merge: prefill-node default only; decode keeps the deployed
         # (uncoalesced) push unless VLLM_DSV41_MOE_V2_COALESCED_PUSH=1.
-        cap = min(int(kwargs["capacity"]), HIDDEN_LANE_BLOCK)
+        cap = min(int(kwargs["capacity"]), host.max_tile_rows())
         coalesce = bool(envs.VLLM_DSV41_PURE_20L_PREFILL) and kwargs[
             "ragged_rows_alloc"
         ] <= host.ragged_stride_bound(1024, 8, kwargs["ep"] * kwargs["g_local"], cap)

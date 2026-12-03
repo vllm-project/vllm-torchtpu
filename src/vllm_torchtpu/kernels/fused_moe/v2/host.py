@@ -18,6 +18,7 @@ fits. Nothing here runs inside the Pallas body."""
 
 import enum
 import math
+import os
 from typing import Any, NamedTuple
 
 import jax
@@ -178,10 +179,48 @@ WIDENED_BLOCK_BUFFERS = 2
 # array is shaped or typed -- 512 bytes either way. The only question is how
 # many scales share those bytes: `tile_m` of them here, ROWBLK of them for a
 # [blocks, ROWBLK] mirror.
+# A tile taller than one lane block (VLLM_TPU_MOE_MAX_CAPACITY) has more
+# scales than a sublane holds; its mirror row is `flat_scale_mirror`'s
+# three-dimensional layout instead.
 
 
 def align_up(v, m):
     return -(-v // m) * m
+
+
+def flat_scale_mirror(tile_m, n_wire_scales=1):
+    """Whether the wire's scale mirror is the two-dimensional [sublanes,
+    tile_m] array, one tile's scales to a row.
+
+    That layout needs a row to be one lane tile: Mosaic tiles a
+    [rows, 128] f32 array a row at a time, so a transport can address one
+    row, but a [rows, 256] one is tiled eight rows at a time and a one-row
+    slice of it is refused ("slice sizes along tiled dimensions must be
+    aligned to tiles"). A tile taller than a lane block therefore takes the
+    three-dimensional [sublanes, n_wire_scales, tile_m] layout the
+    per-block wire scales already use, whose leading axis is untiled.
+    """
+    return n_wire_scales == 1 and tile_m <= HIDDEN_LANE_BLOCK
+
+
+def max_tile_rows():
+    """The tallest tile (rows per FFN pass) a build may use.
+
+    ONE setting for every place the tile height is clamped -- the layer's
+    routing plan, the kernel builder and the coalesce bound -- because a
+    layer planned for one height and a kernel built for another disagree on
+    every tile-unit offset, and with bounds checks off that is a stray DMA
+    and a halted core. Read from VLLM_TPU_MOE_MAX_CAPACITY at build time;
+    the default is one lane block, 128 rows, which is what TPU7x runs.
+    """
+    raw = os.environ.get("VLLM_TPU_MOE_MAX_CAPACITY", "")
+    rows = int(raw) if raw else HIDDEN_LANE_BLOCK
+    if rows < ROWBLK or rows & (rows - 1):
+        raise ValueError(
+            f"VLLM_TPU_MOE_MAX_CAPACITY={raw!r}: the tile height ceiling has "
+            f"to be a power of two of at least {ROWBLK} rows"
+        )
+    return rows
 
 
 def token_gather_window_rows(tile_m):
@@ -1450,7 +1489,7 @@ def vmem_scratch_arrays(
     act_scale = [("ls_vm", ls_shape, jnp.float32)] if form.quantized_activations else []
     oscl_shape = (
         (OUT_PARITIES, 1, capacity)
-        if n_wire_scales == 1
+        if flat_scale_mirror(capacity, n_wire_scales)
         else (OUT_PARITIES, 1, n_wire_scales, capacity)
     )
     return [

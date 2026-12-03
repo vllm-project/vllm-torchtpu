@@ -1106,6 +1106,63 @@ def test_fp4_agrees_across_every_weight_schedule(at_prefetch_depth):
         )
 
 
+# Tiles taller than one lane block (VLLM_TPU_MOE_MAX_CAPACITY, for chips with
+# the VMEM for them). 4096 * 4 / 32 = 512 rows an expert on average: four
+# tiles at 128 rows, two at 256, and at 512 a mix of one-tile experts and
+# experts with a short second tile.
+TALL = dict(hidden=1024, inter=512, e_total=32, topk=4, tokens=4096)
+
+
+@pytest.mark.parametrize("tile_rows", [256, 512])
+def test_fp4_tall_tiles_agree_with_one_lane_block_tiles(monkeypatch, tile_rows):
+    """A taller tile computes what 128-row tiles compute, bit for bit.
+
+    The tile height decides how an expert's rows are grouped into FFN
+    passes and which mirror sublane a row's wire scale rides in; every row
+    is still quantized, multiplied and scaled on its own. The layer's
+    routing plan and the kernel builder read ONE ceiling, so raising it
+    moves both; a plan made for one height against a kernel built for
+    another is stray DMAs, not drift.
+    """
+    mesh = _mesh()
+    weights, scales, decoded = _make_fp4_weights(
+        mesh,
+        48,
+        hidden=TALL["hidden"],
+        inter=TALL["inter"],
+        e_total=TALL["e_total"],
+        rhs_qb=STREAM_QB,
+    )
+    x, gating = _make_inputs(
+        mesh,
+        49,
+        tokens=TALL["tokens"],
+        hidden=TALL["hidden"],
+        e_total=TALL["e_total"],
+    )
+    common = dict(
+        topk=TALL["topk"],
+        renormalize=True,
+        mesh=mesh,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=STREAM_QB,
+        sharded_plan=True,
+    )
+    assert host.max_tile_rows() == CAPACITY, "the default ceiling is 128 rows"
+    base = np.asarray(
+        fused_ep_moe_v2(x, *weights, *scales, gating, capacity=CAPACITY, **common)
+    )
+    monkeypatch.setenv("VLLM_TPU_MOE_MAX_CAPACITY", str(tile_rows))
+    assert host.max_tile_rows() == tile_rows
+    tall = np.asarray(
+        fused_ep_moe_v2(x, *weights, *scales, gating, capacity=tile_rows, **common)
+    )
+    ref = _dense_reference(mesh, x, *decoded, None, None, gating, topk=TALL["topk"])
+    assert _relative_l2(tall, ref) < FP8_RELATIVE_BOUND
+    assert _worst_token_relative_l2(tall, ref) < FP8_TOKEN_BOUND
+    np.testing.assert_array_equal(tall, base)
+
+
 # The single-slot schedule at a batch whose experts each fit one tile, where
 # the slabs stream in column chunks: 256 * 4 / 32 = 32 rows an expert, and
 # at least two chunks per slab on each matmul.

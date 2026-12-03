@@ -1,0 +1,23 @@
+device=TPU v6 lite hidden=5120 inter=2048 experts=96 (12/rank) topk=6 max_tile_rows=512 rungs_override=1 N_LO=3 N_HI=23 REPS=7
+INPUT tokens/rank=192 routing=uniform: rows/expert mean=96 max=119 min=70 hot=- rows/rank=[1132, 1198, 1154, 1177, 1108, 1108, 1154, 1185] max-rank tiles@128/256/512=12/12/12
+INPUT tokens/rank=192 routing=skew: rows/expert mean=96 max=302 min=65 hot=[277, 280, 293, 302] rows/rank=[1427, 1095, 1043, 1279, 1013, 1225, 1048, 1086] max-rank tiles@128/256/512=16/14/12
+BUILD cap=128 tokens/rank=192: rows_alloc=9472 one_tile_mode(push_from_vmem,chunked)=True rungs=(128,) prefetch_distance=2 nbuf=3 vmem_est=62.4MiB limit=125.4MiB fits=True
+OK   cap=128 tokens/rank=192 routing=uniform:   0.760 ms/layer (from medians   0.762; t3=3.07 ms t23=18.26 ms; first 13.0s) vs_cap128=ref finite=True |y|mean=0.03756
+OK   cap=128 tokens/rank=192 routing=skew   :   0.954 ms/layer (from medians   0.955; t3=3.64 ms t23=22.72 ms; first 0.0s) vs_cap128=ref finite=True |y|mean=0.0377
+BUILD cap=256 tokens/rank=192: rows_alloc=9728 one_tile_mode(push_from_vmem,chunked)=True rungs=(256,) prefetch_distance=2 nbuf=3 vmem_est=73.5MiB limit=125.4MiB fits=True
+OK   cap=256 tokens/rank=192 routing=uniform:   0.830 ms/layer (from medians   0.834; t3=3.23 ms t23=19.83 ms; first 17.4s) vs_cap128=BITEXACT finite=True |y|mean=0.03756
+OK   cap=256 tokens/rank=192 routing=skew   :   0.937 ms/layer (from medians   0.940; t3=3.57 ms t23=22.31 ms; first 0.0s) vs_cap128=BITEXACT finite=True |y|mean=0.0377
+BUILD cap=512 tokens/rank=192: rows_alloc=10240 one_tile_mode(push_from_vmem,chunked)=True rungs=(512,) prefetch_distance=2 nbuf=3 vmem_est=95.8MiB limit=125.4MiB fits=True
+OK   cap=512 tokens/rank=192 routing=uniform:   1.098 ms/layer (from medians   1.104; t3=4.13 ms t23=26.09 ms; first 27.0s) vs_cap128=BITEXACT finite=True |y|mean=0.03756
+OK   cap=512 tokens/rank=192 routing=skew   :   1.108 ms/layer (from medians   1.111; t3=4.09 ms t23=26.25 ms; first 0.0s) vs_cap128=BITEXACT finite=True |y|mean=0.0377
+INPUT tokens/rank=384 routing=uniform: rows/expert mean=192 max=228 min=163 hot=- rows/rank=[2318, 2214, 2332, 2327, 2292, 2354, 2302, 2293] max-rank tiles@128/256/512=24/12/12
+INPUT tokens/rank=384 routing=skew: rows/expert mean=192 max=577 min=145 hot=[577, 573, 577, 577] rows/rank=[2941, 1999, 2119, 2537, 2089, 2542, 2110, 2095] max-rank tiles@128/256/512=30/16/14
+BUILD cap=128 tokens/rank=384: rows_alloc=18688 one_tile_mode(push_from_vmem,chunked)=False rungs=(128,) prefetch_distance=2 nbuf=3 vmem_est=62.4MiB limit=125.4MiB fits=True
+OK   cap=128 tokens/rank=384 routing=uniform:   1.399 ms/layer (from medians   1.402; t3=5.01 ms t23=32.98 ms; first 14.2s) vs_cap128=ref finite=True |y|mean=0.03757
+OK   cap=128 tokens/rank=384 routing=skew   :   1.685 ms/layer (from medians   1.690; t3=5.85 ms t23=39.54 ms; first 0.0s) vs_cap128=ref finite=True |y|mean=0.03769
+BUILD cap=256 tokens/rank=384: rows_alloc=18944 one_tile_mode(push_from_vmem,chunked)=True rungs=(256,) prefetch_distance=2 nbuf=3 vmem_est=73.5MiB limit=125.4MiB fits=True
+OK   cap=256 tokens/rank=384 routing=uniform:   0.892 ms/layer (from medians   0.895; t3=3.44 ms t23=21.28 ms; first 17.6s) vs_cap128=BITEXACT finite=True |y|mean=0.03757
+OK   cap=256 tokens/rank=384 routing=skew   :   1.102 ms/layer (from medians   1.106; t3=4.07 ms t23=26.11 ms; first 0.0s) vs_cap128=BITEXACT finite=True |y|mean=0.03769
+BUILD cap=512 tokens/rank=384: rows_alloc=19456 one_tile_mode(push_from_vmem,chunked)=True rungs=(512,) prefetch_distance=2 nbuf=3 vmem_est=95.8MiB limit=125.4MiB fits=True
+OK   cap=512 tokens/rank=384 routing=uniform:   1.163 ms/layer (from medians   1.169; t3=4.31 ms t23=27.56 ms; first 26.8s) vs_cap128=BITEXACT finite=True |y|mean=0.03757
+OK   cap=512 tokens/rank=384 routing=skew   :   1.315 ms/layer (from medians   1.319; t3=4.72 ms t23=31.02 ms; first 0.0s) vs_cap128=BITEXACT finite=True |y|mean=0.03769
