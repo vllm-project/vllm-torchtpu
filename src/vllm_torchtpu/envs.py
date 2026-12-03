@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_E4M3: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
+    TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
@@ -126,6 +127,7 @@ if TYPE_CHECKING:
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
+    TPU_MOE_DECODE_STREAM_ZERO_TAIL: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -142,6 +144,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE: str = "ag"
     TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
@@ -1027,6 +1030,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD": env_bool(
         "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD", default=False
     ),
+    # The TPU_MINIMAX_M3_FUSED_RESIDUAL_AR self-test asks the residual add's
+    # output to match the armed all-reduce bit for bit only at rows that op
+    # sums with the flat kernel's order; at rows it gives the two-level
+    # kernel in mode "full", RH, qar or qdq (other sum orders) it compares
+    # within the self-test's tolerance, as above the byte cap. Off (default),
+    # e.g. TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS=32 with HIER_MODE=full makes
+    # FUSED_RESIDUAL_AR=48 fail its self-test at 48 rows and not arm.
+    "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL": env_bool(
+        "TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_SELFTEST_NONFLAT_TOL", default=False
+    ),
     # The split-e4m3 qkv projection's dot as a Pallas kernel that reads the
     # weight from VMEM (models/minimax_m3/kernels/e4m3_dot.py) when operands
     # and weight fit a 32 MiB VMEM limit (the TP8 weight is 9 MiB). XLA then
@@ -1277,6 +1290,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # base contraction (the sentinel bucket's base) instead of a separate
     # sum over group_sizes; the one-hot combine's row mask uses it. Exact.
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    # EP one-hot decode MoE with TPU_GMM_V2_DECODE_STREAM: the streamed expert
+    # kernel zeroes its out rows past the computed prefix (async copies from a
+    # zero VMEM slab under the weight stream), and the dense one-hot combine
+    # drops its row mask, whose valid-count scalar and mask XLA keeps in HBM
+    # across the GMM (two small ops, ~1.8 us per MoE layer at c16 decode).
+    # Same values. Default off.
+    "TPU_MOE_DECODE_STREAM_ZERO_TAIL": env_bool("TPU_MOE_DECODE_STREAM_ZERO_TAIL"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane
@@ -1379,6 +1399,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # flat kernel is as fast or faster below 32 rows of 6144 (k7 microbench).
     "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS", 0
+    ),
+    # The flat Pallas all-reduce kernel carries a cost estimate (the hier
+    # kernel's fitted duration) on calls of at least this many rows, so XLA's
+    # memory-space assignment can start a weight prefetch across it (at 24
+    # decode rows the next layer's QKV weight copy otherwise runs exposed).
+    # A scheduling hint only: same kernel, same bits. 0 = off (default).
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS": env_int(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS", 0
     ),
     # Which legs of that kernel are two-level. "ag" (default): only the
     # all-gather (each reduced chunk crosses ICI once per chip, the sibling

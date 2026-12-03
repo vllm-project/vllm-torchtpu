@@ -2476,9 +2476,29 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
         logging.getLogger(__name__).info(*args)
 
 
+def decode_stream_applies(lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act) -> bool:
+    """Whether gmm_v2_mlp runs these operands as gmm_decode_stream (static)."""
+    stream = _decode_stream_spec()
+    if stream is None:
+        return False
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+
+    chunk, _, max_m = stream
+    size_m = lhs.shape[0]
+    padded = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+    lhs = jax.ShapeDtypeStruct((padded, lhs.shape[1]), lhs.dtype)
+    return (
+        gmm_decode_stream.eligible(
+            lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act, chunk, max_m
+        )
+        is None
+    )
+
+
 @jax.jit(
     static_argnames=[
-        "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size"
+        "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size",
+        "zero_tail",
     ]
 )
 def gmm_v2_mlp(
@@ -2494,6 +2514,7 @@ def gmm_v2_mlp(
     preferred_element_type: jnp.dtype | None = None,
     maybe_quantize_lhs: bool = True,
     max_group_size: int | None = None,
+    zero_tail: bool = False,
 ) -> jax.Array:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
@@ -2502,7 +2523,9 @@ def gmm_v2_mlp(
     calls, each exposes its first block's DMA. Otherwise it is two gmm_v2 calls.
     With TPU_GMM_V2_DECODE_STREAM, decode-sized fp4 calls run
     gmm_decode_stream instead. max_group_size bounds the rows of one group
-    (the token count of a top-k routing); None means size_m.
+    (the token count of a top-k routing); None means size_m. zero_tail is
+    passed to gmm_decode_stream (`decode_stream_applies` says whether it
+    runs); the other kernels ignore it.
     """
 
     def two_calls():
@@ -2560,6 +2583,7 @@ def gmm_v2_mlp(
                 chunk_rows=chunk,
                 slots=slots,
                 max_group_size=max_group_size,
+                zero_tail=zero_tail,
             )[:size_m]
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
