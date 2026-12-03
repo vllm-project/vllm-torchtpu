@@ -183,6 +183,7 @@ from vllm_torchtpu.runner import (
     chunk_processors,
     distributed_sampling,
     greedy_top_tokens,
+    pp_last_async_drafter,
     pp_last_async_output,
     prompt_logprobs,
     routed_experts,
@@ -774,11 +775,25 @@ class TPUModelRunner(GPUModelRunner):
         host (the consumer pulls as soon as the first token is out)."""
         if not self._is_async_drafter:
             return False
+        if pp_last_async_drafter.enabled():
+            # The connector registers ahead for every pipeline producer,
+            # regardless of TPU_RAIDEN_STAGE3_REGISTER_AHEAD.
+            return self._copygate_registers_ahead
         transfer_config = self.vllm_config.kv_transfer_config
         return (
             transfer_config is not None
             and bool(transfer_config.is_kv_producer)
             and dist_utils.get_stage3_register_ahead_enabled()
+        )
+
+    @property
+    def _copygate_registers_ahead(self) -> bool:
+        """Whether this producer's Stage-3 send can be pulled before finish."""
+        transfer_config = self.vllm_config.kv_transfer_config
+        return transfer_config is not None and pp_last_async_drafter.registers_ahead(
+            is_kv_producer=bool(transfer_config.is_kv_producer),
+            pipeline_parallel_size=int(self.parallel_config.pipeline_parallel_size),
+            register_ahead_flag=dist_utils.get_stage3_register_ahead_enabled(),
         )
 
     def __init__(
@@ -842,10 +857,20 @@ class TPUModelRunner(GPUModelRunner):
             self.model_config is not None and self.model_config.runner_type == "pooling"
         )
         self._pp_last_async_output, reason = pp_last_async_output.decide(
-            vllm_config, self._pp_is_last, self.is_pooling_model
+            vllm_config,
+            self._pp_is_last,
+            self.is_pooling_model,
+            prefill_only_drafter=self._mtp_prefill_only,
         )
         if envs.VLLM_TPU_PP_LAST_ASYNC_OUTPUT and self._pp_is_last:
             logger.info("PP last stage async output: %s", reason)
+        if pp_last_async_drafter.enabled():
+            pp_last_async_drafter.note_decision(
+                self._pp_last_async_output,
+                reason,
+                is_last_stage=self._pp_is_last,
+                prefill_only_drafter=self._mtp_prefill_only,
+            )
         # Resolved in load_model; None keeps the eager pooler path.
         self._static_pooler_spec: StaticPoolerSpec | None = None
         self._static_pooler_reason = "not resolved"
@@ -4500,6 +4525,8 @@ class TPUModelRunner(GPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if pp_last_async_drafter.enabled():
+            pp_last_async_drafter.take_roots(self)
         # Update cached state
         self._update_states(scheduler_output)
         if self._routed_experts is not None:
@@ -6185,6 +6212,12 @@ class TPUModelRunner(GPUModelRunner):
         # keeps proposing from the host-materialized output in the sync block
         # below.
         is_async = bool(self.scheduler_config.async_scheduling)
+        if pp_last_async_drafter.enabled() and self._pp_last_async_output:
+            # Under PP last async output the prefill-only drafter returns its
+            # device drafts (the async return form), so its graph is not forced
+            # through a blocking host copy; the copy-gate fence below enqueues
+            # it without waiting. is_async selects only the return form here.
+            is_async = True
         eagle3_drafts = None
         if (
             self._is_async_drafter
@@ -6248,7 +6281,32 @@ class TPUModelRunner(GPUModelRunner):
             # barrier does not materialize their writes before Raiden reads.
             synchronize_tensors()
 
-        if copy_state is not None and self._fence_spec_kv_under_token_copy:
+        if (
+            copy_state is not None
+            and pp_last_async_drafter.enabled()
+            and self._copygate_registers_ahead
+        ):
+            # Copy-gate fence: enqueue without waiting the drafter's graph
+            # (through its bucketed per-chunk drafts, one call each, as the
+            # synchronous .cpu() materializes them) and every KV-writing root
+            # registered for this step, then re-arm the gate before the
+            # unwaited return. Applies to every producer that registers ahead,
+            # with or without a drafter.
+            drafter_drafts = (
+                [eagle3_drafts]
+                if isinstance(eagle3_drafts, torch.Tensor)
+                else list(eagle3_drafts or ())
+            )
+            drafter_roots = pp_last_async_drafter.take_roots(self)
+            pp_last_async_drafter.fence(
+                copy_state,
+                drafter_drafts,
+                drafter_roots,
+                synchronize=lambda ts: synchronize_tensors(ts, wait=False),
+                skip_dispatch=False,
+                skip_fence=False,
+            )
+        elif copy_state is not None and self._fence_spec_kv_under_token_copy:
             # A Raiden producer registers a request's KV blocks ahead of its
             # finish, so a consumer may pull as soon as the first token is
             # out, while the drafter's KV writes above are still deferred.

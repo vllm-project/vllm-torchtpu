@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
+    VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -1295,6 +1296,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Host-only.
     "VLLM_TPU_PP_LAST_ASYNC_OUTPUT": env_bool(
         "VLLM_TPU_PP_LAST_ASYNC_OUTPUT", default=False
+    ),
+    # Under VLLM_TPU_PP_LAST_ASYNC_OUTPUT, also admit a prefill-only MTP
+    # producer: its drafts stay on device as bucketed chunks and the copy gate
+    # is re-armed behind them (runner/pp_last_async_drafter.py). Host-only.
+    "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER": env_bool(
+        "VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER", default=False
     ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
