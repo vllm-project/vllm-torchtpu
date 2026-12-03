@@ -11,6 +11,8 @@ import torch.multiprocessing as mp
 
 from vllm_torchtpu.distributed import shm_allreduce
 
+pytestmark = pytest.mark.cpu_test
+
 WORLD = 8
 CALLS = 3000
 
