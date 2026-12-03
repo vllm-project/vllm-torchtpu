@@ -18,14 +18,19 @@ blocks instead of the MoE's chunk blocks, both fail."""
 import threading
 from types import SimpleNamespace
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
+from jax.sharding import Mesh
 from vllm.model_executor.models import deepseek_v2
 
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.fused_moe_prefill import (
     fused_moe_prefill_kernel_v2 as v2,
 )
+from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.layers.adapter import prefill_token_split
 from vllm_torchtpu.layers.adapter.linear_common import PrequantSlot
 
@@ -195,6 +200,9 @@ class Split(prefill_token_split.TokenSplit):
         self._projection_scatter = self._chunked_projection
 
     def _chunked_projection(self, x, w, s):
+        # The patched _fused_projection_weights gives (weight, None): the scale
+        # must reach the op as given.
+        assert s is None
         PROJECTION_CALLS.append(x.shape[0])
         return self._scatter(x @ w)
 
@@ -439,9 +447,9 @@ def test_flag_off_keeps_the_stock_rmsnorm():
 
 
 def test_chunked_projection_branch_is_token_chunks_above_one():
-    """project_reduce_scatter takes the chunked o_proj op when the step has
-    more than _COMBINE_CHUNK_TOKENS tokens: the same token counts for which
-    token_chunks returns more than one chunk."""
+    """Guards the assumption behind project_reduce_scatter's range test: a
+    step has more than _COMBINE_CHUNK_TOKENS tokens exactly when token_chunks
+    returns more than one chunk, for every token count."""
     limit = v2._COMBINE_CHUNK_TOKENS
     for tokens in range(1, 4 * limit + 1):
         assert (v2.token_chunks(tokens) > 1) == (tokens > limit), tokens
@@ -551,16 +559,18 @@ def _dynamic_trace(monkeypatch, sizes, attn=None, backend="eager", options=None)
         forward, backend=backend, fullgraph=True, dynamic=False, options=options
     )
     ran = []
-    for tokens in sizes:
-        input_ids = torch.arange(tokens) % 512
-        positions = torch.arange(tokens)
-        torch._dynamo.mark_dynamic(input_ids, 0)
-        torch._dynamo.mark_dynamic(positions, 0)
-        calls.clear()
-        out = compiled(input_ids, positions)
-        assert out.shape == (tokens, H)
-        ran.append(list(calls))
-    torch._dynamo.reset()
+    try:
+        for tokens in sizes:
+            input_ids = torch.arange(tokens) % 512
+            positions = torch.arange(tokens)
+            torch._dynamo.mark_dynamic(input_ids, 0)
+            torch._dynamo.mark_dynamic(positions, 0)
+            calls.clear()
+            out = compiled(input_ids, positions)
+            assert out.shape == (tokens, H)
+            ran.append(list(calls))
+    finally:
+        torch._dynamo.reset()
     return ran, chunk_reads
 
 
@@ -636,3 +646,99 @@ def test_guard_free_traces_split_the_buckets_at_both_branches(monkeypatch):
             )
         for size in refused:
             assert shape_variants.unsupported_reason(shape_env, size), (tokens, size)
+
+
+# -------------------------------------------- o_proj weights; the torch op on TPU
+
+
+def _bits(x):
+    return np.asarray(x).view(np.uint16 if x.dtype == jnp.bfloat16 else np.uint32)
+
+
+def _tpu_devices(n):
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < n:
+        pytest.skip(f"requires {n} TPU cores")
+    return devices[:n]
+
+
+def _projection_operands(tokens, k=2048, n=6144, seed=0):
+    """bf16 rows with per-row scales over four decades, integer fp8 weights
+    and per-channel scales: one o_proj on one core."""
+    rng = np.random.default_rng(seed + tokens)
+    rows = rng.standard_normal((tokens, k)) * rng.uniform(0.01, 30.0, (tokens, 1))
+    x = jnp.asarray(rows, jnp.bfloat16)
+    w_q = jnp.asarray(rng.integers(-4, 5, (k, n)), jnp.float8_e4m3fn)
+    w_s = jnp.asarray(rng.uniform(0.01, 0.03, (n,)), jnp.float32)
+    return x, w_q, w_s
+
+
+def _fp8_row_parallel(k=256, n=128):
+    """A minimal o_proj as `is_xla_fp8_projection` reads it: the TPU fp8
+    linear method, a per-channel fp8 weight in (k, n) layout, no bias."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    layer = torch.nn.Module()
+    layer.quant_method = object.__new__(VllmFp8LinearMethodTPU)
+    layer.weight = torch.nn.Parameter(
+        torch.zeros(k, n, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(torch.ones(n), requires_grad=False)
+    layer.bias = None
+    return layer
+
+
+def test_projection_weights_only_for_an_xla_fp8_projection():
+    """`_fused_projection_weights` gives (weight, scale) for an XLA
+    per-channel fp8 o_proj on bf16 rows, and None when the projection runs a
+    Pallas weight copy, has a bias, or the rows are not bf16 [T, k]: the
+    chunked o_proj then keeps today's path."""
+    from vllm_torchtpu.layers.adapter.linear_common import FP8_PALLAS_WEIGHT
+
+    x = torch.zeros(64, 256, dtype=torch.bfloat16)
+    layer = _fp8_row_parallel()
+    weights = prefill_token_split._fused_projection_weights(layer, x)
+    assert weights is not None
+    assert weights[0] is layer.weight and weights[1] is layer.weight_scale
+    assert prefill_token_split._fused_projection_weights(layer, x.float()) is None
+    setattr(layer, FP8_PALLAS_WEIGHT, torch.zeros(1))
+    assert prefill_token_split._fused_projection_weights(layer, x) is None
+    layer = _fp8_row_parallel()
+    layer.bias = torch.nn.Parameter(torch.zeros(128), requires_grad=False)
+    assert prefill_token_split._fused_projection_weights(layer, x) is None
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_projection_scatter_op_through_the_torch_bridge_on_tpu(tokens, compiled):
+    """The torch op `_projection_scatter_op` (the `pallas.jax_op` registration
+    and its fake shape) on one TPU core, eager and under torch.compile (eager
+    backend, so Dynamo checks the fake shape and nothing else lowers it), at
+    one (2048) and two (4096) combine chunks: bit for bit the whole-step
+    projection (`xla_quantized_matmul`) on the same core, which is what one
+    core's reduce-scatter leaves. MXU accumulation, not CPU's."""
+    mesh = Mesh(np.asarray(_tpu_devices(1)), ("d",))
+    x, w_q, w_s = _projection_operands(tokens)
+    want = np.asarray(jax.jit(xla_quantized_matmul)(x, w_q, w_s))
+
+    def to_tpu(a, dtype, view):
+        return torch.from_numpy(np.asarray(a).view(view)).view(dtype).to("tpu")
+
+    op = prefill_token_split._projection_scatter_op(mesh)
+    run = op
+    if compiled:
+        torch._dynamo.reset()
+        run = torch.compile(
+            lambda a, b, c: op(a, b, c), backend="eager", fullgraph=True, dynamic=False
+        )
+    got = run(
+        to_tpu(x, torch.bfloat16, np.int16),
+        to_tpu(w_q, torch.float8_e4m3fn, np.uint8),
+        to_tpu(w_s, torch.float32, np.float32),
+    ).cpu()
+    assert tuple(got.shape) == want.shape
+    np.testing.assert_array_equal(
+        got.view(torch.int16).numpy().view(np.uint16), _bits(want)
+    )
+    assert np.abs(want.astype(np.float32)).max() > 0

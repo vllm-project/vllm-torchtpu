@@ -396,12 +396,12 @@ def test_token_ops_lower_without_partition_id(mesh, kind):
 
 
 @pytest.mark.parametrize(("tokens", "chunks"), [(2048, 1), (4096, 2)])
-def test_projection_scatter_quantizes_once_behind_a_barrier(mesh, tokens, chunks):
-    """o_proj per combine chunk: with two chunks the step's rows are quantized
-    once and pass an optimization barrier before they are sliced per chunk,
-    so XLA cannot carry the row split up into the attention output that
-    feeds o_proj; one dot and one reduce-scatter per chunk. With one chunk
-    the op is the whole projection, no barrier."""
+def test_projection_scatter_slices_after_a_barrier(mesh, tokens, chunks):
+    """o_proj per combine chunk: with two chunks the quantized rows pass an
+    optimization barrier before they are sliced per chunk, so XLA cannot
+    carry the row split up into the attention output that feeds o_proj; one
+    dot and one reduce-scatter per chunk, all after the barrier. With one
+    chunk the op is the whole projection, no barrier."""
     fn, specs, _ = prefill_token_split.projection_scatter_fn(mesh)
     text = _tpu_lowering(
         mesh,
@@ -546,45 +546,6 @@ def test_projection_scatter_gives_the_rows_of_the_whole_projection(
     assert np.abs(chunked.astype(np.float32)).max() > 0
 
 
-def _fp8_row_parallel(k=256, n=128):
-    """A minimal o_proj as `is_xla_fp8_projection` reads it: the TPU fp8
-    linear method, a per-channel fp8 weight in (k, n) layout, no bias."""
-    import torch
-
-    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
-
-    layer = torch.nn.Module()
-    layer.quant_method = object.__new__(VllmFp8LinearMethodTPU)
-    layer.weight = torch.nn.Parameter(
-        torch.zeros(k, n, dtype=torch.float8_e4m3fn), requires_grad=False
-    )
-    layer.weight_scale = torch.nn.Parameter(torch.ones(n), requires_grad=False)
-    layer.bias = None
-    return layer
-
-
-def test_projection_weights_only_for_an_xla_fp8_projection():
-    """`_fused_projection_weights` gives (weight, scale) for an XLA
-    per-channel fp8 o_proj on bf16 rows, and None when the projection runs a
-    Pallas weight copy, has a bias, or the rows are not bf16 [T, k]: the
-    chunked o_proj then keeps today's path."""
-    import torch
-
-    from vllm_torchtpu.layers.adapter.linear_common import FP8_PALLAS_WEIGHT
-
-    x = torch.zeros(64, 256, dtype=torch.bfloat16)
-    layer = _fp8_row_parallel()
-    weights = prefill_token_split._fused_projection_weights(layer, x)
-    assert weights is not None
-    assert weights[0] is layer.weight and weights[1] is layer.weight_scale
-    assert prefill_token_split._fused_projection_weights(layer, x.float()) is None
-    setattr(layer, FP8_PALLAS_WEIGHT, torch.zeros(1))
-    assert prefill_token_split._fused_projection_weights(layer, x) is None
-    layer = _fp8_row_parallel()
-    layer.bias = torch.nn.Parameter(torch.zeros(128), requires_grad=False)
-    assert prefill_token_split._fused_projection_weights(layer, x) is None
-
-
 # ---------------------------------------------------------------- TPU
 
 
@@ -609,41 +570,6 @@ def _projection_operands(tokens, k=2048, n=6144, ranks=1, seed=0):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-@pytest.mark.parametrize("tokens", [2048, 4096])
-def test_projection_scatter_op_through_the_torch_bridge_on_tpu(tokens, compiled):
-    """The torch op `_projection_scatter_op` (the `pallas.jax_op` registration
-    and its fake shape) on one TPU core, eager and under torch.compile, at one
-    (2048) and two (4096) combine chunks: bit for bit the whole-step
-    projection (`xla_quantized_matmul`) on the same core, which is what one
-    core's reduce-scatter leaves. MXU accumulation, not CPU's."""
-    import torch
-
-    mesh = Mesh(np.asarray(_tpu_devices(1)), ("d",))
-    x, w_q, w_s = _projection_operands(tokens)
-    want = np.asarray(jax.jit(xla_quantized_matmul)(x, w_q, w_s))
-
-    def to_tpu(a, dtype, view):
-        return torch.from_numpy(np.asarray(a).view(view)).view(dtype).to("tpu")
-
-    op = prefill_token_split._projection_scatter_op(mesh)
-    run = op
-    if compiled:
-        torch._dynamo.reset()
-        run = torch.compile(lambda a, b, c: op(a, b, c), fullgraph=True, dynamic=False)
-    got = run(
-        to_tpu(x, torch.bfloat16, np.int16),
-        to_tpu(w_q, torch.float8_e4m3fn, np.uint8),
-        to_tpu(w_s, torch.float32, np.float32),
-    ).cpu()
-    assert tuple(got.shape) == want.shape
-    np.testing.assert_array_equal(
-        got.view(torch.int16).numpy().view(np.uint16), _bits(want)
-    )
-    assert np.abs(want.astype(np.float32)).max() > 0
-
-
-@pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [2048, 4096])
 def test_projection_scatter_fn_on_eight_tpu_cores(tokens):
     """`projection_scatter_fn` over the 8 cores of one 4-chip host, at one and
@@ -652,7 +578,7 @@ def test_projection_scatter_fn_on_eight_tpu_cores(tokens):
     devices = _tpu_devices(8)
     mesh = Mesh(np.asarray(devices), ("d",))
     x, w_q, w_s = _projection_operands(tokens, ranks=8, seed=1)
-    run, specs, _ = prefill_token_split.projection_scatter_fn(mesh)
+    run, _, _ = prefill_token_split.projection_scatter_fn(mesh)
 
     got = np.asarray(jax.jit(run)(x, w_q, w_s))
     want = _per_core(

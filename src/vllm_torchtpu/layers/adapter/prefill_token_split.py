@@ -321,6 +321,7 @@ def projection_scatter_fn(mesh):
     same bits as the whole-step projection."""
     from vllm_torchtpu.kernels.quantized_matmul.util import (
         quantize_tensor,
+        xla_prequantized_matmul,
         xla_quantized_matmul,
     )
 
@@ -330,6 +331,8 @@ def projection_scatter_fn(mesh):
     def local(x, w_q, w_s):
         chunks = token_chunks(x.shape[0])
         if chunks == 1:
+            # project_reduce_scatter calls the op only above one combine chunk;
+            # this branch keeps the function whole for direct callers and tests.
             return scatter_rows(xla_quantized_matmul(x, w_q, w_s), axis)
         chunk = x.shape[0] // chunks
         logger.info(
@@ -342,15 +345,10 @@ def projection_scatter_fn(mesh):
         x_q, x_scale = jax.lax.optimization_barrier((x_q, x_scale))
         outs = []
         for r in range(0, x.shape[0], chunk):
-            out = jax.lax.dot_general(
-                x_q[r : r + chunk],
-                w_q,
-                dimension_numbers=(((1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            ).astype(jnp.float32)
-            out *= x_scale[r : r + chunk]
-            out *= jnp.expand_dims(w_s, 0)
-            outs.append(scatter_rows(out.astype(x.dtype), axis))
+            out = xla_prequantized_matmul(
+                x_q[r : r + chunk], x_scale[r : r + chunk], w_q, w_s, x.dtype
+            )
+            outs.append(scatter_rows(out, axis))
         return jnp.concatenate(outs, 0)
 
     specs = (P(axis), P(axis), P(axis))
@@ -945,9 +943,9 @@ def arm(model: torch.nn.Module, token_buckets: list[int]) -> bool:
             is_xla_fp8_projection(layer.self_attn.mla_attn.o_proj) for layer in layers
         )
         logger.info(
-            "TPU_PREFILL_OPROJ_PER_CHUNK: o_proj runs per combine chunk on steps with "
-            "several chunks in %d of %d split layers (the rest: not an XLA "
-            "per-channel fp8 projection)",
+            "TPU_PREFILL_OPROJ_PER_CHUNK: o_proj can run per combine chunk on steps "
+            "with several chunks in %d of %d split layers (the rest: not an XLA "
+            "per-channel fp8 projection; each call also checks its operands)",
             per_chunk,
             len(layers),
         )
