@@ -25,6 +25,9 @@ from ...ops import col_chunk, round_up
 
 logger = logging.getLogger(__name__)
 
+# Sentinel first-pick position of an expert no row picked (`dedup_vec`); exact in f32.
+DEDUP_BIG = 1 << 20
+
 
 @dataclass(frozen=True)
 class MoEParams:
@@ -66,6 +69,11 @@ class MoEParams:
     zero_centered_norm: bool
     sh13_scaled: bool = True
     sh2_scaled: bool = True
+    # Resolved `MoETunables.dedup_vec` (EP `dedup_local` path, ER <= 128).
+    dedup_vec: bool = False
+    skip_pad: bool = False
+    exact_width: bool = False
+    local_wn: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +95,14 @@ class MoETunables:
     route_vec: bool = False
     topk_lanes: bool = False  # Batcher odd-even top-k on lanes for E >= 128
     moe_unroll: bool = False  # Unrolled expert tile loops + grouped expert refills
+    # Vectorized first-appearance dedup of routed experts (EP `dedup_local`, ER <= 128).
+    dedup_vec: bool = False
+    # Skip padded rows (`row >= moe_valid_rows[0]`) in router weights, gate, dedup.
+    skip_pad: bool = False
+    # Slice active `MR` rows in `PIPE_EP` when `MR < MB`.
+    exact_width: bool = False
+    # Rank-local 128-lane `wn` scratch and wcol scan on EP.
+    local_wn: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -100,6 +116,10 @@ class MoETunables:
         "route_vec": "approx",  # vectorized routing policy
         "topk_lanes": "approx",  # Batcher odd-even lane top-k
         "moe_unroll": "approx",  # unrolled expert tiles (not exact on TPU, bisect)
+        "dedup_vec": "exact",  # same hit list and order as the scalar dedup
+        "skip_pad": "approx",  # masks padded rows >= n_valid (exact on real rows)
+        "exact_width": "approx",  # slices active MR rows when MR < MB
+        "local_wn": "approx",  # rank-local 128-lane wn scratch/reduction on EP
     }
 
 
@@ -266,6 +286,24 @@ def derive_moe_params(
                 ", ".join(failed_rvec),
                 *log_key,
             )
+    dedup_vec = bool(
+        tt.dedup_vec
+        and not ecopy  # `dedup_local` path (no redundant-expert placement)
+        and not moe_tp  # EP: ER local experts fit the 128 lanes
+        and not dbg.row_mask
+        and 0 < er <= 128
+        and g.TOPK <= 128
+        and ex.B * g.TOPK < DEDUP_BIG
+    )
+    local_wn = bool(
+        tt.local_wn
+        and not moe_tp
+        and not ecopy
+        and g.E > 128
+        and g.E % 128 == 0
+        and er <= 128
+        and 128 % er == 0
+    )
     return MoEParams(
         H=g.H,
         E=g.E,
@@ -299,4 +337,8 @@ def derive_moe_params(
         zero_centered_norm=bool(getattr(g, "zero_centered_norm", True)),
         sh13_scaled=bool(sh13_scaled),
         sh2_scaled=bool(sh2_scaled),
+        dedup_vec=dedup_vec,
+        skip_pad=bool(tt.skip_pad),
+        exact_width=bool(tt.exact_width),
+        local_wn=local_wn,
     )

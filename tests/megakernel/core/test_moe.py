@@ -1575,3 +1575,211 @@ def test_moe_module_debug_forced_routing_and_row_mask_in_pallas():
         # Row 1's forced experts were masked out of `elist` by `moe_rows = [1, 0]`
         # (and `sh13`/`sh2` are zero), so row 1 receives 0 contribution!
         np.testing.assert_allclose(out_part[lyr, 1].astype(F32), 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("dedup_vec", "skip_pad", "exact_width", "local_wn", "E", "B", "R"),
+    [
+        (True, False, False, False, 128, 16, 2),
+        (True, True, False, False, 128, 16, 2),
+        (False, False, True, False, 128, 8, 2),
+        (True, True, True, True, 256, 8, 2),
+    ],
+    ids=[
+        "dedup_vec_r2",
+        "dedup_vec_skip_pad_r2",
+        "exact_width_b8_r2",
+        "e7_all_local_wn_e256_b8_r2",
+    ],
+)
+def test_moe_e7_tunables_in_pallas(
+    dedup_vec: bool,
+    skip_pad: bool,
+    exact_width: bool,
+    local_wn: bool,
+    E: int,
+    B: int,
+    R: int,
+):
+    """Verify `dedup_vec`, `skip_pad`, `exact_width`, and `local_wn` on EP."""
+    devs = jax.devices()
+    if R > 1 and len(devs) < R:
+        pytest.skip(f"requires {R} virtual CPU devices, found {len(devs)}")
+
+    H, IR, TOPK = 256, 128, 4
+    n_valid = B - 3 if skip_pad else B
+    base_tiles = dataclasses.replace(
+        TINY_TILES, bank=512 << 10, ebank=32 << 10, nbe=6, mb8=0
+    )
+    g = FakeGeometry(
+        L=1,
+        att_every=1,
+        H=H,
+        NH=2 * R,
+        NKV=R,
+        HD=128,
+        E=E,
+        TOPK=TOPK,
+        I=IR,
+        IS=128 * R,
+        moe_tp=False,
+        e_slots=0,
+    )
+    moe = MoEModule(moe_tp=False, e_slots=0)
+    ms = ModelSpec("moe_e7", config=g, layer_type=LayerType("lt", slots=(moe,)))
+
+    mt_probe = MoETunables(
+        pipe=False,
+        pipe_ep=True,
+        r2_direct_store=True,
+        topk_lanes=True,
+        dedup_vec=dedup_vec,
+        skip_pad=skip_pad,
+        exact_width=exact_width,
+        local_wn=local_wn,
+    )
+    ex_probe = ExecSpec(
+        B=B,
+        T=1,
+        R=R,
+        ctx=128,
+        stack_e=True,
+        tiles=dataclasses.replace(base_tiles, modules={"moe": mt_probe}),
+        interpret=True,
+    )
+    cp_probe, scr_probe = _build_moe_test_scratch(ms, ex_probe)
+    mp_probe = cp_probe.module("moe")
+    assert mp_probe.PIPE_EP is True
+    assert mp_probe.dedup_vec is dedup_vec
+    assert mp_probe.skip_pad is skip_pad
+    assert mp_probe.exact_width is exact_width
+    assert mp_probe.local_wn is local_wn
+    assert scr_probe["wn"].shape == (ex_probe.MR, 128 if local_wn else E)
+
+    p = cp_probe.plan
+    wsh = planner.weight_shapes(ms, ex_probe, p)
+    ER = E // R
+
+    keys = jax.random.split(
+        jax.random.PRNGKey(505 + E + B + int(skip_pad) + int(local_wn)), 7
+    )
+    hid = jax.random.normal(keys[0], (ex_probe.M, H), dtype=BF16) * 0.5
+    router = jax.random.normal(keys[1], (1, H, E), dtype=BF16) * 0.15
+    e13 = (jax.random.normal(keys[2], (R, 1, ER, H, 2 * IR), dtype=F32) * 0.3).astype(
+        FP8
+    )
+    e2 = (jax.random.normal(keys[3], (R, 1, ER, IR, H), dtype=F32) * 0.3).astype(FP8)
+    e13_s = jax.random.uniform(
+        keys[4], (R, 1, ER, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
+    )
+    e2_s = jax.random.uniform(keys[5], (R, 1, ER, H), dtype=F32, minval=0.1, maxval=0.3)
+
+    sm = jnp.zeros((R, 1, 1, p.smalls_width), dtype=F32)
+    o_pn, w_pn = p.smalls_layout["post_norm"]
+    sm = sm.at[:, :, 0, o_pn : o_pn + w_pn].set(0.1)
+
+    w_by_name = {k: jnp.zeros((R, *wsh[k][0]), dtype=wsh[k][1]) for k in p.w_names}
+    w_by_name["router"] = jnp.broadcast_to(router[None], (R, 1, H, E)).reshape(
+        R, *wsh["router"][0]
+    )
+    w_by_name["e13"] = e13.reshape(R, *wsh["e13"][0])
+    w_by_name["e2"] = e2.reshape(R, *wsh["e2"][0])
+    w_by_name["smalls"] = sm
+    w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(R, *wsh["es"][0])
+
+    def _run(mt_v: MoETunables) -> jax.Array:
+        ex_v = dataclasses.replace(
+            ex_probe, tiles=dataclasses.replace(base_tiles, modules={"moe": mt_v})
+        )
+        cp_v, scr_v = _build_moe_test_scratch(ms, ex_v)
+        p_v = cp_v.plan
+        s_names_v = list(scr_v.keys())
+        has_valid = mt_v.skip_pad
+
+        def body(pos_ref, hid_ref, *rest):
+            n_w, n_o = len(p_v.w_names), len(p_v.o_names)
+            W = dict(zip(p_v.w_names, rest[:n_w]))
+            k_ = n_w
+            extra = {"moe_valid_rows": rest[k_]} if has_valid else {}
+            k_ += int(has_valid)
+            out_refs = dict(zip(p_v.o_names, rest[k_ : k_ + n_o]))
+            scr = dict(zip(s_names_v, rest[k_ + n_o :]))
+            me = lax.axis_index("tp").astype(I32) if R > 1 else jnp.int32(0)
+            ring = _FakeMoEStream(cp_v.stream, W, scr)
+            ctx = MiniCtx(
+                g=g,
+                ex=ex_v,
+                core_plan=cp_v,
+                pos_ref=pos_ref,
+                W=W,
+                ST={},
+                O=out_refs,
+                extra=extra,
+                scr=scr,
+                me=me,
+                stream=ring,
+                comm=None,
+            )
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).start()
+            moe.prologue(ctx)
+            scr["res"][...] = hid_ref[: ex_v.MB].astype(F32)
+            scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
+            moe.init_buffers(ctx)
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).wait()
+            moe.on_layer_start(ctx, jnp.int32(0), jnp.int32(0))
+            ctx.apply_input_norm(moe.input_norm, jnp.int32(0))
+            part = moe.emit(ctx, jnp.int32(0), jnp.int32(0))
+            out_refs["hidden"][: ex_v.MB] = part.astype(BF16)
+
+        in_specs = (
+            [
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ]
+            + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in p_v.w_names]
+            + ([pl.BlockSpec(memory_space=pltpu.SMEM)] if has_valid else [])
+        )
+        call = pl.pallas_call(
+            body,
+            out_shape=[jax.ShapeDtypeStruct((ex_v.M, H), BF16)],
+            in_specs=in_specs,
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            scratch_shapes=[scr_v[k] for k in s_names_v],
+            interpret=pltpu.InterpretParams(),
+        )
+        pos = jnp.zeros((B,), dtype=I32)
+        ws = [w_by_name[k] for k in p_v.w_names]
+        valid_arg = [jnp.array([n_valid], dtype=I32)] if has_valid else []
+        mesh = Mesh(devs[:R], ("tp",))
+        step = jax.jit(
+            jax.shard_map(
+                lambda pos_i, h_i, *rest_i: call(
+                    pos_i,
+                    h_i[0],
+                    *[w[0] for w in rest_i[: len(p_v.w_names)]],
+                    *rest_i[len(p_v.w_names) :],
+                )[0][None],
+                mesh=mesh,
+                in_specs=(
+                    P(),
+                    P("tp"),
+                    *(P("tp") for _ in p_v.w_names),
+                    *(P() for _ in valid_arg),
+                ),
+                out_specs=P("tp"),
+                check_vma=False,
+            )
+        )
+        out = step(pos, jnp.broadcast_to(hid[None], (R, ex_v.M, H)), *ws, *valid_arg)
+        return jnp.sum(out[:, :B].astype(F32), axis=0)
+
+    ref = _run(MoETunables(pipe=False, pipe_ep=True))
+    got = _run(mt_probe)
+    assert float(jnp.max(jnp.abs(ref[:n_valid]))) >= 0.05
+    np.testing.assert_allclose(got[:n_valid], ref[:n_valid], atol=2e-2, rtol=2e-2)
+    if skip_pad:
+        np.testing.assert_array_equal(got[n_valid:B], 0.0)
