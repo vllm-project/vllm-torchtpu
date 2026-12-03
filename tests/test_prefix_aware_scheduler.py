@@ -479,6 +479,37 @@ def test_local_prefix_hit_forwards_max_cache_hit_length(monkeypatch):
     assert seen == [500]
 
 
+def test_the_memo_never_serves_a_hit_past_the_prefix_cache_hit_limit(monkeypatch):
+    """vLLM 0.34 bounds a request's prefix cache hit by its
+    ``prefix_cache_hit_limit`` (a prompt-scoring request reads only up to its
+    first scored row). The memoised warmth lookup takes that bound, and the
+    admission lookup never returns a longer hit from the memo."""
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    def base_hit(self, request, max_cache_hit_length=None):
+        # vLLM's own lookup applies the request's limit.
+        hit = request.get_max_cache_hit_length(max_cache_hit_length)
+        return "blocks", hit, 0, False
+
+    monkeypatch.setattr(Scheduler, "_get_local_prefix_cache_hit", base_hit)
+    monkeypatch.setattr(prefix_change_log, "epoch_installed", lambda: True)
+    r = _make_request("r", num_tokens=1000, prefix_cache_hit_limit=100)
+    s = _make_scheduler([r], {"r": 900})
+    s.connector = None
+    pool = SimpleNamespace(cached_block_hash_to_block={}, _tpu_prefix_cache_epoch=3)
+    s.kv_cache_manager.block_pool = pool
+    s.kv_cache_manager.enable_kv_cache_events = False
+    s.kv_cache_manager.prefix_cache_lookup_enabled = lambda req: True
+    s.kv_cache_manager.create_kv_cache_blocks = lambda blocks: blocks
+
+    assert s._prefix_warmth(r) == 100
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called_once_with(
+        r.block_hashes, 100
+    )
+    assert s._get_local_prefix_cache_hit(r)[1] <= 100
+    assert s._get_local_prefix_cache_hit(r, 500)[1] <= 100
+
+
 def _init_with(monkeypatch, kv_transfer_config, calls=None):
     def fake_init(self, *args, **kwargs):
         self.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
