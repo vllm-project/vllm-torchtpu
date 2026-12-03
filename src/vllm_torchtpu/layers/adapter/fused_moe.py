@@ -36,7 +36,7 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[tuple[int, str, bool, Any, bool], Callable] = {}
 _load_kmajor_fp4_op = None
-_requant_kmajor_fp4_ops: dict[int, Callable] = {}
+_requant_kmajor_fp4_ops: dict[tuple[int, bool], Callable] = {}
 _quantize_native_fp4_kmajor_ops: dict[tuple[int, bool], Callable] = {}
 
 
@@ -104,7 +104,7 @@ def load_kmajor_fp4(w_u8: torch.Tensor) -> torch.Tensor:
 
 
 def requant_load_kmajor_fp4(
-    w_u8: torch.Tensor, scale_f: torch.Tensor, block: int
+    w_u8: torch.Tensor, scale_f: torch.Tensor, block: int, bf16_scale: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """W4A8 requant + K-major load in one JAX op (matches tpu-inference). Takes
     the packed uint8 weight ``[..., N, K//2]`` + its fused fp32 block-16 scale
@@ -113,14 +113,33 @@ def requant_load_kmajor_fp4(
     K//block, 1, N]``. Doing the dequant+requant in JAX (vs torch) avoids
     materializing the dequantized weight on the host and rounds to fp4 with the
     same cast the kernel reads."""
-    op = _requant_kmajor_fp4_ops.get(block)
+    key = (block, bf16_scale)
+    op = _requant_kmajor_fp4_ops.get(key)
     if op is None:
         op = pallas.jax_op(
-            f"pallas::nvfp4_requant_kmajor_b{block}",
-            functools.partial(requant_unpack_kmajor, block=block),
+            f"pallas::nvfp4_requant_kmajor_b{block}{'_bf16s' if bf16_scale else ''}",
+            functools.partial(
+                requant_unpack_kmajor, block=block, bf16_scale=bf16_scale
+            ),
         )
-        _requant_kmajor_fp4_ops[block] = op
+        _requant_kmajor_fp4_ops[key] = op
     return op(w_u8, scale_f)
+
+
+_pack_scale_bf16_op: Callable | None = None
+
+
+def pack_scale_bf16(scale: torch.Tensor) -> torch.Tensor:
+    """f32 kernel scale ``[..., N]`` -> int32 ``[..., N/2]``, two bf16 per
+    word (kernels/megablox/fp4_scale_pack.py, TPU_MOE_FP4_SCALE_BF16)."""
+    global _pack_scale_bf16_op
+    if _pack_scale_bf16_op is None:
+        from vllm_torchtpu.kernels.megablox import fp4_scale_pack
+
+        _pack_scale_bf16_op = pallas.jax_op(
+            "pallas::nvfp4_pack_scale_bf16", fp4_scale_pack.pack
+        )
+    return _pack_scale_bf16_op(scale)
 
 
 def quantize_native_fp4_kmajor(

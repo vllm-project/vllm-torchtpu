@@ -267,7 +267,7 @@ def tp_slices_from_received(
 
 
 def requant_unpack_kmajor(
-    w_packed: jax.Array, scale_f: jax.Array, block: int
+    w_packed: jax.Array, scale_f: jax.Array, block: int, bf16_scale: bool = False
 ) -> tuple[jax.Array, jax.Array]:
     """W4A8 requantization in JAX: unpack the checkpoint block-16 fp4 weight,
     dequantize with its fused scale, requantize to ``block`` fp4, and lay out
@@ -289,6 +289,10 @@ def requant_unpack_kmajor(
     fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
     blocked = dequant.reshape(*dequant.shape[:-1], size_k // block, block)
     scale = jnp.max(jnp.abs(blocked), axis=-1, keepdims=True) * (1.0 / fp4_max)
+    if bf16_scale:
+        # TPU_MOE_FP4_SCALE_BF16: quantize against the scale the kernel will
+        # read (bf16, nearest); the clip takes the block max if it rounded down.
+        scale = scale.astype(jnp.bfloat16).astype(jnp.float32)
     scale_inv = jnp.where(scale == 0, 0.0, 1.0 / scale)
     requant = jnp.clip(blocked * scale_inv, -fp4_max, fp4_max).astype(jnp.float4_e2m1fn)
     requant = requant.reshape(*dequant.shape[:-1], size_k)  # [..., N, K]
@@ -1210,6 +1214,13 @@ def fused_moe_func(
         w1_scale = jnp.expand_dims(w1_scale, 2)
     if w2_scale is not None and w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
+    # TPU_MOE_FP4_SCALE_BF16 packed scales: the routed GMM path reads them
+    # (streamed decode kernel; gmm_v2 unpacks); the dense-expert kernels get
+    # f32 (unused, and so dropped by XLA, unless one of them is selected).
+    from vllm_torchtpu.kernels.megablox import fp4_scale_pack
+
+    w1_scale_f = fp4_scale_pack.maybe_unpack(w1_scale)
+    w2_scale_f = fp4_scale_pack.maybe_unpack(w2_scale)
 
     num_tokens, hidden_size = hidden_states.shape
     shared = None
@@ -1286,8 +1297,8 @@ def fused_moe_func(
         hidden_states,
         w1,
         w2,
-        w1_scale,
-        w2_scale,
+        w1_scale_f,
+        w2_scale_f,
         w1_bias,
         w2_bias,
         activation=activation,
@@ -1299,7 +1310,7 @@ def fused_moe_func(
             hidden_states = _zero_non_finite(hidden_states)
         return _with_shared(
             dense_expert_moe(
-                hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
+                hidden_states, w1, w2, w1_scale_f, w2_scale_f, topk_weights, topk_ids
             ),
             shared,
         )
@@ -1320,8 +1331,8 @@ def fused_moe_func(
             hidden_states,
             w1,
             w2,
-            w1_scale,
-            w2_scale,
+            w1_scale_f,
+            w2_scale_f,
             activation=activation,
             sparse_rows=sparse_rows,
         )
@@ -1336,8 +1347,8 @@ def fused_moe_func(
                 hidden_states,
                 w1,
                 w2,
-                w1_scale,
-                w2_scale,
+                w1_scale_f,
+                w2_scale_f,
                 topk_weights,
                 topk_ids,
                 activation=activation,

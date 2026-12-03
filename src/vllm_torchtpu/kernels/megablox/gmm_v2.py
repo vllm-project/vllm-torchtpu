@@ -28,6 +28,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels.megablox import fp4_scale_pack as _sp
 
 
 # Util.
@@ -2291,6 +2292,9 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
+    # TPU_MOE_FP4_SCALE_BF16 packs the scales for the streamed decode kernel;
+    # this kernel reads f32 (one XLA unpack per call, prefill-sized calls).
+    rhs_scale = _sp.maybe_unpack(rhs_scale)
     cfgs = make_gmm_configs(
         lhs,
         rhs,
@@ -2447,7 +2451,7 @@ def _mlp_fusable(cfgs1: GmmConfigs, cfgs2: GmmConfigs, vmem_limit_bytes: int) ->
     )
 
 
-_stream_logged: set[int] = set()
+_stream_logged: set[tuple[int, bool]] = set()
 
 
 def _decode_stream_spec() -> tuple[int, int, int] | None:
@@ -2457,14 +2461,17 @@ def _decode_stream_spec() -> tuple[int, int, int] | None:
     return gmm_decode_stream.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
 
 
-def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
-    if size_m in _stream_logged:
+def _log_stream_once(
+    size_m: int, chunk: int, slots: int, max_m: int, packed: bool = False
+) -> None:
+    if (size_m, packed) in _stream_logged:
         return
-    _stream_logged.add(size_m)
+    _stream_logged.add((size_m, packed))
     args = (
         "TPU_GMM_V2_DECODE_STREAM=%s on: gmm_v2_mlp size_m=%d runs the streamed "
-        "decode MLP kernel (chunk rows %d, slots %d, max size_m %d)",
+        "decode MLP kernel (chunk rows %d, slots %d, max size_m %d, scales %s)",
         os.environ.get("TPU_GMM_V2_DECODE_STREAM"), size_m, chunk, slots, max_m,
+        "bf16x2 int32 (TPU_MOE_FP4_SCALE_BF16)" if packed else "f32",
     )
     try:
         from vllm_torchtpu.logger import init_logger
@@ -2546,7 +2553,9 @@ def gmm_v2_mlp(
             )
             is None
         ):
-            _log_stream_once(padded_size_m, chunk, slots, max_m)
+            _log_stream_once(
+                padded_size_m, chunk, slots, max_m, _sp.is_packed(rhs1_scale)
+            )
             return gmm_decode_stream.gmm_decode_stream_mlp(
                 lhs,
                 rhs1,
@@ -2561,6 +2570,10 @@ def gmm_v2_mlp(
                 slots=slots,
                 max_group_size=max_group_size,
             )[:size_m]
+    # Packed bf16 scales (TPU_MOE_FP4_SCALE_BF16) feed only the streamed
+    # kernel above; the tiled kernels read f32.
+    rhs1_scale = _sp.maybe_unpack(rhs1_scale)
+    rhs2_scale = _sp.maybe_unpack(rhs2_scale)
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     common = dict(

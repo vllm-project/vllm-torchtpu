@@ -89,6 +89,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     prebuild_fused_moe_shared_kernel,
+    pack_scale_bf16,
     requant_load_kmajor_fp4,
 )
 from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_fp4
@@ -183,18 +184,42 @@ def _requant_moe_w4a8(
     )
 
 
-def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
-    """Prepare a candidate weight set without replacing checkpoint tensors."""
+def _scale_bf16_skip_reason(layer, op, adaptive: bool) -> str | None:
+    """None if TPU_MOE_FP4_SCALE_BF16 may pack this layer's scales: only the
+    routed GMM path (streamed decode kernel / gmm_v2) reads the packed form."""
+    if not envs.TPU_MOE_FP4_SCALE_BF16:
+        return "off"
+    if op is not None or adaptive:
+        return "fused EP / adaptive MoE layer"
+    if envs.TPU_MOE_DUAL_LAYOUT_MAX_TOKENS:
+        return "TPU_MOE_DUAL_LAYOUT_MAX_TOKENS"
+    if envs.TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS:
+        return "TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS"
+    if enable_pipelined_collective_and_compute():
+        return "pipelined MoE collectives"
+    from vllm_torchtpu.kernels.megablox import fp4_scale_pack
+
+    hidden, two_i = layer.w13_weight.shape[-1] * 2, layer.w13_weight.shape[1]
+    if not (fp4_scale_pack.supports(hidden) and fp4_scale_pack.supports(two_i)):
+        return f"scale columns not a multiple of {fp4_scale_pack.COLS}"
+    return None
+
+
+def _prepare_moe_weights(
+    layer, w13_scale_f, w2_scale_f, requant_block, bf16_scale: bool = False
+):
+    """Prepare a candidate weight set without replacing checkpoint tensors.
+    ``bf16_scale``: the jax requant quantizes against bf16-rounded scales."""
     w13, w2 = layer.w13_weight.data, layer.w2_weight.data
     if requant_block:
         requant_block = int(requant_block)
         hidden, inter = w13.shape[-1] * 2, w2.shape[-1] * 2
         if hidden % requant_block == 0 and inter % requant_block == 0:
             w13, s13 = requant_load_kmajor_fp4(
-                fresh_buffer(w13), w13_scale_f, requant_block
+                fresh_buffer(w13), w13_scale_f, requant_block, bf16_scale
             )
             w2, s2 = requant_load_kmajor_fp4(
-                fresh_buffer(w2), w2_scale_f, requant_block
+                fresh_buffer(w2), w2_scale_f, requant_block, bf16_scale
             )
             return (w13, w2, s13, s2), f"FP4 (jax requant block-{requant_block})"
         # Pad each gate/up half and w2's contracting dimension together.
@@ -456,8 +481,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             raise NotImplementedError(
                 "VLLM_TPU_MOE_REDUNDANT_EXPERTS with an admitted fused EP MoE layer"
             )
+        bf16_skip = _scale_bf16_skip_reason(
+            layer, op, self._use_adaptive_fused_moe
+        )
         weights, mode = _prepare_moe_weights(
-            layer, w13_scale_f, w2_scale_f, requant_block
+            layer, w13_scale_f, w2_scale_f, requant_block, bf16_skip is None
         )
         if op is not None:
             validate_prepared = (
@@ -520,6 +548,27 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         moe_redundant.install(layer)
         moe_permute.install(layer)
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
+        if bf16_skip is None and moe_tp_dense.active(layer):
+            bf16_skip = "TP-dense MoE"
+        if bf16_skip is None:
+            # After every f32 consumer above (TP-dense reads w13_scale_4d).
+            layer.w13_weight_scale = torch.nn.Parameter(
+                pack_scale_bf16(w13_scale_4d), requires_grad=False
+            )
+            layer.w2_weight_scale = torch.nn.Parameter(
+                pack_scale_bf16(w2_scale_4d), requires_grad=False
+            )
+            if layer.w13_weight.device.type == "tpu":
+                synchronize_tensors([layer.w13_weight_scale, layer.w2_weight_scale])
+            logger.info_once(
+                "TPU_MOE_FP4_SCALE_BF16 on: NVFP4 MoE scales stored as bf16 "
+                "pairs in int32 (%s), w13_scale=%s w2_scale=%s",
+                mode,
+                list(layer.w13_weight_scale.shape),
+                list(layer.w2_weight_scale.shape),
+            )
+        elif bf16_skip != "off":
+            logger.info_once("TPU_MOE_FP4_SCALE_BF16 skipped: %s", bf16_skip)
         moe_route_trace.register(layer)
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()

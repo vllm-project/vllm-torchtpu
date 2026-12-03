@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     TPU_MOE_REPLICA_ASSIGN_FAST: bool = False
     TPU_MOE_REPLICA_ASSIGN_MOVES: bool = False
     TPU_MOE_NVFP4_SKIP_PADDED: bool = False
+    TPU_MOE_FP4_SCALE_BF16: bool = False
     TPU_MINIMAX_M3_INDEXER_DECODE_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_PREFILL_OPT: str = ""
     TPU_MINIMAX_M3_INDEXER_DECODE_K21: str = ""
@@ -1497,6 +1498,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # but today they route like real tokens and every expert they touch costs
     # its weight read. Needs TPU_MOE_SKIP_PADDED_TOKENS=1. Default off.
     "TPU_MOE_NVFP4_SKIP_PADDED": env_bool("TPU_MOE_NVFP4_SKIP_PADDED"),
+    # NVFP4 MoE on the routed GMM path: keep the requantized fp4 block scales
+    # as bf16, two per int32 word (kernels/megablox/fp4_scale_pack.py), not
+    # f32. The weight is requantized with the bf16-rounded scale. The streamed
+    # decode kernel (TPU_GMM_V2_DECODE_STREAM, + fold) reads the words and
+    # decodes them in VMEM: -2.9% of the decode MoE weight bytes and ~0.9 MB
+    # less HBM per expert. gmm_v2 (prefill-sized calls) unpacks to f32 per
+    # call. Not bitwise vs f32 scales (scale rounding); target only. Skipped
+    # (logged) with fused EP / adaptive MoE, TP-dense, dual layout, mega MoE,
+    # pipelined collectives. Default off.
+    "TPU_MOE_FP4_SCALE_BF16": env_bool("TPU_MOE_FP4_SCALE_BF16"),
     # NVFP4 decode MoE: run gmm_v2_mlp calls of at most <max size_m> rows as
     # one streamed kernel (kernels/megablox/gmm_decode_stream.py) that feeds
     # every hit expert's gate_up then down weights as <chunk_rows>-row k-slices
