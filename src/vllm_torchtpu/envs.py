@@ -1264,6 +1264,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_GC_TRACE": env_bool("TPU_GC_TRACE", default=False),
     # Host Engram round trip: copy rows of small steps on the calling thread and
     # wait slot consumers inside the hash download's device sync. Same bytes.
+    # Default off until each of the 2 parts has its own A/B data
+    # (deepseek_v41/common/host_gather.py, host_transfer.py).
     "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM": env_bool("VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM"),
 }
 

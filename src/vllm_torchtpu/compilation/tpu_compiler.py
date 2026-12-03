@@ -152,6 +152,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+    # Host-side Engram row copies and slot syncs around the compiled stages.
+    "VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # Host-side Dynamic EPLB controller/mover tuning knobs; only

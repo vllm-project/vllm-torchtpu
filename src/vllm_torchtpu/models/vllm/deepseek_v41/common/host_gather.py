@@ -13,8 +13,9 @@ from numba import njit
 
 from vllm_torchtpu import envs
 
-# Below this many tokens a pool thread's wake-up (~0.15 ms) costs more than the
-# rows it would copy (~4 us per token), so the caller copies them all.
+# Decode-sized steps (fewer tokens) copy every row on the calling thread; larger
+# steps split the rows with a pool thread. Not a measured crossover: splitting
+# saves ~2 us per token (~4 us per row copied) against a ~0.15 ms wake-up.
 _POOL_MIN_TOKENS = 128
 
 
