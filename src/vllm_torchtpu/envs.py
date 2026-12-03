@@ -257,6 +257,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PAW_SKIP_FULL: bool = False
     VLLM_TPU_SPLIT_DIRECT_CALL: bool = False
     VLLM_TPU_GDN_WINDOW_LOG: bool = False
+    VLLM_TPU_GDN_SEED_COPY_PACKED: bool = False
+    VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK: int = 0
     TPU_QWEN4_HC_UP_ROW_MAJOR: bool = False
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
@@ -1751,6 +1753,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rows; the runner copies checkpoint 0 and migrates the read offset on
     # block crossings.
     "VLLM_TPU_GDN_WINDOW_LOG": env_bool("VLLM_TPU_GDN_WINDOW_LOG", default=False),
+    # Upload a step's mamba seed-copy index tensors in one H2D per dtype and
+    # take device views, instead of one upload per tensor (host-only).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED": env_bool(
+        "VLLM_TPU_GDN_SEED_COPY_PACKED", default=False
+    ),
+    # Compare packed device views with per-tensor host arrays for the first N
+    # packed crossing steps and raise on any mismatch (0 = off).
+    "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK": env_nonnegative_int(
+        "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK", 0
+    ),
     # Materialize each hyper-connection's input_mix_weight_up with a row-major
     # ({1,0}) device layout at load (runner/utils.py).
     "TPU_QWEN4_HC_UP_ROW_MAJOR": env_bool("TPU_QWEN4_HC_UP_ROW_MAJOR", default=False),
