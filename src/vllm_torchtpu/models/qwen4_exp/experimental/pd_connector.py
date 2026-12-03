@@ -839,6 +839,15 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         if staging is None:
             return
         staging.warm_repack()
+        warm_l2 = getattr(staging, "warm_repack_l2", None)
+        if warm_l2 is not None:
+            seconds = warm_l2()
+            if seconds is not None:
+                logger.info(
+                    "Qwen PD repack L2 rank%d: descriptor program warmed in %.1f s",
+                    self.tp_rank,
+                    seconds,
+                )
 
     def _producer_route(self, layout):
         """QWEN4_EXP_PD_ROUTED_DST on a TP1 pipeline producer: its staged
