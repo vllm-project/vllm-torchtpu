@@ -154,6 +154,8 @@ if TYPE_CHECKING:
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
+    # The dtype of the per-token scale factors.
+    TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE: str = "bfloat16"
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
     RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
@@ -1119,6 +1121,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
+    # Dtype of the per-token scale stored next to each token's packed FP4 K/V
+    # when --kv-cache-dtype nvfp4 is used with the batched RPA (CUSTOM) backend.
+    "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE": env_with_choices(
+        "TPU_KV_CACHE_PER_TOKEN_SCALE_DTYPE",
+        "bfloat16",
+        ["bfloat16", "bf16", "float32", "fp32"],
+        case_sensitive=False,
+    ),
     # With DefaultModelLoader (dense and MoE models), evict the host page cache
     # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
     # has loaded every model (target and draft). The ranks of this engine's
