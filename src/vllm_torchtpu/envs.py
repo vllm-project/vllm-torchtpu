@@ -2496,7 +2496,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # off), covering both TPU_FUSED_NORM_QKVA prequantized buckets and
     # non-prequant buckets (e.g. 80..224). Migration/perf-tradeoff selector
     # (R-6.2) until decode A/B fixes a single cutover constant.
-    "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_int(
+    "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS": env_nonnegative_int(
         "TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS", 0
     ),
     # With TPU_PREFILL_ROTATED_COLLECTIVES: o_proj's per-channel fp8 matmul runs
