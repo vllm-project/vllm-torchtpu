@@ -475,16 +475,23 @@ def _read_offset_scatter_operands(
 
 _RO_FOLD_LOG_EVERY = 2000
 
-_tpu_compile = torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-_reset_read_offsets_compiled = _tpu_compile(_reset_read_offsets_impl)
-_rollback_offsets_seed_compiled = _tpu_compile(_rollback_offsets_seed_impl)
-_update_read_offsets_compiled = _tpu_compile(_update_read_offsets_impl)
-_rollback_offsets_migrate_compiled = _tpu_compile(_rollback_offsets_migrate_impl)
-_spec_seed_rows_compiled = _tpu_compile(_spec_seed_rows_impl)
+_reset_read_offsets_compiled = helper_compile("reset_read_offsets")(
+    _reset_read_offsets_impl
+)
+_rollback_offsets_seed_compiled = helper_compile("rollback_offsets_seed")(
+    _rollback_offsets_seed_impl
+)
+_update_read_offsets_compiled = helper_compile("update_read_offsets")(
+    _update_read_offsets_impl
+)
+_rollback_offsets_migrate_compiled = helper_compile("rollback_offsets_migrate")(
+    _rollback_offsets_migrate_impl
+)
+_spec_seed_rows_compiled = helper_compile("spec_seed_rows")(_spec_seed_rows_impl)
 
 # Strip any dynamic-dim marks a caller's tensor carries (see eagle3).
 _verify_candidates_compiled = _static_shape_args(
-    _tpu_compile(vocab_shard_verify.verify_candidates_impl)
+    helper_compile("verify_candidates")(vocab_shard_verify.verify_candidates_impl)
 )
 # Spec steps between VERIFY_SHARD counter lines.
 _VERIFY_SHARD_LOG_STEPS = 200
@@ -569,7 +576,9 @@ def _verify_fused_impl(
 
 
 # Strip any dynamic-dim marks a caller's tensor carries (see eagle3).
-_verify_fused_compiled = _static_shape_args(_tpu_compile(_verify_fused_impl))
+_verify_fused_compiled = _static_shape_args(
+    helper_compile("verify_fused")(_verify_fused_impl)
+)
 
 
 def _vps_verify_impl(
@@ -630,7 +639,9 @@ def _vps_verify_impl(
     return out, *_read_offset_scatter_operands(out, ro_num_reqs, ro_groups, ro_dtype)
 
 
-_vps_verify_compiled = _static_shape_args(_tpu_compile(_vps_verify_impl))
+_vps_verify_compiled = _static_shape_args(
+    helper_compile("vps_verify")(_vps_verify_impl)
+)
 
 
 def _vps_verify_fb_impl(
@@ -703,7 +714,9 @@ def _vps_verify_fb_impl(
     )
 
 
-_vps_verify_fb_compiled = _static_shape_args(_tpu_compile(_vps_verify_fb_impl))
+_vps_verify_fb_compiled = _static_shape_args(
+    helper_compile("vps_verify_fb")(_vps_verify_fb_impl)
+)
 
 
 def _vps_verify_rng_impl(
@@ -812,7 +825,9 @@ def _vps_verify_rng_impl(
     )
 
 
-_vps_verify_rng_compiled = _static_shape_args(_tpu_compile(_vps_verify_rng_impl))
+_vps_verify_rng_compiled = _static_shape_args(
+    helper_compile("vps_verify_rng")(_vps_verify_rng_impl)
+)
 
 
 def _vfy_one_impl(
@@ -889,7 +904,7 @@ def _vfy_one_impl(
     return tokens, acc, ro_idx, ro_vals, *seed_fn(tokens, *seed_args)
 
 
-_vfy_one_compiled = _static_shape_args(_tpu_compile(_vfy_one_impl))
+_vfy_one_compiled = _static_shape_args(helper_compile("vfy_one")(_vfy_one_impl))
 
 
 def _vfy_one_rng_impl(
@@ -958,7 +973,9 @@ def _vfy_one_rng_impl(
     return tokens, acc, ro_idx, ro_vals, al, nxt, *seed_fn(tokens, *seed_args)
 
 
-_vfy_one_rng_compiled = _static_shape_args(_tpu_compile(_vfy_one_rng_impl))
+_vfy_one_rng_compiled = _static_shape_args(
+    helper_compile("vfy_one_rng")(_vfy_one_rng_impl)
+)
 
 
 def _vfy_rss_bytes() -> int | None:
@@ -4684,7 +4701,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("tpu_pin_drafts_to_rank0")
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -13888,13 +13905,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("select_sample_hidden_states")
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_distributed_topk_topp")
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -13916,7 +13933,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("sample_distributed_pure_temp")
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -13931,7 +13948,7 @@ class TPUModelRunner(GPUModelRunner):
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("select_mixed_distributed_tokens")
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
