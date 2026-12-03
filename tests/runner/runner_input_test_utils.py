@@ -54,11 +54,18 @@ def _make_runner(
     uses_mrope=False,
     mtp_enabled=False,
     pcp_size=2,
+    dp_size=1,
+    dp_rank=0,
+    enable_ep=False,
     max_num_reqs=8,
     block_size=16,
 ):
     num_reqs = len(scheduled_tokens)
-    max_model_len = max(64, max(prompt_tokens) + 16)
+    max_seq_len = max(
+        max(int(p), int(c) + int(s))
+        for p, c, s in zip(prompt_tokens, num_computed_tokens, scheduled_tokens)
+    )
+    max_model_len = max(64, max_seq_len + 16)
     target_num_reqs = max_num_reqs
     max_num_tokens = max(token_paddings)
 
@@ -87,19 +94,48 @@ def _make_runner(
     runner._pp_handoff = None
     runner._adaptive_verification = None
     runner._routed_experts = None
-    runner.scheduler_config = SimpleNamespace(async_scheduling=False)
+    runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state
+    runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state
+    runner.dp_size = dp_size
+    runner.dp_rank = dp_rank
+    runner.scheduler_config = SimpleNamespace(
+        async_scheduling=False,
+        max_num_batched_tokens=max_num_tokens,
+        max_num_scheduled_tokens=None,
+    )
     runner.parallel_config = SimpleNamespace(
         prefill_context_parallel_size=pcp_size,
         cp_kv_cache_interleave_size=block_size,
         decode_context_parallel_size=1,
         pipeline_parallel_size=1,
+        data_parallel_size=dp_size,
+        data_parallel_rank=dp_rank,
+        tensor_parallel_size=1,
+        world_size=dp_size * pcp_size,
+        enable_expert_parallel=enable_ep,
+        is_moe_model=enable_ep,
+        use_sequence_parallel_moe=False,
+    )
+    runner._dp_lockstep_enabled = types.MethodType(
+        TPUModelRunner._dp_lockstep_enabled,
+        runner,
+    )
+    runner._dp_num_tokens_across_dp = types.MethodType(
+        TPUModelRunner._dp_num_tokens_across_dp,
+        runner,
+    )
+    runner._prompt_logprob_rows_per_call = types.MethodType(
+        TPUModelRunner._prompt_logprob_rows_per_call,
+        runner,
     )
     runner.vllm_config = SimpleNamespace(
         parallel_config=runner.parallel_config,
         scheduler_config=runner.scheduler_config,
         speculative_config=None,
         kv_transfer_config=None,
-        compilation_config=SimpleNamespace(static_forward_context={}),
+        compilation_config=SimpleNamespace(
+            static_forward_context={}, fast_moe_cold_start=False
+        ),
     )
     runner.sequence_layout_planner = create_sequence_layout_planner(runner.vllm_config)
     runner.pcp_manager = None
@@ -194,7 +230,9 @@ def _make_runner(
         runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
 
         def fill_mrope_positions(_scheduler_output):
-            positions = torch.arange(max_num_tokens + 1, dtype=torch.int32)
+            positions = torch.arange(
+                runner.mrope_positions.cpu.shape[1], dtype=torch.int32
+            )
             runner.mrope_positions.cpu[0] = positions
             runner.mrope_positions.cpu[1] = positions + 1000
             runner.mrope_positions.cpu[2] = positions + 2000
@@ -209,7 +247,7 @@ def _make_runner(
             dtype=torch.int32,
         )
 
-    pages_per_req = max(4, (max(prompt_tokens) + block_size - 1) // block_size)
+    pages_per_req = max(4, (max_seq_len + block_size - 1) // block_size)
     block_tables = torch.zeros((num_reqs, pages_per_req), dtype=torch.int32)
     next_block = 0
     for req_idx, seq_len in enumerate(prompt_tokens):
@@ -286,6 +324,7 @@ def _scheduler_output(scheduled_tokens):
             f"req{i}": int(n) for i, n in enumerate(scheduled_tokens)
         },
         scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
     )
 
 
@@ -366,6 +405,7 @@ def _make_sample_runner(
         ),
         _routed_experts=None,
         _greedy_head_owner=object() if top_tokens else None,
+        _distributed_sampling_owner=None,
         speculative_config=spec_cfg,
         rejection_sampler=(
             None
@@ -408,6 +448,7 @@ def _make_sample_runner(
         TPUModelRunner._settle_draft_placeholders_for_min_tokens,
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
+        TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,

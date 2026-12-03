@@ -13,8 +13,8 @@
 # limitations under the License.
 """Applies ordered, process-local patches at TPU lifecycle boundaries.
 
-Targets are imported lazily so the import stage can run after environment
-setup without loading TorchTPU or resolving vLLM's platform prematurely.
+Targets are imported lazily so early lifecycle stages can run without loading
+TorchTPU or resolving vLLM's platform prematurely.
 Callbacks normally return None, including for permanent no-ops. Only callbacks
 that need another attempt at a later lifecycle boundary return False. Completed
 callbacks are remembered across stages. Spawned processes start with an empty
@@ -26,13 +26,13 @@ import logging
 import os
 from dataclasses import dataclass
 from threading import RLock
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, VllmConfig
 
 Stage = Literal[
-    "import",
+    "pre_register",
     "general_plugin",
     "platform_activation",
     "engine_core",
@@ -48,6 +48,7 @@ class Patch:
     target: str
     stages: tuple[Stage, ...]
     model_config: bool = False
+    vllm_config: bool = False
     refresh: str | None = None
 
 
@@ -64,8 +65,6 @@ _ENGINE: tuple[Stage, ...] = (*_ACTIVE, "engine_core")
 
 # Tuple order is application order, including when several stages share a patch.
 PATCHES = (
-    # Environment setup and custom-op registration.
-    Patch("vllm_torchtpu.env_override:_patch_jax_pallas_fori_lowering", ("import",)),
     # TODO(https://github.com/vllm-project/vllm-torchtpu/pull/1182): Remove
     # this patch once the pinned TorchTPU supports tuple-axis PartitionSpecs
     # in both get_global_shape and get_local_shape.
@@ -84,6 +83,9 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
+    # After compile_all_ranges: wraps the compile_all_ranges it installs under
+    # TPU_PARALLEL_PRECOMPILE.
+    Patch("vllm_torchtpu.compilation.bucket_filter:patch_bucket_filter", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
@@ -115,15 +117,17 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
-    # Process setup and runner selection.
+    # Process setup and runner validation.
     # Before create_engine_config resolves --device-ids.
     Patch(
         "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
         ("general_plugin",),
     ),
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
-    Patch("vllm_torchtpu:_patch_vllm_force_v1_runner_tpu", _ACTIVE),
-    Patch("vllm_torchtpu:_patch_dflash_bypass_v2_runner_check", _ACTIVE),
+    Patch(
+        "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
+        ("pre_register", *_ACTIVE),
+    ),
     # Weight loading and embeddings.
     Patch(
         "vllm_torchtpu.model_loader_patches:patch_default_loader_ep_weight_filter",
@@ -131,6 +135,10 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.model_loader_patches:patch_runai_sharded_expert_streaming",
+        _ACTIVE,
+    ),
+    Patch(
+        "vllm_torchtpu.model_loader_patches:patch_runai_file_streamer_memory_limit",
         _ACTIVE,
     ),
     Patch(
@@ -151,6 +159,18 @@ PATCHES = (
         refresh="vllm_torchtpu:_patch_vllm_merge_multimodal_embeddings",
     ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
+    # TODO(google-pytorch/torch_tpu#7267): Remove this patch once eager
+    # collectives stay paired with TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS
+    # off (sitecustomize.py turns it off for fullgraph compiles), or once it can
+    # stay on. vLLM's other data-parallel vision gathers bind the all-gather
+    # themselves and keep the plain one: run_dp_sharded_vision_tower in
+    # vllm/models/deepseek_v4/common/vision.py, _run_dp_sharded_navit in
+    # vllm/models/muse_spark/common/omni.py, and Gemma 4's _dp_execute_and_gather
+    # in vllm/model_executor/models/gemma4_mm.py.
+    Patch(
+        "vllm_torchtpu.distributed.collectives:_patch_vllm_dp_vision_all_gather",
+        _ACTIVE,
+    ),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
@@ -191,6 +211,12 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
     ),
+    Patch(
+        "vllm_torchtpu.models.vllm.gemma4_patch:maybe_patch_gemma4_dense_sequence_parallel",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
 )
 
 _applied: set[str] = set()
@@ -220,21 +246,19 @@ def _invoke(target: str, **kwargs):
     return None
 
 
-def apply(stage: Stage, *, model_config: "ModelConfig | None" = None) -> None:
+def apply(
+    stage: Stage,
+    *,
+    model_config: "ModelConfig | None" = None,
+    vllm_config: "VllmConfig | None" = None,
+) -> None:
     """Applies a stage once per patch and refreshes late module bindings.
 
     Import-triggered re-entry into the same stage returns immediately: the
     outer invocation already owns that ordered pass. Failures propagate and
     leave the failing patch eligible for retry, retaining completed patches.
     """
-    if stage not in (
-        "import",
-        "general_plugin",
-        "platform_activation",
-        "engine_core",
-        "worker_init",
-        "model_load",
-    ):
+    if stage not in get_args(Stage):
         raise ValueError(f"Unknown TPU patch stage: {stage}")
     with _lock:
         if stage in _active_stages:
@@ -251,9 +275,11 @@ def apply(stage: Stage, *, model_config: "ModelConfig | None" = None) -> None:
                     continue
                 _applying.add(patch.target)
                 try:
-                    kwargs = (
-                        {"model_config": model_config} if patch.model_config else {}
-                    )
+                    kwargs: dict[str, object] = {}
+                    if patch.model_config:
+                        kwargs["model_config"] = model_config
+                    if patch.vllm_config:
+                        kwargs["vllm_config"] = vllm_config
                     result = _invoke(patch.target, **kwargs)
                 finally:
                     _applying.discard(patch.target)
