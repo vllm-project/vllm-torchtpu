@@ -375,7 +375,9 @@ def test_attention_layer_passes_the_flag(monkeypatch):
 
 
 # On a TPU: the capped 80-token call compiles and returns the same bits.
-_TPU_TOKENS, _TPU_TOPK, _TPU_CAP, _TPU_BATCH = 80, 1024, 256, 16
+# Top-k 2048 and cap 512 as served: the SparseCore gather needs its row count
+# (tokens x top-k) to be a multiple of 32,768.
+_TPU_TOKENS, _TPU_TOPK, _TPU_CAP, _TPU_BATCH = 80, 2048, 512, 16
 _PAGE_SIZE, _CACHE_TOKENS, _K_SCALE, _SM_SCALE = 256, 8192, 0.75, 0.125
 
 
@@ -453,7 +455,6 @@ def _tpu_attention(*arrays, decode_vmem_cap):
         return_lse=True,
         cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
         attention_kernel_batch_size=_TPU_BATCH,
-        gather_and_attention_chunk_size=128,
         topk_cap=_TPU_CAP,
         q_pe=q_pe,
         q_rope_table=table,
@@ -461,6 +462,8 @@ def _tpu_attention(*arrays, decode_vmem_cap):
         lse_mask_empty=True,
         lse_in_kernel=True,
         is_dcp_mode=True,
+        fused_window_prep=True,
+        decode_row_widths=(128, 256, 384),
         decode_body_levers=sparse_mla.DECODE_BODY_DEFAULT,
         decode_vmem_cap=decode_vmem_cap,
     )
