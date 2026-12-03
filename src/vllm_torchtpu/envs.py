@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
+    VLLM_TPU_PREFILL_CADENCE_ADAPTIVE: str = ""
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
     VLLM_TPU_STEP_MIX_LOG: int = 0
@@ -2626,6 +2627,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep the cadence). 0 turns the bound off.
     "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S", 10.0
+    ),
+    # "T:M": with VLLM_TPU_PREFILL_DECODE_CADENCE, while fewer than T requests
+    # decode and prefill waits, the owed decode-only steps end after M of them
+    # (admission refills the decode batch). Empty (default) keeps the cadence.
+    "VLLM_TPU_PREFILL_CADENCE_ADAPTIVE": lambda: os.getenv(
+        "VLLM_TPU_PREFILL_CADENCE_ADAPTIVE", ""
     ),
     # PrefillSpacingScheduler: while requests decode, hold prefill until the
     # pending prefill tokens (admissible waiting prompts, uncached, plus the

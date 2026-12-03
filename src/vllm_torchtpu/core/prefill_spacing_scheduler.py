@@ -269,6 +269,16 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
+        adaptive = envs.VLLM_TPU_PREFILL_CADENCE_ADAPTIVE
+        if adaptive:
+            t, m = (int(x) for x in adaptive.split(":"))
+            if t <= 0 or m < 0:
+                raise ValueError(
+                    f"VLLM_TPU_PREFILL_CADENCE_ADAPTIVE={adaptive!r}: want T:M, T > 0, M >= 0"
+                )
+            self.cadence_adaptive: tuple[int, int] | None = (t, m)
+        else:
+            self.cadence_adaptive = None
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
         self.step_mix_min_tokens = envs.VLLM_TPU_STEP_MIX_LOG
@@ -286,6 +296,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # TTFT bound.
         self._cadence_left = 0
         self._cadence_steps = 0
+        # Decode-only steps since the last prefill step, and cadence holds
+        # released early by VLLM_TPU_PREFILL_CADENCE_ADAPTIVE.
+        self._since_prefill = 0
+        self._adaptive_steps = 0
         self._coalesce_steps = 0
         self._bound_steps = 0
         # SRPT: wall clock of the current step (arrival_time is wall time) and
@@ -505,6 +519,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 self._bound_steps += 1
             return False
         if self._cadence_left > 0:
+            if self.cadence_adaptive is not None:
+                t, m = self.cadence_adaptive
+                decoding = sum(1 for r in self.running if not r.is_prefill_chunk)
+                if decoding < t and self._since_prefill >= m:
+                    self._adaptive_steps += 1
+                    return False
             self._cadence_steps += 1
             return True
         if (
@@ -699,6 +719,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 )
             elif self._cadence_left > 0:
                 self._cadence_left -= 1
+        if prefill_tokens:
+            self._since_prefill = 0
+        else:
+            self._since_prefill += 1
         if not decoding:
             self._debt_s = 0.0
         elif kind == _LONG:
@@ -724,10 +748,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
             if self.cadence or self.coalesce_tokens:
                 logger.info(
-                    "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d",
+                    "PrefillSpacingScheduler: cadence=%d coalesce=%d bound=%d adaptive=%d",
                     self._cadence_steps,
                     self._coalesce_steps,
                     self._bound_steps,
+                    self._adaptive_steps,
                 )
 
     def update_from_output(

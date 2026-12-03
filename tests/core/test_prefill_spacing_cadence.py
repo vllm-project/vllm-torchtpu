@@ -305,3 +305,45 @@ def test_ttft_bound_ignores_running_chunks(model_config, monkeypatch, clock):
     s._cadence_left = 2
     s.add_request(_req("old", 16, h, 3, clock.t - 11.0))
     assert "old" in _step(s)
+
+
+def test_cadence_adaptive_default_off_and_ignored_by_compile_cache(monkeypatch):
+    monkeypatch.delenv("VLLM_TPU_PREFILL_CADENCE_ADAPTIVE", raising=False)
+    assert envs.VLLM_TPU_PREFILL_CADENCE_ADAPTIVE == ""
+    assert "VLLM_TPU_PREFILL_CADENCE_ADAPTIVE" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_cadence_adaptive_releases_small_decode_batch(model_config, monkeypatch, clock):
+    """T:M = 3:1, two requests decode (< 3) and b waits: the 3 owed
+    decode-only steps end after 1, and b runs on the next step."""
+    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_ADAPTIVE", "3:1")
+    s, h = _with_decoder(model_config, monkeypatch, clock, cadence=3)
+    assert s.cadence_adaptive == (3, 1)
+    s.add_request(_req("a", 48, h, 2, clock.t))
+    assert _step(s) == {"dec": 1, "a": 48}
+    s.add_request(_req("b", 16, h, 3, clock.t))
+    assert _step(s) == {"dec": 1, "a": 1}
+    assert _step(s) == {"dec": 1, "a": 1, "b": 16}
+    assert (s._cadence_steps, s._adaptive_steps) == (1, 1)
+
+
+def test_cadence_adaptive_keeps_cadence_for_full_decode_batch(
+    model_config, monkeypatch, clock
+):
+    """T = 2 with two requests decoding: not fewer than T, so the cadence
+    schedule is unchanged (same as test_cadence_decode_steps_after_prefill)."""
+    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_ADAPTIVE", "2:0")
+    s, h = _with_decoder(model_config, monkeypatch, clock, cadence=3)
+    s.add_request(_req("a", 48, h, 2, clock.t))
+    assert _step(s) == {"dec": 1, "a": 48}
+    s.add_request(_req("b", 16, h, 3, clock.t))
+    for _ in range(3):
+        assert _step(s) == {"dec": 1, "a": 1}
+    assert _step(s) == {"dec": 1, "a": 1, "b": 16}
+    assert (s._cadence_steps, s._adaptive_steps) == (3, 0)
+
+
+def test_cadence_adaptive_rejects_bad_value(model_config, monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_ADAPTIVE", "0:4")
+    with pytest.raises(ValueError):
+        _sched(model_config, monkeypatch, cadence=3)
