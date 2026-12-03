@@ -9,6 +9,7 @@ device, are replaced: the backend by an aot_autograd graph run.
 
 import dataclasses
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -142,6 +143,24 @@ def test_fast_calls_match_eager_outputs_and_cache_writes(stages):
     assert "L['self'].cache" in fast.sources
 
 
+def test_replaced_parameter_raises_at_reverification(stages, monkeypatch):
+    monkeypatch.setattr(stage_fast_call, "REVERIFY_EVERY", 2)
+    stage = _Layers()
+    stages.append(stage)
+
+    def step():
+        _CTX.meta = {"shift": torch.randn(8)}
+        return stage(torch.randn(3, 8), torch.randperm(64)[:3])
+
+    with torch.no_grad():
+        for _ in range(3):  # compile, check against vLLM's path, 1 fast call
+            step()
+        assert stage._tpu_fast_call.calls == 1
+        stage.layers[0].weight = nn.Parameter(torch.randn(8, 8))
+        with pytest.raises(RuntimeError, match="parameter or buffer was replaced"):
+            step()
+
+
 class _SideEffects(_Stage):
     """Bytecode after the compiled call replays an attribute store on the
     forward context, a list rewrite, a dict entry and a module counter."""
@@ -202,7 +221,9 @@ class _RebindsBuffer(_Stage):
         return h
 
 
-def test_tail_rebinding_a_buffer_keeps_vllm_path(stages):
+def test_tail_rebinding_a_buffer_keeps_vllm_path(stages, monkeypatch):
+    log = MagicMock()
+    monkeypatch.setattr(stage_fast_call, "logger", log)
     stage = _RebindsBuffer()
     stages.append(stage)
     state = torch.zeros(4)
@@ -214,6 +235,58 @@ def test_tail_rebinding_a_buffer_keeps_vllm_path(stages):
             assert torch.equal(stage(x), ref), i
             assert torch.equal(stage.state, state), i
     assert stage._tpu_fast_call is False
+    # The fallback is logged with the module and the reason.
+    _, name, reason, _ = log.warning_once.call_args.args
+    assert name == "_RebindsBuffer" and "rebinds state" in reason
+
+
+@pytest.mark.parametrize("fault", ["before", "after"])
+def test_failed_first_call_check_runs_vllm_path_once(stages, monkeypatch, fault):
+    log = MagicMock()
+    monkeypatch.setattr(stage_fast_call, "logger", log)
+    runs = []  # vLLM's path through the compiled bytecode
+    dispatch = TorchCompileWithNoGuardsWrapper._dispatch_to_compiled_code
+    monkeypatch.setattr(
+        _Stage, "_dispatch_to_compiled_code", lambda s: runs.append(1) or dispatch(s)
+    )
+    if fault == "before":  # a recorded source does not evaluate
+        monkeypatch.setattr(
+            stage_fast_call.FastCall, "locals_of", lambda s, m, a, k: {"self": m}
+        )
+    else:  # Dynamo's registered objects differ once the stock call ran
+        registered = iter([[], [object()]])
+        monkeypatch.setattr(stage_fast_call, "_registered", lambda: next(registered))
+    stage = _Layers()
+    stages.append(stage)
+    with torch.no_grad():
+        for i in range(3):  # compile, failed check, vLLM's path
+            _CTX.meta = {"shift": torch.randn(8)}
+            x = torch.randn(3, 8)
+            h = x
+            for layer in stage.layers:
+                h = torch.relu(layer(h)) * stage.scale
+            out = stage(x, torch.randperm(64)[:3])
+            assert torch.equal(out[0], h + _CTX.meta["shift"]), i
+    assert stage._tpu_fast_call is False
+    assert len(runs) == 2  # the failed check ran vLLM's path once, not twice
+    _, name, reason = log.warning_once.call_args.args
+    expected = "a recorded source" if fault == "before" else "registered objects"
+    assert name == "_Layers" and reason.startswith(expected)
+
+
+@pytest.mark.parametrize("switch, bytecode_hook", [("0", "1"), ("1", "0")])
+def test_install_leaves_vllm_unpatched_when_off(monkeypatch, switch, bytecode_hook):
+    monkeypatch.setenv("VLLM_TPU_STAGE_FAST_CALL", switch)
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", bytecode_hook)
+    log = MagicMock()
+    monkeypatch.setattr(stage_fast_call, "logger", log)
+    call, backend = TorchCompileWithNoGuardsWrapper.__call__, VllmBackend.__call__
+    assert not getattr(call, "_tpu_stage_fast_call", False)
+    stage_fast_call.install()
+    assert TorchCompileWithNoGuardsWrapper.__call__ is call
+    assert VllmBackend.__call__ is backend
+    # A switch set where it cannot take effect warns.
+    assert log.warning.called == (switch == "1")
 
 
 def test_check_tail_keeps_names_rebound_keys():

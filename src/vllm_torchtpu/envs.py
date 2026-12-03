@@ -1265,6 +1265,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Workers: call a compiled stage's program with its parameters and buffers read
     # once instead of re-gathering every graph input through Dynamo's bytecode on
     # each call (compilation/stage_fast_call.py). Same program, same inputs.
+    # Default off until A/B data beyond DeepSeek-V4.1 decode; needs vLLM's
+    # VLLM_USE_BYTECODE_HOOK (on by default).
     "VLLM_TPU_STAGE_FAST_CALL": env_bool("VLLM_TPU_STAGE_FAST_CALL"),
 }
 

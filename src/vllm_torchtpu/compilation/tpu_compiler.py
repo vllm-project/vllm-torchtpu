@@ -100,6 +100,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_XLA_CHECK_RECOMPILATION",
     "TPU_PARALLEL_PRECOMPILE",
     "TPU_RECLAIM_COMPILE_MEMORY",
+    # Calls the same compiled programs with the same inputs; only the host-side
+    # input gathering changes.
+    "VLLM_TPU_STAGE_FAST_CALL",
     # KV-transfer wiring: ports, socket paths, staging pool, pool sizes,
     # timeouts. Same reasoning as the Raiden group above. Every registry
     # entry not named here joins the cache key, so omitting these would
