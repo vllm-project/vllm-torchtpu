@@ -21,7 +21,7 @@ combine read (``fused_moe_gmm.prepare_routed_gmm_inputs`` and ``moe_gmm``):
 - ``dispatch`` ``[T, M]`` (``M = T * K``): ``dispatch[t, p] = 1`` when row
   ``p`` of the expert-sorted routes belongs to token ``t``;
 - ``combine`` ``[T, M]``: the same with the route's weight on valid routes;
-- ``computed`` ``[M, 1]``: 1 on the sorted rows the grouped matmul writes.
+- ``computed`` ``[M]``: 1 on the sorted rows the grouped matmul writes.
 
 The sorted order is the stable sort of the routes by local slot, invalid
 routes (another rank's slots, zero weights) last, as the counting sort there.
@@ -118,8 +118,8 @@ def _kernel(
     valid_routes = jnp.sum(
         jnp.where(lane[:1] < num_experts, counts, 0.0), axis=1, keepdims=True
     )
-    rows = lax.broadcasted_iota(jnp.int32, (m, 1), 0).astype(f32)
-    computed_ref[...] = (rows < valid_routes).astype(jnp.int32)
+    rows = lax.broadcasted_iota(jnp.int32, (m,), 0).astype(f32)
+    computed_ref[...] = (rows < valid_routes.reshape(1)).astype(jnp.int32)
 
 
 @functools.partial(
@@ -139,7 +139,7 @@ def route_plan(
     combine_dtype=jnp.bfloat16,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``(group_sizes [G], dispatch [T, M], combine [T, M], computed [M, 1])``
+    """``(group_sizes [G], dispatch [T, M], combine [T, M], computed [M])``
     for physical ids ``topk_ids`` ``[T, K]`` (this rank's slots are
     ``experts_start + [0, num_experts)``) and their weights.
 
@@ -156,7 +156,7 @@ def route_plan(
             jax.ShapeDtypeStruct((1, num_experts), jnp.int32),
             jax.ShapeDtypeStruct((t, m), dispatch_dtype),
             jax.ShapeDtypeStruct((t, m), combine_dtype),
-            jax.ShapeDtypeStruct((m, 1), jnp.int32),
+            jax.ShapeDtypeStruct((m,), jnp.int32),
         ),
         in_specs=[smem, vmem, vmem],
         out_specs=(vmem, vmem, vmem, vmem),
