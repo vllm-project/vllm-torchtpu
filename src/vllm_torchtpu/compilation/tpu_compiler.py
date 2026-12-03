@@ -314,6 +314,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_OFFLOAD_TELEMETRY_S",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     "VLLM_TPU_PREFIX_LOOKUP_LOG",
+    # Host-tier offload eviction, victim, and hybrid-hit knobs are graph-neutral.
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC",
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED",
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS",
+    "VLLM_TPU_OFFLOAD_TIER_POLICY",
+    "VLLM_TPU_OFFLOAD_VICTIM_ASYNC",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
