@@ -285,6 +285,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_HOST_STAGE_TIMING_HOST_ONLY": env_bool(
         "TPU_HOST_STAGE_TIMING_HOST_ONLY", default=False
     ),
+    # Replace non-canonical (view / foreign-storage) parameters and buffers
+    # by fresh buffers after load (canonical_buffers.py).
+    "TPU_MINIMAX_M3_CANONICAL_BUFFERS": env_bool(
+        "TPU_MINIMAX_M3_CANONICAL_BUFFERS", default=True
+    ),
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
     ),
