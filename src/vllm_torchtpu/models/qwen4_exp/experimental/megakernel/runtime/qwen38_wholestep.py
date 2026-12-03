@@ -41,14 +41,15 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.mamba_slots 
     mamba_ckpt_of,
     mamba_state_of,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (  # noqa: E501
     UNION_STATS_REQS,
 )
 
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
 from .qwen38_wholestep_call import (
-    expert_slots,
+    expand_gdn_meta,
+    gdn_meta_shared,
     indexed_options,
     union_stats_on,
     wholestep_tiles,
@@ -112,6 +113,8 @@ class _WholeKind:
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
+        self.gdn_shared = gdn_meta_shared() and not self.kw["stacked_meta"]
+        self.n_gdn = 0
         name = f"qwen4_exp::q38mk_{tag}"
 
         @torch.library.custom_op(name, mutates_args=())
@@ -134,6 +137,9 @@ class _WholeKind:
 
     def callable_for(self, B: int) -> Any:
         if B not in self._calls:
+            assert (gdn_meta_shared() and not self.kw["stacked_meta"]) == (
+                self.gdn_shared
+            ), "VLLM_TPU_MK_GDN_META_DEDUP changed after bind"
             from vllm_torchtpu.megakernel.adapter.jax_bridge import sharded_jax_callable
 
             from . import make_typed_step_wrapper
@@ -150,9 +156,6 @@ class _WholeKind:
                 tail=self.tail,
                 **self.kw,
             )
-            typed = make_typed_step_wrapper(
-                f"qwen38_mk_whole_b{B}", full, len(in_specs), len(outs)
-            )
             # Program names carry the tag: the write-free shadow and the served program
             # of one bucket are different programs and must never share a name.
             typed = make_typed_step_wrapper(
@@ -166,6 +169,25 @@ class _WholeKind:
                 output_partition_specs=outs,
                 donate_argnums=donate,
             )
+            if self.gdn_shared and not gdn_meta_shared(B):
+                assert self.n_gdn > 0 and self.pool_index >= 0, (
+                    self.n_gdn,
+                    self.pool_index,
+                )
+                inner, k, n = self._calls[B], self.pool_index + 1, self.n_gdn
+
+                def expanded(hidden: Any, *args: Any) -> Any:
+                    return inner(hidden, *expand_gdn_meta(args, k, n))
+
+                self._calls[B] = expanded
+                logger.info(
+                    "q38 whole-step (%s) b%d: flag-off GDN program "
+                    "(VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS=%d), expanding shared "
+                    "operands on host",
+                    self.tag,
+                    B,
+                    int(envs.VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS),
+                )
         return self._calls[B]
 
 
@@ -190,7 +212,7 @@ class Qwen38WholeStep(nn.Module):
     ) -> None:
         super().__init__()
         from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (  # noqa: E501
             wholestep_spec,
         )
 
@@ -199,7 +221,8 @@ class Qwen38WholeStep(nn.Module):
         self.g, self.mesh, self.buckets = g, mesh, buckets
         self.layers = list(model.model.layers)  # plain list: the model owns its layers
         ids = list(range(FIRST_LAYER, LAST_LAYER))
-        # `tail` (VLLM_TPU_MK_WHOLE_L47): model layer LAST_LAYER (the last QSA layer) as a
+        # `tail` (VLLM_TPU_MK_WHOLE_L47): model layer LAST_LAYER (the last QSA layer) as
+        # a
         # one-layer kernel in the same call; its operands follow the main kernel's.
         self.tail = envs.VLLM_TPU_MK_WHOLE_L47 if tail is None else tail
         # VLLM_TPU_MK_WHOLE_L45: layer LAST_LAYER in the main kernel itself (L = 45, a
@@ -240,8 +263,7 @@ class Qwen38WholeStep(nn.Module):
                     **indexed_options(),
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-                # the main kernel only (a one-layer tail kernel keeps E / R slots)
-                expert_slots=expert_slots(g, R) if layers > 1 else 0,
+                hc_moe_fused=envs.VLLM_TPU_MK_HC_MOE_FUSED,
             )
 
         self.L = len(ids)
@@ -310,6 +332,17 @@ class Qwen38WholeStep(nn.Module):
 
     def bind_pool(self, pool: torch.Tensor, layout: Any) -> None:
         self.pool = pool
+        self.gdn_shared = gdn_meta_shared() and not stacked_mamba_operands()
+        if self.gdn_shared:
+            logger.info(
+                "Qwen3.8 whole-step (%s): GDN metadata shared "
+                "(VLLM_TPU_MK_GDN_META_DEDUP): %d GDN layers -> 3 shared + %d "
+                "per-layer id operands (was %d)",
+                self.tag,
+                len(self.gdn_ids),
+                2 * len(self.gdn_ids),
+                5 * len(self.gdn_ids),
+            )
         # Union stats land here inside the compiled call (in place, like the pool); the
         # driver
         # reads them outside it (`log_union_stats`). Room for the largest bucket's
@@ -343,6 +376,7 @@ class Qwen38WholeStep(nn.Module):
             L=self.L,
         )
         self.kind.pool_index = self.n_w
+        self.kind.n_gdn = len(self.gdn_ids)
 
     def forward(
         self,
@@ -376,6 +410,8 @@ class Qwen38WholeStep(nn.Module):
                 m0.query_start_loc.to(torch.int32),
                 m0.seq_lens.to(torch.int32),
             ]
+        elif getattr(self, "gdn_shared", False):
+            meta = self._gdn_meta_shared(md)
         for i in self.gdn_ids if not meta else ():
             m = md[self.layers[i].linear_attn.prefix]
             meta += [
@@ -425,6 +461,34 @@ class Qwen38WholeStep(nn.Module):
             # copy.
             self.union_stats.copy_(outs[2])
         return res
+
+    GDN_SHARED_FIELDS = ("mamba_slot_read_offsets", "query_start_loc", "seq_lens")
+
+    def _gdn_meta_shared(self, md: Any) -> list[torch.Tensor]:
+        """`off, qsl, seq` of the first GDN layer, then every layer's state and ckpt
+        ids."""
+        ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
+        meta = [getattr(ms[0], f).to(torch.int32) for f in self.GDN_SHARED_FIELDS]
+        meta += [mamba_state_of(m).to(torch.int32) for m in ms]
+        meta += [mamba_ckpt_of(m).to(torch.int32) for m in ms]
+        return meta
+
+    def check_gdn_meta_shared(self) -> None:
+        """Host-side check that all GDN layers share `off`/`qsl`/`seq` tensors."""
+        if not getattr(self, "gdn_shared", False):
+            return
+        from vllm.forward_context import get_forward_context
+
+        md: Any = get_forward_context().attn_metadata
+        ms = [md[self.layers[i].linear_attn.prefix] for i in self.gdn_ids]
+        for i, m in zip(self.gdn_ids[1:], ms[1:], strict=True):
+            for f in self.GDN_SHARED_FIELDS:
+                if getattr(m, f) is not getattr(ms[0], f):
+                    raise RuntimeError(
+                        f"VLLM_TPU_MK_GDN_META_DEDUP: GDN layer {i} has its own {f} "
+                        f"(not layer {self.gdn_ids[0]}'s tensor); shared operand list "
+                        "would be wrong"
+                    )
 
     def log_union_stats(self, calls: int) -> None:
         """How much a request's verify rows share (rank 0's rows; the selection is

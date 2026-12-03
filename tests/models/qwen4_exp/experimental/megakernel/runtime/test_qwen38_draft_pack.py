@@ -54,7 +54,7 @@ def test_tail_operands_from_served_mixer(use_combine):
     from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
         GatedResidual,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (  # noqa: E501
         pack_tail_operands,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
@@ -119,7 +119,7 @@ def test_tail_operands_fp8_head():
     from vllm_torchtpu.models.qwen4_exp.experimental.hyperconnection import (
         GatedResidual,
     )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_weights import (  # noqa: E501
         pack_tail_operands,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (

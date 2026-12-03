@@ -55,7 +55,6 @@ from .driver import (
     register_megakernel_driver,
 )
 from .operand_hold import hbm_summary
-from .qwen38_mtp_tail import MtpTailKind
 from .qwen38_segment_call import GDN_META, T_VERIFY, build_segment_call, segment_tiles
 from .qwen38_weights import head_groups, pack_segment_operands, segment_layers
 
@@ -119,7 +118,8 @@ def _parse_int(raw: str, key: str) -> int | None:
 
 
 def _real_traffic(kw: dict, runner: Any = None, n_req: int | None = None) -> bool:
-    """A served step rather than a warmup dummy: some request has more than 64 tokens of context.
+    """A served step rather than a warmup dummy: some request has more than 64 tokens of
+    context.
 
     Reads the runner's host-side computed-token counts when it has them: `context_lens`
     is a device tensor, and `int(ctx.max())` on it is a device program plus a host sync
@@ -282,16 +282,19 @@ def _vllm_env_override(**values: Any) -> Any:
     """
     import contextlib
 
-    import vllm.envs as venvs  # experimental-env-read: vLLM env override for the MK compile
+    import vllm.envs as venvs  # experimental-env-read: vLLM env override for the MK compile  # noqa: E501
 
     @contextlib.contextmanager
     def ctx():
         saved = {
-            k: venvs.__dict__.get(k, _UNSET) for k in values  # experimental-env-read: deployment config
+            k: venvs.__dict__.get(k, _UNSET)
+            for k in values  # experimental-env-read: deployment config
         }  # experimental-env-read: vLLM env override for the MK compile
         for k, v in values.items():
             setattr(
-                venvs, k, v  # experimental-env-read: deployment config
+                venvs,
+                k,
+                v,  # experimental-env-read: deployment config
             )  # experimental-env-read: vLLM env override for the MK compile
         try:
             yield
@@ -299,11 +302,14 @@ def _vllm_env_override(**values: Any) -> Any:
             for k, old in saved.items():
                 if old is _UNSET:
                     delattr(
-                        venvs, k  # experimental-env-read: deployment config
+                        venvs,
+                        k,  # experimental-env-read: deployment config
                     )  # experimental-env-read: vLLM env override for the MK compile
                 else:
                     setattr(
-                        venvs, k, old  # experimental-env-read: deployment config
+                        venvs,
+                        k,
+                        old,  # experimental-env-read: deployment config
                     )  # experimental-env-read: vLLM env override for the MK compile
 
     return ctx()
@@ -485,6 +491,7 @@ class Qwen38Segments(nn.Module):
         *,
         shared: Qwen38Segments | None = None,
         head: bool = True,
+        whole_only: bool = False,
     ) -> None:
         super().__init__()
         self.write_ckpts = shared is None
@@ -493,7 +500,7 @@ class Qwen38Segments(nn.Module):
         self.buckets = buckets
         # A plain list, not a submodule: the model's layers stay owned by the model.
         self.layers = list(model.model.layers)
-        self.n_seg = g.L // g.att_every
+        self.n_seg = 0 if whole_only else g.L // g.att_every
         self.head_groups = head_groups(model, g) if head else []
         self.kinds: dict[tuple[int, bool], _SegmentKind] = {}
         if shared is not None:
@@ -662,105 +669,23 @@ class Qwen38Segments(nn.Module):
         return self._run(kind, hidden, hidden, w, self._gdn_meta(ids))
 
 
-class MtpTail(nn.Module):
-    """The MTP draft layer after attention (o_proj, both HCs, MoE) as one tail-kernel
-    call.
-
-    Its own op (`MtpTailKind`): the draft reaches the tail at every rows count it
-    is traced at, and counts past the buckets run in largest-bucket chunks.
-    Owns the draft layer's packed operands as buffers. `greedy_kind`
-    (`VLLM_TPU_MEGAKERNEL=...,mtpgreedy=1`): `greedy(...)` also runs the draft's final
-    HC mixer, lm_head and greedy pick in the same call (the fused loop's steps). With
-    VLLM_TPU_DRAFT_LM_HEAD_FP8 its head is FP8 with per-column scales against BF16
-    activations (the stock FP8 head also quantizes the activations per token), so
-    near-tie picks can differ from the stock loop's: acceptance only.
-    """
-
-    kind: MtpTailKind
-    greedy_kind: MtpTailKind | None
-
-    def __init__(
-        self,
-        draft: Any,
-        g: Any,
-        mesh: Any,
-        kind: MtpTailKind,
-        buckets: tuple[int, ...],
-        greedy_kind: MtpTailKind | None = None,
-    ):
-        super().__init__()
-        object.__setattr__(self, "kind", kind)
-        object.__setattr__(self, "greedy_kind", greedy_kind)
-        self.buckets = buckets
-        R = mesh.size
-        ex = ExecSpec(
-            R=R, B=buckets[0], T=T_VERIFY, ctx=128, tiles=segment_tiles(buckets[0])
-        )
-        boundary = bool(envs.VLLM_TPU_MK_OWN_OPERANDS)  # MtpTailKind passes flat_smalls
-        ops = pack_segment_operands(
-            draft,
-            g,
-            -1,
-            qwen38.segment_spec(g, R, L=1),
-            ex,
-            layer_ids=[0],
-            boundary=boundary,
-        )
-        ops = Qwen38Segments._own(ops, "MTP tail")
-        self.n_w = len(ops)
-        for i, t in enumerate(ops):
-            self.register_buffer(f"w_{i}", t, persistent=False)
-        self.n_gw = 0
-        if greedy_kind is not None:
-            assert greedy_kind.tail is not None
-            gops = pack_segment_operands(
-                draft,
-                g,
-                -1,
-                qwen38.segment_spec(g, R, L=1, tail=greedy_kind.tail),
-                ex,
-                layer_ids=[0],
-                boundary=boundary,
-                tail=(
-                    draft.model.hyper_connection_mixer,
-                    draft.lm_head,
-                    greedy_kind.tail["vocab_shard"],
-                ),
-            )
-            gops = Qwen38Segments._own(gops, "MTP greedy tail")
-            self.n_gw = len(gops)
-            for i, t in enumerate(gops):
-                self.register_buffer(f"gw_{i}", t, persistent=False)
-
-    def forward(self, hidden: torch.Tensor, attention: torch.Tensor) -> torch.Tensor:
-        w = [getattr(self, f"w_{i}") for i in range(self.n_w)]
-        (res,) = self.kind.op(hidden, attention, w)
-        return res
-
-    def greedy(
-        self, hidden: torch.Tensor, attention: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`(residual, greedy tokens int32)`: `forward`, then the final mixer's output
-        through `lm_head` and `argmax` over the vocab, in one call."""
-        assert self.greedy_kind is not None
-        w = [getattr(self, f"gw_{i}") for i in range(self.n_gw)]
-        res, tokens = self.greedy_kind.op(hidden, attention, w)
-        return res, tokens
-
-
 class Qwen38SegmentDriver:
     """Routes uniform verify steps to `Qwen4ExpSegmentModel`."""
 
     takes_model_kwargs = True
 
     def __init__(
-        self, runner: Any, buckets: tuple[int, ...], head: bool = True
+        self,
+        runner: Any,
+        buckets: tuple[int, ...],
+        head: bool = True,
+        whole: bool = False,
     ) -> None:
         self.buckets = buckets
         self.g = qwen38.FULL
         self.mesh = _pallas_tp_mesh(runner)
         self.segments = Qwen38Segments(
-            runner.model, self.g, self.mesh, buckets, head=head
+            runner.model, self.g, self.mesh, buckets, head=head, whole_only=whole
         )
         self.program: Any = None
         self.check_left = 0
@@ -807,14 +732,17 @@ class Qwen38SegmentDriver:
         self.whole_dry = (
             False  # `wholedry=1`: decide and count as whole=1, run stock (AL control)
         )
-        # `wholecheck=N`: the first N real whole-eligible steps run the whole-step program
+        # `wholecheck=N`: the first N real whole-eligible steps run the whole-step
+        # program
         # without GDN / QSA cache writes, then stock; log MK vs stock, serve stock.
         self.wholecheck_left = 0
         self.whole_shadow = None
         self.wholecheck_warm: set[int] = set()
         self.wholecheck_agg: dict[int, list[float]] = {}
-        # `wholefault=1`: positive control; each checked step also runs the shadow on the step's
-        # token ids rolled by one row (a row-misaligned embedding / PLE input) and logs its diff.
+        # `wholefault=1`: positive control; each checked step also runs the shadow on
+        # the step's
+        # token ids rolled by one row (a row-misaligned embedding / PLE input) and logs
+        # its diff.
         self.whole_fault = False
         # `wholecheckrows=16:24`: check (and compile the shadow programs for) only these
         # buckets; default every whole-step bucket.
@@ -844,9 +772,12 @@ class Qwen38SegmentDriver:
             is not None
             and not envs.VLLM_TPU_MK_HOST_PLE
         ):
-            # PLE CPU offload (PLE_CPU_OFFLOAD, auto-on at max concurrency >= 32): the MK programs need
-            # the PLE table on HBM, so no driver at all - building one would still pack the segment
-            # operands into HBM before KV-cache sizing and shrink the pool of an all-stock run
+            # PLE CPU offload (PLE_CPU_OFFLOAD, auto-on at max concurrency >= 32): the
+            # MK programs need
+            # the PLE table on HBM, so no driver at all - building one would still pack
+            # the segment
+            # operands into HBM before KV-cache sizing and shrink the pool of an
+            # all-stock run
             # (bench: prefix hit 0.9403 vs 0.9454 MK-unset).
             reasons.append(
                 "PLE CPU offload is on (the segment program needs the PLE table on HBM)"
@@ -865,9 +796,16 @@ class Qwen38SegmentDriver:
             if part.startswith("rings="):
                 e, d = part[len("rings=") :].split(":")
                 qwen38_segment_call.DEFAULT_RINGS = (int(e), int(d))
-        drv = cls(runner, _parse_buckets(raw), head=_parse_flag(raw, "head", True))
+        whole = _parse_flag(raw, "whole", False)
+        drv = cls(
+            runner,
+            _parse_buckets(raw),
+            head=_parse_flag(raw, "head", True),
+            whole=whole,
+        )
         drv.check_left = _parse_check(raw)
-        # `checkrows=16:24`: check=N compares only these buckets. Checks count real steps
+        # `checkrows=16:24`: check=N compares only these buckets. Checks count real
+        # steps
         # only (after warmup, real context); warmup runs each bucket's shadow once to
         # compile it (bench: all 300 checks went to warmup dummies, rel 0).
         for part in raw.split(","):
@@ -1037,7 +975,8 @@ class Qwen38SegmentDriver:
 
         stack = contextlib.ExitStack()
         stack.enter_context(set_model_tag(tag))
-        # Both whole-step programs (served and `wholecheck` shadow) compile only the whole buckets.
+        # Both whole-step programs (served and `wholecheck` shadow) compile only the
+        # whole buckets.
         if tag in ("model_mk_whole_shadow", "model_mk_segcut_shadow"):
             cfg = getattr(self, "check_cfg", None) or getattr(self, "whole_cfg", None)
         else:
@@ -1190,10 +1129,6 @@ class Qwen38SegmentDriver:
             self._attach_whole(runner)
         if envs.VLLM_TPU_MK_DRAFT:
             self._attach_mk_draft(runner)
-        # MK draft step 0 never reaches the tail; the stock loop steps of
-        # VLLM_TPU_MK_DRAFT_FUSED_LOOP (and stock step 0) do.
-        if self.mtp and not (envs.VLLM_TPU_MK_DRAFT and envs.VLLM_TPU_MK_DRAFT_LOOP):
-            self._attach_mtp_tail(runner)
         if self.check_left > 0:
             shadow_seg = Qwen38Segments(
                 runner.model,
@@ -1208,7 +1143,8 @@ class Qwen38SegmentDriver:
                 Qwen4ExpSegmentShadowModel,
             )
 
-            # Own compiled class: a second Qwen4ExpSegmentModel instance would share the served
+            # Own compiled class: a second Qwen4ExpSegmentModel instance would share the
+            # served
             # segment program's compiled graph (see `_attach_whole_shadow`).
             with self._contexts(runner, "model_mk_segments_shadow"):
                 self.shadow = Qwen4ExpSegmentShadowModel(
@@ -1849,8 +1785,10 @@ class Qwen38SegmentDriver:
             _mk_fail("Qwen3.8 whole-step: setup failed; segment program only", exc)
 
     def _attach_whole_shadow(self, runner: Any, whole: Any) -> None:
-        """`wholecheck=N`: the whole-step program again, writing no GDN checkpoints (shadow
-        segments for the head groups and L47) and no QSA cache rows; the packed operands are
+        """`wholecheck=N`: the whole-step program again, writing no GDN checkpoints
+        (shadow
+        segments for the head groups and L47) and no QSA cache rows; the packed operands
+        are
         the served module's (a shallow copy shares its buffers)."""
         import copy
 
@@ -1859,9 +1797,12 @@ class Qwen38SegmentDriver:
             Qwen4ExpWholeStepShadowModel,
         )
 
-        # One write-free segments instance for both programs: each instance registers its
-        # kernels as custom ops named by tag, and two instances re-register the same names
-        # (bench: TP2 failed with no schema for qwen4_exp::q38mk_seg_l1_shadow, the other ranks
+        # One write-free segments instance for both programs: each instance registers
+        # its
+        # kernels as custom ops named by tag, and two instances re-register the same
+        # names
+        # (bench: TP2 failed with no schema for qwen4_exp::q38mk_seg_l1_shadow, the
+        # other ranks
         # waited PEER_WAIT_S = 3600 s for its artifact). `stop_before_last` only stops
         # `forward_segments`; the whole-step forward does not read it.
         seg = Qwen38Segments(
@@ -1887,7 +1828,8 @@ class Qwen38SegmentDriver:
         sw = copy.copy(whole)
         sw.write, sw.tag = False, "whole_shadow"
         sw.bind_pool(self.segments.pool, self.segments.layout)
-        # Own compiled classes: a second instance of the served program's class would share
+        # Own compiled classes: a second instance of the served program's class would
+        # share
         # its compiled graph (bench: model_mk_whole never compiled; the served whole
         # steps ran the shadow's write-free graph).
         with self._contexts(runner, "model_mk_whole_shadow"):
@@ -1898,9 +1840,12 @@ class Qwen38SegmentDriver:
                 segments=seg,
                 whole=sw,
             )
-        # Cut reference: the segment program over the same layers 3..46, stopped before the
-        # last QSA layer's cache-writing attention core (compared with the shadow's residual
-        # at the same point, so a double cache write in L47 cannot enter the comparison).
+        # Cut reference: the segment program over the same layers 3..46, stopped before
+        # the
+        # last QSA layer's cache-writing attention core (compared with the shadow's
+        # residual
+        # at the same point, so a double cache write in L47 cannot enter the
+        # comparison).
         with self._contexts(runner, "model_mk_segcut_shadow"):
             self.whole_cut_ref = Qwen4ExpSegmentCutModel(
                 vllm_config=self.check_cfg,
@@ -1924,7 +1869,8 @@ class Qwen38SegmentDriver:
         real: bool,
         n_req: int = 0,
     ) -> Any:
-        """Whole-step shadow (no cache writes) and the cut segment reference, then stock; log
+        """Whole-step shadow (no cache writes) and the cut segment reference, then
+        stock; log
         the diffs on real steps, serve stock."""
         with self._contexts(runner, "model_mk_whole_shadow"):
             mk, mk_pre = self.whole_shadow(
@@ -1947,7 +1893,8 @@ class Qwen38SegmentDriver:
                 )[0]
             f_rel, f_max, f_agree = self._vs_stock(runner, bad, stock)
             logger.info(
-                "qwen38 whole-step shadow FAULT CONTROL rows=%d mean_rel=%.4g max_abs=%.4g "
+                "qwen38 whole-step shadow FAULT CONTROL rows=%d mean_rel=%.4g "
+                "max_abs=%.4g "
                 "top1_agree=%.4f",
                 rows,
                 f_rel,
@@ -1961,7 +1908,8 @@ class Qwen38SegmentDriver:
         agg[2] = max(agg[2], rel)
         agg[3] += agree
         logger.info(
-            "qwen38 whole-step shadow check rows=%d mean_rel=%.4g max_abs=%.4g top1_agree=%.4f "
+            "qwen38 whole-step shadow check rows=%d mean_rel=%.4g max_abs=%.4g "
+            "top1_agree=%.4f "
             "(%d left)",
             rows,
             rel,
@@ -1971,7 +1919,8 @@ class Qwen38SegmentDriver:
         )
         if self.wholecheck_left == 0:
             logger.info(
-                "qwen38 whole-step shadow check summary {rows: (n, mean_rel, max_rel, top1_agree)}: %s",
+                "qwen38 whole-step shadow check summary {rows: (n, mean_rel, max_rel, "
+                "top1_agree)}: %s",
                 {
                     r: (
                         int(a[0]),
@@ -1997,8 +1946,10 @@ class Qwen38SegmentDriver:
         n_req: int,
     ) -> None:
         """Per request: top-1 agreement MK vs stock, residual rel (shadow vs cut segment
-        reference) entering the last QSA layer; per-request ctx / pos / state slot and the
-        final-hidden rel scaled by each request's own magnitude, logged for every request."""
+        reference) entering the last QSA layer; per-request ctx / pos / state slot and
+        the
+        final-hidden rel scaled by each request's own magnitude, logged for every
+        request."""
         T = T_VERIFY
         n = n_req or rows // T
         mk_h = mk[0] if isinstance(mk, (tuple, list)) else mk
@@ -2042,14 +1993,16 @@ class Qwen38SegmentDriver:
 
         bad = [q for q in range(n) if agree[q] < 0.5]
         logger.info(
-            "qwen38 whole-step shadow per-request rows=%d agree=%s pre_last_rel_vs_seg=%s bad=%s",
+            "qwen38 whole-step shadow per-request rows=%d agree=%s "
+            "pre_last_rel_vs_seg=%s bad=%s",
             rows,
             agree,
             pre,
             bad,
         )
         logger.info(
-            "qwen38 per-request meta rows=%d ctx=%s pos=%s slot=%s qsl=%s fin_rel_own=%s "
+            "qwen38 per-request meta rows=%d ctx=%s pos=%s slot=%s qsl=%s "
+            "fin_rel_own=%s "
             "pre_rel_own=%s",
             rows,
             col("context_lens"),
@@ -2068,10 +2021,14 @@ class Qwen38SegmentDriver:
     def _margin_diag(
         self, lm: Any, ls: Any, mk_h: Any, st_h: Any, kw: dict, n: int
     ) -> None:
-        """Near-tie noise vs drift. Per checked row: the stock top1 - top2 logit margin, and
-        for a row whose top-1 differs, MK's pick's rank in the stock logits and |MK - stock|
-        at the stock top-1 token; per-row final-hidden relative error by request context.
-        Noise flips only at margins below the logit error and picks stock's runner-up; drift
+        """Near-tie noise vs drift. Per checked row: the stock top1 - top2 logit margin,
+        and
+        for a row whose top-1 differs, MK's pick's rank in the stock logits and |MK -
+        stock|
+        at the stock top-1 token; per-row final-hidden relative error by request
+        context.
+        Noise flips only at margins below the logit error and picks stock's runner-up;
+        drift
         flips at large margins or picks deep. Logs a summary every 50 checked steps."""
         T = T_VERIFY
         top2 = ls.topk(2, dim=-1)
@@ -2133,7 +2090,8 @@ class Qwen38SegmentDriver:
                     )
                 )
         logger.info(
-            "qwen38 MK margin-diag rows=%d flips(row,margin,mk_rank_in_stock,dlogit,ctx)=%s "
+            "qwen38 MK margin-diag rows=%d "
+            "flips(row,margin,mk_rank_in_stock,dlogit,ctx)=%s "
             "rel_per_row=%s",
             n * T,
             flips,
@@ -2141,7 +2099,8 @@ class Qwen38SegmentDriver:
         )
         if agg["steps"] % 50 == 0:
             logger.info(
-                "qwen38 MK margin-diag SUMMARY steps=%d rows=%d flips=%d margin_edges=%s "
+                "qwen38 MK margin-diag SUMMARY steps=%d rows=%d flips=%d "
+                "margin_edges=%s "
                 "margin_all=%s margin_flip=%s mk_rank_in_stock[0,1,2,3+]=%s "
                 "flips_with_margin>dlogit=%d ctx_edges=%s mean_row_rel_by_ctx=%s",
                 agg["steps"],
@@ -2242,7 +2201,8 @@ class Qwen38SegmentDriver:
                 )
 
     def _attach_mk_draft(self, runner: Any) -> None:
-        """VLLM_TPU_MK_DRAFT: the MTP draft's step 0 (and loop steps, VLLM_TPU_MK_DRAFT_LOOP)
+        """VLLM_TPU_MK_DRAFT: the MTP draft's step 0 (and loop steps,
+        VLLM_TPU_MK_DRAFT_LOOP)
         as one whole-step kernel call each (`qwen38_draft.MkDraft`): draft layer, final
         mixer, lm_head and greedy pick. Needs the whole-step program (its pool and
         geometry) and the fused draft loop; on failure the draft stays stock."""
@@ -2284,93 +2244,14 @@ class Qwen38SegmentDriver:
         mk.max_rows.update({4: whole_rows, 1: min(MK_DRAFT_LOOP_MAX_ROWS, whole_rows)})
         draft.model.mk_draft = mk
         logger.info(
-            "Qwen3.8 MK draft attached: draft layer + mixer + lm_head + greedy pick per "
-            "step (draft weights at checkpoint precision: FP8 routed experts with their "
+            "Qwen3.8 MK draft attached: draft layer + mixer + lm_head + greedy pick "
+            "per "
+            "step (draft weights at checkpoint precision: FP8 routed experts with "
+            "their "
             "scales, BF16 attention / HC / shared expert / router; %s lm_head; %d "
             "operands)",
             "FP8" if envs.VLLM_TPU_DRAFT_LM_HEAD_FP8 else "BF16",
             mk.n_w,
-        )
-
-    def _attach_mtp_tail(self, runner: Any) -> None:
-        """Route the MTP draft layer's post-attention half to the tail kernel.
-
-        Must run before the draft's first trace; the draft keeps its stock
-        layer for rows counts outside the buckets and whenever this fails.
-        """
-        from vllm_torchtpu.models.qwen4_exp.experimental.mtp import Qwen4ExpMTP
-
-        if not (envs.VLLM_TPU_MTP_DRAFT_ROWS and envs.VLLM_TPU_FUSED_DRAFT_LOOP):
-            # Without draft rows, step 0's all-token draft call could carry a
-            # prefill-sized chunk, which the tail kernel does not take.
-            logger.warning(
-                "Qwen3.8 MTP tail: needs MTP draft rows and the fused draft loop"
-            )
-            return
-        draft = getattr(getattr(runner, "drafter", None), "draft_model", None)
-        if not isinstance(draft, Qwen4ExpMTP):
-            logger.warning(
-                "Qwen3.8 MTP tail: no Qwen4ExpMTP draft model (%s)", type(draft)
-            )
-            return
-        draft_attn: Any = draft.model.layers[0].self_attn
-        o_proj = draft_attn.o_proj.weight
-        if self.g.NH // self.mesh.size * self.g.HD not in tuple(o_proj.shape):
-            logger.warning(
-                "Qwen3.8 MTP tail: draft o_proj %s is not TP-sharded like the target",
-                tuple(o_proj.shape),
-            )
-            return
-        if envs.VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY and (
-            getattr(draft_attn, "_selection_source", None) is None
-            or getattr(draft_attn, "main_kv_dcp", 1) > 1
-        ):
-            _mk_fail(
-                "Qwen3.8 MTP tail: VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY needs the draft "
-                "bound to the target's selection (VLLM_TPU_QSA_DRAFT_SHARED_SELECTION) "
-                "and whole-page main KV (no VLLM_TPU_QSA_MTP_KV_DCP)"
-            )
-            return
-        chunk = min(max(self.buckets), KERNEL_ROWS)
-        try:
-            kind = MtpTailKind(
-                self.mesh,
-                self.g,
-                self.segments.layout,
-                self.segments.write_ckpts,
-                chunk,
-            )
-            greedy_kind = None
-            if self.mtp_greedy:
-                lm, lp = draft.lm_head, draft.logits_processor
-                V = int(lm.weight.shape[0])
-                if V * self.mesh.size != int(getattr(lm, "org_vocab_size", 0) or 0):
-                    raise ValueError(
-                        f"draft lm_head shards {V} x {self.mesh.size} != vocab "
-                        f"{getattr(lm, 'org_vocab_size', None)} (padded vocab rows "
-                        "would be picked)"
-                    )
-                if lp.soft_cap is not None or lp.scale != 1.0:
-                    raise ValueError("the greedy tail picks unscaled, uncapped logits")
-                greedy_kind = MtpTailKind(
-                    self.mesh,
-                    self.g,
-                    self.segments.layout,
-                    self.segments.write_ckpts,
-                    chunk,
-                    tail=dict(vocab_shard=V, fp8=envs.VLLM_TPU_DRAFT_LM_HEAD_FP8),
-                )
-            tail = MtpTail(draft, self.g, self.mesh, kind, self.buckets, greedy_kind)
-        except Exception as exc:
-            _mk_fail("Qwen3.8 MTP tail: packing failed; draft stays stock", exc)
-            return
-        draft.model.mk_tail = tail
-        logger.info(
-            "Qwen3.8 MTP draft tail kernel attached, rows buckets %s%s",
-            self.buckets,
-            " (loop steps: + final mixer, lm_head and greedy pick)"
-            if greedy_kind is not None
-            else "",
         )
 
     def _shadow_step(
@@ -2382,13 +2263,15 @@ class Qwen38SegmentDriver:
         real: bool = True,
         n_req: int = 0,
     ) -> Any:
-        """Run the kernel program (no GDN writes) then the stock model; log, return stock."""
+        """Run the kernel program (no GDN writes) then the stock model; log, return
+        stock."""
         with self._contexts(runner, "model_mk_segments_shadow"):
             mk = self.shadow(input_ids=input_ids, positions=positions, **kw)
         stock = runner.model(input_ids=input_ids, positions=positions, **kw)
         if not real:  # warmup: compile this bucket's shadow program, compare nothing
             return stock
-        # n_req, not rows // T: a padded request slot (stale context_lens) is no request.
+        # n_req, not rows // T: a padded request slot (stale context_lens) is no
+        # request.
         self._log_per_request(
             runner, mk, stock, None, None, kw, positions, int(input_ids.shape[0]), n_req
         )
@@ -2720,6 +2603,7 @@ class Qwen38SegmentDriver:
                 self._note(f"whole_b{rows}")
                 assert self.whole_program is not None
                 with self._whole_contexts(runner):
+                    self.whole_module.check_gdn_meta_shared()
                     out = self.whole_program(
                         input_ids=input_ids, positions=positions, **kw
                     )

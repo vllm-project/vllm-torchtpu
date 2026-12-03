@@ -39,7 +39,7 @@ def test_draft_head_follows_draft_lm_head_fp8(monkeypatch, fp8):
     from vllm_torchtpu.megakernel.core import planner
     from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import (
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import (  # noqa: E501
         wholestep_tiles,
     )
     from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (

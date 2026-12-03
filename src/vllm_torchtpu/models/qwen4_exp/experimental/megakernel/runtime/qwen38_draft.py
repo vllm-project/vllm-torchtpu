@@ -32,7 +32,6 @@ MTP greedy tail do: FP8 blocks with per-column scales (BF16 activations) when se
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import jax
@@ -43,15 +42,18 @@ from torch import nn
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.megakernel.core import kernel
-from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import (
+    moe_skip_pad,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
     make_flat_segment_step,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full import (
     KV_NEW,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (  # noqa: E501
     IR_NEW,
     KR_NEW,
 )
@@ -64,6 +66,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail impor
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
+from .qwen38_segment_call import _safe_valid_rows
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
 from .qwen38_wholestep_call import (
     LONG_CONTEXT,
@@ -98,7 +101,8 @@ def draft_spec(
     opts = indexed_options()
     dcp = draft_kv_dcp()
     opts.update(dcp=dcp, compressed_dcp=bool(opts.get("compressed_dcp")) and dcp > 1)
-    # The draft builds its own per-page key table (`qsa_step_inputs` without manager pages)
+    # The draft builds its own per-page key table (`qsa_step_inputs` without manager
+    # pages)
     # and keeps the 2-slot key ring of full carrier rows.
     opts.update(manager_pages=0, key_slots=2, ck_lanes=0)
     return wholestep_spec(
@@ -152,11 +156,8 @@ def build_draft_call(
         ctx=128,
         tiles=wholestep_tiles(B, max_groups) if tiles is None else tiles,
         interpret=interpret,
-        # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
-        debug=DebugOptions(
-            scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)  # experimental-env-read: deployment config
-        ),  # experimental-env-read: MK knob
     )
+    skip_pad = moe_skip_pad(ex)
     spec = draft_spec(
         g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard
     )
@@ -295,6 +296,8 @@ def build_draft_call(
         xs = dict(
             zip(names, inputs(pool, ring, main, comp, positions, starts, context, trig))
         )
+        if skip_pad:
+            xs["moe_valid_rows"] = _safe_valid_rows(starts, B)
         outs = fn(pos0, pad(hidden), *(xs[k] for k in fn.extra_names), *w)
         res, kv, kr, ir, top = outs[:5]
         pool = writes(
@@ -390,7 +393,8 @@ class MkDraft(nn.Module):
     """The draft layer + final mixer + lm_head + greedy pick as one op per step.
 
     Owns the packed draft operands (one set, shared by the step-0 and loop kinds: the
-    weights do not depend on `T`), each at its checkpoint dtype. `step(...)` mirrors `Qwen4ExpMTP.forward` followed
+    weights do not depend on `T`), each at its checkpoint dtype. `step(...)` mirrors
+    `Qwen4ExpMTP.forward` followed
     by `compute_logits(...).argmax(-1)`.
     """
 

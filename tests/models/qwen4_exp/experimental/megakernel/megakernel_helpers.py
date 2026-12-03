@@ -40,10 +40,10 @@ os.environ["XLA_FLAGS"] = _xla_flags
 import pytest  # noqa: E402
 from jax.experimental.pallas import tpu as pltpu  # noqa: E402
 
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
-from vllm_torchtpu.megakernel.core.module import Module as Block
-from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, rmsnorm
-from vllm_torchtpu.megakernel.core.spec import (
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles  # noqa: E402
+from vllm_torchtpu.megakernel.core.module import Module as Block  # noqa: E402
+from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, rmsnorm  # noqa: E402
+from vllm_torchtpu.megakernel.core.spec import (  # noqa: E402
     LayerType,
     ModelSpec,
     ScratchReq,

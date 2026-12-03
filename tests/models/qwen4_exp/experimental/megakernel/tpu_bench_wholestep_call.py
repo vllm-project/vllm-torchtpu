@@ -35,28 +35,18 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.megakernel.core import kernel
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
-    qwen38_wholestep_call as wsc,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
-    Qwen38GdnPoolLayout,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (
-    segment_tiles,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_cache import (
-    QSALayerCache,
-)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import wholestep_spec
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_wholestep_call as wsc
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import Qwen38GdnPoolLayout
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import segment_tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_cache import QSALayerCache
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_wholestep_call import (
     build_wholestep_call,
     indexed_options,
-)
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
-    wholestep_spec,
 )
 
 
@@ -64,35 +54,23 @@ def _install_ledger() -> None:
     """Wrap `kernel.build_scratch`: print the planned VMEM scratch of every kernel built."""
     import math
 
-    from vllm_torchtpu.megakernel.core import kernel as _k
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel as _k
 
     orig = _k.build_scratch
 
     def wrapped(model_spec, ex, *args, **kw):
         cp, scratch = orig(model_spec, ex, *args, **kw)
         rows = sorted(
-            (
-                (math.prod(sh) * jnp.dtype(dt).itemsize, k, sh, jnp.dtype(dt).name)
-                for k, (sh, dt) in cp.vmem_shapes.items()
-            ),
-            reverse=True,
-        )
+            ((math.prod(sh) * jnp.dtype(dt).itemsize, k, sh, jnp.dtype(dt).name)
+             for k, (sh, dt) in cp.vmem_shapes.items()), reverse=True)
         t = ex.tiles
-        print(
-            f"LEDGER B={ex.B} MB={ex.MB} nbe={t.nbe} nbd={t.nbd} total="
-            f"{cp.vmem_bytes / 2**20:.3f} MiB ({len(rows)} buffers)",
-            flush=True,
-        )
-        for b in model_spec.all_modules():
-            print(
-                f"LEDGER   widths {b.name} {type(b).__name__} {b.shared_widths(model_spec.config, ex)}",
-                flush=True,
-            )
+        print(f"LEDGER B={ex.B} MB={ex.MB} nbe={t.nbe} nbd={t.nbd} total="
+              f"{cp.vmem_bytes / 2**20:.3f} MiB ({len(rows)} buffers)", flush=True)
+        for b in model_spec.all_blocks():
+            print(f"LEDGER   widths {b.name} {type(b).__name__} {b.shared_widths(model_spec.config, ex)}",
+                  flush=True)
         for sz, k, sh, dt in rows:
-            print(
-                f"LEDGER   {sz / 2**20:8.3f} {k} {sh} {dt} {cp.phase_map.get(k, '')}",
-                flush=True,
-            )
+            print(f"LEDGER   {sz / 2**20:8.3f} {k} {sh} {dt} {cp.phase_map.get(k, '')}", flush=True)
         return cp, scratch
 
     _k.build_scratch = wrapped
@@ -103,11 +81,11 @@ def _with_ecopy(smalls, off, g, R, tp):
     served placement); the copy operands are zeros unless --true-copies fills them."""
     import dataclasses
 
-    from vllm_torchtpu.megakernel.core.weights.eplb import encode_eplb_ecopy
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen35
 
     L = smalls.shape[0] // R
     gi = dataclasses.replace(g.inner(R, L), e_slots=wsc.expert_slots(g, R))
-    tab = np.asarray(encode_eplb_ecopy(gi, R), np.float32)
+    tab = np.asarray(qwen35.encode_eplb_ecopy(gi, R), np.float32)
     host = np.asarray(jax.device_get(smalls)).copy()
     host[:, 0, off : off + g.E] = np.tile(tab, (R, 1))
     return jax.device_put(jnp.asarray(host), tp)
@@ -163,141 +141,64 @@ def main():
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--wstd", type=float, default=0.02)
     ap.add_argument("--L", type=int, default=44)
-    ap.add_argument(
-        "--remove",
-        default="",
-        help="timing-only removal arms (wrong results): comma list of "
-        "attn_dma, attn_matmul, keys, select, uattn",
-    )
-    ap.add_argument(
-        "--shard",
-        action="store_true",
-        help="request-sharded indexer (VLLM_TPU_MEGAKERNEL wholeshard=1)",
-    )
-    ap.add_argument(
-        "--union",
-        action="store_true",
-        help="per-request union attention (VLLM_TPU_MEGAKERNEL wholeunion=1)",
-    )
-    ap.add_argument(
-        "--loop",
-        action="store_true",
-        help="per-request work in a fori_loop (VLLM_TPU_MEGAKERNEL wholeloop=1)",
-    )
-    ap.add_argument(
-        "--phys",
-        action="store_true",
-        help="union ids -> physical page ids per request (VLLM_TPU_MEGAKERNEL wholephys=1)",
-    )
-    ap.add_argument(
-        "--slots", type=int, default=0, help="union attention ring slots (0: default)"
-    )
-    ap.add_argument(
-        "--key-mp",
-        type=int,
-        default=0,
-        help="key-stream kernel pages per DMA (VLLM_TPU_MEGAKERNEL wholekeymp=N; needs "
-        "--kb 512 for N > 1: a 512-token block column holds 4 consecutive pages)",
-    )
-    ap.add_argument(
-        "--key-slots",
-        type=int,
-        default=2,
-        help="key-stream ring slots (VLLM_TPU_MEGAKERNEL wholekeyslots=N; -1 = auto)",
-    )
-    ap.add_argument(
-        "--key-lanes",
-        type=int,
-        default=0,
-        choices=(0, 128),
-        help="key-stream carrier lanes per row (VLLM_TPU_MEGAKERNEL wholekeylanes=128)",
-    )
-    ap.add_argument(
-        "--kb",
-        type=int,
-        default=128,
-        choices=(128, 512),
-        help="pool block tokens (the served tables address 512-token blocks)",
-    )
-    ap.add_argument(
-        "--score-arm",
-        default="",
-        choices=("", "dma", "compute"),
-        help="timing-only key-stream arm (wrong scores): dma = copies + waits, zero "
-        "scores; compute = no copies, scores of the stale ring",
-    )
-    ap.add_argument(
-        "--rand-pool",
-        action="store_true",
-        help="random FP8 in the whole pool (made before the weights, so its program "
-        "loads into unfragmented HBM): distinct keys and KV, as a prefilled server",
-    )
-    ap.add_argument(
-        "--same-ranks",
-        action="store_true",
-        help="every rank gets the same weight shard and (with --rand-pool) the same "
-        "pool, so ranks sharing a KV head hold identical K / V (numerics arms)",
-    )
-    ap.add_argument(
-        "--true-copies",
-        action="store_true",
-        help="with VLLM_TPU_MK_EXPERT_COPIES and --same-ranks: the copy operands "
-        "hold the experts the ecopy table places in them (numerics arms)",
-    )
-    ap.add_argument(
-        "--save-res",
-        default="",
-        help="directory: save the first call's residual output per bucket (b<B>.npy)",
-    )
-    ap.add_argument(
-        "--fill-keys",
-        action="store_true",
-        help="random FP8 in the requests' compressed-key and main-KV blocks (else "
-        "zeros: equal scores, attention of zeros), so a hash sees the selection",
-    )
-    ap.add_argument(
-        "--dhash",
-        action="store_true",
-        help="print a device-side digest of the first call's outputs (residual "
-        "bytes + pool sum / xor / weighted sum), for bitwise checks at long contexts",
-    )
-    ap.add_argument(
-        "--profile", default="", help="jax.profiler trace dir for --profile-iters calls"
-    )
+    ap.add_argument("--remove", default="",
+                    help="timing-only removal arms (wrong results): comma list of "
+                         "attn_dma, attn_matmul, keys, select, uattn")
+    ap.add_argument("--shard", action="store_true",
+                    help="request-sharded indexer (VLLM_TPU_MEGAKERNEL wholeshard=1)")
+    ap.add_argument("--union", action="store_true",
+                    help="per-request union attention (VLLM_TPU_MEGAKERNEL wholeunion=1)")
+    ap.add_argument("--loop", action="store_true",
+                    help="per-request work in a fori_loop (VLLM_TPU_MEGAKERNEL wholeloop=1)")
+    ap.add_argument("--phys", action="store_true",
+                    help="union ids -> physical page ids per request (VLLM_TPU_MEGAKERNEL wholephys=1)")
+    ap.add_argument("--slots", type=int, default=0, help="union attention ring slots (0: default)")
+    ap.add_argument("--key-mp", type=int, default=0,
+                    help="key-stream kernel pages per DMA (VLLM_TPU_MEGAKERNEL wholekeymp=N; needs "
+                    "--kb 512 for N > 1: a 512-token block column holds 4 consecutive pages)")
+    ap.add_argument("--key-slots", type=int, default=2,
+                    help="key-stream ring slots (VLLM_TPU_MEGAKERNEL wholekeyslots=N; -1 = auto)")
+    ap.add_argument("--key-lanes", type=int, default=0, choices=(0, 128),
+                    help="key-stream carrier lanes per row (VLLM_TPU_MEGAKERNEL wholekeylanes=128)")
+    ap.add_argument("--kb", type=int, default=128, choices=(128, 512),
+                    help="pool block tokens (the served tables address 512-token blocks)")
+    ap.add_argument("--score-arm", default="", choices=("", "dma", "compute"),
+                    help="timing-only key-stream arm (wrong scores): dma = copies + waits, zero "
+                    "scores; compute = no copies, scores of the stale ring")
+    ap.add_argument("--rand-pool", action="store_true",
+                    help="random FP8 in the whole pool (made before the weights, so its program "
+                    "loads into unfragmented HBM): distinct keys and KV, as a prefilled server")
+    ap.add_argument("--same-ranks", action="store_true",
+                    help="every rank gets the same weight shard and (with --rand-pool) the same "
+                         "pool, so ranks sharing a KV head hold identical K / V (numerics arms)")
+    ap.add_argument("--true-copies", action="store_true",
+                    help="with VLLM_TPU_MK_EXPERT_COPIES and --same-ranks: the copy operands "
+                    "hold the experts the ecopy table places in them (numerics arms)")
+    ap.add_argument("--save-res", default="",
+                    help="directory: save the first call's residual output per bucket (b<B>.npy)")
+    ap.add_argument("--fill-keys", action="store_true",
+                    help="random FP8 in the requests' compressed-key and main-KV blocks (else "
+                    "zeros: equal scores, attention of zeros), so a hash sees the selection")
+    ap.add_argument("--dhash", action="store_true",
+                    help="print a device-side digest of the first call's outputs (residual "
+                    "bytes + pool sum / xor / weighted sum), for bitwise checks at long contexts")
+    ap.add_argument("--profile", default="", help="jax.profiler trace dir for --profile-iters calls")
     ap.add_argument("--profile-iters", type=int, default=5)
-    ap.add_argument(
-        "--stacked-meta-check",
-        action="store_true",
-        help="VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: compare the stacked-metadata call "
-        "with the per-layer one (bitwise) after the first call",
-    )
-    ap.add_argument(
-        "--hash",
-        action="store_true",
-        help="print a hash of the first call's outputs (bitwise comparison across "
-        "VLLM_TPU_MK_TILES / VLLM_TPU_MK_BUCKET_TUNE configs)",
-    )
-    ap.add_argument(
-        "--trace-only",
-        action="store_true",
-        help="CPU check: interpret Pallas, lower the call once, no run",
-    )
-    ap.add_argument(
-        "--aot",
-        action="store_true",
-        help="no TPU: lower + compile for a tpu7x:2x2x1 topology (CPU host with libtpu) "
-        "and print OK or the compile error (e.g. the scoped VMEM OOM)",
-    )
-    ap.add_argument(
-        "--tail",
-        action="store_true",
-        help="VLLM_TPU_MK_WHOLE_L47: + the last QSA layer as a one-layer kernel",
-    )
-    ap.add_argument(
-        "--ledger",
-        action="store_true",
-        help="print each kernel's planned VMEM scratch (name, shape, dtype, MiB, phase)",
-    )
+    ap.add_argument("--stacked-meta-check", action="store_true",
+                    help="VLLM_TPU_MK_STACKED_MAMBA_OPERANDS: compare the stacked-metadata call "
+                    "with the per-layer one (bitwise) after the first call")
+    ap.add_argument("--hash", action="store_true",
+                    help="print a hash of the first call's outputs (bitwise comparison across "
+                    "VLLM_TPU_MK_TILES / VLLM_TPU_MK_BUCKET_TUNE configs)")
+    ap.add_argument("--trace-only", action="store_true",
+                    help="CPU check: interpret Pallas, lower the call once, no run")
+    ap.add_argument("--aot", action="store_true",
+                    help="no TPU: lower + compile for a tpu7x:2x2x1 topology (CPU host with libtpu) "
+                    "and print OK or the compile error (e.g. the scoped VMEM OOM)")
+    ap.add_argument("--tail", action="store_true",
+                    help="VLLM_TPU_MK_WHOLE_L47: + the last QSA layer as a one-layer kernel")
+    ap.add_argument("--ledger", action="store_true",
+                    help="print each kernel's planned VMEM scratch (name, shape, dtype, MiB, phase)")
     a = ap.parse_args()
     if a.true_copies and not (a.same_ranks and envs.VLLM_TPU_MK_EXPERT_COPIES):
         ap.error("--true-copies needs --same-ranks and VLLM_TPU_MK_EXPERT_COPIES")
@@ -316,16 +217,12 @@ def main():
     wsc.UNION_PHYS = a.phys
     wsc.KEY_MP, wsc.KEY_SLOTS, wsc.KEY_LANES = a.key_mp, a.key_slots, a.key_lanes
     if a.score_arm:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
-            qsa_full_b,
-        )
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_b
 
         qsa_full_b.SCORE_ARM = a.score_arm
         print("score arm:", a.score_arm, flush=True)
     if a.slots:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
-            qsa_full_b,
-        )
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_b
 
         qsa_full_b.UNION_SLOTS = a.slots
     # The served Pallas mesh order (get_pallas_mesh in the server: [0, 1, 4, 5, 6, 7, 2,
@@ -333,9 +230,7 @@ def main():
     if a.aot:
         from jax.experimental import topologies
 
-        devs = topologies.get_topology_desc(
-            platform="tpu", topology_name="tpu7x:2x2x1"
-        ).devices
+        devs = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x:2x2x1").devices
     else:
         devs = jax.devices()
     by_id = {d.id: d for d in devs}
@@ -357,9 +252,7 @@ def main():
     for B in [int(b) for b in a.buckets.split(",")]:
         nreq = B // 4
         NR = max(16, nreq)  # runner request rows (max_num_reqs)
-        n_cols = (
-            pps  # table width (static); only the pages the contexts reach are allocated
-        )
+        n_cols = pps  # table width (static); only the pages the contexts reach are allocated
         kb = a.kb  # pool block tokens: 128 (QSA kernel blocks) or 512 (served blocks)
         per = 512 // kb  # pool blocks per 512-token GDN manager block
         n_used = -(-(a.ctx + 4 + nreq) // kb)
@@ -377,15 +270,8 @@ def main():
                 v = jax.random.normal(k, (nb * per, kb, 1, 4, 256), jnp.bfloat16) * 0.5
                 return v.astype(jnp.float8_e4m3fn)
 
-            pool_rand = jax.jit(
-                jax.shard_map(
-                    rand_pool,
-                    mesh=mesh,
-                    in_specs=(),
-                    out_specs=P("tp"),
-                    check_vma=False,
-                )
-            )()
+            pool_rand = jax.jit(jax.shard_map(rand_pool, mesh=mesh, in_specs=(), out_specs=P("tp"),
+                                              check_vma=False))()
         layout = Qwen38GdnPoolLayout(
             pool_shape=(NB * per, kb, 1, 4, 256), pool_dtype="float8_e4m3fn"
         )
@@ -404,18 +290,8 @@ def main():
         )
         if a.stacked_meta_check:
             call_s, _, _, _ = build_wholestep_call(
-                mesh,
-                g,
-                B,
-                layout,
-                layers,
-                L=L,
-                budget=a.budget,
-                max_groups=a.max_groups,
-                norm_eps=1e-6,
-                rotary_dim=64,
-                tail=a.tail,
-                stacked_meta=True,
+                mesh, g, B, layout, layers, L=L, budget=a.budget, max_groups=a.max_groups,
+                norm_eps=1e-6, rotary_dim=64, tail=a.tail, stacked_meta=True,
             )
         spec = wholestep_spec(
             g,
@@ -438,25 +314,12 @@ def main():
         ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
         specs = [spec]
         if a.tail:
-            specs.append(
-                wholestep_spec(
-                    g,
-                    R,
-                    L=1,
-                    first="qsa",
-                    pool_gdn=True,
-                    qsa=dict(budget=a.budget),
-                    step=True,
-                    indexed=dict(
-                        max_groups=a.max_groups,
-                        pages_per_seq=pps,
-                        carrier="fp8",
-                        n_layers=1,
-                        **indexed_options(B),
-                    ),
-                    hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
-                )
-            )
+            specs.append(wholestep_spec(
+                g, R, L=1, first="qsa", pool_gdn=True, qsa=dict(budget=a.budget), step=True,
+                indexed=dict(max_groups=a.max_groups, pages_per_seq=pps, carrier="fp8",
+                             n_layers=1, **indexed_options(B)),
+                hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            ))
         key = jax.random.PRNGKey(0)
 
         def rnd(shape, dtype):
@@ -466,13 +329,9 @@ def main():
             key, k = jax.random.split(key)
             if jnp.issubdtype(dtype, jnp.floating):
                 if a.same_ranks:  # one rank's shard, repeated on every rank
-                    one = jax.random.normal(
-                        k, (shape[0] // R,) + tuple(shape[1:]), jnp.float32
-                    )
+                    one = jax.random.normal(k, (shape[0] // R,) + tuple(shape[1:]), jnp.float32)
                     return jax.device_put(
-                        jnp.tile(
-                            (one * a.wstd).astype(dtype), (R,) + (1,) * (len(shape) - 1)
-                        ),
+                        jnp.tile((one * a.wstd).astype(dtype), (R,) + (1,) * (len(shape) - 1)),
                         tp,
                     )
                 return jax.device_put(
@@ -557,59 +416,31 @@ def main():
             pool = pool_rand
         else:
             pool = jax.jit(
-                lambda nb=NB, per=per, kb=kb: jnp.zeros(
-                    (R * nb * per, kb, 1, 4, 256), jnp.float8_e4m3fn
-                ),
+                lambda nb=NB: jnp.zeros((R * nb * per, kb, 1, 4, 256), jnp.float8_e4m3fn),
                 out_shardings=tp,
             )()
         if a.fill_keys and not (a.trace_only or a.aot):
-            ids = jnp.asarray(
-                np.concatenate([comp[:nreq, :n_used], main[:nreq, :n_used]]).ravel()
-            )
+            ids = jnp.asarray(np.concatenate([comp[:nreq, :n_used], main[:nreq, :n_used]]).ravel())
 
             def fill(p, ids):
                 k = jax.random.fold_in(jax.random.PRNGKey(5), jax.lax.axis_index("tp"))
-                v = (
-                    jax.random.normal(k, (ids.shape[0],) + p.shape[1:], jnp.float32)
-                    * 0.5
-                )
+                v = jax.random.normal(k, (ids.shape[0],) + p.shape[1:], jnp.float32) * 0.5
                 return p.at[ids].set(v.astype(p.dtype))
 
-            pool = jax.jit(
-                jax.shard_map(
-                    fill,
-                    mesh=mesh,
-                    in_specs=(P("tp"), P()),
-                    out_specs=P("tp"),
-                    check_vma=False,
-                ),
-                donate_argnums=0,
-            )(pool, ids)
+            pool = jax.jit(jax.shard_map(fill, mesh=mesh, in_specs=(P("tp"), P()),
+                                         out_specs=P("tp"), check_vma=False),
+                           donate_argnums=0)(pool, ids)
         put = lambda x: jax.device_put(jnp.asarray(x), rep)  # noqa: E731
         if a.aot:
             put = lambda x: jax.ShapeDtypeStruct(  # noqa: E731
                 np.shape(x), jnp.asarray(x).dtype, sharding=rep
             )
-        args = [
-            hidden,
-            *ws,
-            pool,
-            *map(put, meta),
-            *map(put, tabs),
-            put(positions),
-            put(qsl),
-            put(ctx),
-            put(trig),
-            *map(put, norms),
-        ]
+        args = [hidden, *ws, pool, *map(put, meta), *map(put, tabs), put(positions), put(qsl),
+                put(ctx), put(trig), *map(put, norms)]
         from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import main_kv_dcp
 
-        if (
-            main_kv_dcp() > 1
-        ):  # the QSA layers' dcp_rank buffer: tp rank % 2, one per rank
-            args.append(
-                jax.device_put(jnp.arange(R, dtype=jnp.int32) % main_kv_dcp(), tp)
-            )
+        if main_kv_dcp() > 1:  # the QSA layers' dcp_rank buffer: tp rank % 2, one per rank
+            args.append(jax.device_put(jnp.arange(R, dtype=jnp.int32) % main_kv_dcp(), tp))
         f = jax.jit(call, donate_argnums=donate)
         if a.aot:
             t0 = time.time()
@@ -618,32 +449,19 @@ def main():
                 print(f"B={B} L={L} AOT OK ({time.time() - t0:.0f} s)", flush=True)
             except Exception as e:  # noqa: BLE001
                 msg = str(e)
-                lines = [
-                    x
-                    for x in msg.splitlines()
-                    if "mem" in x.lower() or "oom" in x.lower()
-                ]
-                print(
-                    f"B={B} L={L} AOT FAIL ({time.time() - t0:.0f} s): "
-                    + " | ".join((lines or msg.splitlines())[:6])[:1500],
-                    flush=True,
-                )
+                lines = [x for x in msg.splitlines() if "mem" in x.lower() or "oom" in x.lower()]
+                print(f"B={B} L={L} AOT FAIL ({time.time() - t0:.0f} s): "
+                      + " | ".join((lines or msg.splitlines())[:6])[:1500], flush=True)
                 if lines:  # the full allocation list (VMEM accounting)
                     print("AOT DETAIL\n" + msg[:20000], flush=True)
                 else:
                     import traceback
 
-                    print(
-                        "AOT TRACE "
-                        + traceback.format_exc()[-3000:].replace("\n", " | ")
-                    )
+                    print("AOT TRACE " + traceback.format_exc()[-3000:].replace("\n", " | "))
             continue
         if a.trace_only:
             out = jax.eval_shape(f, *args)
-            print(
-                f"B={B} L={L} tail={a.tail} traced: {[o.shape for o in out]}",
-                flush=True,
-            )
+            print(f"B={B} L={L} tail={a.tail} traced: {[o.shape for o in out]}", flush=True)
             continue
         if a.stacked_meta_check:
             # The walk's stacks: rows in a shuffled order plus 4 unused rows (PLE etc.).
@@ -656,15 +474,8 @@ def main():
             for o in range(n_gdn):
                 st_stack[order[o]] = per[5 * o]
                 ck_stack[order[o]] = per[5 * o + 2]
-            meta_s = [
-                st_stack,
-                ck_stack,
-                order.astype(np.int32),
-                per[1],
-                per[3],
-                per[4],
-            ]
-            args_s = args[:i0] + list(map(put, meta_s)) + args[i0 + len(meta) :]
+            meta_s = [st_stack, ck_stack, order.astype(np.int32), per[1], per[3], per[4]]
+            args_s = args[:i0] + list(map(put, meta_s)) + args[i0 + len(meta):]
             zero_pool = jax.jit(lambda p: jnp.zeros_like(p), out_shardings=tp)
             fs = jax.jit(call_s, donate_argnums=donate)
             args[1 + len(ws)] = zero_pool(pool)
@@ -672,11 +483,8 @@ def main():
             args_s[1 + len(ws)] = zero_pool(pool)
             r1, p1 = fs(*args_s)
             same = bool(jnp.array_equal(r0, r1)) and bool(
-                jnp.array_equal(
-                    jax.lax.bitcast_convert_type(p0, jnp.uint8),
-                    jax.lax.bitcast_convert_type(p1, jnp.uint8),
-                )
-            )
+                jnp.array_equal(jax.lax.bitcast_convert_type(p0, jnp.uint8),
+                                jax.lax.bitcast_convert_type(p1, jnp.uint8)))
             print(f"B={B} STACKED_META bitwise={same}", flush=True)
             pool = p0
             args[1 + len(ws)] = pool
@@ -692,27 +500,17 @@ def main():
             import hashlib
 
             hsh = hashlib.sha256(np.asarray(res).tobytes())
-            hsh.update(
-                np.asarray(jax.lax.bitcast_convert_type(pool, jnp.uint8)).tobytes()
-            )
+            hsh.update(np.asarray(jax.lax.bitcast_convert_type(pool, jnp.uint8)).tobytes())
             print(f"B={B} HASH {hsh.hexdigest()[:16]}", flush=True)
         if a.dhash:
             import hashlib
 
             def digest(p):
-                u = jax.lax.bitcast_convert_type(
-                    p.reshape(p.shape[0], -1, 4), jnp.uint32
-                )
-                w = (
-                    jax.lax.broadcasted_iota(jnp.uint32, u.shape, 1)
-                    * jnp.uint32(2654435761)
-                    + 1
-                )
-                return (
-                    jnp.sum(u, axis=1),
-                    jax.lax.reduce(u, jnp.uint32(0), jax.lax.bitwise_xor, (1,)),
-                    jnp.sum(u * w, axis=1),
-                )
+                u = jax.lax.bitcast_convert_type(p.reshape(p.shape[0], -1, 4), jnp.uint32)
+                w = jax.lax.broadcasted_iota(jnp.uint32, u.shape, 1) * jnp.uint32(2654435761) + 1
+                return (jnp.sum(u, axis=1),
+                        jax.lax.reduce(u, jnp.uint32(0), jax.lax.bitwise_xor, (1,)),
+                        jnp.sum(u * w, axis=1))
 
             dig = jax.jit(digest)(pool)
             hsh = hashlib.sha256(np.asarray(res).tobytes())
@@ -761,13 +559,8 @@ def _apply_removals(spec: str) -> None:
     results)."""
     import functools
 
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
-        indexer as ix,
-    )
-    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
-        qsa_full_b,
-        qsa_full_c,
-    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import indexer as ix
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import qsa_full_b, qsa_full_c
 
     arms = [x for x in spec.split(",") if x]
     for arm in arms:
@@ -778,9 +571,7 @@ def _apply_removals(spec: str) -> None:
         elif arm == "keys":  # no compressed-key stream or scoring
             qsa_full_b.QSAFullIndexedBlock._score_request = lambda self, *a, **k: None
         elif arm == "uattn":  # union attention (DMAs + compute) replaced by zeros
-            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import (
-                union_attn as ua,
-            )
+            from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep import union_attn as ua
 
             ua.attend_request = lambda *, T, qs, **k: [jnp.zeros_like(q) for q in qs]
         elif arm == "select":  # no thresholds / compaction arithmetic

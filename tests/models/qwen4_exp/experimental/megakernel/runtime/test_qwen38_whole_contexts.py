@@ -17,7 +17,9 @@ set the same model tag and vLLM config as `_contexts(runner, "model_mk_whole")`.
 from types import SimpleNamespace
 
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import qwen38_driver as drv
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
+    qwen38_driver as drv,
+)
 
 
 def _seen(ctx_manager):

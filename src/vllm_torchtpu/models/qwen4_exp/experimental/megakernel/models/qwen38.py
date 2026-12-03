@@ -32,7 +32,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
@@ -40,12 +40,12 @@ from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
 from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
 from vllm_torchtpu.megakernel.core.modules.moe import MoEModule as MoEBlock
 from vllm_torchtpu.megakernel.core.modules.moe.params import MoEParams
-from vllm_torchtpu.megakernel.core.modules.qsa_out import QSAOutBlock
 from vllm_torchtpu.megakernel.core.ops import BF16
 from vllm_torchtpu.megakernel.core.ops import round_up as rup
 from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
     ModelSpec,
+    Module,
     SwitchSlot,
     WeightDecl,
 )
@@ -179,6 +179,18 @@ class Qwen38ResidualGeometry:
         assert 1 <= ex.B <= ex.M <= 128 and ex.T >= 1 and ex.B % ex.T == 0, ex
 
 
+class _QSAPlaceholder(Module):
+    """Lightweight placeholder for synthetic `inner_spec` layer counting (no QSA
+    weights)."""
+
+    name = "qsa_placeholder"
+    reduction = "none"
+
+    def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+        del ctx, l, slot
+        return None
+
+
 def inner_spec(gi: ModelGeometry) -> ModelSpec:
     """Plain GDN/MoE `ModelSpec` on an inner geometry, for synthetic inputs."""
     gdn = GDNBlock(geometry=gi)
@@ -190,7 +202,7 @@ def inner_spec(gi: ModelGeometry) -> ModelSpec:
     else:
         mixer = SwitchSlot(
             "mixer",
-            branches=(QSAOutBlock(), gdn),
+            branches=(_QSAPlaceholder(), gdn),
             branch_counts=(1, gi.att_every - 1),
         )
         slots = (mixer, moe)
@@ -220,6 +232,8 @@ class Qwen38MoE(MoEBlock):
     the chunk is the largest 128-multiple divisor of `H` up to 1024 (640).
     """
 
+    _emits_xlayer_prefetch: ClassVar[bool] = True
+
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
         return _bf16(super().weights(g, ex), ("sh13", "sh2"))
 
@@ -231,66 +245,49 @@ class Qwen38MoE(MoEBlock):
         mp = super().plan_params(dataclasses.replace(g, H=1024), ex, plan)
         return dataclasses.replace(mp, H=g.H, CH=ch)
 
+    def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+        part = super().emit(ctx, l, slot)
+        pf = getattr(ctx, "xlayer_prefetch", None)
+        if part is not None and pf is not None:
+            pf(ctx, l)
+        return part
+
 
 def segment_spec(
     g: Qwen38Geometry,
     R: int,
     *,
     L: int = SEGMENT_LAYERS,
-    head: bool = False,
+    head: bool = True,
     pool_gdn: bool = False,
-    qsa_attn: dict[str, Any] | None = None,
     gdn_prefetch: bool = False,
-    tail: dict[str, Any] | None = None,
 ) -> ModelSpec:
-    """`ModelSpec` of one segment kernel (`L` kernel layers, QSA o_proj first).
+    """`ModelSpec` of a head-group kernel (`L` linear-attention + MoE layers).
 
-    `head=True`: `L` linear-attention layers and no QSA output projection (the
-    layers before the first QSA layer). `pool_gdn=True`: the GDN layers read
-    their states from the model's unified pool (`qwen38_gdn_pool`), with
-    `gdn_prefetch` their copies started before the HC mix.
-    `qsa_attn`: options of `QSASparseAttnBlock`; the QSA sparse attention runs
-    in-kernel from the paged pool instead of arriving as `qsa_attn`.
-    `tail`: `GreedyHead` options; the final HC mixer, `lm_head` and per-rank greedy
-    top token follow the MoE (`L = 1` only: the MTP draft tail).
+    Only `head=True` (the pure-GDN layers before the first QSA layer in
+    `whole=1` serving) is supported; non-head QSA segments were replaced by
+    `wholestep_spec`.
     """
+    if not head:
+        raise NotImplementedError(
+            "Segment-mode QSA (head=False) was removed; use wholestep_spec (whole=1)."
+        )
     if pool_gdn:
         from .qwen38_gdn_pool import Qwen38PoolGDN
 
         gdn_cls: Any = functools.partial(Qwen38PoolGDN, state_prefetch=gdn_prefetch)
     else:
         gdn_cls = Qwen38GDN
-    gi = g.inner(R, L, head)
+    gi = g.inner(R, L, head=True)
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
-    if qsa_attn is not None:
-        from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
-            QSASparseAttnBlock,
-        )
-
-        out_block: Any = QSASparseAttnBlock(**qsa_attn)
-    else:
-        out_block = QSAOutBlock()
-    qsa = HCSublayer(out_block, mix=False, ar_slot=0, **hc)
+    mixer: Any = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
     moe = HCSublayer(
         Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hc
     )
-    if head:
-        mixer: Any = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
-    elif L == 1:
-        mixer: Any = qsa
-    else:
-        gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
-        mixer = SwitchSlot("mixer", branches=(qsa, gdn), branch_counts=(1, L - 1))
-    slots: tuple = (mixer, moe)
-    if tail is not None:
-        from ..wholestep.tail import GreedyHead
-
-        assert L == 1 and not head, (L, head)
-        slots = slots + (HCSublayer(GreedyHead(**tail), allreduce=False, **hc),)
     return ModelSpec(
         name=QWEN38_SEGMENT,
         config=Qwen38ResidualGeometry(L=L, H=g.NHC * g.H, eps=g.eps),
-        layer_type=LayerType(name=QWEN38_SEGMENT, slots=slots),
+        layer_type=LayerType(name=QWEN38_SEGMENT, slots=(mixer, moe)),
     )
 
 

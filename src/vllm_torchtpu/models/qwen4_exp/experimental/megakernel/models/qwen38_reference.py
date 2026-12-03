@@ -32,10 +32,8 @@ from vllm_torchtpu.megakernel.core.modules.gdn.reference import gdn_reference
 from vllm_torchtpu.megakernel.core.modules.hc.reference import (
     hc_combine,
     hc_mix,
-    hc_normalize,
 )
 from vllm_torchtpu.megakernel.core.modules.moe.reference import moe_reference
-from vllm_torchtpu.megakernel.core.modules.qsa_out import QSAOutBlock
 
 from .qwen38 import Qwen38Geometry
 
@@ -51,33 +49,30 @@ def segment_reference(
     hc: dict[str, dict[str, Any]],
     w_l: dict[str, Any],
     st_l: dict[str, Any],
-    attn: jax.Array,
-    o_proj: jax.Array,
+    attn: jax.Array | None = None,
+    o_proj: jax.Array | None = None,
     *,
     L: int,
     moe_inputs: list | None = None,
-    head: bool = False,
+    head: bool = True,
 ) -> tuple[jax.Array, dict[int, Any]]:
-    """Return `(new residual [B, NHC*H], {gdn_idx: new GDN states})`.
-
-    `moe_inputs`, when a list, receives each layer's MoE input `[B, H]`.
-    """
-    gi = g.inner(ex.R, L, head)
+    """Return `(new residual [B, NHC*H], {gdn_idx: new GDN states})` for a head
+    group."""
+    del attn, o_proj
+    if not head:
+        raise NotImplementedError(
+            "Segment-mode QSA reference (head=False) was removed; use wholestep."
+        )
+    gi = g.inner(ex.R, L, head=True)
     nhc, eps = g.NHC, g.eps
     x = x[: ex.B]
     gdn_states: dict[int, Any] = {}
     for j in range(L):
-        if j == 0 and not head:
-            p = _layer(hc["qsa_out"], 0)
-            xn = hc_normalize(x, p["norm"], nhc, eps)
-            delta, _ = QSAOutBlock().reference({"attn": attn, "o_proj": o_proj}, None)
-        else:
-            o = j if head else j - 1
-            p = _layer(hc["gdn"], o)
-            mixed, xn = hc_mix(x, p, nhc=nhc, eps=eps)
-            delta, gdn_states[o] = gdn_reference(
-                w_l, mixed, st_l, g=gi, ex=ex, gdn_idx=o, layer_idx=j
-            )
+        p = _layer(hc["gdn"], j)
+        mixed, xn = hc_mix(x, p, nhc=nhc, eps=eps)
+        delta, gdn_states[j] = gdn_reference(
+            w_l, mixed, st_l, g=gi, ex=ex, gdn_idx=j, layer_idx=j
+        )
         x = hc_combine(delta, x, xn, p, nhc=nhc)
         p = _layer(hc["moe"], j)
         mixed, xn = hc_mix(x, p, nhc=nhc, eps=eps)

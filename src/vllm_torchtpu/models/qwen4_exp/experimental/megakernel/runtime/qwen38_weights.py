@@ -244,7 +244,7 @@ def pack_segment_operands(
         row("sh2_s", j, torch.ones(g.H, device=dev))
 
     if tail is not None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import (  # noqa: E501
             LM_SCALE,
         )
 

@@ -43,7 +43,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import MICRO, TILE, _unpack_kv
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32
 
-from .indexer import exclusive_prefix, sum_rows
+from .indexer import exclusive_prefix
 
 GROUPS_PER_TILE = TILE // MICRO  # one group = one micro-page of 4 tokens
 
@@ -53,8 +53,9 @@ UNION_CHUNK = 256  # output slots compacted per pass (bounds the [slots, S] temp
 
 # VLLM_TPU_MK_UNION_STACK (default on): stack a request's rows in union attention.
 STACK_ROWS = (
-    os.environ.get("VLLM_TPU_MK_UNION_STACK", "1") != "0"  # experimental-env-read: deployment config
-)  # experimental-env-read: MK knob
+    os.environ.get("VLLM_TPU_MK_UNION_STACK", "1")
+    != "0"  # experimental-env-read: MK knob
+)
 
 
 def union_consts(S: int, KU: int) -> tuple:
@@ -63,194 +64,127 @@ def union_consts(S: int, KU: int) -> tuple:
     li = jax.lax.broadcasted_iota(I32, (128, 128), 0)
     lj = jax.lax.broadcasted_iota(I32, (128, 128), 1)
     return (
-        (li >= lj).astype(BF16),
-        (li < lj).astype(BF16),  # `indexer.exclusive_prefix`'s 128-lane strict triangle
-        (li == lj).astype(BF16),
-        jax.lax.broadcasted_iota(I32, (1, W), 1),
-        jax.lax.broadcasted_iota(I32, (S, 1), 0),
-        jax.lax.broadcasted_iota(I32, (128, 1), 0),
-    )
-
-
-def union_chunk_consts(CR: int, KU: int) -> tuple:
-    """Constants of `compact_union_chunk` for `CR`-row chunks."""
-    W = min(KU, UNION_CHUNK)
-    li = jax.lax.broadcasted_iota(I32, (128, 128), 0)
-    lj = jax.lax.broadcasted_iota(I32, (128, 128), 1)
-    si = jax.lax.broadcasted_iota(I32, (CR, CR), 0)
-    sj = jax.lax.broadcasted_iota(I32, (CR, CR), 1)
-    return (
         (li <= lj).astype(BF16),
-        (si < sj).astype(BF16),
+        (li < lj).astype(BF16),  # `indexer.exclusive_prefix`'s 128-lane strict triangle
         jax.lax.broadcasted_iota(I32, (W, 1), 0),
-        jax.lax.broadcasted_iota(I32, (1, CR), 1),
+        jax.lax.broadcasted_iota(I32, (1, S), 1),
         jax.lax.broadcasted_iota(I32, (W, 128), 1),
     )
 
 
 def compact_union(
-    code: jax.Array, KU: int, consts: tuple
+    code: jax.Array,
+    KU: int,
+    consts: tuple,
+    *,
+    t1: bool = False,
+    fast: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Ascending union of the groups with a nonzero row code, as lane-major `[1, KU]`
     ids and
     codes (slots past the count: 0) and the count `[1, 1]`.
 
     `code [S, 128]` int32 (lane = group id, value = row bits < 2^T). The compaction of
-    `indexer.compact_row` (lane-major over the slots) with every coded lane selected,
-    `UNION_CHUNK` output slots per pass (the `[S, slots]` one-hot temporaries overflow VMEM:
-    all 2048 slots at once 62.8 of 62.1 MiB at 16 rows, bench; 512 per pass still 62.4,
-    bench); each slot's code is gathered from its group's sublane row by the same
-    one-hot matmul as its in-row ranks (codes <= 15 are exact in BF16).
+    `indexer.compact_row` with every coded lane selected, `UNION_CHUNK` output slots per
+    pass
+    (the `[slots, S]` one-hot temporaries overflow VMEM: all 2048 slots at once 62.8 of
+    62.1 MiB at 16 rows; 512 per pass still 62.4); each slot's code is
+    gathered from its group's sublane row by the
+    same one-hot matmul (codes <= 15 are exact in BF16).
+
+    `fast` (`VLLM_TPU_MK_INDEXER_FAST_THR`): when `t1=True` (`T == 1`), skips the `Cg`
+    code-gather matmul (every live code is `1`); when `KU > W`, runs only the live
+    prefix `ceil(n / W)` windows in a `jax.lax.fori_loop` instead of all `KU // W`.
     """
-    Ut, Us, eye, jcol0, scol, lcol = consts
-    S, W = code.shape[0], jcol0.shape[1]
-    dn = (((1,), (1,)), ((), ()))
-    PT = jax.lax.dot_general(  # PT[l, r]: coded lanes <= l of row r
-        Ut, (code > 0).astype(F32).astype(BF16), dn, preferred_element_type=F32
-    )
-    CT = jax.lax.dot_general(
-        eye, code.astype(F32).astype(BF16), dn, preferred_element_type=F32
-    )
-    c_row = PT[127:128, :]
-    O_row = exclusive_prefix(c_row, Us)
-    E_col = jnp.transpose(jnp.broadcast_to(O_row + c_row, (128, S)))  # [S, 128]: E[r]
-    E = jnp.concatenate([E_col] * -(-W // 128), axis=1)[:, :W]
-    O_hi = jnp.floor(O_row * (1.0 / 256.0))
-    lhs = jnp.concatenate(
-        [PT, CT, O_hi, O_row - 256.0 * O_hi, jnp.zeros((14, S), F32)], axis=0
-    ).astype(BF16)  # [272, S]
-    n = jnp.sum(c_row, axis=1, keepdims=True)
-    ids_out, codes_out = [], []
-    for j0 in range(0, KU, W):
-        jcol = jcol0 + j0
-        jf = jcol.astype(F32)
-        r_j = sum_rows((jf >= E).astype(I32))
-        oh = (scol == r_j).astype(F32).astype(BF16)  # [S, W]
-        g = jnp.dot(lhs, oh, preferred_element_type=F32)  # [272, W]
-        O_rj = 256.0 * g[256:257] + g[257:258]
-        lane_j = sum_rows((g[:128] <= jf - O_rj).astype(I32))
-        code_j = sum_rows(jnp.where(lcol == lane_j, g[128:256], 0.0))
-        live = jf < n
-        ids_out.append(jnp.where(live, r_j * 128 + lane_j, 0))
-        codes_out.append(jnp.where(live, code_j, 0.0).astype(I32))
-    cat = lambda xs: xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=1)  # noqa: E731
-    return cat(ids_out), cat(codes_out), n.astype(I32)
-
-
-def compact_union_chunk(
-    code: jax.Array, tot: jax.Array, row_of, KU: int, consts: tuple, store
-) -> tuple:
-    """One row chunk of `compact_union` (`VLLM_TPU_MK_QSA_SELECT_NVIS`): the coded lanes of
-    `code [CR, 128]` take union slots `[tot, tot + count)` (`tot`: scalar int32 count of the
-    chunks before it, which hold lower ids). For each `UNION_CHUNK` slot window that meets
-    that range, `store(j0, ids, codes)` gets the window's `[1, W]` int32 ids / codes (0
-    outside the range; chunks add up). `row_of(r)`: sublane row of the chunk's row `r`.
-    Same integer arithmetic as `compact_union`. Returns the new `tot`."""
-    U, tri, jcol0, srow, lane = consts
-    CR, W = code.shape[0], jcol0.shape[0]
+    U, Us, jcol0, srow, lane = consts
+    S, W = code.shape[0], jcol0.shape[0]
+    assert KU % W == 0, f"union window {W} must divide KU={KU}"
     sel = code > 0
     P = jnp.dot(sel.astype(F32).astype(BF16), U, preferred_element_type=F32)
-    c_row = jnp.transpose(jnp.broadcast_to(P[:, 127:128], (CR, 128)))[0:1, :]
-    totf = jnp.zeros((1, 1), F32) + tot.astype(F32)
-    O_row = jnp.dot(c_row.astype(BF16), tri, preferred_element_type=F32) + totf
+    c_row = jnp.transpose(jnp.broadcast_to(P[:, 127:128], (S, 128)))[0:1, :]
+    O_row = exclusive_prefix(c_row, Us)
     E_row = O_row + c_row
-    Pb, codeb = P.astype(BF16), code.astype(F32).astype(BF16)
-    n = jnp.sum(sel.astype(I32))
-    for j0 in range(0, KU, W):
+    Pb = P.astype(BF16)
+    codeb = None if (t1 and fast) else code.astype(F32).astype(BF16)
+    n = jnp.sum(sel.astype(I32), axis=(0, 1), keepdims=True)
 
-        @pl.when((j0 < tot + n) & (j0 + W > tot))
-        def _(j0=j0):
-            jcol = jcol0 + j0
-            jf = jcol.astype(F32)
-            r_j = jnp.sum((E_row <= jf).astype(I32), axis=1, keepdims=True)
-            hit = srow == r_j
-            oh = hit.astype(F32).astype(BF16)
-            Pg = jnp.dot(oh, Pb, preferred_element_type=F32)
-            O_rj = jnp.sum(jnp.where(hit, O_row, 0.0), axis=1, keepdims=True)
-            lane_j = jnp.sum((Pg <= jf - O_rj).astype(I32), axis=1, keepdims=True)
+    def _do_chunk(j0: Any) -> tuple[jax.Array, jax.Array]:
+        jcol = jcol0 + j0
+        jf = jcol.astype(F32)
+        r_j = jnp.sum((E_row <= jf).astype(I32), axis=1, keepdims=True)
+        hit = srow == r_j
+        oh = hit.astype(F32).astype(BF16)
+        Pg = jnp.dot(oh, Pb, preferred_element_type=F32)
+        O_rj = jnp.sum(jnp.where(hit, O_row, 0.0), axis=1, keepdims=True)
+        lane_j = jnp.sum((Pg <= jf - O_rj).astype(I32), axis=1, keepdims=True)
+        live = jcol < n
+        ids = jnp.where(live, r_j * 128 + lane_j, 0).astype(F32)
+        id_row = jnp.transpose(jnp.broadcast_to(ids, (W, 128)))[0:1, :].astype(I32)
+        if codeb is None:
+            # Cast to F32 before transpose so Mosaic never transposes a bool (i1) array.
+            codes = jnp.where(live, 1.0, 0.0)
+            cd_row = jnp.transpose(jnp.broadcast_to(codes, (W, 128)))[0:1, :].astype(
+                I32
+            )
+        else:
             Cg = jnp.dot(oh, codeb, preferred_element_type=F32)
             code_j = jnp.sum(jnp.where(lane == lane_j, Cg, 0.0), axis=1, keepdims=True)
-            live = (jcol >= tot) & (jcol < tot + n)
-            ids = jnp.where(live, row_of(r_j) * 128 + lane_j, 0).astype(F32)
             codes = jnp.where(live, code_j, 0.0)
-            store(
-                j0,
-                jnp.transpose(jnp.broadcast_to(ids, (W, 128)))[0:1, :].astype(I32),
-                jnp.transpose(jnp.broadcast_to(codes, (W, 128)))[0:1, :].astype(I32),
+            cd_row = jnp.transpose(jnp.broadcast_to(codes, (W, 128)))[0:1, :].astype(
+                I32
+            )
+        return id_row, cd_row
+
+    if fast and KU > W:
+        n_chunks = jnp.minimum((jnp.sum(n) + W - 1) // W, KU // W)
+        n_rep = KU // W
+        chunk_id = jax.lax.broadcasted_iota(I32, (1, KU), 1) // W
+
+        def _loop_body(c: Any, carry: Any) -> Any:
+            ids_acc, cds_acc = carry
+            id_row, cd_row = _do_chunk(c * W)
+            mask = chunk_id == c
+            id_full = jnp.concatenate([id_row] * n_rep, axis=1)
+            cd_full = jnp.concatenate([cd_row] * n_rep, axis=1)
+            return (
+                jnp.where(mask, id_full, ids_acc),
+                jnp.where(mask, cd_full, cds_acc),
             )
 
-    return tot + n
+        ids_acc, cds_acc = jax.lax.fori_loop(
+            0, n_chunks, _loop_body, (jnp.zeros((1, KU), I32), jnp.zeros((1, KU), I32))
+        )
+        return ids_acc, cds_acc, n
+    ids_out, codes_out = [], []
+    for j0 in range(0, KU, W):
+        id_row, cd_row = _do_chunk(j0)
+        ids_out.append(id_row)
+        codes_out.append(cd_row)
+    cat = lambda xs: xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=1)  # noqa: E731
+    return cat(ids_out), cat(codes_out), n
 
 
 def physical_ids(
-    ids: jax.Array,
-    tab: Any,
-    per_page: int,
-    dcp: int = 1,
-    n_tab: Any = None,
-    table_bytes: int | None = None,
+    ids: jax.Array, tab: jax.Array, per_page: int, dcp: int = 1
 ) -> jax.Array:
-    """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`: what
-    `attend_request` computes per copy (`tab[v >> shift] * per_page + (v & (per_page - 1))`), as
-    one vector pass against the request's page-table row `tab [1, pps]` (exact int32), so each
-    copy issues from a single SMEM load (RPAd's precomputed page ids).
-    `dcp` = 2: a table column covers `2 * per_page` groups (main-KV DCP; the row is unchanged).
-    `n_tab` (traced): `tab` is a VMEM ref and only its first `n_tab` 128-lane chunks hold the
-    ids' columns, so only those are read. Each chunk is gathered on the MXU with the ids kept
-    lane-major (no transposes or lane reductions): a one-hot `[column, id]` matrix times the
-    chunk's entries split into `table_bytes` bytes (entries < 2^(8 * table_bytes)); every
-    product sum has one nonzero byte term, so it is exact in F32.
+    """Physical micro-page ids `[1, 128]` of 128 request-local group ids `ids [1, 128]`:
+    what
+    `attend_request` computes per copy (`tab[v >> shift] * per_page + (v & (per_page -
+    1))`), as
+    one vector pass against the request's page-table row `tab [1, pps]` (lane select +
+    lane sum:
+    exact int32), so each copy issues from a single SMEM load (RPAd's precomputed page
+    ids).
+    `dcp` = 2: a table column covers `2 * per_page` groups (main-KV DCP; the row is
+    unchanged).
     """
     shift = per_page.bit_length() - 1
     cshift = shift + dcp.bit_length() - 1
-    if n_tab is not None:
-        assert table_bytes is not None and 1 <= table_bytes <= 4, table_bytes
-        cols = ids >> cshift
-        byte = jax.lax.broadcasted_iota(
-            I32, (8, 128), 0
-        )  # LHS row k: byte k of each entry
-
-        def chunk(c: Any, acc: Any) -> Any:
-            lo = pl.multiple_of(c * 128, 128)
-            row = jax.lax.broadcasted_iota(I32, (128, 128), 0) + lo
-            hot = (cols == row).astype(F32).astype(BF16)  # [column, id]
-            t = jnp.broadcast_to(tab[:, pl.ds(lo, 128)], (8, 128))
-            b = jnp.where(byte < table_bytes, (t >> (8 * byte)) & 255, 0)
-            return acc + jnp.dot(
-                b.astype(F32).astype(BF16), hot, preferred_element_type=F32
-            )
-
-        acc = jax.lax.fori_loop(0, n_tab, chunk, jnp.zeros((8, 128), F32)).astype(I32)
-        page = sum(acc[k : k + 1] << (8 * k) for k in range(table_bytes))
-        return page * per_page + (ids & (per_page - 1))
     col = jnp.transpose(jnp.broadcast_to(ids, (128, 128)))[:, 0:1]
     lane = jax.lax.broadcasted_iota(I32, (1, tab.shape[1]), 1)
     page = jnp.sum(jnp.where((col >> cshift) == lane, tab, 0), axis=1, keepdims=True)
     phys = page * per_page + (col & (per_page - 1))
     return jnp.transpose(jnp.broadcast_to(phys, (128, 128)))[0:1, :]
-
-
-def table_chunks(n_vis: Any, per_page: int, dcp: int, width: int) -> Any:
-    """128-lane chunks of a page-table row holding the columns of groups `< n_vis`."""
-    assert width % 128 == 0, width
-    cshift = per_page.bit_length() - 1 + dcp.bit_length() - 1
-    last_col = (jnp.maximum(n_vis, 1) - 1) >> cshift
-    return jnp.minimum(last_col // 128 + 1, width // 128)
-
-
-def union_tiles(n_union: Any) -> Any:
-    """Ring tiles of a union of `n_union` groups."""
-    return (n_union * MICRO + TILE - 1) // TILE
-
-
-def split_tiles(n_union: Any, rank: Any, ways: int) -> tuple[Any, Any]:
-    """`(first tile, tiles)` of group rank `rank`'s share of a union's tiles (`union_split`):
-    consecutive runs of ceil(ntiles / ways) tiles rounded up to even (each run's first id
-    starts a 128-lane chunk), the last ranks' runs shorter or empty."""
-    ntiles = union_tiles(n_union)
-    run = ((ntiles + ways - 1) // ways + 1) // 2 * 2
-    t0 = rank * run
-    return t0, jnp.clip(ntiles - t0, 0, run)
 
 
 def attend_request(
@@ -277,37 +211,37 @@ def attend_request(
     phys: bool = False,
     dcp: int = 1,
     sc: Any = None,
-    ids_row: Any = 0,
-    stream: Any = None,
-    split: Any = None,
+    # q38 L2-UAISSUE begin
+    fast: bool = False,
+    # q38 L2-UAISSUE end
 ) -> list[Any]:
-    """Gated sparse attention of one request's `T` rows over their union: `T` `[nh, 256]` F32.
+    """Gated sparse attention of one request's `T` rows over their union: `T` `[nh,
+    256]` F32.
 
-    `ids` SMEM `[1, KU + 128]` request-local group ids of the union (ascending), `codes` a
-    `[1, KU]` VMEM ref of their row bits, `n_union` the count; `table[table_row, v >> shift]`
-    maps a group to its micro-page as `attend_row`'s `table` does. `qs` / `gates` `[nh, 256]` and
-    `phys`: `ids` already holds physical micro-page ids (`physical_ids`) for every slot a tile
-    reads (`< ceil(n_union / 64) * 64`); each copy is then one SMEM load, no table, no clamp.
-    `dcp` = 2 (main-KV DCP): a table column covers `2 * per_page` groups; the caller zeroes the
-    codes of groups this rank does not own (their slots then hold the pair rank's rows: read,
-    sanitised, never scored), and each row returns its ungated partial `(attn [nh, 256], lse
+    `ids` SMEM `[1, KU + 128]` request-local group ids of the union (ascending), `codes`
+    a
+    `[1, KU]` VMEM ref of their row bits, `n_union` the count; `table[table_row, v >>
+    shift]`
+    maps a group to its micro-page as `attend_row`'s `table` does. `qs` / `gates` `[nh,
+    256]` and
+    `phys`: `ids` already holds physical micro-page ids (`physical_ids`) for every slot
+    a tile
+    reads (`< ceil(n_union / 64) * 64`); each copy is then one SMEM load, no table, no
+    clamp.
+    `dcp` = 2 (main-KV DCP): a table column covers `2 * per_page` groups; the caller
+    zeroes the
+    codes of groups this rank does not own (their slots then hold the pair rank's rows:
+    read,
+    sanitised, never scored), and each row returns its ungated partial `(attn [nh, 256],
+    lse
     [nh, 1])` (`lse = -inf`: no owned token) for the pair's LSE combine.
-    `has` (the row has pool tokens) per row. `recent = (k [8, 256], v [8, 256], ok_rows, ok_any
-    [8, 1])` in pool units, `ok_rows` `T` `[1, 8]` masks. Each tile is copied and unpacked once and
-    scored per row (`[nh, 256]` queries, as `attend_row`); scaling follows `attend_row` without
+    `has` (the row has pool tokens) per row. `recent = (k [8, 256], v [8, 256], ok_rows,
+    ok_any
+    [8, 1])` in pool units, `ok_rows` `T` `[1, 8]` masks. Each tile is copied and
+    unpacked once and
+    scored per row (`[nh, 256]` queries, as `attend_row`); scaling follows `attend_row`
+    without
     `fold`: K by `scale_k`, scores by `sm_scale`, V by `scale_v`, per tile.
-    `ids_row`: the row of `ids` holding this request's ids.
-    `stream` (cross-request prefetch) = `(base, first, nxt)`: the request's tiles are positions
-    `[0, ntiles)` of one tile stream over the request loop, ring slot `(base + position) %
-    nslots`; positions from `ntiles` on are the next request's tiles, issued into the slots this
-    request's last tiles free. `first`: no tile of this request was issued by the previous one
-    (else its first `min(ntiles, nslots - 1)` were). `nxt = (live, ids_row, table_row, n_union)`
-    of the next request (its ids already staged in `ids[ids_row]`). Every issued tile is waited
-    by its own request; the caller carries `base + ntiles` to the next request.
-    `split = (rank, ways)` (`union_split`; `rank` traced): only this group rank's share of the
-    union's tiles (`split_tiles`) is streamed and scored (`ntiles` and stream positions count
-    those), and, as under `dcp` = 2, each row returns its ungated partial `(attn, lse)` for the
-    group's LSE combine; the caller masks the recent tile to one group rank.
     """
     sc = sc or (lambda *_: contextlib.nullcontext())
     per_page = pool.shape[1] // MICRO
@@ -317,37 +251,17 @@ def attend_request(
     shift = per_page.bit_length() - 1
     cshift = shift + dcp.bit_length() - 1
     length = n_union * MICRO
-    t0, ntiles = (
-        split_tiles(n_union, *split) if split is not None else (0, union_tiles(n_union))
-    )
-    # `phys` on TPU: the pool as rows of micro-pages, so a copy's source address is one id
-    # times the row stride (CPU interpret cannot index a reshaped ref: per-page indexing there).
-    micro_pages = (
-        pool.reshape(pool.shape[0] * per_page, MICRO, *pool.shape[2:])
-        if phys and not interpret
-        else None
-    )
+    ntiles = (length + TILE - 1) // TILE
 
-    def copies(t: Any, s: Any, row: Any = None, trow: Any = None) -> list[Any]:
+    def copies(t: Any, s: Any) -> list[Any]:
         out = []
         base = t * GROUPS_PER_TILE
-        row = ids_row if row is None else row
-        trow = table_row if trow is None else trow
         for j in range(GROUPS_PER_TILE):
-            if micro_pages is not None:  # same address as `pool.at[v >> shift, ...]`
-                out.append(
-                    pltpu.make_async_copy(
-                        micro_pages.at[ids[row, base + j]],
-                        ring.at[s, pl.ds(j * MICRO, MICRO)],
-                        sems.at[s],
-                    )
-                )
-                continue
             if phys:
-                v = ids[row, base + j]
+                v = ids[0, base + j]
             else:
-                v = ids[row, jnp.minimum(base + j, ncols - 1)]
-                v = table[trow, v >> cshift] * per_page + (v & (per_page - 1))
+                v = ids[0, jnp.minimum(base + j, ncols - 1)]
+                v = table[table_row, v >> cshift] * per_page + (v & (per_page - 1))
             out.append(
                 pltpu.make_async_copy(
                     pool.at[v >> shift, pl.ds((v & (per_page - 1)) * MICRO, MICRO)],
@@ -368,43 +282,11 @@ def attend_request(
         else:
             pltpu.make_async_copy(ring.at[s], ring.at[s], sems.at[s]).wait()
 
-    if stream is None:
-        for k in range(nslots - 1):
+    for k in range(nslots - 1):
 
-            @pl.when(k < ntiles)
-            def _(k=k):
-                start(t0 + k, k)
-
-        slot = lambda t: jax.lax.rem(t, nslots)  # noqa: E731
-
-        def issue(p: Any) -> None:
-            @pl.when(p < ntiles)
-            def _():
-                start(t0 + p, slot(p))
-
-    else:
-        sbase, first, (nlive, nrow, ntrow, n_next) = stream
-        t0_next, nt_next = (
-            split_tiles(n_next, *split)
-            if split is not None
-            else (0, union_tiles(n_next))
-        )
-        nt_next = jnp.where(nlive, nt_next, 0)
-        slot = lambda p: jax.lax.rem(sbase + p, nslots)  # noqa: E731
-
-        def issue(p: Any, own_ok: Any = True) -> None:
-            # Position p: this request's tile p, or the next request's tile p - ntiles.
-            @pl.when((p < ntiles) & own_ok)
-            def _():
-                start(t0 + p, slot(p))
-
-            @pl.when((p >= ntiles) & (p - ntiles < nt_next))
-            def _():
-                for cp in copies(t0_next + p - ntiles, slot(p), nrow, ntrow):
-                    cp.start()
-
-        for k in range(nslots - 1):
-            issue(k, first)
+        @pl.when(k < ntiles)
+        def _(k=k):
+            start(k, k)
 
     # A tile's 64 group codes sit in one half of an aligned 128-lane window; expanding
     # the whole
@@ -418,18 +300,25 @@ def attend_request(
         for h in (0, 1)
     ]
     qf = [q.astype(F32) for q in qs]
-    # The request's T rows stacked: one [T * nh, 256] score / PV matmul and one masked online
-    # softmax per tile (each output row is the same dot and elementwise math as per row).
+    # The request's T rows stacked: one [T * nh, 256] score / PV matmul and one masked
+    # online
+    # softmax per tile (each output row is the same dot and elementwise math as per
+    # row).
     stack = STACK_ROWS
     qcat = jnp.concatenate(qf, axis=0) if stack else None
     rowbit = jax.lax.broadcasted_iota(I32, (T * nh, 1), 0) // nh
 
     def tile(t: Any, carry: Any) -> Any:
-        s = slot(t)
+        s = jax.lax.rem(t, nslots)
         with sc("u_wait", 3):
-            wait(t0 + t, s)
-        issue(t + nslots - 1)
-        return _tile_body(t0 + t, s, carry)
+            wait(t, s)
+        ahead = t + nslots - 1
+
+        @pl.when(ahead < ntiles)
+        def _():
+            start(ahead, jax.lax.rem(ahead, nslots))
+
+        return _tile_body(t, s, carry)
 
     def _tile_body(t: Any, s: Any, carry: Any) -> Any:
         with sc("u_unpack", 3):
@@ -453,7 +342,7 @@ def attend_request(
             value = jnp.where(tok_col < length, value * scale_v, 0.0)
         with sc("u_rows", 3):
             if stack:
-                m, l, acc = carry
+                m, l, acc = carry  # noqa: E741
                 valid = (tok < length) & ((jnp.right_shift(tok_code, rowbit) & 1) != 0)
                 score = jax.lax.dot_general(
                     qcat, key, (((1,), (1,)), ((), ())), preferred_element_type=F32
@@ -520,8 +409,7 @@ def attend_request(
     rk, rv, ok_rows, ok_any = recent
     rkey = rk * scale_k
     rval = jnp.where(ok_any, rv * scale_v, 0.0)
-    partials = dcp > 1 or split is not None
-    if partials:
+    if dcp > 1:
         partial = []
     out = []
     for r in range(T):
@@ -538,7 +426,7 @@ def attend_request(
         l_sum = l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True)
         acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
         attn = acc / jnp.where(l_sum > 0, l_sum, 1.0)
-        if partials:
+        if dcp > 1:
             lse = jnp.where(
                 l_sum > 0, m_new + jnp.log(jnp.where(l_sum > 0, l_sum, 1.0)), -jnp.inf
             )
@@ -554,4 +442,8 @@ def attend_request(
         )
         row_has = has[r] | (jnp.max(jnp.where(ok, 1, 0)) > 0)
         out.append(jnp.where(row_has, gated, 0.0))
-    return partial if partials else out
+    return partial if dcp > 1 else out
+
+
+# ===================================================================== q38 L2-UAPIPE
+# (X-UA-PIPE parts (i) and (ii))

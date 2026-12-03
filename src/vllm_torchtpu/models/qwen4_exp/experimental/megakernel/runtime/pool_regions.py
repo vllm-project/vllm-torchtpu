@@ -53,7 +53,9 @@ from vllm_torchtpu.kernels import typed_ldst
 def is_seq_along_lane_pool() -> bool:
     """True if pool uses the SEQ_ON_LANE
     (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"  # experimental-env-read: vLLM KV cache layout
+    return (
+        envs.VLLM_KV_CACHE_LAYOUT == "HND"
+    )  # experimental-env-read: vLLM KV cache layout
 
 
 def _pool_geometry(pool):

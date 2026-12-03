@@ -39,22 +39,20 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.megakernel.core import kernel, planner
-from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
-from vllm_torchtpu.megakernel.core.modules.hc import RESIDUAL_OUT
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel, planner
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc import RESIDUAL_OUT
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_inputs import (
     pack_segment,
     random_segment_inputs,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import (
-    segment_reference,
-)
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_reference import segment_reference
 
 
 def tile_profile(name: str, B: int = 8) -> Any:
     """Named tile choices for bucket `B`; `None` = library defaults fitted to VMEM."""
-    from vllm_torchtpu.megakernel.core.exec_spec import Tiles
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import Tiles
 
     if name == "default":
         return None
@@ -66,11 +64,11 @@ def tile_profile(name: str, B: int = 8) -> Any:
         nbe, nbd = (12, 10) if B <= 16 else ((6, 10) if B <= 32 else (3, 6))
         return Tiles(
             ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=hier
-        ).with_modules({"moe": {"pipe_ep": True, "moe_unroll": True}})
+        ).with_blocks({"moe": {"pipe_ep": True, "moe_unroll": True}})
     if name == "pipe":  # single-tile experts
         return Tiles(
             ebank=3584 << 10, nbe=6 if B <= 16 else 4, nbd=10, vmem_mib=62
-        ).with_modules({"moe": {"pipe": True}})
+        ).with_blocks({"moe": {"pipe": True}})
     raise ValueError(name)
 
 
@@ -162,7 +160,7 @@ def run_bucket(
     pos = jax.device_put(inp.pos, NamedSharding(mesh, P()))
 
     step, info = kernel.make_step(mesh, spec, ex)
-    mp = planner.plan(spec, info["exec"]).module_params["moe"]
+    mp = planner.plan(spec, info["exec"]).block_params["moe"]
     moe_path = {
         k: getattr(mp, k)
         for k in (
@@ -340,7 +338,7 @@ def main() -> None:
     g, tiny_tiles = qwen38.FULL, None
     devs = jax.devices()
     if args.tiny:
-        from vllm_torchtpu.megakernel.core.exec_spec import Tiles
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import Tiles
 
         g, devs = qwen38.TINY, devs[:2]
         tiny_tiles = Tiles(bank=1 << 20, nbd=10, nbe=8, ebank=512 << 10, vmem_mib=64)

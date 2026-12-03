@@ -41,7 +41,6 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
-from vllm_torchtpu.megakernel.core.module import Module as Block
 from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import SLOTS, TILE, attend_row
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, I32, rmsnorm
 from vllm_torchtpu.megakernel.core.ops import round_bf16 as rnd
@@ -51,6 +50,9 @@ from vllm_torchtpu.megakernel.core.spec import (
     SmallField,
     StateDecl,
     WeightDecl,
+)
+from vllm_torchtpu.megakernel.core.spec import (
+    Module as Block,
 )
 
 POOL = "qsa_pool"
@@ -177,8 +179,6 @@ class QSAFullBlock(Block):
             ):  # head-major -> [MB, nh, HD] by static single-row stores
                 scr["qf_q"][r, h : h + 1, :] = q[r : r + 1]
                 scr["qf_g"][r, h : h + 1, :] = gt[r : r + 1]
-            if "qf_gh" in scr:  # head-major gates (`_dcp_combine`)
-                scr["qf_gh"][h] = gt
         k0 = 2 * nh * hd
         k = rmsnorm(y[:, k0 : k0 + hd], kn, g.eps, zero_centered=True)
         scr["qf_kv"][:, :hd] = main_rope(k, cos, sin, rot).astype(BF16)

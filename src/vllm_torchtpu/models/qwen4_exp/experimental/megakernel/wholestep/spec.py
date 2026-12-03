@@ -23,13 +23,13 @@ has the HC(MoE) sublayer. `L = 48` is the full model; the prototype uses `L = 8`
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 from typing import Any
 
 from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
 from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, SwitchSlot
 
+from .._core_compat import make_hc_sublayer
 from ..models.qwen38 import (
     QWEN38_SEGMENT,
     Qwen38GDN,
@@ -54,25 +54,17 @@ def wholestep_spec(
     first: str = "gdn",
     tail: dict[str, Any] | None = None,
     hc_fp8: bool = False,
+    hc_moe_fused: bool = False,
     gdn_prefetch: bool = False,
-    expert_slots: int = 0,
 ) -> ModelSpec:
-    """`L` (a multiple of `att_every`) layers starting at a group boundary (layer 0 =
-    GDN).
+    """`L` (a multiple of `att_every`) layers starting at a group boundary.
 
     `hc_fp8`: FP8 mix weights for the layers' HC(mixer) and HC(MoE) sublayers
     (`HCSublayer(fp8_weights=True)`); the tail's HC (`tail`) stays BF16.
+    `hc_moe_fused`: paired FP8 up-projections on HC(MoE) (`VLLM_TPU_MK_HC_MOE_FUSED`).
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`.
-    `expert_slots`: routed-expert slots per rank (`MoEBlock` `e_slots`); above the
-    rank's own `E / R` experts the extra slots hold copies of other ranks' experts,
-    in their own operands (`split_copies`), placed per step by the MoE block (0: none).
-
-    `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`) — the
-    indexer,
-    top-K and compaction run in-kernel instead of taking a selection as input.
+    `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`).
     """
-    # `first="qsa"` may end on a partial cycle of its QSA layer (layers 3..47:
-    # VLLM_TPU_MK_WHOLE_L45).
     assert L % g.att_every == 0 or (first == "qsa" and L % g.att_every == 1), (
         L,
         g.att_every,
@@ -88,9 +80,17 @@ def wholestep_spec(
     hcl = dict(hc, fp8_weights=hc_fp8)  # the layers' sublayers (not the tail)
     gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
     if indexed is not None and step:  # stage C: + the step's own tokens and group
-        from .qsa_full_c import QSAFullStepBlock
+        from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
+        from .qsa_full_idx import lean_step_block
 
-        qsa_block: Any = QSAFullStepBlock(**indexed, **(qsa or {}))
+        qsa_block: Any = lean_step_block(indexed, qsa)
+        if qsa_block is None:
+            cls = (
+                QSAFullStepGroupBlock
+                if int(indexed.get("dcp", 1) or 1) > 2
+                else QSAFullStepBlock
+            )
+            qsa_block = cls(**indexed, **(qsa or {}))
     elif indexed is not None:  # stage B: the indexer and selection in-kernel
         from .qsa_full_b import QSAFullIndexedBlock
 
@@ -98,11 +98,6 @@ def wholestep_spec(
     else:
         qsa_block = QSAFullBlock(**(qsa or {}))
     attn = HCSublayer(qsa_block, ar_slot=0, **hcl)
-    # Counts are per cycle (period = att_every): branch 0 runs at l % period < c0.
-    # `first="qsa"`
-    # starts the kernel at a QSA layer (model layers 3 .. 3+L-1: the cycle QSA, GDN,
-    # GDN, GDN),
-    # so the head (layers 0-2, with PLE before layer 1) can stay a separate call.
     if L == 1:  # the last model layer (47): QSA only
         mixer: Any = attn
     elif first == "qsa":
@@ -113,12 +108,12 @@ def wholestep_spec(
         mixer = SwitchSlot(
             "mixer", branches=(gdn, attn), branch_counts=(g.att_every - 1, 1)
         )
-    gm = dataclasses.replace(gi, e_slots=expert_slots) if expert_slots else gi
-    moe = HCSublayer(
-        Qwen38MoE(geometry=gm, moe_tp=False, split_copies=bool(expert_slots)),
+    moe = make_hc_sublayer(
+        Qwen38MoE(geometry=gi, moe_tp=False),
         ar_slot=1,
         emit_residual=True,
-        **dict(hcl, inner_geometry=gm),
+        fused_up=bool(hc_moe_fused and hc_fp8),
+        **hcl,
     )
     slots: tuple = (mixer, moe)
     if (

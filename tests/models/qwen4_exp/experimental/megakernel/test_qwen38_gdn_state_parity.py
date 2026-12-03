@@ -51,7 +51,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.megakernel.core.ops import BF16 as REC
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_pool import (  # noqa: E501
     HAS_STATE,
     POOL,
     READ_BLOCKS,
@@ -60,13 +60,13 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_gdn_po
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     pool_regions as pool_adapters,  # reference region helpers (interpret flag)
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_gdn_state import (  # noqa: E501
     Qwen38GdnPoolLayout,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_scatter import (  # noqa: E501
     scatter_gdn_ckpts_fast,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime.qwen38_segment_call import (  # noqa: E501
     T_VERIFY,
     gdn_blocks,
 )
@@ -180,7 +180,8 @@ def stock_addressing(meta):
 def mk_gather(pool, rb, hi, direct=False):
     """`Qwen38PoolGDN._gather` for one layer, in a grid-less interpret pallas_call.
 
-    `direct`: gather into a verify-layout `recb` and return each request's first rows."""
+    `direct`: gather into a verify-layout `recb` and return each request's first rows.
+    """
     blk = Qwen38PoolGDN.__new__(Qwen38PoolGDN)
     blk.lin_in_layout = lambda g, ex: types.SimpleNamespace(
         vh=VH, KD=KD, VD=VD, QKV=QKV
@@ -330,7 +331,8 @@ def test_shadow_call_leaves_the_pool_untouched(pool_and_states):
 
 @pytest.mark.parametrize("direct", [False, True])
 def test_read_check_catches_a_misaddressed_block(pool_and_states, direct):
-    """Positive control: reading each request's neighbouring block must fail the check."""
+    """Positive control: reading each request's neighbouring block must fail the
+    check."""
     pool, _, _ = pool_and_states
     meta = _metadata()
     rb, _, hi = gdn_blocks(meta, NS, True)
