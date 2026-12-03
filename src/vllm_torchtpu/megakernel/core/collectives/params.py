@@ -37,11 +37,11 @@ class CommParams:
       pair all-gather (`R == 8`, requires `HC2 % 128 == 0`).
     - `HIER == 3`: `N_HIER3 = log2(R)`-round full-payload recursive-doubling
       butterfly, accepted for any power-of-two `R >= 2`.
-    - `HIER == 4`: 3-level TPU7x torus-factored RS+AG (`2` intra-chip x `4`
+    - `HIER == 6`: 3-level TPU7x torus-factored RS+AG (`2` intra-chip x `4`
       XY-plane x `NH = R // 8` Z-axis hosts), accepted for `R in (8, 16, 32)`
       (`4` rounds at `R == 8`, `5` at `R == 16`, `6` at `R == 32`; requires
       `AR_C` to be a positive multiple of `8 * 128` for `R <= 16` and `32 * 128`
-      for `R == 32`).
+      for `R == 32`). Modes `4` and `5` are reserved for E7 collectives.
     """
 
     R: int  # Number of tensor-parallel ranks in the mesh.
@@ -51,13 +51,13 @@ class CommParams:
     PR: int  # Folded payload rows (`round_up(B * HPC, 16)`) when `WAR=False`.
     PC: int  # Folded payload column chunk width (`H // HPC`) when `WAR=False`.
     HPC: int  # Number of column chunks (`H // PC`) folded into rows when `WAR=False`.
-    HIER: int  # Collective topology mode (`0`, `1`, `2`, `3`, or `4`).
+    HIER: int  # Collective topology mode (`0`, `1`, `2`, `3`, or `6`).
     RSAG: bool  # True when `HIER == 0` uses 2-round reduce-scatter + all-gather.
     WAR: bool  # True when payload stays wide `[MR, H]` instead of folded `[PR, PC]`.
     AR_R: int  # All-reduce buffer row count (`MR` if `WAR` else `PR`, in rows).
     AR_C: int  # All-reduce buffer column width (`H` if `WAR` else `PC`, in columns).
-    CW: int  # Per-rank column slice width (`AR_C // R`) for `RSAG` / `HIER == 4`.
-    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 4)`.
+    CW: int  # Per-rank column slice width (`AR_C // R`) for `RSAG` / `HIER == 6`.
+    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 6)`.
     AR_ROUNDS: tuple[
         int, ...
     ]  # Active round indices (`(0,)` .. `tuple(range(N_HIER3))`).
@@ -90,14 +90,14 @@ def comm_params(
         )
     HIER = tiles.hier if R > 1 else 0
     RSAG = tiles.rsag and R > 1 and HIER == 0
-    hier4_div = 8 if R <= 16 else R
-    hier4_align = hier4_div * 128
+    hier6_div = 8 if R <= 16 else R
+    hier6_align = hier6_div * 128
     WAR = (
         (
             ex.WIDE
             or MR * H <= PR * PC
             or (RSAG and (PC // R) % 128 != 0)
-            or (HIER == 4 and (PC <= 0 or PC % hier4_align != 0))
+            or (HIER == 6 and (PC <= 0 or PC % hier6_align != 0))
         )
         if tiles.war < 0
         else bool(tiles.war)
@@ -108,11 +108,11 @@ def comm_params(
     HC2 = AR_C // 2
     N_HIER3 = max(1, R.bit_length() - 1)
     pow2_r = R >= 1 and (R & (R - 1)) == 0
-    valid_mode = HIER in (0, 1, 2, 3, 4) and (
+    valid_mode = HIER in (0, 1, 2, 3, 6) and (
         (HIER == 0 and pow2_r)
         or (HIER in (1, 2) and R == 8)
         or (HIER == 3 and R >= 2 and pow2_r)
-        or (HIER == 4 and R in (8, 16, 32))
+        or (HIER == 6 and R in (8, 16, 32))
     )
     if not valid_mode:
         raise MegakernelConfigError(f"unsupported all-reduce mode: hier={HIER}, R={R}")
@@ -121,23 +121,23 @@ def comm_params(
             f"all-reduce slice width CW={CW} (AR_C={AR_C}, R={R}) "
             "must be a multiple of 128"
         )
-    if HIER == 4 and (AR_C <= 0 or AR_C % hier4_align != 0):
+    if HIER == 6 and (AR_C <= 0 or AR_C % hier6_align != 0):
         raise MegakernelConfigError(
-            f"hier=4 requires AR_C={AR_C} (R={R}) to be a positive multiple of "
-            f"{hier4_align}"
+            f"hier=6 requires AR_C={AR_C} (R={R}) to be a positive multiple of "
+            f"{hier6_align}"
         )
     if HIER == 2 and HC2 % 128 != 0:
         raise MegakernelConfigError(f"hier=2 requires HC2={HC2} divisible by 128")
     nh = R // 8
-    n_hier4_rounds = 4 if nh == 1 else (5 if nh == 2 else 6)
+    n_hier6_rounds = 4 if nh == 1 else (5 if nh == 2 else 6)
     AR_ROUNDS = (
-        tuple(range(n_hier4_rounds))
-        if HIER == 4
+        tuple(range(n_hier6_rounds))
+        if HIER == 6
         else tuple(range(N_HIER3))
         if HIER == 3
         else ((0, 1, 2) if HIER == 2 else ((0, 1) if (RSAG or HIER == 1) else (0,)))
     )
-    AR_PEERS = 1 if HIER == 3 else (3 if HIER in (1, 2, 4) else max(R - 1, 1))
+    AR_PEERS = 1 if HIER == 3 else (3 if HIER in (1, 2, 6) else max(R - 1, 1))
     return CommParams(
         R=R,
         B=B,
@@ -168,7 +168,7 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
             (N_HIER3, 2, AR_R, AR_C)
             if HIER == 3
             else (2, 2, AR_R, HC2)
-            if HIER in (2, 4)
+            if HIER in (2, 6)
             else (2, R, AR_R, CW)
             if RSAG
             else (2, AR_R, AR_C),
@@ -178,7 +178,7 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
             (N_HIER3, 2, 2, AR_R, AR_C)
             if HIER == 3
             else (2, 2, AR_R, HC2)
-            if HIER in (2, 4)
+            if HIER in (2, 6)
             else (2, 2, AR_R, AR_C)
             if HIER == 1
             else (2, R, AR_R, CW)
@@ -192,9 +192,9 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
 
 
 def stage_scratch(cp: CommParams) -> dict[str, Any]:
-    """Extra all-gather and second-stage buffers of RS+AG and hier=1/2/4 modes."""
+    """Extra all-gather and second-stage buffers of RS+AG and hier=1/2/6 modes."""
     R, AR_R, AR_C, CW, HC2 = cp.R, cp.AR_R, cp.AR_C, cp.CW, cp.HC2
-    if cp.HIER == 4:
+    if cp.HIER == 6:
         qw = AR_C // 8
         nh = R // 8
         out: dict[str, Any] = {

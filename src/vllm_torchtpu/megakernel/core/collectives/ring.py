@@ -47,8 +47,8 @@ class AllReduceRing:
         self.comm = cp.R > 1 and "comm" not in skip
         self._used_slots: set[int] = set()
 
-    def _ar_copies_hier4(self, slot, rnd_i: int):
-        """Remote copies for 3-level torus RS+AG (`HIER == 4`) round `rnd_i`."""
+    def _ar_copies_hier6(self, slot, rnd_i: int):
+        """Remote copies for 3-level torus RS+AG (`HIER == 6`) round `rnd_i`."""
         cp, scr, me = self.cp, self.scr, self.me
         nh = cp.R // 8
         qw, zw = cp.AR_C // 8, cp.CW
@@ -154,8 +154,8 @@ class AllReduceRing:
         """Remote copy descriptors for round `rnd_i` on double-buffer `slot`."""
         cp, scr, me = self.cp, self.scr, self.me
         HIER, RSAG, R = cp.HIER, cp.RSAG, cp.R
-        if HIER == 4:
-            return self._ar_copies_hier4(slot, rnd_i)
+        if HIER == 6:
+            return self._ar_copies_hier6(slot, rnd_i)
         if HIER == 3:
             off = 1 << rnd_i
             bit = lax.rem(me >> rnd_i, 2)
@@ -275,8 +275,8 @@ class AllReduceRing:
             return round_bf16(val)
         with sc("ar_comm"):
             self.ar_round(slot, 0)
-        if HIER == 4:
-            return self._allreduce_hier4(slot, c_idx)
+        if HIER == 6:
+            return self._allreduce_hier6(slot, c_idx)
         if HIER == 3:
             for rnd_i in range(1, cp.N_HIER3):
                 with sc("ar_sum"):
@@ -327,7 +327,7 @@ class AllReduceRing:
                 [ag_recv[slot, j] for j in range(R)], axis=-1
             ).astype(F32)
 
-    def _allreduce_hier4(self, slot, c_idx):
+    def _allreduce_hier6(self, slot, c_idx):
         """Execute 3-level torus RS+AG (`2` intra-chip x `4` XY x `NH` Z hosts)."""
         cp, scr, me, sc = self.cp, self.scr, self.me, self.sc
         nh = cp.R // 8

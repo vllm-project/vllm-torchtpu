@@ -66,7 +66,7 @@ class Tiles:
     lazy: bool = True  # Refill module dense slots after their streams
     inplace: bool = False  # Alias state inputs to outputs where supported
     rsag: bool = False  # Two-round reduce-scatter + all-gather
-    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly, 4: 3-level torus R=8/16/32)
+    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly, 6: 3-level torus R=8/16/32)
     hier: int = 0
     war: int = -1  # Unfolded [MR, H] all-reduce payload (-1: auto, 0: off, 1: on)
     mb8: int = 0  # Internal activation row count MB (0: M, 1: max(16, MR), 2: MR)
