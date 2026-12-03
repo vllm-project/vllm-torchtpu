@@ -212,6 +212,20 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_DEFER_FIN: bool = False
+    VLLM_TPU_FANIN_LATE: bool = False
+    VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_NEWREQ_BLKARR: bool = False
+    VLLM_TPU_PAM_INCR: bool = False
+    VLLM_TPU_GC_WORKER: int = 0
+    VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_HD_REQVEC: bool = False
+    VLLM_TPU_HD_STAGE_CPU: bool = False
+    VLLM_TPU_L6_SEED_SPEC: bool = False
+    TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
+    VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
+    VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
 
 
 def env_with_choices(
@@ -1364,6 +1378,54 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # High-concurrency decode host-cycle, scheduler, and compiler optimizations
+    # (all default-OFF):
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Defer finished-request KV block frees and Request deallocation from
+    # update_from_output() to the engine core's message-queue waits.
+    "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
+    # Read non-output ranks' step RPC replies one call late in
+    # MultiprocExecutor.collective_rpc.
+    "VLLM_TPU_FANIN_LATE": env_bool("VLLM_TPU_FANIN_LATE", default=False),
+    # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
+    # hashing into the engine core's token waits (0 disables).
+    "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
+    "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
+    # Row-incremental target-walk block-table packing into two dedicated host
+    # buffers.
+    "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
+    # Worker lockstep generation-2 GC period in steps (0 disables policy).
+    "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Install worker GC counters and periodic stats logging without changing GC
+    # policy.
+    "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
+    # Vectorize per-request input-preparation, async substitution, and
+    # previous-results commit loops when batch size >= 48.
+    "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
+    # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
+    # TpuEvent pairs.
+    "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
+    # Stage canonical block-edge GDN seed copies speculatively without waiting
+    # on the previous step's sampled-token D2H copy.
+    "VLLM_TPU_L6_SEED_SPEC": env_bool("VLLM_TPU_L6_SEED_SPEC", default=False),
+    # Disable XLA deduplicated call outlining for static token buckets with
+    # size <= limit (0 disables).
+    "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
+    # Enable dynamic claim-based peer replay scheduling during parallel
+    # precompile.
+    "VLLM_TPU_PEER_REPLAY_CLAIMS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_CLAIMS", default=False
+    ),
+    # Group same-host ranks by graph fingerprint during static snake-deal peer
+    # replay so ranks only wait on peers tracing the same subgraph.
+    "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
     ),
 }
 

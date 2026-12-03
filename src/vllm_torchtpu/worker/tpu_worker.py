@@ -969,6 +969,9 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
+        from vllm_torchtpu.runner import gc_worker
+
+        gc_worker.start(self)
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)

@@ -692,6 +692,39 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
 
 
+def _pack_and_upload(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    entries: list[tuple[int, Any, int]],
+    num_reqs_padded: int,
+) -> torch.Tensor:
+    """Pack participating groups' block-table rows into one CPU buffer and
+    stage a single non-blocking H2D upload."""
+    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+    # drains, so a later chunk or draft walk must not refill a shared scratch
+    # (see `stage_h2d_upload`).
+    flat = zeros_h2d_source(runner, total)
+
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
+        offset = 0
+        for _, block_table_obj, target_num_blocks in entries:
+            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                num_reqs_padded, target_num_blocks
+            )
+            source = block_table_obj.get_cpu_tensor()
+            rows[: ctx.num_reqs] = source[
+                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+            ]
+            offset += num_reqs_padded * target_num_blocks
+    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
+
+    return stage_h2d_upload(runner, flat)
+
+
 def stage_block_table_uploads(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
@@ -729,29 +762,7 @@ def stage_block_table_uploads(
     if not entries:
         return
 
-    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
-    # drains, so a later chunk or draft walk must not refill a shared scratch
-    # (see `stage_h2d_upload`).
-    flat = zeros_h2d_source(runner, total)
-
-    # Head-tail PCP layers read block tables inside pcp_metadata.
-    if ctx.position_ids_override is None and (
-        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
-    ):
-        offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
-            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
-                num_reqs_padded, target_num_blocks
-            )
-            source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
-            offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
-
-    staged_dev = stage_h2d_upload(runner, flat)
+    staged_dev = _pack_and_upload(runner, ctx, entries, num_reqs_padded)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

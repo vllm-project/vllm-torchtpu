@@ -23,6 +23,8 @@ from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
 
+from vllm_torchtpu.runner import hostdiet
+
 
 @dataclass
 class _PendingTiming:
@@ -51,6 +53,11 @@ class RunnerStageTiming:
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
+        if hostdiet.stage_cpu_enabled():
+            hostdiet.count("stage_cpu")
+            with self.host_stage(stage):
+                yield
+            return
         if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
             with self.host_stage(stage):
                 yield
