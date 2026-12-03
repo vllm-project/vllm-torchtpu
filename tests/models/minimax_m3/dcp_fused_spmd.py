@@ -181,6 +181,15 @@ def main():
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
             os.environ[msa_dcp_fused.FUSED_OPT_ENV] = m[4:]
+    if "mutes" in modes:  # early send of the wrong half must show
+        msa_dcp_fused._MUTATE_ES = True
+        got = run(msa_dcp_fused.fused_attend_and_merge, cand, row0=6 if shared else 0)
+        if shared:
+            got = None  # the shared page is built below; mutate on the plain page only
+        else:
+            assert int((want != got).sum()) > 0, "es mutation not detected"
+            print("OK")
+            return
     mutate = "mutrows" in modes
     if mutate:  # a wrong page from the table-row ring must show
         from vllm_torchtpu.models.minimax_m3.kernels import page_table as pt
