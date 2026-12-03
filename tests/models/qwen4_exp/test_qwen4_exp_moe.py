@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import argparse
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -23,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from tokamax._src.ops.experimental.routing_moe.layer.plan import RoutingMoEPlan
 from torch import nn
 from vllm.model_executor.layers.fused_moe import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
@@ -32,6 +36,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
+from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
 
 if TYPE_CHECKING:
@@ -108,6 +113,7 @@ def _make_stub_block(
     moe_fn: Callable[..., torch.Tensor] | None = None,
     moe_output_complete: bool = True,
     gate_logits: torch.Tensor | None = None,
+    additional_config: dict[str, object] | None = None,
 ) -> tuple[moe_layer.Qwen4ExpSparseMoeBlock, list[dict[str, object]]]:
     """Constructs Qwen4ExpSparseMoeBlock with stubbed parent init and bridge."""
     resolved_quant = _StubUnquantMethod() if quant_method is None else quant_method
@@ -214,6 +220,7 @@ def _make_stub_block(
             )
         ),
         quant_config=None,
+        additional_config={} if additional_config is None else additional_config,
     )
     block = moe_layer.Qwen4ExpSparseMoeBlock(
         vllm_config,
@@ -508,6 +515,118 @@ def test_moe_block_output_reduction_branches(
         torch.testing.assert_close(out, routed_val + shared_val, rtol=0, atol=0)
 
 
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    (
+        "additional_config",
+        "tp_size",
+        "ep_size",
+        "use_ep",
+        "sequence_parallel",
+        "expected_remote_scatter",
+    ),
+    [
+        ({}, 1, 2, True, True, False),
+        ({"tpu_moe_remote_scatter": False}, 1, 2, True, True, False),
+        ({"tpu_moe_remote_scatter": False}, 4, 1, False, False, False),
+        ({"tpu_moe_remote_scatter": True}, 1, 2, True, True, True),
+    ],
+    ids=["unset", "false_ep_sp", "false_tp", "true_ep_sp"],
+)
+def test_moe_block_forwards_remote_scatter_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    additional_config: dict[str, object],
+    tp_size: int,
+    ep_size: int,
+    use_ep: bool,
+    sequence_parallel: bool,
+    expected_remote_scatter: bool,
+) -> None:
+    _, build_calls = _make_stub_block(
+        monkeypatch,
+        tp_size=tp_size,
+        ep_size=ep_size,
+        use_ep=use_ep,
+        sequence_parallel=sequence_parallel,
+        additional_config=additional_config,
+    )
+    assert len(build_calls) == 1
+    assert build_calls[0]["remote_scatter"] is expected_remote_scatter
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+@pytest.mark.parametrize(
+    ("tp_size", "ep_size", "use_ep", "sequence_parallel"),
+    [
+        (1, 2, True, False),
+        (4, 1, False, True),
+        (1, 1, False, False),
+    ],
+    ids=["ep_no_sp", "pure_tp", "single_chip"],
+)
+def test_moe_block_rejects_remote_scatter_without_pure_ep_sp(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    ep_size: int,
+    use_ep: bool,
+    sequence_parallel: bool,
+) -> None:
+    with pytest.raises(NotImplementedError, match="tpu_moe_remote_scatter"):
+        _make_stub_block(
+            monkeypatch,
+            tp_size=tp_size,
+            ep_size=ep_size,
+            use_ep=use_ep,
+            sequence_parallel=sequence_parallel,
+            additional_config={"tpu_moe_remote_scatter": True},
+        )
+
+
+def _build_ep_silu_moe(
+    *, sequence_parallel: bool, **extra: object
+) -> tuple[Callable[..., torch.Tensor], bool]:
+    """Builds a single-device EP routing MoE; `extra` is passed to `build_moe`."""
+    mesh = jax.sharding.Mesh(np.array([jax.devices()[0]]), ("ep",))
+    return moe_adapter.build_moe(
+        mesh=mesh,
+        ep_axis="ep",
+        tp_axis=None,
+        activation="silu",
+        sequence_parallel=sequence_parallel,
+        scale_ndim=None,
+        **extra,
+    )
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_remote_scatter_plan() -> None:
+    fn_default, reduce_default = _build_ep_silu_moe(sequence_parallel=False)
+    fn_false, reduce_false = _build_ep_silu_moe(
+        sequence_parallel=False, remote_scatter=False
+    )
+    fn_sp_default, _ = _build_ep_silu_moe(sequence_parallel=True)
+    fn_true, reduce_true = _build_ep_silu_moe(
+        sequence_parallel=True, remote_scatter=True
+    )
+    fn_true_plan, _ = _build_ep_silu_moe(
+        sequence_parallel=True, moe_plan=RoutingMoEPlan(remote_scatter=True)
+    )
+    assert reduce_default is False
+    assert reduce_false is False
+    assert reduce_true is True
+    assert fn_false is fn_default
+    assert fn_true is fn_true_plan
+    assert fn_true is not fn_sp_default
+
+
+@pytest.mark.usefixtures("cpu_model_tests")
+def test_build_moe_rejects_plan_and_remote_scatter() -> None:
+    with pytest.raises(ValueError, match="Pass moe_plan or remote_scatter"):
+        _build_ep_silu_moe(
+            sequence_parallel=True, moe_plan=RoutingMoEPlan(), remote_scatter=True
+        )
+
+
 # ---------------------------------------------------------------------------
 # TPU kernel-vs-reference tests
 # ---------------------------------------------------------------------------
@@ -628,3 +747,115 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
     rel_l2 = (actual - expected).norm() / expected.norm()
     assert rel_l2 < max_rel_l2
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+
+
+# Two EP ranks: one TPU7x chip has two TensorCores, each a torchrun worker.
+_EP_WORLD_SIZE = 2
+# Under the TPU lane's pytest --timeout=600.
+_EP_LAUNCH_TIMEOUT_SECONDS = 480
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
+    """One EP rank of `build_moe` with sequence parallelism on the real mesh.
+
+    Every rank builds the global inputs from one seed, passes its own token
+    and expert shards as serving does, and compares its output rows with the
+    float32 reference rows of its tokens, for the default plan and for remote
+    scatter.
+    """
+    num_tokens, hidden, intermediate = 32, 256, 256
+    num_experts, topk = 8, 2
+    gen = torch.Generator().manual_seed(0)
+    x = (torch.randn(num_tokens, hidden, generator=gen) * 0.5).to(torch.bfloat16)
+    scores = torch.randn(num_tokens, num_experts, generator=gen).softmax(dim=-1)
+    topk_w, topk_ids = torch.topk(scores, k=topk, dim=-1)
+    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
+    topk_ids = topk_ids.to(torch.int32)
+    w1 = torch.randn(num_experts, hidden, 2 * intermediate, generator=gen) * 0.1
+    w2 = torch.randn(num_experts, intermediate, hidden, generator=gen) * 0.1
+    w1, w2 = w1.to(torch.bfloat16), w2.to(torch.bfloat16)
+    expected = _reference_moe(x, topk_w, topk_ids, w1, w2, None, None)
+
+    local_tokens = num_tokens // _EP_WORLD_SIZE
+    local_experts = num_experts // _EP_WORLD_SIZE
+    tokens = slice(rank * local_tokens, (rank + 1) * local_tokens)
+    experts = slice(rank * local_experts, (rank + 1) * local_experts)
+    device = torch.device("tpu")
+    mesh = build_mesh("ep")
+    results: dict[str, dict[str, object]] = {}
+    for remote_scatter in (False, True):
+        moe_fn, reduce_output = moe_adapter.build_moe(
+            mesh=mesh,
+            ep_axis="ep",
+            tp_axis=None,
+            activation="silu",
+            sequence_parallel=True,
+            scale_ndim=None,
+            remote_scatter=remote_scatter,
+        )
+        out = moe_fn(
+            hidden_states=x[tokens].to(device),
+            topk_weights=topk_w[tokens].to(device),
+            topk_ids=topk_ids[tokens].to(device),
+            w1=w1[experts].to(device),
+            w2=w2[experts].to(device),
+            ep_shard_idx=torch.tensor([rank], dtype=torch.int32).to(device),
+        )
+        actual = out.cpu().float()
+        want = expected[tokens]
+        results[f"remote_scatter={remote_scatter}"] = {
+            "reduce_output": reduce_output,
+            "shape": list(actual.shape),
+            "rel_l2": float((actual - want).norm() / want.norm()),
+            "allclose": torch.allclose(actual, want, rtol=2e-2, atol=2e-2),
+        }
+    return results
+
+
+@pytest.mark.tpu_test
+@pytest.mark.spawns_tpu_workers
+def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
+    """EP=2 with sequence parallelism matches the reference on two real ranks.
+
+    Covers the default plan and `remote_scatter=True`, whose output rows reach
+    their token's rank by remote scatter instead of a reduce-scatter.
+    """
+    # Imported here like the other torchrun tests: the worker script adds the
+    # repo root to sys.path first.
+    from tests.distributed.tpu_test_utils import (  # noqa: PLC0415
+        launch_torchrun_workers,
+        read_worker_results,
+        torchrun_worker_env,
+    )
+
+    result_dir = tmp_path / "ep_sp_moe"
+    result_dir.mkdir()
+    completed = launch_torchrun_workers(
+        Path(__file__).resolve(),
+        result_dir,
+        world_size=_EP_WORLD_SIZE,
+        env=torchrun_worker_env(_EP_WORLD_SIZE),
+        cwd=_REPO_ROOT,
+        timeout=_EP_LAUNCH_TIMEOUT_SECONDS,
+    )
+    for result in read_worker_results(result_dir, _EP_WORLD_SIZE, completed):
+        for plan, case in result["check"].items():
+            where = (result["rank"], plan, case)
+            assert case["reduce_output"] is True, where
+            assert case["shape"] == [16, 256], where
+            assert case["rel_l2"] < 1e-2, where
+            assert case["allclose"], where
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--result-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if args.worker:
+        # Run as a script: the repo root is not on sys.path.
+        sys.path.insert(0, str(_REPO_ROOT))
+        from tests.distributed.tpu_test_utils import run_torchrun_worker
+
+        run_torchrun_worker(args.result_dir, _ep_sp_moe_check)
