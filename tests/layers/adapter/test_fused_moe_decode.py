@@ -673,7 +673,16 @@ class _StubSharedExperts(torch.nn.Module):
 
 
 class _StubRoutedExperts(torch.nn.Module):
-    def __init__(self, qm: VllmFp8MoEMethodTPU, e: int, h: int, i: int, *, ep: bool):
+    def __init__(
+        self,
+        qm: VllmFp8MoEMethodTPU,
+        e: int,
+        h: int,
+        i: int,
+        *,
+        ep: bool,
+        moe_config: SimpleNamespace | None = None,
+    ):
         super().__init__()
         self.quant_method = qm
         self.w13_weight = torch.nn.Parameter(
@@ -693,7 +702,11 @@ class _StubRoutedExperts(torch.nn.Module):
             torch.tensor(0, dtype=torch.int32) if ep else None,
             persistent=False,
         )
-        self.moe_config = SimpleNamespace(experts_per_token=2)
+        self.moe_config = (
+            moe_config
+            if moe_config is not None
+            else SimpleNamespace(experts_per_token=2, is_sequence_parallel=False)
+        )
         self.capture_fn = None
 
     def _ensure_moe_quant_config_init(self) -> None:
@@ -744,6 +757,7 @@ def _build_static_dispatch_runner(
         hidden_dim_unpadded=0,
         is_sequence_parallel=False,
         skip_final_all_reduce=False,
+        experts_per_token=2,
         tp_size=2,
         ep_size=2 if ep else 1,
         dp_size=1,
@@ -758,7 +772,9 @@ def _build_static_dispatch_runner(
     runner.layer_name = layer_name
     runner.moe_config = moe_config
     runner.router = SimpleNamespace(prepare_monolithic_logits=lambda logits: logits)
-    runner.routed_experts = _StubRoutedExperts(qm, e, h, i, ep=ep)
+    runner.routed_experts = _StubRoutedExperts(
+        qm, e, h, i, ep=ep, moe_config=moe_config
+    )
     runner._shared_experts = _StubSharedExperts(_StubSharedMLP(h, i_s, gated=gated))
     runner.gate = _StubLinear(h, 4, scaled=False) if has_gate else None
     runner.shared_expert_gate = None
