@@ -809,8 +809,10 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.kv_group_size import apply_model_kv_group_size_rule
 
     patch_registry.apply("engine_core")
+    apply_model_kv_group_size_rule(kwargs.get("vllm_config"))
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
@@ -2063,6 +2065,12 @@ def _patch_vllm_raiden_pd_completion() -> None:
     from vllm_torchtpu.core.raiden_pd import patch_scheduler_init
 
     patch_scheduler_init()
+
+
+def _patch_vllm_kv_cache_group_size() -> None:
+    from vllm_torchtpu.kv_group_size import patch_kv_cache_group_size
+
+    patch_kv_cache_group_size()
 
 
 def _patch_vllm_same_step_prefix_hits() -> None:
