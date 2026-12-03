@@ -219,6 +219,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STAGE_FAST_CALL: bool = False
     VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
     TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY: bool = False
+    VLLM_TPU_SHM_DP_ALLREDUCE: bool = False
 
 
 def env_with_choices(
@@ -1399,6 +1400,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY": env_bool(
         "TPU_STAGE_TIMING_WITH_CONNECTOR_ONLY"
     ),
+    # EP-DP workers: run the 2 per-step scheduling all-reduces through a shared-
+    # memory table when every DP rank is a process of 1 x86_64 host
+    # (distributed/shm_allreduce.py), else on the gloo group. Same integers.
+    # Default off until n >= 2 A/B data at 64+ concurrent requests, where host CPU
+    # contention can make the waiting ranks' polling cost more than gloo.
+    "VLLM_TPU_SHM_DP_ALLREDUCE": env_bool("VLLM_TPU_SHM_DP_ALLREDUCE"),
 }
 
 

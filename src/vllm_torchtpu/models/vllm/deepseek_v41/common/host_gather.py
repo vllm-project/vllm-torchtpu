@@ -18,6 +18,7 @@ from vllm_torchtpu import envs
 # saves ~2 us per token (~4 us per row copied) against a ~0.15 ms wake-up.
 _POOL_MIN_TOKENS = 128
 
+
 @cache
 def _gather_pool() -> ThreadPoolExecutor:
     # The caller copies the last token range; persistent workers copy the rest.

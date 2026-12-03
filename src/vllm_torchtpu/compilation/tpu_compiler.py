@@ -191,6 +191,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Wire format of prompt ids between the API server and the engine core;
     # the engine receives the same ids.
     "VLLM_TPU_PACKED_PROMPT_IDS",
+    # Host transport of the per-step DP scheduling all-reduces; same integers.
+    "VLLM_TPU_SHM_DP_ALLREDUCE",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
