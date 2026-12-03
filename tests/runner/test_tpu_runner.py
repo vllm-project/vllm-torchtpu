@@ -4692,12 +4692,23 @@ def _glue_runner(
         uses_mrope=False,
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
+        _mtp_prefill_only=False,
+    )
+    # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
+    # padded to a token bucket.
+    max_target_rows = tpu_runner._get_padded_token_len(
+        num_tokens_paddings,
+        min(runner.max_num_reqs * (1 + K), num_tokens_paddings[-1]),
+    )
+    runner.structured_decoding_manager = SimpleNamespace(
+        target_grammar_bitmask_cpu=torch.zeros((max_target_rows, 1))
     )
     for name in (
         "_chunk_request_capacities",
         "_async_spec_source_rows",
         "_async_spec_glue_shapes",
         "_park_async_spec_source",
+        "_verify_logits_paddings",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
@@ -4717,6 +4728,11 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
         warmed_subtract.add(_shapes(*args))
         return args[0], args[1]
 
+    def record_packed(packed, num_seq, *args):
+        # Non-mrope steps: seq_lens and positions packed in one input.
+        warmed_subtract.add(("packed", *_shapes(packed), num_seq, *_shapes(*args)))
+        return packed[:num_seq], packed[num_seq:]
+
     def record_extract(*args):
         warmed_extract.add(_shapes(*args))
         return args[1]
@@ -4724,6 +4740,7 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
     monkeypatch.setattr(
         tpu_runner, "compiled_subtract_num_rejected_tokens", record_subtract
     )
+    monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
     monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
     return warmed_subtract, warmed_extract
 
@@ -4781,9 +4798,11 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
                 total,
             )
             int32 = torch.int32
+            # `_stage_seq_lens_positions`: seq_lens then positions.
             assert (
-                ((chunk_reqs,), int32),
-                ((num_tokens,), int32),
+                "packed",
+                ((chunk_reqs + num_tokens,), int32),
+                chunk_reqs,
                 ((rows,), int32),
                 ((chunk_reqs,), int32),
                 ((num_tokens,), int32),
@@ -4797,6 +4816,9 @@ def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):
     runner = _glue_runner(num_tokens_paddings=[1, *SERVED_PADDINGS])
     _, extract = runner._async_spec_glue_shapes()
     assert (1, 1) not in extract and all(length >= 2 for _, length in extract)
+    # The logits lengths are the verify logits paddings, nothing else.
+    verify = set(runner._verify_logits_paddings())
+    assert {length for _, length in extract} == verify - {1}
     assert any(t == 1 for t, _ in runner._async_spec_glue_shapes()[0])
     _, warmed_extract = _record_glue(monkeypatch)
     TPUModelRunner._precompile_async_spec_glue(runner)
@@ -4825,9 +4847,9 @@ def test_async_spec_source_rows_hold_every_chunk_split(chunk_reqs):
 def test_park_async_spec_source_has_one_length(chunk_reqs):
     """`sample_tokens` parks the substitution source and the rejected counts
     at one length whatever chunks the step had: single chunk, several chunks,
-    and a full single chunk (whose source is a flattened view, cloned so the
-    next step reads a plain tensor like the precompile's). The real values
-    stay in front; the tail is padding."""
+    and a full single chunk (whose source is a flattened view, copied into a
+    fresh buffer so the next step reads a plain tensor like the precompile's).
+    The real values stay in front; the tail is padding."""
     runner = _glue_runner(chunk_reqs=chunk_reqs)
     K = runner.speculative_config.num_speculative_tokens
     rows = runner._async_spec_source_rows()
