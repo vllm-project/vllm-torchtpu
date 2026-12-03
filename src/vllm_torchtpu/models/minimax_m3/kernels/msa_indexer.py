@@ -38,6 +38,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
@@ -1562,6 +1563,7 @@ def _class_scores(
             out_shape=out_shape,
             compiler_params=params,
             interpret=interpret,
+            cost_estimate=cost_hint.estimate("scores", num_tokens),
             name="minimax_m3_msa_block_scores",
         )(*operands)
     else:
@@ -1574,6 +1576,7 @@ def _class_scores(
             out_shape=out_shape,
             compiler_params=params,
             interpret=interpret,
+            cost_estimate=cost_hint.estimate("scores", num_tokens),
             name="minimax_m3_msa_block_scores",
         )(
             work,
