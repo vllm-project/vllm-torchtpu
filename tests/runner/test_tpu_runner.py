@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from runner_input_test_utils import attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -55,7 +56,10 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
-from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.attention import (
+    PallasAttentionBackend,
+    PallasMLAttentionBackend,
+)
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     random_sampler_variants,
@@ -356,6 +360,66 @@ def test_smem_caps_follow_widest_attention_group():
     )
     runner._refresh_smem_request_caps()
     assert runner.num_reqs_max_model_len == 32
+
+
+def test_smem_caps_skip_groups_whose_backend_opts_out():
+    class _NoRpaSmemBackend:
+        uses_rpa_smem_page_table = False
+
+    assert PallasAttentionBackend.uses_rpa_smem_page_table is True
+    assert PallasMLAttentionBackend.uses_rpa_smem_page_table is True
+
+    # 1. All attention groups opt out -> uncapped by SMEM page-table budget.
+    runner = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=65536)
+    runner.kv_cache_config.kv_cache_groups[0].layer_names = ["attn.0"]
+    runner.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={"attn.0": attention_layer_mock(_NoRpaSmemBackend)}
+    )
+    runner._refresh_smem_request_caps()
+    assert runner.num_reqs_max_model_len == 64
+    assert runner.num_reqs_most_model_len == 64
+    assert runner.num_blocks_per_most_len_req == 171
+    assert runner._attention_capacity == {}
+    assert runner._decode_device_cache_key is None
+
+    # 2. Mixed groups (e.g., opt-out target + RPA drafter) -> cap only from RPA group.
+    runner_mixed = _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=None)
+    runner_mixed.input_batch.block_table[0] = SimpleNamespace(
+        max_num_blocks_per_req=8192
+    )
+    runner_mixed.input_batch.block_table.append(
+        SimpleNamespace(max_num_blocks_per_req=4096)
+    )
+    spec = runner_mixed.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    runner_mixed.kv_cache_config.kv_cache_groups[0].layer_names = ["target.0"]
+    runner_mixed.kv_cache_config.kv_cache_groups.append(
+        SimpleNamespace(kv_cache_spec=spec, layer_names=["draft.0"])
+    )
+    runner_mixed.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "target.0": attention_layer_mock(_NoRpaSmemBackend),
+            "draft.0": attention_layer_mock(PallasAttentionBackend),
+        }
+    )
+    runner_mixed._refresh_smem_request_caps()
+    assert runner_mixed.num_reqs_max_model_len == (
+        PallasAttentionBackend.get_max_num_seqs_for_pages(4096)
+    )
+
+    # 3. Single group mixing opt-out and RPA layers stays conservatively capped.
+    runner_partial = _smem_runner(dcp_size=1, kernel_page_size=384, most_model_len=None)
+    runner_partial.kv_cache_config.kv_cache_groups[0].layer_names = [
+        "attn.0",
+        "attn.1",
+    ]
+    runner_partial.vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "attn.0": attention_layer_mock(_NoRpaSmemBackend),
+            "attn.1": attention_layer_mock(PallasAttentionBackend),
+        }
+    )
+    runner_partial._refresh_smem_request_caps()
+    assert runner_partial.num_reqs_max_model_len == 47
 
 
 def test_smem_caps_refresh_after_placeholder_table_rebuild(monkeypatch):
