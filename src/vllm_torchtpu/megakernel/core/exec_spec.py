@@ -92,7 +92,7 @@ class Tiles:
     lean_scratch: bool = False
     # Share disjoint SwitchSlot exact-tiled local VMEM scratch onto a single uint8 slab.
     scratch_alias: bool = False
-    # Generalize HIER=6 AR2D from MR%64==0 to MR>=32 and MR%16==0.
+    # Generalize HIER=4 AR2D from MR%64==0 to MR>=32 and MR%16==0.
     ar2d_any16: bool = False
     # Issue next-layer input DMAs during preceding layer all-reduce tail (exact).
     xlayer_prefetch: bool = False
@@ -164,7 +164,7 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "acc_fit": "exact",  # `acc` buffer width (same values)
     "lean_scratch": "exact",  # unused scratch not allocated
     "scratch_alias": "exact",  # disjoint SwitchSlot VMEM scratch sharing
-    "ar2d_any16": "approx",  # selects HIER=6 AR2D for MR>=32, MR%16==0 (MR%64!=0)
+    "ar2d_any16": "approx",  # selects HIER=4 AR2D for MR>=32, MR%16==0 (MR%64!=0)
     "xlayer_prefetch": "exact",  # cross-layer DMA prefetch schedule only
 }
 

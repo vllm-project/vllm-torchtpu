@@ -24,9 +24,9 @@ from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec, Tiles
 from ..ops import BF16, col_chunk, round_up
 
-# Collective mode numbers for E7 modes (hier=4 is reserved for 3-level torus RS+AG).
+# Collective mode numbers for E7 modes (matching 1130 numbering).
+HIER_AR2D: int = 4
 HIER_EXACT_WIDTH: int = 5
-HIER_AR2D: int = 6
 AR2D_TILE_ROWS: int = 16  # bf16 packed tile height required by Mosaic TPU v7x DMA
 
 
@@ -54,12 +54,11 @@ class CommParams:
       pair all-gather (`R == 8`, requires `HC2 % 128 == 0`).
     - `HIER == 3`: `N_HIER3 = log2(R)`-round recursive halving/doubling butterfly,
       accepted for any power-of-two `R >= 2`.
-    - `HIER == 4`: reserved for 3-level torus-factored RS+AG (#4021).
-    - `HIER == 5` (`HIER_EXACT_WIDTH`): uneven 2-round RS+AG splitting
-      `AR_C // 128` tiles across `R >= 2` ranks with zero column padding.
-    - `HIER == 6` (`HIER_AR2D`): 2D-torus AR2D all-reduce (`R == 8`,
+    - `HIER == 4` (`HIER_AR2D`): 2D-torus AR2D all-reduce (`R == 8`,
       `AR_C % 512 == 0`, `AR_R % 64 == 0` or `AR_R >= 32, AR_R % 16 == 0` with
       `ar2d_any16`).
+    - `HIER == 5` (`HIER_EXACT_WIDTH`): uneven 2-round RS+AG splitting
+      `AR_C // 128` tiles across `R >= 2` ranks with zero column padding.
     """
 
     R: int  # Number of tensor-parallel ranks in the mesh.
@@ -69,13 +68,13 @@ class CommParams:
     PR: int  # Folded payload rows (`round_up(B * HPC, 16)`) when `WAR=False`.
     PC: int  # Folded payload column chunk width (`H // HPC`) when `WAR=False`.
     HPC: int  # Number of column chunks (`H // PC`) folded into rows when `WAR=False`.
-    HIER: int  # Collective topology mode (`0`, `1`, `2`, `3`, `5`, or `6`).
+    HIER: int  # Collective topology mode (`0`, `1`, `2`, `3`, `4`, or `5`).
     RSAG: bool  # True when `HIER == 0` uses 2-round reduce-scatter + all-gather.
     WAR: bool  # True when payload stays wide `[MR, H]` instead of folded `[PR, PC]`.
     AR_R: int  # All-reduce buffer row count (`MR` if `WAR` else `PR`, in rows).
     AR_C: int  # All-reduce buffer column width (`H` if `WAR` else `PC`, in columns).
     CW: int  # Per-rank column slice width (`AR_C // R`, or ceil width for `HIER == 5`).
-    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 6)`.
+    HC2: int  # Half-column width (`AR_C // 2`, in columns) for `HIER in (2, 4)`.
     AR_ROUNDS: tuple[int, ...]  # Active round indices (`(0,)` .. `tuple(range(10))`).
     AR_PEERS: int  # Remote peer DMA descriptors per round per slot.
     N_HIER3: int  # Number of butterfly rounds (`max(1, log2(R))`) for `HIER == 3`.

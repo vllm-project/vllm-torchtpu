@@ -424,7 +424,7 @@ def test_allreduce_ring_r1_and_skip_comm():
 
 
 def _check_r8_e7_modes_in_process() -> None:
-    """Verify `HIER_EXACT_WIDTH=5` (uneven tiles) and `HIER_AR2D=6` (`ar2d_any16`)."""
+    """Verify `HIER_EXACT_WIDTH=5` (uneven tiles) and `HIER_AR2D=4` (`ar2d_any16`)."""
     cases = [
         (collectives.HIER_EXACT_WIDTH, 1280, 8, False),  # [256x2, 128x6] uneven
         (collectives.HIER_EXACT_WIDTH, 2560, 8, False),  # [384x4, 256x4] Qwen3.8 H
@@ -454,7 +454,7 @@ def _check_r8_e7_modes_in_process() -> None:
 
 
 def test_allreduce_ring_e7_hier5_and_ar2d_vs_float64():
-    """Verify `HIER_EXACT_WIDTH=5` and `HIER_AR2D=6` (`ar2d_any16`) at R=8."""
+    """Verify `HIER_EXACT_WIDTH=5` and `HIER_AR2D=4` (`ar2d_any16`) at R=8."""
     if len(jax.devices("cpu")) < 8:
         _spawn_with_cpu_devices(8, "r8_e7")
         return
@@ -522,7 +522,7 @@ def test_comm_module_import_preserves_host_xla_flags():
         (4, 1, False, 1, 1024, None, None, "unsupported all-reduce"),
         (4, 2, False, 1, 1024, None, None, "unsupported all-reduce"),
         (8, -1, False, 1, 1024, None, None, "unsupported all-reduce"),
-        (8, 4, False, 1, 1024, None, None, "unsupported all-reduce"),
+        (8, 6, False, 1, 1024, None, None, "unsupported all-reduce"),
         (8, 99, False, 1, 1024, None, None, "unsupported all-reduce"),
         (
             8,
