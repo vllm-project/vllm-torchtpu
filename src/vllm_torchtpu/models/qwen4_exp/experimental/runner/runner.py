@@ -3304,7 +3304,6 @@ class Qwen38Runner(TPUModelRunner):
             and self._shard_candidates_this_step()
         )
         candidate_chunks: list[bool] = []
-        check_logits_list: list[torch.Tensor | None] = []
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -3610,7 +3609,6 @@ class Qwen38Runner(TPUModelRunner):
                 None
             )
             use_candidates = False
-            check_logits: torch.Tensor | None = None
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -3639,7 +3637,6 @@ class Qwen38Runner(TPUModelRunner):
                     and spec_decode_metadata is not None
                     and sample_hidden_states is None
                 )
-                check_logits = None
                 if sample_hidden_states is None:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
@@ -3670,10 +3667,6 @@ class Qwen38Runner(TPUModelRunner):
                         logits = self.compute_selected_candidates(
                             hidden_states, logits_indices
                         )
-                        if self._shard_checks_left > 0:
-                            check_logits = self.compute_selected_logits(
-                                hidden_states, logits_indices
-                            )
                     else:
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
@@ -3700,7 +3693,6 @@ class Qwen38Runner(TPUModelRunner):
             distributed_sampling_modes.append(chunk_dist_mode)
             if not self.is_pooling_model:
                 candidate_chunks.append(use_candidates)
-                check_logits_list.append(check_logits)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
             ctx = self._attn_metadata_builder_ctx
@@ -3773,7 +3765,6 @@ class Qwen38Runner(TPUModelRunner):
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
             candidate_chunks=candidate_chunks,
-            check_logits_list=check_logits_list,
         )
         if self._shard_head_owner is not None and any(
             md is not None for md in spec_decode_metadata_list
@@ -4107,9 +4098,6 @@ class Qwen38Runner(TPUModelRunner):
             candidate_chunks = state.candidate_chunks or [False] * len(
                 state.logits_list
             )
-            check_logits_list = state.check_logits_list or [None] * len(
-                state.logits_list
-            )
             for (
                 logits,
                 num_reqs,
@@ -4118,7 +4106,6 @@ class Qwen38Runner(TPUModelRunner):
                 boundary_plan,
                 chunk,
                 candidates,
-                check_logits,
             ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
@@ -4127,7 +4114,6 @@ class Qwen38Runner(TPUModelRunner):
                 boundary_plans,
                 draft_chunks,
                 candidate_chunks,
-                check_logits_list,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -4147,7 +4133,6 @@ class Qwen38Runner(TPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             candidates=candidates,
-                            check_logits=check_logits,
                         )
                     self._verify_seed_chunk = None
                     combined_selected_tokens.append(next_tokens)
