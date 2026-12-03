@@ -208,6 +208,7 @@ class TestTpuCompilerCache:
             "SPEC_WARMUP",
             "TORCH_TPU_BASE_PORT",
             "TORCH_TPU_MP_RENDEZVOUS_PORT",
+            "VLLM_TPU_SHM_DP_ALLREDUCE",
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
             "VLLM_TORCHTPU_IPC_KEY",

@@ -94,12 +94,15 @@ def _open_shared(group: Any, width: int) -> ShmMaxAllReduce | None:
     path = token = None
     if rank == 0:
         token = np.frombuffer(uuid.uuid4().bytes, dtype=np.int64).copy()
-        fd, path = tempfile.mkstemp(prefix="vllm_tpu_dp_allreduce_", dir="/dev/shm")
-        os.ftruncate(fd, table_bytes(world, width))
-        os.close(fd)
+        try:
+            path = _create_table(table_bytes(world, width))
+        except OSError as error:
+            logger.info("DP shared-memory all-reduce: cannot create table: %s", error)
     shared: list[Any] = [None] * world
     torch.distributed.all_gather_object(shared, (path, token), group=group.cpu_group)
     path, token = shared[0]
+    if path is None:  # Every rank sees rank 0's failure and keeps gloo.
+        return None
     reducer = None
     try:
         reducer = ShmMaxAllReduce(path, rank, world, width)
@@ -118,6 +121,21 @@ def _open_shared(group: Any, width: int) -> ShmMaxAllReduce | None:
     return reducer if all(oks) else None
 
 
+def _create_table(size: int) -> str:
+    """Rank 0's table file in /dev/shm, with its pages reserved."""
+    fd, path = tempfile.mkstemp(prefix="vllm_tpu_dp_allreduce_", dir="/dev/shm")
+    try:
+        # A full /dev/shm fails here (ENOSPC), not with SIGBUS at a rank's
+        # first store into the map.
+        os.posix_fallocate(fd, 0, size)
+    except OSError:
+        os.unlink(path)
+        raise
+    finally:
+        os.close(fd)
+    return path
+
+
 _reducers: dict[str, ShmMaxAllReduce | None] = {}
 
 
@@ -126,16 +144,28 @@ def dp_all_reduce_max(t: torch.Tensor, group: Any, site: str) -> None:
 
     `site` names the call site: each one owns a table, since their call counts
     and widths differ. Falls back to the gloo group when the switch is off, the
-    host is not x86_64, or any rank cannot map rank 0's file.
+    host is not x86_64, rank 0 cannot create its file, or any rank cannot map it.
     """
     if site not in _reducers:
-        enabled = envs.VLLM_TPU_SHM_DP_ALLREDUCE and platform.machine() == "x86_64"
+        x86 = platform.machine() == "x86_64"
+        enabled = envs.VLLM_TPU_SHM_DP_ALLREDUCE and x86
         _reducers[site] = _open_shared(group, t.numel()) if enabled else None
         logger.info(
             "DP all-reduce %s: %s",
             site,
             "shared memory" if _reducers[site] is not None else "gloo",
         )
+        if envs.VLLM_TPU_SHM_DP_ALLREDUCE and _reducers[site] is None:
+            # Same integers at gloo's speed; once per site.
+            logger.warning(
+                "VLLM_TPU_SHM_DP_ALLREDUCE is set, but DP all-reduce %s stays on "
+                "gloo: %s",
+                site,
+                "rank 0 cannot create its /dev/shm table or a DP rank cannot map "
+                "it (rank 0 logs a creation error; ranks on more than 1 host?)"
+                if x86
+                else f"the host is {platform.machine()}, not x86_64",
+            )
     reducer = _reducers[site]
     if reducer is None:
         torch.distributed.all_reduce(

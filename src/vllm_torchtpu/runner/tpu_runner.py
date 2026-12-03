@@ -3590,7 +3590,8 @@ class TPUModelRunner(GPUModelRunner):
 
         from vllm_torchtpu.distributed.shm_allreduce import dp_all_reduce_max
 
-        # Token/chunk metadata is synchronized on vLLM's CPU DP group. The
+        # Token/chunk metadata is synchronized on vLLM's CPU DP group (or its
+        # shared-memory table, VLLM_TPU_SHM_DP_ALLREDUCE). The
         # model forward below receives this result explicitly as
         # num_tokens_across_dp, so set_forward_context does not run a second
         # DP synchronization.

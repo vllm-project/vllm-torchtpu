@@ -1265,6 +1265,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # EP-DP workers: run the 2 per-step scheduling all-reduces through a shared-
     # memory table when every DP rank is a process of 1 x86_64 host
     # (distributed/shm_allreduce.py), else on the gloo group. Same integers.
+    # Default off until n >= 2 A/B data at 64+ concurrent requests, where host CPU
+    # contention can make the waiting ranks' polling cost more than gloo.
     "VLLM_TPU_SHM_DP_ALLREDUCE": env_bool("VLLM_TPU_SHM_DP_ALLREDUCE"),
 }
 

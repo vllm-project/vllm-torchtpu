@@ -161,6 +161,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_MOE_EPLB_WINDOW_STEPS",
     "TPU_MOE_EPLB_MIN_GAIN",
     "TPU_MOE_EPLB_MOVER_STEP_BUDGET_MB",
+    # Host transport of the per-step DP scheduling all-reduces; same integers.
+    "VLLM_TPU_SHM_DP_ALLREDUCE",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
