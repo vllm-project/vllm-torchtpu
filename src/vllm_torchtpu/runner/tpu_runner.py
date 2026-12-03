@@ -5587,7 +5587,9 @@ class TPUModelRunner(GPUModelRunner):
                 # busy engines before the next DP synchronization.
                 # The vocab-parallel head pairs its collectives by row count.
                 padded = self._vocab_parallel_rows()
-                _idx = torch.zeros(padded or num_reqs, dtype=torch.int32).to(out.device)
+                _idx = torch.zeros(
+                    padded or num_reqs, dtype=torch.int32, device=out.device
+                )
                 _ = self.compute_selected_logits(out, _idx, padded_rows=padded)
             if not dp_lockstep:
                 synchronize_tensors(out)
