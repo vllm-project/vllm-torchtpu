@@ -574,7 +574,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         gu = jnp.zeros((mp, is2), F32)
         for c0 in range(0, h, ck):
             gu = gu + jnp.dot(xn[:, c0:c0 + ck], w1s_v[c0:c0 + ck, :], preferred_element_type=F32)
-        gu = gu.astype(BF16).astype(F32) * s1_ref[...]
+        gu = gu.astype(BF16).astype(F32) * s1_ref[...].astype(F32)
         gu = gu.astype(BF16).astype(F32)
         r = lambda v: v.astype(BF16).astype(F32)  # noqa: E731  one bf16 rounding per torch op
         gate = jnp.minimum(gu[:, :isz], 7.0)
@@ -586,7 +586,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         cn = _chunk(h, SHARED_CN)
         for c0 in range(0, h, cn):
             shc = jnp.dot(a_, w2s_v[:, c0:c0 + cn], preferred_element_type=F32)
-            shc = (shc.astype(BF16).astype(F32) * s2_ref[:, c0:c0 + cn]).astype(BF16)
+            shc = (shc.astype(BF16).astype(F32) * s2_ref[:, c0:c0 + cn].astype(F32)).astype(BF16)
             if mutate == "shared_off":
                 shc = jnp.zeros_like(shc)
             part[:, c0:c0 + cn] = shc
@@ -677,7 +677,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     sends += all_reduce(part, recv2, red2, out_ref, ar2_sems, sib2, False, None, None, on_chunk)
     rs = lax.rsqrt(st["ss"] * (1.0 / h) + qkvn_eps)
     for j in range(nq // cn):
-        q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn]
+        q = (st["acc"][j] * rs).astype(BF16).astype(F32) * sq_ref[:, j * cn:(j + 1) * cn].astype(F32)
         qkv_out[:, j * cn:(j + 1) * cn] = q.astype(BF16)
     for c in sends:
         c.wait_send()
@@ -901,8 +901,11 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
             # copies these weights into VMEM ahead of the call (serial copy-start/done, measured c1 j-d05e4aa8) and
             # the in-kernel DMA is then VMEM -> VMEM. Pin them in HBM so the kernel's DMA is the only copy.
             gate_w, sh_w1, sh_w2 = (pltpu.with_memory_space_constraint(w, pltpu.HBM) for w in (gate_w, sh_w1, sh_w2))
+        # wdma (the c4 served path): the per-channel scales enter in their own dtype and the kernel widens them
+        # (exact for bf16 / f32), so the step program has no per-call convert of the constant scales.
+        cast = (lambda x: x) if wdma else (lambda x: x.astype(F32))
         return (xa, res, norm_w.reshape(1, h).astype(F32), bias.reshape(1, e).astype(F32), mask,
-                sh_s1.reshape(1, -1).astype(F32), sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)
+                cast(sh_s1.reshape(1, -1)), cast(sh_s2.reshape(1, h)), gate_w, sh_w1, sh_w2, tw, ts)
     hier_mode = None
     tab = None
     if hier is not None:
@@ -930,7 +933,7 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     if qkv_next is not None:
         nw2, wq, sq, _ = qkv_next
         ops += (nw2.reshape(1, h).astype(F32), pltpu.with_memory_space_constraint(wq, pltpu.HBM),
-                sq.reshape(1, -1).astype(F32))
+                sq.reshape(1, -1) if wdma else sq.reshape(1, -1).astype(F32))
     outs = call(*pre, *ops)
     outs = [o[:t] for o in outs]
     if debug:
