@@ -15,14 +15,25 @@
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+)
 from vllm.sequence import IntermediateTensors
 from vllm_omni.config import OmniModelConfig
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 
-from vllm_torchtpu.omni.worker.tpu_ar_model_runner import TPUARModelRunner
+from vllm_torchtpu.omni.worker.tpu_ar_model_runner import (
+    TPUARModelRunner,
+    _build_mm_dummy_batch,
+    _expand_mm_dummy_batches,
+)
+from vllm_torchtpu.omni.worker.tpu_model_runner import OmniTPUModelRunner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 pytestmark = pytest.mark.omni
@@ -299,3 +310,195 @@ def test_forward_model_supports_plain_vllm_models(
     out, aux = tpu_ar_model_runner.forward_model(ids, pos)
     assert out is expected_out
     assert aux is expected_aux
+
+
+def _dummy_mm_profile_inputs(
+    modality: str, max_items_per_batch: int
+) -> list[tuple[str, MultiModalKwargsItem]]:
+    del max_items_per_batch
+    if modality == "missing":
+        return []
+    tag = {"audio": 1, "image": 2, "empty": 3}[modality]
+    item = MultiModalKwargsItem(
+        {
+            "modality_tag": MultiModalFieldElem(
+                torch.tensor(tag, dtype=torch.int64), MultiModalBatchedField()
+            )
+        }
+    )
+    return [(modality, item)]
+
+
+def test_tpu_ar_model_runner_capture_model_precompiles_mm_buckets(
+    tpu_ar_model_runner: TPUARModelRunner,
+) -> None:
+    runner = tpu_ar_model_runner
+    runner.device = torch.device("cpu")
+    runner.enforce_eager = False
+    runner.supports_mm_inputs = True
+    runner._pp_is_first = True
+    runner.num_tokens_paddings = [16, 64]
+    runner._update_num_xla_graphs = MagicMock()
+
+    events: list[str] = []
+    seen_modalities: list[str] = []
+    seen_merges: list[tuple[int, tuple[tuple[int, ...], str] | None]] = []
+    reset_cache = MagicMock()
+    runner.mm_budget = SimpleNamespace(
+        mm_max_toks_per_item={"video": 65536, "audio": 390, "image": 4096},
+        get_dummy_encoder_profile_inputs=_dummy_mm_profile_inputs,
+        reset_cache=reset_cache,
+    )
+    # Prove _precompile_mm_inputs does not call _get_mm_dummy_batch
+    # (removed when vllm-torchtpu#3631 vendored gpu_model_runner.py).
+    runner._get_mm_dummy_batch = MagicMock(
+        side_effect=AssertionError("_get_mm_dummy_batch must not be called")
+    )
+
+    tag_to_modality = {1: "audio", 2: "image", 3: "empty"}
+    return_empty = False
+
+    def _embed_multimodal(**kwargs: Any) -> tuple[torch.Tensor, ...]:
+        modality = tag_to_modality[int(kwargs["modality_tag"].item())]
+        events.append(f"embed:{modality}")
+        seen_modalities.append(modality)
+        if return_empty:
+            return ()
+        return (torch.ones(4, 8),)
+
+    def _embed_input_ids(
+        input_ids: torch.Tensor,
+        multimodal_embeddings: Any = None,
+        *,
+        is_multimodal: Any = None,
+    ) -> torch.Tensor:
+        mm_info = (
+            None
+            if multimodal_embeddings is None
+            else (
+                tuple(multimodal_embeddings[0].shape),
+                multimodal_embeddings[0].modality,
+            )
+        )
+        seen_merges.append((int(input_ids.shape[0]), mm_info))
+        return torch.zeros(input_ids.shape[0], 8)
+
+    runner.model = SimpleNamespace(
+        embed_multimodal=_embed_multimodal,
+        embed_input_ids=_embed_input_ids,
+    )
+
+    with (
+        patch.object(
+            OmniTPUModelRunner,
+            "capture_model",
+            side_effect=lambda: events.append("super_capture"),
+        ) as mock_super_capture,
+        patch(
+            "vllm_torchtpu.omni.worker.tpu_ar_model_runner."
+            "set_torch_threads_for_runtime",
+            side_effect=lambda: events.append("set_threads"),
+        ) as mock_set_threads,
+    ):
+        runner.capture_model()
+        mock_super_capture.assert_called_once_with()
+        mock_set_threads.assert_called_once_with()
+        # Only audio has static buckets here; image and video are skipped.
+        assert events == ["super_capture", "set_threads", "embed:audio"]
+        assert seen_modalities == ["audio"]
+        reset_cache.assert_called_once_with()
+        assert seen_merges == [
+            (16, ((1, 8), "audio")),
+            (64, ((1, 8), "audio")),
+        ]
+
+        # Empty embed_multimodal logs warning_once and skips merge warmup
+        seen_modalities.clear()
+        seen_merges.clear()
+        return_empty = True
+        with patch(
+            "vllm_torchtpu.omni.worker.tpu_ar_model_runner.logger.warning_once"
+        ) as mock_warn:
+            runner.capture_model()
+            mock_warn.assert_called_once()
+        assert seen_modalities == ["audio"]
+        assert seen_merges == []
+        return_empty = False
+
+        # Vision-only budget skips warmup until vision bucketing lands
+        seen_modalities.clear()
+        seen_merges.clear()
+        runner.mm_budget.mm_max_toks_per_item = {"image": 4096, "video": 65536}
+        runner.capture_model()
+        assert seen_modalities == []
+        assert seen_merges == []
+
+        # Non-MM, enforce_eager, or non-first PP stage skips MM precompilation
+        # and does not touch thread count.
+        runner.mm_budget.mm_max_toks_per_item = {"audio": 390}
+        for attr in ("supports_mm_inputs", "_pp_is_first"):
+            seen_modalities.clear()
+            seen_merges.clear()
+            mock_set_threads.reset_mock()
+            setattr(runner, attr, False)
+            runner.capture_model()
+            assert seen_modalities == []
+            assert seen_merges == []
+            mock_set_threads.assert_not_called()
+            setattr(runner, attr, True)
+
+        seen_modalities.clear()
+        seen_merges.clear()
+        mock_set_threads.reset_mock()
+        runner.enforce_eager = True
+        runner.capture_model()
+        assert seen_modalities == []
+        assert seen_merges == []
+        mock_set_threads.assert_not_called()
+
+    runner._get_mm_dummy_batch.assert_not_called()
+
+
+def test_build_mm_dummy_batch_returns_none_when_empty() -> None:
+    mm_budget = SimpleNamespace(
+        get_dummy_encoder_profile_inputs=lambda modality, count: []
+    )
+    assert _build_mm_dummy_batch(mm_budget, "audio", torch.device("cpu")) is None
+
+
+@pytest.mark.parametrize(
+    ("audio_key", "with_mask"),
+    [
+        ("input_audio_features", True),
+        ("input_audio_features", False),
+        ("input_features", False),
+    ],
+)
+def test_expand_mm_dummy_batches_audio(audio_key: str, with_mask: bool) -> None:
+    dummy_batch: dict[str, Any] = {
+        audio_key: torch.zeros(128, 3000),
+        "audio_feature_lengths": torch.tensor([3000], dtype=torch.long),
+    }
+    if with_mask:
+        dummy_batch["feature_attention_mask"] = torch.ones(1, 3000, dtype=torch.long)
+
+    audio_batches = _expand_mm_dummy_batches("audio", dummy_batch)
+    expected_frames = [800, 1600, 3200, 6400, 12800]
+    assert [int(b[audio_key].shape[-1]) for b in audio_batches] == expected_frames
+    assert [b["audio_feature_lengths"].tolist() for b in audio_batches] == [
+        [n] for n in expected_frames
+    ]
+    if with_mask:
+        assert [tuple(b["feature_attention_mask"].shape) for b in audio_batches] == [
+            (1, n) for n in expected_frames
+        ]
+        assert all(bool(b["feature_attention_mask"].all()) for b in audio_batches)
+    else:
+        assert all("feature_attention_mask" not in b for b in audio_batches)
+
+
+def test_expand_mm_dummy_batches_passthrough() -> None:
+    unmatched = {"unknown_tensor": torch.zeros(2, 2)}
+    assert _expand_mm_dummy_batches("audio", unmatched) == [unmatched]
+    image_batch = {"pixel_values": torch.zeros(16, 16)}
+    assert _expand_mm_dummy_batches("image", image_batch) == [image_batch]
