@@ -32,6 +32,7 @@ from vllm_torchtpu.runner.device_decode.slots import (
     DecodeSlots,
     SlotConfig,
     StockChunkPlan,
+    block_append_key,
     block_write_key,
     derive_request_seed,
     num_reqs_padding,
@@ -257,6 +258,7 @@ class Spy:
         for name in (
             "_write_scalar_rows_impl",
             "_write_block_rows_impl",
+            "_append_block_entries_impl",
             "_write_back_impl",
         ):
             original = getattr(slots_mod, name)
@@ -547,7 +549,27 @@ def test_steady_decode_uploads_nothing(monkeypatch):
     assert spy.uploads == 0 and spy.programs == []
 
 
-def test_block_growth_rewrites_only_the_grown_row(monkeypatch):
+def assert_block_rows_match(slots, runner):
+    """Each slotted batch row's device block rows hold the InputBatch row's
+    ids, then 0, as do the host mirrors and counts; the null slot's rows stay
+    0."""
+    batch = runner.input_batch
+    for gid, device_table in enumerate(slots.block_tables):
+        table = batch.block_table[gid]
+        assert not device_table[slots.config.null_slot].any()
+        for row, req_id in enumerate(batch.req_ids[: batch.num_reqs]):
+            slot = slots.slot_of(req_id)
+            if slot == NO_SLOT:
+                continue
+            num_blocks = int(table.num_blocks_per_row[row])
+            expected = [0] * device_table.shape[1]
+            expected[:num_blocks] = table.get_numpy_array()[row, :num_blocks]
+            assert device_table[slot].tolist() == expected, (gid, req_id)
+            assert slots._block_rows[gid][slot].tolist() == expected, (gid, req_id)
+            assert slots._num_blocks[gid, slot] == num_blocks
+
+
+def test_block_growth_writes_only_the_appended_ids(monkeypatch):
     runner = make_runner(monkeypatch)
     sched = Scheduler(runner)
     slots = make_slots(runner)
@@ -557,16 +579,229 @@ def test_block_growth_rewrites_only_the_grown_row(monkeypatch):
     spy = Spy(monkeypatch, runner)
     sync(slots, runner, sched.step(run="ab", grow={"b": 1}))
     assert spy.uploads == 1
-    assert spy.programs == [("_write_block_rows_impl", (8 * (1 + 8),))]
+    assert spy.programs == [("_append_block_entries_impl", (8 * 3,))]
     batch = runner.input_batch
     row, slot = batch.req_id_to_index["b"], slots.slot_of("b")
-    # Only b's row is staged; the padding rows target the null slot.
+    # One (slot, column, block id) entry; the padding entries rewrite the
+    # null slot's first id with its 0.
     null = slots.config.null_slot
-    assert spy.staged[0].view(8, 9)[:, 0].tolist() == [slot] + [null] * 7
+    new_id = int(batch.block_table[0].get_numpy_array()[row, 3])
+    assert spy.staged[0].view(8, 3).tolist() == [[slot, 3, new_id]] + [[null, 0, 0]] * 7
     expected = torch.zeros(8, dtype=torch.int32)
     expected[:4] = batch.block_table[0].get_cpu_tensor()[row, :4]
     assert torch.equal(slots.block_tables[0][slot], expected)
+    assert_block_rows_match(slots, runner)
     assert slots.mismatch_reason(runner, 2) is None
+
+
+def test_growth_in_every_group_is_one_entry_program(monkeypatch):
+    runner = make_runner(monkeypatch, widths=(4, 4), kernel_block_sizes=[8, BLOCK])
+    sched = Scheduler(runner, num_groups=2)
+    slots = make_slots(runner)
+    output = sched.step(new={r: SamplingParams() for r in "ab"})
+    sync(slots, runner, output)
+    produce(slots, runner, output)
+    null_before = null_row(slots)
+    spy = Spy(monkeypatch, runner)
+    sync(slots, runner, sched.step(run="ab", grow={"a": 1}))
+    assert spy.uploads == 1
+    assert spy.programs == [("_append_block_entries_impl", (8 * 3,))]
+    slot = slots.slot_of("a")
+    # Manager block 7 is kernel blocks 14 and 15 in columns 6 and 7 of the
+    # split group; the second group's column 3 is entry column 8 + 3.
+    assert spy.staged[0].view(8, 3)[:3].tolist() == [
+        [slot, 6, 14],
+        [slot, 7, 15],
+        [slot, 11, 7],
+    ]
+    assert slots.block_tables[0][slot].tolist() == [2, 3, 4, 5, 6, 7, 14, 15]
+    assert slots.block_tables[1][slot].tolist() == [1, 2, 3, 7]
+    for got, want in zip(null_row(slots), null_before):
+        assert torch.equal(got, want)
+    assert_block_rows_match(slots, runner)
+    assert slots.mismatch_reason(runner, 2) is None
+
+
+@pytest.mark.parametrize("change", ["shrink", "rewrite_and_grow"])
+def test_rows_that_change_otherwise_are_written_whole(monkeypatch, change):
+    """Neither change happens with vLLM 0.34 while a request keeps its slot;
+    a row that grows after an id before its old end changed, or that
+    shrinks, is staged whole, zeros after its ids included."""
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "ab"}))
+    table = runner.input_batch.block_table[0]
+    row = runner.input_batch.req_id_to_index["b"]
+    grow = {}
+    if change == "shrink":
+        table.get_numpy_array()[row, 2] = 0
+        table.num_blocks_per_row[row] = 2
+    else:
+        table.get_numpy_array()[row, 0] = 99
+        grow = {"b": 1}
+    spy = Spy(monkeypatch, runner)
+    sync(slots, runner, sched.step(run="ab", grow=grow))
+    assert spy.programs == [("_write_block_rows_impl", (8 * (1 + 8),))]
+    assert spy.staged[0].view(8, 9)[0, 0] == slots.slot_of("b")
+    assert_block_rows_match(slots, runner)
+
+
+def test_entries_past_the_last_bucket_go_as_whole_rows(monkeypatch):
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    assert runner.num_reqs_paddings == [8]
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "abc"}))
+    spy = Spy(monkeypatch, runner)
+    # 9 appended ids do not fit 8 entries: the row with the most (the first
+    # by group and slot on a tie) is written whole instead.
+    sync(slots, runner, sched.step(run="abc", grow={r: 3 for r in "abc"}))
+    assert spy.programs == [
+        ("_append_block_entries_impl", (8 * 3,)),
+        ("_write_block_rows_impl", (8 * (1 + 8),)),
+    ]
+    a, b, c = (slots.slot_of(r) for r in "abc")
+    null = slots.config.null_slot
+    assert spy.staged[0].view(8, 3)[:, 0].tolist() == [b] * 3 + [c] * 3 + [null] * 2
+    assert spy.staged[1].view(8, 9)[:, 0].tolist() == [a] + [null] * 7
+    assert_block_rows_match(slots, runner)
+
+
+def test_appends_staged_by_two_syncs_are_written_once(monkeypatch):
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "ab"}))
+    spy = Spy(monkeypatch, runner)
+    slots.sync_from_runner(runner, sched.step(run="ab", grow={"b": 1}))
+    slots.sync_from_runner(runner, sched.step(run="ab", grow={"a": 1, "b": 1}))
+    slots.apply_staged_writes(runner)
+    assert spy.programs == [("_append_block_entries_impl", (8 * 3,))]
+    a, b = slots.slot_of("a"), slots.slot_of("b")
+    assert spy.staged[0].view(8, 3)[:3, :2].tolist() == [[a, 3], [b, 3], [b, 4]]
+    assert_block_rows_match(slots, runner)
+
+
+def test_appends_of_a_freed_slot_are_dropped(monkeypatch):
+    runner = make_runner(monkeypatch)
+    sched = Scheduler(runner)
+    slots = make_slots(runner)
+    sync(slots, runner, sched.step(new={r: SamplingParams() for r in "ab"}))
+    spy = Spy(monkeypatch, runner)
+    slots.sync_from_runner(runner, sched.step(run="ab", grow={"b": 1}))
+    sync(slots, runner, sched.step(run="a", finish={"b"}))
+    assert spy.programs == [] and spy.uploads == 0
+    # The next request takes b's slot and gets its whole row.
+    sync(slots, runner, sched.step(new={"c": SamplingParams()}, run="a"))
+    assert spy.programs[-1] == ("_write_block_rows_impl", (8 * (1 + 8),))
+    assert_block_rows_match(slots, runner)
+
+
+@pytest.mark.parametrize(
+    ("widths", "kernel_block_sizes"),
+    [((8,), None), ((8, 8), None), ((6, 6), [8, BLOCK])],
+    ids=["one_group", "two_groups", "split_group"],
+)
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_block_rows_follow_the_input_batch_through_random_schedules(
+    monkeypatch, widths, kernel_block_sizes, seed
+):
+    """Random new, finished, preempted, resumed, unscheduled and growing
+    requests, reusing slots: after every step the device rows and host
+    mirrors equal the InputBatch rows and the rows of slots that write every
+    changed row whole, and every program run is a precompiled one."""
+    max_num_reqs = 16
+    runner = make_runner(
+        monkeypatch,
+        max_num_reqs=max_num_reqs,
+        widths=widths,
+        kernel_block_sizes=kernel_block_sizes,
+    )
+    sched = Scheduler(runner, num_groups=len(widths))
+    slots = make_slots(runner)
+    whole_rows = make_slots(runner)
+    whole_rows._stage_appended_blocks = lambda *_args: False
+    precompiled = Spy(monkeypatch, runner)
+    slots.precompile(runner)
+    precompiled_programs = set(precompiled.programs)
+    spy = Spy(monkeypatch, runner)
+    rng = np.random.default_rng(seed)
+    max_blocks = widths[0]
+    num_blocks: dict[str, int] = {}
+    held: set[str] = set()
+    preempted: list[str] = []
+    next_id = 0
+    for _ in range(80):
+        waiting = sorted(held)
+        finish, preempt = set(), set()
+        if waiting and rng.random() < 0.15:
+            finish.add(waiting[rng.integers(len(waiting))])
+        if waiting and rng.random() < 0.1:
+            preempt.add(waiting[rng.integers(len(waiting))])
+        preempt -= finish
+        held -= finish | preempt
+        preempted += sorted(preempt)
+        run = [r for r in sorted(held) if rng.random() < 0.85]
+        grow = {}
+        for req_id in run:
+            if num_blocks[req_id] < max_blocks and rng.random() < 0.3:
+                count = 2 if rng.random() < 0.2 else 1
+                grow[req_id] = min(count, max_blocks - num_blocks[req_id])
+                num_blocks[req_id] += grow[req_id]
+        resume = []
+        if preempted and rng.random() < 0.3 and len(held) < max_num_reqs:
+            resume.append(preempted.pop(0))
+        new = {}
+        for _ in range(int(rng.integers(0, 4))):
+            if len(held) + len(resume) + len(new) < max_num_reqs:
+                new[f"r{next_id:03d}"] = SamplingParams()
+                next_id += 1
+        for req_id in [*resume, *new]:
+            num_blocks[req_id] = 3
+            held.add(req_id)
+        output = sched.step(
+            new=new,
+            run=run,
+            finish=finish,
+            preempt=preempt or None,
+            resume=resume,
+            grow=grow,
+        )
+        sync(slots, runner, output)
+        sync(whole_rows, runner, output)
+        assert_block_rows_match(slots, runner)
+        for mine, theirs in zip(slots.block_tables, whole_rows.block_tables):
+            assert torch.equal(mine, theirs)
+        for gid, device_table in enumerate(slots.block_tables):
+            assert np.array_equal(slots._block_rows[gid], device_table.numpy())
+    names = {name for name, _ in spy.programs}
+    assert {"_append_block_entries_impl", "_write_block_rows_impl"} <= names
+    assert set(spy.programs) <= precompiled_programs
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_entry_program_traces_as_one_graph(monkeypatch, backend):
+    """No graph break in the entry program over every group's table, and the
+    traced program writes each entry into its group; another group's entry
+    and the padding leave the null slot's 0."""
+    runner, _, slots, _ = _decoding(monkeypatch, widths=(8, 4))
+    a, null = slots.slot_of("a"), slots.config.null_slot
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        slots_mod._append_block_entries_impl,
+        backend=backend,
+        fullgraph=True,
+        dynamic=False,
+    )
+    entries = torch.tensor(
+        [[a, 3, 9], [a, 8 + 3, 7]] + [[null, 0, 0]] * 6, dtype=torch.int32
+    )
+    compiled(entries.reshape(-1), slots.block_tables)
+    assert slots.block_tables[0][a].tolist() == [1, 2, 3, 9, 0, 0, 0, 0]
+    assert slots.block_tables[1][a].tolist() == [1, 2, 3, 7]
+    assert not slots.block_tables[0][null].any()
+    assert not slots.block_tables[1][null].any()
 
 
 def test_split_group_rows_hold_kernel_block_ids(monkeypatch):
@@ -807,6 +1042,7 @@ def test_precompile_runs_every_bucket_without_changing_state(monkeypatch):
             scalar_write_key(rows),
             block_write_key(0, rows),
             block_write_key(1, rows),
+            block_append_key(rows),
             write_back_key(rows),
         )
     ]
@@ -817,6 +1053,7 @@ def test_precompile_runs_every_bucket_without_changing_state(monkeypatch):
             ("_write_scalar_rows_impl", (rows * 8,)),
             ("_write_block_rows_impl", (rows * (1 + 8),)),
             ("_write_block_rows_impl", (rows * (1 + 4),)),
+            ("_append_block_entries_impl", (rows * 3,)),
             ("_write_back_impl", (rows, 4)),
         )
     ]
