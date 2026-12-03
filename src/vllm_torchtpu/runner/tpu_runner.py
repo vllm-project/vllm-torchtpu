@@ -442,8 +442,8 @@ def _build_kv_connector_output(
     return KVConnectorOutput(**kwargs)
 
 
-# Smallest output size
-MIN_NUM_SEQS = 8
+# Smallest output size; the vocab-parallel LM head reads the same constant.
+MIN_NUM_SEQS = runner_utils.MIN_NUM_SEQS
 SAMPLING_EPS = 1e-5
 
 
