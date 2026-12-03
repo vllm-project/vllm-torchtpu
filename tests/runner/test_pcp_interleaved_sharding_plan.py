@@ -657,6 +657,7 @@ def test_phased_profiler_computes_padded_tokens_from_pcp_layout():
         runner._reorder_batch_for_rpa = lambda _so: (0, 0)
         runner._count_input_chunks = lambda _so: (1, 1)
         runner._any_decode = lambda _so: False
+        runner._needs_draft_proposals = lambda _so: True
         runner._dp_local_prompt_logprob_rows = lambda _so: 0
         runner._dp_coordinated_step = lambda *_a, **_kw: (None, 1)
         runner._readmit_trimmed_drafts = lambda *_a: None

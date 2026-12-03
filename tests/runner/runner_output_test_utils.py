@@ -366,6 +366,7 @@ def step_runner(chunks, bucket, forward_model, **overrides):
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
         "_any_decode",
+        "_needs_draft_proposals",
         "_readmit_trimmed_drafts",
         "_sample_chunk_logits",
         "_sample_plain_chunk",

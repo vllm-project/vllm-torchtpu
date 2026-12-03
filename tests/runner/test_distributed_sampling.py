@@ -1079,6 +1079,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
         "_any_decode",
+        "_needs_draft_proposals",
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",

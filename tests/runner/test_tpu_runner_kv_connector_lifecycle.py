@@ -24,11 +24,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
 )
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 
 def _recording_connector(events: list[str]) -> MagicMock:
@@ -213,6 +215,67 @@ def test_device_drafter_runs_before_kv_connector_save(
     )
     assert output.kv_connector_output.finished_sending == {"sent"}
     assert output.kv_connector_output.finished_recving == {"loaded"}
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "partial_prefill,proposals_needed", [(False, True), (True, False), (True, True)]
+)
+def test_dflash_partial_prefill_saves_context_without_async_draft_bootstrap(
+    monkeypatch, is_async, partial_prefill, proposals_needed
+):
+    """With draft_skip_partial_prefill_proposals on and no rank proposing, the
+    drafter only updates its context KV, still before the connector saves."""
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(draft_skip_partial_prefill_proposals=True),
+    )
+    events = []
+    propose = MagicMock(
+        side_effect=lambda **kwargs: events.append("draft")
+        or (torch.tensor([[8]]) if is_async else None)
+    )
+    runner = _fake_runner("mtp", is_async, False, propose)
+    drafter = DFlashProposer.__new__(DFlashProposer)
+    drafter.prepare_prefill_handoff = MagicMock(
+        side_effect=lambda: events.append("context")
+    )
+    runner.drafter = runner._async_drafter = drafter
+    runner._draft_proposals_needed = proposals_needed
+    runner._assemble_async_prefill_bootstrap = MagicMock(
+        return_value=([torch.tensor([7, 8])], {0: 0}, None, {"r0": 1})
+    )
+    if partial_prefill:
+        runner.requests["r0"].num_tokens = 10
+        # The partial request's sampled token is discarded, which rewinds its generator.
+        runner.input_batch.generators = {}
+    connector = _recording_connector(events)
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", return_value=True
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+    if is_async:
+        output = output.get_output()
+    assert events == [
+        "draft" if proposals_needed else "context",
+        "save",
+        "poll",
+        "clear",
+    ]
+    assert propose.call_count == int(proposals_needed)
+    assert runner._assemble_async_prefill_bootstrap.call_count == int(
+        is_async and proposals_needed
+    )
 
 
 @pytest.mark.parametrize("is_async", [False, True])

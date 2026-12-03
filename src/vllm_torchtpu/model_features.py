@@ -53,6 +53,17 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner (DFlash/DSpark drafter): on a step where every scheduled request
+    # is still inside its prompt, update the draft context KV only and skip
+    # the draft proposals, which no request can verify yet
+    # (TPUModelRunner._needs_draft_proposals).
+    # Off by default: it adds a DP-wide flag to the step all-reduce and a
+    # context-only idle pairing, measured only on DeepSeek-V4.1-Flash.
+    # TODO(CarmenDong): make it the default and remove this field once a TPU
+    # run of a second DFlash/DSpark model shows identical outputs and no
+    # step-time regression.
+    draft_skip_partial_prefill_proposals: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
