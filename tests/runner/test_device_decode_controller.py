@@ -249,23 +249,28 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
 
 def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     """Under async scheduling, the stock step after a device step substitutes
-    the head's int32 [num_reqs] tokens. Every substitution matches a shape
-    and dtype warmup compiled: the stock int64 warmup, as initialize_kv_cache
-    runs it, and the int32 one from the controller's startup."""
+    the head's tokens, which come as the stock sampler's int64 [rows, 1]. So
+    the stock warmup, as initialize_kv_cache runs it, compiles every
+    substitution, and the controller's startup compiles none."""
     seen = spy_token_substitutions(monkeypatch)
     engine = SimEngine(monkeypatch, async_scheduling=True, device=True)
+    assert seen == []
     with torch.compiler.set_stance("force_eager"):
         engine.runner._precompile_substitute_placeholder_token()
     warmed = set(seen)
     seen.clear()
     engine.add("a", 5, temperature=0.8)
-    engine.run(4)
-    assert engine.controller.counters()["device_steps"] > 0
+    engine.run(3)
+    device_steps = engine.controller.counters().get("device_steps", 0)
+    engine.step()
+    assert engine.controller.counters()["device_steps"] == device_steps + 1
+    next_tokens = engine.runner._pre_async_results.next_tokens_tpu
+    assert next_tokens.dtype == torch.int64 and next_tokens.shape[1:] == (1,)
+    assert next_tokens.shape[0] in engine.runner.num_reqs_paddings
     # A new request makes the next step a stock one, after device steps.
     engine.add("b", 3, temperature=0.8)
     engine.run_until_done()
-    assert any(dtype == torch.int32 for _, dtype, _ in seen), seen
-    assert set(seen) <= warmed, set(seen) - warmed
+    assert seen and set(seen) <= warmed, set(seen) - warmed
 
 
 def test_stock_noise_is_the_head_noise(monkeypatch):
@@ -543,6 +548,32 @@ def test_structured_output_encoder_and_kv_steps_run_on_the_stock_path(
     assert not isinstance(controller._plan_step(output, 1), str)
     setattr(output, field, value)
     assert controller._plan_step(output, 1) == reason
+
+
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_a_kv_connector_step_turns_the_path_off(monkeypatch, tensor_parallel_size):
+    """The static gates keep KV transfer off. The slots follow a request's
+    block ids by their count alone, which holds for vLLM's own block updates
+    only, so a step that still carries KV connector metadata runs on the
+    stock path and turns device steps off, or stops a tensor parallel
+    engine. A step with encoder inputs only runs on the stock path."""
+    engine, output = _decode_ready_step(monkeypatch)
+    runner, controller = engine.runner, engine.controller
+    runner.parallel_config.tensor_parallel_size = tensor_parallel_size
+    runner._update_states(output)
+    controller.on_states_updated(output)
+    output.scheduled_encoder_inputs = {"a": [0]}
+    assert controller._plan_step(output, 1) == ENCODER_OR_KV
+    assert controller.enabled
+    output.scheduled_encoder_inputs = {}
+    output.kv_connector_metadata = object()
+    if tensor_parallel_size > 1:
+        with pytest.raises(DeviceDecodeInvariantError, match="KV connector"):
+            controller._plan_step(output, 1)
+        return
+    assert controller._plan_step(output, 1) == ENCODER_OR_KV
+    assert not controller.enabled
+    assert "KV connector metadata" in controller.disabled_reason
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
