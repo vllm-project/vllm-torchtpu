@@ -262,6 +262,26 @@ def test_validator_reports_the_first_violation(schema, value, error):
             id="non_word_boundary_inside_char_class",
         ),
         pytest.param(
+            {"pattern": r"^a\B*$"},
+            r"Unsupported quantifier after \B",
+            id="non_word_boundary_star_quantifier",
+        ),
+        pytest.param(
+            {"pattern": r"^a\B+$"},
+            r"Unsupported quantifier after \B",
+            id="non_word_boundary_plus_quantifier",
+        ),
+        pytest.param(
+            {"pattern": r"^a\B?$"},
+            r"Unsupported quantifier after \B",
+            id="non_word_boundary_question_quantifier",
+        ),
+        pytest.param(
+            {"pattern": r"^a\B{1,2}$"},
+            r"Unsupported quantifier after \B",
+            id="non_word_boundary_brace_quantifier",
+        ),
+        pytest.param(
             {"pattern": r"^[\d--z]$"},
             "Invalid pattern",
             id="double_hyphen_after_digit_in_char_class",
@@ -591,6 +611,18 @@ def test_validator_enforces_ecma_end_anchor_without_trailing_newline(
             ("!",),
             ("", "a!", "!a"),
             id="non_word_boundary_matches_leading_non_word",
+        ),
+        pytest.param(
+            r"^\B\*$",
+            ("*",),
+            ("", "a*"),
+            id="non_word_boundary_before_escaped_star",
+        ),
+        pytest.param(
+            r"^\\B*$",
+            ("\\", r"\B", r"\BB"),
+            ("B", ""),
+            id="escaped_backslash_before_quantified_B",
         ),
         pytest.param(
             r"^[\w\d\s]{1,16}$",

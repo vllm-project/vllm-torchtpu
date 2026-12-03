@@ -133,7 +133,8 @@ def _translate_ecma_pattern(pattern: str) -> str:
     - Unescaped ``\\B`` outside character classes becomes
       ``(?:(?<=\\w)(?=\\w)|(?<!\\w)(?!\\w))`` because Python 3.12's ``\\B``
       does not match an empty string whereas ECMA-262's ``\\B`` does.
-      ``\\B`` inside ``[...]`` raises ``ValueError``.
+      ``\\B`` inside ``[...]`` or followed by ``*``, ``+``, ``?``, or ``{``
+      raises ``ValueError``.
     - Unescaped ``\\s`` (inside and outside character classes) and ``\\S``
       (outside character classes) become ECMA-262 WhiteSpace plus
       LineTerminator (Python's ``\\s`` under ``re.ASCII`` is ASCII-only, and
@@ -193,6 +194,8 @@ def _translate_ecma_pattern(pattern: str) -> str:
             elif nxt == "B":
                 if in_char_class:
                     raise ValueError("Unsupported escape \\B inside [...]")
+                if i + 2 < n and pattern[i + 2] in "*+?{":
+                    raise ValueError("Unsupported quantifier after \\B")
                 out.append(r"(?:(?<=\w)(?=\w)|(?<!\w)(?!\w))")
             else:
                 out.append(pattern[i : i + 2])
