@@ -38,8 +38,10 @@ that needs it:
   left unset where they were measured (see its docstring).
 - `validation/`: serving configs, golden outputs, and accuracy and performance
   baselines for this model's production configs. The first entries are the
-  serving configs of five benchmark points (prefill/decode
-  disaggregated) and the 1P1D accuracy gates (see `validation/README.md`).
+  1P1D accuracy gates and the serving configs of the two prefill/decode
+  disaggregated decode layouts whose legs they run (see
+  `validation/README.md`). The other InferenceX AgentX submission points are
+  in `scripts/vllm/benchmark/inferencex/qwen3.5/agentx/`.
 - `experimental/`: hill-climbing kernels and features that are not yet part of
   the production configs.
 

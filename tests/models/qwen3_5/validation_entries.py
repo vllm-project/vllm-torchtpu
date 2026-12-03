@@ -11,9 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Reads the Qwen3.5 validation entries (models/qwen3_5/validation/) for the
-tests, with a derived point entry rendered from its base point as the
-validation README describes."""
+"""Reads the Qwen3.5 entries for the tests: the production list in
+models/qwen3_5/validation/ (the 1P1D accuracy gates and the two points whose
+legs they run) and the other InferenceX AgentX submission points
+(scripts/vllm/benchmark/inferencex/qwen3.5/agentx/), with a derived point
+entry rendered from its base point as the AgentX README describes."""
 
 from __future__ import annotations
 
@@ -24,8 +26,25 @@ import yaml
 
 from vllm_torchtpu.models import qwen3_5
 
+# The production list: the 1P1D accuracy gates and the points they name in
+# base_point.
 VALIDATION = pathlib.Path(qwen3_5.__file__).parent / "validation"
-POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
+# The other submission points, beside the Qwen3.5 InferenceX scripts. Each
+# derives its legs from a point in VALIDATION.
+AGENTX = (
+    pathlib.Path(__file__).resolve().parents[3]
+    / "scripts"
+    / "vllm"
+    / "benchmark"
+    / "inferencex"
+    / "qwen3.5"
+    / "agentx"
+)
+POINT_GLOB = "p[0-9][0-9]-*.yaml"
+PRODUCTION_POINTS = sorted(VALIDATION.glob(POINT_GLOB))
+AGENTX_POINTS = sorted(AGENTX.glob(POINT_GLOB))
+# Every point, in point order whichever folder holds it.
+POINTS = sorted(PRODUCTION_POINTS + AGENTX_POINTS, key=lambda p: p.name)
 GATES = sorted(VALIDATION.glob("gate-*.yaml"))
 
 # The keys a derived point entry's leg may set; everything else comes from

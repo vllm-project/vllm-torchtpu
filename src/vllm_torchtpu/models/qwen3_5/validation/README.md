@@ -1,24 +1,29 @@
 # Qwen3.5 validation entries
 
-One YAML file per serving configuration that Qwen3.5 changes are validated
-against. The tests in `tests/models/qwen3_5` check every entry against this
-tree (its `envs.py`, settings, `additional_config` readers, Raiden pool
+The production list of serving configurations that Qwen3.5 changes are
+validated against, for Qwen3.5-397B-A17B-FP8 served prefill/decode
+disaggregated. The tests in `tests/models/qwen3_5` check every entry against
+this tree (its `envs.py`, settings, `additional_config` readers, Raiden pool
 manifest and config hook); nothing in the tree renders an entry into
 commands, so a run is launched by hand or by a deployment
 ([Launching an entry](#launching-an-entry)):
 
-- `pNN-*.yaml`: five benchmark points of Qwen3.5-397B-A17B-FP8, each a
-  prefill/decode disaggregated deployment.
-  `pNN` is the point's number on the published throughput/interactivity curve,
-  from p01 (lowest interactivity, highest throughput per dollar) to p12. The
-  rest of the name is the decode layout, the
-  prefill and decode replica counts (`4p3d`: four prefill and three decode
-  replicas), the decode leg's `--max-num-seqs` (`capN`) and the benchmark
-  concurrency (`cN`). The `t3` at the end of p12's name stands for the
-  batch-1 host trims of its record run, which its `record.host_trims` lists
-  per leg, each with what it does and what runs it.
 - `gate-*.yaml`: the 1P1D accuracy gates, one per decode layout. Each runs
   its `arms` back to back and reports the `suite`.
+- `p01-dp4tp2-4p3d-c600.yaml` and `p08-tp8-2p4d-cap8-c224.yaml`: the serving
+  configurations of the two decode layouts, DP4 x TP2 and TP8 + DCP4, whose
+  legs the gates run. Each is also a benchmark point of the InferenceX AgentX
+  submission. `pNN` is the point's number on the published
+  throughput/interactivity curve, from p01 (lowest interactivity, highest
+  throughput per dollar) to p12. The rest of the name is the decode layout,
+  the prefill and decode replica counts (`4p3d`: four prefill and three
+  decode replicas), the decode leg's `--max-num-seqs` (`capN`) and the
+  benchmark concurrency (`cN`).
+
+The other submission points, p05, p10 and p12, run p08's legs at other
+replica counts and decode batch caps. They are in
+`scripts/vllm/benchmark/inferencex/qwen3.5/agentx/`, whose README describes
+them.
 
 ## Reading a point entry
 
@@ -26,17 +31,10 @@ commands, so a run is launched by hand or by a deployment
 interactivity (tokens per second per user). The record run used an earlier,
 unreleased tree of this repository (the record tree), so `record` also
 notes that tree's decode megakernel mode, which this tree does not have: run
-the decode megakernel off here. p12's `record.host_trims` lists the record
-run's batch-1 host trims, which the record tree turned on with environment
-variables this tree does not declare; each says what runs it.
+the decode megakernel off here.
 
-p05, p10 and p12 run the same TP8 + DCP4 legs as p08 apart from their
-replica counts and the decode leg's `--max-num-seqs`, so they are derived
-entries: they name `base_point: 8`, and each leg lists only its `replicas`
-and a `serve_args_override` (a flag and the value that replaces the base
-leg's). Everything else, `not_yet_supported` included, is p08's, so a change
-to those legs edits p08 only. A leg value that differs per point would be an
-override too. The descriptions below are of p08's and p01's whole legs.
+The AgentX points p05, p10 and p12 name `base_point: 8` and take p08's legs,
+so a change to the TP8 + DCP4 legs edits p08 only.
 
 Each leg (`prefill`, `decode`) lists:
 
@@ -135,8 +133,8 @@ its reshard store in-process and does not use
 `TPU_RAIDEN_CONTROLLER_ADDRESS`:
 
 1. For each leg, start `replicas` engines, one per TPU7x host. For a derived
-   entry, take its base point's leg and apply the entry's `replicas` and
-   `serve_args_override`.
+   entry (an AgentX point or a gate), take its base point's leg and apply the
+   entry's `replicas` and `serve_args_override`.
 2. In each engine's environment, export the leg's `env` without the values
    `not_yet_supported` lists for that leg, and:
    - `VLLM_KV_CACHE_LAYOUT=HND`, as the record runs set on every leg. It is
@@ -166,8 +164,10 @@ below), once per arm with that arm's `arm_serve_args_override`, and runs its
 
 ## Reading a gate entry
 
-`legs` derive from the point named in `base_point`, with one replica each and
-the listed `serve_args_override`. `arms` differ in `additional_config` and
+`legs` derive from the point named in `base_point` (p01 or p08 in this
+directory), with one replica each and the listed `serve_args_override`: the
+decode leg replaces the point's synthetic acceptance length with real
+rejection sampling. `arms` differ in `additional_config` and
 in the serve arguments `arm_serve_args_override` lists for each arm, applied
 over the legs': the changes that add the FP8 trade-off settings add them to
 `tradeoffs_on`, and the bf16 GDN SSM state (`--mamba-ssm-cache-dtype

@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Checks on the Qwen3.5 validation entries (models/qwen3_5/validation/)."""
+"""Checks on the Qwen3.5 validation entries (models/qwen3_5/validation/) and
+the other InferenceX AgentX submission points
+(scripts/vllm/benchmark/inferencex/qwen3.5/agentx/)."""
 
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.models.qwen3_5 import settings
 
 VALIDATION = entries.VALIDATION
+AGENTX = entries.AGENTX
 POINTS = entries.POINTS
 GATES = entries.GATES
 # The merge validation cap: no single deployment above 32 chips.
@@ -46,6 +49,22 @@ def _load(path: pathlib.Path) -> dict:
 def test_all_entries_are_present():
     assert [p.name.split("-")[0] for p in POINTS] == ["p01", "p05", "p08", "p10", "p12"]
     assert {p.stem for p in GATES} == {"gate-tp8-dcp4-1p1d", "gate-dp4tp2-1p1d"}
+
+
+def test_the_production_folder_holds_the_gates_and_their_base_points():
+    """models/qwen3_5/validation/ is the production list: the 1P1D gates and the
+    points whose legs they run (p01, p08), so it reads nothing outside itself.
+    The other submission points live in the AgentX folder and derive their legs
+    from a production point."""
+    production = [p.name.split("-")[0] for p in entries.PRODUCTION_POINTS]
+    agentx = [p.name.split("-")[0] for p in entries.AGENTX_POINTS]
+    assert production == ["p01", "p08"]
+    assert agentx == ["p05", "p10", "p12"]
+    numbers = {entries.load(p)["point"] for p in entries.PRODUCTION_POINTS}
+    assert {entries.load(g)["base_point"] for g in GATES} == numbers
+    for path in entries.AGENTX_POINTS:
+        assert entries.load(path)["base_point"] in numbers, path.name
+    assert not sorted(AGENTX.glob("gate-*.yaml"))
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
@@ -206,15 +225,16 @@ def test_entries_carry_no_internal_references(path):
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_entries_name_no_absolute_paths(path):
     """Paths of one deployment's filesystem do not resolve elsewhere; an entry
-    names a file through a placeholder (README.md)."""
+    names a file through a placeholder (the validation README)."""
     for leg_name, leg in _load(path)["legs"].items():
         values = list(leg["env"].values()) + leg["serve_args"]
         absolute = [v for v in values if v.startswith("/")]
         assert not absolute, f"{leg_name}: {absolute}"
 
 
-def test_readme_carries_no_internal_references():
-    assert not INTERNAL_REFERENCE.findall((VALIDATION / "README.md").read_text())
+@pytest.mark.parametrize("folder", [VALIDATION, AGENTX], ids=["validation", "agentx"])
+def test_readme_carries_no_internal_references(folder):
+    assert not INTERNAL_REFERENCE.findall((folder / "README.md").read_text())
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
@@ -256,10 +276,10 @@ def test_gate_entry_is_well_formed(path):
     assert "synthetic" not in override
 
 
-# The GDN state on this tree (README.md, "Record tree and main: the GDN
-# state"): one block holds a request's whole state, the conv state is float32,
-# and the SSM state is the declared dtype, the checkpoint's float32 unless
-# --mamba-ssm-cache-dtype asks for the bf16 state the record tree stored.
+# The GDN state on this tree (the validation README, "Record tree and main:
+# the GDN state"): one block holds a request's whole state, the conv state is
+# float32, and the SSM state is the declared dtype, the checkpoint's float32
+# unless --mamba-ssm-cache-dtype asks for the bf16 state the record tree stored.
 
 
 def _arg(args: list[str], flag: str) -> str:
@@ -309,7 +329,7 @@ def test_gates_run_the_bf16_ssm_state_as_a_trade_off(path):
             entries.override_serve_args(leg["serve_args"], arm)
 
 
-# Launching a point entry (README.md, step 2): every leg runs with
+# Launching a point entry (the validation README, step 2): every leg runs with
 # VLLM_KV_CACHE_LAYOUT=HND, as the record runs did, and with the per-pod
 # TPU_RAIDEN_ADVERTISE_HOST that store mode needs.
 
@@ -338,7 +358,8 @@ def _raiden_view(leg: dict) -> SimpleNamespace:
 
 
 def _leg_env(m, entry: dict, leg_name: str, layout: str | None) -> None:
-    """The leg's environment as README step 2 sets it, in monkeypatch m."""
+    """The leg's environment as the validation README's step 2 sets it, in
+    monkeypatch m."""
     skipped = entry.get("not_yet_supported", {}).get(leg_name, {})
     for name, value in entry["legs"][leg_name]["env"].items():
         if name in skipped:
@@ -361,10 +382,10 @@ TOPOLOGIES = {
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_raiden_admits_every_point_leg_with_the_hnd_layout(path, monkeypatch):
-    """With README step 2's environment, Raiden's P/D config check (the one
-    the platform and the connector run at engine start) admits every leg of
-    every point, rendered as launched, with the Qwen3.5 admission topology
-    of its layout."""
+    """With the validation README's step 2 environment, Raiden's P/D config
+    check (the one the platform and the connector run at engine start) admits
+    every leg of every point, rendered as launched, with the Qwen3.5 admission
+    topology of its layout."""
     from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
         raiden_qwen35_admission_topology,
         validate_raiden_pd_config,
@@ -389,7 +410,7 @@ def test_raiden_admits_every_point_leg_with_the_hnd_layout(path, monkeypatch):
 
 def test_tp8_dcp4_decode_legs_need_the_hnd_layout(monkeypatch):
     """Without VLLM_KV_CACHE_LAYOUT=HND the same check refuses the TP8 + DCP4
-    decode legs, so README step 2 sets it."""
+    decode legs, so the validation README's step 2 sets it."""
     from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
         validate_raiden_pd_config,
     )
@@ -422,9 +443,9 @@ def test_point_legs_host_the_reshard_store_in_process(path, monkeypatch):
 
 
 def test_decode_legs_run_their_state_size_under_hnd():
-    """README "Record tree and main": under HND a decode leg's page holds 512
-    bytes per token, so p01's decode leg runs 2560 tokens (its 1280 is
-    raised) and the TP8 decode legs run their 640."""
+    """Validation README, "Record tree and main": under HND a decode leg's page
+    holds 512 bytes per token, so p01's decode leg runs 2560 tokens (its 1280
+    is raised) and the TP8 decode legs run their 640."""
     for point, expected in ((1, 2560), (8, 640)):
         args = entries.point(entries.point_path(point))["legs"]["decode"]["serve_args"]
         block = platform_block_size(
