@@ -186,6 +186,7 @@ def on_16_devices():
 KERNEL_CASES = [
     "reduce_scatter",
     "reduce_scatter_fast",
+    "reduce_scatter_fast_bf16_bits",
     "reduce_scatter_chunks",
     "reduce_scatter_chunks_fast",
     "all_gather",
@@ -227,9 +228,7 @@ def test_rotated_rs_fast_env_default_and_tpu7x_export(monkeypatch):
 
         def fn(x, rank):
             return jax.shard_map(
-                lambda a, r: rc.reduce_scatter(
-                    a, r, rs_table, axis=AXIS, fast=fast
-                ),
+                lambda a, r: rc.reduce_scatter(a, r, rs_table, axis=AXIS, fast=fast),
                 mesh=mesh,
                 in_specs=(p, p),
                 out_specs=p,
@@ -239,9 +238,7 @@ def test_rotated_rs_fast_env_default_and_tpu7x_export(monkeypatch):
         with mock.patch.object(
             tpu_info,
             "get_tpu_info",
-            return_value=tpu_info.get_tpu_info_for_chip(
-                tpu_info.ChipVersion.TPU_7X, 1
-            ),
+            return_value=tpu_info.get_tpu_info_for_chip(tpu_info.ChipVersion.TPU_7X, 1),
         ):
             S = jax.ShapeDtypeStruct
             return jax.export.export(jax.jit(fn), platforms=["tpu"])(
@@ -254,11 +251,44 @@ def test_rotated_rs_fast_env_default_and_tpu7x_export(monkeypatch):
     assert "rotated_reduce_scatter_t256_h384_fast" not in mlir_off
     assert "rotated_reduce_scatter_t256_h384_fast" in mlir_on
 
-    # Verify VMEM-cap fallback: when buf_bytes + x_bytes > _RS_FAST_VMEM_MAX,
-    # reduce_scatter(fast=True) falls back cleanly to the default schedule.
+    # Verify VMEM-cap fallback logs once and uses the default schedule.
+    warnings: list[tuple] = []
+    monkeypatch.setattr(rc.logger, "warning_once", lambda *a: warnings.append(a))
     monkeypatch.setattr(rc, "_RS_FAST_VMEM_MAX", 1)
     mlir_fallback = _export(True)
     assert "rotated_reduce_scatter_t256_h384_fast" not in mlir_fallback
+    assert len(warnings) == 1
+    assert warnings[0][1:3] == (256, 384)
+    assert warnings[0][3] > 1
+
+
+def test_fused_projection_fn_forwards_rotated_rs_fast(monkeypatch):
+    """`prefill_token_split.fused_projection_fn`'s fallback path forwards
+    `TPU_PREFILL_ROTATED_RS_FAST` to `reduce_scatter_chunks`."""
+    from vllm_torchtpu.layers.adapter import prefill_token_split
+
+    seen_fast: list[bool] = []
+
+    def _fake_rs_chunks(x, rank, table, *, axis, chunk, fast=False):
+        seen_fast.append(fast)
+        return jnp.zeros((x.shape[0] // N, x.shape[1]), x.dtype)
+
+    monkeypatch.setattr(rc, "reduce_scatter_chunks", _fake_rs_chunks)
+    mesh = jax.sharding.AbstractMesh((N,), (AXIS,))
+    S = jax.ShapeDtypeStruct
+    for val, want in (("0", False), ("1", True)):
+        seen_fast.clear()
+        monkeypatch.setenv("TPU_PREFILL_ROTATED_RS_FAST", val)
+        monkeypatch.setenv("TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS", "4096")
+        fn, _, _ = prefill_token_split.fused_projection_fn(mesh, SHUFFLED)
+        jax.eval_shape(
+            fn,
+            S((N * 256, 256), jnp.bfloat16),
+            S((N * 256, 384), jnp.float8_e4m3fn),
+            S((N * 384,), jnp.float32),
+            S((N,), jnp.int32),
+        )
+        assert seen_fast == [want]
 
 
 def test_rotated_peer_table_fails_the_reference(on_16_devices):
@@ -360,6 +390,17 @@ def _collective_cases(run, rng):
     result["reduce_scatter_fast"] = _checked(
         *run(lambda r, x: rc.reduce_scatter(x, r, rs_table, axis=AXIS, fast=True), x),
         _exact_scatter(x, 1),
+    )
+    x_bf16 = rng.standard_normal((N, 256, 384)).astype(jnp.bfloat16)
+    (fast_bf16, default_bf16), races_bf16 = run(
+        lambda r, a: (
+            rc.reduce_scatter(a, r, rs_table, axis=AXIS, fast=True),
+            rc.reduce_scatter(a, r, rs_table, axis=AXIS, fast=False),
+        ),
+        x_bf16,
+    )
+    result["reduce_scatter_fast_bf16_bits"] = _checked(
+        fast_bf16, races_bf16, default_bf16
     )
     rotated = jnp.roll(rs_table, rc.TABLE_WIDTH)
     out, _ = run(lambda r, x: rc.reduce_scatter(x, r, rotated, axis=AXIS), x)

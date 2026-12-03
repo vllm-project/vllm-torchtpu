@@ -54,6 +54,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
 CORES = 16
 LANES = 128
 # Barrier semaphore group; the other collective kernels use 0, 5, 7, 9, 11 and
@@ -240,6 +244,15 @@ def reduce_scatter(
     buf_bytes = nsub * _SLOTS * r * W * 2
     x_bytes = T * H * 2
     use_fast = bool(fast) and (buf_bytes + x_bytes <= _RS_FAST_VMEM_MAX)
+    if fast and not use_fast:
+        logger.warning_once(
+            "rotated_collectives.reduce_scatter: fast schedule skipped "
+            "(T=%d, H=%d, need=%d bytes > %d bytes VMEM limit); using default schedule",
+            T,
+            H,
+            buf_bytes + x_bytes,
+            _RS_FAST_VMEM_MAX,
+        )
 
     def slot(buf, j, s):
         return buf.at[j * _SLOTS + s]
