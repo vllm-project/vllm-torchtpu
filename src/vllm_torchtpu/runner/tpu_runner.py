@@ -5068,8 +5068,8 @@ class TPUModelRunner(GPUModelRunner):
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
-        # Sampled DSpark drafts (TPU_DSPARK_SAMPLED_DRAFT=1): verify against
-        # the draft distribution the tokens were drawn from.
+        # Sampled DSpark drafts (draft_sample_method="probabilistic"): verify
+        # against the draft distribution the tokens were drawn from.
         draft_logits = draft_valid = None
         if getattr(self.drafter, "sampled_draft", False):
             draft_rows = self.drafter.sampled_draft_rows(

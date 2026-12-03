@@ -180,7 +180,7 @@ class RejectionSampler:
             keeps the existing greedy rejection path.
           draft_logits: Optional pre-temperature draft logits [num_tokens,
             vocab] of drafts SAMPLED from softmax(draft_logits / T) (DSpark
-            TPU_DSPARK_SAMPLED_DRAFT). With them the accept test is
+            draft_sample_method="probabilistic"). With them the accept test is
             u * q(x) <= p(x) and a rejection resamples from max(0, p - q);
             rows with draft_valid False keep the greedy-draft (q = delta) test.
           draft_valid: [num_tokens] bool, required with draft_logits.

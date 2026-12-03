@@ -91,7 +91,6 @@ def test_bonus_anchor_keeps_dflash_layout():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("draft_sample_method", "probabilistic"),
         ("enable_adaptive_verification", True),
         ("dspark_draft_topk", 8),
     ],
@@ -105,6 +104,18 @@ def test_rejects_unsupported_drafting_options(field, value):
                 **_LAYER_IDS,
             },
             **{field: value},
+        )
+
+
+def test_probabilistic_selects_sampled_draft():
+    # The upstream field (InferenceX's config) is the switch; greedy stays default.
+    hf = {"dspark_noise_token_id": 7, "dspark_block_size": 4, **_LAYER_IDS}
+    assert not _make_proposer(hf).sampled_draft
+    assert _make_proposer(hf, draft_sample_method="probabilistic").sampled_draft
+    with pytest.raises(ValueError, match="sample_from_anchor"):
+        _make_proposer(
+            {"mask_token_id": 5, "sample_from_anchor": False, **_LAYER_IDS},
+            draft_sample_method="probabilistic",
         )
 
 

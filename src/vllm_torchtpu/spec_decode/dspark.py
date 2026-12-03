@@ -16,7 +16,7 @@ DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
 Greedy draft sampling (argmax + d2t remap) by default. With
-TPU_DSPARK_SAMPLED_DRAFT=1 each draft token is SAMPLED from the draft
+draft_sample_method="probabilistic" (upstream's field) each draft token is SAMPLED from the draft
 distribution q = softmax((base + markov(prev)) / T) at the request's
 temperature (Gumbel-max: argmax(logits + T * G)), and the pre-temperature
 draft logits are kept per request so the rejection sampler can run the
@@ -51,7 +51,7 @@ class DSparkProposer(DFlashProposer):
         # Sampled drafting (see module docstring). The instance attribute
         # shadows the greedy compiled method that DFlashProposer.propose and
         # the precompile path call.
-        self.sampled_draft = os.environ.get("TPU_DSPARK_SAMPLED_DRAFT", "0") == "1"
+        self.sampled_draft = speculative_config.draft_sample_method == "probabilistic"
         self._cur_chunk = None
         self._q_entries: list = []
         self._q_all: torch.Tensor | None = None
@@ -87,19 +87,19 @@ class DSparkProposer(DFlashProposer):
         # vLLM 0.29 drafting options this proposer does not implement yet.
         spec = self.speculative_config
         if (
-            spec.draft_sample_method != "greedy"
-            or spec.enable_adaptive_verification
+            spec.enable_adaptive_verification
             or spec.dspark_draft_topk is not None
         ):
             raise ValueError(
-                "DSpark on TPU does not support draft_sample_method="
-                f"{spec.draft_sample_method!r}, enable_adaptive_verification="
+                "DSpark on TPU does not support enable_adaptive_verification="
                 f"{spec.enable_adaptive_verification}, dspark_draft_topk="
-                f"{spec.dspark_draft_topk}; only greedy drafting of a fixed "
-                "block is implemented."
+                f"{spec.dspark_draft_topk}; only a fixed draft block is "
+                "implemented."
             )
         if self.sampled_draft and not self.sample_from_anchor:
-            raise ValueError("TPU_DSPARK_SAMPLED_DRAFT=1 needs sample_from_anchor.")
+            raise ValueError(
+                "draft_sample_method='probabilistic' needs sample_from_anchor."
+            )
         logger.info(
             "DSpark: sample_from_anchor=%s, K=%d, sampled_draft=%s.",
             self.sample_from_anchor,
@@ -211,7 +211,7 @@ class DSparkProposer(DFlashProposer):
         return draft_tokens_chunk, hidden
 
     # ------------------------------------------------------------------ #
-    # Sampled drafting (TPU_DSPARK_SAMPLED_DRAFT=1)
+    # Sampled drafting (draft_sample_method="probabilistic")
     # ------------------------------------------------------------------ #
     def _prepare_dflash_inputs(self, chunk, *args, **kwargs):
         self._cur_chunk = chunk
