@@ -176,7 +176,7 @@ def test_route_prep_compiles_for_tpu7x(monkeypatch, t):
     )
 
     def body(ids, w, s):
-        p, c, g = R.route_prep(ids, w, s[0], num_groups=18)
+        p, c, g = R.route_prep(ids, w, s[0], num_groups=18, interpret=False)
         return p, c, g
 
     fn = jax.jit(jax.shard_map(
@@ -184,4 +184,7 @@ def test_route_prep_compiles_for_tpu7x(monkeypatch, t):
         check_vma=False,
     ))
     with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
-        fn.lower(*args).compile()
+        lowered = fn.lower(*args)
+    assert "tpu_custom_call" in lowered.as_text()  # the Mosaic kernel, not interpret
+    with jax.sharding.use_abstract_mesh(mesh.abstract_mesh):
+        lowered.compile()
