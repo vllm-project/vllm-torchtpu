@@ -18,7 +18,7 @@
 # ==============================================================================
 # Verifies compilation cache behavior, storage duplication reduction, warm-start
 # cache hit speedup, inference output fidelity, and binary consistency across
-# 6 distinct test phases in 4 runs (Cold and Warm, then a store seed and replay):
+# 7 distinct test phases in 4+ runs (Cold and Warm, store seed/replay, and helper cache):
 #
 #   [Test 1] Cold Compilation Run:
 #            Verifies that running on a clean cache directory performs runtime
@@ -45,6 +45,9 @@
 #            var so vLLM's cache directory hash differs, and verifies that the
 #            second run replays every serving bucket from the store (only the
 #            profile run's bucket compiles) with the same output.
+#   [Test 7] Helper Compile Cache (Cold vs Warm):
+#            Verifies with pinned KV cache that capture_model populates tpu_helper_cache
+#            on cold start and warm start loads every saved artifact with matching output.
 #
 # Model load is treated apart: there the runtime, not the compilation cache,
 # decides which programs it builds, and its choice differs from run to run.
@@ -420,6 +423,57 @@ fi
 if [ "${FAILED_CHECKS}" -ne 0 ]; then
   exit 1
 fi
+
+echo "================================================================="
+echo "=== 🧩 [Test 6] Helper Compile Cache (Cold vs Warm)"
+echo "================================================================="
+HELPER_CACHE_DIR="${CACHE_DIR}/helper_cache_e2e"
+mkdir -p "${HELPER_CACHE_DIR}/vllm" "${HELPER_CACHE_DIR}/tier3"
+
+clean_tpu_processes
+VLLM_DISABLE_COMPILE_CACHE=0 \
+VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
+TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
+python3 examples/offline_inference.py --model "${MODEL}" \
+  --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
+  --kv-cache-memory-bytes 10000000000 \
+  --additional-config '{"helper_compile_cache": true}' \
+  --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/helper_cold.log"
+
+sync && sleep 5
+if ! find "${HELPER_CACHE_DIR}/vllm/tpu_helper_cache" -type f -name "helper_*" | grep -q .; then
+  echo "❌ [Test 6 FAILED] Cold helper run did not populate tpu_helper_cache!"
+  exit 1
+fi
+
+clean_tpu_processes
+VLLM_DISABLE_COMPILE_CACHE=0 \
+VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
+TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
+python3 examples/offline_inference.py --model "${MODEL}" \
+  --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
+  --kv-cache-memory-bytes 10000000000 \
+  --additional-config '{"helper_compile_cache": true}' \
+  --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/helper_warm.log"
+
+helper_saved_count=$(grep -cE "Saved compiled artifact to .*tpu_helper_cache" "${CACHE_DIR}/helper_cold.log" || true)
+helper_loaded_count=$(grep -cE "Loading compiled artifact from .*tpu_helper_cache" "${CACHE_DIR}/helper_warm.log" || true)
+if [ "${helper_saved_count}" -eq 0 ] || [ "${helper_loaded_count}" -ne "${helper_saved_count}" ]; then
+  echo "❌ [Test 6 FAILED] Expected ${helper_saved_count} (>0) helper cache loads in warm log, got ${helper_loaded_count}!"
+  exit 1
+fi
+if grep -qE "Saved compiled artifact to .*tpu_helper_cache" "${CACHE_DIR}/helper_warm.log"; then
+  echo "❌ [Test 6 FAILED] Warm helper run recompiled and saved to tpu_helper_cache!"
+  exit 1
+fi
+
+grep -E "^(Prompt:|Generated text:)" "${CACHE_DIR}/helper_cold.log" > "${CACHE_DIR}/helper_cold_output.txt" || true
+grep -E "^(Prompt:|Generated text:)" "${CACHE_DIR}/helper_warm.log" > "${CACHE_DIR}/helper_warm_output.txt" || true
+if [ ! -s "${CACHE_DIR}/helper_cold_output.txt" ] || ! diff -u "${CACHE_DIR}/helper_cold_output.txt" "${CACHE_DIR}/helper_warm_output.txt"; then
+  echo "❌ [Test 6 FAILED] Warm helper output differed from cold helper output!"
+  exit 1
+fi
+echo "✅ [Test 6 PASSED] Warm helper run replayed artifacts from tpu_helper_cache with matching output!"
 
 echo "================================================================="
 echo "🎉 Compilation Cache E2E Test Suite Completed!"
