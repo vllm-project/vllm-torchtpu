@@ -456,8 +456,10 @@ def test_spec_warmup_runs_every_flag_combination(monkeypatch, bucketed_drafts):
         single.append((P, greedy, mask_flags))
         return True
 
-    def warmup_spec_batch(R, P, greedy=True, mask_flags=None, **kwargs):
-        batched.append((R, greedy, mask_flags))
+    def warmup_spec_batch(
+        R, P, greedy=True, *, short=False, mixed=False, mask_flags=None
+    ):
+        batched.append((R, greedy, mask_flags, short, mixed))
 
     runner = SimpleNamespace(
         enforce_eager=False,
@@ -478,7 +480,9 @@ def test_spec_warmup_runs_every_flag_combination(monkeypatch, bucketed_drafts):
     variants = [(True, (False, False))] + [(False, f) for f in MASK_FLAG_COMBINATIONS]
     assert single == [(P, *v) for P in (8, 16) for v in variants]
     counts = (3, 5) if bucketed_drafts else (2, 4)
-    assert batched == [(R, *v) for R in counts for v in variants]
+    # The bucket grid warms short, mixed batches; the request sweep, full ones.
+    shape = (bucketed_drafts, bucketed_drafts)
+    assert batched == [(R, *v, *shape) for R in counts for v in variants]
 
 
 class _Event:
