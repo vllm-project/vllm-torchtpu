@@ -27,6 +27,7 @@ from transformers import Qwen4ExpTextConfig
 from vllm.config import (
     CompilationMode,
     DeviceConfig,
+    ModelConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -40,12 +41,22 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from vllm.model_executor.models.interfaces import supports_kv_cache_grouping
 from vllm.models.qwen4_exp.common.ngram_embedding import (
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
 )
+from vllm.v1.core.kv_cache_planning import (
+    DefaultKVCacheConfigBuilder,
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
+from vllm.v1.core.kv_cache_utils import get_kv_cache_capacity
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.gdn_pool_layout import QWEN_GDN_ARCHITECTURES
+from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
 from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.models.qwen4_exp import model as qwen4_model
@@ -114,7 +125,17 @@ def test_qwen4_exp_is_registered(arch: str) -> None:
     previous_config = MODELS_CONFIG_MAP.get(arch)
     try:
         register_layers()
-        assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
+        model_cls = ModelRegistry.models[arch].load_model_cls()
+        assert model_cls is Qwen4ExpForCausalLM
+        assert supports_kv_cache_grouping(model_cls)
+        model_info, _ = ModelRegistry.inspect_model_cls(
+            [arch],
+            cast(
+                "ModelConfig",
+                SimpleNamespace(hf_config=SimpleNamespace(), model_impl="auto"),
+            ),
+        )
+        assert model_info.supports_kv_cache_grouping
         assert MODELS_CONFIG_MAP[arch] is TPUQwen4ExpConfig
         assert arch in QWEN_GDN_ARCHITECTURES
     finally:
@@ -405,15 +426,31 @@ def test_config_accepts_ple_on_a_gdn_layer() -> None:
     TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
 
 
-def test_config_rejects_ple_without_the_unified_pool(
+@pytest.mark.parametrize(
+    ("text_overrides", "speculative_config"),
+    [
+        ({"ple_layer_ids": [1], "eos_token_id": 3}, None),
+        ({"ple_layer_ids": []}, None),
+        (
+            {**_MTP_HEAD, "ple_layer_ids": [], "layer_types": ["linear_attention"] * 2},
+            _mtp_spec_config(),
+        ),
+    ],
+    ids=["ple", "hybrid_without_ple", "mtp_hybrid_without_ple"],
+)
+def test_config_rejects_ple_or_hybrid_without_the_unified_pool(
     monkeypatch: pytest.MonkeyPatch,
+    text_overrides: dict[str, object],
+    speculative_config: object | None,
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
     )
-    text_config = _text_config(ple_layer_ids=[1], eos_token_id=3)
+    text_config = _text_config(**text_overrides)
     with pytest.raises(NotImplementedError, match="unified KV pool"):
-        TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
+        TPUQwen4ExpConfig.verify_and_update_config(
+            _vllm_config_for_checks(text_config, speculative_config=speculative_config)
+        )
 
 
 @pytest.mark.parametrize(
@@ -1655,3 +1692,224 @@ def test_mtp_draft_keeps_the_checkpoint_quantization_ignore_list() -> None:
     ):
         assert skipped(prefix), prefix
     assert not skipped(f"{mlp}.experts")
+
+
+def _kv_grouping_vllm_config(
+    *,
+    max_model_len: int = 262144,
+    num_spec: int = 3,
+    disable_hybrid: bool = False,
+    layout: KVCacheLayout = KVCacheLayout.LBNHC,
+) -> VllmConfig:
+    return cast(
+        "VllmConfig",
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                max_model_len=max_model_len,
+                supports_kv_cache_grouping=supports_kv_cache_grouping(
+                    Qwen4ExpForCausalLM
+                ),
+                architectures=["Qwen4ExpForCausalLM"],
+                registry=SimpleNamespace(
+                    resolve_model_cls=lambda *_args: (
+                        Qwen4ExpForCausalLM,
+                        "Qwen4ExpForCausalLM",
+                    )
+                ),
+            ),
+            cache_config=SimpleNamespace(
+                mamba_cache_mode="align",
+                prefix_cache_retention_interval=0,
+                enable_prefix_caching=True,
+                num_gpu_blocks_override=None,
+                get_resolved_kv_cache_layout=lambda: layout,
+            ),
+            scheduler_config=SimpleNamespace(
+                disable_hybrid_kv_cache_manager=disable_hybrid,
+            ),
+            attention_config=SimpleNamespace(hisparse_config=None),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+            ),
+            parallel_config=SimpleNamespace(
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+            ),
+        ),
+    )
+
+
+def _hybrid_kv_specs(
+    *,
+    num_mamba: int,
+    num_attn: int,
+    block_size: int,
+    page_size_padded: int | None,
+    num_spec: int,
+    num_prefill_ckpts: int = 1,
+    num_draft_attn: int = 0,
+) -> dict[str, KVCacheSpec]:
+    mamba_spec = MambaSpec(
+        shapes=((1, 1),),
+        dtypes=(torch.bfloat16,),
+        block_size=block_size,
+        mamba_type="mamba2",
+        mamba_cache_mode="align",
+        page_size_padded=page_size_padded,
+        num_speculative_blocks=num_spec,
+        num_prefill_checkpoint_blocks=num_prefill_ckpts,
+    )
+    attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+    )
+    draft_attn_spec = FullAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=256,
+        dtype=torch.float8_e4m3fn,
+        page_size_padded=page_size_padded,
+        is_draft=True,
+    )
+    num_target_attn = num_attn - num_draft_attn
+    return {
+        **{f"model.layers.{i}.linear_attn": mamba_spec for i in range(num_mamba)},
+        **{f"model.layers.{i}.self_attn": attn_spec for i in range(num_target_attn)},
+        **{f"mtp.layers.{i}.self_attn": draft_attn_spec for i in range(num_draft_attn)},
+    }
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC],
+    ids=["lbnhc", "blnhc"],
+)
+def test_kv_cache_grouping_recovers_capacity_at_k3(layout: KVCacheLayout) -> None:
+    """At K=3 (37 Mamba + 26 FullAttn), grouping avoids padding FullAttn to 37."""
+    assert supports_kv_cache_grouping(Qwen4ExpForCausalLM)
+    vllm_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, layout=layout
+    )
+    specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    pool_bytes = 17179869184
+
+    default_groups = get_kv_cache_groups(vllm_config, dict(specs))
+    default_cfg = get_kv_cache_config_from_groups(
+        vllm_config, default_groups, pool_bytes
+    )
+    default_tokens, _ = get_kv_cache_capacity(vllm_config, default_cfg)
+    assert [len(group.layer_names) for group in default_groups] == [37, 26]
+    assert default_cfg.num_blocks == 506
+    assert default_tokens == 443628
+
+    # Exercise vLLM's own builder dispatch into SupportsKVCacheGrouping.
+    model_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(
+        vllm_config, dict(specs)
+    )
+    model_cfg = get_kv_cache_config_from_groups(vllm_config, model_groups, pool_bytes)
+    model_tokens, _ = get_kv_cache_capacity(vllm_config, model_cfg)
+    assert [len(group.layer_names) for group in model_groups] == [19, 18, 26]
+    assert sorted(
+        name for group in model_groups for name in group.layer_names
+    ) == sorted(specs)
+    assert len(set(layer_to_pool_index(model_cfg).values())) == 26
+    assert model_cfg.num_blocks == 720
+    assert model_tokens == 618831
+
+
+def test_kv_cache_grouping_matches_default_at_k0_and_short_context() -> None:
+    """K=0 and short-context regimes keep default groups; attention stays unsplit."""
+    k0_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=0)
+    k0_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=24,
+        block_size=832,
+        page_size_padded=851968,
+        num_spec=0,
+        num_prefill_ckpts=1,
+    )
+    k0_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(k0_config, dict(k0_specs))
+    assert k0_groups == get_kv_cache_groups(k0_config, dict(k0_specs))
+    k0_cfg = get_kv_cache_config_from_groups(k0_config, k0_groups, 17179869184)
+    k0_tokens, _ = get_kv_cache_capacity(k0_config, k0_cfg)
+    assert k0_cfg.num_blocks == 840
+    assert k0_tokens == 683853
+
+    # On the released 37M+26A shape at max_model_len=4096 (5 attn blocks/req vs
+    # 6 mamba blocks/req), group_size=37 (407 layer-blocks) beats 26 (442).
+    short_config = _kv_grouping_vllm_config(max_model_len=4096, num_spec=3)
+    short_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+        num_draft_attn=2,
+    )
+    short_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        short_config, dict(short_specs)
+    )
+    assert [len(group.layer_names) for group in short_groups] == [37, 26]
+
+    # When attention outnumbers Mamba, QSA still requires one unsplit attention
+    # group so attn and index_cache share a block table.
+    attn_heavy_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    attn_heavy_specs = _hybrid_kv_specs(
+        num_mamba=2,
+        num_attn=6,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    attn_heavy_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
+        attn_heavy_config, dict(attn_heavy_specs)
+    )
+    assert [len(group.layer_names) for group in attn_heavy_groups] == [2, 6]
+
+
+def test_kv_cache_grouping_delegates_uniform_and_disabled_modes() -> None:
+    """Uniform, disabled-hybrid, and unequal-page specs delegate to default."""
+    base_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=917504,
+        num_spec=3,
+    )
+    uniform_specs = {
+        name: spec
+        for name, spec in base_specs.items()
+        if isinstance(spec, FullAttentionSpec)
+    }
+    k3_config = _kv_grouping_vllm_config(max_model_len=262144, num_spec=3)
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(uniform_specs)
+    ) == get_kv_cache_groups(k3_config, dict(uniform_specs))
+
+    disabled_config = _kv_grouping_vllm_config(
+        max_model_len=262144, num_spec=3, disable_hybrid=True
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        disabled_config, dict(base_specs)
+    ) == get_kv_cache_groups(disabled_config, dict(base_specs))
+
+    unequal_page_size_specs = _hybrid_kv_specs(
+        num_mamba=37,
+        num_attn=26,
+        block_size=896,
+        page_size_padded=None,
+        num_spec=3,
+    )
+    assert Qwen4ExpForCausalLM.get_kv_cache_groups(
+        k3_config, dict(unequal_page_size_specs)
+    ) == get_kv_cache_groups(k3_config, dict(unequal_page_size_specs))

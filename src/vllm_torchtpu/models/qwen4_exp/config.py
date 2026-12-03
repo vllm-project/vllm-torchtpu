@@ -145,26 +145,26 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         parallel_config = vllm_config.parallel_config
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
-        # linear_attention layers).
+        # linear_attention layers). Hybrid KV grouping also assumes the unified
+        # pool, since the per-layer path sizes blocks with vLLM's 1.5x rule.
         has_ple = bool(text_config.ple_layer_ids)
         spec_config = vllm_config.speculative_config
+        layer_types = text_config.layer_types or ()
+        is_mtp = spec_config is not None and spec_config.method == "mtp"
+        has_hybrid_kv = "linear_attention" in layer_types and (
+            "indexed_attention" in layer_types or is_mtp
+        )
         # The MTP head is one more QSA layer (see _verify_mtp_head_shape).
-        # TODO: Adding the draft QSA specs shifts hybrid KV planning from 24
-        # to 37 raw tensors on the released checkpoint (~35% fewer KV tokens
-        # at K=3); revisit planner weighting in a follow-up.
         has_sparse_qsa = (
             text_config.indexer_budget is not None
             and model_config.max_model_len > text_config.indexer_budget
-            and (
-                "indexed_attention" in (text_config.layer_types or ())
-                or (spec_config is not None and spec_config.method == "mtp")
-            )
+            and ("indexed_attention" in layer_types or is_mtp)
         )
-        if has_ple and not unified_kv_layout_enabled_for_architecture(
-            model_config.architecture
-        ):
+        if (
+            has_ple or has_hybrid_kv
+        ) and not unified_kv_layout_enabled_for_architecture(model_config.architecture):
             raise NotImplementedError(
-                "Qwen4Exp n-gram PLE keeps its state in the unified KV pool; "
+                "Qwen4Exp hybrid/PLE KV cache requires the unified KV pool; "
                 "unset TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
             )
         if (has_ple or has_sparse_qsa) and unified_block_major_enabled(vllm_config):
