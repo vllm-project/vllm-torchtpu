@@ -5384,7 +5384,7 @@ class TPUModelRunner(GPUModelRunner):
                 not self.rejection_sampler.synthetic_mode
                 or envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER
             )
-            and not envs.TPU_SAMPLER_KEYED_RNG
+            and (not envs.TPU_SAMPLER_KEYED_RNG or envs.TPU_SAMPLER_KEYED_ROW_SPLIT)
             and not envs.TPU_SPEC_VERIFY_COARSE_PAD
             and not self.input_batch.all_greedy
             and not scheduler_output.has_structured_output_requests
@@ -5936,6 +5936,11 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         assert md.draft_token_ids is not None
         bonus_logits, target_block = logits
+        if envs.TPU_SAMPLER_KEYED_RNG and self._keyed_real_verify():
+            # TPU_SAMPLER_KEYED_ROW_SPLIT: the keyed program on the block.
+            return self._sample_real_verify_keyed(
+                bonus_logits, target_block, md, None, cur_start_idx, cur_end_idx
+            )
         num_rows = md.target_logits_indices.shape[0]
         req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, bonus_logits
@@ -6032,8 +6037,26 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates,
             apply_topk_topp,
             apply_top_k,
+            *self._keyed_row_split_args(target_logits, md.draft_token_ids.shape[0]),
         )
         return out
+
+    def _keyed_row_split_args(
+        self, target_logits: torch.Tensor, rows: int
+    ) -> tuple[torch.Tensor, int] | tuple[()]:
+        """TPU_SAMPLER_KEYED_ROW_SPLIT: the rejection sampler's row split
+        (`RejectionSampler._row_split_args`) for `random_rejection_sample_keyed`
+        on ``rows`` verify rows; ``target_logits`` may be this rank's block
+        (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD). No extra arguments when off."""
+        assert self.rejection_sampler is not None
+        if not envs.TPU_SAMPLER_KEYED_ROW_SPLIT:
+            if target_logits.shape[0] != rows:
+                raise ValueError("keyed verify on a row block needs the row split")
+            return ()
+        split = self.rejection_sampler._row_split_args(target_logits, None, rows)
+        if split:
+            self._log_spec_glue_once("TPU_SAMPLER_KEYED_ROW_SPLIT")
+        return split
 
     @torch.no_grad()
     @_pp_step
@@ -8237,6 +8260,8 @@ class TPUModelRunner(GPUModelRunner):
         if not (
             envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
             and self._verify_rows_split(num_tokens)
+            # Serving keeps the gathered head for the unsplit keyed verify.
+            and (not envs.TPU_SAMPLER_KEYED_RNG or envs.TPU_SAMPLER_KEYED_ROW_SPLIT)
         ):
             return
         hidden = torch.zeros(
@@ -8250,6 +8275,19 @@ class TPUModelRunner(GPUModelRunner):
             hidden, final_logits_indices, bonus_logits_indices, target_logits_indices
         )
         synchronize_tensors(target_block)
+        if envs.TPU_SAMPLER_KEYED_RNG:
+            # TPU_SAMPLER_KEYED_ROW_SPLIT: serving runs the keyed program on
+            # the block (`_sample_split_verify`).
+            self._precompile_real_verify_keyed(
+                bonus_logits,
+                target_block,
+                draft_token_ids,
+                segment_ids,
+                group_indices,
+                draft_lengths,
+            )
+            del bonus_logits
+            return
         bonus_token_ids = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
         variants = [
             dict(),
@@ -8322,6 +8360,7 @@ class TPUModelRunner(GPUModelRunner):
                 topk_candidates,
                 apply_topk_topp,
                 apply_top_k,
+                *self._keyed_row_split_args(target_logits, draft_token_ids.shape[0]),
             )
             synchronize_tensors(out)
 

@@ -1838,14 +1838,24 @@ def _random_rejection_sample_keyed_impl(
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
     apply_top_k: bool = True,
+    row_split_rank: torch.Tensor | None = None,
+    row_split_tp: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The non-greedy verify of `tpu_runner._sample_spec_verify_chunk` --
     the bonus sample (`sample_bonus`) and `_random_rejection_sample_with_
     segment` -- in one program, every uniform keyed from ``rng_counter``
     (bonus, accept, recover streams) instead of three eager draws. The
     per-request params are expanded to the verify rows in-graph. Also
-    returns the advanced counter."""
-    num_rows, vocab = target_logits.shape
+    returns the advanced counter.
+
+    ``row_split_rank``/``row_split_tp`` (TPU_SAMPLER_KEYED_ROW_SPLIT): the
+    rejection sampler's TPU_SPEC_VERIFY_ROW_SPLIT, each rank on its block of
+    the verify rows. The recover keys are per global row, so a block slices
+    exactly its rows' keys and the tokens equal the unsplit keyed verify's.
+    ``target_logits`` may then hold only this rank's block
+    (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD); the streams are drawn over every
+    verify row (the draft ids')."""
+    num_rows = draft_token_ids.shape[0]
     bonus_u = keyed_uniform(
         stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
         bonus_logits.shape[-1],
@@ -1881,6 +1891,8 @@ def _random_rejection_sample_keyed_impl(
         apply_topk_topp,
         None,
         apply_top_k,
+        row_split_rank,
+        row_split_tp,
     )
     return out, rng_counter + 1
 
