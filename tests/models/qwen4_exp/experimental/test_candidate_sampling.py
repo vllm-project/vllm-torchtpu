@@ -344,7 +344,17 @@ def test_gather_candidates_matches_one_gather_per_array():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "profile,enabled", [(None, False), ("agentx-c16", True), ("agentx-c48", False)]
+    "profile,enabled",
+    [
+        (None, False),
+        ("agentx-c1", True),
+        ("agentx-c4", True),
+        ("agentx-c8", True),
+        ("agentx-c16", True),
+        ("agentx-c32", True),
+        # The served reference config ran c48 without candidate sampling.
+        ("agentx-c48", False),
+    ],
 )
 def test_candidate_sampling_is_off_unless_the_profile_serves_it(profile, enabled):
     from types import SimpleNamespace
@@ -359,6 +369,75 @@ def test_candidate_sampling_is_off_unless_the_profile_serves_it(profile, enabled
         assert plan.value("VLLM_TPU_CANDIDATE_SAMPLING") is enabled
     finally:
         plan.unbind()
+
+
+@pytest.mark.cpu_test
+def test_candidate_sampling_arms_on_the_qwen4_exp_lm_head(monkeypatch):
+    """`Qwen4ExpForCausalLM.compute_logits` is a plain
+    `logits_processor(lm_head, hidden_states)`, so the shared
+    `resolve_head_owner` accepts it and `_init_candidate_sampling` arms
+    (VLLM_TPU_CANDIDATE_SAMPLING: on) instead of logging it off."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from vllm.model_executor.layers import logits_processor as lp_module
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+        Qwen4ExpForCausalLM,
+    )
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps,
+    )
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    vocab, tp_size, tp_rank = 1024, 8, 3
+    width = vocab // tp_size
+
+    class _Head(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_parameter("bias", None)
+            self.tp_size = tp_size
+            self.tp_rank = tp_rank
+            self.num_embeddings = vocab
+            self.org_vocab_size = vocab
+            self.num_embeddings_per_partition = width
+            self.shard_indices = SimpleNamespace(
+                org_vocab_start_index=tp_rank * width,
+                org_vocab_end_index=(tp_rank + 1) * width,
+            )
+
+    class _Model(torch.nn.Module):
+        compute_logits = Qwen4ExpForCausalLM.compute_logits
+
+        def __init__(self):
+            super().__init__()
+            self.lm_head = _Head()
+            with patch.object(
+                lp_module,
+                "get_current_vllm_config",
+                return_value=SimpleNamespace(model_config=None),
+            ):
+                self.logits_processor = LogitsProcessor(vocab)
+
+    model = _Model()
+    assert greedy_top_tokens.resolve_head_owner(model, dp_lockstep=False) is model
+
+    steps = SimpleNamespace(
+        runner=SimpleNamespace(
+            speculative_config=object(),
+            lora_config=None,
+            model=model,
+            _dp_lockstep_enabled=lambda: False,
+            device="cpu",
+        ),
+        _candidate_head=None,
+        _candidate_bounds=None,
+    )
+    RunnerSteps._init_candidate_sampling(steps)
+    assert steps._candidate_head is model.lm_head
+    assert steps._candidate_bounds.tolist() == [tp_rank * width, (tp_rank + 1) * width]
 
 
 @pytest.mark.cpu_test
