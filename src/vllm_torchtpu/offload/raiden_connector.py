@@ -134,6 +134,7 @@ from vllm_torchtpu.offload.raiden_write_back import (
     WriteBackPolicy,
     WriteBackScheduler,
 )
+from vllm_torchtpu.offload.tier_check import CHECK_FIELDS, TierCheck
 from vllm_torchtpu.offload.tier_classes import TieredOffloadingManager
 
 if TYPE_CHECKING:
@@ -214,6 +215,10 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     staging_urgent_packs: dict[int, tuple[list[int], list[int]]] = field(
         default_factory=dict
     )
+    # Tier check mode (offload/tier_check.py): (class, key, block) of entries
+    # saved and of keys restored, for every worker to hash before the forward.
+    tier_check_stores: list[tuple[str, bytes, int]] = field(default_factory=list)
+    tier_check_loads: list[tuple[str, bytes, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -224,6 +229,8 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
     fenced_jobs: dict[int, int] = field(default_factory=dict)
     # Staged offload: per-rank acks of retired unpacks, by part id.
     unpacked_jobs: dict[int, int] = field(default_factory=dict)
+    # Tier check mode: per class, counts in tier_check.CHECK_FIELDS order.
+    tier_check: dict[str, list[int]] = field(default_factory=dict)
 
     def aggregate(self, other):
         assert isinstance(other, RaidenOffloadingWorkerMetadata)
@@ -236,6 +243,10 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
         merged_unpacked = dict(self.unpacked_jobs)
         for job_id, v in other.unpacked_jobs.items():
             merged_unpacked[job_id] = merged_unpacked.get(job_id, 0) + v
+        merged_check = {name: list(v) for name, v in self.tier_check.items()}
+        for name, v in other.tier_check.items():
+            mine = merged_check.setdefault(name, [0] * len(v))
+            merged_check[name] = [a + b for a, b in zip(mine, v)]
         # completed_jobs and transfer_stats are inherited from vLLM base dataclass.
         return RaidenOffloadingWorkerMetadata(
             # pyrefly: ignore[unexpected-keyword]
@@ -244,6 +255,7 @@ class RaidenOffloadingWorkerMetadata(OffloadingWorkerMetadata):
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
             fenced_jobs=merged_fenced,
             unpacked_jobs=merged_unpacked,
+            tier_check=merged_check,
         )
 
 
@@ -301,6 +313,57 @@ def _planned_region_storages(
         for group in kv_cache_config.kv_cache_groups
     ]
     return {r: by_region[r] for r in sorted(by_region)}, group_regions
+
+
+def _build_tier_check(connector_worker, kv_caches, group_regions) -> TierCheck:
+    """The worker's check: per class, the raw region tensors it registers here (the
+    tensors the model allocated, ``[num_blocks, *page]``, not reinterpreted views)."""
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
+
+    kv_cache_config = connector_worker.kv_cache_config
+    plan = connector_worker.spec.tier_plan
+    assert plan is not None
+    index = layer_to_pool_index(kv_cache_config)
+    raw: dict[int, torch.Tensor] = {}
+    for name, layer_kv_cache in kv_caches.items():
+        if name not in index:
+            continue
+        for tensor in (
+            [layer_kv_cache]
+            if isinstance(layer_kv_cache, torch.Tensor)
+            else layer_kv_cache
+        ):
+            storage = tensor.untyped_storage()
+            if (
+                tensor.storage_offset() == 0
+                and tensor.is_contiguous()
+                and tensor.shape[0] == kv_cache_config.num_blocks
+                and tensor.numel() * tensor.element_size() == storage.nbytes()
+            ):
+                raw.setdefault(index[name], tensor)
+    regions: dict[str, list[torch.Tensor]] = {}
+    live: dict[str, int] = {}
+    for tier_class in plan.classes:
+        own = sorted({r for g in tier_class.groups for r in group_regions[g]})
+        missing = [r for r in own if r not in raw]
+        if missing:
+            raise ValueError(
+                "VLLM_TPU_OFFLOAD_TIER_CHECK: no tensor spans pool regions "
+                f"{missing} whole, so the {tier_class.name} rows cannot be read"
+            )
+        regions[tier_class.name] = [raw[r] for r in own]
+        live[tier_class.name] = tier_class.row_bytes
+    rank = parallel_state.get_world_group().rank_in_group
+    logger.info(
+        "TPURaidenOffloadingConnector: tier check mode on, rank %d hashes classes %s",
+        rank,
+        {name: len(r) for name, r in regions.items() if r},
+    )
+    return TierCheck(regions, live, rank)
+
+
 def divergent_hits_restore_state(
     kv_cache_config: KVCacheConfig, offloaded_group_ids: Iterable[int]
 ) -> bool:
@@ -795,6 +858,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for k in ("calls", "asked", "evicted", "abandoned", "discarded")
             }
             line += " excl_restore=" + ",".join(f"{k}:{v}" for k, v in totals.items())
+        unhashed = self.__dict__.get("_tier_check_unhashed", {})
+        for name, counts in sorted(self.__dict__.get("_tier_check_totals", {}).items()):
+            fields = " ".join(f"{k}={v}" for k, v in zip(CHECK_FIELDS, counts))
+            line += f" tier_check[{name}] {fields} unhashed={unhashed.get(name, 0)}"
         vasync = self.__dict__.get("_vasync")
         if vasync is not None:
             line += " " + vasync.telemetry()
@@ -1146,6 +1213,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         # the late stores first.
         late_launched = {j for j in late_ids if manager.is_job_launched(j)}
         late_drained = manager.drain_jobs(late_launched) if late_launched else []
+        load_destinations: set[int] = set()
         finished_store_ids: list[int] = []
         finished_loads: dict[int, str] = {}
         failed_load_req_ids: set[str] = set()
@@ -1159,6 +1227,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 assert isinstance(src_spec, RaidenLoadStoreSpec)
                 assert isinstance(dst_spec, GPULoadStoreSpec)
                 device_block_ids = dst_spec.block_ids.tolist()
+                load_destinations.update(device_block_ids)
                 assert len(device_block_ids) == len(src_spec.keys), (
                     len(device_block_ids),
                     len(src_spec.keys),
@@ -1227,6 +1296,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 if not finished_job.success:
                     failed_load_req_ids.add(finished_job.req_id)
 
+        check_stores, check_loads = (
+            manager.take_check_requests()
+            if isinstance(manager, TieredOffloadingManager)
+            else ([], [])
+        )
+        if check_stores and load_destinations:
+            check_stores = self._unhashable_as_forget(check_stores, load_destinations)
+
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
             load_jobs={},  # pyrefly: ignore[unexpected-keyword]
@@ -1237,7 +1314,27 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_store_job_ids=finished_store_ids,
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
+            tier_check_stores=check_stores,
+            tier_check_loads=check_loads,
         )
+
+    def _unhashable_as_forget(
+        self, stores: list[tuple[str, bytes, int]], load_destinations: set[int]
+    ) -> list[tuple[str, bytes, int]]:
+        """Check mode: a saved entry whose source block a load of this same step
+        writes cannot be hashed at the workers, which read it before the step's
+        forward but after that load may have landed (the save itself drained
+        before the load was submitted). Those entries go out as block -1: the
+        workers forget the key's digest, and a later load of it counts as
+        missing instead of comparing against bytes that were never saved."""
+        skipped = self.__dict__.setdefault("_tier_check_unhashed", {})
+        out = []
+        for name, key, block in stores:
+            if block in load_destinations:
+                skipped[name] = skipped.get(name, 0) + 1
+                block = -1
+            out.append((name, key, block))
+        return out
 
     def request_finished(self, request: Request, *args, **kwargs):
         tracker = self.__dict__.get("_superseded_tracker")
@@ -1449,6 +1546,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
+        if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.tier_check:
+            totals = self.__dict__.setdefault("_tier_check_totals", {})
+            for name, counts in meta.tier_check.items():
+                mine = totals.setdefault(name, [0] * len(counts))
+                totals[name] = [a + b for a, b in zip(mine, counts)]
         if self._staged is not None and isinstance(
             meta, RaidenOffloadingWorkerMetadata
         ):
@@ -1803,6 +1905,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self.connector_worker._init_worker(
             CanonicalKVCaches(tensors=pool_tensors, group_data_refs=group_data_refs)
         )
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_CHECK:
+            assert group_regions is not None
+            self._tier_check = _build_tier_check(
+                self.connector_worker, kv_caches, group_regions
+            )
 
     def _init_staging(
         self, pools: list[torch.Tensor], num_blocks: int
@@ -1914,6 +2021,17 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 rows.extend(part_rows)
             self._staging.pack(blocks, rows)
             _enqueue_pool_writes([self._staging.tensor])
+        self._run_tier_check()
+
+    def _run_tier_check(self) -> None:
+        """Check mode: hashes this step's saved and restored entries. Runs before
+        the step's forward, which may write a saved block's new owner into it
+        (tier_check.py, timing)."""
+        check = self.__dict__.get("_tier_check")
+        if check is not None:
+            meta = self._get_connector_metadata()
+            assert isinstance(meta, RaidenOffloadingConnectorMetadata)
+            check.run(meta.tier_check_stores, meta.tier_check_loads)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         # Load failures only travel in get_transfer_results().failed_recving.
@@ -2012,7 +2130,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
     def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
         unpacked_jobs = self._unpacked_jobs
-        if not (self._fenced_jobs or self._completed_jobs or unpacked_jobs):
+        check = self.__dict__.get("_tier_check")
+        check_counts = check.take_counts() if check is not None else {}
+        if not (
+            self._fenced_jobs or self._completed_jobs or unpacked_jobs or check_counts
+        ):
             return None
         # completed_jobs is inherited from vLLM base dataclass.
         meta = RaidenOffloadingWorkerMetadata(
@@ -2021,6 +2143,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             fenced_jobs=self._fenced_jobs,
             # pyrefly: ignore[bad-argument-type]  # a dict once staging is on
             unpacked_jobs=unpacked_jobs,
+            tier_check=check_counts,
         )
         self._completed_jobs = {}
         self._fenced_jobs = {}

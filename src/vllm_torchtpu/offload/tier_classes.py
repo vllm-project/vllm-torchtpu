@@ -385,6 +385,7 @@ class TieredOffloadingManager(OffloadingManager):
         self,
         plan: TierPlan,
         managers: Sequence[RaidenOffloadingManager],
+        check: bool = False,
     ):
         assert len(managers) == len(plan.classes)
         self._plan = plan
@@ -408,6 +409,10 @@ class TieredOffloadingManager(OffloadingManager):
         self._block_status = managers[0]._block_status
         self._key_namespace = managers[0]._key_namespace
         self._telemetry_last: tuple[float, list[tuple[int, int]]] | None = None
+        # Check mode (VLLM_TPU_OFFLOAD_TIER_CHECK): (class, key, block) of
+        # every entry a class saved and every key a load restored, for the
+        # workers to hash; None when off.
+        self._check: tuple[list, list] | None = ([], []) if check else None
 
     @property
     def classes(self) -> tuple[TierClass, ...]:
@@ -710,12 +715,29 @@ class TieredOffloadingManager(OffloadingManager):
         parent.waiting.discard(c)
         if not finished.success:
             parent.failed = True
+        if self._check is not None and finished.stored_keys:
+            # Saved by this child, whatever its siblings do: a later load
+            # can restore them.
+            block_of = dict(zip(parent.keys, parent.device_block_ids))
+            name = self._classes[c].name
+            self._check[0].extend(
+                (name, bytes(k), block_of[k]) for k in finished.stored_keys
+            )
         if parent.waiting:
             return
         del self._parents[finished.job_id]
         if parent.op == AdmissionOp.LOAD and self.__dict__.get("_excl", False):
             for manager in self._managers:
                 manager.excl_resolve(finished.job_id, not parent.failed)
+        if (
+            self._check is not None
+            and parent.op == AdmissionOp.LOAD
+            and not parent.failed
+        ):
+            self._check[1].extend(
+                (self._classes[self.class_of(k)].name, bytes(k), b)
+                for k, b in zip(parent.keys, parent.device_block_ids)
+            )
         self._finished.append(
             FinishedJob(
                 job_id=finished.job_id,
@@ -762,6 +784,17 @@ class TieredOffloadingManager(OffloadingManager):
         drained = [f for f in self._finished if f.job_id in job_ids]
         self._finished = [f for f in self._finished if f.job_id not in job_ids]
         return drained
+
+    def take_check_requests(self) -> tuple[list, list]:
+        """Takes the (class, key, block) entries to hash and to compare.
+
+        Empty when check mode is off.
+        """
+        if self._check is None:
+            return [], []
+        stores, loads = self._check
+        self._check = ([], [])
+        return stores, loads
 
     # -- telemetry --------------------------------------------------------------
 
