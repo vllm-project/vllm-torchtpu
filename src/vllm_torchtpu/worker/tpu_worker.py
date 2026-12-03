@@ -1026,6 +1026,7 @@ class TPUWorker(WorkerBase):
             envs.freeze_reads()
             if self.rank == 0:
                 logger.info("VLLM_TPU_ENVS_FREEZE: env reads are kept after warmup")
+        self.model_runner.warmup_done = True
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
