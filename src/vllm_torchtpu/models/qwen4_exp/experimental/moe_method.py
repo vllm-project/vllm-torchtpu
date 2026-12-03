@@ -49,6 +49,10 @@ from .kernels.nonep_moe import vllm_adapter as nonep_moe
 
 SEQUENCE_PARALLEL_OP_ATTR = adaptive_moe.FUSED_MOE_EP_SP_OP_ATTR
 
+_NONEP_MOE_CONFIG_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(nonep_moe.NonepMoEConfig)
+)
+
 
 def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
     if envs.TPU_MOE_NONEP_RFORM_PORT:
@@ -75,10 +79,9 @@ def _nonep_moe_config() -> nonep_moe.NonepMoEConfig:
         onehot_permute_threshold=envs.ONEHOT_MOE_PERMUTE_THRESHOLD,
         dense_expert_threshold=envs.TPU_MOE_DENSE_EXPERT_THRESHOLD,
     )
-    fields = {f.name for f in dataclasses.fields(nonep_moe.NonepMoEConfig)}
-    if "dispatch_chunks" in fields:
+    if "dispatch_chunks" in _NONEP_MOE_CONFIG_FIELDS:
         kwargs["dispatch_chunks"] = dispatch_chunks
-    if "combine_presorted" in fields:
+    if "combine_presorted" in _NONEP_MOE_CONFIG_FIELDS:
         kwargs["combine_presorted"] = combine_presorted
     return nonep_moe.NonepMoEConfig(**kwargs)
 
