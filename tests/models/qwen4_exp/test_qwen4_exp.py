@@ -163,6 +163,7 @@ def _vllm_config_for_checks(
             decode_context_parallel_size=decode_context_parallel_size,
         ),
         speculative_config=speculative_config,
+        additional_config={},
     )
 
 
@@ -284,6 +285,7 @@ def test_config_allows_hc_sp_through_upstream_model_config_verify() -> None:
         cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
         parallel_config=parallel_config,
         speculative_config=None,
+        additional_config={},
     )
     # Without the hook, upstream rejects --enable-hc-sp on non-CUDA platforms.
     with pytest.raises(ValueError, match="CUDA or ROCm"):
@@ -399,6 +401,7 @@ def _model_vllm_config(
         compilation_config=SimpleNamespace(
             mode=CompilationMode.NONE, static_forward_context={}
         ),
+        additional_config={},
     )
 
 

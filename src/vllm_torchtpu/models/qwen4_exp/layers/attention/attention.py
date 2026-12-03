@@ -26,6 +26,8 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
 
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import batched_rpa_attention
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
     AttentionPlan,
@@ -56,6 +58,8 @@ class Qwen4ExpAttention(nn.Module):
         quant_config: QuantizationConfig | None,
         prefix: str,
         reduce_results: bool = True,
+        attn_w8a8: bool = False,
+        core_attn: CoreAttn | None = None,
     ) -> None:
         super().__init__()
         self.num_heads, self.num_kv_heads = _tp_head_counts(config)
@@ -111,7 +115,22 @@ class Qwen4ExpAttention(nn.Module):
             model_config=model_config,
             cache_config=cache_config,
         )
-        self.plan = AttentionPlan.resolve(self.desc)
+        self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
+        self.w8a8 = False
+        if attn_w8a8:
+            if (
+                self.plan.core_attn is CoreAttn.BATCHED_RPA
+                and self.desc.kv_cache_dtype == torch.float8_e4m3fn
+            ):
+                self.w8a8 = True
+            else:
+                init_logger(__name__).warning_once(
+                    "additional_config['tpu_attn_w8a8']=True is only supported "
+                    "for dense CoreAttn.BATCHED_RPA with float8_e4m3fn KV cache "
+                    "(got core_attn=%s, kv_cache_dtype=%s); running without w8a8.",
+                    self.plan.core_attn,
+                    self.desc.kv_cache_dtype,
+                )
 
         # Attribute name "indexer" matches HF checkpoint paths self_attn.indexer.*
         self.indexer: Qwen4ExpQSA | None = (
@@ -187,8 +206,39 @@ class Qwen4ExpAttention(nn.Module):
                 )
                 return out.view(-1, self.num_heads, self.head_dim)
             case CoreAttn.BATCHED_RPA:
-                raise NotImplementedError(
-                    "CoreAttn.BATCHED_RPA is wired in a follow-up PR."
+                assert isinstance(kv, tuple)
+                k, v = kv
+                kv_cache = self.attn.kv_cache
+                if kv_cache.numel() == 0:
+                    return torch.zeros_like(q)
+                attn_metadata = get_forward_context().attn_metadata
+                assert isinstance(attn_metadata, dict)
+                metadata = attn_metadata[self.attn.layer_name]
+                k_scale: float | None = None
+                v_scale: float | None = None
+                if kv_cache.dtype != k.dtype:
+                    # Upstream vLLM stores static KV scales on private float attrs.
+                    k_scale = float(self.attn._k_scale_float)  # noqa: SLF001
+                    v_scale = float(self.attn._v_scale_float)  # noqa: SLF001
+                q_scale: float | None = None
+                if self.w8a8:
+                    # Guard against 0.0/None so the kernel never divides Q by zero.
+                    raw_q_scale = self.attn._q_scale_float  # noqa: SLF001
+                    q_scale = float(raw_q_scale) if raw_q_scale else 1.0
+                return batched_rpa_attention(
+                    q=q,
+                    k=k,
+                    v=v,
+                    kv_cache=kv_cache,
+                    seq_lens=metadata.seq_lens,
+                    block_tables=metadata.block_tables,
+                    query_start_loc=metadata.query_start_loc,
+                    request_distribution=metadata.request_distribution,
+                    sm_scale=self.scaling,
+                    q_scale=q_scale,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    quantize_p=self.w8a8,
                 )
             case CoreAttn.QSA:
                 assert self.indexer is not None
