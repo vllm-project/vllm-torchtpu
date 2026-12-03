@@ -1,0 +1,4 @@
+[X1] conc= 256 seqs/rank=  8 tok/step/rank=  48 | step=91.22 ms tau=3.0216 | interior=8479.77 tok/s (530/chip, 33.1/user) | @3.5=9822.33 | tpot=33.086 ms ttft_p50=4.0422 s
+[X1] conc= 512 seqs/rank= 16 tok/step/rank=  96 | step=124.21 ms tau=2.98 | interior=12283.69 tok/s (768/chip, 24.0/user) | @3.5=14427.14 | tpot=46.18 ms ttft_p50=7.2612 s
+[X1] conc=1024 seqs/rank= 32 tok/step/rank= 192 | step=185.42 ms tau=2.9527 | interior=16306.76 tok/s (1019/chip, 15.9/user) | @3.5=19329.31 | tpot=68.839 ms ttft_p50=14.7199 s
+[X1] fit: step_ms = 60.6 + 0.652 * tokens_per_rank  (ctx=1000)
