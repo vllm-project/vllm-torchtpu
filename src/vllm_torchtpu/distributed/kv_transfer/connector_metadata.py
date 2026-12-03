@@ -91,6 +91,15 @@ class LoadMeta:
     report_completion: bool = False
     # The scheduler rejected this load after allocation.
     fail_only: bool = False
+    # TPU_RAIDEN_GLM_DCP_FOLD. local_block_ids lists the landing blocks
+    # (targets and scratch) and skip_tokens the whole-group wire skip. Per
+    # group, the fold reads its fold_groups[i][0] landing blocks and writes
+    # its fold_groups[i][1] target blocks (glm_dcp_fold.NO_TARGET for a page
+    # the load does not produce). fold_target_block_ids, never scratch, is
+    # what a failure reports.
+    fold_groups: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] | None = None
+    fold_target_block_ids: tuple[int, ...] = ()
+    fold_check: bool = False
 
 
 @dataclass
@@ -100,3 +109,11 @@ class TPUConnectorMetadata(KVConnectorMetadata):
     # Producer request id -> transfer uuid whose ahead-of-finish request-block
     # registration every pipeline stage retires.
     reqs_to_release: dict[ReqId, int] = field(default_factory=dict)
+    # GLM DCP fold consumer: the loads every rank folds at this step's
+    # boundary, in the order their groups are batched (a list, so every rank
+    # builds the same batches), and the scheduler's index of this metadata.
+    fold_list: list[ReqId] = field(default_factory=list)
+    fold_step: int = 0
+    # The group count of each named load, in fold_list order: a rank checks
+    # its own plan against it before it launches a lane program.
+    fold_group_counts: list[int] = field(default_factory=list)

@@ -26,8 +26,9 @@ import json
 import queue
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Sequence
+import zlib
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu import fold_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -366,6 +368,38 @@ class _Stage3Dsv4GroupPages:
 
 
 @dataclass
+class _Stage3FoldInflight:
+    """Fold programs dispatched together, and the event recorded behind them."""
+
+    event: Any
+    markers: list[Any]
+    req_ids: list[str]
+    # req_id -> (destination ordinals, digest tensors) for checked loads.
+    digests: dict[str, tuple[list[int], list[Any]]]
+    dispatched_at: float
+    # When the poll saw the event fire (host clock).
+    done_at: float = 0.0
+    polls: int = 0
+    # The metadata step that named the loads.
+    step: int = -1
+    # Groups of each program's bucket, in launch order.
+    buckets: list[int] = dataclasses.field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Stage3FoldPlan:
+    """One submitted folded load, as a consumer rank folds it."""
+
+    groups: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
+    targets: tuple[int, ...]
+    check: bool
+    source_req_id: str
+    num_tokens: int
+    # Groups below this one are held by the local prefix (whole groups).
+    first_group: int
+
+
+@dataclass
 class _Stage3PendingSubmit:
     """One consumer load parked because the producer's request-block
     registrations were not yet visible at the source controller.
@@ -623,14 +657,326 @@ def _use_raiden_glm_admission() -> bool:
 
 
 def _raiden_glm_dcp_identity() -> bool:
-    """GLM TP/DCP producer -> TP/DCP decode, each rank shipping its own pages."""
-    return _use_raiden_glm_admission() and bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY)
+    """GLM TP/DCP producer -> TP/DCP decode, each rank shipping its own pages.
+    The fold sets TPU_RAIDEN_GLM_DCP_IDENTITY as well and takes its place."""
+    return (
+        _use_raiden_glm_admission()
+        and bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY)
+        and not _raiden_glm_dcp_fold()
+    )
+
+
+def _raiden_glm_dcp_fold() -> int:
+    """The ratio of a GLM DCP producer feeding a decode at its DCP size divided
+    by it (TPU_RAIDEN_GLM_DCP_FOLD), else 0."""
+    return fold_envs.raiden_glm_dcp_fold()
+
+
+def _raiden_glm_dcp_fold_lane_wire() -> bool:
+    """Whether the fold ships one copy of a page, producer rank r to decode TP
+    rank r, and exchanges the lanes' slots in the fold program
+    (TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane)."""
+    return fold_envs.raiden_glm_dcp_fold_lane_wire()
+
+
+# A fold consumer rank reports a load ready (landed, or its receive ended
+# without landing) as one entry of its finished_recving: this prefix, the
+# Stage-3 transfer uuid, the request id. vLLM's KVOutputAggregator counts it
+# across the ranks like a received id, and the scheduler-side connector strips
+# it in update_connector_output before the scheduler reads the set.
+_GLM_DCP_FOLD_READY_PREFIX = "__glm_dcp_fold_ready__:"
+
+
+def _glm_dcp_fold_ready_key(uuid: int, req_id: str) -> str:
+    return f"{_GLM_DCP_FOLD_READY_PREFIX}{int(uuid)}:{req_id}"
+
+
+def _glm_dcp_fold_parse_ready(key: str) -> tuple[int, str] | None:
+    """(uuid, request id) of a ready report, None for any other entry."""
+    if not key.startswith(_GLM_DCP_FOLD_READY_PREFIX):
+        return None
+    uuid, req_id = key[len(_GLM_DCP_FOLD_READY_PREFIX) :].split(":", 1)
+    return int(uuid), req_id
+
+
+def _glm_dcp_fold_smoke(vllm_config: Any) -> dict[str, Any]:
+    """Smoke-only settings of the fold: kv_connector_extra_config
+    ["glm_dcp_fold_smoke"] of the KV transfer config. They live there rather
+    than in the environment because every variable registered in envs.py
+    enters the TPU compile hash and the KV transfer config enters none, so a
+    smoke restores the compile cache of a run without them.
+
+    Keys: ``check_every`` selects loads for the transfer check as
+    TPU_RAIDEN_GLM_DCP_FOLD_CHECK does; ``probe_lanes`` is the lane probe's
+    list as TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES gives it; ``test`` turns on
+    fault injection (_glm_dcp_fold_test_hooks).
+    """
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return {}
+    return dict(
+        (transfer.kv_connector_extra_config or {}).get("glm_dcp_fold_smoke") or {}
+    )
+
+
+def _glm_dcp_fold_test_hooks(vllm_config: Any) -> dict[str, float] | None:
+    """Fault injection for the fold's smoke (the smoke settings' ``test``
+    entry), else None.
+
+    A load whose request id contains a marker takes one path:
+    ``foldhold`` is reported ready ``hold_s`` (5) seconds late by TP rank
+    ``hold_rank`` (15); ``foldfail`` lands as a receive failure on TP rank
+    ``fail_rank`` (5); ``foldfailall`` lands as a receive failure on every
+    rank; ``foldfailmost`` lands as a receive failure on every rank but
+    ``hold_rank``, which reports ready ``hold_s`` late; ``foldnamedelay`` is
+    named ``name_delay_s`` (10) seconds after its last ready report. The
+    scheduler's own aborts (``foldreadyabort``, ``foldnameabort``) are in
+    core/glm_dcp_fold_scheduler.
+    """
+    test = _glm_dcp_fold_smoke(vllm_config).get("test")
+    if not test:
+        return None
+    hooks = {"hold_rank": 15.0, "hold_s": 5.0, "fail_rank": 5.0, "name_delay_s": 10.0}
+    hooks.update({key: float(value) for key, value in dict(test).items()})
+    logger.warning("GLM DCP fold smoke fault injection on: %s", hooks)
+    return hooks
+
+
+def _glm_dcp_fold_probe_lanes(vllm_config: Any, is_producer: bool) -> tuple[int, ...]:
+    """The lane probe's landing ranks (TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES), one
+    a DCP shard in shard order, or () when the probe is off. A producer only
+    reads whether it is on."""
+    text = str(
+        fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES
+        or _glm_dcp_fold_smoke(vllm_config).get("probe_lanes")
+        or ""
+    )
+    if not text:
+        return ()
+    if not _raiden_glm_dcp_fold():
+        raise ValueError("TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES needs the fold")
+    if _raiden_glm_dcp_fold_lane_wire():
+        # The lane program exchanges over every lane of a shard.
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES runs a subset of the lanes; "
+            "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane needs every lane"
+        )
+    lanes = tuple(int(x) for x in text.split(","))
+    if is_producer:
+        return lanes
+    parallel = vllm_config.parallel_config
+    dcp = int(parallel.decode_context_parallel_size)
+    tp = int(parallel.tensor_parallel_size)
+    # TP rank 0 submits every load and applies its outcome first, so it lands.
+    if (
+        len(lanes) != dcp
+        or lanes[0] != 0
+        or any(
+            lane % dcp != shard or not 0 <= lane < tp
+            for shard, lane in enumerate(lanes)
+        )
+    ):
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES must list one TP rank a DCP "
+            f"shard in shard order (rank % {dcp} == position, rank < {tp}), "
+            f"starting with 0; got {text!r}"
+        )
+    return lanes
+
+
+def _raiden_glm_dcp_whole_pages() -> bool:
+    """A GLM DCP transfer that ships whole pages: identity or fold."""
+    return _raiden_glm_dcp_identity() or _raiden_glm_dcp_fold() > 0
+
+
+def _glm_dcp_staging_pages(vllm_config: Any, *, is_producer: bool) -> int:
+    """Counts the pages a max-length request takes from one rank's staging
+    under a GLM DCP whole-page transfer: one per scheduler block of
+    block_size * DCP tokens; a fold consumer lands whole groups of fold
+    pages, or one page a group under the lane wire."""
+    dcp_size = int(vllm_config.parallel_config.decode_context_parallel_size)
+    block_tokens = int(vllm_config.cache_config.block_size) * max(dcp_size, 1)
+    max_model_len = int(vllm_config.model_config.max_model_len)
+    pages = max(1, (max_model_len + block_tokens - 1) // block_tokens)
+    fold = _raiden_glm_dcp_fold()
+    if fold and not is_producer:
+        # fold * ceil(max_model_len / (page * DCP * fold)), or the groups alone.
+        groups = -(-pages // fold)
+        pages = groups if _raiden_glm_dcp_fold_lane_wire() else fold * groups
+    return pages
+
+
+def _check_glm_dcp_transfer_modes() -> None:
+    if _raiden_glm_dcp_fold() and not tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY:
+        # indexer_kv_layout (streamindex_topk.py) and the interleave guard
+        # (vllm_torchtpu/__init__.py) read the identity switch alone; without
+        # it the indexer K cache falls back to HEAD_ALONG_SUBLANE and vLLM
+        # resets the interleave, so the fold's pages would not match.
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD needs TPU_RAIDEN_GLM_DCP_IDENTITY=1 on both "
+            "peers: that switch keeps the SEQ_ALONG_LANE indexer K cache and the "
+            "configured interleave the fold ships and re-deals"
+        )
+    wire = fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_WIRE
+    if wire not in fold_envs.GLM_DCP_FOLD_WIRES:
+        raise ValueError(
+            f"TPU_RAIDEN_GLM_DCP_FOLD_WIRE={wire!r} is not one of "
+            f"{fold_envs.GLM_DCP_FOLD_WIRES}"
+        )
+    if wire and not _raiden_glm_dcp_fold():
+        raise ValueError(
+            f"TPU_RAIDEN_GLM_DCP_FOLD_WIRE={wire!r} needs TPU_RAIDEN_GLM_DCP_FOLD"
+        )
+
+
+def _glm_dcp_fold_geometry(vllm_config: VllmConfig, fold: int) -> Any:
+    from vllm_torchtpu.distributed.kv_transfer.raiden.glm_dcp_fold import (
+        FoldGeometry,
+    )
+
+    return FoldGeometry(
+        fold=fold,
+        page_tokens=int(vllm_config.cache_config.block_size),
+        interleave=int(vllm_config.parallel_config.cp_kv_cache_interleave_size),
+    )
+
+
+def _glm_dcp_fold_check_selected(vllm_config: Any, source_req_id: str) -> bool:
+    """Whether a load joins the fold's transfer check. Both peers pick by the
+    producer's request id, so the same loads are checked on both."""
+    every = int(
+        fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_CHECK
+        or _glm_dcp_fold_smoke(vllm_config).get("check_every")
+        or 0
+    )
+    return every > 0 and zlib.crc32(str(source_req_id).encode()) % every == 0
+
+
+def glm_dcp_fold_scratch_pages_a_load() -> int:
+    """Scratch blocks one fold load holds at most: one under the lane wire (its
+    head group's landing block), else the partial groups at its head and tail
+    (glm_dcp_fold.fold_scratch_counts)."""
+    fold = _raiden_glm_dcp_fold()
+    return 1 if _raiden_glm_dcp_fold_lane_wire() else 2 * (fold - 1)
+
+
+def glm_dcp_fold_scheduler_reserve(
+    vllm_config: VllmConfig, kv_cache_config: Any
+) -> tuple[Any, tuple[int, ...]]:
+    """Splits a fold decode's KV pool between its scheduler and the fold.
+
+    Under TPU_RAIDEN_GLM_DCP_FOLD a consumer keeps the top block ids of its
+    pool as landing scratch: the scheduler gets a config with that many fewer
+    blocks, so its BlockPool never holds, hashes or frees them. The workers'
+    caches keep every block. Returns the scheduler's config and the reserved
+    ids.
+
+    The reserve is --max-num-inflight-kv-loads times the scratch one load
+    holds: a load holds its scratch from its allocation to its received
+    aggregate, the span vLLM counts it in flight.
+
+    A fold consumer refuses to start under a MultiConnector: its ranks' ready
+    reports ride in finished_recving, and only this connector strips them
+    (TPURaidenConnectorScheduler.update_connector_output), so a connector in
+    front of it would read them as received ids.
+    """
+    transfer = vllm_config.kv_transfer_config
+    if not _raiden_glm_dcp_fold() or transfer is None or not transfer.is_kv_consumer:
+        return kv_cache_config, ()
+    if str(transfer.kv_connector or "").endswith("MultiConnector"):
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD on a consumer needs TPURaidenConnector as "
+            f"its only KV connector; got {transfer.kv_connector}"
+        )
+    if transfer.is_kv_producer:
+        return kv_cache_config, ()
+    inflight = vllm_config.scheduler_config.max_num_inflight_kv_loads
+    if not inflight:
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD on a consumer needs --max-num-inflight-kv-loads, "
+            "which sizes the fold's scratch reserve"
+        )
+    per_load = glm_dcp_fold_scratch_pages_a_load()
+    reserve = int(inflight) * per_load
+    num_blocks = int(kv_cache_config.num_blocks)
+    if not 0 < reserve < num_blocks - 1:
+        raise ValueError(
+            f"the GLM DCP fold's scratch reserve of {reserve} blocks "
+            f"(--max-num-inflight-kv-loads {inflight} x {per_load}) must leave "
+            f"the scheduler blocks out of {num_blocks}"
+        )
+    scheduler_config = dataclasses.replace(
+        kv_cache_config, num_blocks=num_blocks - reserve
+    )
+    logger.info(
+        "GLM_DCP_FOLD_SCRATCH_RESERVE pages=%d inflight_cap=%d pages_a_load=%d "
+        "wire=%s pool_blocks=%d scheduler_blocks=%d first_id=%d",
+        reserve,
+        int(inflight),
+        per_load,
+        "lane" if _raiden_glm_dcp_fold_lane_wire() else "copies",
+        num_blocks,
+        num_blocks - reserve,
+        num_blocks - reserve,
+    )
+    return scheduler_config, tuple(range(num_blocks - reserve, num_blocks))
+
+
+# Phases of a fold dispatch, timed on the host: the storage-pointer assert
+# before it, the pools' flush, the index uploads, the program launches, the
+# transfer-check digests and the event record.
+_GLM_DCP_FOLD_DISPATCH_PHASES = (
+    "ptr_before",
+    "flush",
+    "upload",
+    "launch",
+    "digest",
+    "event",
+)
+_GLM_DCP_FOLD_SLOW_DISPATCH_MS = 100.0
+# A lane dispatch whose event has not fired in this long ends the process.
+_GLM_DCP_FOLD_LANE_WATCHDOG_S = 30.0
+# Scheduler passes after which a staging deferral that stopped asking is dropped.
+_STAGING_DEFERRAL_STALE_STEPS = 1000
+
+
+def _dynamo_graph_count() -> int:
+    """Graphs Dynamo has compiled in this process."""
+    from torch._dynamo.utils import counters
+
+    return int(counters["stats"].get("unique_graphs", 0))
+
+
+def _tpu_event_done(event: Any) -> bool:
+    """Whether the work enqueued before a torch.tpu.Event has executed.
+    torch_tpu releases without Event.query() wait on it instead."""
+    try:
+        return bool(event.query())
+    except NotImplementedError:
+        event.synchronize()
+        return True
+
+
+def _check_glm_dcp_fold_scheduler(vllm_config: VllmConfig) -> None:
+    """A fold consumer's scratch reserve is split off in the fold scheduler's
+    constructor; refuse any other scheduler at start-up."""
+    from vllm_torchtpu.core.glm_dcp_fold_scheduler import _GlmDcpFoldMixin
+
+    scheduler_cls = vllm_config.scheduler_config.get_scheduler_cls()
+    if not (
+        isinstance(scheduler_cls, type) and issubclass(scheduler_cls, _GlmDcpFoldMixin)
+    ):
+        raise ValueError(
+            "TPU_RAIDEN_GLM_DCP_FOLD on a consumer needs --scheduler-cls "
+            "vllm_torchtpu.core.glm_dcp_fold_scheduler.GlmDcpFoldAsyncScheduler or "
+            f"GlmDcpFoldScheduler (its scratch reserve); got {scheduler_cls}"
+        )
 
 
 def _glm_indexer_seq_along_lane(vllm_config: VllmConfig) -> bool:
     """Whether the GLM indexer K cache was allocated SEQ_ALONG_LANE, which
-    only the DCP identity transfer admits."""
-    if not _raiden_glm_dcp_identity():
+    only the whole-page DCP transfers (identity, fold) admit."""
+    if not _raiden_glm_dcp_whole_pages():
         return False
     from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
         KVLayout,
@@ -801,7 +1147,7 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -926,6 +1272,11 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.register_runner(runner)
 
+    def after_warm_up(self) -> None:
+        """Worker-side work after the model's warm-up, before it serves."""
+        if isinstance(self.connector_worker, TPURaidenConnectorWorker):
+            self.connector_worker.glm_dcp_fold_after_warm_up()
+
     def start_load_kv(
         self,
         forward_context: "ForwardContext",
@@ -997,6 +1348,13 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         """Scopes Stage-3 load errors to the one transferred FA group."""
         return self._stage3_fa_group_index
 
+    def bind_fold_scratch(self, block_ids: Sequence[int]) -> None:
+        """Hands a fold consumer the block ids its scheduler does not own
+        (glm_dcp_fold_scheduler_reserve)."""
+        scheduler = self.connector_scheduler
+        if scheduler is not None and hasattr(scheduler, "bind_fold_scratch"):
+            scheduler.bind_fold_scratch(block_ids)
+
     def update_connector_output(self, connector_output: Any) -> None:
         """Retires scheduler-side Stage-3 dedup state on real completion."""
         if self.connector_scheduler is not None:
@@ -1059,6 +1417,82 @@ class TPURaidenConnectorScheduler:
         # Decoder: prefill (source) req_id -> the admitted destination
         # req_id.
         self._stage3_active_source_req_ids: dict[str, str] = {}
+        # TPU_RAIDEN_GLM_DCP_FOLD scratch: free reserve ids (None until the
+        # scheduler binds its reserve), the ids a submitted load holds until
+        # its receive terminal reaches the scheduler, the counts reserved by
+        # get_num_new_matched_tokens for this pass, and counters.
+        self._stage3_fold_scratch_free: list[int] | None = None
+        self._stage3_fold_scratch_held: dict[str, list[int]] = {}
+        self._stage3_fold_scratch_wanted: dict[str, int] = {}
+        # Staging admission: the slots of one rank's staging arena (leases x
+        # the pages of a max-length load; None when staging is unbounded),
+        # the slots of every emitted fold load until its received aggregate
+        # (it is then received or failed on every rank), the slots
+        # get_num_new_matched_tokens reserved this pass, the deferrals, the
+        # loads deferred for staging in the order first deferred (the time of
+        # the first deferral, the passes deferred and the meta step of the
+        # last ask), and the wait of every deferred load emitted.
+        self._stage3_fold_staging_slots: int | None = None
+        if (
+            not self.is_producer
+            and _raiden_glm_dcp_fold()
+            and dist_utils.get_raiden_pool_staging_leases() > 0
+        ):
+            self._stage3_fold_staging_slots = int(
+                dist_utils.get_raiden_pool_staging_leases()
+            ) * _glm_dcp_staging_pages(vllm_config, is_producer=False)
+            logger.info(
+                "GLM DCP fold staging admission: %d slots a rank",
+                self._stage3_fold_staging_slots,
+            )
+        self._stage3_fold_staging_held: dict[str, int] = {}
+        self._stage3_fold_staging_wanted: dict[str, int] = {}
+        self._stage3_fold_staging_deferrals = 0
+        self._stage3_fold_staging_order_deferrals = 0
+        self._stage3_fold_staging_deferred: dict[str, tuple[float, int, int]] = {}
+        self._stage3_fold_staging_waits: deque[float] = deque(maxlen=1 << 14)
+        # Live fold loads whose request finished: the time it finished.
+        self._stage3_fold_finished_at: dict[str, float] = {}
+        # The first reserved id, and the target blocks of every fold load not
+        # yet terminal at the scheduler.
+        self._stage3_fold_reserve_start: int | None = None
+        self._stage3_fold_live_targets: dict[str, frozenset[int]] = {}
+        self._stage3_fold_loads = 0
+        self._stage3_fold_deferrals = 0
+        # Per request waiting on scratch: the monotonic time of its first
+        # deferral and the passes deferred, until its load is emitted.
+        self._stage3_fold_deferred: dict[str, tuple[float, int]] = {}
+        self._stage3_fold_log_t = 0.0
+        # The fold in one step on every rank: the transfer uuid of every live
+        # fold load; the loads every rank has reported ready, in report order,
+        # not yet put in a step's metadata; the live loads whose request has
+        # finished, which are never named (kept until their received
+        # aggregate); the metadata index each named load went out in; the
+        # index of the last metadata built.
+        self._stage3_fold_live_uuids: dict[str, int] = {}
+        # Groups of every live fold load's plan, sent with its name.
+        self._stage3_fold_group_counts: dict[str, int] = {}
+        self._stage3_fold_names: list[str] = []
+        self._stage3_fold_finished: set[str] = set()
+        self._stage3_fold_emitted: dict[str, int] = {}
+        self._stage3_fold_meta_step = 0
+        # Smoke fault injection (_glm_dcp_fold_test_hooks), and the ready
+        # loads it names once the monotonic time given has passed.
+        self._stage3_fold_hooks = _glm_dcp_fold_test_hooks(vllm_config)
+        self._stage3_fold_name_wait: dict[str, float] = {}
+        self._stage3_fold_named = 0
+        self._stage3_fold_ready_ignored = 0
+        # Ready reports complete over every rank (named, delayed or ignored):
+        # once every load has ended, the ranks' ready_sent counts sum to the
+        # rank count times this, so no partial count is left in vLLM's
+        # aggregator.
+        self._stage3_fold_ready_complete = 0
+        # Where a live load stood when its request finished: not all ranks
+        # ready, listed but not emitted, named in the last metadata built,
+        # named earlier.
+        self._stage3_fold_finished_states: dict[str, int] = dict.fromkeys(
+            ("waiting", "listed", "named_this_step", "named"), 0
+        )
         # Pipeline producer register-ahead state: the scheduled requests and
         # their per-group block tables as accumulated from scheduler output,
         # the uuids published ahead of the finish and not yet adopted by
@@ -1241,24 +1675,42 @@ class TPURaidenConnectorScheduler:
                     f"engine tp={tp_size}, dcp={dcp_size}, "
                     f"interleave={interleave_size}"
                 )
-            # A DCP identity producer ships its rank k pages to rank k: both
-            # peers must run that mode over the same token shards.
+            # A DCP identity producer ships its rank k pages to rank k, a fold
+            # producer its rank r pages to the ranks of shard r % dcp: both
+            # peers must run the same mode over matching token shards (the
+            # fold producer at fold x this engine's DCP size).
             src_dcp_size = _as_int(params.get("src_dcp_size"))
-            if _raiden_glm_dcp_identity() != (src_dcp_size is not None) or (
-                src_dcp_size is not None
-                and (
-                    src_dcp_size != dcp_size
-                    or _as_int(params.get("src_interleave_size")) != interleave_size
+            fold = _raiden_glm_dcp_fold()
+            src_fold = _as_int(params.get("src_dcp_fold")) or 0
+            wire = fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_WIRE if fold else ""
+            src_wire = str(params.get("src_dcp_fold_wire") or "")
+            if fold and src_fold == fold and src_wire != wire:
+                return (
+                    "Stage-3 GLM DCP fold needs the same "
+                    "TPU_RAIDEN_GLM_DCP_FOLD_WIRE on both peers: "
+                    f"src_dcp_fold_wire={src_wire!r}, engine wire={wire!r}"
+                )
+            if (
+                _raiden_glm_dcp_whole_pages() != (src_dcp_size is not None)
+                or src_fold != fold
+                or (
+                    src_dcp_size is not None
+                    and (
+                        src_dcp_size != dcp_size * max(fold, 1)
+                        or _as_int(params.get("src_interleave_size")) != interleave_size
+                    )
                 )
             ):
                 return (
-                    "Stage-3 GLM DCP identity needs TPU_RAIDEN_GLM_DCP_IDENTITY "
-                    "on both peers and the producer's DCP/interleave to match "
+                    "Stage-3 GLM DCP identity or fold needs the same "
+                    "TPU_RAIDEN_GLM_DCP_IDENTITY / TPU_RAIDEN_GLM_DCP_FOLD on "
+                    "both peers and the producer's DCP/interleave to match "
                     f"this engine: src_dcp_size={params.get('src_dcp_size')!r}, "
                     "src_interleave_size="
-                    f"{params.get('src_interleave_size')!r}; engine "
+                    f"{params.get('src_interleave_size')!r}, "
+                    f"src_dcp_fold={params.get('src_dcp_fold')!r}; engine "
                     f"dcp={dcp_size}, interleave={interleave_size}, "
-                    f"identity={_raiden_glm_dcp_identity()}"
+                    f"identity={_raiden_glm_dcp_identity()}, fold={fold}"
                 )
         bound_req_id = self._stage3_active_source_req_ids.get(source_req_id)
         if bound_req_id is not None and bound_req_id != request.request_id:
@@ -1323,10 +1775,11 @@ class TPURaidenConnectorScheduler:
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         if not self._admit_kv_transfer_params(request) or cast(
             dict[str, Any], request.kv_transfer_params
         ).get("_remote_kv_processed"):
+            self._stage3_fold_forget_deferral(request.request_id)
             return 0, False
 
         assert num_computed_tokens % self.block_size == 0
@@ -1339,6 +1792,18 @@ class TPURaidenConnectorScheduler:
         count = max(transfer_tokens - num_computed_tokens, 0)
         if count > 0 and dist_utils.get_raiden_inline_load():
             return count, False
+        if (
+            count > 0
+            and _raiden_glm_dcp_fold()
+            and not self._stage3_fold_reserve(
+                request.request_id, transfer_tokens, num_computed_tokens
+            )
+        ):
+            # No scratch or staging for this load: the request waits a
+            # pass, before any allocation.
+            return None, False
+        if count <= 0:
+            self._stage3_fold_forget_deferral(request.request_id)
         return count, count > 0
 
     def update_state_after_alloc(
@@ -1494,6 +1959,15 @@ class TPURaidenConnectorScheduler:
             mamba_state_block_ids = _select_committed_mamba_blocks(
                 mamba_block_ids, self._stage3_mamba_num_speculative_blocks
             )
+        if _raiden_glm_dcp_fold():
+            self._stage3_fold_emit(
+                request,
+                table=list(grouped_block_ids[self._stage3_fa_group_index]),
+                num_tokens=num_tokens,
+                prefix_pages=skip_tokens // logical_block_tokens,
+                page_tokens=logical_block_tokens,
+            )
+            return
         self.reqs_to_load[request.request_id] = LoadMeta(
             uuid=uuid,
             source_req_id=source_req_id,
@@ -1520,6 +1994,327 @@ class TPURaidenConnectorScheduler:
             skip_tokens,
             len(local_block_ids),
             src_controller_address,
+        )
+
+    def bind_fold_scratch(self, block_ids: Sequence[int]) -> None:
+        """The block ids kept out of the scheduler's pool as fold scratch."""
+        self._stage3_fold_scratch_free = [int(b) for b in block_ids]
+        self._stage3_fold_reserve_start = min(int(b) for b in block_ids)
+        logger.info(
+            "GLM DCP fold scratch reserve: %d blocks (%s..%s)",
+            len(block_ids),
+            block_ids[0] if block_ids else None,
+            block_ids[-1] if block_ids else None,
+        )
+
+    def _stage3_fold_scratch_need(self, num_tokens: int, prefix_pages: int) -> int:
+        from vllm_torchtpu.distributed.kv_transfer.raiden.glm_dcp_fold import (
+            fold_scratch_counts,
+        )
+
+        head, tail = fold_scratch_counts(
+            fold=_raiden_glm_dcp_fold(),
+            num_tokens=num_tokens,
+            dst_page_tokens=self._stage3_fold_page_tokens(),
+            prefix_pages=prefix_pages,
+            lane_wire=_raiden_glm_dcp_fold_lane_wire(),
+        )
+        return head + tail
+
+    def _stage3_fold_page_tokens(self) -> int:
+        dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size)
+        return self.block_size * max(dcp, 1)
+
+    def _stage3_fold_reserve(
+        self, req_id: str, num_tokens: int, num_computed_tokens: int
+    ) -> bool:
+        """Reserves a load's staging slots and scratch for this scheduler
+        pass, if free and no load deferred for staging before it waits."""
+        if self._stage3_fold_scratch_free is None:
+            raise RuntimeError(
+                "TPU_RAIDEN_GLM_DCP_FOLD needs a scratch reserve outside the "
+                "scheduler's pool; run the decode with GlmDcpFoldAsyncScheduler or "
+                "GlmDcpFoldScheduler"
+            )
+        prefix_pages = (
+            num_computed_tokens // self._stage3_fold_page_tokens()
+            if self._stage3_prefix_aware_load_enabled
+            else 0
+        )
+        need = self._stage3_fold_scratch_need(num_tokens, prefix_pages)
+        self._stage3_fold_scratch_wanted.pop(req_id, None)
+        self._stage3_fold_staging_wanted.pop(req_id, None)
+        slots = self._stage3_fold_landed_pages(num_tokens, prefix_pages)
+        arena = self._stage3_fold_staging_slots
+        queued = self._stage3_fold_staging_deferred.get(req_id)
+        if queued is not None:
+            self._stage3_fold_staging_deferred[req_id] = (
+                queued[0],
+                queued[1],
+                self._stage3_fold_meta_step,
+            )
+        if arena is not None and slots > arena:
+            # It can never fit: _stage3_fold_emit fails its start.
+            slots = 0
+        elif slots and arena is not None:
+            ahead = self._stage3_fold_staging_ahead(req_id)
+            if ahead is not None or slots > self._stage3_fold_staging_free():
+                # Every rank leases these slots when the load is armed, and a
+                # receive that waits for slots past raiden's lease deadline
+                # fails its request. A load deferred earlier goes first, so a
+                # stream of small loads cannot hold a large one off.
+                self._stage3_fold_staging_deferrals += 1
+                self._stage3_fold_staging_order_deferrals += ahead is not None
+                first, passes, _ = self._stage3_fold_staging_deferred.get(
+                    req_id, (time.monotonic(), 0, 0)
+                )
+                self._stage3_fold_staging_deferred[req_id] = (
+                    first,
+                    passes + 1,
+                    self._stage3_fold_meta_step,
+                )
+                self._stage3_fold_maybe_log()
+                return False
+        free = len(self._stage3_fold_scratch_free) - sum(
+            self._stage3_fold_scratch_wanted.values()
+        )
+        if need > free:
+            self._stage3_fold_deferrals += 1
+            first, passes = self._stage3_fold_deferred.get(
+                req_id, (time.monotonic(), 0)
+            )
+            self._stage3_fold_deferred[req_id] = (first, passes + 1)
+            self._stage3_fold_maybe_log()
+            return False
+        self._stage3_fold_scratch_wanted[req_id] = need
+        if slots and arena is not None:
+            self._stage3_fold_staging_wanted[req_id] = slots
+        return True
+
+    def _stage3_fold_landed_pages(self, num_tokens: int, prefix_pages: int) -> int:
+        from vllm_torchtpu.distributed.kv_transfer.raiden.glm_dcp_fold import (
+            fold_landed_pages,
+        )
+
+        return fold_landed_pages(
+            fold=_raiden_glm_dcp_fold(),
+            num_tokens=num_tokens,
+            dst_page_tokens=self._stage3_fold_page_tokens(),
+            prefix_pages=prefix_pages,
+            lane_wire=_raiden_glm_dcp_fold_lane_wire(),
+        )
+
+    def _stage3_fold_staging_ahead(self, req_id: str) -> str | None:
+        """Returns the earliest load deferred for staging before this one that
+        has not reserved its slots in this pass.
+
+        A load that asked in neither this pass nor the last (its request waits
+        on something else) keeps its place but holds no one; one silent for
+        _STAGING_DEFERRAL_STALE_STEPS passes is dropped.
+        """
+        step = self._stage3_fold_meta_step
+        stale = [
+            other
+            for other, (_, _, asked) in self._stage3_fold_staging_deferred.items()
+            if asked < step - _STAGING_DEFERRAL_STALE_STEPS
+        ]
+        for other in stale:
+            del self._stage3_fold_staging_deferred[other]
+        for other, (_, _, asked) in self._stage3_fold_staging_deferred.items():
+            if other == req_id:
+                return None
+            if other not in self._stage3_fold_staging_wanted and asked >= step - 1:
+                return other
+        return None
+
+    def _stage3_fold_forget_deferral(self, req_id: str) -> None:
+        """Drops a request's place in the fold's queues once it asks for no
+        fold load."""
+        self._stage3_fold_deferred.pop(req_id, None)
+        self._stage3_fold_staging_deferred.pop(req_id, None)
+
+    def _stage3_fold_staging_free(self) -> int | float:
+        """Counts the staging slots a rank has for a new load: the arena less
+        every emitted load not yet received or failed on every rank and the
+        reservations of this pass; unbounded staging has no limit."""
+        if self._stage3_fold_staging_slots is None:
+            return float("inf")
+        return (
+            self._stage3_fold_staging_slots
+            - sum(self._stage3_fold_staging_held.values())
+            - sum(self._stage3_fold_staging_wanted.values())
+        )
+
+    def _stage3_fold_emit(
+        self,
+        request: "Request",
+        *,
+        table: list[int],
+        num_tokens: int,
+        prefix_pages: int,
+        page_tokens: int,
+    ) -> None:
+        """Plans one folded load over the request's table and leased scratch."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden.glm_dcp_fold import (
+            plan_fold_load,
+        )
+
+        params = request.kv_transfer_params
+        self._stage3_fold_scratch_wanted.pop(request.request_id, None)
+        self._stage3_fold_staging_wanted.pop(request.request_id, None)
+        deferred = self._stage3_fold_deferred.pop(request.request_id, None)
+        scratch_wait_ms, deferred_passes = (
+            ((time.monotonic() - deferred[0]) * 1000.0, deferred[1])
+            if deferred is not None
+            else (0.0, 0)
+        )
+        staging_deferred = self._stage3_fold_staging_deferred.pop(
+            request.request_id, None
+        )
+        staging_wait_ms, staging_passes = (
+            ((time.monotonic() - staging_deferred[0]) * 1000.0, staging_deferred[1])
+            if staging_deferred is not None
+            else (0.0, 0)
+        )
+        reserve_start = self._stage3_fold_reserve_start
+        assert reserve_start is not None
+        # The scheduler's pool stops below the reserve, and a block it hands
+        # out is not a target of a load some rank may still write.
+        assert max(table) < reserve_start, (table, reserve_start)
+        new_targets = frozenset(table[prefix_pages:])
+        for other, targets in self._stage3_fold_live_targets.items():
+            assert not new_targets & targets, (request.request_id, other)
+        need = self._stage3_fold_scratch_need(num_tokens, prefix_pages)
+        free = self._stage3_fold_scratch_free
+        assert free is not None
+        arena = self._stage3_fold_staging_slots
+        landed = self._stage3_fold_landed_pages(num_tokens, prefix_pages)
+        if arena is not None and landed > arena:
+            self._fail_load(
+                request,
+                table[prefix_pages:],
+                f"GLM DCP fold load lands {landed} pages; the staging arena "
+                f"holds {arena} slots a rank",
+            )
+            return
+        if need > len(free):
+            # get_num_new_matched_tokens reserved it in this pass.
+            self._fail_load(
+                request,
+                table[prefix_pages:],
+                f"GLM DCP fold scratch exhausted: need {need}, free {len(free)}",
+            )
+            return
+        scratch = [free.pop() for _ in range(need)]
+        try:
+            plan = plan_fold_load(
+                fold=_raiden_glm_dcp_fold(),
+                num_tokens=num_tokens,
+                dst_page_tokens=page_tokens,
+                request_block_ids=table,
+                prefix_pages=prefix_pages,
+                scratch_block_ids=scratch,
+                lane_wire=_raiden_glm_dcp_fold_lane_wire(),
+            )
+        except (AssertionError, ValueError) as exc:
+            free.extend(scratch)
+            self._fail_load(
+                request, table[prefix_pages:], f"GLM DCP fold plan failed: {exc}"
+            )
+            return
+        if scratch:
+            self._stage3_fold_scratch_held[request.request_id] = scratch
+        if arena is not None:
+            self._stage3_fold_staging_held[request.request_id] = len(
+                plan.landing_block_ids
+            )
+            if staging_deferred is not None:
+                self._stage3_fold_staging_waits.append(staging_wait_ms)
+        self._stage3_fold_live_targets[request.request_id] = new_targets
+        self._stage3_fold_live_uuids[request.request_id] = int(params["uuid"])
+        self._stage3_fold_group_counts[request.request_id] = len(plan.groups)
+        source_req_id = params["req_id"]
+        self.reqs_to_load[request.request_id] = LoadMeta(
+            uuid=params["uuid"],
+            source_req_id=source_req_id,
+            local_block_ids=list(plan.landing_block_ids),
+            num_tokens=num_tokens,
+            src_controller_address=params["src_controller_address"],
+            src_job_name=params["src_job_name"],
+            src_engine_id=params["src_engine_id"],
+            src_data_replica_idx=params["src_data_replica_idx"],
+            src_parallelism=params["src_parallelism"],
+            skip_tokens=plan.wire_skip_pages * page_tokens,
+            fold_groups=tuple((group.land, group.out) for group in plan.groups),
+            fold_target_block_ids=plan.target_block_ids,
+            fold_check=_glm_dcp_fold_check_selected(self.vllm_config, source_req_id),
+        )
+        params["_remote_kv_processed"] = True
+        self._stage3_fold_loads += 1
+        logger.info(
+            "TPURaidenConnectorScheduler Stage-3 fold load req_id=%s "
+            "source_req_id=%s uuid=%d num_tokens=%d logical_skip_tokens=%d "
+            "wire_skip_tokens=%d target_pages=%d landed_pages=%d groups=%d "
+            "scratch=%d source_controller=%s scratch_wait_ms=%.1f "
+            "scratch_deferred_passes=%d staging_wait_ms=%.1f "
+            "staging_deferred_passes=%d staging_in_flight=%d",
+            request.request_id,
+            source_req_id,
+            int(params["uuid"]),
+            num_tokens,
+            prefix_pages * page_tokens,
+            plan.wire_skip_pages * page_tokens,
+            len(plan.target_block_ids),
+            len(plan.landing_block_ids),
+            len(plan.groups),
+            len(scratch),
+            params["src_controller_address"],
+            scratch_wait_ms,
+            deferred_passes,
+            staging_wait_ms,
+            staging_passes,
+            sum(self._stage3_fold_staging_held.values()),
+        )
+        self._stage3_fold_maybe_log()
+
+    def _stage3_fold_maybe_log(self) -> None:
+        now = time.monotonic()
+        if now - self._stage3_fold_log_t < 60.0:
+            return
+        self._stage3_fold_log_t = now
+        waits = sorted(self._stage3_fold_staging_waits)
+
+        def pct(q: float) -> float:
+            return waits[min(len(waits) - 1, int(q * len(waits)))] if waits else 0.0
+
+        logger.info(
+            "GLM DCP fold: loads=%d deferrals=%d scratch_free=%d scratch_held=%d "
+            "named=%d ready_complete=%d ready_ignored=%d "
+            "finished_before_received=%s live=%d listed=%d marked=%d "
+            "staging_slots=%s staging_in_flight=%d staging_deferrals=%d "
+            "staging_order_deferrals=%d staging_waiting=%d "
+            "staging_deferred_loads=%d staging_wait_ms_p50=%.1f "
+            "staging_wait_ms_p90=%.1f staging_wait_ms_max=%.1f",
+            self._stage3_fold_loads,
+            self._stage3_fold_deferrals,
+            len(self._stage3_fold_scratch_free or ()),
+            sum(len(v) for v in self._stage3_fold_scratch_held.values()),
+            self._stage3_fold_named,
+            self._stage3_fold_ready_complete,
+            self._stage3_fold_ready_ignored,
+            json.dumps(self._stage3_fold_finished_states, sort_keys=True),
+            len(self._stage3_fold_live_targets),
+            len(self._stage3_fold_names) + len(self._stage3_fold_name_wait),
+            len(self._stage3_fold_finished),
+            self._stage3_fold_staging_slots,
+            sum(self._stage3_fold_staging_held.values()),
+            self._stage3_fold_staging_deferrals,
+            self._stage3_fold_staging_order_deferrals,
+            len(self._stage3_fold_staging_deferred),
+            len(waits),
+            pct(0.5),
+            pct(0.9),
+            waits[-1] if waits else 0.0,
         )
 
     def _raiden_engine_id(self) -> str:
@@ -1636,6 +2431,10 @@ class TPURaidenConnectorScheduler:
     ) -> TPUConnectorMetadata:
         if scheduler_output is not None and self._stage3_register_ahead_enabled():
             self._stage3_register_ahead(scheduler_output)
+        # A reservation lives from get_num_new_matched_tokens to the same
+        # pass's update_state_after_alloc; an unallocated request asks again.
+        self._stage3_fold_scratch_wanted.clear()
+        self._stage3_fold_staging_wanted.clear()
         meta = TPUConnectorMetadata()
         if self.is_producer:
             meta.reqs_to_send = self.reqs_to_send
@@ -1645,7 +2444,82 @@ class TPURaidenConnectorScheduler:
             self.reqs_to_load = {}
         if self.reqs_to_release:
             meta.reqs_to_release, self.reqs_to_release = self.reqs_to_release, {}
+        self._stage3_fold_meta_step += 1
+        meta.fold_step = self._stage3_fold_meta_step
+        if self._stage3_fold_scratch_free is not None:
+            self._stage3_fold_maybe_log()
+        if self._stage3_fold_names or self._stage3_fold_name_wait:
+            meta.fold_list = self._stage3_fold_take_names()
+            if _raiden_glm_dcp_fold_lane_wire():
+                meta.fold_group_counts = [
+                    self._stage3_fold_group_counts[req_id] for req_id in meta.fold_list
+                ]
         return meta
+
+    def _stage3_fold_take_names(self) -> list[str]:
+        """The loads this step's metadata names: every load all ranks reported
+        ready since the last metadata, in report order, less any whose request
+        has finished since. Every rank receives this list in the same step and
+        folds these loads at that step's boundary."""
+        if self._stage3_fold_name_wait:
+            now = time.monotonic()
+            for req_id, at in list(self._stage3_fold_name_wait.items()):
+                if at <= now:
+                    del self._stage3_fold_name_wait[req_id]
+                    self._stage3_fold_names.append(req_id)
+        names, self._stage3_fold_names = self._stage3_fold_names, []
+        fold_list = [
+            req_id
+            for req_id in names
+            if req_id in self._stage3_fold_live_uuids
+            and req_id not in self._stage3_fold_finished
+        ]
+        step = self._stage3_fold_meta_step
+        for req_id in fold_list:
+            assert req_id not in self._stage3_fold_emitted, req_id
+            self._stage3_fold_emitted[req_id] = step
+        self._stage3_fold_named += len(fold_list)
+        if fold_list:
+            logger.info(
+                "GLM DCP fold named: step=%d loads=%d req_ids=%s",
+                step,
+                len(fold_list),
+                ",".join(fold_list),
+            )
+        return fold_list
+
+    def _stage3_fold_mark_finished(self, req_id: str) -> None:
+        """Marks a live fold load whose request finished: it leaves the fold
+        list if no metadata has carried it yet, and a ready report for it is
+        ignored. The mark lives on the scheduler's thread, as the list does, so
+        a load is either dropped before a step's metadata is built or named in
+        it, and a named load is folded in that step by every rank that landed
+        it. Kept until the load's received aggregate."""
+        if req_id in self._stage3_fold_finished:
+            return
+        self._stage3_fold_finished.add(req_id)
+        self._stage3_fold_finished_at[req_id] = time.monotonic()
+        step = self._stage3_fold_emitted.get(req_id)
+        if req_id in self._stage3_fold_names:
+            self._stage3_fold_names.remove(req_id)
+            state = "listed"
+        elif self._stage3_fold_name_wait.pop(req_id, None) is not None:
+            state = "listed"
+        elif step is None:
+            state = "waiting"
+        elif step == self._stage3_fold_meta_step:
+            state = "named_this_step"
+        else:
+            state = "named"
+        self._stage3_fold_finished_states[state] += 1
+        logger.info(
+            "GLM DCP fold load finished before its received report: req_id=%s "
+            "state=%s named_step=%s meta_step=%d",
+            req_id,
+            state,
+            step,
+            self._stage3_fold_meta_step,
+        )
 
     def _stage3_register_ahead(self, scheduler_output: SchedulerOutput) -> None:
         """Publishes a producer's Stage-3 send in the step whose chunk
@@ -1747,6 +2621,8 @@ class TPURaidenConnectorScheduler:
         group_block_ids: list[list[int]] | None,
     ) -> tuple[bool, dict[str, Any] | None]:
         if not self.is_producer:
+            if request.request_id in self._stage3_fold_live_targets:
+                self._stage3_fold_mark_finished(request.request_id)
             params = request.kv_transfer_params
             if isinstance(params, dict) and params.get(_KV_PARAMS_ADMITTED):
                 source_req_id = params["req_id"]
@@ -1760,6 +2636,10 @@ class TPURaidenConnectorScheduler:
                 and params.get("uuid")
                 and not params.get(_KV_PARAMS_REJECTED)
             ):
+                self._stage3_fold_scratch_wanted.pop(request.request_id, None)
+                self._stage3_fold_deferred.pop(request.request_id, None)
+                self._stage3_fold_staging_wanted.pop(request.request_id, None)
+                self._stage3_fold_staging_deferred.pop(request.request_id, None)
                 in_flight_load = self.reqs_to_load.get(request.request_id)
                 if in_flight_load is not None or not params.get("_remote_kv_processed"):
                     self._enqueue_stage3_release(
@@ -2063,12 +2943,15 @@ class TPURaidenConnectorScheduler:
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
             )
-        if _raiden_glm_dcp_identity():
+        if _raiden_glm_dcp_whole_pages():
             # The decode checks it holds the same token shards per rank.
             params["src_dcp_size"] = int(parallel_config.decode_context_parallel_size)
             params["src_interleave_size"] = int(
                 parallel_config.cp_kv_cache_interleave_size
             )
+            if _raiden_glm_dcp_fold():
+                params["src_dcp_fold"] = _raiden_glm_dcp_fold()
+                params["src_dcp_fold_wire"] = fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_WIRE
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,
@@ -2089,6 +2972,85 @@ class TPURaidenConnectorScheduler:
     def update_connector_output(self, connector_output: Any) -> None:
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
+        if not _raiden_glm_dcp_fold():
+            return
+        finished = connector_output.finished_recving
+        # Fold ready reports, complete over every rank, leave the set here,
+        # before vLLM's scheduler reads it.
+        ready = (
+            sorted(
+                parsed
+                for key in finished
+                if (parsed := _glm_dcp_fold_parse_ready(key)) is not None
+            )
+            if finished
+            else []
+        )
+        for uuid, req_id in ready:
+            finished.discard(_glm_dcp_fold_ready_key(uuid, req_id))
+        self._stage3_fold_ready_complete += len(ready)
+        # The received aggregate over every rank: each reports a folded load
+        # only once its fold's device event has fired, and a failed or aborted
+        # one only once its receive is terminal, so no rank still reads or
+        # writes the scratch.
+        if self._stage3_fold_scratch_held or self._stage3_fold_live_targets:
+            for req_id in finished or ():
+                live = self._stage3_fold_live_targets.pop(req_id, None) is not None
+                if live:
+                    self._stage3_fold_live_uuids.pop(req_id, None)
+                    self._stage3_fold_group_counts.pop(req_id, None)
+                    self._stage3_fold_finished.discard(req_id)
+                    self._stage3_fold_emitted.pop(req_id, None)
+                scratch = self._stage3_fold_scratch_held.pop(req_id, None)
+                if scratch:
+                    assert self._stage3_fold_scratch_free is not None
+                    self._stage3_fold_scratch_free.extend(scratch)
+                slots = self._stage3_fold_staging_held.pop(req_id, None)
+                finished_at = self._stage3_fold_finished_at.pop(req_id, None)
+                if finished_at is not None:
+                    # A finished load's scratch and staging are free once
+                    # every rank's receive is terminal.
+                    logger.info(
+                        "GLM DCP fold load released after its request "
+                        "finished: req_id=%s seconds=%.3f scratch=%d "
+                        "staging_slots=%s scratch_free=%d staging_in_flight=%d",
+                        req_id,
+                        time.monotonic() - finished_at,
+                        len(scratch or ()),
+                        slots,
+                        len(self._stage3_fold_scratch_free or ()),
+                        sum(self._stage3_fold_staging_held.values()),
+                    )
+                if live or scratch:
+                    # The scheduler's clock when every rank had reported the
+                    # load received (after its fold) and its blocks were let go.
+                    logger.info(
+                        "%s",
+                        json.dumps(
+                            {
+                                "event": "glm_dcp_fold_received",
+                                "req_id": req_id,
+                                "t_us": time.time_ns() // 1000,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+        # Read after the received ids: a load whose last ready report comes
+        # with its received aggregate (every rank failed) is not live.
+        for uuid, req_id in ready:
+            if (
+                self._stage3_fold_live_uuids.get(req_id) != uuid
+                or req_id in self._stage3_fold_finished
+            ):
+                self._stage3_fold_ready_ignored += 1
+                continue
+            hooks = self._stage3_fold_hooks
+            if hooks is not None and "foldnamedelay" in req_id:
+                self._stage3_fold_name_wait[req_id] = (
+                    time.monotonic() + hooks["name_delay_s"]
+                )
+                continue
+            self._stage3_fold_names.append(req_id)
 
     def get_finished_count(self) -> int:
         parallel_config = self.vllm_config.parallel_config
@@ -2173,6 +3135,12 @@ class TPURaidenConnectorWorker:
         self._stage3_submitted_load_tokens: dict[str, int] = {}
         self._stage3_submitted_load_metas: dict[str, LoadMeta] = {}
         self._stage3_load_start_times: dict[str, float] = {}
+        # get_finished calls (one an engine step) so far, and at each load's
+        # first submit attempt: the steps a receive spanned.
+        self._stage3_polls = 0
+        self._stage3_load_start_polls: dict[str, int] = {}
+        # Pages each load lands on this rank (its landing list).
+        self._stage3_load_pages: dict[str, int] = {}
         # Consumer-side facades for the producers' controllers, keyed by
         # controller address: the consumer coordinates each load with the
         # SOURCE controller directly (it plans, arms this worker, and
@@ -2213,6 +3181,11 @@ class TPURaidenConnectorWorker:
         # native manager reports a terminal state, or until a full manager
         # timeout has elapsed after the RPC returned.
         self._stage3_pending_controller_failures: dict[str, float] = {}
+        # Scheduler-finished loads whose receive this rank cancelled, with the
+        # time of the cancel: the cancel refuses any later push before it
+        # touches a staging slot, and the receive's native terminal releases
+        # its slots.
+        self._stage3_cancelled_loads: dict[str, float] = {}
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
@@ -2240,6 +3213,87 @@ class TPURaidenConnectorWorker:
         self._stage3_deferred_native_failures: dict[str, bool] = {}
         self._done_sending: set[str] = set()
         self._done_recving: set[str] = set()
+        # TPU_RAIDEN_GLM_DCP_FOLD on a consumer. A rank reports each folded
+        # load ready exactly once: when its copies have landed, or when its
+        # receive ends without landing. A landed load's plan is parked until
+        # a step's metadata names the load (fold_list), which happens once
+        # every rank has reported it ready; every rank folds it at that
+        # step's boundary and reports it received once the fold's device
+        # event has fired.
+        # The plan of every submitted folded load not yet landed or ended;
+        # the ready report each still owes (keyed by uuid and request id, so
+        # the aggregator's count always drains and a reused request id starts
+        # a fresh one); the reports to send at the next get_finished; landed
+        # plans waiting for their name; loads whose receive ended without
+        # landing, which ignore their name; the step's named loads this rank
+        # folds; folds dispatched and waiting for their device event.
+        self._stage3_fold_plans: dict[str, _Stage3FoldPlan] = {}
+        # Each submitted folded load's target list, which any failure of it
+        # reports as its invalid blocks.
+        self._stage3_fold_targets: dict[str, tuple[int, ...]] = {}
+        self._stage3_fold_ready_owed: dict[str, str] = {}
+        self._stage3_fold_ready_out: set[str] = set()
+        self._stage3_fold_parked: dict[str, _Stage3FoldPlan] = {}
+        self._stage3_fold_ended: set[str] = set()
+        self._stage3_fold_queue: dict[str, _Stage3FoldPlan] = {}
+        # Lane probe (TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES): accepted loads a
+        # skipping rank has reported ready and reports received when named.
+        self._stage3_probe_lanes_read: tuple[int, ...] | None = None
+        self._stage3_fold_probe_wait: set[str] = set()
+        # Smoke fault injection (_glm_dcp_fold_test_hooks): landed loads whose
+        # ready report waits until the monotonic time given, and the loads the
+        # injection has already looked at.
+        self._stage3_fold_hooks = _glm_dcp_fold_test_hooks(vllm_config)
+        self._stage3_fold_test_held: dict[str, float] = {}
+        self._stage3_fold_test_seen: set[str] = set()
+        self._stage3_fold_inflight: list[_Stage3FoldInflight] = []
+        # The pools the fold reads and writes, their forms and the storage
+        # pointers registered with Raiden; transfer-check state.
+        self._stage3_fold_pools: list[Any] = []
+        self._stage3_fold_forms: list[Any] = []
+        self._stage3_fold_ptrs: list[int | None] = []
+        # The fold programs' bucket-only index operands, on the device
+        # (glm_dcp_fold.FoldConstants, or glm_dcp_fold_lanes.LaneFoldConstants
+        # under the lane wire); set by _stage3_fold_setup on a consumer.
+        self._stage3_fold_consts: Any = None
+        # The decode's DCP mesh the lane-exchange fold runs on (lane wire).
+        self._stage3_fold_lane_mesh: Any = None
+        # The oldest lane dispatch whose event the poll has not seen fire,
+        # as (metadata step, request ids, dispatch time), for the watchdog.
+        self._stage3_fold_watch: tuple[int, tuple[str, ...], float] | None = None
+        self._stage3_fold_checks = 0
+        self._stage3_fold_source_checked: set[str] = set()
+        self._stage3_fold_stats: dict[str, float] = {
+            "loads": 0,
+            "groups": 0,
+            "dispatches": 0,
+            "dispatch_ms": 0.0,
+            "dispatch_max_ms": 0.0,
+            "polls_to_report": 0,
+            "log_t": 0.0,
+            "slow_folds": 0,
+            # Dispatches over _GLM_DCP_FOLD_SLOW_DISPATCH_MS and their summed time.
+            "slow_dispatches": 0,
+            "slow_dispatch_ms": 0.0,
+            # Dynamo graphs compiled inside fold dispatches, and in the whole
+            # worker since the fold programs were precompiled.
+            "dispatch_compiles": 0,
+            "graphs_at_setup": 0,
+            # Ready reports sent, and when the last state line was logged.
+            "ready_sent": 0,
+            "state_log_t": 0.0,
+        }
+        # Running maxima of the dispatch phases (ms), for the 60-s summary.
+        self._stage3_fold_phase_max: dict[str, float] = dict.fromkeys(
+            _GLM_DCP_FOLD_DISPATCH_PHASES, 0.0
+        )
+        # Device times of recent folds (ms), for the fallback count.
+        self._stage3_fold_device_ms: list[float] = []
+        # The pools' pending writes are flushed before a fold is dispatched;
+        # TPU_RAIDEN_GLM_DCP_FOLD_FLUSH_WAIT=1 also waits for them to execute.
+        self._stage3_fold_flush_waits = bool(
+            fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_FLUSH_WAIT
+        )
         self._failed_recving: set[str] = set()
         self._suppress_done_recving: set[str] = set()
         # Report each req's recv-completion to the scheduler at most once. vLLM's
@@ -2331,6 +3385,8 @@ class TPURaidenConnectorWorker:
             return
         if admission == "TPU_RAIDEN_GLM_ADMISSION":
             self._admit_raiden_glm_kv_cache(runner)
+            if _raiden_glm_dcp_fold():
+                self._stage3_fold_setup()
             return
         assert admission == "TPU_RAIDEN_DSV4_ADMISSION"
         self._admit_raiden_dsv4_kv_cache(runner)
@@ -2713,6 +3769,7 @@ class TPURaidenConnectorWorker:
             raise ValueError(
                 f"{supported}; got prefill_context_parallel_size={pcp_size}"
             )
+        _check_glm_dcp_transfer_modes()
         if self.is_producer:
             if dp_size != 1:
                 raise ValueError(
@@ -2720,6 +3777,8 @@ class TPURaidenConnectorWorker:
                     f"tensor_parallel_size={tp_size}, "
                     f"data_parallel_size={dp_size}"
                 )
+            if _raiden_glm_dcp_fold():
+                return self._glm_dcp_fold_producer_topology()
             if _raiden_glm_dcp_identity():
                 return self._glm_dcp_identity_producer_topology()
             if int(parallel_config.decode_context_parallel_size) > 1:
@@ -2728,14 +3787,19 @@ class TPURaidenConnectorWorker:
                 self._validate_glm_dcp_destination(supported)
             return f"tp{tp_size}_prefill"
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
-        if _raiden_glm_dcp_identity():
+        if _raiden_glm_dcp_whole_pages():
             # Each DP replica is an identity destination of its own: its TP
             # workers load the producer ranks with the same index, from its own
-            # Raiden store, as work units told apart by data_replica_idx.
-            dp_ok = dp_size == 1 or bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY_DP)
+            # Raiden store, as work units told apart by data_replica_idx. The
+            # fold takes one DP replica.
+            dp_ok = dp_size == 1 or (
+                bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY_DP)
+                and not _raiden_glm_dcp_fold()
+            )
             if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_ok):
                 raise ValueError(
-                    "TPU_RAIDEN_GLM_DCP_IDENTITY needs a decode with "
+                    "TPU_RAIDEN_GLM_DCP_IDENTITY or TPU_RAIDEN_GLM_DCP_FOLD needs a "
+                    "decode with "
                     "decode_context_parallel_size > 1 dividing "
                     "tensor_parallel_size and data_parallel_size == 1 (or "
                     "TPU_RAIDEN_GLM_DCP_IDENTITY_DP=1 for one identity "
@@ -2744,9 +3808,33 @@ class TPURaidenConnectorWorker:
                     f"decode_context_parallel_size={dcp_size}, "
                     f"data_parallel_size={dp_size}"
                 )
-            # Rank k loads producer rank k's pages, so both legs must place
-            # rank k on the same token shard; _check_identity_dcp_rank pins it.
+            # Rank k loads producer rank k's pages (identity) or those of
+            # every producer rank r with r % dcp == k % dcp (fold), so both
+            # legs must place ranks on token shards as vLLM's consecutive DCP
+            # groups do; _check_identity_dcp_rank pins it.
             self._check_identity_dcp_rank(dcp_size)
+            fold = _raiden_glm_dcp_fold()
+            if fold:
+                _glm_dcp_fold_geometry(self.vllm_config, fold)
+                _check_glm_dcp_fold_scheduler(self.vllm_config)
+                if _raiden_glm_dcp_fold_lane_wire() and tp_size != dcp_size * fold:
+                    # Lane q of shard d is TP rank d + dcp * q and lands slot q:
+                    # one lane a slot.
+                    raise ValueError(
+                        "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane needs a decode with "
+                        "tensor_parallel_size == decode_context_parallel_size * "
+                        f"TPU_RAIDEN_GLM_DCP_FOLD, got tensor_parallel_size="
+                        f"{tp_size}, decode_context_parallel_size={dcp_size}, "
+                        f"fold={fold}"
+                    )
+                # Reading the lane probe's list validates it at start-up.
+                _ = self._stage3_probe_lanes
+                if dist_utils.get_raiden_inline_load():
+                    raise ValueError(
+                        "TPU_RAIDEN_GLM_DCP_FOLD dispatches its folds at the "
+                        "step boundary; inline Raiden loads are not supported"
+                    )
+                return f"tp{tp_size}dcp{dcp_size}_fold{fold}_decode"
             if dp_size > 1:
                 return f"dp{dp_size}tp{tp_size}dcp{dcp_size}_decode"
             return f"tp{tp_size}dcp{dcp_size}_decode"
@@ -2850,6 +3938,60 @@ class TPURaidenConnectorWorker:
             )
         self._check_identity_dcp_rank(dcp_size)
         return f"tp{tp_size}dcp{dcp_size}_prefill"
+
+    def _glm_dcp_fold_producer_topology(self) -> str:
+        """Validates a TPU_RAIDEN_GLM_DCP_FOLD producer.
+
+        Every TP worker holds its own DCP shard (TP == DCP), and the
+        destination runs this DCP size divided by the fold at the same page
+        and interleave, so producer rank r holds exactly the tokens its
+        destination shard r % dst_dcp takes into landing slot r // dst_dcp of
+        each group. Equal page sizes are checked by the layout fingerprint.
+        """
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size)
+        fold = _raiden_glm_dcp_fold()
+        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if (
+            _engine_is_pipeline(self.vllm_config)
+            or tp_size != dcp_size
+            or dst_dcp_size * fold != dcp_size
+            or dst_interleave != interleave
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_FOLD needs a producer with "
+                "tensor_parallel_size == decode_context_parallel_size and no "
+                "pipeline parallelism, and the destination at the producer's "
+                "DCP size divided by the fold at the same interleave: "
+                f"destination_decode_context_parallel_size={dst_dcp_size}, "
+                f"destination_cp_kv_cache_interleave_size={dst_interleave}, "
+                f"fold={fold}; producer tp={tp_size}, dcp={dcp_size}, "
+                f"interleave={interleave}"
+            )
+        _glm_dcp_fold_geometry(self.vllm_config, fold)
+        if _raiden_glm_dcp_fold_lane_wire() and _raiden_dst_shards() != dcp_size:
+            # Producer rank r ships to destination TP rank r, lane r // dst_dcp
+            # of shard r % dst_dcp: the destination has one lane a slot.
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane needs the destination's TP "
+                "size (TPU_RAIDEN_DST_SHARDS) equal to the producer's DCP size: "
+                f"TPU_RAIDEN_DST_SHARDS={_raiden_dst_shards()}, dcp={dcp_size}"
+            )
+        self._check_identity_dcp_rank(dcp_size)
+        return f"tp{tp_size}dcp{dcp_size}_fold{fold}_prefill"
+
+    def _stage3_fold_group_tokens(self) -> int:
+        """Tokens one fold group covers on the decode: fold pages of
+        block_size * DCP tokens."""
+        parallel = self.vllm_config.parallel_config
+        return (
+            int(self.vllm_config.cache_config.block_size)
+            * int(parallel.decode_context_parallel_size)
+            * _raiden_glm_dcp_fold()
+        )
 
     def _check_identity_dcp_rank(self, dcp_size: int) -> None:
         """Rank k ships to (or loads from) the peer's rank k, so rank k must
@@ -3079,7 +4221,8 @@ class TPURaidenConnectorWorker:
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
-            hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
+            hash_indexer=not _use_per_layer_pool_tags()
+            or _raiden_glm_dcp_whole_pages(),
             indexer_seq_along_lane=indexer_seq_along_lane,
             nope_tokens_per_row=nope_tokens_per_row,
         )
@@ -3663,6 +4806,9 @@ class TPURaidenConnectorWorker:
         transfer, unsubmitted, for submit_held_stage3_loads.
         """
         engine = self._ensure_raiden_transfer_engine()
+        if metadata.fold_list:
+            # The step boundary: no forward of this step is enqueued yet.
+            self._stage3_fold_take_named(metadata)
         if self.is_producer:
             if self.vllm_config.speculative_config is not None and any(
                 req_meta.registered_ahead is not True
@@ -4057,6 +5203,7 @@ class TPURaidenConnectorWorker:
         one complete source fragment for each KDA state group.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_glm_dcp_fold_spans,
             lower_glm_dcp_identity_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
@@ -4072,6 +5219,10 @@ class TPURaidenConnectorWorker:
         # own pages whole to the destination's same TP rank, whose DCP shard
         # (tp_rank % dcp, checked at admission on both legs) is its own.
         dcp_identity = _raiden_glm_dcp_identity()
+        # A fold producer rank (TP == DCP) ships each page whole to every
+        # destination TP rank of its shard, as landing slot
+        # tp_rank // dst_dcp of the page's group.
+        dcp_fold = _raiden_glm_dcp_fold()
 
         now = time.time()
         expired_terminal_req_ids = [
@@ -4120,7 +5271,26 @@ class TPURaidenConnectorWorker:
                 int(block_id) for block_id in req_meta.local_block_ids
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dcp_identity or dcp_source:
+            if dcp_fold:
+                one_lane = bool(_glm_dcp_fold_probe_lanes(self.vllm_config, True))
+                pool_spans = [
+                    lower_glm_dcp_fold_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens,
+                        src_dcp_size=src_dcp_size,
+                        dst_dcp_size=dst_dcp_size,
+                        src_rank=transfer_rank % src_dcp_size,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
+                        dst_shards=_raiden_dst_shards(),
+                        one_lane=one_lane,
+                        lane_wire=_raiden_glm_dcp_fold_lane_wire(),
+                    )
+                    for tag in transfer_tags
+                ]
+                self._stage3_fold_check_source(req_id, num_tokens, scheduler_ids)
+            elif dcp_identity or dcp_source:
                 # The identity producer may run TP > DCP: TP rank k holds DCP
                 # shard k % dcp and ships to destination rank k. A plain DCP
                 # producer runs TP == DCP.
@@ -4511,8 +5681,15 @@ class TPURaidenConnectorWorker:
     def _record_stage3_load_failure(self, req_id: str, block_ids: list[int]) -> None:
         self._load_block_ids.setdefault(req_id, list(block_ids))
         self._failed_recving.add(req_id)
-        self._failed_block_ids.update(block_ids)
+        self._failed_block_ids.update(self._stage3_error_blocks(req_id, block_ids))
         self._stage3_terminal_loads.add(req_id)
+
+    def _stage3_error_blocks(self, req_id: str, block_ids: Sequence[int]) -> list[int]:
+        """The blocks a failed load reports invalid: a folded load's target
+        list, whatever landing list the failing path holds (a failed lane's
+        slot reaches every page of its groups), else ``block_ids``."""
+        targets = self._stage3_fold_targets.get(req_id)
+        return list(block_ids if targets is None else targets)
 
     def _stage3_fa_token_bytes(self, page_tokens: int) -> int:
         """Bytes per token of the admitted FA pools, measured from the
@@ -5102,6 +6279,28 @@ class TPURaidenConnectorWorker:
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens)
             source_req_id = req_meta.source_req_id
+            if (
+                req_meta.fold_groups is not None
+                and destination_req_id not in self._stage3_submitted_loads
+            ):
+                # Owed whatever the receive does, a rejection below included,
+                # so the plan and the target list a failure reports are
+                # recorded with it, before the bind.
+                self._stage3_fold_ready_owed[destination_req_id] = (
+                    _glm_dcp_fold_ready_key(uuid, destination_req_id)
+                )
+                self._stage3_fold_targets[destination_req_id] = tuple(
+                    req_meta.fold_target_block_ids
+                )
+                self._stage3_fold_plans[destination_req_id] = _Stage3FoldPlan(
+                    groups=tuple(req_meta.fold_groups),
+                    targets=tuple(req_meta.fold_target_block_ids),
+                    check=bool(req_meta.fold_check),
+                    source_req_id=str(source_req_id),
+                    num_tokens=num_tokens,
+                    first_group=int(req_meta.skip_tokens)
+                    // (self._stage3_fold_group_tokens()),
+                )
             try:
                 self._bind_stage3_request_ids(destination_req_id, source_req_id)
             except ValueError as exc:
@@ -5130,8 +6329,22 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
             self._stage3_submitted_load_metas[destination_req_id] = req_meta
             self._stage3_load_start_times[destination_req_id] = time.perf_counter()
+            self._stage3_load_start_polls[destination_req_id] = self._stage3_polls
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
+            self._stage3_load_pages[destination_req_id] = len(local_blocks)
+            if req_meta.fold_groups is not None:
+                # Raiden lands into local_blocks (targets and scratch); a
+                # failure reports the targets only.
+                self._load_block_ids[destination_req_id] = list(
+                    req_meta.fold_target_block_ids
+                )
+                # Under the lane wire the landing list is one block a group,
+                # the same id on every rank; each rank's copy takes its own
+                # producer rank's page.
+                assert not _raiden_glm_dcp_fold_lane_wire() or local_blocks == [
+                    land[0] for land, _ in req_meta.fold_groups
+                ], (destination_req_id, local_blocks)
             if (
                 synchronous
                 and self._stage3_sharded_consumer()
@@ -5339,6 +6552,17 @@ class TPURaidenConnectorWorker:
                 f"skip_tokens={skip_tokens}, page_tokens={page_tokens}"
             )
         prefix_pages = skip_tokens // page_tokens
+        if _raiden_glm_dcp_fold_lane_wire():
+            # A fold load skips whole groups of fold landing ordinals; under
+            # the lane wire each unit's space holds one page a group.
+            fold = _raiden_glm_dcp_fold()
+            if prefix_pages % fold:
+                raise ValueError(
+                    "a GLM DCP fold load skips whole groups: "
+                    f"skip_tokens={skip_tokens}, page_tokens={page_tokens}, "
+                    f"fold={fold}"
+                )
+            prefix_pages //= fold
         tag_skips = [
             prefix_pages * self._stage3_row_geometry[tag][0] for tag in cache_tags
         ]
@@ -5772,7 +6996,9 @@ class TPURaidenConnectorWorker:
             deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
             self._stage3_pending_controller_failures[destination_req_id] = deadline
             if self._stage3_fail_uncertain_loads_early:
-                self._failed_block_ids.update(pending.local_blocks)
+                self._failed_block_ids.update(
+                    self._stage3_error_blocks(destination_req_id, pending.local_blocks)
+                )
             logger.error(
                 "Stage-3 controller transfer outcome uncertain; "
                 "waiting for native terminal state req_id=%s "
@@ -5866,6 +7092,17 @@ class TPURaidenConnectorWorker:
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
             else:
                 self._stage3_controller_accepted.add(req_id)
+                if (
+                    state == "accepted"
+                    and self._stage3_probe_lanes
+                    and self.tp_rank not in self._stage3_probe_lanes
+                ):
+                    # Lane probe: nothing lands on this rank. It reports the
+                    # load ready on acceptance and received when a step names
+                    # it, without folding.
+                    self._stage3_fold_plans.pop(req_id, None)
+                    self._stage3_fold_send_ready(req_id)
+                    self._stage3_fold_probe_wait.add(req_id)
                 if state == "uncertain":
                     self._stage3_pending_controller_failures[req_id] = (
                         time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
@@ -5911,14 +7148,30 @@ class TPURaidenConnectorWorker:
             del self._stage3_pending_submits[destination_req_id]
             self._dispatch_stage3_load_submit(pending)
 
+    @property
+    def _stage3_probe_lanes(self) -> tuple[int, ...]:
+        """The lane probe's landing ranks, or () when it is off."""
+        if self._stage3_probe_lanes_read is None:
+            lanes = _glm_dcp_fold_probe_lanes(self.vllm_config, self.is_producer)
+            self._stage3_probe_lanes_read = lanes
+            if lanes:
+                logger.warning(
+                    "GLM DCP fold lane probe on rank %d: landing lanes %s; "
+                    "outputs are not valid",
+                    self.tp_rank,
+                    list(lanes),
+                )
+        return self._stage3_probe_lanes_read
+
     def _raiden_destination_work_units(self) -> list:
         """Every TP worker of this decode engine, in tp_rank order (the
-        sibling RaidenIds differ only in transfer_rank = tp_rank)."""
+        sibling RaidenIds differ only in transfer_rank = tp_rank); under the
+        fold's lane probe, the landing lanes in shard order."""
         if self.tp_size <= 1:
             return [self._raiden_work_unit]
+        ranks = self._stage3_probe_lanes or range(int(self.tp_size))
         return [
-            self._new_raiden_id(self._raiden_work_unit_fields(rank))
-            for rank in range(int(self.tp_size))
+            self._new_raiden_id(self._raiden_work_unit_fields(rank)) for rank in ranks
         ]
 
     def _stage3_sharded_consumer(self) -> bool:
@@ -6045,6 +7298,7 @@ class TPURaidenConnectorWorker:
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
         engine = self._ensure_raiden_transfer_engine()
+        self._stage3_polls += 1
         # A request aborted in WAITING_FOR_REMOTE_KVS is scheduler-finished,
         # but vLLM deliberately delays freeing its blocks until this connector
         # reports a receive terminal. Record finished_req_ids upfront so
@@ -6084,6 +7338,14 @@ class TPURaidenConnectorWorker:
                         + float(dist_utils.get_p2p_wait_pull_timeout()),
                     )
         self._poll_finished(engine)
+        if (
+            self._stage3_fold_ready_owed
+            or self._stage3_fold_parked
+            or self._stage3_fold_probe_wait
+            or self._stage3_fold_inflight
+            or self._stage3_fold_test_held
+        ):
+            self._stage3_fold_poll(finished_req_ids)
         done_sending = self._done_sending
         if self.is_producer:
             done_sending = done_sending - self._stage3_reported_sends
@@ -6092,7 +7354,9 @@ class TPURaidenConnectorWorker:
         # WAITING_FOR_REMOTE_KVS until the API timeout; the affected blocks are
         # surfaced via get_block_ids_with_load_errors() in the same pass so vLLM
         # recomputes them rather than running with absent KV.
-        recv_finished = self._done_recving | self._failed_recving
+        recv_finished = (
+            self._done_recving | self._failed_recving
+        ) - self._stage3_fold_held_reports()
         done_recving = (
             recv_finished - self._suppress_done_recving - self._reported_recving
         )
@@ -6104,6 +7368,8 @@ class TPURaidenConnectorWorker:
             for req_id in self._pending_failed_recving
             for block_id in self._load_block_ids.get(req_id, ())
         }
+        if self._stage3_fold_hooks is not None and done_recving:
+            self._stage3_fold_log_smoke("received", done_recving)
         if done_recving:
             logger.debug(
                 "TPURaidenConnectorWorker rank%d --> reporting done_recving=%s",
@@ -6115,7 +7381,20 @@ class TPURaidenConnectorWorker:
                 self._stage3_terminal_loads
             )
         )
+        held = {
+            req_id
+            for inflight in self._stage3_fold_inflight
+            for req_id in inflight.req_ids
+        }
+        if held & cleanup_req_ids:
+            # A dispatched fold still reads and writes these loads' blocks:
+            # they are reported, then cleaned up, once its event has fired.
+            self._stage3_finished_loads_pending_cleanup.update(held & cleanup_req_ids)
+            cleanup_req_ids -= held
         for req_id in cleanup_req_ids:
+            cancelled_at = self._stage3_cancelled_loads.pop(req_id, None)
+            if cancelled_at is not None:
+                self._log_stage3_cancel_terminal(req_id, cancelled_at, engine)
             req_meta = self._stage3_submitted_load_metas.pop(req_id, None)
             if (
                 not self.is_producer
@@ -6144,9 +7423,12 @@ class TPURaidenConnectorWorker:
             self._failed_recving.discard(req_id)
             self._suppress_done_recving.discard(req_id)
             self._load_block_ids.pop(req_id, None)
+            self._stage3_fold_targets.pop(req_id, None)
             self._stage3_submitted_loads.pop(req_id, None)
             self._stage3_submitted_load_tokens.pop(req_id, None)
             self._stage3_load_start_times.pop(req_id, None)
+            self._stage3_load_start_polls.pop(req_id, None)
+            self._stage3_load_pages.pop(req_id, None)
             self._stage3_controller_accepted.discard(req_id)
             self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_pending_submits.pop(req_id, None)
@@ -6154,8 +7436,22 @@ class TPURaidenConnectorWorker:
             self._stage3_deferred_native_failures.pop(req_id, None)
             self._stage3_terminal_loads.discard(req_id)
             self._stage3_finished_loads_pending_cleanup.discard(req_id)
+            self._stage3_fold_plans.pop(req_id, None)
+            self._stage3_fold_parked.pop(req_id, None)
+            self._stage3_fold_ended.discard(req_id)
+            self._stage3_fold_probe_wait.discard(req_id)
+            self._stage3_fold_test_held.pop(req_id, None)
+            self._stage3_fold_test_seen.discard(req_id)
+            if req_id in self._stage3_fold_ready_owed:
+                # Sent with its received report, never after it.
+                self._stage3_fold_send_ready(req_id)
         self._done_sending = set()
         self._done_recving = set()
+        if self._stage3_fold_ready_out:
+            done_recving |= self._stage3_fold_ready_out
+            self._stage3_fold_ready_out = set()
+        if self._stage3_fold_pools and not self.is_producer:
+            self._stage3_fold_maybe_log_state()
         return done_sending, done_recving
 
     def get_transfer_results(
@@ -6179,9 +7475,98 @@ class TPURaidenConnectorWorker:
             failed_recving=failed_recving,
         )
 
+    def _cancel_finished_stage3_loads(self, engine: "KVCacheManager") -> None:
+        """Cancels this rank's receive of every load whose request the
+        scheduler finished while the load was live (an abort, a stop or a
+        failed request).
+
+        Runs once per load, in the first pass after the finish whose
+        submission outcome is known, so the cancel cannot race the receiver's
+        arm. Unregistering the receive's plan ends it with a cancel: raiden
+        admits no later push (it refuses one before it touches a staging
+        slot), starts no further H2D, and releases the slots once the pushes
+        already admitted end. The receive's native terminal then reports the
+        request received and lets the scheduler free the fold's scratch and
+        staging; nothing here expires ahead of raiden.
+        """
+        candidates = (
+            self._stage3_finished_loads_pending_cleanup
+            - self._stage3_terminal_loads
+            - self._stage3_inflight_submits
+            - self._stage3_tp_submits
+            - self._stage3_pending_submits.keys()
+            - self._stage3_cancelled_loads.keys()
+        ) & self._stage3_controller_accepted
+        if not candidates:
+            return
+        now = time.time()
+        for req_id in sorted(candidates):
+            uuid = self._stage3_submitted_loads.get(req_id)
+            if uuid is None:
+                continue
+            error = None
+            try:
+                engine.unregister_active_plan(int(uuid))
+            except Exception as exc:  # pylint: disable=broad-except
+                error = str(exc)
+            self._stage3_cancelled_loads[req_id] = now
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "raiden_stage3_load_cancelled",
+                        "destination_req_id": req_id,
+                        "uuid": int(uuid),
+                        "tp_rank": self.tp_rank,
+                        "error": error,
+                        **self._stage3_staging_slots(engine),
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def _stage3_staging_slots(self, engine: "KVCacheManager") -> dict[str, Any]:
+        """Reads this rank's free staging slots over its bounded storages."""
+        try:
+            summary = dict(engine._impl.pool_staging_summary_native())
+        except Exception as exc:  # pylint: disable=broad-except
+            return {"staging_error": str(exc)}
+        bounded = [
+            storage
+            for storage in summary.get("storages") or ()
+            if storage.get("bounded")
+        ]
+        if not bounded:
+            return {"staging_bounded": False}
+        free = [int(storage["free_slots"]) for storage in bounded]
+        return {
+            "staging_slots": int(bounded[0]["num_slots"]),
+            "staging_free_min": min(free),
+            "staging_free_max": max(free),
+        }
+
+    def _log_stage3_cancel_terminal(
+        self, req_id: str, cancelled_at: float, engine: "KVCacheManager"
+    ) -> None:
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "event": "raiden_stage3_load_cancel_terminal",
+                    "destination_req_id": req_id,
+                    "tp_rank": self.tp_rank,
+                    "seconds": round(time.time() - cancelled_at, 3),
+                    **self._stage3_staging_slots(engine),
+                },
+                sort_keys=True,
+            ),
+        )
+
     def _poll_finished(self, engine: "KVCacheManager") -> None:
         if not self.is_producer and not self._stage3_sharded_consumer():
             self._drain_stage3_submit_outcomes()
+        if not self.is_producer:
+            self._cancel_finished_stage3_loads(engine)
         done_sending, done_recving, failed_recving = engine.poll_stats()
         sender_failures: set[str] = set()
         cancelled_sends: set[str] = set()
@@ -6376,6 +7761,7 @@ class TPURaidenConnectorWorker:
                     latency_ms = None
                     if start_time is not None:
                         latency_ms = (time.perf_counter() - start_time) * 1000
+                    start_polls = self._stage3_load_start_polls.get(req_id)
                     with TraceAnnotation(
                         "KV_Cache_Decode_Recv_Complete",
                         uuid=uuid,
@@ -6396,6 +7782,18 @@ class TPURaidenConnectorWorker:
                                     "uuid": uuid,
                                     "num_tokens": num_tokens,
                                     "reshard_e2e_latency_ms": latency_ms,
+                                    # This rank's wall clock when its poll
+                                    # saw the receive end, the pages it
+                                    # landed, and the engine steps the
+                                    # receive spanned.
+                                    "tp_rank": self.tp_rank,
+                                    "t_us": time.time_ns() // 1000,
+                                    "landed_pages": self._stage3_load_pages.get(req_id),
+                                    "steps": (
+                                        self._stage3_polls - start_polls
+                                        if start_polls is not None
+                                        else None
+                                    ),
                                 },
                                 sort_keys=True,
                             ),
@@ -6455,6 +7853,851 @@ class TPURaidenConnectorWorker:
                 )
                 del self._stage3_registered_sends[req_id]
                 del self._stage3_terminal_cleanup[req_id]
+
+    # ------------------------------------------------------------------
+    # TPU_RAIDEN_GLM_DCP_FOLD
+    # ------------------------------------------------------------------
+
+    def _stage3_fold_setup(self) -> None:
+        """Lists the pools the fold reads and writes, records their storage
+        pointers and, on a consumer, uploads the programs' bucket-only index
+        operands and compiles every fold program while the pools are quiescent
+        (no forward has run yet)."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        sal = _glm_indexer_seq_along_lane(self.vllm_config)
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        seen: set[int] = set()
+        pools, forms, ptrs = [], [], []
+        named_kv_caches = self.named_kv_caches
+        assert named_kv_caches is not None
+        # The tensors build_glm_mla_pool_manifest admits, once per storage.
+        for name in sorted(named_kv_caches):
+            entry = named_kv_caches[name]
+            tensors = (
+                [(t, False) for t in entry]
+                if isinstance(entry, (list, tuple))
+                else [(entry, sal)]
+            )
+            for tensor, seq_along_lane in tensors:
+                ptr = rpm._storage_ptr(tensor)
+                if ptr is not None and ptr in seen:
+                    continue
+                if ptr is not None:
+                    seen.add(ptr)
+                kind = gf.page_kind(
+                    tensor.shape, page_tokens, seq_along_lane=seq_along_lane
+                )
+                pools.append(tensor)
+                forms.append(gf.PoolForm.of(tensor, kind))
+                ptrs.append(ptr)
+        self._stage3_fold_pools, self._stage3_fold_forms = pools, forms
+        self._stage3_fold_ptrs = ptrs
+        if self.is_producer:
+            return
+        if _raiden_glm_dcp_fold_lane_wire():
+            # The lane programs compile after the decode's own warm-up
+            # (glm_dcp_fold_after_warm_up); the 4-copy programs are not used.
+            return
+        geom = _glm_dcp_fold_geometry(self.vllm_config, _raiden_glm_dcp_fold())
+        started = time.perf_counter()
+        with torch.no_grad():
+            synchronize_tensors(pools)
+            self._stage3_fold_consts = gf.fold_constants(geom.fold, pools[0].device)
+            markers = gf.precompile_folds(pools, forms, geom)
+            synchronize_tensors(markers)
+            synchronize_tensors(pools)
+        self._stage3_fold_check_ptrs("precompile")
+        self._stage3_fold_stats["graphs_at_setup"] = _dynamo_graph_count()
+        logger.info(
+            "GLM DCP fold: %d pools in %d forms, %d programs precompiled in %.1f s",
+            len(pools),
+            len(set(forms)),
+            len(markers),
+            time.perf_counter() - started,
+        )
+
+    def glm_dcp_fold_after_warm_up(self) -> None:
+        """Compiles the lane-exchange fold programs once the decode's own
+        programs are warm (TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane), on every rank
+        at once, and stops the engine if loading them raised the program
+        reserve.
+
+        A program's temp lives in PJRT's program reserve, which keeps the
+        largest temp of any loaded program; the KV pool was sized before any
+        of them loaded, so a rise here would come out of the HBM margin left
+        after the pool.
+        """
+        if (
+            self.is_producer
+            or not _raiden_glm_dcp_fold_lane_wire()
+            or not self._stage3_fold_pools
+        ):
+            return
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            glm_dcp_fold_lanes as gl,
+        )
+        from vllm_torchtpu.worker import hbm_account
+
+        pools, forms = self._stage3_fold_pools, self._stage3_fold_forms
+        geom = _glm_dcp_fold_geometry(self.vllm_config, _raiden_glm_dcp_fold())
+        started = time.perf_counter()
+        with torch.no_grad():
+            # The drafter's warm-up may leave lazy writes on the pools; a
+            # donated pool must be quiescent when its program runs.
+            synchronize_tensors(pools, wait=True)
+            before = hbm_account.allocator_stats()
+            self._stage3_fold_lane_setup(geom)
+            self._stage3_fold_consts = gl.lane_fold_constants(pools[0].device)
+            markers = gl.precompile_lane_folds(
+                pools, forms, geom, self._stage3_fold_lane_mesh
+            )
+            synchronize_tensors(markers)
+            synchronize_tensors(pools)
+            after = hbm_account.allocator_stats()
+        self._stage3_fold_check_ptrs("precompile")
+        self._stage3_fold_stats["graphs_at_setup"] = _dynamo_graph_count()
+
+        def free(stats: dict[str, Any]) -> int | None:
+            if stats.get("limit") is None or stats.get("allocated") is None:
+                return None
+            return int(stats["limit"]) - int(stats["allocated"])
+
+        record = {
+            "event": "glm_dcp_fold_lane_compile",
+            "tp_rank": self.tp_rank,
+            "programs": len(markers),
+            "seconds": round(time.perf_counter() - started, 1),
+            "reserved_before": before.get("reserved"),
+            "reserved_after": after.get("reserved"),
+            "free_before": free(before),
+            "free_after": free(after),
+        }
+        logger.info("%s", json.dumps(record, sort_keys=True))
+        reserved_before, reserved_after = before.get("reserved"), after.get("reserved")
+        if reserved_before is None or reserved_after is None:
+            logger.warning(
+                "GLM DCP fold lane wire: the allocator's reserved bytes are not "
+                "readable here, so the lane programs' reserve is unchecked: %s",
+                record,
+            )
+        elif int(reserved_after) > int(reserved_before):
+            raise RuntimeError(
+                "GLM DCP fold lane wire: loading the lane programs raised the "
+                f"program reserve on TP rank {self.tp_rank} from {reserved_before} "
+                f"to {reserved_after} bytes, which comes out of the HBM left after "
+                "the KV pool"
+            )
+        self._stage3_fold_start_watchdog()
+
+    def _stage3_fold_start_watchdog(self) -> None:
+        """Starts the thread that ends the process when a lane program's
+        event has not fired in _GLM_DCP_FOLD_LANE_WATCHDOG_S: a lane program
+        waits in its exchange for its peers, and the step thread blocks behind
+        it in the device stream before it can poll again."""
+        thread = threading.Thread(
+            target=self._stage3_fold_watchdog_loop,
+            name="glm-dcp-fold-watchdog",
+            daemon=True,
+        )
+        thread.start()
+
+    def _stage3_fold_watchdog_loop(self) -> None:
+        while True:
+            time.sleep(1.0)
+            self._stage3_fold_watchdog_check(time.perf_counter())
+
+    def _stage3_fold_watchdog_check(self, now: float) -> None:
+        """Logs the oldest unfired lane dispatch, the threads' stacks, and ends
+        the process once it has waited _GLM_DCP_FOLD_LANE_WATCHDOG_S. Reads
+        only the host state the step thread publishes."""
+        watch = self._stage3_fold_watch
+        if watch is None:
+            return
+        step, req_ids, dispatched_at = watch
+        waited = now - dispatched_at
+        if waited < _GLM_DCP_FOLD_LANE_WATCHDOG_S:
+            return
+        import faulthandler
+        import logging
+        import os
+        import sys
+
+        logger.error(
+            "%s",
+            json.dumps(
+                {
+                    "event": "glm_dcp_fold_lane_hang",
+                    "tp_rank": self.tp_rank,
+                    "step": step,
+                    "loads": list(req_ids),
+                    "waited_s": round(waited, 1),
+                },
+                sort_keys=True,
+            ),
+        )
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        for handler in logging.getLogger().handlers + logger.handlers:
+            handler.flush()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+
+    def _stage3_fold_publish_watch(self) -> None:
+        """Publishes the oldest unfired dispatch for the watchdog."""
+        if not self._stage3_fold_inflight:
+            self._stage3_fold_watch = None
+            return
+        oldest = self._stage3_fold_inflight[0]
+        self._stage3_fold_watch = (
+            oldest.step,
+            tuple(oldest.req_ids),
+            oldest.dispatched_at,
+        )
+
+    def _stage3_fold_lane_setup(self, geom: Any) -> None:
+        """Binds the decode's DCP mesh for the lane-exchange fold.
+
+        Producer rank r lands on TP rank r as slot ``r // dcp`` of its shard's
+        groups, and the exchange orders slots by the mesh's lane index, which
+        get_pallas_mesh numbers by global rank: so the global rank must be the
+        TP rank, and the mesh must have one lane a slot.
+        """
+        import torch.distributed as dist
+
+        from vllm_torchtpu.distributed.dcp import get_or_create_dcp_mesh
+        from vllm_torchtpu.distributed.kv_transfer.raiden import (
+            glm_dcp_fold_lanes as gl,
+        )
+
+        dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size)
+        rank = int(dist.get_rank())
+        if rank != int(self.tp_rank):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane needs the global rank to be "
+                f"the TP rank: global rank {rank}, tp_rank {self.tp_rank}"
+            )
+        mesh = get_or_create_dcp_mesh()
+        if (
+            tuple(mesh.axis_names) != (gl.LANE_AXIS, gl.DCP_AXIS)
+            or int(mesh.shape[gl.LANE_AXIS]) != geom.fold
+            or int(mesh.shape[gl.DCP_AXIS]) != dcp
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane needs the DCP mesh "
+                f"({gl.LANE_AXIS}, {gl.DCP_AXIS}) of shape ({geom.fold}, {dcp}); "
+                f"got axes {tuple(mesh.axis_names)} shape {dict(mesh.shape)}"
+            )
+        self._stage3_fold_lane_mesh = mesh
+
+    def _stage3_fold_check_ptrs(self, where: str) -> None:
+        """The fold writes pools only through donation: every pool keeps the
+        storage Raiden registered."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        for index, (pool, ptr) in enumerate(
+            zip(self._stage3_fold_pools, self._stage3_fold_ptrs, strict=True)
+        ):
+            now = rpm._storage_ptr(pool)
+            if now != ptr:
+                raise RuntimeError(
+                    f"GLM DCP fold moved pool {index} ({where}): storage "
+                    f"pointer {ptr} -> {now}"
+                )
+
+    def _stage3_fold_held_reports(self) -> set[str]:
+        """Failed folded loads whose received report waits for this rank's
+        own fold (lane wire): parked, named or in flight."""
+        if not self._stage3_fold_parked and not self._stage3_fold_inflight:
+            return set()
+        held = set(self._stage3_fold_parked) | set(self._stage3_fold_queue)
+        for inflight in self._stage3_fold_inflight:
+            held.update(inflight.req_ids)
+        return held
+
+    def _stage3_fold_send_ready(self, req_id: str) -> None:
+        """Sends a load's ready report with the next get_finished, once."""
+        self._stage3_fold_ready_out.add(self._stage3_fold_ready_owed.pop(req_id))
+        self._stage3_fold_stats["ready_sent"] += 1
+
+    def _stage3_fold_maybe_log_state(self) -> None:
+        """Once a minute, a fold consumer rank's load state: the ready reports
+        sent so far and the loads it holds in each state (all zero once every
+        load has ended), and under TPU_HBM_ACCOUNT the allocator's current and
+        peak bytes, whose peak a pool-sized copy in a fold would raise."""
+        from vllm_torchtpu.worker import hbm_account
+
+        stats = self._stage3_fold_stats
+        now = time.monotonic()
+        if now - stats["state_log_t"] < 60.0:
+            return
+        stats["state_log_t"] = now
+        hbm: dict[str, Any] = {}
+        if hbm_account.enabled():
+            alloc = hbm_account.allocator_stats()
+            hbm = {
+                "hbm": {
+                    key: alloc.get(key)
+                    for key in (
+                        "limit",
+                        "in_use",
+                        "peak_in_use",
+                        "allocated",
+                        "peak_allocated",
+                        "reserved",
+                    )
+                }
+            }
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    **hbm,
+                    "event": "glm_dcp_fold_state",
+                    "tp_rank": self.tp_rank,
+                    "ready_sent": int(stats["ready_sent"]),
+                    "owed": len(self._stage3_fold_ready_owed),
+                    "plans": len(self._stage3_fold_plans),
+                    "parked": len(self._stage3_fold_parked),
+                    "ended": len(self._stage3_fold_ended),
+                    "probe_wait": len(self._stage3_fold_probe_wait),
+                    "inflight": len(self._stage3_fold_inflight),
+                    "held": len(self._stage3_fold_test_held),
+                },
+                sort_keys=True,
+            ),
+        )
+
+    def _stage3_fold_probe_report(self, req_id: str) -> None:
+        """Reports a lane-probe load received on a rank that lands nothing."""
+        self._done_recving.add(req_id)
+        self._stage3_terminal_loads.add(req_id)
+
+    def _stage3_fold_take_named(self, metadata: TPUConnectorMetadata) -> None:
+        """Folds the loads this step's metadata names, at the step boundary.
+
+        The loads this rank landed are folded in list order, so every rank
+        batches the same groups. A load whose receive ended without landing
+        needs nothing; a lane-probe rank reports its load received. Any other
+        name means the ranks disagree on the fold and raises.
+        """
+        ended = 0
+        lane_wire = _raiden_glm_dcp_fold_lane_wire()
+        counts = metadata.fold_group_counts
+        for index, req_id in enumerate(metadata.fold_list):
+            plan = self._stage3_fold_parked.pop(req_id, None)
+            if (
+                plan is not None
+                and lane_wire
+                and counts
+                and len(plan.groups) != counts[index]
+            ):
+                # Its lane peers would exchange over different programs.
+                raise RuntimeError(
+                    f"GLM DCP fold lane wire: TP rank {self.tp_rank} holds "
+                    f"{len(plan.groups)} groups of load {req_id}, metadata step "
+                    f"{metadata.fold_step} names {counts[index]}"
+                )
+            if plan is not None:
+                self._stage3_fold_queue[req_id] = plan
+            elif req_id in self._stage3_fold_ended:
+                if _raiden_glm_dcp_fold_lane_wire():
+                    # Every lane of the shard waits for this rank in the
+                    # lane program's exchange.
+                    raise RuntimeError(
+                        f"GLM DCP fold lane wire: TP rank {self.tp_rank} was "
+                        f"named load {req_id} in metadata step "
+                        f"{metadata.fold_step} after its receive ended without "
+                        "landing; a failed receive is not served under "
+                        "TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane"
+                    )
+                self._stage3_fold_ended.discard(req_id)
+                ended += 1
+            elif req_id in self._stage3_fold_probe_wait:
+                self._stage3_fold_probe_wait.discard(req_id)
+                self._stage3_fold_probe_report(req_id)
+                ended += 1
+            else:
+                raise RuntimeError(
+                    f"GLM DCP fold: TP rank {self.tp_rank} was named load "
+                    f"{req_id} in metadata step {metadata.fold_step}, which it "
+                    "has neither landed nor ended"
+                )
+        self._stage3_fold_dispatch(metadata, ended)
+
+    def _stage3_fold_log_smoke(self, what: str, req_ids: Iterable[str]) -> None:
+        """Smoke only: one line a rank for each fault-marked load (a request
+        id holding "fold") when its fold's event fired or when its received
+        report went out, with this rank's wall clock, so the smoke reads that
+        a failed rank reported received after its own fold."""
+        for req_id in sorted(r for r in req_ids if "fold" in r):
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": f"glm_dcp_fold_smoke_{what}",
+                        "tp_rank": self.tp_rank,
+                        "req_id": req_id,
+                        "failed": req_id in self._failed_recving,
+                        "t_us": time.time_ns() // 1000,
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def _stage3_fold_apply_test_hooks(
+        self, hooks: dict[str, float], aborted: set[str]
+    ) -> None:
+        """Smoke fault injection on a newly landed load:
+        ``foldfail`` lands as a receive failure on one rank, ``foldhold`` is
+        reported ready late by one rank."""
+        now = time.monotonic()
+        for req_id, release in list(self._stage3_fold_test_held.items()):
+            if release <= now or req_id in aborted:
+                del self._stage3_fold_test_held[req_id]
+                self._done_recving.add(req_id)
+        for req_id in list(self._stage3_fold_ready_owed):
+            if (
+                req_id not in self._done_recving
+                or req_id in aborted
+                or req_id in self._stage3_fold_test_seen
+            ):
+                continue
+            self._stage3_fold_test_seen.add(req_id)
+            hold_rank = int(hooks["hold_rank"])
+            if "foldfailall" in req_id:
+                fails = True
+            elif "foldfailmost" in req_id:
+                fails = self.tp_rank != hold_rank
+            else:
+                fails = "foldfail" in req_id and self.tp_rank == int(hooks["fail_rank"])
+            if fails:
+                self._done_recving.discard(req_id)
+                landing = list(self._load_block_ids.get(req_id, ()))
+                self._record_stage3_load_failure(req_id, landing)
+                logger.warning(
+                    "GLM DCP fold smoke: rank %d fails the landing of %s: "
+                    "%d invalid blocks reported, %d targets, %d landing blocks",
+                    self.tp_rank,
+                    req_id,
+                    len(self._stage3_error_blocks(req_id, landing)),
+                    len(self._stage3_fold_targets.get(req_id, ())),
+                    len(landing),
+                )
+            elif (
+                "foldhold" in req_id or "foldfailmost" in req_id
+            ) and self.tp_rank == hold_rank:
+                self._done_recving.discard(req_id)
+                self._stage3_fold_test_held[req_id] = now + hooks["hold_s"]
+                logger.warning(
+                    "GLM DCP fold smoke: rank %d holds the ready report of %s "
+                    "for %.1f s",
+                    self.tp_rank,
+                    req_id,
+                    hooks["hold_s"],
+                )
+
+    def _stage3_fold_poll(self, finished_req_ids: set[str] | None) -> None:
+        """Reports folded loads whose event fired, parks newly landed loads and
+        reports every newly landed or ended load ready."""
+        stats = self._stage3_fold_stats
+        while self._stage3_fold_inflight:
+            inflight = self._stage3_fold_inflight[0]
+            inflight.polls += 1
+            if not _tpu_event_done(inflight.event):
+                break
+            inflight.done_at = time.perf_counter()
+            self._stage3_fold_inflight.pop(0)
+            self._stage3_fold_publish_watch()
+            self._stage3_fold_check_ptrs("after")
+            self._stage3_fold_record_device_time(inflight)
+            if self._stage3_fold_hooks is not None:
+                self._stage3_fold_log_smoke("folded", inflight.req_ids)
+            for req_id, (ordinals, digests) in inflight.digests.items():
+                self._stage3_fold_log_digests("dst", req_id, ordinals, digests)
+            self._done_recving.update(inflight.req_ids)
+            stats["polls_to_report"] += inflight.polls * len(inflight.req_ids)
+        aborted = (
+            set(finished_req_ids or ()) | self._stage3_finished_loads_pending_cleanup
+        )
+        if self._stage3_fold_hooks is not None:
+            self._stage3_fold_apply_test_hooks(self._stage3_fold_hooks, aborted)
+        for req_id in list(self._stage3_fold_parked):
+            if req_id in aborted:
+                # Never named: the scheduler marked the finished request
+                # before it built the metadata that told this rank, and a load
+                # named earlier was folded at that step. Its blocks are freed
+                # unhashed on this report.
+                del self._stage3_fold_parked[req_id]
+                self._done_recving.add(req_id)
+        for req_id in list(self._stage3_fold_probe_wait):
+            if req_id in aborted:
+                self._stage3_fold_probe_wait.discard(req_id)
+                self._stage3_fold_probe_report(req_id)
+        lane_wire = _raiden_glm_dcp_fold_lane_wire()
+        for req_id in list(self._stage3_fold_ready_owed):
+            if req_id in self._failed_recving and lane_wire:
+                # Its lane peers exchange with it: it keeps its plan, folds
+                # the load at the step that names it, and its received report
+                # waits for that fold's event (get_finished holds it).
+                plan = self._stage3_fold_plans.pop(req_id)
+                self._stage3_fold_send_ready(req_id)
+                if req_id not in aborted:
+                    self._stage3_fold_parked[req_id] = plan
+            elif req_id in self._failed_recving:
+                # Reported received with its invalid blocks as it stands; a
+                # name that comes for it is ignored.
+                self._stage3_fold_plans.pop(req_id, None)
+                self._stage3_fold_ended.add(req_id)
+                self._stage3_fold_send_ready(req_id)
+            elif req_id in self._done_recving:
+                plan = self._stage3_fold_plans.pop(req_id)
+                self._stage3_fold_send_ready(req_id)
+                if req_id in aborted:
+                    # Reported received as it stands, never folded.
+                    continue
+                self._done_recving.discard(req_id)
+                self._stage3_fold_parked[req_id] = plan
+
+    def _stage3_fold_dispatch(self, metadata: TPUConnectorMetadata, ended: int) -> None:
+        """Dispatches the named loads' folds and records a device event behind
+        them, and logs the step's fold line.
+
+        Runs at the step boundary, before the step's forward is enqueued. The
+        pools' pending lazy writes (the previous step's drafter) are flushed
+        first, so each donated pool is quiescent when its program is enqueued.
+        """
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
+
+        started = time.perf_counter()
+        started_us = time.time_ns() // 1000
+        queue, self._stage3_fold_queue = self._stage3_fold_queue, {}
+        if not queue:
+            self._stage3_fold_log_step(metadata, started_us, ended, {}, 0, 0, 0.0, 0)
+            return
+        pools, forms = self._stage3_fold_pools, self._stage3_fold_forms
+        fold = _raiden_glm_dcp_fold()
+        geom = _glm_dcp_fold_geometry(self.vllm_config, fold)
+        groups = []
+        for plan in queue.values():
+            targets = sorted(
+                b for _, out in plan.groups for b in out if b != gf.NO_TARGET
+            )
+            # The write list is the load's targets, which exclude its prefix
+            # and scratch by construction (plan_fold_load asserts it).
+            assert targets == sorted(plan.targets), "fold write list"
+            groups.extend(gf.FoldGroup(land=land, out=out) for land, out in plan.groups)
+        clock = time.perf_counter
+        phase = dict.fromkeys(_GLM_DCP_FOLD_DISPATCH_PHASES, 0.0)
+        launches: list[float] = []
+        graphs_before = _dynamo_graph_count()
+        mark = clock()
+        self._stage3_fold_check_ptrs("before")
+        phase["ptr_before"] = clock() - mark
+        with torch.no_grad():
+            mark = clock()
+            synchronize_tensors(pools, wait=self._stage3_fold_flush_waits)
+            phase["flush"] = clock() - mark
+            dispatch_started = clock()
+            markers: list[Any] = []
+            consts = self._stage3_fold_consts
+            if _raiden_glm_dcp_fold_lane_wire():
+                from vllm_torchtpu.distributed.kv_transfer.raiden import (
+                    glm_dcp_fold_lanes as gl,
+                )
+
+                if self._stage3_fold_lane_mesh is None:
+                    raise RuntimeError(
+                        "GLM DCP fold lane wire: a fold was named before the "
+                        "lane programs were compiled (glm_dcp_fold_after_warm_up)"
+                    )
+                # Every lane of a shard launches the same batches in the
+                # same order: the programs exchange over the lane axis.
+                program = gl.lane_fold_step_program(
+                    forms, geom, self._stage3_fold_lane_mesh
+                )
+                batches = gl.build_lane_fold_batches(fold, groups)
+                upload_table = gf.upload_fold_table
+            else:
+                program = gf.fold_program(forms, geom)
+                batches = gf.build_fold_batches(fold, groups)
+                upload_table = gf.upload_fold_table
+            uploads = 0
+            # The load-dependent lists of up to FOLD_TABLE_ROWS batches go in
+            # one upload; each program reads its row of that table and its
+            # bucket's iota, which stay on the device from setup.
+            for start in range(0, len(batches), gf.FOLD_TABLE_ROWS):
+                chunk = batches[start : start + gf.FOLD_TABLE_ROWS]
+                mark = clock()
+                table = upload_table(fold, chunk, pools[0].device)
+                phase["upload"] += clock() - mark
+                uploads += 1
+                for index, batch in enumerate(chunk):
+                    mark = clock()
+                    markers.append(
+                        program(
+                            list(pools),
+                            table,
+                            consts.rows[index],
+                            consts.iota[batch.groups],
+                        )
+                    )
+                    launches.append(clock() - mark)
+            phase["launch"] = sum(launches)
+            programs = len(markers)
+            mark = clock()
+            digests: dict[str, tuple[list[int], list[Any]]] = {}
+            dcp = int(self.vllm_config.parallel_config.decode_context_parallel_size)
+            check_max = int(fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX)
+            lane_wire = _raiden_glm_dcp_fold_lane_wire()
+            for req_id, plan in queue.items():
+                # Under the lane wire every rank writes its own copy of a
+                # group's pages from the exchange, so every rank is checked;
+                # a load this rank failed is left out (its pages are invalid).
+                if not plan.check or (
+                    req_id in self._failed_recving if lane_wire else self.tp_rank >= dcp
+                ):
+                    continue
+                if self._stage3_fold_checks >= check_max:
+                    continue
+                self._stage3_fold_checks += 1
+                ordinals, blocks = [], []
+                for index, (_, out) in enumerate(plan.groups):
+                    for h, block in enumerate(out):
+                        if block != gf.NO_TARGET:
+                            ordinals.append(fold * (plan.first_group + index) + h)
+                            blocks.append(block)
+                tensors = gf.chunk_digests(pools, forms, geom, blocks)
+                digests[plan.source_req_id] = (ordinals, tensors)
+                markers.extend(tensors)
+            phase["digest"] = clock() - mark
+            mark = clock()
+            synchronize_tensors(markers, wait=False)
+            event = torch.tpu.Event()
+            event.record()
+            phase["event"] = clock() - mark
+        compiles = _dynamo_graph_count() - graphs_before
+        self._stage3_fold_inflight.append(
+            _Stage3FoldInflight(
+                event=event,
+                markers=markers,
+                req_ids=list(queue),
+                digests=digests,
+                dispatched_at=dispatch_started,
+                step=metadata.fold_step,
+                buckets=[batch.groups for batch in batches],
+            )
+        )
+        self._stage3_fold_publish_watch()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        stats = self._stage3_fold_stats
+        stats["loads"] += len(queue)
+        stats["groups"] += len(groups)
+        stats["dispatches"] += 1
+        stats["dispatch_ms"] += elapsed_ms
+        stats["dispatch_max_ms"] = max(stats["dispatch_max_ms"], elapsed_ms)
+        stats["dispatch_compiles"] += compiles
+        phase_ms = {k: round(v * 1000.0, 3) for k, v in phase.items()}
+        for key, value in phase_ms.items():
+            self._stage3_fold_phase_max[key] = max(
+                self._stage3_fold_phase_max[key], value
+            )
+        slow = elapsed_ms > _GLM_DCP_FOLD_SLOW_DISPATCH_MS
+        if slow:
+            stats["slow_dispatches"] += 1
+            stats["slow_dispatch_ms"] += elapsed_ms
+        self._stage3_fold_log_step(
+            metadata,
+            started_us,
+            ended,
+            phase_ms,
+            len(queue),
+            len(groups),
+            elapsed_ms,
+            programs,
+            uploads,
+        )
+        if slow or compiles:
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "glm_dcp_fold_slow_dispatch",
+                        "tp_rank": self.tp_rank,
+                        "loads": len(queue),
+                        "groups": len(groups),
+                        "programs": programs,
+                        "dispatch_ms": round(elapsed_ms, 3),
+                        "phases_ms": phase_ms,
+                        "launch_max_ms": round(max(launches, default=0.0) * 1000.0, 3),
+                        "compiles": compiles,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        now = time.monotonic()
+        if now - stats["log_t"] >= 60.0:
+            stats["log_t"] = now
+            logger.info(
+                "GLM DCP fold rank%d: loads=%d groups=%d dispatches=%d "
+                "dispatch_ms_total=%.1f dispatch_ms_max=%.2f polls_to_report=%d "
+                "slow_dispatches=%d slow_dispatch_ms=%.1f dispatch_compiles=%d "
+                "graphs_since_setup=%d phase_max_ms=%s",
+                self.tp_rank,
+                stats["loads"],
+                stats["groups"],
+                stats["dispatches"],
+                stats["dispatch_ms"],
+                stats["dispatch_max_ms"],
+                stats["polls_to_report"],
+                stats["slow_dispatches"],
+                stats["slow_dispatch_ms"],
+                stats["dispatch_compiles"],
+                _dynamo_graph_count() - stats["graphs_at_setup"],
+                json.dumps(self._stage3_fold_phase_max, sort_keys=True),
+            )
+
+    def _stage3_fold_log_step(
+        self,
+        metadata: TPUConnectorMetadata,
+        started_us: int,
+        ended: int,
+        phase_ms: dict[str, float],
+        folded: int,
+        groups: int,
+        dispatch_ms: float,
+        programs: int,
+        uploads: int = 0,
+    ) -> None:
+        """One line a rank for every step whose metadata names loads: the
+        metadata's step index and this rank's wall clock at the step boundary
+        (us), the loads named, how many this rank folded and how many it had
+        ended, the groups, programs and index-table uploads, and the host time
+        of the dispatch with its flush, list upload and launch."""
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "event": "glm_dcp_fold_step",
+                    "tp_rank": self.tp_rank,
+                    "step": metadata.fold_step,
+                    "t_us": started_us,
+                    "named": list(metadata.fold_list),
+                    "folded": folded,
+                    "ended": ended,
+                    "groups": groups,
+                    "programs": programs,
+                    "uploads": uploads,
+                    "dispatch_ms": round(dispatch_ms, 3),
+                    "flush_ms": phase_ms.get("flush", 0.0),
+                    "upload_ms": phase_ms.get("upload", 0.0),
+                    "launch_ms": phase_ms.get("launch", 0.0),
+                },
+                sort_keys=True,
+            ),
+        )
+
+    def _stage3_fold_record_device_time(self, inflight: "_Stage3FoldInflight") -> None:
+        """Logs a dispatch's time from its enqueue to its event firing as the
+        poll saw it, and counts those over 10x the median: a donated pool that
+        was not quiescent costs a pool-sized copy."""
+        device_ms = (inflight.done_at - inflight.dispatched_at) * 1000.0
+        times = self._stage3_fold_device_ms
+        times.append(device_ms)
+        if len(times) > 2000:
+            del times[:1000]
+        median = sorted(times)[len(times) // 2]
+        slow = len(times) >= 20 and device_ms > 10.0 * median
+        if slow:
+            self._stage3_fold_stats["slow_folds"] += 1
+        if self.tp_rank % 8 == 0 or slow:
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": "glm_dcp_fold_done",
+                        "tp_rank": self.tp_rank,
+                        "loads": len(inflight.req_ids),
+                        "buckets": inflight.buckets,
+                        "device_ms": round(device_ms, 3),
+                        "median_ms": round(median, 3),
+                        "slow": slow,
+                        "slow_total": self._stage3_fold_stats["slow_folds"],
+                        "polls": inflight.polls,
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def _stage3_fold_check_source(
+        self, req_id: str, num_tokens: int, block_ids: Sequence[int]
+    ) -> None:
+        """Logs the chunk digests of a checked load's source pages on a fold
+        producer; the decode logs its folded pages the same way."""
+        if not _glm_dcp_fold_check_selected(self.vllm_config, req_id):
+            return
+        if req_id in self._stage3_fold_source_checked:
+            return
+        if self._stage3_fold_checks >= int(fold_envs.TPU_RAIDEN_GLM_DCP_FOLD_CHECK_MAX):
+            return
+        from vllm_torchtpu.distributed.kv_transfer.raiden import glm_dcp_fold as gf
+
+        self._stage3_fold_checks += 1
+        self._stage3_fold_source_checked.add(req_id)
+        # The geometry's fold only sets the chunk size here.
+        geom = _glm_dcp_fold_geometry(self.vllm_config, _raiden_glm_dcp_fold())
+        with torch.no_grad():
+            tensors = gf.chunk_digests(
+                self._stage3_fold_pools, self._stage3_fold_forms, geom, block_ids
+            )
+        self._stage3_fold_log_digests(
+            "src", req_id, list(range(len(block_ids))), tensors, num_tokens
+        )
+
+    def _stage3_fold_log_digests(
+        self,
+        role: str,
+        req_id: str,
+        ordinals: list[int],
+        tensors: list[Any],
+        num_tokens: int | None = None,
+    ) -> None:
+        import base64
+
+        import numpy as np
+
+        rows = np.concatenate([t.cpu().numpy() for t in tensors], axis=0)[
+            : len(ordinals)
+        ].astype("<u4")
+        if num_tokens is None:
+            num_tokens = next(
+                (
+                    plan.num_tokens
+                    for plan in self._stage3_fold_queue.values()
+                    if plan.source_req_id == req_id
+                ),
+                -1,
+            )
+        logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "event": "glm_dcp_fold_digest",
+                    "role": role,
+                    "req_id": req_id,
+                    "tp_rank": self.tp_rank,
+                    "dcp_rank": self.tp_rank
+                    % int(
+                        self.vllm_config.parallel_config.decode_context_parallel_size
+                    ),
+                    "num_tokens": num_tokens,
+                    "ordinals": ordinals,
+                    "digests": base64.b64encode(rows.tobytes()).decode(),
+                },
+                sort_keys=True,
+            ),
+        )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Drain the failed-load block ids for the scheduler to recompute. Paired
@@ -6647,15 +8890,12 @@ class TPURaidenConnectorWorker:
         if 0 < window < fa_pages:
             fa_pages = window
         glm_pages = 0
-        if _raiden_glm_dcp_identity():
-            dcp_size = int(
-                self.vllm_config.parallel_config.decode_context_parallel_size
+        if _raiden_glm_dcp_whole_pages():
+            # A folded load lands whole groups of fold pages, scratch
+            # included; under the lane wire a rank lands one page a group.
+            glm_pages = _glm_dcp_staging_pages(
+                self.vllm_config, is_producer=self.is_producer
             )
-            block_tokens = int(self.vllm_config.cache_config.block_size) * max(
-                dcp_size, 1
-            )
-            max_model_len = int(self.vllm_config.model_config.max_model_len)
-            glm_pages = max(1, (max_model_len + block_tokens - 1) // block_tokens)
         glm_tags = (rpm.TAG_MLA_NOPE, rpm.TAG_MLA_ROPE, rpm.TAG_DSA_IDX)
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
@@ -6685,6 +8925,12 @@ class TPURaidenConnectorWorker:
                 hints.append(0)
             else:
                 hints.append(sum(tables_by_storage[storage].values()))
+        if _raiden_glm_dcp_fold() and full_mirror:
+            # A full host mirror of a fold leg's pool does not fit its host.
+            raise RuntimeError(
+                "TPU_RAIDEN_GLM_DCP_FOLD needs bounded host staging for every "
+                f"pool; {len(full_mirror)} storages fell back to a full mirror"
+            )
         return hints
 
     def _raiden_fa_window_blocks(self, manifest: Any, kv_cache_groups: Any) -> int:

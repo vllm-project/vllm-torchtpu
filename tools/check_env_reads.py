@@ -44,14 +44,16 @@ BASELINE_PATH = REPO_ROOT / "tools" / "env_reads_baseline.txt"
 
 # `envs.py` is the registry itself; `env_override.py` layers derived defaults
 # on top of it before anything reads them; `mk_envs.py` is the decode
-# megakernel's registry, kept out of envs.py so that its lines stay out of the
-# compile key of every traced program. All must touch os.environ.
+# megakernel's registry and `fold_envs.py` the GLM DCP fold's, both kept out of
+# envs.py so that their lines stay out of the compile key of every traced
+# program. All must touch os.environ.
 # Matched by full path, not basename, so a future `foo/envs.py` elsewhere in
 # the package does not silently inherit the exemption.
 EXEMPT_PATHS = {
     PACKAGE / "envs.py",
     PACKAGE / "env_override.py",
     PACKAGE / "mk_envs.py",
+    PACKAGE / "fold_envs.py",
 }
 
 # Process bootstrap, not user configuration. A name belongs here when this

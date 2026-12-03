@@ -1033,6 +1033,12 @@ class TPUWorker(WorkerBase):
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
         self.model_runner.capture_model()
+        if has_kv_transfer_group():
+            # Only the TPU connectors have post-warm-up work (the GLM DCP
+            # fold's lane programs); other connector classes have no hook.
+            after_warm_up = getattr(get_kv_transfer_group(), "after_warm_up", None)
+            if after_warm_up is not None:
+                after_warm_up()
         compilation_time = time.perf_counter() - start
         if hbm_account.enabled():
             # Before freeze_gc_heap, which hides objects from gc.get_objects.

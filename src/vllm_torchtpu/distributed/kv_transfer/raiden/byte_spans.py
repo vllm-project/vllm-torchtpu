@@ -687,6 +687,126 @@ def lower_glm_dcp_identity_spans(
     )
 
 
+def glm_dcp_fold_target_units(
+    *, src_rank: int, src_dcp_size: int, dst_dcp_size: int, dst_shards: int
+) -> tuple[int, ...]:
+    """Destination TP ranks that receive a fold producer rank's pages: every
+    rank holding DCP shard ``src_rank mod dst_dcp_size`` (vLLM forms DCP
+    groups from consecutive TP ranks, so TP rank t holds shard t mod DCP)."""
+    if dst_dcp_size <= 0 or src_dcp_size % dst_dcp_size:
+        raise ValueError(
+            f"dst_dcp_size {dst_dcp_size} must divide src_dcp_size {src_dcp_size}"
+        )
+    if not 0 <= src_rank < src_dcp_size:
+        raise ValueError(f"src_rank {src_rank} is outside src_dcp_size {src_dcp_size}")
+    if dst_shards <= 0 or dst_shards % dst_dcp_size:
+        raise ValueError(
+            f"dst_shards {dst_shards} must be a positive multiple of "
+            f"dst_dcp_size {dst_dcp_size}"
+        )
+    shard = src_rank % dst_dcp_size
+    return tuple(range(shard, dst_shards, dst_dcp_size))
+
+
+def lower_glm_dcp_fold_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    src_dcp_size: int,
+    dst_dcp_size: int,
+    src_rank: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+    dst_shards: int,
+    one_lane: bool = False,
+    lane_wire: bool = False,
+) -> PoolSpanRegistration:
+    """Lower one DCP producer rank's GLM cache to a folding destination.
+
+    The destination runs DCP ``dst_dcp_size = src_dcp_size / g`` at the same
+    page and interleave. Producer scheduler block j (``page_tokens *
+    src_dcp_size`` tokens) covers destination scheduler blocks ``g*j ..
+    g*j + g - 1`` of shard ``d = src_rank mod dst_dcp_size``. Producer rank
+    ``d + dst_dcp_size * q`` ships its page j whole to destination ordinal
+    ``g*j + q`` on every TP rank holding shard d; the destination folds each
+    landed group in HBM (``glm_dcp_fold``). Every span is a whole page, so the
+    SEQ_ALONG_LANE indexer page needs no byte geometry, and every destination
+    unit gets the same ``g * pages`` extent.
+
+    ``one_lane`` (the lane probe, TPU_RAIDEN_GLM_DCP_FOLD_PROBE_LANES) ships to
+    one unit a shard: the transfer's ``dst_units`` then list one TP rank a
+    shard in shard order, so shard d is unit ordinal d.
+
+    ``lane_wire`` (TPU_RAIDEN_GLM_DCP_FOLD_WIRE=lane) ships page j once, to
+    destination ordinal j of TP rank ``src_rank`` alone: with the producer's
+    DCP size equal to the destination's TP size (``dst_shards``), that rank is
+    lane q of shard d, and every unit gets the same ``pages`` extent, one page
+    a group. The lanes of a shard exchange their pages in the fold program
+    (``glm_dcp_fold_lanes``).
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0:
+        raise ValueError("num_tokens must be positive")
+    if page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("page_tokens and live_bytes_per_block must be positive")
+    if dst_dcp_size <= 0 or src_dcp_size <= dst_dcp_size:
+        raise ValueError(
+            "a GLM DCP fold needs src_dcp_size > dst_dcp_size: got "
+            f"src_dcp_size={src_dcp_size}, dst_dcp_size={dst_dcp_size}"
+        )
+    units = glm_dcp_fold_target_units(
+        src_rank=src_rank,
+        src_dcp_size=src_dcp_size,
+        dst_dcp_size=dst_dcp_size,
+        dst_shards=dst_shards,
+    )
+    # Destination ordinal of page j: stride * j + slot.
+    stride = src_dcp_size // dst_dcp_size
+    slot = src_rank // dst_dcp_size
+    if lane_wire:
+        if one_lane:
+            raise ValueError("the lane probe and the lane wire are exclusive")
+        if dst_shards != src_dcp_size:
+            raise ValueError(
+                "the lane wire needs the destination's TP size equal to the "
+                f"producer's DCP size: dst_shards={dst_shards}, "
+                f"src_dcp_size={src_dcp_size}"
+            )
+        units = (src_rank,)
+        stride, slot = 1, 0
+    elif one_lane:
+        units = (src_rank % dst_dcp_size,)
+    scheduler_block_tokens = page_tokens * src_dcp_size
+    num_pages = (num_tokens + scheduler_block_tokens - 1) // scheduler_block_tokens
+    if len(block_ids) != num_pages:
+        raise ValueError(
+            "block_ids must cover the complete request scheduler block set: "
+            f"got {len(block_ids)}, expected {num_pages} for {num_tokens} "
+            f"tokens at {page_tokens} per page and DCP {src_dcp_size}"
+        )
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=page,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=(stride * page + slot) * live_bytes_per_block,
+            size_bytes=live_bytes_per_block,
+            dst_unit_ordinal=unit,
+        )
+        for unit in units
+        for page in range(num_pages)
+    )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=spans,
+        declared_bytes=len(spans) * live_bytes_per_block,
+        dst_space_version=1,
+    )
+
+
 def lower_dsv4_row_spans(
     *,
     tag: str,
