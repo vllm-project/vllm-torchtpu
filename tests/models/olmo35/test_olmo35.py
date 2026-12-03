@@ -15,6 +15,7 @@
 and the model-specific forward math, on CPU.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -34,20 +35,23 @@ import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
 from vllm_torchtpu import _patch_vllm_compile_prefix_isolation
-from vllm_torchtpu.models.olmo35.config import Olmo35Config
+from vllm_torchtpu.models.olmo35.config import Olmo3MoeConfig, Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
 
 def test_olmo35_is_registered():
     """The arch resolves from the vLLM registry and `model_type: olmo35`
-    resolves from AutoConfig, since transformers has no class for it."""
+    resolves from AutoConfig, since transformers has no class for it. Ai2's
+    release arch and `model_type: olmo3moe` resolve to the same model."""
     register_models()
-    entry = ModelRegistry.models.get("Olmo35ForCausalLM")
-    assert entry is not None, "Olmo35ForCausalLM is not registered"
-    assert entry.load_model_cls() is model_mod.Olmo35ForCausalLM
+    for architecture in ("Olmo35ForCausalLM", "Olmo3MoeForCausalLM"):
+        entry = ModelRegistry.models.get(architecture)
+        assert entry is not None, f"{architecture} is not registered"
+        assert entry.load_model_cls() is model_mod.Olmo35ForCausalLM
+        # Without this entry the default flags fail in the platform check again.
+        assert MODELS_CONFIG_MAP[architecture] is config_mod.TPUOlmo35Config
     assert isinstance(AutoConfig.for_model("olmo35"), Olmo35Config)
-    # Without this entry the default flags fail in the platform check again.
-    assert MODELS_CONFIG_MAP["Olmo35ForCausalLM"] is config_mod.TPUOlmo35Config
+    assert CONFIG_MAPPING["olmo3moe"] is Olmo3MoeConfig
     # Registering twice in one process is a no-op, not an error.
     register_models()
 
@@ -81,6 +85,196 @@ def test_unknown_layer_types_are_rejected():
         Olmo35Config(
             num_hidden_layers=2, layer_types=["linear_attention", "full_atention"]
         )
+
+
+def _ai2_release_config(**overrides):
+    """config.json of Ai2's OLMo 3.5 Small release (`h269-joint-c18`), as
+    written by Ai2's `Olmo3MoeConfig`, minus training-only fields."""
+    values = {
+        "architectures": ["Olmo3MoeForCausalLM"],
+        "auto_map": {
+            "AutoConfig": "configuration_olmo3moe.Olmo3MoeConfig",
+            "AutoModelForCausalLM": "modeling_olmo3moe.Olmo3MoeForCausalLM",
+        },
+        "model_type": "olmo3moe",
+        "attention_bias": False,
+        "attention_gate_full_precision": True,
+        "attention_gate_type": "elementwise",
+        "attention_hidden_size": 2048,
+        "bos_token_id": 100257,
+        "dense_layers_indices": [0],
+        "dense_layers_use_shared_expert": True,
+        "dense_mlp_intermediate_size": 12288,
+        "embed_norm": True,
+        "embed_scale": 39.191835884530846,
+        "eos_token_id": 100257,
+        "gating_function": "softmax",
+        "head_dim": 256,
+        "hidden_act": "silu",
+        "hidden_size": 1536,
+        "latent_moe_bias": False,
+        "latent_moe_dim": 768,
+        "latent_moe_up_proj_input_norm": False,
+        "layer_types": (["linear_attention"] * 7 + ["full_attention"]) * 5,
+        "linear_allow_neg_eigval": True,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 256,
+        "linear_norm_eps": 1e-05,
+        "linear_num_key_heads": 8,
+        "linear_num_value_heads": 8,
+        "linear_value_head_dim": 512,
+        "max_position_embeddings": 262144,
+        "moe_intermediate_size": 3072,
+        "moe_use_core_numerics": True,
+        "n_routed_experts": 256,
+        "normalize_expert_weights": 1.0,
+        "num_attention_heads": 8,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 40,
+        "num_key_value_heads": 4,
+        "original_num_experts_per_tok": None,
+        "pad_token_id": 100277,
+        "qk_norm_per_head_gains": True,
+        "restore_weight_scale": True,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": None,
+        "rope_theta": None,
+        "scalable_softmax": True,
+        "shared_expert_intermediate_size": 3072,
+        "sliding_window": 4096,
+        "tie_word_embeddings": False,
+        "use_head_qk_norm": True,
+        "use_peri_ln": True,
+        "use_rope": False,
+        "vocab_size": 100278,
+    }
+    values.update(overrides)
+    return values
+
+
+_OLMO35_FIELDS = (
+    "vocab_size",
+    "hidden_size",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "num_key_value_heads",
+    "head_dim",
+    "use_scalable_softmax",
+    "linear_num_heads",
+    "linear_key_head_dim",
+    "linear_value_head_dim",
+    "linear_conv_kernel_dim",
+    "linear_beta_scale",
+    "linear_norm_eps",
+    "intermediate_size",
+    "first_k_dense_replace",
+    "shared_expert_intermediate_size",
+    "moe_intermediate_size",
+    "moe_latent_size",
+    "num_experts",
+    "num_experts_per_tok",
+    "routed_scaling_factor",
+    "hidden_act",
+    "rms_norm_eps",
+    "max_position_embeddings",
+    "tie_word_embeddings",
+    "layer_types",
+)
+
+
+def test_olmo3moe_config_reads_ai2_release_fields():
+    """Ai2's release config is OLMo 3.5 Small: every field the model reads
+    matches Olmo35Config's defaults except the vocabulary and context length.
+    `sliding_window` (sliding_attention layers only) is dropped, since vLLM
+    would apply it to every attention layer."""
+    config = Olmo3MoeConfig(**_ai2_release_config())
+    expected = Olmo35Config(vocab_size=100278, max_position_embeddings=262144)
+    for field in _OLMO35_FIELDS:
+        assert getattr(config, field) == getattr(expected, field), field
+    assert getattr(config, "sliding_window", None) is None
+    assert config.architectures == ["Olmo3MoeForCausalLM"]
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_autoconfig_loads_olmo3moe_without_remote_code(tmp_path, trust_remote_code):
+    """AutoConfig picks the registered class over the checkpoint's auto_map,
+    with or without trust_remote_code; the auto_map module does not exist
+    here, so loading it would fail."""
+    register_models()
+    (tmp_path / "config.json").write_text(json.dumps(_ai2_release_config()))
+    config = AutoConfig.from_pretrained(tmp_path, trust_remote_code=trust_remote_code)
+    assert type(config) is Olmo3MoeConfig
+    assert config.num_experts == 256 and config.routed_scaling_factor == 8.0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field", "expected"),
+    [
+        ({"head_dim": None, "attention_hidden_size": 1024}, "head_dim", 128),
+        ({"num_key_value_heads": None}, "num_key_value_heads", 8),
+        ({"linear_num_value_heads": None}, "linear_num_heads", 8),
+        ({"linear_allow_neg_eigval": False}, "linear_beta_scale", 1.0),
+        ({"restore_weight_scale": False}, "routed_scaling_factor", 1.0),
+        ({"original_num_experts_per_tok": 8}, "routed_scaling_factor", 8.0),
+        ({"scalable_softmax": False}, "use_scalable_softmax", False),
+        ({"dense_layers_indices": None}, "first_k_dense_replace", 1),
+        ({"dense_layers_indices": []}, "first_k_dense_replace", 0),
+        ({"dense_layers_indices": [0, 1]}, "first_k_dense_replace", 2),
+    ],
+)
+def test_olmo3moe_config_translates_ai2_fields(overrides, field, expected):
+    """Each Ai2 field with its own meaning, including Ai2's defaults for
+    omitted ones (head_dim from attention_hidden_size, as many KV heads as
+    query heads, as many KDA value heads as key heads, dense layer 0)."""
+    config = Olmo3MoeConfig(**_ai2_release_config(**overrides))
+    assert getattr(config, field) == expected
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        *[
+            ({name: bad}, f"needs {name}=")
+            for name, bad in [
+                ("gating_function", "sigmoid"),
+                ("normalize_expert_weights", None),
+                ("normalize_expert_weights", 2.0),
+                ("use_rope", True),
+                ("attention_gate_type", "headwise"),
+                ("attention_gate_type", None),
+                ("attention_bias", True),
+                ("use_head_qk_norm", False),
+                ("qk_norm_per_head_gains", False),
+                ("use_peri_ln", False),
+                ("embed_norm", False),
+                ("latent_moe_bias", True),
+                ("latent_moe_up_proj_input_norm", True),
+            ]
+        ],
+        *[({name: None}, f"needs {name} set") for name in config_mod._AI2_REQUIRED],
+        (
+            {"layer_types": ["sliding_attention", "full_attention"] * 20},
+            "no sliding-window attention",
+        ),
+        ({"linear_num_value_heads": 16}, "as many KDA value heads"),
+        ({"dense_layers_indices": [0, 2]}, "dense layers to be the first"),
+        ({"dense_layers_indices": [1]}, "dense layers to be the first"),
+        ({"embed_scale": 1.0}, "embed_scale=1.0"),
+        ({"original_num_experts_per_tok": 4}, "original_num_experts_per_tok=4"),
+    ],
+)
+def test_olmo3moe_config_rejects_unsupported_settings(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        Olmo3MoeConfig(**_ai2_release_config(**overrides))
+
+
+def test_olmo3moe_config_uses_ai2_defaults_for_omitted_fields():
+    """An omitted field means Ai2's default (here use_peri_ln=False), not
+    Olmo35Config's."""
+    values = _ai2_release_config()
+    del values["use_peri_ln"]
+    with pytest.raises(ValueError, match="needs use_peri_ln=True"):
+        Olmo3MoeConfig(**values)
 
 
 @pytest.mark.parametrize(
@@ -125,6 +319,9 @@ def test_register_skips_a_clash_and_the_model_refuses_other_configs(monkeypatch)
         pass
 
     monkeypatch.setitem(CONFIG_MAPPING._extra_content, "olmo35", OtherConfig)
+    assert not config_mod.register_olmo35_config()
+    monkeypatch.setitem(CONFIG_MAPPING._extra_content, "olmo35", Olmo35Config)
+    monkeypatch.setitem(CONFIG_MAPPING._extra_content, "olmo3moe", OtherConfig)
     assert not config_mod.register_olmo35_config()
     foreign = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=object()))
     with pytest.raises(TypeError, match="Olmo35Config"):
@@ -403,29 +600,102 @@ def _tiny_model_for_loading(routed_scale):
     return model, calls
 
 
+# Ai2's release names (`model_type: olmo3moe`) -> the Olmo35 layout, one
+# entry per tensor family of the release checkpoint.
+_AI2_NAMES = {
+    "model.embed_norm.weight": "model.embedding_norm.weight",
+    "model.layers.3.pre_attention_layernorm.weight": (
+        "model.layers.3.attn_in_norm.weight"
+    ),
+    "model.layers.3.post_attention_layernorm.weight": (
+        "model.layers.3.attn_out_norm.weight"
+    ),
+    "model.layers.3.pre_feedforward_layernorm.weight": (
+        "model.layers.3.ffn_in_norm.weight"
+    ),
+    "model.layers.3.post_feedforward_layernorm.weight": (
+        "model.layers.3.ffn_out_norm.weight"
+    ),
+    # KDA layer.
+    "model.layers.0.self_attn.q_proj.weight": "model.layers.0.mixer.q_proj.weight",
+    "model.layers.0.self_attn.beta_proj.weight": "model.layers.0.mixer.b_proj.weight",
+    "model.layers.0.self_attn.f_proj_1.weight": "model.layers.0.mixer.f_a_proj.weight",
+    "model.layers.0.self_attn.f_proj_2.weight": "model.layers.0.mixer.f_b_proj.weight",
+    "model.layers.0.self_attn.g_proj_1.weight": "model.layers.0.mixer.g_a_proj.weight",
+    "model.layers.0.self_attn.g_proj_2.weight": "model.layers.0.mixer.g_b_proj.weight",
+    "model.layers.0.self_attn.g_proj_2.bias": "model.layers.0.mixer.g_b_proj.bias",
+    "model.layers.0.self_attn.q_conv1d.weight": "model.layers.0.mixer.q_conv1d.weight",
+    "model.layers.0.self_attn.A_log": "model.layers.0.mixer.A_log",
+    "model.layers.0.self_attn.o_norm.weight": "model.layers.0.mixer.o_norm.weight",
+    # Attention layer.
+    "model.layers.7.self_attn.g_proj.weight": "model.layers.7.mixer.g_proj.weight",
+    "model.layers.7.self_attn.q_norm.weight": "model.layers.7.mixer.q_norm",
+    "model.layers.7.self_attn.k_norm.weight": "model.layers.7.mixer.k_norm",
+    "model.layers.7.self_attn.ssmax_scale": "model.layers.7.mixer.ssmax_scale",
+    # Dense layer.
+    "model.layers.0.mlp.gate_proj.weight": "model.layers.0.mlp.gate_proj.weight",
+    # MoE layer.
+    "model.layers.1.mlp.router.gate.weight": "model.layers.1.moe.gate.weight",
+    "model.layers.1.mlp.latent_down_proj.weight": (
+        "model.layers.1.moe.latent_down.weight"
+    ),
+    "model.layers.1.mlp.latent_up_proj.weight": "model.layers.1.moe.latent_up.weight",
+    "model.layers.1.mlp.shared_expert.up_proj.weight": (
+        "model.layers.1.moe.shared_experts.up_proj.weight"
+    ),
+    "model.layers.1.mlp.experts.12.down_proj.weight": (
+        "model.layers.1.moe.experts.12.down_proj.weight"
+    ),
+    "lm_head.weight": "lm_head.weight",
+}
+
+
+@pytest.mark.parametrize(("ai2_name", "name"), _AI2_NAMES.items())
+def test_ai2_names_map_onto_the_olmo35_layout(ai2_name, name):
+    """Each Ai2 name maps to its Olmo35 name, which maps to itself, so both
+    layouts load."""
+    assert model_mod._AI2_TO_OLMO35.apply_list([ai2_name]) == [name]
+    assert model_mod._AI2_TO_OLMO35.apply_list([name]) == [name]
+
+
+_LOAD_NAMES = [
+    "model.layers.0.mixer.q_proj.weight",
+    "model.layers.0.mixer.b_proj.weight",
+    "model.layers.0.mixer.g_a_proj.weight",
+    "model.layers.1.mixer.q_proj.weight",
+    "model.layers.1.mixer.v_proj.weight",
+    "model.layers.1.moe.latent_down.weight",
+    "model.layers.1.moe.latent_up.weight",
+    "model.layers.1.moe.experts.1.gate_proj.weight",
+    "model.layers.1.moe.experts.0.down_proj.weight",
+]
+_AI2_LOAD_NAMES = [
+    "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.self_attn.beta_proj.weight",
+    "model.layers.0.self_attn.g_proj_1.weight",
+    "model.layers.1.self_attn.q_proj.weight",
+    "model.layers.1.self_attn.v_proj.weight",
+    "model.layers.1.mlp.latent_down_proj.weight",
+    "model.layers.1.mlp.latent_up_proj.weight",
+    "model.layers.1.mlp.experts.1.gate_proj.weight",
+    "model.layers.1.mlp.experts.0.down_proj.weight",
+]
+
+
+@pytest.mark.parametrize("names", [_LOAD_NAMES, _AI2_LOAD_NAMES], ids=["olmo35", "ai2"])
 @pytest.mark.parametrize("routed_scale", [8.0, 1.0])
-def test_load_weights_routes_shared_names_by_layer_type(routed_scale):
+def test_load_weights_routes_shared_names_by_layer_type(routed_scale, names):
     """`mixer.q_proj` lands in `fused_qkvb_proj` on a KDA layer and in
     `qkv_proj` on an attention layer; `latent_down` / `latent_up` land in the
     shared MoE's `routed_expert_down_proj` / `routed_expert_up_proj`, the
     latter pre-multiplied by the routed scale; and expert weights go to the
-    fused-MoE parameters with their expert id."""
+    fused-MoE parameters with their expert id. Ai2's names land in the same
+    places."""
     model, calls = _tiny_model_for_loading(routed_scale)
     w = {i: torch.full((1,), float(i)) for i in range(8)}
     latent_up = torch.arange(4, dtype=torch.float32).reshape(2, 2)
-    loaded = model.load_weights(
-        [
-            ("model.layers.0.mixer.q_proj.weight", w[0]),
-            ("model.layers.0.mixer.b_proj.weight", w[1]),
-            ("model.layers.0.mixer.g_a_proj.weight", w[2]),
-            ("model.layers.1.mixer.q_proj.weight", w[3]),
-            ("model.layers.1.mixer.v_proj.weight", w[4]),
-            ("model.layers.1.moe.latent_down.weight", latent_up),
-            ("model.layers.1.moe.latent_up.weight", latent_up),
-            ("model.layers.1.moe.experts.1.gate_proj.weight", w[5]),
-            ("model.layers.1.moe.experts.0.down_proj.weight", w[6]),
-        ]
-    )
+    tensors = [w[0], w[1], w[2], w[3], w[4], latent_up, latent_up, w[5], w[6]]
+    loaded = model.load_weights(list(zip(names, tensors, strict=True)))
 
     def summary(name):
         return [(v.item(), args, kwargs) for _, v, args, kwargs in calls[name]]
@@ -447,6 +717,50 @@ def test_load_weights_routes_shared_names_by_layer_type(routed_scale):
     assert {w13, w2, down, up} <= loaded
     assert "model.layers.0.mixer.fused_qkvb_proj.weight" in loaded
     assert "model.layers.1.mixer.qkv_proj.weight" in loaded
+
+
+def test_load_weights_casts_ai2_dtypes(monkeypatch):
+    """Ai2's release stores q/k/v_conv1d in fp32 and ssmax_scale in bf16; they
+    load into the bf16 conv weights and the fp32 ssmax_scale."""
+    for module in (kda_attention, model_mod):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+    model = model_mod.Olmo35ForCausalLM.__new__(model_mod.Olmo35ForCausalLM)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(num_experts=2, routed_scaling_factor=8.0)
+    kda = nn.Module()
+    kda.mixer = nn.Module()
+    kda.mixer.q_conv1d = kda_attention.CausalDepthwiseConv1d(4, 3)
+    kda.mixer.q_conv1d.weight.data = kda.mixer.q_conv1d.weight.data.bfloat16()
+    attn = nn.Module()
+    attn.mixer = nn.Module()
+    attn.mixer.ssmax_scale = nn.Parameter(torch.ones(2, dtype=torch.float32))
+    set_weight_attrs(
+        attn.mixer.ssmax_scale, {"weight_loader": model_mod._head_sharded_loader(2)}
+    )
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([kda, attn])
+
+    conv = torch.linspace(-1.0, 1.0, 12, dtype=torch.float32).reshape(4, 1, 3) / 3
+    ssmax = torch.tensor([0.7, 1.3], dtype=torch.bfloat16)
+    loaded = model.load_weights(
+        [
+            ("model.layers.0.self_attn.q_conv1d.weight", conv),
+            ("model.layers.1.self_attn.ssmax_scale", ssmax),
+        ]
+    )
+
+    assert loaded == {
+        "model.layers.0.mixer.q_conv1d.weight",
+        "model.layers.1.mixer.ssmax_scale",
+    }
+    conv_weight = kda.mixer.q_conv1d.weight
+    assert conv_weight.dtype == torch.bfloat16
+    torch.testing.assert_close(conv_weight.detach(), conv.bfloat16(), rtol=0, atol=0)
+    assert attn.mixer.ssmax_scale.dtype == torch.float32
+    torch.testing.assert_close(
+        attn.mixer.ssmax_scale.detach(), ssmax.float(), rtol=0, atol=0
+    )
 
 
 def test_load_weights_rejects_unknown_expert_weights():
