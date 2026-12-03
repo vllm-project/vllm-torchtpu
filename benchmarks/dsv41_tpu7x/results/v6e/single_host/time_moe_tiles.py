@@ -27,6 +27,8 @@ from vllm_torchtpu.kernels.fused_moe.v2 import AXIS, WeightFormat, fused_ep_moe_
 
 logging.basicConfig(level=logging.WARNING)
 HID, INTER, EP, G_LOCAL, TOPK, QB = 5120, 2048, 8, 12, 6, 512
+INTER = int(os.environ.get("INTER", INTER))  # the engine pads inter to 2560
+ACT = os.environ.get("ACT", "silu")  # the engine: silu_and_mul_with_clamp
 E = EP * G_LOCAL
 CAPS = [int(c) for c in os.environ.get("CAPS", "128,256,512").split(",")]
 TOKENS = [int(c) for c in os.environ.get("TOKENS", "192,384,768").split(",")]
@@ -38,7 +40,7 @@ HOT_X = float(os.environ.get("HOT_X", "3"))
 mesh = Mesh(np.asarray(jax.devices()[:EP]), axis_names=(AXIS,))
 shard = NamedSharding(mesh, P(AXIS))
 print(
-    f"device={jax.devices()[0].device_kind} hidden={HID} inter={INTER} experts={E} ({G_LOCAL}/rank) topk={TOPK} "
+    f"device={jax.devices()[0].device_kind} hidden={HID} inter={INTER} act={ACT} experts={E} ({G_LOCAL}/rank) topk={TOPK} "
     f"max_tile_rows={host.max_tile_rows()} rungs_override={os.environ.get('MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE')} "
     f"N_LO={N_LO} N_HI={N_HI} REPS={REPS}",
     flush=True,
@@ -94,15 +96,15 @@ def make_inputs(t_rank, routing):
         f"rows/expert mean={rows.mean():.0f} max={rows.max()} min={rows.min()} hot={rows[HOT].tolist() if routing == 'skew' else '-'} "
         f"rows/rank={per_rank.sum(1).tolist()}"
     )
-    tiles = {c: int((-(-per_rank // c)).sum(1).max()) for c in (128, 256, 512)}
-    return jax.device_put(x, shard), jax.device_put(g, shard), desc + f" max-rank tiles@128/256/512={tiles[128]}/{tiles[256]}/{tiles[512]}"
+    tiles = {c: int((-(-per_rank // c)).sum(1).max()) for c in (32, 64, 128, 256, 512)}
+    return jax.device_put(x, shard), jax.device_put(g, shard), desc + f" max-rank tiles@32/64/128/256/512={tiles[32]}/{tiles[64]}/{tiles[128]}/{tiles[256]}/{tiles[512]}"
 
 
 def build(cap):
     def layer(x, g, w1, w2, s1, s2):
         return fused_ep_moe_v2(
             x, w1, w2, s1, s2, g, sharded_plan=True, topk=TOPK, renormalize=True, mesh=mesh,
-            capacity=cap, weight_format=WeightFormat.FP4, rhs_qb=QB,
+            capacity=cap, weight_format=WeightFormat.FP4, rhs_qb=QB, act_fn=ACT,
         )
 
     @jax.jit

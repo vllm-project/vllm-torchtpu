@@ -1,0 +1,7 @@
+device=TPU v6 lite hidden=5120 inter=2048 experts=96 (12/rank) topk=6 max_tile_rows=128 rungs_override=1 N_LO=2 N_HI=10 REPS=7
+OK   cap=128 tokens/rank=192 routing=uniform:   0.763 ms/layer (from medians   0.774; t2=2.29 ms t10=8.39 ms; first 13.0s) vs_cap128=ref finite=True |y|mean=0.03756
+OK   cap=128 tokens/rank=384 routing=uniform:   1.402 ms/layer (from medians   1.408; t2=3.57 ms t10=14.78 ms; first 14.0s) vs_cap128=ref finite=True |y|mean=0.03757
+==== default flags, 3 vs 23
+device=TPU v6 lite hidden=5120 inter=2048 experts=96 (12/rank) topk=6 max_tile_rows=128 rungs_override=1 N_LO=3 N_HI=23 REPS=7
+OK   cap=128 tokens/rank=192 routing=uniform:   0.768 ms/layer (from medians   0.769; t3=3.00 ms t23=18.35 ms; first 13.0s) vs_cap128=ref finite=True |y|mean=0.03756
+OK   cap=128 tokens/rank=384 routing=uniform:   1.396 ms/layer (from medians   1.405; t3=4.98 ms t23=32.89 ms; first 14.0s) vs_cap128=ref finite=True |y|mean=0.03757

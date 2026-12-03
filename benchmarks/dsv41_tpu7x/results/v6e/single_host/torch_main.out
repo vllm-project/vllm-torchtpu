@@ -1,0 +1,6 @@
+rank0 mesh index=3 mesh=OrderedDict({'d': 8}) rungs_override=1 cap_override=128 prefill_role=False op=_JaxCustomOpDef
+weights on device: w1 (12, 5120, 2048) torch.float4_e2m1fn_x2, w2 (12, 2048, 2560), s1 (12, 10, 1, 4096), s2 (12, 4, 1, 5120)
+OK   torch_compile tokens/rank=192:   0.812 ms/layer (from medians   0.812; t2=11.71 ms t10=18.21 ms; warmup 16s/17s) |y|mean=0.03751
+OK   torch_eager   tokens/rank=192:   8.093 ms/layer (from medians   8.091; t3=25.47 ms t23=187.32 ms; warmup 0s/0s) |y|mean=0.03751
+OK   torch_compile tokens/rank=384:   1.448 ms/layer (from medians   1.445; t2=13.02 ms t10=24.61 ms; warmup 16s/16s) |y|mean=0.03749
+OK   torch_eager   tokens/rank=384:   8.720 ms/layer (from medians   8.724; t3=27.36 ms t23=201.76 ms; warmup 12s/0s) |y|mean=0.03749
