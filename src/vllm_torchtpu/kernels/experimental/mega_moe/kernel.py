@@ -70,10 +70,24 @@ _MESH = pl.DeviceIdType.MESH
 # tp_all_reduce_hier's layout table rows and peer order (the two-level all-reduce runs in-kernel).
 _SIB, _POS, _CORE, _AT = hier_ar.SIB, hier_ar.POS, hier_ar.CORE, hier_ar.AT
 _CHIPS, _PEERS = hier_ar._CHIPS, hier_ar._PEERS
+# ar2l (flat protocol, same bits): the order a rank sends to its 7 peers, as XOR masks of its mesh index (tpu7x
+# id layout, mesh index = 2 * chip + core: ^6 / ^7 the diagonal chip's cores, two ICI hops, first; then the x and y
+# neighbours' cores; the sibling, over the on-package link, last). Another layout only reorders the sends.
+_AR2L_ORDER = (6, 7, 2, 3, 4, 5, 1)
+
+
+def _ar2l_split(ar2l, cw):
+    """Column parts per flat chunk under ar2l: the largest k <= ar2l with cw / k whole 128-lane tiles."""
+    for k in range(max(int(ar2l), 1), 0, -1):
+        if cw % k == 0 and (cw // k) % 128 == 0:
+            return k
+    return 1
 # kernels/router_topk.NEG / layers/core/rowmax_topk.NEG
 _NEG = -3.0e38
 _E4M3_MAX = 448.0
-MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale")
+# ar_dup_part / ar_wrong_chunk (ar2l path only): part 0 of every chunk sent in place of the last part; the chunk
+# meant for peer t ^ 1 sent to peer t. Both keep the semaphore byte counts, so they show up as wrong sums.
+MUTATIONS = ("tie_high", "no_scale", "no_mask", "shared_off", "gcol_stale", "ar_dup_part", "ar_wrong_chunk")
 # Shared-expert matmul blocks: gate_up contracts SHARED_CK rows of H per dot, down writes SHARED_CN columns.
 SHARED_CK = 1024
 SHARED_CN = 1536
@@ -179,7 +193,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             w_hbm, s_hbm,
             out_ref, resout_ref, *rest,
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
-            act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False):
+            act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -270,12 +284,29 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 
         def send_all(src_of, target, send_sem, recv_sem):
             out = []
-            for step in range(1, n):
-                t = lax.rem(me + step, n)
-                c = pltpu.make_async_remote_copy(src_of(t), target, send_sem.at[step], recv_sem.at[me],
-                                                 device_id=(t,), device_id_type=_MESH)
-                c.start()
-                out.append(c)
+            if ar2l is None:
+                for step in range(1, n):
+                    t = lax.rem(me + step, n)
+                    c = pltpu.make_async_remote_copy(src_of(t), target, send_sem.at[step], recv_sem.at[me],
+                                                     device_id=(t,), device_id_type=_MESH)
+                    c.start()
+                    out.append(c)
+                return out
+            # ar2l: peers in _AR2L_ORDER (XOR masks of the mesh index: the diagonal chip first, the sibling last),
+            # each chunk as `split` column parts (one DMA each, same bytes). The receiver waits per source on the
+            # whole chunk, so the parts' bytes add up on one semaphore.
+            k = _ar2l_split(ar2l, cw)
+            w = cw // k
+            for mask in _AR2L_ORDER:
+                t = jnp.bitwise_xor(me, mask)
+                src_t = src_of(jnp.bitwise_xor(t, 1) if mutate == "ar_wrong_chunk" else t)
+                for j in range(k):
+                    cols = pl.ds(j * w, w)
+                    scols = pl.ds(0, w) if mutate == "ar_dup_part" and j == k - 1 else cols
+                    c = pltpu.make_async_remote_copy(src_t.at[:, scols], target.at[:, cols], send_sem.at[mask],
+                                                     recv_sem.at[me], device_id=(t,), device_id_type=_MESH)
+                    c.start()
+                    out.append(c)
             return out
 
         def recv_all(dst_of, recv_sem):
@@ -579,7 +610,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
-           ar_shot=0, gate_pre=False):
+           ar_shot=0, gate_pre=False, ar2l=None):
     fs = f2 // 2
     k = h
     nch = (rows - k) // fs
@@ -590,7 +621,7 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
     kern = functools.partial(
         _kernel, n=n, e=e, topk=topk, fs=fs, k=k, nch=nch, slots=slots, eps=eps, routed_scale=routed_scale,
         gate_ek=gate_ek, router_prec=router_prec, bd2=bd2, debug=debug, mutate=mutate, act=act, probe=probe,
-        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre)
+        hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l)
     outs = [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
     if debug:
         outs += [jax.ShapeDtypeStruct((mp, h), BF16), jax.ShapeDtypeStruct((mp, e), F32),
@@ -642,14 +673,14 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         compiler_params=pltpu.CompilerParams(
             collective_id=None if "nobarrier" in parse_probe(probe)[0] else COLLECTIVE_ID,
             vmem_limit_bytes=min(max(used + (12 << 20), 32 << 20), 60 << 20)),
-        name=f"mega_moe{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
+        name=f"mega_moe{'_bd2' if bd2 else ''}{'_h' + hier if hier else ''}{f'_ar2l{ar2l}' if ar2l else ''}-m{mp}-h{h}-e{e}-fs{fs}-n{n}",
     )
 
 
 def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, tw, ts, rank, row_mask=None, *,
              n, topk=4, routed_scale=2.0, eps=1e-6, slots=3, bd2=False, gate_ek=True, router_prec="bf16",
              act="swigluoai", debug=False, mutate=None, interpret=False, auto_bd2=True, probe=None, hier=None,
-             wsplit=1, wdma=False, ar_shot=0, gate_pre=False):
+             wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None):
     """Per rank, under shard_map over the TP mesh (n ranks, rank = this device's mesh index).
 
     x_attn [T, H] bf16: this rank's o_proj partial. residual [T, H] bf16. norm_w [H] f32: the Gemma weight + 1.
@@ -704,7 +735,8 @@ def mega_moe(x_attn, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2,
     call = _build(n, mp, h, e, topk, int(sh_w1.shape[1]), rows, int(ts.shape[1]), f2, slots, float(eps),
                   float(routed_scale), bool(gate_ek), router_prec, bool(bd2), bool(debug), mutate, act,
                   jnp.dtype(gate_w.dtype), jnp.dtype(tw.dtype), jnp.dtype(sh_w1.dtype), bool(interpret), probe,
-                  hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"))
+                  hier_mode, int(wsplit), bool(wdma), int(ar_shot), bool(gate_pre and router_prec != "f32"),
+                  None if ar2l is None or hier_mode is not None else int(ar2l))
     outs = call(rank.reshape(1).astype(jnp.int32), tab, xa, res, norm_w.reshape(1, h).astype(F32),
                 bias.reshape(1, e).astype(F32), mask, sh_s1.reshape(1, -1).astype(F32),
                 sh_s2.reshape(1, h).astype(F32), gate_w, sh_w1, sh_w2, tw, ts)

@@ -19,6 +19,7 @@ Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
 
 import dataclasses
 import functools
+import sys
 
 import numpy as np
 import pytest
@@ -405,3 +406,26 @@ def test_bf16_router_operand_is_bitwise():
     bad = dict(wts, gate_w=w16["gate_w"].at[:, :64].multiply(-1))
     got, _ = _run(8, bad)
     assert not np.array_equal(got[3], base[3])
+
+
+@pytest.mark.parametrize("t,split", [(8, 1), (8, 2), (24, 2), (40, 3)])
+def test_ar2l_is_bitwise(monkeypatch, t, split):
+    """ar2l (flat protocol, peers in topology order, each chunk as `split` column DMAs) gives the flat kernel's
+    bits. H = 2048 so a chunk (256 columns) splits into whole lane tiles (split 3 falls back to 2)."""
+    monkeypatch.setattr(sys.modules[__name__], "H", 2048)
+    wts = _weights(seed=15)
+    base, want = _run(t, wts)
+    got, _ = _run(t, wts, mk_kw=dict(ar2l=split))
+    for a, b, name in zip(got, base, STAGES):
+        assert np.array_equal(a, b), name
+    assert _report(got, want)["residual"]["ndiff"] == 0
+
+
+@pytest.mark.parametrize("mutate", ["ar_dup_part", "ar_wrong_chunk"])
+def test_ar2l_fault_is_caught(monkeypatch, mutate):
+    """Positive controls on the ar2l transfers: a duplicated column part or a chunk sent to the wrong peer turns
+    the residual (the first all-reduce's output) red against the served composition."""
+    monkeypatch.setattr(sys.modules[__name__], "H", 2048)
+    got, want = _run(8, _weights(seed=15), mutate=mutate, mk_kw=dict(ar2l=2))
+    rec = _report(got, want)
+    assert rec["residual"]["ndiff"] > 0 and rec["out"]["rel_l2"] > 1e-2, rec
