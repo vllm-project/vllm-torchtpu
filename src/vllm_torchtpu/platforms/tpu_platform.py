@@ -783,9 +783,6 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
-        "WEIGHT_SYNC_PARALLEL_H2H",
-        "RAIDEN_PARALLELISM",
-        "VERIFY_WEIGHTS",
     ]
 
     @classmethod

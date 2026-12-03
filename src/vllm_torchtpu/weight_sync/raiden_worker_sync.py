@@ -32,7 +32,6 @@ from typing import Any
 import torch
 from vllm.utils.network_utils import get_ip
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.rl.manifest_generator import (
     ALLOWED_SYNC_DTYPES,
@@ -43,8 +42,14 @@ from vllm_torchtpu.rl.weight_conversion import TMP_KEY_PREFIX, validate_manifest
 __all__ = [
     "BoundVariable",
     "DEFAULT_RAIDEN_PARALLELISM",
+    "RAIDEN_RL_AUTO_H2D_KEY",
+    "RAIDEN_RL_BIND_IP_KEY",
+    "RAIDEN_RL_PARALLELISM_KEY",
+    "RAIDEN_RL_VERIFY_WEIGHTS_KEY",
+    "RaidenSyncConfig",
     "RaidenWorkerSync",
     "collect_variables_from_manifest",
+    "get_raiden_sync_config",
 ]
 
 DOMAIN_EP = "ep"
@@ -53,10 +58,14 @@ DOMAIN_REPLICATED = "replicated"
 
 DEFAULT_RAIDEN_PARALLELISM = 4
 
+RAIDEN_RL_AUTO_H2D_KEY = "tpu_raiden_rl_auto_h2d"
+RAIDEN_RL_PARALLELISM_KEY = "tpu_raiden_rl_parallelism"
+RAIDEN_RL_BIND_IP_KEY = "tpu_raiden_rl_bind_ip"
+RAIDEN_RL_VERIFY_WEIGHTS_KEY = "tpu_raiden_rl_verify_weights"
+
 logger = init_logger(__name__)
 
 _ws_lib: Any = None
-_RAIDEN_IMPORT_ERROR: Exception | None = None
 
 _WILDCARD_HOSTS = frozenset(
     {"", "0.0.0.0", "127.0.0.1", "::", "[::]", "::1", "[::1]", "*"}
@@ -64,6 +73,64 @@ _WILDCARD_HOSTS = frozenset(
 _DP_AXIS = "dp"
 _TP_AXIS = "tp"
 _EP_COMBINED_AXIS = "dp,tp"
+
+
+@dataclass(frozen=True)
+class RaidenSyncConfig:
+    """Validated RL Raiden weight-sync defaults from ``additional_config``."""
+
+    auto_h2d: bool = True
+    parallelism: int | None = None
+    bind_ip: str | None = None
+    verify_weights: bool = False
+
+
+def get_raiden_sync_config(vllm_config: Any) -> RaidenSyncConfig:
+    """Parse RL Raiden weight-sync keys from ``vllm_config.additional_config``."""
+    raw = getattr(vllm_config, "additional_config", None)
+    if not isinstance(raw, Mapping):
+        return RaidenSyncConfig()
+
+    auto_h2d = raw.get(RAIDEN_RL_AUTO_H2D_KEY, True)
+    if not isinstance(auto_h2d, bool):
+        raise ValueError(
+            f"additional_config[{RAIDEN_RL_AUTO_H2D_KEY!r}] must be a bool, "
+            f"got {auto_h2d!r}"
+        )
+
+    parallelism = raw.get(RAIDEN_RL_PARALLELISM_KEY)
+    if parallelism is not None and (
+        not isinstance(parallelism, int)
+        or isinstance(parallelism, bool)
+        or parallelism < 1
+    ):
+        raise ValueError(
+            f"additional_config[{RAIDEN_RL_PARALLELISM_KEY!r}] must be an "
+            f"int >= 1, got {parallelism!r}"
+        )
+
+    bind_ip = raw.get(RAIDEN_RL_BIND_IP_KEY)
+    if bind_ip is not None:
+        if not isinstance(bind_ip, str):
+            raise ValueError(
+                f"additional_config[{RAIDEN_RL_BIND_IP_KEY!r}] must be a str, "
+                f"got {bind_ip!r}"
+            )
+        bind_ip = bind_ip.strip() or None
+
+    verify_weights = raw.get(RAIDEN_RL_VERIFY_WEIGHTS_KEY, False)
+    if not isinstance(verify_weights, bool):
+        raise ValueError(
+            f"additional_config[{RAIDEN_RL_VERIFY_WEIGHTS_KEY!r}] must be a "
+            f"bool, got {verify_weights!r}"
+        )
+
+    return RaidenSyncConfig(
+        auto_h2d=auto_h2d,
+        parallelism=parallelism,
+        bind_ip=bind_ip,
+        verify_weights=verify_weights,
+    )
 
 
 @dataclass
@@ -229,15 +296,11 @@ def collect_variables_from_manifest(
 
 
 def _get_ws_lib() -> Any:
-    global _ws_lib, _RAIDEN_IMPORT_ERROR
+    global _ws_lib
     if _ws_lib is None:
-        try:
-            from tpu_sync.api.torch import weight_synchronizer as ws_mod
+        from tpu_sync.api.torch import weight_synchronizer as ws_mod
 
-            _ws_lib = ws_mod
-            _RAIDEN_IMPORT_ERROR = None
-        except (ImportError, OSError) as exc:  # pragma: no cover
-            _RAIDEN_IMPORT_ERROR = exc
+        _ws_lib = ws_mod
     return _ws_lib
 
 
@@ -248,8 +311,8 @@ def _format_host(host: str) -> str:
     return host
 
 
-def local_ip() -> str:
-    return _format_host(envs.RAIDEN_BIND_IP or get_ip())
+def local_ip(bind_ip: str | None = None) -> str:
+    return _format_host(bind_ip if bind_ip else get_ip())
 
 
 def _routable_endpoint(addr: str, fallback_host: str | Callable[[], str]) -> str:
@@ -292,7 +355,7 @@ def _check_bindable(var: BoundVariable) -> None:
         raise ValueError(
             f"{var.name}: expected contiguous root view (offset={t.storage_offset()})"
         )
-    if t.dim() < 1 or t.shape[0] == 0:
+    if t.dim() < 1 or t.numel() == 0:
         raise ValueError(f"{var.name}: empty or 0-D tensor {tuple(t.shape)}")
     if t.data_ptr() == 0:
         raise ValueError(f"{var.name}: unmaterialized tensor (data_ptr=0)")
@@ -312,7 +375,7 @@ class RaidenWorkerSync:
         dp_size: int = 1,
         parallelism: int = DEFAULT_RAIDEN_PARALLELISM,
         bind_ip: str | None = None,
-        auto_h2d: bool | None = None,
+        auto_h2d: bool = True,
     ) -> None:
         self.job_name = job_name
         self.worker_index = int(worker_index)
@@ -324,42 +387,20 @@ class RaidenWorkerSync:
         self.dp_size = int(dp_size)
         _validate_topology(self.tp_rank, self.tp_size, self.dp_rank, self.dp_size)
 
-        raw_bind_ip = (bind_ip if bind_ip is not None else envs.RAIDEN_BIND_IP).strip()
-        self._bind_ip: str | None = raw_bind_ip or None
-        self._parallelism = self.resolve_parallelism(parallelism)
-
-        self._auto_h2d = self.resolve_auto_h2d(auto_h2d)
+        if (
+            not isinstance(parallelism, int)
+            or isinstance(parallelism, bool)
+            or parallelism < 1
+        ):
+            raise ValueError(f"parallelism must be >= 1, got {parallelism!r}.")
+        self._parallelism = parallelism
+        self._bind_ip: str | None = (bind_ip or "").strip() or None
+        self._auto_h2d = bool(auto_h2d)
         self.variables: list[BoundVariable] = []
         self._bound_model: torch.nn.Module | None = None
         self._bound_ptrs: list[int] = []
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
         self._sync: Any = None
-
-    @staticmethod
-    def resolve_auto_h2d(auto_h2d: bool | None) -> bool:
-        return (
-            (not bool(envs.WEIGHT_SYNC_PARALLEL_H2H))
-            if auto_h2d is None
-            else bool(auto_h2d)
-        )
-
-    @staticmethod
-    def resolve_parallelism(parallelism: int) -> int:
-        env_par = envs.RAIDEN_PARALLELISM
-        if env_par is not None:
-            effective = int(env_par)
-            if effective != int(parallelism):
-                logger.warning_once(
-                    "[raiden_sync] RAIDEN_PARALLELISM=%d overrides caller "
-                    "parallelism=%d.",
-                    effective,
-                    int(parallelism),
-                )
-        else:
-            effective = int(parallelism)
-        if effective < 1:
-            raise ValueError(f"parallelism must be >= 1, got {effective}.")
-        return effective
 
     def matches_binding(
         self,
@@ -371,8 +412,10 @@ class RaidenWorkerSync:
         dp_rank: int,
         dp_size: int,
         parallelism: int,
-        auto_h2d: bool | None = None,
+        bind_ip: str | None = None,
+        auto_h2d: bool = True,
     ) -> bool:
+        norm_bind_ip = (bind_ip or "").strip() or None
         return (
             self.job_name,
             self.worker_index,
@@ -381,6 +424,7 @@ class RaidenWorkerSync:
             self.dp_rank,
             self.dp_size,
             self._parallelism,
+            self._bind_ip,
             self._auto_h2d,
         ) == (
             job_name,
@@ -389,8 +433,9 @@ class RaidenWorkerSync:
             int(tp_size),
             int(dp_rank),
             int(dp_size),
-            self.resolve_parallelism(parallelism),
-            self.resolve_auto_h2d(auto_h2d),
+            int(parallelism),
+            norm_bind_ip,
+            bool(auto_h2d),
         )
 
     @property
@@ -421,10 +466,6 @@ class RaidenWorkerSync:
     ) -> None:
         """Bind model parameters on this TPU worker to a 1-chip synchronizer."""
         ws_lib = _get_ws_lib()
-        if ws_lib is None:
-            raise RuntimeError(
-                f"{self.job_name}: tpu_sync is not importable: {_RAIDEN_IMPORT_ERROR}"
-            )
 
         variables = collect_variables_from_manifest(
             model,
@@ -552,7 +593,9 @@ class RaidenWorkerSync:
             sync.h2d()
         # Whole-device sync is required: PyTorch tensor events do not track
         # out-of-band Raiden DMA writes, so synchronize_tensors would not cover them.
-        torch.accelerator.synchronize()
+        from vllm_torchtpu.utils import synchronize_device
+
+        synchronize_device()
         logger.info(
             "[raiden_sync] %s: h2d complete in %.2fs (uuid=%s).",
             self.job_name,
@@ -662,10 +705,13 @@ class RaidenWorkerSync:
                 if 0 <= s_idx < num_shards and addr not in candidates_per_shard[s_idx]:
                     candidates_per_shard[s_idx].append(addr)
 
+        from vllm_torchtpu.utils import ep_rank as compute_ep_rank
+
         replica_rank = (
             self.worker_index * self.dp_size * self.tp_size
-            + self.dp_rank * self.tp_size
-            + self.tp_rank
+            + compute_ep_rank(
+                dp_rank=self.dp_rank, tp_rank=self.tp_rank, tp_size=self.tp_size
+            )
         )
         # Round-robin replicas across candidate NUMA-local NIC endpoints.
         shards_list = [
