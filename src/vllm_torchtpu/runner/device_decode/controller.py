@@ -956,6 +956,15 @@ class DeviceDecodeController:
         if mismatch is None:
             if differs:
                 self._counters[VERIFY_TIES] += 1
+                if self._counters[VERIFY_TIES] == 1:
+                    logger.info(
+                        "VLLM_TPU_DEVICE_DECODE_VERIFY: a verified step's results "
+                        "differ from the stock sampler's only by exact ties or by "
+                        "logprob values within %d float32 ULPs, so device steps "
+                        "stay on. Such steps count as verify_ties and are not "
+                        "logged again.",
+                        _LOGPROB_ULPS,
+                    )
             return None
         self._counters[VERIFY_MISMATCHES] += 1
         self.slots.write_back_stock_chunk(r, plan, stock_tokens, chunk.plan_dev)

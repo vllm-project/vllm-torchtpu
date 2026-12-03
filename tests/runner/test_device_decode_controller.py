@@ -1214,6 +1214,8 @@ def test_verify_mode_takes_a_logprob_one_ulp_off(monkeypatch):
     engine, reference = _verify_engine(monkeypatch)
     verified_before = engine.controller.counters()["verify_steps"]
     _return_a_wrong_first_logprob(monkeypatch, bit=0)
+    log = MagicMock()
+    monkeypatch.setattr(controller_mod, "logger", log)
     for e in (engine, reference):
         e.run_until_done()
     assert engine.tokens == reference.tokens
@@ -1222,8 +1224,11 @@ def test_verify_mode_takes_a_logprob_one_ulp_off(monkeypatch):
     assert counters.get("verify_mismatches", 0) == 0, engine.controller.disabled_reason
     # Every step verified after the change differs by that ULP.
     verified = counters["verify_steps"] - verified_before
-    assert counters[VERIFY_TIES] == verified > 0, counters
+    assert counters[VERIFY_TIES] == verified > 1, counters
     assert engine.controller.enabled
+    # The first tie is logged once, at info level; the later ones only count.
+    ties = [c for c in log.info.call_args_list if "verify_ties" in c.args[0]]
+    assert len(ties) == 1, log.info.call_args_list
 
 
 def test_verify_scores_draw_the_stock_noise_again(monkeypatch):
