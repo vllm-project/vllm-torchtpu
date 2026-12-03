@@ -54,7 +54,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
@@ -62,7 +62,6 @@ if TYPE_CHECKING:
     from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.request import Request
 
     from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
         PoolSpanRegistration,
@@ -233,6 +232,22 @@ class _Stage3TransferGroup:
             return None
         committed = pages[-(speculative + 1)]
         return [committed]
+
+
+def _stage3_handoff_prefix(num_prompt_tokens: int, align_tokens: int) -> int:
+    """Prompt tokens a state-bearing Stage-3 producer computes and publishes.
+
+    One short of the prompt (the decode peer computes the last token for its
+    first logits), or, with ``align_tokens`` (TPU_RAIDEN_HANDOFF_ALIGN_TOKENS),
+    the largest multiple of it below that, so the published running state sits
+    on the decode's block boundary and becomes its cacheable replay
+    checkpoint; the decode recomputes the rest. A prompt shorter than one unit
+    keeps the one-token handoff.
+    """
+    keep = num_prompt_tokens - 1
+    if align_tokens > 0 and keep >= align_tokens:
+        keep = keep // align_tokens * align_tokens
+    return keep
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -1089,20 +1104,21 @@ class TPURaidenConnectorScheduler:
         self.reqs_to_release: dict[ReqId, int] = {}
 
     def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
-        """P-side: drop the last prompt token so P stops where the handoff does.
+        """P-side: truncate the prompt so P stops where the handoff does.
 
-        The transfer always excludes the final prompt token, since D recomputes
-        it to get its first logits. If P computes it anyway, P sits one token
-        ahead of what it publishes, and anything derived from how far P ran
-        disagrees with the transfer extent.
+        By default P drops the final prompt token, since D recomputes it to
+        get its first logits. For state-bearing models, setting
+        ``TPU_RAIDEN_HANDOFF_ALIGN_TOKENS`` truncates further to a multiple of
+        that alignment unit so the published state lands on a cacheable block
+        boundary (prompts shorter than one unit keep the one-token handoff).
 
-        Two things depend on that. Mamba state advances with every token, so
-        shipping h(N) would have D advance the recurrence over token N a second
-        time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
-        sliding window frees pages against `num_computed_tokens` while the
-        connector skips those pages against the transfer extent, and the two
-        disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
+        Two things depend on stopping at the published prefix. Mamba state
+        advances with every token, so shipping h(N) would have D advance the
+        recurrence over token N a second time; stopping at the handoff keeps
+        the published state aligned with D's recompute start. A sliding window
+        frees pages against ``num_computed_tokens`` while the connector skips
+        those pages against the transfer extent, so stopping at N-1 feeds both
+        formulas the same input.
         """
         if request.num_prompt_tokens <= 1:
             return
@@ -1111,9 +1127,25 @@ class TPURaidenConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        next_prompt_token_id = request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        align_tokens = (
+            int(tpu_envs.TPU_RAIDEN_HANDOFF_ALIGN_TOKENS)
+            if self._stage3_has_state_groups()
+            else 0
+        )
+        keep = _stage3_handoff_prefix(int(request.num_prompt_tokens), align_tokens)
+        # The first dropped token: the continuation of the published prefix.
+        next_prompt_token_id = request.prompt_token_ids[keep]
+        while len(request.prompt_token_ids) > keep:
+            request.prompt_token_ids.pop()
+            request._all_token_ids.pop()
+        request.num_prompt_tokens = keep
+        if (
+            isinstance(request, Request)
+            and request.block_hashes
+            and request._block_hasher is not None
+        ):
+            request.block_hashes.clear()
+            request.update_block_hashes()
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True
@@ -1127,7 +1159,7 @@ class TPURaidenConnectorScheduler:
         )
 
     def _stage3_truncates_prompt(self) -> bool:
-        """Whether P must stop one token short of the prompt.
+        """Whether P must stop at the handoff prefix instead of the full prompt.
 
         Mamba state and sliding-window page recycling both key off how far P
         actually ran. A model with neither can run to the end of the prompt,
