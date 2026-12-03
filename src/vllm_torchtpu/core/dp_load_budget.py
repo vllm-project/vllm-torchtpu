@@ -1,0 +1,171 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Step token budget chosen from the server-wide request load.
+
+A smaller prefill chunk shortens every step that carries one, so requests
+that are decoding wait less per token while prompts take more steps. Under
+EP-DP lockstep every rank's step runs at the largest token bucket of any
+rank, so one rank's chunk sets the step time of all of them, and the load
+that decides the trade-off is the whole server's, not one rank's: with
+agentic traffic a rank's own request count is too sparse to tell a light
+server from a busy one.
+
+Every rank of a one-host DP group writes its running and waiting request
+counts into its row of a small shared-memory block. Whichever rank schedules
+folds their sum into one exponentially weighted moving average of the
+server-wide load, kept in the block with the budget level it selects, so
+every rank reads the same level. Rank 0 unlinks the block's file once every
+rank has attached; the mappings keep it alive.
+
+Levels are (load, tokens) pairs: from a smoothed load of ``load`` requests
+the step budget is ``tokens``. A level is left once the load falls below
+``HYSTERESIS`` times its threshold. Below the first level the scheduler keeps
+its configured ``max_num_batched_tokens``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import math
+import mmap
+import os
+import time
+from typing import NamedTuple
+
+import numpy as np
+
+
+class Level(NamedTuple):
+    load: float
+    tokens: int
+
+
+# Measured on DeepSeek-V4.1-Flash AgentX, DP8 lockstep on one 2x2x1 host with
+# max_num_batched_tokens=1024 (client concurrency 4-64 stays below 8 requests,
+# 128-256 sits between, 320 above 48).
+LEVELS = (Level(8.0, 256), Level(48.0, 512))
+TAU_S = 20.0
+HYSTERESIS = 0.75
+
+# State words of the block, after the per-rank rows.
+_T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
+
+
+def select_level(levels: tuple[Level, ...], level: int, load: float) -> int:
+    """The level (-1: none) after ``load``, moving one way per call."""
+    while level + 1 < len(levels) and load >= levels[level + 1].load:
+        level += 1
+    while level >= 0 and load < HYSTERESIS * levels[level].load:
+        level -= 1
+    return level
+
+
+class LoadBudget:
+    """The step token budget for the server-wide load, shared by the ranks of
+    one host.
+
+    ``path`` names the shared block (``None``: one rank, kept in this
+    process). ``clock`` returns seconds on a clock every rank shares.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        world: int,
+        path: str | None,
+        clock=None,
+        levels: tuple[Level, ...] = LEVELS,
+        tau_s: float = TAU_S,
+    ):
+        self.levels = levels
+        self.tau_s = tau_s
+        self.rank = rank
+        self._clock = clock
+        self._fd = None
+        self._path = path
+        # Per rank: attached, running, waiting.
+        nwords = 3 * world + 4
+        if path is None:
+            self._words = np.zeros(nwords, dtype=np.float64)
+        else:
+            self._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            nbytes = nwords * 8
+            with self._locked():
+                if os.fstat(self._fd).st_size < nbytes:
+                    os.ftruncate(self._fd, nbytes)
+            self._mmap = mmap.mmap(self._fd, nbytes)
+            self._words = np.ndarray(nwords, dtype=np.float64, buffer=self._mmap)
+        self._rows = self._words[: 3 * world].reshape(world, 3)
+        self._state = self._words[3 * world :]
+        with self._locked():
+            self._rows[rank] = (1.0, 0.0, 0.0)
+            stale = not self.now() - self._state[_T_LAST] <= 10 * tau_s
+            if rank == 0 or stale:
+                self._state[:] = (-math.inf, 0.0, 0.0, -1.0)
+
+    def now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def _locked(self):
+        return _Flock(self._fd)
+
+    def publish(self, num_running: int, num_waiting: int) -> None:
+        self._rows[self.rank, 1:] = (num_running, num_waiting)
+
+    def budget(self) -> int | None:
+        """The step token budget now, or None below the first level."""
+        with self._locked():
+            if self._path is not None and self.rank == 0 and self._rows[:, 0].all():
+                os.unlink(self._path)
+                self._path = None
+            now = self.now()
+            load = float(self._rows[:, 1:].sum())
+            t_last, ema, load_last, level = self._state
+            if not math.isfinite(t_last):
+                ema = load
+            else:
+                # The load held load_last since t_last.
+                ema += (1.0 - math.exp(-max(now - t_last, 0.0) / self.tau_s)) * (
+                    load_last - ema
+                )
+            level = select_level(self.levels, int(level), ema)
+            self._state[:] = (now, ema, load, float(level))
+        return None if level < 0 else self.levels[level].tokens
+
+    @property
+    def smoothed_load(self) -> float:
+        return float(self._state[_EMA])
+
+
+class _Flock:
+    def __init__(self, fd: int | None):
+        self.fd = fd
+
+    def __enter__(self):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+
+def block_path(parallel_config) -> str:
+    """The shared block of one server's DP group: its ranks share the DP
+    master address, and another server on the host cannot hold the same port."""
+    return (
+        f"/dev/shm/vllm_tpu_dp_load_{os.getuid()}_"
+        f"{parallel_config.data_parallel_master_ip}_"
+        f"{parallel_config.data_parallel_master_port}"
+    )

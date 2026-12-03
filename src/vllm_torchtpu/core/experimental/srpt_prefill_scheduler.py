@@ -42,10 +42,21 @@ still wait while decodes fill the budget.
 Under KV pressure upstream preempts ``running[-1]``, which is the longest
 non-stalled prefill chunk, so a long prompt can be preempted repeatedly.
 
+Step budget by load (core/dp_load_budget.py), under EP-DP lockstep, where
+one rank's prefill chunk sets every rank's step time: from a smoothed count of
+running plus waiting requests over the DP group, both the token budget and the
+input budget of a step are capped at a smaller size, so prompts are chunked
+finer while many requests decode. The cap never goes below what the running
+decodes need; with the FCFS policy decodes run before prefill chunks, so it
+delays prompt tokens, never decodes. ``VLLM_TPU_SRPT_LOAD_BUDGET=0`` turns it
+off.
+
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
 """
 
+import time
+from collections import Counter
 from itertools import chain
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -55,11 +66,13 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core import dp_load_budget
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 _MAX_BACKOFF_SHIFT = 6
+_BUDGET_LOG_INTERVAL_S = 60.0
 
 
 class SrptPrefillScheduler(AsyncScheduler):
@@ -78,8 +91,99 @@ class SrptPrefillScheduler(AsyncScheduler):
             "SrptPrefillScheduler active (max_consecutive_holds=%d)",
             self.max_consecutive_holds,
         )
+        self._load_budget = self._make_load_budget()
+        # Steps per token budget since the last log line.
+        self._budget_steps: Counter[int] = Counter()
+        self._budget_log_at = 0.0
+
+    def _make_load_budget(self) -> dp_load_budget.LoadBudget | None:
+        pc = self.vllm_config.parallel_config
+        lockstep = pc.data_parallel_size > 1 and pc.enable_expert_parallel
+        if not (envs.VLLM_TPU_SRPT_LOAD_BUDGET and lockstep):
+            return None
+        if pc.data_parallel_size_local != pc.data_parallel_size:
+            logger.warning(
+                "SrptPrefillScheduler: step budget by load is off: its load "
+                "board needs every DP rank on one host (%d of %d here)",
+                pc.data_parallel_size_local,
+                pc.data_parallel_size,
+            )
+            return None
+        rank = pc.data_parallel_rank_local
+        logger.info(
+            "SrptPrefillScheduler: step budget by server-wide load %s "
+            "(smoothed over %.0f s; DP rank %d of %d)",
+            dp_load_budget.LEVELS,
+            dp_load_budget.TAU_S,
+            rank,
+            pc.data_parallel_size,
+        )
+        return dp_load_budget.LoadBudget(
+            rank, pc.data_parallel_size, dp_load_budget.block_path(pc)
+        )
+
+    def _publish_load(self) -> None:
+        if self._load_budget is not None:
+            self._load_budget.publish(*self.get_request_counts())
+
+    def _step_budget(self) -> int | None:
+        """The load-chosen cap on this step's token and input budgets, raised
+        to what the running decodes need so none of them waits a step."""
+        if self._load_budget is None:
+            return None
+        self._publish_load()
+        budget = self._load_budget.budget()
+        if budget is None or budget >= self.scheduler_config.max_num_batched_tokens:
+            return None
+        spec = self.vllm_config.speculative_config
+        rows = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+        rows += spec.max_num_new_slots_for_drafting if spec is not None else 0
+        decodes = sum(1 for r in self.running if not r.is_prefill_chunk)
+        return max(budget, decodes * rows)
+
+    def _log_budget(self, tokens: int) -> None:
+        self._budget_steps[tokens] += 1
+        now = time.monotonic()
+        if now < self._budget_log_at:
+            return
+        if self._budget_log_at:
+            logger.info(
+                "SrptPrefillScheduler: step budgets %s over the last %.0f s, "
+                "server-wide load %.1f (smoothed)",
+                dict(sorted(self._budget_steps.items())),
+                _BUDGET_LOG_INTERVAL_S,
+                self._load_budget.smoothed_load,
+            )
+        self._budget_steps.clear()
+        self._budget_log_at = now + _BUDGET_LOG_INTERVAL_S
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        outputs = super().update_from_output(scheduler_output, model_runner_output)
+        # A rank whose requests just finished schedules no further steps.
+        self._publish_load()
+        return outputs
+
+    def finish_requests(self, request_ids, finished_status):
+        finished = super().finish_requests(request_ids, finished_status)
+        self._publish_load()
+        return finished
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        tokens = self.max_num_scheduled_tokens
+        inputs = self.scheduler_config.max_num_batched_tokens
+        budget = self._step_budget()
+        if budget is not None:
+            self.max_num_scheduled_tokens = min(tokens, budget)
+            self.scheduler_config.max_num_batched_tokens = min(inputs, budget)
+        try:
+            return self._schedule(throttle_prefills)
+        finally:
+            self.max_num_scheduled_tokens = tokens
+            self.scheduler_config.max_num_batched_tokens = inputs
+            if self._load_budget is not None:
+                self._log_budget(min(inputs, budget) if budget is not None else inputs)
+
+    def _schedule(self, throttle_prefills: bool) -> SchedulerOutput:
         held: list[Request] = []
         target = None
         prefilling: list[Request] = []

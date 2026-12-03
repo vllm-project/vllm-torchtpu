@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
+    VLLM_TPU_SRPT_LOAD_BUDGET: bool = True
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1472,6 +1473,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
     ),
+    # SrptPrefillScheduler: cap each step's token budget by the smoothed
+    # server-wide request load (core/dp_load_budget.py). 0 keeps
+    # max_num_batched_tokens at every load.
+    "VLLM_TPU_SRPT_LOAD_BUDGET": env_bool("VLLM_TPU_SRPT_LOAD_BUDGET", default=True),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
     # off vLLM's choice when that engine's pending prompt tokens exceed the

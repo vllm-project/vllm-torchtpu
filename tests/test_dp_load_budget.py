@@ -1,0 +1,120 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Step token budget chosen from the server-wide request load."""
+
+import pytest
+
+from vllm_torchtpu.core import dp_load_budget
+from vllm_torchtpu.core.dp_load_budget import Level, LoadBudget, select_level
+
+LEVELS = (Level(8.0, 256), Level(48.0, 512))
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.mark.parametrize(
+    ("level", "load", "expected"),
+    [
+        (-1, 7.9, -1),
+        (-1, 8.0, 0),
+        (-1, 60.0, 1),
+        # Hysteresis: a level holds down to 0.75 x its threshold.
+        (0, 6.0, 0),
+        (0, 5.9, -1),
+        (1, 36.0, 1),
+        (1, 35.9, 0),
+        (1, 2.0, -1),
+    ],
+)
+def test_select_level(level, load, expected):
+    assert select_level(LEVELS, level, load) == expected
+
+
+def test_budget_follows_the_smoothed_load():
+    clock = Clock()
+    budget = LoadBudget(0, 1, None, clock, LEVELS, tau_s=20.0)
+    budget.publish(1, 0)
+    assert budget.budget() is None
+    budget.publish(9, 3)
+    # The new load only counts from now on.
+    assert budget.budget() is None
+    clock.t += 5.0
+    assert budget.budget() is None
+    clock.t += 60.0
+    assert budget.budget() == 256
+    budget.publish(70, 0)
+    budget.budget()
+    clock.t += 100.0
+    assert budget.budget() == 512
+    budget.publish(0, 0)
+    budget.budget()
+    clock.t += 200.0
+    assert budget.budget() is None
+
+
+def test_ranks_of_a_host_share_load_and_level(tmp_path):
+    clock = Clock()
+    path = str(tmp_path / "board")
+    rank0 = LoadBudget(0, 2, path, clock, LEVELS, 20.0)
+    rank1 = LoadBudget(1, 2, path, clock, LEVELS, 20.0)
+    rank0.publish(3, 0)
+    rank1.publish(4, 2)
+    rank0.budget()
+    clock.t += 200.0
+    # Neither rank alone reaches 8 requests; together they hold 9.
+    assert rank1.budget() == 256
+    assert rank0.budget() == 256
+    assert rank0.smoothed_load == pytest.approx(9.0)
+
+
+def test_rank_0_unlinks_the_block_once_every_rank_attached(tmp_path):
+    clock = Clock()
+    path = tmp_path / "board"
+    rank0 = LoadBudget(0, 2, str(path), clock, LEVELS, 20.0)
+    rank0.budget()
+    assert path.exists()
+    rank1 = LoadBudget(1, 2, str(path), clock, LEVELS, 20.0)
+    rank0.budget()
+    assert not path.exists()
+    rank1.publish(9, 0)
+    rank1.budget()
+    clock.t += 200.0
+    assert rank0.budget() == 256
+
+
+def test_a_stale_block_is_reset(tmp_path):
+    clock = Clock()
+    path = str(tmp_path / "board")
+    old = LoadBudget(1, 2, path, clock, LEVELS, 20.0)
+    old.publish(60, 0)
+    old.budget()
+    clock.t += 1000.0
+    old.budget()
+    clock.t += 3600.0
+    new = LoadBudget(1, 2, path, clock, LEVELS, 20.0)
+    assert new.budget() is None
+
+
+def test_block_path_names_the_dp_master():
+    class PC:
+        data_parallel_master_ip = "10.0.0.1"
+        data_parallel_master_port = 29501
+
+    assert dp_load_budget.block_path(PC()).endswith("_10.0.0.1_29501")
