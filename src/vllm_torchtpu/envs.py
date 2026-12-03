@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     TPU_SPEC_SYNTHETIC_INGRAPH_RNG: bool = False
     TPU_SPEC_SYNTHETIC_HEAD_FUSION: bool = False
     TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER: bool = True
+    TPU_SPEC_VERIFY_ROW_SPLIT: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -1980,6 +1981,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER": env_bool(
         "TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", default=True
     ),
+    # Non-greedy spec verify: each TP rank runs the rows' vocabulary-wide
+    # work (argmax, top-k/top-p, softmax, accept gather, recovery) on its
+    # 1/tp block of the verify rows and the ranks all-gather the per-row
+    # results (ids and probability bits). Same tokens bit for bit; 1/tp of
+    # the sampler's [rows, vocab] work and f32 buffers per rank.
+    "TPU_SPEC_VERIFY_ROW_SPLIT": env_bool("TPU_SPEC_VERIFY_ROW_SPLIT", default=False),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
     # identity case), build them and re-source the verify's draft ids in one
