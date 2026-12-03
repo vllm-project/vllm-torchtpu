@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     TPU_MOE_VALID_COUNT_FROM_SORT: bool = False
+    TPU_HBM_PIN_OPERANDS: bool = True
     TPU_MOE_ONEHOT_COMBINE_FLAT: bool = False
     TPU_MOE_ONEHOT_COMBINE_FLAT_MAX_ROUTES: int = 0
     TPU_MOE_BOUNDED_ONEHOT: bool = True
@@ -1279,6 +1280,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # base contraction (the sentinel bucket's base) instead of a separate
     # sum over group_sizes; the one-hot combine's row mask uses it. Exact.
     "TPU_MOE_VALID_COUNT_FROM_SORT": env_bool("TPU_MOE_VALID_COUNT_FROM_SORT"),
+    # Pin the Pallas operands a kernel DMAs itself (the DSpark Markov w2p, the
+    # MSA decode block table of block_scores / fused DCP attention / sparse
+    # attention) to HBM, so XLA does not copy them into VMEM ahead of the call
+    # (kernels/hbm_pin.py). Placement only, same values. Default on.
+    "TPU_HBM_PIN_OPERANDS": env_bool("TPU_HBM_PIN_OPERANDS", True),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
     # small contraction instead of reshaping them to [T, topk] (a lane
