@@ -139,6 +139,9 @@ def _unit_meta(m: MoEEmit, u, t):
 
 def _es_start(m: MoEEmit, i, w, l_idx):
     W, mp, scr = m.W, m.mp, m.scr
+    if mp.fp4:
+        _es_fp4_start(m, i, w, l_idx)
+        return
     if "es" not in W:
         return
     NSS = mp.NSS
@@ -146,6 +149,18 @@ def _es_start(m: MoEEmit, i, w, l_idx):
     pltpu.make_async_copy(
         W["es"].at[l_idx, w], scr["es"].at[s], scr["es_sem"].at[s]
     ).start()
+
+
+def _es_fp4_start(m: MoEEmit, i, w, l_idx):
+    """fp4: expert `i`'s block scales (`es13`, `es2`) into slot `i % NSS`,
+    both on that slot's semaphore."""
+    W, mp, scr = m.W, m.mp, m.scr
+    NSS = mp.NSS
+    s = lax.rem(i, jnp.int32(NSS)) if not isinstance(i, int) else i % NSS
+    for name in ("es13", "es2"):
+        pltpu.make_async_copy(
+            W[name].at[l_idx, w], scr[name].at[s], scr["es_sem"].at[s]
+        ).start()
 
 
 def _arm_issue(m: MoEEmit, r13, r2, w, bank, t, td, gate):
@@ -233,10 +248,17 @@ def fetch_loop(m: MoEEmit, nf, l_idx):
 def es_wait(m: MoEEmit, i):
     """Wait for routed expert `i`'s scale DMA into slot `i % NSS`."""
     W, mp, sc, scr = m.W, m.mp, m.sc, m.scr
-    if "es" not in W:
-        return
     NSS = mp.NSS
     s = i % NSS
+    if mp.fp4:
+        with sc("swait", 3):
+            for name in ("es13", "es2"):
+                pltpu.make_async_copy(
+                    W[name].at[0, 0], scr[name].at[s], scr["es_sem"].at[s]
+                ).wait()
+        return
+    if "es" not in W:
+        return
     with sc("swait", 3):
         pltpu.make_async_copy(
             W["es"].at[0, 0], scr["es"].at[s], scr["es_sem"].at[s]

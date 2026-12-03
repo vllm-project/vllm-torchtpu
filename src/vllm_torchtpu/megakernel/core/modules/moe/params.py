@@ -83,6 +83,8 @@ class MoEParams:
     rb_small: int = RB_SMALL
     rb_chunk: int = 16
     RB_HOIST: bool = False
+    # Routed experts are FP4 uint32 carriers with block-128 scales (`es13` / `es2`).
+    fp4: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,7 @@ def derive_moe_params(
     module_name: str = "moe",
     sh13_scaled: bool = True,
     sh2_scaled: bool = True,
+    fp4: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -329,6 +332,7 @@ def derive_moe_params(
         and ex.MB > RB_SMALL  # one RB_SMALL-row block is the dense path
         and ex.MR <= 128  # per-expert row codes fit one lane row
         and g.E % 128 == 0  # 128-lane rows of the per-expert row counts
+        and not fp4  # rowbucket.py takes fp8 / bf16 tiles and per-channel `es` only
     )
     local_wn = bool(
         tt.local_wn
@@ -381,4 +385,5 @@ def derive_moe_params(
         # Chunks tile MB exactly, so a chunk never runs past the [MB, .] buffers.
         rb_chunk=32 if ex.MB % 32 == 0 else 16,
         RB_HOIST=bool(rb and tt.rb_hoist),
+        fp4=bool(fp4),
     )
