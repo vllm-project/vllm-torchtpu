@@ -95,13 +95,19 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     and its lse row go to the partner as soon as the tile is stored (under
 #     the later tiles' attention), not after the whole attention; no head
 #     split. Bitwise.
+#   ai (with pk): the query heads, candidates and per-token words stay in
+#     HBM (no prologue copies into VMEM before the body starts): the remote
+#     copies read them there, and their local copies run beside the
+#     exchange. Same values: bitwise.
 #   mt: the candidate merge runs transposed (`msa_dcp._merge_kernel_t`: slots on
 #     sublanes, tokens on lanes; each pick reduces on the VPU instead of
 #     across lanes on the XLU): the same picks in the same order (c16 int4
 #     bench: -2.5..-4 us a call at T8..256, rows and pair+rows).
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
-_FUSED_OPT_ITEMS = ("rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et")
+_FUSED_OPT_ITEMS = (
+    "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai",
+)
 
 
 def fused_opt(spec: str | None = None) -> frozenset:
@@ -246,7 +252,8 @@ def _sylvester(n: int, dtype) -> jax.Array:
 
 
 def _kernel_packed(
-    *refs, fp4: bool, rows: bool = False, rows_ahead: int = 0, **kwargs
+    *refs, fp4: bool, rows: bool = False, rows_ahead: int = 0,
+    async_inputs: bool = False, **kwargs,
 ):
     """`_kernel` with the "pk" operands: one scalar prefetch ``[rank, 0, 0,
     0]`` (then the table unless `rows`), the per-token words as one ``[T,
@@ -254,6 +261,9 @@ def _kernel_packed(
     three ``[T, 1]`` scratch refs last that the words are split into.
     `rows_ahead` ("rp"): the scalar prefetch also holds, from word 4, the
     table word of each table-row ring slot's early window copy (-1 none)."""
+    if async_inputs:  # "ai": q, candidates and words in HBM (ANY)
+        tok_v, in_sems = refs[-2:]
+        refs = refs[:-2]
     lp_s, ll_s, base_s = refs[-3:]
     refs = refs[:-3]
     sp = refs[0]
@@ -261,10 +271,24 @@ def _kernel_packed(
     table = () if rows else (refs[1],)
     q_ref, cand_ref, tok_ref = refs[n_sp : n_sp + 3]
     rest = refs[n_sp + 3 :]
-    tok = tok_ref[...]
-    lp_s[...] = tok[:, 0:1]
-    ll_s[...] = tok[:, 0:1] if _MUTATE_PK else tok[:, 1:2]
-    base_s[...] = tok[:, 2:3]
+
+    def split_words(tok_ref=tok_ref):
+        tok = tok_ref[...]
+        lp_s[...] = tok[:, 0:1]
+        ll_s[...] = tok[:, 0:1] if _MUTATE_PK else tok[:, 1:2]
+        base_s[...] = tok[:, 2:3]
+
+    if async_inputs:
+        words = pltpu.make_async_copy(tok_ref, tok_v, in_sems.at[2])
+        words.start()
+
+        def after_inputs():
+            words.wait()
+            split_words(tok_v)
+
+        kwargs["async_in"] = (in_sems, after_inputs)
+    else:
+        split_words()
     # Inputs after the per-token words: [table (rows)], kv, [scale (4-bit)].
     n_tail = (1 if rows else 0) + (2 if fp4 else 1)
     tail_in, rest = rest[:n_tail], rest[n_tail:]
@@ -366,6 +390,7 @@ def _body(
     static_head: bool = False,
     union_sub: bool = False,
     rows_ahead=None,
+    async_in=None,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -455,13 +480,24 @@ def _body(
             other,
             interpret,
         ).start()
-    q_all[mine_heads] = q_ref[...]
-    if not given:
-        cand_all[me] = cand_ref[...]
+    if async_in is None:
+        q_all[mine_heads] = q_ref[...]
+        if not given:
+            cand_all[me] = cand_ref[...]
+    else:  # "ai": the inputs are in HBM; local copies beside the remote ones
+        in_sems, after_inputs = async_in
+        own_q = pltpu.make_async_copy(q_ref, q_all.at[mine_heads], in_sems.at[0])
+        own_c = pltpu.make_async_copy(cand_ref, cand_all.at[me], in_sems.at[1])
+        own_q.start()
+        own_c.start()
     if xin:
         _wait(q_all.at[theirs], recv_sem.at[0])
     if xin and not given:
         _wait(cand_all.at[other], recv_sem.at[1])
+    if async_in is not None:
+        own_q.wait()
+        own_c.wait()
+        after_inputs()
 
     # 2. The global selection, this rank's page keys of it (as
     # `msa_dcp._attend_selected`), and the work list.
@@ -805,12 +841,22 @@ def fused_attend_and_merge(
             ahead.append(jnp.where(b >= 0, start, -1))
         else:
             ahead.append(jnp.asarray(-1, jnp.int32))
+    async_inputs = "ai" in opt
+    if async_inputs and not (packed and selection == "candidates" and not probes):
+        raise ValueError(f"{FUSED_OPT_ENV}: ai needs pk and selection candidates")
     if packed:
         num_sp = 1 if stream_rows else 2
         in_specs = (
-            [vmem] * 3 + ([hbm] if stream_rows else []) + ([hbm, hbm] if fp4 else [hbm])
+            [hbm if async_inputs else vmem] * 3
+            + ([hbm] if stream_rows else [])
+            + ([hbm, hbm] if fp4 else [hbm])
         )
         pk_scratch = [pltpu.VMEM((num_tokens, 1), jnp.int32)] * 3
+        if async_inputs:
+            pk_scratch += [
+                pltpu.VMEM((num_tokens, 3), jnp.int32),
+                pltpu.SemaphoreType.DMA((3,)),
+            ]
     else:
         num_sp = 3 if stream_rows else 4
         in_specs = (
@@ -867,6 +913,7 @@ def fused_attend_and_merge(
         functools.partial(
             _kernel_packed if packed else _kernel,
             **({"rows_ahead": rows_ahead} if rows_ahead else {}),
+            **({"async_inputs": True} if async_inputs else {}),
             fp4=fp4,
             selection=selection,
             rows=stream_rows,
