@@ -128,6 +128,11 @@ VERIFY_TIES = "verify_ties"
 # far more.
 _LOGPROB_ULPS = 8
 
+# Checked right after UNREGISTERED_SHAPE: the step's decode shape compiled,
+# but VLLM_TPU_DEVICE_DECODE_SAMPLERS / _LOGPROBS left its sampler variant's
+# head program out of the warmup, so the step runs on the stock path.
+UNCOMPILED_SAMPLER = "uncompiled_sampler"
+
 # A request whose slot disagrees with the runner on this many checks in a
 # row points at a slot bug, not at a rollback the write-back repairs. A
 # check where every mirror agrees ends the row; a step that never reaches
@@ -276,8 +281,21 @@ class DeviceDecodeController:
             # A device step returns no routed experts.
             ("routed experts", r.vllm_config.aux_output_config.enabled),
             ("enforce_eager", r.model_config.enforce_eager),
+            # VLLM_TPU_DEVICE_DECODE_SAMPLERS and _LOGPROBS name no variant
+            # this configuration reaches, e.g. only "top" at max_logprobs 0.
+            ("no head program to compile", not self.head_variants()),
         )
         return [name for name, unsupported in checks if unsupported]
+
+    def head_variants(self) -> list[SamplerVariant]:
+        """The sampler variants the head compiles for: each one a batch can
+        need under this configuration, kept to the sampler graphs and logprob
+        widths VLLM_TPU_DEVICE_DECODE_SAMPLERS and _LOGPROBS name when set."""
+        return SamplerVariant.all_variants(
+            self.runner,
+            envs.VLLM_TPU_DEVICE_DECODE_SAMPLERS,
+            envs.VLLM_TPU_DEVICE_DECODE_LOGPROBS,
+        )
 
     def precompile_heads(self) -> None:
         """Compiles the head and the stock-path noise programs. Runs from
@@ -287,7 +305,24 @@ class DeviceDecodeController:
         if self.static_gate_failures():
             return
         r = self.runner
-        variants = SamplerVariant.all_variants(r)
+        variants = self.head_variants()
+        samplers = envs.VLLM_TPU_DEVICE_DECODE_SAMPLERS
+        logprobs = envs.VLLM_TPU_DEVICE_DECODE_LOGPROBS
+        if samplers is not None or logprobs is not None:
+            logger.info_once(
+                "VLLM_TPU_DEVICE_DECODE_SAMPLERS=%s, "
+                "VLLM_TPU_DEVICE_DECODE_LOGPROBS=%s: the device-decode head "
+                "compiles %d of the %d sampler variants this configuration "
+                "reaches (%s). A pure-decode step that needs another one runs "
+                "on the stock path.",
+                ",".join(samplers) if samplers is not None else "unset",
+                ",".join(logprobs) if logprobs is not None else "unset",
+                len(variants),
+                len(SamplerVariant.all_variants(r)),
+                ", ".join(
+                    sorted({f"{v.sampler_kind}/{v.logprob_kind}" for v in variants})
+                ),
+            )
         self.registry.update(precompile_head(r, variants, r.num_reqs_paddings))
         self.registry.update(self._precompile_stock_uniform())
 
@@ -575,11 +610,20 @@ class DeviceDecodeController:
             return MROPE_PROMPT_TOKEN
         shape = DecodeShape.for_batch(r, num_reqs)
         variant = SamplerVariant.for_batch(r, num_reqs)
-        if (
-            shape.program_key not in self.registry
-            or head_key(shape.num_reqs_padded, variant) not in self.registry
-        ):
+        if shape.program_key not in self.registry:
             return UNREGISTERED_SHAPE
+        # A compiled variant has a head program for every request bucket.
+        if head_key(shape.num_reqs_padded, variant) not in self.registry:
+            logger.warning_once(
+                "Pure-decode steps that need the device-decode head for the "
+                "%s sampler graph and the %s logprob width run on the stock "
+                "path: the warmup compiled no head program for them "
+                "(VLLM_TPU_DEVICE_DECODE_SAMPLERS, "
+                "VLLM_TPU_DEVICE_DECODE_LOGPROBS).",
+                variant.sampler_kind,
+                variant.logprob_kind,
+            )
+            return UNCOMPILED_SAMPLER
         return shape, variant
 
     def _unsupported_sampling(self, input_batch: Any, req_ids: list[str]) -> bool:
@@ -943,6 +987,15 @@ class DeviceDecodeController:
         if mismatch is None:
             if differs:
                 self._counters[VERIFY_TIES] += 1
+                if self._counters[VERIFY_TIES] == 1:
+                    logger.info(
+                        "VLLM_TPU_DEVICE_DECODE_VERIFY: a verified step's results "
+                        "differ from the stock sampler's only by exact ties or by "
+                        "logprob values within %d float32 ULPs, so device steps "
+                        "stay on. Such steps count as verify_ties and are not "
+                        "logged again.",
+                        _LOGPROB_ULPS,
+                    )
             return None
         self._counters[VERIFY_MISMATCHES] += 1
         self.slots.write_back_stock_chunk(r, plan, stock_tokens, chunk.plan_dev)

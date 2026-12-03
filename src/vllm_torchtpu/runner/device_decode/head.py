@@ -23,7 +23,7 @@ sampler's math (`sampler_math`). Only the uniforms differ: they come from
 given the same uniforms the head and the stock sampler pick the same token.
 """
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +40,14 @@ from vllm_torchtpu.runner.device_decode.rng import counter_uniform_for_rows_impl
 from vllm_torchtpu.utils import synchronize_tensors
 
 NO_LOGPROBS = -1
+# The head's sampler graphs, named by the batches they serve: all greedy;
+# random with no request setting top-k or top-p; random with top-k or top-p
+# (the full-vocabulary graph and, with TPU_SAMPLER_TOPK_CANDIDATES, the
+# candidate-block one). A batch of greedy and random requests is random.
+SAMPLER_KINDS = ("greedy", "random", "top_k_top_p")
+# The head's logprob widths: none; the sampled token's logprob alone, for a
+# batch whose requests ask for `logprobs=0`; that plus the top max_logprobs.
+LOGPROB_KINDS = ("none", "sampled", "top")
 
 
 @dataclass(frozen=True)
@@ -73,16 +81,56 @@ class SamplerVariant:
             num_logprobs,
         )
 
+    @property
+    def sampler_kind(self) -> str:
+        """The SAMPLER_KINDS name of this variant's sampler graph."""
+        if self.all_greedy:
+            return "greedy"
+        return "top_k_top_p" if self.apply_topk_topp else "random"
+
+    @property
+    def logprob_kind(self) -> str:
+        """The LOGPROB_KINDS name of this variant's logprob width."""
+        if self.num_logprobs < 0:
+            return "none"
+        return "sampled" if self.num_logprobs == 0 else "top"
+
     @staticmethod
-    def all_variants(runner: Any) -> list["SamplerVariant"]:
-        """Every variant `for_batch` can return for this runner."""
-        samplers = [
+    def all_variants(
+        runner: Any,
+        samplers: Collection[str] | None = None,
+        logprobs: Collection[str] | None = None,
+    ) -> list["SamplerVariant"]:
+        """Every variant `for_batch` can return for this runner, or only
+        those whose sampler graph is named in `samplers` and whose logprob
+        width is named in `logprobs` (SAMPLER_KINDS and LOGPROB_KINDS names;
+        None keeps every one).
+
+        The configuration bounds the set: the candidate graph needs
+        TPU_SAMPLER_TOPK_CANDIDATES, and the "top" width needs max_logprobs
+        >= 1. "sampled" stays at max_logprobs 0, since vLLM accepts
+        `logprobs=0` whatever max_logprobs is."""
+        _check_kinds("sampler", samplers, SAMPLER_KINDS)
+        _check_kinds("logprob", logprobs, LOGPROB_KINDS)
+        graphs = [
             (False, *variant)
             for variant in random_sampler_variants(runner._topk_candidate_blocks())
         ]
-        samplers.append((True, 0, True))
+        graphs.append((True, 0, True))
         widths = sorted({NO_LOGPROBS, 0, max(runner.model_config.max_logprobs, 0)})
-        return [SamplerVariant(*sampler, k) for sampler in samplers for k in widths]
+        variants = [SamplerVariant(*graph, k) for graph in graphs for k in widths]
+        return [
+            v
+            for v in variants
+            if (samplers is None or v.sampler_kind in samplers)
+            and (logprobs is None or v.logprob_kind in logprobs)
+        ]
+
+
+def _check_kinds(what: str, names: Collection[str] | None, kinds: tuple) -> None:
+    unknown = sorted(set(names or ()) - set(kinds))
+    if unknown:
+        raise ValueError(f"unknown {what} kinds {unknown}; known: {list(kinds)}")
 
 
 def _num_logprobs(max_num_logprobs: int | None, max_logprobs: int) -> int:

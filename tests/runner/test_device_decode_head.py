@@ -17,6 +17,7 @@ int32 buffer that unpacks to the stock dtypes."""
 
 import contextlib
 import functools
+import itertools
 from types import SimpleNamespace
 
 import numpy as np
@@ -32,7 +33,9 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 )
 from vllm_torchtpu.runner.device_decode import head
 from vllm_torchtpu.runner.device_decode.head import (
+    LOGPROB_KINDS,
     NO_LOGPROBS,
+    SAMPLER_KINDS,
     PackedLayout,
     SamplerVariant,
     decode_head,
@@ -608,6 +611,78 @@ def test_all_variants_cover_each_sampler_graph_and_logprob_width():
     runner.model_config.max_logprobs = 0
     runner._topk_candidate_blocks = lambda: 0
     assert len(SamplerVariant.all_variants(runner)) == 3 * 2
+
+
+# The sampler graph and logprob width names of SCENARIOS and LOGPROBS.
+SAMPLER_KIND = {
+    "greedy": "greedy",
+    "random": "random",
+    "top_k_top_p": "top_k_top_p",
+    "candidates": "top_k_top_p",
+}
+LOGPROB_KIND = {None: "none", 0: "sampled", 3: "top"}
+
+
+def test_variant_kinds_name_the_sampling_of_the_batch():
+    for scenario, max_num_logprobs in itertools.product(SCENARIOS, LOGPROBS):
+        variant = SamplerVariant.for_batch(_runner(scenario, 6, max_num_logprobs), 6)
+        assert variant.sampler_kind == SAMPLER_KIND[scenario]
+        assert variant.logprob_kind == LOGPROB_KIND[max_num_logprobs]
+    assert {v.sampler_kind for v in _variants()} == set(SAMPLER_KINDS)
+    assert {v.logprob_kind for v in _variants()} == set(LOGPROB_KINDS)
+
+
+def _subsets(names):
+    return [
+        set(s) for n in range(len(names) + 1) for s in itertools.combinations(names, n)
+    ]
+
+
+def test_named_kinds_keep_exactly_the_batches_they_name():
+    """Restricted to some sampler graphs and logprob widths, `all_variants`
+    still holds the variant of every batch it names, and no other."""
+    for scenario, max_num_logprobs in itertools.product(SCENARIOS, LOGPROBS):
+        runner = _runner(scenario, 6, max_num_logprobs)
+        variant = SamplerVariant.for_batch(runner, 6)
+        reachable = set(SamplerVariant.all_variants(runner))
+        for samplers, logprobs in itertools.product(
+            _subsets(SAMPLER_KINDS), _subsets(LOGPROB_KINDS)
+        ):
+            kept = SamplerVariant.all_variants(runner, samplers, logprobs)
+            assert set(kept) <= reachable
+            named = (
+                SAMPLER_KIND[scenario] in samplers
+                and LOGPROB_KIND[max_num_logprobs] in logprobs
+            )
+            assert (variant in kept) == named
+
+
+def test_named_kinds_within_the_configuration():
+    runner = _runner("random", 6, None)
+    assert SamplerVariant.all_variants(runner, {"random"}, {"sampled"}) == [
+        SamplerVariant(False, 0, False, 0)
+    ]
+    # With TPU_SAMPLER_TOPK_CANDIDATES, "top_k_top_p" keeps both top-k graphs.
+    kept = SamplerVariant.all_variants(runner, {"top_k_top_p"}, {"none"})
+    assert kept == [
+        SamplerVariant(False, 0, True, NO_LOGPROBS),
+        SamplerVariant(False, CANDIDATE_BLOCKS, True, NO_LOGPROBS),
+    ]
+    runner._topk_candidate_blocks = lambda: 0
+    kept = SamplerVariant.all_variants(runner, {"top_k_top_p"}, {"none"})
+    assert kept == [SamplerVariant(False, 0, True, NO_LOGPROBS)]
+    # At max_logprobs 0 no batch asks for top logprobs; logprobs=0 still
+    # takes the sampled token's column.
+    runner.model_config.max_logprobs = 0
+    assert SamplerVariant.all_variants(runner, None, {"top"}) == []
+    assert {v.logprob_kind for v in SamplerVariant.all_variants(runner)} == {
+        "none",
+        "sampled",
+    }
+    with pytest.raises(ValueError, match="unknown sampler kinds"):
+        SamplerVariant.all_variants(runner, {"candidates"}, None)
+    with pytest.raises(ValueError, match="unknown logprob kinds"):
+        SamplerVariant.all_variants(runner, None, {"all"})
 
 
 def test_packed_layout_widths():
