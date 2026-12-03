@@ -494,3 +494,47 @@ class TestRaidenTelemetryDrainOwnership:
             )
             == 2048.0
         )
+
+
+class TestGetFinishedCount:
+    @staticmethod
+    def _multi(child_counts: list[int | None], world_size: int) -> TPUMultiConnector:
+        multi = object.__new__(TPUMultiConnector)
+        multi._vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=world_size)
+        )
+        multi._connectors = [
+            SimpleNamespace(get_finished_count=lambda count=c: count)
+            for c in child_counts
+        ]
+        return multi
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size", "expected"),
+        [
+            ([], 8, None),
+            ([None, None], 8, None),
+            ([None, 0], 8, None),
+            ([None, 8], 8, None),
+            ([0, 8], 8, None),
+            ([2, 2], 8, 2),
+        ],
+    )
+    def test_agrees_after_world_normalization(
+        self, child_counts: list[int | None], world_size: int, expected: int | None
+    ) -> None:
+        assert self._multi(child_counts, world_size).get_finished_count() == expected
+
+    @pytest.mark.parametrize(
+        ("child_counts", "world_size"),
+        [
+            ([None, 2], 8),
+            ([0, 2], 8),
+            ([2, 4], 8),
+        ],
+    )
+    def test_disagreement_raises(
+        self, child_counts: list[int | None], world_size: int
+    ) -> None:
+        with pytest.raises(ValueError, match="different numbers of completion reports"):
+            self._multi(child_counts, world_size).get_finished_count()
