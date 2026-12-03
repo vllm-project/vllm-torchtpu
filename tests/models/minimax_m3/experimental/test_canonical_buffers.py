@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_MINIMAX_M3_CANONICAL_BUFFERS (`canonical_buffers`): after load, no
+"""`canonical_buffers` (always on): after load, no
 parameter or buffer handed to the compiled forward is a view or sits on a
 storage of another shape."""
 
@@ -83,9 +83,3 @@ def test_shared_module_counted_once() -> None:
     found = cb.canonicalize(outer, "t")
     assert sum(f.action == "replaced" for f in found) == 3
     assert _owns_buffer(outer.y.scale4d) and outer.x.scale4d is outer.y.scale4d
-
-
-def test_default_on() -> None:
-    from vllm_torchtpu.models.minimax_m3.experimental import envs
-
-    assert envs.TPU_MINIMAX_M3_CANONICAL_BUFFERS is True

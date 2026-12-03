@@ -148,18 +148,15 @@ class MiniMaxM3Runner(TPUModelRunner):
 
     def load_model(self) -> None:
         super().load_model()
-        if envs.TPU_MINIMAX_M3_CANONICAL_BUFFERS:
-            # Before any trace: a view parameter costs one eager as_strided
-            # program per forward (canonical_buffers.py).
-            from vllm_torchtpu.models.minimax_m3.experimental import (
-                canonical_buffers,
-            )
+        # Before any trace: a view parameter costs one eager as_strided
+        # program per forward (canonical_buffers.py).
+        from vllm_torchtpu.models.minimax_m3.experimental import canonical_buffers
 
-            canonical_buffers.canonicalize(self.model, "target")
-            if self._is_async_drafter:
-                draft = getattr(self._async_drafter, "draft_model", None)
-                if draft is not None:
-                    canonical_buffers.canonicalize(draft, "draft")
+        canonical_buffers.canonicalize(self.model, "target")
+        if self._is_async_drafter:
+            draft = getattr(self._async_drafter, "draft_model", None)
+            if draft is not None:
+                canonical_buffers.canonicalize(draft, "draft")
         self._synthetic_row_rank = self._synthetic_row_split_rank()
         if envs.TPU_SAMPLER_TOP_P_KERNEL:
             from vllm_torchtpu.models.minimax_m3.experimental.sample import (
