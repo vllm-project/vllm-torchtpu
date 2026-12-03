@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -173,6 +174,16 @@ def _fused_loop_state(worker: object) -> tuple[bool, bool]:
     return drafter._mtp_fused_loop is not None, bool(drafter._mtp_fused_loop_warm)
 
 
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
+
+
 @contextlib.contextmanager
 def _serve(
     model_path: str, *, num_spec: int, tp: int = 1, async_scheduling: bool = False
@@ -180,26 +191,41 @@ def _serve(
     speculative_config = (
         {"method": "mtp", "num_speculative_tokens": num_spec} if num_spec else None
     )
-    llm = LLM(
-        model=model_path,
-        skip_tokenizer_init=True,
-        max_model_len=2048,
-        max_num_seqs=8,
-        max_num_batched_tokens=256,
-        compilation_config={"compile_sizes": [16, 64, 256]},
-        tensor_parallel_size=tp,
-        enable_prefix_caching=True,
-        gpu_memory_utilization=0.5,
-        disable_log_stats=False,
-        async_scheduling=async_scheduling,
-        speculative_config=speculative_config,
-    )
+    # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
+    # TP=2 tests do not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent TP=8
+    # tests running in the same pytest process.
+    saved_env = {key: os.environ.get(key) for key in _TPU_LAUNCH_ENV_KEYS}
+    llm: LLM | None = None
     try:
+        for key in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+            os.environ.pop(key, None)
+        llm = LLM(
+            model=model_path,
+            skip_tokenizer_init=True,
+            max_model_len=2048,
+            max_num_seqs=8,
+            max_num_batched_tokens=256,
+            compilation_config={"compile_sizes": [16, 64, 256]},
+            tensor_parallel_size=tp,
+            enable_prefix_caching=True,
+            gpu_memory_utilization=0.5,
+            disable_log_stats=False,
+            async_scheduling=async_scheduling,
+            speculative_config=speculative_config,
+        )
         yield llm
     finally:
         # The tests serve one configuration after another in this process,
         # and each needs the TPU the previous one held.
-        llm.llm_engine.engine_core.shutdown()
+        try:
+            if llm is not None:
+                llm.llm_engine.engine_core.shutdown()
+        finally:
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 def _greedy(llm: LLM, prompts: list[list[int]]) -> SimpleNamespace:
