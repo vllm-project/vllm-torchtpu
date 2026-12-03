@@ -272,6 +272,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only Python step profiler knobs: never affect compiled model graphs.
+    "VLLM_TPU_PY_SAMPLER_S",
+    "VLLM_TPU_PY_SAMPLER_INTERVAL_MS",
+    "VLLM_TPU_PY_SAMPLER_DELAY_S",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
