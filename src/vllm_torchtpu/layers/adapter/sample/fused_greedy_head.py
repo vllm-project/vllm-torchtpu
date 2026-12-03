@@ -20,6 +20,17 @@ class GreedyTokenIds:
     token_ids: torch.Tensor
 
 
+@dataclass
+class RowTokenIds:
+    """The token each logits row selects, in place of its logits: a greedy
+    row's argmax, or a sampled row's draw with the row's draft token excluded.
+    A verify takes these as it takes greedy head IDs (each request emits one
+    row's token), which needs acceptance that reads no target probabilities:
+    greedy rows, or synthetic acceptance."""
+
+    token_ids: torch.Tensor
+
+
 class FusedGreedyHead:
     """Greedy head sharing the original weight with other logits consumers."""
 

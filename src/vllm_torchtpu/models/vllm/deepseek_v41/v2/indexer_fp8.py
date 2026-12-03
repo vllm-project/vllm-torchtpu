@@ -3,6 +3,7 @@
 """Packed FP8 indexer: candidate preparation, scoring, selection and op registration."""
 
 import functools
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -15,6 +16,7 @@ from vllm_torchtpu.kernels.deepseek_v41 import (
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
+    publication,
     streaming_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
@@ -37,8 +39,10 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_PREFILL_QUERY_TILE,
     indexer_query_rows,
     paged_mqa_key_tile,
+    paged_mqa_query_tile,
     topk_reconstruction_threshold,
 )
 
@@ -452,7 +456,9 @@ def _select_fp8_indexer_jax(
     score_width: int,
     *,
     prefill_chunk_rows: int | None = None,
-) -> tuple[jax.Array, jax.Array]:
+    reuse_keys: bool = False,
+    driver: Callable[..., tuple[jax.Array, Any]] | None = None,
+) -> tuple[jax.Array, ...]:
     layout = PackedFP8Layout(*layout_args)
     tokens, width = q.shape[0], score_width
     if tokens == 0:
@@ -513,7 +519,11 @@ def _select_fp8_indexer_jax(
     key_tile = paged_mqa_key_tile(
         width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
     )
-    query_tile = PACKED_FP8_MQA_CONFIG.query_tile
+    query_tile = (
+        PACKED_FP8_MQA_CONFIG.query_tile
+        if prefill_chunk_rows is None
+        else PACKED_FP8_PREFILL_QUERY_TILE
+    )
     capacity = (width + key_tile - 1) // key_tile * key_tile
     pages = page_table[:, : (width + layout.page_size - 1) // layout.page_size]
     pages = jnp.pad(
@@ -544,11 +554,17 @@ def _select_fp8_indexer_jax(
     if query_start_loc.shape != (page_table.shape[0] + 1,):
         raise ValueError("query_start_loc needs one entry per page-table row, plus one")
     # Trailing padding rows belong to the last request, as in safe_requests.
-    query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
-    query_offsets = query_offsets.at[-1].set(tokens)
+    # Element-wise selects rather than `.at[]` updates: XLA keeps an indexed
+    # update of these few words as its own dynamic-update-slice op.
+    entry = jnp.arange(query_start_loc.shape[0])
+    query_offsets = jnp.where(
+        entry == entry.size - 1,
+        tokens,
+        jnp.minimum(query_start_loc.astype(jnp.int32), tokens),
+    )
     if padded > tokens:
         # Tile padding rows own request 0, after its rows once sorted.
-        query_offsets = query_offsets.at[1:].add(padded - tokens)
+        query_offsets = query_offsets + jnp.where(entry >= 1, padded - tokens, 0)
     stream_select = (
         unordered
         and not sparse_logits
@@ -571,16 +587,35 @@ def _select_fp8_indexer_jax(
     # Decode top-k scans only the blocks that can hold a winner. Publishing
     # layers rank the same SparseCore block maxima for their candidates.
     select_block = block_size if publish_rows else _BLOCK_TOPK_BLOCK
-    block_select = (
-        stream_select
-        and prefill_chunk_rows is None
-        and chunk_rows is not None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+    decode_tiles = (
+        stream_select and prefill_chunk_rows is None and chunk_rows is not None
+    )
+    block_select = decode_tiles and block_topk.is_supported(
+        chunk_rows, capacity, topk, select_block, given_maxima=True
+    )
+    # Publishing layers whose block maxima overflow SparseCore VMEM (1M-token
+    # contexts) select over blocks twice as wide, whose maxima block top-k
+    # folds from the scorer's, and publish from the scorer's directly.
+    folded_select = (
+        decode_tiles
+        and publish_rows
+        and not block_select
+        and block_topk.is_supported(
+            chunk_rows,
+            capacity,
+            topk,
+            2 * select_block,
+            given_maxima=True,
+            maxima_block=select_block,
+        )
     )
     pool = banks[0] if len(banks) == 1 else banks
 
-    def score(start, rows, inputs, *, pipelined, group=None):
-        """Scores of `rows` queries from `start`; decode tiles share the inputs."""
+    def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
+        """Scores of `rows` queries from `start`; decode tiles share the inputs.
+
+        `maxima` also returns the scores' block maxima for block top-k.
+        """
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
             inputs[:3]
@@ -605,7 +640,13 @@ def _select_fp8_indexer_jax(
             cache_layout=layout,
             query_start=start if shared else 0,
             query_count=rows,
-            reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            reuse_keys=reuse_keys,
+            # Its readers mask each row at its length, reading -inf at most to
+            # the end of the row's last 8-key block, which a scored tile holds.
+            fill_unscored=not stream_select,
+            # The scorer holds every score; reducing them there saves block
+            # top-k a SparseCore pass over the whole visible row.
+            block_maxima=select_block if maxima else 0,
         )
         if group is None:
             return scores
@@ -655,13 +696,38 @@ def _select_fp8_indexer_jax(
         return output[inverse][:tokens], published[inverse][:tokens]
 
     if not stream_select or chunk_rows is None or chunk_rows > rows or padded != tokens:
+        if driver is not None:
+            raise ValueError("Selection drivers need the pipelined prefill selection")
         return select_serial()
 
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
             inputs[2], tile * chunk_rows, chunk_rows
         )
+        if folded_select:
+            scores, maxima = scores
+            selected = block_topk.block_topk(
+                scores,
+                row_lengths,
+                k=topk,
+                block_size=2 * select_block,
+                maxima=maxima,
+                maxima_block=select_block,
+                scheduling_group_id=group,
+            )
+            return selected, _publish_candidate_blocks(
+                scores,
+                row_lengths,
+                candidates.shape[1],
+                block_size,
+                unordered,
+                block_scores=publication.visible_block_scores(
+                    maxima, row_lengths, block_size=block_size
+                ),
+                scheduling_group_id=group,
+            )
         if block_select:
+            scores, maxima = scores
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
                 scores,
@@ -669,6 +735,7 @@ def _select_fp8_indexer_jax(
                 k=topk,
                 block_size=select_block,
                 publish=candidates.shape[1] if publish_rows else 0,
+                maxima=maxima,
                 scheduling_group_id=group,
             )
         selected = select_topk(
@@ -697,31 +764,100 @@ def _select_fp8_indexer_jax(
     output = jnp.full((tokens, topk), -1, jnp.int32)
     if publish_rows:
         output = (output, jnp.full(candidates.shape, -1, jnp.int32))
-    pipeline = (
-        indexer.pipeline_score_topk_bounded
-        if prefill_chunk_rows is not None or publish_rows
-        else indexer.pipeline_score_topk_unrolled
-    )
-    selected = pipeline(
-        padded // chunk_rows,
-        lambda tile: tile * chunk_rows,
-        lambda start, group: score(
-            start, chunk_rows, inputs, pipelined=True, group=group
-        ),
-        select,
-        write,
-        output,
-    )
-    published = candidates
-    if publish_rows:
-        selected, published = selected
-        published = jnp.where(valid_requests[:, None], published, -1)
     # Batch-wide short-context bypass: every visible key, as in the reference.
     # A select rather than a cond keeps the scoring path free of branches.
     short = jnp.minimum(batch_max.max(), width) <= topk
     ids = jnp.arange(topk, dtype=jnp.int32)
     visible = jnp.where(ids < lengths[:tokens, None], ids, -1)
+    pipeline = (
+        indexer.pipeline_score_topk_bounded
+        if prefill_chunk_rows is not None or publish_rows
+        else indexer.pipeline_score_topk_unrolled
+    )
+    tile_args = (
+        padded // chunk_rows,
+        lambda tile: tile * chunk_rows,
+        lambda start, group: score(
+            start,
+            chunk_rows,
+            inputs,
+            pipelined=True,
+            group=group,
+            maxima=block_select or folded_select,
+        ),
+        select,
+        write,
+        output,
+    )
+    if driver is not None:
+        if prefill_chunk_rows is None or publish_rows:
+            raise ValueError("Selection drivers take prefill selections only")
+
+        def final(tile, selected):
+            start = tile * chunk_rows
+            return jnp.where(short, visible[start : start + chunk_rows], selected)
+
+        selected, driven = driver(*tile_args, final)
+        return jnp.where(short, visible, selected), candidates, driven
+    selected = pipeline(*tile_args)
+    published = candidates
+    if publish_rows:
+        selected, published = selected
+        published = jnp.where(valid_requests[:, None], published, -1)
     return jnp.where(short, visible, selected), published
+
+
+def _prefill_plan(
+    tokens: int,
+    score_width: int,
+    layout_args: tuple[int, ...],
+    topk: int,
+    candidate_write: bool,
+    sparse_logits: bool,
+    unordered: bool,
+) -> tuple[int, int] | None:
+    """Rows per score tile and the resident score width of the overlapped
+    prefill selection, or None where `select_fp8_indexer_jax` scores in one
+    pass."""
+    layout = PackedFP8Layout(*layout_args)
+    width = paged_mqa_key_tile(
+        score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    )
+    capacity = (score_width + width - 1) // width * width
+    chunk = max(
+        PACKED_FP8_PREFILL_QUERY_TILE,
+        _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
+    )
+    if (
+        width >= score_width
+        or chunk >= tokens
+        or tokens % chunk
+        or candidate_write
+        or sparse_logits
+        or not unordered
+        or topk > width
+        or jax.default_backend() != "tpu"
+    ):
+        return None
+    return chunk, min(score_width, width * PACKED_FP8_MQA_CONFIG.key_buffers)
+
+
+def prefill_selection_tile_rows(
+    tokens: int, score_width: int, layout_args: tuple[int, ...], topk: int
+) -> int | None:
+    """Rows per tile when `select_fp8_indexer_driven` can hand each tile's
+    selection of an unordered, candidate-free scorer to a driver."""
+    plan = _prefill_plan(tokens, score_width, layout_args, topk, False, False, True)
+    if plan is None:
+        return None
+    chunk, resident = plan
+    threshold = topk_reconstruction_threshold(topk)
+    if not all(
+        streaming_topk.is_supported(width, topk, reconstruct_threshold=threshold)
+        for width in (resident, score_width)
+    ):
+        return None
+    return chunk
 
 
 def select_fp8_indexer_jax(
@@ -743,6 +879,54 @@ def select_fp8_indexer_jax(
     score_width: int,
 ) -> tuple[jax.Array, jax.Array]:
     """Select exact FP8 scores with a bounded, overlapped prefill working set."""
+    return select_fp8_indexer_driven(
+        q,
+        banks,
+        page_table,
+        weights,
+        lengths,
+        candidates,
+        requests,
+        batch_max,
+        query_start_loc,
+        layout_args,
+        topk,
+        block_size,
+        candidate_write,
+        sparse_logits,
+        unordered,
+        score_width,
+    )
+
+
+def select_fp8_indexer_driven(
+    q: jax.Array,
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    batch_max: jax.Array,
+    query_start_loc: jax.Array,
+    layout_args: tuple[int, ...],
+    topk: int,
+    block_size: int,
+    candidate_write: bool,
+    sparse_logits: bool,
+    unordered: bool,
+    score_width: int,
+    driver: Callable[[], Callable[..., tuple[jax.Array, Any]]] | None = None,
+) -> tuple[jax.Array, ...]:
+    """`select_fp8_indexer_jax`, whose overlapped prefill pipeline a driver
+    may replace.
+
+    ``driver()`` returns a replacement for `pipeline_score_topk_bounded`: it
+    takes that pipeline's arguments, then ``final(tile, selected)``, which
+    applies the batch-wide short-context bypass to one tile's selection, and
+    returns the selection and a result of its own, which is returned after
+    the selection and candidates. It needs `prefill_selection_tile_rows`.
+    """
     arguments = (
         q,
         banks,
@@ -760,38 +944,41 @@ def select_fp8_indexer_jax(
         sparse_logits,
         unordered,
     )
-    layout = PackedFP8Layout(*layout_args)
-    width = paged_mqa_key_tile(
-        score_width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    plan = _prefill_plan(
+        q.shape[0],
+        score_width,
+        layout_args,
+        topk,
+        candidate_write,
+        sparse_logits,
+        unordered,
     )
-    capacity = (score_width + width - 1) // width * width
-    chunk = max(
-        PACKED_FP8_MQA_CONFIG.query_tile,
-        _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
-    )
-    if (
-        width >= score_width
-        or chunk >= q.shape[0]
-        or q.shape[0] % chunk
-        or candidate_write
-        or sparse_logits
-        or not unordered
-        or topk > width
-        or jax.default_backend() != "tpu"
-    ):
+    if plan is None:
+        if driver is not None:
+            raise ValueError("Selection drivers need the overlapped prefill path")
         return _select_fp8_indexer_jax(*arguments, score_width)
+    chunk, resident = plan
 
-    # Preserve score-buffer row boundaries for both widths. Only contexts
-    # covered by one K tile can narrow the scores and retain their keys.
+    def select(width, **kwargs):
+        if driver is not None:
+            kwargs["driver"] = driver()
+        return _select_fp8_indexer_jax(*arguments, width, **kwargs)
+
+    # Preserve score-buffer row boundaries for both widths. Contexts that fit
+    # the scorer's K buffers narrow the scores and keep their keys resident,
+    # which pays only when requests span several query groups: one-group
+    # requests (decode rows) keep the streaming kernel's cross-group prefetch.
     live = (requests >= 0) & (requests < page_table.shape[0])
     longest = jnp.where(live, lengths, 0).max()
     grouped = jnp.all(requests[1:] >= requests[:-1])
+    rows = query_start_loc[-1] - query_start_loc[0]
+    spans = (query_start_loc[1:] > query_start_loc[:-1]).sum()
+    group = paged_mqa_query_tile(PACKED_FP8_PREFILL_QUERY_TILE, q.shape[1])
+    shared_keys = rows >= 2 * group * spans
     return jax.lax.cond(
-        grouped & (longest <= width),
-        lambda: _select_fp8_indexer_jax(*arguments, width, prefill_chunk_rows=chunk),
-        lambda: _select_fp8_indexer_jax(
-            *arguments, score_width, prefill_chunk_rows=chunk
-        ),
+        grouped & shared_keys & (longest <= resident),
+        lambda: select(resident, prefill_chunk_rows=chunk, reuse_keys=True),
+        lambda: select(score_width, prefill_chunk_rows=chunk),
     )
 
 
@@ -829,25 +1016,22 @@ def _select_from_prepared_candidates(
 ) -> jax.Array:
     gathered_candidates = PreparedCandidates(*gathered_candidates)
     lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
-
-    def short():
-        ids = jnp.broadcast_to(
-            jnp.arange(min(topk, context_width), dtype=jnp.int32),
-            (q.shape[0], min(topk, context_width)),
-        )
-        return jnp.where(ids < lengths[:, None], ids, -1)
-
-    return jax.lax.cond(
-        jnp.max(lengths) <= topk,
-        short,
-        lambda: _score_and_select_candidates(
-            q,
-            weights,
-            lengths,
-            gathered_candidates,
-            topk,
-            candidate_block_size,
-            unordered,
-            context_width,
-        ),
+    ids = jnp.broadcast_to(
+        jnp.arange(min(topk, context_width), dtype=jnp.int32),
+        (q.shape[0], min(topk, context_width)),
     )
+    visible = jnp.where(ids < lengths[:, None], ids, -1)
+    selected = _score_and_select_candidates(
+        q,
+        weights,
+        lengths,
+        gathered_candidates,
+        topk,
+        candidate_block_size,
+        unordered,
+        context_width,
+    )
+    # A select, not a cond: a branch costs an overlay load at its entry and
+    # keeps XLA from overlapping the selection with the layer's other work.
+    # Scoring therefore also runs on short contexts and must accept them.
+    return jnp.where(jnp.max(lengths) <= topk, visible, selected)

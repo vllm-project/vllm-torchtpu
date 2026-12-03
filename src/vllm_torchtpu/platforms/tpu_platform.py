@@ -4,6 +4,7 @@
 # especially torch_tpu which might read them at import time.
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
+import functools
 import os
 import time
 from typing import TYPE_CHECKING, Any, Protocol, Union, cast
@@ -363,6 +364,26 @@ def _register_tpu_kv_connectors() -> None:
         KVConnectorFactory.register_connector(name, module_path, name)
 
 
+@functools.lru_cache(maxsize=64)
+def _num_tokens_across_dp_on_device(
+    sizes: tuple[int, ...], dtype: torch.dtype
+) -> torch.Tensor:
+    """The DP token counts as a device tensor, uploaded once per distinct row.
+
+    Under EP-DP lockstep every forward pads to a shared token bucket, so a
+    handful of rows repeat on every step; consumers only read the tensor.
+    """
+    return torch.tensor(sizes, dtype=dtype).to("tpu")
+
+
+def uniform_num_tokens_across_dp(like: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """``torch.full_like(like, num_tokens)``; on TPU the cached upload, so a
+    stage's DP metadata costs no device program per step."""
+    if like.device.type != "tpu":
+        return torch.full_like(like, num_tokens)
+    return _num_tokens_across_dp_on_device((num_tokens,) * like.numel(), like.dtype)
+
+
 class TpuPlatform(Platform):
     # Registered via the `vllm.platform_plugins` entry point in pyproject.toml.
     _enum = PlatformEnum.OOT
@@ -429,9 +450,15 @@ class TpuPlatform(Platform):
         "MOE_FUSED_EP_PUSH_EXCHANGE_TABLES",
         "MOE_FUSED_EP_PUSH_KERNEL_PLAN_TABLES",
         "MOE_FUSED_EP_PUSH_SHARED_EXPERT",
+        "MOE_FUSED_EP_PUSH_SHARED_ADD",
         "MOE_FUSED_EP_PUSH_LIGHT_PREPUSH",
         "MOE_FUSED_EP_PUSH_SINGLE_BARRIER",
+        "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE",
         "MOE_FUSED_EP_PUSH_EARLY_SCALE_SCATTER",
+        "MOE_FUSED_EP_PUSH_ONEHOT_SCALE_SLAB",
+        "MOE_FUSED_EP_PUSH_PAIR_KERNEL",
+        "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL",
+        "MOE_FUSED_EP_PUSH_DECODE_COMBINE",
     ]
 
     # The "Platform" base class has import_kernels() that tries to import
@@ -636,8 +663,9 @@ class TpuPlatform(Platform):
             if t.device.type == "cpu":
                 # Keep host consumers off the device stream. In particular,
                 # Engram needs these sizes before preparing the next chunk.
-                additional["tpu_num_tokens_across_dp_cpu"] = tuple(t.tolist())
-                tpu_t = t.to("tpu")
+                sizes = tuple(t.tolist())
+                additional["tpu_num_tokens_across_dp_cpu"] = sizes
+                tpu_t = _num_tokens_across_dp_on_device(sizes, t.dtype)
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -1002,15 +1030,16 @@ class TpuPlatform(Platform):
 
         if envs.DP_SCHED_ENABLED and parallel_config.data_parallel_size > 1:
             dp_sched_cls = "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
-            if scheduler_config.scheduler_cls != dp_sched_cls:
-                assert scheduler_config.scheduler_cls is None, (
-                    "Cannot have DP_SCHED_ENABLED enabled and also a custom "
-                    "scheduler being provided."
-                )
+            if scheduler_config.scheduler_cls is None:
                 scheduler_config.scheduler_cls = dp_sched_cls
                 logger.info(
                     "Enabled TpuDpScheduler (DP_SCHED_ENABLED=1) for DP=%d.",
                     parallel_config.data_parallel_size,
+                )
+            elif scheduler_config.scheduler_cls != dp_sched_cls:
+                logger.warning(
+                    "DP scheduler is off: scheduler %s is configured.",
+                    scheduler_config.scheduler_cls,
                 )
 
         kv_transfer_config = vllm_config.kv_transfer_config
@@ -1228,14 +1257,14 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     scheduler_config = vllm_config.scheduler_config
     if not envs.TPU_PP_DYNAMIC_CHUNKS:
         return
-    if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
-        logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
-        return
     if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
         logger.warning(
             "Pipeline chunk sizing is off: scheduler %s is configured.",
             scheduler_config.scheduler_cls,
         )
+        return
+    if envs.DP_SCHED_ENABLED and vllm_config.parallel_config.data_parallel_size > 1:
+        logger.warning("Pipeline chunk sizing is off: the DP scheduler is enabled.")
         return
     if not scheduler_config.enable_chunked_prefill:
         logger.warning("Pipeline chunk sizing is off: chunked prefill is disabled.")

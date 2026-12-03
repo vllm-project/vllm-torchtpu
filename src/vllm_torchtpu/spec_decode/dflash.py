@@ -14,6 +14,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
+from vllm_torchtpu.compilation.direct_call import DirectCompiled
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -28,6 +29,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
+    compile_draft_model_call,
     fit_rows,
     maybe_share_embeddings,
     maybe_share_lm_head,
@@ -115,6 +117,11 @@ class DFlashProposer:
         # shape, see `_dummy_kv_update_inputs`.
         self._dummy_kv_input_cache: dict[
             tuple, tuple[list[torch.Tensor], AttentionMetadata]
+        ] = {}
+        # Keyed by (num_tokens, use_max_model_len); lockstep replay shapes,
+        # see `_dummy_draft_forward`.
+        self._dummy_draft_input_cache: dict[
+            tuple[int, bool], tuple[torch.Tensor, torch.Tensor, dict]
         ] = {}
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
@@ -411,7 +418,7 @@ class DFlashProposer:
             draft_lengths = chunk.draft_lengths
             if draft_lengths is None:
                 draft_lengths = self._zero_draft_lengths(num_reqs)
-            input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_next_tokens(
+            input_ids, positions, seq_lens = self._build_inputs_next_tokens(
                 next_tokens_device,
                 query_start_loc_device,
                 position_ids_device,
@@ -790,11 +797,49 @@ class DFlashProposer:
                 f"its query block size {block_size}"
             )
 
+        # A lockstep replay (not `sync`) runs every idle step on the same
+        # inputs: build them once per shape.
+        key = (num_tokens, use_max_model_len)
+        cached = None if sync else self._dummy_draft_input_cache.get(key)
+        if cached is None:
+            cached = self._dummy_draft_inputs(num_tokens, use_max_model_len)
+            if not sync:
+                self._dummy_draft_input_cache[key] = cached
+        input_ids, positions, per_layer_attn_metadata = cached
+        # Every row of a dummy draft forward is padding, as in the runner's
+        # warmup steps.
+        token_padding.mark_padding(0, num_tokens)
+
+        with (
+            # Same contract as propose(): precomputed DP metadata, no
+            # hidden per-forward cross-DP all_reduce.
+            set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
+            draft_tokens_chunk, _ = self._dflash_forward_and_sample(
+                input_ids, positions, block_size
+            )
+            synchronize_tensors(draft_tokens_chunk, wait=sync)
+
+    def _dummy_draft_inputs(
+        self, num_tokens: int, use_max_model_len: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, dict]:
+        """Token ids, positions and draft attention metadata of one dummy
+        draft forward of `num_tokens` (whole query blocks)."""
+        runner = self.runner
+        block_size = self.block_size
         input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(runner.device)
         positions = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
 
         # Map actual request count based on block allocations; the guard
-        # above makes this >= 1.
+        # in `_dummy_draft_forward` makes this >= 1.
         actual_num_reqs = num_tokens // block_size
 
         num_tokens_per_req = num_tokens // actual_num_reqs
@@ -822,27 +867,7 @@ class DFlashProposer:
             position_ids_override=positions,
             padded_num_reqs=actual_num_reqs,
         )
-        # Every row of a dummy draft forward is padding, as in the runner's
-        # warmup steps.
-        token_padding.mark_padding(0, num_tokens)
-
-        with (
-            # Same contract as propose(): precomputed DP metadata, no
-            # hidden per-forward cross-DP all_reduce.
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.vllm_config
-            ),
-        ):
-            draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                input_ids, positions, block_size
-            )
-            synchronize_tensors(draft_tokens_chunk, wait=sync)
+        return input_ids, positions, per_layer_attn_metadata
 
     def _dp_draft_bucket(self) -> int:
         """Draft-forward token bucket every lockstep rank runs this step."""
@@ -914,7 +939,7 @@ class DFlashProposer:
         for _ in range(num_chunks):
             self._dp_dummy_forward()
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @compile_draft_model_call
     def _tpu_precompute_and_update_kv_cache(
         self,
         hidden_states: tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor,
@@ -1026,7 +1051,7 @@ class DFlashProposer:
 
         return hidden_states
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @compile_draft_model_call
     def _dflash_forward_and_sample(
         self,
         input_ids: torch.Tensor,
@@ -1136,7 +1161,25 @@ class DFlashProposer:
         )
         return input_ids, positions, seq_lens
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _build_inputs_next_tokens(self, *args) -> tuple[torch.Tensor, ...]:
+        """``_tpu_build_dflash_inputs_next_tokens`` as one compiled program called
+        directly (``DirectCompiled``): it runs on every decode step, where the
+        per-call ``torch.compile`` wrapper costs more host time than the call.
+        The program reads ``self._max_model_len``, fixed for the proposer's
+        lifetime; it must read no attribute that changes.
+        """
+        # Built on first use (tests build proposers with __new__).
+        build = self.__dict__.get("_direct_build_inputs_next_tokens")
+        if build is None:
+            proposer = self
+
+            def build_inputs(*inputs):
+                return proposer._tpu_build_dflash_inputs_next_tokens(*inputs)
+
+            build = DirectCompiled(build_inputs, backend="tpu")
+            self._direct_build_inputs_next_tokens = build
+        return build(*args)
+
     def _tpu_build_dflash_inputs_next_tokens(
         self,
         next_tokens_device: torch.Tensor,

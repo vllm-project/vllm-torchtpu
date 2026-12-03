@@ -85,6 +85,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Startup, diagnostics, and orchestration only; these do not affect the
     # compiled model or custom-kernel lowering.
     "DP_SCHED_ENABLED",
+    "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS",
     "PYTHON_TRACER_LEVEL",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
@@ -154,6 +155,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     # Only changes LIBTPU_INIT_ARGS, which is hashed on its own.
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
+    # Host-side call path into the same compiled graphs.
+    "VLLM_TPU_SPLIT_DIRECT_CALL",
     # Host-side Dynamic EPLB controller/mover tuning knobs; only
     # TPU_MOE_EPLB_DYNAMIC alters the compiled program.
     # Mode=off is reflected by the effective DYNAMIC flag above.

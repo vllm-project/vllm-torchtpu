@@ -61,6 +61,10 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
+        _ACTIVE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
@@ -120,6 +124,11 @@ PATCHES = (
     # The serving gc policy also owns the engine core's heap (gc_policy.py);
     # the runner arms its own at the end of warmup.
     Patch("vllm_torchtpu.gc_policy:install_engine_core", ("engine_core",)),
+    # Inert until a TpuMultiprocExecutor that packs prompts starts.
+    Patch(
+        "vllm_torchtpu.executors.tpu_multiproc_executor:install_prompt_prepack",
+        ("engine_core",),
+    ),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
@@ -129,6 +138,10 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
+    Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
+    # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
+    Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

@@ -4,7 +4,7 @@ import contextlib
 import dataclasses
 import math
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 import torch.nn.functional as F
@@ -23,6 +23,7 @@ from vllm.models.deepseek_v41 import compressor as compressor_upstream
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 
 from vllm_torchtpu.kernels.experimental import decode_preparation
+from vllm_torchtpu.kernels.mla import paged_swa
 from vllm_torchtpu.layers.adapter.linear_common import (
     WEIGHT_FLIPPED_ATTR,
 )
@@ -139,6 +140,17 @@ def _shift_swa_metadata(metadata, records, shift, page_size):
     return metadata, records
 
 
+def _cached_swa_publish_plan(stage_cache, records):
+    """(plan, group) of a cached CSA2 write-record tensor, built once per
+    stage: every layer sharing ``records`` differs only by a page shift."""
+    plans = [] if stage_cache is None else stage_cache.setdefault("csa2_swa_plan", [])
+    plan = next((p for r, p in plans if r is records), None)
+    if plan is None:
+        plan = (csa2_adapter.swa_publish_plan_for(records[None]), 0)
+        plans.append((records, plan))
+    return plan
+
+
 def _swa_group_tables(metadata, shape):
     """Distinct SWA block tables of this forward, in first-use order.
 
@@ -206,6 +218,13 @@ def _cache_slots(
     return slots
 
 
+# Decode-sized batches look slots up in the flat table. At the 1024-token
+# mixed step the flat gather measured slower overall (the SparseCore SWA
+# publish and the stage-entry all-to-all waited longer), so those keep the 2-D
+# index.
+_FLAT_SLOT_LOOKUP_MAX_TOKENS = 64
+
+
 def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wide):
     if metadata.seq_lens.numel() == 0:
         return torch.full_like(positions, -1)
@@ -217,7 +236,14 @@ def _compute_cache_slots(cache, metadata, positions, *, compress_ratio, ring, wi
     logical = positions // compress_ratio
     columns = torch.zeros_like(logical) if ring else logical // rows_per_page
     columns = columns.clamp(max=table.shape[1] - 1)
-    blocks = table[requests, columns.long() if wide else columns]
+    if positions.shape[0] <= _FLAT_SLOT_LOOKUP_MAX_TOKENS:
+        # One flat lookup (both indices are non-negative on unmasked tokens):
+        # a [request, column] index of the 2-D view materializes the whole
+        # strided table first.
+        flat = requests * table.shape[1] + columns
+        blocks = metadata.block_tables.reshape(-1)[flat.long() if wide else flat]
+    else:
+        blocks = table[requests, columns.long() if wide else columns]
     if wide:
         blocks = blocks.long()
     slots = blocks * rows_per_page + logical % rows_per_page
@@ -493,6 +519,18 @@ def _insert(cache, slots, values, valid):
     write_cache(cache, slots, values, valid)
 
 
+class _IndexerInputs(NamedTuple):
+    """A TP rank's index queries and selection inputs (`_indexer_inputs`)."""
+
+    q: torch.Tensor
+    weights: torch.Tensor
+    lengths: torch.Tensor
+    requests: torch.Tensor
+    candidates: torch.Tensor
+    batch_max: torch.Tensor
+    query_start_loc: torch.Tensor | None
+
+
 def _gather_query_rows(rows):
     """All-gather per-rank query rows (dim 0), padded to 128 lanes."""
     width = rows.shape[-1]
@@ -567,6 +605,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     # once the KV cache is bound (`bind_compressor_layout`).
     _compressor_layout_fields: tuple[int, ...] | None = None
     _swa_query_group_size = 1
+    # Fetch the RoPE rows on SparseCore (`_rope_rows`). That pays only beside
+    # independent TensorCore work; at a stage program's entry the first layer
+    # consumes the rows at once, so the target layers gather on the TensorCore.
+    rope_rows_on_sparse_core = False
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads):
@@ -607,6 +649,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 f"local heads divisible by 8, got {self.n_local_heads}"
             )
         self._fused_wo_b = False
+        # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
+        self._oproj_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
         # other TP sizes write the same CSA2 records through the unfused path.
         self._fused_preprocess = (
@@ -683,7 +727,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             # One kernel projects, normalizes and rotates qr/kv; the
             # compressor projects inside its own kernel.
             assert not self._sp_sharded_input  # TP1; SP needs TP > 1
-            qr, kv = self._qa_kv_norm_rope(hidden_states, positions)
+            # CSA2 publishes take KV as the SparseCore writer's 32-bit words.
+            qr, kv = self._qa_kv_norm_rope(
+                hidden_states, positions, kv_words=self._csa2
+            )
             qr_scale = kv_score = None
             indexer_weights = (
                 _value(self.indexer.weights_proj(hidden_states))
@@ -767,13 +814,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self.kv_norm(qr_kv[:, self.q_lora_rank :]),
         )
 
-    def _qa_kv_norm_rope(self, hidden_states, positions, *, emit_qr=True):
+    def _qa_kv_norm_rope(
+        self, hidden_states, positions, *, emit_qr=True, kv_words=False
+    ):
         """Fused ``_fused_wqa_wkv_gemm`` -> ``_split_qkv_and_norm`` -> SWA ``_rotate``.
 
-        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``.
+        Returns ``(qr, kv)``, or the rotated ``kv`` alone without ``emit_qr``;
+        ``kv_words`` as in `preprocess_ops.qa_rope`.
         """
         layer = self.fused_wqa_wkv
-        return preprocess_ops.qa_rope(emit_qr, self.kv_norm.variance_epsilon)(
+        eps = self.kv_norm.variance_epsilon
+        return preprocess_ops.qa_rope(emit_qr, eps, kv_words)(
             hidden_states,
             layer.weight,
             layer.weight_scale,
@@ -797,8 +848,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             return cached[2]
         # Set at load (runner.utils.relayout_rope_tables) for 64-wide tables.
         pairs = getattr(self, "_tpu_rope_pairs", None)
-        if pairs is not None:
+        if pairs is not None and self.rope_rows_on_sparse_core:
             rows = preprocess_ops.rope_paired_rows_sc()(pairs, positions)
+        elif pairs is not None:
+            rows = preprocess_ops.rope_paired_rows()(pairs, positions)
         else:
             rows = preprocess_ops.rope_rows()(table, positions)
         if stage_cache is not None:
@@ -1230,6 +1283,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         )
         csa2_metadata = csa2_bounds = csa2_write_records = None
         swa_published = False
+        swa_plan_records, swa_shift = None, 0
         if self._csa2:
             if not isinstance(swa_cache, PagedCacheRows):
                 raise ValueError("CSA2 requires a native shared word-row cache")
@@ -1264,15 +1318,22 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 tables = _swa_group_tables(metadata, swa_table.shape)
                 if len(tables) > 1 and any(t is swa.block_tables for t in tables):
                     batched, bounds, records = csa2_adapter.prepare_swa_tables(
-                        tuple(t.reshape(swa_table.shape) for t in tables),
+                        tuple(tables),
                         swa.query_start_loc,
                         positions,
                         minimum,
                         swa_cache,
                         non_causal,
                     )
+                    group_records = [records[g] for g in range(len(tables))]
+                    if records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS:
+                        # One plan program for every group's records, too.
+                        plan = csa2_adapter.swa_publish_plan_for(records)
+                        stage_cache.setdefault("csa2_swa_plan", []).extend(
+                            (r, (plan, g)) for g, r in enumerate(group_records)
+                        )
                     entries.extend(
-                        (table, 0, batched[g], bounds, records[g])
+                        (table, 0, batched[g], bounds, group_records[g])
                         for g, table in enumerate(tables)
                     )
                     cached = next(e for e in entries if e[0] is swa.block_tables)
@@ -1317,13 +1378,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                         csa2_write_records,
                     )
                 )
+                swa_plan_records = csa2_write_records
             else:
-                _, offset, csa2_metadata, csa2_bounds, csa2_write_records = cached
+                _, offset, csa2_metadata, csa2_bounds, swa_plan_records = cached
+                swa_shift = swa_cache.row_offset - offset
                 csa2_metadata, csa2_write_records = _shift_swa_metadata(
-                    csa2_metadata,
-                    csa2_write_records,
-                    swa_cache.row_offset - offset,
-                    rows_per_page,
+                    csa2_metadata, swa_plan_records, swa_shift, rows_per_page
                 )
             swa_valid = csa2_write_records >= 0
             swa_invalid_3d = (~swa_valid)[:, None, None]
@@ -1567,7 +1627,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
             q = preprocess_ops.qb_rope()(
-                qr, self.wq_b.weight, self.wq_b.weight_scale, self._rope_rows(positions)
+                qr,
+                self.wq_b.weight,
+                self.wq_b.weight_scale,
+                self._wq_b_head,
+                self._rope_rows(positions),
             )
         else:
             # V4.1 normalizes qr before projection; neither route renormalizes q.
@@ -1594,7 +1658,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             kv = self._rotate(kv, positions)
         if self._csa2:
             assert csa2_write_records is not None
-            if not swa_published:
+            planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
+            if not swa_published and planned:
+                assert swa_plan_records is not None
+                csa2_adapter.publish_swa_planned(
+                    swa_cache,
+                    csa2_write_records,
+                    kv.reshape(-1, 512),
+                    _cached_swa_publish_plan(stage_cache, swa_plan_records),
+                    swa_shift,
+                )
+            elif not swa_published:
                 csa2_adapter.publish_swa(
                     swa_cache, csa2_write_records, kv.reshape(-1, 512)
                 )
@@ -1639,6 +1713,27 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 source_meta = metadata[self.compressed_cache_prefix]
                 capacity = max(1, self._max_model_len // self.compress_ratio)
                 lengths = ((positions + 1) // self.compress_ratio)[:, None]
+                if self._fuses_source_attention(tiled, stage_cache, capacity):
+                    self._source_attention(
+                        q,
+                        qr,
+                        positions,
+                        requests,
+                        cast(torch.Tensor, weights),
+                        lengths,
+                        swa_valid,
+                        swa_cache,
+                        source,
+                        metadata,
+                        swa.query_start_loc,
+                        cast(torch.Tensor, csa2_metadata),
+                        cast(torch.Tensor, csa2_bounds),
+                        non_causal,
+                        comp_key,
+                        cast(dict, stage_cache),
+                        output,
+                    )
+                    return None
                 if self.indexer is not None:
                     if self._all_indices_fit:
                         logical_compressed = torch.arange(
@@ -1664,6 +1759,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             swa_valid,
                             query_start_loc=keys_meta.query_start_loc,
                         )
+                        if self._fused_preprocess:
+                            # Q-B then runs while the TensorCore waits for the
+                            # SparseCore selection, not beside the KV gather
+                            # the selection feeds, which slows its weight stream.
+                            selected = preprocess_ops.after()(selected, q)
                     if stage_cache is None or not tiled:
                         # Keep the persistent buffer's physical shape across compile
                         # buckets when not sharing stage-scoped main_records directly.
@@ -1703,22 +1803,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     (selected >= 0) & (selected < lengths) & swa_valid[:, None]
                 )
                 if tiled:
-                    if self._fp8_kv:
-                        pages_key = (
-                            "compressed_pages",
-                            self.compressed_cache_prefix,
-                        )
-                        pages = (
-                            stage_cache.get(pages_key)
-                            if stage_cache is not None
-                            else None
-                        )
-                        if pages is None:
-                            pages = main_cache.pages(_block_table(source_meta))
-                            if stage_cache is not None and pages is not None:
-                                stage_cache[pages_key] = pages
-                    else:
-                        pages = None
+                    pages = (
+                        self._compressed_pages(main_cache, source_meta, stage_cache)
+                        if self._fp8_kv
+                        else None
+                    )
                     if pages is not None:
                         # SparseMLA resolves pages itself (Pallas), avoiding a
                         # [tokens, topk] XLA gather of the block table here.
@@ -1764,7 +1853,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     swa.query_start_loc,
                     positions,
                     self.attn_sink,
-                    self._tpu_rope_cache,
+                    # The stage's gathered rows (Q/KV RoPE reads the same table
+                    # rows), not the table: no second gather per stage. The
+                    # stage cache hits on int32 positions (`.int()` is then a
+                    # no-op), as the Q/KV RoPE path requires.
+                    self._rope_rows(positions.int()),
                     csa2_metadata,
                     csa2_bounds,
                     self.compress_ratio,
@@ -1807,6 +1900,108 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         output.copy_(result.masked_fill(swa_invalid_3d, 0))
         return None
 
+    def _compressed_pages(self, main_cache, source_meta, stage_cache):
+        """The compressed cache's physical pages, shared within a stage."""
+        pages_key = ("compressed_pages", self.compressed_cache_prefix)
+        pages = stage_cache.get(pages_key) if stage_cache is not None else None
+        if pages is None:
+            pages = main_cache.pages(_block_table(source_meta))
+            if stage_cache is not None and pages is not None:
+                stage_cache[pages_key] = pages
+        return pages
+
+    def _fuses_source_attention(self, tiled, stage_cache, capacity) -> bool:
+        """Whether this layer selects its own indices and attends to them in
+        one op (`csa2_adapter.source_attention`), which decides per bucket
+        whether to overlap the two."""
+        indexer = self.indexer
+        if (
+            indexer is None
+            or self._all_indices_fit
+            or not (tiled and self._csa2 and self._fp8_kv)
+            or stage_cache is None
+            or get_tensor_model_parallel_world_size() > 1
+            or not isinstance(indexer.indexer_op, SparseMQAIndexer)
+            or indexer.indexer_op.candidate_blocks is not None
+        ):
+            return False
+        # The op's records are 512 wide, as `_fake_source_attention` says.
+        return (
+            isinstance(indexer.k_cache.kv_cache, PackedFP8IndexCacheRows)
+            and indexer.indexer_op.topk_tokens == 512
+            and min(capacity, self.topk_indices_buffer.shape[-1]) == 512
+        )
+
+    def _source_attention(
+        self,
+        q,
+        qr,
+        positions,
+        requests,
+        weights,
+        lengths,
+        swa_valid,
+        swa_cache,
+        source,
+        metadata,
+        swa_starts,
+        csa2_metadata,
+        csa2_bounds,
+        non_causal,
+        comp_key,
+        stage_cache,
+        output,
+    ) -> None:
+        """Select, gather and attend a source layer's main KV in one op, then
+        share its records and gathered KV with this stage's later layers."""
+        indexer = self.indexer
+        keys_meta = metadata[indexer.k_cache.prefix]
+        source_meta = metadata[self.compressed_cache_prefix]
+        main_cache = source.kv_cache
+        pages = self._compressed_pages(main_cache, source_meta, stage_cache)
+        assert pages is not None and keys_meta.query_start_loc is not None
+        inputs = self._indexer_inputs(
+            qr,
+            positions,
+            requests,
+            weights,
+            lengths,
+            swa_valid,
+            keys_meta.query_start_loc,
+        )
+        main_starts = source_meta.query_start_loc
+        result, main_records = csa2_adapter.source_attention(
+            inputs.q,
+            indexer.k_cache.kv_cache,
+            _block_table(keys_meta),
+            inputs.weights,
+            inputs.lengths,
+            inputs.requests,
+            inputs.batch_max,
+            cast(torch.Tensor, inputs.query_start_loc),
+            lengths,
+            swa_valid,
+            q,
+            swa_cache,
+            main_cache,
+            pages,
+            main_starts,
+            swa_starts,
+            positions,
+            self.attn_sink,
+            self._rope_rows(positions.int()),
+            csa2_metadata,
+            csa2_bounds,
+            topk=indexer.indexer_op.topk_tokens,
+            block_size=max(1, indexer.indexer_op.candidate_block_size),
+            score_width=self._index_score_width(),
+            ratio=self.compress_ratio,
+            scale=self.scale,
+            non_causal=non_causal,
+        )
+        stage_cache[comp_key] = (main_cache, pages, main_starts, main_records)
+        output.copy_(result)
+
     def _select_paged_indices(
         self,
         qr,
@@ -1822,14 +2017,64 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         """Select logical indices from the already-published Index-K cache.
 
         ``query_start_loc``: request row boundaries of ``qr``, which spare the
-        FP8 indexer from deriving them from ``requests``.
+        FP8 indexer from deriving them from ``requests``. Candidates are rows
+        [:count] of the shared buffer, as this forward's source layer wrote
+        them; rows past its count are stale, so no reader may read more.
         """
         indexer = self.indexer
         count = qr.shape[0]
-        has_candidates = indexer.indexer_op.candidate_blocks is not None
-        candidate_write = has_candidates and getattr(
-            indexer.indexer_op, "candidate_write", False
+        candidate_write = self._writes_candidates()
+        inputs = self._indexer_inputs(
+            qr, positions, requests, weights, lengths, swa_valid, query_start_loc
         )
+        split = get_tensor_model_parallel_world_size() > 1
+        stage_cache = _active_stage_attn_cache
+        selected, published = indexer.indexer_op(
+            inputs.q,
+            inputs.weights,
+            index_cache,
+            records,
+            inputs.lengths,
+            inputs.requests,
+            candidates=inputs.candidates,
+            batch_max=inputs.batch_max,
+            unordered=self._fp8_kv,
+            score_width=self._index_score_width(),
+            stage_cache=stage_cache if not split else None,
+            query_start_loc=inputs.query_start_loc,
+        )
+        if split:
+            selected = _gather_query_rows(selected)[:count]
+            if candidate_write:
+                published = _gather_query_rows(published)[:count]
+        if candidate_write:
+            if stage_cache is not None:
+                version_key = (
+                    "candidate_publication",
+                    indexer.indexer_op.candidate_source_layer,
+                )
+                stage_cache[version_key] = stage_cache.get(version_key, 0) + 1
+            # Readers are later layers of this forward and take rows [:count]
+            # (see `candidates` in `_indexer_inputs`), never more rows than
+            # this layer has: the rows past it hold stale values, not -1, and
+            # are not read.
+            self.candidate_block_buffer[:count].copy_(published)
+        return selected
+
+    def _writes_candidates(self) -> bool:
+        op = self.indexer.indexer_op
+        return op.candidate_blocks is not None and getattr(op, "candidate_write", False)
+
+    def _index_score_width(self) -> int:
+        return max(1, self._max_model_len // self.compress_ratio)
+
+    def _indexer_inputs(
+        self, qr, positions, requests, weights, lengths, swa_valid, query_start_loc
+    ) -> "_IndexerInputs":
+        """This TP rank's quantized index queries and their selection inputs."""
+        indexer = self.indexer
+        count = qr.shape[0]
+        has_candidates = indexer.indexer_op.candidate_blocks is not None
         candidates = (
             self.candidate_block_buffer[:count]
             if has_candidates
@@ -1933,40 +2178,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 indexer.head_dim,
             )
             weights_part = weights_part.float() * q_scale.squeeze(-1)
-
-        selected, published = indexer.indexer_op(
+        return _IndexerInputs(
             q_part,
             weights_part,
-            index_cache,
-            records,
             lengths_part,
             requests_part,
-            candidates=candidates_part,
-            batch_max=batch_max,
-            unordered=self._fp8_kv,
-            score_width=max(1, self._max_model_len // self.compress_ratio),
-            stage_cache=stage_cache if not split else None,
-            query_start_loc=offsets_part,
+            candidates_part,
+            batch_max,
+            offsets_part,
         )
-        if split:
-            selected = _gather_query_rows(selected)[:count]
-            if candidate_write:
-                published = _gather_query_rows(published)[:count]
-        if candidate_write:
-            if stage_cache is not None:
-                version_key = (
-                    "candidate_publication",
-                    indexer.indexer_op.candidate_source_layer,
-                )
-                stage_cache[version_key] = stage_cache.get(version_key, 0) + 1
-            self.candidate_block_buffer.copy_(
-                torch.nn.functional.pad(
-                    published,
-                    (0, 0, 0, self.candidate_block_buffer.shape[0] - count),
-                    value=-1,
-                )
-            )
-        return selected
 
     def forward_mqa(self, q, kv, positions, output):
         raise RuntimeError("TPU sparse attention is dispatched by _prepare_tpu")
@@ -1999,13 +2219,20 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         if self._fused_preprocess:
             self._flip_compressor_weight()
             self._check_fused_weights()
+            # A copy: rebuilt here whenever wq_b is (re)loaded.
+            head = preprocess_ops.qb_rope_head(self.wq_b.weight)
+            if head.device.type == "tpu":
+                synchronize_tensors([head])
+            self.register_buffer("_wq_b_head", head, persistent=False)
             # Register before TorchDynamo captures the first model forward.
             eps = self.kv_norm.variance_epsilon
             preprocess_ops.rope_rows()
+            preprocess_ops.rope_paired_rows()
             preprocess_ops.rope_paired_rows_sc()
-            preprocess_ops.qa_rope(True, eps)
+            preprocess_ops.qa_rope(True, eps, kv_words=self._csa2)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
+            preprocess_ops.after()
             if self.compressor is not None:
                 ratio = self.compress_ratio
                 if ratio == 2:
@@ -2051,6 +2278,23 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and wo_b_scale.dtype == torch.float32
             and wo_b_scale.shape == (self.hidden_size,)
         )
+
+    def pair_output_projection(self) -> None:
+        """Split decode steps' fused output projection with the chip-mate
+        (``csa2_adapter.build_project_out_pairs``); the runner calls this once
+        the weights are processed."""
+        if not self._fused_wo_b:
+            raise ValueError(
+                f"{self.prefix}: TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT=1 needs the "
+                "fused TP1 FP8 output projection (CSA2 FP8 KV)"
+            )
+        ids = torch.tensor(
+            [csa2_adapter.chip_pair_ids()],
+            dtype=torch.int32,
+            device=self.wo_a.weight.device,
+        )
+        self.register_buffer("_oproj_pair_ids", ids, persistent=False)
+        self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
 
     def _flip_compressor_weight(self):
         """Store the compressor projection as (k, n) for the fused kernel.
@@ -2126,6 +2370,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.dtype == torch.bfloat16
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
+            if self._oproj_pairs_op is not None:
+                return self._oproj_pairs_op(
+                    output,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale.reshape(1, -1),
+                    self.wo_b.weight,
+                    self.wo_b.weight_scale.reshape(1, -1),
+                    self._oproj_pair_ids,
+                )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(
                     output,

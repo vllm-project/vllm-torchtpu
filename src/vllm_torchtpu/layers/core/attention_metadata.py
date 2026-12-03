@@ -15,6 +15,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.direct_call import direct_compile
 from vllm_torchtpu.layers.core.block_table_delta import (
     BlockTableDeltaStager,
     get_stager,
@@ -158,7 +159,8 @@ class AttentionMetadataBuilderContext:
     # ckpt_in_row). Valid only because every context is constructed fresh
     # per chunk: the plan derives from this chunk's seq_lens/ckpt_window,
     # which the key deliberately omits. Do not reuse a context across
-    # chunks.
+    # chunks; the one exception is an idle DP rank's dummy-step context
+    # (`TPUModelRunner._dp_idle_inputs`), whose inputs never change.
     mamba_row_plans: dict[
         tuple[int, int], tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
     ] = field(default_factory=dict)
@@ -206,7 +208,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts)
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@direct_compile(backend="tpu")
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -221,8 +223,9 @@ def _staged_walk_products_compiled(
     order; `mamba_geom` is `((table_geom_index, num_blocks, block_size),
     ...)`; both are static per padding bucket. Returns `tables... +
     states... + (ckpts... if ckpt_window > 1)`. Issued for every staged walk
-    (dummy runs included) so warmup and lockstep ranks dispatch the same
-    program sequence.
+    (dummy runs included) so warmup compiles what serving dispatches, except a
+    walk whose stager hands back an unchanged device copy, which reuses the
+    last outputs (`BlockTableDeltaStager.cached_products`).
     """
     return _staged_walk_products(
         staged_dev, seq_lens, table_geom, mamba_geom, ckpt_window
@@ -593,7 +596,8 @@ def stage_block_table_uploads(
     `ctx.staged_block_tables` (instead of one small per-group H2D per build).
     `gids` limits staging to a subset of groups; None stages every group.
     Dummy runs stage the same layout zero-filled so warmup dispatches the
-    program sequence serving will. Views die with the per-chunk context.
+    program sequence serving will. Views die with the per-chunk context
+    (an idle DP rank keeps its constant dummy context, see `_dp_idle_inputs`).
     """
     if not runner.attn_groups:
         # Pre-initialization dummy runs build metadata before the KV cache
@@ -709,22 +713,29 @@ def stage_block_table_uploads(
         ctx.staged_block_tables = {gid: staged_dev[:length]}
         return
 
-    if staged_dev.device.type == "tpu":
-        products = _staged_walk_products_compiled(
+    # Table-only products depend on nothing but the staged buffer, so an
+    # unchanged device copy gets the last walk's outputs back.
+    geom = tuple(table_geom)
+    reuse = stager is not None and delta_key is not None and not mamba_geom
+    products = None
+    if reuse:
+        assert stager is not None and delta_key is not None
+        products = stager.cached_products(delta_key, staged_dev, geom)
+    if products is None:
+        products = (
+            _staged_walk_products_compiled
+            if staged_dev.device.type == "tpu"
+            else _staged_walk_products
+        )(
             staged_dev,
             ctx.seq_lens,
-            tuple(table_geom),
+            geom,
             tuple(mamba_geom),
             ctx.mamba_ckpt_window,
         )
-    else:
-        products = _staged_walk_products(
-            staged_dev,
-            ctx.seq_lens,
-            tuple(table_geom),
-            tuple(mamba_geom),
-            ctx.mamba_ckpt_window,
-        )
+        if reuse:
+            assert stager is not None and delta_key is not None
+            stager.keep_products(delta_key, staged_dev, geom, products)
 
     n_tables = len(entries)
     n_mamba = len(mamba_geom)

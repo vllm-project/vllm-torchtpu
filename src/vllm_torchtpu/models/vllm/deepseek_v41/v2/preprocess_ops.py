@@ -80,6 +80,16 @@ def _tag(eps: float) -> str:
     return float(eps).hex().replace(".", "_").replace("+", "p").replace("-", "m")
 
 
+def _after(x: jax.Array, dep: jax.Array) -> jax.Array:
+    return jax.lax.optimization_barrier((x, dep))[0]
+
+
+def after() -> Any:
+    """``(x, dep) -> x``, released only once ``dep`` exists: ``dep``'s
+    producer runs before ``x``'s consumers, which XLA may otherwise reorder."""
+    return _get("after", lambda: (_after, lambda x, dep: torch.empty_like(x)))
+
+
 def rope_rows() -> Any:
     """``(cos_sin_cache, positions) -> [T, rotary_dim]`` FP32 rows, clamped."""
     blocked = envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER
@@ -88,6 +98,18 @@ def rope_rows() -> Any:
         lambda: (
             rope_gather.gather_rows_blocked if blocked else rope_gather.gather_rows,
             lambda cache, pos: cache.new_empty((pos.shape[0], cache.shape[1])),
+        ),
+    )
+
+
+def rope_paired_rows() -> Any:
+    """``(pairs, positions) -> [T, rotary_dim]`` rows of a two-row-packed table,
+    fetched on the TensorCore."""
+    return _get(
+        "rope_paired_rows",
+        lambda: (
+            rope_gather.gather_paired_rows,
+            lambda pairs, pos: pairs.new_empty((pos.shape[0], pairs.shape[1] // 2)),
         ),
     )
 
@@ -104,19 +126,27 @@ def rope_paired_rows_sc() -> Any:
     )
 
 
-def _qa(x, weight, scale, gamma_qr, gamma_kv, rows, *, eps, emit_qr):
+def _qa(x, weight, scale, gamma_qr, gamma_kv, rows, *, eps, emit_qr, kv_words):
     if not x.shape[0]:  # empty dummy batches
         return (
             jnp.zeros((0, gamma_qr.shape[0]), jnp.bfloat16),
-            jnp.zeros((0, gamma_kv.shape[0]), jnp.bfloat16),
+            jnp.zeros((0, gamma_kv.shape[0]), jnp.int32 if kv_words else jnp.bfloat16),
         )
     return qa_kernel.fused_qa_kv_norm_rope(
-        x, weight, scale, gamma_qr, gamma_kv, rows, eps=eps, emit_qr=emit_qr
+        x,
+        weight,
+        scale,
+        gamma_qr,
+        gamma_kv,
+        rows,
+        eps=eps,
+        emit_qr=emit_qr,
+        kv_words=kv_words,
     )
 
 
-def _qa_bridge(emit_qr: bool, eps: float):
-    run = functools.partial(_qa, eps=eps, emit_qr=emit_qr)
+def _qa_bridge(emit_qr: bool, eps: float, kv_words: bool):
+    run = functools.partial(_qa, eps=eps, emit_qr=emit_qr, kv_words=kv_words)
     if emit_qr:
 
         def qa_kv_norm_rope(
@@ -144,27 +174,37 @@ def _qa_bridge(emit_qr: bool, eps: float):
     return kv_norm_rope
 
 
-def _qa_fake(emit_qr):
+def _qa_fake(emit_qr, kv_words):
     def fake(x, weight, weight_scale, gamma_qr, gamma_kv, rope_rows):
-        kv = x.new_empty((x.shape[0], gamma_kv.shape[0]))
+        kv = x.new_empty(
+            (x.shape[0], gamma_kv.shape[0]),
+            dtype=torch.int32 if kv_words else x.dtype,
+        )
         return (x.new_empty((x.shape[0], gamma_qr.shape[0])), kv) if emit_qr else kv
 
     return fake
 
 
-def qa_rope(emit_qr: bool, eps: float) -> Any:
+def qa_rope(emit_qr: bool, eps: float, kv_words: bool = False) -> Any:
     """``(x, w, scale, gamma_qr, gamma_kv, rope_rows) -> (qr, kv)`` or ``kv``.
 
     KV leaves rotated; ``emit_qr=False`` projects only the KV columns.
+    ``kv_words`` returns KV as INT32 words of its BF16 bits, the form the
+    planned SWA publisher reads without widening it again.
     """
     return _get(
-        f"qa_kv_norm_rope{'' if emit_qr else '_kv'}_e{_tag(eps)}",
-        lambda: (_qa_bridge(emit_qr, eps), _qa_fake(emit_qr)),
+        f"qa_kv_norm_rope{'' if emit_qr else '_kv'}{'_words' if kv_words else ''}"
+        f"_e{_tag(eps)}",
+        lambda: (_qa_bridge(emit_qr, eps, kv_words), _qa_fake(emit_qr, kv_words)),
     )
 
 
 def _qb(
-    qr: jax.Array, weight: jax.Array, weight_scale: jax.Array, rope_rows: jax.Array
+    qr: jax.Array,
+    weight: jax.Array,
+    weight_scale: jax.Array,
+    weight_head: jax.Array,
+    rope_rows: jax.Array,
 ) -> jax.Array:
     if not qr.shape[0]:
         return jnp.zeros((0, weight.shape[1] // _HEAD_DIM, _HEAD_DIM), jnp.bfloat16)
@@ -174,16 +214,25 @@ def _qb(
         weight_scale,
         rope_rows,
         exact_rows=envs.TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS,
+        head=weight_head,
     )
 
 
-def _qb_fake(qr, weight, weight_scale, rope_rows):
+def _qb_fake(qr, weight, weight_scale, weight_head, rope_rows):
     return qr.new_empty((qr.shape[0], weight.shape[1] // _HEAD_DIM, _HEAD_DIM))
 
 
 def qb_rope() -> Any:
-    """``(qr, w, scale, rope_rows) -> q [T, heads, 512]`` with RoPE applied."""
+    """``(qr, w, scale, w_head, rope_rows) -> q [T, heads, 512]`` with RoPE
+    applied; ``w_head`` is ``qb_rope_head(w)``."""
     return _get("qb_rope", lambda: (_qb, _qb_fake))
+
+
+def qb_rope_head(weight: torch.Tensor) -> torch.Tensor:
+    """The ``head`` columns ``qb_rope`` reads from VMEM: a copy, made at load."""
+    rank, width = weight.shape
+    columns = qb_kernel.head_columns(rank, width // _HEAD_DIM, _HEAD_DIM)
+    return weight[:, :columns].contiguous()
 
 
 def _compress(ratio, eps, x, weight, gamma, rows, has_prev, valid, *state_and_ring):

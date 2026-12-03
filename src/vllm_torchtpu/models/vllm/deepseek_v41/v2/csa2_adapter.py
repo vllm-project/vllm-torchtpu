@@ -10,23 +10,48 @@ import jax.numpy as jnp
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.attention_preprocessing import rope_gather
 from vllm_torchtpu.kernels.deepseek_v4.o_projection import wo_a_projection
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    config as indexer_config,
+)
 from vllm_torchtpu.kernels.deepseek_v41 import output_projection
 from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import (
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
+    record_rows,
+    resolve_main_records,
 )
 from vllm_torchtpu.kernels.deepseek_v41.csa2.csa2 import csa2
 from vllm_torchtpu.kernels.deepseek_v41.csa2.pipeline import (
+    ChunkedAttention,
     csa2_gather_chunk_size,
     csa2_pipeline,
 )
-from vllm_torchtpu.kernels.mla.paged_swa import swa_word_pages, write_swa_word_pool
+from vllm_torchtpu.kernels.deepseek_v41.csa2.swa_metadata import (
+    prepare_swa_metadata_tables,
+)
+from vllm_torchtpu.kernels.mla.paged_swa import (
+    SwaPublishPlan,
+    swa_plan_slots,
+    swa_publish_plan,
+    swa_word_pages,
+    write_swa_word_pool,
+    write_swa_word_pool_planned,
+)
+from vllm_torchtpu.logger import init_logger
+
+from .indexer_fp8 import (
+    prefill_selection_tile_rows,
+    select_fp8_indexer_driven,
+    select_fp8_indexer_jax,
+)
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from .cache import PagedCacheRows
+    from .indexer_cache import PackedFP8IndexCacheRows
 
 _ops: dict[str, Any] = {}
 
@@ -72,20 +97,72 @@ def _publish_swa_banked(
     return write_swa_word_pool((raw, high), records, values, page_size=page_size)
 
 
-def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
-    # Q/K already carry RoPE; CSA2 consumes this small inverse-rotation table.
-    table = rope_gather.by_row_blocks(
-        lambda rows: cos_sin[rows],
-        positions,
-        envs.TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER,
-    ).astype(jnp.float32)
+def _swa_publish_plan(records: jax.Array) -> tuple[jax.Array, ...]:
+    return tuple(swa_publish_plan(records))
+
+
+def _fake_swa_publish_plan(records):
+    groups, slots = records.shape[0], swa_plan_slots(records.shape[1])
+    return (
+        records.new_empty((groups * 3 * slots,)),
+        records.new_empty((groups * slots, 128)),
+    )
+
+
+def _publish_swa_planned(
+    raw: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> jax.Array:
+    return write_swa_word_pool_planned(
+        raw,
+        records,
+        values,
+        SwaPublishPlan(rows, masks),
+        group=group,
+        shift=shift,
+        page_size=page_size,
+    )
+
+
+def _publish_swa_planned_banked(
+    raw: jax.Array,
+    high: jax.Array,
+    records: jax.Array,
+    values: jax.Array,
+    rows: jax.Array,
+    masks: jax.Array,
+    group: int,
+    shift: int,
+    page_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    return write_swa_word_pool_planned(
+        (raw, high),
+        records,
+        values,
+        SwaPublishPlan(rows, masks),
+        group=group,
+        shift=shift,
+        page_size=page_size,
+    )
+
+
+def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
+    """CSA2's small inverse-rotation table from the RoPE rows [T, 64] of the
+    query positions (Q/K already carry RoPE)."""
+    table = rope_rows.astype(jnp.float32)
+    tokens = table.shape[0]
     cos = jnp.concatenate(
-        (jnp.ones((positions.shape[0], 64)), jnp.repeat(table[:, :32], 2, axis=1)),
-        axis=1,
+        (jnp.ones((tokens, 64)), jnp.repeat(table[:, :32], 2, axis=1)), axis=1
     )
     sin = jnp.repeat(table[:, 32:], 2, axis=1)
     sin *= jnp.where(jnp.arange(64) % 2 == 0, 1.0, -1.0)
-    sin = jnp.concatenate((jnp.zeros((positions.shape[0], 64)), sin), axis=1)
+    sin = jnp.concatenate((jnp.zeros((tokens, 64)), sin), axis=1)
     return jnp.stack((cos, sin), axis=1)
 
 
@@ -98,7 +175,7 @@ def _attend(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     counts: jax.Array,
@@ -116,7 +193,7 @@ def _attend(
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         swa_metadata=metadata,
         swa_bounds=bounds if non_causal else None,
         main_lengths=counts,
@@ -133,7 +210,7 @@ def _attend_swa(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     page_size: int,
@@ -150,7 +227,7 @@ def _attend_swa(
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         swa_metadata=metadata,
         swa_bounds=bounds if non_causal else None,
         scale=scale,
@@ -172,7 +249,7 @@ def _gather_attend(
     starts: jax.Array,
     positions: jax.Array,
     sink: jax.Array,
-    cos_sin: jax.Array,
+    rope_rows: jax.Array,
     metadata: jax.Array,
     bounds: jax.Array,
     main_page_size: int,
@@ -198,7 +275,7 @@ def _gather_attend(
         starts,
         positions,
         sink.astype(jnp.float32),
-        _inverse_rope(cos_sin, positions),
+        _inverse_rope(rope_rows),
         metadata,
         bounds if non_causal else None,
         counts,
@@ -209,6 +286,265 @@ def _gather_attend(
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
     )
     return output, words, scales, counts
+
+
+def _drive_source_tiles(
+    num_tiles, prepare, score, select, write, output, final, resolve, attention
+):
+    """`pipeline_score_topk_bounded` that also gathers and attends each
+    tile's records, which ``resolve(row, selection)`` makes, through the
+    `ChunkedAttention` ``attention``.
+
+    Tile t's records are resolved before tile t + 2 is scored and gathered
+    once top-k t + 1 is issued, beside that score. The tiles before the last
+    two are gathered into one buffer and attended in one call during the
+    last top-k, instead of the TensorCore waiting for that top-k; the last
+    two tiles are gathered after it, in `ChunkedAttention` chunks.
+    """
+    # One group per top-k: each but the last pairs with the next tile's
+    # score, the last with the earlier tiles' attention.
+    group_base = indexer_config.reserve_scheduling_group_ids(num_tiles)
+    early = max(num_tiles - 2, 0)
+    rows = output.shape[0] // num_tiles
+    buffer = (
+        jax.lax.empty((early * rows, 512, 128), jnp.int32),
+        jax.lax.empty((early * rows, 512), jnp.float32),
+    )
+    early_counts = []
+    current = score(prepare(jnp.int32(0)), None)
+    previous = None
+    for tile in range(num_tiles):
+        resolved = None
+        prepared = prepare(jnp.int32(tile + 1)) if tile + 1 < num_tiles else None
+        if previous is not None:
+            output = write(jnp.int32(tile - 1), previous, output)
+            resolved = resolve(rows * (tile - 1), final(tile - 1, previous))
+            # Gate current scores and the next preparation on the previous
+            # selection and its records, so unrolling does not extend every
+            # score buffer's lifetime and the next score does not delay them.
+            previous, current, prepared, resolved = jax.lax.optimization_barrier(
+                (previous, current, prepared, resolved)
+            )
+        group = group_base + tile
+        following = None if prepared is None else score(prepared, group)
+        selected = select(jnp.int32(tile), current, group)
+        if resolved is not None and tile - 1 < early:
+            records, counts = resolved
+            buffer = attention.gather(records, into=buffer, row=rows * (tile - 1))
+            early_counts.append(counts)
+        elif resolved is not None:
+            # Gathered ahead of the last top-k, these would delay it.
+            selected, resolved = jax.lax.optimization_barrier((selected, resolved))
+            _feed(attention, *resolved)
+        if tile == num_tiles - 2 and early:
+            records = jax.lax.empty((early * rows, 512), jnp.int32)
+            attention.prefetch(records, jnp.concatenate(early_counts), buffer)
+            attention.attend(1, (following,), group_base + num_tiles - 1)
+        previous, current = selected, following
+    output = write(jnp.int32(num_tiles - 1), previous, output)
+    _feed(attention, *resolve(rows * (num_tiles - 1), final(num_tiles - 1, previous)))
+    return output
+
+
+def _feed(attention, records, counts):
+    """Feed ``records`` to ``attention`` in its chunks."""
+    chunk = attention.chunk_size
+    for row in range(0, records.shape[0], chunk):
+        attention.feed(records[row : row + chunk], counts[row : row + chunk])
+
+
+def _source_attention(
+    index_q: jax.Array,
+    index_banks: tuple[jax.Array, ...],
+    index_table: jax.Array,
+    index_weights: jax.Array,
+    index_lengths: jax.Array,
+    index_requests: jax.Array,
+    batch_max: jax.Array,
+    index_starts: jax.Array,
+    lengths: jax.Array,
+    swa_valid: jax.Array,
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    scales: jax.Array,
+    high_scales: jax.Array | None,
+    pages: jax.Array,
+    main_starts: jax.Array,
+    swa: jax.Array,
+    swa_high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    layout_args: tuple[int, ...],
+    topk: int,
+    block_size: int,
+    score_width: int,
+    main_page_size: int,
+    swa_page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, ...]:
+    """A source layer's index selection and `_gather_attend` of its records:
+    attention, main records [T,512] (the selection with invalid entries -1),
+    gathered words, scales and valid counts, equal to `select_fp8_indexer_jax`
+    followed by `_gather_attend`. Buckets `source_attention_supported` admits
+    gather and attend each score tile's records while later tiles are still
+    scored and selected; others run the two in turn.
+    """
+    tokens = q.shape[0]
+    chunk = csa2_gather_chunk_size(tokens)
+    requests, live = record_rows(
+        main_starts, tokens, onehot=envs.TPU_ONEHOT_TABLE_LOOKUP
+    )
+    lengths = lengths.reshape(tokens, 1)
+
+    def main_records(row, selected):
+        rows = slice(row, row + selected.shape[0])
+        valid = (selected >= 0) & (selected < lengths[rows]) & swa_valid[rows, None]
+        return jnp.where(valid, selected, -1)
+
+    selection = (
+        index_q,
+        index_banks,
+        index_table,
+        index_weights,
+        index_lengths,
+        jnp.empty((tokens, 0), jnp.int32),
+        index_requests,
+        batch_max,
+        index_starts,
+        layout_args,
+        topk,
+        block_size,
+        False,
+        False,
+        True,
+        score_width,
+    )
+    if not source_attention_supported(tokens, score_width, layout_args, topk):
+        records = main_records(0, select_fp8_indexer_jax(*selection)[0])
+        # Q-B then runs while the TensorCore waits for the selection's
+        # SparseCore top-k, not beside the KV gather, which slows its stream
+        # (an ordering edge only, harmless when q is not from the Q-B kernel).
+        records, q = jax.lax.optimization_barrier((records, q))
+        output, words, gathered_scales, counts = _gather_attend(
+            q,
+            raw,
+            high,
+            scales,
+            high_scales,
+            records,
+            pages,
+            main_starts,
+            swa,
+            swa_high,
+            starts,
+            positions,
+            sink,
+            rope_rows,
+            metadata,
+            bounds,
+            main_page_size,
+            swa_page_size,
+            ratio,
+            scale,
+            non_causal,
+            bq,
+        )
+        return output, records, words, gathered_scales, counts
+
+    def driver():
+        attention = ChunkedAttention(
+            q,
+            raw if high is None else (raw, high),
+            scales if high_scales is None else (scales, high_scales),
+            swa_word_pages(swa if swa_high is None else (swa, swa_high), swa_page_size),
+            starts,
+            positions,
+            sink.astype(jnp.float32),
+            _inverse_rope(rope_rows),
+            metadata,
+            bounds if non_causal else None,
+            chunk_size=chunk,
+            bq=bq,
+            scale=scale,
+            compress_ratio=ratio,
+            deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
+        )
+        counts = []
+
+        def resolve(row, selected):
+            rows = slice(row, row + selected.shape[0])
+            records, valid = resolve_main_records(
+                main_records(row, selected),
+                pages,
+                requests[rows],
+                live[rows],
+                page_size=main_page_size,
+            )
+            counts.append(valid)
+            return records, valid
+
+        def drive(num_tiles, prepare, score, select, write, output, final):
+            selected = _drive_source_tiles(
+                num_tiles,
+                prepare,
+                score,
+                select,
+                write,
+                output,
+                final,
+                resolve,
+                attention,
+            )
+            return selected, (*attention.finish(), jnp.concatenate(counts))
+
+        return drive
+
+    selected, _, (output, words, gathered_scales, counts) = select_fp8_indexer_driven(
+        *selection, driver=driver
+    )
+    return output, main_records(0, selected), words, gathered_scales, counts
+
+
+# The overlapped bucket measured: 1,024 rows in four score tiles. More tiles
+# unroll further and hold all but two tiles' gathered KV in one buffer.
+_SOURCE_MAX_TILES = 4
+
+
+def source_attention_supported(
+    tokens: int, score_width: int, layout_args: tuple[int, ...], topk: int
+) -> bool:
+    """Whether `source_attention` overlaps selection with gather and
+    attention for this bucket and index geometry."""
+    rows = prefill_selection_tile_rows(tokens, score_width, layout_args, topk)
+    chunk = csa2_gather_chunk_size(tokens)
+    return (
+        envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER  # gathers into one buffer
+        and topk == 512
+        and rows is not None
+        and chunk < tokens
+        and not rows % chunk
+        and tokens // rows <= _SOURCE_MAX_TILES
+    )
+
+
+def _fake_source_attention(index_q, *args):
+    q, raw = args[9], args[10]
+    tokens = q.shape[0]
+    return (
+        torch.empty_like(q),
+        raw.new_empty((tokens, 512)),
+        raw.new_empty((tokens, 512, 128)),
+        args[12].new_empty((tokens, 512)),
+        raw.new_empty((tokens,)),
+    )
 
 
 def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
@@ -252,26 +588,28 @@ def _metadata_tables(
     page_stride: int,
     non_causal: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """``_metadata`` for G [R,W] block tables at row offset 0, in one program.
+    """``_metadata`` for G flat [R*W] block tables at row offset 0, in one
+    kernel: [G,...] metadata and records, with the shared bounds.
 
-    The tables stay separate inputs: stacking them would copy every full
-    table each stage. Only the page lookups depend on the table; XLA shares
-    the request, window and bound computation across the G calls.
+    The tables stay separate, flat inputs: stacking them would copy every
+    full table each stage, and an [R, W] view would relayout each.
     """
-    results = [
-        _metadata(
-            table, starts, positions, minimum, page_size, page_stride, 0, non_causal
-        )
-        for table in tables
-    ]
-    metadata = jnp.stack([result[0] for result in results])
-    records = jnp.stack([result[2] for result in results])
-    return metadata, results[0][1], records
+    return prepare_swa_metadata_tables(
+        tables,
+        starts,
+        positions,
+        minimum,
+        page_size=page_size,
+        page_stride=page_stride,
+        row_offset=0,
+        non_causal=non_causal,
+        onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+    )
 
 
 def _fake_metadata_tables(tables, starts, positions, minimum, page_size, *_):
     columns = (positions.shape[0] + 128 + page_size - 1) // page_size + 1
-    requests = tables[0].shape[0]
+    requests = starts.shape[0] - 1
     return (
         tables[0].new_empty((len(tables), requests, 2 + columns)),
         tables[0].new_empty((requests, 2)),
@@ -359,6 +697,25 @@ def _project_out(
     return _quantized_matmul_jax(wo_a_projection(output, wa, sa, None), wb, sb)
 
 
+def _project_out_pairs(
+    output: jax.Array,
+    wa: jax.Array,
+    sa: jax.Array,
+    wb: jax.Array,
+    sb: jax.Array,
+    ids: jax.Array,
+) -> jax.Array:
+    # One EP rank's ``_project_out``; in decode-sized steps the work is split
+    # with the chip-mate ``ids`` names. Every rank runs the same token bucket
+    # under DP+EP lockstep, so both cores of a pair take the same branch.
+    sa, sb = sa.reshape(-1), sb.reshape(-1)
+    if output_projection.is_pair_supported(output, wa, sa, wb, sb):
+        return output_projection.fused_output_projection_pair(
+            output, wa, sa, wb, sb, ids.reshape(-1)
+        )
+    return _project_out(output, wa, sa, wb, sb)
+
+
 def _manual_bridge(function, mesh, tensor_args, out_specs):
     from jax.sharding import PartitionSpec as P
 
@@ -433,6 +790,19 @@ def initialize_csa2_ops() -> None:
             (P(),) * 4 + (None,),
             lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
         ),
+        ("swa_publish_plan", _swa_publish_plan, (P(),), _fake_swa_publish_plan),
+        (
+            "publish_swa_planned",
+            _publish_swa_planned,
+            (P(),) * 5 + (None,) * 3,
+            lambda r, *_: torch.empty_like(r),
+        ),
+        (
+            "publish_swa_planned_banked",
+            _publish_swa_planned_banked,
+            (P(),) * 6 + (None,) * 3,
+            lambda r, h, *_: (torch.empty_like(r), torch.empty_like(h)),
+        ),
         (
             "attend",
             _attend,
@@ -450,6 +820,12 @@ def initialize_csa2_ops() -> None:
             _gather_attend,
             (P(),) * 16 + (None,) * 6,
             _fake_gather_attend,
+        ),
+        (
+            "source_attention",
+            _source_attention,
+            (P(),) * 25 + (None,) * 10,
+            _fake_source_attention,
         ),
         (
             "project",
@@ -472,7 +848,10 @@ def initialize_csa2_ops() -> None:
         "publish_main": 2,
         "publish_main_banked": 4,
         "publish_swa_banked": 2,
+        "swa_publish_plan": len(SwaPublishPlan._fields),
+        "publish_swa_planned_banked": 2,
         "gather_attend": 4,
+        "source_attention": 5,
     }
     donated = {
         "prepare_publish_swa": (0,),
@@ -481,6 +860,8 @@ def initialize_csa2_ops() -> None:
         "publish_main_banked": (0, 1, 2, 3),
         "publish_swa": (0,),
         "publish_swa_banked": (0, 1),
+        "publish_swa_planned": (0,),
+        "publish_swa_planned_banked": (0, 1),
     }
     for name, function, specs, fake in definitions:
         count = output_counts.get(name, 1)
@@ -540,6 +921,31 @@ def publish_swa(
         cache.raw_hi.copy_(high)
 
 
+def swa_publish_plan_for(records: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """`paged_swa.swa_publish_plan` of [G, N] CSA2 write records, as Torch
+    tensors."""
+    return _ops["swa_publish_plan"](records.int())
+
+
+def publish_swa_planned(
+    cache: "PagedCacheRows",
+    records: torch.Tensor,
+    values: torch.Tensor,
+    plan: tuple[tuple[torch.Tensor, ...], int],
+    shift: int,
+) -> None:
+    """`publish_swa` of ``records``: those of a plan's group moved by
+    ``shift`` rows. ``plan`` is (`swa_publish_plan_for` outputs, group)."""
+    arrays, group = plan
+    args = (records.int(), values, *arrays, group, shift, cache.shape[1])
+    if cache.raw_hi is None:
+        cache.raw.copy_(_ops["publish_swa_planned"](cache.raw, *args))
+    else:
+        low, high = _ops["publish_swa_planned_banked"](cache.raw, cache.raw_hi, *args)
+        cache.raw.copy_(low)
+        cache.raw_hi.copy_(high)
+
+
 def attention(
     q: torch.Tensor,
     swa: "PagedCacheRows",
@@ -550,7 +956,7 @@ def attention(
     starts: torch.Tensor,
     positions: torch.Tensor,
     sink: torch.Tensor,
-    cos_sin: torch.Tensor,
+    rope_rows: torch.Tensor,
     metadata: torch.Tensor,
     bounds: torch.Tensor,
     ratio: int,
@@ -570,7 +976,7 @@ def attention(
             starts.int(),
             positions.int(),
             sink,
-            cos_sin,
+            rope_rows,
             metadata.int(),
             bounds.int(),
             swa.shape[1],
@@ -610,7 +1016,7 @@ def attention(
             starts.int(),
             positions.int(),
             sink,
-            cos_sin,
+            rope_rows,
             metadata.int(),
             bounds.int(),
             page_size,
@@ -634,7 +1040,7 @@ def attention(
         starts.int(),
         positions.int(),
         sink,
-        cos_sin,
+        rope_rows,
         metadata.int(),
         bounds.int(),
         cache.valid_counts,
@@ -644,6 +1050,87 @@ def attention(
         non_causal,
         bq,
     )
+
+
+def source_attention(
+    index_q: torch.Tensor,
+    index_cache: "PackedFP8IndexCacheRows",
+    index_table: torch.Tensor,
+    index_weights: torch.Tensor,
+    index_lengths: torch.Tensor,
+    index_requests: torch.Tensor,
+    batch_max: torch.Tensor,
+    index_starts: torch.Tensor,
+    lengths: torch.Tensor,
+    swa_valid: torch.Tensor,
+    q: torch.Tensor,
+    swa: "PagedCacheRows",
+    main: "PagedCacheRows",
+    pages: torch.Tensor,
+    main_starts: torch.Tensor,
+    starts: torch.Tensor,
+    positions: torch.Tensor,
+    sink: torch.Tensor,
+    rope_rows: torch.Tensor,
+    metadata: torch.Tensor,
+    bounds: torch.Tensor,
+    *,
+    topk: int,
+    block_size: int,
+    score_width: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`attention` of a source layer's own index selection, which it runs
+    (`_source_attention`): attention and the main records later layers read.
+    Needs `source_attention_supported`."""
+    from . import attention_kernels
+
+    assert main.scale is not None
+    output, records, words, scales, counts = _ops["source_attention"](
+        index_q,
+        index_cache.banks,
+        index_table.int(),
+        index_weights,
+        index_lengths.flatten().int(),
+        index_requests.int(),
+        batch_max.reshape(1).int(),
+        index_starts.int(),
+        lengths.int(),
+        swa_valid,
+        q,
+        main.raw,
+        main.raw_hi,
+        main.scale,
+        main.scale_hi,
+        pages.int(),
+        main_starts.int(),
+        swa.raw,
+        swa.raw_hi,
+        starts.int(),
+        positions.int(),
+        sink,
+        rope_rows,
+        metadata.int(),
+        bounds.int(),
+        index_cache._layout_args(),
+        topk,
+        block_size,
+        score_width,
+        main.shape[1],
+        swa.shape[1],
+        ratio,
+        scale,
+        non_causal,
+        6 if q.shape[0] <= 384 else 16,
+    )
+    cache = attention_kernels._active_gathered_kv
+    if cache is not None:
+        cache.put(
+            main, records, ("csa2", main.shape[1]), (words, scales), valid_counts=counts
+        )
+    return output, records
 
 
 def project(
@@ -662,6 +1149,72 @@ def project_out(
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
     with a per-channel ``[n]`` scale."""
     return _ops["project_out"](output, wa, sa, wb, sb)
+
+
+def chip_pair_ids() -> tuple[int, int]:
+    """(the chip-mate's EP mesh index, this rank's half) for
+    ``build_project_out_pairs``."""
+    from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    _, groups = ep_mesh_and_chip_groups()
+    rank = ep_mesh_index()
+    group = next(group for group in groups if rank in group)
+    if len(group) != 2:
+        raise ValueError(f"the paired output projection needs chip pairs: {groups}")
+    half = group.index(rank)
+    return group[1 - half], half
+
+
+# One op for every layer and token bucket; never evicted, or a rebuilt op
+# would re-register the same op name while serving.
+@functools.cache
+def build_project_out_pairs():
+    """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], ids [1, 2]) ->
+    project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
+    splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
+    ``ids`` is the rank's ``chip_pair_ids``. Every EP rank calls it in the
+    same order. Build it outside a trace: it builds the EP mesh."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import jax_op
+
+    from ..common.engram_columns import ep_mesh_and_chip_groups
+
+    mesh, groups = ep_mesh_and_chip_groups()
+    axis = mesh.axis_names[0]
+    rows, rows3 = P(axis, None), P(axis, None, None)
+    specs = (rows3,) + (rows,) * 5
+
+    # jax_op reads the annotations.
+    def project(
+        output: jax.Array,
+        wa: jax.Array,
+        sa: jax.Array,
+        wb: jax.Array,
+        sb: jax.Array,
+        ids: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            _project_out_pairs,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=rows,
+            check_vma=False,
+        )(output, wa, sa, wb, sb, ids)
+
+    op = jax_op(
+        "pallas::dsv41v2_csa2_project_out_pairs",
+        project,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=rows,
+    )
+    op.register_fake(
+        lambda x, wa, sa, wb, sb, ids: x.new_empty((x.shape[0], wb.shape[1]))
+    )
+    logger.info("[DSV41] Output projection split over chip pairs %s", groups)
+    return op
 
 
 def prepare_swa(
@@ -692,10 +1245,11 @@ def prepare_swa_tables(
     cache: "PagedCacheRows",
     non_causal: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """``prepare_swa`` for G [R,W] tables at row offset 0: [G,...] metadata
-    and records, with the table-independent bounds shared."""
+    """``prepare_swa`` for G block tables at row offset 0, each passed flat
+    ([R*W], as uploaded): [G,...] metadata and records, with the
+    table-independent bounds shared."""
     return _ops["metadata_tables"](
-        tuple(table.int() for table in tables),
+        tuple(table.int().reshape(-1) for table in tables),
         starts.int(),
         positions.int(),
         minimum.int(),
