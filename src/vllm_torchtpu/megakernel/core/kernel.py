@@ -137,6 +137,9 @@ def build(
     st_names = p.s_names
     o_names = p.o_names
     n_w, n_s = len(w_names), len(st_names)
+    packed4_names = [
+        k for k in w_names if k in p.weight_decls and p.weight_decls[k].packed4
+    ]
     modules = model_spec.all_modules()
     extras = extra_inputs(model_spec, ex)
     x_names = [x.name for x in extras]
@@ -149,6 +152,8 @@ def build(
     def kernel(*refs):
         pos_ref, hid_ref = refs[:2]
         W = dict(zip(w_names, refs[2 : 2 + n_w]))
+        for _wn in packed4_names:
+            W[_wn] = bind_packed4(W[_wn])
         ST = dict(zip(st_names, refs[2 + n_w : 2 + n_w + n_s]))
         k_ = 2 + n_w + n_s
         extra = dict(zip(x_names, refs[k_ : k_ + len(x_names)]))
@@ -557,11 +562,34 @@ def unfold(x, R: int):
     return x.reshape((R, x.shape[0] // R) + x.shape[1:])
 
 
+def _is_packed4(p: Any, name: str) -> bool:
+    decl = p.weight_decls.get(name)
+    return bool(decl is not None and decl.packed4)
+
+
 def target_weight_shape(wsh_entry: Any) -> tuple[int, ...]:
     """Return the per-rank target tensor shape for a `wshape[k]` entry."""
     if is_tupled_weight(wsh_entry):
         return wsh_entry[0].shape
     return wsh_entry[0]
+
+
+def bind_packed4(ref: Any) -> Any:
+    """A `WeightDecl.packed4` HBM ref (or per-layer tuple) as its uint32 carrier.
+
+    A float4_e2m1fn operand `[..., 8k, N]` is bitcast at the ref level to
+    uint32 `[..., k, N]` (Mosaic packs four-bit elements along sublanes), so
+    every DMA moves the packed words; an operand that already is the carrier
+    passes through unchanged."""
+    if isinstance(ref, tuple):
+        return tuple(bind_packed4(r) for r in ref)
+    if ref.dtype == jnp.uint32:
+        return ref
+    if ref.dtype != jnp.float4_e2m1fn:
+        raise MegakernelConfigError(
+            f"packed4 weight must be float4_e2m1fn or its uint32 carrier, got {ref.dtype}"
+        )
+    return ref.bitcast(jnp.uint32)
 
 
 def unpack_local_weight(
@@ -570,6 +598,7 @@ def unpack_local_weight(
     *,
     name: str = "",
     allow_merged_tiles: bool = False,
+    packed4: bool = False,
 ) -> jax.Array:
     """Unpack a shard_map-local weight shard to `target_sh`, validating its shape.
 
@@ -577,7 +606,12 @@ def unpack_local_weight(
     tile dims merged (`[..., nt * tk, N]`) and is reshaped here, a free XLA
     bitcast: torch_tpu passes rank-3 operands as they are but re-lays out
     rank-4 bf16 operands in an `execute_as_strided` program on every call.
+
+    With `packed4`, `target_sh` is the uint32 carrier's; a float4_e2m1fn `x`
+    is matched against the same shape with 8x the carrier rows.
     """
+    if packed4 and x.dtype == jnp.float4_e2m1fn:
+        target_sh = (*target_sh[:-2], 8 * target_sh[-2], target_sh[-1])
     if x.shape == (1, *target_sh):
         return x[0]
     if x.shape == target_sh:
@@ -621,6 +655,7 @@ def make_step(
                     target_weight_shape(wsh[k]),
                     name=k,
                     allow_merged_tiles=True,
+                    packed4=_is_packed4(p, k),
                 )
                 for x in weights[k]
             )
@@ -630,6 +665,7 @@ def make_step(
                 target_weight_shape(wsh[k]),
                 name=k,
                 allow_merged_tiles=True,
+                packed4=_is_packed4(p, k),
             )
             for k in w_names
         ]

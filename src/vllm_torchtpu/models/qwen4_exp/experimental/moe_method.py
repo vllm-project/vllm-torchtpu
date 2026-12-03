@@ -256,8 +256,9 @@ def own_moe_layer(
         return False
     method.__class__ = Qwen4ExpFp8MoEMethod
     if envs.QWEN4_EXP_MOE_FP4:
-        # Native FP4 experts (W4A16 GMM, FP4 adaptive fused EP); the FP8 decode
-        # kernel and the whole-step megakernel decline FP4 layers.
+        # Native FP4 experts: W4A16 GMM (prefill), FP4 adaptive fused EP, and
+        # the megakernel's fp4 expert form (MoEModule weight_dtypes e13/e2 =
+        # fp4); the FP8 fused decode kernel declines FP4 layers.
         method.moe_requant_override = (
             "float4_e2m1fn",
             int(envs.QWEN4_EXP_MOE_FP4_BLOCK),

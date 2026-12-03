@@ -41,6 +41,7 @@ from ...spec import ExtraInput, SmallField, WeightDecl
 from .context import MoEEmit
 from .decls import (
     MOE_FIELD_ALIASES,
+    MOE_FP4_WEIGHT_NAMES,
     MOE_GEOMETRY_FIELDS,
     MOE_GEOMETRY_METHODS,
     MOE_OPTIONS,
@@ -50,7 +51,14 @@ from .decls import (
     resolve_moe_binding,
     validate_moe_options,
 )
-from .experts import expert, experts_piped, experts_piped_ep, swiglu_bf16
+from .experts import (
+    FP4_BLOCK,
+    FP4_PACK,
+    expert,
+    experts_piped,
+    experts_piped_ep,
+    swiglu_bf16,
+)
 from .params import (
     MAX_SEEN_EXPERTS,
     MoEDebug,
@@ -75,6 +83,18 @@ def _check_geom_e_slots(g_slots: Any) -> int:
         )
     return int(g_slots)
 
+
+
+U32 = jnp.uint32
+
+
+def _check_fp4_dims(h: int, ir: int) -> None:
+    for name, k in (("H", h), ("IR", ir)):
+        if k % FP4_BLOCK:
+            raise MegakernelConfigError(
+                f"MoEModule fp4 experts need {name}={k} to be a multiple of "
+                f"the scale block {FP4_BLOCK}"
+            )
 
 class MoEModule(Module):
     """Sparse + shared MoE module with dynamic `epool` streaming and `PIPE`."""
@@ -127,7 +147,11 @@ class MoEModule(Module):
             else g_slots_val
         )
         self.weight_dtypes = normalize_weight_dtypes(
-            weight_dtypes, MOE_WEIGHT_NAMES, "MoEModule", MegakernelConfigError
+            weight_dtypes,
+            MOE_WEIGHT_NAMES,
+            "MoEModule",
+            MegakernelConfigError,
+            fp4_allowed=MOE_FP4_WEIGHT_NAMES,
         )
         if geometry is not None:
             self._check_option_consistency(geometry)
@@ -219,34 +243,71 @@ class MoEModule(Module):
         layout_e = "stacked" if ex.stack_e else "per_layer"
         sh13_dt = FP8 if self.weight_dtypes["sh13"] == "fp8" else BF16
         sh2_dt = FP8 if self.weight_dtypes["sh2"] == "fp8" else BF16
+        e_fp4 = self.weight_dtypes["e13"] == "fp4"
         e13_dt = FP8 if self.weight_dtypes["e13"] == "fp8" else BF16
         e2_dt = FP8 if self.weight_dtypes["e2"] == "fp8" else BF16
         if pool_alias.fp4_decode_experts():
+            # VLLM_TPU_FP4_DECODE_EXPERTS (FP4MK): native float4 tiles with
+            # per-channel `es`, requantized from fp8 at pack time.
+            if e_fp4:
+                raise MegakernelConfigError(
+                    "MoEModule: VLLM_TPU_FP4_DECODE_EXPERTS (per-channel FP4MK) and "
+                    "weight_dtypes e13/e2 = 'fp4' (block-128, QWEN4_EXP_MOE_FP4) "
+                    "are two FP4 expert formats; enable one"
+                )
             e13_dt = jnp.float4_e2m1fn
             e2_dt = jnp.float4_e2m1fn
+        if e_fp4:
+            _check_fp4_dims(g.H, ir)
+            e13_dt = e2_dt = U32
+        # fp4: uint32 carriers of 8 contraction rows each (WeightDecl.packed4).
+        kp = FP4_PACK if e_fp4 else 1
         w_list = [
             WeightDecl("router", K=g.H, N=g.E, dtype=BF16, stream_ring="static"),
             WeightDecl("sh13", K=g.H, N=2 * isr, dtype=sh13_dt, stream_ring="static"),
             WeightDecl("sh2", K=isr, N=g.H, dtype=sh2_dt, stream_ring="static"),
             WeightDecl(
                 "e13",
-                K=g.H,
+                K=g.H // kp,
                 N=2 * ir,
                 dtype=e13_dt,
                 stream_ring="dynamic",
                 layout=layout_e,
                 lead_dims=(ew,),
+                packed4=e_fp4,
             ),
             WeightDecl(
                 "e2",
-                K=ir,
+                K=ir // kp,
                 N=g.H,
                 dtype=e2_dt,
                 stream_ring="dynamic",
                 layout=layout_e,
                 lead_dims=(ew,),
+                packed4=e_fp4,
             ),
         ]
+        if e_fp4:
+            # One fp32 scale row per FP4_BLOCK contraction rows and output
+            # column, fetched per expert like `es` (`es13` / `es2` slots).
+            w_list += [
+                WeightDecl(
+                    "es13",
+                    K=g.H // FP4_BLOCK,
+                    N=2 * ir,
+                    dtype=F32,
+                    stream_ring="hbm",
+                    lead_dims=(ew,),
+                ),
+                WeightDecl(
+                    "es2",
+                    K=ir // FP4_BLOCK,
+                    N=g.H,
+                    dtype=F32,
+                    stream_ring="hbm",
+                    lead_dims=(ew,),
+                ),
+            ]
         if self.weight_dtypes["e13"] == "fp8":
             w_list.append(
                 WeightDecl(
@@ -290,6 +351,7 @@ class MoEModule(Module):
             module_name=self.name,
             sh13_scaled=(self.weight_dtypes["sh13"] == "fp8"),
             sh2_scaled=(self.weight_dtypes["sh2"] == "fp8"),
+            fp4=(self.weight_dtypes["e13"] == "fp4"),
         )
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> dict[str, Any]:
@@ -308,6 +370,12 @@ class MoEModule(Module):
         }
         if "es" in plan.hbm_weights:
             scr["es"] = pltpu.VMEM((mp.NSS, 1, 2 * mp.IR + mp.H), F32)
+            scr["es_sem"] = pltpu.SemaphoreType.DMA((mp.NSS,))
+        if mp.fp4:
+            # Per-expert block scales, slot `i % NSS` like `es`; one semaphore
+            # per slot covers both copies (`ring._es_start` / `es_wait`).
+            scr["es13"] = pltpu.VMEM((mp.NSS, mp.H // FP4_BLOCK, 2 * mp.IR), F32)
+            scr["es2"] = pltpu.VMEM((mp.NSS, mp.IR // FP4_BLOCK, mp.H), F32)
             scr["es_sem"] = pltpu.SemaphoreType.DMA((mp.NSS,))
         if mp.PIPE_EP:
             scr["acc13"] = pltpu.VMEM((ex.MB, 2 * mp.IR), F32)

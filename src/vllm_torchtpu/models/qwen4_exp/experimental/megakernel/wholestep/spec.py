@@ -36,6 +36,7 @@ from ..models.qwen38 import (
     Qwen38Geometry,
     Qwen38MoE,
     Qwen38ResidualGeometry,
+    moe_weight_dtypes,
 )
 from .qsa_full import QSAFullBlock
 
@@ -109,7 +110,7 @@ def wholestep_spec(
             "mixer", branches=(gdn, attn), branch_counts=(g.att_every - 1, 1)
         )
     moe = make_hc_sublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False),
+        Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),
         ar_slot=1,
         emit_residual=True,
         fused_up=bool(hc_moe_fused and hc_fp8),
