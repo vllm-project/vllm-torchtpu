@@ -90,6 +90,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     prebuild_fused_moe_kernel,
+    quantize_native_fp4_kmajor,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
@@ -199,10 +200,27 @@ def _dequantize_fp8_linear(
     return weight_f
 
 
+# A routed-expert method may name its own runtime weight format, which then
+# wins over MOE_REQUANTIZE_*: (dtype name, block size). "float4_e2m1fn" is
+# accepted only here, never from the env: it yields native FP4
+# (torch.float4_e2m1fn_x2, K-major) with fp32 block scales [E, K/block, 1, N].
+MoeRequantOverride = tuple[str, int | None]
+_MOE_REQUANT_FP4 = "float4_e2m1fn"
+
+
 def _get_moe_quant_config(
     log_prefix: str,
+    override: MoeRequantOverride | None = None,
 ) -> tuple[str, torch.dtype, int | None]:
     """Parse MoE quantization env vars and return (dtype_name, dtype, block_size)."""
+    if override is not None:
+        name, block = override
+        if name != _MOE_REQUANT_FP4:
+            raise ValueError(f"Unsupported MoE requant override {name!r}")
+        if not block:
+            raise ValueError("FP4 MoE requantization needs a block size")
+        logger.info_once(f"{log_prefix} to {name} with block size {block}")
+        return name, torch.float4_e2m1fn_x2, int(block)
     if desired_quant_dtype_from_env := envs.MOE_REQUANTIZE_WEIGHT_DTYPE:
         desired_quant_dtype = desired_quant_dtype_from_env
     else:
@@ -405,6 +423,16 @@ def _quantize_and_format_single_moe_weight(
             f"block_size={block_size}."
         )
 
+    if quant_dtype == torch.float4_e2m1fn_x2:
+        # [E, N, K] -> K-major [E, K, N], then native FP4 with fp32 scales
+        # [E, K/block, 1, N]: gmm_v2's rhs layout and the adaptive fused MoE's
+        # FP4 form (torch sees the packed pairs as [E, K, N/2]).
+        assert block_size is not None
+        w_q, w_scale = quantize_native_fp4_kmajor(
+            w.transpose(1, 2).contiguous(), block_size, pack=False
+        )
+        return w_q, fresh_buffer(w_scale.to(torch.float32))
+
     w, w_scale = quantize_tensor(
         w, quant_dtype=quant_dtype, axis=-1, block_size=block_size
     )
@@ -500,6 +528,7 @@ def _process_fp8_moe_weights(
     *,
     weight_block_size: tuple[int, int] | None = None,
     activation: str,
+    requant_override: MoeRequantOverride | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Dequantize and requantize FP8 MoE weights for the TPU GMM kernel.
 
@@ -507,7 +536,7 @@ def _process_fp8_moe_weights(
              requant_dtype_name, requant_block_size).
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE requantization]: re-quantizing MoE weights"
+        "[MoE requantization]: re-quantizing MoE weights", requant_override
     )
 
     # Dequantize from checkpoint FP8 to float32
@@ -792,6 +821,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     """
 
     _use_adaptive_fused_moe: bool = False
+    # Set by a model at construction to pick the runtime expert format.
+    moe_requant_override: MoeRequantOverride | None = None
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
 
     def __init__(
@@ -1028,6 +1059,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     layer,
                     weight_block_size=weight_block_size,
                     activation=activation_str,
+                    requant_override=self.moe_requant_override,
                 )
             )
         else:
