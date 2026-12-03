@@ -298,10 +298,11 @@ def measured_glm_layout_fingerprint(
     if not hash_indexer:
         layouts.pop(TAG_DSA_IDX, None)
     version = package_version or importlib.metadata.version
+    # No libtpu term: peers on different libtpu releases pair when the
+    # measured layouts agree.
     payload = {
         "schema": GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": version("libtpu"),
         "page_tokens": int(page_tokens),
         "layouts": layouts,
     }
