@@ -43,6 +43,11 @@ from vllm_torchtpu.utils import synchronize_tensors
 K = 2
 
 
+# Rows `_park_async_spec_source` parks the rejected counts at (above the
+# 4-row sampler bucket, as with several chunks per step).
+PARK_ROWS = 6
+
+
 def _features(monkeypatch, **kwargs) -> None:
     turn_on(monkeypatch, **kwargs)
 
@@ -61,6 +66,7 @@ def _assemble(monkeypatch, enabled: bool, bucketed: bool = False):
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         _adaptive_verification=None,
         _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
+        _async_spec_source_rows=lambda: PARK_ROWS,
     )
     _bind(runner, "_assemble_async_spec_substitution", "_scheduled_draft_counts")
     # Request 0 accepted both drafts, request 1 rejected its second; the
@@ -100,6 +106,10 @@ def test_spec_tail_matches_per_chunk_assembly(monkeypatch, bucketed):
     assert indices == t_indices == {0: 0, 1: 1}
     assert torch.equal(rejected[:2], t_rejected[:2])
     assert t_rejected[:2].tolist() == [0, 1]
+    # The tail emits the rejected count at the parked length (zero rows past
+    # the sampler's rows), so `_park_async_spec_source` pads nothing.
+    assert t_rejected.shape[0] == PARK_ROWS
+    assert t_rejected[4:].tolist() == [0] * (PARK_ROWS - 4)
     assert drafts == t_drafts == {0: 2, 1: 2}
 
 
@@ -137,6 +147,7 @@ def test_spec_tail_takes_draft_columns(monkeypatch):
             _adaptive_verification=None,
             _drafts_per_chunk=TPUModelRunner._drafts_per_chunk,
             _spec_tail_column_rows=column_rows,
+            _async_spec_source_rows=lambda: PARK_ROWS,
         )
         _bind(runner, "_assemble_async_spec_substitution", "_scheduled_draft_counts")
         md = SimpleNamespace(
