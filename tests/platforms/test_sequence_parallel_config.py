@@ -55,6 +55,7 @@ def test_sequence_parallel_compile_sizes(configure_sp_moe, tp, original, expecte
         use_sequence_parallel_moe=True,
         tensor_parallel_size=tp,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
     compilation_config = SimpleNamespace(compile_sizes=list(original))
@@ -73,6 +74,7 @@ def test_sequence_parallel_rejects_empty_compile_sizes(configure_sp_moe):
         use_sequence_parallel_moe=True,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
     compilation_config = SimpleNamespace(compile_sizes=[8, 24, 48])
@@ -91,6 +93,7 @@ def test_sequence_parallel_rejects_largest_size_dropped(configure_sp_moe):
         use_sequence_parallel_moe=True,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
     # 48 is dropped (48 // 8 = 6, not power-of-two 2, 4 or multiple of 8)
@@ -111,6 +114,7 @@ def test_sequence_parallel_rejects_unvalidated_arch(configure_sp_moe, arch):
         use_sequence_parallel_moe=True,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=[arch])
     vllm_config = SimpleNamespace(
@@ -131,6 +135,7 @@ def test_sequence_parallel_admits_mtp(configure_sp_moe):
         use_sequence_parallel_moe=True,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
     vllm_config = SimpleNamespace(
@@ -149,6 +154,7 @@ def test_sequence_parallel_rejects_non_mtp_speculative(configure_sp_moe, method)
         use_sequence_parallel_moe=True,
         tensor_parallel_size=8,
         pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
     model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
     vllm_config = SimpleNamespace(
@@ -177,6 +183,27 @@ def test_sequence_parallel_rejects_pipeline_parallel(configure_sp_moe):
     with pytest.raises(
         ValueError,
         match="does not support pipeline parallelism",
+    ):
+        configure_sp_moe(vllm_config)
+
+
+def test_sequence_parallel_rejects_prefill_context_parallel(configure_sp_moe):
+    parallel_config = SimpleNamespace(
+        use_sequence_parallel_moe=True,
+        tensor_parallel_size=8,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=2,
+    )
+    model_config = SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"])
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel_config,
+        model_config=model_config,
+        compilation_config=SimpleNamespace(compile_sizes=[16, 32, 64]),
+        speculative_config=None,
+    )
+    with pytest.raises(
+        ValueError,
+        match="does not support prefill context parallelism",
     ):
         configure_sp_moe(vllm_config)
 

@@ -45,6 +45,7 @@ def _moe_cfg(
     return SimpleNamespace(
         experts_per_token=_TOPK,
         has_bias=False,
+        is_sequence_parallel=is_sequence_parallel,
         moe_parallel_config=SimpleNamespace(
             use_ep=use_ep,
             dp_size=dp_size,
