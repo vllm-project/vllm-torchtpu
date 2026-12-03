@@ -914,11 +914,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 4-chip DCP8; DECODE_VMEM_CAP_TOKENS in the sparse MLA kernel) takes the
     # same capped scoped VMEM limit as TPU_MLA_SEND_LAYOUT_VMEM_CAP and keeps its
     # array operands in HBM. Same bits; placement only. Off: unchanged kernel.
-    # The attention layer passes it to the kernel at trace time, so set it before
-    # the process starts. Off by default: on the 4-chip DCP8 decode program, the
-    # 80-token step measured faster only together with lse_rescale_head_major's
-    # sized limit (TPU_LSE_RESCALE_RIGHT_SIZE), in a serving A/B without a
-    # control for that step, and it gives up one gate_up weight placement in VMEM.
+    # Only the DCP attention path passes it (at trace time, so set it before the
+    # process starts); other attention calls ignore it. Off by default: on the
+    # 4-chip DCP8 decode program, the 80-token step measured faster only together
+    # with lse_rescale_head_major's sized limit (TPU_LSE_RESCALE_RIGHT_SIZE), in a
+    # serving A/B without a control for that step, and it gives up one gate_up
+    # weight placement in VMEM. A serving A/B that shows the capped call faster
+    # against a control turns it on by default there; once it is on wherever it
+    # applies, the flag goes.
     "TPU_MLA_DECODE_VMEM_CAP": env_bool("TPU_MLA_DECODE_VMEM_CAP", default=False),
     # The DCP small all-gather (TPU_DCP_INDEXER_SMALL_AG) and small all-to-all
     # (TPU_DCP_MLA_SEND_SMALL_A2A) take their data operand constrained to HBM.
