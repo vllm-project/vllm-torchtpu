@@ -81,6 +81,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     requant_load_kmajor_fp4,
+    to_kernel_scale,
 )
 from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_fp4
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -112,13 +113,6 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
-
-
-def _to_kernel_scale(scale_f32: torch.Tensor) -> torch.Tensor:
-    """[*, out, num_blocks] fp32 -> [*, num_blocks, 1, out] fp32 (gmm_v2 rhs
-    scale layout), as a fresh contiguous buffer."""
-    s = scale_f32.transpose(-1, -2).contiguous()  # [*, num_blocks, out]
-    return fresh_buffer(s.unsqueeze(-2))  # [*, num_blocks, 1, out]
 
 
 def _requant_moe_w4a8(
@@ -156,7 +150,7 @@ def _requant_moe_w4a8(
         torch.cat([gate, up], dim=1), axis=-1, block_size=block
     )
     w13_out = pack_fp4_indices(w13_idx)  # [E, 2*I_pad, H/2]
-    w13_scale_4d = _to_kernel_scale(w13_s.to(torch.float32))
+    w13_scale_4d = to_kernel_scale(w13_s.to(torch.float32))
 
     # w2: dequant block-16 -> [E, H, I] fp32; pad contracting dim I -> I_pad.
     w2_f = dequantize_tensor(unpack_uint8_to_fp4(w2_u8), w2_scale_f, axis=-1)
@@ -164,7 +158,7 @@ def _requant_moe_w4a8(
         w2_f = torch.nn.functional.pad(w2_f, (0, inter_pad))
     w2_idx, w2_s = quantize_tensor_to_fp4(w2_f, axis=-1, block_size=block)
     w2_out = pack_fp4_indices(w2_idx)  # [E, H, I_pad/2]
-    w2_scale_4d = _to_kernel_scale(w2_s.to(torch.float32))
+    w2_scale_4d = to_kernel_scale(w2_s.to(torch.float32))
 
     return (
         fresh_buffer(w13_out),
@@ -195,7 +189,7 @@ def _prepare_moe_weights(layer, w13_scale_f, w2_scale_f, requant_block):
         mode = f"FP4 (torch requant block-{requant_block})"
     else:
         w13, w2 = fresh_buffer(w13), fresh_buffer(w2)
-        s13, s2 = _to_kernel_scale(w13_scale_f), _to_kernel_scale(w2_scale_f)
+        s13, s2 = to_kernel_scale(w13_scale_f), to_kernel_scale(w2_scale_f)
         mode = "FP4 (block-16)"
     return (load_kmajor_fp4(w13), load_kmajor_fp4(w2), s13, s2), mode
 
@@ -752,7 +746,7 @@ class VllmNvfp4LinearMethod(ModelOptLinearMethod):
         )  # [N, K/group]
         # gmm_v2 rhs scale layout for a single group: [1, num_blocks, 1, N].
         scale_4d = fresh_buffer(
-            _to_kernel_scale(weight_scale).unsqueeze(0)
+            to_kernel_scale(weight_scale).unsqueeze(0)
         )  # [1, K/group, 1, N]
 
         # Unpack to native fp4 in the kernel's K-major layout once at load (see

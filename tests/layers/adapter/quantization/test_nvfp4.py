@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for NVFP4 (ModelOpt FP4) quantization support for TPU.
 
-Verifies helper functions (fresh_buffer, _to_kernel_scale, _requant_moe_w4a8),
+Verifies helper functions (fresh_buffer, to_kernel_scale, _requant_moe_w4a8),
 VllmNvfp4Config dispatch, VllmNvfp4LinearMethod (create_weights,
 process_weights_after_loading, apply), and VllmNvfp4MoEMethod (create_weights,
 process_weights_after_loading across W4A16 and W4A8 paths, apply_monolithic).
@@ -31,13 +31,13 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.linear import LinearBase
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter.fused_moe import to_kernel_scale
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
     VllmNvfp4Config,
     VllmNvfp4LinearMethod,
     VllmNvfp4MoEMethod,
     _NullInputQuantKernel,
     _requant_moe_w4a8,
-    _to_kernel_scale,
 )
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
@@ -102,7 +102,7 @@ class TestNvfp4Helpers:
     def test_to_kernel_scale_2d(self):
         out_dim, num_blocks = 32, 4
         s = torch.randn(out_dim, num_blocks, dtype=torch.float32)
-        k = _to_kernel_scale(s)
+        k = to_kernel_scale(s)
         # Expected shape: [num_blocks, 1, out_dim]
         assert k.shape == (num_blocks, 1, out_dim)
         assert torch.equal(k.squeeze(1), s.transpose(-1, -2))
@@ -111,7 +111,7 @@ class TestNvfp4Helpers:
     def test_to_kernel_scale_3d(self):
         num_experts, out_dim, num_blocks = 2, 32, 4
         s = torch.randn(num_experts, out_dim, num_blocks, dtype=torch.float32)
-        k = _to_kernel_scale(s)
+        k = to_kernel_scale(s)
         # Expected shape: [num_experts, num_blocks, 1, out_dim]
         assert k.shape == (num_experts, num_blocks, 1, out_dim)
         assert torch.equal(k.squeeze(2), s.transpose(-1, -2))
@@ -322,7 +322,7 @@ class TestNvfp4LinearMethod:
 
         assert layer.weight.shape == (K, N)
         assert layer.weight_scale.shape == (1, K // group_size, 1, N)
-        expected_scale = _to_kernel_scale(
+        expected_scale = to_kernel_scale(
             torch.ones(N, K // group_size) * 2.5
         ).unsqueeze(0)
         assert torch.allclose(layer.weight_scale, expected_scale)
