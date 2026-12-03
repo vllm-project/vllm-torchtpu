@@ -20,7 +20,7 @@
 import dataclasses
 import functools
 import math
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import jax
 import jax.numpy as jnp
@@ -28,59 +28,95 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import BITS_NEG_INF
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk import (
-    cp_local_to_global,
-    streamindex_topk,
+
+from . import (
+    qsa_glueb as glueb,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk.topk_backend import (
-    SparseCoreTopK,
+from . import shape_tuned
+from .decode_indexer import (
+    decode_query_chunk_size,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.decode_indexer import decode_query_chunk_size
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fused_kv_write import (
+from .fused_kv_write import (
     fused_layer_write,
     fused_write_supported,
     read_ring_and_tags_concurrent,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.indexer_components import qsa_indexing
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa import (
+from .indexer_components import (
+    qsa_indexing,
+)
+from .qsa import (
     _indexer_updates,
     _shift_clip,
     _token_metadata,
     produce,
+    produce_main,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_rpa import (
+from .qsa_rpa import (
     pack_rows,
     qsa_attention,
     selected_tokens,
     virtual_page_metadata,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import shape_tuned
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_state import (
+from .qsa_state import (
     read_ring_and_tags,
     write_ring_and_tags,
 )
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.request_types import decode_prefix
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.tuned_block_sizes import (
+from .request_types import (
+    decode_prefix,
+)
+from .sparsecore_topk import (
+    BITS_NEG_INF,
+)
+from .streamindex_topk import (
+    cp_local_to_global,
+    streamindex_topk,
+)
+from .streamindex_topk.topk_backend import (
+    SparseCoreTopK,
+)
+from .tuned_block_sizes import (
     get_main_kv_dma_batch,
 )
-
 
 # Served-setup options, set by the model plan through `configure` (defaults:
 # the reference env defaults).
 _OPTIONS = {
-    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": envs.environment_variables["VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"](),
-    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": envs.environment_variables["VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"](),
-    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": envs.environment_variables["VLLM_TPU_QSA_INDEXER_MIXED_ONLY"](),
-    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": envs.environment_variables["VLLM_TPU_QSA_FUSED_DCP_BLOCKS"](),
-    "VLLM_TPU_QSA_INDEXER_HOIST_META": envs.environment_variables["VLLM_TPU_QSA_INDEXER_HOIST_META"](),
-    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": envs.environment_variables["VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES"](),
-    "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA": envs.environment_variables["VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"](),
-    "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": envs.environment_variables["VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE"](),
-    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": envs.environment_variables["VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY"](),
-    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": envs.environment_variables["VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY"](),
-    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": envs.environment_variables["VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"](),
-    "VLLM_TPU_QSA_RING_SELECT": envs.environment_variables["VLLM_TPU_QSA_RING_SELECT"](),
+    "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": envs.environment_variables[
+        "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT"
+    ](),
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": envs.environment_variables[
+        "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"
+    ](),
+    "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": envs.environment_variables[
+        "VLLM_TPU_QSA_INDEXER_MIXED_ONLY"
+    ](),
+    "VLLM_TPU_QSA_FUSED_DCP_BLOCKS": envs.environment_variables[
+        "VLLM_TPU_QSA_FUSED_DCP_BLOCKS"
+    ](),
+    "VLLM_TPU_QSA_INDEXER_HOIST_META": envs.environment_variables[
+        "VLLM_TPU_QSA_INDEXER_HOIST_META"
+    ](),
+    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": envs.environment_variables[
+        "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES"
+    ](),
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA": envs.environment_variables[
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"
+    ](),
+    "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE": envs.environment_variables[
+        "VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE"
+    ](),
+    "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY": envs.environment_variables[
+        "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY"
+    ](),
+    "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY": envs.environment_variables[
+        "VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY"
+    ](),
+    "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK": envs.environment_variables[
+        "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK"
+    ](),
+    "VLLM_TPU_QSA_RING_SELECT": envs.environment_variables[
+        "VLLM_TPU_QSA_RING_SELECT"
+    ](),
 }
 
 
@@ -92,15 +128,18 @@ def configure(**options) -> None:
     _OPTIONS.update(options)
 
 
-def _write_main_cache_universal(pool, rows, page, logical, valid):
+def _write_main_cache_universal(
+    pool, rows, page, logical, valid, tile=128, overlap_edges=False
+):
     """Write contiguous prefill tiles without copying the full cache pool.
 
     Complete page-local tiles use one large DMA. Tiles that cross a request or
     page boundary fall back to row DMAs inside the same aliased custom call.
     An outer ``lax.cond`` cannot be used here: XLA then copies the multi-GiB
-    cache to reconcile the two aliased branch outputs.
+    cache to reconcile the two aliased branch outputs. ``tile`` rows per
+    grid step (the staged PD repack uses 64: a decode page holds 64 rows of
+    one layer's compressed keys).
     """
-    tile = 128
 
     if len(rows) % tile or pool.shape[1] % tile:
         return pool.at[page, logical % pool.shape[1]].set(rows, mode="drop")
@@ -140,18 +179,45 @@ def _write_main_cache_universal(pool, rows, page, logical, valid):
                 semaphore,
             ).wait()
 
-        @pl.when(bulk_ref[program] == 0)
-        def store_edges():
-            for lane in range(tile):
-                row = first + lane
+        def row_copy(lane, row):
+            return pltpu.make_async_copy(
+                source_ref.at[pl.ds(lane, 1)],
+                target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
+                semaphore,
+            )
 
-                @pl.when(valid_ref[row] != 0)
-                def store_row(*, lane=lane, row=row):
-                    pltpu.async_copy(
-                        source_ref.at[pl.ds(lane, 1)],
-                        target_ref.at[pages_ref[row], pl.ds(offsets_ref[row], 1)],
-                        semaphore,
-                    ).wait()
+        if overlap_edges:
+            # Start every valid row's DMA, then wait them all: a serial
+            # start/wait per row paid one DMA round trip per row. Rows of
+            # one tile may repeat a destination only with identical bytes
+            # (align_rows pads by repeating a row), so the order is free.
+            @pl.when(bulk_ref[program] == 0)
+            def store_edges_overlapped():
+                for lane in range(tile):
+                    row = first + lane
+
+                    @pl.when(valid_ref[row] != 0)
+                    def start_row(*, lane=lane, row=row):
+                        row_copy(lane, row).start()
+
+                for lane in range(tile):
+                    row = first + lane
+
+                    @pl.when(valid_ref[row] != 0)
+                    def wait_row(*, lane=lane, row=row):
+                        row_copy(lane, row).wait()
+
+        else:
+
+            @pl.when(bulk_ref[program] == 0)
+            def store_edges():
+                for lane in range(tile):
+                    row = first + lane
+
+                    @pl.when(valid_ref[row] != 0)
+                    def store_row(*, lane=lane, row=row):
+                        row_copy(lane, row).start()
+                        row_copy(lane, row).wait()
 
     return pl.pallas_call(
         kernel,
@@ -193,6 +259,23 @@ def _main_slot_keep_mask(slot: int) -> int:
     return ~(0xFFFF << (16 * slot)) & 0xFFFFFFFF
 
 
+def pad_rows_to_tile(rows, page, offsets, valid, tile, null_page):
+    """Pads per-row write inputs to a whole number of ``tile`` rows.
+
+    Padded rows are invalid and address ``null_page``, so the tile writers
+    issue no DMA for them.
+    """
+    pad = (-len(rows)) % tile
+    if not pad:
+        return rows, page, offsets, valid
+    return (
+        jnp.pad(rows, ((0, pad),) + ((0, 0),) * (rows.ndim - 1)),
+        jnp.pad(page, (0, pad), constant_values=null_page),
+        jnp.pad(offsets, (0, pad)),
+        jnp.pad(valid, (0, pad), constant_values=False),
+    )
+
+
 def _write_main_cache_paired(pool, rows, page, logical, valid, slot):
     """Write one layer's K/V head pair, preserving the partner layer's pair.
 
@@ -216,6 +299,10 @@ def _write_main_cache_paired(pool, rows, page, logical, valid, slot):
     rows = main_slot_rows(rows, slot)
     offsets = logical % pool.shape[1]
     tile = 128
+    if envs.VLLM_TPU_QSA_PAIRED_MAIN_PAD_TILE and pool.shape[1] % tile == 0:
+        rows, page, offsets, valid = pad_rows_to_tile(
+            rows, page, offsets, valid, tile, len(pool)
+        )
     if len(rows) % tile or pool.shape[1] % tile:
         # Small steps: a gather of the touched rows feeds the in-place scatter.
         mine = (jnp.arange(packing) // 2 == slot)[:, None]
@@ -341,7 +428,7 @@ def write_main_rows(pool, rows, page, offsets):
     """``pool.at[page, offsets].set(rows, mode="drop")`` for distinct (page, offset)
     pairs: one row DMA per row with ``page < len(pool)``, all in flight together.
     At decode sizes the XLA scatter costs ~150-175 ns per row (served decode
-    capture j-6d33090e: 48 rows in 8.4 us, 96 in 14.3 us).
+    bench: 48 rows in 8.4 us, 96 in 14.3 us).
     """
     if rows.shape[1:] != pool.shape[2:] or rows.dtype != pool.dtype:
         raise ValueError("main KV rows must be whole pool rows")
@@ -404,7 +491,9 @@ def write_main_cache(
         and len(rows) >= envs.VLLM_TPU_QSA_MAIN_RUN_WRITE_MIN_TOKENS
         and (slot is None or pool.dtype == jnp.float8_e4m3fn)
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.main_write import write_main_runs
+        from .main_write import (
+            write_main_runs,
+        )
 
         keep = None
         if slot is not None:
@@ -426,12 +515,19 @@ def write_main_cache(
         )
     if slot is not None:
         return _write_main_cache_paired(pool, rows, page, logical, valid, slot)
-    tile = 128
     batch = get_main_kv_dma_batch(pool, rows)
-    if batch == 1:
-        return _write_main_cache_universal(pool, rows, page, logical, valid)
-    if len(rows) % tile or pool.shape[1] % tile:
-        return _write_main_cache_universal(pool, rows, page, logical, valid)
+    if envs.VLLM_TPU_QSA_DMA_BATCH_OPT:
+        while batch > 1 and len(rows) % batch:
+            batch //= 2
+        if batch == 1 or pool.shape[1] % 128:
+            return _write_main_cache_universal(pool, rows, page, logical, valid)
+        tile = 128 if len(rows) >= 128 else len(rows)
+        if len(rows) % tile:
+            return _write_main_cache_universal(pool, rows, page, logical, valid)
+    else:
+        tile = 128
+        if batch == 1 or len(rows) % tile or pool.shape[1] % tile:
+            return _write_main_cache_universal(pool, rows, page, logical, valid)
     offsets = logical % pool.shape[1]
     pp, oo, vv = (
         page.reshape(-1, tile),
@@ -439,7 +535,8 @@ def write_main_cache(
         valid.reshape(-1, tile),
     )
     bulk = (
-        jnp.all(vv, axis=1)
+        (tile == 128)
+        & jnp.all(vv, axis=1)
         & jnp.all(pp == pp[:, :1], axis=1)
         & jnp.all(oo == oo[:, :1] + jnp.arange(tile, dtype=offsets.dtype), axis=1)
     )
@@ -591,6 +688,37 @@ def _pair_values_by_shift(keys, local, mask, ratio):
     )
 
 
+MERGED_SPAN_CODES = 8
+
+
+def merged_compressed_slot(region: int, span: int = 1) -> int:
+    """``compressed_slot`` of a merged layer: the region's first column and
+    the table entry's span in pool pages, in one negative int (static)."""
+    assert region > 0 and 1 <= span <= MERGED_SPAN_CODES, (region, span)
+    return -(region * MERGED_SPAN_CODES + span - 1)
+
+
+def compressed_region(slot: int) -> int:
+    """First compressed-key column of the merged region for ``slot`` < 0.
+
+    ``QWEN4_EXP_MERGE_COMPRESSED_K``: a layer's compressed keys live in its
+    main KV carrier, after the scheduler's ``N`` pages. One page's worth of
+    tokens has keys filling ``1 / cols`` of a page (``cols = page_bytes /
+    keys_per_page``); a main-KV table entry spans ``merged_span(slot)`` pages
+    of tokens (2 under PCP2), so entry ``c``'s keys are columns
+    ``cols * N + span * c + i`` of that region. The layer binds
+    ``merged_compressed_slot(cols * N, span)``.
+    """
+    assert slot < 0, slot
+    return -slot // MERGED_SPAN_CODES
+
+
+def merged_span(slot: int) -> int:
+    """Pool pages of tokens one main-KV table entry covers, for ``slot`` < 0."""
+    assert slot < 0, slot
+    return -slot % MERGED_SPAN_CODES + 1
+
+
 def compressed_pairs(
     pool, keys, complete, req, logical, starts, context, table, ratio, slot=0, dcp=None
 ):
@@ -617,11 +745,29 @@ def compressed_pairs(
         span = size * pool.shape[1]
         owner = (logical // pool.shape[1]) % size
         write = write & (owner == jnp.asarray(rank).reshape(()).astype(owner.dtype))
-    pair = table[req, logical // span] * pairs_per_page + (
-        logical % pool.shape[1]
-    ) // (2 * ratio)
-    if slot:
-        layer_pairs = pool.shape[1] // (2 * ratio)
+    layer_pairs = pool.shape[1] // (2 * ratio)
+    if slot < 0:
+        # Merged keys: a page's worth of keys fills one column of the pool's
+        # compressed-key region; a table entry of `merged_span` pages owns that
+        # many consecutive columns, column ``span * table + i + region``.
+        m = merged_span(slot)
+        if dcp is not None:
+            # Split merged keys (PCP + compressed DCP): this rank keeps one
+            # column per entry, the keys of its owned page of the entry.
+            column = table[req, logical // span]
+        else:
+            entry = m * pool.shape[1]
+            column = (
+                table[req, logical // entry] * m + (logical % entry) // pool.shape[1]
+            )
+        pair = (column + compressed_region(slot)) * layer_pairs + (
+            logical % pool.shape[1]
+        ) // (2 * ratio)
+    else:
+        pair = table[req, logical // span] * pairs_per_page + (
+            logical % pool.shape[1]
+        ) // (2 * ratio)
+    if slot > 0:
         assert (slot + 1) * layer_pairs <= pairs_per_page, (
             "packed compressed-key slot exceeds its pool page"
         )
@@ -753,7 +899,9 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
     unique = ~jnp.any(dup & ~jnp.eye(n, dtype=jnp.bool_))
     view = pool.reshape(-1, packing, width)
 
-    def kernel(scalars, pair_ref, smask_ref, vmask_ref, values_ref, _old, out, buf, sem):
+    def kernel(
+        scalars, pair_ref, smask_ref, vmask_ref, values_ref, _old, out, buf, sem
+    ):
         bf = buf.bitcast(jnp.bfloat16) if pool.dtype != jnp.bfloat16 else buf
 
         def partial(i):
@@ -825,12 +973,31 @@ def write_compressed_pairs_unique(pool, pair, write, mask, values):
         out_shape=jax.ShapeDtypeStruct(view.shape, view.dtype),
         input_output_aliases={5: 0},
         name="qwen4_exp_compressed_kv_unique_pairs",
-    )(jnp.stack([count, unique.astype(jnp.int32)]), pair_c, mask_c, mask_c, values_c, view)
+    )(
+        jnp.stack([count, unique.astype(jnp.int32)]),
+        pair_c,
+        mask_c,
+        mask_c,
+        values_c,
+        view,
+    )
     return view.reshape(pool.shape)
 
 
 def write_compressed(
-    pool, keys, complete, req, logical, starts, context, table, ratio, slot=0, dcp=None
+    pool,
+    keys,
+    complete,
+    req,
+    logical,
+    starts,
+    context,
+    table,
+    ratio,
+    slot=0,
+    dcp=None,
+    *,
+    decode=False,
 ):
     """One writer per BF16 pair, preserving the other half of partial pairs.
 
@@ -841,25 +1008,52 @@ def write_compressed(
     ``slot`` selects this layer's region of a page shared by packed layers:
     each layer's keys for one manager page occupy ``pool.shape[1] // (2 *
     ratio)`` consecutive pairs (see ``pool_layout.pooled_cache_specs``).
+
+    ``decode`` marks a decode/verify-sized step. With ``dcp`` a rank owns
+    about a quarter of such a step's few writers, and the run writer's
+    compaction costs more than it saves; VLLM_TPU_QSA_COMPRESSED_WRITE picks
+    the writer instead of the row count: ``scatter`` the per-pair kernel at
+    any row count, ``inflight`` compressed_write.write_pairs (one program,
+    every DMA in flight).
     """
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
     width = pool.shape[-1]
     view = pool.reshape(-1, packing, width)
     pair, write, mask, values = compressed_pairs(
-        pool, keys, complete, req, logical, starts, context, table, ratio, slot,
+        pool,
+        keys,
+        complete,
+        req,
+        logical,
+        starts,
+        context,
+        table,
+        ratio,
+        slot,
         **({"dcp": dcp} if dcp is not None else {}),
     )
+    mode = envs.VLLM_TPU_QSA_COMPRESSED_WRITE if decode and dcp is not None else ""
+    if mode == "inflight":
+        from .compressed_write import (
+            write_pairs,
+        )
+
+        return write_pairs(view, pair, write, mask, values).reshape(pool.shape)
+    per_pair = mode == "scatter"
     if (
-        _OPTIONS["VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"]
+        not per_pair
+        and _OPTIONS["VLLM_TPU_QSA_COMPRESSED_RUN_WRITE"]
         and len(keys) >= envs.VLLM_TPU_QSA_COMPRESSED_RUN_WRITE_MIN_TOKENS
     ):
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.compressed_write import write_runs
+        from .compressed_write import (
+            write_runs,
+        )
 
         return write_runs(view, pair, write, mask, values, len(context), ratio).reshape(
             pool.shape
         )
     tile = 128
-    if len(keys) >= tile and len(keys) % tile == 0:
+    if not per_pair and len(keys) >= tile and len(keys) % tile == 0:
         # A complete ratio-4 prefill page contains sixteen adjacent carrier
         # rows. Pack them in VMEM and issue one 16 KiB DMA instead of sixteen
         # 1 KiB writes. Only compact routing scalars live in SMEM; the full
@@ -1097,13 +1291,24 @@ def _sharded_topk(
 class _SequentialSparseCoreTopK(SparseCoreTopK):
     """The SparseCore selector without the score / next-chunk overlap: the
     DCP owned scan's chunked prefill otherwise leaves unannotated ops inside
-    an overlap group ("annotation groups with gaps", j-5830132e)."""
+    an overlap group ("annotation groups with gaps", bench)."""
 
     overlaps_scoring: ClassVar[bool] = False
 
 
 def _dcp_topk(
-    q, weights, cache, seq_lens, pages, cu, distribution, *, dcp, block_tokens, **kw
+    q,
+    weights,
+    cache,
+    seq_lens,
+    pages,
+    cu,
+    distribution,
+    *,
+    dcp,
+    block_tokens,
+    bounded_copy=False,
+    **kw,
 ):
     """``streamindex_topk`` over this DCP rank's owned compressed groups.
 
@@ -1115,7 +1320,7 @@ def _dcp_topk(
     interleave. Returns int32 ``[tokens, k, 2]``: f32 score bits and the global
     group id of each local winner (``dcp_select.EMPTY`` / ``-inf`` unfilled).
     """
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.dcp_select import EMPTY
+    from .dcp_select import EMPTY
 
     rank, size = dcp
     rank = jnp.asarray(rank, jnp.int32).reshape(-1)[0]
@@ -1125,7 +1330,16 @@ def _dcp_topk(
         else (kw["num_kv_pages_per_block"],)
     )
     kw.pop("enable_early_exit", None)
-    kw["topk_backend"] = _SequentialSparseCoreTopK()
+    kw["topk_backend"] = _SequentialSparseCoreTopK(bounded_copy=bool(bounded_copy))
+    if envs.VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE:
+        # Whole int32 sublane tiles per score row: the rank's local rows
+        # (e.g. 130 x 128 positions) otherwise get a relayout copy before
+        # the SparseCore top-k.
+        kw["score_sublane_align"] = 8
+    # `pages` are kernel pages, or pool pages the KV reader expands
+    # (VLLM_TPU_QSA_DCP_POOL_PAGE_TABLE): pad to whole widest KV blocks.
+    expansion = kw["components"].table_expansion[0] if kw.get("components") else 1
+    align = -(-align // expansion)
     pages = jnp.pad(pages, ((0, 0), (0, (-pages.shape[1]) % align)))
     idx, bits = streamindex_topk(
         q,
@@ -1166,7 +1380,7 @@ def merge_candidates(candidates, k, *, topk=None):
     ``[tokens, k]`` positions with a ``-1`` suffix.
     """
     if topk is None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.sparsecore_topk import (
+        from .sparsecore_topk import (
             sparsecore_topk,
         )
 
@@ -1229,7 +1443,9 @@ def token_shard_step(starts, context, shard_index, rows):
     return base, sub_starts, (context + before).astype(context.dtype)
 
 
-def token_shard_selection(select, iq, lengths, req, starts, context, max_query_len, token_shard):
+def token_shard_selection(
+    select, iq, lengths, req, starts, context, max_query_len, token_shard
+):
     """``select``'s rows of token shard ``token_shard=(index, size)`` of a step.
 
     ``select(query, lengths=, req=, starts=, context=, max_query_len=)`` is the
@@ -1249,8 +1465,12 @@ def token_shard_selection(select, iq, lengths, req, starts, context, max_query_l
 
     def sharded(_):
         return select(
-            own(iq), lengths=own(lengths), req=own(req), starts=sub_starts,
-            context=sub_context, max_query_len=1,
+            own(iq),
+            lengths=own(lengths),
+            req=own(req),
+            starts=sub_starts,
+            context=sub_context,
+            max_query_len=1,
         )
 
     if width > len(context):
@@ -1258,7 +1478,11 @@ def token_shard_selection(select, iq, lengths, req, starts, context, max_query_l
 
     def whole(_):
         out = select(
-            iq, lengths=lengths, req=req, starts=starts, context=context,
+            iq,
+            lengths=lengths,
+            req=req,
+            starts=starts,
+            context=context,
             max_query_len=max_query_len,
         )
         return jax.tree_util.tree_map(own, out)
@@ -1273,17 +1497,32 @@ def requests_within_shards(starts, width):
     return jnp.all(~live | (begins // width == (ends - 1) // width))
 
 
+# Indexer cost of one request segment of a shard, in rows: each 128-row query
+# block of a segment costs about this many rows on top of its rows (StreamIdx
+# at BKV 2048: ~22 us per block, ~0.45 us per row), all scaled by the keys the
+# segment streams. Used only to choose a layout; the selection never depends
+# on it.
+def _compressed_expansion(logical_pages: int, physical_pages: int, slot: int):
+    """StreamIndex ``table_expansion`` for a compressed block table (see
+    ``compressed_kernel_pages``): kernel page ``k`` of column ``c`` is
+    ``c * stride + offset + k % logical_pages``."""
+    if slot < 0:
+        # `logical_pages` here is the entry's (merged_span pages of keys).
+        base = logical_pages // merged_span(slot)
+        return (logical_pages, logical_pages, compressed_region(slot) * base)
+    return (logical_pages, physical_pages, slot * logical_pages)
+
+
 def compressed_kernel_pages(
     pages: jax.Array, pool: jax.Array, slot: int = 0, ratio: int = 4
 ) -> jax.Array:
     """Flat kernel-page ids of compressed block-table columns `pages`.
 
     Each column (a pool block of `pool.shape[1]` tokens) holds `pool.shape[1] // 128`
-    kernel
-    pages of `128 // ratio` compressed keys for this layer, at `slot` times that within
-    the
-    block's physical pages: column `c` -> `c * physical_pages + slot * logical_pages +
-    j`. The
+    kernel pages of `128 // ratio` compressed keys for this layer, at `slot` times that
+    within the block's physical pages: column `c` ->
+    `c * physical_pages + slot * logical_pages + j` (merged keys, `slot` < 0:
+    `(c * merged_span(slot) + compressed_region(slot)) * logical_pages + j`). The
     one addressing of compressed keys, shared by the stock selection and the whole-step
     megakernel's page tables.
     """
@@ -1292,8 +1531,16 @@ def compressed_kernel_pages(
         math.prod(pool.shape[1:]) * pool.dtype.itemsize // (rows * pool.shape[-1] * 2)
     )
     logical_pages = pool.shape[1] // 128
-    scaled = pages[..., None] * physical_pages
     first = jnp.arange(logical_pages)
+    if slot < 0:
+        # Merged keys (``compressed_region``): entry ``c`` covers ``m`` columns,
+        # kernel pages ``(m * c + region) * logical_pages + j``, j < m * logical_pages.
+        m = merged_span(slot)
+        first = jnp.arange(m * logical_pages)
+        return (
+            (pages[..., None] * m + compressed_region(slot)) * logical_pages + first
+        ).reshape(-1)
+    scaled = pages[..., None] * physical_pages
     if slot:
         first = first + slot * logical_pages
     return (scaled + first).reshape(-1)
@@ -1332,6 +1579,45 @@ SMALL_INDEXER_STEP_TOKENS = 1024
 # into SMEM (64 request slots at max_model_len 262144 fit; 96 do not).
 PREFILL_PAGE_TABLE_SMEM_BYTES = 512 * 1024
 
+_PREFILL_NO_COND_LOGGED: set[tuple[int, int | None, bool, int | None]] = set()
+_IDXX_LOGGED: set = set()
+
+
+def _log_idxx_once(key, msg, *args) -> None:
+    if key in _IDXX_LOGGED:
+        return
+    _IDXX_LOGGED.add(key)
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(msg, *args)
+
+
+def _log_prefill_no_cond(
+    tokens: int, chunk: int | None, engaged: bool, group_base: int | None = None
+) -> None:
+    key = (tokens, chunk, engaged, group_base)
+    if key in _PREFILL_NO_COND_LOGGED:
+        return
+    _PREFILL_NO_COND_LOGGED.add(key)
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA prefill indexer no-cond %s: tokens %d, chunk %s "
+        "(VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND) group base %s",
+        "ENGAGED" if engaged else "NOT ENGAGED",
+        tokens,
+        chunk,
+        group_base,
+    )
+
+
+def one_window_kv_block(tokens: int, kv_block: int, one_window: int, chunk_for) -> int:
+    """``VLLM_TPU_QSA_DECODE_KV_BLOCK_ONE_WINDOW``: replace ``kv_block`` only
+    when ``tokens`` stays within one shared-stream window for ``one_window``."""
+    if not one_window or one_window == kv_block:
+        return kv_block
+    return one_window if tokens <= chunk_for(one_window) else kv_block
+
 
 def select_blocks(
     query,
@@ -1348,7 +1634,8 @@ def select_blocks(
     max_query_len=1,
     shard=None,
     dcp=None,
-):
+    indexer_group_base=None,
+) -> Any:
     """Read BF16 key tiles directly from the carrier, without a cache conversion.
 
     ``dcp=(rank int32[1], D)`` (``VLLM_TPU_QSA_COMPRESSED_DCP``): ``table``
@@ -1356,18 +1643,45 @@ def select_blocks(
     only those and return the local top-k as ``(vals f32 [T, k], pos int32
     [T, k])`` with global group ids (``dcp_select.EMPTY`` unfilled) for the
     pair merge (``dcp_select.merge_threshold``). Exclusive with ``shard``.
+
+    ``indexer_group_base`` (``VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND``): the
+    layer's fixed scheduling-group range for the ragged prefill indexer.
     """
     if dcp is None:
         return _select_blocks(
-            query, pool, lengths, table, req, starts, context, ratio=ratio,
-            block_topk=block_topk, slot=slot, max_query_len=max_query_len,
+            query,
+            pool,
+            lengths,
+            table,
+            req,
+            starts,
+            context,
+            ratio=ratio,
+            block_topk=block_topk,
+            slot=slot,
+            max_query_len=max_query_len,
             shard=shard,
+            **(
+                {"indexer_group_base": indexer_group_base}
+                if indexer_group_base is not None
+                else {}
+            ),
         )
     if shard is not None:
         raise ValueError("select_blocks: shard= and dcp= are exclusive")
     out = _select_blocks(
-        query, pool, lengths, table, req, starts, context, ratio=ratio,
-        block_topk=block_topk, slot=slot, max_query_len=max_query_len, dcp=dcp,
+        query,
+        pool,
+        lengths,
+        table,
+        req,
+        starts,
+        context,
+        ratio=ratio,
+        block_topk=block_topk,
+        slot=slot,
+        max_query_len=max_query_len,
+        dcp=dcp,
     )
     return jax.lax.bitcast_convert_type(out[..., 0], jnp.float32), out[..., 1]
 
@@ -1387,7 +1701,8 @@ def _select_blocks(
     max_query_len=1,
     shard=None,
     dcp=None,
-):
+    indexer_group_base=None,
+) -> Any:
     """``select_blocks``; under ``dcp`` the local top-k as int32 [T, k, 2]
     (score bits, global group id).
 
@@ -1404,25 +1719,65 @@ def _select_blocks(
     width = pool.shape[-1]
     rows = 128 // ratio
     packing = 4 if pool.dtype == jnp.float8_e4m3fn else 2
+    key_lanes = envs.VLLM_TPU_QSA_INDEXER_KEY_LANES
+    if key_lanes and (key_lanes % 128 or not query.shape[-1] <= key_lanes <= width):
+        raise ValueError(
+            "VLLM_TPU_QSA_INDEXER_KEY_LANES must be 0 or a multiple of 128 between"
+            f" the index query width ({query.shape[-1]}) and the key row width"
+            f" ({width}), got {key_lanes}"
+        )
+    decode_width = key_lanes or width
+    if key_lanes and key_lanes < width and len(query) <= len(context) * max_query_len:
+        _log_idxx_once(
+            ("key_lanes", key_lanes, len(query)),
+            "QSA INDEXER_KEY_LANES engaged: decode indexer copies %d of %d lanes per "
+            "key row (rows %d, DCP %s)",
+            key_lanes,
+            width,
+            len(query),
+            dcp is not None,
+        )
     physical_pages = (
         math.prod(pool.shape[1:]) * pool.dtype.itemsize // (rows * width * 2)
     )
     logical_pages = pool.shape[1] // 128
     cache = pool.reshape(-1, rows // 2, packing, width)
-    assert not slot or (slot + 1) * logical_pages <= physical_pages, (
+    assert slot <= 0 or (slot + 1) * logical_pages <= physical_pages, (
         "packed compressed-key slot exceeds its pool page"
     )
+    if slot < 0:
+        # Merged keys: one table entry expands to merged_span pages of keys.
+        logical_pages *= merged_span(slot)
 
     def expand_pages(pages):
         return compressed_kernel_pages(pages, pool, slot, ratio)
 
-    def topk(q, weights, cache, seq_lens, pages, cu, distribution, **kw):
+    def topk(
+        q,
+        weights,
+        cache,
+        seq_lens,
+        pages,
+        cu,
+        distribution,
+        dcp_bounded_copy=False,
+        **kw,
+    ):
         """``pages``: [seqs, kernel pages per seq]."""
         if dcp is not None:
             kw.pop("topk_backend", None)
             return _dcp_topk(
-                q, weights, cache, seq_lens, pages, cu, distribution, dcp=dcp,
-                block_tokens=pool.shape[1], **kw,
+                q,
+                weights,
+                cache,
+                seq_lens,
+                pages,
+                cu,
+                distribution,
+                dcp=dcp,
+                block_tokens=pool.shape[1],
+                bounded_copy=dcp_bounded_copy,
+                **kw,
             )
         if shard is None:
             return streamindex_topk(
@@ -1445,7 +1800,7 @@ def _select_blocks(
         batch = len(q)
         expanded = expand_pages(pages).reshape(batch, -1)
         index_query = (
-            jnp.pad(q, ((0, 0), (0, 0), (0, width - q.shape[-1])))
+            jnp.pad(q, ((0, 0), (0, 0), (0, decode_width - q.shape[-1])))
             if pool.dtype == jnp.bfloat16
             else q
         )
@@ -1463,7 +1818,7 @@ def _select_blocks(
             num_queries_per_block=1,
             decode_req_batch_size=8 if batch >= 8 else 4,
             enable_early_exit=True,
-            components=qsa_indexing(),
+            components=qsa_indexing(key_lanes=key_lanes),
         )
 
     if len(query) > len(context) * max_query_len:
@@ -1500,9 +1855,17 @@ def _select_blocks(
             and len(table) * table.shape[1] * logical_pages * 4
             > PREFILL_PAGE_TABLE_SMEM_BYTES
         ):
-            expansion = (logical_pages, physical_pages, slot * logical_pages)
+            expansion = _compressed_expansion(logical_pages, physical_pages, slot)
         else:
             pages = expand_pages(table).reshape(len(table), -1)
+        no_cond = (
+            envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND
+            and shard is None
+            and dcp is None
+            and indexer_group_base is not None
+        )
+        if envs.VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND:
+            _log_prefill_no_cond(len(query), chunk_tokens, no_cond, indexer_group_base)
         return topk(
             jnp.pad(query, ((0, 0), (0, 0), (0, width - query.shape[-1]))),
             jnp.full(query.shape[:2], query.shape[-1] ** -0.5, jnp.float32),
@@ -1516,9 +1879,17 @@ def _select_blocks(
             num_kv_pages_per_block=(prefill_bkv // rows,) * 3,
             num_queries_per_block=(1,) + (prefill_bq,) * 2,
             decode_req_batch_size=8,
-            enable_early_exit=True,
+            enable_early_exit=not no_cond,
+            **(
+                {"early_exit_select": True, "scheduling_group_base": indexer_group_base}
+                if no_cond
+                else {}
+            ),
             chunk_tokens=chunk_tokens,
-            components=qsa_indexing(ratio - 1, table_expansion=expansion),
+            # Prefill keeps the BF16-view key read; strided keys are decode-only.
+            components=qsa_indexing(
+                ratio - 1, table_expansion=expansion, strided_keys=False
+            ),
             # VLLM_TPU_QSA_PREFILL_SC_BOUNDED_COPY: as the decode flag, for
             # the prefill chunks' rows (short contexts early in a prompt).
             **(
@@ -1550,27 +1921,43 @@ def _select_blocks(
             if len(query) <= len(context)
             else 256
         )
+        one_window = envs.VLLM_TPU_QSA_DECODE_KV_BLOCK_ONE_WINDOW
         for name, block in (
             ("VLLM_TPU_QSA_DECODE_KV_BLOCK", kv_block),
             ("VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", decode_kv_block),
+        ) + (
+            (("VLLM_TPU_QSA_DECODE_KV_BLOCK_ONE_WINDOW", one_window),)
+            if one_window
+            else ()
         ):
             if block < rows or block % 128 or block % rows:
                 raise ValueError(
                     f"{name} must be a positive multiple of 128 "
                     f"and of {rows} compressed keys per page, got {block}"
                 )
+        pool_table = shard is None and (
+            envs.VLLM_TPU_QSA_DCP_POOL_PAGE_TABLE
+            if dcp is not None
+            else _OPTIONS["VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE"]
+        )
+        if one_window:
+
+            def window_for(block):
+                widest = max(256, block, decode_kv_block)
+                if shard is not None or dcp is not None:
+                    return decode_query_chunk_size(pages_per_query + widest // rows)
+                if pool_table:
+                    return decode_query_chunk_size(
+                        table.shape[1] + -(-widest // (rows * logical_pages))
+                    )
+                return decode_query_chunk_size(pages_per_query)
+
+            kv_block = one_window_kv_block(len(query), kv_block, one_window, window_for)
         mixed_only = _OPTIONS["VLLM_TPU_QSA_INDEXER_MIXED_ONLY"]
         if shard is not None or dcp is not None:
             # Room for the local table padded to the widest KV block.
             pages_per_query += max(256, kv_block, decode_kv_block) // rows
             chunk_size = min(len(query), decode_query_chunk_size(pages_per_query))
-        # VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE: hand StreamIndex the pool-page
-        # table and let its KV reader expand each entry into the page's
-        # kernel pages, so the scalar-prefetched table (and with it the query
-        # window) is not bounded by logical_pages x the table width.
-        pool_table = (
-            _OPTIONS["VLLM_TPU_QSA_DECODE_POOL_PAGE_TABLE"] and shard is None and dcp is None
-        )
         expansion = (1, 1, 0)
         if pool_table:
             # Same headroom as the sharded table, in pool pages.
@@ -1578,15 +1965,22 @@ def _select_blocks(
                 -max(256, kv_block, decode_kv_block) // (rows * logical_pages)
             )
             chunk_size = min(len(query), decode_query_chunk_size(pool_pages))
-            expansion = (logical_pages, physical_pages, slot * logical_pages)
-        return _select_shared_stream(
-            query,
-            starts,
-            context,
-            table,
-            chunk_size=chunk_size,
-            score=lambda q, seq_lens, pages, cu, distribution: topk(
-                jnp.pad(q, ((0, 0), (0, 0), (0, width - q.shape[-1])))
+            expansion = _compressed_expansion(logical_pages, physical_pages, slot)
+        # VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY: the score rows are sized for
+        # max_model_len; select from each row's live prefix only instead of
+        # copying the whole row to the SparseCore.
+        bounded = (
+            _OPTIONS["VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY"]
+            and shard is None
+            and dcp is None
+        )
+
+        def score_window(q, seq_lens, pages, cu, distribution):
+            backend = (
+                {"topk_backend": SparseCoreTopK(bounded_copy=True)} if bounded else {}
+            )
+            return topk(
+                jnp.pad(q, ((0, 0), (0, 0), (0, decode_width - q.shape[-1])))
                 if pool.dtype == jnp.bfloat16
                 else q,
                 jnp.full(q.shape[:2], q.shape[-1] ** -0.5, jnp.float32),
@@ -1605,7 +1999,7 @@ def _select_blocks(
                 + (kv_block // rows,) * 2,
                 num_queries_per_block=(1, query_block, query_block),
                 decode_req_batch_size=8 if len(q) >= 8 else 4,
-                enable_early_exit=True,
+                enable_early_exit=not envs.VLLM_TPU_QSA_DECODE_NO_EARLY_EXIT,
                 components=qsa_indexing(
                     ratio - 1,
                     per_token_scores=True,
@@ -1614,23 +2008,30 @@ def _select_blocks(
                     # page when the KV block holds whole pool pages (e.g.
                     # VLLM_TPU_QSA_DECODE_KV_BLOCK=3328 = 8 x 13 x 32 keys).
                     coalesce_entries=_OPTIONS["VLLM_TPU_QSA_DECODE_POOL_PAGE_DMA"],
+                    key_lanes=key_lanes,
                     dense_step=envs.VLLM_TPU_QSA_INDEXER_DENSE_STEP,
                     tail_skip=envs.VLLM_TPU_QSA_INDEXER_TAIL_SKIP,
                 ),
                 decode_passes=not mixed_only,
                 hoist_step_metadata=_OPTIONS["VLLM_TPU_QSA_INDEXER_HOIST_META"],
-                tile_aligned_scores=_OPTIONS["VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES"],
-                # VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY: the score rows are
-                # sized for max_model_len; select from each row's live prefix
-                # only instead of copying the whole row to the SparseCore.
+                tile_aligned_scores=_OPTIONS[
+                    "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES"
+                ],
+                **backend,
                 **(
-                    {"topk_backend": SparseCoreTopK(bounded_copy=True)}
-                    if _OPTIONS["VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY"]
-                    and shard is None
-                    and dcp is None
+                    {"dcp_bounded_copy": True}
+                    if dcp is not None and envs.VLLM_TPU_QSA_DCP_SC_BOUNDED_COPY
                     else {}
                 ),
-            ),
+            )
+
+        return _select_shared_stream(
+            query,
+            starts,
+            context,
+            table,
+            chunk_size=chunk_size,
+            score=score_window,
         )
     if shard is not None or dcp is not None:
         pages_per_query += 256 // rows
@@ -1658,6 +2059,32 @@ def _select_blocks(
     return selected.reshape(-1, *selected.shape[2:])[: len(query)]
 
 
+# (tokens, request slots, main slot, decision) already logged by _log_fused_kv_write.
+_FUSED_KV_WRITE_LOGGED: set = set()
+
+
+def _log_fused_kv_write(
+    tokens: int, slots: int, main_slot: int, decode_rows: int, fused: bool
+) -> None:
+    """One INFO line per distinct traced shape / decision when
+    VLLM_TPU_QSA_FUSED_KV_WRITE is set."""
+    key = (tokens, slots, main_slot, fused)
+    if key in _FUSED_KV_WRITE_LOGGED:
+        return
+    _FUSED_KV_WRITE_LOGGED.add(key)
+    from vllm_torchtpu.logger import init_logger
+
+    init_logger(__name__).info(
+        "QSA fused KV write %s: tokens %d, request slots %d, main slot %d "
+        "(decode-sized up to %d tokens; VLLM_TPU_QSA_FUSED_KV_WRITE)",
+        "ENGAGED" if fused else "NOT ENGAGED",
+        tokens,
+        slots,
+        main_slot,
+        decode_rows,
+    )
+
+
 def qsa_cache_writes(
     pool: jax.Array,
     k: jax.Array,
@@ -1680,30 +2107,44 @@ def qsa_cache_writes(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
-    dcp: tuple[jax.Array, int] | None = None,
+    dcp: tuple | None = None,
     compressed_dcp: tuple[jax.Array, int] | None = None,
     write_indexer: bool = True,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    main_write: bool = True,
+    indexer_writes: bool | None = None,
+    index_state: bool = True,
+) -> tuple:
     """One QSA layer's cache writes for a step's tokens: main K/V, the completed groups'
     compressed keys, ring rows and tags. Returns ``(pool, req, logical, valid)``.
 
-    ``write_indexer=False``: main K/V only (``pooled_qsa_shared_main_kv_step``).
+    ``write_indexer=False`` / ``indexer_writes=False``: main K/V only.
 
-    ``dcp=(rank, size)`` (VLLM_TPU_QSA_MAIN_KV_DCP; ``rank`` int32 ``[1]``): a main-KV
-    block-table entry covers ``size`` physical pages' worth of tokens and this rank stores
-    only the rows it owns: token ``t`` at page ``main_table[req, t // (size * B)]``, row
-    ``t % B``, owned iff ``(t // B) % size == rank`` (``B = pool.shape[1]``). Compressed keys
-    and rings stay replicated unless ``compressed_dcp`` (VLLM_TPU_QSA_COMPRESSED_DCP, same
-    rule): then each rank writes only its owned groups' compressed keys, at row ``t % B`` of
-    page ``compressed_table[req, t // (size * B)]``. Rings stay replicated (every rank
+    ``main_write=False`` (separate writers only) leaves the main K/V out and returns
+    ``(pool, req, logical, valid, write)``, where ``write(pool)`` stores them: the
+    indexer never reads main K/V, so the caller can run it beside the selection.
+
+    ``dcp=(rank, size[, interleave])`` (VLLM_TPU_QSA_MAIN_KV_DCP; ``rank`` int32
+    ``[1]``):
+    a main-KV block-table entry covers ``size`` physical pages' worth of tokens and this
+    rank stores only the rows it owns: token ``t`` at page
+    ``main_table[req, t // (size * B)]``, row ``t % B``, owned iff
+    ``(t // B) % size == rank`` (``B = pool.shape[1]``; or in ``interleave`` units under
+    PCP). Compressed keys and rings stay replicated unless ``compressed_dcp``
+    (VLLM_TPU_QSA_COMPRESSED_DCP, same rule): then each rank writes only its owned
+    groups' compressed keys, at row ``t % B`` of page
+    ``compressed_table[req, t // (size * B)]``. Rings stay replicated (every rank
     compresses).
 
-    ``k`` / ``v`` are ``produce``'s normed+roped keys and values, ``raw`` its raw indexer
+    ``k`` / ``v`` are ``produce``'s normed+roped keys and values, ``raw`` its raw
+    indexer
     keys; tables are the per-request rows (``ring_ids`` already column 0). Every token
     writes, verify drafts included (later steps overwrite rejected positions). Shared by
     ``_pooled_qsa`` and the Qwen3.8 whole-step megakernel's post-kernel scatter, so both
     leave the same cache bytes for the same inputs.
     """
+    do_indexer = index_state and (
+        write_indexer if indexer_writes is None else indexer_writes
+    )
     # Native allocation supplies an owner for every nonempty query row;
     # padded/idle rows have empty query ranges. Keep lengths independent of
     # layer-specific page IDs so XLA can share RPA schedules across layers.
@@ -1712,28 +2153,52 @@ def qsa_cache_writes(
     req, logical, valid = _token_metadata(len(k), starts, context, slots)
     main_valid = valid
     span = pool.shape[1]
+    main_rows = logical
     if dcp is not None:
-        rank, size = dcp
+        from .qsa_rpa import (
+            dcp_interleave,
+            dcp_owner_row,
+        )
+
+        rank, size = dcp[0], dcp[1]
         span = size * pool.shape[1]
-        owner = (logical // pool.shape[1]) % size
+        owner, row = dcp_owner_row(
+            logical, pool.shape[1], size, dcp_interleave(dcp, pool.shape[1])
+        )
         main_valid = valid & (owner == rank.reshape(()).astype(owner.dtype))
+        # The writers take the row as `logical % page`; `row` < page.
+        main_rows = row
     page = jnp.where(main_valid, main_table[req, logical // span], len(pool))
     fp8 = pool.dtype == jnp.float8_e4m3fn
     rows_packed = pack_rows(k, v, fp8=fp8, k_scale=k_scale, v_scale=v_scale)
     slot_kw = {"slot": main_slot} if main_slot >= 0 else {}
-    if not write_indexer:
-        pool = write_main_cache(pool, rows_packed, page, logical, main_valid, **slot_kw)
-        return pool, req, logical, valid
     # Decode/verify-sized steps only; prefill keeps the bulk tile writers.
     fused = (
         envs.VLLM_TPU_QSA_FUSED_KV_WRITE
+        and do_indexer
         and len(k) <= len(context) * max_query_len
         and fused_write_supported(
             pool, len(k), len(ring_ids), main_slot if main_slot >= 0 else None
         )
     )
-    if not fused:
-        pool = write_main_cache(pool, rows_packed, page, logical, main_valid, **slot_kw)
+    if envs.VLLM_TPU_QSA_FUSED_KV_WRITE and do_indexer:
+        _log_fused_kv_write(
+            len(k), len(ring_ids), main_slot, len(context) * max_query_len, bool(fused)
+        )
+    if fused and not main_write:
+        raise ValueError("main_write=False needs the separate cache writers")
+
+    def write_main(pool):
+        return write_main_cache(
+            pool, rows_packed, page, main_rows, main_valid, **slot_kw
+        )
+
+    if not do_indexer:
+        if not main_write:
+            return pool, req, logical, valid, write_main
+        return write_main(pool), req, logical, valid
+    if not fused and main_write:
+        pool = write_main(pool)
     ring_rows = math.ceil(compress_ratio / 8) * 8
     ring_elements = ring_rows * raw.shape[-1]
     # A RING_DMA_BATCH override keeps the ring reads on the batched reader.
@@ -1745,7 +2210,8 @@ def qsa_cache_writes(
     ring, tags = read_state(pool, ring_ids, ring_elements, ring_rows * 2)
     ring = ring.reshape(len(ring_ids), ring_rows, -1)
     tags = tags.reshape(len(ring_ids), ring_rows, 2)
-    main_logical = logical
+    # The fused writer also takes the main-KV row as `offset % page`.
+    main_logical = main_rows
     completed, complete, req, logical, ring, tags = _indexer_updates(
         raw,
         positions,
@@ -1761,6 +2227,11 @@ def qsa_cache_writes(
         rotary_dim,
         # Request row r reads and writes ring row r (slots is r or -1).
         rows_are_slots=fused or _OPTIONS["VLLM_TPU_QSA_RING_SELECT"],
+        **(
+            {"prefill_rows": True}
+            if glueb.prefill_step(len(k), len(ring_ids), max_query_len)
+            else {}
+        ),
     )
     ids = jnp.where(active, ring_ids, 0)
     if fused:
@@ -1818,10 +2289,19 @@ def qsa_cache_writes(
             compress_ratio,
             compressed_slot,
             **({"dcp": compressed_dcp} if compressed_dcp is not None else {}),
+            **(
+                {"decode": True}
+                if compressed_dcp is not None
+                and len(k) <= len(context) * max_query_len
+                and envs.VLLM_TPU_QSA_COMPRESSED_WRITE
+                else {}
+            ),
         )
         pool = write_ring_and_tags(
             pool, ring.reshape(len(ids), -1), tags.reshape(len(ids), -1), ids
         )
+    if not main_write:
+        return pool, req, logical, valid, write_main
     return pool, req, logical, valid
 
 
@@ -1856,14 +2336,18 @@ def _pooled_qsa(
     shard: tuple[int, int] | None = None,
     token_shard: tuple[jax.Array, int] | None = None,
     shared: jax.Array | None = None,
-    dcp: tuple[jax.Array, int] | None = None,
+    dcp: tuple | None = None,
     compressed_dcp: bool = False,
     write_indexer: bool = True,
+    indexer_writes: bool | None = None,
+    token_shard_decode: bool = False,
+    indexer_group_base: int | None = None,
+    index_state: bool = True,
 ) -> tuple[jax.Array, ...]:
     """One QSA layer over the unified pool.
 
-    ``write_indexer=False`` (with ``shared``): ``qsa_cache_writes`` writes main K/V
-    only.
+    ``write_indexer=False`` / ``indexer_writes=False`` (with ``shared``):
+    ``qsa_cache_writes`` writes main K/V only.
 
     ``compressed_dcp`` (VLLM_TPU_QSA_COMPRESSED_DCP, with ``dcp``): compressed
     keys are written and scored on their owner only. Without ``shared`` the
@@ -1890,7 +2374,16 @@ def _pooled_qsa(
     returns the same tuple with that shard's ``[T / size, k]`` blocks in place
     of ``candidates``; all-gather them for ``pooled_qsa_shard_attend`` with
     ``merged``.
+
+    ``token_shard_decode`` (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD;
+    ``compressed_dcp`` with ``token_shard`` only): the shard's rows keep the
+    step's ``max_query_len`` routing (the decode / verify indexer) instead of
+    the ragged prefill indexer.
     """
+    do_indexer = index_state and (
+        write_indexer if indexer_writes is None else indexer_writes
+    )
+    assert do_indexer or shared is not None, "the layer's own indexer reads its ring"
     # Keep the Runner's flat group tables at the Torch boundary. Static JAX
     # shapes reconstruct their per-request rows inside the operator.
     main_table = main_table.reshape(len(context), -1)
@@ -1908,9 +2401,33 @@ def _pooled_qsa(
         # rank-major ([pair, T, C], a dim-0 all-gather); join each token's
         # ranks here, where XLA fuses the transpose into its consumers.
         qgate = jnp.moveaxis(qgate, 0, 1).reshape(qgate.shape[1], -1)
-    q, k, v, gate, iq, raw = produce(
-        qgate, key, value, index_qk, nq, nk, niq, positions, trig, norm_eps, rotary_dim
-    )
+    if index_state:
+        q, k, v, gate, iq, raw = produce(
+            qgate,
+            key,
+            value,
+            index_qk,
+            nq,
+            nk,
+            niq,
+            positions,
+            trig,
+            norm_eps,
+            rotary_dim,
+            **(
+                {"prefill_rows": True}
+                if glueb.prefill_step(len(qgate), len(context), max_query_len)
+                else {}
+            ),
+        )
+    else:
+        assert shared is not None and shard is None and token_shard is None, (
+            "index_state=False attends another layer's selection (shared) only"
+        )
+        q, k, v, gate = produce_main(
+            qgate, key, value, nq, nk, positions, trig, norm_eps, rotary_dim
+        )
+        iq = raw = None
     pool, req, logical, valid = qsa_cache_writes(
         pool,
         k,
@@ -1933,8 +2450,9 @@ def _pooled_qsa(
         main_slot=main_slot,
         max_query_len=max_query_len,
         dcp=dcp,
-        **({"compressed_dcp": dcp} if compressed_dcp else {}),
-        write_indexer=write_indexer,
+        compressed_dcp=dcp[:2] if (compressed_dcp and dcp is not None) else None,
+        write_indexer=do_indexer,
+        index_state=index_state,
     )
     fp8 = pool.dtype == jnp.float8_e4m3fn
     lengths = jnp.where(valid, logical + 1, 0).astype(jnp.int32)
@@ -1946,7 +2464,9 @@ def _pooled_qsa(
     req_rows = req
     if rows is not None and len(rows) <= len(context):
         assert keep is not None
-        q, gate, iq, req = q[picked], gate[picked], iq[picked], req[picked]
+        q, gate, req = q[picked], gate[picked], req[picked]
+        if iq is not None:
+            iq = iq[picked]
         lengths = jnp.where(keep, lengths[picked], 0)
         # Present the rows as their own decode batch: row i is a one-token
         # request with its own tables and causal length. The shared-stream
@@ -1968,11 +2488,35 @@ def _pooled_qsa(
             ratio=compress_ratio,
             block_topk=token_topk // compress_ratio,
             slot=compressed_slot,
-            dcp=dcp,
+            dcp=dcp[:2],
         )
         if token_shard is None:
             vals, pos = select(
-                iq, lengths=lengths, req=req, starts=starts, context=context,
+                iq,
+                lengths=lengths,
+                req=req,
+                starts=starts,
+                context=context,
+                max_query_len=max_query_len,
+            )
+        elif token_shard_decode:
+            # A decode-shaped step's row shard keeps the decode indexer
+            # (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD).
+            index, size = token_shard
+            width = len(iq) // size
+            base, sub_starts, sub_context = token_shard_step(
+                starts, context, index, width
+            )
+
+            def own(x):
+                return jax.lax.dynamic_slice_in_dim(x, base, width)
+
+            vals, pos = select(
+                own(iq),
+                lengths=own(lengths),
+                req=own(req),
+                starts=sub_starts,
+                context=sub_context,
                 max_query_len=max_query_len,
             )
         else:
@@ -2057,6 +2601,11 @@ def _pooled_qsa(
                 block_topk=token_topk // compress_ratio,
                 slot=compressed_slot,
                 max_query_len=max_query_len,
+                **(
+                    {"indexer_group_base": indexer_group_base}
+                    if indexer_group_base is not None
+                    else {}
+                ),
             )
 
         if envs.VLLM_TPU_QSA_VISIBLE_BYPASS:
@@ -2072,7 +2621,7 @@ def _pooled_qsa(
         else:
             blocks = score_blocks()
     if envs.VLLM_TPU_QSA_TOPK_STATS:
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels import topk_stats
+        from . import topk_stats
 
         topk_stats.record(blocks, lengths, starts, envs.VLLM_TPU_QSA_TOPK_STATS)
     if select_only:
@@ -2092,6 +2641,33 @@ def _pooled_qsa(
             pages.astype(jnp.int32),
             kv_lens.astype(jnp.int32),
         )
+    if (
+        rows is None
+        and shared is None
+        and dcp is None
+        and len(q) > len(context) * max_query_len
+        and envs.VLLM_TPU_QSA_QCHAIN
+    ):
+        from . import qsa_qchain
+
+        if qsa_qchain.engaged(3):
+            q, gate = qsa_qchain.e3_q_after_selection(
+                produce,
+                blocks,
+                qgate,
+                key,
+                value,
+                index_qk,
+                nq,
+                nk,
+                niq,
+                positions,
+                trig,
+                norm_eps,
+                rotary_dim,
+            )
+        if qsa_qchain.engaged(4) and len(q) % 64 == 0 and len(q) >= 1024:
+            gate = qsa_qchain.e4_gate_2d(qgate, q.shape[1], q.shape[2])
     return _attend(
         pool,
         q,
@@ -2133,10 +2709,12 @@ def _attend(
     max_query_len,
     dcp=None,
     ascending=False,
+    union=False,
 ):
     """``dcp`` (see ``qsa_cache_writes``): returns ``(pool, out, lse, selected)``
     with this rank's partial, ungated attention for ``dcp_combine``.
-    ``ascending``: ``blocks`` rows are ascending (``qsa_rpa.virtual_page_metadata``)."""
+    ``ascending``: ``blocks`` rows are ascending (``qsa_rpa.virtual_page_metadata``).
+    ``union``: see ``qsa_attention``."""
     result = qsa_attention(
         q,
         gate,
@@ -2153,6 +2731,7 @@ def _attend(
         max_query_len=max_query_len,
         **({"dcp": dcp} if dcp is not None else {}),
         **({"ascending": True} if ascending and dcp is not None else {}),
+        **({"union": True} if union else {}),
     )
     selected = selected_tokens(blocks, lengths, token_topk, compress_ratio)
     if dcp is not None:
@@ -2420,12 +2999,14 @@ def _shard_attend(
     max_query_len,
     merged,
     dcp=None,
-):
+    union=False,
+) -> Any:
     """Merge the gathered candidates, attend, and pick ``rows`` if given.
 
     ``gathered`` is ``[ranks, tokens, k, 2]`` candidates, or ``[tokens, k]``
     already merged blocks when ``merged``. ``k_scale``/``v_scale`` are the
-    FP8 scales (1.0 for BF16 KV).
+    FP8 scales (1.0 for BF16 KV). ``union``: see ``qsa_attention`` (target
+    verify steps without ``rows``).
     """
     block_topk = token_topk // compress_ratio
     main_table = main_table.reshape(len(context), -1)
@@ -2445,6 +3026,10 @@ def _shard_attend(
     if rows is not None and len(rows) > len(context):
         keep = rows >= 0
         picked = jnp.clip(rows, 0, len(q) - 1)
+    # Merged blocks come from compressed_dcp_blocks (ascending, -1 padded) and
+    # visible_blocks is ascending too; local_merge own-lists (dcp[3]) and the
+    # shard merge's top-k order are not.
+    own_list = dcp is not None and len(dcp) > 3 and bool(dcp[3])
     return _attend(
         pool,
         q,
@@ -2463,9 +3048,8 @@ def _shard_attend(
         main_slot=main_slot,
         max_query_len=max_query_len,
         dcp=dcp,
-        # Merged blocks come from compressed_dcp_blocks (ascending, -1 padded) and
-        # visible_blocks is ascending too; the shard merge's top-k order is not.
-        ascending=merged,
+        ascending=merged and not own_list,
+        union=union and picked is None,
     )
 
 
@@ -2661,6 +3245,69 @@ def pooled_qsa_step(
     )
 
 
+def pooled_qsa_nocond_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    indexer_group_base: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_step`` for ``VLLM_TPU_QSA_PREFILL_INDEXER_NO_COND``.
+
+    ``indexer_group_base`` (> 0) is the layer's fixed scheduling-group range for
+    the ragged prefill indexer without its early-exit cond. 0 keeps the cond.
+    """
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        indexer_group_base=indexer_group_base if indexer_group_base > 0 else None,
+    )
+
+
 def pooled_qsa_dcp_step(
     qgate: jax.Array,
     key: jax.Array,
@@ -2689,6 +3336,7 @@ def pooled_qsa_dcp_step(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    dcp_interleave: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_step`` with the main KV split over a DCP group
     (VLLM_TPU_QSA_MAIN_KV_DCP): ``qgate`` holds the group's concatenated
@@ -2720,7 +3368,7 @@ def pooled_qsa_dcp_step(
         compressed_slot,
         main_slot,
         max_query_len=max_query_len,
-        dcp=(dcp_rank, dcp_size),
+        dcp=(dcp_rank, dcp_size, dcp_interleave),
     )
 
 
@@ -2758,10 +3406,32 @@ def pooled_qsa_token_select_dcp_step(
     """``pooled_qsa_token_select_step`` whose main-KV writes follow the DCP
     ownership (``qsa_cache_writes(dcp=...)``)."""
     return _pooled_qsa(
-        qgate, key, value, index_qk, nq, nk, niq, nik, positions, trig, pool, starts, context,
-        ring_ids, main_table, compressed_table, compress_ratio, token_topk, norm_eps,
-        rotary_dim, k_scale, v_scale, compressed_slot, main_slot,
-        max_query_len=max_query_len, token_shard=(shard_index, shard_size),
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        token_shard=(shard_index, shard_size),
         dcp=(dcp_rank, dcp_size),
     )
 
@@ -2790,11 +3460,45 @@ def pooled_qsa_shard_attend_dcp_step(
     """``pooled_qsa_shard_attend_step`` over this rank's DCP main-KV rows:
     returns ``(pool, out, lse, selected)`` for ``qsa_rpa.dcp_combine``."""
     return _shard_attend(
-        q, gate, lengths, req, starts, main_table, context, pool, gathered, None,
-        kv_heads=kv_heads, compress_ratio=compress_ratio, token_topk=token_topk,
-        k_scale=k_scale, v_scale=v_scale, main_slot=main_slot,
-        max_query_len=max_query_len, merged=merged, dcp=(dcp_rank, dcp_size),
+        q,
+        gate,
+        lengths,
+        req,
+        starts,
+        main_table,
+        context,
+        pool,
+        gathered,
+        None,
+        kv_heads=kv_heads,
+        compress_ratio=compress_ratio,
+        token_topk=token_topk,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
+        merged=merged,
+        dcp=(dcp_rank, dcp_size),
     )
+
+
+def _fused_merge(rows: int, mode: str) -> bool:
+    """``VLLM_TPU_QSA_DCP_FUSED_MERGE`` engages the fused merge kernel (requires
+    ``VLLM_TPU_QSA_DCP_MERGE_SCORES=1``)."""
+    if not envs.VLLM_TPU_QSA_DCP_FUSED_MERGE:
+        return False
+    if not envs.VLLM_TPU_QSA_DCP_MERGE_SCORES:
+        raise ValueError(
+            "VLLM_TPU_QSA_DCP_FUSED_MERGE needs VLLM_TPU_QSA_DCP_MERGE_SCORES=1 "
+            "(the kernel reads the SparseCore top-k's picked bits)"
+        )
+    _log_idxx_once(
+        ("fused_merge", rows, mode),
+        "QSA DCP_FUSED_MERGE engaged: rows %d, %s list(s)",
+        rows,
+        mode,
+    )
+    return True
 
 
 def compressed_dcp_blocks(vals_pair, pos_pair, block_topk, *, topk=None):
@@ -2802,20 +3506,64 @@ def compressed_dcp_blocks(vals_pair, pos_pair, block_topk, *, topk=None):
     from a DCP pair's owned local top-k lists ``[2, T, k]``: the entries of
     both lists that ``dcp_select.keep_mask`` keeps. Every rank gets the same
     blocks; the DCP attention drops the groups another rank owns."""
-    from vllm_torchtpu.models.qwen4_exp.experimental.kernels import dcp_select
+    from . import dcp_select
 
-    if topk is None and _OPTIONS["VLLM_TPU_QSA_FUSED_DCP_BLOCKS"]:
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fused_dcp_blocks import fused_dcp_blocks
+    if (
+        topk is None
+        and _OPTIONS["VLLM_TPU_QSA_FUSED_DCP_BLOCKS"]
+        and not envs.VLLM_TPU_QSA_DCP_MERGE_SCORES
+    ):
+        from .fused_dcp_blocks import (
+            fused_dcp_blocks,
+        )
 
         return fused_dcp_blocks(vals_pair, pos_pair, block_topk)
-    thr_val, thr_pos = dcp_select.merge_threshold(vals_pair, pos_pair, block_topk, topk=topk)
-    keep = jax.vmap(dcp_select.keep_mask, in_axes=(0, 0, None, None))(
-        vals_pair, pos_pair, thr_val, thr_pos
-    )
-    kept = jnp.where(keep, pos_pair, dcp_select.EMPTY)
+    if _fused_merge(len(vals_pair[0]), "all"):
+        from .dcp_merge_fused import fused_dcp_keep
+
+        kept = fused_dcp_keep(vals_pair, pos_pair, block_topk, topk=topk)
+    else:
+        thr_val, thr_pos = dcp_select.merge_threshold(
+            vals_pair,
+            pos_pair,
+            block_topk,
+            topk=topk,
+            from_scores=envs.VLLM_TPU_QSA_DCP_MERGE_SCORES,
+        )
+        keep = jax.vmap(dcp_select.keep_mask, in_axes=(0, 0, None, None))(
+            vals_pair, pos_pair, thr_val, thr_pos
+        )
+        kept = jnp.where(keep, pos_pair, dcp_select.EMPTY)
     kept = jnp.moveaxis(kept, 0, 1).reshape(kept.shape[1], -1)
     kept = jnp.sort(kept, axis=1)[:, :block_topk]
     return jnp.where(kept == dcp_select.EMPTY, -1, kept).astype(jnp.int32)
+
+
+def compressed_dcp_own_blocks(vals_pair, pos_pair, dcp_rank, block_topk, *, topk=None):
+    """This rank's part of ``compressed_dcp_blocks``: its own local list
+    ``[T, block_topk]`` (local slot order) with the entries that
+    ``dcp_select.keep_mask`` drops set to -1. Every kept entry is an owned
+    group, so the owned groups of the global selection are exactly these."""
+    from . import dcp_select
+
+    if _fused_merge(len(vals_pair[0]), "own"):
+        from .dcp_merge_fused import fused_dcp_keep
+
+        return fused_dcp_keep(
+            vals_pair, pos_pair, block_topk, jnp.asarray(dcp_rank, jnp.int32), topk=topk
+        )
+    thr_val, thr_pos = dcp_select.merge_threshold(
+        vals_pair,
+        pos_pair,
+        block_topk,
+        topk=topk,
+        from_scores=envs.VLLM_TPU_QSA_DCP_MERGE_SCORES,
+    )
+    rank = jnp.asarray(dcp_rank, jnp.int32).reshape(-1)[0]
+    vals = jax.lax.dynamic_index_in_dim(vals_pair, rank, 0, keepdims=False)
+    pos = jax.lax.dynamic_index_in_dim(pos_pair, rank, 0, keepdims=False)
+    keep = dcp_select.keep_mask(vals, pos, thr_val, thr_pos)
+    return jnp.where(keep, pos, -1).astype(jnp.int32)
 
 
 def pooled_qsa_compressed_dcp_select_step(
@@ -2846,8 +3594,16 @@ def pooled_qsa_compressed_dcp_select_step(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    dcp_interleave: int = 0,
 ) -> tuple[
-    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
 ]:
     """``pooled_qsa_dcp_step`` up to this rank's owned-group indexer
     (VLLM_TPU_QSA_COMPRESSED_DCP): ``(pool, q, gate, lengths, req, starts,
@@ -2879,7 +3635,9 @@ def pooled_qsa_compressed_dcp_select_step(
         compressed_slot,
         main_slot,
         max_query_len=max_query_len,
-        dcp=(dcp_rank, dcp_size),
+        # ``dcp_interleave`` (PCP): main KV alternates in those units; the
+        # compressed keys keep page ownership (``compressed_pairs``).
+        dcp=(dcp_rank, dcp_size, dcp_interleave),
         compressed_dcp=True,
     )
 
@@ -2914,12 +3672,37 @@ def pooled_qsa_token_select_compressed_dcp_step(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    decode_rows: bool = False,
 ) -> tuple[
-    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
 ]:
     """``pooled_qsa_compressed_dcp_select_step`` on token shard
     ``shard_index`` of ``shard_size`` (one shard per DCP pair): ``vals`` /
-    ``pos`` cover the shard's ``T / shard_size`` rows."""
+    ``pos`` cover the shard's ``T / shard_size`` rows.
+
+    ``decode_rows`` (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD): a decode / verify
+    step's row shard, scored with the decode indexer
+    (``_pooled_qsa`` ``token_shard_decode``)."""
+    if decode_rows:
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).info(
+            "QSA compressed-DCP row-shard select traced: tokens %d, slots %d, "
+            "shard rows %d (%d shards), DCP %d, rows per request %d",
+            qgate.shape[0],
+            context.shape[0],
+            qgate.shape[0] // shard_size,
+            shard_size,
+            dcp_size,
+            max_query_len,
+        )
     return _pooled_qsa(
         qgate,
         key,
@@ -2949,7 +3732,85 @@ def pooled_qsa_token_select_compressed_dcp_step(
         token_shard=(shard_index, shard_size),
         dcp=(dcp_rank, dcp_size),
         compressed_dcp=True,
+        token_shard_decode=decode_rows,
     )
+
+
+def pooled_qsa_row_plain_compressed_dcp_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shard_index: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    """``pooled_qsa_compressed_dcp_select_step`` (every row on every rank) for
+    the graphs of a row-sharded module that do not take the row shard
+    (VLLM_TPU_QSA_COMPRESSED_DCP_ROW_SHARD below its min rows, or steps that
+    are not decode-shaped). ``shard_index`` is unused and preserves input
+    signature alignment across compile buckets."""
+    del shard_index
+    return pooled_qsa_compressed_dcp_select_step(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        dcp_rank,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        dcp_size=dcp_size,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        compressed_slot=compressed_slot,
+        main_slot=main_slot,
+        max_query_len=max_query_len,
+    )
+
 
 def pooled_qsa_compressed_dcp_attend_step(
     q: jax.Array,
@@ -2971,13 +3832,26 @@ def pooled_qsa_compressed_dcp_attend_step(
     v_scale: float = 1.0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    dcp_interleave: int = 0,
+    local_merge: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Merge the pair's local top-k (``compressed_dcp_blocks``) and attend this
     rank's owned main KV: ``(pool, out, lse, selected)`` for
     ``qsa_rpa.dcp_combine``; ``selected`` is the global selection.
     ``vals_pair`` / ``pos_pair`` are ``[2, T, k]``: per pair rank, every row's
-    local list (token shards concatenated in token order)."""
-    blocks = compressed_dcp_blocks(vals_pair, pos_pair, token_topk // compress_ratio)
+    local list (token shards concatenated in token order).
+
+    ``local_merge`` (VLLM_TPU_QSA_COMPRESSED_DCP_LOCAL_MERGE, page ownership
+    only): attend ``compressed_dcp_own_blocks`` instead, the same owned
+    groups; ``selected`` then holds this rank's owned winners only."""
+    block_topk = token_topk // compress_ratio
+    if local_merge:
+        assert not dcp_interleave, (
+            "the local merge needs page ownership of both key kinds"
+        )
+        blocks = compressed_dcp_own_blocks(vals_pair, pos_pair, dcp_rank, block_topk)
+    else:
+        blocks = compressed_dcp_blocks(vals_pair, pos_pair, block_topk)
     return pooled_qsa_compressed_dcp_attend_blocks_step(
         q,
         gate,
@@ -2997,6 +3871,8 @@ def pooled_qsa_compressed_dcp_attend_step(
         v_scale=v_scale,
         main_slot=main_slot,
         max_query_len=max_query_len,
+        dcp_interleave=dcp_interleave,
+        local_merge=local_merge,
     )
 
 
@@ -3027,6 +3903,8 @@ def pooled_qsa_compressed_dcp_attend_blocks_step(
     v_scale: float = 1.0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    dcp_interleave: int = 0,
+    local_merge: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_compressed_dcp_attend_step`` from the merged global
     selection ``blocks`` [T, token_topk // compress_ratio]."""
@@ -3049,8 +3927,17 @@ def pooled_qsa_compressed_dcp_attend_blocks_step(
         main_slot=main_slot,
         max_query_len=max_query_len,
         merged=True,
-        dcp=(dcp_rank, dcp_size),
+        # A fourth element marks the rank-only list for _dcp_page_metadata.
+        dcp=(
+            (dcp_rank, dcp_size, dcp_interleave, True)
+            if local_merge
+            else (dcp_rank, dcp_size, dcp_interleave)
+        ),
+        # The target layers' verify attention; the MTP draft attends through
+        # the shared-selection steps and keeps the per-row path.
+        union=True,
     )
+
 
 def pooled_qsa_shared_step(
     qgate: jax.Array,
@@ -3079,6 +3966,7 @@ def pooled_qsa_shared_step(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    indexer_writes: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_step`` attending ``shared``'s selection (``shared_blocks``)
     instead of scoring its own: caches are written as usual, the indexer's
@@ -3110,6 +3998,7 @@ def pooled_qsa_shared_step(
         main_slot,
         max_query_len=max_query_len,
         shared=shared,
+        indexer_writes=indexer_writes,
     )
 
 
@@ -3206,6 +4095,7 @@ def pooled_qsa_shared_rows_step(
     compressed_slot: int = 0,
     main_slot: int = -1,
     max_query_len: int = 1,
+    indexer_writes: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_rows_step`` with ``pooled_qsa_shared_step``'s selection;
     ``shared`` holds one row per entry of ``rows``."""
@@ -3237,6 +4127,7 @@ def pooled_qsa_shared_rows_step(
         max_query_len=max_query_len,
         rows=rows,
         shared=shared,
+        indexer_writes=indexer_writes,
     )
 
 
@@ -3334,6 +4225,7 @@ def pooled_qsa_shared_dcp_step(
     main_slot: int = -1,
     max_query_len: int = 1,
     compressed_dcp: bool = False,
+    indexer_writes: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_shared_step`` over this rank's DCP main-KV rows; returns
     ``(pool, out, lse, selected)`` for ``qsa_rpa.dcp_combine``. ``compressed_dcp``:
@@ -3367,6 +4259,7 @@ def pooled_qsa_shared_dcp_step(
         shared=shared,
         dcp=(dcp_rank, dcp_size),
         compressed_dcp=compressed_dcp,
+        indexer_writes=indexer_writes,
     )
 
 
@@ -3401,9 +4294,11 @@ def pooled_qsa_shared_rows_dcp_step(
     main_slot: int = -1,
     max_query_len: int = 1,
     compressed_dcp: bool = False,
+    indexer_writes: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``pooled_qsa_shared_rows_step`` over this rank's DCP main-KV rows;
-    returns ``(pool, out, lse, selected)`` for ``qsa_rpa.dcp_combine``. ``compressed_dcp``:
+    returns ``(pool, out, lse, selected)`` for ``qsa_rpa.dcp_combine``.
+    ``compressed_dcp``:
     compressed keys written on their owner only (VLLM_TPU_QSA_COMPRESSED_DCP)."""
     return _pooled_qsa(
         qgate,
@@ -3435,6 +4330,261 @@ def pooled_qsa_shared_rows_dcp_step(
         shared=shared,
         dcp=(dcp_rank, dcp_size),
         compressed_dcp=compressed_dcp,
+        indexer_writes=indexer_writes,
+    )
+
+
+def pooled_qsa_shared_noidx_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shared: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_step`` without indexer state (main K/V write only)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        shared=shared,
+        index_state=False,
+    )
+
+
+def pooled_qsa_shared_rows_noidx_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    rows: jax.Array,
+    shared: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_rows_step`` without indexer state (main K/V write only)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        rows=rows,
+        shared=shared,
+        index_state=False,
+    )
+
+
+def pooled_qsa_shared_dcp_noidx_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shared: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    compressed_dcp: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_dcp_step`` without indexer state (main K/V only)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        shared=shared,
+        dcp=(dcp_rank, dcp_size),
+        compressed_dcp=compressed_dcp,
+        index_state=False,
+    )
+
+
+def pooled_qsa_shared_rows_dcp_noidx_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    rows: jax.Array,
+    shared: jax.Array,
+    dcp_rank: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    dcp_size: int = 2,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+    compressed_dcp: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_rows_dcp_step`` without indexer state (main K/V only)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        rows=rows,
+        shared=shared,
+        dcp=(dcp_rank, dcp_size),
+        compressed_dcp=compressed_dcp,
+        index_state=False,
     )
 
 

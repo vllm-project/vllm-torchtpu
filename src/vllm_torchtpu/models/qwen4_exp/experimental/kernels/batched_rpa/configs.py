@@ -21,6 +21,7 @@
 
 import dataclasses
 import enum
+import math
 
 import jax
 import jax.numpy as jnp
@@ -173,29 +174,45 @@ class ServingConfigs:
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
     smem_fraction_limit_for_schedule_generation: float = 0.33
     max_schedule_size_multiplier: int = 16
+    page_indices_window_size: int = 2048
     decode_query_size: int = 1
     cp_group_size: int | None = None
     attention_scope: AttentionScope = AttentionScope.FULL
     return_lse: bool = False
     skip_kv_update: bool = False
+    mask_invalid_v: bool | None = None
     # HEAD_ALONG_SUBLANE cache fetch with one SMEM load per page instead of
-    # three: a tile's pages are consecutive page-table entries landing at
-    # i * page_size, so only the first index and each size are read.
+    # three: a tile's pages land at i * page_size, so dst_off need not be read.
     lean_kv_fetch: bool = False
-    # With lean_kv_fetch: full tiles fetch with static page sizes and page ids
-    # read at static offsets of the tile's page-table slice.
+    # With lean_kv_fetch: full tiles fetch with static page sizes.
     fast_kv_fetch: bool = False
     # HEAD_ALONG_SUBLANE with one KV head: attend the K/V pair at this head
     # slot of each packed cache row (either layer of a paired page) and unpack
     # only that pair. None unpacks every pair and attends the leading heads.
     # The fetch still moves whole rows.
     kv_slot: int | None = None
-    # Read-only HEAD_ALONG_SUBLANE decode: the schedule keeps one KV-cache entry
-    # per lane-tile (first page-table index, tokens) instead of one per page;
-    # the fetch derives each page's size. Shrinks the SMEM schedule by the
-    # pages per KV block, which admits larger KV blocks.
+    # Read-only HEAD_ALONG_SUBLANE decode: pack resolved physical page IDs into
+    # the 3-word schedule entries plus a single tile token count instead of
+    # three words per page; the fetch derives each page's size. Shrinks the
+    # SMEM schedule by ~3x, which admits larger KV blocks.
     compact_kv_schedule: bool = False
-    mask_invalid_v: bool | None = None
+    # With compact_kv_schedule: issue a lane-tile's page DMAs in groups of this
+    # many pages, each group only when the tile has a token in it, so the pages
+    # past the tile's last one cost no zero-size DMAs. 0 issues every slot.
+    kv_skip_group: int = 0
+    # Read-only decode: a per-token word of query bits replaces the causal,
+    # window and scope masks. Query j of a sequence attends key t when bit j of
+    # the word for t is set. Each lane-tile fetches its words beside its KV.
+    selection_mask: bool = False
+    # With selection_mask: the words arrive as [sequences * tiles_per_seq,
+    # bkv // 128, 1, 128], each 128-word row its own (1, 128) tile, which is a
+    # flat int32 array's layout; [..., bkv // 128, 128] pads each lane-tile's
+    # rows to eight sublanes, so a flat source needs a relayout.
+    selection_word_rows: bool = False
+    # Read-only decode (skip_kv_update): the kernel neither writes nor returns
+    # the KV cache, so a caller can run it inside a conditional that must not
+    # return the cache (XLA would copy the whole pool).
+    read_only_cache: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -204,10 +221,6 @@ class ServingConfigs:
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
-    # With compact_kv_schedule: issue a lane-tile's page DMAs in groups of this
-    # many pages, each group only when the tile has a token in it, so the pages
-    # past the tile's last one cost no zero-size DMAs. 0 issues every slot.
-    kv_skip_group: int = 0
 
     @property
     def max_decode_bkv_p_new(self) -> int:
@@ -292,7 +305,7 @@ class RpaConfigs:
         fixed_bytes = 0
         fixed_bytes += self.serve.num_seqs  # kv_lens
         fixed_bytes += self.serve.num_seqs + 1  # cu_q_lens
-        fixed_bytes += self.serve.num_seqs * self.serve.pages_per_seq  # page_indices
+        fixed_bytes += 2 * self.page_window_slot_len  # page_indices windows
         fixed_bytes += 3  # distribution
         fixed_bytes += self.block.batch_size  # lane_lengths
         fixed_bytes += 1  # actual_steps
@@ -328,6 +341,29 @@ class RpaConfigs:
         return int(max_steps_ub)
 
     @property
+    def page_window_seqs(self) -> int:
+        """Sequences per page_indices DMA window: a power of two dividing num_seqs."""
+        max_rows = max(
+            1, self.serve.page_indices_window_size // self.serve.pages_per_seq
+        )
+        rows = 1 << (max_rows.bit_length() - 1)
+        return math.gcd(rows, self.serve.num_seqs)
+
+    @property
+    def page_window_entries(self) -> int:
+        return self.page_window_seqs * self.serve.pages_per_seq
+
+    @property
+    def page_window_slot_len(self) -> int:
+        """SMEM entries per window slot: lane-aligned, plus a lane group of slack
+        when the window itself is not."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        entries = self.page_window_entries
+        return utils.align_to(entries, num_lanes) + (
+            num_lanes if entries % num_lanes else 0
+        )
+
+    @property
     def bkv_p(self) -> int:
         return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
 
@@ -341,7 +377,7 @@ class RpaConfigs:
     def kv_schedule_entries(self) -> int:
         """KV-cache DMA entries per lane-step in the schedule."""
         if self.serve.compact_kv_schedule and self.bkv_p_cache:
-            return 1
+            return pl.cdiv(self.bkv_p_cache + 1, 3)
         return self.bkv_p_cache
 
     @property
@@ -507,6 +543,14 @@ class RpaConfigs:
             self.serve.packing_kv,
             self.aligned_kv_head_dim,
         )
+
+    @property
+    def selection_vmem_shape(self) -> tuple[int, ...]:
+        """One lane-tile's selection words per batch lane, 128 tokens a row."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        if self.serve.selection_word_rows:
+            return (self.block.batch_size, self.block.bkv_sz // num_lanes, 1, num_lanes)
+        return (self.block.batch_size, self.block.bkv_sz // num_lanes, num_lanes)
 
     @property
     def dma_kv_new_size(self) -> int:

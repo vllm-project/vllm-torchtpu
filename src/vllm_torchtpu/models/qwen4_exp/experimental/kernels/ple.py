@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 
 from .. import envs
+from .history_rows import gather_history_rows, history_row_kernel_enabled
 
 
 def compact_rows(table, ids, *, head_dim: int):
@@ -69,6 +70,7 @@ def resident_lookup_raw(
     head_dim: int,
     chunk_tokens: int = 8,
     owned_pct: int = 0,
+    skip_empty: bool = False,
 ):
     """Owner-masked integer bits [T,heads*head_dim]: INT8/FP8 or INT16/BF16.
 
@@ -101,12 +103,28 @@ def resident_lookup_raw(
     )
     start = jnp.asarray(vocab_start, jnp.int32).reshape(())
 
+    def _gather_rows(local):
+        if skip_empty and head_dim == table.shape[-1]:
+            return table[local.astype(jnp.int32)]
+        return compact_rows(table, local, head_dim=head_dim)
+
     def gather(chunk):
         owned = (chunk >= start) & (chunk < start + local_rows)
-        local = jnp.where(owned, chunk - start, 0)
-        bits = compact_rows(table, local, head_dim=head_dim)
-        bits = jnp.where(owned[..., None], bits, jnp.zeros((), table.dtype))
-        return jax.lax.bitcast_convert_type(bits, carrier)
+
+        def _do_gather(_):
+            local = jnp.where(owned, chunk - start, 0)
+            bits = _gather_rows(local)
+            bits = jnp.where(owned[..., None], bits, jnp.zeros((), table.dtype))
+            return jax.lax.bitcast_convert_type(bits, carrier)
+
+        if not skip_empty:
+            return _do_gather(None)
+        return jax.lax.cond(
+            jnp.any(owned),
+            _do_gather,
+            lambda _: jnp.zeros(chunk.shape + (head_dim,), carrier),
+            None,
+        )
 
     def gather_owned(chunk):
         flat = chunk.reshape(-1)
@@ -212,6 +230,7 @@ def short_conv(
     *,
     dilation: int,
     request_owned_history: bool = False,
+    past_matmul: bool = False,
 ):
     """Configured dilated convolution with BF16 history [slots,state_len,C].
 
@@ -223,6 +242,10 @@ def short_conv(
 
     Request-owned history uses identity slots for active requests. Its caller
     masks idle writes, so updated rows can be returned without a slot scatter.
+
+    ``past_matmul`` (request-owned history only) reads the history taps as a
+    one-hot ``[T, slots*state_len] x [slots*state_len, C]`` matmul instead of a
+    ``[T, C]`` gather per tap (``VLLM_TPU_PLE_CONV_ONEHOT``).
     """
     token_count, channels = x.shape
     requests = state_indices.shape[0]
@@ -240,14 +263,41 @@ def short_conv(
     # VLLM_TPU_PLE_CONV_HISTORY_FAST: request-owned history starts at packed
     # position zero, so taps read history only for each request's first rows.
     fast_history = request_owned_history and envs.VLLM_TPU_PLE_CONV_HISTORY_FAST
+    row_kernel = history_row_kernel_enabled()
+
+    def history_at(slot, pos):
+        # history[slot, pos] for in-range slot and pos, broadcast together.
+        if row_kernel:
+            return gather_history_rows(history, slot * state_len + pos)
+        return history[slot, pos]
+
     accum = jnp.zeros((token_count, channels), jnp.float32)
+    onehot = bool(past_matmul) and request_owned_history and state_len > 0
+    if onehot:
+        owned = has_initial_states & (slots >= 0)
+        table = jnp.where(owned[:, None, None], history, jnp.zeros((), history.dtype))
+        table = table.reshape(-1, channels)
+        uses = request_rows(has_initial_states, req) & (request_rows(slots, req) >= 0)
     for tap in range(weight.shape[-1]):
         distance = state_len - tap * dilation
         position = relative - distance
         # x[t - distance]: a static shift. Rows t < distance (zero here) have
         # position < 0 and take history or zero below.
         current = jnp.pad(x, ((distance, 0), (0, 0)))[:token_count]
-        if fast_history and distance == 0:
+        if onehot:
+            column = request_rows(safe_slots, req) * state_len + jnp.clip(
+                position + state_len, 0, state_len - 1
+            )
+            column = jnp.where(uses & (position < 0), column, -1)
+            select = (column[:, None] == jnp.arange(table.shape[0])[None, :]).astype(
+                table.dtype
+            )
+            past = jnp.dot(select, table, preferred_element_type=jnp.float32).astype(
+                x.dtype
+            )
+            past = jnp.where(request_rows(has_initial_states, req)[:, None], past, 0)
+            value = jnp.where((position >= 0)[:, None], current, past)
+        elif fast_history and distance == 0:
             # Packed positions are nonnegative, so distance 0 reads no history.
             value = current
         elif (
@@ -260,7 +310,7 @@ def short_conv(
             # O(R*distance*C) elements instead of one history row per token.
             # Inactive scatter destinations are out of bounds and dropped.
             offsets = jnp.arange(distance, dtype=jnp.int32)
-            past = history[safe_slots[:, None], state_len - distance + offsets]
+            past = history_at(safe_slots[:, None], state_len - distance + offsets)
             past = jnp.where(has_initial_states[:, None, None], past, 0)
             destinations = starts[:-1, None] + offsets
             lengths = starts[1:] - starts[:-1]
@@ -273,10 +323,10 @@ def short_conv(
         else:
             # A one-tap convolution has no historical state and only distance 0.
             past = (
-                history[
+                history_at(
                     request_rows(safe_slots, req),
                     jnp.clip(position + state_len, 0, state_len - 1),
-                ]
+                )
                 if state_len
                 else jnp.zeros_like(x)
             )
@@ -292,9 +342,9 @@ def short_conv(
 
     lengths = starts[1:] - starts[:-1]
     positions = lengths[:, None] - state_len + jnp.arange(state_len)[None, :]
-    past = history[
+    past = history_at(
         safe_slots[:, None], jnp.clip(positions + state_len, 0, state_len - 1)
-    ]
+    )
     past = jnp.where(has_initial_states[:, None, None], past, 0)
     current = x[jnp.clip(starts[:-1, None] + positions, 0, token_count - 1)]
     updated = jnp.where((positions >= 0)[..., None], current, past)
