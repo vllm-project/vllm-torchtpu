@@ -1895,6 +1895,9 @@ def sparse_mla_attention_dcp(
             decode_body_levers=a2a_cfg.decode_levers,
             out_pieces=out_pieces,
             out_pieces_gather_first=envs.TPU_DCP_MLA_MERGE_PIECES >= 3,
+            # Taken only by the plain decode call of the listed token counts
+            # (kernel-side).
+            decode_vmem_cap=envs.TPU_MLA_DECODE_VMEM_CAP,
             out_vmem=(
                 envs.TPU_DCP_MLA_OUT_VMEM_MIB * 1024 * 1024
                 if topk_idx.shape[0] <= envs.TPU_DCP_MLA_OUT_VMEM_MAX_TOKENS

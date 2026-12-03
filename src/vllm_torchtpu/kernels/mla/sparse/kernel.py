@@ -3905,6 +3905,7 @@ def prepare_outputs(
         "out_vmem",
         "gather_window_cache",
         "send_vmem_cap",
+        "decode_vmem_cap",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -3968,6 +3969,7 @@ def sparse_ragged_paged_attention(
     out_vmem: int = 0,
     gather_window_cache: bool = False,
     send_vmem_cap: bool = False,
+    decode_vmem_cap: bool = False,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -4177,6 +4179,12 @@ def sparse_ragged_paged_attention(
         SEND_LAYOUT_VMEM_HEADROOM_BYTES) instead of the default, and its array
         operands and send buffer are pinned to HBM. Same results; placement
         only. Ignored on other calls.
+      decode_vmem_cap: TPU_MLA_DECODE_VMEM_CAP (the DCP attention path
+        passes it). On the plain decode call (without `send_world`,
+        `send_exchange` or `out_vmem`) of exactly DECODE_VMEM_CAP_TOKENS query
+        tokens: the same capped scoped VMEM limit as `send_vmem_cap`, and its
+        array operands pinned to HBM. Same results; placement only. Ignored on
+        other calls.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -4702,6 +4710,7 @@ def sparse_ragged_paged_attention(
             out_vmem=out_vmem,
             gather_window_cache=window_cache,
             send_vmem_cap=send_vmem_cap,
+            decode_vmem_cap=decode_vmem_cap,
             **extra,
         )
 
@@ -4905,6 +4914,7 @@ def sparse_attention_chunk(
     out_vmem: int = 0,
     gather_window_cache: bool = False,
     send_vmem_cap: bool = False,
+    decode_vmem_cap: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -4963,6 +4973,8 @@ def sparse_attention_chunk(
     `sparse_ragged_paged_attention`).
     `send_vmem_cap`: the send-layout call without the fused exchange takes the
     capped scoped VMEM limit and HBM pins (see `sparse_ragged_paged_attention`).
+    `decode_vmem_cap`: the plain decode call of DECODE_VMEM_CAP_TOKENS tokens
+    takes the same limit and pins (see `sparse_ragged_paged_attention`).
     """
     if out_vmem and (lse is None or send_world or out_piece is not None):
         raise ValueError("out_vmem needs an lse input and no send layout or piece")
@@ -5025,6 +5037,16 @@ def sparse_attention_chunk(
         batch_size = kernel_batch_size
         # send_vmem_cap acts only on the send layout without the fused exchange.
         send_cap = bool(send_world) and send_exchange is None and send_vmem_cap
+        # decode_vmem_cap acts only on the plain decode call of the listed
+        # token counts (q is the whole call's q, so a chunk of a larger call
+        # never matches).
+        decode_cap = (
+            decode_vmem_cap
+            and not send_world
+            and send_exchange is None
+            and not out_vmem
+            and q.shape[0] in DECODE_VMEM_CAP_TOKENS
+        )
         out_rows, out_offset, out_carried = (
             (q.shape[0], 0, None) if out_piece is None else out_piece
         )
@@ -5350,7 +5372,9 @@ def sparse_attention_chunk(
                             else SEND_EXCHANGE_VMEM_LIMIT_BYTES,
                         )
                         if send_exchange is not None
-                        else _send_vmem(vmem_limit_bytes, send_cap, scratch_shapes)
+                        else _send_vmem(
+                            vmem_limit_bytes, send_cap or decode_cap, scratch_shapes
+                        )
                     ),
                     disable_bounds_checks=True,
                     # pyrefly: ignore[bad-argument-type]
@@ -5449,7 +5473,7 @@ def sparse_attention_chunk(
         if out_carried is not None:
             operands.append(out_carried)
             roles.append("out")
-        if send_exchange is not None or send_cap:
+        if send_exchange is not None or send_cap or decode_cap:
             pin = send_exchange[3] if send_exchange and len(send_exchange) > 3 else True
             # True: every array operand; a tuple of roles (SEND_EXCHANGE_PIN_ROLES):
             # only those -- e.g. ("kv",) keeps the gathered KV in HBM (XLA would
@@ -5731,6 +5755,19 @@ def sparse_attention_chunk(
 # to HBM: XLA would otherwise stage the gathered KV into VMEM before the call
 # and evict the send buffer to HBM after it, both with exposed copies.
 SEND_LAYOUT_VMEM_LIMIT_BYTES = 32 * 1024 * 1024
+# decode_vmem_cap (TPU_MLA_DECODE_VMEM_CAP): the plain decode call (no send
+# layout, no fused exchange, no out_vmem) of exactly DECODE_VMEM_CAP_TOKENS query
+# tokens (the 80-token bucket on 4-chip DCP8) takes the same limit and pins its
+# array operands to HBM. The cap alone does not help: XLA spends the freed VMEM
+# staging the call's own q, gathered KV and rope operands into it. With them in
+# HBM, as they are without the cap, o_proj's weight prefetch stays live across
+# the call. Output 0 aliases q, and output 1 the lse operand when the call takes
+# one, so both follow their operand into HBM. The scalar prefetch operands stay
+# unpinned. Only the call's own token count is checked: a chunk of a larger call
+# (which gets the whole q) and out_pieces calls of other counts do not match.
+# Not 96: on the 96-token program measured, the cap and pins compile but do not
+# move the o_proj prefetch ahead of the call, and cost a gate_up placement.
+DECODE_VMEM_CAP_TOKENS = (80,)
 # The cap never goes below the call's own VMEM scratch plus this margin for
 # Mosaic's internal scratch (a margin, not a measured value), so a larger batch
 # or top-k cap raises the limit instead of failing to compile.
@@ -5748,7 +5785,8 @@ def _vmem_scratch_bytes(scratch_shapes) -> int:
 
 def _send_vmem(vmem_limit_bytes: int, cap: bool, scratch_shapes) -> int:
     """Scoped VMEM limit of a call without the fused exchange or out_vmem;
-    `cap`: the send-layout cap applies (see SEND_LAYOUT_VMEM_LIMIT_BYTES)."""
+    `cap`: the send-layout cap or the decode cap applies (see
+    SEND_LAYOUT_VMEM_LIMIT_BYTES and DECODE_VMEM_CAP_TOKENS)."""
     if not cap:
         return vmem_limit_bytes
     return min(
