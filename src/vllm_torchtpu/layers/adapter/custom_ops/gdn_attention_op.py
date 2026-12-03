@@ -43,7 +43,10 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    prefill_checkpoint_enabled,
+    tpu_pool_block_tokens,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -783,13 +786,15 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_k=d_k,
                 d_v=d_v,
                 kernel_size=kernel_size,
-                # Manager block size: the pool may be born at a smaller
-                # kernel granularity for backends with a fixed kernel
-                # block. Read lazily at first call: the executor finalizes
-                # cache_config.block_size only AFTER load_model, and hybrid
-                # models construct GDN layers before the first
-                # full-attention layer would ever see the adjusted value.
-                pool_block_tokens=vllm_config.cache_config.block_size,
+                # Pool tokens per manager block (the block size, or the
+                # tail-padded slot under TPU_ALLOW_PADDED_FA_SLOTS): the pool
+                # may be born at a smaller kernel granularity for backends
+                # with a fixed kernel block. Read lazily at first call: the
+                # executor finalizes cache_config.block_size only AFTER
+                # load_model, and hybrid models construct GDN layers before
+                # the first full-attention layer would ever see the adjusted
+                # value.
+                pool_block_tokens=tpu_pool_block_tokens(vllm_config),
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
             )
@@ -895,7 +900,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_k=d_k,
                 d_v=d_v,
                 kernel_size=kernel_size,
-                pool_block_tokens=vllm_config.cache_config.block_size,
+                pool_block_tokens=tpu_pool_block_tokens(vllm_config),
                 pcp_size=pcp_size,
                 interleave_size=interleave_size,
                 recurrent_state_dtype=recurrent_state_dtype,

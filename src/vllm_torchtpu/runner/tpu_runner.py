@@ -110,6 +110,7 @@ from vllm_torchtpu.distributed.pp_buffered import (
 from vllm_torchtpu.gdn_pool_layout import (
     PrefillCheckpointUnits,
     prefill_checkpoint_enabled,
+    tpu_physical_block_size,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
@@ -9611,7 +9612,18 @@ class TPUModelRunner(GPUModelRunner):
         if kernel_block_sizes is None:
             raise ValueError("kernel_block_sizes is required on TPU")
         super().may_reinitialize_input_batch(kv_cache_config)
-        install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
+        # Tail-padded unified-pool slots (TPU_ALLOW_PADDED_FA_SLOTS): attention
+        # groups address manager block `b` at the start of its larger slot.
+        physical_block_size = tpu_physical_block_size(self.vllm_config)
+        slot_block_sizes = [
+            physical_block_size
+            if isinstance(group.kv_cache_spec, AttentionSpec)
+            else None
+            for group in kv_cache_config.kv_cache_groups
+        ]
+        install_kernel_block_tables(
+            self.input_batch.block_table, kernel_block_sizes, slot_block_sizes
+        )
         if self.input_batch.block_table:
             self.max_num_blocks_per_req = self.input_batch.block_table[
                 0
