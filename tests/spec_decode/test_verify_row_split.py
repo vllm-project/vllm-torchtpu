@@ -1,0 +1,255 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_SPEC_VERIFY_ROW_SPLIT: the non-greedy verify's per-row work on 1/tp of
+the rows per rank, all-gathered, gives the unsplit tokens bit for bit.
+
+Runs the eager impl on CPU with the TP all-gather emulated: every rank's
+block is computed first, then the gather returns them in rank order."""
+
+from unittest import mock
+
+import pytest
+import torch
+import torch._dynamo
+
+from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+
+def _segment_info(counts):
+    segment_ids, group_indices = [], []
+    for seq, n in enumerate(counts):
+        segment_ids += [seq] * n
+        group_indices += list(range(n))
+    return (
+        torch.tensor(segment_ids, dtype=torch.int64),
+        torch.tensor(group_indices, dtype=torch.int32),
+    )
+
+
+def _batch(seed=0, synthetic=True, vocab=256):
+    g = torch.Generator().manual_seed(seed)
+    counts = [3, 4, 3, 2]  # 12 verify rows: 6 per rank at tp 2, 3 at tp 4
+    total = sum(counts)
+    segment_ids, group_indices = _segment_info(counts)
+    draft = torch.randint(0, vocab, (total,), generator=g, dtype=torch.int32)
+    draft[5] = -1  # a placeholder draft slot
+    target = torch.randn(total, vocab, generator=g) * 3
+    # Some drafts on the row's argmax, so the real path accepts a few.
+    draft[0] = int(target[0].argmax())
+    draft[7] = int(target[7].argmax())
+    batch = dict(
+        draft_token_ids=draft,
+        target_logits=target.to(torch.bfloat16),
+        num_draft_tokens=torch.tensor(counts, dtype=torch.int32),
+        bonus_token_ids=torch.randint(0, vocab, (4,), generator=g, dtype=torch.int32),
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=max(counts),
+        # Greedy, top-p 0.95 (the served config), top-k and plain rows.
+        temperatures=torch.tensor(
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.7, 0.7, 0.7, 1.3, 1.3]
+        )
+        .view(-1, 1)
+        .to(torch.bfloat16),
+        top_k=torch.tensor([0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 0, 0], dtype=torch.int32).view(
+            -1, 1
+        ),
+        top_p=torch.tensor(
+            [1.0, 1.0, 1.0, 0.95, 0.95, 0.95, 0.95, 1.0, 1.0, 1.0, 0.8, 0.8]
+        ).view(-1, 1),
+        accept_u=torch.rand(total, generator=g),
+        recover_u=torch.rand(total, vocab, generator=g),
+        synthetic_conditional_rates=(
+            torch.tensor([0.7, 0.5, 0.3, 0.2]) if synthetic else None
+        ),
+        synthetic_mode=synthetic,
+    )
+    return batch
+
+
+def _split_run(batch, tp, fault=None):
+    """Every rank's output under the split, the all-gather emulated: a first
+    pass records each rank's per-row words, a second hands every rank their
+    concatenation in rank order. ``fault``: "rank" makes each rank compute
+    the next rank's block, "order" gathers the blocks in reverse order."""
+    words = {}
+
+    def record(x, dim=0):
+        words[current["rank"]] = x.clone()
+        return torch.cat([x] * tp, dim=dim)
+
+    def gather(x, dim=0):
+        order = range(tp - 1, -1, -1) if fault == "order" else range(tp)
+        return torch.cat([words[r] for r in order], dim=dim)
+
+    current = {}
+    outs = []
+    for stub in (record, gather):
+        outs = []
+        with mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+            for r in range(tp):
+                current["rank"] = r
+                block = (r + 1) % tp if fault == "rank" else r
+                outs.append(
+                    rs._random_rejection_sample_with_segment_impl(
+                        **batch,
+                        row_split_rank=torch.tensor([block], dtype=torch.int32),
+                        row_split_tp=tp,
+                    )
+                )
+    return outs, words
+
+
+def _unsplit_rows(batch):
+    """The unsplit path's per-row (argmax, recovered, p(draft)) on all rows."""
+    draft = batch["draft_token_ids"].to(torch.int64)
+    logits = batch["target_logits"]
+    argmax = torch.argmax(logits, dim=-1).to(torch.int32)
+    probs = rs._target_probs(
+        logits, batch["temperatures"], batch["top_k"], batch["top_p"], 0, True, True
+    )
+    p = probs.gather(-1, draft.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+    recovered = rs._recover_tokens(
+        logits,
+        draft,
+        batch["temperatures"],
+        batch["top_k"],
+        batch["top_p"],
+        batch["recover_u"],
+        0,
+        True,
+        None,
+        target_probs=probs,
+        target_logits_argmax=argmax,
+    )
+    return argmax, recovered.to(torch.int32), p
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_row_split_matches_unsplit(monkeypatch, synthetic, tp, seed):
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(seed, synthetic)
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    outs, words = _split_run(batch, tp)
+    for out in outs:
+        assert torch.equal(out, expected)
+    # Per row, bit for bit: ids and probability bits.
+    gathered = torch.cat([words[r] for r in range(tp)], dim=0)
+    argmax, recovered, p = _unsplit_rows(batch)
+    assert torch.equal(gathered[:, 0], argmax)
+    assert torch.equal(gathered[:, 1], recovered)
+    assert torch.equal(gathered[:, 2], p.view(torch.int32))
+
+
+@pytest.mark.parametrize("fault", ["rank", "order"])
+def test_row_split_fault_is_caught(monkeypatch, fault):
+    """Positive control: a rank sampling the wrong block, or blocks gathered
+    out of order, changes the per-row results the test compares."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(0, synthetic=False)
+    _, words = _split_run(batch, 4, fault=fault)
+    order = range(3, -1, -1) if fault == "order" else range(4)
+    gathered = torch.cat([words[r] for r in order], dim=0)
+    argmax, _, p = _unsplit_rows(batch)
+    assert not (
+        torch.equal(gathered[:, 0], argmax)
+        and torch.equal(gathered[:, 2], p.view(torch.int32))
+    )
+
+
+def test_row_split_args_gate(monkeypatch):
+    """Off (the default): no extra arguments, so the sampler's graph is the
+    one compiled today. On: (rank, tp) only when the rows divide by tp, no
+    draft distribution, and not the synthetic one-row recovery."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_SPEC_VERIFY_ROW_SPLIT", raising=False)
+    assert envs.TPU_SPEC_VERIFY_ROW_SPLIT is False
+    sampler = rs.RejectionSampler()
+    logits = torch.zeros(12, 8)
+    assert sampler._row_split_args(logits, None) == ()
+    rank = torch.tensor([1], dtype=torch.int32)
+    sampler.verify_row_split = (rank, 4)
+    assert sampler._row_split_args(logits, None) == (rank, 4)
+    assert sampler._row_split_args(torch.zeros(10, 8), None) == ()
+    assert sampler._row_split_args(logits, torch.zeros(12, 8)) == ()
+    sampler.synthetic_mode = True
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "0")
+    assert sampler._row_split_args(logits, None) == ()
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    assert sampler._row_split_args(logits, None) == (rank, 4)
+
+
+def test_row_split_forward_passes_split(monkeypatch):
+    """RejectionSampler.forward hands the split to the compiled sampler."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(0, synthetic=False)
+    sampler = rs.RejectionSampler()
+    rank = torch.tensor([0], dtype=torch.int32)
+    sampler.verify_row_split = (rank, 2)
+    seen = {}
+
+    def fake(*args):
+        seen["args"] = args
+        return torch.zeros(1)
+
+    with mock.patch.object(rs, "_random_rejection_sample_with_segment", fake):
+        sampler(
+            draft_token_ids=batch["draft_token_ids"],
+            num_draft_tokens=batch["num_draft_tokens"],
+            target_logits=batch["target_logits"],
+            bonus_token_ids=batch["bonus_token_ids"],
+            segment_ids=batch["segment_ids"],
+            group_indices=batch["group_indices"],
+            max_draft_tokens=batch["max_draft_tokens"],
+            temperatures=batch["temperatures"],
+            top_k=batch["top_k"],
+            top_p=batch["top_p"],
+            accept_u=batch["accept_u"],
+            recover_u=batch["recover_u"],
+            do_sampling=True,
+        )
+    assert seen["args"][-2] is rank and seen["args"][-1] == 2
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+def test_row_split_dynamo_fullgraph(monkeypatch, synthetic):
+    """The split traces in one Dynamo graph (the sampler is compiled with
+    fullgraph=True); the gather stub stands in for the TP collective."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(1, synthetic)
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    tp = 2
+    rank = torch.tensor([0], dtype=torch.int32)
+
+    def gather(x, dim=0):
+        # Rank 0's block, then rank 1's block recomputed: the eager split
+        # values, so the compiled output must equal the unsplit tokens.
+        return torch.cat([x, other], dim=dim)
+
+    _, words = _split_run(batch, tp)
+    other = words[1]
+    torch._dynamo.reset()
+    with mock.patch.object(pallas_all_reduce, "tp_all_gather", gather):
+        fn = torch.compile(
+            rs._random_rejection_sample_with_segment_impl,
+            backend="eager",
+            fullgraph=True,
+        )
+        out = fn(**batch, row_split_rank=rank, row_split_tp=tp)
+    torch._dynamo.reset()
+    assert torch.equal(out, expected)
