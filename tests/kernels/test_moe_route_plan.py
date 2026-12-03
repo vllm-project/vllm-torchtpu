@@ -95,7 +95,9 @@ def test_fault_is_caught():
 
 
 @pytest.mark.parametrize(
-    "t,ok", [(16, True), (48, True), (256, True), (8, False), (40, False), (512, False)]
+    "t,topk,ok",
+    [(16, 4, True), (48, 4, True), (256, 4, True), (8, 4, False), (40, 4, False),
+     (512, 4, False), (128, 8, True), (256, 8, False)],
 )
-def test_supported(t, ok):
-    assert mrp.supported(t, TOPK, SLOTS) is ok
+def test_supported(t, topk, ok):
+    assert mrp.supported(t, topk, SLOTS) is ok
