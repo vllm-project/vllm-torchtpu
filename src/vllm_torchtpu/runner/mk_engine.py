@@ -1,0 +1,1682 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Decode megakernel adapter (TPU_MK_ENGINE).
+
+Runs a verify step through one step program per row bucket instead of the
+stock backbone. The program is the stock embedding, one op over the 78 main
+layers, and the stock final norm. The op takes the residual stream split by
+columns (this rank's hidden / TP columns of every row) beside a gathered copy,
+the step's runtime tables, caller-allocated buffers, and returns the last
+layer's (hidden, residual) rows, which the stock norm sums and normalizes.
+
+Runner contract (runner/tpu_runner.py):
+- `maybe_create` at the end of load_model: None unless TPU_MK_ENGINE is set;
+- `warmup` at the end of capture_model: binds the KV caches, allocates the
+  op's buffers once (sized for the largest bucket), builds and compiles each
+  bucket's program through the dummy forward under no_grad, as serving runs
+  it, replays it and counts compiles; no step is admitted before this ends.
+  For an op that reads only its tables (`reads_tables_only`) the dummy step's
+  tables come from verify-shaped metadata with each request on its own pages
+  (`WarmStep`);
+- `begin_step` once per execute_model, before the forward: classifies the
+  step from the scheduler output (mk_tables.classify_step; identical on every
+  rank) and counts every decline under its reason;
+- `try_forward` inside forward_model: runs the admitted step's program and
+  returns its hidden states, or None for the stock backbone;
+- `attach_host_read` in sample_tokens, with the step's sampled-token copy: the
+  cut op's flag rows of every rank (the union's counts, ruling 120.2, and the
+  own-token patch's flags, design 23.4), copied to the host behind the step,
+  are checked once that copy has landed, and a raised flag stops the engine.
+
+Each bucket's program is compiled the way vLLM compiles the backbone (vLLM's
+compile wrapper, guards dropped, the TPU compiler adaptor), with only that
+bucket among its compile sizes and its own folder in the compile cache under
+VLLM_CACHE_ROOT, which persists across engine starts. Its graph is static at
+the bucket: nothing is marked dynamic. With guards dropped nothing checks the
+shapes it runs with, so `try_forward` declines a call whose token or metadata
+shapes differ from the warmed ones ('shape').
+
+The runtime tables (mk_tables.fill_tables) are filled inside the program from
+the attention metadata on the device. Every call also counts, into a device
+buffer, the rows whose table position differs from the runner's positions and
+whose page write differs from the engine writer's (mk_tables.check_counts);
+`status()` reads it.
+
+With TPU_MK_CUT_SHARE_ORDER, an admitted step's requests reach the cut op's
+index shares in the share-balanced order (mk_tables.share_order over each
+request's index scan tiles), computed in `begin_step` from the scheduler's
+sequence lengths (alike on every rank) and handed to the program as an order
+operand: the program lays the step's tokens, positions and metadata in that
+order before the tables and puts its output rows back in batch order
+(`run_step`). Flags and read-backs name requests by batch index.
+
+`alternate` arms two-step alternation probes (runner/mk_alternate.py): a
+megakernel verify step followed by a stock one on the same sequences, and the
+reverse, each against the stock path, on admitted steps counted from the
+idle engine.
+
+Ops (TPU_MK_ENGINE_OP):
+- "standin": the stock decoder layers called inside the op, reading the
+  positions from the tables; it reads none of the op's buffers, weights or
+  caches through the operand list. It proves the plumbing and has to match
+  the stock backbone.
+- "program": the composed decode program (runner/mk_program.py).
+- "cut": the cut step, 22 parts and their SparseCore calls (design 23.1;
+  runner/mk_program.py CutOp).
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import hashlib
+import json
+import os
+import time
+from typing import Any
+
+import torch
+
+from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import mk_tables as MT
+from vllm_torchtpu.runner import step_record
+
+logger = init_logger(__name__)
+
+N_SCRATCH = 4
+# A bucket's op facts in `status` (mk_program.CutOp.info).
+OP_STATUS_KEYS = (
+    "op_name",
+    "export_key",
+    "registered",
+    "bind_s",
+    "build_s",
+    "weights_s",
+    "weights_bytes_laid",
+    "weights_bytes_shared",
+    "rotary_bytes_laid",
+    "rotary_bytes_shared",
+    "scratch_bytes",
+    "index_pools",
+    "exit",
+    "step_flags",
+    "guard_rows",
+)
+
+
+def parse_rows(value: str) -> list[int]:
+    rows = sorted({int(x) for x in value.split(",") if x.strip()})
+    bad = [r for r in rows if r <= 0 or r % MT.ROWS_PER_REQ]
+    if not rows or bad:
+        raise ValueError(
+            f"TPU_MK_ENGINE_ROWS={value!r}: need positive multiples of "
+            f"{MT.ROWS_PER_REQ}"
+        )
+    return rows
+
+
+def padded_rows(paddings: list[int], tokens: int) -> int:
+    """The runner's token bucket for `tokens` (its `_get_padded_token_len`)."""
+    for p in sorted(paddings):
+        if p >= tokens:
+            return int(p)
+    return int(tokens)
+
+
+def request_views(runner: Any, scheduler_output: Any) -> list[MT.ReqView]:
+    """classify_step's view of a scheduler output and the runner's requests."""
+    ns = scheduler_output.num_scheduled_tokens
+    spec = scheduler_output.scheduled_spec_decode_tokens or {}
+    cached = scheduler_output.scheduled_cached_reqs
+    sched_computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
+    new_ids = {r.req_id for r in scheduler_output.scheduled_new_reqs}
+    ib = runner.input_batch
+    out = []
+    for req_id, n in ns.items():
+        i = ib.req_id_to_index[req_id]
+        computed = int(ib.num_computed_tokens_cpu[i])
+        in_prompt = req_id in new_ids or computed < int(ib.num_prompt_tokens[i])
+        upper = int(sched_computed.get(req_id, computed)) + int(n)
+        out.append(MT.ReqView(int(n), len(spec.get(req_id) or ()), in_prompt, upper))
+    return out
+
+
+def batch_seqs(runner: Any, scheduler_output: Any) -> list[int] | None:
+    """Each scheduled request's sequence length with the step's tokens as the
+    scheduler counts them (`request_views`' ctx_upper), by the request's place
+    in the input batch, the order the attention metadata lays the requests
+    in; None where the scheduled requests are not the batch's first ones."""
+    ns = scheduler_output.num_scheduled_tokens
+    cached = scheduler_output.scheduled_cached_reqs
+    sched_computed = dict(zip(cached.req_ids, cached.num_computed_tokens))
+    ib = runner.input_batch
+    out: list[int | None] = [None] * len(ns)
+    for req_id, n in ns.items():
+        i = ib.req_id_to_index[req_id]
+        if i >= len(out):
+            return None
+        computed = int(ib.num_computed_tokens_cpu[i])
+        out[i] = int(sched_computed.get(req_id, computed)) + int(n)
+    if any(x is None for x in out):
+        return None
+    return [int(x) for x in out if x is not None]
+
+
+class StandinOp:
+    """The stock decoder layers wrapped as the op."""
+
+    name = "standin"
+    # The stock layers read the runner's attention metadata and padding state,
+    # which are laid for the runner's own token bucket.
+    pads_rows = False
+    # The stock layers read every layer's metadata, so the warm-up step keeps
+    # the dummy run's.
+    reads_tables_only = False
+    # No step flags (mk_program.CutOp.flags).
+    flags = None
+    # No program spec (mk_program.ProgramOp.spec): no index shares to order.
+    spec = None
+
+    def scratch_specs(self, max_rows: int) -> list[tuple[tuple[int, ...], torch.dtype]]:
+        del max_rows
+        return [((1 << 20,), torch.uint8)] * N_SCRATCH
+
+    def refusal(self, backbone: torch.nn.Module) -> str | None:
+        """Why the stand-in cannot reproduce this backbone's forward, or None."""
+        if backbone.aux_hidden_state_layers:
+            return "aux hidden state layers"
+        if any(layer.use_sequence_parallel_moe for layer in backbone.layers):
+            return "sequence-parallel MoE layers"
+        # Set only when prefill_token_split arms the backbone.
+        if getattr(backbone, "_tpu_token_split", None) is not None:
+            return "prefill token split"
+        return None
+
+    def bind(self, backbone: torch.nn.Module, caches: list[torch.Tensor], **kw) -> None:
+        del backbone, caches, kw
+
+    def __call__(self, backbone, h_cols, h_full, tables, scratch):
+        """DeepseekV2Model.forward's layer loop from the embedding, with the
+        positions from the tables."""
+        del h_cols, scratch
+        positions = tables["row_pos"]
+        hidden, residual = h_full, None
+        for layer in backbone.layers[backbone.start_layer : backbone.end_layer]:
+            hidden, residual = layer(positions, hidden, residual, None)
+        return hidden, residual
+
+
+def _program_op():
+    from vllm_torchtpu.runner.mk_program import ProgramOp
+
+    return ProgramOp()
+
+
+def _cut_op():
+    from vllm_torchtpu.runner.mk_program import CutOp
+
+    return CutOp()
+
+
+OPS = {"standin": StandinOp, "program": _program_op, "cut": _cut_op}
+
+
+def make_ops(op_name: str, rows: list[int]) -> dict[int, Any]:
+    """The op of each row bucket. The cut op is built for one row count, so
+    each bucket takes its own op and module (design 23.5), its config
+    `TPU_MK_PROGRAM_CONFIG` with "{rows}" replaced by the bucket; a config
+    path without "{rows}" is the one op of a single bucket. The other ops
+    serve every bucket with one instance."""
+    if op_name not in OPS:
+        raise ValueError(f"TPU_MK_ENGINE_OP={op_name!r}: one of {sorted(OPS)}")
+    if op_name == "cut" and ("{rows}" in envs.TPU_MK_PROGRAM_CONFIG or len(rows) > 1):
+        from vllm_torchtpu.runner.mk_program import CutOp
+
+        if "{rows}" not in envs.TPU_MK_PROGRAM_CONFIG:
+            raise ValueError(
+                f"TPU_MK_ENGINE_ROWS={rows}: the cut op takes one config a bucket, "
+                f"TPU_MK_PROGRAM_CONFIG={envs.TPU_MK_PROGRAM_CONFIG!r} has no {{rows}}"
+            )
+        return {r: CutOp(rows=r) for r in rows}
+    op = OPS[op_name]()
+    return {r: op for r in rows}
+
+
+_STEP_MODEL_CLS: Any = None
+
+
+def step_model_class() -> type:
+    """The bucket program's module, defined on first use so that importing
+    this file needs no vLLM."""
+    global _STEP_MODEL_CLS
+    if _STEP_MODEL_CLS is not None:
+        return _STEP_MODEL_CLS
+    from vllm.compilation.decorators import support_torch_compile
+    from vllm.config import VllmConfig
+    from vllm.forward_context import get_forward_context
+
+    # Nothing is marked dynamic: `inputs_embeds` is the one listed (vLLM needs
+    # one) and the adapter never passes it, so the graph is static at the
+    # bucket.
+    @support_torch_compile(dynamic_arg_dims={"inputs_embeds": 0})
+    class MkStepModel(torch.nn.Module):
+        """One row bucket's step: embedding, the op, the final norm."""
+
+        def __init__(
+            self,
+            *,
+            vllm_config: VllmConfig,
+            prefix: str = "",
+            backbone: torch.nn.Module,
+            op: Any,
+            geometry: MT.TableGeometry,
+            rows: int,
+            md_layer: str,
+            cols: tuple[int, int],
+            check_acc: torch.Tensor,
+            member: torch.Tensor,
+        ) -> None:
+            super().__init__()
+            del vllm_config
+            # Read by the plugin's compile_prefix patch (vllm_torchtpu/__init__.py):
+            # the program's own compile-cache folder, named alike on every start.
+            self.prefix = prefix
+            self.backbone = backbone
+            self.op = op
+            self.geometry = geometry
+            self.rows = rows
+            self.md_layer = md_layer
+            self.cols = cols
+            self.check_acc = check_acc
+            # The DCP member as a device operand (MT.member_operand).
+            self.member = member
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            scratch: list[torch.Tensor],
+            order: torch.Tensor | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            del inputs_embeds
+            md = get_forward_context().attn_metadata[self.md_layer]
+            return run_step(self, md, input_ids, positions, scratch, order)
+
+    _STEP_MODEL_CLS = MkStepModel
+    return MkStepModel
+
+
+def run_step(
+    step: Any,
+    md: Any,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    scratch: list[torch.Tensor],
+    order: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """A bucket's step (MkStepModel.forward's body): the tables from the
+    attention metadata, the embedding, the op and the final norm. With an
+    order operand (TPU_MK_CUT_SHARE_ORDER, mk_tables.order_operand) the
+    step's tokens, positions and metadata are laid with the requests at their
+    share-order slots before the tables, and the output rows put back in
+    batch order."""
+    seq_lens, qsl, block_tables = md.seq_lens, md.query_start_loc, md.block_tables
+    if order is not None:
+        input_ids, positions, seq_lens, qsl, block_tables = MT.permute_step(
+            order, input_ids, positions, seq_lens, qsl, block_tables, step.rows
+        )
+    tables = MT.fill_tables(
+        seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
+    )
+    if envs.TPU_MK_CUT_TABLE_CHECK:
+        engine_rows = MT.engine_write_rows(
+            seq_lens, qsl, block_tables, step.rows, step.geometry, step.member
+        )
+        step.check_acc.add_(MT.check_counts(tables, positions, engine_rows))
+    h = step.backbone.embed_input_ids(input_ids)
+    h_cols = h[:, step.cols[0] : step.cols[1]]
+    got = step.op(step.backbone, h_cols, h, tables, scratch)
+    if isinstance(got, torch.Tensor):
+        # The op ran the model's final norm (CutOp's "normed" exit): its rows
+        # are the step's output.
+        out = got
+    else:
+        hidden, residual = got
+        out, _ = step.backbone.norm(hidden, residual)
+    if order is not None:
+        out = MT.restore_rows(out, order, step.rows)
+    return out
+
+
+@dataclasses.dataclass
+class Compare:
+    left: int = 0
+    results: list = dataclasses.field(default_factory=list)
+
+
+class MkEngine:
+    """The adapter: admission, counts, the per-bucket programs."""
+
+    # Alternation probes (`alternate`), armed by a bench between runs.
+    probes: Any = None
+    _probe_run: bool = False
+    # Whether a read-back step has read the cut op's entry and scratch.
+    _tapped: bool = False
+    # TPU_MK_CUT_READBACK_AT's "<n" bounds not yet taken.
+    readback_below: frozenset[int] = frozenset()
+    # Whether a bucket's op has step flags (CutOp.flags), and the admitted
+    # steps' flag copies not yet checked: (bucket, the gathered rows on the
+    # device, their host copy).
+    flag_check: bool = False
+    _flag_reads: list | None = None
+    # Raised DSA index guard rows of served steps, every rank's (_guard_hits).
+    guard_hits: int = 0
+    # Admitted steps left to log (TPU_MK_CUT_LAUNCH_LOG), and those logged.
+    _launch_left: int = 0
+    _launch_n: int = 0
+    # The share order (TPU_MK_CUT_SHARE_ORDER): each bucket's index split
+    # (bound buckets whose op splits its index's requests over share ranks:
+    # the requests a share takes and how a request's scan tiles are
+    # counted), and the admitted step's order (the batch request at each
+    # slot; None: batch order).
+    order_on: bool = False
+    share_scan: dict[int, MT.ShareScan] = {}
+    _order: list[int] | None = None
+    # The last order computed, by (bucket, scan tiles), and the last order
+    # operand laid on the device, by (bucket, order): a step whose tiles or
+    # order repeat the last one's reuses them.
+    _order_memo: tuple | None = None
+    _operand_memo: tuple | None = None
+
+    @classmethod
+    def maybe_create(cls, runner: Any) -> MkEngine | None:
+        if not envs.TPU_MK_ENGINE:
+            return None
+        eng = cls(runner)
+        logger.info(
+            "Decode megakernel adapter: op %s, buckets %s, context cap %d, %s",
+            eng.op.name,
+            eng.rows,
+            eng.ctx_cap,
+            "on" if eng.enabled else "off until switched on",
+        )
+        return eng
+
+    def __init__(self, runner: Any) -> None:
+        from vllm_torchtpu.runner import mk_capture
+
+        self.rows = parse_rows(envs.TPU_MK_ENGINE_ROWS)
+        self.ctx_cap = int(envs.TPU_MK_ENGINE_CTX_CAP)
+        op_name = envs.TPU_MK_ENGINE_OP
+        # The op of each bucket (make_ops); `op` the largest bucket's, whose
+        # class attributes (name, pads_rows, reads_tables_only) every bucket's
+        # op shares.
+        self.ops = make_ops(op_name, self.rows)
+        self.op = self.ops[max(self.rows)]
+        self.enabled = not envs.TPU_MK_ENGINE_OFF
+        self.log_every = int(envs.TPU_MK_ENGINE_LOG_EVERY)
+        self.rank = int(getattr(runner, "_profiler_rank", 0))
+        self.backbone = mk_capture.find_backbone(runner.model)
+        self.unbound: str | None = "not warmed"
+        self.counts: dict[str, int] = {}
+        # The same counts by the step's scheduled requests: {requests:
+        # {reason: steps}} ("mk" for a step the op ran).
+        self.by_reqs: dict[int, dict[str, int]] = {}
+        self._step_reqs = 0
+        self.decisions = 0
+        self.calls: dict[int, int] = {}
+        self.steps: dict[int, torch.nn.Module] = {}
+        self.warm_shapes: dict[int, tuple] = {}
+        self.warm: dict[str, Any] = {}
+        self.caches: list[torch.Tensor] = []
+        self.scratch: list[torch.Tensor] = []
+        self.check_acc: torch.Tensor | None = None
+        self.member: torch.Tensor | None = None
+        self.compare = Compare()
+        # The cut op's read-back (TPU_MK_CUT_READBACK): steps left, results.
+        self.readback_left = int(envs.TPU_MK_CUT_READBACK) if op_name == "cut" else 0
+        # Live request counts whose first admitted step gets a read-back too,
+        # and the bounds n ("<n") whose first admitted step below n does.
+        at = envs.TPU_MK_CUT_READBACK_AT if op_name == "cut" else []
+        self.readback_at = {int(e) for e in at if not e.startswith("<")}
+        self.readback_below = frozenset(int(e[1:]) for e in at if e.startswith("<"))
+        self._pending_reqs = 0
+        self._launch_left = int(envs.TPU_MK_CUT_LAUNCH_LOG)
+        self.readbacks: list[dict] = []
+        self.geometry: MT.TableGeometry | None = None
+        self.md_layer: str | None = None
+        self._pending: int | None = None
+        self._force: int | None = None
+        self.layer_pools: list = []
+        self.logits_fn: Any = None
+        self._flag_reads = []
+        self.order_on = bool(envs.TPU_MK_CUT_SHARE_ORDER)
+        self.share_scan = {}
+        # Admitted steps the order ran on, those it moved a request in, and
+        # those whose requests were not the input batch's first ones (batch
+        # order).
+        self.order_counts = {"steps": 0, "moved": 0, "unordered": 0}
+
+    # ------------------------------------------------------------ build
+
+    def _bind(self, runner: Any) -> str | None:
+        """Collects the engine's state the programs read; why not, or None."""
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        from vllm_torchtpu.runner import mk_alternate as MA
+        from vllm_torchtpu.runner import mk_capture
+
+        bb = self.backbone
+        if bb is None:
+            return "no DeepseekV2Model backbone"
+        for op in self._unique_ops():
+            why = op.refusal(bb)
+            if why:
+                return why
+        if runner.kv_cache_config is None:
+            return "no KV cache"
+        caches, md_layer, nope = [], None, None
+        self.layer_pools = []
+        for li, layer in enumerate(bb.layers[bb.start_layer : bb.end_layer]):
+            pools: dict[str, torch.Tensor] = {}
+            for role, m in mk_capture._attn_modules(layer):
+                tensors = mk_capture._kv_tensors(m.kv_cache)
+                caches.extend(tensors)
+                if role == "mla" and len(tensors) >= 2:
+                    pools["nope"], pools["rope"] = tensors[0], tensors[1]
+                elif role != "mla" and tensors:
+                    pools["index"] = tensors[0]
+                if role == "mla" and md_layer is None and tensors:
+                    md_layer = getattr(m, "layer_name", None) or getattr(
+                        m, "prefix", None
+                    )
+                    nope = tensors[0]
+            self.layer_pools.append(MA.LayerPools(bb.start_layer + li, pools))
+        if md_layer is None or nope is None:
+            return "no MLA layer with a KV cache"
+        cfg = runner.vllm_config
+        dcp_rank, dcp_size = mk_capture._dcp()
+        self.geometry = MT.TableGeometry.for_cap(
+            ctx_cap=self.ctx_cap,
+            num_pages=int(nope.shape[0]),
+            page=int(cfg.cache_config.block_size),
+            dcp=dcp_size,
+            interleave=int(cfg.parallel_config.cp_kv_cache_interleave_size),
+            member=dcp_rank,
+        )
+        self.md_layer = md_layer
+        self.caches = caches
+        # The runner's compiled logits (all-gathered over the TP group), for
+        # the alternation probes' first-token gate.
+        self.logits_fn = runner.compute_logits_from_hidden_states
+        hidden = int(bb.config.hidden_size)
+        tp, tpr = (
+            get_tensor_model_parallel_world_size(),
+            get_tensor_model_parallel_rank(),
+        )
+        self.cols = (tpr * hidden // tp, (tpr + 1) * hidden // tp)
+        # The largest bucket first. The cut op's buckets lay each weight and
+        # the rotary table once between them (CutOp.bind's `shared`).
+        per_bucket = any(
+            getattr(op, "rows", None) is not None for op in self.ops.values()
+        )
+        kw: dict[str, Any] = {"shared": {}} if per_bucket else {}
+        for op in self._unique_ops():
+            op.bind(
+                bb, caches, runner=runner, geometry=self.geometry, cols=self.cols, **kw
+            )
+        self.flag_check = any(op.flags is not None for op in self._unique_ops())
+        self.share_scan = {}
+        if self.order_on:
+            for r, op in self.ops.items():
+                sc = MT.share_scan(op.spec) if op.spec is not None else None
+                if sc is not None:
+                    self.share_scan[r] = sc
+        self.scratch = [
+            torch.empty(shape, dtype=dtype, device=runner.device)
+            for shape, dtype in self.op.scratch_specs(max(self.rows))
+        ]
+        self.check_acc = torch.zeros(8, dtype=torch.int32, device=runner.device)
+        self.member = MT.member_operand(self.geometry, runner.device)
+        return None
+
+    def _ordered(self, rows: int) -> bool:
+        """Whether the bucket's step runs in the share order."""
+        return rows in self.share_scan
+
+    def _unique_ops(self) -> list:
+        """Each distinct op once, the largest bucket's first."""
+        out: list = []
+        for r in sorted(self.ops, reverse=True):
+            if all(self.ops[r] is not o for o in out):
+                out.append(self.ops[r])
+        return out
+
+    def _prefix(self, rows: int) -> str:
+        """The bucket's step model prefix, which names its compile-cache folder."""
+        # (the share order changes the program's graph: its folder is named
+        # apart)
+        order = "_order" if self._ordered(rows) else ""
+        return f"glm_mk_{self.ops[rows].name}_b{rows}{order}"
+
+    def _build(self, runner: Any, rows: int) -> torch.nn.Module:
+        from vllm.config import set_current_vllm_config
+
+        from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+            set_vllm_model_wrapper_context,
+        )
+
+        cfg = copy.copy(runner.vllm_config)
+        cc = copy.copy(cfg.compilation_config)
+        cc.compile_sizes = [rows]
+        op = self.ops[rows]
+        split = getattr(op, "split_op", None)
+        if split:
+            # (the op runs between the step's compiled pieces, CutOp.split_op)
+            cc.splitting_ops = [split]
+        object.__setattr__(cfg, "compilation_config", cc)
+        assert self.geometry is not None and self.md_layer is not None
+        assert self.check_acc is not None and self.member is not None
+        with (
+            set_current_vllm_config(cfg),
+            set_vllm_model_wrapper_context(mesh=runner.mesh, vllm_config=cfg),
+        ):
+            return step_model_class()(
+                vllm_config=cfg,
+                prefix=self._prefix(rows),
+                backbone=self.backbone,
+                op=op,
+                geometry=self.geometry,
+                rows=rows,
+                md_layer=self.md_layer,
+                cols=self.cols,
+                check_acc=self.check_acc,
+                member=self.member,
+            )
+
+    def warmup(self, runner: Any) -> None:
+        """Binds, builds, compiles and replays every bucket's program."""
+        t0 = time.monotonic()
+        why = self._bind(runner)
+        # Admission must be alike on every rank: one rank declining a step the
+        # others run would leave them waiting in its collectives.
+        if not _all_ranks(why is None):
+            self.unbound = why or "another rank is not bound"
+            logger.warning("Decode megakernel adapter not bound: %s", self.unbound)
+            return
+        for rows in self.rows:
+            self.steps[rows] = self._build(runner, rows)
+        g0 = _xla_entries()
+        for rows in self.rows:
+            t1 = time.monotonic()
+            self._dummy(runner, rows)
+            self.warm[f"b{rows}_compile_s"] = round(time.monotonic() - t1, 1)
+            logger.info(
+                "Decode megakernel adapter: b%d compiled and warmed in %.1f s",
+                rows,
+                time.monotonic() - t1,
+            )
+        g1 = _xla_entries()
+        for rows in self.rows:
+            self._dummy(runner, rows)
+        g2 = _xla_entries()
+        self._log_identity(runner)
+        self.warm.update(
+            xla_entries_warm=_delta(g0, g1),
+            xla_entries_replay=_delta(g1, g2),
+            seconds=round(time.monotonic() - t0, 1),
+            hbm=_hbm(),
+            caches=len(self.caches),
+            cache_bytes=sum(t.numel() * t.element_size() for t in self.caches),
+            scratch_bytes=sum(t.numel() * t.element_size() for t in self.scratch),
+        )
+        assert self.check_acc is not None
+        self.check_acc.zero_()
+        self.counts.clear()
+        self.by_reqs.clear()
+        self.decisions = 0
+        for op in self._unique_ops():
+            # (the op's later calls are served steps', TPU_MK_CUT_OPLOOP)
+            op.served = True
+        self.unbound = None if _all_ranks(True) else "another rank is not warmed"
+        (logger.info if not self.warm["xla_entries_replay"] else logger.warning)(
+            "Decode megakernel adapter ready (rank %d): %s", self.rank, self.warm
+        )
+
+    def _front_settings(self, runner: Any, rows: int) -> dict[str, Any]:
+        """The engine settings bucket `rows`'s front graph is traced from."""
+        assert self.geometry is not None
+        cfg = runner.vllm_config
+        return {
+            "rows": rows,
+            # (the attention metadata's shapes: --max-num-seqs request slots,
+            # cdiv(max_model_len, block_size) table entries a request)
+            "max_num_seqs": cfg.scheduler_config.max_num_seqs,
+            "max_num_reqs": runner.max_num_reqs,
+            "max_num_blocks_per_req": runner.max_num_blocks_per_req,
+            "max_model_len": cfg.model_config.max_model_len,
+            "block_size": cfg.cache_config.block_size,
+            # (the rank's member is an operand, not a constant)
+            "geometry": {
+                f.name: getattr(self.geometry, f.name)
+                for f in dataclasses.fields(self.geometry)
+                if f.name != "member"
+            },
+            "share_order": self._ordered(rows),
+            "table_check": envs.TPU_MK_CUT_TABLE_CHECK,
+            "split_op": getattr(self.ops[rows], "split_op", None),
+            "tp": cfg.parallel_config.tensor_parallel_size,
+        }
+
+    def _log_identity(self, runner: Any) -> None:
+        """Logs MK_IDENTITY: the layout, libtpu's flags and each bucket's
+        export key, fingerprints and front graph settings, once every bucket's
+        programs are compiled or loaded."""
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        coords = _gather_coords()
+        try:
+            buckets = [
+                (rows, self.ops[rows], self._prefix(rows))
+                for rows in sorted(self.rows, reverse=True)
+            ]
+            rec = identity(self.rank, buckets, coords, tpu_compiler.ARTIFACTS)
+            for b in rec["buckets"]:
+                b["front_settings"] = self._front_settings(runner, b["rows"])
+            rec["front_settings"] = rec["buckets"][0]["front_settings"]
+            rec["front_not_traced"] = {n: getattr(envs, n) for n in MK_FRONT_NOT_TRACED}
+            rec["flags_at_release"] = bool(envs.TPU_MK_CUT_FLAGS_AT_RELEASE)
+            rec["libtpu"] = libtpu_identity(
+                os.environ.get("TPU_LOG_DIR", "/tmp/tpu_logs"),
+                os.getpid(),
+                os.environ.get("LIBTPU_INIT_ARGS", ""),
+            )
+            logger.info("MK_IDENTITY %s", json.dumps(rec, sort_keys=True))
+            if not rec["flags_at_release"]:
+                logger.warning(
+                    "MK_IDENTITY rank %d: TPU_MK_CUT_FLAGS_AT_RELEASE is off, so the "
+                    "flag check runs at the step copy's first wait, which can be the "
+                    "next step's, and a stopped step's tokens can be released "
+                    "before the engine stops",
+                    self.rank,
+                )
+        except Exception as e:  # noqa: BLE001
+            # (the line is a record; a start does not fail on it)
+            logger.warning("MK_IDENTITY rank %d not logged: %r", self.rank, e)
+
+    def _dummy(self, runner: Any, rows: int) -> None:
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        self._force = rows
+        step = self.steps[rows]
+        if self.op.reads_tables_only:
+            # The dummy run's block tables are zeros: every dummy request on
+            # page 0, which the stock index writer the op calls does not take
+            # (two requests' runs in one 128-lane granule).
+            assert self.geometry is not None and self.md_layer is not None
+            self.steps[rows] = WarmStep(
+                step, self.md_layer, rows, self.geometry.num_pages
+            )
+        try:
+            runner._dummy_run(
+                rows,
+                runner.num_reqs_max_model_len,
+                runner.max_num_blocks_per_req,
+                use_max_model_len=True,
+            )
+        finally:
+            self._force = None
+            self.steps[rows] = step
+        synchronize_tensors(None)
+        if self.flag_check:
+            self._flags_warm(rows)
+
+    def _flags_warm(self, rows: int) -> None:
+        """The warm-up step's flag rows, this rank's, after its sync: a raised
+        row is logged and kept in `warm`, not raised (the step runs the dummy
+        run's tokens on pages nothing has written). The own-token flags are
+        cleared after, so a served step reads its own."""
+        op = self.ops[rows]
+        if op.flags is None:
+            return
+        host = op.take_flags().cpu().numpy()
+        bad = op.flags.faults(host, rank=op.rank)
+        op.clear_own_flags()
+        self.warm[f"b{rows}_flags_raised"] = len(bad)
+        if op.flags.guard is not None:
+            self.warm[f"b{rows}_guard_hits"] = len(
+                op.flags.guard_hits(host, rank=op.rank)
+            )
+        if bad:
+            logger.warning(
+                "Decode megakernel adapter (rank %d): the b%d warm-up step raised "
+                "flags (not served): %s",
+                self.rank,
+                rows,
+                "; ".join(bad[: MT.UNION_NAMED]),
+            )
+
+    # ------------------------------------------------------------ steps
+
+    def set_enabled(self, on: bool) -> None:
+        self.enabled = bool(on)
+
+    def begin_step(self, runner: Any, scheduler_output: Any, num_chunks: int) -> None:
+        """Decides this step (every rank alike) and counts a decline."""
+        if self._flag_reads:
+            # (an admitted step whose flags no host read took: read them now)
+            self.attach_host_read(None)
+        self._pending = None
+        self._order = None
+        self._step_reqs = len(scheduler_output.num_scheduled_tokens)
+        if not self.enabled:
+            d = MT.Decision(None, "off", "")
+        elif self.unbound is not None:
+            d = MT.Decision(None, "unbound", self.unbound)
+        else:
+            tokens = int(scheduler_output.total_num_scheduled_tokens)
+            d = MT.classify_step(
+                request_views(runner, scheduler_output),
+                num_chunks=num_chunks,
+                has_encoder=bool(scheduler_output.scheduled_encoder_inputs),
+                buckets=sorted(self.steps),
+                runner_rows=padded_rows(runner.num_tokens_paddings, tokens),
+                ctx_cap=self.ctx_cap,
+                pads_rows=self.op.pads_rows,
+            )
+        self.decisions += 1
+        if d.bucket is None:
+            self._count(d.reason, d.detail)
+        else:
+            self._pending = d.bucket
+            self._pending_reqs = len(scheduler_output.num_scheduled_tokens)
+            if self._ordered(d.bucket):
+                self._order = self._step_order(runner, scheduler_output, d.bucket)
+            step_record.code("admit")
+        self._probe_run = self.probes is not None and self.probes.begin(
+            d.bucket is not None, d.reason
+        )
+        self._maybe_log()
+
+    def _step_order(self, runner: Any, scheduler_output: Any, bucket: int):
+        """The admitted step's share order (mk_tables.share_order over the
+        requests' index scan tiles from `batch_seqs`), None (batch order)
+        where the scheduled requests are not the input batch's first ones."""
+        seqs = batch_seqs(runner, scheduler_output)
+        self.order_counts["steps"] += 1
+        if seqs is None:
+            self.order_counts["unordered"] += 1
+            return None
+        sc = self.share_scan[bucket]
+        tiles = sc.tiles(seqs)
+        memo = self._order_memo
+        if memo is not None and memo[0] == (bucket, tiles):
+            order = memo[1]
+        else:
+            order = MT.share_order(tiles, sc.ireq)
+            self._order_memo = ((bucket, tiles), order)
+        if order != list(range(len(order))):
+            self.order_counts["moved"] += 1
+            if self.rank == 0 and self.order_counts["moved"] == 1:
+                logger.info(
+                    "Decode megakernel adapter: first step in the share order "
+                    "(b%d, %d requests, scan tiles %s): slots take %s",
+                    bucket,
+                    len(order),
+                    list(tiles),
+                    order,
+                )
+        return order
+
+    def _run(self, bucket, input_ids, positions, order) -> torch.Tensor:
+        """The bucket's step program on the step's rows; where the share order
+        applies, with the order operand of `order` (batch order for None)."""
+        if not self._ordered(bucket):
+            return self.steps[bucket](input_ids, positions, self.scratch)
+        key = (bucket, tuple(order or ()))
+        memo = self._operand_memo
+        if memo is not None and memo[0] == key:
+            dev = memo[1]
+        else:
+            operand = MT.order_operand(order or [], bucket // MT.ROWS_PER_REQ)
+            dev = torch.from_numpy(operand).to(input_ids.device)
+            self._operand_memo = (key, dev)
+        return self.steps[bucket](input_ids, positions, self.scratch, dev)
+
+    def try_forward(
+        self,
+        runner: Any,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        intermediate_tensors: Any,
+    ) -> torch.Tensor | None:
+        """The admitted step's hidden states, or None for the stock path."""
+        forced = self._force is not None
+        bucket = self._force if forced else self._pending
+        probe_run, self._probe_run = self._probe_run and not forced, False
+        self._pending = None
+        if bucket is None:
+            return None
+        if (
+            inputs_embeds is not None
+            or intermediate_tensors is not None
+            or input_ids is None
+        ):
+            self._count("embeds", "inputs_embeds or intermediate tensors")
+            if probe_run:
+                self.probes.abort("embeds")
+            return None
+        from vllm.forward_context import get_forward_context
+
+        md = get_forward_context().attn_metadata[self.md_layer]
+        got = (
+            tuple(input_ids.shape),
+            tuple(positions.shape),
+            tuple(md.query_start_loc.shape),
+            tuple(md.seq_lens.shape),
+            tuple(md.block_tables.shape),
+        )
+        if forced:
+            self.warm_shapes.setdefault(bucket, got)
+        elif got != self.warm_shapes.get(bucket):
+            self._count(
+                "shape", f"b{bucket}: {got} != warmed {self.warm_shapes.get(bucket)}"
+            )
+            if probe_run:
+                self.probes.abort("shape")
+            return None
+        if probe_run:
+            out = self._probe_step(runner, bucket, input_ids, positions, md)
+            self._count("mk_probe", f"b{bucket}")
+            return out
+        if forced:
+            return self._run(bucket, input_ids, positions, None)
+        out = self._mk_step(runner, bucket, input_ids, positions, md)
+        self._count("mk", f"b{bucket}")
+        self._count(f"mk_b{bucket}", "")
+        self.calls[bucket] = self.calls.get(bucket, 0) + 1
+        if self.compare.left > 0:
+            self.compare.left -= 1
+            self._compare(runner, input_ids, positions, out)
+        return out
+
+    def _stock(self, runner, input_ids, positions) -> torch.Tensor:
+        """The stock backbone's hidden states for the step."""
+        ref = runner.model(input_ids=input_ids, positions=positions, inputs_embeds=None)
+        if isinstance(ref, (list, tuple)):
+            ref = ref[0]
+        return ref
+
+    def _probe_step(self, runner, bucket, input_ids, positions, md) -> torch.Tensor:
+        """Runs the step through the active alternation probe."""
+        probe = self.probes.active
+        run = {
+            "mk": lambda: self._mk_step(runner, bucket, input_ids, positions, md),
+            "stock": lambda: self._stock(runner, input_ids, positions),
+        }
+        out = probe.step(
+            run,
+            md.seq_lens,
+            md.query_start_loc,
+            md.block_tables,
+            int(input_ids.shape[0]),
+        )
+        self.probes.after_step()
+        return out
+
+    def alternate(self, orders: list[str], after: int, gap: int) -> dict:
+        """Arms the two-step alternation probes (runner/mk_alternate.py), one
+        per entry of `orders` ("mk,stock" or "stock,mk"). Arm only while the
+        engine is idle, so that every rank counts admitted steps from the
+        same step."""
+        from vllm_torchtpu.runner import mk_alternate as MA
+
+        if self.unbound is not None:
+            return {"armed": False, "unbound": self.unbound}
+        assert self.geometry is not None
+        member = MA.Member(self.geometry, self.layer_pools)
+
+        def logits(h: torch.Tensor) -> torch.Tensor:
+            return self.logits_fn(h)
+
+        def sync() -> None:
+            from vllm_torchtpu.utils import synchronize_tensors
+
+            synchronize_tensors(None)
+
+        def factory(order):
+            return MA.AlternateProbe(
+                [member],
+                order,
+                logits_fn=logits,
+                sync=sync,
+                hbm_free=lambda: _hbm().get("free"),
+            )
+
+        self.probes = MA.ProbeQueue(
+            [o.split(",") for o in orders], factory, after=after, gap=gap
+        )
+        return {"armed": True, **self.probes.status()}
+
+    def alternate_status(self) -> dict:
+        q = self.probes
+        if q is None:
+            return {"rank": self.rank, "armed": False}
+        return {"rank": self.rank, "armed": True, **q.status()}
+
+    def alternate_results(self) -> list[dict]:
+        return list(self.probes.done) if self.probes is not None else []
+
+    def _compare(self, runner, input_ids, positions, out) -> torch.Tensor:
+        """Runs the stock backbone on the same step and records the difference;
+        returns stock's output. The stock pass writes the step's KV again, the
+        same rows."""
+        ref = runner.model(input_ids=input_ids, positions=positions, inputs_embeds=None)
+        if isinstance(ref, (list, tuple)):
+            ref = ref[0]
+        a, b = out.float(), ref.float()
+        diff = (a - b).abs()
+        stats = torch.stack(
+            [
+                diff.max(),
+                (out != ref).sum().float(),
+                torch.linalg.vector_norm(a - b)
+                / torch.linalg.vector_norm(b).clamp_min(1e-30),
+                torch.tensor(float(out.numel()), device=out.device),
+            ]
+        ).cpu()
+        self.compare.results.append(
+            {
+                "max_abs": float(stats[0]),
+                "n_diff": int(stats[1]),
+                "rel_l2": float(stats[2]),
+                "numel": int(stats[3]),
+            }
+        )
+        return ref
+
+    def _exit_rows(self, out, ref, live_reqs) -> dict:
+        """The exit against stock's on the same step, row by row: each row's
+        relative L2, the live rows over 0.3, and each live row's next token
+        (the logits' argmax) against stock's, with stock's margin (its top
+        logit over its second) and its gap to the megakernel's pick where the
+        two differ. Every rank calls it on the same steps (the logits are
+        gathered over the TP group)."""
+        import numpy as np
+
+        n = int(out.shape[0])
+        live = n if live_reqs is None else min(n, int(live_reqs) * MT.ROWS_PER_REQ)
+        a, b = out.float(), ref.float()
+        rel = (
+            (
+                torch.linalg.vector_norm(a - b, dim=-1)
+                / torch.linalg.vector_norm(b, dim=-1).clamp_min(1e-30)
+            )
+            .cpu()
+            .numpy()
+        )
+        # (the logits of the whole bucket, the alternation probe's shape, then
+        # its live rows)
+        la = self.logits_fn(out).float()[:live]
+        lb = self.logits_fn(ref).float()[:live]
+        ta = la.argmax(dim=-1)
+        top = lb.topk(2, dim=-1)
+        tb = top.indices[:, 0]
+        margin = top.values[:, 0] - top.values[:, 1]
+        gap = top.values[:, 0] - lb.gather(1, ta[:, None])[:, 0]
+        ta, tb = ta.cpu().numpy(), tb.cpu().numpy()
+        margin, gap = margin.cpu().numpy(), gap.cpu().numpy()
+        differ = np.nonzero(ta != tb)[0]
+        return {
+            "rows": n,
+            "live_rows": live,
+            "rel_l2": [round(float(x), 4) for x in rel],
+            "live_over_0_3": int((rel[:live] > 0.3).sum()),
+            "top1_agree": int(live - differ.size),
+            "stock_margin_median": round(float(np.median(margin)), 4) if live else None,
+            "top1_differ": [
+                {
+                    "row": int(r),
+                    "mk": int(ta[r]),
+                    "stock": int(tb[r]),
+                    "stock_margin": round(float(margin[r]), 4),
+                    "stock_gap_to_mk": round(float(gap[r]), 4),
+                    "rel_l2": round(float(rel[r]), 4),
+                }
+                for r in differ
+            ],
+        }
+
+    def _mk_step(self, runner, bucket, input_ids, positions, md) -> torch.Tensor:
+        """An admitted megakernel step, with the cut op's read-back around it
+        while TPU_MK_CUT_READBACK steps are left."""
+        live = self._pending_reqs
+        below = frozenset(n for n in self.readback_below if live < n)
+        at = live in self.readback_at or bool(below)
+        order = self._order if self._ordered(bucket) else None
+        if self.readback_left <= 0 and not at:
+            t_call = time.time_ns()
+            out = self._run(bucket, input_ids, positions, order)
+            t_ret = time.time_ns()
+            t_done = None
+            if envs.TPU_MK_CUT_HOLD_AFTER:
+                from vllm_torchtpu.utils import synchronize_tensors
+
+                synchronize_tensors(None)
+                t_done = time.time_ns()
+            if self._launch_left > 0:
+                self._launch_left -= 1
+                logger.info(
+                    "MK_LAUNCH %s",
+                    json.dumps(
+                        {
+                            "rank": self.rank,
+                            "n": self._launch_n,
+                            "bucket": bucket,
+                            "live": live,
+                            "call_ns": t_call,
+                            "return_ns": t_ret,
+                            "done_ns": t_done,
+                        }
+                    ),
+                )
+                self._launch_n += 1
+            if self.flag_check:
+                self._flags_take(bucket, order)
+            return out
+        from vllm_torchtpu.runner.mk_program import CutOp
+
+        op = self.ops[bucket]
+        assert isinstance(op, CutOp) and self.geometry is not None
+        rows = MT.engine_write_rows(
+            md.seq_lens, md.query_start_loc, md.block_tables, bucket, self.geometry
+        )
+        probe = MT.dummy_write_pages(
+            md.seq_lens, md.query_start_loc, md.block_tables, bucket, self.geometry
+        )
+        rb = op.readback_begin(rows, probe)
+        ids = input_ids
+        if order is not None:
+            # (the op takes the rows in slot order: its entry rows from the
+            # tokens in that order, its staged rows at each batch row's slot)
+            src, back = MT.order_rows(order, bucket)
+            ids = input_ids[torch.from_numpy(src).to(input_ids.device)]
+            rb["op_row"], rb["order"] = back, list(order)
+        rb["entry"] = op.entry_check(self.backbone, ids)
+        expect = rb["entry"].pop("_expect", None)
+        if expect is not None and not self._tapped:
+            # (the first read-back step only: the op's entry operands as it
+            # takes them and its scratch after it, CutOp.arm_tap)
+            op.arm_tap(expect)
+            self._tapped = True
+        rb["live_reqs"] = live
+        if at:
+            rb["readback_at"] = [live] * (live in self.readback_at) + [
+                f"<{n}" for n in sorted(below)
+            ]
+        if envs.TPU_MK_CAPTURE:
+            from vllm_torchtpu.runner import mk_capture
+
+            mk_capture.readback_begin(runner, input_ids, positions)
+        out = self._run(bucket, input_ids, positions, order)
+        if self.flag_check:
+            self._flags_take(bucket, order)
+        if at:
+            self.readback_at.discard(live)
+            self.readback_below -= below
+        else:
+            self.readback_left -= 1
+        self._readback(op, rb, runner, input_ids, positions, out)
+        return out
+
+    def _flags_take(self, bucket: int, order: list[int] | None = None) -> None:
+        """The step's flag rows of every rank (one TP all-gather of each rank's
+        union and own-token rows, on the device behind the step) and their
+        host copy, started without a wait; the step's host read lands it
+        (`attach_host_read`). Every rank reads every rank's flags, so the rank
+        whose output the engine takes stops on any of them: the worker loop
+        only logs an exception raised on another rank. `order`: the step's
+        share order, kept with the copy so the check names requests by batch
+        index."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        op = self.ops[bucket]
+        if op.flags is None:
+            return
+        g = tensor_model_parallel_all_gather(op.take_flags(), dim=0)
+        assert self._flag_reads is not None
+        self._flag_reads.append((bucket, g, g.to("cpu", non_blocking=True), order))
+
+    def attach_host_read(self, copy_state: Any) -> None:
+        """Hands the admitted steps' flag copies to the step's host read (the
+        sampled tokens' AsyncTPUCopyState): checked after its event, which
+        every copy issued before it is behind, where the tokens are released
+        (TPU_MK_CUT_FLAGS_AT_RELEASE) or in its first wait. Without one the
+        device is synchronized and they are checked now."""
+        reads = self._flag_reads
+        if not reads:
+            return
+        self._flag_reads = []
+        if copy_state is None:
+            from vllm_torchtpu.utils import synchronize_tensors
+
+            synchronize_tensors(None)
+            self._flags_check(reads)
+            return
+        hold = (
+            copy_state.before_release
+            if envs.TPU_MK_CUT_FLAGS_AT_RELEASE
+            else copy_state.after_wait
+        )
+        hold.append(lambda: self._flags_check(reads))
+
+    def _flags_check(self, reads: list) -> None:
+        """Raises on a raised flag of any rank (MT.StepFlags.check: a union
+        that skipped requests, ruling 120.2, or an own-token patch that missed
+        a request's group, design 23.4); logs each bucket's per-minute summary
+        of max live tiles on rank 0."""
+        for bucket, _dev, host, order in reads:
+            flags = self.ops[bucket].flags
+            if flags.guard is not None:
+                self._guard_hits(bucket, flags, host.numpy(), order)
+            line = flags.check(host.numpy(), f"b{bucket} step", order=order)
+            if line is not None and self.rank == 0:
+                logger.info("Decode megakernel adapter b%d: %s", bucket, line)
+            if envs.TPU_MK_CUT_FLAGS_LOG and self.rank == 0:
+                self._flags_log(bucket, flags, host.numpy())
+
+    def _guard_hits(self, bucket: int, flags: Any, a: Any, order: Any) -> None:
+        """Counts the step's raised guard rows (every rank's, as every rank
+        reads them) in `guard_hits`, and logs each on rank 0 as MK_GUARD: the
+        request, its index row, its visible extent and its tiles' bound. The
+        check after stops the step (MT.IndexGuardRaised)."""
+        hits = flags.guard_hits(a, order=order)
+        if not hits:
+            return
+        self.guard_hits += len(hits)
+        if self.rank == 0:
+            for h in hits:
+                logger.warning(
+                    "MK_GUARD %s",
+                    json.dumps({"bucket": bucket, "hits": self.guard_hits, **h}),
+                )
+
+    def _flags_log(self, bucket: int, flags: Any, a: Any) -> None:
+        """One line a step (TPU_MK_CUT_FLAGS_LOG, rank 0): the op's call count
+        and, per union row (an MLA lane call's records block), its live tiles
+        and requests summed over the ranks; the rows' labels first. Written to
+        local disk and copied to CDK_OUTPUT_DIR/mk-flags-b<bucket>.jsonl every
+        30 s by a thread: a write a step on the outputs mount (gcsfuse) holds
+        the step for about 130 ms."""
+        import os
+
+        if flags is None or flags.union is None:
+            return
+        logs = self.__dict__.setdefault("_flag_logs", {})
+        if bucket not in logs:
+            local = f"/tmp/mk-flags-b{bucket}.jsonl"
+            f = open(local, "w")  # noqa: SIM115 - held open for the engine's life
+            f.write(json.dumps({"labels": flags.union.labels}) + "\n")
+            logs[bucket] = f
+            dst = os.path.join(envs.CDK_OUTPUT_DIR or "/tmp", os.path.basename(local))
+            if dst != local:
+                _copy_every(local, dst, f, 30.0)
+        u = a.reshape(flags.ranks, flags.rows, a.shape[1])[:, : flags.n_union]
+        line = {
+            "c": getattr(self.ops[bucket], "calls", None),
+            "t": u[:, :, MT.FLAG_TILES].sum(axis=0).tolist(),
+            "n": u[:, :, MT.FLAG_NREQ].sum(axis=0).tolist(),
+        }
+        logs[bucket].write(json.dumps(line) + "\n")
+
+    def _readback(self, op, rb, runner, input_ids, positions, out) -> None:
+        """Design 23.2 check 4 after one admitted step: the pools as the op
+        left them (CutOp.readback_end), then the step's output against the
+        stock backbone on the same step, which writes the step's KV again.
+        With TPU_MK_READBACK_PLACEMENT the pages the op changed are put back
+        first (CutOp.readback_restore), so stock writes from the same state."""
+        from vllm_torchtpu.runner.mk_program import CutOp
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        assert isinstance(op, CutOp)
+        synchronize_tensors(None)
+        rep = op.readback_end(rb)
+        rep["entry"] = rb["entry"]
+        tap = op.take_tap()
+        if tap is not None:
+            rep["tap"] = tap
+        rep["live_reqs"] = rb.get("live_reqs")
+        if "order" in rb:
+            rep["order"] = rb["order"]
+        if envs.TPU_MK_READBACK_PLACEMENT:
+            rep["restore"] = op.readback_restore(rb)
+        before = len(self.compare.results)
+        ref = self._compare(runner, input_ids, positions, out)
+        rep["exit_vs_stock"] = self.compare.results[before:]
+        rep["exit_rows"] = self._exit_rows(out, ref, rb.get("live_reqs"))
+        # What the stock step on the same padded step changes at the same
+        # pages (it writes the step's KV again), and its rows against the
+        # megakernel's and the staged slabs.
+        synchronize_tensors(None)
+        rep["stock_probe"] = op.probe_changed(rb, after_mk=True)
+        rep["stock_rows"] = op.readback_stock(rb)
+        rep["rank"] = self.rank
+        self.readbacks.append(rep)
+        logger.info("MK_READBACK %s", json.dumps(rep, default=str))
+
+    def compare_next(self, n: int) -> None:
+        self.compare.left = int(n)
+
+    # ------------------------------------------------------------ counts
+
+    def _count(self, why: str, detail: str) -> None:
+        first = self.counts.get(why, 0) == 0
+        self.counts[why] = self.counts.get(why, 0) + 1
+        if not why.startswith("mk_b"):
+            by = self.by_reqs.setdefault(self._step_reqs, {})
+            by[why] = by.get(why, 0) + 1
+            step_record.code(why)
+        if self.rank == 0 and first and not why.startswith("mk_b"):
+            logger.info(
+                "Decode megakernel adapter: first '%s' step (%s)%s",
+                why,
+                detail,
+                "" if why in ("mk", "mk_probe") else ": runs stock",
+            )
+
+    def _maybe_log(self) -> None:
+        if self.rank == 0 and self.log_every and self.decisions % self.log_every == 0:
+            logger.info("Decode megakernel adapter: %s", self.summary())
+            # The cumulative counts by reason and by the step's requests, for
+            # the share of each request count the op ran.
+            logger.info(
+                "MK_COUNTS %s",
+                json.dumps(
+                    {
+                        "decisions": self.decisions,
+                        "counts": self.counts,
+                        "by_reqs": {str(n): c for n, c in sorted(self.by_reqs.items())},
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+    def summary(self) -> str:
+        c = {k: v for k, v in self.counts.items() if v}
+        mk = c.pop("mk", 0)
+        per = {k: c.pop(k) for k in list(c) if k.startswith("mk_b")}
+        return f"{self.decisions} decisions, mk {mk} {per}, declined {c or 'none'}"
+
+    def oploop_rearm(self, calls: int | None = None) -> dict:
+        """Arms one more TPU_MK_CUT_OPLOOP phase of `calls` calls
+        (TPU_MK_CUT_OPLOOP_REARM_CALLS by default) at each op's next call.
+        Every rank is armed between the same two steps (oploop_rearm_rpc), so
+        the ranks loop together."""
+        n = int(calls or envs.TPU_MK_CUT_OPLOOP_REARM_CALLS)
+        out: dict[str, Any] = {"rank": self.rank, "calls": n, "armed": []}
+        if not envs.TPU_MK_CUT_OPLOOP:
+            out["error"] = "TPU_MK_CUT_OPLOOP is off"
+            return out
+        for op in self._unique_ops():
+            op.oploop_rearm = n
+            out["armed"].append(getattr(op, "rows", None))
+        return out
+
+    def oploop_arm(self, kind: str, n: int) -> dict:
+        """oploop_rearm for one phase of a given kind (CutOp._oploop): "loop"
+        with n calls, "call" (one call), or "restore" with n restores."""
+        if kind not in ("loop", "call", "restore"):
+            raise ValueError(f"op loop: no phase kind {kind!r}")
+        out = self.oploop_rearm(max(int(n), 1))
+        if "error" not in out:
+            for op in self._unique_ops():
+                op.oploop_kind = kind
+            out["kind"] = kind
+        return out
+
+    def status(self) -> dict:
+        checks = self.check_acc.cpu().tolist() if self.check_acc is not None else None
+        return {
+            "rank": self.rank,
+            "op": self.op.name,
+            "enabled": self.enabled,
+            "unbound": self.unbound,
+            "rows": self.rows,
+            "built": sorted(self.steps),
+            "ctx_cap": self.ctx_cap,
+            "counts": dict(self.counts),
+            "by_reqs": {str(n): dict(c) for n, c in sorted(self.by_reqs.items())},
+            "decisions": self.decisions,
+            "calls": {str(k): v for k, v in self.calls.items()},
+            # every execution of each bucket's module: warm-up, served steps
+            # and TPU_MK_CUT_OPLOOP's
+            "op_calls": {
+                str(r): getattr(op, "calls", None) for r, op in sorted(self.ops.items())
+            },
+            "hbm": _account() if envs.TPU_MK_CUT_OPLOOP else None,
+            "table_checks": dict(
+                zip(
+                    (
+                        "steps",
+                        "live_rows",
+                        "pos_mismatch_rows",
+                        "write_mismatch_rows",
+                        "bad_steps",
+                    ),
+                    checks[:5],
+                )
+            )
+            if checks
+            else None,
+            "compare": list(self.compare.results),
+            "readbacks": [
+                {
+                    "live_reqs": r.get("live_reqs"),
+                    "ok": r.get("ok"),
+                    "own_group_ok": (r.get("own_group") or {}).get("ok"),
+                    "own_rows": r.get("own_rows"),
+                    "probe": r.get("probe"),
+                    "stock_probe": r.get("stock_probe"),
+                    "exit_rel_l2": [
+                        c.get("rel_l2") for c in r.get("exit_vs_stock") or []
+                    ],
+                }
+                for r in self.readbacks
+            ],
+            "warm": dict(self.warm),
+            # raised guard rows of served steps over every rank (ruling 279)
+            "guard_hits": self.guard_hits,
+            "union": {
+                str(r): op.flags.union.status()
+                for r, op in sorted(self.ops.items())
+                if self.flag_check
+                and op.flags is not None
+                and op.flags.union is not None
+            },
+            "ops": {
+                str(r): {
+                    k: v
+                    for k, v in getattr(op, "info", {}).items()
+                    if k in OP_STATUS_KEYS
+                }
+                for r, op in sorted(self.ops.items())
+            },
+            "share_order": {
+                "on": self.order_on,
+                "ireq": {str(r): v.ireq for r, v in sorted(self.share_scan.items())},
+                "own_scan": {
+                    str(r): v.own_scan for r, v in sorted(self.share_scan.items())
+                },
+                **self.order_counts,
+            },
+            "warm_shapes": {str(k): v for k, v in self.warm_shapes.items()},
+            "geometry": dataclasses.asdict(self.geometry) if self.geometry else None,
+            # (TPU_MK_RO_DIGEST: each op's read-only operands against their
+            # bind digests, after the steps it ran so far)
+            "ro_digest": {
+                str(r): op.ro_digest_check()
+                for r, op in sorted(self.ops.items())
+                if getattr(op, "ro_bind", None) is not None
+            },
+        }
+
+
+class WarmStep:
+    """A bucket's step program called with the warm-up's own metadata for
+    the layer its tables read (mk_alternate.warm_metadata): verify requests
+    of 4 rows, each on its own pages."""
+
+    def __init__(self, step: Any, md_layer: str, rows: int, num_pages: int) -> None:
+        self.step = step
+        self.md_layer = md_layer
+        self.rows = rows
+        self.num_pages = num_pages
+
+    def __call__(self, input_ids, positions, scratch, *order):
+        from vllm.forward_context import get_forward_context
+
+        from vllm_torchtpu.runner import mk_alternate as MA
+
+        fc = get_forward_context()
+        saved = fc.attn_metadata
+        if not isinstance(saved, dict):
+            return self.step(input_ids, positions, scratch, *order)
+        md = copy.copy(saved[self.md_layer])
+        md.seq_lens, md.query_start_loc, md.block_tables = MA.warm_metadata(
+            md.seq_lens, md.query_start_loc, md.block_tables, self.rows, self.num_pages
+        )
+        fc.attn_metadata = {**saved, self.md_layer: md}
+        try:
+            return self.step(input_ids, positions, scratch, *order)
+        finally:
+            fc.attn_metadata = saved
+
+
+def _all_ranks(ok: bool) -> bool:
+    """True on every rank iff `ok` on every rank (the world's CPU group)."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    t = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        t, op=torch.distributed.ReduceOp.MIN, group=get_world_group().cpu_group
+    )
+    return bool(t.item())
+
+
+# What the fingerprints in MK_IDENTITY are. torch_tpu keeps no executable
+# fingerprint a process can read (_get_cache_stats().per_entry_stats holds
+# compilation_duration, last_read and read_count); libtpu logs "Executable
+# fingerprint" only when it compiles, not for a program from its disk caches.
+IDENTITY_KINDS = {
+    "mk_fp": "MLIR module fingerprint torch_tpu compiles and calls the kernel "
+    "under (JaxCallable.kernel_key_to_mlir_fingerprint); with the libtpu flags "
+    "and the layout it names the module's executable",
+    "front_fp": "_graph_fingerprint of the FX graph the step's first piece's "
+    "executable was built from (the saved one when loaded), tpu_compiler.ARTIFACTS: "
+    "its code and constants. They carry front_settings: the request slots and "
+    "table entries a request of the attention metadata, the table geometry but "
+    "the member, the bucket's rows, share order and split, the table check, the "
+    "TP size. front_signature_fp: its input shapes and dtypes. front_not_traced: "
+    "the KV fold, its wire, the DCP identity, the recompute warm-up and the step "
+    "record, which leave the graph as is",
+    "executable_fp": "not readable in the process",
+    "flags_at_release": "TPU_MK_CUT_FLAGS_AT_RELEASE: the step flags are checked "
+    "where the step's tokens are released (off: at the copy's first wait)",
+    "libtpu": "argv libtpu logged for this process (its log under TPU_LOG_DIR), "
+    "hashed without the slice's addresses and ports; xla_flags_sha: its --xla "
+    "entries only; init_args_sha: LIBTPU_INIT_ARGS as libtpu got it",
+}
+# Engine settings checked not to enter the front graph's trace (the KV fold,
+# its wire and the DCP identity are transfer modes of the connector and the
+# scheduler, the workers keep every block; the recompute warm-up and the step
+# record are host code); logged beside front_settings so a record compares
+# them too.
+MK_FRONT_NOT_TRACED = (
+    "TPU_RAIDEN_GLM_DCP_FOLD",
+    "TPU_RAIDEN_GLM_DCP_FOLD_WIRE",
+    "TPU_RAIDEN_GLM_DCP_IDENTITY",
+    "TPU_RECOMPUTE_WARMUP",
+    "VLLM_TPU_STEP_RECORD",
+)
+# libtpu argv entries that differ by process or by run, not by program: the
+# slice builder's worker addresses and port, the metrics service's primary.
+_ARGV_PER_PROCESS = (
+    "--deepsea_slice_builder_worker_addresses",
+    "--deepsea_slice_builder_worker_port",
+    "--runtime_metric_service_primary",
+    "--metrics_aggregation_for_addresses",
+)
+_LAYOUTS = {0: "dlo", 1: "dhi"}
+
+
+def identity(
+    rank: int,
+    buckets: list[tuple[int, Any, str]],
+    coords: list[list[int] | None],
+    artifacts: dict[tuple[str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """The megakernel start's identity on this rank: the layout (where rank 0
+    sits: z = 0 dlo, z = 1 dhi), the op's mesh, and for each bucket (rows, op,
+    step prefix) its export key, module fingerprint and step pieces."""
+    rows_out = []
+    mesh: list[int] = []
+    for rows, op, prefix in buckets:
+        cal = op.callable
+        # (another callable class than JaxCallable holds neither)
+        m = getattr(cal, "mesh", None)
+        if m is not None and not mesh:
+            mesh = [int(d.id) for d in m.devices.flat]
+        fps = sorted(set(getattr(cal, "kernel_key_to_mlir_fingerprint", {}).values()))
+        pieces = {
+            key: dict(v)
+            for (cache_dir, key), v in sorted(artifacts.items())
+            if os.path.basename(os.path.normpath(cache_dir)) == prefix
+        }
+        front = next((k for k in pieces if k.endswith("subgraph_0")), None)
+        rows_out.append(
+            {
+                "rows": rows,
+                "prefix": prefix,
+                "export_key": op.info.get("export_key"),
+                "mk_fp": fps[0] if len(fps) == 1 else (fps or None),
+                "registered": op.info.get("registered"),
+                "front_key": front,
+                "front_fp": pieces[front]["graph_fp"] if front else None,
+                "front_signature_fp": pieces[front].get("signature_fp")
+                if front
+                else None,
+                "front_how": pieces[front]["how"] if front else None,
+                "pieces": pieces,
+            }
+        )
+    z0 = coords[0][2] if coords and coords[0] and len(coords[0]) > 2 else None
+    first = rows_out[0] if rows_out else {}
+    return {
+        "rank": rank,
+        "layout": "?" if z0 is None else _LAYOUTS.get(z0, "?"),
+        "mesh": mesh,
+        "device": mesh[rank] if rank < len(mesh) else None,
+        "coords": coords[rank] if rank < len(coords) else None,
+        "rank0_coords": coords[0] if coords else None,
+        "export_key": first.get("export_key"),
+        "mk_fp": first.get("mk_fp"),
+        "front_fp": first.get("front_fp"),
+        "front_signature_fp": first.get("front_signature_fp"),
+        "buckets": rows_out,
+        "kinds": IDENTITY_KINDS,
+    }
+
+
+def _sha(items: list[str]) -> str:
+    return hashlib.sha256("\n".join(items).encode()).hexdigest()[:16]
+
+
+def libtpu_identity(log_dir: str, pid: int, init_args: str) -> dict[str, Any]:
+    """libtpu's flags for this process: the argv it logged at start (its INFO
+    log for `pid` in `log_dir`) hashed without the entries that differ by
+    process or run, its --xla entries alone, and LIBTPU_INIT_ARGS."""
+    import glob
+    import re
+
+    out: dict[str, Any] = {
+        "init_args_sha": _sha(init_args.split()),
+        "init_args_n": len(init_args.split()),
+        "source": None,
+    }
+    pattern = os.path.join(glob.escape(log_dir), f"*.INFO.*.{pid}")
+    argv: list[str] = []
+    for path in sorted(glob.glob(pattern)):
+        with open(path, errors="replace") as f:
+            for i, line in enumerate(f):
+                m = re.search(r"\] argv\[(\d+)\]: '(.*)'$", line.rstrip("\n"))
+                if m:
+                    argv.append(m.group(2))
+                elif argv or i > 2000:
+                    break
+        if argv:
+            out["source"] = path
+            break
+    if not argv:
+        return out
+    kept = [a for a in argv[1:] if a.split("=", 1)[0] not in _ARGV_PER_PROCESS]
+    out.update(
+        argv_sha=_sha(kept),
+        argv_n=len(argv),
+        xla_flags_sha=_sha([a for a in kept if a.startswith("--xla_")]),
+        dropped=sorted({a.split("=", 1)[0] for a in argv[1:]} & set(_ARGV_PER_PROCESS)),
+    )
+    return out
+
+
+def _gather_coords() -> list[list[int] | None]:
+    """Each world rank's device coordinates (the runtime's local device
+    attributes), gathered over the world's CPU group."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    try:
+        mine = torch.tpu._get_local_device_attributes().get("coords")
+        mine = [int(c) for c in mine] if mine is not None else None
+    except Exception:  # noqa: BLE001
+        mine = None
+    group = get_world_group().cpu_group
+    out: list[Any] = [None] * torch.distributed.get_world_size(group)
+    torch.distributed.all_gather_object(out, mine, group=group)
+    return out
+
+
+def _xla_entries() -> int | None:
+    try:
+        return len(torch.tpu._get_cache_stats().per_entry_stats)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _delta(a: int | None, b: int | None) -> int | None:
+    return None if a is None or b is None else b - a
+
+
+def _copy_every(src: str, dst: str, f: Any, period_s: float) -> None:
+    """Copies the file `src` (held open as `f`) to `dst` every `period_s`
+    seconds from a daemon thread."""
+    import shutil
+    import threading
+
+    def run() -> None:
+        while True:
+            time.sleep(period_s)
+            try:
+                f.flush()
+                shutil.copyfile(src, dst)
+            except OSError as e:
+                logger.warning("flags log copy to %s failed: %r", dst, e)
+
+    threading.Thread(target=run, name="mk-flags-log-copy", daemon=True).start()
+
+
+def _account() -> dict:
+    """This rank's allocator account and executable cache entry count."""
+    from vllm_torchtpu.worker import hbm_account
+
+    pc = hbm_account.program_cache()
+    return {
+        **hbm_account.allocator_stats(),
+        "executables": pc.get("entries", pc.get("entries_error")),
+    }
+
+
+def _hbm() -> dict:
+    """This device's free and total HBM after warming, in bytes."""
+    try:
+        free, total = torch.accelerator.get_memory_info()
+        return {"free": int(free), "total": int(total)}
+    except Exception as e:  # noqa: BLE001
+        return {"error": repr(e)[:200]}
+
+
+def maybe_create(runner: Any) -> MkEngine | None:
+    return MkEngine.maybe_create(runner)
