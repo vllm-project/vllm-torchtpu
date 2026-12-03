@@ -446,6 +446,13 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_KERNEL: bool = False
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
+    VLLM_TPU_DEFER_FIN: bool = False
+    VLLM_TPU_FANIN_LATE: bool = False
+    VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_GC_WORKER: int = 0
+    VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_HD_REQVEC: bool = False
+    VLLM_TPU_HD_STAGE_CPU: bool = False
 
 
 def env_with_choices(
@@ -3244,6 +3251,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q": env_nonnegative_int(
         "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q", 0
     ),
+    # High-concurrency decode host-cycle and scheduler optimizations
+    # (all default-OFF):
+    # Defer finished-request KV block frees and Request deallocation from
+    # update_from_output() to the engine core's message-queue waits.
+    "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
+    # Read non-output ranks' step RPC replies one call late in
+    # MultiprocExecutor.collective_rpc.
+    "VLLM_TPU_FANIN_LATE": env_bool("VLLM_TPU_FANIN_LATE", default=False),
+    # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
+    # hashing into the engine core's token waits (0 disables).
+    "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Worker lockstep generation-2 GC period in steps (0 disables policy).
+    "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Install worker GC counters and periodic stats logging without changing GC
+    # policy.
+    "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
+    # Vectorize per-request input-preparation, async substitution, and
+    # previous-results commit loops when batch size >= 48.
+    "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
+    # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
+    # TpuEvent pairs.
+    "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
 }
 
 

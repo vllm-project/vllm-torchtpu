@@ -106,6 +106,18 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     Patch(
+        "vllm_torchtpu.core.preproc_in_wait:patch_preproc_in_wait",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.defer_fin:patch_defer_fin",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.fanin_late:patch_fanin_late",
+        ("engine_core",),
+    ),
+    Patch(
         "vllm_torchtpu.core.eagle_block_drop:patch_disable_eagle_block_drop",
         _ENGINE,
     ),
