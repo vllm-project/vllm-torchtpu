@@ -28,6 +28,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
     load_kmajor_fp4,
+    mxfp4_e8m0_to_kernel_scale,
     prebuild_fused_moe_kernel,
     requant_load_kmajor_fp4,
 )
@@ -183,13 +184,13 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         w2_weight_packed = self._loaded_data(layer.w2_weight_packed).to("tpu")
         w2_weight_scale = self._loaded_data(layer.w2_weight_scale).to("tpu")
 
-        # Convert e8m0 scales to fp32
-        w13_scale = e8m0_to_fp32_bits(w13_weight_scale)
-        w2_scale = e8m0_to_fp32_bits(w2_weight_scale)
-
         requant_block = envs.MOE_REQUANTIZE_BLOCK_SIZE
         if requant_block is not None:
             requant_block = int(requant_block)
+
+            # Convert e8m0 scales to fp32 for requantization
+            w13_scale = e8m0_to_fp32_bits(w13_weight_scale)
+            w2_scale = e8m0_to_fp32_bits(w2_weight_scale)
 
             # The last dim of packed weights is K/2. So K is shape[-1] * 2.
             hidden = w13_weight_packed.shape[-1] * 2
@@ -209,14 +210,8 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
                 fresh_buffer(w2_weight_packed), w2_scale, requant_block
             )
         else:
-
-            def _to_kernel_scale(scale: torch.Tensor) -> torch.Tensor:
-                # scale shape: [E, N, num_blocks]
-                # gmm_v2 scale layout: [E, num_blocks, 1, N]
-                return fresh_buffer(scale.movedim(-1, 1).unsqueeze(-2))
-
-            w13_scale_4d = _to_kernel_scale(w13_scale)
-            w2_scale_4d = _to_kernel_scale(w2_scale)
+            w13_scale_4d = mxfp4_e8m0_to_kernel_scale(w13_weight_scale)
+            w2_scale_4d = mxfp4_e8m0_to_kernel_scale(w2_weight_scale)
 
             # Unpack to native fp4 in the kernel's K-major layout once at load
             # [E, N, K/2] uint8 -> [E, K/2, N] torch.float4_e2m1fn_x2

@@ -30,11 +30,13 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     resolve_onehot_permute_threshold,
     unpack_fp4_to_e2m1,
 )
+from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.moe_reference_parity import (
     SILU_BF16_KEY,
     get_moe_reference_parity,
 )
+from vllm_torchtpu.utils import fresh_buffer
 
 logger = init_logger(__name__)
 
@@ -156,6 +158,18 @@ def load_kmajor_fp4(w_u8: torch.Tensor) -> torch.Tensor:
             "pallas::nvfp4_load_kmajor", unpack_fp4_to_e2m1
         )
     return _load_kmajor_fp4_op(w_u8)
+
+
+def to_kernel_scale(scale_f32: torch.Tensor) -> torch.Tensor:
+    """[*, out, num_blocks] fp32 -> [*, num_blocks, 1, out] fp32 (gmm_v2 rhs
+    scale layout), as a fresh contiguous buffer."""
+    return fresh_buffer(scale_f32.transpose(-1, -2).unsqueeze(-2))
+
+
+def mxfp4_e8m0_to_kernel_scale(scale_u8: torch.Tensor) -> torch.Tensor:
+    """Decode uint8 E8M0 scales ``[..., N, num_blocks]`` to gmm_v2 fp32 scales
+    ``[..., num_blocks, 1, N]`` backed by a fresh buffer."""
+    return to_kernel_scale(e8m0_to_fp32_bits(scale_u8))
 
 
 def requant_load_kmajor_fp4(
