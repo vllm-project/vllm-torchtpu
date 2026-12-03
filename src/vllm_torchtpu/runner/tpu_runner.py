@@ -1182,7 +1182,10 @@ class TPUModelRunner(GPUModelRunner):
         ] = {}
         self._refresh_smem_request_caps()
 
-        self.sample_from_logits_func = self.sample_from_logits
+        # The model's `ModelHooks.sample_from_logits`, else the stock sampler.
+        self.sample_from_logits_func = self._sample_from_logits_with_hooks
+        # True during the stock `_precompile_sample_from_logits` sweep.
+        self._sample_from_logits_precompile = False
 
         # TPU async-scheduling state (passed between execute_model and
         # sample_tokens, mirroring vLLM's async path).
@@ -5084,7 +5087,13 @@ class TPUModelRunner(GPUModelRunner):
                             # (e.g. vocab-shard local for its own sampler);
                             # gather_logprobs reads full stock logits.
                             logits = model_hooks(self).verify_logits(
-                                self, scheduler_output, hidden_states, logits_indices
+                                self,
+                                scheduler_output,
+                                hidden_states,
+                                logits_indices,
+                                md=spec_decode_metadata,
+                                cur_start_idx=start_index,
+                                cur_end_idx=end_index,
                             )
                         if logits is None:
                             logits = self._logits_at_dp_vocab_rows(
@@ -8043,45 +8052,50 @@ class TPUModelRunner(GPUModelRunner):
                 logger.info("  -- num_rows: %d", num_rows)
 
     def _precompile_sample_from_logits(self) -> None:
-        with self._precompile_timed("sample_from_logits"):
-            for num_reqs in _rotate_precompile_sweep(
-                self.num_reqs_paddings, "sample_from_logits"
-            ):
-                dummy_logits = self._dummy_logits(num_reqs)
-                dummy_temperatures = torch.ones(
-                    (num_reqs, 1), dtype=self._hidden_states_dtype
-                ).to(self.device)
-                dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
-                dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
-                    self.device
-                )
-                dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
-                    self.device
-                )
-                # (all_greedy, topk_candidates, apply_topk_topp): each graph the
-                # random path picks from (random_sampler_variants; per step,
-                # _sampler_topk_candidates and _sampler_applies_topk_topp
-                # choose), then the all-greedy one (_greedy_sample).
-                variants = [
-                    (False, *variant)
-                    for variant in random_sampler_variants(
-                        self._topk_candidate_blocks()
+        # Tells a model's `ModelHooks.sample_from_logits` this is the sweep.
+        self._sample_from_logits_precompile = True
+        try:
+            with self._precompile_timed("sample_from_logits"):
+                for num_reqs in _rotate_precompile_sweep(
+                    self.num_reqs_paddings, "sample_from_logits"
+                ):
+                    dummy_logits = self._dummy_logits(num_reqs)
+                    dummy_temperatures = torch.ones(
+                        (num_reqs, 1), dtype=self._hidden_states_dtype
+                    ).to(self.device)
+                    dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
+                    dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
+                        self.device
                     )
-                ]
-                variants.append((True, 0, True))
-                for all_greedy, topk_candidates, apply_topk_topp in variants:
-                    out = self.sample_from_logits_func(
-                        dummy_logits,
-                        dummy_temperatures,
-                        dummy_u,
-                        dummy_top_k,
-                        dummy_top_p,
-                        all_greedy=all_greedy,
-                        topk_candidates=topk_candidates,
-                        apply_topk_topp=apply_topk_topp,
+                    dummy_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
+                        self.device
                     )
-                    synchronize_tensors(out)
-                logger.info("  -- num_seqs: %d", num_reqs)
+                    # (all_greedy, topk_candidates, apply_topk_topp): each graph the
+                    # random path picks from (random_sampler_variants; per step,
+                    # _sampler_topk_candidates and _sampler_applies_topk_topp
+                    # choose), then the all-greedy one (_greedy_sample).
+                    variants = [
+                        (False, *variant)
+                        for variant in random_sampler_variants(
+                            self._topk_candidate_blocks()
+                        )
+                    ]
+                    variants.append((True, 0, True))
+                    for all_greedy, topk_candidates, apply_topk_topp in variants:
+                        out = self.sample_from_logits_func(
+                            dummy_logits,
+                            dummy_temperatures,
+                            dummy_u,
+                            dummy_top_k,
+                            dummy_top_p,
+                            all_greedy=all_greedy,
+                            topk_candidates=topk_candidates,
+                            apply_topk_topp=apply_topk_topp,
+                        )
+                        synchronize_tensors(out)
+                    logger.info("  -- num_seqs: %d", num_reqs)
+        finally:
+            self._sample_from_logits_precompile = False
 
     def _precompile_gather_logprobs(self) -> None:
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
@@ -8389,28 +8403,9 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         assert self.rejection_sampler is not None
         k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        pairs = _rotate_precompile_sweep(
+            self._spec_verify_warm_pairs(), "rejection_sampler"
         )
-        # The (padded_logits_length, padded_num_reqs) shapes, in the order
-        # the runtime buckets follow.
-        pairs = []
-        for num_tokens in self.num_tokens_paddings:
-            if num_tokens > max_logits_len:
-                break
-            for num_reqs in self.num_reqs_paddings:
-                if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
-                    continue
-                pairs.append((num_tokens, num_reqs))
-                if num_reqs >= min(num_tokens, self.max_num_reqs):
-                    break
-        pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
@@ -8460,17 +8455,6 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
                 synchronize_tensors(out)
-                if self._greedy_head_owner is not None:
-                    self._precompile_top_token_verify(
-                        num_tokens,
-                        draft_token_ids,
-                        target_logits_indices,
-                        segment_ids,
-                        group_indices,
-                        draft_lengths,
-                        bonus_logits_indices,
-                        warm_accept_u,
-                    )
                 # --- non-greedy verify path (do_sampling=True) ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
@@ -8512,6 +8496,74 @@ class TPUModelRunner(GPUModelRunner):
                         apply_topk_topp=apply_topk_topp,
                     )
                     synchronize_tensors(out)
+                logger.info(
+                    "  -- padded_logits_length: %d, num_seqs: %d",
+                    num_tokens,
+                    num_reqs,
+                )
+
+    def _spec_verify_warm_pairs(self) -> list[tuple[int, int]]:
+        """The (padded_logits_length, padded_num_reqs) shapes the verify
+        warm-up sweeps, in the order the runtime buckets follow."""
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
+        # padded_logits_length sweep to the bucket that covers the full batch.
+        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
+        # (which is the largest bucket), and logits rows never exceed the largest
+        # bucket.
+        max_logits_len = _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+        pairs = []
+        for num_tokens in self.num_tokens_paddings:
+            if num_tokens > max_logits_len:
+                break
+            for num_reqs in self.num_reqs_paddings:
+                if not self._spec_verify_bucket_reachable(num_tokens, num_reqs):
+                    continue
+                pairs.append((num_tokens, num_reqs))
+                if num_reqs >= min(num_tokens, self.max_num_reqs):
+                    break
+        return pairs
+
+    def _precompile_verify(self) -> None:
+        """The verify warm-up: the model's `ModelHooks.precompile_verify`
+        (under `_precompile_timed`, so no_grad like serving), then the stock
+        rejection-sampler sweep unless the hook warmed those programs itself.
+        The top-tokens verify sweep runs whenever `_greedy_head_owner` is
+        set, whatever the hook returns."""
+        with self._precompile_timed("model verify hooks"):
+            warmed = model_hooks(self).precompile_verify(self)
+        if not warmed:
+            self._precompile_rejection_sampler()
+        if self._greedy_head_owner is not None:
+            self._precompile_top_token_verify_sweep()
+
+    def _precompile_top_token_verify_sweep(self) -> None:
+        """The greedy verify path on greedy tokens (TPU_GREEDY_TOP_TOKENS) at
+        every shape of `_precompile_rejection_sampler`'s sweep, with inputs
+        of the same dtypes."""
+        pairs = _rotate_precompile_sweep(
+            self._spec_verify_warm_pairs(), "top_token_verify"
+        )
+
+        def zeros(n: int, dtype: torch.dtype) -> torch.Tensor:
+            return torch.zeros(n, dtype=dtype).to(self.device)
+
+        with self._precompile_timed("top_token_verify"):
+            for num_tokens, num_reqs in pairs:
+                self._precompile_top_token_verify(
+                    num_tokens,
+                    draft_token_ids=zeros(num_tokens, torch.int32),
+                    target_logits_indices=zeros(num_tokens, torch.int32),
+                    segment_ids=zeros(num_tokens, torch.int64),
+                    group_indices=zeros(num_tokens, torch.int32),
+                    draft_lengths=zeros(num_reqs, torch.int32),
+                    bonus_logits_indices=zeros(num_reqs, torch.int32),
+                    warm_accept_u=zeros(num_tokens, torch.float32),
+                )
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -8750,7 +8802,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._check_draft_buckets()
             elif self._is_async_drafter:
                 self._async_drafter.precompile()
-                self._precompile_rejection_sampler()
+                self._precompile_verify()
                 self._precompile_spec_logprobs()
                 self._precompile_async_spec_glue()
                 with self._precompile_timed("model hooks"):
@@ -10670,6 +10722,45 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
         return logits / safe_temperatures
+
+    def _sample_from_logits_with_hooks(
+        self,
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        u: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        all_greedy: bool = False,
+        topk_candidates: int = 0,
+        apply_topk_topp: bool = True,
+    ) -> torch.Tensor:
+        """`sample_from_logits_func`'s default: the model's
+        `ModelHooks.sample_from_logits` when it samples, else the stock
+        `sample_from_logits`."""
+        owned = model_hooks(self).sample_from_logits(
+            self,
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+            precompile=self.__dict__.get("_sample_from_logits_precompile", False),
+        )
+        if owned is not None:
+            return owned
+        return self.sample_from_logits(
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+        )
 
     @helper_compile("sample_from_logits")
     def sample_from_logits(

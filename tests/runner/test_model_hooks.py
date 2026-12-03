@@ -466,7 +466,12 @@ def _verify_step(
 def test_execute_model_asks_verify_logits_for_each_verify_chunk():
     owned = object()
     hooks = _VerifyLogitsRecorder(owned)
-    runner, scheduler_output, _mds = _verify_step(hooks)
+    runner, scheduler_output, mds = _verify_step(hooks)
+    # Each chunk's spec-decode metadata and input-batch rows.
+    assert [kw for _, _, _, kw in hooks.calls] == [
+        dict(md=mds[0], cur_start_idx=0, cur_end_idx=1),
+        dict(md=mds[1], cur_start_idx=1, cur_end_idx=2),
+    ]
     assert [(so, n) for so, n, _, _ in hooks.calls] == [
         (scheduler_output, 4),
         (scheduler_output, 4),
