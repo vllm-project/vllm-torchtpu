@@ -207,7 +207,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
-    single_host=False,
+    single_host: bool = False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 

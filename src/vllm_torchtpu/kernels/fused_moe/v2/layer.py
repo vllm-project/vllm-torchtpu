@@ -1426,6 +1426,7 @@ def fused_ep_moe_v2(
         token_layout,
         bool(sharded_plan),
         use_plan_kernel,
+        bool(single_host),
         x.dtype,
         w1.dtype,
         w2.dtype,

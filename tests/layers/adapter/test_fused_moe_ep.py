@@ -135,6 +135,8 @@ def test_native_replica_groups_reach_prebuilt_op():
         == "op"
     )
     assert seen[0]["token_replica_groups"] == groups
+    # _prebuild has mesh_on_one_host say True: the op gets the host check.
+    assert seen[0]["single_host"] is True
 
 
 @pytest.mark.parametrize("sharded_plan", [False, True])

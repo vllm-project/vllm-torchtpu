@@ -188,6 +188,7 @@ steps:
             tests/models/vllm/test_native_swa_manager.py
             tests/compilation/test_moe_schedule.py
             tests/kernels/deepseek_v41/test_csa2_prefill.py
+            tests/compilation/test_tpu_compiler.py::TestTpuCompilerCache::test_tpu_hash_covers_the_ep_mesh_host_check
             -q --junitxml=perf_eval_results/dsv41-kernel-config.xml
 
       # The opt-in serving features: SRPT prefill ordering, API-server segment
