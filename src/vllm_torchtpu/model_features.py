@@ -53,6 +53,17 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Runner (EP-DP lockstep): when every DP rank is on one x86 host, reduce
+    # the per-step DP metadata through shared memory instead of the gloo
+    # all-reduce (TPUModelRunner._dp_step_max, distributed/host_allreduce.py).
+    # Off by default: an early rank spin-waits for the slowest one, a rank that
+    # dies leaves the others waiting until the process-group timeout (gloo
+    # usually fails fast), and it was measured only on DeepSeek-V4.1-Flash at
+    # DP8 on one tpu7x host.
+    # TODO(vdziuba): make it the default and remove this field once a TPU run
+    # of a second EP-DP model shows no step-time or CPU-contention regression.
+    dp_step_shared_memory_allreduce: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
