@@ -130,13 +130,14 @@ def select_topk_indices(
                 for x in inputs
             )
         tile_lengths = inputs[2]
+        tile_rows = chunk_rows if use_pipeline else rows
         maxima_block = blocks.block_size if blocks else _BLOCK_TOPK_BLOCK
         selection_block = None
         publish = blocks.count if blocks else 0
         resident = False
-        if use_pipeline and prefill_chunk_rows is None:
+        if stream_select and prefill_chunk_rows is None:
             resident = block_topk.is_supported(
-                chunk_rows,
+                tile_rows,
                 capacity,
                 topk,
                 maxima_block,
@@ -150,7 +151,7 @@ def select_topk_indices(
                 sizes = (maxima_block, 2 * maxima_block) if blocks else (maxima_block,)
                 for size in sizes:
                     if block_topk.is_supported(
-                        chunk_rows,
+                        tile_rows,
                         capacity,
                         topk,
                         size,
@@ -161,6 +162,13 @@ def select_topk_indices(
                     ):
                         selection_block = size
                         break
+
+        publish_block = (
+            maxima_block if (publish and not resident) else (selection_block or 1)
+        )
+        skip_short_in_kernel = selection_block is not None and (
+            not publish or (topk + publish_block - 1) // publish_block <= publish
+        )
 
         def score(start, rows, group=None):
             """Score `rows` queries from `start`; decode tiles share the inputs."""
@@ -173,6 +181,11 @@ def select_topk_indices(
             # Pipelined tiles inline inside the outer model jit so scheduling
             # metadata reaches the Pallas call instead of the inner jit boundary.
             reuse_keys = prefill_chunk_rows is not None and capacity == key_tile
+            if skip_short_in_kernel and not reuse_keys:
+                # Rows with length <= topk are handled directly inside block_topk
+                # without reading scores/maxima; zeroing their scorer length skips
+                # KV loads, MXU dots, and HBM writes with zero XLA kConditional.
+                row_lengths = jnp.where(row_lengths <= topk, 0, row_lengths)
             # A single resident K tile serves successive prefill query chunks.
             scorer = score_resident_keys if reuse_keys else fp8_paged_mqa_logits
             if use_pipeline:
@@ -222,6 +235,7 @@ def select_topk_indices(
                     maxima=maxima,
                     maxima_block=maxima_block,
                     publish_maxima=bool(publish) and not resident,
+                    skip_short_rows=skip_short_in_kernel,
                     scheduling_group_id=group,
                 )
             else:
@@ -244,8 +258,6 @@ def select_topk_indices(
                     scheduling_group_id=group,
                 )
             return selected
-
-        tile_rows = chunk_rows if use_pipeline else rows
 
         tile_order = None
         num_tiles = padded // tile_rows

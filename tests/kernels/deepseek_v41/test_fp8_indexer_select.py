@@ -298,47 +298,81 @@ def test_short_context_prefill_bypass_and_candidate_skip(width):
     np.testing.assert_array_equal(sel_prep, selected_np)
 
 
-def test_publish_prefill_emits_no_conditional_barrier():
-    """Publishing layers (L20) stay free of kConditional scheduling barriers."""
+def test_publish_prefill_uses_block_topk_without_conditional_barrier():
+    """Publishing layers (L20) use block_topk on prefill without kConditional."""
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 selection requires TPU")
     tokens, width, page_size, count, block = 512, 524288, 256, 2048, 8
-    layout = PackedFP8Layout(8, page_size=page_size)
+    num_pages = 32
+    layout = PackedFP8Layout(num_pages, page_size=page_size)
     layout_args = (layout.pages, layout.page_stride, layout.page_offset, page_size)
-    pool = _pack(jnp.ones((layout.pages * page_size, 128), jnp.bfloat16), layout)
-    table = jnp.zeros((1, -(-width // page_size)), jnp.int32)
+    keys = jax.random.normal(
+        jax.random.key(11), (num_pages * page_size, 128), jnp.bfloat16
+    )
+    pool = _pack(keys, layout)
+    # Req 0 (256 rows): short prefill (<= TOPK); Req 1 (192 rows): long (2048);
+    # trailing 64 rows: padding (-1).
+    table = jnp.zeros((2, -(-width // page_size)), jnp.int32)
+    table = table.at[1, :16].set(jnp.arange(16, dtype=jnp.int32))
     q = jnp.ones((tokens, 32, 128), jnp.float8_e4m3fn)
     weights = jnp.ones((tokens, 32), jnp.float32)
-    requests = jnp.zeros((tokens,), jnp.int32)
-    lengths = jnp.arange(1, tokens + 1, dtype=jnp.int32)
-    offsets = jnp.array([0, tokens], dtype=jnp.int32)
+    requests = jnp.concatenate(
+        (
+            jnp.zeros((256,), jnp.int32),
+            jnp.ones((192,), jnp.int32),
+            jnp.full((64,), -1, jnp.int32),
+        )
+    )
+    lengths = jnp.concatenate(
+        (
+            jnp.arange(1, 257, dtype=jnp.int32),
+            jnp.full((192,), 2048, dtype=jnp.int32),
+            jnp.zeros((64,), jnp.int32),
+        )
+    )
+    offsets = jnp.array([0, 256, 448], dtype=jnp.int32)
     cands = jnp.full((tokens, count), -1, jnp.int32)
 
-    lowered_text = (
-        jax.jit(
-            lambda: select_indices_and_blocks(
-                q,
-                (pool,),
-                table,
-                weights,
-                lengths,
-                cands,
-                requests,
-                lengths.max().reshape(1),
-                offsets,
-                layout_args,
-                TOPK,
-                block,
-                True,
-                False,
-                True,
-                width,
-            )
+    fn = jax.jit(
+        lambda: select_indices_and_blocks(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            cands,
+            requests,
+            lengths.max().reshape(1),
+            offsets,
+            layout_args,
+            TOPK,
+            block,
+            True,
+            False,
+            True,
+            width,
         )
-        .lower()
-        .as_text()
     )
+    lowered_text = fn.lower().as_text()
+    assert 'kernel_name = "block_topk"' in lowered_text
     assert lowered_text.count("stablehlo.case") == 0
+    selected, published = map(np.asarray, fn())
+    # Verify short rows (exact ascending), long rows (valid unique top-k), padding (-1).
+    for row in (0, 7, 255):
+        length = row + 1
+        np.testing.assert_array_equal(selected[row, :length], np.arange(length))
+        assert (selected[row, length:] == -1).all()
+        nblk = (length + block - 1) // block
+        np.testing.assert_array_equal(published[row, :nblk], np.arange(nblk))
+        assert (published[row, nblk:] == -1).all()
+    for row in (256, 447):
+        valid = selected[row][selected[row] >= 0]
+        assert valid.size == np.unique(valid).size == TOPK
+        assert (valid < 2048).all()
+        pvalid = published[row][published[row] >= 0]
+        assert pvalid.size == 256 and pvalid[-1] == 255
+    assert (selected[448:] == -1).all()
+    assert (published[448:] == -1).all()
 
 
 @pytest.mark.parametrize(
