@@ -57,8 +57,6 @@ def _non_prefix_cacheable_type(cls: type) -> type:
             # Never share a bucket with the target's specs
             # (kv_group_size.kv_cache_layer_buckets / ensure_kv_group_size_rule).
             "kv_cache_bucket": "q38-f2-producer-draft",
-            # Compat alias while hhb/qwen4-exp-pd-base predates kv_cache_bucket rename.
-            "q38_kv_bucket": "q38-f2-producer-draft",
             "__module__": __name__,
             "__qualname__": name,
         },
@@ -222,14 +220,36 @@ def _auto_kv_group_size_rule(cfg) -> str:
     return "gcd"
 
 
-def ensure_kv_group_size_rule(cfg=None) -> None:
+def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
     """Install the TPU GCD group-size rule for uniform-page hybrid models."""
     global _DEFAULT_KV_GROUP_SIZE_RULE
     from vllm.v1.core import kv_cache_planning as kcp
 
+    pp = (
+        int(
+            getattr(getattr(cfg, "parallel_config", None), "pipeline_parallel_size", 1)
+            or 1
+        )
+        if cfg is not None
+        else 1
+    )
+    multi_packed = layout is not None and (
+        len({owner for _, owner, _ in getattr(layout, "compressed_owners", ())}) > 1
+        or len({owner for _, owner, _ in getattr(layout, "main_owners", ())}) > 1
+    )
+    if pp > 1 and not multi_packed:
+        envs.ensure_default_kv_group_size_rule("gcd")
+
     _DEFAULT_KV_GROUP_SIZE_RULE = (
         "gcd" if cfg is None else _auto_kv_group_size_rule(cfg)
     )
+    active_rule = (
+        envs.TPU_KV_CACHE_GROUP_SIZE_RULE
+        if envs.TPU_KV_CACHE_GROUP_SIZE_RULE is not None
+        else ("min" if layout is not None else _DEFAULT_KV_GROUP_SIZE_RULE)
+    )
+    if active_rule != "gcd":
+        return
     if getattr(kcp, "_tpu_group_size_patch", False):
         return
     orig = kcp._get_kv_cache_groups_uniform_page_size
@@ -502,27 +522,6 @@ def _stage_bytes_per_block(cfg, groups, specs) -> int:
     return worst
 
 
-def pp_logical_block_factor(cfg) -> int:
-    """Scheduler block IDs per physical pool page on each pipeline stage.
-
-    Greater than 1 only for a pipeline engine with the unified pool, static
-    pool sizing and prefix caching, where a stage writes only its own groups'
-    pages of the shared block-ID space (``stage_pages.py``).
-    """
-    factor = int(envs.QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR)
-    if factor < 1:
-        raise ValueError("QWEN4_EXP_PP_LOGICAL_BLOCKS_FACTOR must be at least 1")
-    if (
-        factor == 1
-        or int(getattr(cfg.parallel_config, "pipeline_parallel_size", 1) or 1) <= 1
-        or not use_unified_pool()
-        or not cfg.cache_config.enable_prefix_caching
-        or hbm_pool_sizing(cfg)
-    ):
-        return 1
-    return factor
-
-
 def pool_graph_copies() -> int:
     """Extra pool-sized buffers to reserve per compiled forward; none by default."""
     return max(0, int(envs.QWEN4_EXP_POOL_GRAPH_COPIES))
@@ -762,9 +761,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
                 # Workers report the pool budget after profiling
                 # (Qwen4ExpPooledCache.memory_budget); vLLM plans the blocks.
                 return
-            pages = native_cache_capacity(vllm_config, specs) * pp_logical_block_factor(
-                vllm_config
-            )
+            pages = native_cache_capacity(vllm_config, specs)
         else:
             pages = native_cache_capacity(vllm_config)
         if vllm_config.cache_config.num_gpu_blocks_override not in (None, pages):
@@ -1136,57 +1133,6 @@ def validate_mtp_config(cfg):
         raise ValueError("Qwen4Exp MTP requires mamba_cache_mode 'none' or 'align'")
 
 
-def validate_gdn_window_factored() -> None:
-    """VLLM_TPU_GDN_WINDOW_FACTORED runs on the GDN window log only."""
-    if envs.VLLM_TPU_GDN_WINDOW_FACTORED and not envs.VLLM_TPU_GDN_WINDOW_LOG:
-        raise ValueError(
-            "VLLM_TPU_GDN_WINDOW_FACTORED refused: it runs on the GDN window log "
-            "(VLLM_TPU_GDN_WINDOW_LOG=1)"
-        )
-
-
-def validate_gdn_window_log(cfg) -> None:
-    """Validate VLLM_TPU_GDN_WINDOW_LOG constraints (MTP decode without megakernel)."""
-    from vllm_torchtpu import (  # experimental-env-read: deployment config
-        envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
-    )
-
-    transfer = getattr(cfg, "kv_transfer_config", None)
-    reasons = []
-    if num_speculative_tokens(cfg) < 1:
-        reasons.append("it logs MTP draft positions and needs a speculative config")
-    if (
-        transfer is not None
-        and getattr(transfer, "kv_connector", None) == "Qwen4ExpRaidenConnector"
-        and (
-            getattr(transfer, "kv_role", None) != "kv_consumer"
-            or not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: shared Raiden pool tags  # noqa: E501
-            or cfg.parallel_config.tensor_parallel_size <= 1
-        )
-    ):
-        reasons.append(
-            "of a PD pair it runs only on the staged decode (a TP>1 kv_consumer "
-            "with TPU_RAIDEN_POOL_TAGS_PER_LAYER=1)"
-        )
-    if shared_envs.VLLM_TPU_MEGAKERNEL:
-        reasons.append(
-            "the megakernel reads read offsets as checkpoint indices and writes "
-            "full checkpoints"
-        )
-    p = cfg.parallel_config
-    if p.data_parallel_size > 1:
-        reasons.append(f"data parallel size {p.data_parallel_size} > 1")
-    if int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1:
-        reasons.append(
-            f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
-        )
-    if (
-        transfer is not None
-        and getattr(transfer, "kv_connector", None) == "TPURaidenOffloadingConnector"
-    ):
-        reasons.append("host offload moves GDN checkpoint pages")
-    if reasons:
-        raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))
 def _validate_pd_transfer(cfg, transfer, pooled: bool) -> None:
     p, c = cfg.parallel_config, cfg.cache_config
     role = getattr(transfer, "kv_role", None)
@@ -1292,6 +1238,55 @@ def _validate_kv_transfer_config(cfg, pooled: bool) -> None:
         f"Qwen4Exp PD requires {PD_CONNECTOR}, {OFFLOAD_CONNECTOR}, or "
         f"{MULTI_CONNECTOR}, got {connector!r}"
     )
+
+
+def validate_gdn_window_factored() -> None:
+    """VLLM_TPU_GDN_WINDOW_FACTORED runs on the GDN window log only."""
+    if envs.VLLM_TPU_GDN_WINDOW_FACTORED and not envs.VLLM_TPU_GDN_WINDOW_LOG:
+        raise ValueError(
+            "VLLM_TPU_GDN_WINDOW_FACTORED refused: it runs on the GDN window log "
+            "(VLLM_TPU_GDN_WINDOW_LOG=1)"
+        )
+
+
+def validate_gdn_window_log(cfg) -> None:
+    """Validate VLLM_TPU_GDN_WINDOW_LOG constraints (MTP decode without megakernel)."""
+    from vllm_torchtpu import (  # experimental-env-read: deployment config
+        envs as shared_envs,  # experimental-env-read: shared Raiden pool tags
+    )
+
+    transfer = pd_transfer_config(cfg)
+    reasons = []
+    if num_speculative_tokens(cfg) < 1:
+        reasons.append("it logs MTP draft positions and needs a speculative config")
+    if (
+        transfer is not None
+        and (
+            transfer.kv_role != "kv_consumer"
+            or not shared_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER  # experimental-env-read: shared Raiden pool tags  # noqa: E501
+            or cfg.parallel_config.tensor_parallel_size <= 1
+        )
+    ):
+        reasons.append(
+            "of a PD pair it runs only on the staged decode (a TP>1 kv_consumer "
+            "with TPU_RAIDEN_POOL_TAGS_PER_LAYER=1)"
+        )
+    if shared_envs.VLLM_TPU_MEGAKERNEL:
+        reasons.append(
+            "the megakernel reads read offsets as checkpoint indices and writes "
+            "full checkpoints"
+        )
+    p = cfg.parallel_config
+    if p.data_parallel_size > 1:
+        reasons.append(f"data parallel size {p.data_parallel_size} > 1")
+    if int(getattr(p, "prefill_context_parallel_size", 1) or 1) > 1:
+        reasons.append(
+            f"prefill context parallel size {p.prefill_context_parallel_size} > 1"
+        )
+    if host_offload_enabled(cfg):
+        reasons.append("host offload moves GDN checkpoint pages")
+    if reasons:
+        raise ValueError("VLLM_TPU_GDN_WINDOW_LOG refused: " + "; ".join(reasons))
 
 
 _register_non_prefix_cacheable_types()
