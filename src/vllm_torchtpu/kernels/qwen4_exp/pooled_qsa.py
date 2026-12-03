@@ -33,6 +33,7 @@ from vllm_torchtpu.kernels.qwen4_exp.qsa import (
     _shift_clip,
     _token_metadata,
     produce,
+    uniform_token_meta,
 )
 from vllm_torchtpu.kernels.qwen4_exp.qsa_rpa import (
     pack_rows,
@@ -1685,11 +1686,17 @@ def qsa_cache_writes(
     dcp: tuple[jax.Array, int] | None = None,
     compressed_dcp: tuple[jax.Array, int] | None = None,
     write_indexer: bool = True,
+    uniform_rows: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """One QSA layer's cache writes for a step's tokens: main K/V, the completed groups'
     compressed keys, ring rows and tags. Returns ``(pool, req, logical, valid)``.
 
-    ``write_indexer=False``: main K/V only (``pooled_qsa_shared_main_kv_step``).
+    ``write_indexer=False``: main K/V only (``pooled_qsa_shared_loop_step``, and
+    ``pooled_qsa_shared_main_kv_step``, its general-metadata reference).
+
+    ``uniform_rows`` = T > 0: the live requests are the first rows, T tokens each
+    (``uniform_token_meta``: the token metadata without gathers; a token past the live
+    ones gets its own row, not the last one, and is masked as before).
 
     ``dcp=(rank, size)`` (VLLM_TPU_QSA_MAIN_KV_DCP; ``rank`` int32 ``[1]``): a main-KV
     block-table entry covers ``size`` physical pages' worth of tokens and this rank stores
@@ -1711,7 +1718,11 @@ def qsa_cache_writes(
     # layer-specific page IDs so XLA can share RPA schedules across layers.
     active = starts[1:] > starts[:-1]
     slots = jnp.where(active, jnp.arange(len(ring_ids), dtype=jnp.int32), -1)
-    req, logical, valid = _token_metadata(len(k), starts, context)
+    if uniform_rows:
+        meta = uniform_token_meta(len(k), uniform_rows, starts, context)
+        req, logical, valid = jnp.asarray(meta.req), meta.logical, meta.valid
+    else:
+        req, logical, valid = _token_metadata(len(k), starts, context)
     main_valid = valid
     span = pool.shape[1]
     if dcp is not None:
@@ -1861,11 +1872,12 @@ def _pooled_qsa(
     dcp: tuple[jax.Array, int] | None = None,
     compressed_dcp: bool = False,
     write_indexer: bool = True,
+    uniform_rows: int = 0,
 ) -> tuple[jax.Array, ...]:
     """One QSA layer over the unified pool.
 
     ``write_indexer=False`` (with ``shared``): ``qsa_cache_writes`` writes main K/V
-    only.
+    only. ``uniform_rows``: see ``qsa_cache_writes`` (all-token steps only).
 
     ``compressed_dcp`` (VLLM_TPU_QSA_COMPRESSED_DCP, with ``dcp``): compressed
     keys are written and scored on their owner only. Without ``shared`` the
@@ -1937,7 +1949,9 @@ def _pooled_qsa(
         dcp=dcp,
         **({"compressed_dcp": dcp} if compressed_dcp else {}),
         write_indexer=write_indexer,
+        uniform_rows=uniform_rows,
     )
+    assert not uniform_rows or rows is None, "uniform rows: an all-token step"
     fp8 = pool.dtype == jnp.float8_e4m3fn
     lengths = jnp.where(valid, logical + 1, 0).astype(jnp.int32)
     # Attend only the requested rows; every token above still wrote its KV,
@@ -3154,7 +3168,8 @@ def pooled_qsa_shared_main_kv_step(
     (VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY). They attend a carried selection, so no indexer
     reads those within the draft, and each position a loop step writes is a verify
     row of the next step, whose draft step 0 rewrites it before any indexer reads
-    it."""
+    it. The loop op takes ``pooled_qsa_shared_loop_step``; this general-metadata form
+    is its reference."""
     return _pooled_qsa(
         qgate,
         key,
@@ -3183,6 +3198,70 @@ def pooled_qsa_shared_main_kv_step(
         max_query_len=max_query_len,
         shared=shared,
         write_indexer=False,
+    )
+
+
+def pooled_qsa_shared_loop_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    shared: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_main_kv_step`` of an MTP draft loop step: one token per
+    request slot, the live requests first (the proposer's loop query starts
+    ``min(arange, live)``), so the token metadata takes ``uniform_token_meta``
+    (``uniform_rows=1``: no per-token request gathers)."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        shared=shared,
+        write_indexer=False,
+        uniform_rows=1,
     )
 
 

@@ -97,3 +97,65 @@ def test_shared_blocks_take_the_selection_or_every_visible_block():
     )
     np.testing.assert_array_equal(got[1], [9, 3, 12, 5])
     np.testing.assert_array_equal(got[2], [7, 0, 2, 0])  # an uncovered slot: group 0
+
+
+def _loop_inputs(fp8, context, live):
+    """An MTP draft loop step: one token per request slot, the `live` requests first
+    (query starts `min(arange, live)`), as the proposer builds it."""
+    rng = np.random.default_rng(3)
+
+    def rand(shape):
+        return jnp.asarray(rng.normal(0, 0.3, shape), jnp.bfloat16)
+
+    n = len(context)
+    packing = 4 if fp8 else 2
+    carrier = jnp.float8_e4m3fn if fp8 else jnp.bfloat16
+    pool = jnp.zeros((2 * n + 2, 1664, 4 // packing, packing, 256), carrier)
+    starts = jnp.asarray(np.minimum(np.arange(n + 1), live), jnp.int32)
+    positions = jnp.asarray(np.where(np.arange(n) < live, context, 0), jnp.int32)
+    angle = jnp.arange(4096)[:, None] * jnp.arange(32)[None, :] / 8192
+    trig = jnp.pad(
+        jnp.concatenate([jnp.cos(angle), jnp.sin(angle)], 1), ((0, 0), (0, 64))
+    ).astype(jnp.bfloat16)
+    pages = jnp.asarray(rng.permutation(2 * n).reshape(n, 2), jnp.int32)
+    head = (
+        rand((n, 24 * 256 * 2)),
+        rand((n, 2 * 256)),
+        rand((n, 2 * 256)),
+        rand((n, 5 * 128)),
+        rand((256,)),
+        rand((256,)),
+        rand((128,)),
+        rand((128,)),
+        positions,
+        trig,
+    )
+    ring_ids = jnp.pad(jnp.arange(n, dtype=jnp.int32)[:, None], ((0, 0), (0, 31)))
+    tail = (starts, jnp.asarray(context, jnp.int32), ring_ids.reshape(-1), pages, pages)
+    return head, pool, tail
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("live", [1, 5, 8])
+def test_loop_step_uniform_rows_match_the_token_metadata(rowwise_attention, fp8, live):
+    """The loop step's uniform token metadata (one token per request, live requests
+    first): the same pool bytes and the same live rows' output and selected tokens as
+    the main-K/V-only step's general token metadata; padding rows attend nothing."""
+    context = [1700, 3, 900, 2500, 40, 1663, 1664, 7][:8]
+    context = [c if i < live else 0 for i, c in enumerate(context)]
+    head, pool, tail = _loop_inputs(fp8, context, live)
+    full = jax.jit(lambda *a: pooled_qsa.pooled_qsa_step(*a, **SHARED_OPTIONS))
+    _, _, selected = full(*head, pool, *tail)
+    general = jax.jit(
+        lambda *a: pooled_qsa.pooled_qsa_shared_main_kv_step(*a, **SHARED_OPTIONS)
+    )
+    uniform = jax.jit(
+        lambda *a: pooled_qsa.pooled_qsa_shared_loop_step(*a, **SHARED_OPTIONS)
+    )
+    want_pool, want_out, want_sel = general(*head, pool, *tail, selected)
+    got_pool, got_out, got_sel = uniform(*head, pool, *tail, selected)
+    np.testing.assert_array_equal(_bytes(got_pool), _bytes(want_pool))
+    assert (_bytes(got_pool) != _bytes(pool)).any()
+    for got, want in ((got_out, want_out), (got_sel, want_sel)):
+        np.testing.assert_array_equal(np.asarray(got)[:live], np.asarray(want)[:live])
+    assert not np.asarray(got_out, np.float32)[live:].any()

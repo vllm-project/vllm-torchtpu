@@ -969,7 +969,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         it replaces this layer's indexer selection.
         ``main_kv_only`` (an MTP draft loop step on the carried selection,
         VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY): write main K/V only, not the indexer's
-        ring and compressed keys (``pooled_qsa_shared_main_kv_step``).
+        ring and compressed keys (``pooled_qsa_shared_loop_step``).
         """
         assert len(self.cache_owners) == (1 if self.pooled else 4), (
             "Task4 must bind real or profiling scratch QSA owners"
