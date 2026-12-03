@@ -25,6 +25,7 @@ from jax.experimental.pallas import tpu as pltpu
 from .context import MoEEmit
 from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_vec
 from .ring import fetch_e, fetch_loop
+from .rowbucket import rb_tables
 from .topk import route_topk
 
 
@@ -67,6 +68,8 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
     MROW = E // 128
     with sc("route_topk", 3):
         route_topk(m, choice, p8, VEC, slot_ec, NCP, MROW)
+        if mp.RB:
+            rb_tables(m)
     with sc("route_dma", 3):
         if mp.dedup_vec:  # hit list + count only (`dedup_rows_vec`)
             cp = pltpu.make_async_copy(
@@ -77,7 +80,13 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
         else:
             cp = pltpu.make_async_copy(scr["hitv"], scr["hits"], scr["misc_sem"])
         cp.start()
+        cp_rb = None
+        if mp.RB:
+            cp_rb = pltpu.make_async_copy(scr["rbcv"], scr["rbcs"], scr["rbc_sem"])
+            cp_rb.start()
         cp.wait()
+        if cp_rb is not None:
+            cp_rb.wait()
     # `MoEModule.prologue` / `init_buffers` zeroes `scr["seen"]` before layer 0
     # of every step, so `stamp = l_idx + 1` (`1..L`) is unique per layer.
     stamp = l_idx + 1
