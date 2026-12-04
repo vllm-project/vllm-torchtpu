@@ -48,7 +48,8 @@ vllm serve ... --kv-transfer-config '{
   "kv_role": "kv_both",
   "kv_connector_extra_config": {
     "cpu_bytes_to_use": 200000000000,
-    "host_order_dma": true
+    "host_order_dma": true,
+    "contiguous_alloc_scan_factor": 3
   }
 }'
 ```
@@ -58,3 +59,4 @@ vllm serve ... --kv-transfer-config '{
 | Key | Type | Default | Needs | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `host_order_dma` | bool | `false` | | A load's fresh device blocks go to its keys in host-block order, loads run in host-block order and stores in device-block order, so runs that are consecutive on host and device move as one copy per KV array. The device blocks are reordered only when one KV cache group is offloaded; with more groups (attention plus Mamba, for example) they keep allocation order, and the connector logs this once. With `staging_blocks`, a load's keys take their staging rows in host-block order instead (the device blocks keep allocation order), so the copy into the rows coalesces the same way. |
+| `contiguous_alloc_scan_factor` | int | `1` (off) | | Above 1, the scheduler's block pool hands out fresh blocks as the longest runs of consecutive block ids among the oldest `min(factor * n, max(n, window))` free blocks, where `n` is the request size and `window` is the write-back window (1024 blocks by default). It evicts no more prefix-cache entries than taking the oldest `n` blocks would. |
