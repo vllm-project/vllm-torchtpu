@@ -23,6 +23,7 @@ from torch_tpu._internal import pallas
 from vllm.distributed import get_tp_group
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import dcp_pack
@@ -1701,8 +1702,9 @@ def _get_msa_dcp_fp4_op(
             # Full layers of an index-reuse step (Shared layers took the
             # branch above): the merged candidates equal the score op's bit
             # for bit, so the reuse selection is unchanged.
-            tp_group = get_tp_group()
-            index_q = tp_group.all_gather(index_q.contiguous(), dim=1)[
+            # Both gathers are a few tens of KiB per rank: latency-bound, the
+            # Pallas small all-gather when armed (`tp_all_gather`).
+            index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[
                 :, ::kv_head_replicas
             ].contiguous()
             if kv_heads > 1:
@@ -1725,7 +1727,7 @@ def _get_msa_dcp_fp4_op(
                 dcp_lane,
                 q.contiguous(),
             )
-            parts = tp_group.all_gather(parts.unsqueeze(0), dim=0)
+            parts = pallas_all_reduce.tp_all_gather(parts.unsqueeze(0), dim=0)
             candidates = split_merge_op(parts, dcp_rank, dcp_lane)
         elif (
             indexed_op is not None
