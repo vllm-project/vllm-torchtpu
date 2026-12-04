@@ -62,6 +62,10 @@ ROTARY_KEY = "@rotary"
 # group and the share's rows, which bound the round's walk and the rows it
 # takes in).
 WRAPPER_STEP_TABLE = re.compile(r"^dsa2_.+_scal$")
+# The packed tables' operands the call lays (bottomup tabpack): the step pack,
+# laid every call from the fill's step tables, and the float32 pack.
+STEP_PACK = "tabpack:d"
+FLOAT_PACK = "tabpack:f"
 
 
 # The orders of a step's requests over the index shares this wrapper lays
@@ -1391,6 +1395,16 @@ class CutOp(ProgramOp):
     # Set by the adapter once its warm-up calls are done, so the next call is
     # a served step's.
     served: bool = False
+    # Set once the engine reloads its weights after the bind
+    # (MkEngine.reload_guard): the copies the bind laid are stale and an eager
+    # call is refused.
+    reloaded: str | None = None
+    # The stacked own copies of the engine's scales the step takes
+    # (CutServe.scale_stacks: operand -> the engine tensor of each row).
+    scale_rows: dict | None = None
+    # The step pack the call lays from the fill's step tables
+    # (CutServe.pack_layout's "tabpack:d"; _step_pack).
+    step_pack: dict | None = None
     # TPU_MK_CUT_OPLOOP: the phases run so far on this rank, whether the
     # first ones have run, and the calls of one phase armed for the next call
     # (MkEngine.oploop_rearm), and that phase's kind (MkEngine.oploop_arm).
@@ -1534,12 +1548,19 @@ class CutOp(ProgramOp):
             for k in range(len(sv.builts)):
                 tabs.update(sv.part_tables(k))
         self.table_lens = {n: int(np.asarray(v).size) for n, v in tabs.items()}
+        # (with the tables packed, CutServe.pack_layout: a packed table is laid
+        # in its pack alone; the step pack is laid every call, _step_pack)
+        lay = getattr(sv, "pack_layout", None)
+        packed = set(lay["tables"]) if lay else set()
         self.static = {
             n: torch.from_numpy(np.ascontiguousarray(v)).to(dev)
             for n, v in tabs.items()
             if not MS.STEP_TABLE.match(n.partition("#p")[0])
             and not WRAPPER_STEP_TABLE.match(n.partition("#p")[0])
+            and n not in packed
+            and n != STEP_PACK
         }
+        self.step_pack = self._step_pack_bind(lay, tabs, dev) if lay else None
         # The build's values of the tables the fill lays in their place, beside
         # the fill spec's share, for the record against the per-step values.
         wst = sorted(n for n in tabs if WRAPPER_STEP_TABLE.match(n.split("#p")[0]))
@@ -1553,7 +1574,11 @@ class CutOp(ProgramOp):
                     for c, d in spec["dsa"].items()
                 },
             }
-        check_float_tables(self.info["float_tables"], self.static)
+        check_float_tables(
+            self.info["float_tables"]
+            + ([FLOAT_PACK] if FLOAT_PACK in self.static else []),
+            self.static,
+        )
         plan = {
             n: torch.from_numpy(np.ascontiguousarray(v)).to(dev)
             for n, v in sv.plan_arrays(rank).items()
@@ -1693,6 +1718,12 @@ class CutOp(ProgramOp):
             )
             if envs.TPU_MK_ENGINE_CHECK:
                 self._engine_content()
+        self.scale_rows = (
+            sv.scale_stacks() if hasattr(sv, "scale_stacks") else {}
+        ) or None
+        if self.scale_rows:
+            self._scale_plant()
+            self.scale_check("bind")
         self.donate = donate
         self.scratch_bufs = scratch
         self.res_pos = next(
@@ -3106,6 +3137,12 @@ class CutOp(ProgramOp):
         if engine_inputs(sv):
             # (the operands that are the engine's own tensors, and which)
             self.export_side["engine_aliases"] = sv.engine_aliases()
+        if getattr(sv, "pack_layout", None):
+            # (the packs of the parts' tables: each table's pack, offset, words)
+            self.export_side["table_packs"] = sv.pack_layout
+        if hasattr(sv, "scale_stacks") and sv.scale_stacks():
+            # (each stacked scale copy's rows: the engine tensor each copies)
+            self.export_side["scale_stacks"] = sv.scale_stacks()
         if written is not None:
             self.export_side["operand_writes"] = written
         if folder and self.rank == 0:
@@ -3127,6 +3164,10 @@ class CutOp(ProgramOp):
         from vllm.distributed import tensor_model_parallel_all_gather
 
         del h_cols, scratch
+        if self.reloaded is not None and not torch.compiler.is_compiling():
+            raise RuntimeError(
+                f"{self.reloaded} (cut step b{self.spec['rows']} rank {self.rank})"
+            )
         dyn = fill(
             self.spec,
             tables,
@@ -3135,6 +3176,8 @@ class CutOp(ProgramOp):
             self.cos_sin_pack,
             self.rank_words,
         )
+        if self.step_pack is not None:
+            dyn[STEP_PACK] = self._step_pack(dyn)
         n = self.spec["rows"] // 16
         entry = self.entry_rows(backbone, h_full)
         xs: list[torch.Tensor] = []
@@ -3679,6 +3722,129 @@ class CutOp(ProgramOp):
     RO_ROLES = frozenset(
         {"expert", "weight", "engine", "table", "lane_table", "plan", "zero"}
     )
+
+    def _step_pack_bind(self, lay: dict, tabs: dict, dev) -> dict | None:
+        """The step pack's members in place order (CutServe.pack_layout:
+        each step table's words back to back from word 0, the pack's tail
+        nought) and each member's build values, which stand in for a step
+        table the fill does not lay; None where the layout has no step pack."""
+        import numpy as np
+
+        self.info["table_packs"] = {
+            p: {
+                "words": int(w),
+                "tables": sum(1 for v in lay["tables"].values() if v[0] == p),
+            }
+            for p, w in lay["packs"].items()
+        }
+        if STEP_PACK not in lay["packs"]:
+            return None
+        mem = sorted(
+            (int(off), n, int(ln))
+            for n, (p, off, ln) in lay["tables"].items()
+            if p == STEP_PACK
+        )
+        end = 0
+        for off, n, ln in mem:
+            if off != end:
+                raise ValueError(
+                    f"step pack: {n} at word {off}, the members before end at {end}"
+                )
+            end += ln
+        words = int(lay["packs"][STEP_PACK])
+        return {
+            "members": [(n, ln) for _off, n, ln in mem],
+            "defaults": {
+                n: torch.from_numpy(
+                    np.ascontiguousarray(np.asarray(tabs[n]).view(np.int32))
+                ).to(dev)
+                for _off, n, _ln in mem
+            },
+            "tail": torch.zeros(words - end, dtype=torch.int32, device=dev)
+            if words > end
+            else None,
+            "checked": False,
+        }
+
+    def _step_pack(self, dyn: dict) -> torch.Tensor:
+        """The step pack of this call: each step table as the fill laid it
+        (its build values where the fill lays none), back to back, then the
+        pack's tail. The first eager call refuses a member of another length
+        or dtype than its place."""
+        sp = self.step_pack
+        assert sp is not None
+        parts = []
+        for n, _ln in sp["members"]:
+            v = dyn.get(n)
+            parts.append(sp["defaults"][n] if v is None else v.reshape(-1))
+        if not sp["checked"] and not torch.compiler.is_compiling():
+            bad = [
+                (n, tuple(v.shape), str(v.dtype))
+                for (n, ln), v in zip(sp["members"], parts)
+                if v.numel() != ln or v.dtype != torch.int32
+            ]
+            if bad:
+                raise ValueError(f"step pack: members off their places: {bad[:4]}")
+            sp["checked"] = True
+        if sp["tail"] is not None:
+            parts.append(sp["tail"])
+        return torch.cat(parts)
+
+    def _scale_plant(self) -> None:
+        """TPU_MK_SCALE_PLANT=<operand>:<row> (the scale check's control):
+        that row of the stacked scale copy laid off the engine's by one, so the
+        bind's check must refuse it."""
+        plant = envs.TPU_MK_SCALE_PLANT
+        if not plant:
+            return
+        name, _, row = plant.rpartition(":")
+        pos = next(i for i, r in enumerate(self.roles) if r[0] == name)
+        with torch.no_grad():
+            x = self.args[pos]
+            x[int(row)] = x[int(row)] + 1.0
+        self.info["scale_plant"] = plant
+
+    def scale_check(self, when: str) -> dict:
+        """Refuses stacked own copies of the engine's scales
+        (CutServe.scale_stacks) that do not hold, row by row, the engine's
+        tensor each row copies as the engine holds it now. Logged as
+        MK_SCALE_COPY."""
+        rep: dict[str, Any] = {}
+        bad = []
+        pos = {r[0]: i for i, r in enumerate(self.roles)}
+        for name, srcs in (self.scale_rows or {}).items():
+            got = self.args[pos[name]].reshape(len(srcs), -1)
+            eng = []
+            for src in srcs:
+                t = self._engine_source(src)
+                if t is None:
+                    raise ValueError(f"{name}: the engine holds no {src}")
+                eng.append(t.reshape(-1).to(device=got.device, dtype=torch.float32))
+            want = torch.stack(eng)
+            if tuple(want.shape) != tuple(got.shape):
+                raise ValueError(
+                    f"{name}: the copy is {tuple(got.shape)}, the engine's rows "
+                    f"{tuple(want.shape)}"
+                )
+            rows = [int(r) for r in (got != want).any(dim=1).nonzero().flatten()]
+            rep[name] = {
+                "rows": len(srcs),
+                "differ": len(rows),
+                "first": [srcs[r] for r in rows[:2]],
+            }
+            bad += [(name, srcs[r]) for r in rows]
+        line = {"rank": self.rank, "when": when, "stacks": rep}
+        logger.info("MK_SCALE_COPY %s", json.dumps(line))
+        self.info["scale_copy"] = {
+            n: {k: v[k] for k in ("rows", "differ")} for n, v in rep.items()
+        }
+        if bad:
+            raise ValueError(
+                f"cut step b{self.spec['rows']} rank {self.rank}: MK_SCALE_COPY "
+                f"{when}: {len(bad)} rows of the stacked scale copies differ from "
+                f"the engine's tensors, first {bad[:2]}"
+            )
+        return rep
 
     def _engine_source(self, src: str) -> torch.Tensor | None:
         """The engine's tensor `src` as the engine's model holds it now

@@ -536,6 +536,7 @@ class MkEngine:
             op.bind(
                 bb, caches, runner=runner, geometry=self.geometry, cols=self.cols, **kw
             )
+        self.reload_guard(runner.model)
         self.flag_check = any(op.flags is not None for op in self._unique_ops())
         self.counted = {
             r: op.flags.counters
@@ -555,6 +556,47 @@ class MkEngine:
         self.check_acc = torch.zeros(8, dtype=torch.int32, device=runner.device)
         self.member = MT.member_operand(self.geometry, runner.device)
         return None
+
+    def reload_guard(self, model: Any) -> str:
+        """Refuses the megakernel once the engine reloads its weights (the
+        model's load_weights) after the bind: every later step takes the stock
+        path (`unbound`) and each op refuses an eager call (CutOp.reloaded),
+        since the copies the bind laid from the engine's tensors (the stacked
+        q_b and o_proj scales among them) would be read stale. Logged as
+        MK_RELOAD. Returns the guard's form."""
+        load = getattr(model, "load_weights", None)
+        if load is None:
+            self.reload_form = "none: the model has no load_weights"
+            return self.reload_form
+        engine = self
+
+        def guarded(*a, **kw):
+            out = load(*a, **kw)
+            why = (
+                "MK_RELOAD: the engine reloaded its weights after the megakernel's "
+                "bind; the copies the bind laid would be stale, so the megakernel "
+                "is refused"
+            )
+            engine.unbound = why
+            for op in engine._unique_ops():
+                op.reloaded = why
+            logger.warning(
+                "MK_RELOAD %s",
+                json.dumps({"ops": len(engine._unique_ops()), "unbound": why}),
+            )
+            return out
+
+        model.load_weights = guarded
+        self.reload_form = "refuse"
+        return self.reload_form
+
+    def reload_refusal(self) -> str | None:
+        """The refusal of an op whose engine reloaded its weights after the
+        bind (reload_guard), else None."""
+        return next(
+            (op.reloaded for op in self._unique_ops() if getattr(op, "reloaded", None)),
+            None,
+        )
 
     def _ordered(self, rows: int) -> bool:
         """Whether the bucket's step runs in the share order."""
@@ -793,8 +835,9 @@ class MkEngine:
         self._step_reqs = len(scheduler_output.num_scheduled_tokens)
         if not self.enabled:
             d = MT.Decision(None, "off", "")
-        elif self.unbound is not None:
-            d = MT.Decision(None, "unbound", self.unbound)
+        elif self.unbound is not None or self.reload_refusal() is not None:
+            why = self.unbound or self.reload_refusal() or ""
+            d = MT.Decision(None, "unbound", why)
         else:
             tokens = int(scheduler_output.total_num_scheduled_tokens)
             d = MT.classify_step(

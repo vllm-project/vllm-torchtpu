@@ -102,6 +102,10 @@ if TYPE_CHECKING:
     # first call and in the adapter's status, each engine source still the
     # bound tensor. Host-side only: no compiled graph reads it.
     TPU_MK_ENGINE_CHECK: bool = True
+    # The stacked scale copies' check's control (CutOp.scale_check):
+    # "<operand>:<row>" lays that row off the engine's by one at bind, so the
+    # bind must refuse it; empty for none.
+    TPU_MK_SCALE_PLANT: str = ""
     # The cut op's call goes straight to the kernel torch_tpu registered for
     # the bound module (its fingerprint, output shapes and devices taken at
     # the first call), without hashing and validating every operand a call.
@@ -326,6 +330,7 @@ environment_variables: dict[str, Any] = {
     "TPU_MK_CUT_ROTARY_PACK": env_bool("TPU_MK_CUT_ROTARY_PACK", default=True),
     "TPU_MK_CUT_ROTARY_BF16": env_bool("TPU_MK_CUT_ROTARY_BF16", default=False),
     "TPU_MK_ENGINE_CHECK": env_bool("TPU_MK_ENGINE_CHECK", default=True),
+    "TPU_MK_SCALE_PLANT": env_str("TPU_MK_SCALE_PLANT", ""),
     "TPU_MK_CUT_FAST_CALL": env_bool("TPU_MK_CUT_FAST_CALL", default=True),
     "TPU_MK_CUT_FLAGS_AT_RELEASE": env_bool(
         "TPU_MK_CUT_FLAGS_AT_RELEASE", default=True
