@@ -16,9 +16,11 @@ import numpy as np
 import pytest
 from vllm.v1.request import RequestStatus
 
+from vllm_torchtpu.distributed.kv_transfer.raiden import byte_spans
 from vllm_torchtpu.distributed.kv_transfer.raiden import layout_fingerprint as rlf
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+    PoolByteSpan,
     lower_glm_dcp_identity_spans,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
@@ -266,6 +268,56 @@ def test_identity_spans_address_tp_ranks_when_tp_exceeds_dcp(num_tokens):
                 want.dst_offset_bytes,
                 want.size_bytes,
             )
+
+
+def test_identity_spans_are_shared_and_equal_a_fresh_lowering(monkeypatch):
+    """Every layer of a cache class lowers the same spans; requests of any
+    length read them from one shared tuple, which grows, is sliced and is
+    evicted."""
+    monkeypatch.setattr(byte_spans, "_GLM_DCP_IDENTITY_PREFIX_CACHE", {})
+    monkeypatch.setattr(byte_spans, "_GLM_DCP_IDENTITY_SLICE_CACHE", {})
+    monkeypatch.setattr(byte_spans, "_GLM_DCP_IDENTITY_PREFIX_CACHE_MAX", 1)
+    monkeypatch.setattr(byte_spans, "_GLM_DCP_IDENTITY_SLICE_CACHE_MAX", 2)
+    live = 512 * 256
+    for dcp_rank in (3, 4):
+        for num_pages in (3, 1, 5, 5, 2):
+            block_ids = tuple(range(100, 100 + num_pages))
+            kwargs = dict(
+                num_tokens=num_pages * 256 * 8,
+                page_tokens=256,
+                dcp_size=8,
+                dcp_rank=dcp_rank,
+                live_bytes_per_block=live,
+                block_ids=block_ids,
+            )
+            nope = lower_glm_dcp_identity_spans(tag="mla.nope.l0", **kwargs)
+            other = lower_glm_dcp_identity_spans(tag="mla.nope.l1", **kwargs)
+            assert other.spans is nope.spans
+            assert nope.block_ids is block_ids
+            assert nope.spans == tuple(
+                PoolByteSpan(
+                    src_block_ordinal=page,
+                    src_offset_bytes=0,
+                    dst_block_index=0,
+                    dst_offset_bytes=page * live,
+                    size_bytes=live,
+                    dst_unit_ordinal=dcp_rank,
+                )
+                for page in range(num_pages)
+            )
+    assert len(byte_spans._GLM_DCP_IDENTITY_PREFIX_CACHE) == 1
+    assert len(byte_spans._GLM_DCP_IDENTITY_SLICE_CACHE) == 2
+    listed = lower_glm_dcp_identity_spans(
+        tag="mla.rope", **{**kwargs, "block_ids": list(block_ids)}
+    )
+    assert listed.block_ids == block_ids
+    numpy_ids = tuple(np.int64(b) for b in block_ids)
+    converted = lower_glm_dcp_identity_spans(
+        tag="mla.rope", **{**kwargs, "block_ids": numpy_ids}
+    )
+    assert converted.block_ids is not numpy_ids
+    assert converted.block_ids == block_ids
+    assert all(type(b) is int for b in converted.block_ids)
 
 
 @pytest.mark.parametrize(
