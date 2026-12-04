@@ -951,6 +951,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
 
+    # Workers need a step without tokens only for what its metadata carries:
+    # loads and stores run on Raiden's threads and their completions reach
+    # the workers in the metadata, and every step a worker runs polls its
+    # pending store fences. A pipeline engine may drop such a step when all
+    # its metadata fields are empty (core/pp_early_load_completion.py).
+    pp_empty_steps_droppable = True
+
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         """No layout preference, unlike the `OffloadingConnector` this extends.

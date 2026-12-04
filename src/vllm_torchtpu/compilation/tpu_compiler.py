@@ -278,6 +278,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled forwards, which take the same inputs either way.
     "TPU_PP_HANDOFF",
     "TPU_PP_HANDOFF_DEPTH",
+    # Which steps the engine core sends to a pipeline's workers and when it
+    # reads their results, and an engine-side log interval; the forwards
+    # are the same.
+    "TPU_PP_EARLY_LOAD_COMPLETION",
+    "TPU_STAGE_TIMING_LOG_INTERVAL",
     # Which draft program the last stage runs under TPU_PP_MTP_PREFILL_KV: a
     # host-side choice. The KV-only pass it selects compiles under its own
     # prefix (mtp_pass1_only), so no artifact of another draft program can be
