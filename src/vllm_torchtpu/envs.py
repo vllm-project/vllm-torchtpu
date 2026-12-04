@@ -245,6 +245,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
+    TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -2053,6 +2054,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-greedy batch) keep the gathered head.
     "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=False
+    ),
+    # With TPU_SPEC_VERIFY_ROW_SPLIT_HEAD and the keyed real verify
+    # (TPU_SAMPLER_KEYED_RNG + TPU_SAMPLER_KEYED_ROW_SPLIT): the bonus rows
+    # split over the TP ranks too. They ride the target rows' all-to-all
+    # (no bonus all-gather, no [reqs, vocab] relayout), each rank samples its
+    # block of bonus rows on the same keyed uniforms, and the bonus tokens are
+    # all-gathered. Same tokens; padded_num_reqs must divide over the ranks.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's
