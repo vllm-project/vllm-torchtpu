@@ -143,7 +143,8 @@ def _quantized_matmul_jax(
         jax.ShapeDtypeStruct(x.shape, w_q.dtype), w_q
     ):
         # TPU generations before 7, FP8 x FP8: the same arithmetic with the
-        # contraction in a single-block kernel (kernels/quantized_matmul/util).
+        # contraction in a Pallas kernel, single-block or tiled over output
+        # columns past 64 MiB (kernels/quantized_matmul/util).
         out = fp8_dot_quantized_matmul(x, w_q, w_s)
     else:
         out = xla_quantized_matmul(x, w_q, w_s, quantize_activation=not use_w8a16)
@@ -217,7 +218,7 @@ def _prequant_matmul_jax(
         x_q = jnp.pad(x_q, ((0, pad_rows), (0, 0)))
         x_scale = jnp.pad(x_scale, ((0, pad_rows), (0, 0)))
     # The XLA dot_general, except on TPU generations before 7 where it is a
-    # single-block kernel returning the same f32 accumulator; see fp8_dot.
+    # Pallas kernel returning the same f32 accumulator; see fp8_dot.
     out = fp8_dot(x_q, w_q).astype(jnp.float32)
     out *= x_scale
     out *= jnp.expand_dims(w_s, 0)

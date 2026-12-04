@@ -1,0 +1,34 @@
+#### epilogue (plain jax, excess precision off)
+EPI k=6144 n=25600 m= 16: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 409600
+EPI k=6144 n=25600 m= 64: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 1638400
+EPI k=6144 n=25600 m=192: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 4915200
+EPI k=15360 n=5120 m= 16: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 81920
+EPI k=15360 n=5120 m= 64: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 327680
+EPI k=15360 n=5120 m=192: off-vs-on 0  split-vs-on 0  off-vs-split 0  of 983040
+#### engine time on
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=None generation=6 allow_excess_precision=False
+TIME quant    D rows= 64 dot=tiled1280:   136.3 us/matmul (from medians   158.0; t16=2.38 ms t48=6.74 ms; warmup 2s/3s)
+TIME quant    D rows=192 dot=tiled1280:   166.6 us/matmul (from medians   187.7; t16=2.77 ms t48=8.10 ms; warmup 2s/9s)
+TIME quant    D rows=384 dot=tiled1280:   210.9 us/matmul (from medians   213.1; t16=3.56 ms t48=10.30 ms; warmup 3s/10s)
+TIME quant    D rows=768 dot=tiled1280:   346.1 us/matmul (from medians   347.1; t16=6.20 ms t48=17.28 ms; warmup 3s/10s)
+TIME quant    E rows= 64 dot=tiled512:    59.4 us/matmul (from medians    62.5; t16=1.47 ms t48=3.37 ms; warmup 2s/4s)
+TIME quant    E rows=192 dot=tiled512:    71.4 us/matmul (from medians    71.5; t16=1.60 ms t48=3.89 ms; warmup 4s/11s)
+TIME quant    E rows=384 dot=tiled512:    96.2 us/matmul (from medians    96.3; t16=2.09 ms t48=5.17 ms; warmup 4s/11s)
+TIME quant    E rows=768 dot=tiled512:   179.4 us/matmul (from medians   181.2; t16=3.45 ms t48=9.19 ms; warmup 4s/36s)
+TIME prequant D rows=192 dot=tiled1280:   169.9 us/matmul (from medians   181.6; t16=2.83 ms t48=8.27 ms; warmup 3s/12s)
+TIME prequant E rows=192 dot=tiled512:    72.1 us/matmul (from medians    73.2; t16=1.63 ms t48=3.94 ms; warmup 8s/22s)
+#### engine time off
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 generation=6 allow_excess_precision=False
+TIME quant    D rows= 64 dot=xla:  1396.9 us/matmul (from medians  1396.9; t16=23.41 ms t48=68.11 ms; warmup 16s/14s)
+TIME quant    D rows=192 dot=xla:  1512.8 us/matmul (from medians  1514.6; t16=24.61 ms t48=73.01 ms; warmup 16s/16s)
+TIME quant    D rows=384 dot=xla:  1752.7 us/matmul (from medians  1754.0; t16=27.18 ms t48=83.27 ms; warmup 12s/15s)
+TIME quant    D rows=768 dot=xla:  2405.1 us/matmul (from medians  2407.7; t16=42.59 ms t48=119.55 ms; warmup 19s/21s)
+TIME quant    E rows= 64 dot=xla:   658.7 us/matmul (from medians   659.4; t16=15.29 ms t48=36.37 ms; warmup 26s/28s)
+TIME quant    E rows=192 dot=xla:   799.6 us/matmul (from medians   802.1; t16=13.86 ms t48=39.45 ms; warmup 31s/33s)
+TIME quant    E rows=384 dot=xla:  1199.7 us/matmul (from medians  1200.4; t16=19.41 ms t48=57.80 ms; warmup 27s/29s)
+TIME quant    E rows=768 dot=xla:  1698.4 us/matmul (from medians  1702.1; t16=26.78 ms t48=81.13 ms; warmup 29s/41s)
+TIME prequant D rows=192 dot=xla:  1513.3 us/matmul (from medians  1514.0; t16=24.65 ms t48=73.07 ms; warmup 14s/18s)
+TIME prequant E rows=192 dot=xla:   796.2 us/matmul (from medians   797.1; t16=13.61 ms t48=39.09 ms; warmup 28s/32s)
+#### w8a16 tests
+18 passed, 25 warnings in 5.99s
+#### END

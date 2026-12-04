@@ -1,0 +1,96 @@
+#### engine dump off
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 generation=6 allow_excess_precision=False
+DUMP prequant_D_13          dot=xla |y|mean=1.2457 finite=True (14.0s)
+DUMP prequant_D_64          dot=xla |y|mean=1.2503 finite=True (15.5s)
+DUMP prequant_D_192         dot=xla |y|mean=1.2491 finite=True (19.7s)
+DUMP prequant_D_384         dot=xla |y|mean=1.2499 finite=True (22.3s)
+DUMP prequant_D_768         dot=xla |y|mean=1.2498 finite=True (18.9s)
+DUMP prequant_E_13          dot=xla |y|mean=1.9681 finite=True (29.2s)
+DUMP prequant_E_64          dot=xla |y|mean=1.9757 finite=True (24.8s)
+DUMP prequant_E_192         dot=xla |y|mean=1.9751 finite=True (21.2s)
+DUMP prequant_E_384         dot=xla |y|mean=1.9763 finite=True (26.8s)
+DUMP prequant_E_768         dot=xla |y|mean=1.9765 finite=True (28.5s)
+DUMP quant_D_13             dot=xla |y|mean=1.2445 finite=True (13.4s)
+DUMP quant_D_64             dot=xla |y|mean=1.2502 finite=True (15.4s)
+DUMP quant_D_192            dot=xla |y|mean=1.2496 finite=True (19.5s)
+DUMP quant_D_384            dot=xla |y|mean=1.2494 finite=True (22.0s)
+DUMP quant_D_768            dot=xla |y|mean=1.2505 finite=True (19.2s)
+DUMP quant_E_13             dot=xla |y|mean=1.967 finite=True (28.6s)
+DUMP quant_E_64             dot=xla |y|mean=1.9775 finite=True (24.3s)
+DUMP quant_E_192            dot=xla |y|mean=1.9757 finite=True (21.2s)
+DUMP quant_E_384            dot=xla |y|mean=1.975 finite=True (26.1s)
+DUMP quant_E_768            dot=xla |y|mean=1.9767 finite=True (28.5s)
+DUMP prequant_A_64          dot=xla |y|mean=1.1421 finite=True (22.2s)
+DUMP prequant_A_2048        dot=xla |y|mean=1.1415 finite=True (27.3s)
+DUMP quant_B_1536           dot=xla |y|mean=0.76556 finite=True (20.0s)
+#### engine dump on
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=None generation=6 allow_excess_precision=False
+DUMP prequant_D_13          dot=tiled1280 |y|mean=1.2457 finite=True (1.1s)
+DUMP prequant_D_64          dot=tiled1280 |y|mean=1.2503 finite=True (0.6s)
+DUMP prequant_D_192         dot=tiled1280 |y|mean=1.2491 finite=True (1.0s)
+DUMP prequant_D_384         dot=tiled1280 |y|mean=1.2499 finite=True (1.6s)
+DUMP prequant_D_768         dot=tiled1280 |y|mean=1.2498 finite=True (3.1s)
+DUMP prequant_E_13          dot=tiled512 |y|mean=1.9681 finite=True (0.5s)
+DUMP prequant_E_64          dot=tiled512 |y|mean=1.9757 finite=True (0.6s)
+DUMP prequant_E_192         dot=tiled512 |y|mean=1.9751 finite=True (1.0s)
+DUMP prequant_E_384         dot=tiled512 |y|mean=1.9763 finite=True (1.6s)
+DUMP prequant_E_768         dot=tiled512 |y|mean=1.9765 finite=True (2.8s)
+DUMP quant_D_13             dot=tiled1280 |y|mean=1.2445 finite=True (0.6s)
+DUMP quant_D_64             dot=tiled1280 |y|mean=1.2502 finite=True (0.7s)
+DUMP quant_D_192            dot=tiled1280 |y|mean=1.2496 finite=True (1.8s)
+DUMP quant_D_384            dot=tiled1280 |y|mean=1.2494 finite=True (7.9s)
+DUMP quant_D_768            dot=tiled1280 |y|mean=1.2505 finite=True (3.3s)
+DUMP quant_E_13             dot=tiled512 |y|mean=1.967 finite=True (0.5s)
+DUMP quant_E_64             dot=tiled512 |y|mean=1.9775 finite=True (1.4s)
+DUMP quant_E_192            dot=tiled512 |y|mean=1.9757 finite=True (1.4s)
+DUMP quant_E_384            dot=tiled512 |y|mean=1.975 finite=True (1.5s)
+DUMP quant_E_768            dot=tiled512 |y|mean=1.9767 finite=True (2.9s)
+DUMP prequant_A_64          dot=single4608 |y|mean=1.1421 finite=True (1.4s)
+DUMP prequant_A_2048        dot=tiled768 |y|mean=1.1415 finite=True (3.6s)
+DUMP quant_B_1536           dot=single5120 |y|mean=0.76556 finite=True (10.3s)
+#### engine compare off vs on
+CMP prequant_D_13          kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP prequant_D_64          kernel(off/on)=xla/tiled1280 finite=True DIFFERS n_diff=10 of 6553600 max|d|=0.007812 max|x|=9.188
+CMP prequant_D_192         kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP prequant_D_384         kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP prequant_D_768         kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP prequant_E_13          kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP prequant_E_64          kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP prequant_E_192         kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP prequant_E_384         kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP prequant_E_768         kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP quant_D_13             kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP quant_D_64             kernel(off/on)=xla/tiled1280 finite=True DIFFERS n_diff=10 of 6553600 max|d|=0.007812 max|x|=8.125
+CMP quant_D_192            kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP quant_D_384            kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP quant_D_768            kernel(off/on)=xla/tiled1280 finite=True BITEXACT
+CMP quant_E_13             kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP quant_E_64             kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP quant_E_192            kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP quant_E_384            kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP quant_E_768            kernel(off/on)=xla/tiled512 finite=True BITEXACT
+CMP prequant_A_64          kernel(off/on)=xla/single4608 finite=True BITEXACT
+CMP prequant_A_2048        kernel(off/on)=xla/tiled768 finite=True BITEXACT
+CMP quant_B_1536           kernel(off/on)=xla/single5120 finite=True BITEXACT
+CMP total cases=23 differing=2 missing=[]
+#### engine time on
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=None generation=6 allow_excess_precision=False
+TIME prequant A rows= 64 dot=single4608:    21.0 us/matmul (from medians    21.3; t16=0.85 ms t48=1.52 ms; warmup 2s/3s)
+TIME prequant A rows=192 dot=single4608:    33.7 us/matmul (from medians    33.6; t16=1.02 ms t48=2.09 ms; warmup 3s/10s)
+TIME prequant B rows= 64 dot=single5120:    11.6 us/matmul (from medians    11.3; t16=0.66 ms t48=1.03 ms; warmup 1s/3s)
+TIME prequant C rows= 64 dot=single1792:     7.6 us/matmul (from medians     7.9; t16=0.63 ms t48=0.87 ms; warmup 2s/3s)
+TIME prequant A rows= 16 dot=single4608:    18.4 us/matmul (from medians    18.4; t16=0.81 ms t48=1.40 ms; warmup 1s/2s)
+TIME prequant A rows=384 dot=single4608:    50.2 us/matmul (from medians    50.3; t16=1.33 ms t48=2.94 ms; warmup 8s/16s)
+TIME quant    A rows= 64 dot=single4608:    22.0 us/matmul (from medians    22.9; t16=0.81 ms t48=1.51 ms; warmup 2s/3s)
+TIME quant    B rows= 64 dot=single5120:    12.3 us/matmul (from medians    12.2; t16=0.67 ms t48=1.07 ms; warmup 1s/2s)
+#### engine time off
+VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 generation=6 allow_excess_precision=False
+TIME prequant A rows= 64 dot=xla:   262.5 us/matmul (from medians   263.1; t16=4.90 ms t48=13.30 ms; warmup 24s/28s)
+TIME prequant A rows=192 dot=xla:   272.3 us/matmul (from medians   272.7; t16=5.79 ms t48=14.51 ms; warmup 27s/30s)
+TIME prequant B rows= 64 dot=xla:   164.6 us/matmul (from medians   164.1; t16=3.15 ms t48=8.42 ms; warmup 24s/27s)
+TIME prequant C rows= 64 dot=xla:   141.0 us/matmul (from medians   141.0; t16=2.78 ms t48=7.29 ms; warmup 19s/21s)
+TIME prequant A rows= 16 dot=xla:   249.2 us/matmul (from medians   249.6; t16=4.68 ms t48=12.66 ms; warmup 31s/35s)
+TIME prequant A rows=384 dot=xla:   332.1 us/matmul (from medians   331.9; t16=6.01 ms t48=16.63 ms; warmup 23s/28s)
+TIME quant    A rows= 64 dot=xla:   262.4 us/matmul (from medians   262.7; t16=4.88 ms t48=13.28 ms; warmup 24s/25s)
+TIME quant    B rows= 64 dot=xla:   154.9 us/matmul (from medians   155.6; t16=3.02 ms t48=7.98 ms; warmup 23s/26s)
+#### END

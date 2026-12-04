@@ -81,10 +81,21 @@ def quantize_tensor(
 # VLLM_TPU_FP8_LINEAR_PALLAS_DOT=0 turns the kernel off everywhere.
 FP8_PALLAS_DOT_ENV = "VLLM_TPU_FP8_LINEAR_PALLAS_DOT"
 # The kernel holds both operands and the f32 result in VMEM at once, so it is
-# used only where they fit well inside the limit it is compiled with; larger
-# shapes keep the XLA dot.
+# used only where they fit well inside the limit it is compiled with.
 FP8_PALLAS_DOT_VMEM_LIMIT_BYTES = 100 << 20
 FP8_PALLAS_DOT_MAX_OPERAND_BYTES = 64 << 20
+# Past that bound (the DeepSeek-V4.1 [6144, 25600] projection and the DSpark
+# [15360, 5120] one), the same dot runs over a 1-D grid of output-column
+# blocks: the whole activation, a [k, block_n] slice of the weight and the
+# [m, block_n] f32 result per step, with Pallas double-buffering the weight
+# slices so their HBM reads overlap the MXU. The contraction axis is never
+# split, so every output element is the same full-k dot the single-block
+# kernel computes. block_n is the widest lane multiple dividing n whose weight
+# slice is at most FP8_PALLAS_DOT_TILED_MAX_W_BLOCK_BYTES and whose
+# double-buffered blocks fit FP8_PALLAS_DOT_TILED_MAX_VMEM_BYTES; shapes with
+# no such block_n (very long activations or contraction axes) keep the XLA dot.
+FP8_PALLAS_DOT_TILED_MAX_W_BLOCK_BYTES = 8 << 20
+FP8_PALLAS_DOT_TILED_MAX_VMEM_BYTES = 48 << 20
 # The shapes the kernel has been checked on: rows a whole number of 8 (the
 # callers pad to that already) and both feature axes whole lane blocks.
 _FP8_PALLAS_DOT_ROW_MULTIPLE = 8
@@ -103,19 +114,38 @@ def _tpu_generation() -> int | None:
         return None
 
 
-def fp8_dot_uses_pallas(x_q, w_q) -> bool:
-    """Whether `fp8_dot` runs this contraction in the single-block kernel.
+def _fp8_dot_tiled_block_n(m: int, k: int, n: int) -> int | None:
+    """Output columns per grid step of the tiled kernel, or None if none fits."""
+    best = None
+    for block_n in range(_FP8_PALLAS_DOT_LANES, n + 1, _FP8_PALLAS_DOT_LANES):
+        if n % block_n:
+            continue
+        # Both bounds grow with block_n, so the first miss ends the search.
+        if k * block_n > FP8_PALLAS_DOT_TILED_MAX_W_BLOCK_BYTES:
+            break
+        if 2 * (m * k + k * block_n + 4 * m * block_n) > (
+            FP8_PALLAS_DOT_TILED_MAX_VMEM_BYTES
+        ):
+            break
+        best = block_n
+    return best
 
-    Reads only `.shape` and `.dtype`, so a `jax.ShapeDtypeStruct` standing in
-    for an activation that has not been quantized yet is enough.
+
+def fp8_dot_plan(x_q, w_q) -> tuple[str, int] | None:
+    """How `fp8_dot` runs this contraction, or None for the XLA dot.
+
+    `("single", n)` for the single-block kernel, `("tiled", block_n)` for the
+    output-column grid. Reads only `.shape` and `.dtype`, so a
+    `jax.ShapeDtypeStruct` standing in for an activation that has not been
+    quantized yet is enough.
     """
     if os.environ.get(FP8_PALLAS_DOT_ENV, "1") == "0":
-        return False
+        return None
     fp8 = jnp.dtype(jnp.float8_e4m3fn)
     if jnp.dtype(x_q.dtype) != fp8 or jnp.dtype(w_q.dtype) != fp8:
-        return False
+        return None
     if len(x_q.shape) != 2 or len(w_q.shape) != 2:
-        return False
+        return None
     m, k = x_q.shape
     n = w_q.shape[1]
     if (
@@ -124,20 +154,33 @@ def fp8_dot_uses_pallas(x_q, w_q) -> bool:
         or k % _FP8_PALLAS_DOT_LANES
         or n % _FP8_PALLAS_DOT_LANES
     ):
-        return False
-    if k * n + m * k + 4 * m * n > FP8_PALLAS_DOT_MAX_OPERAND_BYTES:
-        return False
+        return None
     generation = _tpu_generation()
-    return generation is not None and generation <= _FP8_PALLAS_DOT_MAX_GENERATION
+    if generation is None or generation > _FP8_PALLAS_DOT_MAX_GENERATION:
+        return None
+    if k * n + m * k + 4 * m * n <= FP8_PALLAS_DOT_MAX_OPERAND_BYTES:
+        return ("single", n)
+    block_n = _fp8_dot_tiled_block_n(m, k, n)
+    return None if block_n is None else ("tiled", block_n)
+
+
+def fp8_dot_uses_pallas(x_q, w_q) -> bool:
+    """Whether `fp8_dot` runs this contraction in a Pallas kernel."""
+    return fp8_dot_plan(x_q, w_q) is not None
+
+
+def _fp8_dot_kernel(x_ref, w_ref, o_ref):
+    o_ref[...] = jnp.dot(x_ref[...], w_ref[...], preferred_element_type=jnp.float32)
 
 
 def fp8_dot(x_q: jax.Array, w_q: jax.Array) -> jax.Array:
     """`(m, k) @ (k, n)` on float8_e4m3fn operands, accumulated in f32.
 
-    The XLA dot_general everywhere except where `fp8_dot_uses_pallas` says
+    The XLA dot_general everywhere except where `fp8_dot_plan` says
     otherwise; see the note above for why and what was measured.
     """
-    if not fp8_dot_uses_pallas(x_q, w_q):
+    plan = fp8_dot_plan(x_q, w_q)
+    if plan is None:
         return jax.lax.dot_general(
             x_q,
             w_q,
@@ -147,18 +190,33 @@ def fp8_dot(x_q: jax.Array, w_q: jax.Array) -> jax.Array:
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    def kernel(x_ref, w_ref, o_ref):
-        o_ref[...] = jnp.dot(
-            x_ref[...], w_ref[...], preferred_element_type=jnp.float32
-        )
-
+    m, k = x_q.shape
+    n = w_q.shape[1]
+    out_shape = jax.ShapeDtypeStruct((m, n), jnp.float32)
+    kind, block_n = plan
+    if kind == "single":
+        return pl.pallas_call(
+            _fp8_dot_kernel,
+            out_shape=out_shape,
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=FP8_PALLAS_DOT_VMEM_LIMIT_BYTES
+            ),
+            name="fp8_linear_dot",
+        )(x_q, w_q)
     return pl.pallas_call(
-        kernel,
-        out_shape=jax.ShapeDtypeStruct((x_q.shape[0], w_q.shape[1]), jnp.float32),
+        _fp8_dot_kernel,
+        out_shape=out_shape,
+        grid=(n // block_n,),
+        in_specs=[
+            pl.BlockSpec((m, k), lambda j: (0, 0)),
+            pl.BlockSpec((k, block_n), lambda j: (0, j)),
+        ],
+        out_specs=pl.BlockSpec((m, block_n), lambda j: (0, j)),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=FP8_PALLAS_DOT_VMEM_LIMIT_BYTES
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=FP8_PALLAS_DOT_VMEM_LIMIT_BYTES,
         ),
-        name="fp8_linear_dot",
+        name="fp8_linear_dot_tiled",
     )(x_q, w_q)
 
 

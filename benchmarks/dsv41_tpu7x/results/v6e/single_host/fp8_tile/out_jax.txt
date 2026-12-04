@@ -1,0 +1,56 @@
+#### plain jax: exactness + time vs XLA (excess precision off, as torch_tpu)
+jax 0.11.2 gen 6 XLA_FLAGS --xla_allow_excess_precision=false
+EXACT k=6144 n=25600 m=  64 gauss plan=('tiled', 1280) BITEXACT n_diff=0/1638400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=  64 bytes plan=('tiled', 1280) BITEXACT n_diff=0/1638400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 192 gauss plan=('tiled', 1280) BITEXACT n_diff=0/4915200 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 192 bytes plan=('tiled', 1280) BITEXACT n_diff=0/4915200 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 384 gauss plan=('tiled', 1280) BITEXACT n_diff=0/9830400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 384 bytes plan=('tiled', 1280) BITEXACT n_diff=0/9830400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 768 gauss plan=('tiled', 1280) BITEXACT n_diff=0/19660800 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m= 768 bytes plan=('tiled', 1280) BITEXACT n_diff=0/19660800 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=   8 gauss plan=('tiled', 1280) BITEXACT n_diff=0/204800 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=   8 bytes plan=('tiled', 1280) BITEXACT n_diff=0/204800 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=  16 gauss plan=('tiled', 1280) BITEXACT n_diff=0/409600 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=  16 bytes plan=('tiled', 1280) BITEXACT n_diff=0/409600 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=1024 gauss plan=('tiled', 1280) BITEXACT n_diff=0/26214400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=6144 n=25600 m=1024 bytes plan=('tiled', 1280) BITEXACT n_diff=0/26214400 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=  64 gauss plan=('tiled', 512) BITEXACT n_diff=0/327680 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=  64 bytes plan=('tiled', 512) BITEXACT n_diff=0/327680 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 192 gauss plan=('tiled', 512) BITEXACT n_diff=0/983040 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 192 bytes plan=('tiled', 512) BITEXACT n_diff=0/983040 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 384 gauss plan=('tiled', 512) BITEXACT n_diff=0/1966080 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 384 bytes plan=('tiled', 512) BITEXACT n_diff=0/1966080 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 768 gauss plan=('tiled', 512) BITEXACT n_diff=0/3932160 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m= 768 bytes plan=('tiled', 512) BITEXACT n_diff=0/3932160 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=   8 gauss plan=('tiled', 512) BITEXACT n_diff=0/40960 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=   8 bytes plan=('tiled', 512) BITEXACT n_diff=0/40960 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=  16 gauss plan=('tiled', 512) BITEXACT n_diff=0/81920 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=  16 bytes plan=('tiled', 512) BITEXACT n_diff=0/81920 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=1024 gauss plan=('tiled', 256) BITEXACT n_diff=0/5242880 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT k=15360 n=5120 m=1024 bytes plan=('tiled', 256) BITEXACT n_diff=0/5242880 max|d|=0 max|d|/max|ref|=0 finite=True
+EXACT differing=0
+TIME k=6144 n=25600 m=  64 tiled block_n= 1280* w_block=  7.5MiB:    133.5 us/call (median    149.4)
+TIME k=6144 n=25600 m=  64 xla dot_general:      7.6 us/call (median      7.5)
+     (weight 150 MiB = 96 us at 1.64 TB/s)
+TIME k=6144 n=25600 m= 192 tiled block_n= 1280* w_block=  7.5MiB:    132.3 us/call (median    153.8)
+TIME k=6144 n=25600 m= 192 xla dot_general:      7.9 us/call (median      7.9)
+     (weight 150 MiB = 96 us at 1.64 TB/s)
+TIME k=6144 n=25600 m= 384 tiled block_n= 1280* w_block=  7.5MiB:    158.2 us/call (median    182.4)
+TIME k=6144 n=25600 m= 384 xla dot_general:      9.4 us/call (median      9.1)
+     (weight 150 MiB = 96 us at 1.64 TB/s)
+TIME k=6144 n=25600 m= 768 tiled block_n= 1280* w_block=  7.5MiB:    311.2 us/call (median    310.6)
+TIME k=6144 n=25600 m= 768 xla dot_general:     11.7 us/call (median     11.6)
+     (weight 150 MiB = 96 us at 1.64 TB/s)
+TIME k=15360 n=5120 m=  64 tiled block_n=  512* w_block=  7.5MiB:     55.3 us/call (median     66.7)
+TIME k=15360 n=5120 m=  64 xla dot_general:     15.2 us/call (median     15.2)
+     (weight 75 MiB = 48 us at 1.64 TB/s)
+TIME k=15360 n=5120 m= 192 tiled block_n=  512* w_block=  7.5MiB:     58.7 us/call (median     75.1)
+TIME k=15360 n=5120 m= 192 xla dot_general:     17.3 us/call (median     17.2)
+     (weight 75 MiB = 48 us at 1.64 TB/s)
+TIME k=15360 n=5120 m= 384 tiled block_n=  512* w_block=  7.5MiB:     81.1 us/call (median     81.6)
+TIME k=15360 n=5120 m= 384 xla dot_general:     19.9 us/call (median     19.9)
+     (weight 75 MiB = 48 us at 1.64 TB/s)
+TIME k=15360 n=5120 m= 768 tiled block_n=  512* w_block=  7.5MiB:    149.1 us/call (median    149.8)
+TIME k=15360 n=5120 m= 768 xla dot_general:     25.7 us/call (median     25.6)
+     (weight 75 MiB = 48 us at 1.64 TB/s)
+#### END

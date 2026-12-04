@@ -1,0 +1,3 @@
+#### gate tests (host, JAX_PLATFORMS=cpu)
+47 passed, 15 warnings in 8.13s
+#### END
