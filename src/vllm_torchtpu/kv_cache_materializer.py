@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -41,8 +41,11 @@ class MaterializedKVCache:
     kv_caches: dict[str, LayerKVCache]
     raw_tensors: list[torch.Tensor]
     # Maps each unified-pool layer to its backing raw pool tensor; empty when
-    # layers use dedicated per-layer caches.
-    layer_to_raw: dict[str, torch.Tensor] = field(default_factory=dict)
+    # layers use dedicated per-layer caches. A GLM-5.3 dsa layer maps to the
+    # list of its owners.
+    layer_to_raw: Mapping[str, torch.Tensor | list[torch.Tensor]] = field(
+        default_factory=dict
+    )
     # Populated when unified pools are merged into a single block-major pool
     # (see `vllm_torchtpu.block_major_pool`), in which case `raw_tensors`
     # contains only that merged pool.
@@ -666,4 +669,116 @@ def materialize_kv_cache_tensors(
         raw_tensors=raw_tensors,
         layer_to_raw=layer_to_raw,
         bm_pool_layout=layout,
+    )
+
+
+@dataclass(frozen=True)
+class Glm53DsaOwners:
+    """The two owners backing one GLM-5.3 dsa pool region."""
+
+    main: torch.Tensor
+    aux: torch.Tensor
+
+    @property
+    def tensors(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return (self.main, self.aux)
+
+
+@dataclass(frozen=True)
+class MaterializedGlm53DsaPool(MaterializedKVCache):
+    # Index-K + tail-ring owner of each sparse MLA layer.
+    aux_by_layer: dict[str, torch.Tensor] = field(default_factory=dict)
+    owners: list[Glm53DsaOwners] = field(default_factory=list)
+
+
+def materialize_glm53_dsa_pool(
+    *,
+    kv_cache_config: KVCacheConfig,
+    attn_groups: Sequence[Sequence[AttentionGroup]],
+    layout: Any,
+    mla_cache_shape: tuple[int, ...],
+    device: torch.device,
+) -> MaterializedGlm53DsaPool:
+    """Back each unified pool region with the two GLM-5.3 dsa owners.
+
+    vLLM budgets one `layout.page_bytes` page per block and region. Each
+    region gets `main` and `aux` owners of `num_blocks` pages each,
+    whose pages add up to exactly that page, so the HBM budget and the
+    reported capacity stay exact. Block ids keep vLLM's meaning: block `b` of a
+    region is row `b` of each of its owners, used by whichever group holds the
+    block.
+
+    Sparse MLA layers (NoPE-only) bind `(main,)` as their latent cache and
+    `aux` as their Index-K + tail ring; KDA layers bind `[main, aux]` (SSM state
+    in `main`, conv state in `aux`).
+
+    Args:
+        layout: The `Glm53DsaPoolLayout` the specs were published from.
+        mla_cache_shape: The NoPE-only sparse MLA kernel's latent cache shape
+            for `num_blocks` pages, which must equal the `main` owner shape.
+    """
+    num_blocks = kv_cache_config.num_blocks
+    page_bytes = max(
+        group.kv_cache_spec.page_size_bytes for group in kv_cache_config.kv_cache_groups
+    )
+    if page_bytes != layout.page_bytes:
+        raise AssertionError(
+            f"GLM dsa page mismatch: vLLM budgets {page_bytes} bytes per "
+            f"block, the dsa layout needs {layout.page_bytes}"
+        )
+    shapes = layout.owner_shapes(num_blocks)
+    if tuple(mla_cache_shape) != shapes["main"]:
+        raise AssertionError(
+            f"GLM dsa owner shapes {shapes} do not match the sparse MLA cache "
+            f"shape {mla_cache_shape}"
+        )
+    pool_indices = layer_to_pool_index(kv_cache_config)
+    num_pools = len(set(pool_indices.values()))
+    backing = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
+    if backing != {num_pools * num_blocks * page_bytes}:
+        raise AssertionError(
+            f"GLM dsa backing allocation {backing} != {num_pools} regions of "
+            f"{num_blocks} x {page_bytes} bytes"
+        )
+    owners: list[Glm53DsaOwners] = []
+    for _ in range(num_pools):
+        region = Glm53DsaOwners(
+            *(
+                torch.zeros(shapes[name], dtype=torch.uint32, device=device)
+                for name in ("main", "aux")
+            )
+        )
+        allocated = sum(t.numel() * t.element_size() for t in region.tensors)
+        if allocated != num_blocks * page_bytes:
+            raise AssertionError(
+                f"GLM dsa owners hold {allocated} bytes, the region budget is "
+                f"{num_blocks * page_bytes}"
+            )
+        owners.append(region)
+
+    kv_caches: dict[str, Any] = {}
+    layer_to_raw: dict[str, Any] = {}
+    aux_by_layer: dict[str, torch.Tensor] = {}
+    for group_list in attn_groups:
+        for group in group_list:
+            spec = group.kv_cache_spec
+            for layer_name in group.layer_names:
+                region = owners[pool_indices[layer_name]]
+                if isinstance(spec, MambaSpec):
+                    kv_caches[layer_name] = [region.main, region.aux]
+                    layer_to_raw[layer_name] = [region.main, region.aux]
+                elif isinstance(spec, MLAAttentionSpec):
+                    kv_caches[layer_name] = (region.main,)
+                    layer_to_raw[layer_name] = list(region.tensors)
+                    aux_by_layer[layer_name] = region.aux
+                else:
+                    raise NotImplementedError(
+                        f"GLM dsa pool cannot host {type(spec).__name__} ({layer_name})"
+                    )
+    return MaterializedGlm53DsaPool(
+        kv_caches=kv_caches,
+        raw_tensors=[t for region in owners for t in region.tensors],
+        layer_to_raw=layer_to_raw,
+        aux_by_layer=aux_by_layer,
+        owners=owners,
     )

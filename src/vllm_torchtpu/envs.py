@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
+    VLLM_TPU_GLM53_MLA_IMPL: str = "auto"
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
@@ -510,6 +511,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fingerprint.
     "TPU_GDN_CONV_QK_PAIR_LAYOUT": env_bool(
         "TPU_GDN_CONV_QK_PAIR_LAYOUT", default=False
+    ),
+    # GLM-5.3-Flash NoPE MLA layers: "auto" selects "dsa" when the checkpoint
+    # defines index_topk and "absorbed" otherwise; "dsa" runs the checkpoint's
+    # kpool sparse-attention indexer and sparse MLA over the selected tokens;
+    # "absorbed" caches the latent and runs the absorbed MLA kernel.
+    "VLLM_TPU_GLM53_MLA_IMPL": lambda: (
+        env_with_choices(
+            "VLLM_TPU_GLM53_MLA_IMPL",
+            "auto",
+            ["auto", "dsa", "absorbed"],
+        )()
+        or "auto"
     ),
     # Store GDN's in_proj_qkvz in the matmul's (k, n) layout, like every other
     # linear, instead of vLLM's [n_out, n_in]. On the per-block FP8 path (gmm_v2)

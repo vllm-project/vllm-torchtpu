@@ -13,6 +13,7 @@
 # limitations under the License.
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
+import dataclasses
 import math
 from collections.abc import Callable
 from typing import TypeVar
@@ -397,7 +398,16 @@ def _pooled_kda_core(
     pool_block_tokens: int,
     conv_shard_heads: int | None = None,
     num_spec_tokens: int = 0,
-) -> tuple[jax.Array, jax.Array]:
+    conv_pool: jax.Array | None = None,
+) -> tuple[jax.Array, ...]:
+    """Run the fused KDA kernel on state gathered from the unified pool.
+
+    With `conv_pool` (the GLM-5.3 dsa pool), the SSM state is read from rows
+    `[0, ssm_tokens)` of `pool` and the conv state from rows
+    `[0, ceil(conv_bytes / row_bytes))` of `conv_pool`; both are indexed by
+    manager block, one pool page per block. Returns `(output, pool)`, or
+    `(output, pool, conv_pool)` when `conv_pool` is given.
+    """
     num_reqs = state_indices.shape[0]
     window = num_spec_tokens + 1
     dense_offsets = None
@@ -453,7 +463,27 @@ def _pooled_kda_core(
     # consecutive pool blocks — so measure the regions against the manager
     # block and let gather_region/scatter_region remap the ids
     # (`state_indices * split + kb`) through their split branch.
-    tokens_per_row = pool.shape[2] if pool.ndim > 3 else 1
+    if conv_pool is not None:
+        conv_tok_bytes = (
+            math.prod(conv_pool.shape[2:]) * jnp.dtype(conv_pool.dtype).itemsize
+        )
+        if conv_tok_bytes != tok_bytes or conv_pool.shape[0] != pool.shape[0]:
+            raise ValueError(
+                "KDA conv pool must match the SSM pool's row bytes and blocks"
+            )
+        layout = dataclasses.replace(
+            layout, conv_tokens=-(-layout.conv_bytes // tok_bytes)
+        )
+        if layout.ssm_tokens > pool.shape[1] or layout.conv_tokens > conv_pool.shape[1]:
+            raise ValueError(
+                "KDA state regions exceed their pool pages: "
+                f"ssm {layout.ssm_tokens} > {pool.shape[1]} or conv "
+                f"{layout.conv_tokens} > {conv_pool.shape[1]}"
+            )
+        tokens_per_row = 1
+        pool_block_tokens = pool.shape[1]
+    else:
+        tokens_per_row = pool.shape[2] if pool.ndim > 3 else 1
     if pool_block_tokens % tokens_per_row != 0:
         raise ValueError(
             "Manager block size is not a whole number of pool "
@@ -468,7 +498,7 @@ def _pooled_kda_core(
             f"{pool.shape[1]}"
         )
     split = manager_rows // pool.shape[1]
-    if layout.required_tokens > manager_rows:
+    if conv_pool is None and layout.required_tokens > manager_rows:
         raise ValueError(
             "KDA state regions exceed the pool block: "
             f"{layout.required_tokens} > {manager_rows}"
@@ -507,10 +537,12 @@ def _pooled_kda_core(
     )
     if shard_elems > padded_shard_elems:
         raise ValueError("KDA conv shard exceeds its padded pool region")
+    conv_source = pool if conv_pool is None else conv_pool
+    conv_tok0 = layout.ssm_tokens if conv_pool is None else 0
     conv_gathered = pool_adapters.gather_region(
-        pool,
+        conv_source,
         state_indices,
-        tok0=layout.ssm_tokens,
+        tok0=conv_tok0,
         ntok=layout.conv_tokens,
         out_dtype=conv_dtype,
         split=split,
@@ -577,16 +609,18 @@ def _pooled_kda_core(
         new_conv, ((0, 0), (0, 0), (0, padded_shard_elems - shard_elems))
     )
     new_conv = new_conv.reshape(num_reqs, -1, pool.shape[-1])
-    pool = pool_adapters.scatter_region(
-        pool,
+    conv_source = pool if conv_pool is None else conv_pool
+    conv_source = pool_adapters.scatter_region(
+        conv_source,
         new_conv,
         state_indices,
-        tok0=layout.ssm_tokens,
+        tok0=conv_tok0,
         ntok=layout.conv_tokens,
         split=split,
     )
-
-    return output, pool
+    if conv_pool is None:
+        return output, conv_source
+    return output, pool, conv_source
 
 
 def build_kimi_pooled_kda_op(
@@ -657,7 +691,7 @@ def build_kimi_pooled_kda_op(
     ) -> tuple[jax.Array, jax.Array]:
         # Explicit annotated signature: pallas.jax_op's _verify_signature
         # rejects unannotated *args.
-        return _pooled_kda_core(
+        output, new_pool = _pooled_kda_core(
             mixed_qkv,
             raw_gate,
             beta,
@@ -680,6 +714,7 @@ def build_kimi_pooled_kda_op(
             conv_shard_heads=conv_shard_heads,
             num_spec_tokens=num_spec_tokens,
         )
+        return output, new_pool
 
     # vLLM's compile cache is keyed on the model config and not on the op
     # body, so the kernel variant goes in the op name (see
@@ -757,3 +792,138 @@ def build_kimi_pooled_kda_op(
         return output
 
     return pooled_impl
+
+
+def build_kimi_split_pooled_kda_op(
+    prefix: str,
+    *,
+    lower_bound: float | None,
+    eps: float,
+    num_spec_tokens: int = 0,
+):
+    """The pooled KDA op over a split SSM pool and conv pool (GLM-5.3 dsa).
+
+    Same contract as `build_kimi_pooled_kda_op`, except the state lives in two
+    pool owners indexed by manager block: `pool` holds the SSM state from row 0
+    and `conv_pool` the conv state from row 0 (see `glm53_dsa_pool_layout`).
+    Both are donated and updated in place.
+    """
+
+    def split_pooled_core(
+        mixed_qkv: jax.Array,
+        raw_gate: jax.Array,
+        beta: jax.Array,
+        output_gate: jax.Array,
+        pool: jax.Array,
+        conv_pool: jax.Array,
+        conv_weight: jax.Array,
+        a_log: jax.Array,
+        dt_bias: jax.Array,
+        norm_weight: jax.Array,
+        query_start_loc: jax.Array,
+        state_indices: jax.Array,
+        seq_lens: jax.Array,
+        distribution: jax.Array,
+        window_distribution: jax.Array | None = None,
+        slot_read_offsets: jax.Array | None = None,
+        ckpt_indices: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        output, new_pool, new_conv_pool = _pooled_kda_core(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            output_gate,
+            pool,
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            distribution,
+            window_distribution,
+            slot_read_offsets,
+            ckpt_indices,
+            lower_bound=lower_bound,
+            eps=eps,
+            pool_block_tokens=pool.shape[1],
+            num_spec_tokens=num_spec_tokens,
+            conv_pool=conv_pool,
+        )
+        return output, new_pool, new_conv_pool
+
+    op_name = f"pallas::kimi_split_pooled_kda_fused_{prefix.replace('.', '_')}"
+    op_name += f"_conv_{DEFAULT_POOLED_GDN_CONV_STATE_DTYPE.removeprefix('torch.')}"
+    if num_spec_tokens:
+        op_name += f"_window{num_spec_tokens + 1}"
+    split_op = pallas.jax_op(op_name, split_pooled_core, donate_argnums=(4, 5))
+
+    def _fake_split(
+        mixed_qkv,
+        _raw_gate,
+        _beta,
+        _output_gate,
+        pool,
+        conv_pool,
+        _conv_weight,
+        a_log,
+        _dt_bias,
+        norm_weight,
+        *args,
+        **kwargs,
+    ):
+        output = torch.empty(
+            (mixed_qkv.size(0), a_log.shape[0], norm_weight.shape[0]),
+            dtype=mixed_qkv.dtype,
+            device=mixed_qkv.device,
+        )
+        return output, torch.empty_like(pool), torch.empty_like(conv_pool)
+
+    split_op.register_fake(_fake_split)
+
+    def split_impl(
+        mixed_qkv: torch.Tensor,
+        raw_gate: torch.Tensor,
+        beta: torch.Tensor,
+        output_gate: torch.Tensor,
+        pool: torch.Tensor,
+        conv_pool: torch.Tensor,
+        conv_weight: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm_weight: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        window_distribution: torch.Tensor | None = None,
+        slot_read_offsets: torch.Tensor | None = None,
+        ckpt_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        output, new_pool, new_conv_pool = split_op(
+            mixed_qkv,
+            raw_gate,
+            beta,
+            output_gate,
+            pool,
+            conv_pool,
+            conv_weight,
+            a_log,
+            dt_bias,
+            norm_weight,
+            query_start_loc,
+            state_indices,
+            seq_lens,
+            distribution,
+            window_distribution,
+            slot_read_offsets,
+            ckpt_indices,
+        )
+        pool.copy_(new_pool)
+        conv_pool.copy_(new_conv_pool)
+        return output
+
+    split_impl.jax_core = split_pooled_core  # type: ignore[attr-defined]
+    split_impl.donate_argnums = (4, 5)  # type: ignore[attr-defined]
+    return split_impl

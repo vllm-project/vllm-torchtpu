@@ -23,7 +23,7 @@ import dataclasses
 import math
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -2228,7 +2228,7 @@ class TPUModelRunner(GPUModelRunner):
     def _build_mamba_copy_plan(
         self,
         kv_cache_config: KVCacheConfig,
-        layer_to_raw: dict[str, torch.Tensor],
+        layer_to_raw: Mapping[str, torch.Tensor | list[torch.Tensor]],
         bm_pool_layout: BlockMajorPoolLayout | None,
     ) -> None:
         """Map each mamba kv-cache group to the raw pool buffers hosting its
@@ -2253,10 +2253,12 @@ class TPUModelRunner(GPUModelRunner):
             raws: list[torch.Tensor] = []
             seen: set[int] = set()
             for layer_name in group.layer_names:
-                raw = layer_to_raw.get(layer_name)
-                if raw is not None and id(raw) not in seen:
-                    seen.add(id(raw))
-                    raws.append(raw)
+                entry = layer_to_raw.get(layer_name)
+                # A layer may live in several owners (GLM-5.3 dsa pool).
+                for raw in entry if isinstance(entry, (list, tuple)) else [entry]:
+                    if raw is not None and id(raw) not in seen:
+                        seen.add(id(raw))
+                        raws.append(raw)
             if raws:
                 plan.append((gid, raws))
                 state_block_size = group.kv_cache_spec.block_size
@@ -2269,7 +2271,24 @@ class TPUModelRunner(GPUModelRunner):
             # kernel-block fan-out.
             self._pool_block_split = 1
             return
-        for raw in dict.fromkeys(layer_to_raw.values()):
+        plan_raws = [raw for _, group_raws in plan for raw in group_raws]
+        if not plan_raws:
+            # No local mamba state (e.g. a pipeline stage without KDA/GDN
+            # layers): there is nothing to seed, so the split is unused.
+            self._pool_block_split = 1
+            return
+        if all(raw.shape[0] == kv_cache_config.num_blocks for raw in plan_raws):
+            # Every owner holds one page per manager block (GLM-5.3 dsa).
+            self._pool_block_split = 1
+            return
+        # A GLM-5.3 dsa layer maps to a list of owners: flatten before
+        # deduplicating (lists are unhashable).
+        pool_raws = {
+            id(raw): raw
+            for entry in layer_to_raw.values()
+            for raw in (entry if isinstance(entry, (list, tuple)) else (entry,))
+        }
+        for raw in pool_raws.values():
             if raw.dim() > 1:
                 # Manager blocks span whole pool pages. Which axis of the
                 # pool tensor carries tokens is backend-dependent — shape[1]

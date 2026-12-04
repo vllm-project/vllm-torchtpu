@@ -73,11 +73,18 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
+from vllm_torchtpu.glm53_dsa_pool_layout import (
+    Glm53DsaPoolLayout,
+    glm53_dsa_enabled,
+    glm53_dsa_layout_for_config,
+)
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    MaterializedGlm53DsaPool,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
+    materialize_glm53_dsa_pool,
     materialize_kv_cache_tensors,
     materialize_shared_attention_cache,
 )
@@ -384,6 +391,16 @@ class KVCacheManager:
         # shape (`TpuOwnedKVCache.kv_cache_shape`); their specs are exact as
         # given and are budgeted from these shapes.
         owned_block_shapes: dict[str, tuple[int, ...]] = {}
+        # GLM-5.3 dsa: sparse MLA layers publish the whole dsa pool page and
+        # host the KDA state blocks (see glm53_dsa_pool_layout).
+        glm53_dsa_layers: set[str] = set()
+        glm53_dsa_page = (
+            glm53_dsa_layout_for_config(self.runner.vllm_config)
+            if glm53_dsa_enabled(self.runner.vllm_config)
+            else None
+        )
+        if glm53_dsa_page is not None and not self.runner._unified_kv_layout:
+            raise NotImplementedError("GLM-5.3 dsa requires the unified KV+KDA pool.")
         for layer_name, attn_module in layers.items():
             # Linear Attention path
             if isinstance(attn_module, MambaBase):
@@ -514,6 +531,27 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                if glm53_dsa_page is not None and getattr(
+                    attn_module, "use_sparse", False
+                ):
+                    if block_size != glm53_dsa_page.block_size:
+                        raise ValueError(
+                            f"GLM-5.3 dsa pool expects block_size="
+                            f"{glm53_dsa_page.block_size}, got {block_size}"
+                        )
+                    page_bytes = glm53_dsa_page.page_bytes
+                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        page_size_padded=page_bytes,
+                        num_head_slots=1,
+                        state_content_bytes=page_bytes // block_size,
+                    )
+                    glm53_dsa_layers.add(layer_name)
+                    continue
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -642,6 +680,7 @@ class KVCacheManager:
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
             exempt_layers=ds_v4_layers | sparse_mla_layers | set(owned_block_shapes),
+            fixed_page_layers=glm53_dsa_layers,
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
@@ -1510,13 +1549,27 @@ class KVCacheManager:
                 ]
             )
 
-        # The HND batched-RPA backend distinguishes its generic 128-token page
-        # from the wider page sizes supported by PCP streaming via the active
-        # vLLM config. Cache initialization normally runs outside that context.
-        with set_current_vllm_config(self.runner.vllm_config):
-            kernel_block_sizes = prepare_kernel_block_sizes(
-                kv_cache_config, self.runner.attn_groups
-            )
+        glm53_dsa_layout = (
+            glm53_dsa_layout_for_config(self.runner.vllm_config)
+            if glm53_dsa_enabled(self.runner.vllm_config)
+            else None
+        )
+        if glm53_dsa_layout is not None:
+            # The dsa owners are allocated at manager-block granularity: the
+            # sparse MLA kernel and the KDA op both page by whole blocks.
+            kernel_block_sizes = [
+                group.kv_cache_spec.block_size
+                for group in kv_cache_config.kv_cache_groups
+            ]
+        else:
+            # The HND batched-RPA backend distinguishes its generic 128-token
+            # page from the wider page sizes supported by PCP streaming via the
+            # active vLLM config. Cache initialization normally runs outside
+            # that context.
+            with set_current_vllm_config(self.runner.vllm_config):
+                kernel_block_sizes = prepare_kernel_block_sizes(
+                    kv_cache_config, self.runner.attn_groups
+                )
         kernel_block_size_by_gid = build_kernel_block_size_by_group_id(
             kv_cache_config=kv_cache_config,
             kernel_block_sizes=kernel_block_sizes,
@@ -1562,15 +1615,24 @@ class KVCacheManager:
 
         block_major = unified_block_major_enabled(self.runner.vllm_config)
         if block_major:
+            if glm53_dsa_layout is not None:
+                raise NotImplementedError(
+                    "GLM-5.3 dsa does not support the block-major unified pool."
+                )
             self._check_block_major_pool_supported()
-        materialized = materialize_kv_cache_tensors(
-            kv_cache_config=kv_cache_config,
-            attn_groups=self.runner.attn_groups,
-            kernel_block_sizes=kernel_block_sizes,
-            device=self.runner.device,
-            cache_dtype=self.runner.kv_cache_dtype,
-            block_major=block_major,
-        )
+        if glm53_dsa_layout is not None:
+            materialized = self._materialize_glm53_dsa_pool(
+                kv_cache_config, glm53_dsa_layout
+            )
+        else:
+            materialized = materialize_kv_cache_tensors(
+                kv_cache_config=kv_cache_config,
+                attn_groups=self.runner.attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+                device=self.runner.device,
+                cache_dtype=self.runner.kv_cache_dtype,
+                block_major=block_major,
+            )
         kv_caches = materialized.kv_caches
         self.runner.kv_cache_raw_tensors = materialized.raw_tensors
         self.runner.bm_pool_layout = materialized.bm_pool_layout
@@ -1622,6 +1684,8 @@ class KVCacheManager:
         )
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
+        if isinstance(materialized, MaterializedGlm53DsaPool):
+            self._bind_glm53_dsa_aux(materialized)
 
         if has_kv_transfer_group():
             kv_connector = get_kv_transfer_group()
@@ -1651,6 +1715,76 @@ class KVCacheManager:
 
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()
+
+    def _materialize_glm53_dsa_pool(
+        self, kv_cache_config: KVCacheConfig, layout: Glm53DsaPoolLayout
+    ) -> MaterializedGlm53DsaPool:
+        """Allocate the two GLM-5.3 dsa owners per pool region.
+
+        The sparse MLA layers' single NoPE spec is recorded on each layer (the
+        op reads `mla_kv_spec`) and must have exactly the `main` owner shape.
+        GLM-5.3 attention is NoPE, so there is no RoPE cache, and masked-dense
+        routing (which needs one) is not admitted.
+        """
+        num_blocks = kv_cache_config.num_blocks
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        specs = None
+        for group in kv_cache_config.kv_cache_groups:
+            spec = group.kv_cache_spec
+            if not isinstance(spec, MLAAttentionSpec):
+                continue
+            specs = (
+                PallasMLAttentionBackend.get_sparse_nope_kv_cache_spec(
+                    num_blocks, spec.block_size, spec.head_size, spec.dtype
+                ),
+            )
+            for layer_name in group.layer_names:
+                attn_module = forward_context[layer_name]
+                if getattr(attn_module, "use_sparse", False) is not True:
+                    raise ValueError(
+                        f"GLM-5.3 dsa pool layer {layer_name} is not sparse MLA"
+                    )
+                if getattr(attn_module, "qk_rope_head_dim", None) != 0:
+                    raise ValueError(
+                        f"GLM-5.3 dsa pool layer {layer_name} must be NoPE "
+                        "(qk_rope_head_dim=0)"
+                    )
+                attn_module.mla_kv_spec = specs
+        if specs is None:
+            raise ValueError("GLM-5.3 dsa pool has no sparse MLA group")
+        for spec in specs:
+            if spec.torch_dtype != torch.uint32:
+                raise NotImplementedError(
+                    "GLM-5.3 dsa needs the sparsecore sparse MLA cache layout "
+                    f"(uint32 owners), got {spec.torch_dtype}"
+                )
+        materialized = materialize_glm53_dsa_pool(
+            kv_cache_config=kv_cache_config,
+            attn_groups=self.runner.attn_groups,
+            layout=layout,
+            mla_cache_shape=tuple(specs[0].shape),
+            device=self.runner.device,
+        )
+        logger.info(
+            "GLM-5.3 dsa unified pool: %d regions x %d blocks, page %d bytes = "
+            "main %s + aux %s (uint32).",
+            len(materialized.owners),
+            num_blocks,
+            layout.page_bytes,
+            tuple(materialized.owners[0].main.shape),
+            tuple(materialized.owners[0].aux.shape),
+        )
+        return materialized
+
+    def _bind_glm53_dsa_aux(self, materialized: MaterializedGlm53DsaPool) -> None:
+        """Hand each sparse MLA layer its Index-K + tail-ring owner."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        for layer_name, aux in materialized.aux_by_layer.items():
+            forward_context[layer_name].glm53_dsa_aux = aux
 
     def _check_block_major_pool_supported(self) -> None:
         """Refuses execution features the block-major unified pool cannot index.
