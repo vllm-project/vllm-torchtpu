@@ -59,7 +59,10 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
 )
 from vllm_torchtpu.logger import init_logger
 
-from . import envs
+from . import (
+    envs,
+    land_pace,  # q38 SVGAP-3 LAND-PACE (VLLM_TPU_LAND_PACE, default off)
+)
 from .pd import (
     TransferExtent,
     TransferGroup,
@@ -223,6 +226,11 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
                 raise ValueError(
                     "QWEN4_EXP_PD_LANDX_DEFER_REPACK is refused: " + "; ".join(why)
                 )
+        # q38 SVGAP-3 LAND-PACE: a landing budget per step for held loads (None
+        # with the key off or on a producer; refused on a consumer without LANDX).
+        self._land_pace = land_pace.build(
+            self._landx, transfer is not None and transfer.is_kv_producer, role
+        )
         self._load_requests: dict[str, Any] = {}
         self._qwen_divergent_hits = bool(
             cache.enable_prefix_caching
@@ -263,6 +271,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         if self._guards_landing() and num_external_tokens > 0:
             self._loads()[request.request_id] = request
+        pace = self.__dict__.get("_land_pace")
+        if pace is not None and num_external_tokens > 0:
+            # q38 SVGAP-3 LAND-PACE: the tokens this load lands (its budget share).
+            pace.note_alloc(request.request_id, num_external_tokens)
         result = super().update_state_after_alloc(request, blocks, num_external_tokens)
         self._carry_producer_hit(request)
         draft_hits = getattr(self, "_producer_draft_hits", None)
@@ -446,6 +458,15 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         self._record_producer_hits(scheduler_output)
         if self._sync_repack:
             named = self._landed_on_all_ranks
+            # q38 SVGAP-3 LAND-PACE: held loads past this step's landing budget
+            # stay held and are carried, oldest first, into the next build (none
+            # without the key, so this build names every landed load, as before).
+            carried: list[str] = []
+            pace = self.__dict__.get("_land_pace")
+            if pace is not None:
+                named, carried = pace.split(
+                    named, self.__dict__.get("_landx_held") or (), self._loads()
+                )
             named_all = list(named)
             if self._guards_landing():
                 loads = self._loads()
@@ -479,7 +500,7 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             if deferred or getattr(self, "_landx", False):
                 meta.qwen_landx_repack_req_ids = deferred
             meta.qwen_drop_req_ids = self._failed_on_some_rank
-            self._landed_on_all_ranks, self._failed_on_some_rank = [], []
+            self._landed_on_all_ranks, self._failed_on_some_rank = carried, []
         return meta
 
     def start_load_kv(self, *args, **kwargs) -> None:
