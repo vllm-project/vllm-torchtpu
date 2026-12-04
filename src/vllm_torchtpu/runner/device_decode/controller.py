@@ -864,7 +864,7 @@ class DeviceDecodeController:
             checks = [
                 (f"section {i} M-RoPE position", got[:num_reqs], want[:num_reqs])
                 for i, (got, want) in enumerate(
-                    zip(device_positions, r.mrope_positions.np)
+                    zip(device_positions, r.mrope_positions.np, strict=True)
                 )
             ]
         checks += [

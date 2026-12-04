@@ -326,10 +326,12 @@ def test_device_positions_are_the_stock_positions(
     assert not got[:, num_reqs:].any()
 
 
-def test_the_mrope_prepare_program_traces_as_one_graph(monkeypatch):
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_the_mrope_prepare_program_traces_as_one_graph(monkeypatch, backend):
     """No graph break in the M-RoPE variant of the prepare program, and the
-    traced program computes what the eager one does. Precompiling the
-    prepare programs runs this variant."""
+    traced program computes what the eager one does, also through AOT
+    autograd (aot_eager). Precompiling the prepare programs runs this
+    variant."""
     runner = make_mrope_runner(monkeypatch)
     add_decoding_requests(runner, prompts_for(["image", "video", "text"] * 3), 3)
     slots = decode_ready_slots(runner)
@@ -357,7 +359,7 @@ def test_the_mrope_prepare_program_traces_as_one_graph(monkeypatch):
     )
     torch._dynamo.reset()
     traced = torch.compile(
-        inputs_mod._prepare_decode_impl, backend="eager", fullgraph=True, dynamic=False
+        inputs_mod._prepare_decode_impl, backend=backend, fullgraph=True, dynamic=False
     )
     eager_outs = inputs_mod._prepare_decode_impl(*args)
     traced_outs = traced(*args)
@@ -378,9 +380,12 @@ def test_the_mrope_prepare_program_traces_as_one_graph(monkeypatch):
     assert calls[0][0] is slots.mrope_delta and calls[0][1] == 3
 
 
-def test_the_mrope_scalar_write_traces_as_one_graph(monkeypatch):
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_the_mrope_scalar_write_traces_as_one_graph(monkeypatch, backend):
     """No graph break in the 9-column scalar write of an M-RoPE runner, and
-    the traced program writes what the eager one does, the delta included."""
+    the traced program writes what the eager one does, the delta included.
+    Under aot_eager, AOT autograd functionalizes the in-place `index_put_`
+    updates, and the slot tensors still get the writes."""
     runner = make_mrope_runner(monkeypatch)
     add_decoding_requests(runner, prompts_for(["image", "text"]), 2)
     slots = decode_ready_slots(runner)
@@ -406,7 +411,7 @@ def test_the_mrope_scalar_write_traces_as_one_graph(monkeypatch):
     torch._dynamo.reset()
     traced = torch.compile(
         slots_mod._write_scalar_rows_impl,
-        backend="eager",
+        backend=backend,
         fullgraph=True,
         dynamic=False,
     )
