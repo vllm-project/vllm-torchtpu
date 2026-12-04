@@ -386,6 +386,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
@@ -2718,6 +2719,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (default) = no lower bound.
     "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", 0
+    ),
+    # With TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (DCP, int4 KV cache, one
+    # KV head per rank): each rank's qkv_proj also holds the other index
+    # heads' index_q columns (+ (H - 1) * 128 columns, gathered once after
+    # loading), and split-window steps norm + rotate them locally instead of
+    # the index_q TP all-gather (same bits; redundant compute, no FLOPs
+    # skipped). Default off.
+    "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL": env_bool(
+        "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL", default=False
     ),
     # MiniMax M3 4-bit MSA prefill attention with a page cache:
     # "<threshold>:<block_q>:<tile_pages>" runs a call whose selections hold

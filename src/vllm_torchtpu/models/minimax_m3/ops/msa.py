@@ -1517,6 +1517,7 @@ def _get_msa_dcp_fp4_op(
         index_reuse: dict | None = None,
         full: bool = True,
         dcp_lane: torch.Tensor | None = None,
+        index_q_all: torch.Tensor | None = None,
     ) -> torch.Tensor:
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
@@ -1617,9 +1618,16 @@ def _get_msa_dcp_fp4_op(
             # branch above): the merged candidates equal the score op's bit
             # for bit, so the reuse selection is unchanged.
             tp_group = get_tp_group()
-            index_q = tp_group.all_gather(index_q.contiguous(), dim=1)[
-                :, ::kv_head_replicas
-            ].contiguous()
+            if index_q_all is not None:
+                # TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: every index head's
+                # queries from this rank's own qkv_proj columns, the bits
+                # the all-gather below would bring.
+                index_q = index_q_all.contiguous()
+            else:
+                index_q = tp_group.all_gather(index_q.contiguous(), dim=1)[
+                    :, ::kv_head_replicas
+                ].contiguous()
+            _log_split_index_q(k.shape[0], index_q_all is not None)
             if kv_heads > 1:
                 k, v = _gather_group_rows(
                     (k, v), group, dcp, kv_head_replicas, dcp_rank
@@ -1858,6 +1866,25 @@ def _get_msa_dcp_fp4_op(
 
     op.index_reuse = reuse
     return op
+
+
+_split_index_q_logged: set[tuple[int, bool]] = set()
+
+
+def _log_split_index_q(num_tokens: int, local: bool) -> None:
+    """Once per traced split bucket: where its index_q came from."""
+    if (num_tokens, local) in _split_index_q_logged:
+        return
+    _split_index_q_logged.add((num_tokens, local))
+    print(
+        f"MiniMax M3 split index scoring T={num_tokens}: index_q "
+        + (
+            "local (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1, no TP all-gather)"
+            if local
+            else "TP all-gather"
+        ),
+        flush=True,
+    )
 
 
 def index_split_max_tokens() -> int:

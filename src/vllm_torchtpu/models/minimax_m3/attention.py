@@ -33,11 +33,13 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.utils import replace_parameter
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.logger import init_logger
@@ -270,6 +272,122 @@ def norm_rope_heads(
     return op(qkv, cos_sin, weight)
 
 
+def index_q_local_window(num_tokens: int) -> bool:
+    """TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: whether a step of `num_tokens`
+    (padded) rows is in the split scoring's window
+    (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS), the steps whose index_q
+    of every index head is computed locally."""
+    return (
+        max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS)
+        <= num_tokens
+        <= envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS
+    )
+
+
+def extra_index_q_columns(
+    gathered_cols: torch.Tensor,
+    gathered_scales: torch.Tensor,
+    own_head: int,
+    kv_head_replicas: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The other index heads' index_q weight columns and scales, in head
+    order, from every TP rank's (``gathered_cols [TP, K, D]``,
+    ``gathered_scales [TP, D]``; head h lives on ranks ``h * replicas ..``):
+    ``[K, (H - 1) * D]`` and ``[(H - 1) * D]``."""
+    tp = gathered_cols.shape[0]
+    heads = [h for h in range(tp // kv_head_replicas) if h != own_head]
+    cols = torch.cat([gathered_cols[h * kv_head_replicas] for h in heads], dim=1)
+    scales = torch.cat([gathered_scales[h * kv_head_replicas] for h in heads])
+    return cols, scales
+
+
+def merge_index_q_heads(
+    index_q: torch.Tensor, extra: torch.Tensor, own_head: int
+) -> torch.Tensor:
+    """Every index head's queries ``[T, H, D]`` from this rank's
+    ``index_q [T, 1, D]`` and the other heads' ``extra [T, H - 1, D]`` (head
+    order without `own_head`), the order the split scoring's TP all-gather
+    gives."""
+    return torch.cat([extra[:, :own_head], index_q, extra[:, own_head:]], dim=1)
+
+
+@torch.no_grad()
+def extend_index_q_columns(attn: "MiniMaxM3SparseAttention") -> None:
+    """TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL, after loading (a gloo collective
+    over TP): append the other index heads' index_q columns, with their
+    per-channel scales, to this rank's qkv_proj weight, so its GEMM emits
+    ``[q | k | v | index_q | index_k | other index_q heads]``. The columns are
+    their owner ranks' e4m3 bytes and power-of-two scales, so each output
+    column is the owner's (same K contraction); the split scoring then reads
+    them in place of its index_q TP all-gather."""
+    from vllm_torchtpu.models.minimax_m3.sp_o_proj import _all_gather_cpu
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    lin = attn.qkv_proj
+    w = lin.weight.data
+    d = attn.head_dim
+    if not (
+        w.dtype == torch.float8_e4m3fn
+        and w.dim() == 2
+        and getattr(lin, WEIGHT_FLIPPED_ATTR, False)
+        and w.shape[1] == (attn.num_heads + 3 * attn.num_kv_heads + 1) * d
+    ):
+        raise RuntimeError(
+            "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL needs the e4m3 [K, N] qkv_proj weight "
+            f"with per-channel scales; got {w.dtype} {tuple(w.shape)}."
+        )
+    off = (attn.num_heads + 2 * attn.num_kv_heads) * d
+    device = w.device
+    # gloo carries no 8-bit float: send the bytes as int32.
+    cols = _all_gather_cpu(w[:, off : off + d].cpu().contiguous().view(torch.int32))
+    cols = cols.view(torch.float8_e4m3fn)
+    scale = lin.weight_scale.data
+    scales = _all_gather_cpu(scale[off : off + d].float())
+    rank = get_tensor_model_parallel_rank()
+    if not torch.equal(
+        cols[rank].view(torch.uint8), w[:, off : off + d].cpu().view(torch.uint8)
+    ):
+        raise RuntimeError("index_q column gather returned another rank's bytes")
+    extra, extra_scale = extra_index_q_columns(
+        cols, scales, attn.index_q_own_head, attn.kv_head_replicas
+    )
+    weight = torch.cat([w, extra.to(device)], dim=1)
+    new_scale = torch.cat([scale, extra_scale.to(scale.dtype).to(device)])
+    replace_parameter(lin, "weight", nn.Parameter(weight, requires_grad=False))
+    replace_parameter(lin, "weight_scale", nn.Parameter(new_scale, requires_grad=False))
+    if device.type == "tpu":
+        synchronize_tensors([lin.weight, lin.weight_scale])
+
+
+def extend_all_index_q_columns(root: nn.Module) -> int:
+    """`extend_index_q_columns` on every MiniMax M3 attention under `root`
+    that computes index_q locally; returns how many."""
+    count = 0
+    for module in root.modules():
+        if isinstance(module, MiniMaxM3SparseAttention) and module.index_q_extra_heads:
+            extend_index_q_columns(module)
+            count += 1
+    if count:
+        m = next(
+            m
+            for m in root.modules()
+            if isinstance(m, MiniMaxM3SparseAttention) and m.index_q_extra_heads
+        )
+        logger.warning(
+            "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1: %d layers compute all %d index heads' "
+            "index_q locally (qkv_proj +%d columns, %s; own head %d) for split "
+            "steps of %d..%d tokens, no index_q TP all-gather.",
+            count,
+            m.index_q_extra_heads + 1,
+            m.index_q_extra_heads * m.head_dim,
+            tuple(m.qkv_proj.weight.shape),
+            m.index_q_own_head,
+            max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS),
+            envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS,
+        )
+    return count
+
+
 def _step_rows(pieces: list[torch.Tensor]) -> torch.Tensor:
     """Rows of the all-gathered pieces (piece i: every rank's i-th row block
     of its shard) back in step order."""
@@ -488,13 +606,35 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.index_reuse_full = None if plan is None else plan.is_full(layer_id)
         # A DCP group over one KV head reads q head-major (`get_msa_dcp_op`).
         self.q_head_major = self.dcp_size > 1 and self.dcp_kv_heads == 1
+        # TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: index heads this rank computes
+        # beyond its own for the split scoring (0 = off), and its own head.
+        self.index_q_extra_heads = 0
+        self.index_q_own_head = get_tensor_model_parallel_rank() // self.kv_head_replicas
+        if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL:
+            if (
+                self.dcp_size > 1
+                and self.fp4
+                and envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS
+                and self.num_kv_heads == 1
+                and config.num_key_value_heads > 1
+                and tp_size == config.num_key_value_heads * self.kv_head_replicas
+            ):
+                self.index_q_extra_heads = config.num_key_value_heads - 1
+            else:
+                logger.warning_once(
+                    "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1 refused: needs DCP, the int4 "
+                    "KV cache, TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS and one KV "
+                    "head per rank."
+                )
+        norm_rope_args = (self.num_heads, self.num_kv_heads, self.head_dim, eps)
         self.norm_rope_op = get_qk_norm_rope_op(
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            eps,
-            self.q_head_major,
+            *norm_rope_args, self.q_head_major, self.index_q_extra_heads
         )
+        self.norm_rope_local_op = None
+        if self.index_q_extra_heads:
+            self.norm_rope_local_op = get_qk_norm_rope_op(
+                *norm_rope_args, self.q_head_major, self.index_q_extra_heads, True
+            )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -571,7 +711,13 @@ class MiniMaxM3SparseAttention(nn.Module):
             qkv = _step_rows([self._qkv(p) for p in hidden_states])
         elif qkv is None:
             qkv = self._qkv(hidden_states)
-        q, k, v, index_q, index_k = norm_rope_heads(
+        num_tokens = qkv.shape[0]
+        # TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: split-window steps also norm and
+        # rotate the other index heads' columns (static per bucket).
+        local = self.norm_rope_local_op is not None and index_q_local_window(
+            num_tokens
+        )
+        heads = norm_rope_heads(
             qkv,
             positions,
             self.num_heads,
@@ -579,10 +725,10 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.head_dim,
             (self.q_norm, self.k_norm, self.index_q_norm, self.index_k_norm),
             self.rotary_emb,
-            self.norm_rope_op,
+            self.norm_rope_local_op if local else self.norm_rope_op,
             getattr(self, norm_hoist.QK_TABLE, None),
         )
-        num_tokens = qkv.shape[0]
+        q, k, v, index_q, index_k = heads[:5]
         if not self.q_head_major:
             q = q.view(num_tokens, self.num_heads, self.head_dim)
         metadata = get_forward_context().attn_metadata
@@ -596,10 +742,23 @@ class MiniMaxM3SparseAttention(nn.Module):
             layer_metadata = metadata[self.kv_cache.prefix]
             assert isinstance(layer_metadata, AttentionMetadata)
             index_q = index_q.view(num_tokens, self.num_kv_heads, self.index_head_dim)
+            if local:
+                extra = {
+                    "index_q_all": merge_index_q_heads(
+                        index_q,
+                        heads[5].view(
+                            num_tokens, self.index_q_extra_heads, self.index_head_dim
+                        ),
+                        self.index_q_own_head,
+                    )
+                }
+            else:
+                extra = {}
             if self.index_shards > 1:
                 # Every rank scores all index heads on its share of the keys.
                 index_q = get_tp_group().all_gather(index_q.contiguous(), dim=1)
-            extra = {"dcp_rank": self.dcp_rank} if self.dcp_size > 1 else {}
+            if self.dcp_size > 1:
+                extra["dcp_rank"] = self.dcp_rank
             if self.scale_cache is not None:
                 extra["scale_cache"] = self.scale_cache.kv_cache
                 if self.dcp_size > 1:
