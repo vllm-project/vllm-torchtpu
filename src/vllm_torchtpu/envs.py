@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_TOP_TOKENS: bool = False
     VLLM_TPU_VERIFY_FUSED: bool = False
     VLLM_TPU_DRAFT_SEED_FUSED: bool = False
+    VLLM_TPU_SPEC_TAIL_COMPILED: bool = False
     VLLM_TPU_DRAFT_ASM_FOLD: bool = False
     VLLM_TPU_DRAFT_ASM_CHECK_STEPS: int = 0
     VLLM_TPU_DRAFT_ASM_AB: str = ""
@@ -1386,6 +1387,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Async draft seed + input shift/scatter + gather pad as one program
     # (eagle3._async_seed_inputs_impl).
     "VLLM_TPU_DRAFT_SEED_FUSED": env_bool("VLLM_TPU_DRAFT_SEED_FUSED", default=False),
+    # Compile the async spec-decode substitution tail into one steady-decode
+    # program (read by spec_decode/draft_asm.py and Qwen38Runner).
+    "VLLM_TPU_SPEC_TAIL_COMPILED": env_bool(
+        "VLLM_TPU_SPEC_TAIL_COMPILED", default=False
+    ),
     # Draft ASM fold (spec_decode/draft_asm.py): on steady async decode verify
     # steps, fold step-1 seq_lens / tail bonus / rejected into seed, step-1
     # positions into carry, and the stride-(1+K) substitution source into the
