@@ -866,17 +866,6 @@ def test_a_check_where_the_mirrors_agree_ends_the_mismatch_run(monkeypatch):
     assert controller.counters()["device_steps"] == 2
 
 
-def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
-    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
-    engine.add("a", 5, temperature=0.8)
-    engine.run(2)
-    assert engine.controller.slots.slot_of("a") != NO_SLOT
-    engine.sched.preempt("a")
-    output = engine.step()
-    assert output.total_num_scheduled_tokens == 0
-    assert engine.controller.slots.slot_of("a") == NO_SLOT
-
-
 def test_a_preempted_request_leaves_the_logits_processor_requests(monkeypatch):
     """A preempted request leaves `_logits_processor_reqs` with its slot, as
     a finished one does, and is back in it once it resumes as a new
@@ -899,3 +888,14 @@ def test_a_preempted_request_leaves_the_logits_processor_requests(monkeypatch):
     update_states()
     assert controller.slots.slot_of("b") != NO_SLOT
     assert controller._logits_processor_reqs == {"b"}
+
+
+def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    engine.add("a", 5, temperature=0.8)
+    engine.run(2)
+    assert engine.controller.slots.slot_of("a") != NO_SLOT
+    engine.sched.preempt("a")
+    output = engine.step()
+    assert output.total_num_scheduled_tokens == 0
+    assert engine.controller.slots.slot_of("a") == NO_SLOT
