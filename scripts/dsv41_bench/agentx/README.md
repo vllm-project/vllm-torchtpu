@@ -1,0 +1,51 @@
+# AgentX c256 on one v7x-8
+
+Replays the InferenceX AgentX trace (agentx-harness 1.0.14) at 256 users for
+3600 s against a server started by `run.py`. The server runs with the GB200
+speculative config verbatim (DSpark K=5, probabilistic drafting, synthetic
+acceptance 3.51) and the settings in `recipe_c256_v7x8.env`.
+
+## Run
+
+From this tree, in a pod of the CI image the numbers below were measured on:
+
+```
+us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torchtpu:12265418edc66d63704a0575fa17b45b6b7f4bfc-v0.31.1rc0
+(sha256:c8a2a7f32da95e2cf0a28fff1694113cd7093a1a443fad01e48cc195e33aad95;
+ torch-tpu 0.2.0rc1, libtpu 0.0.50, jax 0.11.2)
+```
+
+```bash
+set -a; . scripts/dsv41_bench/agentx/recipe_c256_v7x8.env; set +a
+bash .buildkite/scripts/run_dsv41_benchmark.sh decode_agentx \
+  gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash "$OUT/run"
+```
+
+Pass every variable in the recipe. `--gpu-memory-utilization 0.93` alone
+does not reproduce the memory layout, because the premapped host buffer,
+the slots per rank and the libtpu flags change it too.
+
+The server takes about 12 minutes to start with a warm compile cache, and
+longer when the cache is cold. It then runs a fixed decode bench as a
+warm-up, then the sweep (`agentx_sweep.sh`). The sweep includes the
+harness's own cache warm-up of about 20 minutes, so a 900 s level takes
+about 37 minutes. The sweep writes
+`$OUT/run/benchmark/agentx/summary.tsv` with one row per level, as follows:
+
+- x = 1000 / p90 TPOT (ms)
+- tokens per $ = tok/s / 4 chips × 3600 / $1.21 per chip-hour
+
+To check a single change, set `DSV41_AGENTX_SECONDS=900` and change one
+variable. Compare against GPUs only at 3600 s.
+
+## Expected (v7x-8, c256)
+
+| Recipe | Seconds | tokens per $ (M) | x (1/p90 TPOT) |
+|---|---|---|---|
+| without the last two variables | 3600 | 922.6 | 119.7 |
+| without the last two variables | 900 | 686.2 | 120.4 |
+| + `VLLM_TPU_SRPT_ORDER_WAITING=1` | 900 | 701.3 | 122.0 |
+| + `VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET=1` (the full recipe) | 900 | 752.4 | 115.3 |
+
+The 900 s runs score lower than the 3600 s run because the first minutes of
+cache warm-up weigh more in a short run.
