@@ -342,6 +342,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
     # GLM-5.3-Flash custom-op registration and dsa indexer op construction.
     "vllm_torchtpu/models/vllm/glm5_next/model.py",
+    "vllm_torchtpu/models/vllm/glm5_next/mtp.py",
     "vllm_torchtpu/models/vllm/glm5_next/dsa_indexer.py",
 )
 

@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Hugging Face repo | `zai-org/GLM-5.3-Flash` |
-| Architecture classes | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM` (`model_type: glm5_next`) |
+| Architecture classes | `Glm5NextForConditionalGeneration`, `Glm5NextForCausalLM`, `Glm5NextMTPModel` (`model_type: glm5_next`) |
 | Code | `src/vllm_torchtpu/models/vllm/glm5_next/`, `src/vllm_torchtpu/layers/adapter/custom_ops/glm53_*`, `src/vllm_torchtpu/kernels/glm53_dsa/` |
 
 ## Model summary
