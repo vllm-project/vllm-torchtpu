@@ -6669,7 +6669,7 @@ class TPUModelRunner(GPUModelRunner):
         if envs.VLLM_TPU_MOE_ROUTE_DUMP:
             from vllm_torchtpu.models.vllm.qwen4_exp import routing_dump
 
-            routing_dump.bind(self.model)
+            routing_dump.bind(self.model, self.max_num_tokens)
         if envs.VLLM_TPU_LAYER_DIGEST:
             from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 

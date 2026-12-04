@@ -2,10 +2,13 @@
 """Debug-only dump of the target's MoE routing on sampled verify steps.
 
 ``VLLM_TPU_MOE_ROUTE_DUMP=N``: every target MoE layer that the fused MoE decode
-kernel armed writes its step's valid-row count and the first N rows of its
-``topk_ids`` into a module buffer (``fused_moe_decode``), with the same
-donating row update as the QSA selection dump (selection_dump.py). Row 0 of the
-buffer holds the count in every column, rows 1.. the routing.
+kernel armed writes its step's valid-row count and its ``topk_ids`` into a
+module buffer (``fused_moe_decode``), with the same donating row update as the
+QSA selection dump (selection_dump.py); the runner saves the first N rows. Row 0
+of the buffer holds the count in every column, rows 1.. the routing. The buffer
+has a row for every row a step can have (``bind``), so the write takes no slice
+of the traced row count: a slice to a constant guards that count, and next to
+the QSA row-shard guard (at most 64 slots x 4 rows) a 256-row slice pins it.
 ``VLLM_TPU_MOE_ROUTE_DUMP_AT`` picks the steps, ``"<start>:<dt>:<n>"``: start
 ``xprof`` takes the first sample on the first verify step after this worker's
 profiler starts, so the counts come from the steps the trace times; a number
@@ -61,21 +64,28 @@ def _moe_layers(model) -> list[tuple[str, torch.nn.Module]]:
     ]
 
 
-def bind(target_model) -> int:
-    """Registers the dump buffer on every target MoE layer; returns the count."""
+def bind(target_model, max_num_tokens: int) -> int:
+    """Registers the dump buffer on every target MoE layer; returns the count.
+
+    max_num_tokens: the largest padded step (the runner's last token bucket)."""
     rows = envs.VLLM_TPU_MOE_ROUTE_DUMP
     if not rows:
         return 0
     layers = _moe_layers(target_model)
     for _, layer in layers:
         buf = torch.full(
-            (rows + 1, layer.moe_config.experts_per_token),
+            (max(rows, max_num_tokens) + 1, layer.moe_config.experts_per_token),
             -1,
             dtype=torch.int32,
             device=layer.w13_weight.device,
         )
         layer.register_buffer("_routing_dump", buf, persistent=False)
-    logger.info("MoE routing dump: %d target layers, %d rows each", len(layers), rows)
+    logger.info(
+        "MoE routing dump: %d target layers, %d rows saved, buffers of %d rows",
+        len(layers),
+        rows,
+        max(rows, max_num_tokens) + 1,
+    )
     return len(layers)
 
 
@@ -137,8 +147,11 @@ def after_forward(runner, num_reqs: int, num_tokens: int, chunk_index: int) -> N
     layers = _moe_layers(runner.model)
     if not layers or getattr(layers[0][1], "_routing_dump", None) is None:
         return
-    dumps = np.stack([layer._routing_dump.cpu().numpy() for _, layer in layers])
-    rows = min(int(num_tokens), dumps.shape[1] - 1)
+    rows = min(int(num_tokens), envs.VLLM_TPU_MOE_ROUTE_DUMP)
+    dumps = np.stack(
+        [layer._routing_dump[: rows + 1].cpu().numpy() for _, layer in layers]
+    )
+    rows = min(rows, dumps.shape[1] - 1)
     meta = {
         "sample": sample,
         "elapsed": now - _state["first"],

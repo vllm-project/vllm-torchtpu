@@ -934,16 +934,17 @@ def fused_moe_decode(
 def _write_routing_dump(quant_method, dump, x, topk_ids) -> None:
     """Records the step's valid-row count and routing (VLLM_TPU_MOE_ROUTE_DUMP).
 
-    Row 0 holds the count in every column, rows 1.. the leading topk_ids; the
-    runner saves them on sampled steps (models/vllm/qwen4_exp/routing_dump.py)."""
+    Row 0 holds the count in every column, rows 1.. the topk_ids; the runner
+    saves them on sampled steps (models/vllm/qwen4_exp/routing_dump.py). The
+    buffer holds every row a step can have, so topk_ids goes in unsliced: a
+    slice to a constant would guard the traced row count."""
     if fused_moe_decode_masks_padding(quant_method) or envs.TPU_MOE_SKIP_PADDED_TOKENS:
         # The op's own count when it masks padding (one op per step after CSE).
         count = token_padding.local_valid_count(x.shape[0])
     else:
-        count = torch.full((1,), x.shape[0], dtype=torch.int32, device=x.device)
+        count = torch.zeros(1, dtype=torch.int32, device=x.device) + x.shape[0]
     head = count.to(torch.int32).view(1, 1).expand(1, dump.shape[1])
-    rows = topk_ids[: dump.shape[0] - 1].to(torch.int32)
-    update_rows_(dump, torch.cat([head, rows], dim=0))
+    update_rows_(dump, torch.cat([head, topk_ids.to(torch.int32)], dim=0))
 
 
 def arm_runner_models(model_runner: Any) -> int:

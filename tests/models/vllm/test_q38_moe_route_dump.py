@@ -142,7 +142,45 @@ def test_fused_moe_decode_writes_the_count_and_routing(monkeypatch, masked):
     assert dump[0].tolist() == [3 if masked else 4] * 10
     assert torch.equal(dump[1:5], ids.to(torch.int32))
     assert bool((dump[5:] == -1).all())
-    # More rows than the buffer holds: the leading rows only.
-    small = torch.full((3, 10), -1, dtype=torch.int32)
-    fmd._write_routing_dump(object(), small, torch.zeros(4, 16), ids)
-    assert torch.equal(small[1:], ids[:2].to(torch.int32))
+
+
+def test_fused_moe_decode_write_keeps_the_row_count_dynamic(monkeypatch):
+    # The branch stands for the QSA row-shard guard (at most 64 slots x 4 rows);
+    # traced at that bound, the write must add no guard that pins the count.
+    from vllm_torchtpu.layers.adapter import fused_moe_decode as fmd
+
+    monkeypatch.setattr(
+        fmd, "update_rows_", lambda buf, rows: buf.add_(rows.sum().to(buf.dtype))
+    )
+    monkeypatch.setattr(fmd, "fused_moe_decode_masks_padding", lambda qm: True)
+    monkeypatch.setattr(
+        fmd.token_padding,
+        "local_valid_count",
+        lambda n: torch.zeros(1, dtype=torch.int32) + n,
+    )
+    dump = torch.zeros(257, 10, dtype=torch.int32)
+
+    def step(x):
+        if x.shape[0] <= 64 * 4:
+            fmd._write_routing_dump(None, dump, x, x[:, :10].to(torch.int64))
+        return x + 1
+
+    torch._dynamo.reset()
+    x = torch.ones(256, 16)
+    torch._dynamo.mark_dynamic(x, 0)
+    torch.compile(step, backend="eager", fullgraph=True)(x)
+    # The count row (256 in all 10 columns) and 256 x 10 routing ids of 1.
+    assert int(dump[0, 0]) == 256 * 10 + 256 * 10
+
+
+def test_saves_at_most_n_rows_of_a_larger_buffer(monkeypatch, dump):
+    out, _ = dump
+    monkeypatch.setenv("VLLM_TPU_MOE_ROUTE_DUMP_AT", "0:1:1")
+    layers = _layers(2, 96)
+    monkeypatch.setattr(routing_dump, "_moe_layers", lambda model: layers)
+    for _, layer in layers:
+        layer._routing_dump[1:] = torch.arange(96 * 10, dtype=torch.int32).view(96, 10)
+    routing_dump.after_forward(_runner(20, 4), 20, 80, 0)
+    z = np.load(out / "moeroute" / "sample00.npz")
+    assert z["topk_ids"].shape == (2, 64, 10)
+    assert np.array_equal(z["topk_ids"][1], layers[1][1]._routing_dump[1:65].numpy())
