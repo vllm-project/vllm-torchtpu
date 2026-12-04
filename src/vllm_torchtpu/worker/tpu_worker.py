@@ -978,15 +978,18 @@ class TPUWorker(WorkerBase):
 
         pin_mode = envs.VLLM_TPU_CPU_PIN
         pin_requested = pin_mode != "off" or cpu_pinning.enabled(self.vllm_config)
+        diag_requested = (
+            envs.VLLM_TPU_CPU_PROBE_S > 0 or envs.VLLM_TPU_CPU_IRQ_DUMP_S > 0
+        )
         if pin_requested:
             if self.parallel_config.numa_bind:
                 logger.info("CPU pin skipped: --numa-bind is set")
-                if envs.VLLM_TPU_CPU_PROBE_S > 0:
+                if diag_requested:
                     cpu_pinning.apply(self.rank, self.local_rank, mode="off")
             else:
                 effective_mode = pin_mode if pin_mode != "off" else "numa"
                 cpu_pinning.apply(self.rank, self.local_rank, mode=effective_mode)
-        elif envs.VLLM_TPU_CPU_PROBE_S > 0:
+        elif diag_requested:
             cpu_pinning.apply(self.rank, self.local_rank, mode="off")
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
