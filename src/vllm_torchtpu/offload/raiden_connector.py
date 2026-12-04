@@ -477,7 +477,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 # late_store: the source blocks are reallocated this step;
                 # submit now (no fence needed for old contents) and drain the
                 # save below, before a load or the forward overwrites them.
-                manager.submit_store_job(job_id, dst_spec.keys, device_block_ids)
+                manager.submit_store_job(
+                    job_id, dst_spec.keys, device_block_ids, paced=False
+                )
                 late_ids.add(job_id)
                 assert self._write_back is not None
                 self._write_back.counters["late_store_jobs"] += 1

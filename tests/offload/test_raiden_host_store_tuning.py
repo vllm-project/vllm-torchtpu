@@ -83,6 +83,7 @@ def test_parse_like_env_vars():
         {"contiguous_alloc_scan_factor": True},
         {"contiguous_alloc_scan_factor": 2.5},
         {"contiguous_alloc_scan_factor": "+3"},
+        {"max_inflight_load_mib": "1.0"},
     ],
 )
 def test_bad_values_raise(extra):
@@ -93,7 +94,9 @@ def test_bad_values_raise(extra):
 @pytest.mark.parametrize(
     "extra, match",
     [
+        ({"max_inflight_store_mib": -1}, "max_inflight_store_mib must be >= 0"),
         ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
+        ({"max_inflight_load_runs": 12}, "max_inflight_load_runs needs"),
     ],
 )
 def test_values_that_cannot_take_effect_raise(extra, match):
@@ -377,6 +380,9 @@ def test_scheduler_installs_contiguous_alloc_only_when_asked(factor):
 _SERVED = {
     "host_order_dma": True,
     "contiguous_alloc_scan_factor": 3,
+    "max_inflight_load_mib": 128,
+    "max_inflight_store_mib": 16,
+    "max_inflight_load_runs": 12,
 }
 
 
@@ -410,4 +416,8 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager():
     with patch.object(rs, "RaidenOffloadingManager") as manager_cls:
         spec.get_manager()
     kwargs = manager_cls.call_args.kwargs
+    sub_block = spec._sub_block_bytes
     assert kwargs["host_order_dma"] is True
+    assert kwargs["max_inflight_load_sub_blocks"] == (128 << 20) // sub_block
+    assert kwargs["max_inflight_store_sub_blocks"] == (16 << 20) // sub_block
+    assert kwargs["max_inflight_load_runs"] == 12
