@@ -290,25 +290,19 @@ def extra_index_q_columns(
     own_head: int,
     kv_head_replicas: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The other index heads' index_q weight columns and scales, in head
-    order, from every TP rank's (``gathered_cols [TP, K, D]``,
-    ``gathered_scales [TP, D]``; head h lives on ranks ``h * replicas ..``):
-    ``[K, (H - 1) * D]`` and ``[(H - 1) * D]``."""
+    """Every index head's index_q weight columns and scales, in head order,
+    from every TP rank's (``gathered_cols [TP, K, D]``, ``gathered_scales
+    [TP, D]``; head h lives on ranks ``h * replicas ..``): ``[K, H * D]`` and
+    ``[H * D]``. This rank's own head is included: a width of a whole number
+    of 256-column MXU tiles keeps each column's contraction the owner's
+    (a partial last tile did not, TPU check j-ffbda35d), and the split
+    scoring reads the result as is."""
+    del own_head
     tp = gathered_cols.shape[0]
-    heads = [h for h in range(tp // kv_head_replicas) if h != own_head]
+    heads = list(range(tp // kv_head_replicas))
     cols = torch.cat([gathered_cols[h * kv_head_replicas] for h in heads], dim=1)
     scales = torch.cat([gathered_scales[h * kv_head_replicas] for h in heads])
     return cols, scales
-
-
-def merge_index_q_heads(
-    index_q: torch.Tensor, extra: torch.Tensor, own_head: int
-) -> torch.Tensor:
-    """Every index head's queries ``[T, H, D]`` from this rank's
-    ``index_q [T, 1, D]`` and the other heads' ``extra [T, H - 1, D]`` (head
-    order without `own_head`), the order the split scoring's TP all-gather
-    gives."""
-    return torch.cat([extra[:, :own_head], index_q, extra[:, own_head:]], dim=1)
 
 
 @torch.no_grad()
@@ -353,7 +347,7 @@ def extend_index_q_columns(attn: "MiniMaxM3SparseAttention") -> None:
     )
     extra_scale = extra_scale.to(scale.dtype).to(device)
     if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE:
-        # Its own [K, (H - 1) * D] GEMM on split-window steps only; the qkv
+        # Its own [K, H * D] GEMM on split-window steps only; the qkv
         # GEMM keeps its weight.
         attn.index_q_extra_proj = _IndexQExtraProj(
             extra.to(device).contiguous(), extra_scale, lin
@@ -411,7 +405,7 @@ def extend_all_index_q_columns(root: nn.Module) -> int:
             "index_q locally (%s +%d columns, %s; own head %d) for split "
             "steps of %d..%d tokens, no index_q TP all-gather.",
             count,
-            m.index_q_extra_heads + 1,
+            m.index_q_extra_heads,
             "separate GEMM" if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE else "qkv_proj",
             m.index_q_extra_heads * m.head_dim,
             tuple(
@@ -659,7 +653,7 @@ class MiniMaxM3SparseAttention(nn.Module):
                 and config.num_key_value_heads > 1
                 and tp_size == config.num_key_value_heads * self.kv_head_replicas
             ):
-                self.index_q_extra_heads = config.num_key_value_heads - 1
+                self.index_q_extra_heads = config.num_key_value_heads
             else:
                 logger.warning_once(
                     "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1 refused: needs DCP, the int4 "
@@ -795,13 +789,10 @@ class MiniMaxM3SparseAttention(nn.Module):
             assert isinstance(layer_metadata, AttentionMetadata)
             index_q = index_q.view(num_tokens, self.num_kv_heads, self.index_head_dim)
             if local:
+                # Every index head, in the all-gather's head order.
                 extra = {
-                    "index_q_all": merge_index_q_heads(
-                        index_q,
-                        heads[5].view(
-                            num_tokens, self.index_q_extra_heads, self.index_head_dim
-                        ),
-                        self.index_q_own_head,
+                    "index_q_all": heads[5].view(
+                        num_tokens, self.index_q_extra_heads, self.index_head_dim
                     )
                 }
             else:

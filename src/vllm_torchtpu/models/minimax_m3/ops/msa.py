@@ -1627,7 +1627,6 @@ def _get_msa_dcp_fp4_op(
                 index_q = tp_group.all_gather(index_q.contiguous(), dim=1)[
                     :, ::kv_head_replicas
                 ].contiguous()
-            _log_split_index_q(k.shape[0], index_q_all is not None)
             if kv_heads > 1:
                 k, v = _gather_group_rows(
                     (k, v), group, dcp, kv_head_replicas, dcp_rank
@@ -1866,23 +1865,6 @@ def _get_msa_dcp_fp4_op(
 
     op.index_reuse = reuse
     return op
-
-
-_split_index_q_logged: set[tuple[int, bool]] = set()
-
-
-def _log_split_index_q(num_tokens: int, local: bool) -> None:
-    """Once per traced split bucket: where its index_q came from."""
-    if (num_tokens, local) in _split_index_q_logged:
-        return
-    _split_index_q_logged.add((num_tokens, local))
-    logger.info(
-        "MiniMax M3 split index scoring T=%d: index_q %s",
-        num_tokens,
-        "local (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1, no TP all-gather)"
-        if local
-        else "TP all-gather",
-    )
 
 
 def index_split_max_tokens() -> int:

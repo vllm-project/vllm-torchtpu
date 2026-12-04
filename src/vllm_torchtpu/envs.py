@@ -2722,8 +2722,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", 0
     ),
     # With TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS (DCP, int4 KV cache, one
-    # KV head per rank): each rank's qkv_proj also holds the other index
-    # heads' index_q columns (+ (H - 1) * 128 columns, gathered once after
+    # KV head per rank): each rank's qkv_proj also holds every index head's
+    # index_q columns (+ H * 128 columns, gathered once after
     # loading), and split-window steps norm + rotate them locally instead of
     # the index_q TP all-gather (same bits; redundant compute, no FLOPs
     # skipped). Default off.

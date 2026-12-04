@@ -27,7 +27,7 @@ per layer at 8K tokens on the c4 twin, j-db4e365d). With ``q_head_major``
 q comes out ``[nq, T, D]``, the layout the DCP attention reads.
 
 With ``extra_index_heads`` (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL) qkv carries
-that many more index_q heads after index_k (the other TP ranks' index heads,
+that many more index_q heads after index_k (every index head, own included,
 `attention.extend_index_q_columns`); ``emit_extra`` norms and rotates them
 like index_q (same weight row, same code, so the same bits as their owner
 rank's index_q) into a sixth output ``[T, extra * D]``.
