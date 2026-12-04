@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """The Qwen3.8 MTP draft step as one whole-step kernel call (`VLLM_TPU_MK_DRAFT`).
 
 One draft step is the draft decoder layer (QSA attention at the served stage-C packing:

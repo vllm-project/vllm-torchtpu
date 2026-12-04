@@ -16,8 +16,19 @@ bound (and with it the shared QSA ops), so it must bind the buffers then."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch import nn
+
+# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608 (not on main yet)",
+        allow_module_level=True,
+    )
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan
 from vllm_torchtpu.models.qwen4_exp.experimental import mtp as mtp_module

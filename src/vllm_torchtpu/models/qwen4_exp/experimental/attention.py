@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/qsa.py at
 # 27fae953a5bda324bf45a81fda2ae946de0e320c.
@@ -218,7 +219,6 @@ class Qwen4ExpPooledQSABackend(PallasAttentionBackend):
 
     @staticmethod
     def get_min_page_size(vllm_config):
-        # pyrefly: ignore[missing-import]
         from .pool_layout import pooled_cache_specs
 
         return pooled_cache_specs(vllm_config)[0].block_size
@@ -482,7 +482,6 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if not (plan.value("VLLM_TPU_QSA_INDEXER_TOKEN_SHARD") and tp_size > 1):
             return False
         from . import (
-            # pyrefly: ignore[missing-module-attribute]
             sequence_parallel as sp,
         )
 

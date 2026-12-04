@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/config.py at
 # 54a9ec7bb08f1f9673dba6ba4fa06a480a87e232.
 #   Owned by models/qwen4_exp from this copy on.

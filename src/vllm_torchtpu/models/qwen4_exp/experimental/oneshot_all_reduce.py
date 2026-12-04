@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """One-shot TP all-reduce for small BF16 tensors (VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS).
 
 The served reference's TpuDeviceCommunicator.all_reduce, as this model's

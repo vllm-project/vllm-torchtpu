@@ -25,6 +25,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608 (not on main yet)",
+        allow_module_level=True,
+    )
+
 import tests.models.qwen4_exp.experimental.kernels.test_mtp_draft_rows as mtp_rows
 from tests.models.qwen4_exp.experimental.kernels.test_indexer_shard import (  # noqa: F401 (fixtures)
     assert_same_selection,

@@ -17,7 +17,21 @@ the request that disagrees; the stock-vs-MK diff helper."""
 import logging
 from types import SimpleNamespace
 
+import pytest
 import torch
+
+# TODO(DRZDONG): drop this guard once #2608, #2627 are on main. Until then the shared
+# code this module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.compilation.graph_fingerprint import (
+        mark_rank_dependent,  # noqa: F401
+    )
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608, #2627 (not on main yet)",
+        allow_module_level=True,
+    )
 
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (
     qwen38_driver as qd,

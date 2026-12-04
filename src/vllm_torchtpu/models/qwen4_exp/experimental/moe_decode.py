@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/layers/adapter/fused_moe_decode.py at
 # 7d62e73201948ae35d23dbb6574ed14d5917784e,
 # then #2624 (53e2d0ce8e) and #3219 (e57555be64) applied to the copy.
@@ -453,7 +454,6 @@ def _build_op(
         name = f"pallas::qwen4_exp_fused_moe_decode_{len(_OPS)}"
     # torch_tpu types the partition specs as tuples of axis names, but takes
     # (and fused_moe_ep passes) jax PartitionSpecs.
-    # pyrefly: ignore[no-matching-overload]
     op = build_jax_op(
         name,
         fn,

@@ -18,6 +18,16 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+# TODO(DRZDONG): drop this guard once #3990 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu import model_features  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #3990 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.served_reference import (
     PARSERS,
     SERVED_ENV,
