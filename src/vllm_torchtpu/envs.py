@@ -369,6 +369,7 @@ if TYPE_CHECKING:
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
     VLLM_TPU_SAMPLING_COPY_FULL: bool = False
+    VLLM_TPU_L6_FENCE_SKIP: bool = False
 
 
 def env_with_choices(
@@ -2237,6 +2238,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SAMPLING_COPY_FULL": env_bool(
         "VLLM_TPU_SAMPLING_COPY_FULL", default=False
     ),
+    # Skip recording _record_input_staging_fence when no non-blocking H2D
+    # upload occurred since the previous fence site (runner/l6_fskip.py).
+    "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
 }
 
 

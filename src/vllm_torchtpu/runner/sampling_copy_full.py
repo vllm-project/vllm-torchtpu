@@ -32,6 +32,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 logger = init_logger(__name__)
 
@@ -50,8 +51,10 @@ def make_copy_slice(original, full: bool):
             and from_tensor.dtype == to_tensor.dtype
         )
         if full and same_1d:
+            _l6_fskip.S.n += 1
             to_tensor.copy_(from_tensor, non_blocking=True)
             return to_tensor[:length]
+        _l6_fskip.S.n += 1
         return original(from_tensor, to_tensor, length)
 
     setattr(copy_slice, _MARK, True)
