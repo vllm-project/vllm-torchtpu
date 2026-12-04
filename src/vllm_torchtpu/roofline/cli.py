@@ -1027,7 +1027,9 @@ def resolve_dtypes_from_args(
             w_dense=w_bytes,
             w_dense_source="flag",
             w_dense_dtype=args.weight_dtype,
-            **dict.fromkeys(dtypes.tied_to_dense, w_bytes),
+            lm_head=w_bytes if "lm_head" in dtypes.tied_to_dense else dtypes.lm_head,
+            router=w_bytes if "router" in dtypes.tied_to_dense else dtypes.router,
+            conv=w_bytes if "conv" in dtypes.tied_to_dense else dtypes.conv,
         )
         if _update_cli_diff_for_role(
             diffs,
