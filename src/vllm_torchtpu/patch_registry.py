@@ -197,6 +197,8 @@ PATCHES = (
         "vllm_torchtpu.core.producer_draft_cache:patch_draft_tier",
         ("engine_core",),
     ),
+    # Pin waiting requests' cached prefix (inert unless VLLM_TPU_PIN_WAITING_PREFIX).
+    Patch("vllm_torchtpu.core.pin_waiting_prefix:patch_pin_waiting_prefix", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

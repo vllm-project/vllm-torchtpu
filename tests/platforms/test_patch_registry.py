@@ -290,6 +290,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_arrival_touch",
         "patch_producer_draft_cache",
         "patch_draft_tier",
+        "patch_pin_waiting_prefix",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_kv_coord",
     ]
