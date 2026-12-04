@@ -516,3 +516,75 @@ def test_glm_stage_without_indexer_fingerprints_like_every_layer():
     assert stage_fp == full_fp
     assert set(full_payload["layouts"]) == {"mla.nope", "mla.rope"}
     assert fingerprint(full)[0] != full_fp
+
+
+def test_peer_package_versions_empty_is_none():
+    assert rlf.peer_package_versions("") is None
+    assert rlf.peer_package_versions("  ") is None
+
+
+def test_peer_package_versions_substitutes_only_the_two_wheels():
+    package_version = rlf.peer_package_versions(
+        " torch_tpu=0.1.1+release.2026.9.22.20261003154636 ; libtpu=0.0.47 "
+    )
+    assert package_version is not None
+    assert package_version("torch_tpu") == "0.1.1+release.2026.9.22.20261003154636"
+    assert package_version("libtpu") == "0.0.47"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "torch_tpu=0.1.1",
+        "libtpu=0.0.47",
+        "torch_tpu=0.1.1;libtpu=",
+        "torch_tpu=0.1.1;libtpu=0.0.47;jax=0.8",
+        "torch_tpu=0.1.1;torch_tpu=0.2.0;libtpu=0.0.47",
+        "torch_tpu 0.1.1;libtpu 0.0.47",
+    ],
+)
+def test_peer_package_versions_rejects_malformed(spec):
+    with pytest.raises(ValueError):
+        rlf.peer_package_versions(spec)
+
+
+def test_peer_versions_match_a_peer_with_those_wheels():
+    """A producer reporting the peer's wheels fingerprints like the peer, and
+    the measured geometry still enters the hash."""
+    peer_versions = {"torch_tpu": "peer-torch-tpu", "libtpu": "peer-libtpu"}
+    stand_in = rlf.peer_package_versions("torch_tpu=peer-torch-tpu;libtpu=peer-libtpu")
+    producer, producer_payload = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(),
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=stand_in,
+    )
+    peer, _ = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(),
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=peer_versions.__getitem__,
+    )
+    own, own_payload = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(),
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=_glm_versions,
+    )
+    assert producer == peer
+    assert producer != own
+    assert producer_payload["torch_tpu"] == "peer-torch-tpu"
+    assert producer_payload["libtpu"] == "peer-libtpu"
+    assert producer_payload["layouts"] == own_payload["layouts"]
+    assert producer_payload["page_tokens"] == own_payload["page_tokens"]
+
+    # The stand-in versions do not mask the measured geometry: a wider nope
+    # row still changes the fingerprint.
+    wider, wider_payload = rlf.measured_glm_layout_fingerprint(
+        _glm_manifest(nope_shape=(16, 1024, 4, 256)),
+        page_tokens=1024,
+        layout_getter=_glm_layout_getter,
+        package_version=stand_in,
+    )
+    assert wider_payload["layouts"] != producer_payload["layouts"]
+    assert wider != producer

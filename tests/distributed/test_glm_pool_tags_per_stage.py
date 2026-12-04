@@ -61,7 +61,7 @@ GLM_PP8 = (9, 10, 10, 10, 10, 10, 10, 9)
 NUM_LAYERS = 79
 CLASSES = ("mla.nope", "mla.rope", "dsa.idx")
 # A pipeline stage of this tree admits the SEQ_ALONG_LANE indexer page.
-STAGE_SAL = False
+STAGE_SAL = True
 
 # GLM-5.2's config.json facts the indexer and draft layers follow. vLLM's
 # IndexCache rule (deepseek_v2.py) gives layer l an indexer iff
@@ -739,6 +739,42 @@ def test_a_pipeline_stage_derives_the_partition_from_its_split(stage):
     assert _transfer_tags(manifest) == [f"{name}.s{stage}" for name in CLASSES]
 
 
+@pytest.mark.parametrize("order", ["interleaved", "half_split"])
+def test_every_pipeline_stage_registers_the_run_stage_tag_fingerprint(order):
+    # Each PP8 stage's own admission at the default split, then the layout
+    # fingerprint its worker registers with the run's wheels: every stage
+    # registers the stage-tag literal the decode leg registers too.
+    half = order == "half_split"
+    measured = rlf.measured_glm_layout_fingerprint
+
+    def run_wheels(*args, **kwargs):
+        kwargs["package_version"] = _run_wheels
+        return measured(*args, layout_getter=_glm_layout_getter, **kwargs)
+
+    for stage in range(PP):
+        worker = _pp_stage_worker()
+        worker.vllm_config.cache_config.cache_dtype = "auto"
+        manifest, _ = _admit(worker, _stage_layers(stage), stage=stage, per_stage=True)
+        assert _transfer_tags(manifest) == [f"{name}.s{stage}" for name in CLASSES]
+        with (
+            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=False),
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._raiden_glm_dcp_identity", return_value=False),
+            patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=STAGE_SAL),
+            patch(f"{_MOD}._glm_rope_half_split", return_value=(half, half)),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+            patch.object(rlf, "measured_glm_layout_fingerprint", run_wheels),
+        ):
+            worker._stage3_kimi = False
+            fingerprint, payload, page_tokens = worker._measure_stage3_layout(manifest)
+        assert page_tokens == PAGE
+        assert payload["indexer_layout"] == "seq_along_lane"
+        assert payload["pool_tag_layers"] == {
+            tag: list(layers) for tag, layers in GLM_PP8_TAG_LAYERS.items()
+        }
+        assert fingerprint == STAGE_TAG_GOLDEN[("run", order)]
+
+
 def test_a_pipeline_stage_follows_vllm_pp_layer_partition():
     worker = _pp_stage_worker()
     manifest, kwargs = _admit(
@@ -882,6 +918,9 @@ def test_stage_tags_without_glm_admission_warn():
 def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
     with (
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", "", create=True
+        ),
         patch.object(
             rlf, "measured_glm_layout_fingerprint", return_value=("fp", {})
         ) as measured,
@@ -895,6 +934,7 @@ def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
     measured.assert_called_once_with(
         "manifest",
         page_tokens=PAGE,
+        package_version=None,
         hash_indexer=False,
         indexer_seq_along_lane=True,
         nope_tokens_per_row=1,
@@ -993,6 +1033,7 @@ def _register(controller, worker, manifest):
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "controller"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", ""),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", ""),
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=False),
         patch(f"{_MOD}._glm_rope_half_split", return_value=(False, False)),
     ):

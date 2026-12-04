@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_POOL_TAGS_PER_LAYER: bool = False
     TPU_RAIDEN_POOL_TAGS_PER_STAGE: bool = False
     TPU_RAIDEN_PRODUCER_STAGE_LAYERS: str = ""
+    TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS: str = ""
     TPU_RAIDEN_MAX_TRANSFER_TOKENS: int | None = None
     TPU_RAIDEN_RESHARD_IMPL: str = "controller"
     TPU_RAIDEN_ADVERTISE_HOST: str = ""
@@ -314,6 +315,7 @@ if TYPE_CHECKING:
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
+    TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING: bool = False
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
@@ -1488,6 +1490,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # from its own layer split and refuses a different value here.
     "TPU_RAIDEN_PRODUCER_STAGE_LAYERS": env_str("TPU_RAIDEN_PRODUCER_STAGE_LAYERS", ""),
     "TPU_RAIDEN_GLM_ADMISSION": env_bool("TPU_RAIDEN_GLM_ADMISSION"),
+    # Stand-in torch_tpu / libtpu versions for the GLM layout fingerprint, as
+    # "torch_tpu=<version>;libtpu=<version>", for pairing peers that run
+    # different wheels. Give the peer's exact strings: torch_tpu's full local
+    # version (e.g. 0.1.1+release.2026.9.22.20261003154636) and the libtpu
+    # value its fingerprint uses (the pip version on trees without
+    # libtpu_key). Only those two entries change; the measured page geometry
+    # is still compared. Empty: the installed versions.
+    "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS": env_str(
+        "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", ""
+    ),
     # GLM Stage-3 from a TP/DCP producer to a TP/DCP decode with the same TP =
     # DCP size, interleave and block size: each producer rank ships its whole
     # pages to the decode rank with the same index. Both peers must set it.
@@ -2245,9 +2257,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
     #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
     #     is active with the default mode; without TPU_RAIDEN_GLM_DCP_IDENTITY,
-    #     Raiden GLM admission accepts an explicit "sal" only on a DCP decode
-    #     whose interleave is the block size, fed whole pages by a pipeline
-    #     prefill).
+    #     Raiden GLM admission accepts an explicit "sal" only for whole-page
+    #     transfers: on a DCP decode whose interleave is the block size, and on
+    #     the pipeline TP1 prefill feeding it whole pages).
     #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
     #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (
@@ -2537,6 +2549,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Concurrent pool-reshard transfers to provision bounded host staging for.
     "TPU_RAIDEN_POOL_STAGING_LEASES": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
+    ),
+    # Bounded host staging for the GLM pools of a Raiden GLM producer that is
+    # a TP1 / PCP1 / DCP1 pipeline stage: each GLM storage gets an arena of
+    # TPU_RAIDEN_POOL_STAGING_LEASES x ceil(max_model_len / block_size) pages
+    # instead of the full host mirror of its device pool; that many pages
+    # must stay below the pool's (the default 8 leases are too many at 1M
+    # context). Any other Raiden connector worker with it set refuses to
+    # start, and a stage whose arena tpu_sync does not bound on every storage
+    # refuses to boot.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
+        "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
     ),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every

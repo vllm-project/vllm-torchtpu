@@ -209,6 +209,7 @@ __all__ = [
     "measured_fa_layout_fingerprint",
     "measured_glm_layout_fingerprint",
     "measured_kimi_k3_layout_fingerprint",
+    "peer_package_versions",
 ]
 
 
@@ -267,6 +268,43 @@ def measured_kimi_k3_layout_fingerprint(
     payload["gdn_conv_layout"] = "kda-rank-blocked-tap-qkv-head-dim-bf16-v1"
     payload["state_fragment_heads"] = int(state_fragment_heads)
     return canonical_layout_fingerprint(payload), payload
+
+
+_PEER_VERSION_PACKAGES = ("torch_tpu", "libtpu")
+
+
+def peer_package_versions(spec: str) -> Callable[[str], str] | None:
+    """A ``package_version`` for ``measured_glm_layout_fingerprint`` that
+    reports stand-in torch_tpu / libtpu versions, or None for an empty spec.
+
+    ``spec`` is ``"torch_tpu=<version>;libtpu=<version>"``. Both packages must
+    be named, and only they. Any other package resolves to its installed
+    version.
+    """
+    if not spec.strip():
+        return None
+    versions: dict[str, str] = {}
+    for item in spec.split(";"):
+        name, sep, value = item.partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or name not in _PEER_VERSION_PACKAGES or not value:
+            raise ValueError(
+                f"Invalid peer version entry {item!r}: expected "
+                "'torch_tpu=<version>;libtpu=<version>'"
+            )
+        if name in versions:
+            raise ValueError(f"Peer version for {name!r} given twice")
+        versions[name] = value
+    missing = [p for p in _PEER_VERSION_PACKAGES if p not in versions]
+    if missing:
+        raise ValueError(f"Peer versions missing for {missing}")
+
+    def package_version(name: str) -> str:
+        if name in versions:
+            return versions[name]
+        return importlib.metadata.version(name)
+
+    return package_version
 
 
 def measured_glm_layout_fingerprint(
