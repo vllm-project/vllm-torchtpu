@@ -180,10 +180,16 @@ class ResidentPLETable(Qwen4ExpPLETable):
             dtype=torch.int32,
             device=self.table.device,
         )
+        from vllm_torchtpu.models.qwen4_exp.experimental import hixglue as _hxg
+
         extra_kw: dict[str, int | bool] = {}
         if envs.VLLM_TPU_PLE_SKIP_EMPTY_CHUNKS:
             extra_kw["skip_empty"] = True
-        min_rows = envs.VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS
+        min_rows = _hxg.ple_min_rows(
+            int(getattr(envs, "VLLM_TPU_PLE_LOOKUP_CHUNK_MIN_ROWS", 0)),
+            envs.VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS,
+            _hxg.rank_of(self),
+        )
         if min_rows:
             extra_kw["min_rows"] = min_rows
         self._raw_lookup = build_raw_lookup_op(
