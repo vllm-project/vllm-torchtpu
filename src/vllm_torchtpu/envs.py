@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
     VLLM_TPU_CPU_PROBE_S: float = 0.0
+    VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
 
 
 def env_with_choices(
@@ -1462,6 +1463,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
     "VLLM_TPU_CPU_PROBE_S": lambda: max(
         0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
+    ),
+    # Let only one thread synchronize a sampled-token copy at a time (the
+    # async-output thread and the deferred previous-results wait share one).
+    "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
+        "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
     ),
 }
 

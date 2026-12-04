@@ -269,6 +269,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_CPU_PIN_RESERVE",
     "VLLM_TPU_CPU_PROBE_S",
     "VLLM_TPU_STAGE_TIMING_OFF",
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
