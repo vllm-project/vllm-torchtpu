@@ -671,6 +671,16 @@ class GatedResidual(common_hc.GatedResidual):
         fp4 = getattr(self, "_fp4_operands", None)
         return self._decode_weights() + (fp4 if fp4 is not None else ())
 
+    def _fp4_anchor(self, hyper_input):
+        """``hyper_input`` plus a zero that takes ``_decode_operands()``, on the
+        paths that do not run the fused decode mix: every bucket's trace then lifts
+        this HC's weights and FP4 copies in the same order (QWEN4_EXP_FP4_DENSE;
+        identity when not armed)."""
+        if getattr(self, "_fp4_operands", None) is None:
+            return hyper_input
+        zero = self._fp4_anchor_op(*self._decode_operands())
+        return hyper_input + zero.to(hyper_input.dtype)
+
     def arm_fp4(self) -> bool:
         """QWEN4_EXP_FP4_DENSE: FP4 copies of ``input_mix_weight_down`` / ``_up``
         (per-output-channel f32 scales) for the fused decode mix, whose buckets
@@ -693,6 +703,10 @@ class GatedResidual(common_hc.GatedResidual):
         for name, t in (("fp4_down", qd), ("fp4_down_s", sd), ("fp4_up", qu), ("fp4_up_s", su)):
             self.register_buffer(name, t, persistent=False)
         self._fp4_operands = (self.fp4_down, self.fp4_down_s, self.fp4_up, self.fp4_up_s)
+        from .kernels.vllm_adapter import build_hc_fp4_anchor_op
+
+        # Built here, not on the first traced call (see fp4_dense._op).
+        self._fp4_anchor_op = build_hc_fp4_anchor_op(len(self._decode_weights()) == 4)
         self._build_decode_ops(up_transposed=self._up_transposed)
         return True
 
@@ -846,6 +860,7 @@ class GatedResidual(common_hc.GatedResidual):
                 mixed, injection = out
                 return mixed, (hyper_input, injection)
             return out, (hyper_input, None)
+        hyper_input = self._fp4_anchor(hyper_input)
         skip_prefill = small_rows or self._hcx_xla(hyper_input)
         if not skip_prefill and self._prefill_fused_mix(hyper_input):
             assert self._prefill_inj_mix_op is not None
@@ -1031,6 +1046,10 @@ class GatedResidual(common_hc.GatedResidual):
                 return mixed, (combined, injection)
             mixed, combined = outs
             return mixed, (combined, None)
+        # QWEN4_EXP_FP4_DENSE: next_hc's operands lifted here as the fused
+        # combine-mix above lifts them (identity when not armed).
+        hyper_input = next_hc._fp4_anchor(hyper_input)
+        residuals = (hyper_input, gate)
         prefill_op = (
             getattr(next_hc, "_prefill_fold_mix_op", None)
             if prefill_fold

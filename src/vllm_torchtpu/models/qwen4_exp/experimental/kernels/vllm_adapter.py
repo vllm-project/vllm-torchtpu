@@ -861,3 +861,58 @@ def build_prefill_combine_mix_op(
 
     return op
 
+
+
+@functools.cache
+def build_hc_fp4_anchor_op(inject: bool):
+    """QWEN4_EXP_FP4_DENSE: a zero that takes a fused decode mix's whole operand
+    tuple (BF16 weights, then the FP4 copies).
+
+    Buckets that do not take the fused decode mix add it to their hyper input,
+    so every bucket's trace lifts the same module tensors in the same order at
+    this HC; the shape-variant hand-over refuses a bucket whose inputs differ.
+    The value is a constant: XLA folds it away."""
+    if inject:
+
+        def core(
+            weight: jax.Array,
+            down: jax.Array,
+            up: jax.Array,
+            inject_weight: jax.Array,
+            down4: jax.Array,
+            down_s: jax.Array,
+            up4: jax.Array,
+            up_s: jax.Array,
+        ) -> jax.Array:
+            return jax.numpy.zeros((), jax.numpy.bfloat16)
+
+    else:
+
+        def core(
+            weight: jax.Array,
+            down: jax.Array,
+            up: jax.Array,
+            down4: jax.Array,
+            down_s: jax.Array,
+            up4: jax.Array,
+            up_s: jax.Array,
+        ) -> jax.Array:
+            return jax.numpy.zeros((), jax.numpy.bfloat16)
+
+    op = pallas.jax_op(
+        f"qwen4_exp::hc_fp4_anchor{'_inj' if inject else ''}_v1", core
+    )
+
+    if inject:
+
+        @op.register_fake
+        def fake(weight, down, up, inject_weight, down4, down_s, up4, up_s):
+            return weight.new_zeros((), dtype=torch.bfloat16)
+
+    else:
+
+        @op.register_fake
+        def fake(weight, down, up, down4, down_s, up4, up_s):
+            return weight.new_zeros((), dtype=torch.bfloat16)
+
+    return op
