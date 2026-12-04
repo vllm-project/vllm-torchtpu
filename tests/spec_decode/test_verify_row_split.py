@@ -253,3 +253,15 @@ def test_row_split_dynamo_fullgraph(monkeypatch, synthetic):
         out = fn(**batch, row_split_rank=rank, row_split_tp=tp)
     torch._dynamo.reset()
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("per_rank", [6, 16, 36])
+def test_verify_block_rows_matches_block_slice(per_rank):
+    """The row gather (blocks that are not whole 16-row tiles) and the block
+    reshape (whole tiles) return the same rows as a plain slice."""
+    tp = 4
+    x = torch.randn(tp * per_rank, 40)
+    for r in range(tp):
+        rank = torch.tensor([r], dtype=torch.int32)
+        got = rs._verify_block_rows(x, rank, per_rank)
+        assert torch.equal(got, x[r * per_rank : (r + 1) * per_rank])
