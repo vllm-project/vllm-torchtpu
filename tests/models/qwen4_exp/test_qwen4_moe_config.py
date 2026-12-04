@@ -135,6 +135,13 @@ def test_vllm_parses_qwen4_moe_config_as_qwen4_exp(tmp_path: Path) -> None:
     assert text_config.hidden_size == 32
     assert text_config.hc_count == 4
     assert text_config.ple_layer_ids == [2]
+    # vLLM's config registry sets model_type on the class it registers when
+    # parsing; verify the Qwen4Exp base classes keep their own model types.
+    assert Qwen4ExpConfig.model_type == "qwen4_exp"
+    assert Qwen4ExpTextConfig.model_type == "qwen4_exp_text"
+    assert Qwen4ExpVisionConfig.model_type == "qwen4_exp_vision"
+    assert Qwen4MoeConfig.model_type == "qwen4_moe"
+    assert Qwen4MoeTextConfig.model_type == "qwen4_moe_text"
 
 
 def test_vllm_parses_text_only_qwen4_moe_config(tmp_path: Path) -> None:
@@ -157,6 +164,8 @@ def test_vllm_parses_text_only_qwen4_moe_config(tmp_path: Path) -> None:
         "indexed_attention",
     ]
     assert config.ple_layer_ids == [2]
+    assert Qwen4ExpTextConfig.model_type == "qwen4_exp_text"
+    assert Qwen4MoeTextConfig.model_type == "qwen4_moe_text"
 
 
 def test_qwen4_moe_registration_keeps_vllm_configs() -> None:
@@ -171,14 +180,3 @@ def test_qwen4_moe_registration_keeps_vllm_configs() -> None:
 
     assert vllm_hf_config._CONFIG_REGISTRY["qwen4_moe"] is UpstreamQwen4MoeConfig
     assert vllm_hf_config._CONFIG_REGISTRY["qwen4_moe_text"] is Qwen4MoeTextConfig
-
-
-def test_qwen4_moe_registration_leaves_qwen4_exp_model_types() -> None:
-    # vLLM's config registry sets model_type on the class it registers.
-    register_layers()
-
-    assert Qwen4ExpConfig.model_type == "qwen4_exp"
-    assert Qwen4ExpTextConfig.model_type == "qwen4_exp_text"
-    assert Qwen4ExpVisionConfig.model_type == "qwen4_exp_vision"
-    assert Qwen4MoeConfig.model_type == "qwen4_moe"
-    assert Qwen4MoeTextConfig.model_type == "qwen4_moe_text"
