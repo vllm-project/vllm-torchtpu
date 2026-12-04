@@ -802,7 +802,7 @@ def fold_rcap(num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0) -> int | Non
 
 def gmm_decode_stream_fold(
     hidden: jax.Array,  # [T, K1] bf16
-    argsort_revert_indices: jax.Array,  # int32[T * topk]: routed row of (t, k)
+    argsort_revert_indices: jax.Array,  # int32[T * topk] or [topk, T]: row of (t, k)
     weights: jax.Array,  # [T, topk] bf16, zero for routes not computed here
     valid_count: jax.Array,  # int32[1]: routed rows in the expert-sorted prefix
     rhs1: jax.Array,  # [G, K1, 2F] fp4
@@ -869,7 +869,11 @@ def gmm_decode_stream_fold(
     w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
-    revert_t = argsort_revert_indices.reshape(num_tokens, topk).T
+    if argsort_revert_indices.ndim == 2:
+        assert argsort_revert_indices.shape == (topk, num_tokens)
+        revert_t = argsort_revert_indices
+    else:
+        revert_t = argsort_revert_indices.reshape(num_tokens, topk).T
     return call(
         kernel,
         **extra,

@@ -1429,6 +1429,21 @@ def fused_moe_func(
     # the shared expert is added after the combine, as on moe_gmm's path.
     if (
         _ROUTE_PLAN_KERNEL
+        and fold is not None
+        and experts_start is not None
+        and moe_route_plan.fold_supported(num_tokens, topk, w1.shape[0])
+    ):
+        out = _route_plan_fold_moe(
+            fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids,
+            routed_weights, experts_start, topk_ids, topk_weights,
+            activation=activation, topk=topk, use_ep=use_ep,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            skip_padded_tokens=skip_padded_tokens, rhs_quant_dtype=rhs_quant_dtype,
+        )
+        return _with_shared(out, shared)
+    if (
+        _ROUTE_PLAN_KERNEL
         and fold is None
         and onehot_permute
         and experts_start is not None
@@ -1587,6 +1602,64 @@ def _route_plan_moe(
     # so stale NaNs cannot spread through the matmul (0 * NaN == NaN).
     gmm2_res = jnp.where(computed[:, None] > 0, gmm2_res, 0)
     return (combine @ gmm2_res).astype(x.dtype)[:num_tokens, :hidden_size]
+
+
+def _route_plan_fold_moe(
+    fold, hidden_states, w1, w1_scale, w2, w2_scale, physical_ids, routed_weights,
+    experts_start, topk_ids, topk_weights, *, activation, topk, use_ep,
+    use_sparse_core, onehot_moe_permute_threshold, skip_padded_tokens,
+    rhs_quant_dtype,
+) -> jax.Array:
+    """`_stream_fold_moe` with the folded kernel's routing metadata from
+    moe_route_plan.fold_plan (TPU_MOE_ROUTE_PLAN_KERNEL) instead of the EP
+    remap, counting sort and valid count as XLA ops: the same stable sort of
+    the routes by local slot, so the same values. A step with more valid rows
+    than the fold keeps in VMEM takes the unfolded path, metadata included,
+    in the other branch of a cond.
+
+    ``physical_ids`` / ``routed_weights``: before the EP remap (the kernel
+    remaps them); ``topk_ids`` / ``topk_weights``: after it."""
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+
+    chunk, slots, rcap = fold
+    num_tokens = hidden_states.shape[0]
+    group_sizes, revert_t, weights, valid_count = moe_route_plan.fold_plan(
+        physical_ids,
+        routed_weights,
+        experts_start,
+        num_experts=w1.shape[0],
+        skip_padded=skip_padded_tokens,
+    )
+
+    def folded():
+        return gmm_decode_stream.gmm_decode_stream_fold(
+            hidden_states, revert_t, weights, valid_count, w1, w2, group_sizes,
+            w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
+            fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
+            overlap=_fold_overlap(num_tokens),
+        )
+
+    def unfolded():
+        x, sizes, revert, w_flat, valid_mask, token_indices, *count = (
+            prepare_routed_gmm_inputs(
+                hidden_states, topk_ids, topk_weights, local_num_experts=w1.shape[0],
+                topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
+                onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+                skip_padded_tokens=skip_padded_tokens,
+                with_valid_count=_VALID_COUNT_FROM_SORT,
+            )
+        )
+        return moe_gmm(
+            x, w1, w1_scale, None, w2, w2_scale, None, sizes, revert, w_flat,
+            valid_mask, token_indices, activation=activation, num_tokens=num_tokens,
+            topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype, valid_count=count[0] if count else None,
+        )[:num_tokens]
+
+    if rcap >= num_tokens * topk:
+        return folded()
+    return jax.lax.cond(valid_count[0] <= rcap, folded, unfolded)
 
 
 def _fold_spec() -> int | None:
