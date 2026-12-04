@@ -3,8 +3,10 @@
 """In-kernel all-reduce of a bf16 [m, h] partial over the n ranks of a 1-D mesh.
 
 A fused kernel calls `prologue` at entry and `epilogue` in place of its final
-store, and adds `scratch_shapes` / `vmem_bytes` to its pallas_call;
-`standalone` wraps the pair for the start-up self-test.
+store, and adds `scratch_shapes` / `vmem_bytes` to its pallas_call (or stages
+its rounded partial in out_ref itself and calls `epilogue_staged`, planning
+with `staged_vmem_bytes`); `standalone` wraps the pair for the start-up
+self-test.
 
 A rank is a device's index in the mesh. Protocol: reduce-scatter of n column
 chunks [m, h / n] (rank r owns chunk r), an f32 sum of the n bf16 slots in
@@ -242,6 +244,13 @@ def vmem_bytes(spec: AllReduceSpec, info) -> int:
         block = (spec.tile_rows, h // spec.lane_groups)
         total += t(block, BF16) + (spec.lane_groups + 1) * t(block, F32)
     return total
+
+
+def staged_vmem_bytes(spec: AllReduceSpec, info) -> int:
+    """vmem_bytes for `epilogue_staged`: the caller stages its partial in
+    out_ref itself, so no [m, h] f32 temporary of the epilogue is live; the
+    scratch and the fold blocks remain."""
+    return vmem_bytes(spec, info) - 2 * tiled_bytes((spec.m, spec.h), F32, info)
 
 
 def _cols(ref, t, size):
@@ -591,15 +600,23 @@ def _exchange_pairs_pieces(spec, me, buf, rows, cols, s):
 
 
 def _run_path(spec, kind, me, nv, partial, out_ref, s, barrier):
-    """One row path (fold / trim / full): stage, barrier wait, exchange."""
+    """One row path (fold / trim / full): stage, barrier wait, exchange.
+    partial None: out_ref already holds the staged partial (epilogue_staged)."""
     m, h, tr = spec.m, spec.h, spec.tile_rows
     if kind == "fold":
-        q = _fold(spec, _masked(partial, nv, tr, F32))
+        # Staged rows < nv hold bf16(partial), the others +0: what _masked gives.
+        first = (
+            out_ref[pl.ds(0, tr), :].astype(F32)
+            if partial is None
+            else _masked(partial, nv, tr, F32)
+        )
+        q = _fold(spec, first)
         s["q"][...] = q.astype(s["q"].dtype)
         buf, rows, cols = s["q"], tr, h // spec.lane_groups
     else:
         rows, cols = (m if kind == "full" else tr), h
-        _stage_rows(out_ref, partial, nv)
+        if partial is not None:
+            _stage_rows(out_ref, partial, nv)
         buf = out_ref if rows == m else out_ref.at[pl.ds(0, rows)]
     pl.semaphore_wait(barrier, spec.n)
     if kind != "fold" and spec.pairs(rows):
@@ -640,6 +657,24 @@ def epilogue(spec: AllReduceSpec, rank, n_valid, partial, out_ref, scr) -> None:
             f"{kernel_name(spec)}: partial {partial.shape} / out {out_ref.shape} "
             f"!= ({spec.m}, {spec.h})"
         )
+    _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr)
+
+
+def epilogue_staged(spec: AllReduceSpec, rank, n_valid, out_ref, scr) -> None:
+    """epilogue for a caller that has already staged its partial in out_ref:
+    out_ref[r] = bf16(partial[r]) for r < clamp(n_valid, 0, m) and +0 for
+    the other rows, the store epilogue makes first (e.g. one column block at
+    a time, so no [m, h] value is live). Plan VMEM with staged_vmem_bytes."""
+    if tuple(out_ref.shape) != (spec.m, spec.h):
+        raise ValueError(
+            f"{kernel_name(spec)}: out {out_ref.shape} != ({spec.m}, {spec.h})"
+        )
+    _epilogue_paths(spec, rank, n_valid, None, out_ref, scr)
+
+
+def _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr) -> None:
+    """The zero / fold / trim / full dispatch of epilogue (partial None:
+    epilogue_staged)."""
     s = dict(zip(_scratch_names(spec), scr, strict=True))
     barrier = pltpu.get_barrier_semaphore()
     m, tr = spec.m, spec.tile_rows
@@ -647,7 +682,8 @@ def epilogue(spec: AllReduceSpec, rank, n_valid, partial, out_ref, scr) -> None:
 
     @pl.when(nv == 0)
     def _zero():
-        out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
+        if partial is not None:
+            out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
         pl.semaphore_wait(barrier, spec.n)
 
     lo = 0
