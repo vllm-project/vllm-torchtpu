@@ -25,6 +25,12 @@ and rope for the consumers of q: as XLA fusions they emitted q tokens-minor
 and every consumer paid a relayout copy (the DCP query all-gather, ~49 us
 per layer at 8K tokens on the c4 twin, j-db4e365d). With ``q_head_major``
 q comes out ``[nq, T, D]``, the layout the DCP attention reads.
+
+With ``extra_index_heads`` (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL) qkv carries
+that many more index_q heads after index_k (the other TP ranks' index heads,
+`attention.extend_index_q_columns`); ``emit_extra`` norms and rotates them
+like index_q (same weight row, same code, so the same bits as their owner
+rank's index_q) into a sixth output ``[T, extra * D]``.
 """
 
 import functools
@@ -65,13 +71,14 @@ def _kernel(
     v_ref,
     iq_ref,
     ik_ref,
-    *,
+    *extra_refs,
     num_heads,
     num_kv_heads,
     head_dim,
     rotary_dim,
     eps,
     q_head_major,
+    extra_index_heads=0,
 ):
     dtype = qkv_ref.dtype
     dot = functools.partial(jnp.dot, preferred_element_type=jnp.float32)
@@ -102,6 +109,10 @@ def _kernel(
         ]
         iq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 2 * nkv + h, nq + nkv + h)
     ik_ref[...] = norm_rope(nq + 3 * nkv, nq + 2 * nkv)
+    if extra_refs:
+        (xq_ref,) = extra_refs
+        for h in range(extra_index_heads):
+            xq_ref[:, h * d : (h + 1) * d] = norm_rope(nq + 3 * nkv + 1 + h, nq + nkv)
 
 
 @functools.partial(
@@ -114,6 +125,8 @@ def _kernel(
         "q_head_major",
         "block_tokens",
         "interpret",
+        "extra_index_heads",
+        "emit_extra",
     ),
 )
 def qk_norm_rope(
@@ -128,18 +141,29 @@ def qk_norm_rope(
     q_head_major: bool = False,
     block_tokens: int = DEFAULT_BLOCK_TOKENS,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    extra_index_heads: int = 0,
+    emit_extra: bool = False,
+) -> tuple[jax.Array, ...]:
     """``(q, k, v, index_q, index_k)`` of ``qkv [T, (nq + 3 * nkv + 1) * D]``.
 
     ``cos_sin [T, rotary_dim]`` holds each token's ``cos | sin`` (the rotary
     cache rows of its position, in the activation dtype); ``weight [nq + 2 *
     nkv + 1, D]`` f32 the ``1 + w`` rows of the q, k, index_q and index_k
     heads. q is ``[nq, T, D]`` with `q_head_major`, else ``[T, nq * D]``;
-    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``.
+    k, v and index_q ``[T, nkv * D]``, index_k ``[T, D]``. With
+    `extra_index_heads` E qkv is ``[T, (nq + 3 * nkv + 1 + E) * D]``; with
+    `emit_extra` a sixth output holds those E heads normed and rotated like
+    index_q, ``[T, E * D]``.
     """
     num_tokens = qkv.shape[0]
     nq, nkv, d = num_heads, num_kv_heads, head_dim
-    if qkv.shape[1] != (nq + 3 * nkv + 1) * d or weight.shape != (nq + 2 * nkv + 1, d):
+    ne = extra_index_heads
+    if emit_extra and not ne:
+        raise ValueError("emit_extra needs extra_index_heads > 0.")
+    if qkv.shape[1] != (nq + 3 * nkv + 1 + ne) * d or weight.shape != (
+        nq + 2 * nkv + 1,
+        d,
+    ):
         raise ValueError(
             f"qkv {qkv.shape} / weight {weight.shape} do not hold {nq} query and "
             f"{nkv} KV heads of {d}."
@@ -169,6 +193,7 @@ def qk_norm_rope(
             rotary_dim=rotary_dim,
             eps=eps,
             q_head_major=q_head_major,
+            extra_index_heads=ne,
         ),
         grid=(pl.cdiv(num_tokens, block_t),),
         in_specs=[
@@ -184,14 +209,20 @@ def qk_norm_rope(
             kv_spec,
             kv_spec,
             pl.BlockSpec((block_t, d), rows),
-        ],
+        ]
+        + ([pl.BlockSpec((block_t, ne * d), rows)] if emit_extra else []),
         out_shape=[
             q_shape,
             kv_shape,
             kv_shape,
             kv_shape,
             jax.ShapeDtypeStruct((num_tokens, d), qkv.dtype),
-        ],
+        ]
+        + (
+            [jax.ShapeDtypeStruct((num_tokens, ne * d), qkv.dtype)]
+            if emit_extra
+            else []
+        ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
         name="minimax_m3_qk_norm_rope",
