@@ -141,6 +141,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
     TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
     TPU_MOE_TP_DECODE_AR_SMALL_FOLD: bool = False
+    TPU_MOE_TP_DECODE_AR_FP_PIECES: int = 0
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1549,6 +1550,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # columns). Kernel names gain -sfold. Default off.
     "TPU_MOE_TP_DECODE_AR_SMALL_FOLD": env_bool(
         "TPU_MOE_TP_DECODE_AR_SMALL_FOLD", False
+    ),
+    # moe_tp_decode_nvfp4: with TPU_MOE_TP_DECODE_RS_PAIRS, the in-kernel
+    # all-reduce's chip-paired ("fast pairs", FP) paths encode, send, sum and
+    # all-gather each column chunk in this many pieces (2 or 3, dividing the
+    # lane groups per chunk; 0 = whole chunks), so the first piece's copies
+    # cross chips while the later pieces are still being computed. Same sums
+    # in the same order. Other values run whole chunks. Kernel names gain
+    # -p<pieces>.
+    "TPU_MOE_TP_DECODE_AR_FP_PIECES": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_AR_FP_PIECES", 0
     ),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared

@@ -98,6 +98,9 @@ class _OpStatics(fp8_decode._OpStatics):
     # TPU_MOE_TP_DECODE_AR_SMALL_FOLD: the all-reduce's in-place third and
     # half fold paths.
     small_fold: bool = False
+    # TPU_MOE_TP_DECODE_AR_FP_PIECES: column pieces per chunk on the
+    # all-reduce's chip-paired paths (0: whole chunks).
+    fp_pieces: int = 0
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -212,6 +215,7 @@ def _admit(
     rs_pairs = int(envs.TPU_MOE_TP_DECODE_RS_PAIRS)
     flat_opt = bool(envs.TPU_MOE_TP_DECODE_AR_FLAT_OPT)
     small_fold = bool(envs.TPU_MOE_TP_DECODE_AR_SMALL_FOLD)
+    fp_pieces = int(envs.TPU_MOE_TP_DECODE_AR_FP_PIECES)
 
     def _build_statics(
         base: dict[str, Any],
@@ -282,6 +286,7 @@ def _admit(
             rs_pairs=rs_pairs,
             flat_opt=flat_opt,
             small_fold=small_fold,
+            fp_pieces=fp_pieces,
         )
 
     return fp8_decode._admit_common(
@@ -298,6 +303,7 @@ def _admit(
             rs_pairs=rs_pairs,
             ar_flat_opt=flat_opt,
             ar_small_fold=small_fold,
+            ar_fp_pieces=fp_pieces,
         ),
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
@@ -486,6 +492,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ar_flat_opt=statics.flat_opt,
             ar_hop_xor=statics.hop_xor,
             ar_small_fold=statics.small_fold,
+            ar_fp_pieces=statics.fp_pieces,
         )
 
     def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
@@ -515,6 +522,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ar_flat_opt=statics.flat_opt,
             ar_hop_xor=statics.hop_xor,
             ar_small_fold=statics.small_fold,
+            ar_fp_pieces=statics.fp_pieces,
         )
 
     return fp8_decode._make_op_body(
@@ -566,6 +574,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         rs_pair_rows=int(envs.TPU_MOE_TP_DECODE_RS_PAIRS),
         flat_opt=int(envs.TPU_MOE_TP_DECODE_AR_FLAT_OPT),
         small_fold=int(envs.TPU_MOE_TP_DECODE_AR_SMALL_FOLD),
+        fp_pieces=int(envs.TPU_MOE_TP_DECODE_AR_FP_PIECES),
     )
 
 

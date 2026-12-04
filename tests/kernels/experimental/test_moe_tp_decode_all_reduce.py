@@ -34,8 +34,9 @@ N_RANKS = 8
 # exists, at 2 rows).
 H = 6144
 # name: (rows, make_spec kwargs, how the partial reaches the epilogue):
-# "epilogue" (epilogue), "staged" (stored in out_ref, then epilogue_staged) or
-# "lazy" (epilogue_staged's stage_all / stage_chunk callbacks).
+# "epilogue" (epilogue), "staged" (stored in out_ref, then epilogue_staged),
+# "lazy" (epilogue_staged's stage_all / stage_chunk callbacks) or "by_piece"
+# (stage_all / stage_piece).
 CASES = {
     "staged": (32, {}, "staged"),
     # Chip pairs from 16 rows: the trim and full paths; the fold path flat.
@@ -67,6 +68,32 @@ CASES = {
             "small_fold": True,
         },
         "lazy",
+    ),
+    # Chip pairs in 3 / 2 pieces: whole-chunk staging, staging by piece, hop.
+    "rs_pairs_pieces3": (32, {"rs_pair_rows": 16, "fp_pieces": 3}, "epilogue"),
+    "rs_pairs_pieces2_lazy": (32, {"rs_pair_rows": 32, "fp_pieces": 2}, "lazy"),
+    "rs_pairs_pieces3_by_piece": (
+        32,
+        {"rs_pair_rows": 16, "fp_pieces": 3},
+        "by_piece",
+    ),
+    # Pieces in hop order with the partial given whole (the dense schedule).
+    "rs_pairs_pieces3_hop": (
+        32,
+        {"rs_pair_rows": 16, "flat_opt": True, "hop_xor": 3, "fp_pieces": 3},
+        "epilogue",
+    ),
+    "measured_mix_pieces": (
+        48,
+        {
+            "pair_rows": 32,
+            "rs_pair_rows": 32,
+            "flat_opt": True,
+            "hop_xor": 3,
+            "small_fold": True,
+            "fp_pieces": 3,
+        },
+        "by_piece",
     ),
 }
 
@@ -170,9 +197,9 @@ def _expected(spec, x, nv, flat_out):
     return want.astype(jnp.bfloat16)
 
 
-def _staged_standalone(spec, lazy):
-    """all_reduce.standalone with the partial staged by the caller: up front,
-    or (lazy) through epilogue_staged's callbacks."""
+def _staged_standalone(spec, how):
+    """all_reduce.standalone with the partial staged by the caller: up front
+    ("staged"), or through epilogue_staged's callbacks ("lazy", "by_piece")."""
     cw = spec.chunk
 
     def kernel(meta_ref, x_ref, out_ref, *scr):
@@ -192,7 +219,10 @@ def _staged_standalone(spec, lazy):
         def stage_chunk(t, rows, n_valid):
             stage(rows, pl.ds(pl.multiple_of(t * cw, cw), cw), n_valid)
 
-        if lazy:
+        def stage_piece(t, off, width, rows, n_valid):
+            stage(rows, pl.ds(pl.multiple_of(t * cw + off, 128), width), n_valid)
+
+        if how != "staged":
             all_reduce.epilogue_staged(
                 spec,
                 meta_ref[1],
@@ -200,7 +230,8 @@ def _staged_standalone(spec, lazy):
                 out_ref,
                 scr,
                 stage_all=stage_all,
-                stage_chunk=stage_chunk,
+                stage_chunk=stage_chunk if how == "lazy" else None,
+                stage_piece=stage_piece if how == "by_piece" else None,
             )
         else:
             stage_all()
@@ -270,7 +301,7 @@ def _worker():
         run_case = run(
             all_reduce.standalone(spec)
             if how == "epilogue"
-            else _staged_standalone(spec, lazy=how == "lazy")
+            else _staged_standalone(spec, how)
         )
         partials = all_reduce.selftest_inputs(spec)
         # Chip c's noise is scaled by 2 ** (8 * c), so that the f32 sums, of
@@ -429,3 +460,22 @@ def test_small_fold_paths(monkeypatch):
     narrow = all_reduce.make_spec(N_RANKS, 32, 2048, small_fold=True)
     assert (narrow.third_fold_rows, narrow.half_fold_rows) == (0, 0)
     assert all_reduce.make_spec(N_RANKS, 32, H).half_fold_rows == 0
+
+
+def test_fp_pieces_spec(monkeypatch):
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    spec = all_reduce.make_spec(N_RANKS, 32, H, rs_pair_rows=16, fp_pieces=3)
+    assert spec.fp_pieces == 3
+    assert all_reduce.kernel_name(spec).endswith("-p3")
+    # Pieces need chip pairs and must divide the 6 lane groups per chunk.
+    assert all_reduce.make_spec(N_RANKS, 32, H, fp_pieces=3).fp_pieces == 1
+    assert (
+        all_reduce.make_spec(N_RANKS, 32, H, rs_pair_rows=16, fp_pieces=4).fp_pieces
+        == 1
+    )
+    names = all_reduce._scratch_names(spec)
+    shapes = dict(zip(names, all_reduce.scratch_shapes(spec), strict=True))
+    # 3 pieces x 3 remote chips; 4 own + 3 rest-of-chunk mate semaphores.
+    assert shapes["rs_recv"].shape == (9,)
+    assert shapes["mate_recv"].shape == (7,)
+    assert shapes["ag_recv"].shape == (3 * N_RANKS,)

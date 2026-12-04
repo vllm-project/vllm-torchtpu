@@ -4341,6 +4341,7 @@ def test_arm_runs_the_chip_pair_reduce_scatter(monkeypatch):
         "USE_MOE_TP_DECODE_KERNEL": "0",
         "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
         "TPU_MOE_TP_DECODE_RS_PAIRS": "32",
+        "TPU_MOE_TP_DECODE_AR_FP_PIECES": "3",
     }.items():
         monkeypatch.setenv(k, v)
     devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
@@ -4362,9 +4363,16 @@ def test_arm_runs_the_chip_pair_reduce_scatter(monkeypatch):
 
     h.arm_in_runner_order(h.Model(h.make_runner("model.layers.0.mlp", "nvfp4")))
     assert checked == [places]
-    assert calls == [((0, 0), {"rs_pair_rows": 32})]
-    assert (16, 2048, 0, 0, ("rs_pair_rows", 32)) in h.pm.fp8_decode._SELFTESTED_BUCKETS
-    assert h.nvfp4_statics[-1].rs_pairs == 32
+    assert calls == [((0, 0), {"fp_pieces": 3, "rs_pair_rows": 32})]
+    assert (
+        16,
+        2048,
+        0,
+        0,
+        ("fp_pieces", 3),
+        ("rs_pair_rows", 32),
+    ) in h.pm.fp8_decode._SELFTESTED_BUCKETS
+    assert (h.nvfp4_statics[-1].rs_pairs, h.nvfp4_statics[-1].fp_pieces) == (32, 3)
 
 
 def test_arm_finds_the_hop_order(monkeypatch):
