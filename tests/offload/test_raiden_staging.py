@@ -287,7 +287,8 @@ class TestStagingHelpers(unittest.TestCase):
         self.assertEqual(rs.parse_staging_blocks({}), 0)
         self.assertEqual(rs.parse_staging_blocks({"staging_blocks": 128}), 128)
         self.assertEqual(rs.parse_staging_blocks({"staging_blocks": "64"}), 64)
-        for bad in (-1, "x", True, 1.5, "1.5"):
+        self.assertEqual(rs.parse_staging_blocks({"staging_blocks": " "}), 0)
+        for bad in (-1, "-1", "x", True, 1.5, "1.5", 2.0, "+8", "08"):
             with self.assertRaises(ValueError):
                 rs.parse_staging_blocks({"staging_blocks": bad})
 

@@ -117,6 +117,7 @@ from vllm_torchtpu.offload.raiden_staging import (
 )
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    HostStoreTuning,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
     TPURaidenStoreOffloadingSpec,
@@ -260,6 +261,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # without __init__).
     _staged: StagedTransferScheduler | None = None
     _write_back: WriteBackScheduler | None = None
+    _host_store: HostStoreTuning = HostStoreTuning()
 
     def __init__(
         self,
@@ -295,6 +297,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self._raiden_manager,
                 self.config.blocks_per_chunk,
                 self._finished_storable_chunks,
+            )
+        self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
+        if self._host_store != HostStoreTuning():
+            logger.info(
+                "TPURaidenOffloadingConnector: host-store tuning on: %s",
+                self._host_store.non_default(),
             )
         # Staged multi-shape offload: the scheduler owns the staging rows.
         staging_blocks = spec.staging_blocks

@@ -81,22 +81,38 @@ _BUCKET_GROWTH = 4
 _PART_ID_BASE = 1 << 48
 
 
+def parse_extra_config_int(value: Any, *, default: int, what: str) -> int:
+    """An integer `kv_connector_extra_config` value of the Raiden offload
+    connector: an int, or its decimal string as an env var would carry it.
+    None or a blank string reads as `default`; anything else (a bool, a
+    float, "1.5", "+3", "007") raises, naming the key as `what`. Range
+    checks stay with the caller. Shared by every integer key of the
+    connector (`staging_blocks` here, `raiden_store.HostStoreTuning`)."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    text = str(value).strip()
+    if not isinstance(value, bool):
+        try:
+            number = int(text)
+        except ValueError:
+            pass
+        else:
+            if str(number) == text:
+                return number
+    raise ValueError(
+        f"TPURaidenOffloadingConnector: {what} must be an integer, got {value!r}"
+    )
+
+
 def parse_staging_blocks(extra_config: Mapping[str, Any]) -> int:
     """`kv_connector_extra_config["staging_blocks"]`: rows, 0 when off."""
-    value = extra_config.get(STAGING_BLOCKS_KEY)
-    if value is None or value == "":
-        return 0
-    if isinstance(value, bool):
-        raise ValueError(f"{STAGING_BLOCKS_KEY} must be an integer, got {value!r}")
-    try:
-        rows = int(value)
-    except (TypeError, ValueError):
+    what = f"kv_connector_extra_config.{STAGING_BLOCKS_KEY}"
+    rows = parse_extra_config_int(
+        extra_config.get(STAGING_BLOCKS_KEY), default=0, what=what
+    )
+    if rows < 0:
         raise ValueError(
-            f"{STAGING_BLOCKS_KEY} must be an integer, got {value!r}"
-        ) from None
-    if rows < 0 or str(rows) != str(value).strip():
-        raise ValueError(
-            f"{STAGING_BLOCKS_KEY} must be a non-negative integer, got {value!r}"
+            f"TPURaidenOffloadingConnector: {what} must be >= 0, got {rows}"
         )
     return rows
 
