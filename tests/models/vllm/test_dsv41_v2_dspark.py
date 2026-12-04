@@ -943,6 +943,56 @@ def test_decode_sampler_pads_small_buckets_to_whole_slot_tiles(monkeypatch):
     assert compute_logits.call_count == 1
 
 
+def test_probabilistic_decode_sampler_pads_temperatures_and_threads_the_state(
+    monkeypatch,
+):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import dspark_sampling
+
+    monkeypatch.setattr(envs, "TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS", False)
+    model = v2_dspark.DSparkDeepseekV41ForCausalLM.__new__(
+        v2_dspark.DSparkDeepseekV41ForCausalLM
+    )
+    nn.Module.__init__(model)
+    model.lm_head = SimpleNamespace(
+        weight=torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta")
+    )
+    embedding = torch.empty((129280, 256), dtype=torch.bfloat16, device="meta")
+    model.model = SimpleNamespace(
+        markov_head=SimpleNamespace(
+            markov_w1=SimpleNamespace(weight=embedding),
+            markov_w2=SimpleNamespace(weight=torch.empty_like(embedding)),
+        )
+    )
+    logits = torch.empty((80, 129280), dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(model, "compute_logits", MagicMock(return_value=logits))
+    tokens = torch.arange(80, dtype=torch.int64).view(16, 5)
+    next_state = torch.tensor([[3, 9]], dtype=torch.int32)
+    sample = MagicMock(return_value=(tokens, next_state))
+    monkeypatch.setattr(dspark_sampling, "initialize_sampled_samples", lambda: sample)
+    greedy = MagicMock()
+    monkeypatch.setattr(dspark_sampling, "initialize_samples", lambda: greedy)
+    sampler = model.prepare_tpu_draft_sampler(
+        tp_size=1, block_size=5, sample_from_anchor=True, probabilistic=True
+    )
+    hidden = torch.ones((40, 5120), dtype=torch.bfloat16)
+    temperature = torch.arange(8, dtype=torch.float32) / 4
+    state = torch.tensor([[3, 8]], dtype=torch.int32)
+    got_tokens, got_state = sampler(hidden, torch.arange(40), 5, temperature, state)
+    torch.testing.assert_close(got_tokens, tokens[:8])
+    assert got_state is next_state
+    greedy.assert_not_called()
+    padded_temperature, passed_state = sample.call_args.args[4:]
+    torch.testing.assert_close(padded_temperature[:8], temperature)
+    assert not padded_temperature[8:].any()
+    assert passed_state is state
+    # More requests than the largest slot tile keep the proposer's own path.
+    hidden = torch.zeros((325, 5120), dtype=torch.bfloat16)
+    assert (
+        sampler(hidden, torch.zeros(325, dtype=torch.int64), 5, torch.zeros(65), state)
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "tp_size,block_size,anchor", [(2, 5, True), (1, 4, True), (1, 5, False)]
 )

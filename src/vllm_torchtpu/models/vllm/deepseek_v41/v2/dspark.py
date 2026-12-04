@@ -396,18 +396,32 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         return self.model(input_ids, positions, inputs_embeds)
 
     def prepare_tpu_draft_sampler(
-        self, *, tp_size: int, block_size: int, sample_from_anchor: bool
+        self,
+        *,
+        tp_size: int,
+        block_size: int,
+        sample_from_anchor: bool,
+        probabilistic: bool = False,
     ):
         """Prepare fused sampling after the target LM weight is shared.
 
         None means the proposer retains its ordinary logits/Markov path.
         The returned sampler may also return None for an unsupported bucket.
+        Greedy: ``sampler(hidden, input_ids, block_size) -> tokens``.
+        ``probabilistic``: ``sampler(hidden, input_ids, block_size,
+        temperature, state) -> (tokens, state)``, each request's slots drawn
+        at its ``temperature`` ([num_reqs] float32, 0 for greedy) from the
+        draw ``state`` ([1, 2] int32).
         """
         from vllm_torchtpu.kernels.logits_head import is_supported_shape
         from vllm_torchtpu.kernels.markov_sampling import slot_rows
 
         from . import vocab_parallel
-        from .dspark_sampling import initialize_logits_head, initialize_samples
+        from .dspark_sampling import (
+            initialize_logits_head,
+            initialize_sampled_samples,
+            initialize_samples,
+        )
 
         self._decode_samples = None
         self._decode_logits = None
@@ -428,18 +442,50 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             and markov.markov_w1.weight.dtype == torch.bfloat16
         ):
             return None
-        self._decode_samples = initialize_samples()
+        self._decode_samples = (
+            initialize_sampled_samples() if probabilistic else initialize_samples()
+        )
         if envs.TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS:
             self._decode_logits = initialize_logits_head()
         # The target built them on its LM head, which this draft shares.
         self._vocab_parallel = vocab_parallel.heads()
         if self._vocab_parallel is not None:
-            self._vocab_parallel.enable_dspark(markov.markov_w2.weight)
-        return self._sample_decode
+            self._vocab_parallel.enable_dspark(markov.markov_w2.weight, probabilistic)
+        return (
+            self._sample_decode_probabilistic if probabilistic else self._sample_decode
+        )
 
     def _sample_decode(
         self, hidden: torch.Tensor, input_ids: torch.Tensor, block_size: int
     ) -> torch.Tensor | None:
+        out = self._fused_samples(hidden, input_ids, block_size, None)
+        return None if out is None else out[0]
+
+    def _sample_decode_probabilistic(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        block_size: int,
+        temperature: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        out = self._fused_samples(hidden, input_ids, block_size, (temperature, state))
+        if out is None:
+            return None
+        tokens, next_state = out
+        assert next_state is not None
+        return tokens, next_state
+
+    def _fused_samples(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        block_size: int,
+        sampling: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """[num_reqs, block] tokens and, with ``sampling`` (temperature,
+        state), the next draw state; None for a bucket the fused samplers do
+        not cover."""
         rows, width = hidden.shape
         if (
             width != 5120
@@ -457,11 +503,14 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         # The proposer pads draft rows to the step's DP-wide request count, so
         # every rank takes this branch together, as the heads' collectives need.
         if heads is not None and heads.supports_dspark(num_reqs, block_size):
-            return heads.dspark_samples(
-                self.model.norm(slot_hidden.reshape(rows, width)),
-                anchors,
-                markov.markov_w1.weight,
-            ).to(torch.int64)
+            normed = self.model.norm(slot_hidden.reshape(rows, width))
+            if sampling is None:
+                tokens = heads.dspark_samples(normed, anchors, markov.markov_w1.weight)
+                return tokens.to(torch.int64), None
+            tokens, state = heads.dspark_sampled(
+                normed, anchors, markov.markov_w1.weight, *sampling
+            )
+            return tokens.to(torch.int64), state
         slot_reqs = self._slot_rows(num_reqs)
         if slot_reqs is None:
             return None
@@ -469,6 +518,11 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         if slot_reqs != num_reqs:
             slot_hidden = F.pad(slot_hidden, (0, 0, 0, slot_reqs - num_reqs))
             anchors = F.pad(anchors, (0, slot_reqs - num_reqs))
+            if sampling is not None:
+                sampling = (
+                    F.pad(sampling[0], (0, slot_reqs - num_reqs)),
+                    sampling[1],
+                )
         padded_rows = block_size * slot_reqs
         slot_hidden = slot_hidden.reshape(padded_rows, width)
         assert self.lm_head is not None
@@ -483,13 +537,23 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         if logits.shape != (padded_rows, 129280) or logits.dtype != torch.bfloat16:
             return None
         assert self._decode_samples is not None
-        tokens = self._decode_samples(
-            logits,
-            markov.markov_w1.weight,
-            markov.markov_w2.weight,
-            anchors,
-        )
-        return tokens if slot_reqs == num_reqs else tokens[:num_reqs]
+        state = None
+        if sampling is None:
+            tokens = self._decode_samples(
+                logits,
+                markov.markov_w1.weight,
+                markov.markov_w2.weight,
+                anchors,
+            )
+        else:
+            tokens, state = self._decode_samples(
+                logits,
+                markov.markov_w1.weight,
+                markov.markov_w2.weight,
+                anchors,
+                *sampling,
+            )
+        return (tokens if slot_reqs == num_reqs else tokens[:num_reqs]), state
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
@@ -646,7 +710,7 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
             layer.ffn.finalize_mega_moe_weights()
         self.model.finalize_mhc_broadcast_weights()
         if self._vocab_parallel is not None:  # A reload: the slice is a copy.
-            self._vocab_parallel.enable_dspark(self.model.markov_head.markov_w2.weight)
+            self._vocab_parallel.refresh_dspark(self.model.markov_head.markov_w2.weight)
 
     def _remap_dspark_name(self, name: str) -> str | None:
         return _remap_dspark_name(

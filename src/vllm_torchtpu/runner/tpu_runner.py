@@ -4705,6 +4705,7 @@ class TPUModelRunner(GPUModelRunner):
                     req_top_k,
                     req_top_p,
                     self._get_verify_rng_state(),
+                    *self._sampled_draft_rows(md, cur_start_idx, cur_end_idx),
                 )
             )
             return next_tokens
@@ -4773,6 +4774,9 @@ class TPUModelRunner(GPUModelRunner):
         recover_u = torch.rand_like(
             target_logits, dtype=torch.float32, generator=sampling_generator
         )
+        draft_logits, draft_valid = self._sampled_draft_rows(
+            md, cur_start_idx, cur_end_idx
+        )
         return self.rejection_sampler(
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -4787,7 +4791,24 @@ class TPUModelRunner(GPUModelRunner):
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=True,
+            draft_logits=draft_logits,
+            draft_valid=draft_valid,
         )
+
+    def _sampled_draft_rows(
+        self, md: SpecDecodeMetadata, cur_start_idx: int, cur_end_idx: int
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """The draft logits a probabilistic DSpark drafter kept for this
+        chunk's draft slots and which slots they verify (see
+        `DSparkProposer.sampled_draft_rows`), or (None, None)."""
+        rows = None
+        if getattr(self.drafter, "cache_draft_logits", False):
+            rows = self.drafter.sampled_draft_rows(
+                self.input_batch.req_ids[cur_start_idx:cur_end_idx],
+                md.draft_lengths_cpu,
+                md.draft_token_ids,
+            )
+        return (None, None) if rows is None else rows
 
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
@@ -6695,9 +6716,29 @@ class TPUModelRunner(GPUModelRunner):
                         num_tokens,
                         num_reqs,
                     )
+                    # A probabilistic DSpark drafter's kept draft logits feed
+                    # the ratio test (`_sampled_draft_rows`): its programs too.
+                    draft_rows = [(None, None)]
+                    if getattr(self.drafter, "cache_draft_logits", False):
+                        draft_rows.append(
+                            (
+                                torch.zeros(
+                                    (num_tokens, self.vocab_size),
+                                    dtype=self._hidden_states_dtype,
+                                ).to(self.device),
+                                torch.ones(num_tokens, dtype=torch.bool).to(
+                                    self.device
+                                ),
+                            )
+                        )
                     # With and without top-k/top-p filtering
                     # (_build_padded_sampling_params).
-                    for top_k, top_p in [(warm_top_k, warm_top_p), (None, None)]:
+                    variants = [
+                        (*filters, *rows)
+                        for filters in [(warm_top_k, warm_top_p), (None, None)]
+                        for rows in draft_rows
+                    ]
+                    for top_k, top_p, draft_logits, draft_valid in variants:
                         out = self.rejection_sampler(
                             draft_token_ids=draft_token_ids,
                             num_draft_tokens=draft_lengths,
@@ -6712,6 +6753,8 @@ class TPUModelRunner(GPUModelRunner):
                             accept_u=warm_accept_u,
                             recover_u=warm_recover_u,
                             do_sampling=True,
+                            draft_logits=draft_logits,
+                            draft_valid=draft_valid,
                         )
                         synchronize_tensors(out)
                     # The single-program non-greedy verify (no grammar), whose
@@ -6733,10 +6776,12 @@ class TPUModelRunner(GPUModelRunner):
                     # The verify returns the next state; dropping it here
                     # leaves the serving stream where it was.
                     warm_rng_state = self._get_verify_rng_state()
-                    for top_k, top_p in [
-                        (warm_req_top_k, warm_req_top_p),
-                        (None, None),
-                    ]:
+                    variants = [
+                        (*filters, *rows)
+                        for filters in [(warm_req_top_k, warm_req_top_p), (None, None)]
+                        for rows in draft_rows
+                    ]
+                    for top_k, top_p, draft_logits, draft_valid in variants:
                         out, _ = self.rejection_sampler.sample_and_verify(
                             dummy_logits,
                             bonus_logits_indices,
@@ -6750,6 +6795,8 @@ class TPUModelRunner(GPUModelRunner):
                             top_k,
                             top_p,
                             warm_rng_state,
+                            draft_logits,
+                            draft_valid,
                         )
                         synchronize_tensors(out)
                     logger.info(

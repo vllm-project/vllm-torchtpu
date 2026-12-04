@@ -15,15 +15,28 @@ FIRST prediction position and every slot predicts the NEXT token — versus
 DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
-PoC scope: greedy draft sampling only (argmax + d2t remap); probabilistic
-Gumbel-coupled sampling is not implemented.
+Drafts are greedy (argmax + d2t remap) by default. With
+``draft_sample_method="probabilistic"`` each draft token is drawn from the
+draft distribution q = softmax((base + markov(prev)) / T) at its request's
+temperature T, by Gumbel-max (argmax(base + markov(prev) + T * G)); a request
+at T = 0 keeps the greedy draft. Under real acceptance the pre-temperature
+draft logits are kept per request until the verify, which accepts a draft x
+with u * q(x) <= p(x) and resamples a rejection from max(0, p - q)
+(``RejectionSampler``'s ``draft_logits``). Synthetic acceptance reads no
+probabilities, so there nothing is kept and the model's fused samplers draw.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import SAMPLING_EPS
+from vllm_torchtpu.layers.adapter.sample.uniform_draws import (
+    initial_state,
+    uniform_draws,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import compile_draft_model_call
@@ -61,19 +74,56 @@ class DSparkProposer(DFlashProposer):
             )
         # vLLM 0.29 drafting options this proposer does not implement yet.
         spec = self.speculative_config
-        if (
-            spec.draft_sample_method != "greedy"
-            or spec.enable_adaptive_verification
-            or spec.dspark_draft_topk is not None
-        ):
+        if spec.enable_adaptive_verification or spec.dspark_draft_topk is not None:
             raise ValueError(
-                "DSpark on TPU does not support draft_sample_method="
-                f"{spec.draft_sample_method!r}, enable_adaptive_verification="
+                "DSpark on TPU does not support enable_adaptive_verification="
                 f"{spec.enable_adaptive_verification}, dspark_draft_topk="
-                f"{spec.dspark_draft_topk}; only greedy drafting of a fixed "
-                "block is implemented."
+                f"{spec.dspark_draft_topk}; only drafting of a fixed block is "
+                "implemented."
             )
-        logger.info("DSpark: sample_from_anchor=%s, K=%d.", self.sample_from_anchor, K)
+        self.probabilistic = spec.draft_sample_method == "probabilistic"
+        if self.probabilistic:
+            if not self.sample_from_anchor:
+                raise ValueError(
+                    'DSpark draft_sample_method="probabilistic" needs the '
+                    "dense-checkpoint layout (sample_from_anchor)."
+                )
+            # The instance attribute shadows the greedy compiled method that
+            # DFlashProposer.propose and the precompile path call.
+            self._dflash_forward_and_sample = self._probabilistic_forward_and_sample
+            self._cur_chunk = None
+            self._temperature: tuple | None = None
+            self._dummy_temperature: dict[int, torch.Tensor] = {}
+            parallel = vllm_config.parallel_config
+            seed = int(vllm_config.model_config.seed or 0)
+            # A key per DP rank, off the target samplers' keys
+            # (`TPUModelRunner._get_shard_rng_state` takes word 0), so each
+            # rank's vocabulary slice draws its own noise.
+            key = int(
+                initial_state(
+                    seed * parallel.data_parallel_size + parallel.data_parallel_rank
+                )[1]
+            )
+            # Dummy forwards advance it too: on the vocabulary slices an idle
+            # rank still draws its slice's noise for the busy ranks' rows.
+            self._draft_rng_state = torch.tensor(
+                [[key, 0]], dtype=torch.int32, device=runner.device
+            )
+        # The ratio test needs the full draft logits, which the model's fused
+        # samplers (on vocabulary slices) never form.
+        self.cache_draft_logits = (
+            self.probabilistic and spec.rejection_sample_method != "synthetic"
+        )
+        self._q_entries: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+        self._q_rows: dict[str, int] = {}
+        self._q_all: torch.Tensor | None = None
+        self._q_tokens: torch.Tensor | None = None
+        logger.info(
+            "DSpark: sample_from_anchor=%s, K=%d, draft_sample_method=%s.",
+            self.sample_from_anchor,
+            K,
+            spec.draft_sample_method,
+        )
 
     # A reduced-vocab DSpark checkpoint carries its own lm_head
     # ([draft_vocab, hidden] plus a d2t remap) and possibly its own
@@ -119,11 +169,23 @@ class DSparkProposer(DFlashProposer):
         # Optional model capability, initialized after target weight sharing.
         # Returning None keeps the standard DSpark sampling contract.
         prepare = getattr(self.draft_model, "prepare_tpu_draft_sampler", None)
-        if prepare is not None:
+        if self.cache_draft_logits:
+            if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+                raise ValueError(
+                    'DSpark draft_sample_method="probabilistic" under real '
+                    "acceptance needs draft logits over the target vocabulary; "
+                    "this checkpoint drafts a reduced vocabulary."
+                )
+            logger.info(
+                "DSpark probabilistic drafting under real acceptance: drafts are "
+                "sampled from full draft logits, kept for the ratio test."
+            )
+        elif prepare is not None:
             self._decode_samples = prepare(
                 tp_size=self.runner.mesh.size,
                 block_size=self.block_size,
                 sample_from_anchor=self.sample_from_anchor,
+                probabilistic=self.probabilistic,
             )
 
     @compile_draft_model_call
@@ -177,3 +239,183 @@ class DSparkProposer(DFlashProposer):
         draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
 
         return draft_tokens_chunk, hidden
+
+    # ------------------------------------------------------------------ #
+    # draft_sample_method="probabilistic"
+    # ------------------------------------------------------------------ #
+    def _prepare_dflash_inputs(self, chunk, *args, **kwargs):
+        if self.probabilistic:
+            self._cur_chunk = chunk
+        return super()._prepare_dflash_inputs(chunk, *args, **kwargs)
+
+    def propose(self, *args, **kwargs):
+        if not self.cache_draft_logits:
+            return super().propose(*args, **kwargs)
+        self._q_entries = []
+        result = super().propose(*args, **kwargs)
+        self._finish_q_cache()
+        return result
+
+    def _finish_q_cache(self) -> None:
+        """Index this step's draft logits by request id for the next verify."""
+        rows: dict[str, int] = {}
+        qs, tokens = [], []
+        offset = 0
+        req_ids = self.runner.input_batch.req_ids
+        for start, num_reqs, q, tok in self._q_entries:
+            padded, k, vocab = q.shape
+            for r in range(num_reqs):
+                rows[req_ids[start + r]] = offset + r * k
+            qs.append(q.reshape(padded * k, vocab))
+            tokens.append(tok.reshape(padded * k).to(torch.int32))
+            offset += padded * k
+        self._q_entries = []
+        self._q_rows = rows
+        if not qs:
+            self._q_all = self._q_tokens = None
+            return
+        self._q_all = qs[0] if len(qs) == 1 else torch.cat(qs)
+        self._q_tokens = tokens[0] if len(tokens) == 1 else torch.cat(tokens)
+
+    def sampled_draft_rows(
+        self,
+        req_ids: list[str],
+        draft_lengths_cpu: np.ndarray,
+        draft_token_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The draft logits of the verify slots of ``req_ids`` (in batch order,
+        ``draft_lengths_cpu`` drafts each), aligned with ``draft_token_ids``,
+        and which slots they are valid for: a slot whose request the last
+        propose drafted and whose kept token is the one being verified."""
+        if not self.cache_draft_logits or self._q_all is None:
+            return None
+        padded_len = draft_token_ids.shape[0]
+        index = np.zeros(padded_len, dtype=np.int64)
+        kept = np.zeros(padded_len, dtype=np.bool_)
+        pos = 0
+        for rid, n in zip(req_ids, draft_lengths_cpu):
+            n = int(n)
+            base = self._q_rows.get(rid)
+            if base is not None and n > 0:
+                index[pos : pos + n] = base + np.arange(n)
+                kept[pos : pos + n] = True
+            pos += n
+        device = draft_token_ids.device
+        index_t = torch.from_numpy(index).to(device)
+        rows = self._q_all.index_select(0, index_t)
+        tokens = self._q_tokens.index_select(0, index_t)
+        valid = torch.from_numpy(kept).to(device) & (
+            tokens == draft_token_ids.to(torch.int32)
+        )
+        return rows, valid
+
+    def _chunk_temperature(self, chunk, padded_num_reqs: int) -> torch.Tensor:
+        """[padded_num_reqs] float32 temperature of each draft row's request
+        (0 for a greedy request and for padding rows)."""
+        if chunk is None:
+            # A dummy forward (precompile, lockstep replay): its draws are
+            # discarded.
+            zeros = self._dummy_temperature.get(padded_num_reqs)
+            if zeros is None:
+                zeros = torch.zeros(
+                    padded_num_reqs, dtype=torch.float32, device=self.runner.device
+                )
+                self._dummy_temperature[padded_num_reqs] = zeros
+            return zeros
+        start, num_reqs = chunk.start_index, chunk.num_reqs
+        temperature = self.runner.input_batch.temperature_cpu_tensor.numpy()[
+            start : start + num_reqs
+        ]
+        key = (padded_num_reqs, temperature.tobytes())
+        cached = self._temperature
+        if cached is not None and cached[0] == key:
+            return cached[2]
+        host = np.zeros(padded_num_reqs, dtype=np.float32)
+        host[:num_reqs] = np.where(temperature <= SAMPLING_EPS, 0.0, temperature)
+        host_tensor = torch.from_numpy(host)
+        # The host tensor stays referenced: the upload reads it asynchronously.
+        device = host_tensor.to(self.runner.device, non_blocking=True)
+        self._temperature = (key, host_tensor, device)
+        return device
+
+    def _probabilistic_forward_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        chunk, self._cur_chunk = self._cur_chunk, None
+        temperature = self._chunk_temperature(chunk, input_ids.shape[0] // block_size)
+        tokens, hidden, self._draft_rng_state, q = self._sampled_forward_and_sample(
+            input_ids, positions, block_size, temperature, self._draft_rng_state
+        )
+        if chunk is not None and q is not None:
+            self._q_entries.append((chunk.start_index, chunk.num_reqs, q, tokens))
+        return tokens, hidden
+
+    @compile_draft_model_call
+    def _sampled_forward_and_sample(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+        temperature: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """`_dflash_forward_and_sample` with each request's block drawn from
+        its draft distribution at its ``temperature`` ([padded_num_reqs]
+        float32) from the draw ``state`` ([1, 2] int32 key and counter).
+        Returns the tokens, the hidden states, the next state and, with
+        ``cache_draft_logits``, the pre-temperature draft logits
+        [padded_num_reqs, block_size, vocab] the tokens were drawn from."""
+        assert self.draft_model is not None
+        hidden = self.draft_model.model(
+            input_ids=input_ids,
+            positions=positions,
+        )
+
+        padded_num_reqs = hidden.shape[0] // block_size
+        valid_hidden = hidden[: padded_num_reqs * block_size]
+
+        if self._decode_samples is not None:
+            out = self._decode_samples(
+                valid_hidden, input_ids, block_size, temperature, state
+            )
+            if out is not None:
+                tokens, state = out
+                return tokens, hidden, state, None
+
+        logits = self.draft_model.compute_draft_logits(valid_hidden)
+        vocab = logits.shape[-1]
+        logits_3d = logits.view(padded_num_reqs, block_size, vocab)
+        key, counter = state[0, 0], state[0, 1]
+        tiny, eps = torch.finfo(torch.float32).tiny, torch.finfo(torch.float32).eps
+        row_temperature = temperature.view(padded_num_reqs, 1)
+
+        ids_3d = input_ids[: padded_num_reqs * block_size].view(
+            padded_num_reqs, block_size
+        )
+        prev = ids_3d[:, 0]
+        draft_tokens, draft_logits = [], []
+        for i in range(block_size):
+            bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
+            q = logits_3d[:, i] + bias
+            # One slot's noise at a time: a [rows, vocab] float32 buffer.
+            draws, _, _ = uniform_draws(
+                torch.stack(
+                    [key, counter, key ^ 0x5BD1E995, counter ^ (0x27D4EB2F + i)]
+                ),
+                padded_num_reqs,
+                vocab,
+                0,
+            )
+            gumbel = -torch.log(-torch.log(draws.clamp(min=tiny, max=1.0 - eps)))
+            step = self.draft_model.map_draft_to_target(
+                (q.to(torch.float32) + row_temperature * gumbel).argmax(dim=-1)
+            )
+            draft_tokens.append(step)
+            draft_logits.append(q)
+            prev = step
+        next_state = torch.stack([key, counter + 1]).view(1, 2)
+        kept = torch.stack(draft_logits, dim=1) if self.cache_draft_logits else None
+        return torch.stack(draft_tokens, dim=1), hidden, next_state, kept

@@ -3367,7 +3367,10 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     seen_states: list[torch.Tensor] = []
 
     def fake_sample_and_verify(*args):
-        seen_states.append(args[-1])
+        # The RNG state, then the probabilistic drafter's draft rows (none here).
+        *_, rng_state, draft_logits, draft_valid = args
+        assert draft_logits is None and draft_valid is None
+        seen_states.append(rng_state)
         return torch.zeros((2, 2), dtype=torch.int32), next_state
 
     spec_runner = SimpleNamespace(
@@ -3378,6 +3381,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         _get_verify_rng_state=lambda: state,
+        _sampled_draft_rows=lambda md, start, end: (None, None),
     )
     spec_runner.rejection_sampler = SimpleNamespace(
         synthetic_mode=False, sample_and_verify=fake_sample_and_verify

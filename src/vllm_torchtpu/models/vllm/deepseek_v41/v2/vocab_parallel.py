@@ -171,6 +171,81 @@ def _dspark_samples_op(mesh, world: int, vocab_size: int, fp8: bool):
     return samples_fp8 if fp8 else samples
 
 
+def _dspark_sampled_op(mesh, world: int, vocab_size: int, fp8: bool):
+    def local(
+        hidden, anchors, temperature, markov_embed, markov_shard, rank, state, *weights
+    ):
+        weight_shard, weight_scale = _weight(weights)
+        tokens = vph.dspark_samples(
+            hidden,
+            anchors[:, 0],
+            markov_embed,
+            markov_shard,
+            weight_shard,
+            rank,
+            world=world,
+            vocab_size=vocab_size,
+            weight_scale=weight_scale,
+            temperature=temperature[:, 0],
+            seed=state[0, 0] ^ state[0, 1],
+        )
+        return tokens, state.at[0, 1].add(1)
+
+    run = jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(_ROWS,) * (9 if fp8 else 8),
+        out_specs=(_ROWS,) * 2,
+        check_vma=False,
+    )
+
+    def samples(
+        hidden: jax.Array,
+        anchors: jax.Array,
+        temperature: jax.Array,
+        markov_embed: jax.Array,
+        markov_shard: jax.Array,
+        rank: jax.Array,
+        state: jax.Array,
+        weight_shard: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return run(
+            hidden,
+            anchors,
+            temperature,
+            markov_embed,
+            markov_shard,
+            rank,
+            state,
+            weight_shard,
+        )
+
+    def samples_fp8(
+        hidden: jax.Array,
+        anchors: jax.Array,
+        temperature: jax.Array,
+        markov_embed: jax.Array,
+        markov_shard: jax.Array,
+        rank: jax.Array,
+        state: jax.Array,
+        weight_shard: jax.Array,
+        weight_scale: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return run(
+            hidden,
+            anchors,
+            temperature,
+            markov_embed,
+            markov_shard,
+            rank,
+            state,
+            weight_shard,
+            weight_scale,
+        )
+
+    return samples_fp8 if fp8 else samples
+
+
 class VocabParallelHeads:
     """This rank's head slices and the EP-mesh ops that use them."""
 
@@ -226,6 +301,7 @@ class VocabParallelHeads:
         )
         self.markov_slice: torch.Tensor | None = None
         self._samples_op = None
+        self._sampled_op = None
         logger.info(
             "[DSV41] Vocab-parallel LM head: %d ranks, rank %d holds vocab rows "
             "[%d, %d) of %d (%s)",
@@ -287,22 +363,25 @@ class VocabParallelHeads:
             hidden, params, state, self._rank_index, *self.lm_weights
         )
 
-    def enable_dspark(self, markov_head: torch.Tensor) -> None:
-        """Slice the DSpark Markov head and build the draft sampler op; on a
-        later call (a weight reload), refresh the slice."""
+    def enable_dspark(self, markov_head: torch.Tensor, probabilistic: bool) -> None:
+        """Slice the DSpark Markov head and build the draft sampler op (the
+        sampled one with ``probabilistic``); on a later call (a weight
+        reload), refresh the slice."""
         assert markov_head.shape[0] == self.vocab_size
         if not envs.TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS:
             raise ValueError(
                 "TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS=1 shards the Pallas DSpark "
                 "head: it needs TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS=1"
             )
-        markov_slice = self._slice(markov_head, vph.markov_rows(self.shard))
         if self.markov_slice is not None:
-            self.markov_slice.copy_(markov_slice)
+            self.refresh_dspark(markov_head)
             return
-        self.markov_slice = markov_slice
+        self.markov_slice = self._slice(markov_head, vph.markov_rows(self.shard))
 
         fp8 = "_fp8" if self.fp8 else ""
+        if probabilistic:
+            self._build_sampled_op(fp8)
+            return
         self._samples_op = jax_op(
             f"pallas::dsv41_vocab_parallel_dspark_samples{fp8}",
             _dspark_samples_op(self._mesh, self.world, self.vocab_size, self.fp8),
@@ -318,8 +397,35 @@ class VocabParallelHeads:
         )
         logger.info("[DSV41] Vocab-parallel DSpark draft head and Markov sampler")
 
+    def refresh_dspark(self, markov_head: torch.Tensor) -> None:
+        """Refresh the Markov head slice after the draft's weights reload."""
+        assert self.markov_slice is not None
+        self.markov_slice.copy_(self._slice(markov_head, vph.markov_rows(self.shard)))
+
+    def _build_sampled_op(self, fp8: str) -> None:
+        self._sampled_op = jax_op(
+            f"pallas::dsv41_vocab_parallel_dspark_sampled{fp8}",
+            _dspark_sampled_op(self._mesh, self.world, self.vocab_size, self.fp8),
+            mesh=self._mesh,
+            input_partition_specs=(_ROWS,) * (7 + len(self.lm_weights)),
+            output_partition_specs=(_ROWS,) * 2,
+        )
+        self._sampled_op.register_fake(
+            lambda hidden, anchors, _t, _e, _m, _r, state, *_: (
+                anchors.new_empty(
+                    (anchors.shape[0], hidden.shape[0] // anchors.shape[0]),
+                    dtype=torch.int32,
+                ),
+                torch.empty_like(state),
+            )
+        )
+        logger.info(
+            "[DSV41] Vocab-parallel DSpark draft head and sampled Markov sampler"
+        )
+
     def supports_dspark(self, num_reqs: int, block_size: int) -> bool:
-        return self._samples_op is not None and is_supported_slice(
+        built = self._samples_op is not None or self._sampled_op is not None
+        return built and is_supported_slice(
             self.world * num_reqs * block_size, self.width
         )
 
@@ -341,6 +447,30 @@ class VocabParallelHeads:
             markov_embed,
             self.markov_slice,
             self._rank_index,
+            *self.lm_weights,
+        )
+
+    def dspark_sampled(
+        self,
+        hidden: torch.Tensor,
+        anchors: torch.Tensor,
+        markov_embed: torch.Tensor,
+        temperature: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`dspark_samples` with each block drawn at its request's
+        ``temperature`` ([n] float32, 0 for greedy) instead of greedily, and
+        the next draw state. state: [1, 2] int32 (key, counter) of this rank's
+        draws, its key different on every rank."""
+        assert self._sampled_op is not None and self.markov_slice is not None
+        return self._sampled_op(
+            hidden,
+            anchors.to(torch.int32).reshape(-1, 1),
+            temperature.reshape(-1, 1),
+            markov_embed,
+            self.markov_slice,
+            self._rank_index,
+            state,
             *self.lm_weights,
         )
 

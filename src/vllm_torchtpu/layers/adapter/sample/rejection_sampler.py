@@ -102,6 +102,8 @@ class RejectionSampler:
         accept_u: torch.Tensor | None = None,
         recover_u: torch.Tensor | None = None,
         do_sampling: bool = False,
+        draft_logits: torch.Tensor | None = None,
+        draft_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -117,6 +119,8 @@ class RejectionSampler:
             accept_u=accept_u,
             recover_u=recover_u,
             do_sampling=do_sampling,
+            draft_logits=draft_logits,
+            draft_valid=draft_valid,
         )
 
     def forward(
@@ -134,6 +138,8 @@ class RejectionSampler:
         accept_u: torch.Tensor | None = None,
         recover_u: torch.Tensor | None = None,
         do_sampling: bool = False,
+        draft_logits: torch.Tensor | None = None,
+        draft_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
 
@@ -157,6 +163,10 @@ class RejectionSampler:
           recover_u: Uniform random values used to sample recovered tokens.
           do_sampling: Whether to use probabilistic rejection sampling. False
             keeps the existing greedy rejection path.
+          draft_logits: With do_sampling, the pre-temperature logits [num_tokens,
+            vocab] of drafts SAMPLED from softmax(draft_logits / temperature);
+            see `_draft_token_probs`.
+          draft_valid: [num_tokens] bool, required with draft_logits.
 
         Returns:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
@@ -183,7 +193,10 @@ class RejectionSampler:
                 recover_u,
                 self.synthetic_conditional_rates,
                 self.synthetic_mode,
+                draft_logits,
+                draft_valid,
             )
+        assert draft_logits is None, "draft logits need do_sampling"
         if self.synthetic_mode and accept_u is None:
             raise ValueError("Synthetic rejection sampling requires accept_u.")
         return _greedy_rejection_sample_with_segment(
@@ -303,15 +316,19 @@ class RejectionSampler:
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
         rng_state: torch.Tensor,
+        draft_logits: torch.Tensor | None = None,
+        draft_valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Non-greedy verify of one chunk as a single compiled program.
 
         Draws its uniforms from ``rng_state`` (``uniform_draws``) inside the
         program, then verifies with one sample per request
         (``_sample_one_row_per_request``). ``temperatures``, ``top_k`` and
-        ``top_p`` are per request ([padded_num_reqs, 1]). Returns the selected
+        ``top_p`` are per request ([padded_num_reqs, 1]); ``draft_logits`` and
+        ``draft_valid`` as in `forward`, per draft slot. Returns the selected
         tokens and the generator state for the next call.
         """
+        assert draft_logits is None or not self.synthetic_mode
         return _draw_and_verify(
             logits,
             bonus_indices,
@@ -327,7 +344,38 @@ class RejectionSampler:
             rng_state,
             self.synthetic_conditional_rates,
             self.synthetic_mode,
+            draft_logits,
+            draft_valid,
         )
+
+
+def _draft_token_probs(
+    draft_logits: torch.Tensor,
+    draft_valid: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The draft distribution of sampled drafts, per draft slot.
+
+    A draft x drawn from q = softmax(draft_logits / T) (DSpark's probabilistic
+    drafting) is verified with the Leviathan test u * q(x) <= p(x), and a
+    rejection resamples from max(0, p - q): that accepts sum(min(p, q)) of the
+    mass where a greedy test (q a delta at x) accepts p(x). A slot keeps the
+    delta test, exact for any x, unless ``draft_valid`` says its logits are the
+    ones its draft was drawn from; greedy (T = 0) slots keep it too.
+    Returns q [slots, vocab], q(x) [slots] (1 for a delta slot) and the
+    slots whose q applies.
+    """
+    use_q = draft_valid & (temperatures.view(-1) > SAMPLING_EPS)
+    draft_probs = torch.softmax(
+        draft_logits.to(torch.float32)
+        / (temperatures.to(torch.float32).view(-1, 1) + TEMPERATURE_EPS),
+        dim=-1,
+    )
+    token_probs = draft_probs.gather(
+        -1, draft_token_ids.clamp(min=0).to(torch.int64).unsqueeze(-1)
+    ).squeeze(-1)
+    return draft_probs, torch.where(use_q, token_probs, 1.0), use_q
 
 
 def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
@@ -568,6 +616,8 @@ def _random_rejection_sample_with_segment(
     recover_u: torch.Tensor,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    draft_logits: torch.Tensor | None = None,
+    draft_valid: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch."""
     total_tokens = draft_token_ids.shape[0]
@@ -594,10 +644,17 @@ def _random_rejection_sample_with_segment(
     target_token_probs = target_probs.gather(
         -1, safe_draft_token_ids.unsqueeze(-1)
     ).squeeze(-1)
+    draft_probs = use_q = None
     if synthetic_mode:
         assert synthetic_conditional_rates is not None
         conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
         accepted = accept_u < conditional_rates
+    elif draft_logits is not None:
+        assert draft_valid is not None
+        draft_probs, draft_token_probs, use_q = _draft_token_probs(
+            draft_logits, draft_valid, draft_token_ids, temperatures
+        )
+        accepted = target_token_probs >= accept_u * draft_token_probs
     else:
         accepted = target_token_probs >= accept_u
     accepted = accepted & valid_draft_token_ids
@@ -617,6 +674,13 @@ def _random_rejection_sample_with_segment(
         torch.tensor(0.0, dtype=target_probs.dtype, device=device),
         target_probs,
     )
+    if draft_probs is not None:
+        assert use_q is not None
+        recovered_dist = torch.where(
+            (use_q & valid_draft_token_ids).unsqueeze(-1),
+            torch.clamp(target_probs - draft_probs, min=0.0),
+            recovered_dist,
+        )
     recover_u = torch.clamp(
         recover_u,
         min=torch.finfo(target_probs.dtype).tiny,
@@ -750,6 +814,8 @@ def _sample_one_row_per_request(
     accept_u: torch.Tensor,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    draft_logits: torch.Tensor | None = None,
+    draft_valid: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Non-greedy verify with one vocabulary-wide sample per request.
 
@@ -762,7 +828,9 @@ def _sample_one_row_per_request(
     of a greedy draft q (Gumbel-max over log p restricted to tokens other
     than the draft). Greedy requests take the row's argmax either way.
     ``temperatures``, ``top_k`` and ``top_p`` are per request ([num_reqs, 1]);
-    ``accept_u`` holds one uniform per draft slot.
+    ``accept_u`` holds one uniform per draft slot. With ``draft_logits`` and
+    ``draft_valid`` (per draft slot), sampled drafts take the ratio test and
+    the residual max(0, p - q) (`_draft_token_probs`).
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -775,6 +843,7 @@ def _sample_one_row_per_request(
     group_indices = group_indices.to(torch.int32)
     num_draft_tokens = num_draft_tokens.to(torch.int32)
 
+    residual = use_q = None
     if synthetic_mode:
         assert synthetic_conditional_rates is not None
         accepted = accept_u < table_lookup.take(
@@ -796,7 +865,15 @@ def _sample_one_row_per_request(
         target_token_probs = target_probs.gather(
             -1, draft_token_ids.clamp(min=0).to(torch.int64).unsqueeze(-1)
         ).squeeze(-1)
-        accepted = target_token_probs >= accept_u
+        if draft_logits is None:
+            accepted = target_token_probs >= accept_u
+        else:
+            assert draft_valid is not None
+            draft_probs, draft_token_probs, use_q = _draft_token_probs(
+                draft_logits, draft_valid, draft_token_ids, temperatures[segment_ids]
+            )
+            accepted = target_token_probs >= accept_u * draft_token_probs
+            residual = torch.clamp(target_probs - draft_probs, min=0.0)
     accepted = accepted & (draft_token_ids >= 0)
 
     # [num_reqs, slots]: slot t holds draft group_indices[t] of its request;
@@ -839,12 +916,22 @@ def _sample_one_row_per_request(
         min=torch.finfo(sample_u.dtype).tiny,
         max=1.0 - torch.finfo(sample_u.dtype).eps,
     )
-    noisy_logits = masked_logits - torch.log(-torch.log(sample_u))
+    gumbel = -torch.log(-torch.log(sample_u))
+    noisy_logits = masked_logits + gumbel
     vocab_ids = torch.arange(logits.shape[-1], dtype=torch.int32, device=device)
     vocab_ids = vocab_ids.unsqueeze(0)
     noisy_logits = torch.where(
         vocab_ids == excluded_token_ids.unsqueeze(1), float("-inf"), noisy_logits
     )
+    if residual is not None:
+        assert use_q is not None
+        # A sampled draft's rejection draws from its slot's max(0, p - q).
+        slots = torch.arange(total_tokens, dtype=torch.int32, device=device)
+        residual_rows = torch.index_select(residual, 0, at_first_rejection(slots))
+        from_residual = ~all_accepted & (at_first_rejection(use_q.to(torch.int32)) > 0)
+        noisy_logits = torch.where(
+            from_residual.unsqueeze(1), torch.log(residual_rows) + gumbel, noisy_logits
+        )
     best, sampled = torch.max(torch.where(is_greedy, row_logits, noisy_logits), dim=-1)
     # With the draft excluded, only filtered-out tokens may be left: the
     # residual has no mass and the slot takes the draft, as p's argmax. A
@@ -893,6 +980,8 @@ def _draw_and_verify(
     rng_state: torch.Tensor,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    draft_logits: torch.Tensor | None = None,
+    draft_valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     sample_u, accept_u, rng_state = uniform_draws(
         rng_state, bonus_indices.shape[0], logits.shape[-1], draft_token_ids.shape[0]
@@ -913,6 +1002,8 @@ def _draw_and_verify(
         accept_u,
         synthetic_conditional_rates,
         synthetic_mode,
+        draft_logits,
+        draft_valid,
     )
     return selected_tokens, rng_state
 

@@ -1069,6 +1069,177 @@ def test_one_row_per_request_samples_the_target_distribution(device, synthetic):
         assert chi_square(out[:, 0], p) < 24.3
 
 
+def test_one_row_per_request_is_lossless_for_sampled_drafts(device):
+    """DSpark's probabilistic drafting draws each draft from its own
+    distribution q; the verify's test (accept with p(x), else sample p
+    without x) still emits the target distribution p, whatever q is."""
+    num_reqs, calls, vocab = 500, 40, 8
+    row = torch.tensor([1.0, 2.5, 0.3, -1.0, 2.0, 0.0, 1.5, -0.5])
+    q = torch.softmax(torch.tensor([0.0, 0.5, 2.0, 1.0, -1.0, 0.0, 1.5, 0.3]), -1)
+    gen = torch.Generator().manual_seed(9)
+    out = []
+    for _ in range(calls):
+        drafts = torch.multinomial(q, num_reqs, replacement=True, generator=gen)
+        out.append(
+            _sample_one_row_per_request(
+                logits=row.repeat(2 * num_reqs, 1).to(device),
+                bonus_indices=torch.arange(1, 2 * num_reqs, 2, dtype=torch.int32).to(
+                    device
+                ),
+                target_indices=torch.arange(0, 2 * num_reqs, 2, dtype=torch.int32).to(
+                    device
+                ),
+                draft_token_ids=drafts.to(torch.int32).to(device),
+                num_draft_tokens=torch.ones(num_reqs, dtype=torch.int32).to(device),
+                segment_ids=torch.arange(num_reqs).to(device),
+                group_indices=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+                max_draft_tokens=1,
+                temperatures=torch.ones(num_reqs, 1).to(device),
+                top_k=None,
+                top_p=None,
+                sample_u=torch.rand((num_reqs, vocab), generator=gen).to(device),
+                accept_u=torch.rand((num_reqs,), generator=gen).to(device),
+                synthetic_conditional_rates=None,
+                synthetic_mode=False,
+            ).cpu()
+        )
+    first = torch.cat(out)[:, 0]
+    p = torch.softmax(row.double(), dim=-1)
+    observed = torch.bincount(first.long(), minlength=vocab).double()
+    expected = p * first.numel()
+    # 99.9th percentile of chi-square with 7 degrees of freedom.
+    assert float(((observed - expected) ** 2 / expected).sum()) < 24.3
+
+
+def _one_draft_chunk(device, num_reqs, row, drafts, temperature=1.0):
+    vocab = row.shape[0]
+    return dict(
+        logits=row.repeat(2 * num_reqs, 1).to(device),
+        bonus_indices=torch.arange(1, 2 * num_reqs, 2, dtype=torch.int32).to(device),
+        target_indices=torch.arange(0, 2 * num_reqs, 2, dtype=torch.int32).to(device),
+        draft_token_ids=drafts.to(torch.int32).to(device),
+        num_draft_tokens=torch.ones(num_reqs, dtype=torch.int32).to(device),
+        segment_ids=torch.arange(num_reqs).to(device),
+        group_indices=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+        max_draft_tokens=1,
+        temperatures=torch.full((num_reqs, 1), temperature).to(device),
+        top_k=None,
+        top_p=None,
+        synthetic_conditional_rates=None,
+        synthetic_mode=False,
+    ), vocab
+
+
+def test_one_row_per_request_ratio_test_for_sampled_drafts(device):
+    """Drafts drawn from q with their draft logits: the ratio test accepts
+    sum(min(p, q)) of the mass, the first emitted token follows p, and a
+    rejection's token follows the residual max(0, p - q)."""
+    num_reqs, calls = 500, 40
+    row = torch.tensor([1.0, 2.5, 0.3, -1.0, 2.0, 0.0, 1.5, -0.5])
+    q_logits = torch.tensor([0.0, 0.5, 2.0, 1.0, -1.0, 0.0, 1.5, 0.3])
+    q = torch.softmax(q_logits, -1)
+    gen = torch.Generator().manual_seed(11)
+    outs = []
+    for _ in range(calls):
+        drafts = torch.multinomial(q, num_reqs, replacement=True, generator=gen)
+        chunk, vocab = _one_draft_chunk(device, num_reqs, row, drafts)
+        out = _sample_one_row_per_request(
+            **chunk,
+            sample_u=torch.rand((num_reqs, vocab), generator=gen).to(device),
+            accept_u=torch.rand((num_reqs,), generator=gen).to(device),
+            draft_logits=q_logits.repeat(num_reqs, 1).to(device),
+            draft_valid=torch.ones(num_reqs, dtype=torch.bool).to(device),
+        ).cpu()
+        outs.append(out)
+    out = torch.cat(outs)
+    first = out[:, 0]
+    # An accepted draft is followed by its bonus token.
+    accepted = out[:, 1] != PLACEHOLDER_TOKEN_ID
+    p = torch.softmax(row.double(), dim=-1)
+    q = q.double()
+    n = first.numel()
+    want = float(torch.minimum(p, q).sum())
+    assert abs(float(accepted.double().mean()) - want) < 4 * (want / n) ** 0.5
+
+    def chi_square(tokens, dist):
+        observed = torch.bincount(tokens.long(), minlength=vocab).double()
+        expected = dist * tokens.numel()
+        assert observed[expected == 0].sum() == 0
+        keep = expected > 0
+        return float(((observed - expected)[keep] ** 2 / expected[keep]).sum())
+
+    # 99.9th percentile of chi-square with 7 degrees of freedom.
+    assert chi_square(first, p) < 24.3
+    residual = torch.clamp(p - q, min=0)
+    residual /= residual.sum()
+    assert chi_square(first[~accepted], residual) < 24.3
+
+
+def test_one_row_per_request_greedy_or_invalid_slots_ignore_draft_logits(device):
+    """A greedy request, or a slot whose kept logits are not its draft's,
+    verifies exactly as without draft logits."""
+    num_reqs, vocab = 64, 8
+    gen = torch.Generator().manual_seed(3)
+    row = torch.randn(vocab, generator=gen)
+    drafts = torch.randint(0, vocab, (num_reqs,), generator=gen)
+    sample_u = torch.rand((num_reqs, vocab), generator=gen).to(device)
+    accept_u = torch.rand((num_reqs,), generator=gen).to(device)
+    q_logits = torch.randn((num_reqs, vocab), generator=gen).to(device)
+    for temperature, valid in ((0.0, True), (1.0, False)):
+        chunk, _ = _one_draft_chunk(device, num_reqs, row, drafts, temperature)
+        want = _sample_one_row_per_request(
+            **chunk, sample_u=sample_u, accept_u=accept_u
+        )
+        got = _sample_one_row_per_request(
+            **chunk,
+            sample_u=sample_u,
+            accept_u=accept_u,
+            draft_logits=q_logits,
+            draft_valid=torch.full((num_reqs,), valid).to(device),
+        )
+        assert torch.equal(got.cpu(), want.cpu())
+
+
+def test_random_rejection_ratio_test_for_sampled_drafts(device):
+    """The grammar-path verify (`RejectionSampler` with do_sampling) takes the
+    same ratio test: the first emitted token follows p for drafts from q."""
+    sampler = RejectionSampler()
+    num_reqs, calls = 400, 30
+    row = torch.tensor([1.0, 2.5, 0.3, -1.0, 2.0, 0.0, 1.5, -0.5])
+    q_logits = torch.tensor([0.0, 0.5, 2.0, 1.0, -1.0, 0.0, 1.5, 0.3])
+    q = torch.softmax(q_logits, -1)
+    vocab = row.shape[0]
+    gen = torch.Generator().manual_seed(13)
+    outs = []
+    for _ in range(calls):
+        drafts = torch.multinomial(q, num_reqs, replacement=True, generator=gen)
+        out = sampler(
+            draft_token_ids=drafts.to(torch.int32).to(device),
+            num_draft_tokens=torch.ones(num_reqs, dtype=torch.int32).to(device),
+            target_logits=row.repeat(num_reqs, 1).to(device),
+            bonus_token_ids=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+            segment_ids=torch.arange(num_reqs, dtype=torch.int32).to(device),
+            group_indices=torch.zeros(num_reqs, dtype=torch.int32).to(device),
+            max_draft_tokens=1,
+            temperatures=torch.ones(num_reqs, 1).to(device),
+            accept_u=torch.rand((num_reqs,), generator=gen).to(device),
+            recover_u=torch.rand((num_reqs, vocab), generator=gen).to(device),
+            do_sampling=True,
+            draft_logits=q_logits.repeat(num_reqs, 1).to(device),
+            draft_valid=torch.ones(num_reqs, dtype=torch.bool).to(device),
+        ).cpu()
+        outs.append(out)
+    out = torch.cat(outs)
+    first = out[:, 0]
+    p = torch.softmax(row.double(), dim=-1)
+    observed = torch.bincount(first.long(), minlength=vocab).double()
+    expected = p * first.numel()
+    assert float(((observed - expected) ** 2 / expected).sum()) < 24.3
+    want = float(torch.minimum(p, q.double()).sum())
+    rate = float((out[:, 1] != PLACEHOLDER_TOKEN_ID).double().mean())
+    assert abs(rate - want) < 4 * (want / first.numel()) ** 0.5
+
+
 def _row_tokens(chunk, sample_u):
     """Each logits row's token as the vocab-parallel head samples it: a
     greedy request's argmax, else the Gumbel-max of the row at its request's

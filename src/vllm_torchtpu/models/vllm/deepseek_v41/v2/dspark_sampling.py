@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
+import torch
 from jax.sharding import PartitionSpec as P
 from torch_tpu._internal import pallas
 
@@ -39,6 +40,50 @@ def initialize_samples():
     op.register_fake(
         lambda logits, e, mw, anchors: anchors.new_empty(
             (anchors.shape[0], logits.shape[0] // anchors.shape[0])
+        )
+    )
+    return op
+
+
+def sampled_samples(
+    logits: jax.Array,
+    embedding: jax.Array,
+    markov_weight: jax.Array,
+    anchors: jax.Array,
+    temperature: jax.Array,
+    state: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """`samples` with each request's slots drawn at its ``temperature`` ([n]
+    float32, 0 takes the greedy token), from the draw ``state`` ([1, 2] int32
+    key and counter); and the next state."""
+    temperature = temperature.astype(jnp.float32)[:, None]
+    seed = state[0, 0] ^ state[0, 1]
+    previous = anchors
+    tokens = []
+    for slot in range(logits.shape[0] // anchors.shape[0]):
+        previous = sample_slot(
+            embedding[previous],
+            markov_weight,
+            logits,
+            slot=slot,
+            temperature=temperature,
+            seed=seed,
+        )
+        tokens.append(previous)
+    return jnp.stack(tokens, axis=1).astype(jnp.int64), state.at[0, 1].add(1)
+
+
+def initialize_sampled_samples():
+    op = pallas.jax_op(
+        "pallas::dspark_slot_major_sampled",
+        sampled_samples,
+        mesh=None,
+        input_partition_specs=cast(Any, (P(),) * 6),
+    )
+    op.register_fake(
+        lambda logits, e, mw, anchors, t, state: (
+            anchors.new_empty((anchors.shape[0], logits.shape[0] // anchors.shape[0])),
+            torch.empty_like(state),
         )
     )
     return op
