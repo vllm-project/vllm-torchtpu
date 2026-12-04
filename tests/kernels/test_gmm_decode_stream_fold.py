@@ -190,6 +190,63 @@ def test_fused_moe_func_fold_wiring(monkeypatch):
     assert np.abs(out - ref).max() <= 2e-2 * np.abs(ref).max()
 
 
+@pytest.mark.parametrize("skip_padded", [True, False])
+@pytest.mark.parametrize("fold_spec,ep", [("1", 4), ("128", 4), ("128", 2)])
+def test_fused_moe_func_route_plan_fold_bitwise(
+    monkeypatch, skip_padded, fold_spec, ep
+):
+    """TPU_MOE_ROUTE_PLAN_KERNEL with the fold: moe_route_plan.fold_plan's
+    metadata gives the folded kernel's output bit for bit, with padded
+    (zero-weight) tokens and other ranks' routes. Under a 128-row VMEM cap,
+    a quarter of the routes local (~96 valid rows of 512) take the folded
+    branch and half of them (~192) the unfolded one."""
+    import functools
+
+    from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", fold_spec)
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda *a: True)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    interpret = jax.default_backend() != "tpu"
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold",
+        functools.partial(S.gmm_decode_stream_fold, interpret=interpret),
+    )
+    plans = []
+    plan = functools.partial(mrp.fold_plan, interpret=interpret)
+    monkeypatch.setattr(
+        mrp, "fold_plan", lambda *a, **k: plans.append(1) or plan(*a, **k)
+    )
+    num_tokens, topk = 128, 4
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(7)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    w[-num_tokens // 4 :] = 0  # padded tokens
+    hidden = jax.random.uniform(
+        jax.random.key(6), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run(route_plan):
+        monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", route_plan)
+        M.fused_moe_func.clear_cache()  # the flag is read at trace time
+        return M.fused_moe_func(
+            hidden, w1, w2, s1, s2, None, None,
+            jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+            experts_start=jnp.asarray(G, jnp.int32), topk=topk,
+            activation="swigluoai", use_ep=True, use_sparse_core=True,
+            onehot_moe_permute_threshold=2048, skip_padded_tokens=skip_padded,
+        )
+
+    want = np.asarray(run(False).astype(jnp.float32))
+    assert not plans
+    got = np.asarray(run(True).astype(jnp.float32))
+    assert plans, "fold_plan did not run"
+    np.testing.assert_array_equal(got, want)
+
+
 def test_fold_plan_token_gate(monkeypatch):
     """The fold serves decode buckets up to _FOLD_MAX_TOKENS (T=384 overflows
     scoped VMEM at compile time); larger steps keep the unfolded path."""

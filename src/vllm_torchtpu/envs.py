@@ -1300,8 +1300,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens): one Pallas kernel (kernels/megablox/moe_route_plan.py) builds
     # the group sizes, the dispatch and combine matrices and the computed-row
     # mask from the physical routed ids and weights, in place of the EP remap,
-    # counting sort, valid count and one-hot builds as separate XLA ops. Same
-    # values. Default off.
+    # counting sort, valid count and one-hot builds as separate XLA ops. With
+    # TPU_MOE_DECODE_STREAM_FOLD_COMBINE it also builds the folded kernel's
+    # metadata (moe_route_plan.fold_plan, whole-lane buckets up to 512
+    # tokens). Same values. Default off.
     "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL"),
     # The dense one-hot MoE combine (`fused_moe_gmm._flat_onehot_combine`)
     # builds its [T, T * topk] matrix from the flat revert indices with one
