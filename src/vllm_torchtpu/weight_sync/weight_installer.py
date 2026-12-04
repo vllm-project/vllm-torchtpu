@@ -28,7 +28,7 @@ from typing import Any
 
 import torch
 
-from vllm_torchtpu.rl.weight_conversion import validate_manifest
+from vllm_torchtpu.weight_sync.weight_conversion import validate_manifest
 
 __all__ = [
     "ShardingCoords",
