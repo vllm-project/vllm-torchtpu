@@ -94,6 +94,8 @@ class Tiles:
     scratch_alias: bool = False
     # Generalize HIER=4 AR2D from MR%64==0 to MR>=32 and MR%16==0.
     ar2d_any16: bool = False
+    # Single-slot scratch/semaphores for synchronous HIER=4 AR2D.
+    ar2d_single_slot: bool = False
     # Issue next-layer input DMAs during preceding layer all-reduce tail (exact).
     xlayer_prefetch: bool = False
     # Per-module tunables (registered `Tunables` instances keyed by module name).
@@ -165,6 +167,7 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "lean_scratch": "exact",  # unused scratch not allocated
     "scratch_alias": "exact",  # disjoint SwitchSlot VMEM scratch sharing
     "ar2d_any16": "approx",  # selects HIER=4 AR2D for MR>=32, MR%16==0 (MR%64!=0)
+    "ar2d_single_slot": "exact",  # 1-slot buffer reuse for synchronous HIER=4 AR2D
     "xlayer_prefetch": "exact",  # cross-layer DMA prefetch schedule only
 }
 
