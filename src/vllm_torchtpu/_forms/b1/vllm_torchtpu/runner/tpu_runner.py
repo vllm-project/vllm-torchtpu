@@ -6669,6 +6669,25 @@ class TPUModelRunner(GPUModelRunner):
             # precompiling the draft buckets.
             self._relayout_tables(getattr(self.drafter, "draft_model", None))
 
+        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
+            VllmCompressedTensorsW4ANMxfp4MoEMethod,
+        )
+
+        uses_mxfp4_moe = any(
+            isinstance(
+                getattr(module, "quant_method", None),
+                VllmCompressedTensorsW4ANMxfp4MoEMethod,
+            )
+            for module in self.model.modules()
+        )
+        # Before the MoE kernels arm: FUSED_MOE_DECODE_KERNEL_PADDING_MASK and
+        # USE_MOE_TP_DECODE_KERNEL read this state when they arm.
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+            self._token_padding_state = token_padding.TokenPaddingState.create(
+                self.max_num_tokens, self.device
+            )
+            token_padding.set_padding_state(self._token_padding_state)
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models
@@ -6690,23 +6709,6 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu import megakernel_runtime
 
         self._megakernel = megakernel_runtime.maybe_create(self)
-
-        from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
-            VllmCompressedTensorsW4ANMxfp4MoEMethod,
-        )
-
-        uses_mxfp4_moe = any(
-            isinstance(
-                getattr(module, "quant_method", None),
-                VllmCompressedTensorsW4ANMxfp4MoEMethod,
-            )
-            for module in self.model.modules()
-        )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
-            self._token_padding_state = token_padding.TokenPaddingState.create(
-                self.max_num_tokens, self.device
-            )
-            token_padding.set_padding_state(self._token_padding_state)
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:
