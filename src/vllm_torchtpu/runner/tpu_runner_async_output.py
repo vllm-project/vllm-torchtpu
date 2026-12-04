@@ -190,6 +190,8 @@ class AsyncTPUCopyState:
                 self._wait()
 
     def _wait(self) -> None:
+        if kvl_inwait.ACTIVE:
+            kvl_inwait.at_copy_wait(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
