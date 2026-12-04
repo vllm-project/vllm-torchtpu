@@ -100,7 +100,15 @@ def channel_shard_spec(
     if streams != hc_count:
         reasons.append(f"it splits the {hc_count} HC streams, not {streams}")
     transfer = getattr(cfg, "kv_transfer_config", None)
-    if transfer is None or getattr(transfer, "kv_role", None) != "kv_consumer":
+    # mbhc bench admission (as the b1 form's VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT): an engine with
+    # NO KV connector at all (the STEP bench's decode engine, which prefills its own requests) is
+    # admitted like the PD decode consumer. A no-op on every engine with a kv_transfer_config.
+    import os as _os
+
+    consumer = getattr(transfer, "kv_role", None) == "kv_consumer" or (
+        transfer is None and _os.environ.get("VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT") == "1"
+    )
+    if not consumer:
         reasons.append("it runs only on a PD decode engine (kv_role kv_consumer)")
     if (
         int(
@@ -114,9 +122,7 @@ def channel_shard_spec(
         > 1
     ):
         reasons.append("prefill context parallelism is on")
-    if plan.value("QWEN4_EXP_PREFILL_SP") and not (
-        transfer is not None and getattr(transfer, "kv_role", None) == "kv_consumer"
-    ):
+    if plan.value("QWEN4_EXP_PREFILL_SP") and not consumer:
         reasons.append("QWEN4_EXP_PREFILL_SP is set")
     if envs.VLLM_TPU_PLE_UNIFORM_COND:
         reasons.append("VLLM_TPU_PLE_UNIFORM_COND is set")
