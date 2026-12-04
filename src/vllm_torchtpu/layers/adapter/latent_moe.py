@@ -38,7 +38,7 @@ class RoutedOutputTransform(nn.Module):
     def __init__(
         self,
         norm: RMSNorm | None,
-        # Replicated or intra-chip sharded; both return ``(output, bias)``.
+        # Replicated or TP / intra-chip column-sharded; all return ``(output, bias)``.
         up_proj: nn.Module,
     ) -> None:
         super().__init__()
@@ -120,10 +120,9 @@ class LatentMoE(nn.Module):
                 torch.zeros(num_experts, dtype=torch.float32)
             )
 
-        # Replicated by default; sharded across a chip's cores under
-        # TPU_LATENT_PROJ_INTRA_CHIP_TP. These two are a latent model's
-        # largest unquantized weights and are read in full by every rank each
-        # step.
+        # Column-sharded across the TP group (TPU_LATENT_PROJ_TP) or a chip's
+        # cores (TPU_LATENT_PROJ_INTRA_CHIP_TP); replicated otherwise. These
+        # two are a latent model's largest unquantized weights.
         self.routed_expert_down_proj = (
             make_latent_projection(
                 hidden_size,

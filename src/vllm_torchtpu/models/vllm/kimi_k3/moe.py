@@ -25,6 +25,9 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.intra_chip import get_intra_chip_group
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.latent_moe import LatentMoE
+from vllm_torchtpu.layers.adapter.latent_proj_intra_chip import (
+    IntraChipColumnParallelLinear,
+)
 
 from .collective_ops import FusedPrefillCollectives
 from .layers import KimiMLP
@@ -115,6 +118,16 @@ class KimiMoE(LatentMoE):
         self, hidden_states: torch.Tensor, sequence_parallel: bool
     ) -> torch.Tensor:
         """Run EP experts with sharded or replicated tokens, then add shared experts."""
+        if sequence_parallel and (
+            isinstance(self.routed_expert_down_proj, IntraChipColumnParallelLinear)
+            or isinstance(self.routed_expert_up_proj, IntraChipColumnParallelLinear)
+        ):
+            raise ValueError(
+                "Column-sharded latent MoE projections "
+                "(TPU_LATENT_PROJ_TP / TPU_LATENT_PROJ_INTRA_CHIP_TP) "
+                "require replicated token inputs and are incompatible with "
+                "sequence-parallel MoE (TPU_K3_SP_PREFILL)."
+            )
         group = self.prefill_group
         assert group is not None
         router_logits, _ = self.gate(hidden_states)
