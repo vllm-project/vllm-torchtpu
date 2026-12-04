@@ -22,7 +22,9 @@ tokens of one page; a block's query rows are scored against its page,
 exponentiated and multiplied by the page's values, and its ``p @ v`` and
 softmax sums are added into per-token accumulators. The blocks run as a
 three-stage software pipeline (scores, products, adds) so one block's
-matmuls overlap another's vector work.
+matmuls overlap another's vector work. The pipeline is bound by scalar issue,
+so the plan (XLA) decodes each pair into its token's row and visible slots
+and the kernel loads one word per pair.
 
 The sums over pages need no rescale only with the max-free softmax
 (``p = exp2(s)`` against 0), so this path requires it; its queries stay
@@ -64,7 +66,6 @@ _TURN = 12
 # Page slots: this turn's, the next turn's and the stage-2 blocks still
 # reading theirs.
 _RING = 3 * _TURN
-_BASE_BITS = 15  # a block: page << _BASE_BITS | first pair
 # Words per copy of the pair lists into SMEM.
 _COPY_WORDS = 1024
 _NONE = jnp.iinfo(jnp.int32).max
@@ -94,36 +95,72 @@ def _tok_bits(chunk: int) -> int:
     return max(1, (chunk - 1).bit_length())
 
 
-def _plan(keys: jax.Array, local_page: jax.Array, key_bound: int):
-    """Each chunk's pairs sorted by page: ``keys [N, C, K]`` (page keys, ``-1``
-    none), ``local_page [N, C]`` -> ``pairs [N, C * K]`` (``key << (b + 1) |
-    local << b | token``, b = `_tok_bits(C)`, `_NONE` past the chunk's pairs;
-    a page's local pairs, the ones some token sees only in part, after its
-    others), ``starts [N, C * K + _COPY_WORDS]`` (each page's first pair; the
-    chunk's pair count from its page count on) and ``meta [N, 2]`` (pairs,
-    pages)."""
+def _plan(
+    keys: jax.Array,
+    local_page: jax.Array,
+    local_limit: jax.Array,
+    key_bound: int,
+    page_size: int,
+    heads: int,
+):
+    """Each chunk's (page, token) pairs sorted by page: ``keys [N, C, K]`` (page
+    keys, ``-1`` none), ``local_page`` / ``local_limit [N, C]`` -> ``info [N,
+    C * K + _COPY_WORDS]`` (each sorted pair's ``token * heads | visible slots
+    << 16``; a page's local pairs, the ones some token sees only in part, after
+    its others; past the pairs, the dummy token ``C`` with no visible slot),
+    ``starts [N, C * K + _COPY_WORDS]`` (each page's ``first pair | key << 15``,
+    32 bits; the chunk's pair count from its page count on) and ``meta [N, 2]``
+    (pairs, pages). A sort payload carries the visible slots: nothing is
+    gathered (an XLA gather of the limits by token cost ~0.8 ms a call)."""
     n, c, k = keys.shape
     bits = _tok_bits(c)
     if (key_bound - 1) << (bits + 1) | ((1 << (bits + 1)) - 1) >= _NONE:
         raise ValueError(f"{key_bound} page keys x {c} tokens do not fit a 31-bit pair")
+    width = c * k
     tok = jnp.arange(c, dtype=jnp.int32)[None, :, None]
-    local = (keys == local_page[..., None]).astype(jnp.int32)
-    packed = jnp.where(keys >= 0, (keys << (bits + 1)) | (local << bits) | tok, _NONE)
-    pairs = jax.lax.sort(packed.reshape(n, c * k), dimension=1, is_stable=False)
+    local = keys == local_page[..., None]
+    packed = jnp.where(
+        keys >= 0, (keys << (bits + 1)) | (local.astype(jnp.int32) << bits) | tok, _NONE
+    )
+    visible = jnp.where(local, local_limit[..., None], page_size)
+    pairs, visible = jax.lax.sort(
+        (packed.reshape(n, width), visible.reshape(n, width)),
+        dimension=1,
+        is_stable=False,
+        num_keys=1,
+    )
     valid = pairs != _NONE
     key = pairs >> (bits + 1)
+    info = jnp.where(valid, (pairs & ((1 << bits) - 1)) * heads, c * heads)
+    info = info | jnp.where(valid, visible, 0) << 16
     new = valid & jnp.concatenate(
         [jnp.ones((n, 1), bool), key[:, 1:] != key[:, :-1]], axis=1
     )
-    index = jnp.arange(c * k, dtype=jnp.int32)[None]
-    starts = jax.lax.sort(jnp.where(new, index, _NONE), dimension=1, is_stable=False)
+    index = jnp.arange(width, dtype=jnp.int32)[None]
+    if key_bound > 1 << 17 or width > 1 << 15:
+        raise ValueError(f"{key_bound} page keys, {width} pairs: want 2^17, 2^15")
+    # Pages in key order are pages in pair order: the packed word sorts them.
+    starts = jax.lax.bitcast_convert_type(
+        jax.lax.sort(
+            jax.lax.bitcast_convert_type(
+                jnp.where(new, index | key << 15, -1), jnp.uint32
+            ),
+            dimension=1,
+            is_stable=False,
+        ),
+        jnp.int32,
+    )
     num_pairs = jnp.sum(valid, axis=1, dtype=jnp.int32)
     num_pages = jnp.sum(new, axis=1, dtype=jnp.int32)
     starts = jnp.where(index < num_pages[:, None], starts, num_pairs[:, None])
-    starts = jnp.concatenate(
-        [starts, jnp.broadcast_to(num_pairs[:, None], (n, _COPY_WORDS))], axis=1
+    tail = ((0, 0), (0, _COPY_WORDS))
+    return (
+        jnp.pad(info, tail, constant_values=c * heads),
+        jnp.concatenate(
+            [starts, jnp.broadcast_to(num_pairs[:, None], (n, _COPY_WORDS))], axis=1
+        ),
+        jnp.stack([num_pairs, num_pages], axis=1),
     )
-    return pairs, starts, jnp.stack([num_pairs, num_pages], axis=1)
 
 
 def _dot(a, b, b_contract: int, interpret: bool, precision=None):
@@ -145,10 +182,9 @@ def _kernel(
     # Scalar prefetch
     table_ref,  # page key -> physical page
     meta_ref,  # [N * 2] pairs, pages of each chunk
-    limit_ref,  # [N * C] visible slots of each token's local page
     # In (HBM)
     q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major)
-    pairs_hbm,  # [N, C * K]
+    info_hbm,  # [N, C * K + _COPY_WORDS] (`_plan`)
     starts_hbm,  # [N, C * K + _COPY_WORDS]
     kv_hbm,  # [pages, S / 8, 4, G * 2D] 4-bit cache
     scale_hbm,  # [pages, R, S] scales
@@ -156,20 +192,19 @@ def _kernel(
     out_hbm,  # [H, N * C, D] (HBM)
     lse_ref,  # [H, C] block
     # Scratch
-    q_vmem,  # [C, H, D] the chunk's queries, token-major
-    q_heads,  # [H, C, D] the chunk's queries, head-major (with `q_head_major`)
-    acc_ref,  # [(C + 1) * H, D]: row t * H + h: p @ v of token t, head h
-    sum_ref,  # [(C + 1) * H, D]: its softmax sum, in every lane
+    q_vmem,  # [(C + 1) * H, D] the chunk's queries, row t * H + h (token C: zeros)
+    q_heads,  # [H, C, D] the chunk's queries as copied ([C, H, D] token-major)
+    acc_ref,  # [2, (C + 1) * H, D]: row t * H + h: p @ v of token t, head h,
+    # and its softmax sum in every lane (one address for both)
     out_vmem,  # [H, C, D]
     kv_ring,
     scale_ring,
     s_ring,  # [_DEPTH, PAIR_BLOCK * H, S] raw scores
     o_ring,  # [_DEPTH, PAIR_BLOCK * H, 2D] p @ [v | 1]
-    pairs_smem,
+    info_smem,
     starts_smem,
-    blocks_smem,
-    tok_smem,  # [_DEPTH * PAIR_BLOCK] the blocks' tokens (dummy: padding)
-    lim_smem,  # [_DEPTH * PAIR_BLOCK] their visible slots of the page
+    blocks_smem,  # a block's first pair | its page << 15
+    slot_smem,  # [_DEPTH * PAIR_BLOCK] the blocks' info words (padding: dummy)
     ring_sems,
     copy_sems,
     *,
@@ -183,8 +218,6 @@ def _kernel(
     chunk_id = pl.program_id(0)
     num_heads, chunk, head_dim = out_vmem.shape
     page_size = msa_fp4.data_rows(kv_ring.shape[2]) * msa_fp4.TOKENS_PER_WORD
-    bits = _tok_bits(chunk)
-    tok_mask = (1 << bits) - 1
     num_pairs = meta_ref[2 * chunk_id]
     num_pages = meta_ref[2 * chunk_id + 1]
 
@@ -194,7 +227,9 @@ def _kernel(
             pltpu.make_async_copy(q_hbm.at[:, tokens_at], q_heads, copy_sems.at[0])
         ]
     else:
-        q_copies = [pltpu.make_async_copy(q_hbm.at[tokens_at], q_vmem, copy_sems.at[0])]
+        q_copies = [
+            pltpu.make_async_copy(q_hbm.at[tokens_at], q_heads, copy_sems.at[0])
+        ]
     for copy in q_copies:
         copy.start()
 
@@ -207,8 +242,8 @@ def _kernel(
 
     copies = []
     for src, dst, words in (
-        (pairs_hbm, pairs_smem, num_pairs),
-        (starts_hbm, starts_smem, num_pages + 1),
+        (info_hbm, info_smem, num_pairs + PAIR_BLOCK),  # a block reads 16 words
+        (starts_hbm, starts_smem, num_pages + 2),  # padding blocks read one past
     ):
         count = (words + _COPY_WORDS - 1) // _COPY_WORDS
 
@@ -220,13 +255,12 @@ def _kernel(
         copies.append(count)
 
     acc_ref[...] = jnp.zeros_like(acc_ref)
-    sum_ref[...] = jnp.zeros_like(sum_ref)
 
     def wait_list(i, carry):
-        list_copy(pairs_hbm, pairs_smem, 0).wait()  # the source only sizes it
+        list_copy(info_hbm, info_smem, 0).wait()  # the source only sizes it
         return carry
 
-    jax.lax.fori_loop(0, copies[0] + copies[1], wait_list, 0)
+    jax.lax.fori_loop(0, sum(copies), wait_list, 0)
 
     row_width = kv_ring.shape[-1]
 
@@ -243,11 +277,14 @@ def _kernel(
         )
 
     # The blocks: up to PAIR_BLOCK pairs of one page each.
+    def start_of(page):
+        return starts_smem[page] & ((1 << 15) - 1)
+
     def list_page(page, count):
-        first, end = starts_smem[page], starts_smem[page + 1]
+        first, end = start_of(page), start_of(page + 1)
 
         def one(j, count):
-            blocks_smem[count] = page << _BASE_BITS | (first + j * PAIR_BLOCK)
+            blocks_smem[count] = (first + j * PAIR_BLOCK) | page << 15
             return count + 1
 
         return jax.lax.fori_loop(
@@ -255,22 +292,23 @@ def _kernel(
         )
 
     num_blocks = jax.lax.fori_loop(0, num_pages, list_page, 0)
-    last = jnp.maximum(num_pages - 1, 0)
-    # Padding blocks (no pairs) to a whole number of turns, the two that
-    # drain the pipeline and those whose pages the last turn copies.
+    # Padding blocks (no pairs: the page past the last, page key 0) to a whole
+    # number of turns, the two that drain the pipeline and those whose pages the
+    # last turn copies.
     turns = (num_blocks + _TURN - 1) // _TURN
 
     def pad(j, carry):
-        blocks_smem[j] = last << _BASE_BITS | num_pairs
+        blocks_smem[j] = num_pairs | num_pages << 15
         return carry
 
     jax.lax.fori_loop(num_blocks, turns * _TURN + 2 * _TURN + 2, pad, 0)
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (padding blocks: page 0)."""
-        base = blocks_smem[j] & ((1 << _BASE_BITS) - 1)
-        key = pairs_smem[jnp.minimum(base, jnp.maximum(num_pairs - 1, 0))] >> (bits + 1)
-        key = jnp.where(base < num_pairs, key, 0)
+        page = blocks_smem[j] >> 15
+        key = jnp.where(
+            page < num_pages, (starts_smem[page] >> 15) & ((1 << 17) - 1), 0
+        )
         for copy in page_copies(slot, page_table_lib.load(table_ref, key)):
             copy.start()
 
@@ -279,25 +317,31 @@ def _kernel(
 
     for copy in q_copies:
         copy.wait()
-    if q_head_major:
 
-        def transpose_queries(i, carry):
-            tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
-            q_vmem[tile] = pltpu.einshape("htd->thd", q_heads[:, tile])
-            return carry
+    def transpose_queries(i, carry):
+        tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
+        rows = pl.ds(pl.multiple_of(i * 16 * num_heads, 16 * num_heads), 16 * num_heads)
+        if q_head_major:
+            q = pltpu.einshape("htd->thd", q_heads[:, tile])
+        else:
+            q = q_heads[tile]
+        q_vmem[rows] = q.reshape(16 * num_heads, head_dim)
+        return carry
 
-        jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
+    jax.lax.fori_loop(0, chunk // 16, transpose_queries, 0)
+    dummy_rows = pl.ds(chunk * num_heads, num_heads)
+    q_vmem[dummy_rows] = jnp.zeros((num_heads, head_dim), q_vmem.dtype)
     slot_lane = jax.lax.broadcasted_iota(jnp.int32, (num_heads, page_size), 1)
     zeros = jnp.zeros((page_size, head_dim), jnp.bfloat16)
     ones_block = jnp.concatenate(
         [zeros, jnp.ones((page_size, head_dim), jnp.bfloat16)], axis=1
     )
     scale = sm_scale * _LOG2_E
-    dummy = chunk  # the accumulator rows that absorb padding pairs
 
     def block(j):
         entry = blocks_smem[j]
-        return entry >> _BASE_BITS, entry & ((1 << _BASE_BITS) - 1)
+        base = entry & ((1 << 15) - 1)
+        return base, start_of((entry >> 15) + 1) - base
 
     def half(slot, lanes):
         """K (lanes 0) or V (lanes 1) of the page in ring slot `slot`, bf16."""
@@ -319,24 +363,15 @@ def _kernel(
 
     def scores(j, ring, slot):
         """Stage 1 of block j: its pairs, query rows and raw scores."""
-        page, base = block(j)
-        end = starts_smem[page + 1]
+        base, size = block(j)
         tokens = []
         for b in range(PAIR_BLOCK):
-            index = base + b
-            live = index < end
-            entry = pairs_smem[jnp.minimum(index, end - 1)]
-            token = entry & tok_mask
-            local = ((entry >> bits) & 1) == 1
-            visible = limit_ref[chunk_id * chunk + token]
-            tokens.append(jnp.where(live, token, 0))
-            tok_smem[ring * PAIR_BLOCK + b] = jnp.where(live, token, dummy)
-            # Past the page's pairs: no slot (p = 0).
-            lim_smem[ring * PAIR_BLOCK + b] = jnp.where(
-                live, jnp.where(local, visible, page_size), 0
-            )
+            # Past the block's pairs: the dummy token, no slot (p = 0).
+            entry = jnp.where(b < size, info_smem[base + b], chunk * num_heads)
+            slot_smem[ring * PAIR_BLOCK + b] = entry
+            tokens.append(pl.multiple_of(entry & 0xFFFF, num_heads))
         q = jnp.concatenate(
-            [q_vmem[t] for t in tokens],
+            [q_vmem[pl.ds(t, num_heads)] for t in tokens],
             axis=0,
         )
         s_ring[ring] = _dot(
@@ -351,7 +386,7 @@ def _kernel(
             jnp.concatenate(
                 [
                     jnp.where(
-                        slot_lane < lim_smem[ring * PAIR_BLOCK + b],
+                        slot_lane < (slot_smem[ring * PAIR_BLOCK + b] >> 16),
                         s[b * num_heads : (b + 1) * num_heads],
                         -jnp.inf,
                     )
@@ -372,19 +407,19 @@ def _kernel(
         """Stage 3 of the block in `ring`: its rows into the token accumulators."""
         rows_at = [
             pl.ds(
-                pl.multiple_of(tok_smem[ring * PAIR_BLOCK + b] * num_heads, num_heads),
+                pl.multiple_of(slot_smem[ring * PAIR_BLOCK + b] & 0xFFFF, num_heads),
                 num_heads,
             )
             for b in range(PAIR_BLOCK)
         ]
         # Every load before any store: a page's tokens are distinct and padding
         # pairs add zeros to their own rows.
-        old = [(acc_ref[r, :], sum_ref[r, :]) for r in rows_at]
+        old = [(acc_ref.at[0][r, :], acc_ref.at[1][r, :]) for r in rows_at]
         out = o_ring[ring]
         for b, (r, (o_acc, o_sum)) in enumerate(zip(rows_at, old)):
             rows_b = out[b * num_heads : (b + 1) * num_heads]
-            acc_ref[r, :] = o_acc + rows_b[:, :head_dim]
-            sum_ref[r, :] = o_sum + rows_b[:, head_dim:]
+            acc_ref.at[0][r, :] = o_acc + rows_b[:, :head_dim]
+            acc_ref.at[1][r, :] = o_sum + rows_b[:, head_dim:]
 
     # Software pipeline: step j scores block j + 2, exponentiates and
     # multiplies block j + 1 and adds block j, so one block's matmuls overlap
@@ -427,9 +462,9 @@ def _kernel(
         for h in range(num_heads):
             first = pl.multiple_of(tile * 128 * num_heads, 128 * num_heads) + h
             rows = pl.ds(first, 128, stride=num_heads)  # head h, 128 tokens
-            total = sum_ref[rows, :]  # every lane: the token's softmax sum
+            total = acc_ref.at[1][rows, :]  # every lane: the token's softmax sum
             out_vmem[h, tokens, :] = (
-                acc_ref[rows, :] * (1.0 / jnp.maximum(total, tiny))
+                acc_ref.at[0][rows, :] * (1.0 / jnp.maximum(total, tiny))
             ).astype(out_vmem.dtype)
             # Token i's sum is lane i of row i: the diagonal, as a lane row.
             lse_ref[h : h + 1, tokens] = jnp.log(
@@ -502,22 +537,25 @@ def msa_sparse_attention_lse_pairs(
     selected = jnp.pad(selected, ((0, pad), (0, 0)), constant_values=-1)
     local_page = jnp.pad(local_page, (0, pad), constant_values=-1)
     local_limit = jnp.pad(local_limit, (0, pad))
-    pairs, starts, meta = _plan(
+    info, starts, meta = _plan(
         selected.reshape(num_chunks, chunk, topk),
         local_page.reshape(num_chunks, chunk),
+        local_limit.astype(jnp.int32).reshape(num_chunks, chunk),
         page_table_lib.num_keys(page_table),
+        msa_fp4.page_tokens(kv_cache),
+        num_heads,
     )
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     page_size = msa_fp4.page_tokens(kv_cache)
-    if chunk * topk >= 1 << _BASE_BITS or chunk * topk % _COPY_WORDS:
+    if chunk * topk >= 1 << 15 or chunk * topk % _COPY_WORDS:
         raise ValueError(
-            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^{_BASE_BITS}, "
+            f"{chunk} tokens x top-{topk} pairs: want fewer than 2^15, "
             f"in whole {_COPY_WORDS}-word copies"
         )
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3,
+        num_scalar_prefetch=2,
         grid=(num_chunks,),
         in_specs=[any_spec] * 5,
         out_specs=[
@@ -525,22 +563,25 @@ def msa_sparse_attention_lse_pairs(
             pl.BlockSpec((num_heads, chunk), lambda c, *_: (0, c)),
         ],
         scratch_shapes=[
-            pltpu.VMEM((chunk, num_heads, head_dim), q.dtype),
-            pltpu.VMEM((num_heads if q_head_major else 1, chunk, head_dim), q.dtype),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
-            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), jnp.float32),
+            pltpu.VMEM(((chunk + 1) * num_heads, head_dim), q.dtype),
+            pltpu.VMEM(
+                (num_heads, chunk, head_dim)
+                if q_head_major
+                else (chunk, num_heads, head_dim),
+                q.dtype,
+            ),
+            pltpu.VMEM((2, (chunk + 1) * num_heads, head_dim), jnp.float32),
             pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
             pltpu.VMEM((_RING, 1, rows_per_page, packing, row_width), kv_cache.dtype),
             pltpu.VMEM((_RING, 1) + scale_cache.shape[1:], jnp.float32),
             pltpu.VMEM((_DEPTH, PAIR_BLOCK * num_heads, page_size), jnp.float32),
             pltpu.VMEM((_DEPTH, PAIR_BLOCK * num_heads, 2 * head_dim), jnp.float32),
-            pltpu.SMEM((chunk * topk,), jnp.int32),
+            pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             pltpu.SMEM((chunk * topk + _COPY_WORDS,), jnp.int32),
             # Blocks: at most one per PAIR_BLOCK pairs plus one per page.
             pltpu.SMEM(
                 (chunk * topk + chunk * topk // PAIR_BLOCK + 3 * _TURN,), jnp.int32
             ),
-            pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
             pltpu.SMEM((_DEPTH * PAIR_BLOCK,), jnp.int32),
             pltpu.SemaphoreType.DMA((2, _RING)),
             pltpu.SemaphoreType.DMA((3,)),
@@ -571,9 +612,8 @@ def msa_sparse_attention_lse_pairs(
     )(
         page_table,
         meta.reshape(-1),
-        local_limit.astype(jnp.int32),
         q,
-        pairs,
+        info,
         starts,
         kv_cache,
         scale_cache,
