@@ -1349,7 +1349,8 @@ def build_glm_mla_pool_manifest(
                     f"KV block size {block_size_tokens}"
                 )
         elif class_tag(tag) == TAG_MLA_NOPE:
-            # SparseCore 3D uint32 nope with nope_tokens_per_row == 2 (TurboQuant 4-bit).
+            # SparseCore 3D uint32 nope with nope_tokens_per_row == 2
+            # (TurboQuant 4-bit).
             if rows * nope_tokens_per_row != block_size_tokens:
                 raise ManifestError(
                     f"cache {layer_name} nope rows*{nope_tokens_per_row} "
