@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from vllm_torchtpu.rl.manifest_generator import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.weight_sync.manifest_generator import WEIGHT_FLIPPED_ATTR
 
 
 class VllmUnquantizedLinearMethod:

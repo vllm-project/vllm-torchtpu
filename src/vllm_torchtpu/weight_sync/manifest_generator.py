@@ -33,7 +33,7 @@ from typing import Any
 import torch
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.rl.weight_conversion import (
+from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
     OpSpec,

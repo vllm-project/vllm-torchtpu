@@ -23,7 +23,7 @@ import pytest
 import torch
 from torch import nn
 
-from tests.rl._fakes import (
+from tests.weight_sync._fakes import (
     ColumnParallelLinear,
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
@@ -34,17 +34,17 @@ from tests.rl._fakes import (
     build_qwen2_hf_weights,
     build_qwen35_hf_weights,
 )
-from vllm_torchtpu.rl.manifest_generator import (
+from vllm_torchtpu.weight_sync.manifest_generator import (
     generate_manifest,
     generate_manifest_dict,
 )
-from vllm_torchtpu.rl.weight_conversion import (
+from vllm_torchtpu.weight_sync.weight_conversion import (
     from_hf,
     invert_manifest,
     to_hf,
     validate_manifest,
 )
-from vllm_torchtpu.rl.weight_installer import slice_tensor_for_shard
+from vllm_torchtpu.weight_sync.weight_installer import slice_tensor_for_shard
 
 
 def _rule_map(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -471,7 +471,7 @@ def test_model_agnostic_reflection_and_config_edge_cases(
         generate_manifest(m)
 
     # TORCH_TPU_DP_SIZE env override for DP/EP inference
-    from vllm_torchtpu.rl.manifest_generator import _resolve_parallel
+    from vllm_torchtpu.weight_sync.manifest_generator import _resolve_parallel
 
     pc = SimpleNamespace(
         tensor_parallel_size=2, data_parallel_size=1, enable_expert_parallel=True

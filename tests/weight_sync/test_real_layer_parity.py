@@ -37,12 +37,12 @@ from vllm_torchtpu.layers.adapter.quantization import unquantized as unq_mod
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedLinearMethod,
 )
-from vllm_torchtpu.rl.manifest_generator import (
+from vllm_torchtpu.weight_sync.manifest_generator import (
     DP_VOCAB_ATTR,
     WEIGHT_FLIPPED_ATTR,
     generate_manifest,
 )
-from vllm_torchtpu.rl.weight_conversion import from_hf
+from vllm_torchtpu.weight_sync.weight_conversion import from_hf
 
 
 def test_mirrored_attr_constants_match_layer_adapters() -> None:
