@@ -275,12 +275,24 @@ def norm_rope_heads(
 def index_q_local_window(num_tokens: int) -> bool:
     """TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: whether a step of `num_tokens`
     (padded) rows is in the split scoring's window
-    (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS), the steps whose index_q
-    of every index head is computed locally."""
+    (TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN/MAX_TOKENS) and its qkv projection
+    runs split-e4m3 (TPU_MINIMAX_M3_FP8_SPLIT_MIN/MAX_ROWS): the steps whose
+    index_q of every index head is computed locally. Only there did the
+    local columns equal their owners' bit for bit at every bucket (TPU
+    check j-9c5ac3da: the bf16 path's dot differs by a few elements at
+    T160..288 and XLA merges the two dots sharing the rows)."""
     return (
         max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS)
         <= num_tokens
         <= envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS
+        and max(1, envs.TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS)
+        <= num_tokens
+        <= envs.TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS
+        and not (
+            max(1, envs.TPU_MINIMAX_M3_FP8_W8A8_MIN_ROWS)
+            <= num_tokens
+            <= envs.TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS
+        )
     )
 
 
@@ -758,11 +770,24 @@ class MiniMaxM3SparseAttention(nn.Module):
             num_tokens
         )
         qkv_in = qkv
-        if local and envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE:
-            if isinstance(hidden_states, (torch.Tensor, tuple)):
-                qkv_in = torch.cat([qkv, self.index_q_extra_proj(hidden_states)], dim=1)
-            else:  # precomputed qkv / SP row pieces: the all-gather path
-                local = False
+        touch = None
+        if self.norm_rope_local_op is not None and (
+            envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE
+        ):
+            if local and not isinstance(hidden_states, (torch.Tensor, tuple)):
+                local = False  # precomputed qkv / SP row pieces: the all-gather
+            proj = self.index_q_extra_proj
+            if local:
+                qkv_in = torch.cat([qkv, proj(hidden_states)], dim=1)
+            else:
+                # Read the separate GEMM's parameters here on every step too
+                # (a (1,) int term of value 0 on dcp_rank), so every
+                # shape-variant trace takes the same inputs in the same order
+                # (as dcp_lane, ops/msa.py; else ShapeSpecializationError
+                # "inputs differ", twin j-9c5ac3da).
+                touch = (
+                    (proj.weight[0, :1].float() + proj.weight_scale[:1].float()) * 0
+                ).to(torch.int32)
         heads = norm_rope_heads(
             qkv_in,
             positions,
@@ -801,7 +826,9 @@ class MiniMaxM3SparseAttention(nn.Module):
                 # Every rank scores all index heads on its share of the keys.
                 index_q = get_tp_group().all_gather(index_q.contiguous(), dim=1)
             if self.dcp_size > 1:
-                extra["dcp_rank"] = self.dcp_rank
+                extra["dcp_rank"] = (
+                    self.dcp_rank if touch is None else self.dcp_rank + touch
+                )
             if self.scale_cache is not None:
                 extra["scale_cache"] = self.scale_cache.kv_cache
                 if self.dcp_size > 1:
