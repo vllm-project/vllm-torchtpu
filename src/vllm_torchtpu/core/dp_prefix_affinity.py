@@ -39,14 +39,25 @@ of that engine's pending prompt tokens, as the backlog choice does for the
 requests it routes, so the requests after it see the same estimate whichever
 choice routed it.
 
-Run with one API server process (--api-server-count 1): each API server
-process has its own client and table, and the stock front end spreads a
-conversation's turns over all of them.
+With more than one API server process (--api-server-count N), each process
+has its own client, and the stock front end spreads a conversation's turns
+over all of them, so the processes share one table in shared memory
+(SharedPrefixTable), named after the data-parallel coordinator's address,
+which every API server of one vLLM instance is given. Each process keeps its
+own load and backlog estimates. The processes read and write the table
+without a lock: a lost or torn write only costs a routing hint. Prefix hashes
+are the same in every process: hash() of ints and tuples of ints is not
+salted, and the packed path digests its bytes with BLAKE2b.
 """
 
+import atexit
+import contextlib
+import hashlib
+import time
 from array import array
 from collections import OrderedDict
 from collections.abc import Sequence
+from multiprocessing import shared_memory
 
 from vllm_torchtpu.core.packed_prompt_ids import packed_for
 from vllm_torchtpu.logger import init_logger
@@ -67,14 +78,15 @@ def boundary_hashes(token_ids: Sequence[int], chunk_tokens: int) -> list[int]:
 
 def packed_boundary_hashes(packed: array, chunk_tokens: int) -> list[int]:
     """boundary_hashes over the ids' packed bytes (VLLM_TPU_PACKED_PROMPT_IDS):
-    hash k covers the same tokens, without a tuple of ints per chunk."""
+    hash k covers the same tokens, without a tuple of ints per chunk. A digest
+    of the bytes, since hash() of bytes differs between processes."""
     data = memoryview(packed).cast("B")
     step = chunk_tokens * packed.itemsize
+    digest = hashlib.blake2b(digest_size=8)
     hashes: list[int] = []
-    previous = 0
     for end in range(step, len(data) + 1, step):
-        previous = hash((previous, bytes(data[end - step : end])))
-        hashes.append(previous)
+        digest.update(data[end - step : end])
+        hashes.append(int.from_bytes(digest.copy().digest(), "little"))
     return hashes
 
 
@@ -100,6 +112,101 @@ class PrefixTable:
             self.engines.move_to_end(h)
         while len(self.engines) > self.capacity:
             self.engines.popitem(last=False)
+
+
+# A probe window of 8 slots, in a table of twice the LRU capacity, keeps 99.7%
+# of the LRU's newest `capacity` prefixes (simulated over 20x capacity inserts).
+_PROBES = 8
+_SLOTS_PER_PREFIX = 2
+_U64 = (1 << 64) - 1
+
+
+class SharedPrefixTable:
+    """PrefixTable for several API server processes, in shared memory.
+
+    Each slot is 3 words: the prefix hash (0 when empty), the monotonic time
+    it was last remembered, and the bit mask of the engines that took it. A
+    hash lives in one of _PROBES slots from hash % slots; a new hash takes the
+    first empty one or replaces the least recently remembered.
+    """
+
+    def __init__(self, name: str, capacity: int, engines: int):
+        if engines > 64:
+            raise ValueError(f"a 64-bit engine mask cannot hold {engines} engines")
+        self.engines = engines
+        size = 3 * 8 * _SLOTS_PER_PREFIX * capacity
+        try:
+            self.memory = shared_memory.SharedMemory(name, create=True, size=size)
+        except FileExistsError:
+            self.memory = _attach(name)
+        self.words = self.memory.buf.cast("Q")
+        self.slots = len(self.words) // 3
+        atexit.register(self.close)
+
+    def deepest(self, hashes: list[int]) -> set[int] | None:
+        """The engine indices of the deepest remembered boundary, or None."""
+        words, slots = self.words, self.slots
+        for h in reversed(hashes):
+            key = h & _U64 or 1
+            for i in range(_PROBES):
+                slot = 3 * ((key + i) % slots)
+                if words[slot] == 0:
+                    break
+                if words[slot] == key:
+                    mask = words[slot + 2]
+                    engines = {e for e in range(self.engines) if mask >> e & 1}
+                    if engines:
+                        return engines
+                    break
+        return None
+
+    def remember(self, hashes: list[int], engine: int) -> None:
+        words, slots, now = self.words, self.slots, time.monotonic_ns()
+        for h in hashes:
+            key = h & _U64 or 1
+            oldest = -1
+            for i in range(_PROBES):
+                slot = 3 * ((key + i) % slots)
+                if words[slot] in (key, 0):
+                    break
+                if oldest < 0 or words[slot + 1] < words[oldest + 1]:
+                    oldest = slot
+            else:
+                slot = oldest
+            if words[slot] == key:
+                words[slot + 2] |= 1 << engine
+            else:
+                words[slot + 2] = 1 << engine
+                words[slot] = key
+            words[slot + 1] = now
+
+    def close(self) -> None:
+        """Unmaps the table and removes its name (the first process to exit
+        removes it; the others keep their mapping)."""
+        self.words.release()
+        self.memory.close()
+        with contextlib.suppress(FileNotFoundError):
+            self.memory.unlink()
+
+
+def _attach(name: str) -> shared_memory.SharedMemory:
+    """Attaches to a table another process created, waiting up to 1 s for it
+    to size the segment (attaching to an unsized one raises ValueError)."""
+    for _ in range(100):
+        with contextlib.suppress(ValueError):
+            return shared_memory.SharedMemory(name)
+        time.sleep(0.01)
+    return shared_memory.SharedMemory(name)
+
+
+def table_for(client, capacity: int) -> PrefixTable | SharedPrefixTable:
+    """This process's table, or with several API servers the one they share,
+    named after the coordinator address all of them are given."""
+    if client.client_count == 1:
+        return PrefixTable(capacity)
+    address = client.stats_update_address.encode()
+    name = "vllm-tpu-prefix-" + hashlib.blake2b(address, digest_size=8).hexdigest()
+    return SharedPrefixTable(name, capacity, len(client.core_engines))
 
 
 def load_scores(client) -> list[float]:
@@ -138,7 +245,7 @@ def make_router(
 
         table = self.__dict__.get("_prefix_table")
         if table is None:
-            table = self._prefix_table = PrefixTable(capacity)
+            table = self._prefix_table = table_for(self, capacity)
 
         if packed:
             hashes = packed_boundary_hashes(packed_for(token_ids), chunk_tokens)

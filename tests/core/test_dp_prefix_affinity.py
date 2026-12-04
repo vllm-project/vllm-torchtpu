@@ -14,7 +14,9 @@
 """The prefix-aware engine choice on vLLM's own data-parallel client class,
 driven with the client state the stock balancer reads."""
 
+import multiprocessing
 import random
+import uuid
 from collections import Counter
 
 import pytest
@@ -32,8 +34,9 @@ class Client(DPLBAsyncMPClient):
     """The attributes get_core_engine_for_request reads, without the engine
     processes and sockets __init__ starts."""
 
-    def __init__(self, client_count: int = 1):
+    def __init__(self, client_count: int = 1, address: str | None = None):
         self.client_count = client_count
+        self.stats_update_address = address
         self.core_engines = [i.to_bytes(2, "little") for i in range(ENGINES)]
         self.reqs_in_flight = {}
         self.engine_inflight = Counter()
@@ -311,6 +314,48 @@ def test_load_scores_pick_what_the_stock_choice_picks(client_count):
         want = client.core_engines[scores.index(min(scores))]
         stock = DPLBAsyncMPClient.get_core_engine_for_request
         assert stock(client, request(f"s{i}", [1, 2, 3])) == want
+
+
+def _route(client: Client, prompts: list[list[int]], packed: bool) -> list[int]:
+    """Routes `prompts` and returns the engine index each went to."""
+    route = affinity.make_router(
+        DPLBAsyncMPClient.get_core_engine_for_request,
+        CHUNK,
+        load_margin=2,
+        capacity=4096,
+        packed=packed,
+    )
+    engines = []
+    for i, prompt in enumerate(prompts):
+        engines.append(
+            client.core_engines.index(route(client, request(f"r{i}", prompt)))
+        )
+        client.snapshot()
+    return engines
+
+
+def _second_api_server(
+    address: str, prompts: list[list[int]], packed: bool
+) -> list[int]:
+    return _route(Client(client_count=2, address=address), prompts, packed)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["ids", "packed"])
+def test_api_servers_share_the_table(packed):
+    """A second API server process (spawned, so its hash() of bytes is salted
+    differently) sends each conversation's next turn, routed in reverse
+    order, to the engine this process sent its first turn to."""
+    rng = random.Random(0)
+    firsts = [[rng.randrange(1, 50000) for _ in range(3 * CHUNK)] for _ in range(8)]
+    turns = [p + [rng.randrange(1, 50000) for _ in range(CHUNK + 5)] for p in firsts]
+    client = Client(client_count=2, address=f"ipc:///tmp/{uuid.uuid4()}")
+    first_engines = _route(client, firsts, packed)
+    assert len(set(first_engines)) == ENGINES
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        args = (client.stats_update_address, turns[::-1], packed)
+        later = pool.apply(_second_api_server, args)
+    client._prefix_table.close()
+    assert later[::-1] == first_engines
 
 
 def test_table_is_bounded():
