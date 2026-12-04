@@ -192,13 +192,12 @@ def test_two_groups_fp4_dense_weights_match_reference(monkeypatch):
     assert not np.array_equal(res4, res)
 
 
-@pytest.mark.skipif(
-    jax.devices()[0].platform != "tpu", reason="Mosaic lowering needs a TPU"
-)
 @pytest.mark.parametrize("fp4", [False, True])
 def test_two_groups_on_tpu(monkeypatch, fp4):
     """The same whole-step kernel lowered by Mosaic (packed-fp4 static rings: uint32
     views of the dense pool, `pltpu.bitcast` widening); BF16 is the control."""
+    if jax.devices()[0].platform != "tpu":
+        pytest.skip("Mosaic lowering needs a TPU")
     if fp4:
         monkeypatch.setenv("QWEN4_EXP_FP4_DENSE", "1")
     res, ref, _, _, _ = _run(identical_experts=True, fp4=fp4, interpret=False)
