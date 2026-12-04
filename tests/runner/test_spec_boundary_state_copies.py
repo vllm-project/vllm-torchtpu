@@ -298,3 +298,54 @@ def test_async_host_count_ahead_still_finds_the_boundary(ahead):
     start = BLOCK - 2
     _verify_step(runner, raws, [start], [NUM_SPEC], [2], [ahead])
     assert _block_value(runner, raws[0], 0, 0) == BLOCK
+
+
+def _boundary_reaching_step(runner):
+    """A step whose window reaches the first boundary, so a plan is staged."""
+    sched = SimpleNamespace(
+        scheduled_spec_decode_tokens={"r0": [0] * NUM_SPEC},
+        num_scheduled_tokens={"r0": NUM_SPEC + 1},
+    )
+    runner.input_batch.num_computed_tokens_cpu[0] = BLOCK - 1
+    seq_lens = torch.tensor([BLOCK + NUM_SPEC], dtype=torch.int32)
+    return sched, seq_lens
+
+
+@pytest.mark.parametrize("value", ["", "0", "false"])
+def test_dev_skip_key_off_keeps_the_copies(monkeypatch, value):
+    # q38 RBPAR C0: unset or off leaves the stock path.
+    monkeypatch.setenv("VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY", value)
+    if value == "":
+        monkeypatch.delenv("VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY")
+    runner, _ = _make_runner()
+    sched, seq_lens = _boundary_reaching_step(runner)
+    assert spec_boundary_state.enabled(runner)
+    assert spec_boundary_state.plan_copies(runner, sched, 0, 1, seq_lens) is not None
+
+
+@pytest.mark.parametrize("value", ["1", "true"])
+def test_dev_skip_key_on_stages_no_copies(monkeypatch, value):
+    # q38 RBPAR C0 (DEV only): the key turns the boundary copies off, so a step
+    # that reaches a boundary stages nothing and copy_states writes nothing.
+    monkeypatch.setenv("VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY", value)
+    runner, raws = _make_runner()
+    assert not spec_boundary_state.enabled(runner)
+    plan, before = _verify_step(runner, raws, [BLOCK - 2], [NUM_SPEC], [4], [0])
+    assert plan is None
+    assert all(torch.equal(raw, b) for raw, b in zip(raws, before))
+    # The boundary block keeps the earlier window's checkpoint 0, not BLOCK.
+    assert _block_value(runner, raws[0], 0, 0) != BLOCK
+
+
+def test_dev_skip_key_on_skips_the_precompile(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY", "1")
+    runner, _ = _make_runner(num_reqs=2, max_num_reqs=2)
+    runner.num_reqs_max_model_len, runner.num_reqs_most_model_len = 2, None
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    calls = []
+    monkeypatch.setattr(
+        spec_boundary_state, "copy_states", lambda *a, **k: calls.append(a)
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", calls.append)
+    TPUModelRunner._precompile_spec_boundary_copies(runner)
+    assert calls == []
