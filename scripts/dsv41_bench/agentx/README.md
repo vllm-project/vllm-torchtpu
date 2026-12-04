@@ -55,6 +55,7 @@ Compare against GPUs only at 3600 s.
 | + `VLLM_TPU_DSPARK_FUSED_VERIFY=1` (the full recipe) | 900 | 772.7 | 120.7 |
 | the full recipe, this README's one command | 3600 | 1020.5 | 119.2 |
 | + `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330` (no connection resets; errors 0.11% → 0.00%), this README's one command | 3600 | 1016.3 | 119.6 |
+| + `--renderer-num-workers 8` (the full recipe) | 900 | 821.5 | 118.7 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
