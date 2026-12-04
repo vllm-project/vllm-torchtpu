@@ -276,17 +276,61 @@ def staging_fold_mismatch(consumer, op_name: str, before: tuple[int, int]) -> No
     raise RuntimeError(line)
 
 
+DRAFT_CACHE_ENV = "QWEN4_EXP_PD_DRAFT_CACHE"
+
+
+def draft_cache_enabled() -> bool:
+    """QWEN4_EXP_PD_DRAFT_CACHE (q38 DKV-E, fix E; default off): the F2
+    producer prefix-caches its MTP draft KV (HBM and host tier) and publishes
+    how far its draft rows are valid (PRODUCER_DRAFT_HIT_PARAM); the decode
+    zero-fills only the draft rows the producer itself lacks. Unset or "0" is
+    off, "1" is on; any other value is refused. On needs QWEN4_EXP_PD_DRAFT_KV."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    value = str(envs.QWEN4_EXP_PD_DRAFT_CACHE).strip()
+    if value in ("", "0"):
+        return False
+    if value != "1":
+        raise ValueError(f"{DRAFT_CACHE_ENV} must be unset, 0 or 1, got {value!r}")
+    if not draft_kv_enabled():
+        raise ValueError(
+            f"{DRAFT_CACHE_ENV}=1 caches the F2 producer's draft KV: it needs "
+            "QWEN4_EXP_PD_DRAFT_KV=1 on this engine"
+        )
+    return True
+
+
 # The producer's prefix hit in its kv_transfer_params (q38 F2 option (a)):
 # draft rows below it were never computed there (its draft KV is not
 # prefix-cacheable), so a decode with a shorter local hit zero-fills them.
 PRODUCER_HIT_PARAM = "qwen_producer_hit_tokens"
+# q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): the end of the producer's valid draft
+# rows, Dp <= Hp. Below it the producer's draft pages hold its own computed
+# draft KV (cached or loaded from its host tier), so the decode lands them;
+# it zero-fills only [max(Hd, Dp), Hp). Published only with the flag on.
+PRODUCER_DRAFT_HIT_PARAM = "qwen_producer_draft_hit_tokens"
+
+
+def _positive_int(params, key) -> int:
+    value = params.get(key) if isinstance(params, dict) else None
+    return value if type(value) is int and value > 0 else 0
 
 
 def published_hit_tokens(params) -> int:
     """The producer's published prefix hit, in tokens; 0 when absent or
     invalid (an older producer, or no hit)."""
-    value = params.get(PRODUCER_HIT_PARAM) if isinstance(params, dict) else None
-    return value if type(value) is int and value > 0 else 0
+    return _positive_int(params, PRODUCER_HIT_PARAM)
+
+
+def published_draft_tokens(params) -> int:
+    """q38 DKV-E (P-E1b, decode): the producer's published draft end Dp,
+    clipped to its hit Hp; 0 with the flag off, when absent or invalid."""
+    if not draft_cache_enabled():
+        return 0
+    return min(
+        _positive_int(params, PRODUCER_DRAFT_HIT_PARAM),
+        _positive_int(params, PRODUCER_HIT_PARAM),
+    )
 
 
 # Draft tokens of the producer's prefill-only MTP under QWEN4_EXP_PD_DRAFT_KV
@@ -385,29 +429,31 @@ def check_draft_kv(missing, dst_owners, main_dcp: int, main_dcp_owners) -> None:
             )
 
 
-def draft_group_problems(groups) -> list[str]:
-    """q38 F2 option (a): the KV-cache groups of the producer's plan that
-    break "the draft's groups are non-prefix-cacheable and hold draft owners
-    only" (so the producer's hit Hp comes from the target groups alone).
-
-    Both legs build the plan with the same helper (config.non_prefix_cacheable),
-    so a break leaves them matched; it costs option (a)'s intent: the
-    producer caches draft KV (its IDs), or a target group stops caching.
-    Pending the CPU probe of how the pinned vLLM merges group specs."""
+def draft_group_problems(groups, cached: bool | None = None) -> list[str]:
+    """q38 F2 option (a) / DKV-E: the KV-cache groups of the producer's plan
+    that break draft-group isolation."""
     problems = []
+    cached = draft_cache_enabled() if cached is None else bool(cached)
     for index, group in enumerate(groups):
         names = list(group.layer_names)
         draft = [n for n in names if n.startswith("mtp.")]
-        if draft and (
-            len(draft) != len(names)
-            or getattr(group.kv_cache_spec, "prefix_cacheable", True)
-        ):
+        if not draft:
+            continue
+        spec = group.kv_cache_spec
+        if cached:
+            bad = (
+                len(draft) != len(names)
+                or getattr(spec, "q38_kv_bucket", None) != "q38-f2-producer-draft"
+            )
+        else:
+            bad = len(draft) != len(names) or getattr(spec, "prefix_cacheable", True)
+        if bad:
             problems.append(f"group {index} {names}")
     return problems
 
 
-def warn_draft_groups(groups, leg: str) -> None:
-    problems = draft_group_problems(groups)
+def warn_draft_groups(groups, leg: str, cached: bool | None = None) -> None:
+    problems = draft_group_problems(groups, cached)
     if problems:
         logger.warning(
             "F2 option (a) on the %s: the producer plan's MTP draft groups are not "
@@ -2448,11 +2494,13 @@ class _DraftGap:
     page) to the plan's copy rows. A destination is then written once in the
     plan, never landed and zeroed both. ``end`` 0: nothing changes."""
 
-    def __init__(self, end: int):
+    def __init__(self, end: int, start: int = 0):
         self.end = int(end)
+        self.start = max(0, int(start))
         self.zero_rows: list[np.ndarray] = []
         self.landed = 0
         self.zeroed = 0
+        self.cached = 0
 
     def split(self, name, s, d, tokens):
         """``s``, ``d``: an owner's landing rows; ``tokens()``: their tokens,
@@ -2468,6 +2516,10 @@ class _DraftGap:
                 f"draft gap of {name}: {len(t)} tokens for {len(d)} rows"
             )
         below = t < self.end
+        if self.start > 0:
+            kept = below & (t < self.start)
+            self.cached += int(kept.sum())
+            below = below & (t >= self.start)
         self.zero_rows.append(d[below])
         self.zeroed += int(below.sum())
         self.landed += int(len(d) - below.sum())
@@ -2570,7 +2622,8 @@ class StagedConsumer:
         ensure_kv_group_size_rule()
         src_kv_groups = get_kv_cache_groups(cfg, dict(src_specs))
         if draft_kv:
-            warn_draft_groups(src_kv_groups, "decode")
+            # q38 P-E1b: option (a)'s rule, as the plan was rebuilt with it.
+            warn_draft_groups(src_kv_groups, "decode", cached=False)
             if not cfg.cache_config.enable_prefix_caching:
                 logger.warning(
                     "F2 option (a) zero-fills draft KV on every producer prefix hit "
@@ -2872,6 +2925,7 @@ class StagedConsumer:
         skip_tokens: int = 0,
         reduced_free=None,
         draft_zero_until: int = 0,
+        draft_cached_until: int = 0,
     ) -> bool:
         """Staging pages for one load. A prefix-aware load (``skip_tokens``:
         the decode-local prefix) stages each token group from the first source
@@ -2919,6 +2973,8 @@ class StagedConsumer:
         self.skips[uuid] = (skip_tokens, first)
         if draft_zero_until > 0:
             self.__dict__.setdefault("draft_zero", {})[uuid] = int(draft_zero_until)
+        if draft_cached_until > 0:
+            self.__dict__.setdefault("draft_cached", {})[uuid] = int(draft_cached_until)
         return True
 
     def _take_pages(self, free, owners, counts, reduced_free):
@@ -2992,6 +3048,7 @@ class StagedConsumer:
         host-to-device copies that do not wait for those reads."""
         self.skips.pop(uuid, None)
         self.__dict__.get("draft_zero", {}).pop(uuid, None)
+        self.__dict__.get("draft_cached", {}).pop(uuid, None)
         pages = self.reservations.pop(uuid, None)
         if pages is not None:
             held = [int(p) for owner_pages in pages.values() for p in owner_pages]
@@ -3048,6 +3105,14 @@ class StagedConsumer:
         hit = self.__dict__.get("draft_zero", {}).get(uuid, 0)
         return min(hit, int(num_tokens))
 
+    def draft_cached_start(self, uuid: int) -> int:
+        """q38 DKV-E (P-E1b): start of the zero-filled draft rows, the
+        producer's published draft end Dp (``reserve(draft_cached_until=Dp)``).
+        Only [max(skip, Dp), draft_zero_end) is zero-filled."""
+        if not getattr(self, "draft_kv", False):
+            return 0
+        return int(self.__dict__.get("draft_cached", {}).get(uuid, 0))
+
     def draft_stats(self) -> dict[str, int]:
         """Cumulative option (a) counters of this rank (F2-2 / F2-3 engagement):
         loads, loads with a zero-filled gap, gap tokens, sum of Hp - Hd, and
@@ -3094,6 +3159,41 @@ class StagedConsumer:
                 zeroed,
                 stats,
             )
+        self._count_draft_cache(uuid, skip, zero_end)
+
+    def draft_cache_stats(self) -> dict[str, int]:
+        """q38 DKV-E cumulative counters of this rank."""
+        return dict(self.__dict__.get("draft_cache_counters", {}))
+
+    def _count_draft_cache(self, uuid: int, skip: int, zero_end: int) -> None:
+        if not draft_cache_enabled():
+            return
+        stats = self.__dict__.setdefault(
+            "draft_cache_counters",
+            dict(loads=0, cached_loads=0, rows_cached=0, dp_minus_hd=0),
+        )
+        start = self.draft_cached_start(uuid)
+        cached = int(getattr(self, "last_draft_cached", 0))
+        stats["loads"] += 1
+        if start > skip:
+            stats["cached_loads"] += 1
+            stats["dp_minus_hd"] += min(start, max(zero_end, skip)) - skip
+        stats["rows_cached"] += cached
+        now = time.monotonic()
+        if (
+            self.rank.tp_rank == 0
+            and now - self.__dict__.get("_draft_cache_logged", -1e9) >= 60.0
+        ):
+            self._draft_cache_logged = now
+            logger.info(
+                "Qwen PD F2 draft cache rank0: last load Dp=%d Hd=%d end=%d "
+                "rows cached %d | cumulative %s",
+                start,
+                skip,
+                zero_end,
+                cached,
+                stats,
+            )
 
     # --- the repack ---
 
@@ -3120,6 +3220,7 @@ class StagedConsumer:
         skip_tokens=0,
         first=None,
         draft_zero_until=0,
+        draft_cached_until=0,
     ):
         """Row indices of the repack. With ``skip_tokens`` only tokens from
         there on are written (the destination's earlier rows are shared prefix
@@ -3128,15 +3229,25 @@ class StagedConsumer:
 
         ``draft_zero_until`` (q38 F2 option (a), ``draft_zero_end``): the MTP
         draft's main-KV rows and compressed pairs of tokens in
-        [skip_tokens, draft_zero_until) are zero-filled instead of landed."""
+        [skip_tokens, draft_zero_until) are zero-filled instead of landed.
+        ``draft_cached_until`` (q38 DKV-E, ``draft_cached_start``): only
+        [max(skip_tokens, draft_cached_until), draft_zero_until) is zeroed."""
         if self.route is not None:
             return self._routed_indices(
-                src_pages, dst_tables, num_tokens, skip_tokens, draft_zero_until
+                src_pages,
+                dst_tables,
+                num_tokens,
+                skip_tokens,
+                draft_zero_until,
+                draft_cached_until,
             )
         first = first or [0] * len(self.src_groups)
         main_s, main_d, copy_s, copy_d = [], [], [], []
         gdn_s, gdn_d = [], []
-        gap = _DraftGap(draft_zero_until if draft_zero_until > skip_tokens else 0)
+        gap = _DraftGap(
+            draft_zero_until if draft_zero_until > skip_tokens else 0,
+            draft_cached_until,
+        )
         for name, (gi, offset) in self._dst_compressed.items():
             split = self._split_rank(name)
             s, d = compressed_rows_np(
@@ -3211,6 +3322,7 @@ class StagedConsumer:
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
         gap.emit(copy_s, copy_d)
         self.last_draft_rows = (gap.landed, gap.zeroed)
+        self.last_draft_cached = gap.cached
 
         return (
             _cat(main_s, self._main_columns()),
@@ -3222,18 +3334,32 @@ class StagedConsumer:
         )
 
     def _routed_indices(
-        self, src_pages, dst_tables, num_tokens, skip_tokens, draft_zero_until=0
+        self,
+        src_pages,
+        dst_tables,
+        num_tokens,
+        skip_tokens,
+        draft_zero_until=0,
+        draft_cached_until=0,
     ):
         """``indices`` over routed compact staging: same destination rows in
         the same order as the broadcast layout, read from compact rows."""
         if self._fast():
             return self._routed_indices_shared_rows(
-                src_pages, dst_tables, num_tokens, skip_tokens, draft_zero_until
+                src_pages,
+                dst_tables,
+                num_tokens,
+                skip_tokens,
+                draft_zero_until,
+                draft_cached_until,
             )
         g, rank = self.route, self.rank
         main_s, main_d, copy_s, copy_d = [], [], [], []
         gdn_s, gdn_d = [], []
-        gap = _DraftGap(draft_zero_until if draft_zero_until > skip_tokens else 0)
+        gap = _DraftGap(
+            draft_zero_until if draft_zero_until > skip_tokens else 0,
+            draft_cached_until,
+        )
 
         for name, (gi, offset) in self._dst_compressed.items():
             # Split keys (VLLM_TPU_QSA_COMPRESSED_DCP): every rank receives every
@@ -3299,6 +3425,7 @@ class StagedConsumer:
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
         gap.emit(copy_s, copy_d)
         self.last_draft_rows = (gap.landed, gap.zeroed)
+        self.last_draft_cached = gap.cached
 
         return (
             _cat(main_s, self._main_columns()),
@@ -3310,7 +3437,13 @@ class StagedConsumer:
         )
 
     def _routed_indices_shared_rows(
-        self, src_pages, dst_tables, num_tokens, skip_tokens, draft_zero_until=0
+        self,
+        src_pages,
+        dst_tables,
+        num_tokens,
+        skip_tokens,
+        draft_zero_until=0,
+        draft_cached_until=0,
     ):
         """``_routed_indices`` under QWEN4_EXP_PD_FAST_ADMIT, with the same
         arrays. A kind's rows depend on the load and the rank, not the layer:
@@ -3325,7 +3458,10 @@ class StagedConsumer:
         stage, span = g.stage_rows, 2 * self.ratio
         main_s, main_d, copy_s, copy_d = [], [], [], []
         gdn_s, gdn_d = [], []
-        gap = _DraftGap(draft_zero_until if draft_zero_until > skip_tokens else 0)
+        gap = _DraftGap(
+            draft_zero_until if draft_zero_until > skip_tokens else 0,
+            draft_cached_until,
+        )
         rows: dict = {}
 
         def pairs(split):
@@ -3436,6 +3572,7 @@ class StagedConsumer:
             gdn_d.append(dst_tables[self._dst_owner[name]][self._state_entry])
         gap.emit(copy_s, copy_d)
         self.last_draft_rows = (gap.landed, gap.zeroed)
+        self.last_draft_cached = gap.cached
         return (
             cat_aligned(main_s, columns),
             cat_aligned(main_d),
@@ -3501,7 +3638,13 @@ class StagedConsumer:
         skip, first = self.skips.get(uuid, (0, None))
         zero_end = self.draft_zero_end(uuid, num_tokens)
         idx = self.indices(
-            pages, dst_tables, num_tokens, skip, first, draft_zero_until=zero_end
+            pages,
+            dst_tables,
+            num_tokens,
+            skip,
+            first,
+            draft_zero_until=zero_end,
+            draft_cached_until=self.draft_cached_start(uuid),
         )
         self._count_draft(uuid, skip, zero_end)
         main, copied, gdn = self._repack_shape
@@ -3550,6 +3693,11 @@ class StagedConsumer:
         )
         skip, _ = self.skips.get(uuid, (0, None))
         zero_end = self.draft_zero_end(uuid, num_tokens)
+        if self.draft_cached_start(uuid) > skip:
+            # L2 descriptor runs use one-bound zero-fill; fall back to two-bound
+            # index repack when Fix E cached draft rows sit below zero_end.
+            stats["fallbacks"] += 1
+            return None
         try:
             runs, landed, zeroed, rows = l2_routed_runs(
                 g=self.route,

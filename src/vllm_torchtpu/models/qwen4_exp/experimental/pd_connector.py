@@ -234,6 +234,20 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         # draft rows start there; the hit goes to the decode in the transfer
         # params (pd_staging.PRODUCER_HIT_PARAM). None on every other engine.
         self._producer_hits: dict[str, int] | None = {} if producer_mtp else None
+        # q38 DKV-E (QWEN4_EXP_PD_DRAFT_CACHE): producer tracks req id -> Dp
+        # measured from its blocks at (re)allocation; admitted only on the F2
+        # producer and staged MTP decode.
+        from .pd_staging import draft_cache_enabled
+
+        if draft_cache_enabled() and not (producer_mtp or decode_only_mtp):
+            raise ValueError(
+                "QWEN4_EXP_PD_DRAFT_CACHE=1 on an engine that is neither the F2 "
+                "producer (TP1 pipeline stage, prefill-only MTP) nor a staged "
+                "MTP decode"
+            )
+        self._producer_draft_hits: dict[str, int] | None = (
+            {} if (producer_mtp and draft_cache_enabled()) else None
+        )
 
     # --- QWEN4_EXP_PD_SYNC_REPACK -----------------------------------------
 
@@ -251,6 +265,20 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             self._loads()[request.request_id] = request
         result = super().update_state_after_alloc(request, blocks, num_external_tokens)
         self._carry_producer_hit(request)
+        draft_hits = getattr(self, "_producer_draft_hits", None)
+        if draft_hits is not None:
+            # q38 DKV-E: fail closed if request was scheduled without a draft
+            # measurement (no E state on the producer KV cache manager).
+            from vllm_torchtpu.core.producer_draft_cache import REQUEST_ATTR
+
+            measured = getattr(request, REQUEST_ATTR, None)
+            if measured is None:
+                raise RuntimeError(
+                    f"QWEN4_EXP_PD_DRAFT_CACHE=1 (q38 DKV-E): request "
+                    f"{request.request_id} was scheduled without a draft "
+                    "measurement (no E state on the producer KV cache manager)"
+                )
+            draft_hits[request.request_id] = int(measured)
         return result
 
     # --- q38 F2 option (a): the producer's prefix hit Hp -------------------
@@ -260,7 +288,11 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         load metadata to the staging repack, which zero-fills the draft rows
         the producer never computed (pd_staging.StagedConsumer.draft_zero_end).
         Absent, it is 0."""
-        from .pd_staging import draft_kv_enabled, published_hit_tokens
+        from .pd_staging import (
+            draft_kv_enabled,
+            published_draft_tokens,
+            published_hit_tokens,
+        )
 
         scheduler = getattr(self, "connector_scheduler", None)
         if scheduler is None or not draft_kv_enabled():
@@ -268,6 +300,10 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         meta = getattr(scheduler, "reqs_to_load", {}).get(request.request_id)
         if meta is not None and hasattr(meta, "src_cached_tokens"):
             meta.src_cached_tokens = published_hit_tokens(request.kv_transfer_params)
+            if hasattr(meta, "src_draft_tokens"):
+                meta.src_draft_tokens = published_draft_tokens(
+                    request.kv_transfer_params
+                )
 
     def _record_producer_hits(self, scheduler_output) -> None:
         """Producer: the tokens each newly scheduled or resumed request did
@@ -296,12 +332,24 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
         hit = hits.pop(request.request_id, None)
         if hit is None:  # never seen scheduled: vLLM's own count, if any
             hit = int(getattr(request, "num_cached_tokens", 0) or 0)
+        draft_hits = getattr(self, "_producer_draft_hits", None)
+        draft = draft_hits.pop(request.request_id, 0) if draft_hits is not None else 0
+        if draft > 0:
+            # q38 FIX-H: a dropped draft window lowers the request's own Dp after
+            # update_state_after_alloc recorded it (drop_draft_window).
+            from vllm_torchtpu.core.producer_draft_cache import REQUEST_ATTR
+
+            measured = getattr(request, REQUEST_ATTR, None)
+            if measured is not None:
+                draft = min(draft, int(measured))
         num_tokens = params.get("num_tokens") if isinstance(params, dict) else None
         if type(num_tokens) is int and hit > 0:
-            from .pd_staging import PRODUCER_HIT_PARAM
+            from .pd_staging import PRODUCER_DRAFT_HIT_PARAM, PRODUCER_HIT_PARAM
 
             params = dict(params)
             params[PRODUCER_HIT_PARAM] = min(hit, num_tokens)
+            if draft_hits is not None and draft > 0:
+                params[PRODUCER_DRAFT_HIT_PARAM] = min(draft, hit, num_tokens)
         return delay_free_blocks, params
 
     def update_connector_output(self, connector_output: Any) -> None:
@@ -893,6 +941,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             tp_group,
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
+            draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
         if not ok:
             # The load parks and is re-attempted each step until room frees
@@ -968,6 +1017,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             skip_tokens=int(getattr(req_meta, "skip_tokens", 0) or 0),
             reduced_free=reduced_free,
             draft_zero_until=int(getattr(req_meta, "src_cached_tokens", 0) or 0),
+            draft_cached_until=int(getattr(req_meta, "src_draft_tokens", 0) or 0),
         )
 
     def _stage3_destination_pages_needed(self, req_meta) -> int:
@@ -989,6 +1039,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             dict(staging.reservations),
             dict(staging.skips),
             dict(staging.__dict__.get("draft_zero", {})),
+            dict(staging.__dict__.get("draft_cached", {})),
         )
 
     def _stage3_admission_restore(self, saved) -> None:
@@ -1005,6 +1056,10 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             draft_zero = staging.__dict__.setdefault("draft_zero", {})
             draft_zero.clear()
             draft_zero.update(saved[3])
+        if len(saved) > 4:
+            draft_cached = staging.__dict__.setdefault("draft_cached", {})
+            draft_cached.clear()
+            draft_cached.update(saved[4])
 
     def _stage3_finish_destination(self, destination_req_id, ok) -> None:
         staging = getattr(self, "_staging", None)
@@ -1069,7 +1124,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         return self._raiden_transfer_engine
 
     def _collect_pd_semantics(self, runner) -> dict[str, Any]:
-        from .pd_staging import draft_kv_enabled
+        from .pd_staging import draft_cache_enabled, draft_kv_enabled
 
         model = runner.model_adapter.cache.model
         if (
@@ -1155,6 +1210,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
                 # fails the handshake. Present only when on, so the identity
                 # with the flag off is unchanged.
                 **({"mtp_draft_kv": True} if draft_kv_enabled() else {}),
+                **({"mtp_draft_cache": True} if draft_cache_enabled() else {}),
             ),
         )
         records: list[Any] = [None] * group.world_size
