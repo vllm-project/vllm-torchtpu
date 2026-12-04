@@ -83,6 +83,7 @@ import os
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -130,6 +131,15 @@ _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
 # suppressed for drained jobs: a drain means the source blocks are about to
 # be reused, so re-reading them would ship garbage.
 _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
+
+# At most this many local host-tier load sub-blocks are in flight (0: no
+# limit). The rest of a load job waits here and launches as earlier sub-blocks
+# land, so a long tier hit does not queue every later host<->device copy (the
+# step's sampled tokens, input and drafter uploads) behind gigabytes of KV.
+# Launches happen at the scheduler's polls, about once per step, so a job of B
+# sub-blocks lands in at least ceil(B / N) steps and keeps its host entries
+# pinned that long: N trades tier-hit latency against step stalls.
+_LOAD_INFLIGHT_BLOCKS = envs.TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS
 
 _DEFAULT_CONTROLLER_PORT = 51515
 
@@ -225,6 +235,15 @@ class Admission:
     # retry exactly this subset), and launch failures pre-fill the batch.
     failed_sub_hashes: list[bytes] = field(default_factory=list)
     retries_left: int = 0
+
+
+@dataclass
+class _QueuedLoad:
+    """The not yet launched local part of an admitted load job."""
+
+    admission: Admission
+    sub_hashes: list[bytes]
+    device_block_ids: list[int]
 
 
 @dataclass
@@ -411,6 +430,11 @@ class RaidenOffloadingManager(OffloadingManager):
         # holds nothing for the key. Every other store/skip/touch decision
         # probes the directory itself.
         self._inflight_store_keys: set[OffloadKey] = set()
+
+        # Local loads held back by _LOAD_INFLIGHT_BLOCKS, in submission order,
+        # and the local load sub-blocks launched and not yet polled terminal.
+        self._queued_loads: deque[_QueuedLoad] = deque()
+        self._local_loads_in_flight = 0
 
         # Peer and storage-tier location slices cached from lookups and
         # consumed during `prepare_load`.
@@ -1241,15 +1265,18 @@ class RaidenOffloadingManager(OffloadingManager):
             # matching a polled failure.
             self._finalize(admission)
 
-        if local_hashes and not self._store.load(
-            local_hashes, dst_device_ids_for_local
+        paced = _LOAD_INFLIGHT_BLOCKS > 0
+        if (
+            local_hashes
+            and not paced
+            and not self._store.load(local_hashes, dst_device_ids_for_local)
         ):
             _fail_launch("load()", local_hashes, [])
             return
         if remote_hashes and not self._store.read_remote(
             remote_hashes, remote_slices, dst_device_ids_for_remote
         ):
-            _fail_launch("read_remote()", remote_hashes, local_hashes)
+            _fail_launch("read_remote()", remote_hashes, [] if paced else local_hashes)
             return
         admission = Admission(
             job_id=job_id,
@@ -1264,6 +1291,66 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions[job_id] = admission
         for sub_hash in sub_hashes:
             self._hash_to_admission[sub_hash] = admission
+        if paced and local_hashes:
+            self._queued_loads.append(
+                _QueuedLoad(admission, local_hashes, dst_device_ids_for_local)
+            )
+            self._launch_queued_loads()
+
+    def _launch_queued_loads(self) -> None:
+        """Launches queued local load sub-blocks, oldest job first, while
+        fewer than _LOAD_INFLIGHT_BLOCKS are in flight."""
+        while (
+            self._queued_loads and self._local_loads_in_flight < _LOAD_INFLIGHT_BLOCKS
+        ):
+            queued = self._queued_loads[0]
+            if queued.admission.failed:
+                # The job recomputes anyway; spend no transfer on the rest.
+                self._fail_queued_loads({queued.admission.job_id})
+                continue
+            n = _LOAD_INFLIGHT_BLOCKS - self._local_loads_in_flight
+            sub_hashes = queued.sub_hashes[:n]
+            device_ids = queued.device_block_ids[:n]
+            del queued.sub_hashes[:n]
+            del queued.device_block_ids[:n]
+            if not queued.sub_hashes:
+                self._queued_loads.popleft()
+            if self._store.load(sub_hashes, device_ids):
+                self._local_loads_in_flight += len(sub_hashes)
+                continue
+            # Fail the launch and the rest of the job's local part; its
+            # transfers already in flight resolve through the polls.
+            admission = queued.admission
+            unlaunched = sub_hashes + queued.sub_hashes
+            if queued.sub_hashes:
+                self._queued_loads.popleft()
+            logger.error(
+                "TPURaidenOffloadingConnector: load job %d (req %s): load() launch "
+                "failed (%d of its local sub-blocks not launched)",
+                admission.job_id,
+                admission.req_id,
+                len(unlaunched),
+            )
+            admission.failed = True
+            admission.failed_sub_hashes.extend(unlaunched)
+            admission.pending.difference_update(unlaunched)
+            if not admission.pending:
+                self._finalize(admission)
+
+    def _fail_queued_loads(self, job_ids: set[int]) -> None:
+        """Fails the unlaunched part of the given load jobs."""
+        kept: deque[_QueuedLoad] = deque()
+        for queued in self._queued_loads:
+            admission = queued.admission
+            if admission.job_id not in job_ids:
+                kept.append(queued)
+                continue
+            admission.failed = True
+            admission.failed_sub_hashes.extend(queued.sub_hashes)
+            admission.pending.difference_update(queued.sub_hashes)
+            if not admission.pending:
+                self._finalize(admission)
+        self._queued_loads = kept
 
     def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
         """A fence-pending (never admitted) store job was cancelled."""
@@ -1345,6 +1432,15 @@ class RaidenOffloadingManager(OffloadingManager):
         if has_loads:
             done, failed, _pending = self._store.poll_load_status()
             results.append((done, failed))
+            self._local_loads_in_flight -= len(done) + len(failed)
+            if _LOAD_INFLIGHT_BLOCKS > 0 and self._local_loads_in_flight < 0:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: load poll reported %d sub-blocks "
+                    "more than were launched",
+                    -self._local_loads_in_flight,
+                )
+            if self._local_loads_in_flight < 0:
+                self._local_loads_in_flight = 0
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
             results.append((done, failed))
@@ -1376,6 +1472,7 @@ class RaidenOffloadingManager(OffloadingManager):
             if self._maybe_retry_save(admission):
                 continue
             self._finalize(admission)
+        self._launch_queued_loads()
 
     def _maybe_retry_save(self, admission: Admission) -> bool:
         """Re-issue the failed subset of a store job's save, at most
@@ -1440,6 +1537,9 @@ class RaidenOffloadingManager(OffloadingManager):
         terminal failures to prevent committing corrupted/torn bytes from reused
         blocks. Poisoned jobs are considered drained on subsequent calls.
         """
+        # A drained load job's unlaunched part must never launch: its
+        # destination blocks are being handed back.
+        self._fail_queued_loads(job_ids)
         # Suppress retries for draining jobs: source blocks are being reclaimed,
         # so subsequent reads would transfer invalid/overwritten data.
         for job_id in job_ids:

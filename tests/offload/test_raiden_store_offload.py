@@ -941,6 +941,103 @@ class TestLoadJobLifecycle(unittest.TestCase):
         self.assertEqual(finished_job.failed_device_block_ids, [10])
 
 
+@patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+class TestPacedLoads(unittest.TestCase):
+    """TPU_OFFLOAD_LOAD_INFLIGHT_BLOCKS: at most 4 local load sub-blocks in
+    flight; the rest of a job launches as earlier ones land."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+        for n in range(3):
+            seed_host_entries(self.store, _key(n))
+
+    def _loads(self):
+        return [call.args for call in self.store.calls_named("load")]
+
+    def test_job_launches_in_budget_sized_pieces(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        first, second = sub_hashes(_key(0)), sub_hashes(_key(1))
+        self.assertEqual(self._loads(), [(first, [40, 41, 42, 43])])
+
+        self.store.complete_load(first)
+        self.assertEqual(self.manager.poll_finished_jobs(), [])
+        self.assertEqual(self._loads()[1], (second, [44, 45, 46, 47]))
+
+        self.store.complete_load(second)
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(finished_job.success)
+        self.assertEqual(finished_job.req_id, "r1")
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_jobs_launch_in_submission_order(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.prepare_load([_key(2)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.manager.submit_load_job(4, [_key(2)], [12], "r2")
+        self.assertEqual(len(self._loads()), 1)
+
+        self.store.complete_load(sub_hashes(_key(0)))
+        self.manager.poll_finished_jobs()
+        self.assertEqual(self._loads()[1][0], sub_hashes(_key(1)))
+        self.store.complete_load(sub_hashes(_key(1)))
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertEqual(finished_job.job_id, 3)
+        self.assertEqual(self._loads()[2], (sub_hashes(_key(2)), [48, 49, 50, 51]))
+
+        self.store.complete_load(sub_hashes(_key(2)))
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertEqual(finished_job.job_id, 4)
+        self.assertTrue(finished_job.success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+    def test_later_launch_failure_fails_job_once_in_flight_part_lands(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.store.fail_load = True
+        self.store.complete_load(sub_hashes(_key(0)))
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(finished_job.failed_device_block_ids, [10, 11])
+        # The landed part spent its pins; the unlaunched part gives its back.
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_failed_piece_drops_the_unlaunched_rest(self):
+        self.manager.prepare_load([_key(0), _key(1), _key(2)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1), _key(2)], [10, 11, 12], "r1")
+        self.store.complete_load(sub_hashes(_key(0)), success=False)
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_drain_fails_unlaunched_part_and_never_launches_it(self):
+        self.manager.prepare_load([_key(0), _key(1)], _ctx("r1"))
+        self.manager.submit_load_job(3, [_key(0), _key(1)], [10, 11], "r1")
+        self.store.complete_load(sub_hashes(_key(0)))
+        (finished_job,) = self.manager.drain_jobs({3})
+        self.assertFalse(finished_job.success)
+        self.assertEqual(len(self._loads()), 1)
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
+
+    def test_unlaunched_part_waits_for_in_flight_part_after_launch_failure(self):
+        self.manager.prepare_load([_key(0)], _ctx("r1"))
+        self.manager.prepare_load([_key(1), _key(2)], _ctx("r2"))
+        self.manager.submit_load_job(3, [_key(0)], [10], "r1")
+        self.manager.submit_load_job(4, [_key(1), _key(2)], [11, 12], "r2")
+        self.store.fail_load = True
+        self.store.complete_load(sub_hashes(_key(0)))
+        finished = {job.job_id: job for job in self.manager.poll_finished_jobs()}
+        self.assertTrue(finished[3].success)
+        self.assertFalse(finished[4].success)
+        self.assertEqual(self.store.pinned_hashes(), {})
+
+
 class TestTouchAndMisc(unittest.TestCase):
     def setUp(self):
         self.store = FakeKVCacheStore()
@@ -1985,6 +2082,25 @@ class TestRemoteReadFlow(unittest.TestCase):
             self.assertEqual(self.store.entries[h].status, FakeBlockStatus.HOST)
             self.assertEqual(self.store.entries[h].pin_count, 0)
         self.assertEqual(self.manager.lookup(local_key, _ctx()), LookupResult.HIT)
+
+    @patch("vllm_torchtpu.offload.raiden_store._LOAD_INFLIGHT_BLOCKS", 4)
+    def test_paced_read_remote_launch_failure_launches_no_local_load(self):
+        local_key, remote_key = _key(1), _key(2)
+        seed_host_entries(self.store, local_key)
+        seed_global_entries(self.store, remote_key)
+        self.manager.lookup(local_key, _ctx())
+        self.manager.lookup(remote_key, _ctx())
+        self.manager.prepare_load([local_key, remote_key], _ctx())
+        self.store.fail_read_remote = True
+        self.manager.submit_load_job(7, [local_key, remote_key], [5, 6], "req")
+        # Paced loads launch the remote read first: its failure ends the job
+        # before any local transfer, and the local pins are given back.
+        self.assertEqual(self.store.calls_named("load"), [])
+        (finished_job,) = self.manager.poll_finished_jobs()
+        self.assertFalse(finished_job.success)
+        self.assertEqual(finished_job.failed_device_block_ids, [5, 6])
+        self.assertEqual(self.store.pinned_hashes(), {})
+        self.assertFalse(self.manager.has_pending_work())
 
     def test_read_remote_launch_failure_cleans_up(self):
         key = _key(1)
