@@ -350,6 +350,8 @@ def _make_step_scheduler(running, monkeypatch, budget=8192):
     s.max_num_scheduled_tokens = budget
     # Read by the admission telemetry's inflight_reserved field.
     s._inflight_prefills = set()
+    s._parked_reservations = {}
+    s._parked_reserved_blocks = 0
     s._decode_throttle_switch = False
     s._kv_prefetch_n = 0
     s._kv_prefetch_cap = None
@@ -410,6 +412,8 @@ def test_waiting_loop_stop_reason_and_admission_telemetry():
     s.deferred_waiting = set()
     s.block_size = 640
     s._inflight_prefills = set()
+    s._parked_reservations = {}
+    s._parked_reserved_blocks = 0
     s._decode_throttle_switch = False
     s._kv_prefetch_cap = None
     out = SimpleNamespace(total_num_scheduled_tokens=640, num_scheduled_tokens={})
@@ -472,9 +476,9 @@ def test_admission_telemetry_reads_the_throttle_not_the_prefetch_hook(monkeypatc
     s.running = []
     s.num_waiting_for_streaming_input = 0
     s._decode_throttle_switch = False
-    s._inflight_prefills = [
-        SimpleNamespace(status=RequestStatus.WAITING_FOR_REMOTE_KVS)
-    ]
+    # One held load, parked as vLLM 0.34 parks it.
+    s._parked_reservations = {MagicMock(status=RequestStatus.WAITING_FOR_REMOTE_KVS): 4}
+    s._inflight_prefills = set()
     s._kv_prefetch_in_waiting = True
     s._kv_prefetch_cap = 0
     s._kv_prefetch_n = 1

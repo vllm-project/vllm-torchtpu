@@ -26,10 +26,13 @@ from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
 # ---------------- decode admission throttle ----------------
 
 
-def _pas(on=True, inflight=0, running=0):
+def _pas(on=True, inflight=0, running=0, prefills=0):
+    """``inflight`` parked async KV loads (vLLM 0.34 keeps their reservations
+    in ``_parked_reservations``) and ``prefills`` prefills still in flight."""
     s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
     s._decode_throttle_switch = on
-    s._inflight_prefills = [object()] * inflight
+    s._parked_reservations = {object(): 4 for _ in range(inflight)}
+    s._inflight_prefills = {object() for _ in range(prefills)}
     s.running = [object()] * running
     return s
 
@@ -54,6 +57,16 @@ def test_throttle_on_dcp4_defaults(base7):
     assert _pas(inflight=2, running=14)._decode_inflight_reserved_blocks() == 128
     assert _pas(inflight=10, running=8)._decode_inflight_reserved_blocks() == 144
     assert _pas(on=False, inflight=16)._decode_inflight_reserved_blocks() == 7
+
+
+def test_parked_loads_and_prefills_in_flight_both_count(base7):
+    """vLLM 0.34 parks async KV loads in ``_parked_reservations``, apart from
+    the prefills in flight in ``_inflight_prefills``; the throttle counts
+    both, as vLLM 0.33's single set did."""
+    assert _pas(prefills=16)._decode_inflight_reserved_blocks() == 1 << 30
+    assert _pas(inflight=10, prefills=6)._decode_inflight_reserved_blocks() == 1 << 30
+    s = _pas(inflight=10, prefills=5, running=4)
+    assert s._decode_inflight_reserved_blocks() == 8 * (10 + 5 + 4)
 
 
 # vLLM's own reservation below the 128-block minimum, and above it.

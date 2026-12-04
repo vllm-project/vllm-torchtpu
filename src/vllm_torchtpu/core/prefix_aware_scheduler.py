@@ -48,7 +48,8 @@ the configured class and turns pipeline chunk sizing off.
 
 import time
 from bisect import bisect_right
-from itertools import islice
+from collections.abc import Iterator
+from itertools import chain, islice
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, cast
 
@@ -168,13 +169,14 @@ class PrefixAwareScheduler(AsyncScheduler):
     # tpu_scheduler.kv_prefetch, on a KV consumer with a connector;
     # N = _KV_PREFETCH_MAX_HELD).
     #
-    # vLLM 0.33's waiting loop stops at ``len(running) >=
+    # vLLM 0.34's waiting loop stops at ``len(running) >=
     # max_num_active_reqs`` before it asks the connector about the next
-    # waiting request. On a PD consumer that also defers the remote KV pull,
-    # although an async load never joins ``running``: it waits in
-    # WAITING_FOR_REMOTE_KVS holding only KV blocks. So pulls start only
-    # while a slot is free, and a slot that frees while no KV-ready request
-    # is held idles for the whole pull.
+    # waiting request (unless vLLM's --max-num-inflight-kv-loads is set; it
+    # is unset by default, and this note assumes so). On a PD consumer that
+    # also defers the remote KV pull, although an async load never joins
+    # ``running``: it waits in WAITING_FOR_REMOTE_KVS holding only KV
+    # blocks. So pulls start only while a slot is free, and a slot that
+    # frees while no KV-ready request is held idles for the whole pull.
     #
     # With N > 0 on a KV consumer, schedule() lifts max_num_active_reqs for
     # the stock loop and enforces the real cap itself, so that at the cap the
@@ -185,8 +187,9 @@ class PrefixAwareScheduler(AsyncScheduler):
     #     preemption resume) stops the scan, so nothing is pulled ahead of it
     #     and nothing joins ``running`` past the cap
     #     (_reserve_prefill_lookahead returns 0, the loop breaks);
-    #   * a new load is refused once N requests are held (in
-    #     ``_inflight_prefills`` and not RUNNING), and must otherwise fit in
+    #   * a new load is refused once N requests are held (parked loads in
+    #     ``_parked_reservations``, or in ``_inflight_prefills`` and not
+    #     RUNNING; _parked_loads_and_prefills), and must otherwise fit in
     #     the free blocks minus the stock async-load reservation minus
     #     _KV_PREFETCH_RESERVE_BLOCKS kept for the running set
     #     (_inflight_prefill_reserved_blocks).
@@ -233,11 +236,21 @@ class PrefixAwareScheduler(AsyncScheduler):
             return False
         return len(self.running) + self.num_waiting_for_streaming_input >= cap
 
+    def _parked_loads_and_prefills(self) -> Iterator[Request]:
+        """Async KV loads parked until they run (loading, or loaded and not
+        scheduled yet) and prefills still in flight. vLLM 0.34 keeps the
+        parked loads' reservations in ``_parked_reservations`` and the rest in
+        ``_inflight_prefills`` (HiSparse parks its loads there too); its
+        ``_inflight_prefill_reserved_blocks`` sums the two."""
+        return chain(self._parked_reservations, self._inflight_prefills)
+
     def _kv_prefetch_num_held(self) -> int:
         """Requests holding KV for an async load (loading or loaded) that have
         not run yet."""
         return sum(
-            1 for r in self._inflight_prefills if r.status != RequestStatus.RUNNING
+            1
+            for r in self._parked_loads_and_prefills()
+            if r.status != RequestStatus.RUNNING
         )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
@@ -266,7 +279,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._kv_prefetch_cap = cap
         self._kv_prefetch_in_waiting = False
         self._kv_prefetch_cands = set()
-        self._kv_prefetch_before = {id(r) for r in self._inflight_prefills}
+        self._kv_prefetch_before = {id(r) for r in self._parked_loads_and_prefills()}
         # Any value above the cap works: running never passes the cap here.
         self.max_num_active_reqs = cap + self._kv_prefetch_n
         return True
@@ -283,7 +296,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         cands = self._kv_prefetch_cands
         self._kv_prefetch_started += sum(
             1
-            for r in self._inflight_prefills
+            for r in self._parked_loads_and_prefills()
             if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             and id(r) not in before
             and id(r) in cands
@@ -467,7 +480,8 @@ class PrefixAwareScheduler(AsyncScheduler):
         base = int(super()._inflight_prefill_reserved_blocks() or 0)
         if not self._decode_throttle_switch:
             return base
-        num_inflight = len(self._inflight_prefills)
+        # _parked_loads_and_prefills, counted without walking the parked loads.
+        num_inflight = len(self._parked_reservations) + len(self._inflight_prefills)
         num_running = len(self.running)
         if num_inflight >= self._DECODE_MAX_INFLIGHT_LOADS:
             return 1 << 30
@@ -692,7 +706,7 @@ class PrefixAwareScheduler(AsyncScheduler):
     ) -> int:
         if self._kv_prefetch_in_waiting and self._kv_prefetch_at_cap():
             # KV prefetch: this waiting request would join ``running`` without
-            # an async load, past the cap. vLLM 0.33 requeues a request whose
+            # an async load, past the cap. vLLM 0.34 requeues a request whose
             # chunk comes out 0 and keeps scanning; putting the real cap back
             # ends the scan, so nothing is pulled ahead of this request.
             cap = self._kv_prefetch_cap

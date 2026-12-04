@@ -246,7 +246,6 @@ class _Engine:
         recv = set(recv)
         mro = ModelRunnerOutput(
             req_ids=ids,
-            req_id_to_index={rid: i for i, rid in enumerate(ids)},
             sampled_token_ids=[[0] for _ in ids],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -402,7 +401,8 @@ def test_abort_of_prefetched_requests_frees_blocks(tmp_path):
     eng.step(recv=["w0"])
     assert eng.blocks("w0") == 0 and "w0" not in eng.s.requests
     assert eng.held() == 0
-    assert not eng.s._inflight_prefills
+    assert not list(eng.s._parked_loads_and_prefills())
+    assert eng.s._parked_reserved_blocks == 0
 
     # Drain: nothing leaks.
     eng.s.finish_requests(running, RequestStatus.FINISHED_ABORTED)
@@ -486,7 +486,7 @@ def test_randomized_cap_bound_and_no_leaks(tmp_path, prefetch):
             eng.s.finish_requests(rng.choice(live), RequestStatus.FINISHED_ABORTED)
         held = [
             r.request_id
-            for r in eng.s._inflight_prefills
+            for r in eng.s._parked_loads_and_prefills()
             if r.status != RequestStatus.RUNNING
         ]
         if held and rng.random() < 0.05:
@@ -519,7 +519,9 @@ def test_randomized_cap_bound_and_no_leaks(tmp_path, prefetch):
     outstanding = [r for r in started_at if r in eng.s.requests]
     eng.step(recv=outstanding)
     eng.step()
-    assert not eng.s.requests and not eng.s.running and not eng.s._inflight_prefills
+    assert not eng.s.requests and not eng.s.running
+    assert not list(eng.s._parked_loads_and_prefills())
+    assert eng.s._parked_reserved_blocks == 0
     pool = eng.s.kv_cache_manager.block_pool
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
     assert all(b.ref_cnt == 0 for b in pool.blocks)
