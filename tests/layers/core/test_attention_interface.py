@@ -22,7 +22,8 @@ kernel. The kernels themselves are tested in their own files under
 * writing new tokens into the KV cache (`update_cache`), which is ordinary
   array reshaping and scattering with no kernel involved;
 * the SMEM-overflow guard around paged attention, which decides whether to
-  call the kernel once or split the batch into smaller pieces; and
+  call the kernel once or split the batch into smaller pieces;
+* the request rows the RPA entries hand their kernel; and
 * the up-front argument checks that raise a clear error before any kernel
   is ever called.
 
@@ -30,6 +31,7 @@ Because none of these tests dispatch a kernel, they run the same way on any
 TPU generation and on CPU.
 """
 
+import contextlib
 from unittest import mock
 
 import jax
@@ -45,6 +47,7 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
 from vllm_torchtpu.layers.core import attention_interface
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 # Sparse-MLA head dimensions. These are the only sizes the fp8 gather kernel
 # accepts (see the assert in `sparse_mla_attention`), so the layout test below
@@ -251,6 +254,102 @@ class ShardedRaggedPagedAttentionValidationTest(parameterized.TestCase):
             )
 
 
+class LiveRowsReachTheKernelTest(parameterized.TestCase):
+    """An 8-token step out of 16 request rows: the kernels that scalar-prefetch
+    the page table (RPA v3, hd64, bundled) get 8 rows and a distribution
+    clamped to them; the batched kernel gets all 16."""
+
+    max_num_seqs, num_tokens, pages_per_seq = 16, 8, 4
+
+    def _metadata(self):
+        n = self.max_num_seqs
+        return (
+            jnp.zeros((n,), jnp.int32),
+            jnp.zeros((n * self.pages_per_seq,), jnp.int32),
+            jnp.zeros((n + 1,), jnp.int32),
+            jnp.array([n, n, n], jnp.int32),
+        )
+
+    @staticmethod
+    def _fake_kernel(seen):
+        def fake(q, k, v, kv_cache, kv_lens, page_indices, cu_q_lens, dist, *_, **__):
+            seen.update(rows=kv_lens.shape[0], pages=page_indices.shape[0])
+            seen.update(cu=cu_q_lens.shape[0])
+            if not isinstance(dist, jax.core.Tracer):
+                seen.update(dist=dist.tolist())
+            return q, kv_cache
+
+        return fake
+
+    def _expect(self, seen, rows, dist=True):
+        expected = {"rows": rows, "pages": rows * self.pages_per_seq, "cu": rows + 1}
+        if dist:
+            expected["dist"] = [rows] * 3
+        self.assertEqual(seen, expected)
+
+    @parameterized.named_parameters(
+        ("v3", 128, "ragged_paged_attention", 8),
+        ("hd64", 64, "ragged_paged_attention_hd64", 8),
+        ("batched", 128, None, 16),
+    )
+    def test_sharded_entry(self, head_dim, kernel_name, rows):
+        seen = {}
+        fake = self._fake_kernel(seen)
+        q = jnp.zeros((self.num_tokens, 2, head_dim))
+        patch = (
+            mock.patch.object(attention_interface, kernel_name, fake)
+            if kernel_name
+            else contextlib.nullcontext()
+        )
+        with patch:
+            attention_interface.sharded_ragged_paged_attention(
+                None,
+                q,
+                q,
+                q,
+                jnp.zeros((1,)),
+                *self._metadata(),
+                None,
+                sm_scale=1.0,
+                rpa_func=fake,
+                shard=False,
+            )
+        self._expect(seen, rows)
+
+    def test_bundled(self):
+        seen = {}
+        fake = self._fake_kernel(seen)
+
+        def fake_bundled(q, k, v, bundle, layer_idx, *meta, **kwargs):
+            return fake(q, k, v, bundle, *meta)
+
+        kv_lens, page_indices, cu_q_lens, dist = self._metadata()
+        q = jnp.zeros((self.num_tokens, 2, 128))
+        mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+        with mock.patch(
+            "vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel."
+            "ragged_paged_attention_bundled",
+            fake_bundled,
+        ):
+            attention_interface.attention_bundled(
+                jnp.zeros((1, 1, 1, 1, 1, 1)),
+                jnp.int32(0),
+                q,
+                q,
+                q,
+                AttentionMetadata(
+                    input_positions=None,
+                    block_tables=page_indices,
+                    seq_lens=kv_lens,
+                    query_start_loc=cu_q_lens,
+                    request_distribution=dist,
+                ),
+                mesh,
+            )
+        # The kernel runs under shard_map, so only shapes are concrete here.
+        self._expect(seen, self.num_tokens, dist=False)
+
+
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
     """Argument checks in `sparse_mla_attention` that fail fast, before the
     function builds the sharded kernel call."""
@@ -303,7 +402,7 @@ class SparseMlaSupportsSplitQTest(parameterized.TestCase):
         )
 
 
-def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
+def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
     """Runs the non-DCP or DCP entry point on minimal inputs; returns (out, lse)."""
     tokens = ql_nope.shape[0]
     common = (
@@ -329,6 +428,7 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
             mesh,
             NOPE_SPEC,
             ROPE_SPEC,
+            **kwargs,
         )
         return out, None
     dcp_size = 2
@@ -354,6 +454,7 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe):
         dcp_axis_name="dcp",
         dcp_size=dcp_size,
         interleave_size=1,
+        **kwargs,
     )
     return out, lse
 
@@ -431,3 +532,94 @@ def test_split_q_plumbing(dcp: bool, split_q: bool, num_heads: int, expect_split
         assert mock_warn.call_args.args[3] == (num_heads, ROPE_DIM)
     else:
         mock_warn.assert_not_called()
+
+
+def _call_sparse_mla_pcp_prefill(sparsecore_gather_ring: bool):
+    """Runs the split-prefill entry point on minimal inputs (2 DCP ranks)."""
+    dcp_size, tokens, heads = 2, 4, 2
+    devices = jax.local_devices()
+    if len(devices) < dcp_size:
+        pytest.skip(f"needs {dcp_size} local devices, got {len(devices)}")
+    mesh = jax.sharding.Mesh(np.array(devices[:dcp_size]), ("dcp",))
+    ws_pages = 2
+
+    def per_rank(shape, dtype=jnp.int32):
+        return jnp.zeros((dcp_size * shape[0], *shape[1:]), dtype)
+
+    return attention_interface.sparse_mla_attention_pcp_prefill(
+        per_rank(NOPE_SPEC.shape, NOPE_SPEC.jax_dtype),
+        per_rank(ROPE_SPEC.shape, ROPE_SPEC.jax_dtype),
+        per_rank((tokens, heads, LKV_DIM), jnp.bfloat16),
+        per_rank((tokens, heads, ROPE_DIM), jnp.bfloat16),
+        per_rank((tokens, 1)),
+        jnp.zeros((1, NOPE_SPEC.num_pages), jnp.int32),
+        jnp.zeros((ws_pages,), jnp.int32),
+        jnp.zeros((ws_pages,), jnp.int32),
+        per_rank((2,)),
+        per_rank((2,)),
+        per_rank((3,)),
+        jnp.ones((1,), jnp.int32),
+        jnp.ones((1,), jnp.int32),
+        mesh,
+        NOPE_SPEC,
+        ROPE_SPEC,
+        dcp_axis_name="dcp",
+        dcp_size=dcp_size,
+        interleave_size=1,
+        chunk_pages=1,
+        sparsecore_gather_ring=sparsecore_gather_ring,
+    )
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        pytest.param("non_dcp", id="non_dcp"),
+        pytest.param("dcp", marks=pytest.mark.tpu_test, id="dcp"),
+        pytest.param("pcp_prefill", marks=pytest.mark.tpu_test, id="pcp_prefill"),
+    ],
+)
+@pytest.mark.parametrize("ring", [True, False])
+def test_sparsecore_gather_ring_plumbing(entry_point: str, ring: bool):
+    """Every sparse MLA entry point hands the kernel the DMA-ring depth: the
+    kernel default when `sparsecore_gather_ring` is on, and 0 when it is off."""
+    tokens, heads = 4, 2
+    ql_nope = jnp.ones((tokens, heads, LKV_DIM), jnp.bfloat16)
+    q_pe = jnp.ones((tokens, heads, ROPE_DIM), jnp.bfloat16)
+    ring_slots: list[int] = []
+
+    def fake_kernel(q, kv_nope, kv_rope, *args, **kwargs):
+        del kv_nope, kv_rope, args
+        ring_slots.append(kwargs["sparsecore_gather_ring_slots"])
+        if entry_point == "dcp":
+            return q, jnp.zeros((q.shape[0], heads), jnp.float32)
+        return q
+
+    kernel_target = (
+        (attention_interface, "sparse_mla_ragged_paged_attention")
+        if entry_point == "non_dcp"
+        else (attention_interface.sparse_mla_kernel, "sparse_ragged_paged_attention")
+    )
+    with (
+        mock.patch.object(*kernel_target, side_effect=fake_kernel),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache_dcp",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+    ):
+        if entry_point == "pcp_prefill":
+            _call_sparse_mla_pcp_prefill(ring)
+        else:
+            _call_sparse_mla(
+                entry_point == "dcp", ql_nope, q_pe, sparsecore_gather_ring=ring
+            )
+
+    expected = sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS if ring else 0
+    assert ring_slots
+    assert set(ring_slots) == {expected}

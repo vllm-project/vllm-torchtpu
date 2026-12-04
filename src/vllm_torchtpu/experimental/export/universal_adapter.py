@@ -27,7 +27,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
-from vllm_torchtpu import rope_patch
+from vllm_torchtpu import rope_in_graph, rope_patch
 from vllm_torchtpu.experimental.export import (
     api,
     draft_model,
@@ -36,6 +36,7 @@ from vllm_torchtpu.experimental.export import (
     weight_mapper,
 )
 from vllm_torchtpu.experimental.export.trace import trace
+from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 
 # The vLLM TPU runner's smallest request padding (`tpu_runner.MIN_NUM_SEQS`).
@@ -210,8 +211,6 @@ def _detect_target_tpu() -> str:
     The artifact's kernels are tuned for one generation, so an export that
     cannot tell which one it runs on fails instead of guessing.
     """
-    from jax.experimental.pallas import tpu as pltpu
-
     from vllm_torchtpu import tpu_info
 
     accelerator_type = tpu_info.get_tpu_type()
@@ -220,10 +219,8 @@ def _detect_target_tpu() -> str:
             "Cannot detect the TPU generation (neither TPU_ACCELERATOR_TYPE nor "
             "the GCE metadata accelerator-type is available); pass --target-tpu."
         )
-    name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu")
-    name = {"v5litepod": "v5e", "v7x": "7x"}.get(name, name)
     try:
-        return str(pltpu.ChipVersion(name).value)
+        return str(tpu_info.parse_chip_version(accelerator_type).value)
     except ValueError as e:
         raise RuntimeError(
             f"Unrecognized TPU accelerator type {accelerator_type!r}; "
@@ -319,6 +316,10 @@ def build_export_config_from_vllm(
     else:
         req_buckets = tuple(int(r) for r in req_buckets)
 
+    additional_config = (
+        dict(vllm_config.additional_config) if vllm_config.additional_config else None
+    )
+
     return api.TextOnlyLLMExportConfig(
         model_name=str(resolved_model_name),
         target_tpu=str(target_tpu),
@@ -345,6 +346,7 @@ def build_export_config_from_vllm(
         hf_checkpoint_dir=str(resolved_hf_dir) if resolved_hf_dir else None,
         uses_mrope=model_cfg.uses_mrope,
         max_verify_tokens=max_verify_tokens,
+        additional_config=additional_config,
     )
 
 
@@ -737,6 +739,10 @@ def _current_vllm_config(vllm_config: Any) -> contextlib.AbstractContextManager[
 # buffers qualify.
 _MAX_CONSTANT_ELEMENTS = 4096
 
+# TpuGateLinear's bf16 split of its fp32 router weight: a replicated weight,
+# too large for a constant.
+_WEIGHT_BUFFER_NAME = BF16X3_WEIGHT_BUFFER
+
 
 # Per-rank constant naming the rank's slice of a `RowParallelLinear` input.
 _TP_RANK_BUFFER = "export_tp_rank"
@@ -998,12 +1004,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         self._mtp_draft = getattr(model, MTP_DRAFT_ATTR, None)
         self._draft_model = getattr(model, draft_model.DRAFT_MODEL_ATTR, None)
         self._patched_rope_modules = rope_patch.patch_in_graph_rotary_embedding(
-            self._model
+            self._model, allow_table_recovery=True
         )
         for draft in (self._mtp_draft, self._draft_model):
             if draft is not None:
                 self._patched_rope_modules += (
-                    rope_patch.patch_in_graph_rotary_embedding(draft)
+                    rope_patch.patch_in_graph_rotary_embedding(
+                        draft, allow_table_recovery=True
+                    )
                 )
         _patch_row_parallel_input_split(self._model)
         for draft in (self._mtp_draft, self._draft_model):
@@ -1011,8 +1019,7 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
                 # Kept off the target's module tree, like the RoPE patch above.
                 _patch_row_parallel_input_split(draft)
         if not self._export_config.uses_mrope and any(
-            getattr(m, "_in_graph_rope_dim_modalities", None) is not None
-            or rope_patch.compute_mrope_dim_modalities(m) is not None
+            rope_in_graph.compute_mrope_dim_modalities(m) is not None
             for _, m in self._model.named_modules()
         ):
             self._export_config = dataclasses.replace(
@@ -1118,9 +1125,9 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
     def abstract_params(self) -> Mapping[str, api.ShapeDtypeStruct]:
         """Builds abstract specs for the model's parameters and buffers.
 
-        Buffers are constants: not in the checkpoint, their per-rank values come
-        from `constant_axis_values`. The exporter keeps only the tensors that a
-        subgraph actually reads.
+        Buffers are constants (see `constant_names`): not in the checkpoint,
+        their per-rank values come from `constant_axis_values`. The exporter
+        keeps only the tensors that a subgraph actually reads.
         """
         params: dict[str, api.ShapeDtypeStruct] = {}
         tp_size = self._export_config.tensor_parallel_size
@@ -1230,9 +1237,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         return bufs
 
     def constant_names(self) -> set[str]:
-        """Names in `abstract_params()` that are buffers rather than parameters."""
+        """Names in `abstract_params()` that are buffers rather than parameters,
+        except buffers that hold a weight (`_WEIGHT_BUFFER_NAME`)."""
         params = {name for name, _ in self._model.named_parameters()}
-        return {name for name in self._buffers() if name not in params}
+        return {
+            name
+            for name in self._buffers()
+            if name not in params and name.rpartition(".")[2] != _WEIGHT_BUFFER_NAME
+        }
 
     def constant_axis_values(self, name: str) -> list[Any]:
         """Values of buffer `name` on every tensor-parallel rank, in rank order.
