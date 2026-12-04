@@ -148,7 +148,8 @@ def test_release_mtp_mlp_frees_the_experts(monkeypatch):
     assert released.startswith(
         "Released the MTP layer's MLP (model.layers.78.mtp_block.mlp, "
     )
-    assert "survivors=0" in released and "measured_free_delta" not in released
+    assert "survivors=0, shared_kept=0" in released
+    assert "measured_free_delta" not in released
     assert released.endswith("this worker runs only the draft's KV-only pass.")
     assert mtp.moe_layers == [] and mtp.moe_mlp_layers == []
     assert mtp.num_moe_layers == mtp.num_expert_groups == 0
@@ -191,16 +192,18 @@ def test_release_mtp_mlp_names_what_it_could_not_free(monkeypatch):
     logs = _logs(monkeypatch)
     mtp, _, target_config, draft_config = _mtp()
     holder = [_block(mtp).mlp.experts.routed_experts]
+    kept_bytes = sum(p.numel() * p.element_size() for p in holder[0].parameters())
 
     survivors = release.release_mtp_mlp(mtp, (target_config, draft_config))
 
-    # Four parameters and the buffer aliasing one of them.
+    # Four parameters and the buffer aliasing one of them (its bytes once).
     assert survivors == 5
     (warning,) = logs["warning"]
     assert "are still referenced, so their memory is not freed" in warning
     assert "routed_experts.w13_weight" in warning
     assert "shared_experts.weight" not in warning
-    assert "survivors=5" in logs["info"][0]
+    assert f"({kept_bytes} bytes; referrer types:" in warning
+    assert "survivors=5, shared_kept=0" in logs["info"][0]
     del holder
 
 
@@ -210,10 +213,103 @@ def test_release_mtp_mlp_counts_an_aliased_buffer_once():
     expected = sum(p.numel() * p.element_size() for p in mlp.parameters())
     del mlp
 
-    _, nbytes, refs = release._detach_mlp(mtp, (target_config, draft_config))
+    _, nbytes, refs, num_shared = release._detach_mlp(
+        mtp, (target_config, draft_config)
+    )
 
     assert "experts.routed_experts._w13_alias" in refs
     assert nbytes == expected
+    assert num_shared == 0
+
+
+# What the TP decode MoE kernels' arming registers on every layer it arms
+# (moe_tp_decode `_rank_tensor` / `_e0_tensor`): one process-wide rank tensor
+# and one expert-offset tensor per offset, held by the module's globals.
+_ARMED_RANK = torch.tensor([[0]], dtype=torch.int32)
+_ARMED_E0 = torch.tensor([[0]], dtype=torch.int32)
+
+
+def _arm(routed_experts):
+    routed_experts.register_buffer("_tp_decode_rank", _ARMED_RANK, persistent=False)
+    routed_experts.register_buffer("_tp_decode_e0", _ARMED_E0, persistent=False)
+
+
+def _armed_target():
+    """A target with one armed MoE layer, whose routed experts hold the same
+    process-wide buffers."""
+    routed = nn.Module()
+    routed.register_parameter(
+        "w13_weight", nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    )
+    _arm(routed)
+    layer = nn.Module()
+    layer.routed_experts = routed
+    target = nn.Module()
+    target.layers = nn.ModuleList([layer])
+    return target
+
+
+def _armed_mtp():
+    """`_mtp()` after the arming reached the drafter's MoE layer too."""
+    mtp, attn, target_config, draft_config = _mtp()
+    _arm(_block(mtp).mlp.experts.routed_experts)
+    return mtp, attn, target_config, draft_config
+
+
+def test_release_mtp_mlp_keeps_buffers_armed_layers_share(monkeypatch):
+    """The arming's process-wide buffers on the drafter's routed experts are
+    not the MLP's to free: the target's armed layers hold them too. They are
+    kept and counted as shared, and the MLP's own tensors are freed, with
+    survivors=0 and no warning."""
+    logs = _logs(monkeypatch)
+    mtp, _, target_config, draft_config = _armed_mtp()
+    target = _armed_target()
+    refs = [weakref.ref(t) for t in _block(mtp).mlp.parameters()]
+
+    survivors = release.release_mtp_mlp(
+        mtp, (target_config, draft_config), shared_with=(target,)
+    )
+
+    assert survivors == 0
+    assert _alive(refs) == 0
+    assert logs["warning"] == []
+    (released,) = logs["info"]
+    assert "survivors=0, shared_kept=2" in released
+    routed = target.layers[0].routed_experts
+    assert routed._tp_decode_rank is _ARMED_RANK
+    assert routed._tp_decode_e0 is _ARMED_E0
+
+
+def test_release_mtp_mlp_leaves_shared_buffers_out_of_its_bytes():
+    mtp, _, target_config, draft_config = _armed_mtp()
+    mlp = _block(mtp).mlp
+    expected = sum(p.numel() * p.element_size() for p in mlp.parameters())
+    del mlp
+
+    _, nbytes, refs, num_shared = release._detach_mlp(
+        mtp, (target_config, draft_config), (_armed_target(),)
+    )
+
+    assert num_shared == 2
+    assert nbytes == expected
+    assert not any("_tp_decode_" in name for name in refs)
+
+
+def test_release_mtp_mlp_counts_an_armed_buffer_no_module_shares(monkeypatch):
+    """Without a module outside the MLP that holds them, the process-wide
+    buffers are survivors like any other: the warning names them and their
+    bytes. This is why the runner passes its target in."""
+    logs = _logs(monkeypatch)
+    mtp, _, target_config, draft_config = _armed_mtp()
+
+    survivors = release.release_mtp_mlp(mtp, (target_config, draft_config))
+
+    assert survivors == 2
+    (warning,) = logs["warning"]
+    assert "are still referenced, so their memory is not freed" in warning
+    assert "experts.routed_experts._tp_decode_rank" in warning
+    assert "(8 bytes; referrer types:" in warning
+    assert "survivors=2, shared_kept=0" in logs["info"][0]
 
 
 def test_release_mtp_mlp_measures_the_device_after_a_sync(monkeypatch):
@@ -291,6 +387,25 @@ def test_release_step_frees_the_mlp_with_shared_config_lists(monkeypatch):
     assert draft_config.static_all_moe_layers is target_config.static_all_moe_layers
     assert target_config.static_all_moe_layers == ["model.layers.3.mlp.experts"]
     assert "survivors=0" in logs["info"][0]
+
+
+def test_release_step_counts_buffers_the_target_shares_as_kept(monkeypatch):
+    """The runner passes its target in, so an armed drafter's release
+    reports survivors=0."""
+    logs = _logs(monkeypatch)
+    mtp, _, target_config, draft_config = _armed_mtp()
+
+    survivors = release.release_pass1_only_mtp_mlp(
+        _drafter(mtp, draft_config),
+        SimpleNamespace(compilation_config=target_config),
+        SimpleNamespace(enable_eplb=False),
+        torch.device("cpu"),
+        target_model=_armed_target(),
+    )
+
+    assert survivors == 0
+    assert logs["warning"] == []
+    assert "survivors=0, shared_kept=2" in logs["info"][0]
 
 
 @pytest.mark.parametrize("case", ["no_drafter", "full_layer", "not_eagle3", "mock"])

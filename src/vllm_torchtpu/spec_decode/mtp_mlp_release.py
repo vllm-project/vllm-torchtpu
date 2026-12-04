@@ -60,6 +60,7 @@ def release_pass1_only_mtp_mlp(
     vllm_config: Any,
     parallel_config: Any,
     device: torch.device | None,
+    target_model: nn.Module | None = None,
 ) -> int | None:
     """The runner's load-time step. Frees the MTP layer's MLP when `drafter`
     runs pass 1 alone and returns how many of its tensors survived; returns
@@ -67,6 +68,8 @@ def release_pass1_only_mtp_mlp(
 
     Keyed on the drafter's own flag, so a stage without a drafter, a drafter
     that fell back to the full layer, or TPU_PP_MTP_PASS1_ONLY=0 keeps it.
+    `target_model` is this stage's target, whose layers may hold some of the
+    MLP's tensors too (see `release_mtp_mlp`).
     """
     if getattr(drafter, "_pass1_only", False) is not True:
         return None
@@ -83,6 +86,7 @@ def release_pass1_only_mtp_mlp(
             drafter.draft_vllm_config.compilation_config,
         ),
         device,
+        shared_with=() if target_model is None else (target_model,),
     )
 
 
@@ -90,10 +94,18 @@ def release_mtp_mlp(
     mtp: nn.Module,
     compilation_configs: Iterable[Any],
     device: torch.device | None = None,
+    shared_with: Iterable[nn.Module] = (),
 ) -> int:
     """Free the MTP layer's MLP (its routed and shared experts) on a worker
     whose drafter runs pass 1 alone; returns how many of the MLP's tensors
     are still alive afterwards (0 when the release freed them all).
+
+    A tensor that a module outside the MLP holds as well (the rest of the
+    draft, or a module under `shared_with`) is not the MLP's own: the MoE
+    kernels' arming registers process-wide buffers, such as the TP decode
+    kernels' rank and expert-offset tensors, on every layer it arms, the
+    target's included. Such tensors are kept, counted as shared, and left out
+    of the MLP's bytes and of the survivor check.
 
     Swapping the MLP out is not enough to free it:
     - vLLM's DeepSeekMTP may list its MoE layers (`moe_layers`,
@@ -120,7 +132,9 @@ def release_mtp_mlp(
         synchronize_tensors()
         synchronize_device()
     free_before = _free_bytes(device) if on_tpu else 0
-    mlp_name, nbytes, refs = _detach_mlp(mtp, compilation_configs)
+    mlp_name, nbytes, refs, num_shared = _detach_mlp(
+        mtp, compilation_configs, shared_with
+    )
     if on_tpu:
         synchronize_tensors()
     gc.collect()
@@ -134,11 +148,12 @@ def release_mtp_mlp(
             f"GiB, measured_free_delta={(free_after - free_before) / 2**30:+.2f} GiB"
         )
     logger.info(
-        "Released the MTP layer's MLP (%s, %.2f GiB, survivors=%d%s): "
-        "this worker runs only the draft's KV-only pass.",
+        "Released the MTP layer's MLP (%s, %.2f GiB, survivors=%d, "
+        "shared_kept=%d%s): this worker runs only the draft's KV-only pass.",
         mlp_name,
         nbytes / 2**30,
         survivors,
+        num_shared,
         measured,
     )
     return survivors
@@ -151,15 +166,31 @@ def _mtp_block(mtp: nn.Module) -> Any:
     return layer.mtp_block
 
 
+def _held_outside(roots: Iterable[nn.Module], owned: set[int]) -> set[int]:
+    """The ids of the parameters and buffers that a module under `roots`, and
+    not in `owned`, holds itself."""
+    held: set[int] = set()
+    for root in roots:
+        for module in root.modules():
+            if id(module) in owned:
+                continue
+            held.update(id(t) for t in module.parameters(recurse=False))
+            held.update(id(t) for t in module.buffers(recurse=False))
+    return held
+
+
 def _detach_mlp(
-    mtp: nn.Module, compilation_configs: Iterable[Any]
-) -> tuple[str, int, dict[str, weakref.ref[torch.Tensor]]]:
+    mtp: nn.Module,
+    compilation_configs: Iterable[Any],
+    shared_with: Iterable[nn.Module] = (),
+) -> tuple[str, int, dict[str, weakref.ref[torch.Tensor]], int]:
     """`release_mtp_mlp`'s purge: swaps the MLP for `_ReleasedMlp` and drops
     every reference to it that the release knows of. Returns the MLP's name,
-    the bytes of its tensors' storages (an alias counted once) and weak
-    references to its tensors. A function of its own so that none of its
-    locals (a loop variable is enough) keeps the MLP alive through the
-    collection."""
+    the bytes of its own tensors' storages (an alias counted once), weak
+    references to its own tensors, and how many of its tensors a module
+    outside it holds too (shared, so neither freed nor checked). A function
+    of its own so that none of its locals (a loop variable is enough) keeps
+    the MLP alive through the collection."""
     block = _mtp_block(mtp)
     mlp = block.mlp
     mlp_name = next(name for name, module in mtp.named_modules() if module is mlp)
@@ -171,6 +202,10 @@ def _detach_mlp(
         if isinstance(getattr(module, "layer_name", None), str)
     }
     named = dict(itertools.chain(mlp.named_parameters(), mlp.named_buffers()))
+    outside = _held_outside((mtp, *shared_with), owned)
+    shared = [name for name, t in named.items() if id(t) in outside]
+    for name in shared:
+        del named[name]
     storages = {
         t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
         for t in named.values()
@@ -217,12 +252,13 @@ def _detach_mlp(
         if isinstance(all_moe, list):
             all_moe[:] = [name for name in all_moe if name not in dropped]
     block.mlp = _ReleasedMlp()
-    return mlp_name, nbytes, refs
+    return mlp_name, nbytes, refs, len(shared)
 
 
 def _report_survivors(refs: dict[str, weakref.ref[torch.Tensor]]) -> int:
     """How many of the released tensors are still alive; warns with their
-    names and the types of what refers to them."""
+    names, their bytes (an alias counted once) and the types of what refers
+    to them."""
     alive = {name: ref() for name, ref in refs.items() if ref() is not None}
     if alive:
         referrers = collections.Counter(
@@ -231,11 +267,17 @@ def _report_survivors(refs: dict[str, weakref.ref[torch.Tensor]]) -> int:
             for referrer in gc.get_referrers(t)
             if referrer is not alive and not isinstance(referrer, types.FrameType)
         )
+        storages = {
+            t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for t in alive.values()
+            if t is not None
+        }
         logger.warning(
             "%d of the released MTP MLP's tensors are still referenced, so their "
-            "memory is not freed: %s (referrer types: %s).",
+            "memory is not freed: %s (%d bytes; referrer types: %s).",
             len(alive),
             ", ".join(sorted(alive)),
+            sum(storages.values()),
             dict(referrers),
         )
     return len(alive)

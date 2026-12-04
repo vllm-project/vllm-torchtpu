@@ -2821,7 +2821,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the MTP layer's MLP is freed at load (spec_decode/mtp_mlp_release.py).
     # A draft the KV-only pass cannot serve keeps the full layer, with a
     # warning. Read only where TPU_PP_MTP_PREFILL_KV applies. 0 keeps the full
-    # draft step 0 and its MLP (for A/B runs and rollback).
+    # draft step 0 and its MLP (for A/B runs and rollback); the draft's compile
+    # sizes follow the pipeline-chunk buckets either way.
     "TPU_PP_MTP_PASS1_ONLY": env_bool("TPU_PP_MTP_PASS1_ONLY", default=True),
     # Bits of the float32 threshold bisection resolved per vocab pass in
     # top-k/top-p masking (2**bits - 1 candidate thresholds per pass, same
