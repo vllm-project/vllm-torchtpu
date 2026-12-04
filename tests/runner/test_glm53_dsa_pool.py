@@ -22,6 +22,9 @@ the Index-K layout and the pipeline stages) must agree with
 from types import SimpleNamespace
 from unittest import mock
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 import torch
 from vllm.config import VllmConfig
@@ -34,6 +37,7 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.gdn_pool_layout import pooled_gdn_conv_state_bytes
 from vllm_torchtpu.glm53_dsa_pool_layout import (
     ROW_BYTES,
     glm53_dsa_block_size,
@@ -42,9 +46,16 @@ from vllm_torchtpu.glm53_dsa_pool_layout import (
     glm53_dsa_pool_layout,
     tail_ring_size,
 )
+from vllm_torchtpu.kernels.glm53_dsa import kpool, selection
 from vllm_torchtpu.kv_cache_materializer import materialize_glm53_dsa_pool
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+from vllm_torchtpu.layers.adapter.custom_ops.glm53_dsa_indexer_op import index_k_layout
+from vllm_torchtpu.layers.adapter.custom_ops.glm53_kda_tpu import (
+    glm53_kda_pool_state_layout,
+    glm53_kda_state_dtype,
+    glm53_kda_state_shape,
+)
 from vllm_torchtpu.platforms import tpu_block_size_utils
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
@@ -89,6 +100,7 @@ def test_ring_sizing_matches_upstream(num_spec):
     pools = -(-(4 + num_spec) // 4)
     assert ring == 4 * (1 << (pools - 1).bit_length())
     assert ring >= 4 + num_spec
+    assert ring == kpool.tail_ring_size(4, num_spec)
     lay = _layout(num_spec=num_spec)
     # The ring starts right after the Index-K records and never overlaps them.
     assert lay.ring_row0 == -(-lay.index_k_records * 132 // ROW_BYTES)
@@ -103,6 +115,73 @@ def test_sparse_mla_nope_spec_equals_main_owner():
     )
     assert tuple(nope.shape) == lay.owner_shapes(37)["main"]
     assert nope.torch_dtype == torch.uint32
+
+
+def test_kda_state_layout_matches_pool_layout():
+    lay = _layout()
+    kda = glm53_kda_pool_state_layout(
+        conv_kernel_size=4, local_num_heads=8, head_dim=128, token_bytes=ROW_BYTES
+    )
+    assert kda.ssm_bytes == lay.kda_ssm_bytes and kda.ssm_tokens == lay.kda_ssm_rows
+    assert kda.conv_bytes == lay.kda_conv_bytes
+    assert pooled_gdn_conv_state_bytes(kernel_size=4, conv_dim=3 * 8 * 128) == (
+        lay.kda_conv_bytes
+    )
+    conv_shape, ssm_shape = glm53_kda_state_shape(4, 8, 128)
+    conv_dtype, ssm_dtype = glm53_kda_state_dtype()
+    assert np.prod(ssm_shape) * ssm_dtype.itemsize == lay.kda_ssm_bytes
+    assert np.prod(conv_shape) * conv_dtype.itemsize == lay.kda_conv_bytes
+
+
+def test_index_k_record_round_trip_through_scorer_addressing():
+    """A record written at block b, pool p reads back where the scorer reads."""
+    lay = _layout()
+    num_blocks = 6
+    aux = jnp.zeros((num_blocks, lay.aux_rows, 128), jnp.uint32)
+    banks = jax.lax.bitcast_convert_type(aux, jnp.int32).reshape(-1, 128)
+    layout = index_k_layout(lay, num_blocks)
+    assert layout.page_rows == lay.index_k_rows
+    assert layout.page_stride == lay.aux_rows and layout.page_size == 256
+    rng = np.random.default_rng(0)
+    keys = jnp.asarray(rng.standard_normal((3, 128)), jnp.float32)
+    words = kpool.pack_index_records(*kpool.ue8m0_quantize(keys.astype(jnp.bfloat16)))
+    block_table = np.array([[4, 2, 5]])  # request blocks; pools 0..767
+    pools = np.array([3, 300, 700])
+    records = block_table[0][pools // 256] * 256 + pools % 256
+    from vllm_torchtpu.kernels.index_selection.fp8.cache import (
+        write_fp8_record_words,
+    )
+
+    (banks,) = write_fp8_record_words((banks,), jnp.asarray(records), words, layout)
+    got, valid = selection.gather_index_records((banks,), jnp.asarray(records), layout)
+    assert bool(valid.all())
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(words))
+    # The records live in their block's aux rows [0, 66), never in the ring.
+    aux2 = np.asarray(banks).reshape(num_blocks, lay.aux_rows, 128)
+    assert not aux2[:, lay.ring_row0 :].any()
+    for blk in (0, 1, 3):
+        assert not aux2[blk].any()
+    # Scorer addressing: request block table [4, 2, 5], key j = pool j.
+    q8, qs = kpool.quantize_query(
+        jnp.asarray(rng.standard_normal((1, 32, 128)), jnp.float32).astype(jnp.bfloat16)
+    )
+    w = kpool.indexer_weights(jnp.ones((1, 32), jnp.float32), qs)
+    scores = selection.paged_index_scores_reference(
+        q8,
+        banks,
+        w,
+        jnp.asarray([768]),
+        jnp.asarray(block_table, jnp.int32),
+        query_start_loc=jnp.asarray([0, 1], jnp.int32),
+        max_model_len=768,
+        q_scale=jnp.ones_like(w),
+        cache_layout=layout,
+    )
+    scores = np.asarray(scores)[0]
+    written = np.zeros(768, bool)
+    written[pools] = True
+    assert np.all(scores[~written] == 0.0)
+    assert np.all(scores[written] != 0.0)
 
 
 def _glm_vllm_config(tp=8, num_spec=3, block_size=1024, index_topk: int | None = 2048):
@@ -164,12 +243,12 @@ def _dsa_specs(lay, num_mla=12, num_kda=34):
             num_head_slots=1,
             state_content_bytes=lay.page_bytes // lay.block_size,
         )
-    conv_shape, ssm_shape = (3, 3 * 8 * 128), (8, 128, 128)
+    conv_shape, ssm_shape = glm53_kda_state_shape(4, 8, 128)
     for i in kda_idx:
         specs[f"model.layers.{i}.self_attn"] = MambaSpec(
             block_size=lay.block_size,
             shapes=(conv_shape, ssm_shape),
-            dtypes=(torch.float32, torch.float32),
+            dtypes=glm53_kda_state_dtype(),
             mamba_cache_mode="align",
         )
     fixed = {n for n in specs if n.endswith(".attn")}
