@@ -224,6 +224,8 @@ if TYPE_CHECKING:
     TPU_PP_LAZY_PUSH: bool = False
     TPU_PP_HANDOFF: str = "wave"
     TPU_PP_HANDOFF_DEPTH: int = 2
+    TPU_PP_EARLY_LOAD_COMPLETION: bool = False
+    TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ROPE_CACHE_TRUNCATE: bool = False
     TPU_ROPE_CACHE_ROW_MAJOR: bool = True
     TPU_MLA_ROPE_NEOX_PERMUTE: bool = True
@@ -2171,6 +2173,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With TPU_PP_HANDOFF=buffered: the forwards a stage may queue for sending
     # to the next stage before end_forward waits for room.
     "TPU_PP_HANDOFF_DEPTH": env_int("TPU_PP_HANDOFF_DEPTH", 2),
+    # Pipeline parallelism with TPU_PP_HANDOFF=buffered: the engine drops
+    # steps without tokens that carry nothing for the workers and, after one,
+    # schedules again instead of waiting for its oldest step, so a finished
+    # async KV load is noticed within a loop iteration
+    # (core/pp_early_load_completion.py).
+    "TPU_PP_EARLY_LOAD_COMPLETION": env_bool(
+        "TPU_PP_EARLY_LOAD_COMPLETION", default=False
+    ),
+    # Seconds; 0 (default) disables. A pipeline engine with a KV connector
+    # logs, once per interval, the finished requests whose KV blocks wait on
+    # the connector's finished_sending (core/pp_early_load_completion.py).
+    "TPU_STAGE_TIMING_LOG_INTERVAL": env_float("TPU_STAGE_TIMING_LOG_INTERVAL", 0.0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
     # Under TPU_PARALLEL_PRECOMPILE, take a subgraph's ranges biggest first,

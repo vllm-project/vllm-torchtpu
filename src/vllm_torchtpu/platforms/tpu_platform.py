@@ -789,6 +789,11 @@ class TpuPlatform(Platform):
             )
 
             patch_engine_core_for_pp_mtp_prefill_kv(vllm_config)
+            from vllm_torchtpu.core.pp_early_load_completion import (
+                patch_engine_core_for_early_load_completion,
+            )
+
+            patch_engine_core_for_early_load_completion(vllm_config)
 
         from vllm.config import CompilationMode
 

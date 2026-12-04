@@ -15,6 +15,15 @@ class TPUMultiConnector(MultiConnector):
     be invisible to them.
     """
 
+    @property
+    def pp_empty_steps_droppable(self) -> bool:
+        """Whether a pipeline engine may drop a step without tokens whose
+        metadata is empty for every child: only when every child allows it
+        (core/pp_early_load_completion.py checks each child's metadata)."""
+        return bool(self._connectors) and all(
+            getattr(c, "pp_empty_steps_droppable", False) for c in self._connectors
+        )
+
     def register_runner(self, runner) -> None:
         # torchtpu extension unknown to upstream MultiConnector: forward it to
         # the children, or the Raiden child never gets a runner and fails with

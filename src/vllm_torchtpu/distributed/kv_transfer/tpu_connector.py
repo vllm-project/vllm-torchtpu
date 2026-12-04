@@ -901,6 +901,25 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             and _prefix_aware_load_enabled()
         )
 
+    @property
+    def pp_empty_steps_droppable(self) -> bool:
+        """Whether a pipeline engine may drop a step without tokens whose
+        metadata from this connector is empty (core/pp_early_load_completion.py).
+
+        Only for a Raiden Stage-3 producer. Its workers act on metadata
+        alone: process_send_load registers reqs_to_send and retires
+        reqs_to_release. The rest of their per-step work (the send-completion
+        poll, the registration probe, TTL expiry and tombstone release) runs
+        in get_finished on whichever step a rank runs next. A consumer
+        re-drives deferred Stage-3 submits once per step, so it needs every
+        step, and the other transports are not covered.
+        """
+        return (
+            self.use_raiden
+            and _use_raiden_stage3_transport()
+            and self._kv_transfer_config.is_kv_producer
+        )
+
     def __init__(
         self,
         vllm_config: VllmConfig,
