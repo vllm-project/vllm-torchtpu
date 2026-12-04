@@ -368,6 +368,7 @@ if TYPE_CHECKING:
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_KV_TWIN_GROUPS: bool = False
+    VLLM_TPU_SAMPLING_COPY_FULL: bool = False
 
 
 def env_with_choices(
@@ -2231,6 +2232,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # KV cache groups of one class skip per-request coordinator work when the
     # class's representative group did nothing (core/kv_twin_groups.py).
     "VLLM_TPU_KV_TWIN_GROUPS": env_bool("VLLM_TPU_KV_TWIN_GROUPS", default=False),
+    # Copy full fixed-length 1-D sampling parameter buffers in InputBatch
+    # instead of [:num_reqs] slices (runner/sampling_copy_full.py).
+    "VLLM_TPU_SAMPLING_COPY_FULL": env_bool(
+        "VLLM_TPU_SAMPLING_COPY_FULL", default=False
+    ),
 }
 
 
