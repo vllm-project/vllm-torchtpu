@@ -799,6 +799,10 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
         patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
+    if not buffered_handoff:
+        from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
+
+        patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 
