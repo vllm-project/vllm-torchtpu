@@ -31,7 +31,7 @@ import torch
 
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 from vllm_torchtpu.runner import tpu_runner
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner, _SplitVerifyLogits
 
 K = 7
 TP = 8
@@ -58,8 +58,11 @@ FINAL_ENV = {
     "TPU_SAMPLER_KEYED_RNG": "1",
     "TPU_SAMPLER_KEYED_ROW_SPLIT": "1",
     "TPU_SAMPLER_TOP_P_KERNEL": "1",
+    "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": "0",
 }
 FLAG = "TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS"
+# c64 v4c: the bonus rows ride the split head's all-to-all too.
+BONUS_ENV = {**FINAL_ENV, "TPU_SPEC_VERIFY_ROW_SPLIT_BONUS": "1"}
 
 
 def _key(name, args, kwargs):
@@ -141,8 +144,13 @@ def _runner(rec: _Recorder, run_keyed=None):
     )
     for name in (
         "_spec_verify_bucket_reachable",
+        "_verify_rows_split",
+        "_verify_bonus_split",
+        "_precompile_split_verify",
         "_precompile_real_verify_keyed",
         "_precompile_synthetic_verify_heads",
+        "_keyed_row_split_args",
+        "_compiled_call",
         "_keyed_real_verify",
         "_real_verify_variants",
         "_note_real_verify_variant",
@@ -156,6 +164,7 @@ def _runner(rec: _Recorder, run_keyed=None):
         "_log_spec_glue_once",
         "_build_padded_sampling_params",
         "_padded_sampling_params",
+        "_sample_split_verify",
         "_sample_real_verify_keyed",
     ):
         setattr(runner, name, functools.partial(getattr(TPUModelRunner, name), runner))
@@ -174,9 +183,11 @@ def _runner(rec: _Recorder, run_keyed=None):
         "spec_gather_bonus_and_target_logits"
     )
 
-    def split_head(hidden, final_idx, bonus_idx, target_idx):
+    def split_head(hidden, final_idx, bonus_idx, target_idx, split_bonus=False):
+        # TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: this rank's block of the bonus rows.
+        bonus_rows = bonus_idx.shape[0] // TP if split_bonus else bonus_idx.shape[0]
         return (
-            torch.zeros((bonus_idx.shape[0], VOCAB), dtype=hidden.dtype),
+            torch.zeros((bonus_rows, VOCAB), dtype=hidden.dtype),
             torch.zeros((target_idx.shape[0] // TP, VOCAB), dtype=hidden.dtype),
         )
 
@@ -238,19 +249,20 @@ def _without(env, *names):
     return {k: ("0" if k in names else v) for k, v in env.items()}
 
 
-# Distinct executables of the rejection_sampler warm-up per program, final
-# env, 28 verify pairs. This base has no split LM head: the keyed verify
-# runs on the gathered logits only.
+# Distinct executables of the rejection_sampler warm-up per program, c64/c48
+# final env, 28 verify pairs (26 of them split: rows % 8 == 0, rows >= 32).
 BEFORE = {
+    "compute_verify_logits_split": 26,  # eager in serving; one call per pair
     "greedy_rejection_sample": 28,
     "random_rejection_sample": 28 * 3,
-    "random_rejection_sample_keyed": 28 * 3,
+    "random_rejection_sample_keyed": 28 * 3 + 26 * 3,
     "spec_bonus_and_target_logits": 28,
     "spec_gather_bonus_and_target_logits": 28,
 }
 AFTER = {
+    "compute_verify_logits_split": 26,
     "greedy_rejection_sample": 28,
-    "random_rejection_sample_keyed": 28,
+    "random_rejection_sample_keyed": 28 + 26,
     "spec_bonus_and_target_logits": 28,
     "spec_gather_bonus_and_target_logits": 28,
 }
@@ -260,13 +272,13 @@ AFTER = {
 def test_flag_off_warms_what_it_did(monkeypatch, flag):
     _, rec = _warm(monkeypatch, FINAL_ENV, flag)
     assert _counts(rec.keys) == BEFORE
-    assert sum(BEFORE.values()) == 28 * 9
+    assert sum(BEFORE.values()) == 356
 
 
 def test_flag_on_warms_one_variant_and_no_unkeyed_sampler(monkeypatch):
     _, rec = _warm(monkeypatch, FINAL_ENV, True)
     assert _counts(rec.keys) == AFTER
-    assert sum(AFTER.values()) == 28 * 4
+    assert sum(AFTER.values()) == 164
 
 
 def test_variant_multiplier_by_flag_set(monkeypatch):
@@ -284,11 +296,14 @@ def test_variant_multiplier_by_flag_set(monkeypatch):
             _, rec = _warm(monkeypatch, env, flag)
             totals[label, flag] = sum(_counts(rec.keys).values())
     assert totals == {
-        ("final", False): 28 * 9,
-        ("final", True): 28 * 4,
-        # Unkeyed: the gathered variants only.
-        ("no_keyed", False): 28 * 6,
-        ("no_keyed", True): 28 * 4,
+        ("final", False): 356,
+        ("final", True): 164,
+        # Unkeyed: 3 gathered + 3 block variants per split pair.
+        ("no_keyed", False): 28 * 6 + 26 * 3 + 26,
+        # c32 tree: its unkeyed precompile warms the gathered and the block
+        # rejection-sampler variants of every split pair (106 vs 54 at c48);
+        # not a served c32 configuration (the split head arm runs keyed).
+        ("no_keyed", True): 28 * 4 + 26 + 26 + 52,
         # No split head: keyed on the gathered logits only.
         ("no_head", False): 28 * 9,
         ("no_head", True): 28 * 4,
@@ -302,6 +317,7 @@ def _md(num_tokens, num_reqs):
         segment_ids=torch.zeros(num_tokens, dtype=torch.int64),
         group_indices=torch.zeros(num_tokens, dtype=torch.int32),
         target_logits_indices=torch.zeros(num_tokens, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(num_reqs, dtype=torch.int32),
     )
 
 
@@ -316,7 +332,9 @@ def _pairs(runner):
 
 def _serve_keys(runner, rec, pairs, batch_kwargs):
     """Serving's non-greedy verify calls at every pair, through the real
-    serving methods: the keyed verify on the gathered logits."""
+    serving methods: the split head's block when the step takes it
+    (`_sample_split_verify`), and the gathered logits otherwise (grammar,
+    logprobs, min_tokens steps, unsplit buckets)."""
     served = []
     for num_tokens, num_reqs in pairs:
         n = num_reqs  # any active count in the bucket pads alike
@@ -324,24 +342,44 @@ def _serve_keys(runner, rec, pairs, batch_kwargs):
         md = _md(num_tokens, num_reqs)
         bonus = torch.zeros((num_reqs, VOCAB), dtype=torch.bfloat16)
         start = len(rec.keys)
+        if runner._verify_rows_split(num_tokens):
+            block = torch.zeros((num_tokens // TP, VOCAB), dtype=torch.bfloat16)
+            head_bonus = (
+                bonus[: num_reqs // TP]
+                if runner._verify_bonus_split(num_reqs)
+                else bonus
+            )
+            runner._sample_split_verify(
+                _SplitVerifyLogits(head_bonus, block), md, 0, n, None
+            )
         gathered = torch.zeros((num_tokens, VOCAB), dtype=torch.bfloat16)
         runner._sample_real_verify_keyed(bonus, gathered, md, None, 0, n)
         served += rec.keys[start:]
     return served
 
 
+@pytest.mark.parametrize("env", [FINAL_ENV, BONUS_ENV], ids=["final", "bonus"])
 @pytest.mark.parametrize("flag", [False, True])
-def test_every_served_verify_program_is_warmed(monkeypatch, flag):
+def test_every_served_verify_program_is_warmed(monkeypatch, flag, env):
     """No first-use compile: each served key (default-param requests, the
-    AgentX workload's "top_p" variant) is one the warm-up compiled."""
-    runner, rec = _warm(monkeypatch, FINAL_ENV, flag)
+    AgentX workload's "top_p" variant) is one the warm-up compiled, with
+    and without TPU_SPEC_VERIFY_ROW_SPLIT_BONUS."""
+    runner, rec = _warm(monkeypatch, env, flag)
     warmed = set(rec.keys)
     pairs = _pairs(runner)
     assert len(pairs) == 28
     served = _serve_keys(runner, rec, pairs, {})
-    assert len(served) == 28
+    assert len(served) == 28 + 26
     assert {k[0] for k in served} == {"random_rejection_sample_keyed"}
     assert set(served) <= warmed
+    # Path proof: with BONUS the split steps hand the keyed program one
+    # rank's bonus block ([reqs / TP, vocab], the third argument).
+    bonus_rows = {k[1][2][1][0] for k in served if k[1][1][1][0] < k[1][0][1][0]}
+    split_reqs = {r for t, r in pairs if runner._verify_rows_split(t)}
+    if env is BONUS_ENV:
+        assert bonus_rows == {r // TP for r in split_reqs}
+    else:
+        assert bonus_rows == split_reqs
 
 
 def test_poison_a_variant_warm_up_skipped_is_caught(monkeypatch):
