@@ -991,10 +991,11 @@ class Qwen38SegmentDriver:
             # The segment ops lower per rank (the kernel's mesh position), but the
             # traced graph is the same on every rank, so a peer would replay rank
             # 0's program on all ranks (q39 a TPU run: "Replayed ... rank_0_0/
-            # model_mk_segments"). `replay=1` restores the old behaviour.
+            # model_mk_segments"). `replay=1` restores the old behaviour. The
+            # prefix matches the schema names of every q38mk_ custom op.
             from vllm_torchtpu.compilation.graph_fingerprint import mark_rank_dependent
 
-            mark_rank_dependent("qwen4_exp.q38mk_")
+            mark_rank_dependent("qwen4_exp::q38mk_")
         logger.info(
             "Qwen3.8 segment megakernel enabled, verify buckets %s, shadow checks %d, "
             "hier %s, rings %s, head %s",
