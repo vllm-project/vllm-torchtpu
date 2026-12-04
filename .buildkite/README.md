@@ -227,7 +227,7 @@ A release publishes the
 `prod` image as `vX.Y.Z`, and `latest` if the approver chooses (see
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
-the new pipeline's schedule takes over.
+it is renamed to `vllm-torchtpu-nightly` (below).
 
 `vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
 passed. `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
@@ -238,13 +238,19 @@ images of the commit once (no `-omni`), checks that `prod` imports
 `vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
 with `CI_IMAGE=<dev digest>`, so neither rebuilds it.
 `scripts/annotate_nightly_failures.py` then annotates the nightly build with a
-link to every failed job of either child (it needs the `BUILDKITE_API_TOKEN`
-secret). When both pass, `scripts/promote_nightly_images.sh` copies the tested
+link to every failed job of either child (it needs a read_builds API token in
+the `NIGHTLY_READ_BUILDS_TOKEN` secret). When both pass, `scripts/promote_nightly_images.sh` copies the tested
 digests, one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last,
 `lkg` in GAR, and the `dev` digest to Docker Hub as `nightly` and
 `nightly-YYYYMMDD-<commit>-<vllm>`. It skips a commit older than the current
 `lkg` (read from that image's commit label). The canaries layer over `:lkg`
-through `BASE_IMAGE_OVERRIDE`.
+through `BASE_IMAGE_OVERRIDE`. Only the scheduled build sets
+`KUBE_OWNS_NIGHTLY=1` on the functional build, so a build started by hand never
+commits the support matrices. Once it is live, `vllm-torchtpu-nightly` should
+be the only writer of `latest`, `nightly-YYYYMMDD` and Docker Hub `nightly`:
+turn off the `main` nightly schedules of `vllm-torchtpu-release` and the old
+pipeline at the same time, or they push untested images over the qualified
+ones.
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or

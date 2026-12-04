@@ -34,6 +34,8 @@
 /.buildkite/scripts/publish_nightly_images.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /.buildkite/scripts/promote_nightly_images.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /.buildkite/pipeline_nightly_qualify.yml @QiliangCui @CienetStingLin @theminghuang @charlesli640
+/.buildkite/pipeline_nightly.yml @QiliangCui @CienetStingLin @theminghuang @charlesli640
+/.buildkite/scripts/build_candidate_images.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /support_matrices/verified_commit_hashes.csv @QiliangCui @CienetStingLin @theminghuang @charlesli640
 
 # Platform Support & Envs

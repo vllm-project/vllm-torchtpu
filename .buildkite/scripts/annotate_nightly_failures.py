@@ -21,8 +21,9 @@ an engineer can open its log and retry just that job without rebuilding the
 image. Soft-fail jobs that failed are listed apart and do not fail the
 nightly.
 
-Needs BUILDKITE_API_TOKEN (read_builds scope); without it, it annotates a
-pointer to the trigger tiles instead of failing.
+Needs a Buildkite API token with the read_builds scope in
+NIGHTLY_READ_BUILDS_TOKEN; without it (a local run), it annotates a pointer to
+the trigger tiles instead of failing.
 """
 
 from __future__ import annotations
@@ -124,7 +125,8 @@ def _job_lines(jobs: list[tuple[str, str]], budget: list[int]) -> list[str]:
             lines.append(f"- ... and {len(jobs) - len(lines)} more")
             break
         budget[0] -= 1
-        lines.append(f"- [{name}]({url})")
+        safe = name.replace("[", "\\[").replace("]", "\\]")
+        lines.append(f"- [{safe}]({url})")
     return lines
 
 
@@ -179,11 +181,11 @@ def main(
 ) -> int:
     env = os.environ if env is None else env
     build_url = env.get("BUILDKITE_BUILD_URL", "this build")
-    token = env.get("BUILDKITE_API_TOKEN", "")
+    token = env.get("NIGHTLY_READ_BUILDS_TOKEN", "")
     if fetch is None and not token:
         annotate(
             "warning",
-            "No BUILDKITE_API_TOKEN, so the failed jobs are not listed here: "
+            "No NIGHTLY_READ_BUILDS_TOKEN, so the failed jobs are not listed here: "
             f"open the functional and performance trigger tiles of {build_url}.\n",
         )
         return 0

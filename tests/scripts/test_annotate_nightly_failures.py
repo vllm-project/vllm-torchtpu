@@ -41,7 +41,7 @@ ENV = {
     "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-nightly",
     "BUILDKITE_BUILD_NUMBER": "12",
     "BUILDKITE_BUILD_URL": f"{WEB}/vllm-torchtpu-nightly/builds/12",
-    "BUILDKITE_API_TOKEN": "token",
+    "NIGHTLY_READ_BUILDS_TOKEN": "token",
 }
 
 
@@ -215,15 +215,21 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
         self.assertNotIn("- [b2]", body)
         self.assertIn("- ... and 5 more", body)
 
+    def test_job_names_are_escaped_in_links(self) -> None:
+        style, body = anf.render(
+            [anf.ChildResult("F", "f", 1, "failed", "u", failed=[("a [b] c", "u#1")])]
+        )
+        self.assertIn("- [a \\[b\\] c](u#1)", body)
+
     def test_without_token_points_at_the_tiles(self) -> None:
-        env = {k: v for k, v in ENV.items() if k != "BUILDKITE_API_TOKEN"}
+        env = {k: v for k, v in ENV.items() if k != "NIGHTLY_READ_BUILDS_TOKEN"}
         posted: list[tuple[str, str]] = []
         self.assertEqual(
             anf.main(env=env, annotate=lambda s, b: posted.append((s, b))), 0
         )
         [(style, body)] = posted
         self.assertEqual(style, "warning")
-        self.assertIn("No BUILDKITE_API_TOKEN", body)
+        self.assertIn("No NIGHTLY_READ_BUILDS_TOKEN", body)
         self.assertIn(ENV["BUILDKITE_BUILD_URL"], body)
 
 

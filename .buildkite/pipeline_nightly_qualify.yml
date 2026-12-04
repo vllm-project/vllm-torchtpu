@@ -14,8 +14,9 @@
 
 # Steps 2-4 of vllm-torchtpu-nightly (see pipeline_nightly.yml).
 # scripts/build_candidate_images.sh uploads this file with CANDIDATE_DEV_IMAGE
-# (<registry>/vllm-torchtpu-dev@sha256:...) in its environment; the upload
-# interpolates it and the BUILDKITE_* variables below.
+# (<registry>/vllm-torchtpu-dev@sha256:...) and NIGHTLY_OWNS_REPORT in its
+# environment; the upload interpolates them and the BUILDKITE_* variables
+# below ($$ is a literal $).
 
 steps:
   # Both children test this exact commit with the candidate dev image. Each
@@ -31,7 +32,9 @@ steps:
       env:
         CI_SUITE: functional
         NIGHTLY: "1"
-        KUBE_OWNS_NIGHTLY: "1"
+        # 1 only for the scheduled nightly, so a build started by hand never
+        # commits the support matrices (nightly_report.sh).
+        KUBE_OWNS_NIGHTLY: "${NIGHTLY_OWNS_REPORT}"
         CI_IMAGE: "${CANDIDATE_DEV_IMAGE}"
 
   - trigger: vllm-torchtpu-performance
@@ -43,15 +46,16 @@ steps:
       message: "Nightly performance qualification of ${BUILDKITE_COMMIT}"
       env:
         CI_SUITE: performance
-        # NIGHTLY=1 so a docs-only HEAD still runs every step (bootstrap.py
-        # skips docs-only commits otherwise) and the perf dashboard tags the
-        # rows as nightly.
+        # NIGHTLY=1 so the perf dashboard tags these rows as nightly
+        # (publish_perf_dashboard.py). HEAVY_PERF=1 states what the performance
+        # suite runs; bootstrap.py fails the build if the two ever disagree.
         NIGHTLY: "1"
         HEAVY_PERF: "1"
         CI_IMAGE: "${CANDIDATE_DEV_IMAGE}"
 
   # Runs however the children ended, so a failed nightly lists the failed jobs
-  # at the top of this build; a retry there reruns just that job.
+  # at the top of this build. To re-qualify after a flaky failure, retry the
+  # trigger step: that starts a new child build on the same candidate image.
   - label: ":memo: Summarize failed functional and performance jobs"
     key: annotate_failures
     depends_on:
@@ -62,7 +66,7 @@ steps:
     agents:
       queue: cpu
     secrets:
-      - BUILDKITE_API_TOKEN
+      - NIGHTLY_READ_BUILDS_TOKEN
     commands:
       - python3 .buildkite/scripts/annotate_nightly_failures.py
 
@@ -87,8 +91,9 @@ steps:
     commands:
       - bash .buildkite/scripts/promote_nightly_images.sh
 
-  # Built from the dev image the promotion just tagged nightly-YYYYMMDD; a run
-  # that promoted nothing (an older commit) sets no nightly_date_tag.
+  # Built from the promoted dev digest, never a tag another pipeline may have
+  # moved. A run that promoted nothing (an older commit) sets no
+  # nightly_date_tag (meta-data exists exits 100); any other error fails.
   - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
     key: publish_nightly_experimental_gar
     depends_on: promote_nightly_images
@@ -96,4 +101,11 @@ steps:
     agents:
       queue: cpu_64_core
     commands:
-      - if buildkite-agent meta-data exists nightly_date_tag; then bash .buildkite/scripts/publish_nightly_experimental_gar.sh; else echo "Nothing promoted; skipping."; fi
+      - |
+        rc=0
+        buildkite-agent meta-data exists nightly_date_tag || rc=$$?
+        case "$$rc" in
+          0) BASE_IMAGE="$$(buildkite-agent meta-data get nightly-candidate-dev)" bash .buildkite/scripts/publish_nightly_experimental_gar.sh ;;
+          100) echo "Nothing promoted; skipping." ;;
+          *) echo "meta-data exists nightly_date_tag failed (exit $$rc)" >&2; exit 1 ;;
+        esac

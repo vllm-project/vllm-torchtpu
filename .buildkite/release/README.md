@@ -110,4 +110,11 @@ scratch targets (`NIGHTLY_REGISTRY`, `DOCKERHUB_REPO`) or schedule only one.
 3. ~~Remove the `approve_release` block and the release arm from
    `pipeline_nightly_image.yml` and `scripts/publish_nightly_images.sh`.~~
    Done: a release branch's nightly now stops at GAR.
-4. Delete the Docker Hub token from the CI cluster.
+4. Delete the Docker Hub token from the CI cluster, unless
+   `vllm-torchtpu-nightly` (`pipeline_nightly.yml`) is still promoting from it:
+   its promote step runs on `cpu_64_core` with that token. Moving that step to
+   the release queue is an open question.
+
+When `vllm-torchtpu-nightly` goes live it becomes the only writer of `latest`,
+`nightly-YYYYMMDD` and Docker Hub `nightly`, so disable the `main` nightly
+schedule here (and the old pipeline's) at the same time.

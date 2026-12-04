@@ -56,12 +56,13 @@ candidate() {
 
 # A throwaway Docker config: a copy of the agent's (for the GAR credential
 # helper) that the Docker Hub login below never leaks out of.
+AGENT_DOCKER_CONFIG="${DOCKER_CONFIG:-${HOME}/.docker}"
 DOCKER_CONFIG="$(mktemp -d)"
 export DOCKER_CONFIG
 trap 'docker logout >/dev/null 2>&1 || true; rm -rf "${DOCKER_CONFIG:?}"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-[[ -f "${HOME}/.docker/config.json" ]] && cp "${HOME}/.docker/config.json" "${DOCKER_CONFIG}/"
+[[ -f "${AGENT_DOCKER_CONFIG}/config.json" ]] && cp "${AGENT_DOCKER_CONFIG}/config.json" "${DOCKER_CONFIG}/"
 
 # The value of label $2 on image $1: nothing if the image does not exist or has
 # no such label. Any other failure to read it (auth, network, a bad response)
@@ -71,7 +72,7 @@ image_label() {
   local out err
   err="$(mktemp)"
   if ! out="$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>"${err}")"; then
-    if grep -qiE "not found|manifest unknown|name unknown" "${err}"; then
+    if grep -qiE ": not found$|manifest unknown|name unknown" "${err}"; then
       rm -f "${err}"
       return 0
     fi

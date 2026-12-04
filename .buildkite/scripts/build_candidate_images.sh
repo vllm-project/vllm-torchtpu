@@ -23,7 +23,8 @@
 # Records, as Buildkite meta-data, each image's digest reference
 # (nightly-candidate-<target>), the build date (nightly-date, so a promotion
 # that finishes after midnight keeps the build's date) and the vLLM ref, then
-# uploads pipeline_nightly_qualify.yml with the dev digest as CANDIDATE_DEV_IMAGE.
+# uploads pipeline_nightly_qualify.yml with the dev digest as
+# CANDIDATE_DEV_IMAGE and NIGHTLY_OWNS_REPORT (1 for the scheduled build only).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,8 +60,7 @@ for target in ci dev prod; do
   ./docker/build_image.sh --target "${target}" -t "${image}" -c "${VLLM_REF}" \
     --label "org.opencontainers.image.revision=${COMMIT}" \
     --label "org.opencontainers.image.source=https://github.com/vllm-project/vllm-torchtpu" \
-    --label "io.vllm.torchtpu.vllm-ref=${VLLM_REF}" \
-    --label "io.vllm.torchtpu.nightly-date=${DATE}"
+    --label "io.vllm.torchtpu.vllm-ref=${VLLM_REF}"
 
   if [[ "${target}" == "prod" ]]; then
     # A fast check that the image users run can import the package; the
@@ -98,6 +98,13 @@ Candidate images of \`${COMMIT:0:12}\` (vLLM \`${VLLM_REF}\`), not yet qualified
 ${ROWS}
 EOF
 
+# Only the scheduled nightly owns the nightly report (KUBE_OWNS_NIGHTLY); a
+# build started by hand re-qualifies without committing support matrices.
+NIGHTLY_OWNS_REPORT=0
+if [[ "${BUILDKITE_SOURCE:-}" == "schedule" ]]; then
+  NIGHTLY_OWNS_REPORT=1
+fi
+
 echo "--- :pipeline: Uploading the qualification steps for ${CANDIDATE_DEV_IMAGE}"
-export CANDIDATE_DEV_IMAGE
+export CANDIDATE_DEV_IMAGE NIGHTLY_OWNS_REPORT
 buildkite-agent pipeline upload "${REPO_ROOT}/.buildkite/pipeline_nightly_qualify.yml"
