@@ -39,7 +39,7 @@ logger = init_logger(__name__)
 # (12 output columns per rank) stays BF16: below one lane tile, ~60 KB a layer.
 # attn_out_full / shared_expert_local are prefill-only sequence-parallel copies.
 _LINEARS = re.compile(
-    r"(linear_attn\.(in_proj_qkvz|out_proj)"
+    r"(linear_attn\.(in_proj_qkvz|in_proj_qkv|in_proj_z|out_proj)"
     r"|self_attn\.(q_proj|k_proj|v_proj|o_proj)"
     r"|self_attn\.indexer\.index_qk_proj"
     r"|fc_embedding|fc_hidden"
