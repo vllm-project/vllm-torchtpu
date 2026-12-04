@@ -297,6 +297,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # compiled XLA program semantics.
     "VLLM_TPU_VPS_WARM_DRAWS",
     "VLLM_TPU_VPS_STATS_EVERY",
+    # q38 L4 SEEDFIX: admission of seeded requests and an eager overlay of their
+    # rows on the shared uniform draws (runner/seedfix.py); no traced code reads it.
+    "VLLM_TPU_SEEDED_SAMPLING",
     "VLLM_TPU_VFY_WARM_ALIAS",
     "VLLM_TPU_L4_SAMP_FB_ORDER",
     "VLLM_TPU_L4_SAMP_SNAP",

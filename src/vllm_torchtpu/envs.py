@@ -233,6 +233,8 @@ if TYPE_CHECKING:
     VLLM_TPU_SPEC_VERIFY_PRECOMPILE_MAX_SEQS: int = 0
     VLLM_TPU_SPEC_VERIFY_PRECOMPILE_FULL_DRAFT_MAX_SEQS: int = 0
     VLLM_TPU_SPEC_TAIL_REJ_PAD: bool = False
+    # q38 L4 SEEDFIX: seeded requests sample from their per-request generators.
+    VLLM_TPU_SEEDED_SAMPLING: bool = False
 
 
 def env_with_choices(
@@ -1488,6 +1490,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pad async spec_num_rejected to max_num_reqs so downstream substitution
     # sees a fixed rejected-count shape across request counts.
     "VLLM_TPU_SPEC_TAIL_REJ_PAD": env_bool("VLLM_TPU_SPEC_TAIL_REJ_PAD", default=False),
+    # q38 L4 SEEDFIX (runner/seedfix.py; default off): a request with its own
+    # SamplingParams.seed is admitted (tpu_platform.validate_request) and its
+    # rows draw their uniforms from its per-request generator
+    # (input_batch.generators), overwriting their slices of the shared draws,
+    # so its output is reproducible by seed; unseeded rows read the same
+    # uniforms as without it. Off: seeded requests are rejected at admission,
+    # as before. Host-only (eager overlay; no compiled program changes): in
+    # _TPU_COMPILE_ENV_IGNORED.
+    "VLLM_TPU_SEEDED_SAMPLING": env_bool("VLLM_TPU_SEEDED_SAMPLING", default=False),
 }
 
 
