@@ -925,7 +925,8 @@ def fused_attend_and_merge(
     `axis`, this rank's head-major ``q [Hl, T, D]`` (rotated, with the
     `scale_cache` and `hadamard` of a 4-bit cache) and packed ``candidates
     [T, 2 * topk]`` -> its heads' merged (unrotated) output ``[T, Hl * D]``,
-    bitwise equal to the unfused program's."""
+    bitwise equal to the unfused program's (`fused_opt` "pv1" / "g32": f32
+    rounding apart)."""
     if dcp != 2:
         raise ValueError(f"the fused DCP attention pairs two ranks, got dcp={dcp}")
     if selection not in msa_dcp.SELECTIONS:
