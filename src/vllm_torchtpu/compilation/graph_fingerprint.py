@@ -140,6 +140,28 @@ def _normalized_module_code(
 # the same on every rank (vLLM's `sequence_parallel_chunk` calls this op, which
 # keeps this rank's shard): a graph calling one is never replayed across ranks.
 _RANK_DEPENDENT_SCHEMAS = frozenset({"vllm::sequence_parallel_chunk_impl"})
+# Schema-name prefixes a model directory marks rank-dependent with
+# `mark_rank_dependent`: its custom ops whose lowering depends on the calling
+# rank although the traced call is the same on every rank (e.g. a JAX callable
+# over the TP mesh specialised to the rank's mesh position).
+_RANK_DEPENDENT_SCHEMA_PREFIXES: set[str] = set()
+
+
+def mark_rank_dependent(schema_prefix: str) -> None:
+    """Never replay across ranks a graph that calls an op whose schema name
+    starts with `schema_prefix` (`"<namespace>::<name prefix>"`)."""
+    if "::" not in schema_prefix:
+        raise ValueError(
+            f"mark_rank_dependent takes a schema-name prefix "
+            f"'<namespace>::<name prefix>', got {schema_prefix!r}"
+        )
+    _RANK_DEPENDENT_SCHEMA_PREFIXES.add(schema_prefix)
+
+
+def _schema_is_rank_dependent(name: str) -> bool:
+    return name in _RANK_DEPENDENT_SCHEMAS or any(
+        name.startswith(prefix) for prefix in _RANK_DEPENDENT_SCHEMA_PREFIXES
+    )
 
 
 def _rank_salt(module: fx.GraphModule) -> str:
@@ -148,7 +170,7 @@ def _rank_salt(module: fx.GraphModule) -> str:
         if node.op != "call_function":
             continue
         schema = _node_schema(node.target)
-        if schema is not None and schema.name in _RANK_DEPENDENT_SCHEMAS:
+        if schema is not None and _schema_is_rank_dependent(schema.name):
             break
     else:
         return ""
@@ -175,7 +197,8 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
     Two ranks with the same fingerprint traced the same program, so either can
     replay the other's artifact. A rank-dependent value baked into the graph,
     e.g. a Python int from `rank_in_group`, changes the code and so the hash;
-    a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`) salts it with the rank.
+    a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`, or a prefix passed to
+    `mark_rank_dependent`) salts it with the rank.
     Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
     are canonicalized via `_normalized_module_code` because TorchTPU lowers
     symmetric subgroup collectives into global SPMD HLO covering all partitions.

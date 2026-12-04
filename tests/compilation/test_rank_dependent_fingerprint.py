@@ -13,6 +13,7 @@
 # limitations under the License.
 """A graph calling a rank-dependent op gets a per-rank fingerprint."""
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.fx as fx
@@ -69,3 +70,27 @@ def test_a_name_with_the_op_fragment_is_not_rank_dependent(monkeypatch):
     assert _fp(NamedLikeTheOp(), monkeypatch, 0) == _fp(
         NamedLikeTheOp(), monkeypatch, 3
     )
+
+
+def test_marked_schema_prefix_is_rank_dependent(monkeypatch):
+    """A model directory marks its own per-rank custom ops by schema prefix."""
+
+    @torch.library.custom_op("fingerprint_test::rank_kernel_seg", mutates_args=())
+    def rank_kernel(x: torch.Tensor) -> torch.Tensor:
+        return x.clone()
+
+    class Marked(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.fingerprint_test.rank_kernel_seg(x) + 1
+
+    assert not gf.graph_is_rank_dependent(fx.symbolic_trace(Marked()))
+    monkeypatch.setattr(gf, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
+    gf.mark_rank_dependent("fingerprint_test::rank_kernel_")
+    assert gf.graph_is_rank_dependent(fx.symbolic_trace(Marked()))
+    assert _fp(Marked(), monkeypatch, 0) != _fp(Marked(), monkeypatch, 3)
+    assert _fp(Plain(), monkeypatch, 0) == _fp(Plain(), monkeypatch, 3)
+
+
+def test_mark_rank_dependent_needs_a_schema_prefix():
+    with pytest.raises(ValueError, match="schema-name prefix"):
+        gf.mark_rank_dependent("fingerprint_test.rank_kernel_")
