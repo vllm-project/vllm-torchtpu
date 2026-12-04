@@ -12,9 +12,13 @@ with no fix-ups. With the flag on, the four-bit form:
 - row-quantizes token rows and the FFN intermediate to b11 against max 30.
 - keeps the wire (result rows) as e4m3fn.
 - carries b11 rows across the all_gather and the torch route/compute boundary
-  as uint8. An e4m3fn container is not safe: b11's ±30 (0x7F/0xFF) are e4m3fn
-  NaNs, and XLA canonicalized them. That bug showed up as rel_l2 0.14-0.77
-  before the fix.
+  as uint8, all the way into the kernel. The kernel views its token HBM ref as
+  b11 (`lhs_hbm.bitcast`). An e4m3fn container is not safe: b11's ±30
+  (0x7F/0xFF) are e4m3fn NaNs, and XLA canonicalized them. That bug showed up
+  as rel_l2 0.14-0.77 before the fix. An XLA `bitcast-convert` back to b11
+  before the kernel is not elided either: it ran as a full HBM copy of the
+  gathered rows, 0.23 ms/layer on 32 chips (mh9_v3, board #154). Fixed in the
+  follow-up commit; `fix1.out` shows the HLO, old tree vs new.
 
 The default (0) is byte-for-byte the old program. tpu7x is untouched.
 
@@ -29,7 +33,28 @@ fn was run before and after the b11 runs. The table shows the later run;
 the two agree within 0.008 ms in every row (both are in the logs). Skew = 4
 hot experts at 3x the mean load. Script: `time_moe_b11.py`. Log: `full3.out`.
 
-## Speed (ms/layer)
+## Follow-up: no HBM bitcast copy (`fix1.out`, `probe_hlo.py`)
+
+Optimized HLO on EP4, compute stage (the engine's split path):
+
+- 72bfec4336 has a top-level `bitcast-convert u8→f8e4m3b11fnuz[768,40,128]`
+  on the gathered rows, and the kernel took a b11 operand.
+- The new tree has 0 bitcast-converts on u8/b11 arrays, and the kernel takes
+  `u8[768,40,128]`.
+- In the fused stage the same post-all_gather copy is gone. Only this rank's
+  route-side quantize (`[192,5120]`, unchanged) remains.
+
+Numerics are byte-identical to 72bfec4336. Speed at cap 512 improves further,
+because the EP4 fused-path copy is gone too:
+
+| tok/rank | routing | e4m3fn | b11 (old) | b11 (new) | Δ new vs fn |
+|---|---|---|---|---|---|
+| 192 | uniform | 1.250 | 1.065 | 1.042 | **−0.208** |
+| 192 | skew | 1.253 | 1.067 | 1.050 | **−0.203** |
+| 768 | uniform | 1.411 | 1.259 | 1.197 | **−0.214** |
+| 768 | skew | 1.761 | 1.551 | 1.495 | **−0.266** |
+
+## Speed (ms/layer, 72bfec4336)
 
 | cap | tok/rank | routing | e4m3fn | b11 | Δ |
 |---|---|---|---|---|---|
@@ -103,4 +128,5 @@ the flag off.
 - `test5.out`: the device tests including the split-stage check.
 - `probe2.out` / `probe3.out` / `probe4.out`: the component probes (`probe_b11.py`,
   `probe_max.py`, `probe_ffn.py`).
+- `fix1.out`: HLO old vs new, device tests and bench for the no-copy follow-up.
 - `podenv.sh`: env used to run one 4-chip host of a v6e-256 slice standalone.

@@ -647,16 +647,15 @@ def fused_ep_moe_v2(
 
     def _to_wire_container(q):
         # e4m3b11fnuz rows (VLLM_TPU_MOE_FP4_B11) cross the collectives and
-        # the torch route/compute boundary as uint8: torch has no b11 dtype,
-        # and a FLOAT container is not safe -- b11's +-30 (0x7F/0xFF) are
-        # e4m3fn NaNs, which XLA is free to canonicalize. Free bitcast.
+        # the torch route/compute boundary as uint8, and reach the kernel as
+        # uint8: torch has no b11 dtype, and a FLOAT container is not safe --
+        # b11's +-30 (0x7F/0xFF) are e4m3fn NaNs, which XLA canonicalized.
+        # The kernel views its token ref as b11. Do not bitcast back here:
+        # XLA does not elide a bitcast-convert of the gathered buffer and
+        # runs it as a full HBM copy. This one is on t_local rows, fused
+        # into the quantization.
         if q.dtype == FP8_B11:
             return lax.bitcast_convert_type(q, jnp.uint8)
-        return q
-
-    def _from_wire_container(q):
-        if form.act_dtype == FP8_B11 and q.dtype == jnp.uint8:
-            return lax.bitcast_convert_type(q, FP8_B11)
         return q
 
     def quantize_local(x_l, rank_l, gate_l, hash_l, topk_w_l):
@@ -1000,9 +999,7 @@ def fused_ep_moe_v2(
         gate_l, hash_l, topk_w_l, q_l, row_scale_l = quantize_local(
             x_l, rank_l, gate_l, hash_l, topk_w_l
         )
-        q_g = _from_wire_container(
-            lax.all_gather(_to_wire_container(q_l), ax, axis=0, tiled=True)
-        )
+        q_g = lax.all_gather(_to_wire_container(q_l), ax, axis=0, tiled=True)
         topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
             gate_l, hash_l, topk_w_l, score_bias_l, row_scale_l
         )
@@ -1046,7 +1043,6 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        q_g = _from_wire_container(q_g)
         w1s_l, w2s_l, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.

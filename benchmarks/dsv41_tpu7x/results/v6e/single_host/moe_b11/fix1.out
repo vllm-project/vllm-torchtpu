@@ -1,0 +1,62 @@
+=== NEW tree HLO
+route q: dtype=uint8 shape=(768, 40, 128)
+COMPUTE stage (engine path): bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 0; top-level copy/convert/bitcast-convert on u8/b11 = 0
+FUSED stage: bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 1; top-level copy/convert/bitcast-convert on u8/b11 = 3
+   %convert_element_type.114 = f8e4m3b11fnuz[192,5120]{1,0:T(8,128)(4,1)} convert(%select_n.180), metadata={op_name="jit(<lambda>)/shard_map/convert_element_type" stack_frame_id=84}
+   %bitcast_convert_type.18 = u8[192,5120]{1,0:T(8,128)(4,1)} bitcast-convert(%convert_element_type.114), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=87}
+   %copy.39 = u8[24,8,40,128]{3,2,1,0:T(8,128)(4,1)S(1)} copy(%fusion.1), backend_config={"aliasing_operands":{"lists":[]},"flag_configs":[],"retry_config":{"retry_count":"0"},"scoped_memory_configs":[{"memory_space":"1","o
+ROUTE stage: bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 1; top-level copy/convert/bitcast-convert on u8/b11 = 3
+   %convert_element_type.29 = f8e4m3b11fnuz[192,5120]{1,0:T(8,128)(4,1)} convert(%select_n.37), metadata={op_name="jit(<lambda>)/shard_map/convert_element_type" stack_frame_id=13}
+   %bitcast_convert_type.10 = u8[192,5120]{1,0:T(8,128)(4,1)} bitcast-convert(%convert_element_type.29), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=17}
+   %copy.2 = u8[24,8,40,128]{3,2,1,0:T(8,128)(4,1)} copy(%fusion.1), backend_config={"aliasing_operands":{"lists":[]},"flag_configs":[],"retry_config":{"retry_count":"0"},"scoped_memory_configs":[],"used_scoped_memory_confi
+kernel custom-call u8/b11 operand types: ['u8[768,40,128]']
+=== OLD tree (72bfec4336) HLO
+route q: dtype=uint8 shape=(768, 40, 128)
+COMPUTE stage (engine path): bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 1; top-level copy/convert/bitcast-convert on u8/b11 = 1
+   %bitcast_convert_type.6.refs_11_ = f8e4m3b11fnuz[768,40,128]{2,1,0:T(8,128)(4,1)} bitcast-convert(%copy-done), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=243}, backend_config={"aliasi
+FUSED stage: bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 2; top-level copy/convert/bitcast-convert on u8/b11 = 4
+   %convert_element_type.114 = f8e4m3b11fnuz[192,5120]{1,0:T(8,128)(4,1)} convert(%select_n.180), metadata={op_name="jit(<lambda>)/shard_map/convert_element_type" stack_frame_id=84}
+   %bitcast_convert_type.22 = u8[192,5120]{1,0:T(8,128)(4,1)} bitcast-convert(%convert_element_type.114), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=87}
+   %copy.39 = u8[24,8,40,128]{3,2,1,0:T(8,128)(4,1)S(1)} copy(%fusion.1), backend_config={"aliasing_operands":{"lists":[]},"flag_configs":[],"retry_config":{"retry_count":"0"},"scoped_memory_configs":[{"memory_space":"1","o
+   %bitcast_convert_type.18.refs_11_ = f8e4m3b11fnuz[768,40,128]{2,1,0:T(8,128)(4,1)} bitcast-convert(%all_gather.7), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=291}, backend_config={"al
+ROUTE stage: bitcast-convert ops on u8/b11 arrays (incl. inside fusions) = 1; top-level copy/convert/bitcast-convert on u8/b11 = 3
+   %convert_element_type.29 = f8e4m3b11fnuz[192,5120]{1,0:T(8,128)(4,1)} convert(%select_n.37), metadata={op_name="jit(<lambda>)/shard_map/convert_element_type" stack_frame_id=13}
+   %bitcast_convert_type.10 = u8[192,5120]{1,0:T(8,128)(4,1)} bitcast-convert(%convert_element_type.29), metadata={op_name="jit(<lambda>)/shard_map/bitcast_convert_type" stack_frame_id=17}
+   %copy.2 = u8[24,8,40,128]{3,2,1,0:T(8,128)(4,1)} copy(%fusion.1), backend_config={"aliasing_operands":{"lists":[]},"flag_configs":[],"retry_config":{"retry_count":"0"},"scoped_memory_configs":[],"used_scoped_memory_confi
+kernel custom-call u8/b11 operand types: ['f8e4m3b11fnuz[768,40,128]']
+=== tests
+FP4 b11 relative_l2=0.05298858096020842 worst_token=0.0596972466984244 (e4m3fn 0.05333203294475449)
+TEST PASS test_fp4_b11_activations_track_the_dense_reference (EP=4)
+FP4 block512 relative_l2=0.05333203294475449 worst_token=0.059439834052859686
+TEST PASS test_fp4_block512_tracks_dense_reference_and_routing_plan (EP=4, flag off)
+=== bench
+device=TPU v6 lite EP=4 hidden=5120 inter=2560 act=silu_and_mul_with_clamp experts=48 (12/rank) topk=6 max_tile_rows=512 modes=['fn', 'b11'] N_LO=3 N_HI=23 REPS=7 jax=0.11.2
+weights: -0 nibble fraction w1=0.0538 w2=0.0538
+NUM tokens/rank=192 outliers=False cap=512 fn    : max|d|=0.001946 (|ref|max=0.0289) rel_l2=0.05328 worst_tok_rel_l2=0.0569 cos=0.998580 min_tok_cos=0.99839 finite=True
+NUM tokens/rank=192 outliers=False cap=512 b11   : max|d|=0.001701 (|ref|max=0.0289) rel_l2=0.05324 worst_tok_rel_l2=0.0559 cos=0.998582 min_tok_cos=0.99844 finite=True
+NUM   b11 vs fn: max|d|=0.002686 (|ref|max=0.0286) rel_l2=0.07610 worst_tok_rel_l2=0.0825 cos=0.997103 min_tok_cos=0.99667 finite=True
+NUM tokens/rank=192 outliers=True cap=512 fn    : max|d|=0.01521 (|ref|max=0.275) rel_l2=0.05199 worst_tok_rel_l2=0.0626 cos=0.998650 min_tok_cos=0.99804 finite=True
+NUM tokens/rank=192 outliers=True cap=512 b11   : max|d|=0.01812 (|ref|max=0.275) rel_l2=0.05132 worst_tok_rel_l2=0.0654 cos=0.998683 min_tok_cos=0.99821 finite=True
+NUM   b11 vs fn: max|d|=0.02637 (|ref|max=0.27) rel_l2=0.07343 worst_tok_rel_l2=0.0962 cos=0.997301 min_tok_cos=0.99639 finite=True
+INPUT tokens/rank=192 routing=uniform: rows/expert mean=96 max=113 hot=- rows/rank=[1135, 1149, 1172, 1152] max-rank tiles@128/256/512=12/12/12
+INPUT tokens/rank=192 routing=skew: rows/expert mean=96 max=301 hot=[301, 295, 284, 272] rows/rank=[1350, 1136, 1169, 953] max-rank tiles@128/256/512=16/14/12
+BUILD cap=512 tokens/rank=192: prefetch_distance=2 vmem_est=109.9MiB limit=125.4MiB fits=True
+OK   cap=512 tokens/rank=192 routing=uniform fn           :   1.251 ms/layer (medians   1.254; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    fn           :   1.254 ms/layer (medians   1.260; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=uniform b11          :   1.042 ms/layer (medians   1.044; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    b11          :   1.050 ms/layer (medians   1.052; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=uniform fn(again)    :   1.248 ms/layer (medians   1.253; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    fn(again)    :   1.253 ms/layer (medians   1.260; compile 32s) finite=True
+SUMMARY cap=512 tokens/rank=192 routing=uniform: fn=1.250 b11=1.042 (-0.208)
+SUMMARY cap=512 tokens/rank=192 routing=skew: fn=1.253 b11=1.050 (-0.203)
+INPUT tokens/rank=768 routing=uniform: rows/expert mean=384 max=436 hot=- rows/rank=[4641, 4618, 4602, 4571] max-rank tiles@128/256/512=43/24/12
+INPUT tokens/rank=768 routing=skew: rows/expert mean=384 max=1163 hot=[1163, 1160, 1151, 1134] rows/rank=[5462, 4625, 4595, 3750] max-rank tiles@128/256/512=50/30/16
+BUILD cap=512 tokens/rank=768: prefetch_distance=2 vmem_est=109.9MiB limit=125.4MiB fits=True
+OK   cap=512 tokens/rank=768 routing=uniform fn           :   1.412 ms/layer (medians   1.416; compile 34s) finite=True
+OK   cap=512 tokens/rank=768 routing=skew    fn           :   1.763 ms/layer (medians   1.770; compile 34s) finite=True
+OK   cap=512 tokens/rank=768 routing=uniform b11          :   1.197 ms/layer (medians   1.200; compile 28s) finite=True
+OK   cap=512 tokens/rank=768 routing=skew    b11          :   1.495 ms/layer (medians   1.500; compile 28s) finite=True
+OK   cap=512 tokens/rank=768 routing=uniform fn(again)    :   1.409 ms/layer (medians   1.415; compile 32s) finite=True
+OK   cap=512 tokens/rank=768 routing=skew    fn(again)    :   1.760 ms/layer (medians   1.771; compile 32s) finite=True
+SUMMARY cap=512 tokens/rank=768 routing=uniform: fn=1.411 b11=1.197 (-0.214)
+SUMMARY cap=512 tokens/rank=768 routing=skew: fn=1.761 b11=1.495 (-0.266)

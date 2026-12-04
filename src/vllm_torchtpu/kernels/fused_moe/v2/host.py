@@ -17,6 +17,8 @@ enters the kernel, and the VMEM accounting that answers whether a build
 fits. Nothing here runs inside the Pallas body."""
 
 import enum
+import functools
+import logging
 import math
 import os
 from typing import Any, NamedTuple
@@ -41,11 +43,35 @@ def fp4_b11_mode():
     """VLLM_TPU_MOE_FP4_B11, read at build time. 0 (default): e4m3fn, as
     on TPU7x. 1: the four-bit form widens its weights to, and quantizes its
     activations (token rows and the intermediate) to, float8_e4m3b11fnuz.
-    For v6e, which has no e4m3fn MXU format; the wire stays e4m3fn."""
+    For v6e, which has no e4m3fn MXU format; the wire stays e4m3fn.
+
+    Honored only below generation 7: TPU7x reads e4m3fn natively, so there
+    the flag is ignored (with a warning) rather than switching formats."""
     raw = os.environ.get("VLLM_TPU_MOE_FP4_B11", "0") or "0"
     if raw not in ("0", "1"):
         raise ValueError(f"VLLM_TPU_MOE_FP4_B11 must be 0 or 1, got {raw!r}")
+    gen = _generation_or_none() if raw == "1" else None
+    if gen is not None and gen >= 7:
+        _warn_b11_ignored(gen)
+        return 0
     return int(raw)
+
+
+@functools.cache
+def _generation_or_none():
+    try:
+        return int(pltpu.get_tpu_info().generation)
+    except Exception:  # noqa: BLE001 -- no chip to name: honor the flag
+        return None
+
+
+@functools.cache
+def _warn_b11_ignored(gen):
+    logging.getLogger(__name__).warning(
+        "VLLM_TPU_MOE_FP4_B11=1 ignored on TPU generation %s: it targets v6e, "
+        "whose MXU has no e4m3fn; this chip reads e4m3fn natively.",
+        gen,
+    )
 
 
 # Storage only: there is no four-bit MXU, so each block is widened to e4m3.

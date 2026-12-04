@@ -1143,6 +1143,13 @@ def _build_fused_ep_moe_kernel(
         # lhs_hbm is the ungathered token buffer [tokens, lane blocks, 128].
         # The wire never ships the topk weight, so it is not an operand.
         lhs_hbm = next(it)
+        if form.act_dtype == FP8_B11 and lhs_hbm.dtype == jnp.uint8:
+            # e4m3b11fnuz rows (VLLM_TPU_MOE_FP4_B11) arrive as their uint8
+            # bytes (see layer._to_wire_container) and are viewed as b11 HERE,
+            # on the ref: an XLA bitcast-convert of the gathered buffer is
+            # not elided on TPU and runs as a full HBM copy (0.23 ms a layer
+            # at 32 seqs/rank on 32 chips).
+            lhs_hbm = lhs_hbm.bitcast(FP8_B11)
         # The activation row scale exists only where the rows were quantized.
         ls_hbm = next(it) if has_act_scale else None
         w1_hbm, w2_hbm = (next(it) for _ in range(2))
