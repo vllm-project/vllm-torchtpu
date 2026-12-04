@@ -514,3 +514,85 @@ def test_fused_moe_func_row_mask_same_values(monkeypatch):
     assert np.array_equal(got, base)
     bad = _zero_tail_moe(monkeypatch, False, row_mask=True, bad_mask=True)
     assert not np.array_equal(bad, base)
+
+
+def _weights_g(g):
+    keys = jax.random.split(jax.random.key(3), 4)
+    w1 = (jax.random.normal(keys[0], (g, K, 2 * F)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, F, K)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, K // 128, 1, 2 * F), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, F // 128, 1, K), jnp.float32, 0.01, 0.03)
+    return w1, w2, s1, s2
+
+
+@pytest.mark.parametrize("num_tokens", [48, 96])
+@pytest.mark.parametrize("local_slots", [G, G + 3])
+def test_fused_moe_func_fold_any_t_row_mask_bitwise(monkeypatch, num_tokens, local_slots):
+    """c32 served set: TPU_MOE_DECODE_STREAM_ROW_MASK=1 on the unfolded path and
+    redundant-expert slots (rx2 + replica moves give each rank extra local
+    slots; local_slots=G+3 stands in for that). FOLD_ANY_T takes the folded
+    kernel at T48/T96 with the same bits as the row-masked unfolded path, and
+    its capped fallback (which runs the row-masked kernel) also matches."""
+    import functools
+
+    from vllm_torchtpu.kernels.megablox import gmm_v2
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_ZERO_TAIL", "0")
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    folds, masks = [], []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=True)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: folds.append(1) or fold(*a, **k)
+    )
+    mlp = functools.partial(S.gmm_decode_stream_mlp, interpret=True)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_mlp",
+        lambda *a, **k: masks.append(bool(k.get("row_mask"))) or mlp(*a, **k),
+    )
+    monkeypatch.setattr(gmm_v2, "_get_lhs_sublane_size", lambda d, m: min(16, m))
+    topk, ep = 4, 2
+    w1, w2, s1, s2 = _weights_g(local_slots)
+    rng = np.random.default_rng(num_tokens + local_slots)
+    ids = np.stack(
+        [rng.choice(local_slots * ep, topk, replace=False) for _ in range(num_tokens)]
+    )
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    hidden = jax.random.uniform(
+        jax.random.key(num_tokens), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run():
+        jax.clear_caches()
+        folds.clear()
+        masks.clear()
+        return np.asarray(
+            M.fused_moe_func(
+                hidden, w1, w2, s1, s2, None, None,
+                jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+                experts_start=jnp.asarray(local_slots, jnp.int32), topk=topk,
+                activation="swigluoai", use_ep=True, use_sparse_core=True,
+                onehot_moe_permute_threshold=2048,
+            ).astype(jnp.float32)
+        )
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_ROW_MASK", "0")
+    plain = run()
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_ROW_MASK", "1")
+    ref = run()  # served c32 v1c path: row-masked streamed kernel, no fold
+    assert not folds and masks == [True], (folds, masks)
+    np.testing.assert_array_equal(ref, plain)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "512")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T", "1")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS", "48")
+    out = run()
+    assert folds and not masks, (folds, masks)
+    np.testing.assert_array_equal(out, ref)
+    # Capped (128 rows < valid rows): the cond's unfolded branch keeps ROW_MASK.
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "128")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS", "0")
+    out = run()
+    assert folds and masks == [True], (folds, masks)
+    np.testing.assert_array_equal(out, ref)
