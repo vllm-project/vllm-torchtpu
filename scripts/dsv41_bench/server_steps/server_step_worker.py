@@ -604,6 +604,70 @@ class ServerStepWorker:
         assert state["completed"] and state["captured_steps"] == 6, state
         return _gather_dp(state)
 
+    def step_index(self) -> int:
+        """The coordinated step index, identical on every DP rank."""
+        return self.model_runner._dp_step_index
+
+    def step_profile_arm(self, output_dir: str, start_step: int, steps: int = 20):
+        """Trace coordinated steps [start_step, start_step + steps) on every
+        rank, whatever their shape, under live load (an AgentX replay).
+
+        synchronized_profile_arm needs a paused server: its readiness exchange
+        runs at every step from the moment each rank is armed, and ranks armed
+        mid-load at different steps would mismatch collectives. Here the only
+        collectives are the start and stop barriers, at step indices every
+        rank shares, so arm with start_step past every rank's step_index.
+        Writes each traced step's local shape to rank-<r>-steps.json.
+        """
+        import torch.distributed as dist
+        from vllm.distributed import get_dp_group
+
+        from vllm_torchtpu.utils import synchronize_device
+
+        runner = self.model_runner
+        group = get_dp_group()
+        rank = self.vllm_config.parallel_config.data_parallel_rank
+        assert runner._dp_step_index < start_step, (runner._dp_step_index, start_step)
+        original = runner._dp_coordinated_step
+        rows = []
+
+        def boundary(*args, **kwargs):
+            index = runner._dp_step_index + 1  # the step this call opens
+            if index in (start_step, start_step + steps):
+                synchronize_device()
+                dist.barrier(group=group.cpu_group)
+                if index == start_step:
+                    self.profile(
+                        is_start=True,
+                        profile_prefix="agentx-steps",
+                        profiler_kwargs={
+                            "host_tracer_level": 1,
+                            "python_tracer_level": 0,
+                            "device_tracer_level": 1,
+                        },
+                    )
+                else:
+                    self.profile(is_start=False)
+                    runner._dp_coordinated_step = original
+                    Path(output_dir).mkdir(parents=True, exist_ok=True)
+                    (Path(output_dir) / f"rank-{rank}-steps.json").write_text(
+                        json.dumps(rows, indent=1)
+                    )
+                dist.barrier(group=group.cpu_group)
+            if start_step <= index < start_step + steps:
+                rows.append(
+                    {
+                        "step": index,
+                        "tokens": int(args[0] if args else kwargs["local_num_tokens"]),
+                        "requests": int(runner.input_batch.num_reqs),
+                        "wall_ns": time.time_ns(),
+                    }
+                )
+            return original(*args, **kwargs)
+
+        runner._dp_coordinated_step = boundary
+        return {"rank": rank, "step": runner._dp_step_index}
+
     def benchmark_begin(self, scenario: str, case: str | None = None) -> list[dict]:
         global _ACTIVE, _INSTALLED
         from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
