@@ -3505,6 +3505,13 @@ class TPUModelRunner(GPUModelRunner):
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
+        draft_asm = getattr(getattr(self, "drafter", None), "_draft_asm", None)
+        if draft_asm is not None:
+            tail, drafts = draft_asm.assemble_tail(
+                self, drafts, next_tokens_per_chunk, state
+            )
+            if tail is not None:
+                return tail
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
@@ -3558,6 +3565,12 @@ class TPUModelRunner(GPUModelRunner):
         spec_num_rejected = (
             torch.cat(num_rejected_chunks) if num_rejected_chunks else None
         )
+        if (
+            draft_asm is not None
+            and len(next_tokens_tpu_chunks) == 1
+            and spec_num_rejected is not None
+        ):
+            draft_asm.check_tail(next_tokens_tpu_chunks[0], spec_num_rejected)
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
