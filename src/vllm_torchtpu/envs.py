@@ -394,6 +394,7 @@ if TYPE_CHECKING:
     TPU_MTP_ONEHOT_AR: bool = True
     TPU_MTP_PREFILL_KV_ONLY_MIN_TOKENS: int = 0
     TPU_PP_MTP_PREFILL_KV: bool = False
+    TPU_PP_MTP_PASS1_ONLY: bool = True
     TPU_SAMPLER_BSEARCH_RADIX_BITS: int = 0
     TPU_SAMPLER_FAST_TOP_P: bool = True
     TPU_SAMPLER_FUSED_CHAIN: bool = True
@@ -2757,6 +2758,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without speculation and the consumer receives the drafter KV with the
     # target's (platforms/pp_validation.py).
     "TPU_PP_MTP_PREFILL_KV": env_bool("TPU_PP_MTP_PREFILL_KV"),
+    # Under TPU_PP_MTP_PREFILL_KV on a pure KV producer (kv_producer, not
+    # kv_both) with num_speculative_tokens 1, no async scheduling and no EP-DP
+    # lockstep, no draft token is ever read on the last stage. There draft
+    # step 0 runs only the MTP layer's KV-only pass (spec_decode/mtp_kv_only.py)
+    # over every row, which writes the same draft KV and indexer-K entries,
+    # and the MTP layer's MLP is freed at load (spec_decode/mtp_mlp_release.py).
+    # A draft the KV-only pass cannot serve keeps the full layer, with a
+    # warning. Read only where TPU_PP_MTP_PREFILL_KV applies. 0 keeps the full
+    # draft step 0 and its MLP (for A/B runs and rollback).
+    "TPU_PP_MTP_PASS1_ONLY": env_bool("TPU_PP_MTP_PASS1_ONLY", default=True),
     # Bits of the float32 threshold bisection resolved per vocab pass in
     # top-k/top-p masking (2**bits - 1 candidate thresholds per pass, same
     # result as 1 bit/pass since the predicate is monotonic). 0 = 1. Measured
