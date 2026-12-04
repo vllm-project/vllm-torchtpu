@@ -16,18 +16,19 @@
 from __future__ import annotations
 
 import json
-import pathlib
 from types import SimpleNamespace
 
 import pytest
-import yaml
 from jax.experimental.pallas import tpu as pltpu
 from vllm.model_executor.models.config import (
     MODELS_CONFIG_MAP,
     Qwen3_5ForConditionalGenerationConfig,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from vllm_torchtpu import additional_config_sections, tpu_info
+from tests.models.qwen3_5 import validation_entries as entries
+from tests.models.qwen3_5.gdn_block_size import platform_block_size
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen3_5 import hooks, settings
 from vllm_torchtpu.models.qwen3_5.hooks import TPUQwen35MoeConfig
 from vllm_torchtpu.models.vllm import register_models
@@ -81,10 +82,13 @@ def _vllm_config(
     pp: int = 1,
     ep: bool = False,
     max_num_seqs: int = 8,
+    attention_backend: str | None = None,
+    block_size: int | None = None,
     additional: dict | None = None,
 ) -> SimpleNamespace:
     """A Qwen3.5-397B-A17B engine config as the hook sees it; by default one
-    engine without KV transfer or any parallelism."""
+    engine without KV transfer or any parallelism, on the default attention
+    backend and without --block-size."""
     text = SimpleNamespace(
         hidden_size=HIDDEN,
         num_experts=EXPERTS,
@@ -109,6 +113,16 @@ def _vllm_config(
             mamba_ssm_cache_dtype="auto",
             # vLLM resolves the layout after the config hooks run.
             kv_cache_layout=None,
+            # vLLM's CacheConfig: the default block size unless --block-size.
+            block_size=16 if block_size is None else block_size,
+            user_specified_block_size=block_size is not None,
+        ),
+        attention_config=SimpleNamespace(
+            backend=(
+                None
+                if attention_backend is None
+                else AttentionBackendEnum[attention_backend]
+            )
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, scheduler_cls=None),
         parallel_config=SimpleNamespace(
@@ -164,6 +178,32 @@ def test_kv_producer_gets_a_128_token_prefix_match_unit():
     assert cfg.cache_config.prefix_match_unit == 128
 
 
+class _InfoLines:
+    """Stands in for the hook's logger and keeps each INFO line, formatted."""
+
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def info(self, msg, *args):
+        self.lines.append(msg % args)
+
+
+def test_the_applied_unit_is_logged(monkeypatch):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    _run_hook(_measured_prefill_leg())
+    applied = [line for line in log.lines if "set to 128" in line]
+    assert len(applied) == 1
+    assert "GDN internal prefill checkpoints are off" in applied[0]
+
+
+def test_an_explicit_unit_logs_nothing(monkeypatch):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    _run_hook(_measured_prefill_leg(prefix_match_unit=256))
+    assert not log.lines
+
+
 @pytest.mark.parametrize("kv_role", ["kv_consumer", None, "kv_both"])
 def test_other_roles_keep_the_default_prefix_match_unit(kv_role):
     cfg = _run_hook(_vllm_config(kv_role=kv_role))
@@ -206,37 +246,40 @@ def _snapshot(obj):
 
 
 # The Qwen3.5 siblings vLLM itself registers: the closest architectures our
-# registration could capture by mistake.
-OTHER_ARCHS = (
-    "Qwen3_5ForConditionalGeneration",
-    "Qwen3_5ForCausalLM",
-    "Qwen3_5MoeForCausalLM",
-)
+# registration could capture by mistake. Each maps to the hook class vLLM
+# registers for it in vllm.model_executor.models.config.MODELS_CONFIG_MAP (the
+# same classes in vLLM 0.33 and 0.34).
+UPSTREAM_HOOKS = {
+    "Qwen3_5ForConditionalGeneration": "Qwen3_5ForConditionalGenerationConfig",
+    "Qwen3_5ForCausalLM": "Qwen3_5ForCausalLMConfig",
+    "Qwen3_5MoeForCausalLM": "Qwen3_5ForCausalLMConfig",
+}
+OTHER_ARCHS = tuple(UPSTREAM_HOOKS)
 
 
 @pytest.mark.parametrize("arch", OTHER_ARCHS)
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_producer", None])
 def test_other_models_resolve_exactly_as_on_main(restore_config_map, arch, kv_role):
-    """Base vs head: vLLM's own dispatch (VllmConfig.try_verify_and_update_config)
-    over the config map main has (vLLM's Qwen3.5 hook for our architecture) and
-    over the map after register_models(). A model that is not ours must come
-    out identical, field for field."""
+    """Expected: the sibling's own vLLM hook class, taken from
+    vllm.model_executor.models.config, applied to a fresh config (plus the
+    flag vLLM's dispatch sets). Actual: vLLM's dispatch
+    (VllmConfig.try_verify_and_update_config) after register_models(). A model
+    that is not ours must come out identical, field for field; a registration
+    that captured the sibling would apply the Qwen3.5 defaults (the 128-token
+    unit on the kv_producer case)."""
     from vllm.config import VllmConfig
+    from vllm.model_executor.models import config as vllm_model_configs
+
+    expected = _vllm_config(arch, kv_role=kv_role)
+    upstream = getattr(vllm_model_configs, UPSTREAM_HOOKS[arch])
+    assert not issubclass(upstream, TPUQwen35MoeConfig)
+    upstream.verify_and_update_config(expected)
+    expected.model_config.config_updated = True
 
     register_models()
-    head_map = dict(MODELS_CONFIG_MAP)
-    base_map = dict(head_map)
-    for ours in settings.ARCHITECTURES:
-        base_map[ours] = Qwen3_5ForConditionalGenerationConfig
-
-    results = []
-    for config_map in (base_map, head_map):
-        MODELS_CONFIG_MAP.clear()
-        MODELS_CONFIG_MAP.update(config_map)
-        cfg = _vllm_config(arch, kv_role=kv_role)
-        VllmConfig.try_verify_and_update_config(cfg)
-        results.append(_snapshot(cfg))
-    assert results[0] == results[1]
+    actual = _vllm_config(arch, kv_role=kv_role)
+    VllmConfig.try_verify_and_update_config(actual)
+    assert _snapshot(actual) == _snapshot(expected)
 
 
 def test_our_model_resolves_through_the_hook(restore_config_map):
@@ -246,43 +289,6 @@ def test_our_model_resolves_through_the_hook(restore_config_map):
     cfg = _measured_prefill_leg()
     VllmConfig.try_verify_and_update_config(cfg)
     assert cfg.cache_config.prefix_match_unit == 128
-
-
-# Names no change will register: real section names (tpu_scheduler, ...) stop
-# being "unread" once their change lands in the same tree.
-@pytest.mark.parametrize("key", ["tpu_typo", "tpu_not_a_section"])
-def test_unread_tpu_section_fails_at_engine_start(key):
-    """A tpu_* section no reader in this build claims would be ignored by
-    vLLM; the hook refuses it and names the sections it reads."""
-    assert key not in additional_config_sections.KNOWN_SECTIONS
-    with pytest.raises(ValueError, match=rf"section\(s\) \['{key}'\].*qwen3_5"):
-        _run_hook(_vllm_config(additional={key: {"x": 1}}))
-
-
-def test_known_and_foreign_sections_pass():
-    cfg = _measured_prefill_leg(
-        additional={
-            "qwen3_5": {},
-            "tpu_online_fp8": {},
-            # Outside the qwen3_5 / tpu_* namespaces: main's keys and other
-            # plugins' keys keep vLLM's pass-through behaviour.
-            "abort_on_preemption": False,
-            "megakernel": {},
-            "phased_profiler_decode_only_kv_len_threshold": 1,
-            "some_other_plugin": {"a": 1},
-        }
-    )
-    _run_hook(cfg)
-    assert cfg.cache_config.prefix_match_unit == 128
-
-
-@pytest.mark.parametrize("arch", OTHER_ARCHS)
-def test_other_models_are_not_checked(restore_config_map, arch):
-    from vllm.config import VllmConfig
-
-    register_models()
-    cfg = _vllm_config(arch, additional={"tpu_typo": {}})
-    VllmConfig.try_verify_and_update_config(cfg)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +326,16 @@ def test_the_chip_lookup_is_read_once(accelerator_type, monkeypatch):
 
 
 def _measured_prefill_leg(**overrides) -> SimpleNamespace:
-    leg = dict(kv_role="kv_producer", tp=1, dcp=1, pcp=1, pp=8, max_num_seqs=32)
+    leg = dict(
+        kv_role="kv_producer",
+        tp=1,
+        dcp=1,
+        pcp=1,
+        pp=8,
+        max_num_seqs=32,
+        attention_backend="CUSTOM",
+        block_size=2304,
+    )
     leg.update(overrides)
     return _vllm_config(**leg)
 
@@ -347,6 +362,17 @@ def test_other_checkpoint_prefill_leg_keeps_mains_prefix_match_unit(field, value
     assert _run_hook(cfg).cache_config.prefix_match_unit is None
 
 
+@pytest.mark.parametrize("field", ["num_experts", "hidden_size", "num_hidden_layers"])
+def test_a_text_config_without_a_shape_field_fails_at_engine_start(field):
+    """The hook reads the shape fields directly: a text config that lacks one
+    (an upstream rename) fails at engine start instead of silently keeping
+    main's defaults on the calibrated checkpoint."""
+    cfg = _measured_prefill_leg()
+    delattr(cfg.model_config.hf_text_config, field)
+    with pytest.raises(AttributeError, match=field):
+        _run_hook(cfg)
+
+
 @pytest.mark.parametrize("chip", ["v6e", "v5e", "v5p", "7", None])
 def test_other_device_prefill_leg_keeps_mains_prefix_match_unit(monkeypatch, chip):
     monkeypatch.setattr(hooks, "_chip_family", lambda: chip)
@@ -356,6 +382,96 @@ def test_other_device_prefill_leg_keeps_mains_prefix_match_unit(monkeypatch, chi
 def test_explicit_unit_on_a_pcp_prefill_leg_is_kept():
     cfg = _run_hook(_measured_prefill_leg(pcp=4, pp=1, prefix_match_unit=256))
     assert cfg.cache_config.prefix_match_unit == 256
+
+
+# vLLM refuses a prefix_match_unit that does not divide the leg's KV cache
+# block size, at engine start. The platform derives the block after the hook:
+# the GDN state fit, or a larger --block-size, rounded up to the attention
+# backend's kernel block sizes (128 and 256 tokens on CUSTOM, none on the
+# default backend).
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("block_size", [None, 2176, 5000])
+def test_custom_backend_prefill_leg_gets_the_unit_at_any_tp(tp, block_size):
+    cfg = _measured_prefill_leg(tp=tp, pp=8 // tp, block_size=block_size)
+    assert _run_hook(cfg).cache_config.prefix_match_unit == 128
+
+
+@pytest.mark.parametrize("backend", [None, "FLASH_ATTN"])
+@pytest.mark.parametrize(
+    "tp, block_size, unit",
+    [
+        (1, None, 128),
+        (2, None, 128),
+        (1, 2176, 128),
+        (2, 2304, 128),
+        (4, None, None),
+        (8, None, None),
+        (4, 2176, None),
+        (1, 5000, None),
+    ],
+)
+def test_default_backend_prefill_leg_gets_the_unit_only_where_its_block_fits(
+    monkeypatch, backend, tp, block_size, unit
+):
+    log = _InfoLines()
+    monkeypatch.setattr(hooks, "logger", log)
+    cfg = _measured_prefill_leg(
+        tp=tp, pp=8 // tp, attention_backend=backend, block_size=block_size
+    )
+    assert _run_hook(cfg).cache_config.prefix_match_unit == unit
+    if unit is None:
+        (line,) = log.lines
+        assert "left unset" in line
+        assert f"tp={tp}" in line
+        assert f"--block-size {block_size or 'unset'}" in line
+
+
+def test_another_backend_prefill_leg_keeps_mains_prefix_match_unit():
+    other = next(
+        b.name for b in AttentionBackendEnum if b.name not in ("CUSTOM", "FLASH_ATTN")
+    )
+    cfg = _measured_prefill_leg(attention_backend=other)
+    assert _run_hook(cfg).cache_config.prefix_match_unit is None
+
+
+# The default backend's unrounded TP4 and TP8 blocks, as the hook's docstring
+# gives them (float32 SSM state is the checkpoint's own, via vLLM's Qwen3.5
+# hook).
+UNROUNDED = {"float32": {4: 1088, 8: 544}, "bfloat16": {4: 576, 8: 288}}
+
+
+@pytest.mark.parametrize("ssm_dtype", sorted(UNROUNDED))
+def test_the_unit_is_set_only_where_the_platform_block_is_a_multiple_of_128(
+    ssm_dtype,
+):
+    """Wherever the hook sets the unit, the block the platform then derives is
+    a multiple of 128, so vLLM accepts the unit; the default backend's TP4 and
+    TP8 blocks are not, and there the hook leaves it unset."""
+    set_on, unset_misfits = set(), {}
+    for backend in ("CUSTOM", None):
+        for tp in (1, 2, 4, 8):
+            for block_size in (None, 2176, 5000):
+                leg = _measured_prefill_leg(
+                    tp=tp, pp=8 // tp, attention_backend=backend, block_size=block_size
+                )
+                block = platform_block_size(
+                    tp=tp,
+                    attention_backend=backend,
+                    block_size=block_size,
+                    ssm_dtype=ssm_dtype,
+                )
+                if _run_hook(leg).cache_config.prefix_match_unit == 128:
+                    assert block % 128 == 0, (backend, tp, block_size, block)
+                    set_on.add((backend, tp))
+                elif block % 128:
+                    unset_misfits[(backend, tp, block_size)] = block
+    # Not vacuous: every CUSTOM leg and the default backend's TP1 and TP2 legs
+    # get the unit, and the misfits the hook avoids are the unrounded fits.
+    assert {("CUSTOM", tp) for tp in (1, 2, 4, 8)} | {(None, 1), (None, 2)} <= set_on
+    for tp, block in UNROUNDED[ssm_dtype].items():
+        assert unset_misfits[(None, tp, None)] == block
 
 
 @pytest.fixture
@@ -452,8 +568,7 @@ def test_pcp4_prefill_leg_hashes_in_whole_scheduler_blocks(shape):
     assert resolve_kv_cache_block_sizes(kv_cache_config, cfg) == (3072, 3072)
 
 
-VALIDATION = pathlib.Path(hooks.__file__).parent / "validation"
-POINTS = sorted(VALIDATION.glob("p[0-9][0-9]-*.yaml"))
+POINTS = entries.POINTS
 
 
 def _flag(args: list[str], name: str, default: str | None) -> str | None:
@@ -465,7 +580,7 @@ def _leg_config(leg: dict) -> SimpleNamespace:
     args = leg["serve_args"]
     transfer = _flag(args, "--kv-transfer-config", None)
     explicit = _flag(args, "--kv-cache-memory-bytes", None)
-    return _vllm_config(
+    cfg = _vllm_config(
         kv_role=None if transfer is None else json.loads(transfer)["kv_role"],
         kv_cache_memory_bytes=None if explicit is None else int(explicit),
         tp=int(_flag(args, "--tensor-parallel-size", "1")),
@@ -475,17 +590,46 @@ def _leg_config(leg: dict) -> SimpleNamespace:
         pp=int(_flag(args, "--pipeline-parallel-size", "1")),
         ep="--enable-expert-parallel" in args,
         max_num_seqs=int(_flag(args, "--max-num-seqs", None)),
+        attention_backend=_flag(args, "--attention-backend", None),
+        block_size=int(_flag(args, "--block-size", None)),
     )
+    cfg.cache_config.mamba_cache_mode = _flag(args, "--mamba-cache-mode", "none")
+    cfg.cache_config.mamba_block_size = int(_flag(args, "--block-size", None))
+    return cfg
+
+
+@pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
+def test_measured_prefill_legs_run_without_the_gdn_prefill_checkpoint(
+    path, monkeypatch
+):
+    """The 128-token unit is finer than a measured prefill leg's logical Mamba
+    block (the pool can only raise the leg's --block-size, to the GDN state
+    fit), so on these legs it turns off main's GDN internal prefill
+    checkpoints, which the compile-cache key hashes. The same leg with the
+    unit unset, as main leaves it, keeps them."""
+    from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+
+    leg = entries.point(path)["legs"]["prefill"]
+    for name, value in leg["env"].items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    cfg = _leg_config(leg)
+    assert cfg.cache_config.mamba_cache_mode == "align"
+    assert cfg.cache_config.prefix_match_unit is None
+    assert prefill_checkpoint_enabled(cfg)
+    _run_hook(cfg)
+    assert cfg.cache_config.prefix_match_unit == 128
+    assert not prefill_checkpoint_enabled(cfg)
 
 
 @pytest.mark.parametrize("path", POINTS, ids=lambda p: p.stem)
 def test_validation_points_keep_their_defaults(path):
     """Every point's prefill leg gets the 128-token unit; every decode leg
-    keeps the default unit. The KV cache size stays what each leg passes: p01's
-    decode leg its --kv-cache-memory-bytes, every other leg none (its
+    keeps the default unit. The KV cache size stays what each leg passes:
+    every decode leg its --kv-cache-memory-bytes (39.5e9 B at p01, the
+    recorded 42,509,364,992 B on the TP8 legs), every prefill leg none (its
     --gpu-memory-utilization)."""
-    with path.open() as f:
-        legs = yaml.safe_load(f)["legs"]
+    legs = entries.point(path)["legs"]
     prefill = _run_hook(_leg_config(legs["prefill"]))
     decode = _run_hook(_leg_config(legs["decode"]))
     assert prefill.kv_transfer_config.kv_role == "kv_producer"
@@ -494,6 +638,5 @@ def test_validation_points_keep_their_defaults(path):
     assert decode.kv_transfer_config.kv_role == "kv_consumer"
     assert decode.cache_config.prefix_match_unit is None
     explicit = _flag(legs["decode"]["serve_args"], "--kv-cache-memory-bytes", None)
-    assert decode.cache_config.kv_cache_memory_bytes == (
-        None if explicit is None else int(explicit)
-    )
+    assert explicit is not None
+    assert decode.cache_config.kv_cache_memory_bytes == int(explicit)

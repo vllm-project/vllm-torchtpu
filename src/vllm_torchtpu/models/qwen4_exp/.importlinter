@@ -1,0 +1,179 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[importlinter]
+root_package = vllm_torchtpu
+include_external_packages = True
+
+[importlinter:contract:qwen4-exp-layers]
+name = Core qwen4_exp flows top-down (model -> layers -> ops | adapter -> kernels)
+type = layers
+containers =
+    vllm_torchtpu.models.qwen4_exp
+layers =
+    model
+    layers
+    ops | adapter
+    kernels
+
+[importlinter:contract:qwen4-exp-core-isolation]
+name = Core qwen4_exp must not import experimental/ or alibaba/
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+    vllm_torchtpu.models.qwen4_exp.ops
+    vllm_torchtpu.models.qwen4_exp.adapter
+    vllm_torchtpu.models.qwen4_exp.kernels
+forbidden_modules =
+    vllm_torchtpu.models.qwen4_exp.experimental.**
+    vllm_torchtpu.models.qwen4_exp.alibaba.**
+
+[importlinter:contract:qwen4-exp-model-only-via-layers]
+name = qwen4_exp model delegates through layers (no direct ops, adapter, kernels, or jax)
+type = forbidden
+allow_indirect_imports = True
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.model
+forbidden_modules =
+    jax
+    jaxlib
+    torch_tpu
+    tokamax
+    vllm_torchtpu.models.qwen4_exp.ops
+    vllm_torchtpu.models.qwen4_exp.adapter
+    vllm_torchtpu.models.qwen4_exp.kernels
+
+[importlinter:contract:qwen4-exp-no-envs-in-model-or-layers]
+name = qwen4_exp model and layers read config through VllmConfig, not envs.py
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+forbidden_modules =
+    vllm_torchtpu.envs
+
+[importlinter:contract:qwen4-exp-layers-no-jax]
+name = qwen4_exp layers stay pure PyTorch/vLLM (no direct jax, torch_tpu, or kernels)
+type = forbidden
+# layers/ imports adapter/ (which bridges to jax/torch_tpu/kernels), so check
+# direct imports from layers/ here.
+allow_indirect_imports = True
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.layers
+forbidden_modules =
+    jax
+    jaxlib
+    torch_tpu
+    tokamax
+    vllm_torchtpu.models.qwen4_exp.kernels
+
+[importlinter:contract:qwen4-exp-ops-pure-torch]
+name = qwen4_exp ops stay pure stateless PyTorch (no jax, torch_tpu, vllm, or adapter)
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.ops
+forbidden_modules =
+    jax
+    jaxlib
+    torch_tpu
+    tokamax
+    vllm
+    transformers
+    vllm_torchtpu.envs
+    vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+    vllm_torchtpu.models.qwen4_exp.adapter
+    vllm_torchtpu.models.qwen4_exp.kernels
+    vllm_torchtpu.kernels
+    vllm_torchtpu.layers
+    vllm_torchtpu.platforms
+    vllm_torchtpu.runner
+    vllm_torchtpu.worker
+    vllm_torchtpu.core
+    vllm_torchtpu.executors
+
+[importlinter:contract:qwen4-exp-adapter-boundary]
+name = qwen4_exp adapter bridges only torch/torch_tpu/jax to kernels or distributed
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.adapter
+forbidden_modules =
+    vllm
+    transformers
+    vllm_torchtpu.envs
+    vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+    vllm_torchtpu.models.qwen4_exp.ops
+    vllm_torchtpu.kernels
+    vllm_torchtpu.layers
+    vllm_torchtpu.platforms
+    vllm_torchtpu.runner
+    vllm_torchtpu.worker
+    vllm_torchtpu.core
+    vllm_torchtpu.executors
+
+[importlinter:contract:qwen4-exp-kernels-pure-jax]
+name = qwen4_exp kernels stay pure JAX/Pallas (no torch, torch_tpu, vllm, or adapter)
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.kernels
+forbidden_modules =
+    torch
+    torch_tpu
+    vllm
+    transformers
+    vllm_torchtpu.envs
+    vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+    vllm_torchtpu.models.qwen4_exp.ops
+    vllm_torchtpu.models.qwen4_exp.adapter
+    vllm_torchtpu.kernels
+    vllm_torchtpu.layers
+    vllm_torchtpu.platforms
+    vllm_torchtpu.runner
+    vllm_torchtpu.worker
+    vllm_torchtpu.core
+    vllm_torchtpu.executors
+
+[importlinter:contract:qwen4-exp-config-no-sublayers]
+name = qwen4_exp config does not depend on model, layers, ops, adapter, or kernels
+type = forbidden
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.config
+forbidden_modules =
+    vllm_torchtpu.models.qwen4_exp.model
+    vllm_torchtpu.models.qwen4_exp.layers
+    vllm_torchtpu.models.qwen4_exp.ops
+    vllm_torchtpu.models.qwen4_exp.adapter
+    vllm_torchtpu.models.qwen4_exp.kernels
+
+[importlinter:contract:qwen4-exp-config-no-direct-frameworks]
+name = qwen4_exp config does not directly import torch, jax, or tokamax
+type = forbidden
+# Shared repo config helpers outside models/qwen4_exp/ (such as
+# block_major_pool) transitively import torch, so check direct imports here.
+allow_indirect_imports = True
+source_modules =
+    vllm_torchtpu.models.qwen4_exp.config
+forbidden_modules =
+    torch
+    torch_tpu
+    jax
+    jaxlib
+    tokamax

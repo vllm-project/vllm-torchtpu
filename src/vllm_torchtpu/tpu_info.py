@@ -16,6 +16,7 @@ import glob
 import hashlib
 import importlib.util
 import os
+import socket
 from importlib import metadata as importlib_metadata
 
 import requests
@@ -61,7 +62,12 @@ def get_tpu_type() -> str:
     return tpu_type
 
 
-def _parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion | None:
+def parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion:
+    """The chip an accelerator type names ("tpu7x-8", "v6e").
+
+    Raises ValueError for a type that names no chip. For a caller that must
+    not guess the chip; `get_chip_version` falls back to TPU7x instead.
+    """
     # ChipVersion's values are bare chip names ("7x", "v6e"); accelerator types
     # add a chip-count suffix and sometimes a "tpu" prefix ("tpu7x", "v6e-8").
     name = accelerator_type.strip().lower().split("-")[0].removeprefix("tpu")
@@ -70,7 +76,9 @@ def _parse_chip_version(accelerator_type: str) -> pltpu.ChipVersion | None:
     try:
         return pltpu.ChipVersion(name)
     except ValueError:
-        return None
+        raise ValueError(
+            f"Unrecognized TPU accelerator type {accelerator_type!r}"
+        ) from None
 
 
 @functools.cache
@@ -82,7 +90,10 @@ def find_chip_version() -> pltpu.ChipVersion | None:
     client, but never substitutes a default: for callers that must not treat
     an unknown device as TPU7x, such as defaults measured on one chip.
     """
-    return _parse_chip_version(get_tpu_type() or "")
+    try:
+        return parse_chip_version(get_tpu_type() or "")
+    except ValueError:
+        return None
 
 
 @functools.cache
@@ -95,15 +106,15 @@ def get_chip_version(accelerator_type: str | None = None) -> pltpu.ChipVersion:
     warning when the accelerator type is unrecognized.
     """
     accelerator_type = accelerator_type or get_tpu_type() or ""
-    chip_version = _parse_chip_version(accelerator_type)
-    if chip_version is None:
+    try:
+        return parse_chip_version(accelerator_type)
+    except ValueError:
         logger.warning(
             "Unrecognized TPU accelerator type %r; defaulting to TPU7x "
             "static geometry.",
             accelerator_type,
         )
         return pltpu.ChipVersion.TPU_7X
-    return chip_version
 
 
 def get_libtpu_version() -> str | None:
@@ -190,16 +201,23 @@ def get_libtpu_cache_key() -> str:
 
 def get_node_name() -> str:
     tpu_name = envs.TPU_NAME
+    if not tpu_name and (envs.LWS_LEADER_ADDRESS or envs.LWS_WORKER_INDEX is not None):
+        return socket.gethostname()
     if not tpu_name:
         tpu_name = get_tpu_metadata(key="instance-id")
-    return tpu_name
+    return tpu_name or socket.gethostname()
 
 
 def get_node_worker_id() -> int:
     """For multi-host TPU VM, this returns the worker id for the current node."""
     worker_id = envs.TPU_WORKER_ID
-    if worker_id is None:
-        worker_id = get_tpu_metadata(key="agent-worker-number")
+    if worker_id:
+        return int(worker_id)
+    if envs.LWS_WORKER_INDEX is not None:
+        return envs.LWS_WORKER_INDEX
+    if envs.LWS_LEADER_ADDRESS:
+        return 0
+    worker_id = get_tpu_metadata(key="agent-worker-number")
     if worker_id is None:
         return 0
     return int(worker_id)

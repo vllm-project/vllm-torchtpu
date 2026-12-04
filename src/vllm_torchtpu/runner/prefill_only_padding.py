@@ -30,7 +30,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState
+
+    from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
 
 logger = init_logger(__name__)
 

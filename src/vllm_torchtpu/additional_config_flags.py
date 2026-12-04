@@ -1,0 +1,38 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Boolean `--additional-config` switches.
+
+Kept free of vLLM model-layer imports so the platform can validate values at
+startup.
+"""
+
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+# Sequence parallelism for dense tensor-parallel decoder layers (wired for
+# dense per-channel or per-tensor FP8 Gemma 4). Off by default.
+DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+
+
+def additional_config_bool(vllm_config: "VllmConfig | None", key: str) -> bool:
+    """Returns `additional_config[key]` (default `False`); a non-bool raises."""
+    if vllm_config is None:
+        return False
+    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
+    value = additional_config.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"additional_config[{key!r}] must be a bool, got {value!r}")
+    return value
