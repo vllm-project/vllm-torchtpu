@@ -321,6 +321,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK: bool = False
     VLLM_TPU_SEND_NEW_PROMPT_IDS: int = 0
     VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
+    VLLM_TPU_GC_AT_WAITS: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
@@ -2337,6 +2338,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Engine core: a new request's prompt reaches the workers as an int32
     # array instead of a list (core/prompt_token_array.py). Host-only.
     "VLLM_TPU_PROMPT_TOKEN_ARRAY": env_bool("VLLM_TPU_PROMPT_TOKEN_ARRAY"),
+    # Engine core and workers: due garbage collections run while the main
+    # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
+    # Host-only.
+    "VLLM_TPU_GC_AT_WAITS": env_bool("VLLM_TPU_GC_AT_WAITS"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:

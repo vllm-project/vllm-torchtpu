@@ -149,6 +149,8 @@ PATCHES = (
     # Prompts sent from the engine core to the workers
     # (VLLM_TPU_PROMPT_TOKEN_ARRAY).
     Patch("vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array", _ENGINE),
+    # Garbage collections at message-queue waits (VLLM_TPU_GC_AT_WAITS).
+    Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
