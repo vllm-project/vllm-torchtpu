@@ -14,11 +14,14 @@
 """Generic runner hook points (`ModelHooks`): no-op defaults leave the
 runner's path unchanged; each registered hook runs at its call site."""
 
+import functools
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 from vllm_torchtpu.runner import model_adapters, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
@@ -79,6 +82,7 @@ def test_defaults_are_no_ops():
     assert hooks.sample_verify_chunk(runner, MagicMock()) is None
     assert hooks.verify_logits(runner, None, torch.zeros(1), torch.zeros(1)) is None
     assert hooks.precompile(runner) is None
+    assert hooks.accepts_substitution() is False
 
 
 def test_model_hooks_falls_back_for_partial_runners():
@@ -273,6 +277,54 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         assert "drafter" not in calls
 
 
+class _AcceptingAdapter:
+    def accepts_substitution(self):
+        return True
+
+
+class _TpuSource:
+    device = NS(type="tpu")
+
+    def numel(self):
+        return 64
+
+
+def test_substitution_left_to_the_adapter(monkeypatch):
+    turn_on(monkeypatch, subst_fresh_ids=True, subst_extract_fused=True)
+    source = _TpuSource()
+    runner = NS(
+        _fast_token_substitution=True,
+        _is_async_drafter=True,
+        _pre_async_results=NS(next_tokens_tpu=source),
+        _subst_extract_out=None,
+        _pending_substitution=None,
+        model_adapter=_AcceptingAdapter(),
+        supports_mm_inputs=False,
+        _pp_is_first=True,
+    )
+    runner._substitution_in_step_inputs = (
+        TPUModelRunner._substitution_in_step_inputs.__get__(runner)
+    )
+    n = 4
+    li = torch.arange(n, dtype=torch.int32)
+    input_ids = torch.zeros(n, dtype=torch.int32)
+    idx = np.arange(n, dtype=np.int32)
+    out = TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
+    assert out is input_ids
+    assert runner._pending_substitution[0] is source
+    assert runner._subst_extract_out is None
+    # Without an accepting adapter the runner substitutes itself.
+    runner.model_adapter = None
+    assert not runner._substitution_in_step_inputs()
+    monkeypatch.setattr(
+        tpu_runner, "_subst_prefix_extract_compiled", lambda *a: ("ids", "drafts")
+    )
+    runner._pending_substitution = None
+    out = TPUModelRunner._substitute_fresh_ids(runner, input_ids, idx, idx, (li, li))
+    assert out == "ids"
+    assert runner._pending_substitution is None
+
+
 def test_sample_verify_chunk_gets_the_chunk_context_and_can_own_offsets():
     """sample_tokens' verify loop hands the hook the chunk's mamba slot
     groups, request count and drafter chunk; a (tokens, read_offsets) return
@@ -430,6 +482,102 @@ def test_execute_model_skips_verify_logits_when_a_request_wants_logprobs():
     runner, _so, _mds = _verify_step(hooks, max_num_logprobs=1)
     assert hooks.calls == []
     assert all(lg[0] == "stock" for lg in runner.execute_model_state.logits_list)
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_step_substitution_sources_need_fast_token_substitution(monkeypatch, fast):
+    """Without fast token substitution `_substitute_fresh_ids` never hands the
+    substitution to the adapter, so there is no source for it to warm."""
+    turn_on(monkeypatch, subst_fresh_ids=True, subst_extract_fused=True)
+    runner = NS(
+        _fast_token_substitution=fast,
+        _is_async_drafter=True,
+        model_adapter=_AcceptingAdapter(),
+        supports_mm_inputs=False,
+        _pp_is_first=True,
+        max_num_reqs=8,
+        speculative_config=NS(num_speculative_tokens=3),
+    )
+    runner._substitution_in_step_inputs = (
+        TPUModelRunner._substitution_in_step_inputs.__get__(runner)
+    )
+    sources = TPUModelRunner._step_substitution_sources(runner)
+    assert sources == ([(32, torch.int32)] if fast else [])
+
+
+class _SubstitutingAdapter:
+    """An adapter whose input program substitutes the step's ids and gathers
+    the verified drafts (`accepts_substitution`)."""
+
+    def __init__(self):
+        self.snapshots = []
+        self.token_store = torch.zeros(4, dtype=torch.int32)
+
+    def accepts_substitution(self):
+        return True
+
+    def begin_step(self):
+        return self.token_store
+
+    def prepare_inputs(self, snapshot):
+        self.snapshots.append(snapshot)
+        row = snapshot.row_start
+        return {
+            "chunk": row,
+            "substituted_input_ids": torch.full((4,), 10 + row, dtype=torch.int32),
+            "verified_draft_token_ids": torch.full((2,), 20 + row),
+        }
+
+
+@pytest.mark.parametrize("seed_late", [False, True])
+def test_execute_model_hands_the_substitution_to_the_adapter(monkeypatch, seed_late):
+    """With the substitution left to the adapter, each chunk's snapshot
+    carries the parked source and indices; its substituted ids feed the
+    forward and its drafts become the chunk's verified drafts. With
+    seed_copies_late the chunk's seed copies are staged once, after the
+    adapter's input program."""
+    turn_on(
+        monkeypatch,
+        subst_fresh_ids=True,
+        subst_extract_fused=True,
+        seed_copies_late=seed_late,
+    )
+    adapter = _SubstitutingAdapter()
+    staged = []
+
+    def stage_late(_so, start_index, _num_reqs):
+        # Staged after this chunk's input program ran.
+        staged.append((start_index, len(adapter.snapshots)))
+
+    pending = []
+
+    def substitute(runner, input_ids, cur, pre, extract_indices=None):
+        """`_substitute_fresh_ids` with an adapter that accepts it."""
+        assert extract_indices is not None  # subst_extract_fused
+        sub = (torch.arange(8), *extract_indices)
+        pending.append(sub)
+        runner._pending_substitution = sub
+        return input_ids
+
+    def setup(runner):
+        runner._apply_async_token_substitution = functools.partial(substitute, runner)
+
+    runner, _so, mds = _verify_step(
+        ModelHooks(),
+        cur_input_indices=np.arange(3, dtype=np.int32),
+        model_adapter=adapter,
+        scheduler_config=NS(async_scheduling=True),
+        _unmap_disjoint_async_results=lambda: None,
+        _stage_seed_copies_late=stage_late,
+        setup=setup,
+    )
+    assert staged == ([(0, 1), (1, 2)] if seed_late else [])
+    assert [s.substitution for s in adapter.snapshots] == pending
+    assert len(pending) == 2
+    forwarded = [c.kwargs["input_ids"] for c in runner.forward_model.call_args_list]
+    assert [ids.tolist() for ids in forwarded] == [[10] * 4, [11] * 4]
+    assert [md.draft_token_ids.tolist() for md in mds] == [[20, 20], [21, 21]]
+    assert runner._pending_substitution is None
 
 
 def test_initialize_kv_cache_calls_on_kv_cache_config(monkeypatch):
