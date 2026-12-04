@@ -340,3 +340,15 @@ def test_min_rows_keeps_placeholders(monkeypatch):
             fn, make_args, flag="TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS",
             monkeypatch=monkeypatch, num_tokens=(40, 48), values=(0, 32),
         )
+
+
+@pytest.mark.parametrize("per_rank", [6, 16, 36])
+def test_verify_block_rows_matches_block_slice(per_rank):
+    """The row gather (blocks that are not whole 16-row tiles) and the block
+    reshape (whole tiles) return the same rows as a plain slice."""
+    tp = 4
+    x = torch.randn(tp * per_rank, 40)
+    for r in range(tp):
+        rank = torch.tensor([r], dtype=torch.int32)
+        got = rs._verify_block_rows(x, rank, per_rank)
+        assert torch.equal(got, x[r * per_rank : (r + 1) * per_rank])
