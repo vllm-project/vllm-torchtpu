@@ -991,12 +991,14 @@ _BM_LAYOUT = BlockMajorPoolLayout(
 _BM_POOL_INDEX = 1
 
 
-def _reset_kernel_registry(monkeypatch):
+def _reset_kernel_registry(monkeypatch, mesh_selection=None):
+    """Empty the shared registry. Each build gets a new mesh unless
+    `mesh_selection` is given, which every build then shares."""
     monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", {})
     monkeypatch.setattr(
         PallasAttentionBackendImpl,
         "_select_kernel_mesh",
-        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+        staticmethod(lambda _mesh, _pcp: mesh_selection or (object(), object(), None)),
     )
 
 
@@ -1168,21 +1170,35 @@ def test_build_rpa_kernel_binds_no_prefill_stage_without_support(
 def test_build_rpa_kernel_keys_the_registry_on_the_prefill_stage(
     monkeypatch, cpu_vllm_config_context
 ):
-    impl = _impl()
-    _reset_kernel_registry(monkeypatch)
+    # The registry is shared by all layers. Build every layer on one mesh, so
+    # only `chunk_prefill_size` tells their registry keys apart.
+    _reset_kernel_registry(monkeypatch, mesh_selection=(object(), object(), None))
 
-    impl.chunk_prefill_size = 16
-    first = _build_capturing_prefill_stage(monkeypatch, impl)
-    impl.chunk_prefill_size = None
-    second = _build_capturing_prefill_stage(monkeypatch, impl)
+    def build(chunk_prefill_size):
+        impl = _impl()
+        impl.chunk_prefill_size = chunk_prefill_size
+        return impl, _build_capturing_prefill_stage(monkeypatch, impl)
 
-    # A kernel without the stage is a different op.
-    assert len(first) == len(second) == 1
-    assert "chunk_prefill_size" not in second[0].keywords
-    assert impl.fixed_length_stage(16) is None
-    impl.chunk_prefill_size = 16
-    assert _build_capturing_prefill_stage(monkeypatch, impl) == []  # cache hit
-    assert impl.fixed_length_stage(16) == "prefill"
+    with_stage, (with_stage_fn,) = build(16)
+    without_stage, (without_stage_fn,) = build(None)
+    # A layer without the stage must not reuse the op that has it.
+    assert with_stage_fn.keywords["chunk_prefill_size"] == 16
+    assert "chunk_prefill_size" not in without_stage_fn.keywords
+    assert without_stage.rpa_kernel is not with_stage.rpa_kernel
+    assert len(PallasAttentionBackendImpl._kernel_registry) == 2
+    assert with_stage.fixed_length_stage(16) == "prefill"
+    assert without_stage.fixed_length_stage(16) is None
+
+    # Another layer with the same stage reuses the registered op.
+    again, registered = build(16)
+    assert registered == []
+    assert again.rpa_kernel is with_stage.rpa_kernel
+
+    # A layer whose size changes builds again rather than keeping its cached
+    # kernel, and gets the matching registered op.
+    with_stage.chunk_prefill_size = None
+    assert _build_capturing_prefill_stage(monkeypatch, with_stage) == []
+    assert with_stage.rpa_kernel is without_stage.rpa_kernel
 
 
 @pytest.mark.parametrize("pcp", [4, 16])
