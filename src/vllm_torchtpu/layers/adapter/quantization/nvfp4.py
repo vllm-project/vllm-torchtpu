@@ -41,11 +41,15 @@ Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 
 from __future__ import annotations
 
+import importlib
+import math
+import zlib
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import vllm.model_executor.kernels.linear as linear_kernels
 import vllm.model_executor.layers.quantization.modelopt as modelopt_module
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
@@ -74,7 +78,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
@@ -94,14 +98,19 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
 from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    EXPERT_REPLICA_PLAN_ATTR,
+    EXPERT_REPLICAS_ATTR,
+    EXPERTS_START_ATTR,
     RaggedA2AArmOptions,
     RaggedA2ALayerInput,
     admission_from_layer,
     arm_ragged_a2a,
     disarm_ragged_a2a,
     ragged_a2a_enabled,
+    ragged_a2a_refusal_reason,
     ragged_a2a_supported,
     run_ragged_a2a_layer,
+    supports_replica_balance,
 )
 from vllm_torchtpu.layers.core.quant_methods import NVFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
@@ -122,6 +131,49 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+_DUMMY_EXPERT_SEED_STRIDE = 104729
+_DUMMY_FP4_SIGN_MASK = 0x88
+_DUMMY_FP4_HALF_BITS = 0x11
+_DUMMY_U8_HIGH = 256
+_DUMMY_SCALE_STEP = 0.25
+_DUMMY_SCALE_LEVELS = 4
+_DUMMY_GLOBAL_MOD = 7
+_DUMMY_GLOBAL_SPREAD = 0.1
+# Fused scatter-combine MLP kernels require weight quantization blocks at least
+# as wide as the active TPU MXU column dimension (256 on TPU v6e and v7x; 128
+# floor on host-only CPU environments).
+_MIN_REPLICA_NVFP4_BLOCK_SIZE = 128
+
+
+def _min_replica_nvfp4_block_size() -> int:
+    """Return the active chip's minimum NVFP4 requant block size for copy slots.
+
+    Resolves MXU column width from ``TPU_ACCELERATOR_TYPE`` when configured, or
+    from the live TPU device when available, falling back to 128 on host-only
+    CPU environments without initializing PJRT.
+    """
+    accel = envs.TPU_ACCELERATOR_TYPE
+    if accel:
+        tpu_info = importlib.import_module("vllm_torchtpu.tpu_info")
+        try:
+            chip = tpu_info.parse_chip_version(accel)
+        except ValueError:
+            return _MIN_REPLICA_NVFP4_BLOCK_SIZE
+        pltpu = importlib.import_module("jax.experimental.pallas.tpu")
+        return max(
+            _MIN_REPLICA_NVFP4_BLOCK_SIZE,
+            int(pltpu.get_tpu_info_for_chip(chip, 1).mxu_column_size),
+        )
+    if torch.accelerator.is_available():
+        accel_device = torch.accelerator.current_accelerator()
+        if accel_device is not None and accel_device.type == "tpu":
+            pltpu = importlib.import_module("jax.experimental.pallas.tpu")
+            return max(
+                _MIN_REPLICA_NVFP4_BLOCK_SIZE,
+                int(pltpu.get_tpu_info().mxu_column_size),
+            )
+    return _MIN_REPLICA_NVFP4_BLOCK_SIZE
 
 
 def _to_kernel_scale(scale_f32: torch.Tensor) -> torch.Tensor:
@@ -332,9 +384,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
+    supports_expert_replicas: bool = True
     # False for layers whose model calls gmm_v2 itself: an admitted fused EP op
     # would requantize the experts to its block size and never run.
     allow_fused_ep: bool = True
+
+    @property
+    def min_replica_requant_block_size(self) -> int:
+        """Minimum ``MOE_REQUANTIZE_BLOCK_SIZE`` required for NVFP4 copy slots."""
+        return _min_replica_nvfp4_block_size()
 
     def __init__(self, quant_config: VllmNvfp4Config, moe_config):
         # Skip ModelOptNvFp4FusedMoE.__init__ (it selects a GPU experts backend).
@@ -410,6 +468,97 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             )
         return activation_str
 
+    def _seed_dummy_placed_weights(self, layer: TpuRoutedExperts) -> None:
+        """Seed dummy NVFP4 weights per logical expert ID for placed copy slots.
+
+        When ``load_format == 'dummy'`` and ``expert_placement`` places copy
+        slots on ``layer``, each local slot draws from a CPU PRNG seeded solely
+        by its logical checkpoint expert ID so every copy slot carries its
+        primary's exact weights and scales across all EP ranks.
+
+        Args:
+            layer: RoutedExperts layer prior to scale fusion and FP4 unpack.
+        """
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or cfg.load_config is None:
+            return
+        if cfg.load_config.load_format != "dummy":
+            return
+        applied = expert_placement.applied_layer_placement(layer)
+        if applied is None:
+            return
+        placement, layer_idx, rank = applied
+        if placement.copies_per_rank == 0:
+            return
+        ranks = placement.ranks(layer_idx)
+        if ranks is None:
+            return
+        held = ranks[rank]
+        model_seed = (
+            int(cfg.model_config.seed)
+            if cfg.model_config is not None and cfg.model_config.seed is not None
+            else 0
+        )
+        base_seed = zlib.crc32(str(layer.layer_name).encode()) + model_seed
+        generators = [
+            torch.Generator(device="cpu").manual_seed(
+                base_seed + int(expert_id) * _DUMMY_EXPERT_SEED_STRIDE
+            )
+            for expert_id in held
+        ]
+        for packed_param, scale_param, global_param in (
+            (layer.w13_weight, layer.w13_weight_scale, layer.w13_weight_scale_2),
+            (layer.w2_weight, layer.w2_weight_scale, layer.w2_weight_scale_2),
+        ):
+            packed = packed_param.data
+            values = torch.stack(
+                [
+                    torch.randint(
+                        0,
+                        _DUMMY_U8_HIGH,
+                        packed.shape[1:],
+                        dtype=torch.uint8,
+                        device="cpu",
+                        generator=gen,
+                    )
+                    for gen in generators
+                ]
+            )
+            values.bitwise_and_(_DUMMY_FP4_SIGN_MASK).bitwise_or_(_DUMMY_FP4_HALF_BITS)
+            packed.copy_(values.to(packed.device))
+            scales = torch.stack(
+                [
+                    (
+                        torch.randint(
+                            1,
+                            _DUMMY_SCALE_LEVELS + 1,
+                            scale_param.shape[1:],
+                            dtype=torch.int32,
+                            device="cpu",
+                            generator=gen,
+                        ).to(torch.float32)
+                        * _DUMMY_SCALE_STEP
+                    ).to(scale_param.dtype)
+                    for gen in generators
+                ]
+            )
+            scale_param.data.copy_(scales.to(scale_param.device))
+            fan_in = packed.shape[-1] * 2
+            base_global = 1.0 / math.sqrt(fan_in)
+            global_vals = torch.stack(
+                [
+                    torch.full(
+                        global_param.shape[1:],
+                        base_global
+                        * (1.0 + _DUMMY_GLOBAL_SPREAD * (int(eid) % _DUMMY_GLOBAL_MOD)),
+                        dtype=global_param.dtype,
+                        device="cpu",
+                    )
+                    for eid in held
+                ]
+            )
+            global_param.data.copy_(global_vals.to(global_param.device))
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
@@ -422,6 +571,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         )
         activation_str = self._set_tpu_activation(layer)
+        self._seed_dummy_placed_weights(layer)
 
         # --- fuse E4M3 block scale * FP32 per-tensor global -> FP32 block scale.
         # w13: global is [E, 2] (separate w1/w3 per-tensor scales); apply to the
@@ -543,6 +693,84 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
             )
 
+    @staticmethod
+    def _attach_replica_buffers(
+        layer: TpuRoutedExperts,
+        applied: tuple[expert_placement.Placement, int, int] | None,
+        *,
+        balance_supported: bool | None = None,
+    ) -> tuple[bool, bool, int]:
+        """Register replica metadata buffers on ``layer`` for Ragged A2A.
+
+        Args:
+            layer: RoutedExperts module whose weights were prepared.
+            applied: Result of ``expert_placement.applied_layer_placement``, or None.
+            balance_supported: Optional pre-computed ``supports_replica_balance``
+                result; queried from the live mesh when None.
+
+        Returns:
+            Tuple ``(has_replicas, balanced, copies_per_rank)``.
+        """
+        if applied is None or applied[0].copies_per_rank == 0:
+            layer.register_buffer(EXPERT_REPLICAS_ATTR, None, persistent=False)
+            layer.register_buffer(EXPERT_REPLICA_PLAN_ATTR, None, persistent=False)
+            return False, False, 0
+
+        placement, layer_idx, ep_rank = applied
+        copies = placement.copies_per_rank
+        device = layer.w13_weight.device
+        # Physical slot offsets include trailing copy slots per EP rank.
+        layer.register_buffer(
+            EXPERTS_START_ATTR,
+            torch.tensor(
+                ep_rank * placement.slots_per_rank,
+                dtype=torch.int32,
+                device=device,
+            ),
+            persistent=False,
+        )
+        replicas_tensor = torch.from_numpy(placement.replica_slots_array(layer_idx)).to(
+            device
+        )
+        plan_tensor: torch.Tensor | None = None
+        can_balance = (
+            supports_replica_balance(
+                topk=layer.moe_config.experts_per_token,
+                slots_per_rank=placement.slots_per_rank,
+            )
+            if balance_supported is None
+            else balance_supported
+        )
+        if can_balance:
+            try:
+                plan_np = placement.replica_plan_for_layer(layer_idx)
+            except ValueError as err:
+                logger.warning(
+                    "Disabling per-step replica balancing for %s; falling back "
+                    "to static replica routing: %s",
+                    layer.layer_name,
+                    err,
+                )
+            else:
+                plan_tensor = torch.from_numpy(plan_np).to(device)
+        else:
+            parallel = layer.moe_config.moe_parallel_config
+            dp_size = max(1, int(parallel.dp_size))
+            tp_size = max(1, int(parallel.ep_size) // dp_size)
+            logger.warning_once(
+                "Disabling per-step replica balancing for %s (dp=%d tp=%d "
+                "topk=%d slots_per_rank=%d); falling back to static replica "
+                "routing.",
+                layer.layer_name,
+                dp_size,
+                tp_size,
+                layer.moe_config.experts_per_token,
+                placement.slots_per_rank,
+            )
+        layer.register_buffer(EXPERT_REPLICAS_ATTR, replicas_tensor, persistent=False)
+        layer.register_buffer(EXPERT_REPLICA_PLAN_ATTR, plan_tensor, persistent=False)
+        return True, plan_tensor is not None, copies
+
     def _arm_ragged_a2a(
         self,
         layer: TpuRoutedExperts,
@@ -551,8 +779,16 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         served_by_other_kernel: bool,
     ) -> None:
         """Arm Ragged A2A and owner combine for ``layer`` when all guards pass."""
+        applied = expert_placement.applied_layer_placement(layer)
+        copies = applied[0].copies_per_rank if applied is not None else 0
         if not ragged_a2a_enabled():
             disarm_ragged_a2a(self, layer)
+            if copies > 0:
+                msg = (
+                    f"expert placement: {layer.layer_name} configures {copies} "
+                    "copy slot(s) per rank, which requires TPU_MOE_RAGGED_A2A=1"
+                )
+                raise ValueError(msg)
             return
         admission = admission_from_layer(
             layer,
@@ -561,12 +797,36 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             allow_fused_ep=self.allow_fused_ep,
             served_by_other_kernel=served_by_other_kernel,
         )
+        if ragged_a2a_refusal_reason(layer, admission) is not None:
+            arm_ragged_a2a(
+                self,
+                layer,
+                activation_str,
+                admission,
+                RaggedA2AArmOptions(scaled=True),
+            )
+            if copies > 0:
+                msg = (
+                    f"expert placement: {layer.layer_name} configures {copies} "
+                    "copy slot(s) per rank, but Ragged A2A cannot arm for this layer"
+                )
+                raise ValueError(msg)
+            return
+        has_replicas, balanced, resolved_copies = self._attach_replica_buffers(
+            layer, applied
+        )
         arm_ragged_a2a(
             self,
             layer,
             activation_str,
             admission,
-            RaggedA2AArmOptions(scaled=True),
+            RaggedA2AArmOptions(
+                scaled=True,
+                replicas=has_replicas,
+                balanced=balanced,
+                copies_per_rank=resolved_copies,
+                conflict_error=ValueError if copies > 0 else NotImplementedError,
+            ),
         )
 
     def apply_monolithic(

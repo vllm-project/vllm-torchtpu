@@ -292,6 +292,22 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
 
+def test_patch_copy_slot_hook_ordered_after_expert_map_host_lookup() -> None:
+    """Verify ``patch_copy_slot_hook`` runs at ``_ACTIVE`` after host lookup."""
+    reg = _load_registry()
+    active_stages = reg.__dict__["_ACTIVE"]
+    by_target = {patch.target: idx for idx, patch in enumerate(reg.PATCHES)}
+    host_lookup_target = "vllm_torchtpu:_patch_expert_map_host_lookup"
+    copy_hook_target = (
+        "vllm_torchtpu.layers.adapter.expert_placement:patch_copy_slot_hook"
+    )
+    assert host_lookup_target in by_target
+    assert copy_hook_target in by_target
+    assert by_target[copy_hook_target] > by_target[host_lookup_target]
+    copy_patch = reg.PATCHES[by_target[copy_hook_target]]
+    assert copy_patch.stages == active_stages
+
+
 def test_plugin_import_sets_environment_before_jax():
     import os
     import subprocess
