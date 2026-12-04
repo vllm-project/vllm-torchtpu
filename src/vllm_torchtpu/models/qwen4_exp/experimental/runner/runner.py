@@ -130,6 +130,7 @@ from vllm_torchtpu.runner import (
     spec_boundary_state,
 )
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import seedfix as _seedfix
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.model_adapters import ModelInputSnapshot
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming, _PendingTiming
@@ -1840,6 +1841,18 @@ class Qwen38Runner(TPUModelRunner):
                 device=logits.device,
                 generator=sampling_generator,
             )
+            seed_plan = getattr(self, "_seed_plan", None)
+            if seed_plan is not None:
+                _seedfix.overlay_verify(
+                    self,
+                    seed_plan,
+                    bonus_u,
+                    accept_u,
+                    recover_u,
+                    cur_start_idx,
+                    cur_end_idx,
+                    md,
+                )
             uniforms = (bonus_u, accept_u, recover_u)
         args = (
             logits,
@@ -4297,6 +4310,14 @@ class Qwen38Runner(TPUModelRunner):
 
         # Used to keep rand draws consistent across TP ranks.
         sampling_generator = self._get_sampling_generator()
+        # q38 L4 SEEDFIX (runner/seedfix.py): requests with their own seed
+        # overwrite their slices of the shared draws with their own generator's
+        # pieces (drawn here, one fixed set per request and step).
+        self._seed_plan = (
+            _seedfix.build_plan(self, scheduler_output)
+            if self.input_batch.generators
+            else None
+        )
 
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
@@ -4567,7 +4588,9 @@ class Qwen38Runner(TPUModelRunner):
             # Rewind the generator state as if the token was not sampled.
             if seq_len < req_state.num_tokens:
                 generator = self.input_batch.generators.get(i)
-                if generator is not None:
+                # q38 L4 SEEDFIX: with the flag on a partial row drew nothing
+                # (seedfix.build_plan), so there is nothing to rewind.
+                if generator is not None and not _seedfix.enabled():
                     # This relies on cuda-specific torch-internal impl details
                     generator.set_offset(generator.get_offset() - 4)
                 # Record the index of the request that should not be sampled,
