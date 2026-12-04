@@ -265,6 +265,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _staged: StagedTransferScheduler | None = None
     _write_back: WriteBackScheduler | None = None
     _host_store: HostStoreTuning = HostStoreTuning()
+    # `HostStoreTuning.lru_refresh` == 2: refresh a finished request's chain.
+    _lru_refresh_on_finish = False
     # late_store only: blocks the pool hands out between two connector metas.
     _fresh_block_ids: set[int] | None = None
 
@@ -302,12 +304,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self._raiden_manager,
                 self.config.blocks_per_chunk,
                 self._finished_storable_chunks,
+                on_flush=self._touch_on_flush,
             )
         self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
         if self._host_store != HostStoreTuning():
             logger.info(
                 "TPURaidenOffloadingConnector: host-store tuning on: %s",
                 self._host_store.non_default(),
+            )
+        self._lru_refresh_on_finish = self._host_store.lru_refresh >= 2
+        if self._host_store.lru_refresh:
+            logger.info(
+                "TPURaidenOffloadingConnector: lru_refresh=%d (refresh resident "
+                "keys on store: %s, on request finish: %s)",
+                self._host_store.lru_refresh,
+                self._host_store.lru_refresh >= 1,
+                self._lru_refresh_on_finish,
             )
         # Staged multi-shape offload: the scheduler owns the staging rows.
         staging_blocks = spec.staging_blocks
@@ -560,6 +572,37 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             finished_load_jobs=finished_loads,
             failed_load_req_ids=failed_load_req_ids,
         )
+
+    def request_finished(self, request: Request, *args, **kwargs):
+        if self._lru_refresh_on_finish:
+            self._refresh_chain(request.request_id)
+        elif self._host_store.touch_on_finish and self._write_back is None:
+            # Write-back refreshes at the flush instead (`_touch_on_flush`):
+            # a held chain is device-resident, and refreshing it now would put
+            # host duplicates of live chains ahead of idle conversations'.
+            self._refresh_chain(request.request_id)
+        return super().request_finished(request, *args, **kwargs)
+
+    def _touch_on_flush(self, req_id: str) -> None:
+        """`touch_on_finish` in write-back mode: refresh a held request's
+        resident chain as its store is flushed, so its head is not left older
+        on the host than the tail chunks this flush stores. (With
+        `lru_refresh: 2` the finish already refreshed it.)"""
+        if self._host_store.touch_on_finish and not self._lru_refresh_on_finish:
+            self._refresh_chain(req_id)
+
+    def _refresh_chain(self, req_id: str) -> None:
+        """Refresh the request's host-resident leading chain, head last
+        (`RaidenOffloadingManager.touch`), eagle groups skipped."""
+        req_status = self._req_status.get(req_id)
+        if req_status is None:
+            return
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            if group_config.is_eagle_group or not group_state.offload_keys:
+                continue
+            self._raiden_manager.touch(group_state.offload_keys)
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
