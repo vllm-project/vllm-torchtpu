@@ -338,6 +338,8 @@ if TYPE_CHECKING:
     VLLM_TPU_HOST_GC: str = ""
     VLLM_TPU_HOST_GC_AFTER: int = 500
     VLLM_TPU_HOST_GC_GEN0: int = 50000
+    VLLM_TPU_L6_STEADY_STEP: bool = False
+    VLLM_TPU_L6_STEADY_STEP_CHECK: int = 0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
 
@@ -2081,6 +2083,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HOST_GC": env_str("VLLM_TPU_HOST_GC", ""),
     "VLLM_TPU_HOST_GC_AFTER": env_nonnegative_int("VLLM_TPU_HOST_GC_AFTER", 500),
     "VLLM_TPU_HOST_GC_GEN0": env_nonnegative_int("VLLM_TPU_HOST_GC_GEN0", 50000),
+    # q38 L6-STEADY remainder (RBPAR port, runner/l6_steady.py): reuse the
+    # reorder + chunk count of an unchanged pure decode / verify batch and skip
+    # vLLM's batch reorder when it is provably a no-op. The attention-metadata
+    # part of the private lever is this tree's VLLM_TPU_STEADY_* keys. Default
+    # off. Host-only.
+    "VLLM_TPU_L6_STEADY_STEP": env_bool("VLLM_TPU_L6_STEADY_STEP", default=False),
+    # Diagnostic: every N fast steps also run the full path and compare; a
+    # mismatch turns L6_STEADY_STEP off for the process. 0 (default) never.
+    "VLLM_TPU_L6_STEADY_STEP_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_STEADY_STEP_CHECK", 0
+    ),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
