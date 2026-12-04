@@ -489,6 +489,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         self._decode_rows_model: torch.nn.Module | None = None
         self._decode_rows_warm = False
         self._draft_step0_warm = False
+        self._draft_head_owner: torch.nn.Module | None = None
+        self._skip_write_modules: list[torch.nn.Module] | None = None
         self._draft_asm: Any = None
         if getattr(
             shared_envs, "VLLM_TPU_DRAFT_ASM_FOLD", False
@@ -553,6 +555,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._draft_head_owner = self._resolve_draft_head_owner()
         # MOE_FUSED_EP_SORTED_GATHER: the shared EP MoE's device order.
         sg = shared_envs.MOE_FUSED_EP_SORTED_GATHER  # experimental-env-read: MoE
         if mk_envs.VLLM_TPU_MK_DRAFT_FUSED_LOOP and not sg:
