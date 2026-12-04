@@ -654,6 +654,10 @@ def prepare_routed_gmm_inputs(
                     if _VALID_COUNT_FROM_SORT and sorted_valid_count is not None
                     else group_sizes_local.sum(dtype=jnp.int32)[None],
                 )
+            elif bucket_counts is not None and defer_bounded_permute:
+                # TPU_MOE_DECODE_STREAM_FOLD_ANY_T: the folded kernel gathers
+                # the routed rows itself (its fallback builds this dense form).
+                x = None
             elif bucket_counts is not None:
                 onehot = (
                     jax.nn.one_hot(
@@ -1654,8 +1658,14 @@ def _stream_fold_plan(
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
         or rows > onehot_moe_permute_threshold
-        or not _use_bounded_onehot(num_tokens, rows, hidden_states)
     ):
+        return None
+    bounded = _use_bounded_onehot(num_tokens, rows, hidden_states)
+    any_t = (
+        envs.TPU_MOE_DECODE_STREAM_FOLD_ANY_T
+        and num_tokens >= envs.TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS
+    )
+    if not (bounded or any_t):
         return None
     chunk, slots, max_m = stream
     w1_scale = w1_scale if w1_scale is None or w1_scale.ndim == 4 else w1_scale[:, :, None]
@@ -1670,10 +1680,18 @@ def _stream_fold_plan(
         max_rcap = min(max_rcap, large) if max_rcap else large
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap,
+        max_rcap, any_t=any_t,
     )
     if rcap is None:
         return None
+    if any_t and (num_tokens, -1) not in _fold_logged:
+        _fold_logged.add((num_tokens, -1))
+        logger.info(
+            "TPU_MOE_DECODE_STREAM_FOLD_ANY_T on: T=%d routed rows %d, rows in "
+            "VMEM %d, %s permute fallback",
+            num_tokens, rows, rcap,
+            "none" if rcap >= rows else ("bounded" if bounded else "dense"),
+        )
     if (num_tokens, rcap) not in _fold_logged:
         _fold_logged.add((num_tokens, rcap))
         logger.info(
@@ -1731,7 +1749,24 @@ def _stream_fold_moe(
         )
 
     def unfolded():
-        x = bounded_onehot_permute(hidden_states, argsort_revert_indices, valid_count)
+        if _use_bounded_onehot(num_tokens, num_tokens * topk, hidden_states):
+            x = bounded_onehot_permute(
+                hidden_states, argsort_revert_indices, valid_count
+            )
+        else:
+            # TPU_MOE_DECODE_STREAM_FOLD_ANY_T bucket the bounded kernels do
+            # not lay out: the dense one-hot permute prepare_routed_gmm_inputs
+            # runs there unfolded.
+            onehot = (
+                jax.nn.one_hot(
+                    argsort_revert_indices.reshape(num_tokens, topk),
+                    argsort_revert_indices.size,
+                    dtype=hidden_states.dtype,
+                )
+                .sum(axis=1)
+                .T
+            )
+            x = onehot @ _zero_non_finite(hidden_states)
         return moe_gmm(
             x, w1, w1_scale, None, w2, w2_scale, None, group_sizes,
             argsort_revert_indices, topk_weights_flat, valid_mask_flat,

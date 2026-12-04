@@ -1577,6 +1577,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP", 512
     ),
+    # TPU_MOE_DECODE_STREAM_FOLD_COMBINE at any decode bucket T (a multiple
+    # of 8), not only T = 128/256/384/512: the hidden staging takes a static
+    # partial last block and the routed-row cap rounds T * topk up to whole
+    # 128-row slot blocks. Buckets the bounded one-hot kernels cannot lay out
+    # (T % 128 != 0 up to 256 tokens) fold from the dense one-hot path; a
+    # step with more valid rows than the cap runs that dense path as before.
+    # Same values. Off by default.
+    "TPU_MOE_DECODE_STREAM_FOLD_ANY_T": env_bool(
+        "TPU_MOE_DECODE_STREAM_FOLD_ANY_T", default=False
+    ),
+    # Smallest decode bucket TPU_MOE_DECODE_STREAM_FOLD_ANY_T folds (48 by
+    # default: c4/c16 buckets up to T40 keep the route_prep path).
+    "TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS": env_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS", 48
+    ),
     # gmm_decode_stream_fold: move epilogue work under the first weight
     # chunks' DMA. "+"-joined items: "comb" builds the combine matrix in the
     # prologue, "mask" zeroes the unwritten routed-buffer blocks there so the
