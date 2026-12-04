@@ -231,6 +231,10 @@ if TYPE_CHECKING:
     TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
     VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
     VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
+    VLLM_TPU_STAGE_TIMING_OFF: bool = False
+    VLLM_TPU_CPU_PIN: str = "off"
+    VLLM_TPU_CPU_PIN_RESERVE: int = 2
+    VLLM_TPU_CPU_PROBE_S: float = 0.0
 
 
 def env_with_choices(
@@ -1448,6 +1452,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replay so ranks only wait on peers tracing the same subgraph.
     "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
         "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
+    ),
+    # Disable runner stage timing completely (no TpuEvent.record() even with a
+    # KV connector sink).
+    "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
+    # Worker CPU pinning mode ("off", "numa", or "slice") + reserve cores + probe.
+    "VLLM_TPU_CPU_PIN": lambda: os.getenv("VLLM_TPU_CPU_PIN", "off").strip().lower()
+    or "off",
+    "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
+    "VLLM_TPU_CPU_PROBE_S": lambda: max(
+        0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
     ),
 }
 
