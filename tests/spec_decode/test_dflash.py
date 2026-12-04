@@ -622,6 +622,24 @@ def _padding_mask_at_draft_forward(proposer, run, num_rows: int) -> list[bool]:
     return seen[0]
 
 
+def test_draft_query_ranges_are_empty_past_the_live_requests():
+    """With a draft that opts in, padding request slots get empty query
+    ranges (the boundaries repeat the last live offset); other drafts keep
+    every slot live."""
+    proposer = _make_proposer(draft_tp=1)  # block 5
+    assert proposer._get_static_attn_tensors(8, 2)[0].tolist() == [
+        5 * i for i in range(9)
+    ]
+    proposer.draft_model = SimpleNamespace(skips_padding_draft_slots=True)
+    qsl, rd = proposer._get_static_attn_tensors(8, 2)
+    assert qsl.tolist() == [0, 5, 10, 10, 10, 10, 10, 10, 10]
+    assert rd.tolist() == [0, 0, 8]
+    assert proposer._get_static_attn_tensors(8, 2)[0] is qsl
+    assert proposer._get_static_attn_tensors(8, 8)[0].tolist() == [
+        5 * i for i in range(9)
+    ]
+
+
 def test_propose_marks_padding_for_draft_rows():
     proposer = _make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 3

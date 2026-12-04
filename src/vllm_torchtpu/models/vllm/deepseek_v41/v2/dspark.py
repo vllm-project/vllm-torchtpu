@@ -332,6 +332,9 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
 
     # Its MoE layers use EP even when the draft itself has TP=1.
     requires_dp_collective_pairing = True
+    # Its CSA2 draft attention, SWA metadata and KV publish take padded
+    # request slots as empty query ranges (`DFlashProposer` draft metadata).
+    skips_padding_draft_slots = True
     has_own_embed_tokens = False
     has_own_lm_head = False
     owns_context_kv = True

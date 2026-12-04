@@ -110,8 +110,9 @@ class DFlashProposer:
         self._draft_has_moe_cache: bool | None = None
         self._draft_attn_layer_names: set[str] | None = None
         self.draft_chunks: list[DraftChunkInputs] | None = None
+        # Keyed by (padded request slots, live requests).
         self._static_attn_tensors_cache: dict[
-            int, tuple[torch.Tensor, torch.Tensor]
+            tuple[int, int], tuple[torch.Tensor, torch.Tensor]
         ] = {}
         # Keyed by (num_tokens, num_reqs, num_blocks); one entry per replay
         # shape, see `_dummy_kv_update_inputs`.
@@ -133,23 +134,27 @@ class DFlashProposer:
         return self._query_block_size(self.speculative_config.num_speculative_tokens)
 
     def _get_static_attn_tensors(
-        self, padded_num_reqs: int
+        self, padded_num_reqs: int, num_reqs: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fetch or create persistent static TPU tensors for draft
-        attention metadata.
+        attention metadata. With a draft model that sets
+        `skips_padding_draft_slots`, request slots past ``num_reqs`` get
+        empty query ranges (boundaries repeat the last live offset), so its
+        attention and KV writes skip them; other drafts see every slot live.
         """
-        if padded_num_reqs not in self._static_attn_tensors_cache:
-            qsl = (
-                torch.arange(
-                    padded_num_reqs + 1, dtype=torch.int32, device=self.runner.device
-                )
-                * self.block_size
+        if not getattr(self.draft_model, "skips_padding_draft_slots", False):
+            num_reqs = padded_num_reqs
+        key = (padded_num_reqs, min(num_reqs, padded_num_reqs))
+        if key not in self._static_attn_tensors_cache:
+            # Built on the host and copied once: a pair first seen while
+            # serving adds no device ops to the step.
+            qsl = torch.arange(padded_num_reqs + 1, dtype=torch.int32).clamp(max=key[1])
+            rd = torch.tensor([0, 0, padded_num_reqs], dtype=torch.int32)
+            self._static_attn_tensors_cache[key] = (
+                (qsl * self.block_size).to(self.runner.device),
+                rd.to(self.runner.device),
             )
-            rd = torch.tensor(
-                [0, 0, padded_num_reqs], dtype=torch.int32, device=self.runner.device
-            )
-            self._static_attn_tensors_cache[padded_num_reqs] = (qsl, rd)
-        return self._static_attn_tensors_cache[padded_num_reqs]
+        return self._static_attn_tensors_cache[key]
 
     bucketed_drafts = True
 
@@ -349,7 +354,7 @@ class DFlashProposer:
         # `num_tokens_padded` is a bucket of at least one full block.
         padded_num_reqs = num_tokens_padded // self.block_size
         query_start_loc, request_distribution = self._get_static_attn_tensors(
-            padded_num_reqs
+            padded_num_reqs, chunk.num_reqs
         )
         # num_reqs must be the REAL request count: the staging walk copies
         # exactly ctx.num_reqs block-table rows, and rows beyond the live
@@ -843,7 +848,12 @@ class DFlashProposer:
         actual_num_reqs = num_tokens // block_size
 
         num_tokens_per_req = num_tokens // actual_num_reqs
-        query_lens = [num_tokens_per_req] * actual_num_reqs
+        if getattr(self.draft_model, "skips_padding_draft_slots", False):
+            # Every slot is padding: empty query ranges, as in a real step's
+            # padding slots (`_get_static_attn_tensors`).
+            query_lens = [0] * actual_num_reqs
+        else:
+            query_lens = [num_tokens_per_req] * actual_num_reqs
         query_start_loc = torch.cumsum(
             torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
         ).to(runner.device)
