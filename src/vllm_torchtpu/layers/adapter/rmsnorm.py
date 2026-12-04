@@ -668,14 +668,19 @@ def arm_norm_qkva(model: torch.nn.Module) -> int:
         # tiled by 1024, so reshaping it per call is a real relayout: 0.6 us
         # each where XLA puts the result in HBM (16- and 32-row programs).
         # Rows built once here need none.
+        from vllm_torchtpu.utils import fresh_buffer
+
         for name, t in (
             ("_nq_lnw", ln_in.weight),
             ("_nq_ws", cast(torch.Tensor, qkv.weight_scale).float()),
             ("_nq_qa", cast(torch.Tensor, q_norm.weight)),
             ("_nq_kva", cast(torch.Tensor, kv_norm.weight)),
         ):
+            # fresh_buffer, not .clone(): torch_tpu 0.3.0 can satisfy the clone by aliasing the 1-D
+            # buffer, which turns each row back into a per-step eager tt_jit_as_strided program
+            # (4 per layer, ~58 us of host dispatch each, measured at c1 decode on 2026-12-03).
             ln_in.register_buffer(
-                name, t.detach().reshape(1, -1).clone(), persistent=False
+                name, fresh_buffer(t.detach().reshape(1, -1)), persistent=False
             )
         ln_in._nq_ops = {
             emit: _get_norm_qkva_op(
