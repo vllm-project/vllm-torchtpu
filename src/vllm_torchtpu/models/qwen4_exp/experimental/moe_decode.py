@@ -294,6 +294,7 @@ def _layer(
     compact_pipe_min=0,
     compact_pipe_rows=32,
     prime_early=False,
+    ar_h8=None,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -301,7 +302,12 @@ def _layer(
     at least routed_min padded rows (0: none) run the kernel's routed mode;
     otherwise compact_pipe_min / compact_rows enable routed-row compaction.
     padding_mask (needs fold): rank is [1, 3], rank[0, 2] the real-row count;
-    rows from it on are computed as zero hidden states with zero route weights."""
+    rows from it on are computed as zero hidden states with zero route weights.
+    ar_h8 (MFC-AR, VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS; None = off) is
+    moe_ar_h8.config(): kernel buckets it engages emit the kernel's partial
+    (partial_sum; AR2D off there) and H8 or an XLA psum
+    (VLLM_TPU_MOE_DECODE_AR_REDUCE) reduces it in the same program; other
+    buckets are unchanged."""
     start = rank[0, 1] if expert_parallel else None
     if x.shape[0] > max_tokens:
         if padding_mask:
@@ -375,6 +381,24 @@ def _layer(
             )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
     pe = {"prime_early": True} if prime_early else {}
+    ps = False
+    if ar_h8 is not None:
+        from .collectives import moe_ar_h8
+
+        ps = moe_ar_h8.engaged(x.shape[0], x.shape[1], x.dtype, ar_h8)
+    if ps:
+        # MFC-AR: the kernel call runs no exchange; the reduce follows it.
+        ar2d = False
+        pe["partial_sum"] = True
+        logger.info(
+            "q38 MFC-AR engaged for %d tokens: fused MoE decode emits its partial "
+            "(partial_sum, no in-kernel all-reduce); %s reduces it (wire %s, %s=%d)",
+            x.shape[0],
+            "XLA psum" if ar_h8[1] == "xla" else "H8",
+            ar_h8[1],
+            "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS",
+            ar_h8[0],
+        )
     if prime_early:
         logger.info("Fused MoE decode PRIME-EARLY engaged for %d tokens", x.shape[0])
     if routed is not None:
@@ -391,11 +415,13 @@ def _layer(
         "whole experts" if ib is None else f"blocked ib={ib}",
         nb,
         mode_desc,
-        "AR2D exchange" if ar2d else "all-to-all exchange",
+        "partial exit (MFC-AR)"
+        if ps
+        else ("AR2D exchange" if ar2d else "all-to-all exchange"),
     )
     if fold != "off":
         # Operands as stored: per-call reshapes are XLA ops of their own.
-        return _kernel_body(
+        out = _kernel_body(
             rank,
             x,
             w1,
@@ -422,8 +448,9 @@ def _layer(
             **({"compact_pipe": True} if pipe else {}),
             **pe,
         )
+        return _mfcar_reduce(out, ar_h8) if ps else out
     assert not padding_mask, "padding_mask needs fold"
-    return _kernel_body(
+    out = _kernel_body(
         rank,
         x,
         w1,
@@ -444,6 +471,15 @@ def _layer(
         exact_width=exact_width,
         **pe,
     )
+    return _mfcar_reduce(out, ar_h8) if ps else out
+
+
+def _mfcar_reduce(out, ar_h8):
+    """MFC-AR: this rank's all-reduce of the kernel's [tokens, H] bf16
+    partial (H8 or XLA psum per ar_h8), over the EP axis."""
+    from .collectives import moe_ar_h8
+
+    return moe_ar_h8.reduce_partial(out, axis=EP_AXIS_NAME, cfg=ar_h8)
 
 
 def _build_op(
@@ -456,7 +492,11 @@ def _build_op(
     routed_scale: float = 1.0,
     padding_mask: bool = False,
     fp4: bool = False,
+    ar_h8: tuple | None = None,
 ):
+    """The op for one closure. ``ar_h8`` (MFC-AR) is _mfcar_config(mesh),
+    computed once at arming; None (the default, flag unset) leaves the key and
+    the closure exactly as without MFC-AR."""
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     ar2d_min = envs.FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
@@ -496,6 +536,8 @@ def _build_op(
         key = key + (("compact_pipe", pipe_min, pipe_rows),)
     if prime_early:
         key = key + (("prime_early",),)
+    if ar_h8 is not None:
+        key = key + (("q38_mfcar",) + ar_h8,)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -520,6 +562,7 @@ def _build_op(
             else {}
         ),
         **({"prime_early": True} if prime_early else {}),
+        **({} if ar_h8 is None else {"ar_h8": ar_h8}),
     )
     if prime_early:
         logger.info(
@@ -588,6 +631,39 @@ def _build_op(
     op.register_fake(_fake)
     _OPS[key] = op
     return op
+
+
+def _mfcar_config(mesh) -> tuple | None:
+    """MFC-AR's static config for this EP mesh (moe_ar_h8.config: N, wire,
+    H8 pairs, H8 row cap), or None when VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS is
+    unset or 0 (then nothing is imported). Raises when it is set but cannot
+    apply (reducer h8 without VLLM_TPU_DECODE_TP_AR)."""
+    if not envs.VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS:
+        return None
+    from .collectives import moe_ar_h8
+
+    return (
+        moe_ar_h8.config(_mesh_device_ids(mesh))
+        if moe_ar_h8.reducer() == "h8"
+        else moe_ar_h8.config(())
+    )
+
+
+def _mesh_device_ids(mesh) -> tuple[int, ...]:
+    """MFC-AR: the EP mesh's TPU device ids in mesh order (H8's chip pairs),
+    from the mesh's devices, or, for devices without an id, as the decode
+    all-reduce op takes them (ep_device_ids in _ep_mesh_order)."""
+    seen = tuple(getattr(d, "id", None) for d in mesh.devices.flat)
+    if all(i is not None for i in seen):
+        return tuple(int(i) for i in seen)
+    from vllm_torchtpu.distributed.ep_mesh import _ep_mesh_order, ep_device_ids
+
+    unordered = ep_device_ids()
+    if unordered is None:
+        raise RuntimeError(
+            "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS set but EP is off (no EP device ids)"
+        )
+    return tuple(int(unordered[e]) for e in _ep_mesh_order(unordered))
 
 
 def _shared_mlp_is_ungated_silu(mlp) -> bool:
@@ -1043,6 +1119,9 @@ def arm_model(
                 declined,
             )
             padding_mask = False
+    # MFC-AR: once per arming (fail-closed: a set flag that cannot apply raises
+    # here, on every rank).
+    ar_h8 = _mfcar_config(mesh) if mesh is not None else None
     armed = 0
     fp4_layers = 0
     for runner, shared, expert_parallel, routed_scale in plan:
@@ -1092,6 +1171,7 @@ def arm_model(
                 routed_scale,
                 padding_mask,
                 fp4=fp4_experts,
+                **({} if ar_h8 is None else {"ar_h8": ar_h8}),
             ),
         )
         setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
@@ -1121,6 +1201,22 @@ def arm_model(
         max_tokens,
         "in the op" if padding_mask and armed else "outside",
     )
+    if armed and ar_h8 is not None:
+        logger.info(
+            "q38 MFC-AR ARMED (%s): VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS=%d: "
+            "fused MoE decode buckets of at least %d tokens (%s) emit the "
+            "kernel's partial and %s reduces it in the same op (wire %s, "
+            "pairs %s); smaller buckets keep the in-kernel all-reduce",
+            what,
+            ar_h8[0],
+            ar_h8[0],
+            "any row count"
+            if ar_h8[1] == "xla"
+            else f"that H8 takes: a multiple of 16, at most {ar_h8[3]}",
+            "an XLA psum" if ar_h8[1] == "xla" else "H8",
+            ar_h8[1],
+            ar_h8[2],
+        )
     if fp4_experts:
         logger.info(
             "%s: %d of %d armed MoE layers of the %s requantized FP8 -> FP4 e2m1 "

@@ -429,6 +429,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP": env_bool(
         "VLLM_TPU_MAMBA_TAIL_FOLD_UNIT_CP", default=False
     ),
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", 0
+    ),
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE": env_with_choices(
+        "VLLM_TPU_MOE_DECODE_AR_REDUCE", "", ["", "h8", "xla"]
+    ),
     "VLLM_TPU_MTP_DRAFT_DECODE_ROWS": env_bool("VLLM_TPU_MTP_DRAFT_DECODE_ROWS"),
     "VLLM_TPU_MTP_DRAFT_PADDING_MASK": env_bool("VLLM_TPU_MTP_DRAFT_PADDING_MASK"),
     "VLLM_TPU_MTP_DRAFT_SKIP_INDEXER_WRITES": env_bool(
