@@ -13,20 +13,29 @@
 # limitations under the License.
 """Tests for TPUWorker"""
 
+import gc
 import multiprocessing
 import os
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from functorch.compile import make_boxed_func
+from torch._dynamo.backends.common import aot_autograd
+from torch._dynamo.utils import counters as dynamo_counters
 from vllm.config import ParallelConfig
 from vllm.v1.engine.core import EngineCoreProc
 
 import vllm_torchtpu as plugin
 from vllm_torchtpu import patch_registry, utils
-from vllm_torchtpu.worker.tpu_worker import TPUWorker, _configure_tpu_process_env
+from vllm_torchtpu.worker.tpu_worker import (
+    TPUWorker,
+    _configure_tpu_process_env,
+    _drop_traced_module_refs,
+)
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -278,6 +287,95 @@ class TestProfileCaptureAndMerge:
         assert not list(tmp_path.iterdir())
 
 
+def test_drop_traced_module_refs_frees_compile_time_graphs(monkeypatch):
+    """aot_autograd's convenience methods keep the traced graph alive; dropping
+    only those three attributes frees it while preserving other attributes."""
+    monkeypatch.setitem(dynamo_counters["aot_autograd"], "ok", 0)
+
+    class _Affine(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(4, 4), requires_grad=False)
+
+        def forward(self, x):
+            return (x @ self.w + 1,)
+
+    graph = torch.fx.symbolic_trace(_Affine())
+    graph_ref = weakref.ref(graph)
+    x = torch.randn(2, 4)
+    with torch.no_grad():
+        compiled = aot_autograd(fw_compiler=lambda gm, _: make_boxed_func(gm.forward))(
+            graph, [x]
+        )
+    assert dynamo_counters["aot_autograd"]["ok"] > 0
+    expected = compiled(x)[0]
+    del graph
+    gc.collect()
+    # Nothing but aot_autograd's convenience methods holds the graph now.
+    assert graph_ref() is not None
+
+    # Unrelated nn.Module-holding attributes on the compiled forwards and
+    # matching attribute names on non-aot_module_simplified functions must stay.
+    unrelated = torch.nn.Linear(2, 2)
+    compiled.extra_module = unrelated
+    compiled.extra_method = unrelated.forward
+    compiled.__wrapped__.extra_method = unrelated.forward
+
+    def _decoy() -> None:
+        return None
+
+    for attr in ("zero_grad", "named_parameters", "named_buffers"):
+        _decoy.__dict__[attr] = getattr(unrelated, attr)
+
+    _drop_traced_module_refs()
+    gc.collect()
+
+    assert graph_ref() is None
+    for fn in (compiled, compiled.__wrapped__):
+        for attr in ("zero_grad", "named_parameters", "named_buffers"):
+            assert attr not in fn.__dict__
+    for attr in ("zero_grad", "named_parameters", "named_buffers"):
+        assert _decoy.__dict__[attr] == getattr(unrelated, attr)
+    assert compiled.extra_module is unrelated
+    assert compiled.extra_method == unrelated.forward
+    assert compiled.__wrapped__.extra_method == unrelated.forward
+    assert torch.equal(compiled(x)[0], expected)
+
+
+def test_drop_traced_module_refs_skips_heap_scan_without_aot_compiles(monkeypatch):
+    """Skip gc.get_objects() when no fresh aot_autograd compiles ran."""
+    monkeypatch.setitem(dynamo_counters["aot_autograd"], "ok", 0)
+
+    with patch("vllm_torchtpu.worker.tpu_worker.gc.get_objects") as get_objects:
+        _drop_traced_module_refs()
+
+    get_objects.assert_not_called()
+
+
+def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
+    """The dropped graphs must still be collectable when the heap is frozen."""
+    worker = SimpleNamespace(
+        model_runner=SimpleNamespace(capture_model=lambda: None),
+        compilation_config=SimpleNamespace(compilation_time=0.0),
+    )
+    calls = []
+
+    with (
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs",
+            side_effect=lambda: calls.append("drop"),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.freeze_gc_heap",
+            side_effect=lambda: calls.append("freeze"),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+
+    assert calls == ["drop", "freeze"]
+
+
 def test_initialize_from_config_updates_num_gpu_blocks():
     worker = TPUWorker.__new__(TPUWorker)
     worker.cache_config = MagicMock(num_gpu_blocks=None)
@@ -361,18 +459,22 @@ def test_kv_connector_handshake_metadata_uses_pp_tp_rank_key(
     assert worker.get_kv_connector_handshake_metadata() == {(2, 3): metadata}
 
 
-def test_model_load_stage_precedes_runner(monkeypatch):
+def test_load_model_patches_loads_then_releases_free_host_heap(monkeypatch):
     events = []
     config = object()
     monkeypatch.setattr(
         patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+        lambda: events.append("release"),
     )
     worker = SimpleNamespace(
         model_config=config,
         model_runner=SimpleNamespace(load_model=lambda: events.append("load")),
     )
     TPUWorker.load_model(worker)
-    assert events == [("model_load", {"model_config": config}), "load"]
+    assert events == [("model_load", {"model_config": config}), "load", "release"]
 
 
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
@@ -401,11 +503,13 @@ def test_warmup_restores_runtime_threads_without_overriding_user_choice(
         torch.set_num_threads(2)
         with (
             patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap") as freeze,
+            patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs") as drop,
             patch(
                 "vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"
             ) as gc_debug,
         ):
             result = TPUWorker.compile_or_warm_up_model(worker)
+        drop.assert_called_once_with()
         freeze.assert_called_once_with()
         gc_debug.assert_called_once_with()
         assert warmup_threads == [2]
@@ -501,6 +605,37 @@ def _worker_entry(connection):
             rank=0,
             distributed_init_method="tcp://127.0.0.1:29500",
         )
+
+
+def test_release_free_host_heap_prefers_tcmalloc(monkeypatch):
+    from vllm_torchtpu.worker import tpu_worker
+
+    calls = []
+
+    class FakeProcess:
+        def MallocExtension_ReleaseFreeMemory(self):  # noqa: N802
+            calls.append("tcmalloc")
+
+        def malloc_trim(self, pad):
+            calls.append("glibc")
+
+    monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
+    tpu_worker._release_free_host_heap()
+    assert calls == ["tcmalloc"]
+
+
+def test_release_free_host_heap_falls_back_to_malloc_trim(monkeypatch):
+    from vllm_torchtpu.worker import tpu_worker
+
+    calls = []
+
+    class FakeProcess:
+        def malloc_trim(self, pad):
+            calls.append(pad)
+
+    monkeypatch.setattr(tpu_worker.ctypes, "CDLL", lambda name: FakeProcess())
+    tpu_worker._release_free_host_heap()
+    assert calls == [0]
 
 
 if __name__ == "__mp_main__":
