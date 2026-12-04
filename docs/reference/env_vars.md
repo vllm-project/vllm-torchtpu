@@ -25,6 +25,7 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | `DP_SCHED_ENABLED` | `False` | Enables TPU data-parallel request scheduling optimizations. |
 | `TPU_PP_DYNAMIC_CHUNKS` | `True` | Dynamically sizes microbatch chunks in Pipeline Parallelism (`--pipeline-parallel-size`). |
 | `TPU_PP_CHUNK_SLACK` | `0.1` | Slack ratio for dynamic pipeline-parallel chunk sizing. |
+| `TPU_PP_MTP_PASS1_ONLY` | `True` | Under `TPU_PP_MTP_PREFILL_KV` on a pure KV producer (`kv_producer`, `num_speculative_tokens` 1, no async scheduling, no EP-DP lockstep), the last pipeline stage runs only the MTP draft's KV-only pass and frees the MTP layer's MLP at load. `0` keeps the full draft layer. |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
 | `TPU_DCP_MLA_TOPK_CAP` | `-1` (auto: `512` at DCP >= 8, else off) | Caps top-k selection per Decode Context Parallel (`DCP`) rank in Sparse MLA (`0` disables cap). |
 | `TPU_DCP_INDEXER_LANE_SPLIT` | `False` | At TP > DCP, splits a large prefill bucket's indexer query tokens over the DCP lanes (which hold replicas of one KV shard) instead of scoring every token on every lane; a lane all-gather restores the top-k. Needs the hist or all-to-all indexer merge and `TPU_DCP_RANK_OPERAND`. |
