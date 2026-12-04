@@ -24,6 +24,21 @@ from types import SimpleNamespace
 
 import pytest
 
+# TODO(DRZDONG): drop this guard once #2608, #2627, #3566, #4192 are on main. Until then
+# the shared code this module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.compilation.graph_fingerprint import (
+        mark_rank_dependent,  # noqa: F401
+    )
+    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
+    from vllm_torchtpu.spec_decode.utils import DraftColumns  # noqa: F401
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608, #2627, #3566, #4192 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
     MegakernelConfigError,
