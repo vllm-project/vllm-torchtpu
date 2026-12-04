@@ -683,6 +683,13 @@ def arm(hidden: int, device: torch.device) -> bool:
     rank_ordered = all(s["mesh_index"] == i for i, s in enumerate(seen))
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
+    cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+    if cost_min_rows > 0:
+        logger.info(
+            "tp_all_reduce: TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS=%d: cost model ON"
+            " for Pallas all-reduces of >= %d rows within byte cap",
+            cost_min_rows, cost_min_rows
+        )
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
