@@ -38,6 +38,7 @@ from vllm_torchtpu.models.qwen4_exp.experimental.compilation.direct_dispatch imp
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -429,6 +430,7 @@ class Qwen4ExpAdapter(ModelAdapter):
             # Windowed n-gram context: prepare_inputs copies only the rows' windows.
             self.token_store = batch.token_ids_cpu_tensor
         else:
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             self.token_store = batch.token_ids_cpu_tensor.to(
                 self.runner.device, non_blocking=True
             )

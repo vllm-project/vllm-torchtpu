@@ -42,6 +42,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 logger = init_logger(__name__)
 
@@ -445,6 +446,7 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     else:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return host.to(runner.device, non_blocking=True)
 
 

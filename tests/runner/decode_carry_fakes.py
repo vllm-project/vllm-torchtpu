@@ -29,6 +29,9 @@ tests_oxpd/q38_l6/l6_carry_harness.py (3b7cd58eaf).
   keeps the values it had.
 * The compiled programs are replaced by the eager functions they wrap
   (``install_eager_programs``).
+* ``Engine.after_prepare`` (optional) runs right after ``_prepare_inputs``:
+  test_l6_fskip.py puts execute_model's pre-forward glue and the input-staging
+  fence record there.
 * ``Engine.step`` returns one digest per output that leaves ``_prepare_inputs``
   for the device: the attention-metadata context, every per-layer metadata
   field (block tables included), positions, the substituted input ids and
@@ -204,6 +207,10 @@ class Engine:
         # _modify_prev_results consumed ({} for a discarded request).
         self.consumed: dict[str, int] = {}
         self._results_rej: dict[str, int] = {}
+        # (engine, _prepare_inputs outputs, events) -> None, called right after
+        # _prepare_inputs: execute_model's pre-forward glue and fence record
+        # (test_l6_fskip.py); None runs neither.
+        self.after_prepare = None
         self.watched = {
             "input_ids": r.input_ids_cpu,
             "positions": r.positions_cpu,
@@ -388,6 +395,8 @@ class Engine:
         self.by.append(dict(up.by))
         dig = self._digest(out)
         dig.update(captured["metadata"])
+        if self.after_prepare is not None:
+            self.after_prepare(self, out, ev)
         r.__dict__.pop("_postfwd_fused_out", None)  # execute_model takes it
         # sample_tokens: roll back the previous results, then park this step's.
         rej = [int(self.rng.integers(0, nd[rid] + 1)) for rid in req_ids]

@@ -79,6 +79,7 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.owned_args import static_shape_args_owned
 from vllm_torchtpu.runner.tpu_runner_async_output import subtract_substitute_extract
 
@@ -436,6 +437,7 @@ def subst_indices(
 def upload(runner: Any, ctx: StepCtx) -> torch.Tensor:
     """The three uploads ``_prepare_inputs`` skipped (non-M-RoPE form); sets
     ``input_ids`` / ``position_ids`` and returns ``seq_lens``."""
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     runner.input_ids = runner.input_ids_cpu[ctx.token_slice].to(
         runner.device, non_blocking=True
     )

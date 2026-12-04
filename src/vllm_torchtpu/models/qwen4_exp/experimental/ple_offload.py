@@ -23,6 +23,7 @@ import torch
 from vllm.forward_context import get_forward_context
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 from . import envs
 from .ple_storage import HostPLETable
@@ -103,6 +104,7 @@ def host_lookup(
     assert isinstance(table, HostPLETable)
     host_ids = take_host_ids(prefix, ids)
     raw = table.lookup_host(ids.cpu() if host_ids is None else host_ids)
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return raw.reshape(local_tokens, embedding_dim).to(
         ids.device, non_blocking=raw.is_pinned()
     )
@@ -158,6 +160,7 @@ def host_lookup_finish(
     table = layer.ple_embedding.ngram_embedding
     assert isinstance(table, HostPLETable)
     raw = table.lookup_host(host_ids)
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return raw.reshape(local_tokens, embedding_dim).to(
         after.device, non_blocking=raw.is_pinned()
     )

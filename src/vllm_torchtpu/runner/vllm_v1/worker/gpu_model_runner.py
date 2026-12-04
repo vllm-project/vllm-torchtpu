@@ -106,6 +106,7 @@ from vllm.v1.worker.utils import (
 )
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import build_logitsprocs
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor.interface import (
     LogitsProcessor,
@@ -1095,6 +1096,7 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
                 pe_tensor = mm_kwargs[i][1]["embedding"].data
                 assert isinstance(pe_tensor, torch.Tensor)
 
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 self._cache_encoder_output(
                     mm_hashes[i],
                     async_tensor_h2d(pe_tensor, device=self.device),

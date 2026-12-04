@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
@@ -63,6 +64,7 @@ class SpecDecodeMetadata:
 
     def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         return torch.from_numpy(self.deferred_draft_token_ids_cpu).to(
             device, non_blocking=True
         )
@@ -318,14 +320,15 @@ class SpeculativeDecodingManager:
             draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+            draft_token_ids_dev = None
+            if not defer_draft_token_ids:
+                # q38 L6 fskip: count only the upload this branch issues.
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
+                draft_token_ids_dev = torch.from_numpy(padded_draft_token_ids).to(
+                    self.runner.device, non_blocking=True
+                )
             return SpecDecodeMetadata(
-                draft_token_ids=(
-                    None
-                    if defer_draft_token_ids
-                    else torch.from_numpy(padded_draft_token_ids).to(
-                        self.runner.device, non_blocking=True
-                    )
-                ),
+                draft_token_ids=draft_token_ids_dev,
                 draft_lengths=self._meta_cache.draft_lengths,
                 draft_lengths_cpu=self._meta_cache.draft_lengths_cpu,
                 target_logits_indices=self._meta_cache.target_logits_indices,
@@ -428,6 +431,7 @@ class SpeculativeDecodingManager:
         # CPU -> TPU copy.
         device = self.runner.device
 
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
                 None

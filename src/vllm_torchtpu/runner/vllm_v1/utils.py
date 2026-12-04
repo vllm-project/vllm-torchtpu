@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, TypeVar
 import numpy as np
 import torch
 
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -55,6 +57,7 @@ def copy_slice(
 
     Returns the sliced target tensor.
     """
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return to_tensor[:length].copy_(from_tensor[:length], non_blocking=True)
 
 

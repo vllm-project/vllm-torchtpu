@@ -33,6 +33,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import (
     BatchUpdateBuilder,
     LogitsProcessors,
@@ -891,6 +892,7 @@ class InputBatch:
         prompt_token_ids_cpu = (
             self._make_prompt_token_ids_cpu_tensor() if needs_prompt_token_ids else None
         )
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         prompt_token_ids = (
             prompt_token_ids_cpu.to(device=self.device, non_blocking=True)
             if prompt_token_ids_cpu is not None

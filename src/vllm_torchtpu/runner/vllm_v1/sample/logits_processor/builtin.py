@@ -22,6 +22,7 @@ import torch
 from vllm import SamplingParams
 from vllm.utils.torch_utils import async_tensor_h2d
 
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor.interface import (
     BatchUpdate,
     LogitsProcessor,
@@ -110,6 +111,7 @@ class MinPLogitsProcessor(LogitsProcessor):
         if self.min_p_count and (needs_update or self.min_p.shape[0] != size):
             self.min_p = self.min_p_device[:size]
             if self.use_double_tensor:
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 self.min_p.copy_(self.min_p_cpu_tensor[:size], non_blocking=True)
             self.min_p.unsqueeze_(1)
 
@@ -168,6 +170,7 @@ class LogitBiasLogitsProcessor(LogitsProcessor):
             )
 
     def _device_tensor(self, data: list, dtype: torch.dtype) -> torch.Tensor:
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         return async_tensor_h2d(data, device=self.device, dtype=dtype)
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
@@ -263,6 +266,7 @@ class MinTokensLogitsProcessor(LogitsProcessor):
             )
 
     def _device_tensor(self, data: list, dtype: torch.dtype) -> torch.Tensor:
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         return async_tensor_h2d(data, device=self.device, dtype=dtype)
 
     def _mask_stop_token_logits(
@@ -367,6 +371,7 @@ class MinTokensLogitsProcessor(LogitsProcessor):
             rows_arr = np.concatenate(all_rows)
             toks_arr = np.concatenate(all_toks)
             # (row_indices, token_indices) for index_put_ to set -inf.
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             logits_slice = (
                 async_tensor_h2d(rows_arr, device=self.device),
                 async_tensor_h2d(toks_arr, device=self.device),

@@ -53,6 +53,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 logger = init_logger(__name__)
 
@@ -90,6 +91,7 @@ def _h2d(runner: Any, flat: torch.Tensor) -> torch.Tensor:
         from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
         return stage_h2d_upload(runner, flat)
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return flat.to(runner.device, non_blocking=True)
 
 

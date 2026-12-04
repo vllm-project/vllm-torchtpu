@@ -37,6 +37,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.pcp.sharding_plan import (
     PcpShardingPlan,
     grow_host_token_buffers,
@@ -314,6 +315,7 @@ def _block_tables_for_rows(
             0, torch.as_tensor(rows, dtype=torch.long)
         )
     keepalive.append(table)  # outlive the non-blocking upload
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     return table.reshape(-1).to(device, non_blocking=True)
 
 
@@ -528,6 +530,7 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
         # host tensors.
         hosts = (torch.from_numpy(logits_local), torch.from_numpy(owner_mask))
         self._keepalive.extend(hosts)
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         self.logits_local_indices, self.logits_owner_mask = (
             t.to(runner.device, non_blocking=True) for t in hosts
         )
@@ -676,6 +679,7 @@ class HeadTailPcpShardingPlan(PcpShardingPlan):
             # rejected by the compiled graph (RuntimeProgramInputMismatch).
             hosts = {k: torch.from_numpy(v) for k, v in self.host_metadata.items()}
             self._keepalive.extend(hosts.values())
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             self._staged = {
                 k: t.to(device, non_blocking=True) for k, t in hosts.items()
             }

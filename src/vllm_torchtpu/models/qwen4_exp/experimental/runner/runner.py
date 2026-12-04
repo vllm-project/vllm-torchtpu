@@ -131,6 +131,7 @@ from vllm_torchtpu.runner import (
 )
 from vllm_torchtpu.core import host_knobs as _host_knobs
 from vllm_torchtpu.runner import decode_carry as _decode_carry
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import seedfix as _seedfix
@@ -393,6 +394,7 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
             host[valid:padded] = True
             # The cache keeps `host` alive, so the non-blocking upload never
             # reads freed memory, and nothing ever writes either tensor.
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             entry = (host.to(base.device, non_blocking=True), host)
             if len(masks) >= PREFLAT_MAX_MASKS:
                 masks.pop(next(iter(masks)))
@@ -522,7 +524,9 @@ def _copy_slice_whole(
         or from_tensor.shape != to_tensor.shape
         or from_tensor.dtype != to_tensor.dtype
     ):
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         return to_tensor[:length].copy_(from_tensor[:length], non_blocking=True)
+    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
     to_tensor.copy_(from_tensor, non_blocking=True)
     return to_tensor[:length]
 
@@ -1018,6 +1022,7 @@ class Qwen38Runner(TPUModelRunner):
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
@@ -1131,6 +1136,7 @@ class Qwen38Runner(TPUModelRunner):
                     "sampling_top_p", top_p_cpu.unsqueeze(1), non_blocking=False
                 ),
             )
+        _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
         return (
             temps_cpu.unsqueeze(1).to(device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
@@ -2848,6 +2854,7 @@ class Qwen38Runner(TPUModelRunner):
             request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
                 request_major_input_ids_cpu
             )
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             request_major_input_ids = request_major_input_ids_cpu_padded.to(
                 self.device, non_blocking=True
             )
@@ -2877,7 +2884,9 @@ class Qwen38Runner(TPUModelRunner):
             self.input_ids = l6.carry.input_ids
             self.position_ids = l6.carry.positions
             seq_lens = l6.carry.seq_lens
+            _l6_fskip.S.carried = True  # q38 L6 fskip: this chunk was carried
         else:
+            _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
             self.input_ids = self.input_ids_cpu[local_token_slice].to(
                 self.device, non_blocking=True
             )
@@ -2886,20 +2895,24 @@ class Qwen38Runner(TPUModelRunner):
                     self.mrope_positions.cpu[
                         :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                     ] = 0
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
                     self.device, non_blocking=True
                 )
             else:
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 self.position_ids = self.positions_cpu[local_token_slice].to(
                     self.device, non_blocking=True
                 )
             if use_max_model_len:
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 seq_lens = self.seq_lens_cpu[: self.num_reqs_max_model_len].to(
                     self.device, non_blocking=True
                 )
                 target_num_reqs = self.num_reqs_max_model_len
             else:
                 assert self.num_reqs_most_model_len is not None
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 seq_lens = self.seq_lens_cpu[: self.num_reqs_most_model_len].to(
                     self.device, non_blocking=True
                 )
@@ -3138,15 +3151,18 @@ class Qwen38Runner(TPUModelRunner):
             if spec_decode_metadata is not None:
                 logits_indices = spec_decode_metadata.final_logits_indices
             elif logits_indices_cpu is not None:
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 logits_indices = logits_indices_cpu.to(self.device, non_blocking=True)
             else:
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 logits_indices = (
                     self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
                 ).to(self.device, non_blocking=True)
 
             if self.mamba_slot_read_offsets is None:
+                _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                 request_distribution = self._request_distribution_cpu.to(
                     self.device, non_blocking=True
                 )
@@ -3205,6 +3221,7 @@ class Qwen38Runner(TPUModelRunner):
                     not hasattr(self, "_cached_comb_dev")
                     or getattr(self, "_cached_comb_key", None) != chunk_comb_key
                 ):
+                    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                     self._cached_comb_dev = combined.to(self.device, non_blocking=True)
                     self._cached_comb_key = chunk_comb_key
                     # The same two views every step the upload is reused, so
@@ -3224,6 +3241,7 @@ class Qwen38Runner(TPUModelRunner):
                         self, "l6_comb_request_distribution", combined, "comb"
                     )
                 else:
+                    _l6_fskip.S.n += 1  # q38 L6 fskip (runner/l6_fskip.py)
                     combined_device = combined.to(self.device, non_blocking=True)
                 request_distribution = combined_device[0:3]
                 mamba_request_distribution = combined_device[3:6]
