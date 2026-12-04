@@ -1282,12 +1282,140 @@ class GuardFlags:
         return out
 
 
+# The per-lane DSA form's counters (serving-roofline qsa_index COUNT_*, the
+# step's "<dsam>_lcnt" operand, its first row): "round2", the rows the owners'
+# round 1 merges marked over the step's layers, which took the second round
+# (design 23.37 P6).
+COUNTER_WORDS = ("round2",)
+
+
+class CounterRows:
+    """The per-lane DSA form's counters of every rank after each step (ruling
+    316 P6): one row a per-lane kind's counters operand (`names`), its words at
+    `words` (CutServe.counter_readback "words", each of COUNTER_WORDS). A count
+    raises nothing. Each owner adds its marked rows to the operand layer after
+    layer, and nothing on the device clears it, so a read holds every count
+    since the last clear: a step's count is its read less the read before it,
+    or the whole read where a clear landed between the two.
+
+    The engine calls `clear_due` before each call of the op and zeroes the
+    operands when it returns True, `taken` at each step's flag take, both on
+    the thread that runs the steps, and `read` at each step's check, on any
+    thread, in take order. Totals over the process's steps are kept for the
+    hour's record (`status`)."""
+
+    def __init__(self, names: Sequence[str], words: dict[str, int], ranks: int) -> None:
+        missing = [w for w in COUNTER_WORDS if w not in words]
+        if missing:
+            raise ValueError(f"counter rows name no place for words {missing}")
+        self.names = [str(n) for n in names]
+        self.words = {str(w): int(i) for w, i in words.items()}
+        self.n_words = max(self.words.values()) + 1
+        self.ranks = int(ranks)
+        self._ix = list(self.words.values())
+        # Steps taken and read; the takes after which a clear was issued (it
+        # lands after that step and before the next); whether the last read
+        # asks for one.
+        self.takes = 0
+        self.reads = 0
+        self._cleared: set[int] = set()
+        self._want = False
+        self.clears = 0
+        # The last read's sums over the ranks, [counters, words]; the totals of
+        # the steps' counts and the steps with a count.
+        self._last = np.zeros((len(self.names), len(self._ix)), np.int64)
+        self.total = np.zeros_like(self._last)
+        self.steps = 0
+        self._lock = threading.Lock()
+
+    def clear_due(self) -> bool:
+        """Whether the operands are to be zeroed before the op's next call: a
+        read found a count that no clear issued since covers."""
+        with self._lock:
+            if not self._want:
+                return False
+            self._want = False
+            self._cleared.add(self.takes)
+            self.clears += 1
+            return True
+
+    def taken(self) -> None:
+        """A step's flags taken: the step the next `read` reads."""
+        with self._lock:
+            self.takes += 1
+
+    def cleared(self) -> None:
+        """The operands zeroed outside `clear_due` (the warm-up's clear): the
+        next step read starts from nought."""
+        with self._lock:
+            self._cleared.add(self.takes)
+            self._want = False
+
+    def read(
+        self, rows, raised: Callable[[], bool]
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]], int]:
+        """The step's counts from every rank's counters rows (`rows`, [ranks,
+        counters, >= n_words]): by word summed over the ranks and counters, by
+        counter, and the read's own sum (what the operands hold). Adds them to
+        the totals and, where the read is not nought and the step raised
+        nothing (`raised`, asked only then), asks for a clear."""
+        a = np.asarray(rows)
+        if (
+            a.ndim != 3
+            or a.shape[0] != self.ranks
+            or a.shape[1] != len(self.names)
+            or a.shape[2] < self.n_words
+        ):
+            raise ValueError(
+                f"counter rows {list(a.shape)}: not [{self.ranks}, "
+                f"{len(self.names)}, >= {self.n_words}]"
+            )
+        now = a[:, :, self._ix].astype(np.int64).sum(axis=0)
+        with self._lock:
+            self.reads += 1
+            s = self.reads
+            got = now if (s - 1) in self._cleared else now - self._last
+            self._cleared = {t for t in self._cleared if t >= s}
+            self._last = now
+            self.total += got
+            if got.any():
+                self.steps += 1
+            covered = self._want or any(t >= s for t in self._cleared)
+        if now.any() and not covered and not raised():
+            with self._lock:
+                self._want = True
+        sums = {w: int(got[:, k].sum()) for k, w in enumerate(self.words)}
+        by = {
+            n: {w: int(got[j, k]) for k, w in enumerate(self.words)}
+            for j, n in enumerate(self.names)
+        }
+        return sums, by, int(now.sum())
+
+    def status(self) -> dict:
+        with self._lock:
+            return {
+                "steps_read": self.reads,
+                "steps_counted": self.steps,
+                "clears": self.clears,
+                "totals": {
+                    w: int(self.total[:, k].sum()) for k, w in enumerate(self.words)
+                },
+                "rows": {
+                    n: {w: int(self.total[j, k]) for k, w in enumerate(self.words)}
+                    for j, n in enumerate(self.names)
+                },
+            }
+
+
 class StepFlags:
     """A step's flag rows of one rank as the engine gathers them, `width`
     words a row: the union's counts rows (`union`), then one row a patching
     kind's own-token flag (`own`), then one row an indexer kind's DSA index
-    guard (`guard`); any may be None. `check` takes every rank's rows in rank
-    order and stops on a raised one of any."""
+    guard (`guard`), then one row a per-lane kind's counters (`counters`),
+    then `digests` rows of the selection digests; any may be None or nought.
+    `check` takes every rank's rows in rank order and stops on a raised one
+    of the union's, own-token or guard rows; the counters and digests rows
+    raise nothing."""
 
     def __init__(
         self,
@@ -1295,13 +1423,20 @@ class StepFlags:
         own: OwnFlags | None,
         width: int = 8,
         guard: GuardFlags | None = None,
+        counters: CounterRows | None = None,
+        digests: int = 0,
     ) -> None:
         self.union, self.own, self.guard = union, own, guard
+        self.counters = counters
         self.width = int(width)
         self.n_union = len(union.labels) if union is not None else 0
         self.n_own = len(own.names) if own is not None else 0
         self.n_guard = len(guard.names) if guard is not None else 0
-        self.rows = self.n_union + self.n_own + self.n_guard
+        self.n_counter = len(counters.names) if counters is not None else 0
+        self.n_digest = int(digests)
+        self.rows = (
+            self.n_union + self.n_own + self.n_guard + self.n_counter + self.n_digest
+        )
         for reader in (union, own, guard):
             if reader is not None:
                 self.ranks = reader.ranks
@@ -1320,8 +1455,38 @@ class StepFlags:
         return (
             a[:, : self.n_union].reshape(-1, w),
             a[:, self.n_union : g].reshape(-1, w),
-            a[:, g:].reshape(-1, w),
+            a[:, g : g + self.n_guard].reshape(-1, w),
         )
+
+    def counter_rows(self, flags, ranks: int | None = None) -> np.ndarray:
+        """The counters rows, [ranks, counters, words]: every rank's, or with
+        `ranks` 1 one rank's alone."""
+        r = self.ranks if ranks is None else int(ranks)
+        a = np.asarray(flags)
+        if a.ndim != 2 or a.shape[0] != r * self.rows:
+            raise ValueError(
+                f"step flags {list(a.shape)}: not [{r} x {self.rows}, {self.width}]"
+            )
+        g = self.n_union + self.n_own + self.n_guard
+        return a.reshape(r, self.rows, a.shape[1])[:, g : g + self.n_counter]
+
+    def _raised(self, a: np.ndarray) -> bool:
+        """Whether any of the union's, own-token or guard rows of `a` (every
+        rank's, [ranks, rows, words]) is raised."""
+        n = self.n_union + self.n_own
+        u, o = a[:, : self.n_union], a[:, self.n_union : n]
+        g = a[:, n : n + self.n_guard]
+        return bool(
+            (self.union is not None and self.union.raised(u))
+            or (self.own is not None and self.own.raised(o))
+            or (self.guard is not None and self.guard.raised(g))
+        )
+
+    def raised(self, flags) -> bool:
+        """Whether `check` stops on the step's rows (every rank's): a union,
+        own-token or guard row raised."""
+        a = np.asarray(flags)
+        return self._raised(a.reshape(self.ranks, self.rows, a.shape[-1]))
 
     def _faults(
         self, flags, rank: int | None, order: Sequence[int] | None = None
@@ -1366,13 +1531,8 @@ class StepFlags:
                 f"{self.width}]"
             )
         a = a.reshape(self.ranks, self.rows, a.shape[1])
-        n = self.n_union + self.n_own
-        u, o, g = a[:, : self.n_union], a[:, self.n_union : n], a[:, n:]
-        if (
-            (self.union is not None and self.union.raised(u))
-            or (self.own is not None and self.own.raised(o))
-            or (self.guard is not None and self.guard.raised(g))
-        ):
+        u = a[:, : self.n_union]
+        if self._raised(a):
             bad_u, bad_o, bad_g = self._faults(flags, None, order)
             parts = (
                 ([_guard_message(bad_g, where)] if bad_g else [])

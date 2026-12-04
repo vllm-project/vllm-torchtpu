@@ -145,13 +145,13 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
     ...) per operand; `side`: the export's sidecar (mk_export.save's record).
 
     Written: what the sidecar records (an output named for the operand, bare
-    or with "@", a donated position, an own-token or guard flag row), and then
-    either the build's per-operand writes record (the sidecar's
-    "operand_writes", derived from the kernels' DMA records; an operand it
-    leaves out is read-only) or, for an export without it, a role in
-    WRITTEN_ROLES and a role in neither role set. Without a sidecar that
-    records the operand order, or with one whose order is not `roles`', every
-    operand counts as written."""
+    or with "@", a donated position, an own-token, guard or counters flag row,
+    a digest's flag rows), and then either the build's per-operand writes
+    record (the sidecar's "operand_writes", derived from the kernels' DMA
+    records; an operand it leaves out is read-only) or, for an export without
+    it, a role in WRITTEN_ROLES and a role in neither role set. Without a
+    sidecar that records the operand order, or with one whose order is not
+    `roles`', every operand counts as written."""
     names = [r[0] for r in roles]
     inputs = (side or {}).get("inputs") or {}
     order = inputs.get("order")
@@ -174,10 +174,13 @@ def operand_writes(roles, side: dict | None) -> dict[str, str]:
             )
         out.setdefault(names[int(i)], f"the sidecar's donated position {int(i)}")
     flags = (side or {}).get("flag_rows") or {}
-    for kind in ("own", "guard"):
+    for kind in ("own", "guard", "counter"):
         for n in flags.get(kind) or ():
             if n in have:
                 out.setdefault(n, f"the sidecar's {kind} flag row")
+    for n, _rows in flags.get("digest") or ():
+        if n in have:
+            out.setdefault(n, "the sidecar's digest flag rows")
     record = (side or {}).get("operand_writes")
     written: dict = {}
     if record is not None:

@@ -376,6 +376,9 @@ class MkEngine:
     _flag_reads: list | None = None
     # Raised DSA index guard rows of served steps, every rank's (_guard_hits).
     guard_hits: int = 0
+    # The per-lane DSA form's counters reader of each bucket whose op has one
+    # (MT.CounterRows, ruling 316 P6): it keeps the process's totals.
+    counted: dict[int, MT.CounterRows] = {}
     # Admitted steps left to log (TPU_MK_CUT_LAUNCH_LOG), and those logged.
     _launch_left: int = 0
     _launch_n: int = 0
@@ -534,6 +537,11 @@ class MkEngine:
                 bb, caches, runner=runner, geometry=self.geometry, cols=self.cols, **kw
             )
         self.flag_check = any(op.flags is not None for op in self._unique_ops())
+        self.counted = {
+            r: op.flags.counters
+            for r, op in self.ops.items()
+            if op.flags is not None and op.flags.counters is not None
+        }
         self.share_scan = {}
         if self.order_on:
             for r, op in self.ops.items():
@@ -742,8 +750,9 @@ class MkEngine:
     def _flags_warm(self, rows: int) -> None:
         """The warm-up step's flag rows, this rank's, after its sync: a raised
         row is logged and kept in `warm`, not raised (the step runs the dummy
-        run's tokens on pages nothing has written). The own-token flags are
-        cleared after, so a served step reads its own."""
+        run's tokens on pages nothing has written). The own-token flags, the
+        guards and the counters are cleared after, so a served step reads its
+        own; the warm-up's count stays out of the totals."""
         op = self.ops[rows]
         if op.flags is None:
             return
@@ -755,6 +764,11 @@ class MkEngine:
             self.warm[f"b{rows}_guard_hits"] = len(
                 op.flags.guard_hits(host, rank=op.rank)
             )
+        cr = op.flags.counters
+        if cr is not None:
+            c = op.flags.counter_rows(host, ranks=1)
+            self.warm[f"b{rows}_round2"] = int(c[:, :, cr.words["round2"]].sum())
+            cr.cleared()
         if bad:
             logger.warning(
                 "Decode megakernel adapter (rank %d): the b%d warm-up step raised "
@@ -839,6 +853,11 @@ class MkEngine:
     def _run(self, bucket, input_ids, positions, order) -> torch.Tensor:
         """The bucket's step program on the step's rows; where the share order
         applies, with the order operand of `order` (batch order for None)."""
+        cr = self.counted.get(bucket)
+        if cr is not None and cr.clear_due():
+            # (the counts a check read, zeroed before this call on the step
+            # thread: every step taken before reads them, none after)
+            self.ops[bucket].clear_counters()
         if not self._ordered(bucket):
             return self.steps[bucket](input_ids, positions, self.scratch)
         key = (bucket, tuple(order or ()))
@@ -1155,6 +1174,9 @@ class MkEngine:
         g = tensor_model_parallel_all_gather(op.take_flags(), dim=0)
         assert self._flag_reads is not None
         self._flag_reads.append((bucket, g, g.to("cpu", non_blocking=True), order))
+        cr = self.counted.get(bucket)
+        if cr is not None:
+            cr.taken()
 
     def attach_host_read(self, copy_state: Any) -> None:
         """Hands the admitted steps' flag copies to the step's host read (the
@@ -1183,11 +1205,14 @@ class MkEngine:
         """Raises on a raised flag of any rank (MT.StepFlags.check: a union
         that skipped requests, ruling 120.2, or an own-token patch that missed
         a request's group, design 23.4); logs each bucket's per-minute summary
-        of max live tiles on rank 0."""
+        of max live tiles on rank 0. The counters are read first (a count
+        stops nothing)."""
         for bucket, _dev, host, order in reads:
             flags = self.ops[bucket].flags
             if flags.guard is not None:
                 self._guard_hits(bucket, flags, host.numpy(), order)
+            if flags.counters is not None:
+                self._counters_read(bucket, flags, host.numpy())
             line = flags.check(host.numpy(), f"b{bucket} step", order=order)
             if line is not None and self.rank == 0:
                 logger.info("Decode megakernel adapter b%d: %s", bucket, line)
@@ -1209,6 +1234,49 @@ class MkEngine:
                     "MK_GUARD %s",
                     json.dumps({"bucket": bucket, "hits": self.guard_hits, **h}),
                 )
+
+    def _counters_read(self, bucket: int, flags: Any, a: Any) -> None:
+        """Adds the step's counts of the per-lane DSA form (every rank's
+        counters rows, MT.CounterRows.read: the rows that took the second
+        round) to the bucket's totals, which status and MK_COUNTS carry, and
+        logs a step with a count on rank 0 as MK_ROUND2. A count is never a
+        flag: it raises nothing and the step goes on. The reader asks for the
+        operands' clear where the step raised nothing (no guard row's word 0,
+        no union or own-token row), which the step thread makes before the
+        op's next call."""
+        cr = flags.counters
+        sums, by, held = cr.read(flags.counter_rows(a), lambda: flags.raised(a))
+        if self.rank == 0 and any(sums.values()):
+            logger.info(
+                "MK_ROUND2 %s",
+                json.dumps(
+                    {
+                        "bucket": bucket,
+                        **sums,
+                        "by_counter": by,
+                        "held": held,
+                        "totals": cr.status()["totals"],
+                    }
+                ),
+            )
+
+    def counter_totals(self) -> dict | None:
+        """The per-lane DSA form's counts over the process's steps, every
+        bucket's summed (each op counted once): by word, and the steps that
+        had one; None where no op has counters."""
+        if not self.counted:
+            return None
+        seen: list[Any] = []
+        out: dict[str, int] = {"steps": 0}
+        for cr in self.counted.values():
+            if any(cr is s for s in seen):
+                continue
+            seen.append(cr)
+            st = cr.status()
+            out["steps"] += st["steps_counted"]
+            for w, v in st["totals"].items():
+                out[w] = out.get(w, 0) + v
+        return out
 
     def _flags_log(self, bucket: int, flags: Any, a: Any) -> None:
         """One line a step (TPU_MK_CUT_FLAGS_LOG, rank 0): the op's call count
@@ -1297,18 +1365,17 @@ class MkEngine:
         if self.rank == 0 and self.log_every and self.decisions % self.log_every == 0:
             logger.info("Decode megakernel adapter: %s", self.summary())
             # The cumulative counts by reason and by the step's requests, for
-            # the share of each request count the op ran.
-            logger.info(
-                "MK_COUNTS %s",
-                json.dumps(
-                    {
-                        "decisions": self.decisions,
-                        "counts": self.counts,
-                        "by_reqs": {str(n): c for n, c in sorted(self.by_reqs.items())},
-                    },
-                    sort_keys=True,
-                ),
-            )
+            # the share of each request count the op ran; with a per-lane
+            # index, the rows that took its second round (ruling 316 P6).
+            rec: dict[str, Any] = {
+                "decisions": self.decisions,
+                "counts": self.counts,
+                "by_reqs": {str(n): c for n, c in sorted(self.by_reqs.items())},
+            }
+            totals = self.counter_totals()
+            if totals is not None:
+                rec["round2"] = totals
+            logger.info("MK_COUNTS %s", json.dumps(rec, sort_keys=True))
 
     def summary(self) -> str:
         c = {k: v for k, v in self.counts.items() if v}
@@ -1395,6 +1462,10 @@ class MkEngine:
             "warm": dict(self.warm),
             # raised guard rows of served steps over every rank (ruling 279)
             "guard_hits": self.guard_hits,
+            # the per-lane index's second-round rows over every rank and
+            # served step (ruling 316 P6), and each bucket's reader
+            "round2": self.counter_totals(),
+            "counters": {str(r): cr.status() for r, cr in sorted(self.counted.items())},
             "union": {
                 str(r): op.flags.union.status()
                 for r, op in sorted(self.ops.items())

@@ -1330,7 +1330,13 @@ class ProgramOp:
 
 def _flag_row_count(rows: dict[str, Any]) -> int:
     """A rank's rows of the step's flags output (CutOp._flag_rows)."""
-    return int(rows["union"]) + len(rows["own"]) + len(rows["guard"])
+    return (
+        int(rows["union"])
+        + len(rows["own"])
+        + len(rows["guard"])
+        + len(rows.get("counter", ()))
+        + sum(int(r) for _n, r in rows.get("digest", ()))
+    )
 
 
 class CutOp(ProgramOp):
@@ -1398,6 +1404,14 @@ class CutOp(ProgramOp):
     # positions (each written only on a hit), and the stored export's sidecar.
     guard_flag_rows: tuple[str, ...] = ()
     guard_pos: tuple[int, ...] = ()
+    # The per-lane DSA form's counters the step returns as rows after the
+    # guard rows (CutServe.counter_flag_rows, ruling 316 P6) and their operand
+    # positions (each owner adds to its operand, so the wrapper clears it);
+    # then the selection digests' rows, (operand, rows a rank) each
+    # (CutServe.digest_flag_rows, a test switch).
+    counter_flag_rows: tuple[str, ...] = ()
+    counter_pos: tuple[int, ...] = ()
+    digest_flag_rows: tuple[tuple[str, int], ...] = ()
     export_meta: dict | None = None
     # The export's sidecar as loaded, or the record the lowering stores; the
     # operands the module may write by it (mk_alias.operand_writes).
@@ -1774,6 +1788,44 @@ class CutOp(ProgramOp):
         )
         self.guard_flag_rows = tuple(getattr(sv, "guard_flag_rows", ()) or ())
         self.info["guard_rows"] = list(self.guard_flag_rows)
+        # (a builder line before the per-lane form has no counters rows, and
+        # one before the selection digests no digest rows)
+        self.counter_flag_rows = tuple(getattr(sv, "counter_flag_rows", ()) or ())
+        self.counter_rb: dict[str, Any] = (
+            sv.counter_readback()
+            if self.counter_flag_rows
+            else {"counters": [], "words": {}}
+        )
+        self.digest_flag_rows = self._digest_rows(sv)
+        if self.counter_flag_rows:
+            self.info["counter_rows"] = list(self.counter_flag_rows)
+        if self.digest_flag_rows:
+            self.info["digest_rows"] = [list(d) for d in self.digest_flag_rows]
+
+    @staticmethod
+    def _digest_rows(sv) -> tuple[tuple[str, int], ...]:
+        """The selection digests' operands and each one's rows a rank, in the
+        order the step's flags output holds them after the counters rows:
+        CutServe.digest_flag_rows and digest_readback's rows, or on a builder
+        that names them only on its step function (fn.digest_rows), each
+        operand's rows as the build lays it (CutServe.part_ops)."""
+        names = getattr(sv, "digest_flag_rows", None)
+        if names is None:
+            names = getattr(getattr(sv, "fn", None), "digest_rows", ())
+        names = [str(n) for n in names or ()]
+        if not names:
+            return ()
+        if hasattr(sv, "digest_readback"):
+            rb = sv.digest_readback()
+            if list(rb["digests"]) != names:
+                raise ValueError(
+                    f"digest rows {names} are not the digest read-back's "
+                    f"{list(rb['digests'])}"
+                )
+            per = {n: int(rb["rows"][n]) for n in names}
+        else:
+            per = {n: int(sv.part_ops[n][0][0]) for n in names}
+        return tuple((n, per[n]) for n in names)
 
     def _union_bind(self, sv, backbone) -> None:
         """The gathered read's tile cap of every MLA kind as the build lays it,
@@ -1853,24 +1905,37 @@ class CutOp(ProgramOp):
             or shp[0] != 16 * n
             or shp[1] <= MT.FLAG_RAISED
         ):
+            more = ""
+            if "counter" in rows or "digest" in rows:
+                n_digest = sum(r for _n, r in rows.get("digest", ()))
+                more = (
+                    f", {len(rows.get('counter', ()))} counters and {n_digest} "
+                    "digest rows after them"
+                )
             raise ValueError(
                 f"{MT.UNION_FLAGS}: the stored step's output is {list(shp)} "
                 f"{av.dtype}, not int32 [{16 * n}, > {MT.FLAG_RAISED}] "
                 f"({rows['union']} union, {len(rows['own'])} own-token and "
-                f"{len(rows['guard'])} guard rows a rank)"
+                f"{len(rows['guard'])} guard rows a rank{more})"
             )
         self.flag_width = shp[1]
         return k
 
     def _flag_rows(self) -> dict[str, Any]:
         """The rows a rank's flags output holds, in order, as the export's
-        sidecar records them: the union's counts rows, the own-token flags'
-        and the guards'."""
-        return {
+        sidecar records them: the union's counts rows, the own-token flags',
+        the guards', and where the step returns them the per-lane counters'
+        and the selection digests' ([operand, rows a rank] each)."""
+        rows: dict[str, Any] = {
             "union": len(self.union.labels) if self.union is not None else 0,
             "own": list(self.own_flag_rows),
             "guard": list(self.guard_flag_rows),
         }
+        if self.counter_flag_rows:
+            rows["counter"] = list(self.counter_flag_rows)
+        if self.digest_flag_rows:
+            rows["digest"] = [[n, r] for n, r in self.digest_flag_rows]
+        return rows
 
     def _flags_bind(self) -> None:
         """The step's flag reader (MT.StepFlags): the union's rows where the
@@ -1930,6 +1995,34 @@ class CutOp(ProgramOp):
                 # raised from a warm-up hit)
                 raise ValueError(f"guard rows {missing}: no operand of the step")
             self.guard_pos = tuple(pos[n] for n in g_names)
+        counters = None
+        c_names = list(self.counter_flag_rows)
+        n_digest = sum(r for _n, r in self.digest_flag_rows)
+        # (the counters' and digests' rows follow the guard rows, so the reader
+        # takes them as the guards' from the flags output whole)
+        if (c_names or n_digest) and (
+            self.union is None or (names and not self.own_out)
+        ):
+            after = "no union rows" if self.union is None else "its own-token rows"
+            raise ValueError(
+                f"counter rows {c_names} and {n_digest} digest rows: the step "
+                f"returns them after {after}, which this reader does not take "
+                "from the flags output"
+            )
+        if c_names:
+            if c_names != list(self.counter_rb["counters"]):
+                raise ValueError(
+                    f"counter rows {c_names} are not the counter read-back's "
+                    f"{list(self.counter_rb['counters'])}"
+                )
+            counters = MT.CounterRows(c_names, self.counter_rb["words"], ranks=16)
+            pos = {r[0]: i for i, r in enumerate(self.roles)}
+            missing = [n for n in c_names if n not in pos]
+            if missing:
+                # (a counter the wrapper cannot clear carries its count into
+                # every later step's read)
+                raise ValueError(f"counter rows {missing}: no operand of the step")
+            self.counter_pos = tuple(pos[n] for n in c_names)
         if self.union is None and own is None:
             self.flags = None
             self.info["step_flags"] = None
@@ -1939,10 +2032,16 @@ class CutOp(ProgramOp):
                 f"rank {self.rank}: DCP member {spec['member']}, the step flags "
                 f"reader takes rank % {spec['world']}"
             )
-        self.flags = MT.StepFlags(self.union, own, self.flag_width, guard)
+        self.flags = MT.StepFlags(
+            self.union, own, self.flag_width, guard, counters, n_digest
+        )
         self.info["step_flags"] = {"union": self.flags.n_union, "own": len(names)}
         if g_names:
             self.info["step_flags"]["guard"] = len(g_names)
+        if c_names:
+            self.info["step_flags"]["counter"] = len(c_names)
+        if n_digest:
+            self.info["step_flags"]["digest"] = n_digest
 
     def take_flags(self) -> torch.Tensor:
         """This rank's flag rows of the step (MT.StepFlags): the last call's
@@ -1995,10 +2094,17 @@ class CutOp(ProgramOp):
         return views
 
     def clear_own_flags(self) -> None:
-        """Zeroes the own-token flags and the guards: the patch and the index
-        set one on a miss or a hit and nothing else clears it, so a raised one
-        stays raised."""
-        for i in self.own_pos + self.guard_pos:
+        """Zeroes the own-token flags, the guards and the counters: the patch
+        and the index set one on a miss or a hit and nothing else clears it,
+        so a raised one stays raised (and a count stays counted)."""
+        for i in self.own_pos + self.guard_pos + self.counter_pos:
+            self.args[i].zero_()
+
+    def clear_counters(self) -> None:
+        """Zeroes the per-lane DSA form's counters (ruling 316 P6): each owner
+        adds its marked rows to its operand and nothing else clears it, so a
+        count left in place is read again by every later step."""
+        for i in self.counter_pos:
             self.args[i].zero_()
 
     def _digests(self, host: dict) -> dict:

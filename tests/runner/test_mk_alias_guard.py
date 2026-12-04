@@ -350,6 +350,30 @@ def test_operand_writes_takes_the_builds_writes_record_over_the_roles():
     assert set(mk_alias.operand_writes(roles, broken)) == set(names)
 
 
+def test_operand_writes_counts_the_counters_and_digest_rows_as_written():
+    """The per-lane counters rows and the selection digests' rows the sidecar
+    records (flag_rows "counter", "digest" as [operand, rows]) are operands
+    the module writes in place: written by the sidecar whatever the writes
+    record says, as the own-token and guard rows are. Control: the same
+    sidecar without those rows leaves both read-only by the record."""
+    roles = [(n, *ROLES[n]) for n in ORDER] + [
+        ("dsam_t0_lcnt", "scratch", None, (8, 128), "int32"),
+        ("dsar_t0_sdig", "scratch", None, (8, 128), "int32"),
+    ]
+    names = [r[0] for r in roles]
+    rows = {"union": 0, "own": [], "guard": []}
+    side = {
+        "inputs": {"order": names, "outs": ["res"], "donate": []},
+        "flag_rows": dict(rows, counter=["dsam_t0_lcnt"], digest=[["dsar_t0_sdig", 8]]),
+        "operand_writes": {"source": "build", "rev": "test", "written": {"sc": [3, 0]}},
+    }
+    got = mk_alias.operand_writes(roles, side)
+    assert got["dsam_t0_lcnt"] == "the sidecar's counter flag row"
+    assert got["dsar_t0_sdig"] == "the sidecar's digest flag rows"
+    plain = mk_alias.operand_writes(roles, dict(side, flag_rows=rows))
+    assert {"dsam_t0_lcnt", "dsar_t0_sdig"} <= set(names) - set(plain)
+
+
 def test_a_writes_record_that_marks_no_pool_written_falls_back_to_the_roles():
     """A record that marks none of the step's KV pools written did not see the
     kernels' writes (an empty map from a walk stopped at a placement); the role

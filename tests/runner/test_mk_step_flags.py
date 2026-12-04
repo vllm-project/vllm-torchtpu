@@ -599,6 +599,13 @@ GUARD_RB = {
     "words": {w: i for i, w in enumerate(MT.GUARD_WORDS)},
 }
 PAGE = 256
+# The per-lane DSA form's counters (ruling 316 P6): one row a per-lane kind's
+# "dsam_<kind>_lcnt" operand after the guard rows, the rows that took the
+# second round at word "round2" (CutServe.counter_readback); and a digest
+# key's selection digests after them, their rows a rank (d159's 8 and 24).
+LANE = ["dsam_t1_lcnt", "dsam_t3_lcnt"]
+LANE_WORDS = {"round2": 0}
+DIGESTS = [("dsar_t1_sdig", 8), ("dsar_t3_sdig", 24)]
 
 
 def guard_words(seq_lens, pages, kind=1, ordinal=1):
@@ -756,13 +763,13 @@ def guard_bind(monkeypatch, op, guards=GUARDS, roles=None, own_out=True):
     op._flags_bind()
 
 
-def flags_aval(n_rows):
+def flags_aval(n_rows, width=8):
     av = types.SimpleNamespace
     return av(
         out_avals=[
             av(shape=(2048, 6144), dtype="bfloat16"),
             av(shape=(2048, 6144), dtype="bfloat16"),
-            av(shape=(16 * n_rows, 8), dtype="int32"),
+            av(shape=(16 * n_rows, width), dtype="int32"),
         ]
     )
 
@@ -849,11 +856,24 @@ def test_warm_up_guard_hits_are_counted_and_the_guards_cleared():
     assert all(int(t.abs().sum()) == 0 for t in op.args)
 
 
-def bind_through(monkeypatch, tmp_path, own_rows, guard_rows, side=None):
+def bind_through(
+    monkeypatch,
+    tmp_path,
+    own_rows,
+    guard_rows,
+    side=None,
+    counter_rows=(),
+    digest_rows=(),
+    digest_form="serve",
+):
     """CutOp.bind on a fake build whose step's flags output holds the union's
-    4 rows, `own_rows` and `guard_rows` a rank, its export's sidecar `side`:
+    4 rows, `own_rows`, `guard_rows`, `counter_rows` and the rows of each of
+    `digest_rows` ((operand, rows) each) a rank, its export's sidecar `side`:
     the build (_build_cut_op) checks the stored step's output where bind
-    calls it. Returns the op and the rows the build saw."""
+    calls it. The builder names the digests as CutServe does
+    (digest_form "serve": digest_flag_rows and digest_readback) or on its
+    step function alone ("fn": fn.digest_rows, rows from part_ops). Returns
+    the op and the rows the build saw."""
     import importlib
     import json
     import re
@@ -869,8 +889,12 @@ def bind_through(monkeypatch, tmp_path, own_rows, guard_rows, side=None):
     monkeypatch.setenv("CMP_RECORD_ROOT", str(tmp_path / "records"))
     roles = {"res_in": ("rows", "res", (8, 8), "int32")}
     roles.update(
-        {n: ("scratch", None, (8, 128), "int32") for n in [*own_rows, *guard_rows]}
+        {
+            n: ("scratch", None, (8, 128), "int32")
+            for n in [*own_rows, *guard_rows, *counter_rows]
+        }
     )
+    roles.update({n: ("scratch", None, (r, 128), "int32") for n, r in digest_rows})
     spec = {
         "rows": 128,
         "T": 4,
@@ -905,6 +929,24 @@ def bind_through(monkeypatch, tmp_path, own_rows, guard_rows, side=None):
     if guard_rows:
         sv.guard_flag_rows = list(guard_rows)
         sv.guard_readback = lambda: guard_rb
+    if counter_rows:
+        sv.counter_flag_rows = list(counter_rows)
+        sv.counter_readback = lambda: {
+            "counters": list(counter_rows),
+            "words": LANE_WORDS,
+        }
+    dig = [n for n, _r in digest_rows]
+    if dig and digest_form == "serve":
+        sv.digest_flag_rows = dig
+        sv.digest_readback = lambda: {
+            "digests": dig,
+            "rows": dict(digest_rows),
+            "layers": {},
+            "words": {"count": 0, "hash": 1},
+        }
+    elif dig:
+        sv.fn = types.SimpleNamespace(digest_rows=dig)
+        sv.part_ops = {n: ((r, 128), "int32") for n, r in digest_rows}
     cfgs = {
         c: types.SimpleNamespace(req_cap=32, T=4, tiles_cap=cap)
         for c, cap in CAPS.items()
@@ -945,7 +987,14 @@ def bind_through(monkeypatch, tmp_path, own_rows, guard_rows, side=None):
     op._weights = lambda sv, rank, shared: {}
     op._check_trig = lambda sv: None
     op._digests = lambda host: {}
-    stored = flags_aval(len(LABELS) + len(own_rows) + len(guard_rows))
+    stored = flags_aval(
+        len(LABELS)
+        + len(own_rows)
+        + len(guard_rows)
+        + len(counter_rows)
+        + sum(r for _n, r in digest_rows),
+        128 if digest_rows else 8,
+    )
     seen = []
 
     def build(sv_):
@@ -1046,3 +1095,285 @@ def test_a_check_word_beyond_the_guard_words_raises_and_is_named():
     # A 16-word row reads the same as an 8-word one where only GUARD_WORDS are named.
     plain = MT.GuardFlags(GUARDS, GUARD_LAYERS, GUARD_RB["words"], MEMBERS, RANKS)
     assert plain.hits(np.zeros((RANKS * len(GUARDS), 16), np.int32)) == []
+
+
+# ---------------------------------------------------------------- counters
+
+
+@pytest.mark.parametrize(
+    "counter_rows, digest_rows, form",
+    [
+        (LANE, [], "serve"),
+        ([], DIGESTS, "serve"),
+        (LANE, DIGESTS, "serve"),
+        (LANE, DIGESTS, "fn"),
+    ],
+    ids=["lane", "digest", "lane-digest", "lane-digest-fn"],
+)
+def test_lane_and_digest_exports_bind_with_their_counter_and_digest_rows(
+    monkeypatch, tmp_path, counter_rows, digest_rows, form
+):
+    """KL's form: 2 counters rows a rank after the guard rows (16 x 51 on KL);
+    a digest key's 32 digest rows after those (16 x 83 on KLD, 16 x 81 on
+    KFD). The stored sidecar records the union's, own-token and guard rows
+    alone. Through CutOp.bind the build counts the counters and digest rows
+    the builder names, so the export binds by its output, and the sidecar the
+    build writes records them. Control: the count without them, as the wrapper
+    had it, refuses the same export."""
+    from vllm_torchtpu.runner import mk_program as MP
+
+    kw = dict(counter_rows=counter_rows, digest_rows=digest_rows, digest_form=form)
+    kl_side = {"flag_rows": {"union": len(LABELS), "own": OWN, "guard": GUARDS}}
+    op, seen = bind_through(monkeypatch, tmp_path, OWN, GUARDS, side=kl_side, **kw)
+    n_dig = sum(r for _n, r in digest_rows)
+    want = {"union": len(LABELS), "own": OWN, "guard": GUARDS}
+    if counter_rows:
+        want["counter"] = list(counter_rows)
+    if digest_rows:
+        want["digest"] = [[n, r] for n, r in digest_rows]
+    assert seen == [want] and op.flags_pos == 2
+    assert (op.flags.n_guard, op.flags.n_counter, op.flags.n_digest) == (
+        len(GUARDS),
+        len(counter_rows),
+        n_dig,
+    )
+    assert op.flags.rows == len(LABELS) + 4 + len(counter_rows) + n_dig
+    first = 1 + len(OWN) + len(GUARDS)
+    assert op.counter_pos == tuple(range(first, first + len(counter_rows)))
+    assert (op.flags.counters is not None) == bool(counter_rows)
+    assert op.flag_width == (128 if digest_rows else 8)
+    # (a sidecar whose own record counts these rows binds too)
+    op, seen = bind_through(
+        monkeypatch, tmp_path, OWN, GUARDS, side={"flag_rows": want}, **kw
+    )
+    assert seen == [want]
+    # Control: the count of the union's, own-token and guard rows alone.
+    monkeypatch.setattr(
+        MP,
+        "_flag_row_count",
+        lambda r: int(r["union"]) + len(r["own"]) + len(r["guard"]),
+    )
+    with pytest.raises(ValueError, match=r"not int32 \[128, > 2\]"):
+        bind_through(monkeypatch, tmp_path, OWN, GUARDS, side=kl_side, **kw)
+
+
+def lane_op(rank=0, digests=0):
+    """A CutOp reading the union's, own-token, guard and counters rows (and
+    `digests` digest rows) from one flags output. Its counters operands hold
+    every rank's row, row p rank p's, so the one clear zeroes every rank's as
+    each rank zeroes its own."""
+    from vllm_torchtpu.runner.mk_program import CutOp
+
+    op = CutOp.__new__(CutOp)
+    op.rank, op.own_out = rank, True
+    op.union = MT.UnionFlags(LABELS, CAPS, MEMBERS, RANKS)
+    op.flags = MT.StepFlags(
+        op.union,
+        MT.OwnFlags(OWN, OWN_LAYERS, MEMBERS, RANKS),
+        8,
+        MT.GuardFlags(GUARDS, GUARD_LAYERS, GUARD_RB["words"], MEMBERS, RANKS),
+        MT.CounterRows(LANE, LANE_WORDS, RANKS),
+        digests,
+    )
+    op.args = [torch.zeros((RANKS, 128), dtype=torch.int32) for _ in LANE]
+    op.own_pos, op.guard_pos, op.counter_pos = (), (), (0, 1)
+    op.flags_dev = None
+    return op
+
+
+def lane_engine(monkeypatch, op, guard_g=None, digest_g=None):
+    """An engine with one 128-row bucket whose step adds the next planted
+    marks ([ranks, counters] rows, or None) to the counters operands, as each
+    owner adds its marked rows, and returns every row in one flags output:
+    the union's, own-token and guard rows (`guard_g`), the counters operands'
+    first words, the digest rows (`digest_g`). The TP all-gather returns the
+    step's rows of every rank; each is kept."""
+    import vllm.distributed as vd
+
+    import vllm_torchtpu.utils as U
+
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.op, eng.ops, eng.rank = op, {128: op}, 0
+    eng.readback_left, eng.readback_at = 0, set()
+    eng._pending_reqs, eng.scratch = 32, []
+    eng.flag_check, eng._flag_reads = True, []
+    eng.counted = {128: op.flags.counters}
+    if guard_g is None:
+        guard_g = np.zeros((RANKS * len(GUARDS), 8), np.int32)
+    plant, gathered, step_rows = [], [], []
+
+    def step(ids, pos, scratch):
+        marks = plant.pop(0)
+        if marks is not None:
+            for k, i in enumerate(op.counter_pos):
+                op.args[i][:, LANE_WORDS["round2"]] += torch.from_numpy(marks[:, k])
+        c = np.stack([op.args[i][:, :8].numpy() for i in op.counter_pos], axis=1)
+        parts = [
+            rows().reshape(RANKS, len(LABELS), 8),
+            np.zeros((RANKS, len(OWN), 8), np.int32),
+            guard_g.reshape(RANKS, len(GUARDS), 8),
+            c,
+        ]
+        if op.flags.n_digest:
+            parts.append(digest_g.reshape(RANKS, op.flags.n_digest, 8))
+        g = np.concatenate(parts, axis=1).reshape(-1, 8)
+        step_rows.append(g)
+        n = op.flags.rows
+        op.flags_dev = torch.from_numpy(g[op.rank * n : (op.rank + 1) * n].copy())
+        return ids * 2
+
+    def all_gather(x, dim=0):
+        gathered.append(step_rows[-1])
+        return torch.from_numpy(step_rows[-1])
+
+    eng.steps = {128: step}
+    monkeypatch.setattr(vd, "tensor_model_parallel_all_gather", all_gather)
+    monkeypatch.setattr(U, "synchronize_tensors", lambda *a, **k: None)
+    lines = []
+
+    class Log:
+        def warning(self, fmt, *a):
+            lines.append(fmt % a)
+
+        info = warning
+
+    monkeypatch.setattr(mk_engine, "logger", Log())
+    return eng, plant, gathered, lines
+
+
+def two_marks():
+    """Two marked rows on two layers: rank 2's owner marks one on t3's layer
+    6, rank 7's one on its layer 9."""
+    m = np.zeros((RANKS, len(LANE)), np.int32)
+    m[2, 1] = m[7, 1] = 1
+    return m
+
+
+def held(op, gathered):
+    """Each step's counters rows as read, summed over the ranks."""
+    return [int(op.flags.counter_rows(g)[:, :, 0].sum()) for g in gathered]
+
+
+@pytest.mark.parametrize("clear", [True, False], ids=["cleared", "control"])
+def test_a_count_is_read_once_then_cleared_so_the_next_step_reads_nought(
+    monkeypatch, clear
+):
+    """A step with two marked rows on two layers, then a step with none, each
+    checked before the next runs: the first reads 2 (summed over the ranks),
+    logs MK_ROUND2 and goes into the totals; the step thread clears the
+    operands before the next call, so the second reads 0. Control, the clear
+    disabled: the second step reads the first step's count again and the
+    totals take it twice."""
+    import json
+
+    from vllm_torchtpu.runner.mk_program import CutOp
+
+    if not clear:
+        monkeypatch.setattr(CutOp, "clear_counters", lambda self: None)
+    op = lane_op()
+    eng, plant, gathered, lines = lane_engine(monkeypatch, op)
+    plant += [two_marks(), None]
+    x = torch.ones(128, dtype=torch.int32)
+    for _ in range(2):
+        eng._mk_step(None, 128, x, x, None)
+        eng.attach_host_read(None)
+    if not clear:
+        assert held(op, gathered) == [2, 2]
+        assert eng.counter_totals() == {"steps": 2, "round2": 4}
+        return
+    assert held(op, gathered) == [2, 0]
+    assert eng.counter_totals() == {"steps": 1, "round2": 2}
+    assert len(lines) == 1 and lines[0].startswith("MK_ROUND2 ")
+    rec = json.loads(lines[0][len("MK_ROUND2 ") :])
+    assert rec["bucket"] == 128 and rec["round2"] == 2 and rec["held"] == 2
+    assert rec["by_counter"] == {
+        "dsam_t1_lcnt": {"round2": 0},
+        "dsam_t3_lcnt": {"round2": 2},
+    }
+    st = op.flags.counters.status()
+    assert st["steps_read"] == 2 and st["clears"] == 1
+    assert st["rows"]["dsam_t3_lcnt"]["round2"] == 2
+
+
+def test_a_check_after_the_next_step_ran_counts_each_row_once(monkeypatch):
+    """Served order: the flags are checked at the step's token release, after
+    the next step was dispatched, so the clear the first check asks for lands
+    after the second step, which reads the first step's count again. The
+    second step's count is its read less the first's: the totals hold the 2
+    rows once, while the reads sum to 4; the third step, after the clear,
+    reads 0."""
+    op = lane_op()
+    eng, plant, gathered, _ = lane_engine(monkeypatch, op)
+    plant += [two_marks(), None, None]
+    x = torch.ones(128, dtype=torch.int32)
+    eng._mk_step(None, 128, x, x, None)
+    cs1 = copy_state()
+    eng.attach_host_read(cs1)
+    eng._mk_step(None, 128, x, x, None)
+    cs1.release()
+    cs2 = copy_state()
+    eng.attach_host_read(cs2)
+    eng._mk_step(None, 128, x, x, None)
+    cs2.release()
+    cs3 = copy_state()
+    eng.attach_host_read(cs3)
+    cs3.release()
+    assert held(op, gathered) == [2, 2, 0]
+    assert sum(held(op, gathered)) == 4
+    assert eng.counter_totals() == {"steps": 1, "round2": 2}
+    assert op.flags.counters.status()["clears"] == 1
+
+
+def test_a_count_never_stops_the_step_and_a_raised_guard_still_does(monkeypatch):
+    """Every rank's counters at 3 (word 0 of the counters row, where a guard
+    row keeps its raised word) and digest rows set in every word: the step's
+    check passes, MK_ROUND2 logs 96, nothing counts as a guard hit, and the
+    next step reads 0 after the clear. Control: the same count with a guard
+    row's word 0 set (request 5 past its tiles) stops the step
+    (IndexGuardRaised); the count is still read into the totals, and no clear
+    is asked, so the operands keep it."""
+    pages = [3] * 32
+    pages[5] = 1
+    for raised in (False, True):
+        op = lane_op(digests=4)
+        guard_g = guard_words([700] * 32, pages if raised else [3] * 32)
+        digest_g = np.full((RANKS * 4, 8), 7, np.int32)
+        eng, plant, gathered, lines = lane_engine(
+            monkeypatch, op, guard_g=guard_g, digest_g=digest_g
+        )
+        plant += [np.full((RANKS, len(LANE)), 3, np.int32), None]
+        x = torch.ones(128, dtype=torch.int32)
+        assert torch.equal(eng._mk_step(None, 128, x, x, None), x * 2)
+        cs = copy_state()
+        eng.attach_host_read(cs)
+        if raised:
+            with pytest.raises(MT.IndexGuardRaised, match="request 5"):
+                cs.release()
+            assert eng.counter_totals() == {"steps": 1, "round2": 96}
+            eng._mk_step(None, 128, x, x, None)
+            assert held(op, gathered) == [96, 96]
+            continue
+        cs.release()
+        assert eng.guard_hits == 0
+        assert any(ln.startswith("MK_ROUND2 ") and '"round2": 96' in ln for ln in lines)
+        assert not op.flags.raised(gathered[0])
+        eng._mk_step(None, 128, x, x, None)
+        assert held(op, gathered) == [96, 0]
+
+
+def test_warm_up_counts_are_logged_not_totalled_and_the_counters_cleared():
+    """A warm-up step's count (the dummy run's tokens) goes into `warm`, not
+    the totals; the counters are zeroed with the own-token flags and guards,
+    and the reader starts the served steps from nought."""
+    op = lane_op(rank=6)
+    op.args[1][6, 0] = 5
+    a = np.zeros((op.flags.rows, 8), np.int32)
+    a[len(LABELS) + len(OWN) + len(GUARDS) + 1, 0] = 5
+    op.flags_dev = torch.from_numpy(a)
+    eng = mk_engine.MkEngine.__new__(mk_engine.MkEngine)
+    eng.ops, eng.warm, eng.rank = {128: op}, {}, 6
+    eng.counted = {128: op.flags.counters}
+    eng._flags_warm(128)
+    assert eng.warm["b128_round2"] == 5 and eng.warm["b128_flags_raised"] == 0
+    assert all(int(t.abs().sum()) == 0 for t in op.args)
+    assert eng.counter_totals() == {"steps": 0, "round2": 0}
