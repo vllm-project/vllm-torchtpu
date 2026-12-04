@@ -2165,3 +2165,174 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+class TestGdnBf16EpilogueRouting:
+    """CPU routing tests for raw-qkvz passthrough and BF16 fused epilogue."""
+
+    @staticmethod
+    def _make_attn(with_bf16_op: bool = True):
+        attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+        attn.num_spec = 0
+        attn.head_k_dim = 128
+        attn.head_v_dim = 128
+        attn.num_k_heads = 2
+        attn.num_v_heads = 4
+        attn.value_dim = 512
+        attn.tp_size = 1
+        attn.prefix = "test_layer"
+        attn.conv_kernel_size = 4
+        attn._bm_kernel = False
+        attn._pcp_streaming_configured = False
+        attn.gqa_interleaved_layout = False
+        attn.conv1d = SimpleNamespace(weight=torch.randn(1024, 1, 4), bias=None)
+        attn.A_log = torch.randn(4)
+        attn.dt_bias = torch.randn(4)
+        attn.kv_cache = (torch.ones(2, 2, 128),)
+        attn.gdn_op = MagicMock()
+        attn.gdn_pooled_op = MagicMock()
+        attn._gdn_pooled_fp8_op = None
+        attn._tpu_gdn_fp8_epi_slot = None
+        attn._tpu_gdn_fp8_epi_qkvz_dim = 0
+        attn.in_proj_qkvz = MagicMock()
+        attn.in_proj_ba = MagicMock()
+        attn.norm = MagicMock()
+        attn.norm.weight = torch.ones(128, dtype=torch.bfloat16)
+        attn.norm.eps = 1e-6
+        attn.norm.group_size = None
+        attn.norm.norm_before_gate = True
+        attn.norm.activation = "silu"
+        attn.norm.bias = None
+        attn.out_proj = MagicMock(
+            side_effect=lambda x: (x + 1.0, None),
+        )
+        # qkv_size = 2*2*128 + 4*128 = 1024, v_dim = 512 -> total 1536
+        if with_bf16_op:
+            attn._gdn_pooled_bf16_op = MagicMock(
+                side_effect=lambda qkvz, *_a: torch.full(
+                    (qkvz.shape[0], 512), 3.0, dtype=torch.bfloat16
+                )
+            )
+            attn._tpu_gdn_bf16_epi_slot = [None]
+            attn._tpu_gdn_bf16_epi_qkvz_dim = 1536
+        else:
+            attn._gdn_pooled_bf16_op = None
+            attn._tpu_gdn_bf16_epi_slot = None
+            attn._tpu_gdn_bf16_epi_qkvz_dim = 0
+        return attn
+
+    @patch(
+        "vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op.get_forward_context"
+    )
+    def test_prefill_uses_raw_qkvz_and_skips_norm(self, mock_get_forward_context):
+        attn = self._make_attn(with_bf16_op=True)
+        num_tokens = 1024
+        qkvz = torch.randn(num_tokens, 1536, dtype=torch.bfloat16)
+        ba = torch.randn(num_tokens, 8, dtype=torch.bfloat16)
+        attn.in_proj_qkvz.return_value = (qkvz, None)
+        attn.in_proj_ba.return_value = (ba, None)
+
+        meta = SimpleNamespace(
+            mamba_state_indices=torch.zeros(4, dtype=torch.int32),
+            query_start_loc=torch.tensor(
+                [0, 1024, 1024, 1024, 1024], dtype=torch.int32
+            ),
+            request_distribution=torch.tensor([0, 1, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([1024, 0, 0, 0], dtype=torch.int32),
+            mamba_request_distribution=None,
+            mamba_slot_read_offsets=None,
+            mamba_ckpt_indices=None,
+            mamba_prefill_ckpt_offsets=None,
+            mamba_prefill_ckpt_indices=None,
+            mamba_slot_replay_meta=None,
+            mamba_must_materialize=None,
+        )
+        mock_get_forward_context.return_value = SimpleNamespace(
+            attn_metadata={"test_layer": meta}
+        )
+
+        mq, z, b, a = attn._project_inputs(
+            torch.randn(num_tokens, 64, dtype=torch.bfloat16)
+        )
+        assert mq is z and mq.shape == qkvz.shape and torch.equal(mq, qkvz)
+        out = attn.forward_projected(mq, z, b, a)
+        attn._gdn_pooled_bf16_op.assert_called_once()
+        attn.gdn_pooled_op.assert_not_called()
+        attn.norm.assert_not_called()
+        attn.out_proj.assert_called_once()
+        assert attn._tpu_gdn_bf16_epi_slot == [None]
+        assert torch.all(out == 4.0)
+
+    def test_decode_small_m_splits_and_warmup_raw_qkvz_slices_z(self):
+        attn = self._make_attn(with_bf16_op=True)
+        qkvz_small = torch.randn(64, 1536, dtype=torch.bfloat16)
+        ba_small = torch.randn(64, 8, dtype=torch.bfloat16)
+        attn.in_proj_qkvz.return_value = (qkvz_small, None)
+        attn.in_proj_ba.return_value = (ba_small, None)
+        mq, z, _b, _a = attn._project_inputs(torch.randn(64, 64, dtype=torch.bfloat16))
+        assert mq.shape == (64, 1024)
+        assert z.shape == (64, 4, 128)
+
+        # Warmup fallback (kv_cache=None) with raw qkvz slices z cleanly for norm.
+        attn.kv_cache = None
+        attn.norm.side_effect = lambda core, z_in: core
+        qkvz_big = torch.randn(1024, 1536, dtype=torch.bfloat16)
+        b_big = torch.randn(1024, 4, dtype=torch.bfloat16)
+        a_big = torch.randn(1024, 4, dtype=torch.bfloat16)
+        attn.forward_projected(qkvz_big, qkvz_big, b_big, a_big)
+        attn.norm.assert_called_once()
+        assert attn.norm.call_args.args[1].shape == (1024, 4, 128)
+
+    def test_pooled_epi_ops_register_with_real_pallas_jax_op(
+        self, cpu_vllm_config_context
+    ):
+        """Real pallas.jax_op signature verification succeeds for BF16 and FP8."""
+        attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        with set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()):
+            bf16_impl = attn._get_pooled_gdn_bf16_op(eps=1e-6, z_offset=1024)
+            fp8_impl = attn._get_pooled_gdn_fp8_op(eps=1e-6, z_offset=1024)
+        assert callable(bf16_impl) and callable(fp8_impl)
+
+    def test_bf16_epi_project_inputs_preserves_fx_signature(self):
+        """<1024 and >=1024 raw-qkvz traces emit matching subgraph signatures."""
+        from vllm.compilation.backends import split_graph
+
+        from vllm_torchtpu.compilation import shape_variants
+
+        class _ToyWrapper(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                attn = TestGdnBf16EpilogueRouting._make_attn(with_bf16_op=True)
+                torch.nn.Module.__init__(attn)
+                self.attn = attn
+                self.w_qkvz = torch.nn.Parameter(
+                    torch.randn(1536, 64, dtype=torch.bfloat16)
+                )
+                self.w_ba = torch.nn.Parameter(torch.randn(8, 64, dtype=torch.bfloat16))
+                self.w_q = torch.nn.Parameter(
+                    torch.randn(64, 128, dtype=torch.bfloat16)
+                )
+                self.attn.in_proj_qkvz = lambda h: (h @ self.w_qkvz.t(), None)
+                self.attn.in_proj_ba = lambda h: (h @ self.w_ba.t(), None)
+
+            def forward(self, input_ids: torch.Tensor):
+                x = self.w_qkvz[:64, :].t()[input_ids]
+                mq, z, b, a = self.attn._project_inputs(x)
+                y = mq[:, :1] + z.flatten(1)[:, :1] + b[:, :1] + a[:, :1]
+                q = (x @ self.w_q).view(*x.shape[:-1], 2, 64)
+                return y + q[:, :1, :1].reshape(x.shape[0], 1)
+
+        sigs = {}
+        for m_size in (16, 1024):
+            mod = _ToyWrapper()
+
+            def _backend(gm, _ex, _m=m_size):
+                _, items = split_graph(gm, [])
+                sigs[_m] = shape_variants.graph_signature(items[0].graph)
+                return gm.forward
+
+            compiled = torch.compile(mod, backend=_backend, dynamic=True)
+            inp = torch.zeros(m_size, dtype=torch.int32)
+            torch._dynamo.mark_dynamic(inp, 0)
+            compiled(inp)
+        assert sigs[16] == sigs[1024]

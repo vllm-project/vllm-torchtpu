@@ -114,6 +114,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_SCHUR_TRI_INV: bool = False
     TPU_GDN_FUSED_FP8_EPILOGUE: bool = False
+    TPU_GDN_FUSED_BF16_EPILOGUE: bool = False
     TPU_GDN_FAST_PREFILL_MATH: bool = False
     TPU_GDN_PREFILL_CHUNK_SIZE: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
@@ -517,6 +518,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # quantization epilogue inside the GDN v3 4x64 2-D PER_SEQ super-tile.
     # Requires TPU_GDN_SCHUR_TRI_INV=1 and raw mixed_qkvz output-proj fusion.
     "TPU_GDN_FUSED_FP8_EPILOGUE": env_bool("TPU_GDN_FUSED_FP8_EPILOGUE", default=False),
+    # Opt-in bit-exact fused z-gated RMSNorm BF16 epilogue inside the GDN v3
+    # 4x64 2-D PER_SEQ super-tile (eliminates QKV/Z split and BF16 HBM round-trip).
+    # Requires TPU_GDN_SCHUR_TRI_INV=1.
+    "TPU_GDN_FUSED_BF16_EPILOGUE": env_bool(
+        "TPU_GDN_FUSED_BF16_EPILOGUE", default=False
+    ),
     # Opt-in fast prefill math inside GDN v3 2-D PER_SEQ Schur super-tile
     # (~1 BF16 ULP vs stock): 8-QK-head k@k^T dedup, log2(C)-step parallel
     # prefix scan for g_cum_sum, and jax.lax.rsqrt in Q/K l2_norm.

@@ -43,9 +43,16 @@ def _patch_fake_tpu(monkeypatch):
 
 
 def _make_stub_pallas(records: list[dict]):
-    def _pallas_call(_kernel, *, out_shape, name="", **_kwargs):
+    def _pallas_call(_kernel, *, out_shape, name="", **kwargs):
         def _invoke(*args):
-            records.append({"name": name, "args": args, "out_shape": out_shape})
+            records.append(
+                {
+                    "name": name,
+                    "args": args,
+                    "out_shape": out_shape,
+                    "input_output_aliases": kwargs.get("input_output_aliases"),
+                }
+            )
             return jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), out_shape)
 
         return _invoke
@@ -567,3 +574,98 @@ def test_s2a_deferred_fp8_epi_uses_single_flat_switch(monkeypatch):
     assert switch_calls == 1
     epi_calls = [c for c in pallas_calls if c["name"].endswith("_fp8epi")]
     assert len(epi_calls) == 1
+
+
+def test_bf16_epi_dispatch_single_output_and_alias_index(monkeypatch):
+    """BF16 epilogue emits _bf16epi with single y_out and state aliases at 1+."""
+    _patch_fake_tpu(monkeypatch)
+    monkeypatch.setenv("TPU_GDN_SPEC_DEFERRED_REPLAY", "rec")
+    monkeypatch.setenv("TPU_GDN_SCHUR_TRI_INV", "1")
+
+    cond_calls = 0
+    switch_calls = 0
+    orig_cond = jax.lax.cond
+    orig_switch = jax.lax.switch
+
+    def _spy_cond(*args, **kwargs):
+        nonlocal cond_calls
+        cond_calls += 1
+        return orig_cond(*args, **kwargs)
+
+    def _spy_switch(*args, **kwargs):
+        nonlocal switch_calls
+        switch_calls += 1
+        return orig_switch(*args, **kwargs)
+
+    pallas_calls: list[dict] = []
+    monkeypatch.setattr(jax.lax, "cond", _spy_cond)
+    monkeypatch.setattr(jax.lax, "switch", _spy_switch)
+    monkeypatch.setattr(
+        spec_deferred_replay,
+        "run_spec_deferred_replay_batched",
+        lambda q_, b_, a_, st_in, *a, **kw: (
+            st_in,
+            jnp.zeros((q_.shape[0], kw["n_v"], kw["d_v"]), q_.dtype),
+        ),
+    )
+    monkeypatch.setattr(wrapper.pl, "pallas_call", _make_stub_pallas(pallas_calls))
+
+    _, args, kwargs = _make_lower_args(batch_size=4096, num_seqs=128)
+    kwargs["out_norm_weight"] = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+    kwargs["out_norm_eps"] = 1e-6
+    kwargs["fallback_epilogue_fn"] = lambda oa, _qkv, _nw: jnp.zeros(
+        (oa.shape[0], oa.shape[1]), jnp.bfloat16
+    )
+    kwargs["emit_fp8_epilogue"] = False
+    wrapper.fused_conv1d_gdn.clear_cache()
+    try:
+        lowered = wrapper.fused_conv1d_gdn.lower(*args, **kwargs)
+    finally:
+        wrapper.fused_conv1d_gdn.clear_cache()
+
+    assert cond_calls == 0
+    assert switch_calls == 1
+    epi_calls = [c for c in pallas_calls if c["name"].endswith("_bf16epi")]
+    assert len(epi_calls) == 1
+    assert len(epi_calls[0]["out_shape"]) == 2
+    assert epi_calls[0]["out_shape"][0].shape == (4096, 512)
+    assert epi_calls[0]["out_shape"][0].dtype == jnp.bfloat16
+    aliases = epi_calls[0]["input_output_aliases"]
+    assert sorted(aliases.values()) == [1, 2]
+    out_aval = lowered.out_info
+    assert out_aval[1].shape == (4096, 512)
+    assert out_aval[1].dtype == jnp.bfloat16
+
+
+def test_bf16_epi_fallback_m512_returns_bf16_array(monkeypatch):
+    """When M < 1024, BF16 epilogue runs fallback_epilogue_fn and returns 1 array."""
+    _patch_fake_tpu(monkeypatch)
+    monkeypatch.setenv("TPU_GDN_SPEC_DEFERRED_REPLAY", "off")
+    monkeypatch.setenv("TPU_GDN_SCHUR_TRI_INV", "1")
+
+    pallas_calls: list[dict] = []
+    monkeypatch.setattr(wrapper.pl, "pallas_call", _make_stub_pallas(pallas_calls))
+    fb_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _fb(oa, qkv, _nw):
+        fb_calls.append((tuple(oa.shape), tuple(qkv.shape)))
+        return jnp.zeros((oa.shape[0], oa.shape[1]), jnp.bfloat16)
+
+    _, args, kwargs = _make_lower_args(
+        batch_size=512, num_seqs=128, with_deferred_meta=False
+    )
+    kwargs["out_norm_weight"] = jax.ShapeDtypeStruct((128,), jnp.bfloat16)
+    kwargs["out_norm_eps"] = 1e-6
+    kwargs["fallback_epilogue_fn"] = _fb
+    kwargs["emit_fp8_epilogue"] = False
+    wrapper.fused_conv1d_gdn.clear_cache()
+    try:
+        lowered = wrapper.fused_conv1d_gdn.lower(*args, **kwargs)
+    finally:
+        wrapper.fused_conv1d_gdn.clear_cache()
+
+    assert not any(c["name"].endswith("_bf16epi") for c in pallas_calls)
+    assert len(fb_calls) >= 1
+    assert fb_calls[0] == ((512, 512), (512, 1536))
+    assert lowered.out_info[1].shape == (512, 512)
+    assert lowered.out_info[1].dtype == jnp.bfloat16

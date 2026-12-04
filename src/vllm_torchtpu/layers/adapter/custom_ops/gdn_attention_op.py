@@ -64,6 +64,7 @@ from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
     run_jax_gdn_attention_pooled,
+    run_jax_gdn_attention_pooled_bf16,
     run_jax_gdn_attention_pooled_fp8,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
 )
@@ -116,6 +117,31 @@ def _gdn_fp8_fallback_epilogue(
     )
 
     return _rmsnorm_gated_3d_raw_z_jax(out_2d, qkvz, norm_weight, eps, z_offset)
+
+
+def _gdn_bf16_fallback_epilogue(
+    out_2d: jax.Array,
+    qkvz: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    eps: float,
+    z_offset: int,
+) -> jax.Array:
+    """Bit-exact z-gated RMSNorm BF16 epilogue for fallback paths."""
+    num_rows, width = out_2d.shape
+    head_dim = norm_weight.shape[0]
+    num_heads = width // head_dim
+    xf = out_2d.reshape(num_rows, num_heads, head_dim).astype(jnp.float32)
+    zf = (
+        qkvz[:num_rows, z_offset : z_offset + width]
+        .reshape(num_rows, num_heads, head_dim)
+        .astype(jnp.float32)
+    )
+    sz = zf * jax.nn.sigmoid(zf)
+    w = norm_weight.astype(jnp.float32).reshape(1, 1, head_dim)
+    msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * (1.0 / float(head_dim))
+    yh = (xf * jax.lax.rsqrt(msq + eps) * w * sz).astype(out_2d.dtype)
+    return yh.reshape(num_rows, width)
 
 
 def gdn_attention_pooled_fp8_core_tpu(
@@ -474,6 +500,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self.gdn_op = self._build_gdn_op()
         self.gdn_pooled_op = self._build_pooled_gdn_op(block_major=self._bm_kernel)
         self._gdn_pooled_fp8_op = None
+        self._gdn_pooled_bf16_op = None
+        self._tpu_gdn_bf16_epi_slot: list[torch.Tensor | None] | None = None
+        self._tpu_gdn_bf16_epi_qkvz_dim = 0
         if (
             envs.TPU_GDN_FUSED_FP8_EPILOGUE
             and envs.TPU_GDN_SCHUR_TRI_INV
@@ -489,6 +518,28 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
+        if envs.TPU_GDN_FUSED_BF16_EPILOGUE:
+            if envs.TPU_GDN_FUSED_FP8_EPILOGUE:
+                logger.warning_once(
+                    "Ignoring TPU_GDN_FUSED_BF16_EPILOGUE=1 because "
+                    "TPU_GDN_FUSED_FP8_EPILOGUE is enabled."
+                )
+            elif not envs.TPU_GDN_SCHUR_TRI_INV:
+                logger.warning_once(
+                    "Ignoring TPU_GDN_FUSED_BF16_EPILOGUE=1 because "
+                    "TPU_GDN_SCHUR_TRI_INV is not enabled."
+                )
+            elif self._is_bf16_epi_eligible(pcp_enabled):
+                qkv_size = self.tp_head_geometry.local_conv_dim(
+                    self.head_k_dim, self.head_v_dim
+                )
+                v_dim = (self.num_v_heads // self.tp_size) * self.head_v_dim
+                self._get_pooled_gdn_bf16_op(
+                    eps=float(self.norm.eps),
+                    z_offset=qkv_size,
+                )
+                self._tpu_gdn_bf16_epi_slot = [None]
+                self._tpu_gdn_bf16_epi_qkvz_dim = qkv_size + v_dim
         self._keep_qkvz_layout(pcp_enabled)
         self.gdn_pcp_op = (
             self._build_gdn_op(pcp_streaming=True) if pcp_enabled else None
@@ -944,13 +995,46 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             donate_argnums=(3,),
         )
 
-    def _get_pooled_gdn_fp8_op(
+    def _is_bf16_epi_eligible(self, pcp_enabled: bool) -> bool:
+        """Whether this layer can fuse RMSNormGated into the pooled GDN super-tile."""
+        if (
+            pcp_enabled
+            or self.conv_kernel_size != 4
+            or hasattr(self, "in_proj_qkv")
+            or getattr(self, "in_proj_qkvz", None) is None
+            or getattr(self, "in_proj_ba", None) is None
+        ):
+            return False
+        norm = getattr(self, "norm", None)
+        nw = getattr(norm, "weight", None)
+        if (
+            norm is None
+            or not hasattr(norm, "eps")
+            or not isinstance(nw, torch.Tensor)
+            or nw.ndim != 1
+            or nw.shape[0] != self.head_v_dim
+            or getattr(norm, "group_size", None) is not None
+            or not bool(getattr(norm, "norm_before_gate", False))
+            or getattr(norm, "activation", None) not in ("silu", "swish")
+            or getattr(norm, "bias", None) is not None
+        ):
+            return False
+        local_num_v_heads = self.num_v_heads // self.tp_size
+        v_dim = local_num_v_heads * self.head_v_dim
+        qkv_size = self.tp_head_geometry.local_conv_dim(
+            self.head_k_dim, self.head_v_dim
+        )
+        return self.head_v_dim % 128 == 0 and v_dim % 128 == 0 and qkv_size > 0
+
+    def _get_pooled_gdn_epi_op(
         self,
         *,
         eps: float,
         z_offset: int,
+        emit_fp8_epilogue: bool,
     ):
-        cached = getattr(self, "_gdn_pooled_fp8_op", None)
+        attr_name = "_gdn_pooled_fp8_op" if emit_fp8_epilogue else "_gdn_pooled_bf16_op"
+        cached = getattr(self, attr_name, None)
         if cached is not None:
             return cached
         block_major = self._bm_kernel
@@ -966,7 +1050,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         recurrent_state_dtype = _to_jax_ssm_state_dtype(self.get_state_dtype()[1])
         num_spec_tokens = self.num_spec
         fallback_fn = functools.partial(
-            _gdn_fp8_fallback_epilogue, eps=eps, z_offset=z_offset
+            _gdn_fp8_fallback_epilogue
+            if emit_fp8_epilogue
+            else _gdn_bf16_fallback_epilogue,
+            eps=eps,
+            z_offset=z_offset,
+        )
+        run_jax_fn = (
+            run_jax_gdn_attention_pooled_fp8
+            if emit_fp8_epilogue
+            else run_jax_gdn_attention_pooled_bf16
         )
 
         # Keep norm_weight after all per-sequence metadata args so FX lifts
@@ -992,7 +1085,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             slot_replay_meta: jax.Array | None,
             must_materialize: jax.Array | None,
             norm_weight: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ):
             pool_block_tokens = vllm_config.cache_config.block_size
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
             allow_bm_spec = block_major and envs.VLLM_TPU_BLOCK_MAJOR_KV_SPEC
@@ -1003,7 +1096,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 split = max(1, int(pool_block_tokens) // int(recurrent_state.shape[2]))
                 num_pools = max(1, int(recurrent_state.shape[1]) // split)
                 meta_state_indices = manager_ids_from_flat(state_indices, num_pools)
-            new_pool, xq, xs = gdn_attention_pooled_fp8_core_tpu(
+            res = run_jax_fn(
                 mixed_qkvz,
                 b,
                 a,
@@ -1019,10 +1112,15 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 norm_weight,
                 slot_read_offsets,
                 ckpt_indices,
-                prefill_ckpt_offsets,
-                prefill_ckpt_indices,
-                slot_replay_meta if (not block_major or allow_bm_spec) else None,
-                must_materialize if (not block_major or allow_bm_spec) else None,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
+                slot_replay_meta=slot_replay_meta
+                if (not block_major or allow_bm_spec)
+                else None,
+                must_materialize=must_materialize
+                if (not block_major or allow_bm_spec)
+                else None,
+                meta_state_indices=meta_state_indices,
                 mesh=mesh,
                 n_kq=n_kq,
                 n_v=local_num_v_heads,
@@ -1034,14 +1132,28 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 fallback_epilogue_fn=fallback_fn,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
-                meta_state_indices=meta_state_indices,
             )
+            if emit_fp8_epilogue:
+                new_pool, xq, xs = res
+                if block_major:
+                    new_pool = new_pool.reshape(recurrent_state.shape)
+                return new_pool, xq, xs
+            new_pool, y_bf16 = res
             if block_major:
                 new_pool = new_pool.reshape(recurrent_state.shape)
-            return new_pool, xq, xs
+            return new_pool, y_bf16
 
+        wrapped_fn.__annotations__["return"] = (
+            tuple[jax.Array, jax.Array, jax.Array]
+            if emit_fp8_epilogue
+            else tuple[jax.Array, jax.Array]
+        )
+
+        mode_tag = "fp8" if emit_fp8_epilogue else "bf16"
         op_prefix = (
-            "gdn_attention_pooled_fp8_bm" if block_major else "gdn_attention_pooled_fp8"
+            f"gdn_attention_pooled_{mode_tag}_bm"
+            if block_major
+            else f"gdn_attention_pooled_{mode_tag}"
         )
         cache_key = (
             op_prefix,
@@ -1065,35 +1177,71 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             op_name = f"pallas::{op_prefix}_{next(_shared_gdn_fp8_op_ids)}"
             jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3,))
 
-            def _fake_gdn_fp8(
-                *args: Any, **_kwargs: Any
-            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            def _fake_gdn_epi(*args: Any, **_kwargs: Any):
                 first_tensor = cast(torch.Tensor, args[0])
                 num_tokens = first_tensor.size(0)
+                if emit_fp8_epilogue:
+                    return (
+                        torch.empty_like(cast(torch.Tensor, args[3])),
+                        torch.empty(
+                            (num_tokens, v_dim),
+                            dtype=torch.float8_e4m3fn,
+                            device=first_tensor.device,
+                        ),
+                        torch.empty(
+                            (num_tokens,),
+                            dtype=torch.float32,
+                            device=first_tensor.device,
+                        ),
+                    )
                 return (
                     torch.empty_like(cast(torch.Tensor, args[3])),
                     torch.empty(
                         (num_tokens, v_dim),
-                        dtype=torch.float8_e4m3fn,
-                        device=first_tensor.device,
-                    ),
-                    torch.empty(
-                        (num_tokens,),
-                        dtype=torch.float32,
+                        dtype=first_tensor.dtype,
                         device=first_tensor.device,
                     ),
                 )
 
-            jax_op.register_fake(_fake_gdn_fp8)
+            jax_op.register_fake(_fake_gdn_epi)
             _shared_gdn_fp8_ops[cache_key] = jax_op
 
-        def _fp8_op_impl(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
-            new_pool, xq, xs = jax_op(*args)
-            cast(torch.Tensor, args[3]).copy_(new_pool)
-            return xq, xs
+        if emit_fp8_epilogue:
 
-        self._gdn_pooled_fp8_op = _fp8_op_impl
-        return _fp8_op_impl
+            def _epi_op_impl(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+                new_pool, xq, xs = jax_op(*args)
+                cast(torch.Tensor, args[3]).copy_(new_pool)
+                return xq, xs
+
+        else:
+
+            def _epi_op_impl(*args: Any) -> torch.Tensor:
+                new_pool, y_bf16 = jax_op(*args)
+                cast(torch.Tensor, args[3]).copy_(new_pool)
+                return y_bf16
+
+        setattr(self, attr_name, _epi_op_impl)
+        return _epi_op_impl
+
+    def _get_pooled_gdn_fp8_op(
+        self,
+        *,
+        eps: float,
+        z_offset: int,
+    ):
+        return self._get_pooled_gdn_epi_op(
+            eps=eps, z_offset=z_offset, emit_fp8_epilogue=True
+        )
+
+    def _get_pooled_gdn_bf16_op(
+        self,
+        *,
+        eps: float,
+        z_offset: int,
+    ):
+        return self._get_pooled_gdn_epi_op(
+            eps=eps, z_offset=z_offset, emit_fp8_epilogue=False
+        )
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
         vllm_context = get_vllm_model_wrapper_context()
@@ -1323,7 +1471,20 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     def _apply_output_projection(
         self, core_attn_out: torch.Tensor, z: torch.Tensor, num_tokens: int
     ) -> torch.Tensor:
+        bf16_slot = getattr(self, "_tpu_gdn_bf16_epi_slot", None)
+        if bf16_slot is not None and core_attn_out is bf16_slot[0]:
+            output, _ = self.out_proj(core_attn_out)
+            return output
         local_num_v_heads = self.num_v_heads // self.tp_size
+        bf16_qkvz_dim = getattr(self, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+        if (
+            bf16_qkvz_dim > 0
+            and isinstance(z, torch.Tensor)
+            and z.ndim == 2
+            and z.shape == (num_tokens, bf16_qkvz_dim)
+        ):
+            qkv_size = bf16_qkvz_dim - local_num_v_heads * self.head_v_dim
+            z = z[:, qkv_size:].reshape(num_tokens, local_num_v_heads, self.head_v_dim)
         core_attn_out = core_attn_out.view(
             num_tokens, local_num_v_heads, self.head_v_dim
         )
@@ -1419,11 +1580,30 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 self.head_k_dim, self.head_v_dim
             )
             z_size = self.value_dim // self.tp_size
-            mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
-            z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
             b = b.contiguous()
             a = a.contiguous()
+            num_tokens = hidden_states.size(0)
+            bf16_op = getattr(self, "_gdn_pooled_bf16_op", None)
+            bf16_qkvz_dim = getattr(self, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+            if (
+                bf16_op is not None
+                and isinstance(num_tokens, int)
+                and num_tokens >= 1024
+                and num_tokens % 256 == 0
+                and mixed_qkvz.ndim == 2
+                and mixed_qkvz.shape == (num_tokens, bf16_qkvz_dim)
+                and mixed_qkvz.dtype == torch.bfloat16
+                and b.dtype == torch.bfloat16
+                and a.dtype == torch.bfloat16
+            ):
+                # Touch num_tokens in FX at the same point as the split path so
+                # Dynamo/split_module keeps an identical SymInt placeholder slot
+                # across <1024 and >=1024 traces for shape_variants handover.
+                mixed_qkvz = mixed_qkvz.reshape(num_tokens, bf16_qkvz_dim)
+                return mixed_qkvz, mixed_qkvz, b, a
+            mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
+            z = z.reshape(z.size(0), -1, self.head_v_dim)
         return mixed_qkv, z, b, a
 
     def forward_projected(
@@ -1544,6 +1724,57 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                         return self._apply_output_projection(xq, z, num_tokens)
                     finally:
                         fp8_slot[0] = None
+                bf16_slot = getattr(self, "_tpu_gdn_bf16_epi_slot", None)
+                bf16_op = getattr(self, "_gdn_pooled_bf16_op", None)
+                bf16_qkvz_dim = getattr(self, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+                if (
+                    bf16_slot is not None
+                    and bf16_op is not None
+                    and isinstance(num_tokens, int)
+                    and num_tokens >= 1024
+                    and num_tokens % 256 == 0
+                    and z is mixed_qkv
+                    and mixed_qkv.ndim == 2
+                    and mixed_qkv.shape[1] == bf16_qkvz_dim
+                    and mixed_qkv.dtype == torch.bfloat16
+                    and b.dtype == torch.bfloat16
+                    and a.dtype == torch.bfloat16
+                ):
+                    y_bf16 = bf16_op(
+                        mixed_qkv,
+                        b,
+                        a,
+                        recurrent_state,
+                        self.conv1d.weight,
+                        self.conv1d.bias,
+                        self.A_log,
+                        self.dt_bias,
+                        state_indices,
+                        query_start_loc,
+                        request_distribution,
+                        seq_lens,
+                        slot_read_offsets,
+                        ckpt_indices,
+                        prefill_ckpt_offsets,
+                        prefill_ckpt_indices,
+                        slot_replay_meta,
+                        must_materialize if slot_replay_meta is not None else None,
+                        self.norm.weight,
+                    )
+                    bf16_slot[0] = y_bf16
+                    try:
+                        return self._apply_output_projection(y_bf16, z, num_tokens)
+                    finally:
+                        bf16_slot[0] = None
+                if (
+                    bf16_slot is not None
+                    and bf16_qkvz_dim > 0
+                    and z is mixed_qkv
+                    and mixed_qkv.ndim == 2
+                    and mixed_qkv.shape[1] == bf16_qkvz_dim
+                ):
+                    qkv_size = bf16_qkvz_dim - local_num_v_heads * self.head_v_dim
+                    mixed_qkv = mixed_qkv[:, :qkv_size]
                 core_attn_out = self.gdn_pooled_op(
                     mixed_qkv,
                     b,
@@ -1567,6 +1798,15 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     raise RuntimeError("GDN op returned an incompatible output shape.")
             else:
                 conv_state, recurrent_state = kv_cache
+                bf16_qkvz_dim = getattr(self, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+                if (
+                    bf16_qkvz_dim > 0
+                    and z is mixed_qkv
+                    and mixed_qkv.ndim == 2
+                    and mixed_qkv.shape[1] == bf16_qkvz_dim
+                ):
+                    qkv_size = bf16_qkvz_dim - local_num_v_heads * self.head_v_dim
+                    mixed_qkv = mixed_qkv[:, :qkv_size]
                 assert attn_metadata.mamba_prefill_ckpt_offsets is None, (
                     "GDN prefill checkpoints need the unified KV pool."
                 )

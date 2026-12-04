@@ -417,7 +417,7 @@ _FP8_E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 _INV_FP8_E4M3_MAX = 1.0 / _FP8_E4M3_MAX
 
 
-def _rmsnorm_gated_fp8_epilogue_sub(
+def _rmsnorm_gated_epilogue_sub(
     out_h: jax.Array,
     z_bf16: jax.Array,
     norm_w_2d: jax.Array,
@@ -425,14 +425,16 @@ def _rmsnorm_gated_fp8_epilogue_sub(
     rsz_sub: jax.Array,
     n_v: int,
     d_v: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Bit-exact z-gated RMSNorm + per-token dynamic FP8 quant for one sub-chunk."""
+    *,
+    emit_fp8_epilogue: bool = True,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Bit-exact z-gated RMSNorm (+ optional dynamic FP8 quant) for one sub-chunk."""
     n_rows = z_bf16.shape[0]
     inv_d = 1.0 / float(d_v)
     zf = z_bf16.astype(jnp.float32)
     sz = zf * jax.nn.sigmoid(zf)
     y_list = []
-    amax = jnp.zeros((n_rows, 1), jnp.float32)
+    amax = jnp.zeros((n_rows, 1), jnp.float32) if emit_fp8_epilogue else None
     for h in range(n_v):
         xf = out_h[h].astype(jnp.bfloat16).astype(jnp.float32)
         msq = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
@@ -440,27 +442,31 @@ def _rmsnorm_gated_fp8_epilogue_sub(
         yh = (xf * jax.lax.rsqrt(msq + eps) * norm_w_2d * sz[:, s : s + d_v]).astype(
             jnp.bfloat16
         )
-        amax = jnp.maximum(
-            amax, jnp.max(jnp.abs(yh.astype(jnp.float32)), axis=-1, keepdims=True)
-        )
+        if amax is not None:
+            amax = jnp.maximum(
+                amax, jnp.max(jnp.abs(yh.astype(jnp.float32)), axis=-1, keepdims=True)
+            )
         y_list.append(yh)
     iota = jax.lax.broadcasted_iota(jnp.int32, (n_rows, 1), 0)
     valid = iota < rsz_sub
+    y_bf16 = jnp.concatenate(y_list, axis=-1)
+    if not emit_fp8_epilogue:
+        return jnp.where(valid, y_bf16, jnp.zeros_like(y_bf16))
+    assert amax is not None
     sc = jnp.where(valid, amax * _INV_FP8_E4M3_MAX, 0.0)
     sc = jnp.where(sc == 0.0, 1.0, sc)
-    y_2d = jnp.where(valid, jnp.concatenate(y_list, axis=-1).astype(jnp.float32), 0.0)
+    y_2d = jnp.where(valid, y_bf16.astype(jnp.float32), 0.0)
     xq = jnp.clip(y_2d / sc, -_FP8_E4M3_MAX, _FP8_E4M3_MAX).astype(jnp.float8_e4m3fn)
     return xq, sc
 
 
-def _run_2d_per_seq_super_tile_fp8_epi(
+def _run_2d_per_seq_super_tile_epi(
     qkv_slot_ref: jax.Ref,
     b_slot_ref: jax.Ref,
     a_slot_ref: jax.Ref,
     conv_state_in_slot_ref: jax.Ref,
     recurrent_in_slot_ref: jax.Ref,
-    xq_slot_ref: jax.Ref,
-    sc_slot_ref: jax.Ref,
+    out_slot_refs: tuple[jax.Ref, ...],
     conv_state_out_slot_ref: jax.Ref,
     recurrent_out_slot_ref: jax.Ref,
     metadata_ref: memory_ref.MetadataRef,
@@ -474,8 +480,9 @@ def _run_2d_per_seq_super_tile_fp8_epi(
     dt_bias_v: jax.Array,
     out_norm_eps: float,
     num_lanes: int,
+    emit_fp8_epilogue: bool,
 ):
-    """Super-tiled 2D PER_SEQ body with fused bit-exact RMSNormGated + FP8 quant."""
+    """Super-tiled 2D PER_SEQ body with fused RMSNormGated (+ optional FP8)."""
     p_id = pl.program_id(0)
     tile_rows = cfg.chunk_size
     c_sz = cfg.sub_chunk_size
@@ -523,7 +530,7 @@ def _run_2d_per_seq_super_tile_fp8_epi(
             dt_bias_v,
             cfg,
         )
-        xq, sc_col = _rmsnorm_gated_fp8_epilogue_sub(
+        epi_res = _rmsnorm_gated_epilogue_sub(
             out_h,
             qkv_slot_ref[r0:r1, dim : dim + v_dim],
             norm_w_2d,
@@ -531,9 +538,16 @@ def _run_2d_per_seq_super_tile_fp8_epi(
             rsz_i,
             cfg.num_v_heads,
             cfg.v_head_dim,
+            emit_fp8_epilogue=emit_fp8_epilogue,
         )
-        xq_slot_ref[r0:r1] = xq
-        sc_slot_ref[r0:r1] = jnp.broadcast_to(sc_col, (c_sz, num_lanes))
+        if emit_fp8_epilogue:
+            assert isinstance(epi_res, tuple) and len(out_slot_refs) == 2
+            xq, sc_col = epi_res
+            out_slot_refs[0][r0:r1] = xq
+            out_slot_refs[1][r0:r1] = jnp.broadcast_to(sc_col, (c_sz, num_lanes))
+        else:
+            assert not isinstance(epi_res, tuple) and len(out_slot_refs) == 1
+            out_slot_refs[0][r0:r1] = epi_res
 
     carry_recurrent_scratch_ref[0] = state_cur
     recurrent_out_slot_ref[0, 0] = pltpu.bitcast(
@@ -576,7 +590,7 @@ def _run_2d_per_seq_super_tile_fp8_epi(
     carry_conv_scratch_ref[...] = conv_state_out_slot_ref[:, 0].astype(jnp.float32)
 
 
-def outer_kernel_fp8_epi(
+def _outer_kernel_epi_impl(
     metadata_ref: memory_ref.MetadataRef,
     qkv_ref: jax.Array,
     b_ref: jax.Array,
@@ -584,8 +598,7 @@ def outer_kernel_fp8_epi(
     states_ref: jax.Array | tuple[jax.Array, jax.Array],
     weights_ref: memory_ref.WeightRefs,
     norm_weight_ref: jax.Array,
-    xq_ref: jax.Array,
-    sc_ref: jax.Array,
+    out_refs: tuple[jax.Array, ...],
     states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
     carry_conv_scratch_ref: jax.Array,
     carry_recurrent_scratch_ref: jax.Array,
@@ -593,9 +606,10 @@ def outer_kernel_fp8_epi(
     cfg: config.GDNConfig,
     out_norm_eps: float,
     num_lanes: int,
-    zero_tail_rows: bool = True,
+    zero_tail_rows: bool,
+    emit_fp8_epilogue: bool,
 ):
-    """Pallas outer kernel for 2D PER_SEQ super-tile with fused FP8 epilogue."""
+    """Shared Pallas outer kernel body for 2D PER_SEQ super-tile with fused epilogue."""
     if cfg.is_shared:
         assert not isinstance(states_ref, tuple)
         assert not isinstance(states_out_ref, tuple)
@@ -610,7 +624,7 @@ def outer_kernel_fp8_epi(
     tile_rows = cfg.chunk_size
     v_dim = cfg.v_dim_size
     in_cols = cfg.dim_size + v_dim
-    row_align = 32
+    row_align = 32 if emit_fp8_epilogue else 16
     pipeline_mode = pl.Buffered(buffer_count=cfg.num_buffers, use_lookahead=False)
     block_spec_partial = functools.partial(
         pl.BlockSpec,
@@ -620,6 +634,14 @@ def outer_kernel_fp8_epi(
     )
     in_partial = functools.partial(
         memory_ref.In2DBufferedRef.input,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+        row_align=row_align,
+    )
+    out_partial = functools.partial(
+        memory_ref.Out2DBufferedRef.output,
         buffer_count=pipeline_mode.buffer_count,
         use_lookahead=pipeline_mode.use_lookahead,
         cfg=cfg,
@@ -638,24 +660,24 @@ def outer_kernel_fp8_epi(
         spec=block_spec_partial(block_shape=(tile_rows, cfg.aligned_gate_dim)),
         dtype_or_type=a_ref,
     )
-    xq_alloc = memory_ref.Out2DBufferedRef.output(
-        spec=block_spec_partial(block_shape=(tile_rows, v_dim)),
-        dtype_or_type=jnp.float8_e4m3fn,
-        buffer_count=pipeline_mode.buffer_count,
-        use_lookahead=pipeline_mode.use_lookahead,
-        cfg=cfg,
-        metadata_ref=metadata_ref,
-        row_align=row_align,
-    )
-    sc_alloc = memory_ref.Out2DBufferedRef.output(
-        spec=block_spec_partial(block_shape=(tile_rows, num_lanes)),
-        dtype_or_type=jnp.float32,
-        buffer_count=pipeline_mode.buffer_count,
-        use_lookahead=pipeline_mode.use_lookahead,
-        cfg=cfg,
-        metadata_ref=metadata_ref,
-        row_align=row_align,
-    )
+    if emit_fp8_epilogue:
+        out_allocs: tuple[Any, ...] = (
+            out_partial(
+                spec=block_spec_partial(block_shape=(tile_rows, v_dim)),
+                dtype_or_type=jnp.float8_e4m3fn,
+            ),
+            out_partial(
+                spec=block_spec_partial(block_shape=(tile_rows, num_lanes)),
+                dtype_or_type=jnp.float32,
+            ),
+        )
+    else:
+        out_allocs = (
+            out_partial(
+                spec=block_spec_partial(block_shape=(tile_rows, v_dim)),
+                dtype_or_type=jnp.bfloat16,
+            ),
+        )
 
     conv_shape = (cfg.prev_kernel_size, 1, cfg.dim_size)
     packing = 4 // jnp.dtype(cfg.dtypes.recurrent_state).itemsize
@@ -709,14 +731,37 @@ def outer_kernel_fp8_epi(
         .reshape(1, 1, cfg.aligned_num_v_heads)
         .astype(jnp.float32)
     )
-    body = functools.partial(
-        _run_2d_per_seq_super_tile_fp8_epi,
+    sub_kw = dict(
         cfg=cfg,
         neg_exp_a_log=neg_exp_a_log,
         dt_bias_v=dt_bias_v,
         out_norm_eps=out_norm_eps,
         num_lanes=num_lanes,
+        emit_fp8_epilogue=emit_fp8_epilogue,
     )
+    if emit_fp8_epilogue:
+
+        def _body(qkv_s, b_s, a_s, ci_s, ri_s, xq_s, sc_s, co_s, ro_s, *scratches):
+            return _run_2d_per_seq_super_tile_epi(
+                qkv_s,
+                b_s,
+                a_s,
+                ci_s,
+                ri_s,
+                (xq_s, sc_s),
+                co_s,
+                ro_s,
+                *scratches,
+                **sub_kw,
+            )
+
+    else:
+
+        def _body(qkv_s, b_s, a_s, ci_s, ri_s, y_s, co_s, ro_s, *scratches):
+            return _run_2d_per_seq_super_tile_epi(
+                qkv_s, b_s, a_s, ci_s, ri_s, (y_s,), co_s, ro_s, *scratches, **sub_kw
+            )
+
     num_tiles = metadata_ref.num_tiles[...]
     scratches = (
         metadata_ref,
@@ -726,7 +771,7 @@ def outer_kernel_fp8_epi(
         carry_recurrent_scratch_ref,
     )
     pipeline_func = pltpu.emit_pipeline(
-        body=body,
+        body=_body,
         grid=(num_tiles,),
         in_specs=(
             qkv_alloc.spec,
@@ -736,8 +781,7 @@ def outer_kernel_fp8_epi(
             recurrent_in_alloc.spec,
         ),
         out_specs=(
-            xq_alloc.spec,
-            sc_alloc.spec,
+            *(a.spec for a in out_allocs),
             conv_out_alloc.spec,
             recurrent_out_alloc.spec,
         ),
@@ -750,8 +794,7 @@ def outer_kernel_fp8_epi(
             a_alloc,
             conv_in_alloc,
             recurrent_in_alloc,
-            xq_alloc,
-            sc_alloc,
+            *out_allocs,
             conv_out_alloc,
             recurrent_out_alloc,
         ),
@@ -763,8 +806,7 @@ def outer_kernel_fp8_epi(
             a_ref,
             conv_state_ref,
             recurrent_state_ref,
-            xq_ref,
-            sc_ref,
+            *out_refs,
             conv_state_out_ref,
             recurrent_state_out_ref,
             scratches=scratches,
@@ -786,36 +828,142 @@ def outer_kernel_fp8_epi(
         @pl.when(valid_chunks < total_chunks)
         def _zero_tail():
             chunk_r = row_align
+            if emit_fp8_epilogue:
+                xq_ref, sc_ref = out_refs
 
-            @pl.with_scoped(
-                zq_buf=pltpu.VMEM((chunk_r, v_dim), jnp.float8_e4m3fn),
-                zs_buf=pltpu.VMEM((chunk_r, num_lanes), jnp.float32),
-                z_sem=pltpu.SemaphoreType.DMA,
-            )
-            def _fill_zero(zq_buf, zs_buf, z_sem):
-                zq_buf[...] = jnp.zeros(zq_buf.shape, dtype=jnp.float8_e4m3fn)
-                zs_buf[...] = jnp.ones(zs_buf.shape, dtype=jnp.float32)
+                @pl.with_scoped(
+                    zq_buf=pltpu.VMEM((chunk_r, v_dim), jnp.float8_e4m3fn),
+                    zs_buf=pltpu.VMEM((chunk_r, num_lanes), jnp.float32),
+                    z_sem=pltpu.SemaphoreType.DMA,
+                )
+                def _fill_zero(zq_buf, zs_buf, z_sem):
+                    zq_buf[...] = jnp.zeros(zq_buf.shape, dtype=jnp.float8_e4m3fn)
+                    zs_buf[...] = jnp.ones(zs_buf.shape, dtype=jnp.float32)
 
-                def _cond(ci):
-                    return ci < total_chunks
+                    def _cond(ci):
+                        return ci < total_chunks
 
-                def _body(ci):
-                    pos = ci * chunk_r
-                    cp_q = pltpu.make_async_copy(
-                        zq_buf, xq_ref.at[pl.ds(pos, chunk_r)], z_sem
-                    )
-                    cp_q.start()
-                    cp_q.wait()
-                    cp_s = pltpu.make_async_copy(
-                        zs_buf, sc_ref.at[pl.ds(pos, chunk_r)], z_sem
-                    )
-                    cp_s.start()
-                    cp_s.wait()
-                    return ci + 1
+                    def _body_z(ci):
+                        pos = ci * chunk_r
+                        cp_q = pltpu.make_async_copy(
+                            zq_buf, xq_ref.at[pl.ds(pos, chunk_r)], z_sem
+                        )
+                        cp_q.start()
+                        cp_q.wait()
+                        cp_s = pltpu.make_async_copy(
+                            zs_buf, sc_ref.at[pl.ds(pos, chunk_r)], z_sem
+                        )
+                        cp_s.start()
+                        cp_s.wait()
+                        return ci + 1
 
-                jax.lax.while_loop(_cond, _body, valid_chunks)
+                    jax.lax.while_loop(_cond, _body_z, valid_chunks)
 
-            _fill_zero()
+                _fill_zero()
+            else:
+                (y_ref,) = out_refs
+
+                @pl.with_scoped(
+                    zy_buf=pltpu.VMEM((chunk_r, v_dim), jnp.bfloat16),
+                    z_sem=pltpu.SemaphoreType.DMA,
+                )
+                def _fill_zero(zy_buf, z_sem):
+                    zy_buf[...] = jnp.zeros(zy_buf.shape, dtype=jnp.bfloat16)
+
+                    def _cond(ci):
+                        return ci < total_chunks
+
+                    def _body_z(ci):
+                        pos = ci * chunk_r
+                        cp_y = pltpu.make_async_copy(
+                            zy_buf, y_ref.at[pl.ds(pos, chunk_r)], z_sem
+                        )
+                        cp_y.start()
+                        cp_y.wait()
+                        return ci + 1
+
+                    jax.lax.while_loop(_cond, _body_z, valid_chunks)
+
+                _fill_zero()
+
+
+def outer_kernel_fp8_epi(
+    metadata_ref: memory_ref.MetadataRef,
+    qkv_ref: jax.Array,
+    b_ref: jax.Array,
+    a_ref: jax.Array,
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    weights_ref: memory_ref.WeightRefs,
+    norm_weight_ref: jax.Array,
+    xq_ref: jax.Array,
+    sc_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    carry_conv_scratch_ref: jax.Array,
+    carry_recurrent_scratch_ref: jax.Array,
+    *,
+    cfg: config.GDNConfig,
+    out_norm_eps: float,
+    num_lanes: int,
+    zero_tail_rows: bool = True,
+):
+    """Pallas outer kernel for 2D PER_SEQ super-tile with fused FP8 epilogue."""
+    return _outer_kernel_epi_impl(
+        metadata_ref,
+        qkv_ref,
+        b_ref,
+        a_ref,
+        states_ref,
+        weights_ref,
+        norm_weight_ref,
+        (xq_ref, sc_ref),
+        states_out_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+        cfg=cfg,
+        out_norm_eps=out_norm_eps,
+        num_lanes=num_lanes,
+        zero_tail_rows=zero_tail_rows,
+        emit_fp8_epilogue=True,
+    )
+
+
+def outer_kernel_bf16_epi(
+    metadata_ref: memory_ref.MetadataRef,
+    qkv_ref: jax.Array,
+    b_ref: jax.Array,
+    a_ref: jax.Array,
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    weights_ref: memory_ref.WeightRefs,
+    norm_weight_ref: jax.Array,
+    y_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    carry_conv_scratch_ref: jax.Array,
+    carry_recurrent_scratch_ref: jax.Array,
+    *,
+    cfg: config.GDNConfig,
+    out_norm_eps: float,
+    num_lanes: int,
+    zero_tail_rows: bool = True,
+):
+    """Pallas outer kernel for 2D PER_SEQ super-tile with fused BF16 epilogue."""
+    return _outer_kernel_epi_impl(
+        metadata_ref,
+        qkv_ref,
+        b_ref,
+        a_ref,
+        states_ref,
+        weights_ref,
+        norm_weight_ref,
+        (y_ref,),
+        states_out_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+        cfg=cfg,
+        out_norm_eps=out_norm_eps,
+        num_lanes=num_lanes,
+        zero_tail_rows=zero_tail_rows,
+        emit_fp8_epilogue=False,
+    )
 
 
 def _unpack_2d_to_compact(
@@ -1660,6 +1808,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "kernel_conv_weight_dtype",
     "out_norm_eps",
     "fallback_epilogue_fn",
+    "emit_fp8_epilogue",
 )
 
 
@@ -1710,8 +1859,9 @@ def fused_conv1d_gdn(
     out_norm_weight: jax.Array | None = None,
     out_norm_eps: float = 1e-6,
     fallback_epilogue_fn: (
-        Callable[[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array]] | None
+        Callable[[jax.Array, jax.Array, jax.Array], Any] | None
     ) = None,
+    emit_fp8_epilogue: bool = True,
 ) -> tuple[
     jax.Array | tuple[jax.Array, jax.Array],
     jax.Array | tuple[jax.Array, jax.Array],
@@ -2253,7 +2403,7 @@ def fused_conv1d_gdn(
             weights,
         )
 
-    def call_kernel_fp8_epi(
+    def call_kernel_epi(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
         qkv_in: jax.Array,
         b_in: jax.Array,
@@ -2263,7 +2413,10 @@ def fused_conv1d_gdn(
         tile_size_override: int,
         sub_chunk_size: int,
         precomputed_metadata: memory_ref.MetadataRef,
-    ) -> tuple[tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, jax.Array]]:
+        emit_fp8: bool = True,
+    ) -> tuple[
+        jax.Array | tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, jax.Array]
+    ]:
         cfg = _make_cfg(
             config.GDNMode.PER_SEQ,
             use_2d_act=True,
@@ -2277,27 +2430,69 @@ def fused_conv1d_gdn(
             "carry_conv_scratch_ref": scratch_all["carry_conv_scratch_ref"],
             "carry_recurrent_scratch_ref": scratch_all["carry_recurrent_scratch_ref"],
         }
+        out_prefix_count = 2 if emit_fp8 else 1
         input_output_aliases = {}
         state_pos = len(precomputed_metadata) + 3
         num_states = len(jax.tree.leaves(in_states))
         for i in range(num_states):
-            input_output_aliases[state_pos + i] = 2 + i
+            input_output_aliases[state_pos + i] = out_prefix_count + i
 
-        xq_struct = jax.ShapeDtypeStruct(
-            (padded_batch_size, n_v * d_v), jnp.float8_e4m3fn
-        )
-        sc_struct = jax.ShapeDtypeStruct((padded_batch_size, num_lanes), jnp.float32)
         vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(1)
+        if emit_fp8:
+            xq_struct = jax.ShapeDtypeStruct(
+                (padded_batch_size, n_v * d_v), jnp.float8_e4m3fn
+            )
+            sc_struct = jax.ShapeDtypeStruct(
+                (padded_batch_size, num_lanes), jnp.float32
+            )
+            xq_out, sc_2d, states_out = pl.pallas_call(
+                functools.partial(
+                    outer_kernel_fp8_epi,
+                    cfg=cfg,
+                    out_norm_eps=out_norm_eps,
+                    num_lanes=num_lanes,
+                    zero_tail_rows=zero_initialize_out,
+                ),
+                out_shape=(xq_struct, sc_struct, in_states),
+                in_specs=(
+                    metadata_spec,
+                    hbm_spec,
+                    hbm_spec,
+                    hbm_spec,
+                    state_spec,
+                    weights_spec,
+                    vmem_spec,
+                ),
+                out_specs=(hbm_spec, hbm_spec, state_spec),
+                scratch_shapes=scratch_shapes,
+                input_output_aliases=input_output_aliases,
+                compiler_params=pltpu.CompilerParams(
+                    disable_bounds_checks=True,
+                    vmem_limit_bytes=vmem_limit_bytes,
+                ),
+                name=f"{cfg.get_kernel_name()}_fp8epi",
+                metadata=cfg.get_metadata(),
+            )(
+                precomputed_metadata,
+                qkv_in,
+                b_in,
+                a_in,
+                in_states,
+                weights,
+                norm_w,
+            )
+            return (xq_out, sc_2d[:, 0]), states_out
 
-        xq_out, sc_2d, states_out = pl.pallas_call(
+        y_struct = jax.ShapeDtypeStruct((padded_batch_size, n_v * d_v), jnp.bfloat16)
+        y_out, states_out = pl.pallas_call(
             functools.partial(
-                outer_kernel_fp8_epi,
+                outer_kernel_bf16_epi,
                 cfg=cfg,
                 out_norm_eps=out_norm_eps,
                 num_lanes=num_lanes,
                 zero_tail_rows=zero_initialize_out,
             ),
-            out_shape=(xq_struct, sc_struct, in_states),
+            out_shape=(y_struct, in_states),
             in_specs=(
                 metadata_spec,
                 hbm_spec,
@@ -2307,14 +2502,14 @@ def fused_conv1d_gdn(
                 weights_spec,
                 vmem_spec,
             ),
-            out_specs=(hbm_spec, hbm_spec, state_spec),
+            out_specs=(hbm_spec, state_spec),
             scratch_shapes=scratch_shapes,
             input_output_aliases=input_output_aliases,
             compiler_params=pltpu.CompilerParams(
                 disable_bounds_checks=True,
                 vmem_limit_bytes=vmem_limit_bytes,
             ),
-            name=f"{cfg.get_kernel_name()}_fp8epi",
+            name=f"{cfg.get_kernel_name()}_bf16epi",
             metadata=cfg.get_metadata(),
         )(
             precomputed_metadata,
@@ -2325,7 +2520,7 @@ def fused_conv1d_gdn(
             weights,
             norm_w,
         )
-        return (xq_out, sc_2d[:, 0]), states_out
+        return y_out, states_out
 
     # The first segment holds verify windows of up to `num_spec_tokens + 1`
     # tokens, or plain 1-token decodes without speculative decoding.
@@ -2367,18 +2562,24 @@ def fused_conv1d_gdn(
             <= int(0.60 * config.GDNConfig.get_vmem_limit_bytes(1))
         )
     )
-    use_fp8_epi = out_norm_weight is not None
-    if use_fp8_epi:
+    use_epi = out_norm_weight is not None
+    use_fp8_epi = use_epi and emit_fp8_epilogue
+    use_bf16_epi = use_epi and not emit_fp8_epilogue
+    if use_epi:
         assert fallback_epilogue_fn is not None, (
             "fallback_epilogue_fn is required when out_norm_weight is set."
         )
         assert qkv_cols == dim + n_v * d_v, (
-            f"Fused FP8 epilogue requires qkv width == {dim + n_v * d_v}, "
-            f"got {qkv_cols}."
+            f"Fused epilogue requires qkv width == {dim + n_v * d_v}, got {qkv_cols}."
         )
-    epi_row_align = 32
+    epi_row_align = 32 if use_fp8_epi else 16
+    epi_out_bytes = (
+        (n_v * d_v + num_lanes * 4)
+        if use_fp8_epi
+        else (n_v * d_v * raw_act_dtype.itemsize)
+    )
     can_2d_epi = (
-        use_fp8_epi
+        use_epi
         and can_2d_super
         and raw_act_dtype == jnp.bfloat16
         and jnp.dtype(recurrent_dtype) == jnp.float32
@@ -2387,9 +2588,7 @@ def fused_conv1d_gdn(
         and out_norm_weight.shape == (d_v,)
         and padded_batch_size % epi_row_align == 0
         and (
-            2
-            * super_tile_size
-            * (qkv_cols * raw_act_dtype.itemsize + n_v * d_v + num_lanes * 4)
+            2 * super_tile_size * (qkv_cols * raw_act_dtype.itemsize + epi_out_bytes)
             + 5 * n_v * d_k * d_v * 4
             <= int(0.65 * config.GDNConfig.get_vmem_limit_bytes(1))
         )
@@ -2758,7 +2957,7 @@ def fused_conv1d_gdn(
                         if is_shared
                         else (st_in[0].reshape(-1, kernel_size - 1, 1, dim), st_in[1])
                     )
-                    fp8_pair, os2 = call_kernel_fp8_epi(
+                    epi_res, os2 = call_kernel_epi(
                         s_k,
                         q_,
                         b_,
@@ -2767,18 +2966,19 @@ def fused_conv1d_gdn(
                         tile_size_override=super_tile_size,
                         sub_chunk_size=mixed_tile_size,
                         precomputed_metadata=dr_per_seq_2d_metadata,
+                        emit_fp8=emit_fp8_epilogue,
                     )
                     if not is_shared and conv_state_shape is not None:
                         os2 = (os2[0].reshape(conv_state_shape), os2[1])
-                    return fp8_pair, os2
+                    return epi_res, os2
 
                 def _wrap_epi(fn):
                     def _wrapped(st_in, q_, b_, a_):
                         oa, os_raw = fn(st_in, q_, b_, a_)
-                        fp8_pair = fallback_epilogue_fn(
+                        epi_res = fallback_epilogue_fn(
                             oa.reshape(padded_batch_size, -1), q_, out_norm_weight
                         )
-                        return fp8_pair, os_raw
+                        return epi_res, os_raw
 
                     return _wrapped
 
@@ -2786,7 +2986,7 @@ def fused_conv1d_gdn(
                     _run_pure_2d_per_seq_epi if i == 1 else _wrap_epi(fn)
                     for i, fn in enumerate(base_branches)
                 )
-                fp8_out, out_states = jax.lax.switch(
+                epi_out, out_states = jax.lax.switch(
                     branch_idx,
                     epi_branches,
                     states_raw,
@@ -2794,7 +2994,9 @@ def fused_conv1d_gdn(
                     b_raw,
                     a_raw,
                 )
-                return out_states, (fp8_out[0][:batch_size], fp8_out[1][:batch_size])
+                if use_bf16_epi:
+                    return out_states, epi_out[:batch_size]
+                return out_states, (epi_out[0][:batch_size], epi_out[1][:batch_size])
 
             out_act, out_states = jax.lax.switch(
                 branch_idx,
@@ -2809,7 +3011,7 @@ def fused_conv1d_gdn(
                 states_raw, qkv_raw, b_raw, a_raw
             )
         out_2d = out_act.reshape(padded_batch_size, -1)[:batch_size]
-        if use_fp8_epi:
+        if use_epi:
             assert out_norm_weight is not None and fallback_epilogue_fn is not None
             return out_states, fallback_epilogue_fn(out_2d, qkv_raw, out_norm_weight)
         return out_states, out_2d
@@ -3030,7 +3232,7 @@ def fused_conv1d_gdn(
 
             def _run_2d_per_seq_epi(st_in, q_, b_, a_):
                 b_, a_ = _pad_ba_2d(b_, a_)
-                return call_kernel_fp8_epi(
+                return call_kernel_epi(
                     st_in,
                     q_,
                     b_,
@@ -3039,6 +3241,7 @@ def fused_conv1d_gdn(
                     tile_size_override=super_tile_size,
                     sub_chunk_size=mixed_tile_size,
                     precomputed_metadata=per_seq_2d_metadata,
+                    emit_fp8=emit_fp8_epilogue,
                 )
 
             def _run_3d_epi(st_in, q_, b_, a_):
@@ -3225,9 +3428,11 @@ def fused_conv1d_gdn(
     if recurrent_state_shape is not None:
         out_states = (out_states[0], out_states[1].reshape(recurrent_state_shape))
     if can_2d_epi:
+        if use_bf16_epi:
+            return out_states, out_act[:batch_size]
         return out_states, (out_act[0][:batch_size], out_act[1][:batch_size])
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
-    if use_fp8_epi:
+    if use_epi:
         assert out_norm_weight is not None and fallback_epilogue_fn is not None
         return out_states, fallback_epilogue_fn(out_act, qkv_raw, out_norm_weight)
     return out_states, out_act
