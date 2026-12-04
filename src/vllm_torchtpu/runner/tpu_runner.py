@@ -212,6 +212,7 @@ from vllm_torchtpu.runner import l4_agree as _l4agree
 from vllm_torchtpu.runner import l4_samp2 as _l4_samp2
 from vllm_torchtpu.runner import l4_vpshost as _l4_vpshost
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+from vllm_torchtpu.runner import l6_steady as _l6_steady
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import seedfix as _seedfix
@@ -2748,6 +2749,25 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
         self.num_xla_graphs += new_compiled_graphs
+
+    def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
+        """vLLM's batch reorder, skipped when it is provably a no-op under
+        VLLM_TPU_L6_STEADY_STEP (q38 L6-STEADY remainder; runner/l6_steady.py).
+        """
+        if (
+            _l6_steady.ENABLED
+            and _l6_steady.on(self)
+            and len(self.kv_cache_config.kv_cache_groups) != 0
+            and _l6_steady.upstream_skip(
+                self,
+                scheduler_output,
+                lambda: super(TPUModelRunner, self)._may_reorder_batch(
+                    scheduler_output
+                ),
+            )
+        ):
+            return
+        super()._may_reorder_batch(scheduler_output)
 
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
@@ -6153,12 +6173,21 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
-        num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
-            scheduler_output
-        )
-        local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
-            scheduler_output
-        )
+        if _l6_steady.ENABLED and _l6_steady.on(self):
+            # q38 L6-STEADY remainder (VLLM_TPU_L6_STEADY_STEP).
+            (
+                num_decode_reqs,
+                num_windowed_reqs,
+                local_num_chunks,
+                local_max_chunk_reqs,
+            ) = _l6_steady.reorder_and_count(self, scheduler_output)
+        else:
+            num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
+                scheduler_output
+            )
+            local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
+                scheduler_output
+            )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
             scheduler_output.total_num_scheduled_tokens,
             local_num_chunks,
