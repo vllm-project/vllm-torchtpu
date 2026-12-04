@@ -125,6 +125,60 @@ def test_fold_matches_unfolded(
         assert not out.any()
 
 
+# TPU_MOE_DECODE_STREAM_FOLD_ANY_T: served c32/c48/c64 decode buckets that are
+# not multiples of 128 (partial last hidden block; slot cap rounded up to 128).
+_ANY_T = [40, 48, 96, 160, 192, 224, 288, 320, 352, 448, 480]
+
+
+@pytest.mark.parametrize("num_tokens", _ANY_T)
+@pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])
+def test_fold_any_t_matches_unfolded(num_tokens, overlap):
+    if overlap and num_tokens not in (48, 160, 480):
+        pytest.skip("overlap items covered at one small, mid and large bucket")
+    topk, slots = 4, 3
+    rcap = S.fold_rcap(num_tokens, topk, K, F, K, CHUNK, slots, 512, any_t=True)
+    assert rcap is not None and rcap % 128 == 0
+    # EP8-like local share; a NaN token in the partial last block.
+    share = min(0.2, 0.8 * rcap / (num_tokens * topk))
+    wts = _weights()
+    revert, gs, valid, w, order = _routing(num_tokens, topk, 11, share)
+    assert valid <= rcap
+    hidden = jax.random.uniform(
+        jax.random.key(9), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    hidden = hidden.at[num_tokens - 3, 7].set(jnp.nan)
+    ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
+    w1, w2, s1, s2 = wts
+    out = S.gmm_decode_stream_fold(
+        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
+        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
+        interpret=True, overlap=overlap,
+    )
+    out = np.asarray(out.astype(jnp.float32))
+    assert np.isfinite(out).all()
+    np.testing.assert_array_equal(out, ref)
+
+
+def test_fold_rcap_any_t():
+    # Off: only whole stream tiles; on: any multiple of 8, caps of 128 rows.
+    assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3) is None
+    assert S.fold_rcap(96, 4, K, F, K, CHUNK, 3, any_t=True) == 384
+    assert S.fold_rcap(48, 4, K, F, K, CHUNK, 3, any_t=True) == 256
+    assert S.fold_rcap(44, 4, K, F, K, CHUNK, 3, any_t=True) is None
+    assert S.fold_rcap(160, 4, K, F, K, CHUNK, 3, 512, any_t=True) == 512
+    # Whole-tile buckets are unchanged.
+    for t in (128, 256):
+        assert S.fold_rcap(t, 4, K, F, K, CHUNK, 3, any_t=True) == S.fold_rcap(
+            t, 4, K, F, K, CHUNK, 3
+        )
+    # Served shape: every c32-c64 bucket fits at the 512-row cap.
+    for t in _ANY_T:
+        if t >= 48:
+            r = S.fold_rcap(t, 4, 6144, 3072, 6144, 1536, 3, 512, any_t=True)
+            assert r is not None and r <= 512, t
+
+
 def test_fold_rcap():
     # All routed rows when they fit, else a power-of-two cap of 128 rows.
     assert S.fold_rcap(128, 4, K, F, K, CHUNK, 3) == 512
@@ -227,6 +281,102 @@ def test_fold_plan_token_gate(monkeypatch):
     assert plan(384) == (1536, 3, 256) and plan(256) == (1536, 3, 1024)
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "384")
     assert plan(384) == (1536, 3, 256) and plan(512) is None
+
+
+def test_fold_plan_any_t_gate(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_ANY_T folds buckets the bounded one-hot
+    kernels cannot lay out, from TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS up."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "512")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", "1536:3@2048")
+    monkeypatch.setattr(
+        M, "_use_bounded_onehot", lambda t, *a: t % 128 == 0 or t > 256
+    )
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 16
+    w1 = jax.ShapeDtypeStruct((g, k, 2 * f), fp4)
+    w2 = jax.ShapeDtypeStruct((g, f, k), fp4)
+    s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
+
+    def plan(t):
+        return M._stream_fold_plan(
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
+            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048, tc_shared=False,
+        )
+
+    off = {t: plan(t) for t in (40, 48, 96, 128, 160, 256, 288, 384, 480)}
+    assert off[128] == off[256] == off[384] == (1536, 3, 512)
+    assert all(off[t] is None for t in (40, 48, 96, 160, 288, 480))
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T", "1")
+    assert plan(40) is None  # below FOLD_MIN_TOKENS (48)
+    assert plan(48) == (1536, 3, 256)
+    assert plan(96) == (1536, 3, 384)
+    for t in (160, 192, 224, 288, 320, 352, 448, 480):
+        assert plan(t) == (1536, 3, 512), t
+    for t in (128, 256, 384):
+        assert plan(t) == off[t]
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS", "100")
+    assert plan(96) is None and plan(160) == (1536, 3, 512)
+
+
+def test_fused_moe_func_fold_any_t_bitwise(monkeypatch):
+    """fused_moe_func at a T=96 bucket (dense one-hot permute/combine
+    unfolded, CPU interpret): TPU_MOE_DECODE_STREAM_FOLD_ANY_T folds it with
+    the same values, through the fold and through its capped fallback."""
+    import functools
+
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", f"{CHUNK}:3@2048")
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    calls = []
+    fold = functools.partial(S.gmm_decode_stream_fold, interpret=True)
+    monkeypatch.setattr(
+        S, "gmm_decode_stream_fold", lambda *a, **k: calls.append(1) or fold(*a, **k)
+    )
+    mlp = functools.partial(S.gmm_decode_stream_mlp, interpret=True)
+    monkeypatch.setattr(S, "gmm_decode_stream_mlp", mlp)
+    from vllm_torchtpu.kernels.megablox import gmm_v2
+
+    # CPU: the unfolded GMM's lhs sublane query (bf16 tiles are 16 rows).
+    monkeypatch.setattr(gmm_v2, "_get_lhs_sublane_size", lambda d, m: min(16, m))
+    num_tokens, topk, ep = 96, 4, 2
+    w1, w2, s1, s2 = _weights()
+    rng = np.random.default_rng(6)
+    ids = np.stack([rng.choice(G * ep, topk, replace=False) for _ in range(num_tokens)])
+    w = rng.uniform(0.05, 0.5, (num_tokens, topk)).astype(np.float32)
+    hidden = jax.random.uniform(
+        jax.random.key(8), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run():
+        jax.clear_caches()
+        return np.asarray(
+            M.fused_moe_func(
+                hidden, w1, w2, s1, s2, None, None,
+                jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
+                experts_start=jnp.asarray(G, jnp.int32), topk=topk,
+                activation="swigluoai", use_ep=True, use_sparse_core=True,
+                onehot_moe_permute_threshold=2048,
+            ).astype(jnp.float32)
+        )
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "512")
+    ref = run()
+    assert not calls
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T", "1")
+    out = run()
+    assert calls, "the folded kernel did not run"
+    np.testing.assert_array_equal(out, ref)
+    # 128-row cap < valid rows (~192 at EP2): the step takes the dense
+    # fallback branch, same values.
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "128")
+    np.testing.assert_array_equal(run(), ref)
 
 
 def test_fold_overlap_env(monkeypatch):
