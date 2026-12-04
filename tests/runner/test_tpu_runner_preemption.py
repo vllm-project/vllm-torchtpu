@@ -210,6 +210,7 @@ def test_request_skipped_by_zero_token_step_rejoins_with_settled_drafts():
     )
     runner.execute_model_state = None
     runner._adaptive_verification = None
+    runner._mtp_prefill_only = False
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
     runner.use_async_scheduling = True
     runner.use_async_spec_decode = False

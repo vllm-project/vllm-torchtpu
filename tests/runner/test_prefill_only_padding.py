@@ -325,7 +325,6 @@ def _sampled(so, tokens):
     req_ids = list(so.num_scheduled_tokens)
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={r: i for i, r in enumerate(req_ids)},
         sampled_token_ids=[tokens] * len(req_ids),
     )
 
