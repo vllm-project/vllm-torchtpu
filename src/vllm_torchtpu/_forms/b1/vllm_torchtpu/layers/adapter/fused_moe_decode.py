@@ -77,6 +77,7 @@ from vllm_torchtpu.kernels.experimental.fused_moe_decode.fused_moe_decode_kernel
     routed_tile_rows,
 )
 from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.custom_ops.rows_update_op import update_rows_
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -910,6 +911,9 @@ def fused_moe_decode(
         # The same two ops in every layer, so XLA's CSE leaves one per step.
         count = token_padding.local_valid_count(x.shape[0])
         rank = torch.cat([rank, count.view(1, 1)], dim=1)
+    dump = getattr(layer, "_routing_dump", None)
+    if dump is not None:
+        _write_routing_dump(quant_method, dump, x, topk_ids)
     return op(
         x,
         layer.w13_weight,
@@ -925,6 +929,21 @@ def fused_moe_decode(
         topk_ids,
         rank,
     )
+
+
+def _write_routing_dump(quant_method, dump, x, topk_ids) -> None:
+    """Records the step's valid-row count and routing (VLLM_TPU_MOE_ROUTE_DUMP).
+
+    Row 0 holds the count in every column, rows 1.. the leading topk_ids; the
+    runner saves them on sampled steps (models/vllm/qwen4_exp/routing_dump.py)."""
+    if fused_moe_decode_masks_padding(quant_method) or envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        # The op's own count when it masks padding (one op per step after CSE).
+        count = token_padding.local_valid_count(x.shape[0])
+    else:
+        count = torch.full((1,), x.shape[0], dtype=torch.int32, device=x.device)
+    head = count.to(torch.int32).view(1, 1).expand(1, dump.shape[1])
+    rows = topk_ids[: dump.shape[0] - 1].to(torch.int32)
+    update_rows_(dump, torch.cat([head, rows], dim=0))
 
 
 def arm_runner_models(model_runner: Any) -> int:

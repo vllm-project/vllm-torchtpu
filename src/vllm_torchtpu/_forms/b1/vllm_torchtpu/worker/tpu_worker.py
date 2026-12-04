@@ -679,6 +679,10 @@ class TPUWorker(WorkerBase):
         profile_prefix: str | None = None,
         profiler_kwargs: dict[str, Any] | None = None,
     ):
+        if envs.VLLM_TPU_MOE_ROUTE_DUMP:
+            from vllm_torchtpu.models.vllm.qwen4_exp import routing_dump
+
+            routing_dump.on_profile(is_start)
         if envs.USE_PHASED_PROFILER:
             # A phased run captures one trace per inference phase rather than
             # a single continuous one, driven from TPUModelRunner since phase

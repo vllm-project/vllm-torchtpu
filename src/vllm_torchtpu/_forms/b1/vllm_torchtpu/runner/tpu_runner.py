@@ -4903,6 +4903,12 @@ class TPUModelRunner(GPUModelRunner):
                 from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
                 selection_dump.after_forward(self, num_reqs, chunk_index)
+            if envs.VLLM_TPU_MOE_ROUTE_DUMP:
+                from vllm_torchtpu.models.vllm.qwen4_exp import routing_dump
+
+                routing_dump.after_forward(
+                    self, num_reqs, num_tokens_padded, chunk_index
+                )
             if envs.VLLM_TPU_LAYER_DIGEST:
                 from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 
@@ -6660,6 +6666,10 @@ class TPUModelRunner(GPUModelRunner):
             from vllm_torchtpu.models.vllm.qwen4_exp import selection_dump
 
             selection_dump.bind(self.model)
+        if envs.VLLM_TPU_MOE_ROUTE_DUMP:
+            from vllm_torchtpu.models.vllm.qwen4_exp import routing_dump
+
+            routing_dump.bind(self.model)
         if envs.VLLM_TPU_LAYER_DIGEST:
             from vllm_torchtpu.models.vllm.qwen4_exp import layer_digest
 

@@ -161,6 +161,8 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_TOPK_STATS: int = 0
     VLLM_TPU_QSA_SEL_DUMP: int = 0
     VLLM_TPU_QSA_SEL_DUMP_AT: str = "240:60:6"
+    VLLM_TPU_MOE_ROUTE_DUMP: int = 0
+    VLLM_TPU_MOE_ROUTE_DUMP_AT: str = "xprof:0.4:4"
     VLLM_TPU_QSA_DECODE_RPA_SKIP_EMPTY: int = 0
     VLLM_TPU_QSA_DECODE_RPA_PT_PREFIX: bool = False
     VLLM_TPU_QSA_DECODE_RPA_UNION: int = 0
@@ -864,6 +866,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with at least 16 requests: the first sample, the spacing, the count.
     "VLLM_TPU_QSA_SEL_DUMP_AT": lambda: os.getenv(
         "VLLM_TPU_QSA_SEL_DUMP_AT", "240:60:6"
+    ),
+    # Debug only: every target MoE layer the fused MoE decode kernel armed keeps
+    # its step's valid-row count and first N rows of topk_ids in a buffer, and
+    # the runner saves them on a few sampled verify steps
+    # (models/vllm/qwen4_exp/routing_dump.py). 0 (default) adds nothing to the
+    # program.
+    "VLLM_TPU_MOE_ROUTE_DUMP": env_nonnegative_int("VLLM_TPU_MOE_ROUTE_DUMP", 0),
+    # With VLLM_TPU_MOE_ROUTE_DUMP: "start:dt:n", start "xprof" (the first verify
+    # step after this worker's profiler starts) or seconds after the first verify
+    # step with at least 16 requests; then the spacing and the count.
+    "VLLM_TPU_MOE_ROUTE_DUMP_AT": lambda: os.getenv(
+        "VLLM_TPU_MOE_ROUTE_DUMP_AT", "xprof:0.4:4"
     ),
     # Qwen4-exp QSA decode/verify attention on RPA with the compact schedule:
     # issue each lane-tile's page DMAs in groups of this many pages, each group
