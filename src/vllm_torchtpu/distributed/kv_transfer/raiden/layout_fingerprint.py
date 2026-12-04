@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from vllm_torchtpu import envs as tpu_envs
@@ -280,6 +280,7 @@ def measured_glm_layout_fingerprint(
     indexer_seq_along_lane: bool = False,
     mla_rope_half_split: bool = False,
     indexer_rope_half_split: bool = False,
+    pool_tag_layers: Mapping[str, Sequence[int]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Fingerprint of the admitted GLM cache layout, compared across peers.
 
@@ -306,6 +307,16 @@ def measured_glm_layout_fingerprint(
     order computes wrong rope scores from these bytes (and vice versa). The
     payload declares the half-split order; the interleaved order declares
     nothing, so its fingerprint stays as before.
+
+    ``pool_tag_layers``: the pools carry per-stage tags
+    (TPU_RAIDEN_POOL_TAGS_PER_STAGE), and this is the layer list of every such
+    tag, the stages this leg does not hold included (check_stage_tag_layers
+    has checked the part it holds against its pools). Peers pair pools by
+    position within a tag, which is right only when both list the same layers
+    in every tag, and no measured layout shows them, so the payload declares
+    the whole table: a peer with another partition, another draft or indexer
+    layer set, or no stage tags at all does not pair. Per-layer and class tags
+    declare nothing and keep their fingerprint.
     """
     layouts = _measure_packed_row_layouts(
         manifest,
@@ -330,6 +341,11 @@ def measured_glm_layout_fingerprint(
         payload["mla_rope_order"] = GLM_ROPE_ORDER_HALF_SPLIT
     if indexer_rope_half_split:
         payload["indexer_rope_order"] = GLM_ROPE_ORDER_HALF_SPLIT
+    if pool_tag_layers is not None:
+        payload["pool_tag_layers"] = {
+            str(tag): [int(layer) for layer in layers]
+            for tag, layers in pool_tag_layers.items()
+        }
     return canonical_layout_fingerprint(payload), payload
 
 

@@ -67,6 +67,9 @@ from .tags import (
     class_tag,
     dsv4_group_tag,
     layer_tag,
+    split_stage_tag,
+    stage_of_layer,
+    stage_tag,
 )
 
 if TYPE_CHECKING:
@@ -157,7 +160,7 @@ class PoolManifest:
 
     def geometry_by_tag(self) -> dict[str, dict[str, int]]:
         """Uniform (num_blocks, stride, live) per class tag; raises on
-        divergence. Per-layer tags fold into their class tag."""
+        divergence. Per-layer and per-stage tags fold into their class tag."""
         result: dict[str, dict[str, int]] = {}
         for pool in self.pools:
             geometry = {
@@ -1238,6 +1241,71 @@ def _glm_row_region(
     )
 
 
+def _layer_span(indices: Sequence[int]) -> str:
+    if not indices:
+        return "no target layer"
+    return f"layers {indices[0]}-{indices[-1]} ({len(indices)} layers)"
+
+
+def _glm_stage_tagged(
+    flat: list[tuple[str, str, str, Any]],
+    stage_layer_counts: Sequence[int],
+    pipeline_stage: int | None,
+) -> list[tuple[str, str, str, Any]]:
+    """``flat`` tagged ``<class>.s<stage>`` and put in layer order.
+
+    Pools pair by position within a tag, so the order inside one must not
+    depend on how a tree spells its layer names: both peers list a stage's
+    pools by layer index (a stable sort, so one layer's classes keep their
+    order).
+    """
+    counts = tuple(int(count) for count in stage_layer_counts)
+    if not counts or any(count <= 0 for count in counts):
+        raise ManifestError(f"stage layer counts must be positive: {counts}")
+    if pipeline_stage is not None and not 0 <= pipeline_stage < len(counts):
+        raise ManifestError(
+            f"pipeline stage {pipeline_stage} is outside the {len(counts)} "
+            f"stages of the partition {counts}"
+        )
+    indexed: list[tuple[int, str, str, str, Any]] = []
+    for tag, layer_name, dtype_tag, tensor in flat:
+        layer_index = layer_index_from_name(layer_name)
+        if layer_index is None:
+            raise ManifestError(
+                f"per-stage pool tags need a layer index in {layer_name}"
+            )
+        indexed.append((layer_index, tag, layer_name, dtype_tag, tensor))
+    target_layers = sum(counts)
+    if pipeline_stage is None:
+        expected = range(target_layers)
+        holder = "this engine"
+    else:
+        start = sum(counts[:pipeline_stage])
+        expected = range(start, start + counts[pipeline_stage])
+        holder = f"pipeline stage {pipeline_stage}"
+    held = sorted({index for index, tag, _, _, _ in indexed if tag == TAG_MLA_NOPE})
+    held_target = [index for index in held if index < target_layers]
+    if held_target != list(expected):
+        raise ManifestError(
+            f"{holder} holds {_layer_span(held_target)} of the target model, "
+            f"but the stage partition {counts} gives it "
+            f"{_layer_span(list(expected))}"
+        )
+    tagged = []
+    for layer_index, tag, layer_name, dtype_tag, tensor in sorted(
+        indexed, key=lambda entry: entry[0]
+    ):
+        stage = stage_of_layer(counts, layer_index)
+        if pipeline_stage is not None and stage != pipeline_stage:
+            raise ManifestError(
+                f"{layer_name} is layer {layer_index}, which the stage "
+                f"partition {counts} puts on stage {stage}, not on pipeline "
+                f"stage {pipeline_stage}"
+            )
+        tagged.append((stage_tag(tag, stage), layer_name, dtype_tag, tensor))
+    return tagged
+
+
 def build_glm_mla_pool_manifest(
     *,
     named_kv_caches: Mapping[str, Any],
@@ -1245,6 +1313,8 @@ def build_glm_mla_pool_manifest(
     block_size_tokens: int,
     per_layer_tags: bool = False,
     indexer_seq_along_lane: bool = False,
+    stage_layer_counts: Sequence[int] | None = None,
+    pipeline_stage: int | None = None,
 ) -> PoolManifest:
     """Builds the Pool Manifest for GLM MLA models.
 
@@ -1257,6 +1327,19 @@ def build_glm_mla_pool_manifest(
     ``per_layer_tags`` appends the layer index to every tag (``mla.nope.l3``)
     so a pipeline stage, which holds only some layers, sends each layer's
     cache to the same layer on the destination.
+
+    ``stage_layer_counts`` groups those per-layer tags by pipeline stage
+    (``mla.nope.s3``; TPU_RAIDEN_POOL_TAGS_PER_STAGE): stage s holds the
+    ``stage_layer_counts[s]`` layers after the earlier stages' layers, and the
+    last stage also holds every layer whose index is at or past the counts'
+    sum (the MTP draft layer). A stage tag lists that stage's pools of one
+    class in layer order, and the peers pair them by position, so the engine
+    must hold exactly the layers the partition gives it: a pipeline stage
+    (``pipeline_stage``) its own, an engine holding the whole model
+    (``pipeline_stage=None``, the decode) every target layer. A stage without
+    an indexer layer has no ``dsa.idx`` tag. Every pool of a stage tag must
+    have the same dtype and page geometry. Which layers each tag holds is
+    checked against the model config by check_stage_tag_layers.
 
     ``indexer_seq_along_lane`` admits the indexer K cache in its
     SEQ_ALONG_LANE layout ([blocks, head_dim // 4 + 1, 4, block_size], one
@@ -1285,7 +1368,13 @@ def build_glm_mla_pool_manifest(
         flat.append((TAG_DSA_IDX, layer_name, dtype_tag, cache))
     if not any(tag == TAG_MLA_NOPE for tag, _, _, _ in flat):
         raise ManifestError("GLM MLA admission found no latent (mla.nope) caches")
-    if per_layer_tags:
+    if stage_layer_counts is not None:
+        if not per_layer_tags:
+            raise ManifestError(
+                "per-stage pool tags group the per-layer tags; they need per_layer_tags"
+            )
+        flat = _glm_stage_tagged(flat, stage_layer_counts, pipeline_stage)
+    elif per_layer_tags:
         tagged = []
         for tag, layer_name, dtype_tag, tensor in flat:
             layer_index = layer_index_from_name(layer_name)
@@ -1399,7 +1488,137 @@ def build_glm_mla_pool_manifest(
     if len(block_counts) != 1:
         raise ManifestError(f"pools disagree on num_blocks: {sorted(block_counts)}")
     manifest.geometry_by_tag()  # raises on per-tag geometry divergence
+    if stage_layer_counts is not None:
+        _check_uniform_stage_tags(manifest.pools)
     return manifest
+
+
+def _check_uniform_stage_tags(pools: Sequence[PoolEntry]) -> None:
+    """One dtype and one page geometry per stage tag.
+
+    The peers copy every pool of a tag under the tag's single geometry, so a
+    tag mixing dtypes or regions (which the class-level geometry check does
+    not compare) is refused here.
+    """
+    first: dict[str, tuple[str, tuple[Any, ...]]] = {}
+    for pool in pools:
+        signature = (
+            pool.dtype_tag,
+            pool.block_stride_bytes,
+            pool.num_blocks,
+            pool.regions,
+        )
+        layer_name, known = first.setdefault(pool.tag, (pool.layer_name, signature))
+        if known != signature:
+            raise ManifestError(
+                f"pools tagged {pool.tag} differ in dtype or page geometry: "
+                f"{layer_name} has {known}, {pool.layer_name} has {signature}"
+            )
+
+
+def glm_indexer_layers(
+    config: Any, *, num_target_layers: int, num_draft_layers: int = 0
+) -> tuple[int, ...]:
+    """The GLM layers that build a DSA indexer, by vLLM's IndexCache rule.
+
+    Mirrors DeepseekV2MLAAttention (vllm/model_executor/models/deepseek_v2.py):
+    a config without ``index_topk`` builds no indexer. Otherwise a target
+    layer skips it when ``index_topk_pattern`` marks it "S", or, without a
+    pattern, unless max(layer - index_skip_topk_offset + 1, 0) is a multiple
+    of ``index_topk_freq``. Every MTP draft layer (numbered from
+    ``num_target_layers`` on) builds one. GLM-5.2 sets freq 4 and offset 3:
+    layers 0, 1, 2, 6, 10, ..., 74 and the draft layer 78.
+    """
+    if not hasattr(config, "index_topk"):
+        return ()
+    freq = getattr(config, "index_topk_freq", 1)
+    pattern = getattr(config, "index_topk_pattern", None)
+    offset = getattr(config, "index_skip_topk_offset", 2)
+    layers = []
+    for layer in range(num_target_layers):
+        if pattern is None:
+            skip = max(layer - offset + 1, 0) % freq != 0
+        elif 0 <= layer < len(pattern):
+            skip = pattern[layer] == "S"
+        else:
+            skip = False
+        if not skip:
+            layers.append(layer)
+    layers += range(num_target_layers, num_target_layers + num_draft_layers)
+    return tuple(layers)
+
+
+def glm_stage_tag_layers(
+    stage_layer_counts: Sequence[int],
+    *,
+    indexer_layers: Sequence[int],
+    num_draft_layers: int = 0,
+) -> dict[str, tuple[int, ...]]:
+    """Each per-stage tag's layers, in the order its pools pair.
+
+    Every layer (the target's, then the draft layers after them) carries an
+    MLA latent pair; the layers in ``indexer_layers`` also an indexer cache.
+    """
+    counts = tuple(int(count) for count in stage_layer_counts)
+    indexer = set(indexer_layers)
+    table: dict[str, list[int]] = {}
+    for layer in range(sum(counts) + num_draft_layers):
+        stage = stage_of_layer(counts, layer)
+        classes = [TAG_MLA_NOPE, TAG_MLA_ROPE]
+        if layer in indexer:
+            classes.append(TAG_DSA_IDX)
+        for name in classes:
+            table.setdefault(stage_tag(name, stage), []).append(layer)
+    return {tag: tuple(layers) for tag, layers in table.items()}
+
+
+def stage_tag_layers(manifest: PoolManifest) -> dict[str, tuple[int, ...]]:
+    """The layers each tag of ``manifest`` holds, in manifest order."""
+    table: dict[str, list[int]] = {}
+    for pool in manifest.pools:
+        layer_index = layer_index_from_name(pool.layer_name)
+        if layer_index is None:
+            raise ManifestError(
+                f"pool {pool.tag} has no layer index: {pool.layer_name}"
+            )
+        table.setdefault(pool.tag, []).append(layer_index)
+    return {tag: tuple(layers) for tag, layers in table.items()}
+
+
+def check_stage_tag_layers(
+    manifest: PoolManifest,
+    expected: Mapping[str, Sequence[int]],
+    *,
+    pipeline_stage: int | None,
+) -> None:
+    """Refuses a per-stage manifest whose tags hold other layers than
+    ``expected`` gives them: every tag of a pipeline stage
+    (``pipeline_stage``), or every tag of an engine holding the whole model.
+
+    Each leg declares the whole expected table in its layout fingerprint, so
+    two legs pair only if every tag holds the same layers on both: a draft or
+    indexer layer that one leg holds and the other does not is refused here or
+    by the fingerprint check, never paired with another layer by position.
+    """
+    actual = stage_tag_layers(manifest)
+    wanted = {
+        tag: tuple(int(layer) for layer in layers)
+        for tag, layers in expected.items()
+        if pipeline_stage is None or split_stage_tag(tag)[1] == pipeline_stage
+    }
+    if actual == wanted:
+        return
+    differ = [
+        f"{tag}: holds {list(actual.get(tag, ()))}, "
+        f"config gives {list(wanted.get(tag, ()))}"
+        for tag in sorted(set(actual) | set(wanted))
+        if actual.get(tag) != wanted.get(tag)
+    ]
+    holder = "this engine" if pipeline_stage is None else f"stage {pipeline_stage}"
+    raise ManifestError(
+        f"per-stage pool tags on {holder} hold other layers than the model "
+        "config gives them (draft or indexer layers differ): " + "; ".join(differ[:4])
+    )
 
 
 # ---------------------------------------------------------------------------
