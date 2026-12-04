@@ -1977,14 +1977,12 @@ def _log_split_index_q(num_tokens: int, local: bool) -> None:
     if (num_tokens, local) in _split_index_q_logged:
         return
     _split_index_q_logged.add((num_tokens, local))
-    print(
-        f"MiniMax M3 split index scoring T={num_tokens}: index_q "
-        + (
-            "local (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1, no TP all-gather)"
-            if local
-            else "TP all-gather"
-        ),
-        flush=True,
+    logger.info(
+        "MiniMax M3 split index scoring T=%d: index_q %s",
+        num_tokens,
+        "local (TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1, no TP all-gather)"
+        if local
+        else "TP all-gather",
     )
 
 

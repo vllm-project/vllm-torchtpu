@@ -397,6 +397,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: bool = False
+    TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
@@ -2834,6 +2835,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # skipped). Default off.
     "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL": env_bool(
         "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL", default=False
+    ),
+    # With TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: the extra index_q columns are
+    # their own GEMM, run on split-window steps only (other steps keep the
+    # plain qkv GEMM), instead of widening qkv_proj. Default off.
+    "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE": env_bool(
+        "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE", default=False
     ),
     # MiniMax M3 4-bit MSA prefill attention with a page cache:
     # "<threshold>:<block_q>:<tile_pages>" runs a call whose selections hold
