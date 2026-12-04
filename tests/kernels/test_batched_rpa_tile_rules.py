@@ -168,7 +168,10 @@ _OTHER_MODELS = [
     *(
         pytest.param(
             _gemma4_31b_tp8("sliding", t),
-            (4, 4, 1536, 8),
+            # Main caps the TPU7x decode KV block of a 1024-token window at
+            # half the window. The Gemma-4 kernel names that the module
+            # docstring cites predate the cap.
+            (4, 4, 512, 8),
             (1024, 64, 1024, 2),
             id=f"gemma4-31b-tp8-sliding-{t}tok",
         )

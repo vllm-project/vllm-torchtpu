@@ -38,24 +38,77 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         VocabParallelEmbedding,
     )
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+
+    from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+        CachedRequestState,
+        InputBatch,
+    )
 
 logger = init_logger(__name__)
 
 
-def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Module:
-    """The module holding ``lm_head`` and its ``logits_processor``.
+class _LogitsProbe(torch.nn.Module):
+    """Sentinel logits_processor used to verify passthrough ``compute_logits``."""
 
-    Qwen3.5's wrapper keeps both on ``language_model``. Raises when the model
-    cannot be served by the vocabulary-parallel argmax.
-    """
-    compute_logits = getattr(type(model), "compute_logits", None)
-    if getattr(compute_logits, "__module__", "").startswith("vllm_torchtpu."):
-        raise NotImplementedError(
-            f"TPU_GREEDY_TOP_TOKENS: {type(model).__name__} computes its logits "
-            "in a TPU-specific compute_logits that get_top_tokens does not "
-            "reproduce; unset TPU_GREEDY_TOP_TOKENS for this model."
+    def __init__(self, expected_head: torch.nn.Module) -> None:
+        super().__init__()
+        self.expected_head = expected_head
+        self.sentinel_in = object()
+        self.sentinel_out = object()
+        self.calls = 0
+        self.matched = False
+
+    def forward(
+        self,
+        lm_head: torch.nn.Module,
+        hidden_states: object,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> object:
+        expected_bias = getattr(self.expected_head, "bias", None)
+        self.calls += 1
+        self.matched = (
+            lm_head is self.expected_head
+            and hidden_states is self.sentinel_in
+            and embedding_bias is expected_bias
         )
+        return self.sentinel_out
+
+
+def _verify_passthrough_compute_logits(
+    model: torch.nn.Module, owner: torch.nn.Module
+) -> bool:
+    """True when ``model.compute_logits`` is absent or passes straight through
+    ``owner.logits_processor(owner.lm_head, hidden_states, lm_head.bias)``."""
+    compute_logits = getattr(model, "compute_logits", None)
+    if not callable(compute_logits):
+        return True
+    probe = _LogitsProbe(cast(torch.nn.Module, owner.lm_head))
+    orig_processor = owner.logits_processor
+    owner.logits_processor = probe
+    try:
+        out = compute_logits(probe.sentinel_in)
+    except Exception:
+        # Non-passthrough compute_logits inspect tensor attrs/ops on the
+        # object() sentinels and raise; fail closed to NotImplementedError.
+        out = None
+    finally:
+        owner.logits_processor = orig_processor
+    return probe.calls == 1 and probe.matched and out is probe.sentinel_out
+
+
+def find_passthrough_head_owner(
+    model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` for the module holding ``lm_head`` and its
+    ``logits_processor``, or ``(None, reason)`` when the model cannot be
+    served by the vocabulary-parallel argmax.
+
+    Qwen3.5's wrapper keeps both on ``language_model``. A model is refused
+    when ``compute_logits`` performs pre- or post-processing beyond
+    ``logits_processor(lm_head, hidden_states, lm_head.bias)``. Also called
+    from ``runner/distributed_sampling.py``, so ``TPU_GREEDY_TOP_TOKENS`` and
+    ``tpu_vocab_parallel_sampling`` admit the same models.
+    """
     for module in model.modules():
         processor = getattr(module, "logits_processor", None)
         head = getattr(module, "lm_head", None)
@@ -70,17 +123,35 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
         if has_top_tokens and hasattr(head, "shard_indices"):
             break
     else:
-        raise NotImplementedError(
-            f"TPU_GREEDY_TOP_TOKENS: {type(model).__name__} has no module with "
-            "an lm_head and a logits_processor.get_top_tokens; unset "
-            "TPU_GREEDY_TOP_TOKENS for this model."
+        return None, (
+            f"{type(model).__name__} has no module with an lm_head and a "
+            "logits_processor.get_top_tokens"
         )
     assert processor is not None and head is not None
     if processor.scale <= 0.0:
-        raise NotImplementedError(
-            "TPU_GREEDY_TOP_TOKENS: the argmax reduction needs a positive "
-            f"logit scale, got {processor.scale}; unset TPU_GREEDY_TOP_TOKENS."
+        return None, f"non-positive logit scale {processor.scale}"
+    if not _verify_passthrough_compute_logits(model, module):
+        return None, (
+            f"{type(model).__name__}.compute_logits performs custom pre- or "
+            "post-processing beyond "
+            "logits_processor(lm_head, hidden_states, lm_head.bias)"
         )
+    return module, None
+
+
+def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Module:
+    """The module holding ``lm_head`` and its ``logits_processor``.
+
+    Raises when ``find_passthrough_head_owner`` refuses the model, or under
+    expert-parallel data parallelism with a tensor-parallel LM head.
+    """
+    owner, reason = find_passthrough_head_owner(model)
+    if owner is None:
+        raise NotImplementedError(
+            f"TPU_GREEDY_TOP_TOKENS: {reason}; unset TPU_GREEDY_TOP_TOKENS "
+            "for this model."
+        )
+    head = cast("VocabParallelEmbedding", owner.lm_head)
     if dp_lockstep and head.tp_size > 1:
         # An idle engine issues the full-logits collective in lockstep with
         # its busy peers, which would be waiting in the pair exchange.
@@ -89,7 +160,7 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
             "tensor-parallel LM head is not supported; unset "
             "TPU_GREEDY_TOP_TOKENS or use tensor parallelism alone."
         )
-    return module
+    return owner
 
 
 def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -99,12 +170,13 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         "LogitsProcessor | LogitsProcessorWithLoRA", owner.logits_processor
     )
     head = cast("VocabParallelEmbedding", owner.lm_head)
+    bias = getattr(head, "bias", None)
     if isinstance(processor, LogitsProcessorWithLoRA):
         # The LoRA wrapper has no get_top_tokens, so the call would reach the
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
-        return torch.argmax(processor(head, hidden_states), dim=-1, keepdim=True)
-    tokens = processor.get_top_tokens(head, hidden_states)
+        return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
+    tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
 
 

@@ -14,8 +14,10 @@
 """Utility functions and classes for TPU runners."""
 
 import datetime
+import gc
 import json
 import os
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any
 
@@ -25,8 +27,9 @@ from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
-from vllm_torchtpu import profiler_trace
+from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 
 logger = init_logger(__name__)
 
@@ -48,16 +51,71 @@ PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY = (
 PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY = (
     "phased_profiler_prefill_only_kv_len_threshold"
 )
+HELPER_COMPILE_CACHE_KEY = "helper_compile_cache"
+PEER_REPLAY_SCHEDULER_KEY = "peer_replay_scheduler"
+PEER_REPLAY_RUN_ID_KEY = "_peer_replay_run_id"
+RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
+# Sampling-only setting: changes standalone sampling subgraphs outside the
+# backbone forward graph, so toggling it keeps the backbone compile cache.
+VOCAB_PARALLEL_SAMPLING_KEY = "tpu_vocab_parallel_sampling"
+# Where compiled buckets are looked up (the TPU artifact store, see
+# TpuCompilerAdaptor._store_path), not what is compiled.
+TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 
-# Diagnostics-only knob: it steers profiling and never changes the compiled
-# graph, so `_patch_vllm_config_hash_ignore_diagnostics` keeps it out of the
-# TPU compile cache key.
+# Keys that steer profiling, caching, scheduling, telemetry, standalone sampling
+# subgraphs, or startup host-side loading and do not directly change the compiled
+# backbone graph (any downstream KV block-count shift is hashed through
+# cache_config.num_gpu_blocks), so
+# `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
+# compile cache key.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
         PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+        HELPER_COMPILE_CACHE_KEY,
+        PEER_REPLAY_SCHEDULER_KEY,
+        PEER_REPLAY_RUN_ID_KEY,
+        RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY,
+        TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
+        VOCAB_PARALLEL_SAMPLING_KEY,
+        TPU_ARTIFACT_STORE_KEY,
     }
 )
+
+
+def _additional_config(vllm_config: Any) -> dict[str, Any] | None:
+    extra = vllm_config.additional_config if vllm_config is not None else None
+    return extra if isinstance(extra, dict) else None
+
+
+def peer_replay_scheduler(vllm_config: Any) -> str:
+    """Return the validated `additional_config` peer-replay scheduler."""
+    extra = _additional_config(vllm_config)
+    if extra is None or PEER_REPLAY_SCHEDULER_KEY not in extra:
+        return "static"
+    scheduler = extra[PEER_REPLAY_SCHEDULER_KEY]
+    if scheduler is None:
+        return "static"
+    if scheduler not in ("static", "claims"):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY} must be 'static' or "
+            f"'claims', got {scheduler!r}"
+        )
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        raise ValueError(
+            f"additional_config.{PEER_REPLAY_SCHEDULER_KEY}={scheduler!r} "
+            "requires TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
+        )
+    return scheduler
+
+
+def get_peer_replay_run_id(vllm_config: Any) -> str | None:
+    """Return the per-run token for claim-based peer replay, or None if unset."""
+    extra = _additional_config(vllm_config)
+    if extra is None:
+        return None
+    run_id = extra.get(PEER_REPLAY_RUN_ID_KEY)
+    return run_id if isinstance(run_id, str) and run_id else None
 
 
 class InferencePhase(Enum):
@@ -354,6 +412,11 @@ class PhaseBasedProfiler:
         logger.info("Profiling for %s phase finished", self.current_phase)
         self.current_phase = ""
         self.profiling_n_steps_left = 0
+        # Some of the capture's results are left in reference cycles, which
+        # only the cyclic collector frees, and on a serving worker its next
+        # full pass can be far off. Collect now so the phase does not keep
+        # that host memory until then.
+        gc.collect()
 
     def finish(self) -> None:
         """Force-stops a phase capture in progress.
@@ -540,3 +603,17 @@ def _install_entry_layout_pin() -> None:
 
     tt_compiler.StaticCompiler.__call__ = _call_with_pinned_layouts
     _entry_pin_installed = True
+
+
+def iter_unique_modules(
+    *models: torch.nn.Module,
+) -> Iterator[tuple[str, torch.nn.Module]]:
+    """Yields `named_modules()` across `models`, visiting shared modules once."""
+    seen: set[int] = set()
+    for model in models:
+        for name, module in model.named_modules():
+            mod_id = id(module)
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            yield name, module

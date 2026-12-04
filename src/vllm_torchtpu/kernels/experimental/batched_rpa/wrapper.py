@@ -469,7 +469,9 @@ def calculate_block_sizes(
         return last_valid_bq_c_sz
 
     def find_best_block_sizes(
-        max_batch_size: int, fixed_bq_sz: int | None = None
+        max_batch_size: int,
+        fixed_bq_sz: int | None = None,
+        max_bkv_sz: int | None = None,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -485,12 +487,9 @@ def calculate_block_sizes(
             decode_vmem_frac if tuned_decode else 0.8
         )
 
-        # To maximize MXU, we want bkv_sz to be at least MXU size.
-        bkv_default = mxu_column_size
-        if serve_cfgs.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-            # SEQ-ALONG-LANE does not support intra-page DMA offset.
-            # TODO(kyuyeunk): Reduce granularity to lane size.
-            bkv_default = utils.align_to(bkv_default, serve_cfgs.page_size)
+        # To maximize MXU, we want bkv_sz to be at least MXU size, and always a
+        # multiple of page_size so k_idx * bkv_sz aligns with k_idx * bkv_p.
+        bkv_default = utils.align_to(mxu_column_size, serve_cfgs.page_size)
         bkv_sz = bkv_stride = bkv_default
         if fixed_bq_sz is None:
             bq_sz = bq_stride = bkv_sz
@@ -539,6 +538,12 @@ def calculate_block_sizes(
             if fixed_bq_sz is None:
                 bq_sz -= bq_stride
 
+        # Apply the caller's cap after rollback (a multiple of bkv_stride).
+        if max_bkv_sz is not None and bkv_sz > max_bkv_sz:
+            bkv_sz = max_bkv_sz
+            if fixed_bq_sz is None:
+                bq_sz = max_bkv_sz
+
         # Indicates OOM was triggered from the starting bkv size.
         if bkv_sz == 0:
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
@@ -562,7 +567,20 @@ def calculate_block_sizes(
 
     prefill_batch_size = 2
 
-    decode_block_sizes = find_best_block_sizes(decode_batch_size, decode_query_size)
+    # Decode visits about bkv_sz + W - 1 KV rows per sequence, so growing decode
+    # bkv_sz past W // 2 mostly adds masked MXU rows. Gated to the measured
+    # case: TPU v7x with W=1024 (Gemma 4).
+    decode_max_bkv_sz: int | None = None
+    if tpu_info.generation == 7 and model_cfgs.sliding_window == 1024:
+        decode_bkv_stride = utils.align_to(mxu_column_size, serve_cfgs.page_size)
+        decode_max_bkv_sz = utils.align_to(
+            max(decode_bkv_stride, model_cfgs.sliding_window // 2),
+            decode_bkv_stride,
+        )
+
+    decode_block_sizes = find_best_block_sizes(
+        decode_batch_size, decode_query_size, max_bkv_sz=decode_max_bkv_sz
+    )
     prefill_block_sizes = find_best_block_sizes(prefill_batch_size)
 
     return decode_block_sizes, prefill_block_sizes
@@ -687,7 +705,9 @@ def ragged_paged_attention(
             size of the hardware.
         debug_mode: Not used.
         out_dtype: Dtype of output. Defaults to dtype of queries.
-        use_causal_mask: Not used.
+        use_causal_mask: If False, every query attends to all of its sequence's
+            KV, including later tokens of the same step. Not supported with
+            sliding_window, cp_group_size, or a non-FULL attention_scope.
         skip_kv_update: If True, don't write keys/values back to kv_cache
             (KV-share). All kv, including this step's tokens, is read from kv_cache.
         update_kv_cache: If set, overrides skip_kv_update (update_kv_cache=False
@@ -739,8 +759,6 @@ def ragged_paged_attention(
             needed for merging partial attention results in CP.
     """
 
-    if not use_causal_mask:
-        raise ValueError("Only causal attention is supported.")
     if chunk_prefill_size is not None:
         raise ValueError("Specifying chunk prefill size is not supported.")
     if debug_mode:
@@ -783,6 +801,7 @@ def ragged_paged_attention(
         sm_scale=sm_scale,
         soft_cap=soft_cap,
         mask_value=mask_value,
+        causal=use_causal_mask,
     )
 
     if k_scale is not None and dynamic_k_scale is not None:

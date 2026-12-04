@@ -53,6 +53,9 @@ class ModelConfigs:
         sm_scale: Softmax scaling factor.
         soft_cap: Soft-capping threshold for attention logits.
         sliding_window: Size of the sliding attention window.
+        causal: If False, every query attends to all of its sequence's KV
+            positions, including later ones in the same step (e.g. DFlash
+            draft blocks).
     """
 
     num_q_heads: int
@@ -62,6 +65,7 @@ class ModelConfigs:
     sm_scale: float = 1.0
     soft_cap: float | None = None
     sliding_window: int | None = None
+    causal: bool = True
 
     @property
     def num_q_heads_per_kv_head(self) -> int:
@@ -576,11 +580,18 @@ class RpaConfigs:
     @property
     def max_schedule_size_multiplier(self) -> int:
         """HBM schedule size in chunks of max_steps_ub steps: the serving
-        value, raised (up to MAX_SCHEDULE_CHUNKS) to this shape's worst case
+        value (twice that for a non-causal MIXED pass), raised (up to
+        MAX_SCHEDULE_CHUNKS) to this shape's worst case
         (`worst_case_schedule_chunks`). Past it the schedule kernel drops steps
         rather than write out of bounds (see rpa_metadata_schedule_kernel)."""
+        multiplier = self.serve.max_schedule_size_multiplier
+        # Without the causal triangle, a prefill visits every KV tile for every
+        # Q tile: about twice the steps. DECODE queries end the sequence, so the
+        # causal bound already covers every KV tile and needs no extra room.
+        if not self.model.causal and self.mode == RpaCase.MIXED:
+            multiplier *= 2
         need = min(worst_case_schedule_chunks(self), MAX_SCHEDULE_CHUNKS)
-        return max(self.serve.max_schedule_size_multiplier, need)
+        return max(multiplier, need)
 
     def validate_inputs(
         self,
@@ -702,10 +713,27 @@ class RpaConfigs:
                     "Context Parallel does not support sliding window right now"
                 )
 
-        if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            bkv_sz = self.block.bkv_sz
-            page_size = self.serve.page_size
-            if bkv_sz % page_size != 0:
+        # Non-causal attention: features whose non-causal semantics are undefined.
+        if not self.model.causal:
+            if self.model.sliding_window is not None:
                 raise NotImplementedError(
-                    f"SEQ_ALONG_LANE expects {bkv_sz=} to be aligned to {page_size=}."
+                    "Non-causal attention does not support sliding window."
                 )
+            if self.serve.cp_group_size is not None:
+                raise NotImplementedError(
+                    "Non-causal attention does not support Context Parallel."
+                )
+            if self.serve.attention_scope != AttentionScope.FULL:
+                raise NotImplementedError(
+                    "Non-causal attention only supports AttentionScope.FULL."
+                )
+
+        # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz
+        # and to pages starting at k_idx * bkv_p, which only agree when bkv_sz
+        # is a multiple of page_size. This holds for both KV layouts.
+        bkv_sz = self.block.bkv_sz
+        page_size = self.serve.page_size
+        if bkv_sz % page_size != 0:
+            raise NotImplementedError(
+                f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
+            )
