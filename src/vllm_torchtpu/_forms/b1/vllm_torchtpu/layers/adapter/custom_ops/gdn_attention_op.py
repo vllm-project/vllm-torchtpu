@@ -634,6 +634,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 fresh_buffer(w.detach().permute(2, 1, 0).to(torch.float32)),
                 persistent=False,
             )
+        if envs.VLLM_TPU_GDN_NORM_WEIGHT_F32:
+            # RMSNormGated.forward_static runs `weight.float()` on every call;
+            # on a float32 weight that is the identity, so the per-layer cast
+            # leaves the program. The bf16 -> f32 conversion is exact.
+            self.norm.weight.data = fresh_buffer(
+                self.norm.weight.detach().to(torch.float32)
+            )
 
     def get_state_shape(
         self,

@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_SEED_SPEC: str = ""
     VLLM_TPU_GDN_WINDOW_FACTORED: bool = False
     VLLM_TPU_GDN_LEAN_GLUE: bool = False
+    VLLM_TPU_GDN_NORM_WEIGHT_F32: bool = False
     VLLM_TPU_GDN_G1_BODY: bool = False
     VLLM_TPU_GDN_PREFILL_BF16_QKV_2D: bool = False
     VLLM_TPU_GDN_PREFILL_DENSE_CONV: bool = False
@@ -815,6 +816,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # BATCHED kernel writes zeros to the rows past its sequences instead of
     # reading an XLA zero buffer.
     "VLLM_TPU_GDN_LEAN_GLUE": env_bool("VLLM_TPU_GDN_LEAN_GLUE"),
+    # q38 ix-r2: the GDN gated output norm's weight held in float32 from load.
+    # RMSNormGated.forward_static casts its weight to float32 on every call;
+    # with a float32 weight that cast is the identity and leaves the decode
+    # program. bf16 -> f32 is exact: same values. Compile-hashed.
+    "VLLM_TPU_GDN_NORM_WEIGHT_F32": env_bool("VLLM_TPU_GDN_NORM_WEIGHT_F32"),
     # q38 G1BODY: the BATCHED LOG-mode factored GDN tile runs the issue-lean
     # body (kernels/gdn/v3/compute_g1.py; sequences in sublanes, the served
     # per-sequence MXU products unchanged). Kernel name suffix "_g1".
