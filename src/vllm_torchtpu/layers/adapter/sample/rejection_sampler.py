@@ -271,6 +271,11 @@ class RejectionSampler:
             or draft_probs is not None
             or target_logits.shape[0] % split[1] != 0
             or (self.synthetic_mode and not envs.TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER)
+            # TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: small buckets stay unsplit
+            # (one row per rank is slower than the whole program). The row
+            # count is the bucket's static shape, so every rank and the
+            # precompile decide alike.
+            or target_logits.shape[0] < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         ):
             return ()
         return split
