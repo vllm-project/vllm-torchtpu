@@ -1,3 +1,5 @@
+import math
+
 from vllm.utils.network_utils import get_ip
 
 from vllm_torchtpu import envs
@@ -154,6 +156,29 @@ def get_stage3_registration_wait_s() -> float:
     if val <= 0:
         val = 30.0
     return min(val, float(get_p2p_wait_pull_timeout()))
+
+
+def get_stage3_reattempt_interval_s() -> float:
+    """Shortest time between two deferred submits of one Stage-3 load whose
+    producer registration has not arrived yet; 0 re-attempts every step.
+
+    Clamped to [0, get_stage3_registration_wait_s()], with a warning logged
+    once: a negative or NaN value re-attempts every step, and a longer
+    interval, inf included, re-attempts once at the end of the wait budget.
+    """
+    val = float(envs.TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S)
+    wait_s = get_stage3_registration_wait_s()
+    clamped = 0.0 if math.isnan(val) else min(max(val, 0.0), wait_s)
+    if clamped != val:
+        # Strings, so that NaN logs once too.
+        logger.warning_once(
+            "TPU_RAIDEN_STAGE3_REATTEMPT_INTERVAL_S=%s is outside [0, %s] (the "
+            "registration wait); using %s s",
+            str(val),
+            str(wait_s),
+            str(clamped),
+        )
+    return clamped
 
 
 def get_stage3_test_registration_delay_s() -> float:
