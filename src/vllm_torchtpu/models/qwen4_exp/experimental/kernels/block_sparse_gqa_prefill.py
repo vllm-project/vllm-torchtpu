@@ -311,7 +311,10 @@ def _selection_words(blocks, lengths, *, ratio, groups):
     tail = lengths // ratio
     selected = jnp.concatenate((blocks, tail[:, None]), axis=1)
     sel_valid = (blocks >= 0) & (blocks < groups)
-    if envs.VLLM_TPU_QSA_PREFILL_TAIL_ALIGN:
+    if (
+        envs.VLLM_TPU_QSA_PREFILL_TAIL_ALIGN
+        or envs.VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX
+    ):
         sel_valid = sel_valid & (lengths > 0)[:, None]
     valid = jnp.concatenate(
         (
@@ -2305,6 +2308,8 @@ def block_sparse_gqa_attention(
         offset["ascending"] = True
 
     tail_align = envs.VLLM_TPU_QSA_PREFILL_TAIL_ALIGN
+    active_prefix = envs.VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX
+    tail_mask = tail_align or active_prefix
     tok_valid = jnp.arange(len(query), dtype=jnp.int32) < starts[-1]
 
     def guarded_output(output, extra):
@@ -2317,7 +2322,7 @@ def block_sparse_gqa_attention(
 
     def run_aligned(_, extra):
         call_opts = {**offset, **extra}
-        if not tail_align:
+        if not tail_mask:
             output = block_sparse_gqa_prefill(
                 query,
                 blocks,
@@ -2335,22 +2340,68 @@ def block_sparse_gqa_attention(
             )
             return guarded_output(output, extra)
         aligned_lengths = jnp.where(tok_valid, lengths, 0)
-        res = block_sparse_gqa_prefill(
-            query,
-            blocks,
-            aligned_lengths,
-            page_table[::query_block],
-            cache,
-            ratio=ratio,
-            kv_heads=kv_heads,
-            query_block=query_block,
-            kv_tile=kv_tile,
-            k_scale=k_scale,
-            v_scale=v_scale,
-            bf16_io=True,
-            **call_opts,
-        )
-        return guarded_output(res, extra)
+        want_lse = bool(return_lse or extra.get("return_lse"))
+        out_dtype = jnp.float32 if return_lse else jnp.bfloat16
+
+        def call_prefix(sub_len: int):
+            if sub_len == 0:
+                if want_lse:
+                    return (
+                        jnp.zeros(query.shape, out_dtype),
+                        jnp.full(query.shape[:2], -jnp.inf, jnp.float32),
+                    )
+                return jnp.zeros(query.shape, jnp.bfloat16)
+            sub_table = (
+                page_table[:sub_len:query_block]
+                if tail_align
+                else page_table[:sub_len]
+            )
+            res = guarded_output(
+                block_sparse_gqa_prefill(
+                    query[:sub_len],
+                    blocks[:sub_len],
+                    aligned_lengths[:sub_len],
+                    sub_table,
+                    cache,
+                    ratio=ratio,
+                    kv_heads=kv_heads,
+                    query_block=query_block,
+                    kv_tile=kv_tile,
+                    k_scale=k_scale,
+                    v_scale=v_scale,
+                    bf16_io=True,
+                    **call_opts,
+                ),
+                extra,
+            )
+            if sub_len == len(query):
+                return res
+            pad = len(query) - sub_len
+            if want_lse:
+                return (
+                    jnp.pad(res[0], ((0, pad), (0, 0), (0, 0)), constant_values=0),
+                    jnp.pad(res[1], ((0, pad), (0, 0)), constant_values=-jnp.inf),
+                )
+            return jnp.pad(res, ((0, pad), (0, 0), (0, 0)), constant_values=0)
+
+        if active_prefix:
+            nblocks = len(query) // query_block
+            tiers = sorted(
+                {
+                    0,
+                    (nblocks // 4) * query_block,
+                    (nblocks // 2) * query_block,
+                    len(query),
+                }
+            )
+            if len(tiers) > 1:
+                tier_idx = jnp.sum(starts[-1] > jnp.asarray(tiers[:-1], jnp.int32))
+                return lax.switch(
+                    tier_idx,
+                    [functools.partial(lambda n, _: call_prefix(n), n) for n in tiers],
+                    None,
+                )
+        return call_prefix(len(query))
 
     padded = ((real + query_block - 1) // query_block) * query_block
     offsets = jnp.concatenate((jnp.zeros((1,), jnp.int32), jnp.cumsum(padded)))
@@ -2476,7 +2527,7 @@ def block_sparse_gqa_attention(
             return out, lse
         return realign(output)
 
-    live = ((lengths > 0) & tok_valid) if tail_align else (lengths > 0)
+    live = ((lengths > 0) & tok_valid) if tail_mask else (lengths > 0)
     # VLLM_TPU_QSA_PREFILL_LIVE_MASK_PADDED: only the padded layouts mask
     # dead rows. In the aligned layout a row with length 0 sees no key, so the
     # kernel already gives it out 0 and lse -inf (bit-identical, one f32
@@ -2616,7 +2667,10 @@ def _prepare_metadata_bounded(
         tail = live_lengths // ratio
         selected = jnp.concatenate((selected_blocks, tail[:, None]), axis=1)
         sel_valid = (selected_blocks >= 0) & (selected_blocks < groups)
-        if envs.VLLM_TPU_QSA_PREFILL_TAIL_ALIGN:
+        if (
+            envs.VLLM_TPU_QSA_PREFILL_TAIL_ALIGN
+            or envs.VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX
+        ):
             sel_valid = sel_valid & (live_lengths > 0)[:, None]
         valid = jnp.concatenate(
             (
