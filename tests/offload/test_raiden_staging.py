@@ -708,6 +708,176 @@ class TestStagedStores(unittest.TestCase):
         # It never waited for rows, so it is not a sign of too few rows.
         self.assertEqual(staged.stats["store_dropped_queued_parts"], 0)
 
+    def test_rescue_flush_keeps_parts_without_reallocated_blocks(self):
+        """staged_rescue: a flush names the whole job; only the
+        part holding a reallocated block is affected, and with free rows it
+        packs before the forward instead of being cancelled."""
+        store, manager, staged = _staged(rows=4)  # parts of 2
+        keys = [_key(i) for i in range(6)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(2)  # a load holds 2 rows
+        staged.add_store_job(5, keys, [40, 41, 42, 43, 44, 45])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={44})
+        # Part [44, 45] took the 2 free rows as an urgent pack; [40, 41] and
+        # [42, 43] stay queued; nothing is cancelled.
+        ((pid, (blocks, rows)),) = out.urgent_packs.items()
+        self.assertEqual(blocks, [44, 45])
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(out.finished_store_job_ids, [])
+        for k in keys:
+            self.assertIn(k, manager._inflight_store_keys)
+        self.assertEqual(staged.stats["store_rescued_urgent_parts"], 1)
+        self.assertEqual(staged.stats["store_kept_queued_parts"], 2)
+        # The urgent part saves from its rows once every rank fenced it.
+        staged.on_fenced({pid: 2})
+        (insert,) = store.calls_named("insert")
+        self.assertEqual([s.device_block_id for s in insert.args[1]], rows)
+
+    def test_rescue_flush_cancels_reallocated_part_without_rows(self):
+        store, manager, staged = _staged(rows=4)
+        keys = [_key(i) for i in range(4)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(4)  # loads hold every row
+        staged.add_store_job(5, keys, [40, 41, 42, 43])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={41})
+        self.assertEqual(out.urgent_packs, {})
+        self.assertNotIn(keys[0], manager._inflight_store_keys)
+        self.assertNotIn(keys[1], manager._inflight_store_keys)
+        self.assertIn(keys[2], manager._inflight_store_keys)
+        self.assertEqual(staged.stats["store_cancelled_queued_parts"], 1)
+        # The kept part packs once rows come back.
+        staged.rows.give(staged.rows._taken.copy())
+        out = _step(staged)
+        ((pid, (blocks, _)),) = out.packs.items()
+        self.assertEqual(blocks, [42, 43])
+
+    def test_rescue_flush_keeps_packed_part(self):
+        """A part packed in an earlier step keeps its save: its rows were
+        filled before this step's forward can overwrite the blocks."""
+        store, manager, staged = _staged(rows=2)
+        keys = [_key(1)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.add_store_job(5, keys, [40])
+        out = _step(staged)
+        ((pid, _),) = out.packs.items()
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={40})
+        self.assertEqual(staged.stats["store_rescued_packed_parts"], 1)
+        self.assertEqual(staged.stats["store_cancelled_parts"], 0)
+        staged.on_fenced({pid: 2})
+        (save,) = store.calls_named("save")
+        store.complete_save(save.args[0])
+        out = _step(staged)
+        self.assertEqual(out.finished_store_job_ids, [5])
+        self.assertEqual(staged.rows.num_free, 2)
+
+    def test_flush_without_rescue_still_cancels_whole_job(self):
+        store, manager, staged = _staged(rows=4)
+        keys = [_key(i) for i in range(4)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(4)
+        staged.add_store_job(5, keys, [40, 41, 42, 43])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out)
+        self.assertEqual(out.finished_store_job_ids, [5])
+        for k in keys:
+            self.assertNotIn(k, manager._inflight_store_keys)
+
+    def test_rescue_split_packs_only_reallocated_blocks(self):
+        """staged_rescue_split: only the reallocated blocks of a
+        queued part pack before the forward; the rest stays queued."""
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+        staged = rs.StagedTransferScheduler(manager, 8, 2, rescue_split=True)
+        keys = [_key(i) for i in range(4)]  # one part of 4
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        taken = staged.rows.take(7)  # loads hold 7 of 8 rows: the part cannot fit
+        staged.add_store_job(5, keys, [40, 41, 42, 43])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={43})
+        ((pid, (blocks, rows)),) = out.urgent_packs.items()
+        self.assertEqual(blocks, [43])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(out.finished_store_job_ids, [])
+        for k in keys:
+            self.assertIn(k, manager._inflight_store_keys)
+        self.assertEqual(staged.stats["store_rescued_urgent_blocks"], 1)
+        self.assertEqual(staged.stats["store_split_queued_parts"], 1)
+        self.assertEqual(staged.stats["store_cancelled_queued_parts"], 0)
+        # The urgent part saves from its row; the rest packs once rows return.
+        staged.on_fenced({pid: 2})
+        (insert,) = store.calls_named("insert")
+        self.assertEqual([s.device_block_id for s in insert.args[1]], rows)
+        staged.rows.give(taken)
+        out = _step(staged)
+        ((pid2, (blocks2, _)),) = out.packs.items()
+        self.assertEqual(blocks2, [40, 41, 42])
+
+    def test_rescue_split_cancels_only_blocks_without_rows(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+        staged = rs.StagedTransferScheduler(manager, 8, 2, rescue_split=True)
+        keys = [_key(i) for i in range(4)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(7)
+        staged.add_store_job(5, keys, [40, 41, 42, 43])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={41, 43})
+        ((pid, (blocks, _)),) = out.urgent_packs.items()
+        self.assertEqual(blocks, [41])
+        self.assertNotIn(keys[3], manager._inflight_store_keys)
+        for k in keys[:3]:
+            self.assertIn(k, manager._inflight_store_keys)
+        self.assertEqual(staged.stats["store_cancelled_queued_blocks"], 1)
+        # A second flush of the same job leaves the urgent part alone and
+        # keeps the queued remainder [40, 42] (no reallocated block).
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={41})
+        self.assertEqual(out.urgent_packs, {})
+        self.assertEqual(staged.stats["store_kept_queued_parts"], 1)
+
+    def test_rescue_split_whole_part_reallocated_without_rows(self):
+        """Every block reallocated and no free rows: the part is cancelled and
+        the job finishes, as without the split."""
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+        staged = rs.StagedTransferScheduler(manager, 4, 2, rescue_split=True)
+        keys = [_key(i) for i in range(2)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        staged.rows.take(4)
+        staged.add_store_job(5, keys, [40, 41])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={40, 41})
+        self.assertEqual(out.urgent_packs, {})
+        self.assertEqual(out.finished_store_job_ids, [5])
+        for k in keys:
+            self.assertNotIn(k, manager._inflight_store_keys)
+        self.assertFalse(staged.has_pending_work())
+
+    def test_rescue_split_job_finishes_after_urgent_and_queued_parts(self):
+        store = FakeKVCacheStore()
+        manager = make_manager(store, device_block_size_factor=1, num_blocks=64)
+        staged = rs.StagedTransferScheduler(manager, 8, 2, rescue_split=True)
+        keys = [_key(i) for i in range(3)]
+        manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+        taken = staged.rows.take(7)
+        staged.add_store_job(5, keys, [40, 41, 42])
+        out = rs.StagedStepOutput()
+        staged.flush({5}, out, reallocated={40})
+        ((pid, _),) = out.urgent_packs.items()
+        staged.on_fenced({pid: 2})
+        staged.rows.give(taken)
+        out = _step(staged)
+        ((pid2, _),) = out.packs.items()
+        staged.on_fenced({pid2: 2})
+        for save in store.calls_named("save"):
+            store.complete_save(save.args[0])
+        out = _step(staged)
+        self.assertEqual(out.finished_store_job_ids, [5])
+        self.assertEqual(staged.rows.num_free, 8)
+
 
 def test_stats_log_counts_queued_stores_a_flush_drops():
     now = [0.0]
