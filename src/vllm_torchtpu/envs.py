@@ -349,6 +349,8 @@ if TYPE_CHECKING:
     VLLM_TPU_L6_DECODE_CARRY_CHECK: int = 0
     VLLM_TPU_L6_CHECK_STEPS: int = 0
     VLLM_TPU_L6_FENCE_SKIP: bool = False
+    VLLM_TPU_L6_CARRY_LEAN: bool = False
+    VLLM_TPU_L6_CARRY_LEAN_CHECK: int = 0
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
@@ -2144,6 +2146,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # since the previous fence point and no staged host source is pending
     # (host-only).
     "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
+    # q38 L6 lever clean (runner/l6_carry_lean.py, RBPAR port): the decode
+    # carry's host check and record without per-request Python loops (a dict
+    # compare for the mapped positions, a C-level gather for the rejected
+    # counts, an in-place record). Same decisions as the stock check. Default
+    # off. Host-only.
+    "VLLM_TPU_L6_CARRY_LEAN": env_bool("VLLM_TPU_L6_CARRY_LEAN", default=False),
+    # Diagnostic: every N lean accepts also run the stock check and compare; a
+    # mismatch turns L6_CARRY_LEAN off for the process. 0 (default) never.
+    "VLLM_TPU_L6_CARRY_LEAN_CHECK": env_nonnegative_int(
+        "VLLM_TPU_L6_CARRY_LEAN_CHECK", 0
+    ),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False

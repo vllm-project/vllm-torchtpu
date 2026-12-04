@@ -290,6 +290,10 @@ class CarryState:
         "subst",
         # Set by _check() for the consuming step:
         "map_same",
+        # q38 L6 lever clean (runner/l6_carry_lean.py): the mapping copy the
+        # lean check compares, and the step the lean check accepted this state.
+        "map_d",
+        "lean_step",
     )
 
 
@@ -352,7 +356,8 @@ def begin(
     layout_plan: Any,
 ) -> StepCtx:
     """Decide whether this chunk may skip the uploads; counts the decision."""
-    st, why = _check(
+    # q38 L6 lever clean (runner/l6_carry_lean.py): the lean check, else this one.
+    st, why = (_carry_lean.check if _carry_lean.on(runner) else _check)(
         runner, start_index, num_reqs, nsched, total, padded_total, target, layout_plan
     )
     if st is None:
@@ -666,6 +671,10 @@ def _record(runner, ctx, start_index, num_reqs, nsched, seq_lens, positions, inp
             pending, subst):
     """Keep this chunk's corrected device tensors and the host arrays they came
     from for the next step."""
+    if _carry_lean.on(runner) and _carry_lean.record(
+        runner, ctx, num_reqs, nsched, seq_lens, positions, input_ids, pending, subst
+    ):
+        return  # q38 L6 lever clean: same batch, updated in place
     pre = runner._pre_async_results
     total = int(nsched.sum())
     padded_total = int(input_ids.shape[0])
@@ -693,6 +702,8 @@ def _record(runner, ctx, start_index, num_reqs, nsched, seq_lens, positions, inp
     st.qsl_dev = ctx.qsl_dev
     st.subst = subst
     st.map_same = False
+    if _carry_lean.ENABLED:
+        _carry_lean.stamp(runner, st)  # q38 L6 lever clean: the mapping copy
     runner.__dict__["_l6_carry_state"] = st
     ctx.recorded = True
 
@@ -742,3 +753,7 @@ def precompile(runner: Any) -> int:
         len(keys),
     )
     return n
+
+
+# q38 L6 lever clean (runner/l6_carry_lean.py): imported last, it imports this module.
+from vllm_torchtpu.runner import l6_carry_lean as _carry_lean  # noqa: E402
