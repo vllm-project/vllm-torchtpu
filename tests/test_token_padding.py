@@ -387,6 +387,7 @@ def test_compiled_mask_slice_keeps_one_graph_across_buckets():
         assert out[n - 3 :].sum() == 0 and out[: n - 3].sum() == (n - 3) * 4
     assert counter.frame_count == 1
 
+
 def test_padding_of_rows_sees_the_selected_rows():
     from vllm_torchtpu.layers.adapter import token_padding
 
@@ -401,3 +402,23 @@ def test_padding_of_rows_sees_the_selected_rows():
         assert token_padding._padding_state is state
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_padding_reuse_skips_unchanged_updates(monkeypatch):
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    assert not token_padding.TokenPaddingState.create(8, "cpu").reuse
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(token_padding_reuse=True),
+    )
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    assert state.reuse
+    state.update(5, 8)
+    state.local_padding_mask.fill_(False)
+    state.update(5, 8)  # unchanged rows: no rewrite
+    assert not state.local_padding_mask.any()
+    state.update(6, 8)
+    assert state.local_padding_mask[:8].tolist() == [False] * 6 + [True] * 2

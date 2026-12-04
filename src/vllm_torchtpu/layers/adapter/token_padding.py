@@ -14,7 +14,7 @@
 
 import contextlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -47,6 +47,11 @@ class TokenPaddingState:
     # built with the constructor has none (0: the whole mask).
     max_local_tokens: int = 0
 
+    # SharedFeatures.token_padding_reuse: skip an update that would rewrite
+    # the mask with the rows it already holds. Only `update` writes the mask.
+    reuse: bool = False
+    _written: tuple[int, int] | None = field(default=None, repr=False)
+
     def __post_init__(self) -> None:
         if not self.max_local_tokens:
             self.max_local_tokens = self.local_padding_mask.shape[0]
@@ -74,6 +79,8 @@ class TokenPaddingState:
             if track_valid_tokens
             else None
         )
+        from vllm_torchtpu import model_features
+
         rank = (
             None
             if sequence_parallel_rank is None
@@ -87,6 +94,7 @@ class TokenPaddingState:
             sequence_parallel_rank=rank,
             sequence_parallel_size=sequence_parallel_size,
             max_local_tokens=max_local_tokens,
+            reuse=model_features.current().token_padding_reuse,
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
@@ -98,6 +106,9 @@ class TokenPaddingState:
                 f"Token padding step of {local_padded_tokens} rows exceeds the "
                 f"largest step ({self.max_local_tokens})."
             )
+        key = (local_valid_tokens, local_padded_tokens)
+        if self.reuse and key == self._written:
+            return
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         # Synchronous copy since the host tensor is temporary.
@@ -106,6 +117,7 @@ class TokenPaddingState:
             self.local_valid_tokens.copy_(
                 torch.tensor([local_valid_tokens], dtype=torch.int32)
             )
+        self._written = key
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
         return self.local_padding_mask[:num_tokens]

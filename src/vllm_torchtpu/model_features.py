@@ -53,6 +53,14 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # Token padding: `TokenPaddingState.update` skips a write that would put
+    # the rows the mask already holds back into it (a host build and a
+    # synchronous H2D copy, twice per spec-decode step: target and drafter).
+    # Off by default: timed only on MiniMax M3's served configs. TODO(DRZDONG):
+    # make it the default and delete this field once a same-rig TPU run of a
+    # second spec-decode model shows no step-time regression with it on.
+    token_padding_reuse: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
