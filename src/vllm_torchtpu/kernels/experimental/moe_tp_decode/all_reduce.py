@@ -23,6 +23,11 @@ tile_rows < m):
   fold  1 <= n_valid <= fold_rows: the valid rows are folded into one
         [tile_rows, h / k] matrix, q[j * fold_rows + r, x] = p[r, j * h / k + x]
         (k = lane groups per chunk), and that is all-reduced instead.
+  third / half  with spec.small_fold, above the fold range, n_valid <=
+        tile_rows / 3 (or / 2): rows [0, tile_rows / k) folded in place in
+        out_ref into [tile_rows, h / k], k = 3 (2), and that is all-reduced
+        flat instead (_fold_k_inplace; third only with a multiple of 3 lane
+        groups, each only where it covers more rows than the path below).
   trim  above the fold range, n_valid <= tile_rows: rows [0, tile_rows) only.
   full  otherwise: all m rows.
 
@@ -137,6 +142,7 @@ class AllReduceSpec:
     rs_pair_rows: int = 0  # 0, tile_rows or m: fewest rows RS'd by chip pairs
     flat_opt: bool = False  # flat exchange: own chunk in place, arrival order
     hop_xor: int = 0  # 0, or the diagonal chip's index XOR (8 ranks, 2x2 chips)
+    small_fold: bool = False  # the third and half in-place fold paths
 
     @property
     def chunk(self) -> int:
@@ -153,6 +159,23 @@ class AllReduceSpec:
     @property
     def fold(self) -> bool:
         return self.lane_groups >= 2 and self.fold_rows >= 1
+
+    @property
+    def third_fold_rows(self) -> int:
+        """Rows of the third fold path, 0 when it does not exist."""
+        rows = self.tile_rows // 3
+        lg = self.lane_groups
+        ok = self.small_fold and lg >= 6 and lg % 3 == 0 and rows > self.fold_rows
+        return rows if ok else 0
+
+    @property
+    def half_fold_rows(self) -> int:
+        """Rows of the half fold path, 0 when it does not exist."""
+        rows = self.tile_rows // 2
+        below = self.third_fold_rows or self.fold_rows
+        lg = self.lane_groups
+        ok = self.small_fold and lg >= 2 and lg % 2 == 0 and rows > below
+        return rows if ok else 0
 
     def pairs(self, rows: int) -> bool:
         """Whether a trim or full path exchanging `rows` rows gathers by chip
@@ -179,6 +202,7 @@ def make_spec(
     rs_pair_rows: int = 0,
     flat_opt: bool = False,
     hop_xor: int = 0,
+    small_fold: bool = False,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
@@ -188,7 +212,8 @@ def make_spec(
     all-gather by chip pairs (_exchange_rs_pairs; 0: none). flat_opt: the flat
     exchange reads the own chunk in place and sums in arrival order
     (_exchange_in_place). hop_xor: detect_2x2_diag_xor's result, which orders
-    the flat_opt and chip-paired copies by distance (only on 8 ranks)."""
+    the flat_opt and chip-paired copies by distance (only on 8 ranks).
+    small_fold: the third and half in-place fold paths."""
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
         raise ValueError(
@@ -232,6 +257,7 @@ def make_spec(
         rs_pair_rows,
         bool(flat_opt),
         hop_xor,
+        bool(small_fold),
     )
 
 
@@ -247,6 +273,8 @@ def kernel_name(spec: AllReduceSpec) -> str:
         name += "-flo"
     if spec.hop_xor:
         name += f"-hop{spec.hop_xor}"
+    if spec.small_fold:
+        name += "-sfold"
     return name
 
 
@@ -273,22 +301,32 @@ def check_chip_pairs(places) -> None:
 
 
 def _flat_paths(spec: AllReduceSpec) -> tuple[bool, bool]:
-    """(whether a fold path, whether a trim or full path) runs the flat
-    reduce-scatter, which receives in `recv`."""
+    """(whether a fold, third or half path, whether a trim or full path) runs
+    the flat reduce-scatter, which receives in `recv`."""
     trim_flat = spec.tile_rows < spec.m and not spec.rs_pairs(spec.tile_rows)
-    return spec.fold, not spec.rs_pair_rows or trim_flat
+    folds = spec.fold or bool(spec.third_fold_rows or spec.half_fold_rows)
+    return folds, not spec.rs_pair_rows or trim_flat
 
 
 def _recv_shape(spec: AllReduceSpec) -> tuple[int, int, int] | None:
     """The flat reduce-scatter's receive slots: [n, m, chunk], or with chip
     pairs only as many rows and columns as the flat paths left exchange (the
-    trim path's tile_rows rows, or the fold path's one lane group)."""
-    fold, trim_full = _flat_paths(spec)
+    trim path's tile_rows rows, the half / third paths' chunk / 2 / 3, or the
+    fold path's one lane group)."""
+    folds, trim_full = _flat_paths(spec)
     if not spec.rs_pair_rows:
         return (spec.n, spec.m, spec.chunk)
-    if not (fold or trim_full):
+    if not (folds or trim_full):
         return None
-    return (spec.n, spec.tile_rows, spec.chunk if trim_full else spec.lanes)
+    if trim_full:
+        width = spec.chunk
+    elif spec.half_fold_rows:
+        width = spec.chunk // 2
+    elif spec.third_fold_rows:
+        width = spec.chunk // 3
+    else:
+        width = spec.lanes
+    return (spec.n, spec.tile_rows, width)
 
 
 def detect_2x2_diag_xor(places) -> int:
@@ -515,6 +553,48 @@ def _unfold(spec, q32, nv, out_ref):
         )
     if m > tr:
         out_ref[pl.ds(tr, m - tr), :] = jnp.zeros((m - tr, spec.h), out_ref.dtype)
+
+
+def _fold_k_inplace(spec, k, nv, partial, out_ref):
+    """Fold rows [0, tile_rows / k) of `partial` (or of the staged out_ref
+    when partial is None), rows >= nv zero, into out_ref[0:tile_rows,
+    0:h / k] in place: q[j * r + i, x] = p[i, j * h / k + x], r = tile_rows / k,
+    in column blocks of at most 1024."""
+    tr, h = spec.tile_rows, spec.h
+    r, hk = tr // k, h // k
+    step = 1024 if hk % 1024 == 0 else (512 if hk % 512 == 0 else hk)
+    for c0 in range(0, hk, step):
+        row = lax.broadcasted_iota(jnp.int32, (tr, step), 0)
+        q = jnp.zeros((tr, step), F32)
+        for j in range(k):
+            col0 = j * hk + c0
+            if partial is None:
+                blk = out_ref[pl.ds(0, tr), pl.ds(col0, step)].astype(F32)
+            else:
+                blk = partial[:tr, col0 : col0 + step].astype(BF16).astype(F32)
+            blk = jnp.where(row < nv, blk, 0.0)
+            if j:
+                blk = pltpu.roll(blk, j * r, 0)
+            q = jnp.where((row >= j * r) & (row < (j + 1) * r), blk, q)
+        out_ref[pl.ds(0, tr), pl.ds(c0, step)] = q.astype(out_ref.dtype)
+
+
+def _unfold_k_inplace(spec, k, nv, out_ref):
+    """Inverse of _fold_k_inplace on out_ref; rows >= nv are +0."""
+    tr, h, m = spec.tile_rows, spec.h, spec.m
+    r, hk = tr // k, h // k
+    step = 1024 if hk % 1024 == 0 else (512 if hk % 512 == 0 else hk)
+    for c0 in range(0, hk, step):
+        q32 = out_ref[pl.ds(0, tr), pl.ds(c0, step)].astype(F32)
+        row = lax.broadcasted_iota(jnp.int32, (tr, step), 0)
+        # Block 0 last: it overwrites the folded matrix the others read.
+        for j in range(k - 1, -1, -1):
+            blk = q32 if j == 0 else pltpu.roll(q32, tr - j * r, 0)
+            out_ref[pl.ds(0, tr), pl.ds(j * hk + c0, step)] = jnp.where(
+                row < nv, blk, 0.0
+            ).astype(out_ref.dtype)
+    if m > tr:
+        out_ref[pl.ds(tr, m - tr), :] = jnp.zeros((m - tr, h), out_ref.dtype)
 
 
 def _exchange(spec, me, buf, rows, cols, s):
@@ -975,12 +1055,13 @@ def _run_path(
     stage_all=None,
     stage_chunk=None,
 ):
-    """One row path (fold / trim / full): stage, barrier wait, exchange.
+    """One row path (fold / third / half / trim / full): stage, barrier wait,
+    exchange.
     partial None: out_ref already holds the staged partial (epilogue_staged),
     or stage_all() stages it lazily, or, on a chip-paired path,
     stage_chunk(t, rows, nv) one column chunk at a time."""
     m, h, tr = spec.m, spec.h, spec.tile_rows
-    paired = kind != "fold" and spec.rs_pairs(m if kind == "full" else tr)
+    paired = kind in ("trim", "full") and spec.rs_pairs(m if kind == "full" else tr)
     by_chunk = paired and partial is None and stage_chunk is not None
     if partial is None and stage_all is not None and not by_chunk:
         stage_all()
@@ -994,6 +1075,10 @@ def _run_path(
         q = _fold(spec, first)
         s["q"][...] = q.astype(s["q"].dtype)
         buf, rows, cols = s["q"], tr, h // spec.lane_groups
+    elif kind in ("third", "half"):
+        k = 3 if kind == "third" else 2
+        _fold_k_inplace(spec, k, nv, partial, out_ref)
+        buf, rows, cols = out_ref.at[pl.ds(0, tr), pl.ds(0, h // k)], tr, h // k
     else:
         rows, cols = (m if kind == "full" else tr), h
         if partial is not None:
@@ -1013,15 +1098,18 @@ def _run_path(
             stage_chunk=(lambda t: stage_chunk(t, rows, nv)) if by_chunk else None,
         )
         return
-    if kind != "fold" and spec.pairs(rows):
+    flat = kind not in ("trim", "full")
+    if not flat and spec.pairs(rows):
         exchange = _exchange_pairs_pieces if spec.pieced(rows) else _exchange_pairs
-    elif kind != "fold" and spec.pieced(rows):
+    elif not flat and spec.pieced(rows):
         exchange = _exchange_pieces
     else:
         exchange = _exchange_in_place if spec.flat_opt else _exchange
     exchange(spec, me, buf, rows, cols, s)
     if kind == "fold":
         _unfold(spec, s["q"][...].astype(F32), nv, out_ref)
+    elif flat:
+        _unfold_k_inplace(spec, 3 if kind == "third" else 2, nv, out_ref)
 
 
 def prologue(spec: AllReduceSpec) -> None:
@@ -1091,8 +1179,8 @@ def epilogue_staged(
 def _epilogue_paths(
     spec, rank, n_valid, partial, out_ref, scr, stage_all=None, stage_chunk=None
 ) -> None:
-    """The zero / fold / trim / full dispatch of epilogue (partial None:
-    epilogue_staged)."""
+    """The zero / fold / third / half / trim / full dispatch of epilogue
+    (partial None: epilogue_staged)."""
     s = dict(zip(_scratch_names(spec), scr, strict=True))
     barrier = pltpu.get_barrier_semaphore()
     m, tr = spec.m, spec.tile_rows
@@ -1112,6 +1200,15 @@ def _epilogue_paths(
             _run_path(spec, "fold", rank, nv, partial, out_ref, s, barrier, stage_all)
 
         lo = spec.fold_rows
+    for kind, hi in (("third", spec.third_fold_rows), ("half", spec.half_fold_rows)):
+        if not hi:
+            continue
+
+        @pl.when((nv > lo) & (nv <= hi))
+        def _small_fold_path(kind=kind):
+            _run_path(spec, kind, rank, nv, partial, out_ref, s, barrier, stage_all)
+
+        lo = hi
     if tr < m:
 
         @pl.when((nv > lo) & (nv <= tr))
@@ -1203,10 +1300,12 @@ def selftest_inputs(spec: AllReduceSpec) -> np.ndarray:
 
 
 def selftest_row_counts(spec: AllReduceSpec) -> list[int]:
-    """One n_valid per row path: full, fold, trim (where they exist), zero."""
+    """One n_valid per row path: full, fold, third, half, trim (where they
+    exist), zero."""
     counts = [spec.m]
     if spec.fold:
         counts.append(spec.fold_rows)
+    counts += [rows for rows in (spec.third_fold_rows, spec.half_fold_rows) if rows]
     if spec.tile_rows < spec.m:
         counts.append(spec.tile_rows)
     return [*counts, 0]

@@ -54,6 +54,20 @@ CASES = {
         {"rs_pair_rows": 32, "flat_opt": True, "hop_xor": 2},
         "lazy",
     ),
+    # The third (5 rows) and half (8 rows) in-place folds; the measured mix.
+    "small_fold": (32, {"small_fold": True}, "epilogue"),
+    "small_fold_staged_16_rows": (16, {"small_fold": True}, "staged"),
+    "measured_mix": (
+        48,
+        {
+            "pair_rows": 32,
+            "rs_pair_rows": 32,
+            "flat_opt": True,
+            "hop_xor": 3,
+            "small_fold": True,
+        },
+        "lazy",
+    ),
 }
 
 
@@ -94,12 +108,12 @@ def _rs_pairs_sum(spec, x):
     return out
 
 
-def _in_place_sum(spec, x, folded):
+def _in_place_sum(spec, x, hk):
     """_exchange_in_place's arithmetic: per owner, its own value plus the
-    other ranks' in receive order, rounded to bf16. folded: the fold path,
-    whose chunk r holds column block r of each lane-group block."""
+    other ranks' in receive order, rounded to bf16. hk: the width of the
+    matrix the path exchanges (h, or h / k on a fold path, whose chunk r
+    holds column block r of each of the k column blocks)."""
     n, _, h = x.shape
-    hk = h // spec.lane_groups if folded else h
     owner = (np.arange(h) % hk) // (hk // n)
     out = np.zeros(x.shape[1:], np.float32)
     for r in range(n):
@@ -120,27 +134,36 @@ def _in_place_sum(spec, x, folded):
     return out
 
 
-def _path_rows(spec, nv):
-    """The rows the row path for nv exchanges, None on the fold or zero path."""
-    if nv == 0 or (spec.fold and nv <= spec.fold_rows):
-        return None
-    return spec.tile_rows if nv <= spec.tile_rows < spec.m else spec.m
+def _path(spec, nv):
+    """(kind, rows exchanged, columns exchanged) of the row path for nv."""
+    h, tr = spec.h, spec.tile_rows
+    if nv == 0:
+        return "zero", 0, 0
+    if spec.fold and nv <= spec.fold_rows:
+        return "fold", tr, h // spec.lane_groups
+    if nv <= spec.third_fold_rows:
+        return "third", tr, h // 3
+    if nv <= spec.half_fold_rows:
+        return "half", tr, h // 2
+    rows = tr if nv <= tr < spec.m else spec.m
+    return ("trim" if rows < spec.m else "full"), rows, h
 
 
 def _expected(spec, x, nv, flat_out):
     """What every rank's output must equal: the flat all-reduce's output, or
     the arithmetic of the chip-paired or in-place exchange the path runs."""
-    rows = _path_rows(spec, nv)
+    kind, rows, cols = _path(spec, nv)
+    whole = kind in ("trim", "full")
     x = np.asarray(x, np.float32).copy()
     x[:, nv:] = 0
-    if rows is not None and spec.rs_pairs(rows):
+    if whole and spec.rs_pairs(rows):
         want = _rs_pairs_sum(spec, x)
     elif (
         spec.flat_opt
-        and nv > 0
-        and not (rows and (spec.pairs(rows) or spec.pieced(rows)))
+        and kind != "zero"
+        and not (whole and (spec.pairs(rows) or spec.pieced(rows)))
     ):
-        want = _in_place_sum(spec, x, folded=rows is None)
+        want = _in_place_sum(spec, x, cols)
     else:
         return flat_out
     want[nv:] = 0
@@ -264,11 +287,13 @@ def _worker():
             if spec.flat_opt
             else None
         )
-        # Plus one count with padding rows on the trim path.
+        # Plus the lowest count of each path above the fold path, so that its
+        # padding rows are masked.
         counts = sorted(
             set(all_reduce.selftest_row_counts(spec))
             | set(all_reduce.selftest_row_counts(flat))
             | {spec.fold_rows + 1}
+            | ({spec.third_fold_rows + 1} if spec.third_fold_rows else set())
         )
         case = dict(
             exact=True,
@@ -391,3 +416,16 @@ def test_hop_order_needs_8_ranks_and_a_flat_or_paired_exchange(monkeypatch):
     assert all_reduce.kernel_name(spec).endswith("-flo-hop3")
     assert all_reduce.make_spec(N_RANKS, 32, H, hop_xor=3).hop_xor == 0
     assert all_reduce.make_spec(16, 32, H, flat_opt=True, hop_xor=3).hop_xor == 0
+
+
+def test_small_fold_paths(monkeypatch):
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    # 6 lane groups per chunk: fold 2 rows, third 5, half 8, then trim 16.
+    spec = all_reduce.make_spec(N_RANKS, 32, H, small_fold=True)
+    assert (spec.fold_rows, spec.third_fold_rows, spec.half_fold_rows) == (2, 5, 8)
+    assert all_reduce.selftest_row_counts(spec) == [32, 2, 5, 8, 16, 0]
+    assert all_reduce.kernel_name(spec).endswith("-sfold")
+    # 2 lane groups: the fold path already covers half a tile.
+    narrow = all_reduce.make_spec(N_RANKS, 32, 2048, small_fold=True)
+    assert (narrow.third_fold_rows, narrow.half_fold_rows) == (0, 0)
+    assert all_reduce.make_spec(N_RANKS, 32, H).half_fold_rows == 0

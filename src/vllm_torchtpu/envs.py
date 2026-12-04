@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
     TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
     TPU_MOE_TP_DECODE_AR_HOP_OPT: bool = False
+    TPU_MOE_TP_DECODE_AR_SMALL_FOLD: bool = False
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1539,6 +1540,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # hops) first and wait for the neighbour chips (one hop) first. Changes
     # the f32 summation order. Kernel names gain -hop<xor>. Default off.
     "TPU_MOE_TP_DECODE_AR_HOP_OPT": env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT", False),
+    # moe_tp_decode_nvfp4: the in-kernel all-reduce folds a call with few
+    # valid rows (up to a third or a half of a 16-row tile) into a third or
+    # half as many columns in place in its output, and all-reduces that
+    # instead of the whole tile, as its fold path does for fewer rows. The
+    # folded exchange is flat, so the output bits equal the flat all-reduce's
+    # (with TPU_MOE_TP_DECODE_AR_FLAT_OPT, its in-place order over the folded
+    # columns). Kernel names gain -sfold. Default off.
+    "TPU_MOE_TP_DECODE_AR_SMALL_FOLD": env_bool(
+        "TPU_MOE_TP_DECODE_AR_SMALL_FOLD", False
+    ),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering
