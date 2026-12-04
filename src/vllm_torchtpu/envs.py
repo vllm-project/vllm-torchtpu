@@ -492,6 +492,8 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_LMHEAD_FP8: bool = False
     VLLM_TPU_DRAFT_VOCAB_K: int = 0
     VLLM_TPU_DRAFT_VOCAB_MAP: str = ""
+    VLLM_TPU_MK_DRAFT_HEAD_FP8: bool = False
+    VLLM_TPU_MK_DRAFT_HEAD_VOCAB: bool = False
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
@@ -3131,6 +3133,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Frequency ranking for VLLM_TPU_DRAFT_VOCAB_K (gzip uint32 target ids, most
     # frequent first); empty = the packaged assets/draft_vocab_rank.u32.gz.
     "VLLM_TPU_DRAFT_VOCAB_MAP": env_str("VLLM_TPU_DRAFT_VOCAB_MAP", ""),
+    # VLLM_TPU_MK_DRAFT: the draft kernel's lm_head blocks as FP8 E4M3 with
+    # per-column f32 scales (megakernel_runtime/qwen38_draft.mk_draft_head). NOT
+    # bitwise for draft tokens (near ties); target verify unchanged, so only the
+    # real acceptance length can move.
+    "VLLM_TPU_MK_DRAFT_HEAD_FP8": env_bool("VLLM_TPU_MK_DRAFT_HEAD_FP8", default=False),
+    # VLLM_TPU_MK_DRAFT: the draft kernel scores the K rows of
+    # VLLM_TPU_DRAFT_VOCAB_K (required) and maps its pick to the target id. NOT
+    # bitwise for draft tokens; target verify unchanged.
+    "VLLM_TPU_MK_DRAFT_HEAD_VOCAB": env_bool("VLLM_TPU_MK_DRAFT_HEAD_VOCAB", default=False),
     # MTP draft step 0 on a draft declaring `supports_draft_rows` (Qwen4Exp):
     # write the draft layer's caches for every token of the target's step but
     # run attention, MoE and hyper-connections only at each request's last

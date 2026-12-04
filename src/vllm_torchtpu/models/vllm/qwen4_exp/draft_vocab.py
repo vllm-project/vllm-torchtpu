@@ -14,7 +14,8 @@ NOT bitwise, by design: a target token outside the K rows can never be drafted, 
 the real acceptance length can drop by up to that token mass. Target verify and
 rejection sampling are unchanged (the output distribution is unchanged); the target
 lm_head module, weight and logits are untouched. The megakernel draft step
-(VLLM_TPU_MK_DRAFT) keeps the full bf16 head (`draft_lm_head.bf16_lm_head`).
+(VLLM_TPU_MK_DRAFT) keeps the full bf16 head (`draft_lm_head.bf16_lm_head`) unless
+VLLM_TPU_MK_DRAFT_HEAD_VOCAB packs the K-row head (`truncated_lm_head`).
 
 The ranking asset: token counts of the Qwen3.8 tokenizer over benchmark-independent
 public text (see `assets/README.md`); added/special tokens are ranked first.
@@ -113,6 +114,10 @@ def maybe_truncate_draft_vocab(draft: Any) -> bool:
     sub = copy.copy(lp)
     sub.vocab_size = sub.org_vocab_size = k
     object.__setattr__(draft, "bf16_lm_head", head)
+    if envs.VLLM_TPU_MK_DRAFT_HEAD_VOCAB:
+        # The K-row bf16 head for the megakernel draft's packer, which releases it
+        # (VLLM_TPU_DRAFT_LMHEAD_FP8 may replace `lm_head` below); not a submodule.
+        object.__setattr__(draft, "truncated_head", trunc)
     draft._modules["lm_head"] = trunc
     draft._modules["logits_processor"] = sub
     draft.register_buffer(
@@ -121,3 +126,8 @@ def maybe_truncate_draft_vocab(draft: Any) -> bool:
         persistent=False,
     )
     return True
+
+
+def truncated_lm_head(draft: Any) -> nn.Module | None:
+    """The draft's K-row bf16 head (VLLM_TPU_DRAFT_VOCAB_K), or None when unbound."""
+    return getattr(draft, "truncated_head", None)

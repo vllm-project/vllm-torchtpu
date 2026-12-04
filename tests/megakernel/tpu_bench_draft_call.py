@@ -84,7 +84,12 @@ def main():
     ap.add_argument("--ctx", type=int, default=3000)
     ap.add_argument("--budget", type=int, default=128)
     ap.add_argument("--max-groups", type=int, default=2048)
-    ap.add_argument("--vocab-shard", type=int, default=31040)
+    ap.add_argument("--vocab-shard", type=int, default=31040,
+                    help="lm_head rows per rank (31040 full; 12288 = draft vocab K 98304 / 8)")
+    ap.add_argument("--head-fp8", type=int, default=0,
+                    help="FP8 lm_head blocks with per-column scales (VLLM_TPU_MK_DRAFT_HEAD_FP8)")
+    ap.add_argument("--pair-lanes", type=int, default=0,
+                    help="all-gather only the (max, index) lanes of the greedy pairs")
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--wstd", type=float, default=0.02)
     ap.add_argument("--served-flags", action="store_true",
@@ -154,12 +159,14 @@ def main():
             )
             kw = dict(budget=a.budget, max_groups=a.max_groups, norm_eps=1e-6,
                       rotary_dim=64, vocab_shard=a.vocab_shard)
+            if a.head_fp8 or a.pair_lanes:
+                kw.update(head_fp8=bool(a.head_fp8), pair_lanes=bool(a.pair_lanes))
             call, in_specs, out_specs, donate = build_draft_call(
                 mesh, g, B, T, layout, layer, interpret=a.interpret, **kw
             )
             ex = ExecSpec(R=R, B=B, T=T, ctx=128, tiles=wholestep_tiles(B, a.max_groups))
             spec = draft_spec(g, R, budget=a.budget, max_groups=a.max_groups,
-                              vocab_shard=a.vocab_shard, B=B)
+                              vocab_shard=a.vocab_shard, B=B, head_fp8=bool(a.head_fp8))
             _, info = kernel.make_step(mesh, spec, ex)
             p, wsh = info["plan"], info["wshape"]
             key = jax.random.PRNGKey(0)

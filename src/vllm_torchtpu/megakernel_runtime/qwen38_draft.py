@@ -97,11 +97,12 @@ def draft_key_slots(B: int | None) -> int:
 
 
 def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int,
-               B: int | None = None) -> Any:
+               B: int | None = None, head_fp8: bool = False) -> Any:
     """The one-layer draft-step kernel spec (BF16 HC: the draft keeps its precision).
     With the served request loop, idle request slots are skipped (`skip_idle`: at one
     row per request a 16-row tile holds 16 request slots). `B`: the row bucket, for
-    the key-ring slots (`draftkeyslots`); None (operand packing) keeps 2."""
+    the key-ring slots (`draftkeyslots`); None (operand packing) keeps 2. `head_fp8`:
+    the lm_head blocks stream as FP8 with per-column scales (VLLM_TPU_MK_DRAFT_HEAD_FP8)."""
     opts = indexed_options()
     dcp = draft_kv_dcp()
     opts.update(dcp=dcp, compressed_dcp=bool(opts.get("compressed_dcp")) and dcp > 1)
@@ -125,21 +126,22 @@ def draft_spec(g: Any, R: int, *, budget: int, max_groups: int, vocab_shard: int
             skip_idle=SKIP_IDLE and bool(opts.get("loop_requests")),
             **opts,
         ),
-        tail=dict(vocab_shard=vocab_shard),
+        tail=dict(vocab_shard=vocab_shard, **({"fp8": True} if head_fp8 else {})),
         hc_fp8=False,
     )
 
 
-def make_draft_greedy(mesh: Any) -> Any:
+def make_draft_greedy(mesh: Any, pair_lanes: bool = False) -> Any:
     """`tokens [M] int32` (replicated) from the tail's per-rank `(max, index)` pairs
     `[R*M, 128]` (tp-sharded): `greedy_tokens` inside the mesh, so each rank
     all-gathers the pairs and takes the first maximal rank (ties to the lower rank).
     Outside shard_map the rank split of the pairs lowers to a partition id, which the
     served SPMD compile refuses (exos j-760b499c: "partitionId instruction is not
-    supported for SPMD partitioning")."""
+    supported for SPMD partitioning"). `pair_lanes`: gather only the (max, index)
+    lanes `[M, 2]` (same tokens: the pick reads only those lanes)."""
 
     def per_rank(top):
-        t = jax.lax.all_gather(top, "tp")  # [R, M, 128]
+        t = jax.lax.all_gather(top[:, :2] if pair_lanes else top, "tp")  # [R, M, 128|2]
         best = jnp.argmax(t[:, :, 0], axis=0)
         return jnp.take_along_axis(t[:, :, 1], best[None], axis=0)[0].astype(jnp.int32)
 
@@ -159,6 +161,8 @@ def build_draft_call(
     norm_eps: float,
     rotary_dim: int,
     vocab_shard: int,
+    head_fp8: bool = False,
+    pair_lanes: bool = False,
     write: bool = True,
     interpret: bool = False,
     tiles: Tiles | None = None,
@@ -176,7 +180,8 @@ def build_draft_call(
         # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
         debug=DebugOptions(scopes=int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)),
     )
-    spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard, B=B)
+    spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=vocab_shard, B=B,
+                      head_fp8=head_fp8)
     log_mk_options(B, spec, ex.tiles, label="MK draft")
     fn, k_specs, _, n_w = make_flat_segment_step(
         mesh, spec, ex, extra_outs=(KV_NEW, KR_NEW, IR_NEW, TOP)
@@ -242,7 +247,7 @@ def build_draft_call(
         out_specs=tp, check_vma=False,
     )
 
-    greedy = make_draft_greedy(mesh)
+    greedy = make_draft_greedy(mesh, pair_lanes=pair_lanes)
 
     def call(*args):
         hidden = args[0]
@@ -268,6 +273,37 @@ def build_draft_call(
         (tp,) + (tp,) * n_w + (tp,) + (rep,) * 9 + ((tp,) if dcp_size > 1 else ())
     )
     return call, in_specs, (tp, rep, tp), (1 + n_w,)
+
+
+def mk_draft_head(draft: Any) -> tuple[nn.Module, torch.Tensor | None, bool]:
+    """`(bf16 head to pack, draft->target id map or None, FP8 blocks)` of the MK draft.
+
+    Default: the shared full-vocab bf16 head (even with VLLM_TPU_DRAFT_LMHEAD_FP8, which
+    is the stock draft's own copy). VLLM_TPU_MK_DRAFT_HEAD_VOCAB: the K-row head of
+    VLLM_TPU_DRAFT_VOCAB_K (`draft_vocab.truncated_lm_head`) and its id map.
+    VLLM_TPU_MK_DRAFT_HEAD_FP8: the packed head blocks as FP8 E4M3 with per-column f32
+    scales. Both are NOT bitwise for the draft tokens (near-tie picks, tokens outside the
+    K rows); target verify is unchanged, so only the acceptance length can move."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.vllm.qwen4_exp.draft_lm_head import bf16_lm_head
+    from vllm_torchtpu.models.vllm.qwen4_exp.draft_vocab import truncated_lm_head
+
+    vocab_map = None
+    lm = bf16_lm_head(draft)
+    if envs.VLLM_TPU_MK_DRAFT_HEAD_VOCAB:
+        trunc = truncated_lm_head(draft)
+        vocab_map = getattr(draft, "draft_vocab_map", None)
+        if trunc is None or vocab_map is None:
+            raise ValueError("VLLM_TPU_MK_DRAFT_HEAD_VOCAB needs VLLM_TPU_DRAFT_VOCAB_K > 0")
+        lm = trunc
+    head_fp8 = bool(envs.VLLM_TPU_MK_DRAFT_HEAD_FP8)
+    if head_fp8 or vocab_map is not None:
+        logger.info(
+            "Qwen3.8 MK draft head: %d rows per rank, %s, draft vocab map %s",
+            int(lm.weight.shape[0]), "FP8 per-column" if head_fp8 else "bf16",
+            "on" if vocab_map is not None else "off",
+        )
+    return lm, vocab_map, head_fp8
 
 
 class DraftKind:
@@ -334,10 +370,7 @@ class MkDraft(nn.Module):
         mtp_model = draft.model
         layer = mtp_model.layers[0]
         attn = layer.self_attn
-        # Raw bf16 head tiles: the shared head even with VLLM_TPU_DRAFT_LMHEAD_FP8.
-        from vllm_torchtpu.models.vllm.qwen4_exp.draft_lm_head import bf16_lm_head
-
-        lm = bf16_lm_head(draft)
+        lm, vocab_map, head_fp8 = mk_draft_head(draft)
         R = mesh.size
         V = int(lm.weight.shape[0])
         vocab = int(getattr(lm, "org_vocab_size", V * R) or V * R)
@@ -349,10 +382,13 @@ class MkDraft(nn.Module):
         cache = qsa_layer_cache(attn)
         kw = dict(budget=budget, max_groups=max_groups, norm_eps=norm_eps,
                   rotary_dim=rotary_dim, vocab_shard=V)
+        if head_fp8 or vocab_map is not None:  # only then: flags off = the base program
+            kw.update(head_fp8=head_fp8, pair_lanes=True)
         object.__setattr__(self, "kinds", {
             t: DraftKind(mesh, g, layout, cache, t, **kw) for t in (STEP0_T, LOOP_T)
         })
-        spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V)
+        spec = draft_spec(g, R, budget=budget, max_groups=max_groups, vocab_shard=V,
+                          head_fp8=head_fp8)
         ex = ExecSpec(R=R, B=4, T=LOOP_T, ctx=128, tiles=wholestep_tiles(4, max_groups))
         ops = pack_wholestep_operands(
             draft, g, spec, ex, [0], tail=(mtp_model.hyper_connection_mixer, lm, V)
@@ -363,6 +399,12 @@ class MkDraft(nn.Module):
         object.__setattr__(self, "max_rows", {STEP0_T: 0, LOOP_T: 0})
         for i, t in enumerate(ops):
             self.register_buffer(f"w_{i}", t, persistent=False)
+        # VLLM_TPU_MK_DRAFT_HEAD_VOCAB: the kernel picks a draft row; map it to its
+        # target id (the stock `greedy_draft_token` map), so every token is a target id.
+        self.register_buffer("vocab_map", vocab_map, persistent=False)
+        if vocab_map is not None:
+            # Packed above (own copies); the stock draft keeps its own head.
+            object.__setattr__(draft, "truncated_head", None)
         object.__setattr__(self, "pool", pool)
         self.k_norm = attn.k_norm.weight
         self.ik_norm = attn.indexer.k_layernorm.weight
@@ -401,4 +443,6 @@ class MkDraft(nn.Module):
             args.append(self.dcp_rank)  # main-KV DCP pair rank
         res, tokens, pool = self.kinds[T].op(hidden, args)
         self.pool.copy_(pool)  # as Qwen38WholeStep: the donated pool aliases in place
+        if self.vocab_map is not None:
+            tokens = self.vocab_map[tokens]
         return res, tokens
