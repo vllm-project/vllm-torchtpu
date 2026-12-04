@@ -2605,10 +2605,6 @@ def streamindex_topk_dcp(
                 lane = lane_ids[0]
             elif mesh.shape[lane_axis] == 1:
                 lane = jnp.zeros((1,), jnp.int32)
-            elif a2a_small_coll:
-                lane = jnp.reshape(
-                    cp_rank_as_data(lane_axis, mesh.shape[lane_axis]), (1,)
-                )
         if lane_ids:
             # Keep the lane operand live on every bucket: the torch op passes
             # it on all of them, and JAX prunes an unused argument from the

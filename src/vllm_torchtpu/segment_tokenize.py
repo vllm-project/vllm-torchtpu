@@ -23,11 +23,9 @@ holds piece by piece. Chat templates put added tokens (``<|user|>``,
 message body is one piece. This module performs the same split, serves
 pieces already seen from an LRU cache keyed by the piece text, and encodes
 only new pieces -- in one ``encode_batch`` call, so a cold long prompt is
-also encoded across cores. With ``VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS=1``
-that call goes to fastokens, which loads the same tokenizer file and returns
-the same ids in a fraction of the time. Tokenizers that do not satisfy the
-conditions above, or requests that need offsets, special-token insertion or
-tokenizer truncation, take vLLM's original path unchanged.
+also encoded across cores. Tokenizers that do not satisfy the conditions
+above, or requests that need offsets, special-token insertion or tokenizer
+truncation, take vLLM's original path unchanged.
 
 Prefix reuse (``VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS=N``): the split, the
 piece slicing, hashing and lookup and the id copy above still run over the
@@ -355,7 +353,6 @@ class SegmentTokenizer:
         backend: Any,
         max_cached_tokens: int,
         max_prompts: int = 0,
-        use_fastokens: bool = False,
         shared: SharedPieceStore | None = None,
     ):
         # Private copy: transformers mutates truncation/padding on the shared
@@ -363,9 +360,6 @@ class SegmentTokenizer:
         self._backend = copy.deepcopy(backend)
         self._backend.no_truncation()
         self._backend.no_padding()
-        self._miss_encoder = (
-            _fastokens_of(self._backend) if use_fastokens else self._backend
-        )
         added = self._backend.get_added_tokens_decoder()
         self._added_id = {tok.content: tid for tid, tok in added.items()}
         alts: list[str] = sorted(self._added_id, key=len, reverse=True)
@@ -464,7 +458,7 @@ class SegmentTokenizer:
                 todo.append(piece)
             self.misses += len(todo)
             if todo:
-                encs = self._miss_encoder.encode_batch(todo, add_special_tokens=False)
+                encs = self._backend.encode_batch(todo, add_special_tokens=False)
                 for piece, enc in zip(todo, encs):
                     ids = list(map(self._ints.__getitem__, enc.ids))
                     found[piece] = ids
@@ -495,19 +489,6 @@ class SegmentTokenizer:
             self._cached_tokens -= len(old)
 
 
-def _fastokens_of(backend: Any) -> Any:
-    """A fastokens encoder of ``backend``'s tokenizer file, else ``backend`` itself."""
-    try:
-        import fastokens
-
-        return fastokens.Tokenizer.from_json_str(backend.to_str())
-    except Exception as exc:
-        logger.warning(
-            "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS: keeping the HF encoder: %s", exc
-        )
-        return backend
-
-
 def _backend_of(tokenizer: Any) -> Any:
     backend = getattr(tokenizer, "backend_tokenizer", None)
     if backend is None:
@@ -530,7 +511,6 @@ def get_segment_tokenizer(
     tokenizer: Any,
     max_cached_tokens: int,
     max_prompts: int = 0,
-    use_fastokens: bool = False,
     shared_dir: str = "",
 ):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
@@ -569,17 +549,14 @@ def get_segment_tokenizer(
                         shared.dir,
                         _SHARED_WRITTEN_BYTES,
                     )
-            seg = SegmentTokenizer(
-                backend, max_cached_tokens, max_prompts, use_fastokens, shared
-            )
+            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, shared)
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
-                "over %d recent prompts, missed pieces encoded by %s).",
+                "over %d recent prompts).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
-                "HF tokenizers" if seg._miss_encoder is seg._backend else "fastokens",
             )
         else:
             logger.warning(
@@ -599,17 +576,6 @@ def patch_renderer_segment_tokenize() -> None:
     from vllm_torchtpu import envs
 
     if not envs.VLLM_TPU_SEGMENT_TOKENIZE:
-        if (
-            envs.VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS
-            or envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
-            or envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
-        ):
-            logger.warning(
-                "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS, "
-                "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS and "
-                "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR take effect only with "
-                "VLLM_TPU_SEGMENT_TOKENIZE=1"
-            )
         return
     from vllm.renderers import base as renderer_base
 
@@ -619,7 +585,6 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
-    use_fastokens = envs.VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS
     shared_dir = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
     if shared_dir:
         # A path that cannot be a directory fails here, at startup.
@@ -634,7 +599,6 @@ def patch_renderer_segment_tokenize() -> None:
             self.get_tokenizer(),
             max_cached,
             max_prompts,
-            use_fastokens,
             shared_dir,
         )
         if seg is None:

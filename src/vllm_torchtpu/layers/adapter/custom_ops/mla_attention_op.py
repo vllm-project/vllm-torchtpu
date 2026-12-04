@@ -65,7 +65,6 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     kv_cache_append,
     streamindex_topk,
     streamindex_topk_dcp,
-    verify_share,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
     register_indexer_layer,
@@ -87,7 +86,6 @@ from vllm_torchtpu.layers.adapter.attention import (
     VllmTPUDeepseekV32IndexerBackend,
     _retain_buffers,
     fused_qb_flat_q_enabled,
-    sparse_flat_q_enabled,
     uses_query_replication,
     uv_before_merge_runs,
 )
@@ -282,7 +280,6 @@ def _get_decode_qb_absorb_pairs_op(
     mesh: Any,
     world: int,
     lane_axis: str | None,
-    multi_lane: bool,
     *,
     prequant: bool,
 ):
@@ -302,7 +299,7 @@ def _get_decode_qb_absorb_pairs_op(
         xla_prequantized_matmul,
     )
 
-    key = (id(mesh), world, lane_axis, multi_lane, prequant)
+    key = (id(mesh), world, lane_axis, prequant)
     cached = _DECODE_QB_PAIRS_OPS.get(key)
     if cached is not None:
         return cached
@@ -359,65 +356,34 @@ def _get_decode_qb_absorb_pairs_op(
             )
             return absorb_q_full(q_proj, w_uk_bf16)
 
-        if multi_lane:
-            in_specs = (spec,) * 7
+        in_specs = (spec,) * 6
 
-            def fn_pq(
-                q_q: jax.Array,
-                q_scale: jax.Array,
-                w_qb: jax.Array,
-                s_qb: jax.Array,
-                w_uk_t: jax.Array,
-                rank: jax.Array,
-                lane: jax.Array,
-            ) -> tuple[jax.Array, jax.Array]:
-                return jax.shard_map(
-                    _body_pq,
-                    mesh=mesh,
-                    in_specs=in_specs,
-                    out_specs=out_specs,
-                    check_vma=False,
-                )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane)
+        def fn_pq(
+            q_q: jax.Array,
+            q_scale: jax.Array,
+            w_qb: jax.Array,
+            s_qb: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda a, b, c, d, e, rk: _body_pq(a, b, c, d, e, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank)
 
-            def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane):
-                del q_scale, w_qb, s_qb, rank, lane
-                t = q_q.shape[0]
-                heads, _, rank_dim = w_uk_t.shape
-                return (
-                    w_uk_t.new_empty((t, heads, rank_dim)),
-                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
-                )
+        def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank):
+            del q_scale, w_qb, s_qb, rank
+            t = q_q.shape[0]
+            heads, _, rank_dim = w_uk_t.shape
+            return (
+                w_uk_t.new_empty((t, heads, rank_dim)),
+                w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+            )
 
-            op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_l_{world}"
-        else:
-            in_specs = (spec,) * 6
-
-            def fn_pq(
-                q_q: jax.Array,
-                q_scale: jax.Array,
-                w_qb: jax.Array,
-                s_qb: jax.Array,
-                w_uk_t: jax.Array,
-                rank: jax.Array,
-            ) -> tuple[jax.Array, jax.Array]:
-                return jax.shard_map(
-                    lambda a, b, c, d, e, rk: _body_pq(a, b, c, d, e, rk),
-                    mesh=mesh,
-                    in_specs=in_specs,
-                    out_specs=out_specs,
-                    check_vma=False,
-                )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank)
-
-            def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank):
-                del q_scale, w_qb, s_qb, rank
-                t = q_q.shape[0]
-                heads, _, rank_dim = w_uk_t.shape
-                return (
-                    w_uk_t.new_empty((t, heads, rank_dim)),
-                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
-                )
-
-            op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_{world}"
+        op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_{world}"
 
         op = sharded_jax_op(
             op_name,
@@ -460,63 +426,33 @@ def _get_decode_qb_absorb_pairs_op(
             )
             return absorb_q_full(q_proj, w_uk_bf16)
 
-        if multi_lane:
-            in_specs = (spec,) * 6
+        in_specs = (spec,) * 5
 
-            def fn_bf16(
-                q_c: jax.Array,
-                w_qb: jax.Array,
-                s_qb: jax.Array,
-                w_uk_t: jax.Array,
-                rank: jax.Array,
-                lane: jax.Array,
-            ) -> tuple[jax.Array, jax.Array]:
-                return jax.shard_map(
-                    _body_bf16,
-                    mesh=mesh,
-                    in_specs=in_specs,
-                    out_specs=out_specs,
-                    check_vma=False,
-                )(q_c, w_qb, s_qb, w_uk_t, rank, lane)
+        def fn_bf16(
+            q_c: jax.Array,
+            w_qb: jax.Array,
+            s_qb: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda a, b, c, d, rk: _body_bf16(a, b, c, d, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(q_c, w_qb, s_qb, w_uk_t, rank)
 
-            def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank, lane):
-                del w_qb, s_qb, rank, lane
-                t = q_c.shape[0]
-                heads, _, rank_dim = w_uk_t.shape
-                return (
-                    w_uk_t.new_empty((t, heads, rank_dim)),
-                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
-                )
+        def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank):
+            del w_qb, s_qb, rank
+            t = q_c.shape[0]
+            heads, _, rank_dim = w_uk_t.shape
+            return (
+                w_uk_t.new_empty((t, heads, rank_dim)),
+                w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+            )
 
-            op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_l_{world}"
-        else:
-            in_specs = (spec,) * 5
-
-            def fn_bf16(
-                q_c: jax.Array,
-                w_qb: jax.Array,
-                s_qb: jax.Array,
-                w_uk_t: jax.Array,
-                rank: jax.Array,
-            ) -> tuple[jax.Array, jax.Array]:
-                return jax.shard_map(
-                    lambda a, b, c, d, rk: _body_bf16(a, b, c, d, rk),
-                    mesh=mesh,
-                    in_specs=in_specs,
-                    out_specs=out_specs,
-                    check_vma=False,
-                )(q_c, w_qb, s_qb, w_uk_t, rank)
-
-            def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank):
-                del w_qb, s_qb, rank
-                t = q_c.shape[0]
-                heads, _, rank_dim = w_uk_t.shape
-                return (
-                    w_uk_t.new_empty((t, heads, rank_dim)),
-                    w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
-                )
-
-            op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_{world}"
+        op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_{world}"
 
         op = sharded_jax_op(
             op_name,
@@ -557,16 +493,12 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
 
     lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
     lane_axis = lane_axes[0] if lane_axes else DCP_LANE_AXIS_NAME
-    multi_lane = lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1
+    if lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1:
+        return 0  # one DCP lane only
     rank_t = dcp_rank_operand(torch.device("tpu"))
-    lane_t = dcp_lane_operand(torch.device("tpu")) if multi_lane else None
 
-    op_pq = _get_decode_qb_absorb_pairs_op(
-        mesh, world, lane_axis, multi_lane, prequant=True
-    )
-    op_bf16 = _get_decode_qb_absorb_pairs_op(
-        mesh, world, lane_axis, multi_lane, prequant=False
-    )
+    op_pq = _get_decode_qb_absorb_pairs_op(mesh, world, lane_axis, prequant=True)
+    op_bf16 = _get_decode_qb_absorb_pairs_op(mesh, world, lane_axis, prequant=False)
 
     n = 0
     for w in model.modules():
@@ -590,8 +522,6 @@ def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
             continue
         _, qb_s, _ = operands
         w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
-        if lane_t is not None:
-            w.register_buffer("_qb_pairs_lane", lane_t, persistent=False)
         w.register_buffer(
             "_qb_pairs_sqb",
             qb_s.detach().float().reshape(1, -1).clone(),
@@ -1214,134 +1144,11 @@ def _streamidx_shared_meta_for(prefix: str) -> bool:
     )
 
 
-def _verify_share_config(prefix: str) -> tuple[int, int, int, int] | None:
-    """TPU_DSA_VERIFY_TOPK_SHARE for the indexer at `prefix`, as `(mode,
-    num_speculative_tokens, max_tokens, decode_bkvp)`, or None when off.
-
-    Off without speculative decoding (every request then has one row, nothing
-    to share) and for the MTP draft layer, whose step-0 top-k IndexShare
-    saves for the later draft steps.
-    """
-    mode = envs.TPU_DSA_VERIFY_TOPK_SHARE
-    if not mode:
-        return None
-    if mode not in (verify_share.MODE_MIXED, verify_share.MODE_DECODE):
-        raise ValueError(f"TPU_DSA_VERIFY_TOPK_SHARE must be 0, 1 or 2, got {mode}")
-    vllm_config = get_current_vllm_config_or_none()
-    spec_config = getattr(vllm_config, "speculative_config", None)
-    num_spec = getattr(spec_config, "num_speculative_tokens", None)
-    if not isinstance(num_spec, int) or num_spec < 1:
-        return None
-    model_config = getattr(vllm_config, "model_config", None)
-    hf_config = getattr(model_config, "hf_config", None)
-    num_layers = getattr(hf_config, "num_hidden_layers", None)
-    if _is_draft_layer_prefix(
-        prefix, num_layers if isinstance(num_layers, int) else None
-    ):
-        return None
-    return (
-        int(mode),
-        num_spec,
-        envs.TPU_DSA_VERIFY_TOPK_SHARE_MAX_TOKENS,
-        envs.TPU_DSA_VERIFY_TOPK_SHARE_BKVP,
-    )
-
-
-def _verify_share_rows(
-    share: tuple[int, int, int, int] | None,
-    num_tokens: int,
-    num_seqs: int,
-    dcp_size: int,
-) -> int | None:
-    """Static row count of the shared indexer call for this bucket, or None."""
-    if share is None:
-        return None
-    return verify_share.shared_row_count(num_tokens, num_seqs, dcp_size, share[2])
-
-
-def _verify_share_block_sizes(
-    block_sizes: tuple[tuple[int, int, int], tuple[int, int, int]],
-    share: tuple[int, int, int, int] | None,
-) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """TPU_DSA_VERIFY_TOPK_SHARE=2: the DECODE pass's KV pages per block
-    widened to TPU_DSA_VERIFY_TOPK_SHARE_BKVP (never narrowed below what the
-    SMEM budget already forced)."""
-    kv_pages, q_per_block = block_sizes
-    if share is None or share[0] != verify_share.MODE_DECODE or share[3] <= 0:
-        return block_sizes
-    return (max(kv_pages[0], share[3]),) + tuple(kv_pages[1:]), q_per_block
-
-
-def _verify_share_score_inputs(
-    share: tuple[int, int, int, int] | None,
-    q: jax.Array,
-    weights: jax.Array,
-    seq_lens: jax.Array,
-    cu_q_lens: jax.Array,
-    distribution: jax.Array,
-    dcp_size: int,
-) -> tuple[int | None, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """`(share_rows, q, weights, seq_lens, cu_q_lens, distribution)` the
-    scoring call takes: each request's first row under
-    TPU_DSA_VERIFY_TOPK_SHARE on a bucket it applies to, else the inputs as
-    they are (`share_rows` None)."""
-    share_rows = _verify_share_rows(share, q.shape[0], seq_lens.shape[0], dcp_size)
-    if share_rows is None:
-        return None, q, weights, seq_lens, cu_q_lens, distribution
-    assert share is not None
-    return (
-        share_rows,
-        *verify_share.compact_inputs(
-            q,
-            weights,
-            seq_lens,
-            cu_q_lens,
-            share_rows,
-            share[0],
-            distribution=distribution,
-        ),
-    )
-
-
-def _verify_share_expand_dcp(
-    share: tuple[int, int, int, int] | None,
-    share_rows: int | None,
-    local_topk: jax.Array,
-    seq_lens: jax.Array,
-    cu_q_lens: jax.Array,
-    *,
-    num_tokens: int,
-    mesh,
-    dcp_size: int,
-    interleave_size: int,
-    rank_ids: jax.Array | None,
-) -> jax.Array:
-    """The shared rows back as one DCP top-k row per token (no-op when the
-    bucket did not share)."""
-    if share_rows is None:
-        return local_topk
-    assert share is not None
-    return verify_share.expand_rows_dcp(
-        local_topk,
-        seq_lens,
-        cu_q_lens,
-        mesh=mesh,
-        axis_name=DCP_AXIS_NAME,
-        num_tokens=num_tokens,
-        dcp_size=dcp_size,
-        interleave_size=interleave_size,
-        num_new=share[1],
-        rank_ids=rank_ids,
-    )
-
-
 @SparseAttnIndexer.register_oot
 class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._shared_meta = _streamidx_shared_meta_for(self.k_cache.prefix)
-        # TPU_DSA_VERIFY_TOPK_SHARE: resolved before the ops capture it.
-        self._verify_share = _verify_share_config(self.k_cache.prefix)
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
         self.topk_op = self._build_streamidx_op()
@@ -1373,7 +1180,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             use_qb_absorb_overlap = (
                 envs.TPU_INDEXER_OVERLAP_QB_ABSORB
                 and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
-                and not envs.TPU_MLA_ABSORB_FULL_Q
             )
             if envs.TPU_INDEXER_QB_OVERLAP and not use_qb_absorb_overlap:
                 self.topk_op_dcp_qb = self._build_streamidx_dcp_op(
@@ -1410,7 +1216,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
-        verify_share_cfg = getattr(self, "_verify_share", None)
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -1467,30 +1272,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            # TPU_DSA_VERIFY_TOPK_SHARE: score each request's first row only
-            # (every row's K was written above with the full metadata).
-            num_tokens = q.shape[0]
-            share_rows = _verify_share_rows(
-                verify_share_cfg, num_tokens, seq_lens.shape[0], 1
-            )
-            score_seq_lens, score_cu_q_lens, score_distribution = (
-                seq_lens,
-                cu_q_lens,
-                distribution,
-            )
-            if share_rows is not None:
-                assert verify_share_cfg is not None
-                q, weights, score_seq_lens, score_cu_q_lens, score_distribution = (
-                    verify_share.compact_inputs(
-                        q,
-                        weights,
-                        seq_lens,
-                        cu_q_lens,
-                        share_rows,
-                        verify_share_cfg[0],
-                        distribution=distribution,
-                    )
-                )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -1498,22 +1279,18 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
                 chunk_tokens,
             )
-            if share_rows is not None:
-                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
-                    (kv_pages_per_block, queries_per_block), verify_share_cfg
-                )
             topk_indices = streamindex_topk(
                 q,
                 weights,
                 cache_kv,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
-                score_cu_q_lens,
-                score_distribution,
+                cu_q_lens,
+                distribution,
                 k=topk,
                 compression_ratio=1,
                 num_kv_pages_per_block=kv_pages_per_block,
@@ -1527,18 +1304,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
             )
-            if share_rows is not None:
-                assert verify_share_cfg is not None
-                topk_indices = verify_share.expand_rows(
-                    topk_indices,
-                    seq_lens,
-                    cu_q_lens,
-                    0,
-                    num_tokens=num_tokens,
-                    dcp_size=1,
-                    interleave_size=1,
-                    num_new=verify_share_cfg[1],
-                )
             return cache_kv, topk_indices
 
         def _fake(q_bytes, weights, cache_kv, *args, **kwargs):
@@ -1568,7 +1333,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring,
                 shared_meta,
                 kv_cache_mode,
-                verify_share_cfg,
                 envs.TPU_SC_TOPK_COOP_V2,
                 envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
             ),
@@ -1627,7 +1391,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
-        verify_share_cfg = getattr(self, "_verify_share", None)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -1694,25 +1457,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            # TPU_DSA_VERIFY_TOPK_SHARE: scoring, local top-k and merge on
-            # each request's first row (every row's K is written above).
-            num_tokens = q.shape[0]
-            (
-                share_rows,
-                q,
-                weights,
-                score_seq_lens,
-                score_cu_q_lens,
-                score_distribution,
-            ) = _verify_share_score_inputs(
-                verify_share_cfg,
-                q,
-                weights,
-                seq_lens,
-                cu_q_lens,
-                distribution,
-                dcp_size,
-            )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -1720,14 +1464,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
                 chunk_tokens,
             )
-            if share_rows is not None:
-                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
-                    (kv_pages_per_block, queries_per_block), verify_share_cfg
-                )
             overlap = {}
             if qb_overlap:
                 overlap = dict(
@@ -1742,10 +1482,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 q,
                 weights,
                 cache_kv,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
-                score_cu_q_lens,
-                score_distribution,
+                cu_q_lens,
+                distribution,
                 mesh=mesh,
                 k=topk,
                 compression_ratio=1,
@@ -1769,22 +1509,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 shared_meta=shared_meta,
                 **overlap,
             )
-            local_topk, q_out = out if qb_overlap else (out, None)
-            local_topk = _verify_share_expand_dcp(
-                verify_share_cfg,
-                share_rows,
-                local_topk,
-                seq_lens,
-                cu_q_lens,
-                num_tokens=num_tokens,
-                mesh=mesh,
-                dcp_size=dcp_size,
-                interleave_size=interleave_size,
-                rank_ids=rank_ids_arg,
-            )
             if qb_overlap:
+                local_topk, q_out = out
                 return cache_kv, local_topk, q_out
-            return cache_kv, local_topk
+            return cache_kv, out
 
         # Fixed arity: torch custom-op schemas take no varargs. One signature
         # per (q_b overlap, rank operand) variant; trailing operands in that
@@ -2062,7 +1790,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
         decode_ring = _streamidx_decode_ring()
         shared_meta = self._shared_meta
-        verify_share_cfg = getattr(self, "_verify_share", None)
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
@@ -2130,25 +1857,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 compact=k_write_compact,
             )
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            # TPU_DSA_VERIFY_TOPK_SHARE: scoring, local top-k and merge on
-            # each request's first row; q_b and the absorb still see them all.
-            num_tokens = q.shape[0]
-            (
-                share_rows,
-                q,
-                weights,
-                score_seq_lens,
-                score_cu_q_lens,
-                score_distribution,
-            ) = _verify_share_score_inputs(
-                verify_share_cfg,
-                q,
-                weights,
-                seq_lens,
-                cu_q_lens,
-                distribution,
-                dcp_size,
-            )
             kv_pages_per_block, queries_per_block = _indexer_block_sizes(
                 q,
                 cache_kv,
@@ -2156,23 +1864,19 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 small_bucket,
                 mixed_bkvp,
                 decode_pack,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
                 chunk_tokens,
             )
-            if share_rows is not None:
-                kv_pages_per_block, queries_per_block = _verify_share_block_sizes(
-                    (kv_pages_per_block, queries_per_block), verify_share_cfg
-                )
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
             local_topk, (q_out, ql_nope) = streamindex_topk_dcp(
                 q,
                 weights,
                 cache_kv,
-                score_seq_lens,
+                seq_lens,
                 page_indices,
-                score_cu_q_lens,
-                score_distribution,
+                cu_q_lens,
+                distribution,
                 mesh=mesh,
                 k=topk,
                 compression_ratio=1,
@@ -2200,18 +1904,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 merge_overlap_args=(w_uk_t,),
                 overlap_pin_max_tokens=pin_max_tokens,
                 overlap_out_specs=(replicated, replicated),
-            )
-            local_topk = _verify_share_expand_dcp(
-                verify_share_cfg,
-                share_rows,
-                local_topk,
-                seq_lens,
-                cu_q_lens,
-                num_tokens=num_tokens,
-                mesh=mesh,
-                dcp_size=dcp_size,
-                interleave_size=interleave_size,
-                rank_ids=rank_ids_arg,
             )
             return cache_kv, local_topk, q_out, ql_nope
 
@@ -2754,6 +2446,11 @@ class VllmTPUIndexer(Indexer):
         indexer.k_cache.head_dim = (
             indexer.head_dim + indexer.head_dim // indexer.quant_block_size
         )
+        # TPU_INDEXER_ROPE_NEOX_PERMUTE: True once permute_rope_to_half_split
+        # put the rope columns in half-split order. Set here, so every rebound
+        # indexer holds it and glm_rope_half_split reads it with no default.
+        # pyrefly: ignore[bad-argument-type]
+        indexer._rope_neox_permuted = False
         # pyrefly: ignore[bad-argument-type]
         indexer._qprep_op = None
         if envs.TPU_INDEXER_QPREP_FUSED:
@@ -3155,6 +2852,74 @@ def rope_half_split_supported(rotary_emb, rope_dim: int) -> bool:
     )
 
 
+def glm_rope_half_split(model: Any, hf_config: Any = None) -> tuple[bool, bool]:
+    """``(mla, indexer)``: whether this engine caches k_pe / the indexer key's
+    rope channels in half-split order (TPU_MLA_ROPE_NEOX_PERMUTE /
+    TPU_INDEXER_ROPE_NEOX_PERMUTE).
+
+    Read from the layers, never from the env alone: a layer sets
+    ``_rope_neox_permuted`` once its post-load permute ran, and a flag left at
+    its default skips the permute for a rope it cannot reorder. A pipeline
+    stage whose layers all reuse an earlier layer's top-k holds no indexer and
+    ships no indexer key; it declares what an indexer layer of its own would
+    cache. vLLM builds the indexer rope GPT-J style only when the model config
+    sets ``indexer_rope_interleave``, NeoX otherwise; the permute never
+    reorders a NeoX rope, so every engine caches those keys in the
+    checkpoint's own order and none declares it. Such a stage declares
+    half-split for the indexer only with the flag on, ``indexer_rope_interleave``
+    set, and a rope class the permute supports (its MLA layers'). Without the
+    model config to read, it refuses to guess. So does a model with no MLA
+    layer to read while either flag is on."""
+    if model is None:
+        if envs.TPU_MLA_ROPE_NEOX_PERMUTE or envs.TPU_INDEXER_ROPE_NEOX_PERMUTE:
+            raise RuntimeError(
+                "Raiden GLM admission reads the cached rope order from the "
+                "loaded model's layers (TPU_MLA_ROPE_NEOX_PERMUTE / "
+                "TPU_INDEXER_ROPE_NEOX_PERMUTE are on), but the runner has none"
+            )
+        return False, False
+    mla = indexer = has_indexer = has_mla = rope_supported = False
+    for module in model.modules():
+        if isinstance(module, VllmTPUIndexer):
+            # An indexer holds the flag from rebind on.
+            has_indexer = True
+            indexer = indexer or bool(module._rope_neox_permuted)
+        elif isinstance(module, VllmTPUMultiHeadLatentAttentionWrapper):
+            # An MLA layer: it holds the flag from construction on.
+            has_mla = True
+            mla = mla or bool(module._rope_neox_permuted)
+            rope_supported = rope_supported or rope_half_split_supported(
+                module.rotary_emb, int(module.qk_rope_head_dim)
+            )
+    # Every admitted GLM stage holds at least one MLA layer: finding none
+    # means the walk read no layer (a wrapped or mocked model), and would
+    # declare the interleaved order whatever the layers cache.
+    if not has_mla and (
+        envs.TPU_MLA_ROPE_NEOX_PERMUTE or envs.TPU_INDEXER_ROPE_NEOX_PERMUTE
+    ):
+        raise RuntimeError(
+            "Raiden GLM admission reads the cached rope order from the "
+            "loaded model's MLA layers (TPU_MLA_ROPE_NEOX_PERMUTE / "
+            "TPU_INDEXER_ROPE_NEOX_PERMUTE are on), but "
+            f"{type(model).__name__}.modules() holds no "
+            "VllmTPUMultiHeadLatentAttentionWrapper"
+        )
+    if not has_indexer and envs.TPU_INDEXER_ROPE_NEOX_PERMUTE:
+        if hf_config is None:
+            raise RuntimeError(
+                "Raiden GLM admission: this pipeline stage holds no indexer "
+                "layer, so the indexer's rope order follows the model config's "
+                "indexer_rope_interleave, but no model config was given"
+            )
+        # The rule vLLM builds the indexer rope by (DeepSeek-V2 / GLM:
+        # is_neox_style = not getattr(config, "indexer_rope_interleave",
+        # False)): a config without the key gets a NeoX indexer rope, which
+        # the permute never reorders. Same truthiness as vLLM's.
+        interleaved_rope = getattr(hf_config, "indexer_rope_interleave", False)
+        indexer = bool(interleaved_rope) and rope_supported
+    return mla, indexer
+
+
 class TPUDummyMLAPrefillBackend:
     def __init__(self, *args, **kwargs):
         pass
@@ -3270,33 +3035,6 @@ class VllmTPUMLAAttention(MLAAttention):
             if flipped:
                 assert kv_b_weight is not None
                 self.kv_b_proj.weight = Parameter(kv_b_weight, requires_grad=False)
-
-        self._tq_weights_rotated = False
-        if (
-            self.use_sparse
-            or self.indexer is not None
-            or self.topk_indices_buffer is not None
-        ) and PallasMLAttentionBackendImpl._is_turboquant(self):
-            # Fold the symmetric orthonormal Hadamard H into W_UK_T and W_UV once
-            # on load: (q_nope @ W_UK_T) @ H == q_nope @ (W_UK_T @ H) and
-            # (out @ H) @ W_UV == out @ (H @ W_UV). Eliminates both per-step
-            # [T, H, 512] @ [512, 512] query/output rotations at runtime.
-            from vllm_torchtpu.layers.adapter.turboquant_attention import (
-                get_mla_latent_tables,
-            )
-
-            h = torch.from_numpy(get_mla_latent_tables().hadamard).to(
-                device=self.W_UK_T.device, dtype=torch.float32
-            )
-            self.W_UK_T = Parameter(
-                torch.matmul(self.W_UK_T.to(torch.float32), h).to(self.W_UK_T.dtype),
-                requires_grad=False,
-            )
-            self.W_UV = Parameter(
-                torch.matmul(h, self.W_UV.to(torch.float32)).to(self.W_UV.dtype),
-                requires_grad=False,
-            )
-            self._tq_weights_rotated = True
 
         device = torch.device("tpu")
 
@@ -3631,7 +3369,6 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         self.qb_absorb_overlap = bool(
             envs.TPU_INDEXER_OVERLAP_QB_ABSORB
             and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
-            and not envs.TPU_MLA_ABSORB_FULL_Q
             and self.is_sparse
             and self.indexer is not None
             and indexer_dcp_size > 1
@@ -3750,7 +3487,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if (
                 want_fused
                 and count
-                and (envs.TPU_MLA_ABSORB_Q_FROM_HEAD or envs.TPU_MLA_ABSORB_FULL_Q)
+                and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
                 and self.dcp_q_replicate
                 and getattr(self, "decode_prologue", False)
                 and getattr(self, "_rope_neox_permuted", False)
@@ -3859,9 +3596,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
 
     def _qb_pairs_rank_args(self) -> tuple[torch.Tensor, ...]:
-        rank = cast(torch.Tensor, getattr(self, "_qb_pairs_rank"))
-        lane = getattr(self, "_qb_pairs_lane", None)
-        return (rank,) if lane is None else (rank, cast(torch.Tensor, lane))
+        return (cast(torch.Tensor, getattr(self, "_qb_pairs_rank")),)
 
     def _qb_pairs_retained_buffers(self) -> tuple[torch.Tensor, ...]:
         sqb = getattr(self, "_qb_pairs_sqb", None)
@@ -4162,12 +3897,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             envs.TPU_PREFILL_FUSED_QB_ABSORB
                             and (
                                 envs.TPU_MLA_ABSORB_Q_FROM_HEAD
-                                or envs.TPU_MLA_ABSORB_FULL_Q
                                 or envs.environment_variables[
                                     "TPU_MLA_ABSORB_Q_FROM_HEAD"
-                                ]()
-                                or envs.environment_variables[
-                                    "TPU_MLA_ABSORB_FULL_Q"
                                 ]()
                             )
                             and self.dcp_q_replicate
@@ -4228,7 +3959,6 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         # the projection already returned the whole DCP group's heads.
         if getattr(self, "_qb_pairs_op_pq", None) is not None and not used_standalone_prequant_qb:
             q = _retain_buffers(q, *self._qb_pairs_retained_buffers())
-        q_flat = q
         q_rope_table = None
         fold_q_rope = (
             getattr(self, "decode_prologue", False)
@@ -4238,27 +3968,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         fused_qb = ql_nope_absorbed is not None and (
             q.dim() == 3 or ql_nope_absorbed.dim() == 2
         )
-        # TPU_MLA_ABSORB_FULL_Q (with the prologue): q stays [T, H * 256] as
-        # q_b wrote it. Viewing it [T, H, 256] is a relayout of all of q, which
-        # XLA runs for whichever op reads that view; here none does: absorb_q
-        # reads q itself and hands the prologue kernel each head's last 128
-        # lanes. Fixed at trace time on the bucket size: decode buckets keep
-        # XLA's einsum. The backbone only: it is traced per bucket, so the
-        # comparison is static; the MTP drafter has one graph for every bucket.
-        absorb_full_q = (
-            not fused_qb
-            and envs.TPU_MLA_ABSORB_FULL_Q
-            and fold_q_rope
-            and self.qk_head_dim % 128 == 0
-            and vllm_compilation_backends.model_tag == "backbone"
-            and q.shape[0] > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
-        )
-        if absorb_full_q:
-            q = q.reshape(q.shape[0], -1)
-            # Only dtype and token count are read from these (the sparse DCP
-            # path takes q_dcp_replicated); no per-head view of q exists.
-            q_nope = q_pe = q
-        elif fused_qb:
+        if fused_qb:
             # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the 128 tail lanes
             # per head ([T, H, 128] or flat [T, H * 128]) and ql_nope_absorbed
             # holds [T, H, kv_lora_rank] or flat [T, H * kv_lora_rank].
@@ -4275,13 +3985,13 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         if fold_q_rope:
             # k_pe exactly as below (the unused q half is dead code to XLA;
-            # under TPU_MLA_ABSORB_FULL_Q it is k_pe's own, so q is not read);
-            # q_pe is roped in the attention kernel from the raw q head.
+            # under TPU_PREFILL_FUSED_QB_ABSORB it is k_pe's own, so q is not
+            # read); q_pe is roped in the attention kernel from the raw q head.
             k_pe_dtype = k_pe.dtype
             _, k_pe = rope_half_split(
                 self.rotary_emb,
                 positions,
-                k_pe if (absorb_full_q or fused_qb) else q_pe,
+                k_pe if fused_qb else q_pe,
                 k_pe,
             )
             assert k_pe is not None
@@ -4325,30 +4035,14 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         q_dcp_replicated = None
         if self.dcp_q_replicate:
             if q_rope_table is not None:
-                # The raw q head view (q_pe un-roped) + the rope table; under
-                # TPU_MLA_ABSORB_FULL_Q or TPU_MLA_SPARSE_FLAT_Q, q [T, H * 256]
-                # twice (2-D marks it), while TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q
-                # hands 2-D [T, H * 128] q and [T, H * 512] ql_nope_absorbed on
-                # both FP8 and turboquant_4bit_nc prefill. Decode prologue keeps
-                # 3-D q on TurboQuant: sparse_flat_q_enabled is False there.
-                if (
-                    not absorb_full_q
-                    and not fused_qb
-                    and envs.TPU_MLA_SPARSE_FLAT_Q
-                    and topk_indices is not None
-                    and envs.TPU_MLA_SPARSE_SPLIT_Q
-                    and sparse_flat_q_enabled(self.mla_attn)
-                ):
-                    q_flat_2d = q_flat.view(
-                        -1, self.num_heads * self.dcp_group_size * self.qk_head_dim
-                    )
-                    q_dcp_replicated = (q_flat_2d, q_flat_2d, q_rope_table)
-                else:
-                    q_dcp_replicated = (q_nope, q, q_rope_table)
+                # The raw q head view (q_pe un-roped) + the rope table;
+                # TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q hands 2-D [T, H * 128] q
+                # (and [T, H * 512] ql_nope_absorbed).
+                q_dcp_replicated = (q_nope, q, q_rope_table)
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if absorb_full_q or fused_qb:
+            if fused_qb:
                 pass  # this rank's shard is dead and never sliced
             elif q_dcp_replicated is not None and topk_indices is not None:
                 # The sparse DCP path reads only q_dcp_replicated, so this

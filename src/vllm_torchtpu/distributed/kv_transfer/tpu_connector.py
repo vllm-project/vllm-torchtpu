@@ -3173,22 +3173,12 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
-        from vllm_torchtpu.gdn_pool_layout import (
-            is_turboquant_kv_cache_dtype,
-        )
-
-        nope_tokens_per_row = (
-            2
-            if is_turboquant_kv_cache_dtype(self.vllm_config.cache_config.cache_dtype)
-            else 1
-        )
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
             per_layer_tags=_use_per_layer_pool_tags(),
             indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
-            nope_tokens_per_row=nope_tokens_per_row,
         )
         rpm.verify_storage_binding(
             manifest=manifest,
@@ -3288,17 +3278,11 @@ class TPURaidenConnectorWorker:
             return f"tp{tp_size}_prefill"
         dcp_size = int(parallel_config.decode_context_parallel_size or 1)
         if _raiden_glm_dcp_identity():
-            # Each DP replica is an identity destination of its own: its TP
-            # workers load the producer ranks with the same index, from its own
-            # Raiden store, as work units told apart by data_replica_idx.
-            dp_ok = dp_size == 1 or bool(tpu_envs.TPU_RAIDEN_GLM_DCP_IDENTITY_DP)
-            if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_ok):
+            if not (dcp_size > 1 and tp_size % dcp_size == 0 and dp_size == 1):
                 raise ValueError(
                     "TPU_RAIDEN_GLM_DCP_IDENTITY needs a decode with "
                     "decode_context_parallel_size > 1 dividing "
-                    "tensor_parallel_size and data_parallel_size == 1 (or "
-                    "TPU_RAIDEN_GLM_DCP_IDENTITY_DP=1 for one identity "
-                    "destination per DP replica), "
+                    "tensor_parallel_size and data_parallel_size == 1, "
                     f"got tensor_parallel_size={tp_size}, "
                     f"decode_context_parallel_size={dcp_size}, "
                     f"data_parallel_size={dp_size}"
@@ -3306,8 +3290,6 @@ class TPURaidenConnectorWorker:
             # Rank k loads producer rank k's pages, so both legs must place
             # rank k on the same token shard; _check_identity_dcp_rank pins it.
             self._check_identity_dcp_rank(dcp_size)
-            if dp_size > 1:
-                return f"dp{dp_size}tp{tp_size}dcp{dcp_size}_decode"
             return f"tp{tp_size}dcp{dcp_size}_decode"
         if tp_size > 1 and dcp_size == tp_size and dp_size == 1:
             # Every TP worker holds one DCP shard of the token positions, so
@@ -3594,7 +3576,6 @@ class TPURaidenConnectorWorker:
         manifest: Any,
         page_tokens: int,
         indexer_seq_along_lane: bool = False,
-        nope_tokens_per_row: int = 1,
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
@@ -3608,7 +3589,6 @@ class TPURaidenConnectorWorker:
             page_tokens=page_tokens,
             hash_indexer=not _use_per_layer_pool_tags() or _raiden_glm_dcp_identity(),
             indexer_seq_along_lane=indexer_seq_along_lane,
-            nope_tokens_per_row=nope_tokens_per_row,
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -3648,23 +3628,11 @@ class TPURaidenConnectorWorker:
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
-            from vllm_torchtpu.gdn_pool_layout import (
-                is_turboquant_kv_cache_dtype,
-            )
-
             page_tokens = int(self.vllm_config.cache_config.block_size)
-            nope_tokens_per_row = (
-                2
-                if is_turboquant_kv_cache_dtype(
-                    self.vllm_config.cache_config.cache_dtype
-                )
-                else 1
-            )
             fingerprint, payload = self._measure_raiden_glm_layout(
                 manifest,
                 page_tokens,
                 indexer_seq_along_lane=_glm_indexer_seq_along_lane(self.vllm_config),
-                nope_tokens_per_row=nope_tokens_per_row,
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -4815,7 +4783,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=scheduler_ids,
+                        block_ids=list(scheduler_ids),
                         dst_dcp_size=dst_dcp_size,
                         interleave_tokens=dst_interleave_tokens,
                     )
@@ -4831,7 +4799,7 @@ class TPURaidenConnectorWorker:
                         page_tokens=page_tokens,
                         live_bytes_per_block=tag_geometry[tag][0],
                         row_bytes=tag_geometry[tag][1],
-                        block_ids=scheduler_ids,
+                        block_ids=list(scheduler_ids),
                     )
                     for tag in transfer_tags
                 ]

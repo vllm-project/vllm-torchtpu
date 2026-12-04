@@ -1048,9 +1048,6 @@ class TPUModelRunner(GPUModelRunner):
         self._vp_target = bool(envs.TPU_SAMPLER_VOCAB_PARALLEL_TARGET)
         self._vp_radix_bits = int(envs.TPU_SAMPLER_VP_RADIX_BITS)
         self._vp_uniform_slice = bool(envs.TPU_SAMPLER_VP_UNIFORM_SLICE)
-        self._vp_topp_low_skip_bits = int(
-            os.environ.get("TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS", "") or "0"
-        )
         self._vp_small_coll = os.environ.get(
             "TPU_SAMPLER_VP_SMALL_COLL", "0"
         ).strip().lower() in ("1", "true", "yes")
@@ -5501,7 +5498,6 @@ class TPUModelRunner(GPUModelRunner):
             "radix_bits": self._vp_radix_bits,
             "graph_rng": self._sampler_graph_rng,
             "uniform_slice": self._vp_uniform_slice,
-            "topp_low_skip_bits": getattr(self, "_vp_topp_low_skip_bits", 0),
             "use_small_coll": getattr(self, "_vp_small_coll", False),
             "shard_rng": getattr(self, "_vp_shard_rng", False),
         }
@@ -7236,9 +7232,14 @@ class TPUModelRunner(GPUModelRunner):
                 1 + self.speculative_config.num_speculative_tokens
             )
             next_variants.append((spec_span, torch.int64))
-            # Always precompile the int32 spec span: eagle3/MTP proposes int32
-            # tokens on every decode and mixed step, not just TPU_PRECOMPILE_SPEC_MIXED.
-            next_variants.append((spec_span, torch.int32))
+            if envs.TPU_PRECOMPILE_SPEC_MIXED:
+                # The async spec source is assembled in the drafts' dtype
+                # (assemble_spec_next_tokens / _assemble_async_prefill_bootstrap:
+                # torch.cat([bonus.to(drafts.dtype), drafts])), and eagle3
+                # proposes int32 -- so the int64 span above never matches a
+                # real call, and every mixed step's token bucket compiled
+                # on the serving path instead.
+                next_variants.append((spec_span, torch.int32))
         with self._precompile_timed("substitute_placeholder_token"):
             for num_tokens in self.num_tokens_paddings:
                 input_ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
@@ -9451,7 +9452,6 @@ class TPUModelRunner(GPUModelRunner):
         graph_rng: bool = False,
         verify_rows: int = 0,
         uniform_slice: bool = False,
-        topp_low_skip_bits: int = 0,
         use_small_coll: bool = False,
         shard_rng: bool = False,
     ) -> torch.Tensor:
@@ -9515,7 +9515,6 @@ class TPUModelRunner(GPUModelRunner):
             SAMPLING_EPS,
             verify_rows,
             uniform_slice,
-            topp_low_skip_bits=topp_low_skip_bits,
             use_small_coll=use_small_coll,
             rng_key=rng_key,
         )
@@ -9546,7 +9545,6 @@ class TPUModelRunner(GPUModelRunner):
         graph_rng: bool = False,
         verify_rows: int = 0,
         uniform_slice: bool = False,
-        topp_low_skip_bits: int = 0,
         use_small_coll: bool = False,
         shard_rng: bool = False,
     ) -> torch.Tensor:
@@ -9602,7 +9600,6 @@ class TPUModelRunner(GPUModelRunner):
             SAMPLING_EPS,
             verify_rows,
             uniform_slice,
-            topp_low_skip_bits=topp_low_skip_bits,
             use_small_coll=use_small_coll,
             rng_key=rng_key,
         )

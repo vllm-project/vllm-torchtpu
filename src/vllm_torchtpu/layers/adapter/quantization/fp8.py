@@ -470,9 +470,6 @@ def _quantize_and_format_single_moe_weight(
     is_fp4 = (
         hasattr(torch, "float4_e2m1fn_x2") and quant_dtype == torch.float4_e2m1fn_x2
     )
-    if is_fp4 and block_size is None:
-        block_size = 512
-
     if (
         is_fp4
         and block_size is not None
@@ -495,9 +492,7 @@ def _quantize_and_format_single_moe_weight(
     if is_fp4:
         assert block_size is not None
         pack_for_gmm = not (
-            (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
-            or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
-            or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
+            envs.USE_MOE_TP_DECODE_NVFP4_KERNEL or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
         )
         w_kmajor = fresh_buffer(w.transpose(1, 2).contiguous())
         del w
@@ -555,9 +550,7 @@ def _requantize_expert_chunks(
         and format_kwargs.get("quant_dtype") == torch.float4_e2m1fn_x2
     )
     unpacked_fp4_target = is_fp4_target and (
-        (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
-        or envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
-        or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
+        envs.USE_MOE_TP_DECODE_NVFP4_KERNEL or envs.FUSED_MOE_PREFILL_NVFP4_KERNEL
     )
     chunk_budget = (2 << 30) if unpacked_fp4_target else _REQUANT_CHUNK_BYTES
     per_chunk = max(1, chunk_budget // per_expert)
@@ -642,12 +635,6 @@ def _process_fp8_moe_weights(
         "[MoE requantization]: re-quantizing MoE weights",
         force_fp8=force_fp8,
     )
-    if (
-        hasattr(torch, "float4_e2m1fn_x2")
-        and requant_dtype == torch.float4_e2m1fn_x2
-        and requant_block_size is None
-    ):
-        requant_block_size = 512
 
     # Dequantize from checkpoint FP8 to float32
     w13_scale_param = getattr(
@@ -774,7 +761,6 @@ def _quantize_bf16_moe_weights(
     layer: TpuRoutedExperts,
     *,
     activation: str,
-    force_fp8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Quantize BF16 MoE weights to FP8 for the TPU GMM kernel.
 
@@ -782,19 +768,8 @@ def _quantize_bf16_moe_weights(
     weights instead of dequantizing from FP8 first.
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
-        "[MoE online FP8]: quantizing BF16 MoE weights",
-        force_fp8=force_fp8,
+        "[MoE online FP8]: quantizing BF16 MoE weights"
     )
-    if (
-        hasattr(torch, "float4_e2m1fn_x2")
-        and requant_dtype == torch.float4_e2m1fn_x2
-        and requant_block_size is None
-    ):
-        requant_block_size = (
-            64
-            if (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
-            else 128
-        )
 
     def to_fp32(w: torch.Tensor, _scale: torch.Tensor | None) -> torch.Tensor:
         return w.to(torch.float32)
@@ -809,11 +784,6 @@ def _quantize_bf16_moe_weights(
         block_size=requant_block_size,
         activation=activation,
     )
-    assert w13_scale is not None
-    if w13.device.type == "tpu":
-        synchronize_tensors([w13, w13_scale], wait=True)
-    _release_param_storage(layer.w13_weight)
-
     w2, w2_scale = _requantize_expert_chunks(
         layer.w2_weight.data,
         None,
@@ -824,10 +794,8 @@ def _quantize_bf16_moe_weights(
         block_size=requant_block_size,
         activation=activation,
     )
-    assert w2_scale is not None
-    if w2.device.type == "tpu":
-        synchronize_tensors([w2, w2_scale], wait=True)
-    _release_param_storage(layer.w2_weight)
+
+    assert w13_scale is not None and w2_scale is not None
     return w13, w13_scale, w2, w2_scale, desired_quant_dtype, requant_block_size
 
 
@@ -992,15 +960,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         a weight or routing layout the kernel cannot serve.
         """
         from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
-        from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
-            moe_tp_decode_nvfp4_owns_dp_collectives,
-        )
 
         return (
             enable_pipelined_collective_and_compute()
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
-            or moe_tp_decode_nvfp4_owns_dp_collectives(self)
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
@@ -1198,7 +1162,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 _quantize_bf16_moe_weights(
                     layer,
                     activation=activation_str,
-                    force_fp8=force_fp8,
                 )
             )
 
@@ -1258,10 +1221,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         self._use_adaptive_fused_moe = envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        is_mtp_layer = _is_mtp_moe_layer(self.prefix)
-        requant_dtype_name, requant_block_size, scale_desc = (
-            layer._tpu_moe_weights_requanted
-        )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
@@ -1273,17 +1232,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 activation=activation_str,
             )
             return
-        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-            FUSED_MOE_EP_OP_ATTR,
-            prebuild_fused_moe_ep,
-            register_fused_scale_buffers,
-            register_score_bias_buffer,
-        )
-
-        is_fp4_weight = (
-            hasattr(torch, "float4_e2m1fn_x2")
-            and layer.w13_weight.dtype == torch.float4_e2m1fn_x2
-        )
         is_packed_fp4_weight = layer.w13_weight.dtype == torch.uint8
         if is_packed_fp4_weight:
             import jax.numpy as jnp
@@ -1297,22 +1245,22 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
             rhs_quant_dtype=self._rhs_quant_dtype,
         )
-        if is_mtp_layer and not envs.VLLM_TPU_MOE_REQUANT_MTP:
-            setattr(self, FUSED_MOE_EP_OP_ATTR, None)
-            return
-
         # Resolve the EP mesh here, not on the first forward: it maps ranks to
         # TPU device ids with an all_gather_object, and Dynamo cannot trace a
         # collective inside the compiled graph. The result is recorded on this
         # method, which vLLM builds one of per MoE layer, so a layer the kernel
         # cannot serve is refused on its own rather than for the process.
+        from vllm_torchtpu.layers.adapter.fused_moe_ep import (
+            FUSED_MOE_EP_OP_ATTR,
+            prebuild_fused_moe_ep,
+            register_score_bias_buffer,
+        )
+
         _ep_op = prebuild_fused_moe_ep(
             layer,
             topk=layer.moe_config.experts_per_token,
             renormalize=layer.renormalize,
             activation=activation_str,
-            weight_format="fp4" if is_fp4_weight else "fp8",
-            rhs_qb=requant_block_size if is_fp4_weight else None,
         )
         setattr(self, FUSED_MOE_EP_OP_ATTR, _ep_op)
         if _ep_op is not None:
@@ -1327,9 +1275,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # 'score_bias'`. Passing the operand at the call site is not
             # sufficient on its own; it has to exist.
             register_score_bias_buffer(layer)
-            if is_fp4_weight:
-                register_fused_scale_buffers(layer)
-                logger.info_once("FP8->FP4 fused EP W4A8 enabled: block-%s", scale_desc)
 
     def apply_monolithic(
         self,
@@ -1377,15 +1322,13 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         )
 
         if fused_moe_ep_supported(self):
-            w1_s = getattr(layer, "_tpu_fused_w13_scale", layer.w13_weight_scale_inv)
-            w2_s = getattr(layer, "_tpu_fused_w2_scale", layer.w2_weight_scale_inv)
             return fused_moe_ep(
                 self,
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
-                w1_s,
-                w2_s,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
                 router_logits,
                 score_bias_operand(layer),
             )

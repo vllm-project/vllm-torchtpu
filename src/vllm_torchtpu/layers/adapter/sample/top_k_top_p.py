@@ -37,7 +37,6 @@ def _int32_bsearch(
     radix_bits: int = 1,
     skip_bits: int = 0,
     top_clear_bits: int = 0,
-    low_skip_bits: int = 0,
 ) -> torch.Tensor:
     """Batched binary search over int32 values.
 
@@ -81,7 +80,7 @@ def _int32_bsearch(
         )
     # Bits hi-1..lo remain to be searched.
     hi = 31 if top_clear_bits == 0 else 32 - top_clear_bits
-    lo = low_skip_bits
+    lo = 0
 
     if radix_bits > 1:
         # Bits hi-1..lo in digits of up to radix_bits bits, high digit first.
@@ -169,7 +168,6 @@ def _float32_bsearch(
     radix_bits: int = 1,
     skip_bits: int = 0,
     top_clear_bits: int = 0,
-    low_skip_bits: int = 0,
 ) -> torch.Tensor:
     """Binary search on finite float32 numbers.
 
@@ -215,7 +213,6 @@ def _float32_bsearch(
         radix_bits,
         skip_bits,
         top_clear_bits,
-        low_skip_bits,
     )
     return _monotonic_int32_to_float32(result)
 
@@ -315,7 +312,6 @@ def vocab_parallel_topp_threshold(
     probs: torch.Tensor,
     top_p: torch.Tensor,
     radix_bits: int,
-    low_skip_bits: int = 0,
     use_small_coll: bool = False,
     probs_padded256: bool = False,
 ) -> torch.Tensor:
@@ -335,9 +331,6 @@ def vocab_parallel_topp_threshold(
     every column as well (probs >= 0). So the kept set {probs >= t} is the
     full search's in both cases. Needs top_p > 0.
 
-    ``low_skip_bits`` > 0 leaves the lowest ``low_skip_bits`` mantissa bits at
-    0 (e.g. 15 keeps 8 mantissa bits, 2x finer than bf16, and halves 3-bit
-    radix rounds from 10 to 5 while guaranteeing ``mass(probs >= t) >= top_p``).
     ``use_small_coll`` routes the tiny f32 all-reduce through the one-shot
     VMEM Pallas collective in ``small_all_reduce_op``.
     """
@@ -347,7 +340,6 @@ def vocab_parallel_topp_threshold(
     probs_256 = probs
     if use_small_coll:
         from vllm_torchtpu.layers.adapter.small_all_reduce_op import (
-            MAX_F32_SMALL_ELEMS,
             small_all_reduce_f32_or,
         )
 
@@ -360,12 +352,6 @@ def vocab_parallel_topp_threshold(
                 get_vp_topp_cand_mass_op,
             )
 
-            if (
-                radix_bits == 3
-                and low_skip_bits >= 15
-                and 15 * probs.shape[0] <= MAX_F32_SMALL_ELEMS
-            ):
-                radix_bits = 4
             rem = probs.shape[-1] % 256
             if not (probs_padded256 and rem == 0):
                 probs_256 = (
@@ -394,7 +380,6 @@ def vocab_parallel_topp_threshold(
         probs.device,
         radix_bits,
         top_clear_bits=2,
-        low_skip_bits=low_skip_bits,
     )
 
 

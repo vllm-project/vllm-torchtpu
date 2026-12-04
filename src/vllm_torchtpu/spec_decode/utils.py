@@ -519,10 +519,10 @@ def _exchange_pair_tensor(
 
 def _resolve_draft_hbm_local_argmax_target(
     draft_model: torch.nn.Module,
-) -> tuple[torch.nn.Module | None, torch.nn.Module] | None:
-    """Resolve `(shared_head_or_none, head)` when `draft_model.compute_logits`
-    applies at most a single-layer MTP `shared_head` normalization followed by a
-    bias-free bf16 `HbmLmHeadMethod` with `scale == 1.0` and no `soft_cap`."""
+) -> tuple[torch.nn.Module, torch.nn.Module] | None:
+    """Resolve `(shared_head, head)` when `draft_model.compute_logits` applies a
+    single-layer MTP `shared_head` normalization followed by a bias-free bf16
+    `HbmLmHeadMethod` with `scale == 1.0` and no `soft_cap`."""
     from vllm_torchtpu.layers.adapter import lm_head_hbm
 
     lp = resolve_draft_logits_processor(draft_model)
@@ -535,18 +535,10 @@ def _resolve_draft_hbm_local_argmax_target(
     ):
         return None
     shared_heads = list(iter_mtp_shared_heads(draft_model))
-    if shared_heads:
-        if len(shared_heads) != 1:
-            return None
-        shared_head: torch.nn.Module | None = shared_heads[0]
-        head = shared_head.head
-    elif getattr(draft_model, "allow_hbm_local_argmax", False):
-        shared_head = None
-        head = getattr(draft_model, "lm_head", None) or getattr(
-            getattr(draft_model, "model", None), "lm_head", None
-        )
-    else:
+    if len(shared_heads) != 1:
         return None
+    shared_head = shared_heads[0]
+    head = shared_head.head
     if head is None:
         return None
     qm = getattr(head, "quant_method", None)
@@ -585,9 +577,7 @@ def draft_propose_token_vp(
         resolved = _resolve_draft_hbm_local_argmax_target(draft_model)
         if resolved is not None:
             shared_head, head = resolved
-            if shared_head is None:
-                normed = hidden
-            elif type(shared_head).forward is not torch.nn.Module.forward:
+            if type(shared_head).forward is not torch.nn.Module.forward:
                 normed = shared_head(hidden)
             elif getattr(shared_head, "norm", None) is not None:
                 normed = shared_head.norm(hidden)

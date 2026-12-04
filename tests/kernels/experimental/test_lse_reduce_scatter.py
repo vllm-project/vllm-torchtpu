@@ -339,7 +339,8 @@ def test_8core_t4096_two_chunks_matches_reference():
 def test_lse_rs_applies_at_t4096_with_env_knobs(monkeypatch):
     """`lse_rs_applies` at T=4096, H=64, C=512, V=256 on 8 DCP cores activates
     when `TPU_DCP_MERGE_LSE_RS_MAX_TOKENS=4096` and
-    `TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS=4096` bound `_merge_chunks(4096)` to 2."""
+    `TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS=4096` (with
+    `TPU_DCP_MERGE_CHUNKED_SMALL=2`) bound `_merge_chunks(4096)` to 2."""
     from vllm_torchtpu.layers.adapter import cp_mla_attention
 
     monkeypatch.setattr(cp_mla_attention, "_LSE_RS_WORLD", 8)
@@ -348,16 +349,15 @@ def test_lse_rs_applies_at_t4096_with_env_knobs(monkeypatch):
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED", "8")
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_MIN_TOKENS", "512")
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG", "1")
-    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", "4096")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", "2048")
     monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL", "2")
-    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", "2048")
     monkeypatch.setenv("TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", "2048")
 
     chunks_v16 = cp_mla_attention._merge_chunks(4096)
     assert chunks_v16 == 8
     assert not cp_mla_attention.lse_rs_applies(4096, chunks_v16, 64, 512, 256, 2)
 
-    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_SMALL_MAX_TOKENS", "4096")
+    monkeypatch.setenv("TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS", "4096")
     monkeypatch.setenv("TPU_DCP_MERGE_LSE_RS_MAX_TOKENS", "4096")
     chunks_v17 = cp_mla_attention._merge_chunks(4096)
     assert chunks_v17 == 2

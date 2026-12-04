@@ -389,6 +389,7 @@ def _run_bench() -> dict:
                         num_cores=world,
                         axis="dcp",
                         mode="pairs",
+                        fast_pairs=True,
                         rank=rk,
                         out_vmem=False,
                     ),
@@ -403,6 +404,7 @@ def _run_bench() -> dict:
                         num_cores=world,
                         axis="dcp",
                         mode="pairs",
+                        fast_pairs=True,
                         rank=rk,
                         live_tokens=lv,
                         out_vmem=False,
@@ -493,6 +495,7 @@ def _run_bench() -> dict:
                                 num_cores=world,
                                 axis="dcp",
                                 mode="pairs",
+                                fast_pairs=True,
                                 rank=rk,
                                 out_vmem=out_vmem,
                             )

@@ -17,23 +17,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-MOE = "tests/layers/adapter/test_moe_tp_decode.py"
 SPLIT = "tests/kernels/experimental/test_prefill_token_split.py"
 LSE = "tests/kernels/experimental/test_lse_reduce_scatter.py"
 # Node ids per child, run side by side (each takes 4 to 6 minutes on 8 cores),
 # and the cases each must pass.
 GROUPS = (
-    (
-        (
-            f"{MOE}::test_rotated_scatter_gives_each_core_the_rows_of_xla_scatter[2048]",
-            f"{MOE}::test_a_wrong_peer_table_moves_the_wrong_rows",
-        ),
-        2,
-    ),
-    (
-        (f"{MOE}::test_rotated_scatter_gives_each_core_the_rows_of_xla_scatter[4096]",),
-        1,
-    ),
     (
         (
             f"{SPLIT}::test_rotated_scatter_rows_gives_each_core_the_rows_of_scatter_rows",
@@ -49,10 +37,6 @@ GROUPS = (
     ),
 )
 GROUPS_8 = (
-    (
-        (f"{MOE}::test_ep_rotated_gather_and_scatter_match_xla_on_8_devices",),
-        1,
-    ),
     (
         (
             f"{SPLIT}::test_8core_rotated_scatter_gather_and_fused_oproj_match_xla",

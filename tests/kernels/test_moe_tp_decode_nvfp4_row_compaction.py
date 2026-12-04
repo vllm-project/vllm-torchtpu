@@ -2,32 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """Row-compaction levers of the NVFP4 W4A8 decode MoE op (CPU only).
 
-Covers ``TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS``: env parsing, admission (row
-buckets above the cap are not admitted) and the op body's dispatch (calls above
-the cap, or padded above it, take the grouped-matmul path and a psum).
-
-Covers the row-gathered schedule (``row_gather``,
-``TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER``): ``_kernel`` executed on CPU with
-fake refs and DMAs (as ``test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants``)
-for both schedules at every row bucket, TP8- and EP2xTP4-style lanes and
-uniform / sparse / hot-expert / clustered / tail / remote-only / padded /
-tied routing, checking the owner accumulator and the output bit for bit. An
-MXU dot row depends on its own LHS row only; XLA:CPU's FP8 dot does not
-honour that across row counts (it splits K differently for 8..48 rows), so
-the bitwise checks run the kernels' matmuls exactly (f64 products and sums of
-FP8 values are exact) or as 8-row XLA:CPU dots.
-
-Covers the compact schedule (``compact``, ``TPU_MOE_TP_DECODE_NVFP4_COMPACT``)
-the same way against the dense schedule at every row bucket up to the DP
-buckets' 192 rows, EP2xTP4-, EP4xTP4- and EP16-style lanes and the same
-routings plus "warm" ones (slab rows past the straight-line ones; experts
-routed more than 32 rows, which take the dense pass), its slot table, its VMEM
-plan and admission at GLM-5.2 shapes, its TPU 7x lowering, the op body's
-dispatch precedence and the env flags.
+Covers the compact schedule (``compact``, ``TPU_MOE_TP_DECODE_NVFP4_COMPACT``):
+``_kernel`` executed on CPU with fake refs and DMAs (as
+``test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants``) against the dense
+schedule at every row bucket up to 192 rows, checking the owner accumulator
+and the output bit for bit. An MXU dot row depends on its own LHS row only;
+XLA:CPU's FP8 dot does not honour that across row counts (it splits K
+differently for 8..48 rows), so the bitwise checks run the kernels' matmuls
+exactly (f64 products and sums of FP8 values are exact) or as 8-row XLA:CPU
+dots. Lanes are EP2xTP4-, EP4xTP4- and EP16-style, with uniform / sparse /
+hot-expert / clustered / tail / remote-only / padded / tied routing plus
+"warm" ones (slab rows past the straight-line ones; experts routed more than
+32 rows, which take the dense pass); also its slot table, its TPU 7x
+lowering, the op body's dispatch and the env flags.
 """
 
 import functools
-from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -47,33 +37,13 @@ from tests.kernels.test_moe_tp_decode_nvfp4 import (
     N_RANKS,
     ROUTED_SCALE,
     _load_precedence_modules,
-    _load_runtime_modules,
-    _new_routed_experts,
-    _set_runner_quant_method,
-    _set_runner_shared_experts,
     _tpu7x,
-    _zeros_fp4,
 )
 from vllm_torchtpu.kernels.experimental import moe_tp_decode_nvfp4 as kernel
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4 import (
     kernel as nvfp4_kernel_impl,
 )
-
-_MAX_ROWS_ENV = "TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS"
-
-
-def test_max_rows_env_default_and_parsing(monkeypatch):
-    env: Any = envs
-    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
-    assert env.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS == 0
-    monkeypatch.setenv(_MAX_ROWS_ENV, "64")
-    assert env.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS == 64
-    monkeypatch.setenv(_MAX_ROWS_ENV, "")
-    assert env.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS == 0
-    monkeypatch.setenv(_MAX_ROWS_ENV, "-16")
-    with pytest.raises(ValueError, match=_MAX_ROWS_ENV):
-        _ = env.TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS
 
 
 def _patch_tpu7x(monkeypatch):
@@ -84,38 +54,21 @@ def _patch_tpu7x(monkeypatch):
     monkeypatch.setattr(mosaic_tpu_info, "get_tpu_info", lambda: info)
 
 
-def test_row_cap_ok(monkeypatch):
-    pm = _load_precedence_modules(monkeypatch)
-    ok = pm.adapter._row_cap_ok
-    assert all(ok(m, 0) for m in kernel.EXTENDED_ROW_BUCKETS)
-    assert [m for m in kernel.EXTENDED_ROW_BUCKETS if ok(m, 64)] == [16, 32, 48, 64]
-    assert [m for m in kernel.EXTENDED_ROW_BUCKETS if ok(m, 80)] == [
-        16,
-        32,
-        48,
-        64,
-        80,
-    ]
-    assert not any(ok(m, 8) for m in kernel.EXTENDED_ROW_BUCKETS)
-
-
 def _dispatch_harness(monkeypatch, inter: int = 256):
     """The NVFP4 op body with spies on its three paths (as
-    ``test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch``). ``run.row_gather``
-    / ``run.compact`` hold whether the last kernel call asked for the
-    row-gathered / compact schedule. inter: the rank's intermediate size (512:
-    one expert per ring slot, as the compact schedule needs)."""
+    ``test_m80_m96_tpu7x_lowering_and_pad_rows_dispatch``). ``run.compact``
+    holds whether the last kernel call asked for the compact schedule. inter:
+    the rank's intermediate size (512: one expert per ring slot, as the compact
+    schedule needs)."""
     pm = _load_precedence_modules(monkeypatch)
     _patch_tpu7x(monkeypatch)
     calls: list[tuple[str, int]] = []
-    schedule_calls: list[tuple[bool, bool]] = []
+    schedule_calls: list[bool] = []
 
     def _spy_decode(x_in, _sc, _b, n_valid, *_rest, **_kw):
         m = int(x_in.shape[0])
         calls.append(("decode", m))
-        schedule_calls.append(
-            (bool(_kw.get("row_gather", False)), bool(_kw.get("compact", False)))
-        )
+        schedule_calls.append(bool(_kw.get("compact", False)))
         rows_iota = jnp.arange(m, dtype=jnp.int32)[:, None]
         vals = jnp.where(
             rows_iota < n_valid, (rows_iota + 1).astype(BF16), jnp.zeros((m, 1), BF16)
@@ -147,12 +100,9 @@ def _dispatch_harness(monkeypatch, inter: int = 256):
     def run(
         n_tok: int,
         *,
-        max_rows: int,
         pad_rows: bool = False,
         rows_above_64: bool = False,
         pad_tail: int = 0,
-        row_gather: bool = False,
-        row_gather_min_rows: int = 48,
         compact: bool = False,
         compact_min_rows: int = 64,
     ):
@@ -167,9 +117,6 @@ def _dispatch_harness(monkeypatch, inter: int = 256):
                 prefill_above=envs.bucket_gate_edge(512),
                 prefill_act_mode="w4a8",
                 rows_above_64=rows_above_64,
-                max_rows=max_rows,
-                row_gather=row_gather,
-                row_gather_min_rows=row_gather_min_rows,
                 compact=compact,
                 compact_min_rows=compact_min_rows,
             ),
@@ -193,163 +140,15 @@ def _dispatch_harness(monkeypatch, inter: int = 256):
         out = jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
         assert out.shape == (2, n_tok, 2048)
         assert len(calls) == 1
-        last = schedule_calls[-1] if schedule_calls else (False, False)
-        run.row_gather, run.compact = last
+        run.compact = schedule_calls[-1] if schedule_calls else False
         return calls[0], np.asarray(out[0], dtype=np.float32)
 
-    run.row_gather = False
     run.compact = False
     return run
 
 
-def test_max_rows_op_body_dispatch(monkeypatch):
-    """Calls above TPU_MOE_TP_DECODE_NVFP4_MAX_ROWS (or padded above it) take
-    the grouped-matmul path and a psum; calls at or below it, and every call
-    with the cap off, keep the kernel."""
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    run = _dispatch_harness(monkeypatch)
-
-    # Cap off: every bucket runs the kernel.
-    for n_tok in kernel.ROW_BUCKETS:
-        assert run(n_tok, max_rows=0)[0] == ("decode", n_tok)
-
-    # Cap 64: 16..64 keep the kernel; 80 and 96 take the GMM path.
-    for n_tok in (16, 32, 48, 64):
-        assert run(n_tok, max_rows=64)[0] == ("decode", n_tok)
-    for n_tok in (80, 96):
-        assert run(n_tok, max_rows=64)[0] == ("tp_chain", n_tok)
-    # Below the smallest bucket still pads to 16 and slices.
-    tag, out = run(8, max_rows=64)
-    assert tag == ("decode", 16)
-    np.testing.assert_array_equal(out[:, 0], np.arange(1, 9, dtype=np.float32))
-
-    # Padding never lifts a call above the cap.
-    assert run(50, max_rows=64, pad_rows=True)[0] == ("decode", 64)
-    assert run(70, max_rows=64, pad_rows=True)[0] == ("tp_chain", 70)
-    assert run(50, max_rows=64, pad_rows=False)[0] == ("tp_chain", 50)
-    tag, out = run(60, max_rows=64, pad_rows=True, pad_tail=3)
-    assert tag == ("decode", 64)
-    np.testing.assert_array_equal(
-        out[:, 0], np.where(np.arange(60) < 57, np.arange(1, 61), 0).astype(np.float32)
-    )
-
-    # Extended buckets (TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64) under a cap.
-    for n_tok in (112, 128):
-        assert run(n_tok, max_rows=0, rows_above_64=True)[0] == ("decode", n_tok)
-        assert run(n_tok, max_rows=96, rows_above_64=True)[0] == ("tp_chain", n_tok)
-    assert run(96, max_rows=96, rows_above_64=True)[0] == ("decode", 96)
-
-    # The prefill cut-over is unchanged.
-    assert run(512, max_rows=64)[0] == ("prefill", 512)
-
-
-def test_max_rows_composes_with_shared_cap(monkeypatch):
-    """TPU_MOE_TP_DECODE_MAX_ROWS (both kernels) still applies; the tighter of
-    the two caps wins."""
-    run = _dispatch_harness(monkeypatch)
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_MAX_ROWS", "48")
-    assert run(48, max_rows=0)[0] == ("decode", 48)
-    assert run(64, max_rows=0)[0] == ("tp_chain", 64)
-    assert run(64, max_rows=80)[0] == ("tp_chain", 64)
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_MAX_ROWS", "96")
-    assert run(80, max_rows=64)[0] == ("tp_chain", 80)
-    assert run(64, max_rows=64)[0] == ("decode", 64)
-
-
-def _tp8_runner(rt):
-    """A GLM-5.2 TP8 NVFP4 MoERunner, as the arming tests build it."""
-    t = rt.torch
-    VllmMoERunner = rt.moe_runner.VllmMoERunner
-    qm = rt.nvfp4.VllmNvfp4MoEMethod(
-        SimpleNamespace(group_size=16),
-        SimpleNamespace(has_bias=False, is_act_and_mul=True),
-    )
-    qm._tpu_activation_str = "silu"
-    layer = _new_routed_experts(rt, rt.nvfp4.RoutedExperts)
-    layer.quant_method = qm
-    layer.w13_weight = _zeros_fp4(t, 256, 6144, 256)
-    layer.w2_weight = _zeros_fp4(t, 256, 256, 3072)
-    layer.w13_weight_scale = t.ones(256, 12, 1, 512, dtype=t.float32)
-    layer.w2_weight_scale = t.ones(256, 1, 1, 6144, dtype=t.float32)
-    layer.e_score_correction_bias = t.zeros(256, dtype=t.float32)
-    layer.global_num_experts = 256
-    layer.use_grouped_topk = False
-    layer.num_expert_group = 1
-    layer.topk_group = 1
-    layer.scoring_func = "sigmoid"
-    layer.renormalize = True
-    layer.custom_routing_function = None
-    layer.routed_scaling_factor = 1.0
-    r: Any = VllmMoERunner.__new__(VllmMoERunner)
-    t.nn.Module.__init__(r)
-    r.layer_name = "model.layers.3.mlp"
-    r.routed_experts = layer
-    _set_runner_quant_method(r, qm)
-    r.moe_config = SimpleNamespace(
-        experts_per_token=8,
-        is_sequence_parallel=False,
-        skip_final_all_reduce=False,
-        moe_parallel_config=SimpleNamespace(
-            use_ep=False,
-            ep_size=1,
-            tp_size=N_RANKS,
-            dp_size=1,
-            pcp_size=1,
-            enable_eplb=False,
-        ),
-    )
-    r.gate = object()
-    r.shared_expert_gate = None
-    r.routed_input_transform = None
-    r.routed_output_transform = None
-    r.router = object()
-    r.routed_scaling_factor = 2.5
-    _set_runner_shared_experts(r, "shared_mlp")
-    return r
-
-
-@pytest.mark.parametrize(
-    "cap, rows_above_64, want",
-    [
-        ("", False, kernel.ROW_BUCKETS),
-        ("0", True, kernel.EXTENDED_ROW_BUCKETS),
-        ("64", False, (16, 32, 48, 64)),
-        ("80", True, (16, 32, 48, 64, 80)),
-        ("100", True, (16, 32, 48, 64, 80, 96)),
-        ("8", False, ()),
-    ],
-)
-def test_max_rows_admission(monkeypatch, cap, rows_above_64, want):
-    """Admission drops the row buckets above the cap and records it in the
-    op statics; a cap below every bucket refuses the layer."""
-    rt = _load_runtime_modules(monkeypatch)
-    t = rt.torch
-    adapter = rt.adapter
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64", str(int(rows_above_64)))
-    monkeypatch.setenv(_MAX_ROWS_ENV, cap)
-    shared_tensors = (
-        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
-        t.zeros(512, dtype=t.float32),
-        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
-        t.zeros(6144, dtype=t.float32),
-    )
-    monkeypatch.setattr(
-        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
-    )
-    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
-    if not want:
-        assert isinstance(adm, str) and "admits no token count" in adm
-        return
-    assert not isinstance(adm, str), adm
-    assert adm.rows == tuple(want)
-    assert adm.statics.max_rows == int(cap or 0)
-    assert adm.statics.rows_above_64 is rows_above_64
-
-
 # ---------------------------------------------------------------------------
-# Row-gathered schedule: _kernel on CPU, bit for bit against the dense one
+# _kernel on CPU, bit for bit against the dense schedule
 # ---------------------------------------------------------------------------
 
 _E_PAD = 128
@@ -658,7 +457,6 @@ def _run_cpu_kernel(
     m,
     nv,
     *,
-    row_gather,
     fast,
     w2_n_chunk,
     compact=False,
@@ -670,8 +468,7 @@ def _run_cpu_kernel(
     b13 = h // 512
     g = kernel.group_size(i, el)
     nb = nvfp4_kernel_impl._NUM_BUFFERS
-    row_gather = row_gather and not compact
-    rows = m + 8 if row_gather or compact else m
+    rows = m + 8 if compact else m
     owner_rows = (
         m + nvfp4_kernel_impl.compact_fixed_rows(m, compact_rows) if compact else rows
     )
@@ -699,16 +496,6 @@ def _run_cpu_kernel(
         ]
         xq = np.full((rows, h), np.nan, np.float32)
         xs = np.full((rows, 128), np.nan, np.float32)
-    elif row_gather:
-        slots = nvfp4_kernel_impl._rg_slots(m)
-        sched = [
-            _FakeRef(np.array(jnp.zeros((m, h), FP8), copy=True)),
-            _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
-            _FakeRef(np.full((slots + 1, _E_PAD), -7, np.int32)),
-            sched_sem,
-        ]
-        xq = np.full((rows, h), np.nan, np.float32)
-        xs = np.full((b13, rows, 128), np.nan, np.float32)
     else:
         xq = np.array(jnp.zeros((m, h), FP8), copy=True)
         xs = np.full((b13, rows, 128), np.nan, np.float32)
@@ -754,55 +541,12 @@ def _run_cpu_kernel(
         ar_spec=all_reduce.make_spec(2, m, h),  # the all-reduce is faked
         fast=fast,
         w2_n_chunk=w2_n_chunk,
-        row_gather=row_gather,
         compact=compact,
     )
     for sem in (ring_sem, shared_sem, hit_sem, sched_sem):
         for key, queue in sem.pending.items():
             assert not queue, f"unwaited DMA on {key}"
     return out, owner[:m], ring_sem.routed_dmas
-
-
-def _rg_parity(
-    cpu_kernel,
-    cfg_name,
-    m,
-    mode,
-    *,
-    nv=None,
-    fast=True,
-    w2_n_chunk=256,
-    matmul=_exact_matmul,
-    seed=0,
-):
-    """Dense vs row-gathered on one case: identical owner and output bits and
-    ring DMAs; returns the two matmul logs."""
-    cfg = _RG_CFGS[cfg_name]
-    nv = m - 3 if nv is None else nv
-    weights = _rg_weights(cfg, seed)
-    routing = _rg_routing(cfg, m, mode, nv, seed + 1)
-    logs, results = [], []
-    for row_gather in (False, True):
-        logs.append(cpu_kernel(matmul))
-        results.append(
-            _run_cpu_kernel(
-                cfg,
-                weights,
-                routing,
-                m,
-                nv,
-                row_gather=row_gather,
-                fast=fast,
-                w2_n_chunk=w2_n_chunk,
-            )
-        )
-    (out_d, own_d, dma_d), (out_r, own_r, dma_r) = results
-    assert dma_d == dma_r
-    assert not np.isnan(own_d).any()
-    np.testing.assert_array_equal(own_r.view(np.uint32), own_d.view(np.uint32))
-    np.testing.assert_array_equal(out_r.view(np.uint16), out_d.view(np.uint16))
-    assert np.all(out_d[nv:].view(np.uint16) == 0)
-    return logs
 
 
 def _cp_parity(
@@ -834,7 +578,6 @@ def _cp_parity(
                 routing,
                 m,
                 nv,
-                row_gather=False,
                 fast=fast,
                 w2_n_chunk=w2_n_chunk,
                 compact=compact,
@@ -853,92 +596,6 @@ def _cp_parity(
 def _lhs_rows(log: list[tuple[int, int, int]]) -> int:
     """Rows x K x N summed over the matmuls (MXU work in multiply-adds)."""
     return sum(r * k * n for r, k, n in log)
-
-
-@pytest.mark.parametrize("m", [16, 32, 48, 64, 80, 96, 128])
-@pytest.mark.parametrize("cfg_name", ["tp8", "ep2tp4"])
-def test_row_gather_bitwise_vs_dense_every_bucket(cpu_kernel, cfg_name, m):
-    """Uniform routing (64 experts, top-2: ~M / 32 rows per expert) with 3
-    NaN padded rows, at every row bucket: same owner and output bits; from
-    48 rows the gathered schedule does less matmul work than the dense one."""
-    log_d, log_r = _rg_parity(cpu_kernel, cfg_name, m, "uniform", seed=m)
-    if m >= 48:
-        assert _lhs_rows(log_r) < _lhs_rows(log_d)
-    gb = nvfp4_kernel_impl._rg_batch_groups(m)
-    assert {r for r, _, _ in log_r} == {8 * gb}
-
-
-@pytest.mark.parametrize(
-    "cfg_name, m, mode",
-    [
-        ("tp8", 128, "hot"),
-        ("ep2tp4", 128, "hot"),
-        ("tp8", 48, "hot"),
-        ("tp8", 96, "clustered"),
-        ("ep2tp4", 64, "clustered"),
-        ("tp8", 128, "adjacent"),
-        ("tp8", 48, "adjacent"),
-        ("ep2tp4", 96, "adjacent"),
-        ("tp8", 80, "tail"),
-        ("tp8", 16, "tail"),
-        ("ep2tp4", 96, "remote_only"),
-        ("tp8", 64, "ties"),
-        ("ep2tp4", 112, "ties"),
-        ("ep2tp4_b256", 80, "uniform"),
-        ("tp8_h1024", 128, "uniform"),
-    ],
-)
-def test_row_gather_bitwise_vs_dense_skewed_routing(cpu_kernel, cfg_name, m, mode):
-    """A hot expert spanning every group (several gathered batches), experts
-    confined to one group, an odd active count (tail lane), no local expert
-    at all, tied scores, b2 = 2 and two K-blocks: same bits."""
-    _rg_parity(cpu_kernel, cfg_name, m, mode, seed=7 * m)
-
-
-@pytest.mark.parametrize("nv", [0, 1, 64])
-def test_row_gather_bitwise_vs_dense_valid_rows(cpu_kernel, nv):
-    """No valid row, one valid row, and every row valid."""
-    _rg_parity(cpu_kernel, "tp8", 64, "uniform", nv=nv, seed=nv)
-
-
-@pytest.mark.parametrize("cfg_name", ["tp8", "ep2tp4"])
-def test_row_gather_bitwise_vs_dense_slow_schedule_and_chunks(cpu_kernel, cfg_name):
-    """fast=False (conditional refills) and w2_n_chunk = h (one output chunk)."""
-    _rg_parity(cpu_kernel, cfg_name, 96, "uniform", fast=False, seed=3)
-    _rg_parity(cpu_kernel, cfg_name, 80, "hot", w2_n_chunk=512, seed=4)
-
-
-@pytest.mark.parametrize("cfg_name, m", [("tp8", 64), ("ep2tp4", 128)])
-def test_row_gather_bitwise_vs_dense_xla_cpu_dots(cpu_kernel, cfg_name, m):
-    """XLA:CPU's own FP8 dot, run 8 rows at a time in both schedules."""
-    _rg_parity(cpu_kernel, cfg_name, m, "uniform", matmul=_row_chunked_matmul, seed=5)
-
-
-def test_row_gather_group_table_and_batches(cpu_kernel):
-    """The batch geometry per row bucket, and a hot expert's batches: every
-    listed group once, the dummy group in the unused slots."""
-    assert [nvfp4_kernel_impl._rg_batch_groups(m) for m in (16, 32, 48, 128)] == [
-        2,
-        4,
-        4,
-        4,
-    ]
-    assert [nvfp4_kernel_impl._rg_slots(m) for m in kernel.EXTENDED_ROW_BUCKETS] == [
-        2,
-        4,
-        8,
-        8,
-        12,
-        12,
-        16,
-        16,
-    ]
-    log_d, log_r = _rg_parity(cpu_kernel, "ep2tp4", 128, "hot", seed=11)
-    # Dense: every active expert's matmuls on all 128 rows. Gathered: 32-row
-    # batches, four for the hot expert (16 groups), so strictly less work.
-    assert {r for r, _, _ in log_d} == {128}
-    assert {r for r, _, _ in log_r} == {32}
-    assert _lhs_rows(log_r) < _lhs_rows(log_d)
 
 
 GLM52_TP8 = dict(h=6144, e=256, i=256, fs=256, topk=8, b13=512, b2=256, ep=1)
@@ -964,182 +621,6 @@ def _glm_shapes(m: int, cfg: dict):
     )
 
 
-@pytest.mark.parametrize(
-    "cfg, four_slots_up_to",
-    [(GLM52_TP8, 96), (GLM52_EP2TP4, 112)],
-    ids=["tp8", "ep2tp4"],
-)
-def test_row_gather_admission_and_vmem_at_glm52_shapes(
-    monkeypatch, cfg, four_slots_up_to
-):
-    """The row-gathered schedule admits every extended row bucket at GLM-5.2
-    TP8 / EP2xTP4 shapes and stays below the VMEM cap; it keeps the 4-slot
-    ring through 96 (TP8) / 112 (EP2xTP4) rows and 3 slots above, where its
-    f32 copy of x no longer fits beside 4 slots. Kernel names gain -rg."""
-    info = _tpu7x()
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
-    cap = int(info.vmem_capacity_bytes * nvfp4_kernel_impl.VMEM_FRACTION)
-    el = cfg["e"] // cfg["ep"]
-    g = kernel.group_size(cfg["i"], el)
-    for m in kernel.EXTENDED_ROW_BUCKETS:
-        shapes = _glm_shapes(m, cfg)
-        assert kernel.can_use_moe_tp_decode_nvfp4(
-            *shapes,
-            topk=cfg["topk"],
-            n_ranks=N_RANKS,
-            row_buckets=kernel.EXTENDED_ROW_BUCKETS,
-            row_gather=True,
-        )
-        plan = nvfp4_kernel_impl._select_vmem_plan(
-            m,
-            cfg["h"],
-            cfg["i"],
-            cfg["h"] // cfg["b13"],
-            cfg["i"] // cfg["b2"],
-            g,
-            cfg["e"],
-            cfg["fs"],
-            info,
-            all_reduce.make_spec(N_RANKS, m, cfg["h"]),
-            row_gather=True,
-        )
-        assert plan is not None and plan[2] <= cap
-        assert plan[0] == (4 if m <= four_slots_up_to else 3)
-    name = kernel.kernel_name(el, 64, 6144, cfg["i"], 256, N_RANKS, 256, True)
-    assert not name.endswith("-rg")
-    assert kernel.kernel_name(
-        el, 64, 6144, cfg["i"], 256, N_RANKS, 256, True, row_gather=True
-    ) == (name + "-rg")
-
-
-def test_row_gather_tpu7x_lowering(monkeypatch):
-    """The row-gathered kernel lowers for TPU 7x at GLM-5.2 TP8 / EP2xTP4
-    shapes and the smallest and largest row buckets, named -rg, and refuses
-    a row count that is not a multiple of 8."""
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("d",))
-    sds = jax.ShapeDtypeStruct
-    P = jax.sharding.PartitionSpec
-    specs = (P("d"), P("d"), P(), P("d"), P("d"), P("d")) + (P("d"),) * 8
-    for cfg, m in ((GLM52_TP8, 16), (GLM52_TP8, 128), (GLM52_EP2TP4, 80)):
-        shapes = _glm_shapes(m, cfg)
-        args = (
-            *shapes[:3],
-            sds((1,), jnp.int32),
-            sds((1, 1), jnp.int32),
-            sds((1, 1), jnp.int32),
-            *shapes[3:],
-        )
-
-        def body(x, s, b, nv, r, e0, *ws, _topk=cfg["topk"]):
-            return kernel.moe_tp_decode_nvfp4(
-                x,
-                s,
-                b,
-                nv[0],
-                r.reshape(()),
-                *ws,
-                e0.reshape(()),
-                routed_scale=ROUTED_SCALE,
-                topk=_topk,
-                n_ranks=N_RANKS,
-                fast=True,
-                hbm_operands=True,
-                row_gather=True,
-            )
-
-        fn = jax.jit(
-            jax.shard_map(
-                body, mesh=mesh, in_specs=specs, out_specs=P("d"), check_vma=False
-            )
-        )
-        hlo = fn.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
-        assert "tpu_custom_call" in hlo
-        assert f"-m_{m}-" in hlo and "-fast-rg" in hlo
-    with pytest.raises(ValueError, match="multiple of 8"):
-        jax.eval_shape(
-            functools.partial(
-                kernel.moe_tp_decode_nvfp4,
-                routed_scale=ROUTED_SCALE,
-                topk=8,
-                n_ranks=N_RANKS,
-                row_gather=True,
-            ),
-            sds((20, 6144), BF16),
-            *_glm_shapes(20, GLM52_TP8)[1:3],
-            sds((), jnp.int32),
-            sds((), jnp.int32),
-            *_glm_shapes(20, GLM52_TP8)[3:],
-        )
-
-
-def test_row_gather_op_body_dispatch(monkeypatch):
-    """With the flag on the op body asks for the row-gathered schedule at row
-    counts from the minimum (padded counts included) and for the dense one
-    below it; with it off, never. The row cap still sends larger calls to the
-    grouped-matmul path."""
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    run = _dispatch_harness(monkeypatch)
-    for n_tok, want in ((16, False), (32, False), (48, True), (64, True), (96, True)):
-        assert run(n_tok, max_rows=0, row_gather=True)[0] == ("decode", n_tok)
-        assert run.row_gather is want
-        run(n_tok, max_rows=0, row_gather=False)
-        assert run.row_gather is False
-    assert run(40, max_rows=0, pad_rows=True, row_gather=True)[0] == ("decode", 48)
-    assert run.row_gather is True
-    assert run(8, max_rows=0, row_gather=True)[0] == ("decode", 16)
-    assert run.row_gather is False
-    run(48, max_rows=0, row_gather=True, row_gather_min_rows=64)
-    assert run.row_gather is False
-    run(64, max_rows=0, row_gather=True, row_gather_min_rows=64)
-    assert run.row_gather is True
-    run(16, max_rows=0, row_gather=True, row_gather_min_rows=0)
-    assert run.row_gather is True
-    assert run(128, max_rows=0, rows_above_64=True, row_gather=True)[0] == (
-        "decode",
-        128,
-    )
-    assert run.row_gather is True
-    assert run(80, max_rows=64, row_gather=True)[0] == ("tp_chain", 80)
-
-
-@pytest.mark.parametrize(
-    "flag, min_rows, want",
-    [("", "", (False, 48)), ("1", "", (True, 48)), ("1", "64", (True, 64))],
-)
-def test_row_gather_env_and_admission(monkeypatch, flag, min_rows, want):
-    """Env parsing and the op statics admission records (the admitted row
-    buckets do not change)."""
-    env: Any = envs
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER", flag)
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", min_rows)
-    flag_parsed = env.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER
-    min_rows_parsed = env.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS
-    assert (flag_parsed, min_rows_parsed) == want
-    rt = _load_runtime_modules(monkeypatch)
-    t = rt.torch
-    adapter = rt.adapter
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
-    shared_tensors = (
-        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
-        t.zeros(512, dtype=t.float32),
-        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
-        t.zeros(6144, dtype=t.float32),
-    )
-    monkeypatch.setattr(
-        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
-    )
-    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
-    assert not isinstance(adm, str), adm
-    assert adm.rows == kernel.ROW_BUCKETS
-    assert (adm.statics.row_gather, adm.statics.row_gather_min_rows) == want
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS", "-1")
-    with pytest.raises(ValueError, match="ROW_GATHER_MIN_ROWS"):
-        _ = env.TPU_MOE_TP_DECODE_NVFP4_ROW_GATHER_MIN_ROWS
-
-
 # ---------------------------------------------------------------------------
 # Compact schedule
 # ---------------------------------------------------------------------------
@@ -1148,8 +629,8 @@ def test_row_gather_env_and_admission(monkeypatch, flag, min_rows, want):
 @pytest.mark.parametrize("m", [16, 32, 48, 64, 96, 128, 160, 192])
 @pytest.mark.parametrize("cfg_name", ["ep2tp4", "ep4tp4", "ep16"])
 def test_compact_bitwise_vs_dense_every_bucket(cpu_kernel, cfg_name, m):
-    """Uniform routing with 3 NaN padded rows at every row bucket up to the DP
-    buckets' 192: same owner and output bits; every slab matmul is 32 rows,
+    """Uniform routing with 3 NaN padded rows at every row bucket up to 192:
+    same owner and output bits; every slab matmul is 32 rows,
     one gate_up and one down chain per active expert (as the dense schedule),
     and from 64 rows strictly less matmul work than the dense schedule."""
     log_d, log_c = _cp_parity(cpu_kernel, cfg_name, m, "uniform", seed=m)
@@ -1248,52 +729,6 @@ def test_compact_slot_table():
             assert got[:r, e].tolist() == want, (m, e)
 
 
-GLM52_DP_EP4TP4 = dict(h=6144, e=256, i=512, fs=256, topk=8, b13=512, b2=512, ep=4)
-
-
-def test_compact_admission_and_vmem_at_glm52_dp_shapes(monkeypatch):
-    """At GLM-5.2 DP2 x TP8 EP4xTP4 shapes (16 ranks, 64 local experts) the
-    compact schedule admits every DP row bucket below the VMEM cap and keeps
-    3+ ring slots through 192 rows, where the row-gathered schedule drops to
-    2; a layer with two experts per slot (TP8, I = 256) refuses it. Kernel
-    names gain -cp (and not -rg)."""
-    info = _tpu7x()
-    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
-    cap = int(info.vmem_capacity_bytes * nvfp4_kernel_impl.VMEM_FRACTION)
-    cfg, n = GLM52_DP_EP4TP4, 16
-    for m in kernel.DP_ROW_BUCKETS:
-        shapes = _glm_shapes(m, cfg)
-        assert kernel.can_use_moe_tp_decode_nvfp4(
-            *shapes,
-            topk=8,
-            n_ranks=n,
-            ag_pairs=16,
-            exchange_pieces=16,
-            row_buckets=kernel.DP_ROW_BUCKETS,
-            compact=True,
-        ), m
-        spec = all_reduce.make_spec(n, m, 6144, 16, 16)
-        args = (m, 6144, 512, 12, 1, 1, 256, 256, info, spec)
-        plan = nvfp4_kernel_impl._select_vmem_plan(
-            *args, compact=True, local_experts=64
-        )
-        assert plan is not None and plan[2] <= cap and plan[0] >= 3, (m, plan)
-        if m == 192:
-            rg = nvfp4_kernel_impl._select_vmem_plan(*args, row_gather=True)
-            assert rg is not None and rg[0] < plan[0], (rg, plan)
-    assert not kernel.can_use_moe_tp_decode_nvfp4(
-        *_glm_shapes(64, GLM52_TP8),
-        topk=8,
-        n_ranks=N_RANKS,
-        row_buckets=kernel.EXTENDED_ROW_BUCKETS,
-        compact=True,
-    )
-    name = kernel.kernel_name(64, 192, 6144, 512, 256, n, 256, True)
-    assert kernel.kernel_name(
-        64, 192, 6144, 512, 256, n, 256, True, row_gather=True, compact=True
-    ) == (name + "-cp")
-
-
 def test_compact_tpu7x_lowering(monkeypatch):
     """The compact kernel lowers for TPU 7x at GLM-5.2 EP2xTP4 shapes, named
     -cp, and refuses layers with two experts per ring slot."""
@@ -1355,47 +790,38 @@ def test_compact_tpu7x_lowering(monkeypatch):
 
 def test_compact_op_body_dispatch(monkeypatch):
     """With one expert per slot the op body asks for the compact schedule from
-    its minimum row count (padded counts included), ahead of the row-gathered
-    one, and for the row-gathered / dense one below it or with it off."""
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
+    its minimum row count (padded counts included), and for the dense one below
+    it or with it off."""
     run = _dispatch_harness(monkeypatch, inter=512)
-    for n_tok, cp, rg in ((16, False, False), (48, False, True), (64, True, False)):
-        assert run(n_tok, max_rows=0, row_gather=True, compact=True)[0] == (
-            "decode",
-            n_tok,
-        )
-        assert (run.compact, run.row_gather) == (cp, rg), n_tok
-    run(96, max_rows=0, compact=True)
-    assert (run.compact, run.row_gather) == (True, False)
-    run(96, max_rows=0, compact=False)
-    assert not run.compact
-    run(48, max_rows=0, compact=True, compact_min_rows=48)
+    for n_tok, cp in ((16, False), (48, False), (64, True)):
+        assert run(n_tok, compact=True)[0] == ("decode", n_tok)
+        assert run.compact is cp, n_tok
+    run(96, compact=True)
     assert run.compact
-    assert run(40, max_rows=0, pad_rows=True, compact=True, compact_min_rows=48)[0] == (
+    run(96, compact=False)
+    assert not run.compact
+    run(48, compact=True, compact_min_rows=48)
+    assert run.compact
+    assert run(40, pad_rows=True, compact=True, compact_min_rows=48)[0] == (
         "decode",
         48,
     )
     assert run.compact
-    assert run(80, max_rows=64, compact=True)[0] == ("tp_chain", 80)
 
 
 def test_compact_op_body_two_experts_per_slot(monkeypatch):
-    """Two experts per ring slot (I = 256): never compact; the row-gathered
-    schedule where enabled."""
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
+    """Two experts per ring slot (I = 256): never compact."""
     run = _dispatch_harness(monkeypatch, inter=256)
-    run(64, max_rows=0, row_gather=True, compact=True)
-    assert (run.compact, run.row_gather) == (False, True)
-    run(64, max_rows=0, compact=True)
-    assert (run.compact, run.row_gather) == (False, False)
+    run(64, compact=True)
+    assert not run.compact
 
 
 @pytest.mark.parametrize(
     "flag, min_rows, want",
     [("", "", (False, 64)), ("1", "", (True, 64)), ("1", "96", (True, 96))],
 )
-def test_compact_env_and_admission(monkeypatch, flag, min_rows, want):
-    """Env parsing and the op statics admission records."""
+def test_compact_env(monkeypatch, flag, min_rows, want):
+    """Env parsing."""
     env: Any = envs
     monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT", flag)
     monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", min_rows)
@@ -1404,24 +830,6 @@ def test_compact_env_and_admission(monkeypatch, flag, min_rows, want):
         env.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS,
     )
     assert parsed == want
-    rt = _load_runtime_modules(monkeypatch)
-    t = rt.torch
-    adapter = rt.adapter
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
-    shared_tensors = (
-        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
-        t.zeros(512, dtype=t.float32),
-        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
-        t.zeros(6144, dtype=t.float32),
-    )
-    monkeypatch.setattr(
-        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
-    )
-    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
-    assert not isinstance(adm, str), adm
-    assert (adm.statics.compact, adm.statics.compact_min_rows) == want
     monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", "-1")
     with pytest.raises(ValueError, match="COMPACT_MIN_ROWS"):
         _ = env.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS
@@ -1476,82 +884,3 @@ def test_compact16_second_slab_and_dense_pass_geometry(cpu_kernel):
     assert {r for r, _, _ in log_c_h} == {16, 64}
     assert sum(r == 64 for r, _, _ in log_c_h) == per_expert
     assert len(log_c_h) == len(log_d_h) + per_expert
-
-
-def test_k3_adapter_admission_and_dispatch(monkeypatch):
-    """K3 env knobs (compact_rows=16, decode w2_n_chunk=1024, rs_pairs=16,
-    ar_wire=int16) flow through _admit -> _OpStatics -> _op_body while keeping
-    prefill's w2_n_chunk=2048 intact."""
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_AG_PAIRS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_EXCHANGE_PIECES", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_RS_PAIRS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_AR_WIRE", "int16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_ROWS_ABOVE_64", "1")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT", "1")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", "64")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_COMPACT_ROWS", "16")
-    monkeypatch.setenv("TPU_MOE_TP_DECODE_NVFP4_W2_N_CHUNK", "1024")
-    monkeypatch.delenv("TPU_MOE_TP_DECODE_MAX_ROWS", raising=False)
-    monkeypatch.delenv(_MAX_ROWS_ENV, raising=False)
-
-    rt = _load_runtime_modules(monkeypatch)
-    t = rt.torch
-    adapter = rt.adapter
-    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
-    shared_tensors = (
-        t.zeros(6144, 512, dtype=t.float8_e4m3fn),
-        t.zeros(512, dtype=t.float32),
-        t.zeros(256, 6144, dtype=t.float8_e4m3fn),
-        t.zeros(6144, dtype=t.float32),
-    )
-    monkeypatch.setattr(
-        adapter.fp8_decode, "_shared_slice", lambda _r: shared_tensors, raising=False
-    )
-    adm = adapter._admit(_tp8_runner(rt), N_RANKS)
-    assert not isinstance(adm, str), adm
-    st = adm.statics
-    assert st.ag_pairs == 16
-    assert st.rs_pairs == 16
-    assert st.ar_wire == "int16"
-    assert st.compact is True
-    assert st.compact_rows == 16
-    assert st.decode_w2_n_chunk == 1024
-    assert st.w2_n_chunk == 2048  # prefill default untouched
-    assert 112 in adm.rows and 128 in adm.rows
-
-    seen: list[dict[str, Any]] = []
-
-    def _spy(x_in, *_a, **kw):
-        seen.append({"m": int(x_in.shape[0]), **kw})
-        return jnp.zeros_like(x_in)
-
-    monkeypatch.setattr(adapter.kernel, "moe_tp_decode_nvfp4", _spy)
-    body = adapter._op_body(st, n_ranks=N_RANKS, axis="d")
-    weights = (
-        jnp.zeros((16, 2048, 1024), FP4),
-        jnp.zeros((16, 512, 2048), FP4),
-        jnp.ones((16, 4, 1, 1024), F32),
-        jnp.ones((16, 1, 1, 2048), F32),
-        jnp.zeros((2048, 256), FP8),
-        jnp.ones((256,), F32),
-        jnp.zeros((128, 2048), FP8),
-        jnp.ones((2048,), F32),
-    )
-    ops = (
-        jnp.zeros((112, 2048), BF16),
-        jnp.zeros((112, 16), F32),
-        jnp.zeros((16,), F32),
-        jnp.zeros((128,), dtype=jnp.bool_),
-        *weights,
-        jnp.zeros((1, 1), jnp.int32),
-        jnp.zeros((1, 1), jnp.int32),
-    )
-    jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
-    assert len(seen) == 1
-    assert seen[0]["m"] == 112
-    assert seen[0]["compact"] is True
-    assert seen[0]["compact_rows"] == 16
-    assert seen[0]["w2_n_chunk"] == 1024
-    assert seen[0]["ag_pairs"] == 16
-    assert seen[0]["rs_pairs"] == 16
-    assert seen[0]["ar_wire"] == "int16"

@@ -193,29 +193,11 @@ def _kernel(
         w_copy(j).wait()
         slot = j % nbuf
         xt = xq_v[:, pl.ds(j * t, t)]
-        if t != TILE_K and q_rank > 512 and q_rank % 512 == 0:
-            for q0 in range(0, q_rank, 512):
-                p = jax.lax.dot_general(
-                    xt,
-                    wbuf[slot, pl.ds(q0, 512), :],
-                    dn,
-                    preferred_element_type=jnp.float32,
-                )
-                sl_q = pl.ds(q0, 512)
-                if j == 0:
-                    acc_q[:, sl_q] = p
-                else:
-                    acc_q[:, sl_q] += p
-            parts = (
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
-            )
-        else:
-            parts = (
-                (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
-                (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
-                (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
-            )
+        parts = (
+            (acc_q, wbuf[slot, pl.ds(0, q_rank), :]),
+            (acc_kv, wbuf[slot, pl.ds(q_rank, kv_rank), :]),
+            (acc_pe, wbuf[slot, pl.ds(kv_end, rope), :]),
+        )
         for acc, w in parts:
             p = jax.lax.dot_general(xt, w, dn, preferred_element_type=jnp.float32)
             if j == 0:
@@ -424,20 +406,8 @@ def fused_norm_qkva(
         raise ValueError(f"{x.shape=} {w_q.shape=} {q_rank=} {kv_rank=}")
     if w_q.shape[0] != hidden or residual.shape != x.shape:
         raise ValueError(f"{x.shape=} {residual.shape=} {w_q.shape=}")
-    from vllm_torchtpu import envs
-
-    env_t = int(envs.TPU_FUSED_NORM_QKVA_TILE_K)
-    tile_k = (
-        env_t
-        if env_t > 0 and hidden % env_t == 0 and env_t % 128 == 0
-        else TILE_K
-    )
-    if tile_k >= 2048:
-        nbuf = 2
-    elif rows <= 128:
-        nbuf = min(NBUF_FULL, hidden // tile_k)
-    else:
-        nbuf = NBUF
+    tile_k = TILE_K
+    nbuf = min(NBUF_FULL, hidden // tile_k) if rows <= 128 else NBUF
     qs_cols = Q_SCALE_LANES if (emit_q8 and q_scale_lanes) else 1
     call = _build(
         rows,

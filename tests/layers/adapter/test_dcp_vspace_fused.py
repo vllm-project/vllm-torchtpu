@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_DCP_MERGE_VSPACE_FUSED: the chunked merge (and, with
-TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED, the unsplit merge) with its operand
+"""TPU_DCP_MERGE_VSPACE_FUSED: the chunked merge with its operand
 built in V space equals the latent merge followed by W_UV."""
 
 import numpy as np
@@ -68,10 +67,8 @@ class _Group:
         return total[self.rank_in_group * LOCAL : (self.rank_in_group + 1) * LOCAL]
 
 
-@pytest.mark.parametrize(
-    "lse_ag,chunks", [(False, 2), (True, 2), (False, 1), (True, 1)]
-)
-def test_vspace_merge_is_the_latent_merge_then_w_uv(monkeypatch, lse_ag, chunks):
+@pytest.mark.parametrize("lse_ag", [False, True])
+def test_vspace_merge_is_the_latent_merge_then_w_uv(monkeypatch, lse_ag):
     rng = np.random.default_rng(7)
     outputs = torch.from_numpy(rng.standard_normal((D, T, H, C)).astype(np.float32))
     lses = torch.from_numpy((rng.standard_normal((D, T, H)) * 3).astype(np.float32))
@@ -80,8 +77,7 @@ def test_vspace_merge_is_the_latent_merge_then_w_uv(monkeypatch, lse_ag, chunks)
     for k, val in {
         "TPU_DCP_MERGE_VSPACE_FUSED": True,
         "TPU_DCP_LSE_MERGE_A2A": False,
-        "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED": False,
-        "TPU_DCP_MERGE_CHUNKED": chunks,
+        "TPU_DCP_MERGE_CHUNKED": 2,
         "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS": 0,
         "TPU_DCP_MERGE_CHUNKED_SMALL": 0,
         "TPU_DCP_MERGE_CHUNKED_LSE_AG": lse_ag,
@@ -91,12 +87,6 @@ def test_vspace_merge_is_the_latent_merge_then_w_uv(monkeypatch, lse_ag, chunks)
         "TPU_DCP_RS_OUT_PRECISION": False,
     }.items():
         monkeypatch.setattr(cp_mla.envs, k, val, raising=False)
-    if chunks == 1:
-        monkeypatch.setattr(
-            cp_mla, "get_dcp_group", lambda: _Group(outputs, lses, w_uv, 0)
-        )
-        assert not cp_mla.vspace_fused_applies(T, True)
-        monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED", True)
     merged = torch.logsumexp(lses.double(), dim=0)
     w = torch.exp(lses.double() - merged)  # [D, T, H]
     latent = torch.einsum("dth,dthc->thc", w.nan_to_num(0), outputs.double())
@@ -110,94 +100,12 @@ def test_vspace_merge_is_the_latent_merge_then_w_uv(monkeypatch, lse_ag, chunks)
             outputs[rank], lses[rank], w_uv, None
         )
         assert got.shape == (T, LOCAL, V)
-        assert group.done == T
         torch.testing.assert_close(
             got.double(),
             want[:, rank * LOCAL : (rank + 1) * LOCAL],
             rtol=1e-4,
             atol=1e-4,
         )
-
-
-@pytest.mark.parametrize("lse_ag,merge_pieces", [(False, 0), (True, 0), (True, 2)])
-def test_vspace_merge_pipeline_orders_tc_and_sc_chunks(
-    monkeypatch, lse_ag, merge_pieces
-):
-    """Chunked V-space merge orders each chunk's TensorCore operand after the
-    prior chunk's operand (`out_c` after `x_{c-1}`) and each chunk's
-    SparseCore reduce-scatter after the prior chunk's reduce-scatter output
-    (`x_c` after `pieces[c-1]`)."""
-    rng = np.random.default_rng(19)
-    chunks = 4
-    tokens = 8 * chunks
-    step = tokens // chunks
-    outputs = torch.from_numpy(
-        rng.standard_normal((D, tokens, H, C)).astype(np.float32)
-    )
-    lses = torch.from_numpy(
-        (rng.standard_normal((D, tokens, H)) * 3).astype(np.float32)
-    )
-    w_uv = torch.from_numpy(rng.standard_normal((H, C, V)).astype(np.float32))
-    for k, val in {
-        "TPU_DCP_MERGE_VSPACE_FUSED": True,
-        "TPU_DCP_LSE_MERGE_A2A": False,
-        "TPU_DCP_MERGE_CHUNKED": chunks,
-        "TPU_DCP_MERGE_CHUNKED_MIN_TOKENS": 0,
-        "TPU_DCP_MERGE_CHUNKED_SMALL": 0,
-        "TPU_DCP_MERGE_CHUNKED_LSE_AG": lse_ag,
-        "TPU_DCP_MERGE_CHUNKED_LSE_AG_MAX_TOKENS": 0,
-        "TPU_DCP_MLA_MERGE_PIECES": merge_pieces,
-        "TPU_DCP_MERGE_RS_BF16": 0,
-        "TPU_DCP_RS_OUT_PRECISION": False,
-    }.items():
-        monkeypatch.setattr(cp_mla.envs, k, val, raising=False)
-
-    after_edges: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-    monkeypatch.setattr(
-        cp_mla,
-        "_after",
-        lambda x, dep: after_edges.append((tuple(x.shape), tuple(dep.shape))) or x,
-    )
-
-    merged = torch.logsumexp(lses.double(), dim=0)
-    w = torch.exp(lses.double() - merged)
-    latent = torch.einsum("dth,dthc->thc", w.nan_to_num(0), outputs.double())
-    want = torch.einsum("thc,hcv->thv", latent, w_uv.double())
-
-    rank = 1
-
-    class _SizedGroup(_Group):
-        def all_gather(self, tensor, dim=0):
-            n = tensor.shape[1]
-            own = self.lses[self.rank_in_group]
-            for off in range(0, tokens - n + 1):
-                if torch.equal(own[off : off + n], tensor[0]):
-                    return self.lses[:, off : off + n].clone()
-            raise AssertionError("lse rows not found")
-
-    group = _SizedGroup(outputs, lses, w_uv, rank)
-    monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: group)
-    got = cp_mla.merge_lse_partials_scatter_heads_vspace(
-        outputs[rank], lses[rank], w_uv, None
-    )
-    torch.testing.assert_close(
-        got.double(),
-        want[:, rank * LOCAL : (rank + 1) * LOCAL],
-        rtol=1e-4,
-        atol=1e-4,
-    )
-    # 1. Each chunk c >= 1 orders its latent slice `(step, H, C)` after the
-    #    previous chunk's V-space operand `(H, step, V)`:
-    tc_barriers = [e for e in after_edges if e == ((step, H, C), (H, step, V))]
-    assert len(tc_barriers) == chunks - 1
-    # 2. Each chunk c >= 1 orders its V-space reduce-scatter operand `(H, step, V)`
-    #    after the previous chunk's reduce-scattered output `(step, LOCAL, V)`:
-    rs_barriers = [e for e in after_edges if e == ((H, step, V), (step, LOCAL, V))]
-    assert len(rs_barriers) == chunks - 1
-    # 3. With MERGE_PIECES=2, the `rest` LSE gather `(tokens - step, H)` is also
-    #    ordered after chunk 0's V-space operand `(H, step, V)`:
-    if lse_ag and merge_pieces >= 2:
-        assert ((tokens - step, H), (H, step, V)) in after_edges
 
 
 @pytest.mark.tpu_test
@@ -293,34 +201,17 @@ def _operands(monkeypatch, row_pairs, merge, rows, roll=False):
     return got, sorted({tuple(v[0].shape) for v in shards.values()})
 
 
-def _unchunked_merge(monkeypatch):
-    """merge_lse_partials_scatter_heads_vspace's unsplit branch
-    (TPU_DCP_MERGE_VSPACE_FUSED_UNCHUNKED) behind `_operands`' merge call."""
-    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_MERGE_CHUNKED", 1, raising=False)
-    monkeypatch.setattr(cp_mla.envs, "TPU_DCP_RS_OUT_PRECISION", False, raising=False)
-
-    def merge(output, lse, group, chunks, rs_dtype, vspace):
-        monkeypatch.setattr(cp_mla, "get_dcp_group", lambda: group)
-        return cp_mla.merge_lse_partials_scatter_heads_vspace(output, lse, *vspace)
-
-    return merge
-
-
 @pytest.mark.parametrize(
     "path, pieces",
-    [("per_chunk", 0), ("gathered_once", 0), ("gathered_once", 2), ("unchunked", 0)],
+    [("per_chunk", 0), ("gathered_once", 0), ("gathered_once", 2)],
 )
 def test_row_paired_lse_gather_gives_the_row_major_operand_bit_for_bit(
     monkeypatch, path, pieces
 ):
-    merge = (
-        _unchunked_merge(monkeypatch)
-        if path == "unchunked"
-        else {
-            "per_chunk": cp_mla._merge_chunked,
-            "gathered_once": cp_mla._merge_chunked_lse_gathered,
-        }[path]
-    )
+    merge = {
+        "per_chunk": cp_mla._merge_chunked,
+        "gathered_once": cp_mla._merge_chunked_lse_gathered,
+    }[path]
     for k, val in {
         "TPU_DCP_MERGE_CHUNKED_LSE_AG": False,
         "TPU_DCP_MLA_MERGE_PIECES": pieces,

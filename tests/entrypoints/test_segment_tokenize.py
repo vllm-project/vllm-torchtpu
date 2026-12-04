@@ -9,9 +9,7 @@ import multiprocessing
 import os
 import random
 import struct
-import sys
 
-import fastokens
 import pytest
 import tokenizers
 from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers, trainers
@@ -110,12 +108,10 @@ def _random_text(rng, n_parts):
     return "".join(out)
 
 
-@pytest.mark.parametrize("fast", [False, True])
-def test_toy_tokenizer_matches_full_encode(fast):
+def test_toy_tokenizer_matches_full_encode():
     tok = _toy_tokenizer()
     assert SegmentTokenizer.eligible(tok) is None
-    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, use_fastokens=fast)
-    assert isinstance(seg._miss_encoder, fastokens.Tokenizer) == fast
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000)
     rng = random.Random(0)
     for i in range(3000):
         text = _random_text(rng, rng.randrange(1, 40))
@@ -126,10 +122,9 @@ def test_toy_tokenizer_matches_full_encode(fast):
     assert seg.hits > 0 and seg.misses > 0
 
 
-@pytest.mark.parametrize("fast", [False, True])
-def test_edge_inputs(fast):
+def test_edge_inputs():
     tok = _toy_tokenizer()
-    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, use_fastokens=fast)
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000)
     for text in [
         "",
         "<|user|>",
@@ -165,12 +160,9 @@ def _interleaved_turns(rng, conversations=6, turns=10):
         yield prompts[c]
 
 
-@pytest.mark.parametrize("fast", [False, True])
-def test_prefix_reuse_matches_full_encode(fast):
+def test_prefix_reuse_matches_full_encode():
     tok = _toy_tokenizer()
-    seg = SegmentTokenizer(
-        tok, max_cached_tokens=10_000, max_prompts=8, use_fastokens=fast
-    )
+    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, max_prompts=8)
     reused = 0
     for text in _interleaved_turns(random.Random(4)):
         ids, from_prompt = seg.encode_reusing(text)
@@ -214,15 +206,6 @@ def test_shared_backend_truncation_does_not_leak():
     want = tok.encode(text, add_special_tokens=False).ids
     tok.enable_truncation(max_length=3)
     assert seg.encode(text) == want
-
-
-def test_fastokens_load_failure_keeps_hf_encoder(monkeypatch):
-    monkeypatch.setitem(sys.modules, "fastokens", None)
-    tok = _toy_tokenizer()
-    seg = SegmentTokenizer(tok, max_cached_tokens=10_000, use_fastokens=True)
-    assert seg._miss_encoder is seg._backend
-    text = "<|user|>" + CORPUS
-    assert seg.encode(text) == tok.encode(text, add_special_tokens=False).ids
 
 
 @pytest.mark.parametrize("flag", ["lstrip", "rstrip", "single_word", "normalized"])
@@ -272,13 +255,11 @@ def _conversation(rng, n_msgs, words):
     return msgs
 
 
-@pytest.mark.parametrize("fast", [False, True])
-def test_glm_chat_prompts_match_full_encode(fast):
+def test_glm_chat_prompts_match_full_encode():
     hf = _glm_tokenizer()
     backend = hf.backend_tokenizer
     assert SegmentTokenizer.eligible(backend) is None
-    seg = SegmentTokenizer(backend, max_cached_tokens=1 << 22, use_fastokens=fast)
-    assert isinstance(seg._miss_encoder, fastokens.Tokenizer) == fast
+    seg = SegmentTokenizer(backend, max_cached_tokens=1 << 22)
     rng = random.Random(2)
     for _ in range(40):
         msgs = _conversation(rng, rng.randrange(1, 30), 300)

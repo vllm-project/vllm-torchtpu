@@ -281,18 +281,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_SHARDED_LOAD_SYNC_EVERY",
     # A host memory log line every N seconds from a side thread.
     "TPU_HOST_MEMORY_LOG_S",
-    # A profiler window over serving steps; the programs are the same.
-    "TPU_AUTO_PROFILE_START_STEP",
-    "TPU_AUTO_PROFILE_NUM_STEPS",
-    "TPU_AUTO_PROFILE_DIR",
     "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
     # Scheduler prefix-cache hit length only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
-    # Offloading tier entries and hit length only.
-    "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
     # Order of the scheduler's waiting queue only.
     "TPU_PREFIX_AWARE_RANK_WITH_TIER",
     # Offloading tier LRU order only.
@@ -307,7 +301,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-side prompt path only: API-server tokenization and prompt checks,
     # and the prompt ids and block hashes the engine core receives.
     "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS",
-    "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS",
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
     "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR",
     "VLLM_TPU_SEND_NEW_PROMPT_IDS",
@@ -335,7 +328,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
     "vllm_torchtpu/layers/adapter/cp_mla_attention.py",
-    "vllm_torchtpu/layers/adapter/turboquant_attention.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a

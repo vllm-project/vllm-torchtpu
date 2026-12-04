@@ -658,9 +658,6 @@ _FP4_MOE_DTYPES = frozenset({"fp4", "e2m1", "float4_e2m1fn_x2"})
 
 
 def _early_moe_requant_enabled() -> bool:
-    explicit = envs.VLLM_TPU_MOE_EARLY_REQUANT
-    if explicit is not None:
-        return explicit
     return (envs.MOE_REQUANTIZE_WEIGHT_DTYPE or "").lower() in _FP4_MOE_DTYPES
 
 

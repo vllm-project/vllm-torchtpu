@@ -100,16 +100,6 @@ def kv_only_unsupported_reason(mtp: Any) -> str | None:
         return "the Kimi fused MLA preprocess is not mirrored"
     if getattr(wrapper.indexer, "indexer_op", None) is None:
         return "the MTP indexer has no indexer op"
-    mla_layer = getattr(wrapper, "mla_attn", None)
-    kv_dtype = getattr(mla_layer, "kv_cache_dtype", None)
-    if kv_dtype is not None:
-        from vllm_torchtpu.layers.core import turboquant
-
-        if (
-            turboquant.is_turboquant_kv_cache_dtype(kv_dtype)
-            and str(kv_dtype).strip().lower() not in turboquant.MLA_TURBOQUANT_PRESETS
-        ):
-            return f"unsupported TurboQuant MLA KV cache dtype {kv_dtype!r}"
     return _not_the_mirrored_classes(mtp, layer, wrapper)
 
 
@@ -297,7 +287,6 @@ def write_caches_dcp(
     interleave_size: int,
     kv_cache_mode: str | None,
     k_write_compact: bool = False,
-    tq_tables: Any = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Write one step's MLA latents and indexer-K rows into DCP position-
     sharded caches (global arrays: caches sharded over the DCP axis, rows and
@@ -323,12 +312,6 @@ def write_caches_dcp(
     nope_spec, rope_spec = mla_kv_spec
 
     def _local(nope_, rope_, kv_c_, k_pe_, sl_, bt_, qsl_, *rank_):
-        if tq_tables is not None:
-            from vllm_torchtpu.layers.core.attention_interface import (
-                _tq_pack_sparse_mla_latent,
-            )
-
-            kv_c_, k_pe_ = _tq_pack_sparse_mla_latent(kv_c_, k_pe_, tq_tables)
         rank = rank_[0][0] if rank_ else cp_rank_as_data(ax, dcp_size)
         return kv_cache_utils.update_sparse_mla_kv_cache_dcp(
             nope_,
@@ -402,7 +385,6 @@ def write_caches(
     mla_kv_spec: tuple[Any, Any],
     mesh: Any,
     kv_cache_mode: str | None,
-    tq_tables: Any = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """The unsharded twin of `write_caches_dcp`: the replicated shard_map
     `sparse_mla_attention` runs around `update_sparse_mla_kv_cache`, and the
@@ -412,12 +394,6 @@ def write_caches(
     nope_spec, rope_spec = mla_kv_spec
 
     def _local(nope_, rope_, kv_c_, k_pe_, sl_, bt_, qsl_):
-        if tq_tables is not None:
-            from vllm_torchtpu.layers.core.attention_interface import (
-                _tq_pack_sparse_mla_latent,
-            )
-
-            kv_c_, k_pe_ = _tq_pack_sparse_mla_latent(kv_c_, k_pe_, tq_tables)
         return kv_cache_utils.update_sparse_mla_kv_cache(
             nope_,
             rope_,
@@ -474,7 +450,6 @@ class _KvOnlyWriteOp:
         from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
             pcp_streaming_jax_op,
         )
-        from vllm_torchtpu.layers.core import turboquant
 
         self.wrapper = wrapper
         self.mla_layer = wrapper.mla_attn
@@ -490,8 +465,6 @@ class _KvOnlyWriteOp:
             )
         self.dcp_size = dcp_size
         mla_layer = self.mla_layer
-        self._is_tq = bool(impl._is_turboquant(mla_layer))
-        tq_tables = turboquant.make_mla_latent_tables() if self._is_tq else None
         kv_cache_mode = (
             envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
             if envs.is_indexer_kv_cache_mode_explicit()
@@ -525,7 +498,6 @@ class _KvOnlyWriteOp:
                     interleave_size=interleave,
                     kv_cache_mode=kv_cache_mode,
                     k_write_compact=k_write_compact,
-                    tq_tables=tq_tables,
                 )
 
             # Fixed arity: torch custom-op schemas take no varargs.
@@ -595,8 +567,6 @@ class _KvOnlyWriteOp:
             if envs.TPU_DCP_RANK_OPERAND:
                 self.rank_tensor = dcp_rank_operand()
             op_name = f"pallas::mtp_kv_only_write_dcp_{name}"
-            if self._is_tq:
-                op_name += "_tq"
             fn = _write_dcp_jax
             if self.rank_tensor is not None:
                 op_name += "_rank"
@@ -643,14 +613,10 @@ class _KvOnlyWriteOp:
                     mla_kv_spec=mla_layer.mla_kv_spec,
                     mesh=mesh,
                     kv_cache_mode=kv_cache_mode,
-                    tq_tables=tq_tables,
                 )
 
-            op_name = f"pallas::mtp_kv_only_write_{name}"
-            if self._is_tq:
-                op_name += "_tq"
             self.jax_op = pallas.jax_op(
-                op_name,
+                f"pallas::mtp_kv_only_write_{name}",
                 _write_jax,
                 donate_argnums=(0, 1, 2),
             )
@@ -689,20 +655,8 @@ class _KvOnlyWriteOp:
                 f"{layer.layer_name!r} or {idx_prefix!r}"
             )
 
-        is_tq = getattr(self, "_is_tq", None)
-        if is_tq is None:
-            is_tq_fn = getattr(self.impl, "_is_turboquant", None)
-            is_tq = bool(is_tq_fn(layer)) if is_tq_fn is not None else False
         _, k_scale, _ = self.impl._get_kv_scales(layer)
-        if is_tq:
-            # Mirror PallasMLAttentionBackendImpl.forward: kv_c_normed stays
-            # unquantized and is packed to 4-bit codes + bf16 norm inside the
-            # JAX op; only k_pe takes the fp8 cache format.
-            assert k_scale is not None
-            k_pe_q, _ = quantize_kv(
-                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
-            )
-        elif layer.kv_cache_quantized_dtype is not None:
+        if layer.kv_cache_quantized_dtype is not None:
             assert k_scale is not None
             kv_c_normed, _ = quantize_kv(
                 layer.kv_cache_quantized_dtype, kv_c_normed, value=None, k_scale=k_scale

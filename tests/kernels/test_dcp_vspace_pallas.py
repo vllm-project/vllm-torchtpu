@@ -103,20 +103,6 @@ def test_fused_vspace_weighted_hm_race_checked_and_nan_safe(
     np.testing.assert_array_equal(got[:, 5, :], 0.0)
     np.testing.assert_array_equal(got[2, tokens - 3, :], 0.0)
 
-    view_dt = np.uint16 if out_dtype == jnp.bfloat16 else np.uint32
-    ref_bits = np.asarray(actual).view(view_dt)
-    for fast_mode in (1, 2):
-        fast = fused_vspace_weighted_hm(
-            o,
-            w,
-            w_uv,
-            w_scale,
-            out_dtype=out_dtype,
-            fast_mode=fast_mode,
-            interpret=pltpu.InterpretParams(detect_races=True),
-        )
-        np.testing.assert_array_equal(np.asarray(fast).view(view_dt), ref_bits)
-
 
 @pytest.mark.parametrize("tokens", [128, 256, 512, 2048])
 @pytest.mark.parametrize("scaled", [False, True])

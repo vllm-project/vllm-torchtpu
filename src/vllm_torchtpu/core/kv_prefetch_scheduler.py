@@ -36,16 +36,14 @@ When a slot frees, FCFS selection serves ``skipped_waiting`` (the held
 requests) first, so a KV-ready request takes the slot on the same step. Ported
 from the Qwen3.5 PrefixAwareScheduler's decode prefetch.
 
-XCLIMB_SCHED_MAX_RUNNING_REQS=M > 0 (unset or 0 = off) caps a consumer's running
-set at M below ``--max-num-seqs``, which DCP decode warmup keeps at 16 or more.
-A proxy that admits more requests than M (PROXY_DECODE_MAX_INFLIGHT > M) then
-leaves the excess waiting on the decode, where N > 0 prefetches its KV behind
-the running set. The variable is host-only: it is not in the plugin's compile
-environment and the compile-cache keys skip ``XCLIMB_*``.
+XCLIMB_SCHED_KV_PREFETCH_WAITING=N, when set, overrides
+TPU_SCHED_KV_PREFETCH_WAITING. The variable is host-only: it is not in the
+plugin's compile environment and the compile-cache keys skip ``XCLIMB_*``.
 """
 
 import os
 import time
+from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -60,11 +58,9 @@ logger = init_logger(__name__)
 _NO_ROOM = 1 << 40
 
 
-def _max_running_reqs_override() -> int:
-    """XCLIMB_SCHED_MAX_RUNNING_REQS (0 when unset or empty); see the module
-    docstring."""
-    raw = os.getenv("XCLIMB_SCHED_MAX_RUNNING_REQS", "").strip()
-    return max(0, int(raw)) if raw else 0
+# Type the mixin against the Scheduler it extends; at runtime it stays a
+# plain mixin so the MRO is the same for both subclasses.
+_SchedulerBase = Scheduler if TYPE_CHECKING else object
 
 
 def _prefetch_waiting_override() -> int | None:
@@ -74,14 +70,7 @@ def _prefetch_waiting_override() -> int | None:
     return max(0, int(raw)) if raw else None
 
 
-def _prefetch_reserve_blocks_override() -> int | None:
-    """XCLIMB_SCHED_KV_PREFETCH_RESERVE_BLOCKS (None when unset or empty):
-    host-only override of TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS."""
-    raw = os.getenv("XCLIMB_SCHED_KV_PREFETCH_RESERVE_BLOCKS", "").strip()
-    return max(0, int(raw)) if raw else None
-
-
-class _KvPrefetchMixin:
+class _KvPrefetchMixin(_SchedulerBase):
     """Overrides for vLLM's Scheduler; see the module docstring."""
 
     _LOG_INTERVAL_S = 60.0
@@ -104,22 +93,8 @@ class _KvPrefetchMixin:
             logger.info(
                 "TPU_SCHED_KV_PREFETCH_WAITING=%d ignored: not a KV consumer", n
             )
-        max_running = _max_running_reqs_override()
-        if consumer and 0 < max_running < self.max_num_running_reqs:
-            logger.info(
-                "XCLIMB_SCHED_MAX_RUNNING_REQS=%d: running set capped below "
-                "max_num_seqs=%d",
-                max_running,
-                self.max_num_running_reqs,
-            )
-            self.max_num_running_reqs = max_running
         self._kv_prefetch_n = n if consumer else 0
-        reserve_override = _prefetch_reserve_blocks_override()
-        self._kv_prefetch_reserve = (
-            int(envs.TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS)
-            if reserve_override is None
-            else reserve_override
-        )
+        self._kv_prefetch_reserve = int(envs.TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS)
         # The real running cap while a lifted step runs, else None.
         self._kv_prefetch_cap: int | None = None
         self._kv_prefetch_lifted = 0
@@ -140,35 +115,25 @@ class _KvPrefetchMixin:
 
     def _kv_prefetch_at_cap(self) -> bool:
         cap = self._kv_prefetch_cap
-        return (
-            cap is not None
-            and len(self.running) + self.num_waiting_for_streaming_input >= cap
-        )
+        return cap is not None and self._kv_prefetch_num_running() >= cap
 
     def _kv_prefetch_num_held(self) -> int:
         """Requests holding blocks for an async load (loading or loaded) that
         have not run yet."""
-        inflight = self._inflight_prefills
-        if not inflight:
-            return 0
-        running_status = RequestStatus.RUNNING
-        held = 0
-        for r in inflight:
-            if r.status != running_status:
-                held += 1
-        return held
+        return sum(
+            1 for r in self._inflight_prefills if r.status != RequestStatus.RUNNING
+        )
 
     def schedule(self, *args, **kwargs):
         cap = self.max_num_running_reqs
         if (
             not self._kv_prefetch_n
-            or len(self.running) + self.num_waiting_for_streaming_input < cap
+            or self._kv_prefetch_num_running() < cap
             or not self.waiting
+            or self._kv_prefetch_num_held() >= self._kv_prefetch_n
         ):
             return super().schedule(*args, **kwargs)
         held = self._kv_prefetch_num_held()
-        if held >= self._kv_prefetch_n:
-            return super().schedule(*args, **kwargs)
         self._kv_prefetch_cap = cap
         # Any value above the cap lets the stock loop reach the waiting queue;
         # the overrides below keep the running set at the cap.

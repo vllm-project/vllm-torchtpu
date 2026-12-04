@@ -50,7 +50,6 @@ from vllm_torchtpu.kernels.mla import kv_cache_utils  # noqa: E402
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_kernel  # noqa: E402
 from vllm_torchtpu.kernels.mla.sparse import native_sc_gather  # noqa: E402
 from vllm_torchtpu.layers.core import attention_interface  # noqa: E402
-from vllm_torchtpu.layers.core import turboquant as tq  # noqa: E402
 
 ATOM_ENV = "TPU_DCP_MLA_MIXED_GATHER_ATOMS"
 EARLY_ENV = "TPU_MLA_GATHER_EARLY_DMA"
@@ -335,7 +334,6 @@ def _simulate_sc_gather_exact(
     kv_write: np.ndarray | None = None,
     packed_rope: bool = False,
     packed_out: bool = False,
-    nope_words: int = 128,
     early_dma: bool = False,
 ):
     """Exact per-owner simulation of `native_sc_gather._kernel` and
@@ -352,7 +350,7 @@ def _simulate_sc_gather_exact(
         if packed_rope
         else native_sc_gather.ROPE_WORDS
     )
-    nope_flat = nope_cache.reshape(-1, nope_words).copy()
+    nope_flat = nope_cache.reshape(-1, 128).copy()
     rope_flat = rope_cache.reshape(-1, rope_words).copy()
     flat_idx = indices.reshape(-1)
     assert flat_idx.size == out_size
@@ -374,11 +372,11 @@ def _simulate_sc_gather_exact(
                 tok = subcore + k * native_sc_gather.NUM_SUBCORES
                 dst = int(kv_write[2 * tp + tok, 0].view(np.int32)) - 1
                 if 0 <= dst < nope_flat.shape[0]:
-                    nope_flat[dst] = kv_write[tok, :nope_words]
+                    nope_flat[dst] = kv_write[tok]
                     rope_flat[dst] = kv_write[tp + tok, :rope_words]
 
     poison = np.uint32(0x7F7F7F7F)
-    nope_out = np.full((out_size * nope_words // 128, 128), poison, dtype=np.uint32)
+    nope_out = np.full((out_size, 128), poison, dtype=np.uint32)
     rope_rows = (
         native_sc_gather.PACKED_OUT_ROWS
         if packed_out
@@ -419,20 +417,7 @@ def _simulate_sc_gather_exact(
                     * native_sc_gather.OCCURRENCES_PER_ATOM
                 ]
                 global_atom = lb * apb + atom
-                if nope_words == 64:
-                    raw = nope_flat[a_idx]
-                    x, y = native_sc_gather._delta_swap(
-                        jnp.asarray(raw[0::2]),
-                        jnp.asarray(raw[1::2]),
-                        16,
-                        jnp.uint32(0x0000FFFF),
-                    )
-                    paired = np.concatenate([np.asarray(x), np.asarray(y)], axis=-1)
-                    nope_out[global_atom * 32 : (global_atom + 1) * 32] = paired
-                else:
-                    nope_out[global_atom * 64 : (global_atom + 1) * 64] = nope_flat[
-                        a_idx
-                    ]
+                nope_out[global_atom * 64 : (global_atom + 1) * 64] = nope_flat[a_idx]
                 r_raw = rope_flat[a_idx].reshape(16, 4, rope_words)
                 bands = native_sc_gather.transpose_quad(
                     [jnp.asarray(r_raw[:, t, :]) for t in range(4)]
@@ -487,26 +472,25 @@ def _simulate_sc_gather_exact(
 
 
 @pytest.mark.parametrize(
-    ("nope_words", "packed_rope", "packed_out"),
+    ("packed_rope", "packed_out"),
     [
-        pytest.param(64, False, False, id="tq_nw64"),
-        pytest.param(128, False, False, id="fp8_nw128"),
-        pytest.param(128, True, False, id="fp8_packed_rope"),
-        pytest.param(128, True, True, id="fp8_packed_rope_packed_out"),
+        pytest.param(False, False, id="fp8_nw128"),
+        pytest.param(True, False, id="fp8_packed_rope"),
+        pytest.param(True, True, id="fp8_packed_rope_packed_out"),
     ],
 )
 @pytest.mark.parametrize("num_live", [0, 1024, 30720, 32768, 35840, 40960])
 def test_sc_gather_schedule_0ulp_across_atoms_and_early_dma(
-    nope_words, packed_rope, packed_out, num_live
+    packed_rope, packed_out, num_live
 ):
     """Exact schedule parity for T=112 across a16, a8, a4, a2, a1 and
     early_dma=False/True with kv_write planting step rows at owner batch 0."""
-    rng = np.random.default_rng(20261126 + nope_words + num_live)
+    rng = np.random.default_rng(20261126 + 128 + num_live)
     t_bucket, topk = 112, 2048
     out_size = t_bucket * topk
     pages, page_size = 8, 256
     num_tokens_cache = pages * page_size
-    nope_rows_per_page = page_size * nope_words // 128
+    nope_rows_per_page = page_size
     rope_rows_per_page = page_size // (8 if packed_rope else 4)
     nope_cache = rng.integers(
         0, 1 << 31, (pages, nope_rows_per_page, 128), dtype=np.uint32
@@ -517,7 +501,7 @@ def test_sc_gather_schedule_0ulp_across_atoms_and_early_dma(
     dst_rows = rng.integers(-2, num_tokens_cache, (t_bucket,), dtype=np.int32)
     dst_rows[:16] = np.arange(16, dtype=np.int32)
     dst_rows[16:24] = -1
-    w_nope = rng.integers(0, 1 << 31, (t_bucket, nope_words), dtype=np.uint32)
+    w_nope = rng.integers(0, 1 << 31, (t_bucket, 128), dtype=np.uint32)
     w_rope = rng.integers(
         0,
         1 << 31,
@@ -548,10 +532,9 @@ def test_sc_gather_schedule_0ulp_across_atoms_and_early_dma(
         kv_write=kv_write,
         packed_rope=packed_rope,
         packed_out=packed_out,
-        nope_words=nope_words,
         early_dma=False,
     )
-    live_nope_rows = num_live * nope_words // 128
+    live_nope_rows = num_live
     live_rope_rows = num_live // (8 if packed_out else 4)
 
     for atoms in (16, 8, 4, 2, 1):
@@ -566,7 +549,6 @@ def test_sc_gather_schedule_0ulp_across_atoms_and_early_dma(
                 kv_write=kv_write,
                 packed_rope=packed_rope,
                 packed_out=packed_out,
-                nope_words=nope_words,
                 early_dma=early,
             )
             np.testing.assert_array_equal(
@@ -585,7 +567,6 @@ def test_sc_gather_schedule_0ulp_across_atoms_and_early_dma(
 def _build_mixed_attention_inputs(
     num_tokens: int,
     *,
-    turboquant: bool,
     packed_rope: bool,
     seed: int,
 ):
@@ -606,59 +587,34 @@ def _build_mixed_attention_inputs(
         rng.standard_normal((num_tokens, heads, rope_dim)) * 0.25, jnp.bfloat16
     )
 
-    if turboquant:
-        tables = tq.make_mla_latent_tables()
-        lat = jnp.asarray(rng.standard_normal((cache_tokens, lkv)) * 0.5, jnp.bfloat16)
-        k_pe = jnp.asarray(
-            rng.standard_normal((cache_tokens, rope_dim)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        codes, rope_row = attention_interface._tq_pack_sparse_mla_latent(
-            lat, k_pe, tables
-        )
-        nope_packed = kv_cache_utils.pack_tokens(codes, tq.MLA_TQ_NOPE_BYTES)
-        rope_packed = kv_cache_utils.pack_tokens(rope_row, 128)
-        cache_nope = nope_packed.reshape(total_pages, page_size // 2, 128)
-        cache_rope = rope_packed.reshape(total_pages, page_size // 4, 128)
-        new_lat = jnp.asarray(
-            rng.standard_normal((num_tokens, lkv)) * 0.5, jnp.bfloat16
-        )
-        new_kpe = jnp.asarray(
-            rng.standard_normal((num_tokens, rope_dim)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        new_codes, new_rope_row = attention_interface._tq_pack_sparse_mla_latent(
-            new_lat, new_kpe, tables
-        )
-        w_nope = attention_interface._pack_lane_dense(new_codes, tq.MLA_TQ_NOPE_BYTES)
-        w_rope = attention_interface._pack_lane_dense(new_rope_row, 128)
+    kv_nope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, lkv)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    kv_rope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, rope_dim)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    nope_packed = kv_cache_utils.pack_tokens(kv_nope_fp8, lkv)
+    if packed_rope:
+        rope_packed = kv_cache_utils.pack_tokens(kv_rope_fp8, 64)
+        cache_rope = rope_packed.reshape(total_pages, page_size // 8, 128)
     else:
-        kv_nope_fp8 = jnp.asarray(
-            rng.standard_normal((cache_tokens, lkv)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        kv_rope_fp8 = jnp.asarray(
-            rng.standard_normal((cache_tokens, rope_dim)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        nope_packed = kv_cache_utils.pack_tokens(kv_nope_fp8, lkv)
-        if packed_rope:
-            rope_packed = kv_cache_utils.pack_tokens(kv_rope_fp8, 64)
-            cache_rope = rope_packed.reshape(total_pages, page_size // 8, 128)
-        else:
-            rope_pad = jnp.pad(kv_rope_fp8, ((0, 0), (0, 64)))
-            rope_packed = kv_cache_utils.pack_tokens(rope_pad, 128)
-            cache_rope = rope_packed.reshape(total_pages, page_size // 4, 128)
-        cache_nope = nope_packed.reshape(total_pages, page_size, 128)
-        new_nope_fp8 = jnp.asarray(
-            rng.standard_normal((num_tokens, lkv)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        new_rope_fp8 = jnp.asarray(
-            rng.standard_normal((num_tokens, rope_dim)) * 0.5, jnp.float32
-        ).astype(jnp.float8_e4m3fn)
-        w_nope = attention_interface._pack_lane_dense(new_nope_fp8, lkv)
-        if packed_rope:
-            w_rope = attention_interface._pack_lane_dense(new_rope_fp8, 64)
-        else:
-            w_rope = attention_interface._pack_lane_dense(
-                jnp.pad(new_rope_fp8, ((0, 0), (0, 64))), 128
-            )
+        rope_pad = jnp.pad(kv_rope_fp8, ((0, 0), (0, 64)))
+        rope_packed = kv_cache_utils.pack_tokens(rope_pad, 128)
+        cache_rope = rope_packed.reshape(total_pages, page_size // 4, 128)
+    cache_nope = nope_packed.reshape(total_pages, page_size, 128)
+    new_nope_fp8 = jnp.asarray(
+        rng.standard_normal((num_tokens, lkv)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    new_rope_fp8 = jnp.asarray(
+        rng.standard_normal((num_tokens, rope_dim)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    w_nope = attention_interface._pack_lane_dense(new_nope_fp8, lkv)
+    if packed_rope:
+        w_rope = attention_interface._pack_lane_dense(new_rope_fp8, 64)
+    else:
+        w_rope = attention_interface._pack_lane_dense(
+            jnp.pad(new_rope_fp8, ((0, 0), (0, 64))), 128
+        )
 
     page_indices = jnp.arange(total_pages, dtype=jnp.int32)
     cu_q_lens = jnp.arange(0, num_tokens + 1, 4, dtype=jnp.int32)
@@ -700,18 +656,15 @@ def _build_mixed_attention_inputs(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "turboquant", "packed_rope", "packed_gather", "mixed_fused_prep"),
+    ("num_tokens", "packed_rope", "packed_gather", "mixed_fused_prep"),
     [
-        pytest.param(64, True, False, False, False, id="t64_tq_nw64"),
-        pytest.param(112, True, False, False, False, id="t112_tq_nw64"),
-        pytest.param(128, True, False, False, True, id="t128_tq_nw64_fusedprep"),
-        pytest.param(64, False, True, True, False, id="t64_fp8_nw128_packed"),
-        pytest.param(112, False, True, True, False, id="t112_fp8_nw128_packed"),
-        pytest.param(128, False, True, False, True, id="t128_fp8_nw128_fusedprep"),
+        pytest.param(64, True, True, False, id="t64_fp8_nw128_packed"),
+        pytest.param(112, True, True, False, id="t112_fp8_nw128_packed"),
+        pytest.param(128, True, False, True, id="t128_fp8_nw128_fusedprep"),
     ],
 )
 def test_mixed_live_attention_cpu_interpret_0ulp_across_atoms_and_early_dma(
-    num_tokens, turboquant, packed_rope, packed_gather, mixed_fused_prep
+    num_tokens, packed_rope, packed_gather, mixed_fused_prep
 ):
     """End-to-end `sparse_ragged_paged_attention` in Pallas CPU interpret mode
     with race detection: `sparsecore_atoms_per_batch` in {16, 8, 4, 2} and
@@ -719,9 +672,8 @@ def test_mixed_live_attention_cpu_interpret_0ulp_across_atoms_and_early_dma(
     output, LSE, and updated KV caches."""
     inp = _build_mixed_attention_inputs(
         num_tokens,
-        turboquant=turboquant,
         packed_rope=packed_rope,
-        seed=42 + num_tokens + int(turboquant) * 7,
+        seed=42 + num_tokens,
     )
 
     def run(atoms: int, early: bool):
@@ -762,7 +714,6 @@ def test_mixed_live_attention_cpu_interpret_0ulp_across_atoms_and_early_dma(
                 kv_write=inp["kv_write"],
                 packed_rope=packed_rope,
                 packed_gather=packed_gather,
-                turboquant=turboquant,
             )
             res = jax.block_until_ready(res)
             from jax._src.pallas.mosaic.interpret import interpret_pallas_call
@@ -786,7 +737,7 @@ def test_mixed_live_attention_cpu_interpret_0ulp_across_atoms_and_early_dma(
 def test_cpu_interpret_positive_control_catches_under_gather():
     """Positive control: deliberately under-gathering live slots poisons them
     with 0x7F7F7F7F and MUST fail bit-equality."""
-    inp = _build_mixed_attention_inputs(64, turboquant=True, packed_rope=False, seed=99)
+    inp = _build_mixed_attention_inputs(64, packed_rope=False, seed=99)
 
     def run(halve_live: bool):
         def gather_fn(*args, num_live_indices=None, **kwargs):
@@ -828,7 +779,6 @@ def test_cpu_interpret_positive_control_catches_under_gather():
                     mixed_live_gather=True,
                     mixed_live_widths=(192, 256, 384),
                     kv_write=inp["kv_write"],
-                    turboquant=True,
                 )
             )
             return np.asarray(out), np.asarray(lse)
@@ -845,15 +795,12 @@ def test_cpu_interpret_positive_control_catches_under_gather():
 
 @pytest.mark.parametrize("atoms", [16, 8, 4, 2])
 @pytest.mark.parametrize("early_dma", [False, True])
-@pytest.mark.parametrize(
-    ("nope_words", "packed_rope", "packed_out"),
-    [(64, False, False), (128, True, True)],
-)
+@pytest.mark.parametrize(("packed_rope", "packed_out"), [(True, True)])
 def test_tpu7x_deviceless_lowering_mixed_gather_atoms_and_early_dma(
-    monkeypatch, atoms, early_dma, nope_words, packed_rope, packed_out
+    monkeypatch, atoms, early_dma, packed_rope, packed_out
 ):
     """Verify TPU7x deviceless lowering emits the expected SparseCore gather
-    symbol across a16/a8/a4/a2 x early_dma x nw64/nw128 with kv_write."""
+    symbol across a16/a8/a4/a2 x early_dma with kv_write."""
     tpu7x_dev = AbstractDevice(device_kind="TPU7x", num_cores=1, platform="tpu")
     amesh = AbstractMesh(
         (1,), ("x",), axis_types=(AxisType.Auto,), abstract_device=tpu7x_dev
@@ -883,7 +830,6 @@ def test_tpu7x_deviceless_lowering_mixed_gather_atoms_and_early_dma(
             live_multiple=16 * 64,
             linear_indices=True,
             kv_write=w,
-            nope_words=nope_words,
             early_dma=early_dma,
             packed_rope=packed_rope,
             packed_out=packed_out,
@@ -897,7 +843,6 @@ def test_tpu7x_deviceless_lowering_mixed_gather_atoms_and_early_dma(
         )
     want_sym = (
         f"sc_native_sc_gather_a{atoms}_overlap_rope_"
-        f"{'' if nope_words == 128 else f'nw{nope_words}_'}"
         f"pipe_live_kvw"
         f"{'_packedrope' if packed_rope else ''}"
         f"{'_early' if early_dma else ''}"

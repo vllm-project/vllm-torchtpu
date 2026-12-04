@@ -19,7 +19,6 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     kv_cache_append,
     kv_cache_utils,
     metadata,
-    verify_share,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
     DEFAULT_BUFFER_COUNT,
@@ -60,7 +59,6 @@ __all__ = [
     "kv_cache_append",
     "kv_cache_utils",
     "metadata",
-    "verify_share",
     "MlaCase",
     "KVLayout",
     "DEFAULT_BUFFER_COUNT",

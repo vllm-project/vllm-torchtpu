@@ -245,7 +245,6 @@ def sample_on_shard(
     draft_rows: int | None = None,
     uniforms_on_shard: bool = False,
     need_top_p: bool = True,
-    topp_low_skip_bits: int = 0,
     use_small_coll: bool = False,
     precomputed_stats: torch.Tensor | None = None,
     probs_padded256: bool = False,
@@ -334,7 +333,6 @@ def sample_on_shard(
             probs,
             top_p,
             radix_bits,
-            low_skip_bits=topp_low_skip_bits,
             use_small_coll=use_small_coll,
             probs_padded256=probs_padded256,
         )
@@ -493,7 +491,6 @@ def vocab_parallel_spec_verify(
     verify_rows: int = 0,
     uniform_slice: bool = False,
     need_top_p: bool = True,
-    topp_low_skip_bits: int = 0,
     use_small_coll: bool = False,
     rng_key: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -528,8 +525,6 @@ def vocab_parallel_spec_verify(
         (`shard_columns`), before the verify_rows trim of ``recover_u``: a row
         slice of the full draw first would copy the trimmed rows at full width.
       need_top_p: static; when False, skip the top-p threshold search.
-      topp_low_skip_bits: static (TPU_SAMPLER_VP_TOPP_LOW_SKIP_BITS); low f32
-        mantissa bits skipped in the top-p radix search.
       use_small_coll: static (TPU_SAMPLER_VP_SMALL_COLL); route tiny f32
         collectives through the Pallas VMEM small collectives when armed.
       rng_key: optional int32[4] shared key; when given, draw only this rank's
@@ -622,7 +617,6 @@ def vocab_parallel_spec_verify(
         draft_rows=None if synthetic_mode else num_slots,
         uniforms_on_shard=use_on_shard,
         need_top_p=need_top_p,
-        topp_low_skip_bits=topp_low_skip_bits,
         use_small_coll=use_small_coll,
         rng_key=rng_key,
     )
@@ -672,7 +666,6 @@ def vocab_parallel_spec_verify_from_hidden(
     verify_rows: int = 0,
     uniform_slice: bool = False,
     need_top_p: bool = True,
-    topp_low_skip_bits: int = 0,
     use_small_coll: bool = False,
     rng_key: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -779,7 +772,6 @@ def vocab_parallel_spec_verify_from_hidden(
         draft_rows=None if synthetic_mode else num_slots,
         uniforms_on_shard=use_on_shard,
         need_top_p=need_top_p,
-        topp_low_skip_bits=topp_low_skip_bits,
         use_small_coll=use_small_coll,
         precomputed_stats=stats_payload,
         probs_padded256=True,

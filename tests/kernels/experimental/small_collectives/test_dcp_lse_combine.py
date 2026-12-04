@@ -270,34 +270,6 @@ def test_mesh_has_chip_pairs_1d_and_2d():
     assert not comb.mesh_has_chip_pairs(_FakeMesh(bad_lane, ("dcp_lane", "dcp")), "dcp")
 
 
-def test_clean_part_masks_inf_and_nan_padding():
-    raw_bf16 = jnp.zeros((16, 128), dtype=jnp.bfloat16)
-    raw_bf16 = raw_bf16.at[0, 0].set(jnp.bfloat16(2.5))
-    raw_bf16 = raw_bf16.at[0, 1].set(jnp.bfloat16(jnp.inf))
-    raw_bf16 = raw_bf16.at[0, 2].set(jnp.bfloat16(-jnp.inf))
-    raw_bf16 = raw_bf16.at[0, 3].set(jnp.bfloat16(jnp.nan))
-    raw_bf16 = raw_bf16.at[8:, :].set(jnp.bfloat16(-jnp.inf))
-    raw_i16 = jax.lax.bitcast_convert_type(raw_bf16, jnp.int16)
-    live_mask = (jnp.arange(16)[:, None] < 4).astype(jnp.int32)
-
-    # pltpu.bitcast only lowers inside a kernel, so run the helper in one
-    # (TPU interpret mode keeps this on the CPU lane).
-    def kernel(part_ref, mask_ref, out_ref):
-        out_ref[...] = comb._clean_part(part_ref[...], mask_ref[...] != 0)
-
-    cleaned = pl.pallas_call(
-        kernel,
-        out_shape=jax.ShapeDtypeStruct(raw_i16.shape, jnp.float32),
-        interpret=pltpu.InterpretParams(),
-    )(raw_i16, live_mask)
-    assert bool(jnp.all(jnp.isfinite(cleaned)))
-    assert float(cleaned[0, 0]) == 2.5
-    assert float(cleaned[0, 1]) == 0.0
-    assert float(cleaned[0, 2]) == 0.0
-    assert float(cleaned[0, 3]) == 0.0
-    assert float(jnp.max(jnp.abs(cleaned[4:, :]))) == 0.0
-
-
 def test_envs_defaults_and_oproj_limit_m(monkeypatch):
     from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.quantized_matmul import fp8_oproj_all_reduce
@@ -516,6 +488,7 @@ def test_multichip_tpu_dcp_online_lse_combine(mesh, mode, tokens):
                 rank=r,
                 live_tokens=lv,
                 out_vmem=False,
+                fast_pairs=(mode == "pairs"),
             ),
             mesh=mesh,
             in_specs=(P(AXIS), P(AXIS), P(AXIS), P()),
@@ -606,6 +579,7 @@ def _worker16_main():
                     num_cores=world,
                     axis="dcp",
                     mode=mode,
+                    fast_pairs=(mode == "pairs"),
                     rank=jnp.reshape(r, (1,)),
                     lane_axis="dcp_lane",
                     lane=jnp.reshape(ln_id, (1,)),
@@ -645,6 +619,7 @@ def _worker16_main():
                     num_cores=world,
                     axis="dcp",
                     mode=mode,
+                    fast_pairs=(mode == "pairs"),
                     rank=r if use_rank_data else None,
                     live_tokens=lv if live is not None else None,
                     out_vmem=True,
@@ -784,7 +759,7 @@ def _worker16_main():
     fn_bad = jax.jit(
         jax.shard_map(
             lambda p, ls, r: comb.dcp_online_lse_combine(
-                p, ls, num_cores=8, axis="dcp", mode="pairs", rank=r
+                p, ls, num_cores=8, axis="dcp", mode="pairs", rank=r, fast_pairs=True
             ),
             mesh=mesh8,
             in_specs=(P("dcp"), P("dcp"), P("dcp")),
@@ -852,6 +827,7 @@ def _worker16_main():
                                 num_cores=_w,
                                 axis="dcp",
                                 mode=_md,
+                                fast_pairs=(_md == "pairs"),
                                 rank=rk,
                                 live_tokens=c,
                                 out_vmem=_ov,
@@ -894,6 +870,7 @@ def _worker16_main():
                     num_cores=16,
                     axis="dcp",
                     mode="pairs",
+                    fast_pairs=True,
                     rank=rk,
                     live_tokens=c,
                     out_vmem=True,
@@ -950,6 +927,7 @@ def _worker16_main():
                     num_cores=16,
                     axis="dcp",
                     mode="pairs",
+                    fast_pairs=True,
                     rank=rk,
                     live_tokens=c,
                     out_vmem=True,
@@ -998,6 +976,7 @@ def _worker16_main():
                     num_cores=16,
                     axis="dcp",
                     mode="pairs",
+                    fast_pairs=True,
                     rank=rk,
                     live_tokens=c,
                     out_vmem=False,
@@ -1019,7 +998,7 @@ def _worker16_main():
             "ok": "@tpu_custom_call" in mlir_sp,
             "has_c0of2": "_c0of2" in mlir_sp,
             "has_single_pass": (
-                f"dcp_online_lse_combine_pairs_n16_t{tokens}_h64_d256_live"
+                f"dcp_online_lse_combine_pairs_n16_t{tokens}_h64_d256_fp_live"
                 in mlir_sp
             ),
         }

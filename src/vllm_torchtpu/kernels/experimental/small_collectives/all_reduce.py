@@ -62,7 +62,7 @@ from vllm_torchtpu.kernels.experimental.small_collectives.common import (
     barrier,
     call,
     push,
-    split_rank_and_lane,
+    split_rank,
     sum_slots,
     wait_bytes_of,
 )
@@ -90,30 +90,20 @@ def reference(blocks):
     return jnp.sum(blocks.astype(jnp.float32), axis=0).astype(blocks.dtype)
 
 
-def _oneshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
+def _oneshot(x, n, axis, rank, collective_id):
     rows, hidden = x.shape
-    dict_ids = rank is not None or lane_axis is not None
+    dict_ids = rank is not None
 
     def kernel(*refs):
-        me, my_lane, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank_and_lane(
-            refs, rank is not None, axis, lane_axis, lane is not None
+        me, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank(
+            refs, dict_ids, axis
         )
-        barrier(n, axis, dict_ids, lane_axis, my_lane)
+        barrier(n, axis, dict_ids)
         for j in range(n):  # my block into slot `me` of every other core
 
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
-                push(
-                    x_ref,
-                    arrivals.at[me],
-                    send_sem,
-                    recv_sem,
-                    j,
-                    axis,
-                    dict_ids,
-                    lane_axis,
-                    my_lane,
-                )
+                push(x_ref, arrivals.at[me], send_sem, recv_sem, j, axis, dict_ids)
 
         arrivals[pl.ds(me, 1)] = x_ref[...][None]
         wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], recv_sem)
@@ -133,21 +123,18 @@ def _oneshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         scratch,
         collective_id,
         f"small_all_reduce_oneshot_r{rows}",
-        lane=lane if lane_axis is not None else None,
     )
 
 
-def _twoshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
+def _twoshot(x, n, axis, rank, collective_id):
     rows, hidden = x.shape
     own = hidden // n
-    dict_ids = rank is not None or lane_axis is not None
+    dict_ids = rank is not None
 
     def kernel(*refs):
-        me, my_lane, refs = split_rank_and_lane(
-            refs, rank is not None, axis, lane_axis, lane is not None
-        )
+        me, refs = split_rank(refs, dict_ids, axis)
         x_ref, o_ref, mine, slices, gathered, send1, recv1, send2, recv2 = refs
-        barrier(n, axis, dict_ids, lane_axis, my_lane)
+        barrier(n, axis, dict_ids)
         for j in range(n):  # slot j: the columns core j owns
             mine[j] = x_ref[:, pl.ds(j * own, own)]
         # round 1: owner j's columns into slot `me` of its slices
@@ -155,17 +142,7 @@ def _twoshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
 
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
-                push(
-                    mine.at[j],
-                    slices.at[me],
-                    send1,
-                    recv1,
-                    j,
-                    axis,
-                    dict_ids,
-                    lane_axis,
-                    my_lane,
-                )
+                push(mine.at[j], slices.at[me], send1, recv1, j, axis, dict_ids)
 
         slices[pl.ds(me, 1)] = mine[pl.ds(me, 1)]
         wait_bytes_of(slices.at[pl.ds(0, n - 1)], recv1)
@@ -175,17 +152,7 @@ def _twoshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
 
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
-                push(
-                    gathered.at[me],
-                    gathered.at[me],
-                    send2,
-                    recv2,
-                    j,
-                    axis,
-                    dict_ids,
-                    lane_axis,
-                    my_lane,
-                )
+                push(gathered.at[me], gathered.at[me], send2, recv2, j, axis, dict_ids)
 
         wait_bytes_of(gathered.at[pl.ds(0, n - 1)], recv2)
         for j in range(n):
@@ -207,14 +174,13 @@ def _twoshot(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         scratch,
         collective_id,
         f"small_all_reduce_twoshot_r{rows}",
-        lane=lane if lane_axis is not None else None,
     )
 
 
-def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
+def _twoshot_pairs(x, n, axis, rank, collective_id):
     rows, hidden = x.shape
     chips, own, half = n // 2, hidden // n, hidden // 2
-    dict_ids = rank is not None or lane_axis is not None
+    dict_ids = rank is not None
     step_order = (
         [1, chips - 1] + list(range(2, chips - 1))
         if (chips >= 4 and rows <= 32)
@@ -222,31 +188,19 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
     )
 
     def kernel(*refs):
-        me, my_lane, refs = split_rank_and_lane(
-            refs, rank is not None, axis, lane_axis, lane is not None
-        )
+        me, refs = split_rank(refs, dict_ids, axis)
         x_ref, o_ref, mates, chip_sums, send0, recv0, *refs = refs
         slices, gathered, send1, recv1, send2, recv2 = refs
         parity, chip, mate = lax.rem(me, 2), lax.div(me, 2), lax.bitwise_xor(me, 1)
         mine = parity * chips + chip
-        barrier(n, axis, dict_ids, lane_axis, my_lane)
+        barrier(n, axis, dict_ids)
         # round 0: my mate's half of the columns into its `mates`
         for p in range(2):
 
             @pl.when(parity == p)
             def _(p=p):
                 cols = pl.ds((1 - p) * half, half)
-                push(
-                    x_ref.at[:, cols],
-                    mates,
-                    send0,
-                    recv0,
-                    mate,
-                    axis,
-                    dict_ids,
-                    lane_axis,
-                    my_lane,
-                )
+                push(x_ref.at[:, cols], mates, send0, recv0, mate, axis, dict_ids)
 
         wait_bytes_of(mates, recv0)
         for p in range(2):
@@ -271,8 +225,6 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
                 2 * to + parity,
                 axis,
                 dict_ids,
-                lane_axis,
-                my_lane,
             )
         slices[pl.ds(chip, 1)] = chip_sums[pl.ds(chip, 1)]
         wait_bytes_of(slices.at[pl.ds(0, chips - 1)], recv1)
@@ -281,17 +233,7 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         # round 2: my sum to my mate and my parity on the other chips, then
         # each chunk of my parity on to my mate as it lands (neighbor-first).
         def send(c, to):
-            push(
-                gathered.at[c],
-                gathered.at[c],
-                send2,
-                recv2.at[c],
-                to,
-                axis,
-                dict_ids,
-                lane_axis,
-                my_lane,
-            )
+            push(gathered.at[c], gathered.at[c], send2, recv2.at[c], to, axis, dict_ids)
 
         def landed(c):
             wait_bytes_of(gathered.at[c], recv2.at[c])
@@ -328,7 +270,6 @@ def _twoshot_pairs(x, n, axis, rank, collective_id, lane_axis=None, lane=None):
         scratch,
         collective_id,
         f"small_all_reduce_pairs_r{rows}",
-        lane=lane if lane_axis is not None else None,
     )
 
 
@@ -372,14 +313,11 @@ def fold_geometry(rows, hidden, num_cores, tile_rows):
     return (k, fold_rows) if k >= 2 and fold_rows >= 1 else None
 
 
-def _twoshot_valid_rows(
-    x, n, axis, collective_id, tile_rows, lane_axis=None, has_lane=False
-):
+def _twoshot_valid_rows(x, n, axis, collective_id, tile_rows):
     """Two-shot with the fold path; operands (n_valid int32 [1], rank int32
-    [1], [lane int32 [1],] all in SMEM, x). Both paths run _twoshot's protocol
-    on per-owner chunks staged by static slices (a column window at a dynamic
-    offset is slow to load), the fold path on [tile_rows, LANES] chunks of the
-    folded tile."""
+    [1], both in SMEM, x). Both paths run _twoshot's protocol on per-owner chunks
+    staged by static slices (a column window at a dynamic offset is slow to
+    load), the fold path on [tile_rows, LANES] chunks of the folded tile."""
     rows, hidden = x.shape
     own = hidden // n
     geometry = fold_geometry(rows, hidden, n, tile_rows)
@@ -387,7 +325,7 @@ def _twoshot_valid_rows(
     k, fr = geometry
     hk = hidden // k  # folded width; a core's chunk of it is LANES wide
 
-    def exchange(rows_x, width, me, my_lane, mine, slices, gathered, sems, write_out):
+    def exchange(rows_x, width, me, mine, slices, gathered, sems, write_out):
         """_twoshot's rounds on mine[j] = owner j's [rows_x, width] chunk."""
         send1, recv1, send2, recv2 = sems
 
@@ -401,17 +339,7 @@ def _twoshot_valid_rows(
 
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
-                push(
-                    slot(mine, j),
-                    slot(slices, me),
-                    send1,
-                    recv1,
-                    j,
-                    axis,
-                    True,
-                    lane_axis,
-                    my_lane,
-                )
+                push(slot(mine, j), slot(slices, me), send1, recv1, j, axis, True)
 
         slices[pl.ds(me, 1), pl.ds(0, rows_x), pl.ds(0, width)] = mine[
             pl.ds(me, 1), pl.ds(0, rows_x), pl.ds(0, width)
@@ -428,15 +356,7 @@ def _twoshot_valid_rows(
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
                 push(
-                    slot(gathered, me),
-                    slot(gathered, me),
-                    send2,
-                    recv2,
-                    j,
-                    axis,
-                    True,
-                    lane_axis,
-                    my_lane,
+                    slot(gathered, me), slot(gathered, me), send2, recv2, j, axis, True
                 )
 
         wait_bytes_of(slots(gathered), recv2)
@@ -444,16 +364,10 @@ def _twoshot_valid_rows(
         wait_bytes_of(slots(slices), send1)
         wait_bytes_of(slots(gathered), send2)
 
-    def kernel(n_valid_ref, rank_ref, *all_refs):
-        if has_lane:
-            lane_ref, *all_refs = all_refs
-            my_lane = lane_ref[0]
-        else:
-            my_lane = jnp.int32(0) if lane_axis is not None else None
-        x_ref, o_ref, mine, slices, gathered, *sems = all_refs
+    def kernel(n_valid_ref, rank_ref, x_ref, o_ref, mine, slices, gathered, *sems):
         n_valid = n_valid_ref[0]
         me = rank_ref[0]
-        barrier(n, axis, True, lane_axis, my_lane)
+        barrier(n, axis, True)
 
         @pl.when(n_valid <= fr)
         def _fold():
@@ -492,9 +406,7 @@ def _twoshot_valid_rows(
                         (rows - tile_rows, hidden), o_ref.dtype
                     )
 
-            exchange(
-                tile_rows, LANES, me, my_lane, mine, slices, gathered, sems, write_out
-            )
+            exchange(tile_rows, LANES, me, mine, slices, gathered, sems, write_out)
 
         @pl.when(n_valid > fr)
         def _full():
@@ -505,7 +417,7 @@ def _twoshot_valid_rows(
                 for j in range(n):
                     o_ref[:, pl.ds(j * own, own)] = gathered[j]
 
-            exchange(rows, own, me, my_lane, mine, slices, gathered, sems, write_out)
+            exchange(rows, own, me, mine, slices, gathered, sems, write_out)
 
     scratch = [
         pltpu.VMEM((n, rows, own), x.dtype),
@@ -517,16 +429,7 @@ def _twoshot_valid_rows(
 
 
 def small_all_reduce_valid_rows(
-    x,
-    n_valid,
-    rank,
-    *,
-    num_cores,
-    axis,
-    tile_rows,
-    lane_axis=None,
-    lane=None,
-    collective_id=COLLECTIVE_ID,
+    x, n_valid, rank, *, num_cores, axis, tile_rows, collective_id=COLLECTIVE_ID
 ):
     """The sum of ``x`` over the ``num_cores`` cores of mesh axis ``axis``,
     moving only its first n_valid rows; rows >= n_valid come out +0 when the
@@ -537,15 +440,11 @@ def small_all_reduce_valid_rows(
         num_cores * LANES, rows >= tile_rows, and ``fold_geometry`` not None.
       n_valid: int32 [1], the rows [0, n_valid) that are real, as data; the
         same on every core.
-      rank: int32 [1], this core's index on the axis, as data. (Separate [1]
-        operands rather than a stacked vector: a 1-element SMEM operand is
-        produced in place, a stacked vector costs a copy per call.)
+      rank: int32 [1], this core's index on the axis, as data. (Two [1]
+        operands rather than one [2]: a 1-element SMEM operand is produced
+        in place, a stacked pair costs a copy per call.)
       tile_rows: the bf16 sublane tiling (16 on TPU v7).
-      lane_axis: optional leading mesh axis (e.g. DP replica lane).
-      lane: optional int32 [1], this core's index on ``lane_axis``, as data.
     """
-    if lane is not None and lane_axis is None:
-        raise ValueError("lane requires lane_axis")
     rows, hidden = x.shape
     if (
         hidden % (num_cores * LANES)
@@ -556,30 +455,18 @@ def small_all_reduce_valid_rows(
             f"[{rows}, {hidden}] over {num_cores} cores has no fold path "
             f"(tile_rows={tile_rows})"
         )
-    has_lane = lane_axis is not None and lane is not None
     scratch, kernel, name = _twoshot_valid_rows(
-        x,
-        num_cores,
-        axis,
-        collective_id,
-        tile_rows,
-        lane_axis=lane_axis,
-        has_lane=has_lane,
+        x, num_cores, axis, collective_id, tile_rows
     )
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-    scalars = (
-        (n_valid.astype(jnp.int32), rank.astype(jnp.int32), lane.astype(jnp.int32))
-        if has_lane
-        else (n_valid.astype(jnp.int32), rank.astype(jnp.int32))
-    )
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
-        in_specs=[*([smem] * len(scalars)), pl.BlockSpec()],
+        in_specs=[smem, smem, pl.BlockSpec()],
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(collective_id=collective_id),
         name=name,
-    )(*scalars, x)
+    )(n_valid.astype(jnp.int32), rank.astype(jnp.int32), x)
 
 
 def small_all_reduce(
@@ -588,8 +475,6 @@ def small_all_reduce(
     num_cores,
     axis,
     rank=None,
-    lane_axis=None,
-    lane=None,
     form=None,
     collective_id=COLLECTIVE_ID,
     pair_rows=0,
@@ -602,15 +487,11 @@ def small_all_reduce(
         num_cores * LANES.
       rank: int32 [1], this core's index on the axis as data (the torch
         bridge), or None to read it from the axis.
-      lane_axis: optional leading mesh axis (e.g. DP replica lane).
-      lane: optional int32 [1], this core's index on ``lane_axis`` as data.
       form: "oneshot", "twoshot" or "pairs"; by default ``form_for`` the
         block.
       pair_rows: blocks of at least this many rows take the pairs form by
         default (0: none).
     """
-    if lane is not None and lane_axis is None:
-        raise ValueError("lane requires lane_axis")
     rows, hidden = x.shape
     form = form or form_for(rows, hidden, jnp.dtype(x.dtype).itemsize, pair_rows)
     if form == "oneshot":
@@ -624,12 +505,8 @@ def small_all_reduce(
         )
     if form == "pairs" and num_cores % 2:
         raise ValueError(f"the pairs form needs an even core count, not {num_cores}")
-    build = {
-        "oneshot": _oneshot,
-        "twoshot": _twoshot,
-        "pairs": _twoshot_pairs,
-    }[form]
-    return build(x, num_cores, axis, rank, collective_id, lane_axis, lane)
+    build = {"oneshot": _oneshot, "twoshot": _twoshot, "pairs": _twoshot_pairs}[form]
+    return build(x, num_cores, axis, rank, collective_id)
 
 
 def small_all_gather_vmem(
@@ -638,8 +515,6 @@ def small_all_gather_vmem(
     num_cores,
     axis,
     rank=None,
-    lane_axis=None,
-    lane=None,
     collective_id=COLLECTIVE_ID,
 ):
     """One-shot VMEM all-gather of a tiny [rows, hidden] block (e.g. f32 [8, 128]).
@@ -648,34 +523,22 @@ def small_all_gather_vmem(
     [j * rows : (j + 1) * rows, :], bitwise identical to
     ``lax.all_gather(x, axis, tiled=True)`` without an HBM round-trip.
     """
-    if lane is not None and lane_axis is None:
-        raise ValueError("lane requires lane_axis")
     rows, hidden = x.shape
     if hidden % LANES:
         raise ValueError(f"hidden {hidden} is not a multiple of {LANES} lanes")
     n = num_cores
-    dict_ids = rank is not None or lane_axis is not None
+    dict_ids = rank is not None
 
     def kernel(*refs):
-        me, my_lane, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank_and_lane(
-            refs, rank is not None, axis, lane_axis, lane is not None
+        me, (x_ref, o_ref, arrivals, send_sem, recv_sem) = split_rank(
+            refs, dict_ids, axis
         )
-        barrier(n, axis, dict_ids, lane_axis, my_lane)
+        barrier(n, axis, dict_ids)
         for j in range(n):
 
             @pl.when(jnp.int32(j) != me)
             def _(j=j):
-                push(
-                    x_ref,
-                    arrivals.at[me],
-                    send_sem,
-                    recv_sem,
-                    j,
-                    axis,
-                    dict_ids,
-                    lane_axis,
-                    my_lane,
-                )
+                push(x_ref, arrivals.at[me], send_sem, recv_sem, j, axis, dict_ids)
 
         arrivals[pl.ds(me, 1)] = x_ref[...][None]
         wait_bytes_of(arrivals.at[pl.ds(0, n - 1)], recv_sem)
@@ -696,5 +559,4 @@ def small_all_gather_vmem(
         scratch,
         collective_id,
         f"small_all_gather_vmem_r{rows}",
-        lane=lane if lane_axis is not None else None,
     )

@@ -57,20 +57,6 @@ def _kernel(q_ref, w_ref, o_ref):
     o_ref[...] = pltpu.einshape("htd->thd", jnp.stack(out).astype(o_ref.dtype))
 
 
-def _kernel_flat(q_ref, w_ref, o_ref, *, head_stride: int):
-    heads, nope, _ = w_ref.shape
-    nope_aligned = pl.cdiv(nope, 128) * 128
-    out = [
-        jnp.dot(
-            q_ref[:, h * head_stride : h * head_stride + nope_aligned][:, :nope],
-            w_ref[h],
-            preferred_element_type=jnp.float32,
-        ).astype(o_ref.dtype)
-        for h in range(heads)
-    ]
-    o_ref[...] = pltpu.einshape("htd->thd", jnp.stack(out))
-
-
 def _head_kernel(q_ref, w_ref, o_ref, pe_ref):
     heads, nope, _ = w_ref.shape
     width = q_ref.shape[1] // heads
@@ -205,77 +191,24 @@ def absorb_q_full(q: jax.Array, w_uk_t: jax.Array) -> tuple[jax.Array, jax.Array
     return absorb_q_head(q, w_uk_t)
 
 
-def _absorb_q_impl(
-    q_nope: jax.Array, w_uk_t: jax.Array, *, interpret: bool = False
-) -> jax.Array:
-    heads, nope, rank = w_uk_t.shape
-    if q_nope.ndim == 2:
-        tokens, total_width = q_nope.shape
-        if total_width % heads != 0:
-            raise ValueError(
-                f"2D q_nope width ({total_width}) must be divisible by heads ({heads})"
-            )
-        head_stride = total_width // heads
-        if head_stride < nope:
-            raise ValueError(
-                f"2D q_nope head_stride ({head_stride}) must be >= nope ({nope})"
-            )
-        nope_aligned = pl.cdiv(nope, 128) * 128
-        sublane_tile = 8 * max(1, 4 // jnp.dtype(q_nope.dtype).itemsize)
-        if (
-            tokens >= MIN_TOKENS
-            and tokens % sublane_tile == 0
-            and head_stride % 128 == 0
-            and head_stride >= nope_aligned
-            and heads % 8 == 0
-            and rank % 128 == 0
-        ):
-            block = min(tokens, MAX_BLOCK_TOKENS)
-            if block % sublane_tile == 0 or block == tokens:
-                vmem_limit = (
-                    None
-                    if interpret
-                    else pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
-                )
-                return pl.pallas_call(
-                    functools.partial(_kernel_flat, head_stride=head_stride),
-                    grid=(pl.cdiv(tokens, block),),
-                    in_specs=[
-                        pl.BlockSpec((block, total_width), lambda i: (i, 0)),
-                        # Read once: the index never changes.
-                        pl.BlockSpec(
-                            w_uk_t.shape,
-                            lambda i: (0, 0, 0),
-                            pipeline_mode=pl.Buffered(1),
-                        ),
-                    ],
-                    out_specs=pl.BlockSpec((block, heads, rank), lambda i: (i, 0, 0)),
-                    out_shape=jax.ShapeDtypeStruct((tokens, heads, rank), q_nope.dtype),
-                    compiler_params=pltpu.CompilerParams(
-                        dimension_semantics=("parallel",),
-                        vmem_limit_bytes=vmem_limit,
-                    ),
-                    interpret=interpret,
-                )(q_nope, w_uk_t)
-        q_nope = q_nope.reshape(tokens, heads, head_stride)[:, :, :nope]
-    elif q_nope.ndim == 3:
-        tokens, q_heads, q_nope_dim = q_nope.shape
-        if (q_heads, q_nope_dim) != (heads, nope):
-            raise ValueError(
-                f"q_nope shape {q_nope.shape} incompatible with w_uk_t {w_uk_t.shape}"
-            )
-    else:
-        raise ValueError(f"q_nope must be 2D or 3D, got {q_nope.shape}")
+def absorb_q(q_nope: jax.Array, w_uk_t: jax.Array) -> jax.Array:
+    """`out[t, h] = q_nope[t, h] @ w_uk_t[h]`.
 
+    Args:
+      q_nope: `[T, H, nope]`.
+      w_uk_t: `[H, nope, R]`.
+
+    Returns:
+      `[T, H, R]` in `q_nope.dtype`.
+    """
+    tokens, heads, nope = q_nope.shape
+    rank = w_uk_t.shape[2]
     if tokens < MIN_TOKENS:
         out = jnp.einsum(
             "thd,hdr->thr", q_nope, w_uk_t, preferred_element_type=jnp.float32
         )
         return out.astype(q_nope.dtype)
     block = min(tokens, MAX_BLOCK_TOKENS)
-    vmem_limit = (
-        None if interpret else pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8
-    )
     return pl.pallas_call(
         _kernel,
         grid=(pl.cdiv(tokens, block),),
@@ -290,23 +223,9 @@ def _absorb_q_impl(
         out_shape=jax.ShapeDtypeStruct((tokens, heads, rank), q_nope.dtype),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit,
+            vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes * 7 // 8,
         ),
-        interpret=interpret,
     )(q_nope, w_uk_t)
-
-
-def absorb_q(q_nope: jax.Array, w_uk_t: jax.Array) -> jax.Array:
-    """`out[t, h] = q_nope[t, h] @ w_uk_t[h]`.
-
-    Args:
-      q_nope: `[T, H, nope]` or flat `[T, H * head_stride]` (`head_stride >= nope`).
-      w_uk_t: `[H, nope, R]`.
-
-    Returns:
-      `[T, H, R]` in `q_nope.dtype`.
-    """
-    return _absorb_q_impl(q_nope, w_uk_t)
 
 
 _FUSED_QB_HEAD_GROUP = 8
@@ -734,7 +653,6 @@ def _qb_pairs_kernel(
     *all_refs,
     axis: str,
     lane_axis: str | None,
-    has_lane: bool,
     heads: int,
     head_dim: int,
     nope: int,
@@ -748,12 +666,8 @@ def _qb_pairs_kernel(
     n_chunks = heads // (2 * grp)
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    if has_lane:
-        lane_ref, *refs = all_refs
-        my_lane = lane_ref[0]
-    else:
-        refs = all_refs
-        my_lane = jnp.int32(0) if lane_axis is not None else None
+    refs = all_refs
+    my_lane = jnp.int32(0) if lane_axis is not None else None
 
     if prequant:
         (
@@ -979,7 +893,6 @@ def _build_qb_pairs(
     w_dtype,
     axis: str,
     lane_axis: str | None,
-    has_lane: bool,
     prequant: bool,
 ):
     grp = _PAIRS_HEAD_GROUP
@@ -1023,7 +936,6 @@ def _build_qb_pairs(
         _qb_pairs_kernel,
         axis=axis,
         lane_axis=lane_axis,
-        has_lane=has_lane,
         heads=heads,
         head_dim=head_dim,
         nope=nope,
@@ -1031,7 +943,7 @@ def _build_qb_pairs(
         prequant=prequant,
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2 if has_lane else 1,
+        num_scalar_prefetch=1,
         in_specs=in_specs,
         out_specs=[vmem, vmem],
         scratch_shapes=scratch,
@@ -1065,34 +977,9 @@ def _call_qb_pairs_pq(call, rank, q_q, q_s_b, w_qb, s_qb_2d, w_uk_t):
 
 
 @functools.partial(jax.jit, static_argnums=(0,))
-def _call_qb_pairs_pq_lane(call, rank, lane, q_q, q_s_b, w_qb, s_qb_2d, w_uk_t):
-    return call(
-        rank,
-        lane,
-        q_q,
-        q_s_b,
-        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
-        s_qb_2d,
-        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
-    )
-
-
-@functools.partial(jax.jit, static_argnums=(0,))
 def _call_qb_pairs_bf16(call, rank, q_c, w_qb, s_qb_2d, w_uk_t):
     return call(
         rank,
-        q_c,
-        pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
-        s_qb_2d,
-        pltpu.with_memory_space_constraint(w_uk_t, pltpu.HBM),
-    )
-
-
-@functools.partial(jax.jit, static_argnums=(0,))
-def _call_qb_pairs_bf16_lane(call, rank, lane, q_c, w_qb, s_qb_2d, w_uk_t):
-    return call(
-        rank,
-        lane,
         q_c,
         pltpu.with_memory_space_constraint(w_qb, pltpu.HBM),
         s_qb_2d,
@@ -1120,8 +1007,8 @@ def fused_qb_absorb_chip_pairs(
     the heads of `w_qb` and `w_uk_t` from HBM and exchanges finished 16-head
     blocks with its on-chip mate over VMEM DMA.
     """
-    if lane is not None and lane_axis is None:
-        raise ValueError("lane requires lane_axis")
+    if lane is not None:
+        raise NotImplementedError("per-lane chip-pairs q_b absorb is not supported")
     prequant = q_scale is not None
     tokens, k_dim = q_in.shape
     heads, nope, rank_dim = w_uk_t.shape
@@ -1140,7 +1027,6 @@ def fused_qb_absorb_chip_pairs(
             f"w_qb={w_qb.shape}, w_uk_t={w_uk_t.shape}, num_cores={num_cores}, "
             f"prequant={prequant}"
         )
-    has_lane = lane_axis is not None and lane is not None
     call = _build_qb_pairs(
         tokens,
         k_dim,
@@ -1151,7 +1037,6 @@ def fused_qb_absorb_chip_pairs(
         w_qb.dtype,
         axis,
         lane_axis,
-        has_lane,
         prequant,
     )
     s_qb_2d = (
@@ -1174,15 +1059,5 @@ def fused_qb_absorb_chip_pairs(
                 (tokens, _FUSED_QB_LANES),
             )
         )
-        if has_lane:
-            assert lane is not None
-            return _call_qb_pairs_pq_lane(
-                call, rank_i32, lane.reshape(1).astype(jnp.int32), q_in, q_s_b, w_qb, s_qb_2d, w_uk_t
-            )
         return _call_qb_pairs_pq(call, rank_i32, q_in, q_s_b, w_qb, s_qb_2d, w_uk_t)
-    if has_lane:
-        assert lane is not None
-        return _call_qb_pairs_bf16_lane(
-            call, rank_i32, lane.reshape(1).astype(jnp.int32), q_in, w_qb, s_qb_2d, w_uk_t
-        )
     return _call_qb_pairs_bf16(call, rank_i32, q_in, w_qb, s_qb_2d, w_uk_t)

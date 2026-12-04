@@ -271,7 +271,6 @@ def measured_glm_layout_fingerprint(
     package_version: Callable[[str], str] | None = None,
     hash_indexer: bool = True,
     indexer_seq_along_lane: bool = False,
-    nope_tokens_per_row: int = 1,
 ) -> tuple[str, dict[str, Any]]:
     """Fingerprint of the admitted GLM cache layout, compared across peers.
 
@@ -293,7 +292,6 @@ def measured_glm_layout_fingerprint(
         layout_getter=layout_getter,
         include_page_shape=True,
         seq_along_lane_tag=TAG_DSA_IDX if indexer_seq_along_lane else None,
-        nope_tokens_per_row=nope_tokens_per_row,
     )
     if not hash_indexer:
         layouts.pop(TAG_DSA_IDX, None)
@@ -339,7 +337,6 @@ def _measure_packed_row_layouts(
     layout_getter: Callable[[Any], Any] | None,
     include_page_shape: bool,
     seq_along_lane_tag: str | None = None,
-    nope_tokens_per_row: int = 1,
 ) -> dict[str, Any]:
     """Validate live packed-row storage for the model-specific fingerprints.
 
@@ -356,10 +353,6 @@ def _measure_packed_row_layouts(
         raise TypeError("manifest must be a PoolManifest")
     if page_tokens is not None and page_tokens <= 0:
         raise ValueError("page_tokens must be positive")
-    if nope_tokens_per_row not in (1, 2):
-        raise ValueError(
-            f"nope_tokens_per_row must be 1 or 2, got {nope_tokens_per_row}"
-        )
     getter = layout_getter or _default_layout_getter
 
     # Keyed by class tag: per-layer tags describe the same physical layout
@@ -395,10 +388,8 @@ def _measure_packed_row_layouts(
         rows, width = shape[1], shape[-1]
         packing = 1 if word_rows else shape[2]
         if page_tokens is not None:
-            if tag == TAG_MLA_NOPE and not word_rows:
+            if tag == TAG_MLA_NOPE:
                 page_rows_tokens = rows
-            elif word_rows and tag == TAG_MLA_NOPE:
-                page_rows_tokens = rows * nope_tokens_per_row
             elif word_rows and tag == TAG_MLA_ROPE:
                 page_rows_tokens = rows * (page_tokens // rows) if rows else 0
             elif tag == seq_along_lane_tag:

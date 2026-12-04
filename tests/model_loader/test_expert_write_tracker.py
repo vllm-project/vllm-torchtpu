@@ -393,7 +393,7 @@ def test_early_per_layer_fp4_requant_matches_end_of_load_and_bounds_fp8_memory(
 ):
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.model_loader import base_loader
-    from vllm_torchtpu import envs, model_loader_patches
+    from vllm_torchtpu import model_loader_patches
 
     if not hasattr(torch, "float4_e2m1fn_x2"):
         import pytest
@@ -409,8 +409,9 @@ def test_early_per_layer_fp4_requant_matches_end_of_load_and_bounds_fp8_memory(
     monkeypatch.setattr(RoutedExperts, "weight_loader", stock_weight_loader)
 
     def run_pipeline(early_enabled: bool):
-        monkeypatch.setenv("VLLM_TPU_MOE_EARLY_REQUANT", "1" if early_enabled else "0")
-        assert envs.VLLM_TPU_MOE_EARLY_REQUANT is early_enabled
+        monkeypatch.setattr(
+            model_loader_patches, "_early_moe_requant_enabled", lambda: early_enabled
+        )
         monkeypatch.setattr(RoutedExperts, "weight_loader", stock_weight_loader)
         monkeypatch.setattr(
             RoutedExperts, "_tpu_expert_staging_patch", False, raising=False
@@ -484,7 +485,6 @@ def test_early_requant_skips_written_early_layer_and_falls_back_cleanly(monkeypa
 
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", "512")
-    monkeypatch.delenv("VLLM_TPU_MOE_EARLY_REQUANT", raising=False)
     monkeypatch.setattr(model_loader_patches, "_STAGE_ON_CPU_FOR_TEST", True)
     # Force early eviction when the 3rd parameter of the layer is staged.
     monkeypatch.setattr(model_loader_patches, "_MAX_STAGED", 2)
@@ -526,7 +526,6 @@ def test_early_requant_releases_params_dict_pinned_fp8_storage(monkeypatch):
 
     monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
     monkeypatch.setenv("MOE_REQUANTIZE_BLOCK_SIZE", "512")
-    monkeypatch.delenv("VLLM_TPU_MOE_EARLY_REQUANT", raising=False)
     monkeypatch.setattr(model_loader_patches, "_STAGE_ON_CPU_FOR_TEST", True)
 
     monkeypatch.setattr(RoutedExperts, "weight_loader", RoutedExperts.weight_loader)

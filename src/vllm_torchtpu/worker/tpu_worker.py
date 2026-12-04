@@ -43,7 +43,7 @@ from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.worker import auto_profile, host_memory
+from vllm_torchtpu.worker import host_memory
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -117,10 +117,6 @@ def _drop_traced_module_refs() -> None:
 
 
 class TPUWorker(WorkerBase):
-    # Set in __init__ when TPU_AUTO_PROFILE_START_STEP is on; the class default
-    # keeps execute_model working on workers built without __init__.
-    _auto_profile: auto_profile.AutoProfileWindow | None = None
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -206,27 +202,6 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
-        # TPU_AUTO_PROFILE_START_STEP: trace a window of steps without a
-        # /start_profile call (worker/auto_profile.py).
-        if envs.TPU_AUTO_PROFILE_START_STEP > 0:
-            auto_dir = os.path.expandvars(envs.TPU_AUTO_PROFILE_DIR)
-            if self.profile_dir is None and auto_dir:
-                self.profile_dir = auto_dir
-            if self.profile_dir is None or envs.USE_PHASED_PROFILER:
-                logger.warning(
-                    "TPU_AUTO_PROFILE_START_STEP is set but %s; no auto profile.",
-                    "there is no trace directory (TPU_AUTO_PROFILE_DIR or "
-                    "--profiler-config.torch_profiler_dir)"
-                    if self.profile_dir is None
-                    else "USE_PHASED_PROFILER drives the profiler",
-                )
-            else:
-                self._auto_profile = auto_profile.AutoProfileWindow(
-                    envs.TPU_AUTO_PROFILE_START_STEP,
-                    envs.TPU_AUTO_PROFILE_NUM_STEPS,
-                    start=lambda: self.profile(is_start=True),
-                    stop=lambda: self.profile(is_start=False),
-                )
 
     def set_kv_cache_layout(self, kv_cache_layout: str) -> None:
         # TPU resolves before model load because layout determines its page
@@ -663,8 +638,6 @@ class TPUWorker(WorkerBase):
         )
 
     def execute_model(self, scheduler_output):
-        if self._auto_profile is not None:
-            self._auto_profile.before_step(scheduler_output.total_num_scheduled_tokens)
         return self.model_runner.execute_model(scheduler_output)
 
     def sample_tokens(self, grammar_output):

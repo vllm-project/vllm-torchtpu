@@ -165,17 +165,13 @@ def test_token_split_gather_quantized_absorb_columns_narrows_and_splits():
     assert k_pe_out.shape == (512, 64) and float(k_pe_out[0, 0]) == 4.0
 
 
-@pytest.mark.parametrize("absorb_full_q", [False, True])
 @pytest.mark.parametrize("count", [1, 2])
-def test_decoupled_fused_qb_absorb_without_quantized_gather(
-    monkeypatch, absorb_full_q, count
-):
-    """When TPU_PREFILL_FUSED_QB_ABSORB=1 and TPU_PREFILL_LATENT_GATHER_FP8=0
-    (quantized_gather=False), backbone prefill buckets still route through
-    gather_quantized_absorb_columns (under either ABSORB_Q_FROM_HEAD or
-    ABSORB_FULL_Q), while the MTP drafter falls back cleanly to gather_columns."""
-    monkeypatch.setattr(envs, "TPU_MLA_ABSORB_Q_FROM_HEAD", not absorb_full_q)
-    monkeypatch.setattr(envs, "TPU_MLA_ABSORB_FULL_Q", absorb_full_q)
+def test_decoupled_fused_qb_absorb_without_quantized_gather(monkeypatch, count):
+    """With the split's fused_qb_absorb armed (and quantized_gather unset),
+    backbone prefill buckets route through gather_quantized_absorb_columns
+    under ABSORB_Q_FROM_HEAD, while the MTP drafter falls back cleanly to
+    gather_columns."""
+    monkeypatch.setattr(envs, "TPU_MLA_ABSORB_Q_FROM_HEAD", True)
     monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
 
     tokens, rows = 2048, 256
@@ -550,16 +546,9 @@ def test_fused_qb_absorb_flat_q_env_and_compile_cache_key(monkeypatch):
 
 
 @pytest.mark.parametrize("count", [1, 2])
-def test_norm_and_gather_latents_flat_q_routing_and_turboquant_fallback(
-    monkeypatch, count
-):
+def test_norm_and_gather_latents_flat_q_routing(monkeypatch, count):
     """TokenSplit + TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q passes flat_out=True on
-    sparse FP8 and turboquant_4bit_nc DCP layers, and falls back to 3D on
-    unsupported non-MLA TurboQuant dtypes or dense MLA layers."""
-    from unittest.mock import MagicMock
-
-    from vllm_torchtpu.layers.adapter import attention as attn_mod
-
+    sparse FP8 DCP layers, and falls back to 3D on dense MLA layers."""
     monkeypatch.setattr(envs, "TPU_MLA_ABSORB_Q_FROM_HEAD", True)
     monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", True)
     monkeypatch.setenv("TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q", "1")
@@ -638,33 +627,8 @@ def test_norm_and_gather_latents_flat_q_routing_and_turboquant_fallback(
     assert q_flat.shape == (tokens, heads * 128)
     assert ql_flat is not None and ql_flat.shape == (tokens, heads * kv_lora)
 
-    # 2. Sparse turboquant_4bit_nc layer -> flat_out=True without warning.
+    # 2. Dense MLA layer (is_sparse=False) -> falls back to flat_out=False (3D).
     calls.clear()
-    fake_log = MagicMock()
-    monkeypatch.setattr(attn_mod, "logger", fake_log)
-    wrapper.mla_attn.kv_cache_dtype = "turboquant_4bit_nc"
-    _, _, _, _, q_tq, ql_tq = wrapper._norm_and_gather_latents(
-        qkv_lora, hidden, tokens, ts
-    )
-    assert calls == [True]
-    assert q_tq.shape == (tokens, heads * 128)
-    assert ql_tq is not None and ql_tq.shape == (tokens, heads * kv_lora)
-    assert not fake_log.warning_once.called
-
-    # 3. Non-MLA TurboQuant dtype -> falls back to flat_out=False (3D) + warns.
-    calls.clear()
-    wrapper.mla_attn.kv_cache_dtype = "turboquant_k8v4"
-    _, _, _, _, q_k8v4, ql_k8v4 = wrapper._norm_and_gather_latents(
-        qkv_lora, hidden, tokens, ts
-    )
-    assert calls == [False]
-    assert q_k8v4.shape == (tokens, heads, 128)
-    assert ql_k8v4 is not None and ql_k8v4.shape == (tokens, heads, kv_lora)
-    assert fake_log.warning_once.called
-
-    # 4. Dense MLA layer (is_sparse=False) -> falls back to flat_out=False (3D).
-    calls.clear()
-    wrapper.mla_attn.kv_cache_dtype = "fp8"
     wrapper.is_sparse = False
     _, _, _, _, q_dense, ql_dense = wrapper._norm_and_gather_latents(
         qkv_lora, hidden, tokens, ts
@@ -742,13 +706,11 @@ def test_standalone_fused_qb_absorb_flat_jax_matches_3d_bit_for_bit(monkeypatch)
 def test_attention_backend_keeps_flat_2d_ql_nope_and_q_pe_for_sparse_dcp(monkeypatch):
     """PallasMLAttentionBackendImpl.forward hands 2D ql_nope `[T, H * 512]` and
     2D q_pe `[T, H * 128]` directly to sparse_mla_dcp_rope_op without 3D views
-    on both FP8 and turboquant_4bit_nc layers, while reshaping back to 3D on
-    unsupported non-MLA TurboQuant presets."""
+    on FP8 layers."""
     from vllm_torchtpu.layers.adapter import attention as attn_mod
     from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackendImpl
 
     monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", True)
-    monkeypatch.setattr(envs, "TPU_MLA_ABSORB_FULL_Q", True)
     monkeypatch.setattr(vllm_compilation_backends, "model_tag", "backbone")
     monkeypatch.setattr(
         attn_mod,
@@ -815,42 +777,6 @@ def test_attention_backend_keeps_flat_2d_ql_nope_and_q_pe_for_sparse_dcp(monkeyp
     )
     assert recorded == [((tokens, heads * kv_lora), (tokens, heads * 128))]
     assert out.shape == (tokens, local_heads * 256)
-
-    # turboquant_4bit_nc layer ALSO keeps flat 2D ql_nope and q_pe on prefill.
-    recorded.clear()
-    layer.kv_cache_dtype = "turboquant_4bit_nc"
-    monkeypatch.setattr(
-        attn_mod, "quantize_kv", lambda dtype, k, value=None, k_scale=None: (k, None)
-    )
-    impl._get_kv_scales = lambda lyr: (None, torch.tensor(1.0), None)
-    impl.forward(
-        layer,
-        (q_pe_2d, q_pe_2d),
-        kv_c,
-        k_pe,
-        kv_cache,
-        meta,
-        topk_indices=topk,
-        q_dcp_replicated=(q_pe_2d, q_pe_2d, rope_tab),
-        ql_nope_absorbed=ql_2d,
-    )
-    assert recorded == [((tokens, heads * kv_lora), (tokens, heads * 128))]
-
-    # Non-MLA TurboQuant preset reshapes both back to 3D.
-    recorded.clear()
-    layer.kv_cache_dtype = "turboquant_k8v4"
-    impl.forward(
-        layer,
-        (q_pe_2d, q_pe_2d),
-        kv_c,
-        k_pe,
-        kv_cache,
-        meta,
-        topk_indices=topk,
-        q_dcp_replicated=(q_pe_2d, q_pe_2d, rope_tab),
-        ql_nope_absorbed=ql_2d,
-    )
-    assert recorded == [((tokens, heads, kv_lora), (tokens, heads, 128))]
 
 
 def test_wrapper_forward_standalone_flat_q_and_token_split_flat_out(monkeypatch):

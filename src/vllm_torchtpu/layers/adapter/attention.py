@@ -47,7 +47,6 @@ from vllm_torchtpu.distributed.dcp import (
     get_or_create_dcp_mesh,
 )
 from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
-from vllm_torchtpu.gdn_pool_layout import TURBOQUANT_KV_CACHE_DTYPES
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -70,7 +69,6 @@ from vllm_torchtpu.kernels.mla import kv_cache_utils
 from vllm_torchtpu.kernels.mla.absorb_q import (
     HEAD_TAIL_LANES,
     absorb_q,
-    absorb_q_full,
     absorb_q_head,
 )
 from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
@@ -94,7 +92,6 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     project_uv_heads,
     weight_lse_partials,
 )
-from vllm_torchtpu.layers.core import turboquant
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
     attention_bundled,
@@ -118,7 +115,7 @@ logger = init_logger(__name__)
 
 
 def _fake_absorb_q(q_nope: torch.Tensor, w_uk_t: torch.Tensor) -> torch.Tensor:
-    return q_nope.new_empty((q_nope.shape[0], w_uk_t.shape[0], w_uk_t.shape[2]))
+    return q_nope.new_empty((*q_nope.shape[:2], w_uk_t.shape[2]))
 
 
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
@@ -138,22 +135,6 @@ def _fake_absorb_q_head(
 
 _absorb_q_head = pallas.jax_op("pallas::mla_absorb_q_head", absorb_q_head)
 _absorb_q_head.register_fake(_fake_absorb_q_head)
-
-
-def _fake_absorb_q_full(
-    q: torch.Tensor, w_uk_t: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    tokens, heads = q.shape[0], w_uk_t.shape[0]
-    return (
-        q.new_empty((tokens, heads, w_uk_t.shape[2])),
-        q.new_empty((tokens, heads, HEAD_TAIL_LANES)),
-    )
-
-
-# TPU_MLA_ABSORB_FULL_Q: absorb_q on the q_b output [T, H * qk_head_dim], plus
-# each head's last 128 lanes for the prologue kernel (absorb_q_head's kernel).
-_absorb_q_full = pallas.jax_op("pallas::mla_absorb_q_full", absorb_q_full)
-_absorb_q_full.register_fake(_fake_absorb_q_full)
 
 
 def _uv_before_merge_applies(num_tokens: int, is_backbone: bool) -> bool:
@@ -195,47 +176,10 @@ def uv_before_merge_runs(layer, num_tokens: int, use_qrep: bool) -> bool:
     )
 
 
-def sparse_flat_q_enabled(layer: Any) -> bool:
-    """Whether TPU_MLA_SPARSE_FLAT_Q applies to the sparse MLA of ``layer``.
-
-    The flag hands the sparse kernel the 2-D q `[T, H * 256]` as the q
-    projection wrote it. The TurboQuant kernel loads q per head (`[H, 512]`
-    and `[H, 128]` blocks of the 3-D view), so on a TurboQuant KV cache layer
-    the flag is a no-op, warned once, and q keeps its per-head view, as with
-    the flag off. Every other cache keeps the flag as set.
-    """
-    if not envs.TPU_MLA_SPARSE_FLAT_Q:
-        return False
-    cache_dtype = getattr(layer, "kv_cache_dtype", None)
-    if turboquant.is_turboquant_kv_cache_dtype(cache_dtype):
-        logger.warning_once(
-            "TPU_MLA_SPARSE_FLAT_Q is ignored on the TurboQuant KV cache "
-            "(kv_cache_dtype=%s): its sparse MLA kernel takes the per-head "
-            "3-D q.",
-            cache_dtype,
-        )
-        return False
-    return True
-
-
 def fused_qb_flat_q_enabled(layer: Any) -> bool:
     """Whether TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q applies to ``layer``."""
-    if not envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q:
-        return False
-    cache_dtype = getattr(layer, "kv_cache_dtype", None)
-    if (
-        turboquant.is_turboquant_kv_cache_dtype(cache_dtype)
-        and str(cache_dtype).lower().strip() not in turboquant.MLA_TURBOQUANT_PRESETS
-    ):
-        logger.warning_once(
-            "TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q is ignored on unsupported "
-            "TurboQuant MLA KV cache (kv_cache_dtype=%s); supported MLA "
-            "presets: %s.",
-            cache_dtype,
-            turboquant.MLA_TURBOQUANT_PRESETS,
-        )
-        return False
-    return True
+    del layer
+    return bool(envs.TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q)
 
 
 def _keep_input_fn(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -278,19 +222,14 @@ def _retain_buffers(out: torch.Tensor, *buffers: torch.Tensor | None) -> torch.T
     return out
 
 
-def _sparse_mla_trace_config(layer: Any) -> tuple[Any, Any, bool, bool]:
+def _sparse_mla_trace_config(layer: Any) -> tuple[Any, Any, bool]:
     """What the sparse MLA kernel reads from its layer when it is traced.
 
-    The (nope, rope) KV cache specs, masked-dense admission, and TurboQuant
-    weight-rotation flag, all recorded before tracing.
+    The (nope, rope) KV cache specs and masked-dense admission, both recorded
+    when the layer's KV cache is allocated, which precedes tracing.
     """
     nope_spec, rope_spec = layer.mla_kv_spec
-    return (
-        nope_spec,
-        rope_spec,
-        getattr(layer, "allow_masked_dense", False) is True,
-        getattr(layer, "_tq_weights_rotated", False) is True,
-    )
+    return nope_spec, rope_spec, getattr(layer, "allow_masked_dense", False) is True
 
 
 # TPU requires the head size to be a multiple of 128.
@@ -331,7 +270,6 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
-    **dict.fromkeys(TURBOQUANT_KV_CACHE_DTYPES, torch.uint8),
 }
 
 
@@ -1845,7 +1783,6 @@ class PallasMLAttentionBackend(AttentionBackend):
         "fp8_e4m3",
         "fp8_e5m2",
         "fp8_ds_mla",
-        *turboquant.MLA_TURBOQUANT_PRESETS,
     ]
 
     # DeepSeek-V4 MLA packed-cache constants (64-dim RoPE tail, 64-wide UE8M0 blocks).
@@ -1935,22 +1872,6 @@ class PallasMLAttentionBackend(AttentionBackend):
         )
 
     @staticmethod
-    def _sparse_mla_turboquant_preset(
-        cache_dtype_str: str | torch.dtype,
-        head_size: int | None = None,
-    ) -> str | None:
-        if head_size is not None and head_size != (
-            turboquant.MLA_TQ_LATENT_DIM
-            + PallasMLAttentionBackend._DS_MLA_ROPE_HEAD_DIM
-        ):
-            return None
-        from vllm_torchtpu.layers.adapter.turboquant_attention import (
-            active_mla_turboquant_preset,
-        )
-
-        return active_mla_turboquant_preset(cache_dtype_str)
-
-    @staticmethod
     def get_sparse_kv_cache_specs(
         num_blocks: int,
         block_size: int,
@@ -1962,19 +1883,7 @@ class PallasMLAttentionBackend(AttentionBackend):
         kv_packing = get_dtype_packing(_resolve_kv_cache_dtype(cache_dtype_str))
         nope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_NOPE_LAYOUT)
         rope_layout = KVCacheLayout(envs.TPU_SPARSE_MLA_ROPE_LAYOUT)
-        is_tq = PallasMLAttentionBackend._sparse_mla_turboquant_preset(
-            cache_dtype_str, head_size
-        )
-        packed_rope = envs.TPU_SPARSE_MLA_PACKED_ROPE and not is_tq
-        if is_tq and (
-            nope_layout is not KVCacheLayout.SPARSECORE
-            or rope_layout is not KVCacheLayout.SPARSECORE
-        ):
-            raise NotImplementedError(
-                "TurboQuant sparse MLA requires TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore "
-                "and TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
-                f"{nope_layout.value} and {rope_layout.value}."
-            )
+        packed_rope = envs.TPU_SPARSE_MLA_PACKED_ROPE
         if packed_rope and (
             nope_layout is not KVCacheLayout.SPARSECORE
             or rope_layout is not KVCacheLayout.SPARSECORE
@@ -1988,16 +1897,13 @@ class PallasMLAttentionBackend(AttentionBackend):
                 "TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore, got "
                 f"{nope_layout.value} and {rope_layout.value}"
             )
-        # 4-bit codes: 256 B NoPE + 2 B bf16 norm in the 128 B-aligned RoPE row.
-        nope_bytes = turboquant.MLA_TQ_NOPE_BYTES if is_tq else head_size - rope_dim
-        rope_bytes = rope_dim + 2 if is_tq else rope_dim
         return (
             SparseMLAKVCacheSpec.create(
                 KVCacheType.NOPE,
                 nope_layout,
                 num_blocks,
                 block_size,
-                nope_bytes,
+                head_size - rope_dim,
                 kv_packing,
             ),
             SparseMLAKVCacheSpec.create(
@@ -2005,7 +1911,7 @@ class PallasMLAttentionBackend(AttentionBackend):
                 rope_layout,
                 num_blocks,
                 block_size,
-                rope_bytes,
+                rope_dim,
                 kv_packing,
                 packed_rope=packed_rope,
             ),
@@ -2035,12 +1941,6 @@ class PallasMLAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> int:
-        if PallasMLAttentionBackend._sparse_mla_turboquant_preset(
-            cache_dtype_str, head_size
-        ):
-            return PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
-                block_size, head_size, cache_dtype_str
-            )
         dtype = _resolve_kv_cache_dtype(cache_dtype_str)
         shape = PallasMLAttentionBackend.get_kv_cache_shape(
             1,
@@ -2216,12 +2116,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         self.non_causal_multi_token_decode = bool(
             kwargs.get("non_causal_multi_token_decode", False)
         )
-        if turboquant.is_turboquant_kv_cache_dtype(kv_cache_dtype):
-            from vllm_torchtpu.layers.adapter.turboquant_attention import (
-                set_active_turboquant_preset,
-            )
-
-            set_active_turboquant_preset(kv_cache_dtype)
 
         parallel_config = getattr(
             get_current_vllm_config_or_none(), "parallel_config", None
@@ -2285,12 +2179,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                             _cp_mla_attention.prebuild_send_small_merge(self.dcp_size)
             if _cp_mla_attention.online_lse_combine_mode_requested():
                 _cp_mla_attention.prebuild_online_lse_combine(self.dcp_size)
-
-    @staticmethod
-    def _is_turboquant(layer: Any) -> bool:
-        return turboquant.is_turboquant_kv_cache_dtype(
-            getattr(layer, "kv_cache_dtype", None)
-        )
 
     def _get_kv_scales(
         self, layer: Any
@@ -2421,17 +2309,14 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         num_heads = layer.num_heads
         kv_lora_rank = layer.kv_lora_rank
 
-        # Per-tensor fp8 dequant scale for the packed nope/rope cache -- the
+        # Per-tensor fp8 dequant scale for the packed nope cache -- the
         # same checkpoint k_scale the dense path uses. The kernel only reads
         # float(k_scale), so it is converted here to key the shared op.
         k_scale = None
-        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
+        if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
             if k_scale is not None:
                 k_scale = float(k_scale)
-        tq_tables = (
-            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
-        )
 
         # The sparse layers that use the op. Their KV cache specs and
         # masked-dense admission are recorded after the op is built, so they
@@ -2469,7 +2354,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         "masked-dense admission differs, set "
                         "TPU_MLA_MASKED_DENSE_ENABLED=0."
                     )
-            nope_spec, rope_spec, allow_masked_dense, tq_prerotated = traced
+            nope_spec, rope_spec, allow_masked_dense = traced
             return sparse_mla_attention(
                 ql_nope,
                 q_pe,
@@ -2488,8 +2373,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 sm_scale=sm_scale,
                 k_scale=k_scale,
                 allow_masked_dense=allow_masked_dense,
-                tq_tables=tq_tables,
-                tq_prerotated=tq_prerotated,
             )
 
         def _fake_sparse_mla(
@@ -2520,14 +2403,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         sparse_mla_jax_op, sharers = get_shared_jax_op(
             "sparse_mla_attention",
-            (
-                id(mesh),
-                sm_scale,
-                k_scale,
-                num_heads,
-                kv_lora_rank,
-                tq_tables is not None,
-            ),
+            (id(mesh), sm_scale, k_scale, num_heads, kv_lora_rank),
             build_op,
         )
         # Dense MLA layers build this op too but never trace it, and record no
@@ -2612,13 +2488,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         assert mesh is not None
 
         k_scale = None
-        if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
+        if layer.kv_cache_quantized_dtype is not None:
             _, k_scale, _ = self._get_kv_scales(layer)
             if k_scale is not None:
                 k_scale = float(k_scale)
-        tq_tables = (
-            turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
-        )
         # TPU_DCP_RANK_OPERAND: this rank's DCP index as a sharded i32 operand
         # (built here, outside Dynamo) instead of the iota all_to_all.
         rank_tensor = dcp_rank_operand() if envs.TPU_DCP_RANK_OPERAND else None
@@ -2651,7 +2524,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             lane_ids: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
-            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
             # pyrefly: ignore[bad-return]
             return sparse_mla_attention_dcp(
                 ql_nope,
@@ -2681,8 +2553,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 # TPU_DCP_MLA_OPROJ_ALL_REDUCE reads the partial whole on every
                 # bucket the pieces would serve (and the drafter never chunks).
                 merge_pieces=getattr(layer, "W_O_dcp_qrep", None) is None,
-                tq_tables=tq_tables,
-                tq_prerotated=tq_prerotated,
             )
 
         # The torch op schema is inferred from the signature: no varargs or
@@ -2854,8 +2724,6 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         op_name = (
             f"pallas::sparse_mla_attention_dcp_{layer.layer_name.replace('.', '_')}"
         )
-        if tq_tables is not None:
-            op_name += "_tq"
         if q_rope:
             op_name += "_qrope"
         if rank_tensor is not None:
@@ -3071,26 +2939,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting
         # right before `torch.bmm`.
-        # TPU_MLA_ABSORB_FULL_Q hands the whole q, [T, H * head_dim], as both
-        # q_nope and q_pe (prologue on; a 2-D q_nope marks it). On the kernel,
-        # absorb_q_full -- absorb_q_head's kernel and VMEM-sized token block,
-        # as under TPU_MLA_ABSORB_Q_FROM_HEAD -- returns the absorbed q and
-        # each head's last 128 lanes, the raw head lanes the prologue ropes.
-        # Off the kernel, view q per head (the raw q head view, as before).
-        full_q = (
-            envs.TPU_MLA_ABSORB_FULL_Q
-            and not sparse_flat_q_enabled(layer)
-            and q_nope.dim() == 2
-            and ql_nope_absorbed is None
-        )
-        if full_q and not (q_nope.device.type == "tpu" and w_uk_t_scale is None):
-            q_pe = q_nope.view(q_nope.shape[0], attn_heads, -1)
-            q_nope = q_pe[..., : w_uk_t_src.shape[1]]
-            full_q = False
-        if full_q:
-            ql_nope, q_pe = _absorb_q_full(q_nope, w_uk_t_src.to(q_nope.dtype))
-            ql_nope = ql_nope.to(input_dtype)
-        elif ql_nope_absorbed is not None:
+        if ql_nope_absorbed is not None:
+            # TPU_PREFILL_FUSED_QB_ABSORB / TPU_INDEXER_OVERLAP_QB_ABSORB: the
+            # caller already absorbed W_UK.
             ql_nope = ql_nope_absorbed.to(input_dtype)
         elif (
             envs.TPU_MLA_ABSORB_Q_FROM_HEAD
@@ -3108,14 +2959,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         elif q_nope.device.type == "tpu" and w_uk_t_scale is None:
             ql_nope = _absorb_q(q_nope, w_uk_t_src.to(q_nope.dtype)).to(input_dtype)
         else:
-            q_nope_3d = (
-                q_nope.view(-1, attn_heads, q_nope.shape[1] // attn_heads)[
-                    ..., : w_uk_t_src.shape[1]
-                ]
-                if q_nope.ndim == 2
-                else q_nope
-            )
-            q_nope_t = q_nope_3d.transpose(0, 1)
+            q_nope_t = q_nope.transpose(0, 1)
             ql_nope = torch.bmm(q_nope_t, w_uk_t_src.to(q_nope_t.dtype))
             if w_uk_t_scale is not None:
                 ql_nope = ql_nope * w_uk_t_scale
@@ -3123,14 +2967,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         q_scale, k_scale, v_scale = self._get_kv_scales(layer)
 
-        if self._is_turboquant(layer):
-            # The latent is quantized to 4-bit codes inside the sparse op;
-            # only the RoPE key keeps the fp8 cache format.
-            assert k_scale is not None
-            k_pe, _ = quantize_kv(
-                torch.float8_e4m3fn, k_pe, value=None, k_scale=k_scale
-            )
-        elif layer.kv_cache_quantized_dtype is not None:
+        if layer.kv_cache_quantized_dtype is not None:
             assert k_scale is not None
             kv_c_normed, _ = quantize_kv(
                 layer.kv_cache_quantized_dtype, kv_c_normed, value=None, k_scale=k_scale
@@ -3157,18 +2994,12 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 is_backbone,
             )
         )
-        tq_mla_ok = (
-            not self._is_turboquant(layer)
-            or str(getattr(layer, "kv_cache_dtype", "")).lower().strip()
-            in turboquant.MLA_TURBOQUANT_PRESETS
-        )
         keep_flat_q = (
             topk_indices is not None
             and self.dcp_size > 1
             and use_qrep
             and bool(q_rope_table)
             and envs.TPU_MLA_SPARSE_SPLIT_Q
-            and tq_mla_ok
         )
         ql_nope_flat = (
             ql_nope

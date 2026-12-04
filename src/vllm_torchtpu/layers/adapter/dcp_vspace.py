@@ -81,21 +81,14 @@ def fused_vspace_weighted_hm(
     w_uv_scale: jax.Array | None = None,
     *,
     out_dtype=jnp.bfloat16,
-    fast_mode: int = 0,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> jax.Array:
     """Pallas ``[H, T, V]`` heads-major ``where(w > 0, (o_h @ W_UV_h) * w, 0)``.
 
     Tiles ``(block_h=8, block_t<=256)`` with ``W_UV`` pinned across token blocks
     and writes heads-major ``[H, T, V]`` directly with no output transpose.
-
-    ``fast_mode`` (bit-identical):
-      * 0: baseline (stage all ``HEAD_BLOCK`` outputs then stack).
-      * 1: write ``out_ref[sub]`` directly per head and use a scalar zero
-        operand in ``jnp.where`` (eliminates the ``outs`` VREG stack/spill).
-      * 2: like 1, plus sub-tile ``o_ref`` transpose and matmul in 128-token
-        slices when ``block_t > 128`` to cut ``o_htc`` and accumulator VREG
-        pressure in half.
+    Buckets of 512-token multiples with 16-head multiples take
+    ``(block_h=16, block_t=512)`` tiles, written per head in 256-token slices.
     """
     out_dtype = jnp.dtype(out_dtype)
     tokens, heads, latent_dim = o.shape
@@ -109,15 +102,14 @@ def fused_vspace_weighted_hm(
             f"w_uv={w_uv.shape}"
         )
     hb = HEAD_BLOCK
-    use_f6 = fast_mode == 0 and tokens >= 512 and tokens % 512 == 0 and heads % 16 == 0
+    use_f6 = tokens >= 512 and tokens % 512 == 0 and heads % 16 == 0
+    t_sub = block_t
+    tag = ""
     if use_f6:
         hb = 16
         block_t = 512
         t_sub = 256
         tag = "_f6"
-    else:
-        t_sub = 128 if (fast_mode == 2 and block_t > 128 and block_t % 128 == 0) else block_t
-        tag = f"_f{fast_mode}" if fast_mode in (1, 2) else ""
     o_bf16 = o if o.dtype == jnp.bfloat16 else o.astype(jnp.bfloat16)
     w_hm = jnp.swapaxes(w.astype(jnp.float32), 0, 1)
     try:
@@ -136,19 +128,11 @@ def fused_vspace_weighted_hm(
         def _scaled_kernel(o_ref, whm_ref, wuv_ref, s_ref, out_ref):
             w_hb_t = whm_ref[...]
             sc_hv = s_ref[...]
-            if use_f6 or fast_mode in (1, 2):
+            if use_f6:
                 for t0 in range(0, block_t, t_sub):
-                    o_htc = (
-                        jnp.swapaxes(o_ref[...], 0, 1)
-                        if t_sub == block_t
-                        else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
-                    )
+                    o_htc = jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
                     for sub in range(hb):
-                        ws = (
-                            w_hb_t[sub][:, None]
-                            if t_sub == block_t
-                            else w_hb_t[sub, t0 : t0 + t_sub][:, None]
-                        )
+                        ws = w_hb_t[sub, t0 : t0 + t_sub][:, None]
                         acc = (
                             jnp.dot(
                                 o_htc[sub],
@@ -158,10 +142,7 @@ def fused_vspace_weighted_hm(
                             * sc_hv[sub : sub + 1]
                         )
                         res = jnp.where(ws > 0, acc * ws, 0.0).astype(out_dtype)
-                        if t_sub == block_t:
-                            out_ref[sub] = res
-                        else:
-                            out_ref[sub, pl.ds(t0, t_sub), :] = res
+                        out_ref[sub, pl.ds(t0, t_sub), :] = res
                 return
             o_htc = jnp.swapaxes(o_ref[...], 0, 1)
             outs = []
@@ -211,29 +192,18 @@ def fused_vspace_weighted_hm(
 
     def _unscaled_kernel(o_ref, whm_ref, wuv_ref, out_ref):
         w_hb_t = whm_ref[...]
-        if use_f6 or fast_mode in (1, 2):
+        if use_f6:
             for t0 in range(0, block_t, t_sub):
-                o_htc = (
-                    jnp.swapaxes(o_ref[...], 0, 1)
-                    if t_sub == block_t
-                    else jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
-                )
+                o_htc = jnp.swapaxes(o_ref[pl.ds(t0, t_sub)], 0, 1)
                 for sub in range(hb):
-                    ws = (
-                        w_hb_t[sub][:, None]
-                        if t_sub == block_t
-                        else w_hb_t[sub, t0 : t0 + t_sub][:, None]
-                    )
+                    ws = w_hb_t[sub, t0 : t0 + t_sub][:, None]
                     acc = jnp.dot(
                         o_htc[sub],
                         wuv_ref[sub],
                         preferred_element_type=jnp.float32,
                     )
                     res = jnp.where(ws > 0, acc * ws, 0.0).astype(out_dtype)
-                    if t_sub == block_t:
-                        out_ref[sub] = res
-                    else:
-                        out_ref[sub, pl.ds(t0, t_sub), :] = res
+                    out_ref[sub, pl.ds(t0, t_sub), :] = res
             return
         o_htc = jnp.swapaxes(o_ref[...], 0, 1)
         outs = []
@@ -314,7 +284,6 @@ def vspace_weighted_heads_major_jax(
             w_uv,
             w_uv_scale,
             out_dtype=out_dtype,
-            fast_mode=int(envs.TPU_FUSED_VSPACE_FAST),
         )
     v = jax.lax.dot_general(
         o,

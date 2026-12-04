@@ -45,15 +45,13 @@ def dsa_gather_cpu_interpret(
     kv_write=None,
     packed_rope=False,
     packed_out=False,
-    nope_words=128,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
 
     Gathers NoPE rows and banded RoPE quads for `indices`, and poisons rows
     past the gathered live bound with `0x7F7F7F7F`. Supports `kv_write`,
-    `packed_rope`, `packed_out`, and narrow NoPE (`nope_words == 64`,
-    delta-swapped pairs). It re-derives the live bound and occupancy math of
+    `packed_rope` and `packed_out`. It re-derives the live bound and occupancy math of
     the SparseCore gather.
     """
     if out_size is None:
@@ -89,7 +87,7 @@ def dsa_gather_cpu_interpret(
         if packed_rope
         else native_sc_gather.ROPE_WORDS
     )
-    nope_flat = nope_cache.reshape(-1, nope_words)
+    nope_flat = nope_cache.reshape(-1, 128)
     rope_flat = rope_cache.reshape(-1, rope_words)
     if kv_write is not None:
         write_rows = (
@@ -100,7 +98,7 @@ def dsa_gather_cpu_interpret(
         tp = write_rows.shape[0] // native_sc_gather.WRITE_PARTS
         dst = write_rows[2 * tp : 3 * tp, 0].astype(jnp.int32) - 1
         num_rows = nope_flat.shape[0]
-        nope_src = write_rows[:tp, :nope_words]
+        nope_src = write_rows[:tp]
         rope_src = write_rows[tp : 2 * tp, :rope_words]
 
         def _write_step(i, carry):
@@ -118,23 +116,11 @@ def dsa_gather_cpu_interpret(
     poison = np.uint32(0x7F7F7F7F)
     flat_idx = indices.reshape(-1)[:out_size]
     safe = jnp.clip(flat_idx, 0, nope_flat.shape[0] - 1)
-    if nope_words == 64:
-        gathered_raw = nope_flat[safe]
-        x, y = native_sc_gather._delta_swap(
-            gathered_raw[0::2], gathered_raw[1::2], 16, jnp.uint32(0x0000FFFF)
-        )
-        nope_paired = jnp.concatenate([x, y], axis=-1)
-        nope_out = jnp.where(
-            jnp.arange(out_size // 2, dtype=jnp.int32)[:, None] < (gathered // 2),
-            nope_paired,
-            poison,
-        )
-    else:
-        nope_out = jnp.where(
-            jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
-            nope_flat[safe],
-            poison,
-        )
+    nope_out = jnp.where(
+        jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
+        nope_flat[safe],
+        poison,
+    )
     quads = rope_flat[safe].reshape(
         out_size // native_sc_gather.ROPE_PACKING,
         native_sc_gather.ROPE_PACKING,

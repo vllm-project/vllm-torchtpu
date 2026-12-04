@@ -61,7 +61,7 @@ running long prefill keeps its full chunk, so a lone long prompt is never
 slowed down and short prompts take tokens only from later long prefills;
 capping every long prefill keeps long prompts in flight longer, and short
 prompts then meet more of them. ShortPrefillFirstScheduler is the standalone
-form of this (core/short_prompts_first.py says when to use which).
+form of this, for when nothing else picks the scheduler.
 
 A waiting prompt whose first uncached block is a block a running prefill has
 not cached yet would compute that shared prefix a second time. With
@@ -69,38 +69,15 @@ TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX set, such a prompt, short or long, waits
 until the running prefill has cached the block, and with short prompts first
 that prefill keeps its full chunk.
 
-With TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK set, the oldest running long
-prefill keeps its full chunk only while no short prompt waits or is in
-prefill. Short prompts that run one after another behind each other then
-share the step instead of each getting only the tokens the oldest long
-prefill leaves: short prompts' chunks first, then every running long prefill
-in admission order. A prefill a held prompt waits for still keeps its full
-chunk. With no short prompt in the system, a lone long prompt is not slowed
-down.
-
-With TPU_PREFIX_AWARE_SHORT_PROMPTS=first-short-step, a step that starts a
-short waiting prompt beside a running long prefill holds fewer tokens: short
-prompts' chunks first, then running long prefills in admission order; in such
-a step neither the oldest long prefill nor a prefill a held prompt waits for
-keeps its full chunk, so a lone long prompt is slowed down too. A step's time
-grows with its tokens, so the smaller step reaches the short prompt's first
-token sooner. Its size is the smallest compiled step size
-(compilation_config.compile_sizes) that holds one full chunk
-(long_prefill_token_threshold) and is smaller than the full step, so a short
-prompt's first chunk fits and the step pads to no larger size. The chunk limit
-and every request's tokens stay the same; only the order and grouping of
-prompt chunks change.
-
 With TPU_PREFIX_AWARE_MAX_LONG_RUNNING > 0, admission of waiting requests whose
 uncached prompt tokens (including offload-tier warmth when
-TPU_PREFIX_AWARE_TIER_WARMTH=1 or TPU_PREFIX_AWARE_RANK_WITH_TIER=1) exceed
-TPU_PREFIX_AWARE_LONG_TOKENS is capped so at most
-TPU_PREFIX_AWARE_MAX_LONG_RUNNING long prefills hold long slots concurrently. A
-running long prefill releases its long slot early once its remaining prompt
-tokens are at most TPU_PREFIX_AWARE_LONG_TOKENS. Warm or short turns (at most
-TPU_PREFIX_AWARE_LONG_TOKENS uncached tokens) are never held by this cap and
-bypass queued long prefills. When TPU_PREFIX_AWARE_STEP_FILL is also enabled
-and an active long prefill drops within TPU_PREFIX_AWARE_LONG_TOKENS remaining
+TPU_PREFIX_AWARE_RANK_WITH_TIER=1) exceed long_prefill_tokens (8,192) is
+capped so at most TPU_PREFIX_AWARE_MAX_LONG_RUNNING long prefills hold long
+slots concurrently. A running long prefill releases its long slot early once
+its remaining prompt tokens are at most long_prefill_tokens. Warm or short
+turns (at most long_prefill_tokens uncached tokens) are never held by this cap
+and bypass queued long prefills. When TPU_PREFIX_AWARE_STEP_FILL is also
+enabled and an active long prefill drops within long_prefill_tokens remaining
 tokens in this step with step token budget still unused after running requests
 and short waiting prompts, the next waiting long prefill is admitted in that
 same step to fill the tail budget.
@@ -118,18 +95,15 @@ the order of admission changes; every request computes the same tokens.
 Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
     VLLM_TPU_FOLLOW_SHARED_PREFIX=1 (optional)
-    TPU_PREFIX_AWARE_SHORT_PROMPTS=first or first-short-step (optional)
+    TPU_PREFIX_AWARE_SHORT_PROMPTS=first (optional)
     TPU_PREFIX_AWARE_SHORT_TOKENS=2048 (optional, with short prompts)
     TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX=1 (optional)
-    TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK=1 (optional, with short prompts)
     TPU_PREFIX_AWARE_RANK_WITH_TIER=1 (optional, with an offloading connector)
     TPU_PREFIX_AWARE_MAX_LONG_RUNNING=1 (optional)
-    TPU_PREFIX_AWARE_LONG_TOKENS=8192 (optional, with MAX_LONG_RUNNING)
     TPU_PREFIX_AWARE_STEP_FILL=1 (optional, with MAX_LONG_RUNNING)
 """
 
 import enum
-import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -168,69 +142,12 @@ _TIER_PREEMPTED = 1
 _TIER_NORMAL = 2
 
 
-def _fill_long_chunk_enabled() -> bool:
-    """Host-only compile-cache-invariant knob enabling dynamic mixed-step long
-    prefill chunk filling (XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK=1)."""
-    return os.getenv("XCLIMB_PREFIX_AWARE_FILL_LONG_CHUNK", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-
-
-def _max_long_running_override() -> int | None:
-    """Host-only override of TPU_PREFIX_AWARE_MAX_LONG_RUNNING that preserves
-    compile-cache keys (XCLIMB_PREFIX_AWARE_MAX_LONG_RUNNING)."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_MAX_LONG_RUNNING", "").strip()
-    return max(0, int(raw)) if raw else None
-
-
-def _srpt_bypass_max_tokens() -> int:
-    """Host-only compile-cache-invariant upper uncached-token bound for dynamic
-    SRPT long-prefill bypass (XCLIMB_PREFIX_AWARE_SRPT_BYPASS_MAX_TOKENS)."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_SRPT_BYPASS_MAX_TOKENS", "").strip()
-    return max(0, int(raw)) if raw else 0
-
-
-def _srpt_bypass_ratio() -> float:
-    """Minimum ratio (main_long_remaining / candidate_uncached) required before
-    a medium-long prompt can bypass an active giant prefill."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_SRPT_BYPASS_RATIO", "").strip()
-    return max(1.0, float(raw)) if raw else 3.0
-
-
-def _srpt_bypass_prio_enabled() -> bool:
-    """Whether an admitted SRPT bypass prefill receives full-step priority over
-    the giant prefill when no non-long work is waiting."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_SRPT_BYPASS_PRIO", "").strip().lower()
-    if not raw:
-        return True
-    return raw not in ("0", "false", "no", "off")
-
-
-def _srpt_bypass_max_consec() -> int:
-    """Maximum consecutive steps the giant prefill may receive < orig_chunk
-    tokens before forcing a fair shared step."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_SRPT_BYPASS_MAX_CONSEC", "").strip()
-    return max(1, int(raw)) if raw else 16
-
-
-def _long_max_wait_s() -> float:
-    """Host-only compile-cache-invariant aging threshold in seconds for waiting
-    long prefills competing for MAX_LONG_RUNNING slots without jumping ahead of
-    short or warm prompts (XCLIMB_PREFIX_AWARE_LONG_MAX_WAIT_S)."""
-    raw = os.getenv("XCLIMB_PREFIX_AWARE_LONG_MAX_WAIT_S", "").strip()
-    return max(0.0, float(raw)) if raw else 0.0
-
-
 class ShortPrompts(enum.StrEnum):
     """TPU_PREFIX_AWARE_SHORT_PROMPTS: how PrefixAwareScheduler serves short
     prompts beside running long prefills."""
 
     OFF = "off"
     FIRST = "first"
-    FIRST_SHORT_STEP = "first-short-step"
 
 
 @dataclass
@@ -262,31 +179,14 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     #: are not probed: they already rank as warm.
     TIER_PROBE_MIN_CHUNKS = 2
     #: Maximum tier chunks probed per request (~256K tokens at 4096 tokens/chunk),
-    #: bounding per-step store lookups on very long prompts. Overridden by
-    #: TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS.
+    #: bounding per-step store lookups on very long prompts.
     TIER_PROBE_MAX_CHUNKS = 64
-    #: Seconds a request may wait before it is admitted ahead of warmer
-    #: requests, oldest first; 0 turns aging off. Overridden by
-    #: TPU_PREFIX_AWARE_MAX_WAIT_S.
-    MAX_WAIT_S = 0.0
-    _paw_aged = 0
     max_long_running = 0
+    #: Uncached prompt tokens above which a prompt takes a long slot
+    #: (TPU_PREFIX_AWARE_MAX_LONG_RUNNING).
     long_prefill_tokens = 8192
     step_fill = False
-    fill_long_chunk = False
     _step_fill_defer_long = False
-    srpt_bypass_max_tokens = 0
-    srpt_bypass_ratio = 3.0
-    srpt_bypass_prio = True
-    srpt_bypass_max_consec = 16
-    long_max_wait_s: float = 0.0
-    _srpt_consec_prio_steps = 0
-    _srpt_skip_prio_once = False
-    _srpt_blocked_main_id: str | None = None
-    _srpt_pending_admit_id: str | None = None
-    _srpt_active_main_id: str | None = None
-    _srpt_bypass_ids: frozenset[str] | set[str] = frozenset()
-    _srpt_prio_cap_by_req: dict[str, int] | None = None
     finished_recving_kv_req_ids: frozenset[str] | set[str] = frozenset()
     failed_recving_kv_req_ids: frozenset[str] | set[str] = frozenset()
 
@@ -297,8 +197,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
         self._init_tier_warmth(envs.TPU_PREFIX_AWARE_TIER_WARMTH)
-        self.TIER_PROBE_MAX_CHUNKS = envs.TPU_PREFIX_AWARE_TIER_PROBE_MAX_CHUNKS
-        self._init_aging(envs.TPU_PREFIX_AWARE_MAX_WAIT_S)
 
         self.follow_shared_prefix = envs.VLLM_TPU_FOLLOW_SHARED_PREFIX
         self._followers: dict[str, _Follower] = {}
@@ -319,45 +217,12 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._uncached_admitted: dict[str, int] = {}
         self._long_admitted: dict[str, int] = {}
         self.hold_shared_prefix = envs.TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX
-        self.short_step_tokens = (
-            self._smallest_step_below_the_full_step()
-            if short_prompts == ShortPrompts.FIRST_SHORT_STEP
-            else None
-        )
-        self._short_step = False
         self._skip_short_prompts = False
         self._carriers: set[str] = set()
         self._held_last_step: set[str] = set()
-        self.shorts_take_oldest_chunk = envs.TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK
-        self._short_prompts_present = False
-        max_long_override = _max_long_running_override()
-        self.max_long_running = (
-            envs.TPU_PREFIX_AWARE_MAX_LONG_RUNNING
-            if max_long_override is None
-            else max_long_override
-        )
-        self.long_prefill_tokens = envs.TPU_PREFIX_AWARE_LONG_TOKENS
+        self.max_long_running = envs.TPU_PREFIX_AWARE_MAX_LONG_RUNNING
         self.step_fill = envs.TPU_PREFIX_AWARE_STEP_FILL
-        self.fill_long_chunk = _fill_long_chunk_enabled()
         self._step_fill_defer_long = False
-        self.srpt_bypass_max_tokens = _srpt_bypass_max_tokens()
-        self.srpt_bypass_ratio = _srpt_bypass_ratio()
-        self.srpt_bypass_prio = _srpt_bypass_prio_enabled()
-        self.srpt_bypass_max_consec = _srpt_bypass_max_consec()
-        self.long_max_wait_s = _long_max_wait_s()
-        self._srpt_consec_prio_steps = 0
-        self._srpt_skip_prio_once = False
-        self._srpt_blocked_main_id = None
-        self._srpt_pending_admit_id = None
-        self._srpt_active_main_id = None
-        self._srpt_bypass_ids = set()
-        self._srpt_prio_cap_by_req = None
-
-        if self.shorts_take_oldest_chunk and self.short_prompt_tokens is None:
-            raise NotImplementedError(
-                "TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK needs short prompts "
-                "first; set TPU_PREFIX_AWARE_SHORT_PROMPTS or unset it."
-            )
 
         if self.policy != SchedulingPolicy.FCFS and (
             self.short_prompt_tokens is not None
@@ -386,10 +251,8 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, tier_warmth=%s, "
             "follow shared prefix: %s, short prompts first: %s; "
-            "hold shared prefix: %s; short step: %s; "
-            "short prompts take the oldest long chunk: %s; rank with tier: %s; "
-            "max long running: %s; step fill: %s; fill long chunk: %s; "
-            "srpt bypass: %s)",
+            "hold shared prefix: %s; rank with tier: %s; "
+            "max long running: %s; step fill: %s)",
             self.WINDOW,
             self._tier_warmth,
             "on" if self.follow_shared_prefix else "off",
@@ -397,23 +260,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             if self.short_prompt_tokens is None
             else f"at most {self.short_prompt_tokens} uncached tokens",
             "on" if self.hold_shared_prefix else "off",
-            "off"
-            if self.short_step_tokens is None
-            else f"{self.short_step_tokens} tokens",
-            "on" if self.shorts_take_oldest_chunk else "off",
             "on" if self._tier is not None else "off",
             "off"
             if self.max_long_running <= 0
             else f"{self.max_long_running} (> {self.long_prefill_tokens} tokens)",
             "on" if self.step_fill else "off",
-            "on" if self.fill_long_chunk else "off",
-            "off"
-            if self.srpt_bypass_max_tokens <= 0
-            else (
-                f"<= {self.srpt_bypass_max_tokens} tokens "
-                f"(ratio>={self.srpt_bypass_ratio:g}, prio={self.srpt_bypass_prio}, "
-                f"max_consec={self.srpt_bypass_max_consec})"
-            ),
         )
 
     def _short_prompt_limit(self) -> int:
@@ -443,23 +294,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             )
         return step // chunk * step
 
-    def _smallest_step_below_the_full_step(self) -> int:
-        """The smallest compiled step size that holds one full chunk and is
-        smaller than the full step."""
-        step = self.max_num_scheduled_tokens
-        chunk = self.scheduler_config.long_prefill_token_threshold
-        compile_sizes = self.vllm_config.compilation_config.compile_sizes
-        assert compile_sizes is not None, "the TPU platform sets compile_sizes"
-        sizes = [int(size) for size in compile_sizes if chunk <= int(size) < step]
-        if not sizes:
-            raise NotImplementedError(
-                "TPU_PREFIX_AWARE_SHORT_PROMPTS=first-short-step needs a "
-                f"compiled step size of at least the {chunk}-token chunk and "
-                f"below the {step}-token step; add one to compile_sizes or use "
-                "TPU_PREFIX_AWARE_SHORT_PROMPTS=first."
-            )
-        return min(sizes)
-
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self._forget_blocks_hashed_last_step()
         if self.follow_shared_prefix:
@@ -473,18 +307,9 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             tuple[FCFSRequestQueue, dict[str, int], list[Request]]
         ] = []
         orig_chunk = self.scheduler_config.long_prefill_token_threshold
-        self._srpt_pending_admit_id = None
-        self._srpt_active_main_id = None
-        self._srpt_prio_cap_by_req = None
-        pending_admit_id: str | None = None
-        active_main_id: str | None = None
-        had_prio_cap = False
         try:
             if self.max_long_running > 0:
                 withheld_queues = self._hold_excess_long_prompts(throttle_prefills)
-                pending_admit_id = self._srpt_pending_admit_id
-                active_main_id = self._srpt_active_main_id
-                had_prio_cap = self._srpt_prio_cap_by_req is not None
             if self.short_prompt_tokens is not None:
                 output = self._schedule_short_prompts_first(throttle_prefills)
             else:
@@ -492,9 +317,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         finally:
             self.scheduler_config.long_prefill_token_threshold = orig_chunk
             self._step_fill_defer_long = False
-            self._srpt_pending_admit_id = None
-            self._srpt_active_main_id = None
-            self._srpt_prio_cap_by_req = None
             self._carriers = set()
             for queue, orig_pos, withheld in withheld_queues:
                 self._restore_withheld_requests(queue, orig_pos, withheld)
@@ -504,10 +326,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._note_admitted_prompts(output)
         elif self.hold_shared_prefix or self._tier is not None:
             self._forget_requests_that_left_waiting()
-        if self.srpt_bypass_max_tokens > 0 and self.max_long_running > 0:
-            self._update_srpt_post_schedule(
-                output, orig_chunk, pending_admit_id, active_main_id, had_prio_cap
-            )
         if self.follow_shared_prefix:
             self._restore_rejoined_places()
         return output
@@ -526,16 +344,8 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             hashed_last_step.clear()
 
     def _schedule_short_prompts_first(self, throttle_prefills: bool) -> SchedulerOutput:
-        full_step = self.max_num_scheduled_tokens
         reserved = 0
         if not self._skip_short_prompts:
-            self._short_step = self._starts_short_step()
-            if self._short_step:
-                assert self.short_step_tokens is not None
-                self.max_num_scheduled_tokens = self.short_step_tokens
-            self._short_prompts_present = (
-                self.shorts_take_oldest_chunk and self._has_short_prompts()
-            )
             reserved = self._reserve_for_short_prompts()
         if reserved:
             self._running_prefill_budget = max(
@@ -557,9 +367,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         try:
             output = super().schedule(throttle_prefills)
         finally:
-            self.max_num_scheduled_tokens = full_step
-            self._short_step = False
-            self._short_prompts_present = False
             self._running_prefill_budget = None
         # A reservation that scheduled nothing (the short prompts got no KV
         # blocks) would cap the running long prefills again next step, and a
@@ -579,36 +386,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             and not started_async_kv_load
         )
         return output
-
-    def _has_short_prompts(self) -> bool:
-        """Whether a short prompt is in prefill, or waits with a sequence slot
-        free to start it."""
-        if self._pause_state != PauseState.UNPAUSED:
-            return False
-        if any(r.is_prefill_chunk and self._is_short_prompt(r) for r in self.running):
-            return True
-        return self._free_sequence_slots() > 0 and bool(self._short_waiting_chunks())
-
-    def _starts_short_step(self) -> bool:
-        """Whether this step holds at most the short step's tokens: a long
-        prefill is running and a short waiting prompt's first chunk fits in
-        the short step beside the chunks of running short prefills."""
-        if (
-            self.short_step_tokens is None
-            or self._pause_state != PauseState.UNPAUSED
-            or self._decode_tokens() > 0
-        ):
-            return False
-        prefills = [r for r in self.running if r.is_prefill_chunk]
-        if all(self._is_short_prompt(r) for r in prefills):
-            return False
-        _, started = fit_short_prompts(
-            ((None, chunk) for chunk in self._short_waiting_chunks()),
-            self._short_prefill_chunks(prefills),
-            self.short_step_tokens,
-            self._free_sequence_slots(),
-        )
-        return bool(started)
 
     def _hold_prompts_behind_running_prefixes(self) -> list[Request]:
         """Take out of the waiting queue, for this step, every prompt whose
@@ -675,10 +452,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     def _lookahead_within_cap(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
-        if self._srpt_prio_cap_by_req is not None:
-            prio_cap = self._srpt_prio_cap_by_req.get(request.request_id)
-            if prio_cap is not None and num_new_tokens > prio_cap:
-                num_new_tokens = prio_cap
         num_new_tokens = super()._lookahead_within_cap(
             request, num_computed_tokens, num_new_tokens
         )
@@ -701,14 +474,9 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     def _keeps_full_chunk(self, request: Request) -> bool:
         """Whether this running long prefill keeps its full chunk beside short
         prompts: every prefill a held prompt waits for does, and so does the
-        oldest long prefill unless short prompts take its chunk too. In a short
-        step every long prefill gives way."""
-        if self._short_step:
-            return False
+        oldest long prefill."""
         if request.request_id in self._carriers:
             return True
-        if self._short_prompts_present:
-            return False
         longs = (
             r
             for r in self.running
@@ -728,9 +496,8 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
     def _reserve_for_short_prompts(self) -> int:
         """Tokens this step keeps for short prompts' chunks while a longer
         prefill is running, or 0 when no running prefill is longer. The oldest
-        running long prefill keeps its full chunk, unless short prompts take
-        it too (TPU_PREFIX_AWARE_SHORTS_TAKE_OLDEST_CHUNK), so short prompts
-        take budget only from the long prefills that do not keep theirs."""
+        running long prefill keeps its full chunk, so short prompts take budget
+        only from the long prefills that do not keep theirs."""
         if self._pause_state != PauseState.UNPAUSED:
             return 0
         prefills = [r for r in self.running if r.is_prefill_chunk]
@@ -764,7 +531,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         (ready ``skipped_waiting`` requests ahead of ``waiting``)."""
         limit = self.short_prompt_tokens
         assert limit is not None
-        now = time.time()
         chunks: list[int] = []
         if self.skipped_waiting:
             skipped_list = list(self.skipped_waiting)
@@ -772,9 +538,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             for request in skipped_list[: self.WINDOW]:
                 uncached = self._uncached_waiting_tokens(request)
                 if uncached is not None and 0 < uncached <= limit:
-                    ranked_skip.append(
-                        (self._rank_key(request, uncached, now), uncached)
-                    )
+                    ranked_skip.append((self._rank_key(request, uncached), uncached))
             ranked_skip.sort(key=lambda item: item[0])
             chunks.extend(self._chunk(uncached) for _, uncached in ranked_skip)
             for request in skipped_list[self.WINDOW :]:
@@ -785,7 +549,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         for request in islice(self.waiting, self.WINDOW):
             uncached = self._uncached_waiting_tokens(request)
             if uncached is not None and 0 < uncached <= limit:
-                ranked_wait.append((self._rank_key(request, uncached, now), uncached))
+                ranked_wait.append((self._rank_key(request, uncached), uncached))
         ranked_wait.sort(key=lambda item: item[0])
         chunks.extend(self._chunk(uncached) for _, uncached in ranked_wait)
         return chunks
@@ -817,13 +581,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         ):
             return request.num_tokens - 1
         return computed
-
-    def _look_up_uncached(self, request: Request) -> int:
-        if self._tier_warmth:
-            if not self.kv_cache_manager.prefix_cache_lookup_enabled(request):
-                return request.num_tokens
-            return max(request.num_tokens - self._prefix_warmth(request), 0)
-        return super()._look_up_uncached(request)
 
     def _uncached_waiting_tokens(self, request: Request) -> int | None:
         """Prompt tokens a waiting request still has to prefill, or None when
@@ -870,47 +627,17 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
                 self._long_admitted[req_id] = resumed_uncached
         self._forget_requests_that_left()
 
-    def _discard_srpt_bypass(self, req_id: str) -> None:
-        if isinstance(self._srpt_bypass_ids, set):
-            self._srpt_bypass_ids.discard(req_id)
-        if self._srpt_blocked_main_id == req_id:
-            self._srpt_blocked_main_id = None
-
     def _forget_requests_that_left(self) -> None:
         for request_id in self._uncached_admitted.keys() - self.requests.keys():
             del self._uncached_admitted[request_id]
         for request_id in self._long_admitted.keys() - self.requests.keys():
             del self._long_admitted[request_id]
-        if isinstance(self._srpt_bypass_ids, set) and self._srpt_bypass_ids:
-            for request_id in list(self._srpt_bypass_ids):
-                if request_id not in self.requests:
-                    self._srpt_bypass_ids.discard(request_id)
-        if (
-            self._srpt_blocked_main_id is not None
-            and self._srpt_blocked_main_id not in self.requests
-        ):
-            self._srpt_blocked_main_id = None
         self._forget_requests_that_left_waiting()
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
-        req_id = request.request_id
-        self._long_admitted.pop(req_id, None)
-        if req_id in self._srpt_bypass_ids:
-            self._discard_srpt_bypass(req_id)
-            main_long = next(
-                (
-                    r
-                    for r in self.running
-                    if r.request_id != req_id and self._is_long_running_prefill(r)
-                ),
-                None,
-            )
-            if main_long is not None:
-                self._srpt_blocked_main_id = main_long.request_id
-        elif self._srpt_blocked_main_id == req_id:
-            self._srpt_blocked_main_id = None
+        self._long_admitted.pop(request.request_id, None)
         super()._preempt_request(
             request, timestamp, drop_stale_output=drop_stale_output
         )
@@ -931,7 +658,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._followed_steps.pop(req_id, None)
             self._rejoins.pop(req_id, None)
             self._held_last_step.discard(req_id)
-            self._discard_srpt_bypass(req_id)
         return aborted
 
     def _prune_stale_long_admitted(self) -> None:
@@ -939,26 +665,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             req = self.requests.get(req_id)
             if req is None or req.status != RequestStatus.RUNNING:
                 del self._long_admitted[req_id]
-        if isinstance(self._srpt_bypass_ids, set) and self._srpt_bypass_ids:
-            for req_id in list(self._srpt_bypass_ids):
-                req = self.requests.get(req_id)
-                if (
-                    req is None
-                    or (
-                        req.status != RequestStatus.RUNNING
-                        and req.status != RequestStatus.WAITING_FOR_REMOTE_KVS
-                    )
-                    or req.num_computed_tokens >= req.num_prompt_tokens
-                ):
-                    self._srpt_bypass_ids.discard(req_id)
-        if self._srpt_blocked_main_id is not None:
-            main_req = self.requests.get(self._srpt_blocked_main_id)
-            if (
-                main_req is None
-                or main_req.status != RequestStatus.RUNNING
-                or main_req.num_computed_tokens >= main_req.num_prompt_tokens
-            ):
-                self._srpt_blocked_main_id = None
 
     def _is_admitted_long_prefill(self, request: Request) -> bool:
         """Whether ``request`` is in prompt prefill and was admitted with more
@@ -996,12 +702,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             return max(request.num_prompt_tokens - computed, 0)
         if request.num_output_tokens == 0:
             return self._uncached_once(request)
-        warm = (
-            self._prefix_warmth(request)
-            if self._tier_warmth
-            and self.kv_cache_manager.prefix_cache_lookup_enabled(request)
-            else self._admission_cached_tokens(request)
-        )
+        warm = self._admission_cached_tokens(request)
         return max(request.num_prompt_tokens - warm, 0)
 
     def _is_long_waiting_prompt(self, request: Request) -> bool:
@@ -1033,34 +734,21 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         and admissible non-long waiting prompts."""
         if defer_prefills:
             return 0, 0
-        if (
-            self.short_step_tokens is not None
-            and not self._skip_short_prompts
-            and self._starts_short_step()
-        ):
-            return 0, 0
         free_slots = self._free_sequence_slots()
         if free_slots <= 0:
             return 0, 0
 
         running_prefill_cap: int | None = None
         if self.short_prompt_tokens is not None and not self._skip_short_prompts:
-            prev_present = self._short_prompts_present
-            try:
-                self._short_prompts_present = (
-                    self.shorts_take_oldest_chunk and self._has_short_prompts()
+            reserved = self._reserve_for_short_prompts()
+            if reserved:
+                running_prefill_cap = max(
+                    self.max_num_scheduled_tokens
+                    - self._decode_tokens()
+                    - reserved
+                    - self._full_chunk_tokens(),
+                    0,
                 )
-                reserved = self._reserve_for_short_prompts()
-                if reserved:
-                    running_prefill_cap = max(
-                        self.max_num_scheduled_tokens
-                        - self._decode_tokens()
-                        - reserved
-                        - self._full_chunk_tokens(),
-                        0,
-                    )
-            finally:
-                self._short_prompts_present = prev_present
 
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
@@ -1137,12 +825,11 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             return 0, 0
 
         rem_before_shorts = min(token_budget, input_budget - draft_slots)
-        now = time.time()
         waiting_list = list(self.waiting)
         in_win = waiting_list[: self.WINDOW]
         past_win = waiting_list[self.WINDOW :]
         win_shorts = [
-            (self._rank_and_warmth(q, now)[0], q, uncached)
+            (self._rank_and_warmth(q)[0], q, uncached)
             for q in in_win
             if (uncached := self._uncached_prompt_waiting_tokens(q)) is not None
             and uncached <= self.long_prefill_tokens
@@ -1172,312 +859,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
         return min(vacated, free_slots), rem_before_shorts
 
-    def _fill_long_chunk_threshold(
-        self, orig_chunk: int, defer_prefills: bool
-    ) -> int:
-        """Compute an expanded per-step chunk threshold for an active long
-        prefill when non-long work in this step uses less than
-        ``max_num_scheduled_tokens - orig_chunk * max_long_running`` tokens.
-
-        Every non-long request still receives its full ``orig_chunk``-capped
-        allocation in the same step (and the same compiled step bucket), while
-        the active long prefill consumes the remaining budget that would
-        otherwise be padded with zeros.
-        """
-        if (
-            not self.fill_long_chunk
-            or self.short_step_tokens is not None
-            or defer_prefills
-        ):
-            return orig_chunk
-
-        running_admitted_long = [
-            r
-            for r in self.running
-            if r.is_prefill_chunk
-            and r.num_computed_tokens < r.num_prompt_tokens
-            and self._is_admitted_long_prefill(r)
-        ]
-        if (
-            len(running_admitted_long) > self.max_long_running
-            or len(self._carriers) > self.max_long_running
-        ):
-            return orig_chunk
-        if not running_admitted_long:
-            if self._free_sequence_slots() <= 0 or not any(
-                self._is_long_waiting_prompt(r)
-                for r in chain(self.skipped_waiting, self.waiting)
-            ):
-                return orig_chunk
-
-        spec = self.vllm_config.speculative_config
-        draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
-        step_budget = self.max_num_scheduled_tokens
-        input_budget = self.scheduler_config.max_num_batched_tokens
-        min_rem_needed = orig_chunk * self.max_long_running
-
-        non_long_tokens = 0
-        non_long_reqs = 0
-        for req in self.running:
-            if not req.is_prefill_chunk:
-                n = max(
-                    req.num_tokens_with_spec
-                    + req.num_output_placeholders
-                    - req.num_computed_tokens,
-                    1,
-                )
-                non_long_tokens += min(n, step_budget)
-                non_long_reqs += 1
-            elif (
-                req.num_computed_tokens < req.num_prompt_tokens
-                and not self._is_admitted_long_prefill(req)
-            ):
-                rem = max(req.num_prompt_tokens - req.num_computed_tokens, 1)
-                non_long_tokens += min(rem, orig_chunk)
-                non_long_reqs += 1
-
-        rem_for_long = min(
-            step_budget - non_long_tokens,
-            input_budget
-            - non_long_tokens
-            - draft_slots * (non_long_reqs + self.max_long_running),
-        )
-        if rem_for_long <= min_rem_needed:
-            return orig_chunk
-
-        free_slots = self._free_sequence_slots()
-        if free_slots > 0:
-            non_long_limit = max(
-                self.long_prefill_tokens, self.short_prompt_tokens or 0
-            )
-            for req in chain(self.skipped_waiting, self.waiting):
-                if free_slots <= 0:
-                    break
-                uncached = self._uncached_prompt_waiting_tokens(req)
-                if uncached is None or uncached > non_long_limit:
-                    continue
-                non_long_tokens += min(max(uncached, 1), orig_chunk)
-                non_long_reqs += 1
-                free_slots -= 1
-                rem_for_long = min(
-                    step_budget - non_long_tokens,
-                    input_budget
-                    - non_long_tokens
-                    - draft_slots * (non_long_reqs + self.max_long_running),
-                )
-                if rem_for_long <= min_rem_needed:
-                    return orig_chunk
-
-        return max(orig_chunk, rem_for_long // self.max_long_running)
-
-    def _plan_srpt_step(
-        self,
-        orig_chunk: int,
-        running_long: list[Request],
-        defer_prefills: bool,
-    ) -> tuple[int | None, str | None, bool]:
-        """Plan dynamic SRPT long-prefill bypass for this step.
-
-        Returns ``(chunk_override, srpt_admit_id, suppress_extra_long_admit)``:
-        - ``chunk_override``: explicit ``long_prefill_token_threshold`` for this
-          step, or ``None`` to use normal chunk sizing.
-        - ``srpt_admit_id``: exact waiting/skipped long request ID permitted to
-          bypass ``max_long_running`` this step, or ``None``.
-        - ``suppress_extra_long_admit``: when ``True``, withhold all other
-          waiting long prompts (no extra ``step_fill`` admissions).
-        """
-        if (
-            self.srpt_bypass_max_tokens <= 0
-            or self.max_long_running <= 0
-            or self.short_step_tokens is not None
-            or getattr(self.vllm_config.model_config, "runner_type", None) == "pooling"
-        ):
-            return None, None, False
-
-        bypass_ids = self._srpt_bypass_ids
-        running_bypass = [
-            r
-            for r in self.running
-            if r.request_id in bypass_ids
-            and r.is_prefill_chunk
-            and r.num_computed_tokens < r.num_prompt_tokens
-        ]
-        skipped_bypass = [
-            r for r in self.skipped_waiting if r.request_id in bypass_ids
-        ]
-        main_longs = [r for r in running_long if r.request_id not in bypass_ids]
-
-        # 1. An SRPT bypass request is actively prefilling in self.running.
-        if running_bypass:
-            if not main_longs:
-                for b_req in running_bypass:
-                    self._discard_srpt_bypass(b_req.request_id)
-                return None, None, False
-
-            main_req = main_longs[0]
-            b_req = running_bypass[0]
-            self._srpt_active_main_id = main_req.request_id
-            has_non_long = self._has_non_long_prefill_work()
-            can_prio = (
-                self.srpt_bypass_prio
-                and not defer_prefills
-                and not self._srpt_skip_prio_once
-                and not has_non_long
-                and self._decode_tokens() == 0
-                and main_req.request_id not in self._carriers
-                and self._srpt_consec_prio_steps < self.srpt_bypass_max_consec
-                and 0 < orig_chunk < self.max_num_scheduled_tokens
-            )
-            if can_prio:
-                rem_b = max(b_req.num_prompt_tokens - b_req.num_computed_tokens, 1)
-                spec = self.vllm_config.speculative_config
-                draft_slots = (
-                    spec.max_num_new_slots_for_drafting if spec is not None else 0
-                )
-                step_budget = self.max_num_scheduled_tokens
-                input_budget = self.scheduler_config.max_num_batched_tokens
-                max_single_b = min(step_budget, input_budget - draft_slots)
-                if rem_b >= max_single_b:
-                    cap_main = 0
-                else:
-                    max_two_req = min(step_budget, input_budget - 2 * draft_slots)
-                    cap_main = max(max_two_req - rem_b, 0)
-                self._srpt_prio_cap_by_req = {
-                    r.request_id: (cap_main if r is main_req else 0)
-                    for r in main_longs
-                }
-                return max(orig_chunk, step_budget), None, True
-
-            # Shared step (fairness cap, carrier, PRIO=0, or yielding to short work):
-            # keep orig_chunk (2048) so main_req gets 2048 and b_req gets 2048 (or
-            # yields to short prompts via _is_capped).
-            shared_chunk = (
-                orig_chunk
-                if not has_non_long
-                else self._fill_long_chunk_threshold(orig_chunk, defer_prefills)
-            )
-            return shared_chunk, None, True
-
-        # 2. An SRPT bypass request started async Raiden KV load in skipped_waiting.
-        if skipped_bypass:
-            b_req = skipped_bypass[0]
-            if main_longs:
-                self._srpt_active_main_id = main_longs[0].request_id
-            if self._is_admittable_waiting_request(b_req):
-                # Ready to resume into self.running: keep orig_chunk (2048+2048)
-                # so main_req cannot consume the entire 4096 step ahead of b_req.
-                return orig_chunk, b_req.request_id, True
-            # Still WAITING_FOR_REMOTE_KVS: let main_req use full 4096 step while
-            # DMA completes, and withhold additional bypasses.
-            return None, None, True
-
-        # 3. No active bypass: consider admitting at most 1 SRPT bypass beside main_longs.
-        if (
-            len(main_longs) == self.max_long_running
-            and not defer_prefills
-            and not self._has_non_long_prefill_work()
-            and self._decode_tokens() == 0
-            and self._free_sequence_slots() > 0
-            and not self._carriers
-            and self._srpt_consec_prio_steps < self.srpt_bypass_max_consec
-            and 0 < orig_chunk < self.max_num_scheduled_tokens
-        ):
-            main_req = min(
-                main_longs,
-                key=lambda r: r.num_prompt_tokens - r.num_computed_tokens,
-            )
-            main_rem = main_req.num_prompt_tokens - main_req.num_computed_tokens
-            if (
-                self._srpt_blocked_main_id != main_req.request_id
-                and main_rem > self.long_prefill_tokens
-                and self.srpt_bypass_ratio > 0
-            ):
-                max_b_uncached = min(
-                    float(self.srpt_bypass_max_tokens),
-                    main_rem / self.srpt_bypass_ratio,
-                )
-                if max_b_uncached > self.long_prefill_tokens:
-                    now = time.time()
-                    best_key: tuple[int, tuple[int, float, float]] | None = None
-                    best_req: Request | None = None
-                    for src_prio, q in (
-                        (0, self.skipped_waiting),
-                        (1, self.waiting),
-                    ):
-                        if not q:
-                            continue
-                        for cand in islice(q, self.WINDOW):
-                            uncached = self._uncached_prompt_waiting_tokens(cand)
-                            if (
-                                uncached is None
-                                or uncached <= self.long_prefill_tokens
-                                or uncached > max_b_uncached
-                            ):
-                                continue
-                            cand_key = (
-                                src_prio,
-                                self._rank_key(cand, uncached, now),
-                            )
-                            if best_key is None or cand_key < best_key:
-                                best_key = cand_key
-                                best_req = cand
-                    if best_req is not None:
-                        self._srpt_pending_admit_id = best_req.request_id
-                        self._srpt_active_main_id = main_req.request_id
-                        # Keep orig_chunk (2048) on the admission step so main_req
-                        # takes 2048 and best_req admits with 2048 (full 4096 step).
-                        return orig_chunk, best_req.request_id, True
-
-        return None, None, False
-
-    def _update_srpt_post_schedule(
-        self,
-        output: SchedulerOutput,
-        orig_chunk: int,
-        pending_admit_id: str | None,
-        active_main_id: str | None,
-        had_prio_cap: bool,
-    ) -> None:
-        if pending_admit_id is not None:
-            admitted_new = any(
-                new.req_id == pending_admit_id for new in output.scheduled_new_reqs
-            )
-            resumed_cached = (
-                pending_admit_id in output.scheduled_cached_reqs.resumed_req_ids
-            )
-            req_obj = self.requests.get(pending_admit_id)
-            started_remote_kv = (
-                req_obj is not None
-                and req_obj.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-                and req_obj not in self.waiting
-            )
-            if admitted_new or resumed_cached or started_remote_kv:
-                if isinstance(self._srpt_bypass_ids, frozenset):
-                    self._srpt_bypass_ids = set()
-                self._srpt_bypass_ids.add(pending_admit_id)
-            elif active_main_id is not None:
-                # allocate_slots lacked KV blocks; block further SRPT attempts on
-                # this main giant prefill so subsequent steps run at full 4096.
-                self._srpt_blocked_main_id = active_main_id
-
-        if had_prio_cap and output.total_num_scheduled_tokens == 0:
-            self._srpt_skip_prio_once = True
-        else:
-            self._srpt_skip_prio_once = False
-
-        self._prune_stale_long_admitted()
-
-        if active_main_id is not None and (
-            self._srpt_bypass_ids or had_prio_cap
-        ):
-            sched_main = output.num_scheduled_tokens.get(active_main_id, 0)
-            if had_prio_cap and (0 <= sched_main < orig_chunk):
-                self._srpt_consec_prio_steps += 1
-            elif sched_main >= orig_chunk:
-                self._srpt_consec_prio_steps = 0
-        else:
-            self._srpt_consec_prio_steps = 0
-
     def _hold_excess_long_prompts(
         self, throttle_prefills: bool
     ) -> list[tuple[FCFSRequestQueue, dict[str, int], list[Request]]]:
@@ -1493,24 +874,14 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
         running_long = [r for r in self.running if self._is_long_running_prefill(r)]
         orig_chunk = self.scheduler_config.long_prefill_token_threshold
-        srpt_chunk, srpt_admit_id, suppress_extra_long = self._plan_srpt_step(
-            orig_chunk, running_long, defer_prefills
-        )
-
-        if srpt_chunk is not None:
-            self.scheduler_config.long_prefill_token_threshold = srpt_chunk
-        elif (
+        if (
             0 < orig_chunk < self.max_num_scheduled_tokens
             and getattr(self.vllm_config.model_config, "runner_type", None) != "pooling"
+            and not self._has_non_long_prefill_work()
         ):
-            if not self._has_non_long_prefill_work():
-                self.scheduler_config.long_prefill_token_threshold = max(
-                    orig_chunk, self.max_num_scheduled_tokens // self.max_long_running
-                )
-            elif self.fill_long_chunk:
-                self.scheduler_config.long_prefill_token_threshold = (
-                    self._fill_long_chunk_threshold(orig_chunk, defer_prefills)
-                )
+            self.scheduler_config.long_prefill_token_threshold = max(
+                orig_chunk, self.max_num_scheduled_tokens // self.max_long_running
+            )
 
         allowed = max(self.max_long_running - len(running_long), 0)
         if not self.running:
@@ -1519,9 +890,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
         step_fill_only = False
         rem_before_shorts = 0
-        if suppress_extra_long:
-            allowed = 0
-        elif allowed == 0 and self.step_fill:
+        if allowed == 0 and self.step_fill:
             extra, rem_before_shorts = self._step_fill_slots(
                 running_long, defer_prefills
             )
@@ -1556,9 +925,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             )
             for req in self.skipped_waiting:
                 if self._is_long_waiting_prompt(req):
-                    if srpt_admit_id is not None and req.request_id == srpt_admit_id:
-                        srpt_admit_id = None
-                        continue
                     starves_waiting_short = (
                         step_fill_only
                         and short_need_in_waiting > 0
@@ -1580,55 +946,20 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         if isinstance(self.waiting, FCFSRequestQueue) and self.waiting:
             long_waiting = [r for r in self.waiting if self._is_long_waiting_prompt(r)]
             keep_ids: set[str] = set()
-            if srpt_admit_id is not None:
-                keep_ids.add(srpt_admit_id)
-            if len(long_waiting) > allowed + len(keep_ids):
+            if len(long_waiting) > allowed:
                 if allowed > 0:
-                    now = time.time()
-                    target_keep = allowed + len(keep_ids)
-                    win_ids: set[str] = set()
-                    scored_win: list[tuple[tuple[int, float, float], str]] = []
-                    for r in islice(self.waiting, self.WINDOW):
-                        if (
-                            self._is_long_waiting_prompt(r)
-                            and r.request_id not in keep_ids
-                        ):
-                            win_ids.add(r.request_id)
-                            if (
-                                self.long_max_wait_s > 0.0
-                                and (now - r.arrival_time) > self.long_max_wait_s
-                            ):
-                                tier = (
-                                    _TIER_PREEMPTED
-                                    if r.num_preemptions > 0
-                                    else _TIER_NORMAL
-                                )
-                                key = (tier, -1.0, r.arrival_time)
-                            else:
-                                key = self._rank_and_warmth(r, now)[0]
-                            scored_win.append((key, r.request_id))
-                    if self.long_max_wait_s > 0.0:
-                        for r in long_waiting:
-                            if (
-                                r.request_id not in keep_ids
-                                and r.request_id not in win_ids
-                                and (now - r.arrival_time) > self.long_max_wait_s
-                            ):
-                                tier = (
-                                    _TIER_PREEMPTED
-                                    if r.num_preemptions > 0
-                                    else _TIER_NORMAL
-                                )
-                                scored_win.append(
-                                    ((tier, -1.0, r.arrival_time), r.request_id)
-                                )
+                    scored_win: list[tuple[tuple[int, float, float], str]] = [
+                        (self._rank_and_warmth(r)[0], r.request_id)
+                        for r in islice(self.waiting, self.WINDOW)
+                        if self._is_long_waiting_prompt(r)
+                    ]
                     scored_win.sort(key=lambda item: item[0])
                     keep_ids.update(rid for _, rid in scored_win[:allowed])
-                    if len(keep_ids) < target_keep:
+                    if len(keep_ids) < allowed:
                         for req in long_waiting:
                             if req.request_id not in keep_ids:
                                 keep_ids.add(req.request_id)
-                                if len(keep_ids) == target_keep:
+                                if len(keep_ids) == allowed:
                                     break
                 withheld_waiting = [
                     r for r in long_waiting if r.request_id not in keep_ids
@@ -1821,10 +1152,6 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
             self._num_followed_tokens,
         )
 
-    def _init_aging(self, max_wait_s: float) -> None:
-        self.MAX_WAIT_S = max(float(max_wait_s), 0.0)
-        self._paw_aged = 0
-
     def _init_tier_warmth(self, enabled: bool) -> None:
         self._tier_warmth = bool(enabled)
         self._tier_resolved = False
@@ -1967,32 +1294,22 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         return self._prefix_warmth_and_tier(request)[0]
 
     def _rank_and_warmth(
-        self, request: Request, now: float | None = None
+        self, request: Request
     ) -> tuple[tuple[int, float, float], int, int]:
-        """Return ``(sort_key, warmth, tier_tokens)``. Lower sort_key admits first.
-
-        A request that has waited longer than ``MAX_WAIT_S`` sorts ahead of every
-        warmer request in its priority tier, oldest first.
-        """
+        """Return ``(sort_key, warmth, tier_tokens)``. Lower sort_key admits first."""
         warmth, tier_tokens = self._prefix_warmth_and_tier(request)
         return (
-            self._rank_key(request, request.num_tokens - warmth, now),
+            self._rank_key(request, request.num_tokens - warmth),
             warmth,
             tier_tokens,
         )
 
-    def _rank_key(
-        self, request: Request, uncached: float, now: float | None = None
-    ) -> tuple[int, float, float]:
-        """Admission order: preempted requests first, then aged requests
-        (past MAX_WAIT_S), then fewest uncached tokens, then arrival."""
+    @staticmethod
+    def _rank_key(request: Request, uncached: float) -> tuple[int, float, float]:
+        """Admission order: preempted requests first, then fewest uncached
+        tokens, then arrival."""
         tier = _TIER_PREEMPTED if request.num_preemptions > 0 else _TIER_NORMAL
-        cold_tokens = float(uncached)
-        if self.MAX_WAIT_S > 0:
-            waited = (time.time() if now is None else now) - request.arrival_time
-            if waited > self.MAX_WAIT_S:
-                cold_tokens = -1.0
-        return (tier, cold_tokens, request.arrival_time)
+        return (tier, float(uncached), request.arrival_time)
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
         queue = super()._select_waiting_queue_for_scheduling()
@@ -2007,8 +1324,7 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
 
         window = list(islice(queue, self.WINDOW))
         head = window[0]
-        now = time.time()
-        scored = [(self._rank_and_warmth(r, now), r) for r in window]
+        scored = [(self._rank_and_warmth(r), r) for r in window]
         if self._step_fill_defer_long:
 
             def _eff_key(
@@ -2038,17 +1354,14 @@ class PrefixAwareScheduler(ShortPromptsFirstScheduler):
         self._paw_cold_tokens += max(best.num_tokens - best_warmth, 0)
         self._paw_prompt_tokens += best.num_tokens
         self._paw_tier_tokens += best_tier_tokens
-        if best_rank[1] < 0:
-            self._paw_aged += 1
 
         if self._paw_n % _LOG_EVERY == 0:
             logger.info(
                 "warmest-first: n=%d mean_cold_tokens=%.0f "
-                "cold_frac=%.3f tier_frac=%.3f aged_frac=%.3f queue_depth=%d",
+                "cold_frac=%.3f tier_frac=%.3f queue_depth=%d",
                 self._paw_n,
                 self._paw_cold_tokens / self._paw_n,
                 self._paw_cold_tokens / max(self._paw_prompt_tokens, 1),
                 self._paw_tier_tokens / max(self._paw_prompt_tokens, 1),
-                self._paw_aged / self._paw_n,
                 len(queue),
             )

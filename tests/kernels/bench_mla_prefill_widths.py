@@ -3,7 +3,7 @@
 
 Measures the served 4096-token DCP16 sparse MLA prefill call (64 heads, 512 NOPE +
 128 raw-head PE with q_rope_table, SparseCore packed NOPE + packed ROPE caches,
-packed gather, gather_window_cache, out_pieces=2 with edge ordering) across
+packed gather, gather_window_cache, out_pieces=2) across
 realistic per-rank live-key count distributions at ~110K global context (~6.9K
 local keys/rank, mean 128 live keys/token/rank).
 """
@@ -222,7 +222,6 @@ def test_bench_prefill_4096_live_widths():
                     packed_gather=True,
                     gather_window_cache=True,
                     out_pieces=2,
-                    out_pieces_order="edge",
                     **kw,
                 )
 
