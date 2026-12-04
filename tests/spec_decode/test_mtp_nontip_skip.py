@@ -30,7 +30,10 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
     PallasMLAttentionBackendImpl,
 )
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 from vllm_torchtpu.spec_decode.mtp_kv_fill import (
     is_qwen35_single_layer_mtp_eligible,
@@ -147,6 +150,68 @@ def test_project_kv_only_unquantized_matches_full_qkv():
         full_kv = qkv_proj(x)[..., q_total : q_total + 2 * kv_sz]
         got_kv = project_kv_only(qkv_proj, x, attn)
         assert torch.equal(got_kv, full_kv)
+
+
+def test_project_kv_only_vllm_unquantized_respects_keep_vllm_layout():
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    gen = torch.Generator().manual_seed(17)
+    H, q_sz, kv_sz = 16, 12, 8
+    for keep_layout in (False, True):
+        for gated in (True, False):
+            for use_bias in (False, True):
+                q_total = q_sz * (2 if gated else 1)
+                out_dim = q_total + 2 * kv_sz
+                qkv_proj = nn.Linear(H, out_dim, bias=use_bias, dtype=torch.bfloat16)
+                with torch.no_grad():
+                    qkv_proj.weight.copy_(
+                        torch.randn(out_dim, H, generator=gen, dtype=torch.bfloat16)
+                    )
+                    if use_bias:
+                        qkv_proj.bias.copy_(
+                            torch.randn(out_dim, generator=gen, dtype=torch.bfloat16)
+                        )
+                qm = VllmUnquantizedLinearMethod()
+                qkv_proj.quant_method = qm
+                qkv_proj.skip_bias_add = False
+                if keep_layout:
+                    setattr(qkv_proj, KEEP_VLLM_LAYOUT_ATTR, True)
+                qm.process_weights_after_loading(qkv_proj)
+                if keep_layout:
+                    assert qkv_proj.weight.shape == (out_dim, H)
+                else:
+                    assert qkv_proj.weight.shape == (H, out_dim)
+
+                attn = SimpleNamespace(
+                    attn_output_gate=gated, q_size=q_sz, kv_size=kv_sz
+                )
+                for shape in ((5, H), (2, 3, H)):
+                    x = torch.randn(shape, generator=gen, dtype=torch.bfloat16)
+                    full_kv = qm.apply(qkv_proj, x, qkv_proj.bias)[
+                        ..., q_total : q_total + 2 * kv_sz
+                    ]
+                    got_kv = project_kv_only(qkv_proj, x, attn)
+                    assert torch.equal(got_kv, full_kv)
+
+    # Verify WEIGHT_FLIPPED_ATTR handles K-major weights when KEEP_VLLM_LAYOUT is off.
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    w_nk = torch.randn(16 + 2 * 8, H, generator=gen, dtype=torch.bfloat16)
+    bias_v = torch.randn(16 + 2 * 8, generator=gen, dtype=torch.bfloat16)
+    w_kn = w_nk.t().contiguous()
+    flipped_ns = SimpleNamespace(
+        weight=w_kn,
+        bias=bias_v,
+        quant_method=UnquantizedLinearMethod(),
+        skip_bias_add=False,
+    )
+    setattr(flipped_ns, WEIGHT_FLIPPED_ATTR, True)
+    attn_flipped = SimpleNamespace(attn_output_gate=False, q_size=16, kv_size=8)
+    x_f = torch.randn(4, H, generator=gen, dtype=torch.bfloat16)
+    ref_f = torch.addmm(bias_v[16:], x_f, w_kn[:, 16:])
+    assert torch.equal(project_kv_only(flipped_ns, x_f, attn_flipped), ref_f)
 
 
 def test_project_kv_only_fp8_slices_weights_and_scales(monkeypatch):

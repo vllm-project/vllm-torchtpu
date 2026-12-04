@@ -33,9 +33,13 @@ from vllm_torchtpu.layers.adapter.kv_cache_update import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
     quantized_matmul,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedLinearMethod,
+)
 
 
 def is_qwen35_single_layer_mtp_eligible(draft_model: Any) -> bool:
@@ -97,7 +101,24 @@ def project_kv_only(qkv_proj: Any, x: torch.Tensor, attn: Any) -> torch.Tensor:
     ):
         bias = getattr(qkv_proj, "bias", None)
         bias_kv = None if bias is None else bias[kv_offset:kv_end]
-        return F.linear(x, qkv_proj.weight[kv_offset:kv_end], bias_kv)
+        keep_layout = bool(getattr(qkv_proj, KEEP_VLLM_LAYOUT_ATTR, False))
+        is_flipped = (
+            isinstance(quant_method, VllmUnquantizedLinearMethod)
+            or bool(getattr(qkv_proj, WEIGHT_FLIPPED_ATTR, False))
+        ) and not keep_layout
+        if is_flipped:
+            weight_kv = qkv_proj.weight[:, kv_offset:kv_end]
+            if not torch.compiler.is_compiling():
+                weight_kv = weight_kv.contiguous()
+            if bias_kv is None:
+                return torch.matmul(x, weight_kv)
+            orig_out_shape = (*x.shape[:-1], weight_kv.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1])
+            return torch.addmm(bias_kv, x_2d, weight_kv).reshape(orig_out_shape)
+        weight_kv = qkv_proj.weight[kv_offset:kv_end, :]
+        if not torch.compiler.is_compiling():
+            weight_kv = weight_kv.contiguous()
+        return F.linear(x, weight_kv, bias_kv)
     qkv, _ = qkv_proj(x)
     return qkv[..., kv_offset:kv_end]
 
