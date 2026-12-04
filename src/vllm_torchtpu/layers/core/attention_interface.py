@@ -81,6 +81,24 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
+    """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
+    if not envs.TPU_MLA_SPARSE_SPLIT_Q:
+        return False
+    if sparse_mla_kernel.supports_split_q(ql_nope, q_pe):
+        return True
+    logger.warning_once(
+        "TPU_MLA_SPARSE_SPLIT_Q=1 requires 128-aligned q_nope dim and packed "
+        "per-device query heads, got ql_nope (heads, dim)=%s/%s and q_pe "
+        "(heads, dim)=%s/%s; falling back to [ql_nope, q_pe] concat.",
+        tuple(ql_nope.shape[1:]),
+        ql_nope.dtype,
+        tuple(q_pe.shape[1:]),
+        q_pe.dtype,
+    )
+    return False
+
+
 def sharded_flash_attention(
     mesh: Mesh,
     causal: bool = True,
@@ -942,6 +960,7 @@ def sparse_mla_attention(
     cache_layout = nope_spec.layout.value
     chunk_kwargs = sparse_mla_chunk_kwargs()
     packed_rope_kwargs = {"packed_rope": True} if rope_spec.packed_rope else {}
+    split_q = _resolve_sparse_mla_split_q(ql_nope, q_pe)
 
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
@@ -987,7 +1006,10 @@ def sparse_mla_attention(
             )
             return output, kv_cache_nope, kv_cache_rope
 
-        q = jnp.concatenate([ql_nope, q_pe], axis=-1)
+        if split_q:
+            q, split_kwargs = ql_nope, {"q_pe": q_pe}
+        else:
+            q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
         output = sparse_mla_ragged_paged_attention(
             q,
             kv_cache_nope,
@@ -1000,14 +1022,18 @@ def sparse_mla_attention(
             k_scale=dequant_scale,
             cache_layout=cache_layout,
             **chunk_kwargs,
+            **split_kwargs,
             **packed_rope_kwargs,
         )
 
         lkv_dim = ql_nope.shape[-1]
-        # The kernel's output is lkv_dim + rope_dim wide because it attends
-        # over concatenated (nope + rope) keys. Only the nope part is the MLA
-        # value (P @ latent); drop the rope tail before the W_UV projection.
-        return output[..., :lkv_dim], kv_cache_nope, kv_cache_rope
+        if not split_q:
+            # The kernel's output is lkv_dim + rope_dim wide because it attends
+            # over concatenated (nope + rope) keys. Only the nope part is the MLA
+            # value (P @ latent); drop the rope tail before the W_UV projection.
+            # On the split-q path it is already lkv_dim wide.
+            output = output[..., :lkv_dim]
+        return output, kv_cache_nope, kv_cache_rope
 
     output, new_kv_cache_nope, new_kv_cache_rope = jax.jit(
         shard_map.shard_map(

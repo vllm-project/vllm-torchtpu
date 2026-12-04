@@ -3981,6 +3981,18 @@ def _chunk_kernel_batch_size(
     return small_chunk, _largest_divisor(chunk_size, batch_cap)
 
 
+def supports_split_q(q_nope: jax.Array, q_pe: jax.Array) -> bool:
+    """Whether `(q_nope, q_pe)` satisfies the `q_pe=` split-Q kernel envelope."""
+    return (
+        q_nope.ndim == 3
+        and q_pe.ndim == 3
+        and q_pe.shape[:2] == q_nope.shape[:2]
+        and q_pe.dtype == q_nope.dtype
+        and q_nope.shape[-1] % 128 == 0
+        and q_nope.shape[1] % get_dtype_packing(q_nope.dtype) == 0
+    )
+
+
 def prepare_q_inputs(
     q: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_head_dim],
 ):
