@@ -194,6 +194,7 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
     def test_green_functional_and_performance_pass(self) -> None:
         statuses = [
             build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
             build(3, "success", FUNCTIONAL),
             step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
         ]
@@ -205,6 +206,7 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
     def test_functional_without_nightly_v7x_step_rejected(self) -> None:
         statuses = [
             build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
             build(3, "success", FUNCTIONAL),
             step(3, "v6e-unit-tests-general-nightly", "success", FUNCTIONAL),
         ]
@@ -232,6 +234,27 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
         self.assertIsNone(url)
         self.assertIn(f"no {PERFORMANCE} build", reason)
 
+    def test_performance_without_heavy_v7x_step_rejected(self) -> None:
+        # A green but empty (or light-only) performance build can't vouch.
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-general-suite", "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"{PERFORMANCE} passed on {SHA}, but no nightly v7x", reason)
+
+    def test_performance_alone_reports_missing_functional(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"no {FUNCTIONAL} build", reason)
+
     def test_failed_nightly_falls_back_to_legacy_ci(self) -> None:
         statuses = [
             build(7, "failure", NIGHTLY),
@@ -249,6 +272,7 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
     def test_functional_step_of_another_build_ignored(self) -> None:
         statuses = [
             build(5, "success", PERFORMANCE),
+            step(5, "v7x-perf-eval-nightly-general-suite", "success", PERFORMANCE),
             build(4, "success", FUNCTIONAL),
             build(3, "failure", FUNCTIONAL),
             step(3, "v7x-unit-tests-general-nightly", "success", FUNCTIONAL),

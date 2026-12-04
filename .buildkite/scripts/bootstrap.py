@@ -89,6 +89,9 @@ class PipelineProfile:
     # Canonical leg ("torch-tpu" or "tpu-sync") published to Buildkite
     # meta-data (TORCHTPU_NIGHTLY_LEG) for setup_docker_env.sh.
     canary_leg: str | None = None
+    # Tests the branch as it stands, like a nightly: never skipped for a
+    # [skip ci] or docs-only last commit, with or without NIGHTLY=1.
+    tests_whole_tree: bool = False
 
 
 # Single mapping of standard (and legacy) canary Buildkite pipeline slugs, and
@@ -110,10 +113,10 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
         default_suite="default", build_kind="unclassed-nightly", canary_leg="tpu-sync"
     ),
     "vllm-torchtpu-functional": PipelineProfile(
-        default_suite="functional", build_kind="nightly"
+        default_suite="functional", build_kind="nightly", tests_whole_tree=True
     ),
     "vllm-torchtpu-performance": PipelineProfile(
-        default_suite="performance", build_kind="nightly"
+        default_suite="performance", build_kind="nightly", tests_whole_tree=True
     ),
 }
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
@@ -288,6 +291,10 @@ class BuildContext:
     @property
     def pipeline_profile(self) -> PipelineProfile | None:
         return _PIPELINE_PROFILES.get(self.pipeline_slug)
+
+    @property
+    def tests_whole_tree(self) -> bool:
+        return bool(self.pipeline_profile and self.pipeline_profile.tests_whole_tree)
 
     @property
     def resolved_suite_override(self) -> str:
@@ -677,7 +684,12 @@ def build_kind(ctx: BuildContext) -> str:
     if ctx.is_pr or ctx.is_ci_command:
         return "pre-merge"
     if ctx.pipeline_profile and ctx.pipeline_profile.build_kind:
-        return ctx.pipeline_profile.build_kind
+        kind = ctx.pipeline_profile.build_kind
+        # As for NIGHTLY=1 above: only main's nightly-class builds get the
+        # nightly class.
+        if kind == "nightly" and ctx.branch != "main":
+            return "unclassed-nightly"
+        return kind
     if ctx.is_vllm_canary:
         return "other"
     if ctx.branch == "main" or ctx.is_merge_queue:
@@ -936,7 +948,10 @@ def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
         return [line for line in tree.stdout.splitlines() if line]
 
     if ctx.source != "schedule" and not (
-        ctx.nightly_env or ctx.is_torchtpu_canary or ctx.is_vllm_canary
+        ctx.nightly_env
+        or ctx.is_torchtpu_canary
+        or ctx.is_vllm_canary
+        or ctx.tests_whole_tree
     ):
         # Any other build is of a commit, which on main is the squash merge of
         # one PR, so its diff against its parent is the whole change. Not a
@@ -1417,6 +1432,7 @@ def run_bootstrap(
     if (
         not ctx.is_merge_queue
         and not ctx.is_ci_command
+        and not ctx.tests_whole_tree
         and has_skip_ci_marker(ctx.message)
     ):
         print("Commit message contains [skip ci]. Skipping build.")
@@ -1512,6 +1528,11 @@ def run_bootstrap(
     nightly = ctx.nightly_env or suite.nightly
     # The suite decides the heavy perf steps; otherwise a build's HEAVY_PERF
     # (a schedule or trigger step env) does, else they follow NIGHTLY.
+    heavy_perf_env = child_env.get("HEAVY_PERF", "")
+    if heavy_perf_env not in ("", "0", "1"):
+        raise BootstrapError(
+            f"ERROR: HEAVY_PERF must be 0 or 1, not '{heavy_perf_env}'"
+        )
     if suite.heavy_perf is not None:
         heavy_perf = suite.heavy_perf
     else:
@@ -1632,11 +1653,13 @@ def run_bootstrap_dev(
             f"ERROR: invalid DEV_JOB_PRIORITY '{raw_priority}'; expected an integer."
         ) from exc
 
+    nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
     upload_with_priority(
         pipeline_file,
         repo_root=repo_root,
         job_priority=job_priority,
-        nightly=_env_or(child_env, "NIGHTLY", "0") == "1",
+        nightly=nightly,
+        heavy_perf=_env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1",
         pr_tpu_concurrency_group=child_env.get("PR_TPU_CONCURRENCY_GROUP") or None,
         env=child_env,
     )

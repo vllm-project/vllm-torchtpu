@@ -154,34 +154,25 @@ esac
 # first, so every step of the build tests the same base. The -omni image stays
 # per-commit.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
-  if [[ "${BASE_IMAGE_OVERRIDE}" == *@sha256:* ]]; then
-    BASE_DIGEST="${BASE_IMAGE_OVERRIDE##*@}"
-    BASE_IMAGE_TAG="${BASE_IMAGE_OVERRIDE}"
-  else
-    BASE_DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE_OVERRIDE}" --format '{{.Manifest.Digest}}')" || {
-      echo "[FATAL] BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} is not in the registry." >&2
-      exit 1
-    }
-    BASE_NAME="${BASE_IMAGE_OVERRIDE}"
-    # Drop the tag, not a registry port: a tag is a ':' after the last '/'.
-    if [[ "${BASE_NAME##*/}" == *:* ]]; then
-      BASE_NAME="${BASE_NAME%:*}"
-    fi
-    BASE_IMAGE_TAG="${BASE_NAME}@${BASE_DIGEST}"
-  fi
+  # Resolve the digest even for a digest reference, so a missing image fails
+  # here rather than in the delta build.
+  BASE_DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE_OVERRIDE}" --format '{{.Manifest.Digest}}')" || {
+    echo "[FATAL] Could not resolve BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} (missing, or the registry is unreachable)." >&2
+    exit 1
+  }
   if [[ ! "${BASE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     echo "[FATAL] BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} resolved to '${BASE_DIGEST}', not a sha256 digest." >&2
     exit 1
   fi
+  BASE_NAME="${BASE_IMAGE_OVERRIDE%@*}"
+  # Drop the tag, not a registry port: a tag is a ':' after the last '/'.
+  if [[ "${BASE_NAME##*/}" == *:* ]]; then
+    BASE_NAME="${BASE_NAME%:*}"
+  fi
+  BASE_IMAGE_TAG="${BASE_NAME}@${BASE_DIGEST}"
   BASE_TAG="base-${BASE_DIGEST:7:12}"
   echo "--- Base image given: ${BASE_IMAGE_TAG} (from ${BASE_IMAGE_OVERRIDE})"
   buildkite-agent meta-data set "CANARY_BASE_IMAGE" "${BASE_IMAGE_TAG}"
-  BASE_REVISION="$(docker buildx imagetools inspect "${BASE_IMAGE_TAG}" \
-    --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null || true)"
-  if [[ -n "${BASE_REVISION}" && "${BASE_REVISION}" != "${COMMIT_HASH}" ]]; then
-    buildkite-agent annotate --style info --context "canary-base-image" \
-      "Testing the wheel over base image commit \`${BASE_REVISION:0:12}\` (this build checked out \`${COMMIT_HASH:0:12}\`)." || true
-  fi
 else
   echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
   if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then

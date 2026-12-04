@@ -542,6 +542,16 @@ class TestBootstrapUnits(unittest.TestCase):
                 "nightly",
                 (6, "nightly"),
             ),
+            # Off main they are unclassed, as a NIGHTLY=1 build off main is.
+            (
+                {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional",
+                    "BUILDKITE_BRANCH": "releases/v0.32.0",
+                    "BUILDKITE_SOURCE": "ui",
+                },
+                "unclassed-nightly",
+                (1, None),
+            ),
             (
                 {
                     "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1",
@@ -2576,19 +2586,68 @@ class TestBootstrapUnits(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertEqual(heavy(self._run_bootstrap(env)), expected)
 
+        # Anything but 0 or 1 fails rather than being read as 0.
+        self._run_bootstrap(
+            {"CI_SUITE": "perf", "HEAVY_PERF": "true"}, raises=bp.BootstrapError
+        )
+
         # A later stage's uploader gets HEAVY_PERF in its step env.
-        for labels, expected in (
-            ("ready,run-perf-eval", False),
-            ("ready,run-full-ci", True),
+        # The run-perf-eval + HEAVY_PERF=1 case differs from NIGHTLY, so it
+        # passes only if the uploader's step env carries HEAVY_PERF.
+        for labels, extra, expected in (
+            ("ready,run-perf-eval", {}, False),
+            ("ready,run-full-ci", {}, True),
+            ("ready,run-perf-eval", {"HEAVY_PERF": "1"}, True),
         ):
-            with self.subTest(labels=labels):
+            with self.subTest(labels=labels, extra=extra):
                 pr = self._run_bootstrap(
                     {
                         "BUILDKITE_PULL_REQUEST": "42",
                         "BUILDKITE_PULL_REQUEST_LABELS": labels,
+                        **extra,
                     }
                 )
                 self.assertEqual(heavy(self._run_next_stage(pr)), expected)
+
+        # Functional and performance builds test main as it stands: a
+        # docs-only or [skip ci] last commit still uploads every lane, even
+        # when triggered without NIGHTLY=1.
+        for slug, lanes in (
+            ("vllm-torchtpu-functional", {"build", "tests", "perf", "verify"}),
+            ("vllm-torchtpu-performance", {"build", "perf"}),
+        ):
+            for message in ("docs: tweak", "docs: tweak [skip ci]"):
+                with self.subTest(slug=slug, message=message):
+                    run = self._run_bootstrap(
+                        {
+                            "BUILDKITE_PIPELINE_SLUG": slug,
+                            "BUILDKITE_BRANCH": "main",
+                            "BUILDKITE_SOURCE": "trigger_job",
+                            "BUILDKITE_MESSAGE": message,
+                        },
+                        files=["README.md"],
+                    )
+                    uploaded = {tag.split(":")[0] for tag, _, _ in run.uploads}
+                    self.assertLessEqual(lanes, uploaded)
+
+    def test_dev_bootstrap_passes_heavy_perf(self) -> None:
+        bp = self.bp
+        for env, expected in (
+            ({"HEAVY_PERF": "1"}, True),
+            ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, False),
+            ({"NIGHTLY": "1"}, True),
+            ({}, False),
+        ):
+            with (
+                self.subTest(env=env),
+                mock.patch.object(bp, "_agent"),
+                mock.patch.object(bp, "upload_with_priority") as upload,
+            ):
+                rc = bp.run_bootstrap_dev(
+                    {"DEV_PIPELINE_FILE": ".buildkite/pipeline_perf.yml", **env}
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(upload.call_args.kwargs["heavy_perf"], expected)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp

@@ -34,7 +34,7 @@ echo "--- :label: Release version"
 VERSION="$(resolve_release_version)"
 echo "vllm-torchtpu ${VERSION} at ${BUILDKITE_COMMIT}"
 
-echo "--- :white_check_mark: vllm-torchtpu-ci on ${BUILDKITE_COMMIT:0:12}"
+echo "--- :white_check_mark: CI gate on ${BUILDKITE_COMMIT:0:12}"
 if [[ "${RELEASE_SKIP_CI_GATE:-0}" == "1" ]]; then
     CI_LINE="**skipped** (RELEASE_SKIP_CI_GATE=1)"
     buildkite-agent annotate --style warning --context release-ci-gate \
@@ -56,6 +56,6 @@ buildkite-agent meta-data set release-prerelease "${PRE}"
 buildkite-agent annotate --style info --context release-plan <<EOF
 **vllm-torchtpu ${VERSION}** from \`${BUILDKITE_BRANCH}\` at \`${BUILDKITE_COMMIT:0:12}\` (pre-release: ${PRE})
 
-- vllm-torchtpu-ci: ${CI_LINE}
+- CI gate: ${CI_LINE}
 - Builds the ci, dev and prod images (staged in GAR) and both wheels, then waits for approval before anything reaches Docker Hub or PyPI.
 EOF

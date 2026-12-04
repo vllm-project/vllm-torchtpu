@@ -26,7 +26,7 @@ branch, or committed to the branch directly for one-off debugging.
 3. The build then, without anyone's help:
    - **preflight**: settles the version (branch or `RELEASE_VERSION`), checks
      the commit's statuses on GitHub (`ci_gate.py`: one of the runs above
-     passed, with nightly tests-lane steps on TPU v7x for functional or
+     passed, with nightly steps on TPU v7x for functional, performance or
      vllm-torchtpu-ci), and checks PyPI doesn't have the version yet;
    - **builds once**: the ci, dev and prod images, staged in GAR as
      `vllm-torchtpu-<target>:<version>` and `:<date>-<version>`, and both

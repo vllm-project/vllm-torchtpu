@@ -63,8 +63,6 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
         if not {base_digest!r}:
             sys.exit(1)
         print({base_digest!r})
-    elif "revision" in fmt:
-        print({base_revision!r})
 sys.exit(0)
 """
 
@@ -133,7 +131,6 @@ class TestSetupDockerEnv(unittest.TestCase):
         manifest_rc: int = 1,
         extra_env: dict[str, str] | None = None,
         base_digest: str = "",
-        base_revision: str = "",
     ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -148,7 +145,6 @@ class TestSetupDockerEnv(unittest.TestCase):
                 _DOCKER_BODY.format(
                     manifest_rc=manifest_rc,
                     base_digest=base_digest,
-                    base_revision=base_revision,
                 ),
             )
             _write_stub(bin_dir, "curl", _CURL_BODY)
@@ -392,12 +388,13 @@ class TestSetupDockerEnv(unittest.TestCase):
             "vllm-torchtpu/vllm-torchtpu-dev"
         )
         digest = "sha256:" + "ab12" * 16
-        pinned = f"{lkg_repo}@{digest}"
         delta = f"{_IMAGE_REPO}:base-ab12ab12ab12-torch-tpu_0.2.0.dev20261122_abc"
-        for label, override, revision, warns in (
-            ("tag", f"{lkg_repo}:lkg", "deadbeef", False),
-            ("digest", pinned, "", False),
-            ("other_commit", f"{lkg_repo}:lkg", "0ldc0mmit", True),
+        for label, override, pinned in (
+            ("tag", f"{lkg_repo}:lkg", f"{lkg_repo}@{digest}"),
+            ("digest", f"{lkg_repo}@{digest}", f"{lkg_repo}@{digest}"),
+            # A registry port is not a tag.
+            ("port_no_tag", "localhost:5000/img", f"localhost:5000/img@{digest}"),
+            ("port_and_tag", "localhost:5000/img:lkg", f"localhost:5000/img@{digest}"),
         ):
             with self.subTest(case=label):
                 proc, calls = self._run(
@@ -405,9 +402,13 @@ class TestSetupDockerEnv(unittest.TestCase):
                     manifest_rc=0,
                     extra_env={"BASE_IMAGE_OVERRIDE": override},
                     base_digest=digest,
-                    base_revision=revision,
                 )
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                # Even a digest reference is resolved, so a missing one fails.
+                self.assertIn(
+                    ["buildx", "imagetools", "inspect", override],
+                    [c[:4] for c in _docker_calls(calls, "buildx")],
+                )
                 # The per-commit base is neither pulled nor built.
                 self.assertEqual(_docker_calls(calls, "pull"), [])
                 [build] = _docker_calls(calls, "build")
@@ -423,19 +424,11 @@ class TestSetupDockerEnv(unittest.TestCase):
                         ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
                     ],
                 )
-                annotations = [
-                    c["args"]
-                    for c in calls
-                    if c["cmd"] == "buildkite-agent"
-                    and c["args"][:1] == ["annotate"]
-                    and "canary-base-image" in c["args"]
-                ]
-                self.assertEqual(bool(annotations), warns)
 
     def test_base_image_override_fails_fast(self) -> None:
         for label, meta_leg, digest, err_substr in (
             ("no_leg", "", "sha256:" + "0" * 64, "not a torch-tpu or tpu-sync canary"),
-            ("missing_image", "tpu-sync", "", "is not in the registry"),
+            ("missing_image", "tpu-sync", "", "Could not resolve BASE_IMAGE_OVERRIDE"),
             ("bad_digest", "tpu-sync", "latest", "not a sha256 digest"),
         ):
             with self.subTest(case=label):
@@ -451,15 +444,27 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_docker_calls(calls, "push"), [])
 
     def test_base_image_override_keeps_omni_per_commit(self) -> None:
+        # A canary's -omni build ignores the override and layers over this
+        # commit's own -omni image.
+        omni_base = f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni"
+        omni_delta = f"{omni_base}-torch-tpu_0.2.0.dev20261122_abc"
         proc, calls = self._run(
             target="omni",
+            meta_leg="torch-tpu",
             manifest_rc=0,
             extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+            base_digest="sha256:" + "0" * 64,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertEqual(_docker_calls(calls, "buildx"), [])
+        [build] = _docker_calls(calls, "build")
+        self.assertIn(f"BASE_IMAGE={omni_base}", build)
         self.assertEqual(
             _meta_sets(calls),
-            [("CI_IMAGE_TAG-omni", f"{_IMAGE_REPO}:deadbeef-vllmsha123-omni")],
+            [
+                ("CI_IMAGE_TAG-omni", omni_delta),
+                ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
+            ],
         )
 
 

@@ -24,7 +24,8 @@ vouches for a release, checked in this order:
    promoted nothing unless its functional and performance builds both passed.
 2. The newest buildkite/vllm-torchtpu-functional status is success with a
    nightly-only TPU v7x step passed in that build, and the newest
-   buildkite/vllm-torchtpu-performance status is success.
+   buildkite/vllm-torchtpu-performance status is success with a heavy
+   ("Nightly") perf step passed on v7x in that build.
 3. The newest buildkite/vllm-torchtpu-ci status is success with a nightly-only
    TPU v7x step passed in that build (the pipeline those suites split from).
 
@@ -121,12 +122,16 @@ def check(sha, all_statuses):
     if _newest(all_statuses, NIGHTLY_CONTEXT):
         reasons.append(reason)
 
-    if _newest(all_statuses, FUNCTIONAL_CONTEXT):
+    if _newest(all_statuses, FUNCTIONAL_CONTEXT) or _newest(
+        all_statuses, PERFORMANCE_CONTEXT
+    ):
         functional_url, reason = _check_build(
             sha, all_statuses, FUNCTIONAL_CONTEXT, nightly_step=True
         )
+        # The heavy perf steps are labeled "Nightly", so this requires one of
+        # them to have passed on v7x, not just a green (possibly empty) build.
         performance_url, perf_reason = _check_build(
-            sha, all_statuses, PERFORMANCE_CONTEXT, nightly_step=False
+            sha, all_statuses, PERFORMANCE_CONTEXT, nightly_step=True
         )
         if functional_url and performance_url:
             return f"{functional_url} and {performance_url}", None
