@@ -51,6 +51,10 @@ from vllm_torchtpu.megakernel.core.spec import (
     StateDecl,
     WeightDecl,
 )
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+    fp4_decl,
+    fp4_dense,
+)
 from vllm_torchtpu.megakernel.core.spec import (
     Module as Block,
 )
@@ -67,6 +71,27 @@ QKVG = "qkvg"
 
 def qkvg_width(nh: int, hd: int) -> int:
     return nh * 2 * hd + 2 * hd
+
+
+def dense_decl(name: str, K: int, N: int) -> WeightDecl:
+    """A QSA projection: BF16 as loaded, or per-output-channel FP4 (uint32 carriers,
+    `WeightDecl.packed4`) with the f32 scale small field `<name>_s` under
+    QWEN4_EXP_FP4_DENSE."""
+    w = WeightDecl(name, K=K, N=N, dtype=BF16)
+    return fp4_decl(w) if fp4_dense() else w
+
+
+def dense_scales(names_widths: list[tuple[str, int]]) -> list[SmallField]:
+    """The `<name>_s` small fields of the FP4 projections (none when BF16)."""
+    if not fp4_dense():
+        return []
+    return [SmallField(f"{n}_s", w) for n, w in names_widths]
+
+
+def dense_mm(ctx: Any, slot: Any, name: str, x: Any, N: int) -> Any:
+    """`ctx.stream.dmatmul(name, x, N)`, scaled per output column when FP4."""
+    y = ctx.stream.dmatmul(name, x, N)
+    return y * ctx.sm(slot, f"{name}_s") if fp4_dense() else y
 
 
 def main_rope(x: jax.Array, cos: jax.Array, sin: jax.Array, rot: int) -> jax.Array:
@@ -95,12 +120,16 @@ class QSAFullBlock(Block):
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
         nh = self.nh(g, ex)
         return [
-            WeightDecl(QKVG, K=g.H, N=qkvg_width(nh, g.HD), dtype=BF16),
-            WeightDecl("o_proj", K=nh * g.HD, N=g.H, dtype=BF16),
+            dense_decl(QKVG, g.H, qkvg_width(nh, g.HD)),
+            dense_decl("o_proj", nh * g.HD, g.H),
         ]
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        return [SmallField("qsa_qn", g.HD), SmallField("qsa_kn", g.HD)]
+        nh = self.nh(g, ex)
+        return [
+            SmallField("qsa_qn", g.HD),
+            SmallField("qsa_kn", g.HD),
+        ] + dense_scales([(QKVG, qkvg_width(nh, g.HD)), ("o_proj", g.H)])
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return [StateDecl(KV_NEW, (ex.M, 2 * g.HD), BF16, "w")]
@@ -163,7 +192,7 @@ class QSAFullBlock(Block):
         )
         rc.start()
         with ctx.stream.segment(lazy=False):
-            y = rnd(ctx.stream.dmatmul(QKVG, scr["xb"], qkvg_width(nh, hd)))
+            y = rnd(dense_mm(ctx, slot, QKVG, scr["xb"], qkvg_width(nh, hd)))
         rc.wait()
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
@@ -232,7 +261,7 @@ class QSAFullBlock(Block):
             scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
         kv.wait()
         with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
+            return dense_mm(ctx, slot, "o_proj", scr["xb2"], g.H)
 
 
 # ---------------------------------------------------------------- reference

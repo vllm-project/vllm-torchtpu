@@ -65,7 +65,7 @@ from vllm_torchtpu.megakernel.core.spec import (
 
 from . import indexer as ix
 from . import union_attn as ua
-from .qsa_full import POOL, SCALES
+from .qsa_full import POOL, SCALES, dense_mm
 from .qsa_full_b import GPK, IDX_N, IDX_W, MTAB, NVIS, TAIL, QSAFullIndexedBlock
 
 CTXQ = "qsa_ctx"  # [requests] tokens before this step
@@ -542,7 +542,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         S, rot = G // 128, self.rot
         ctx._slot = slot
         with ctx.stream.sc("qsa_idx_proj", 2), ctx.stream.segment(lazy=False):
-            yi = rnd(ctx.stream.dmatmul(IDX_W, scr["xb"], IDX_N))
+            yi = rnd(dense_mm(ctx, slot, IDX_W, scr["xb"], IDX_N))
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         iq = ix.index_query(
@@ -1298,7 +1298,7 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
             kv.wait()
         with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
+            return dense_mm(ctx, slot, "o_proj", scr["xb2"], g.H)
 
 
 # ------------------------------------------- main-KV DCP over a group of 4 (q38 L1-D14)

@@ -87,7 +87,7 @@ from vllm_torchtpu.megakernel.core.spec import (
     WeightDecl,
 )
 
-from .qsa_full import KV_NEW, OFFSET, POOL, QKVG, ROPE, SCALES, qkvg_width
+from .qsa_full import KV_NEW, OFFSET, POOL, QKVG, ROPE, SCALES, dense_decl, dense_scales, qkvg_width
 from .qsa_full_b import MTAB, NVIS, TAIL
 from .qsa_full_c import CTXQ, KR_NEW, QSAFullStepBlock, QSAFullStepGroupBlock
 
@@ -125,13 +125,14 @@ class _DraftAttn:
         # (`core_width`), and
         # `TwoRing.dmatmul` reads only `xb[:, :K]`.
         return [
-            WeightDecl(
-                QKVG, K=self.h_in or g.H, N=qkvg_width(self.nh(g, ex), g.HD), dtype=BF16
-            )
+            dense_decl(QKVG, self.h_in or g.H, qkvg_width(self.nh(g, ex), g.HD))
         ]
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        return [SmallField("qsa_qn", g.HD), SmallField("qsa_kn", g.HD)]
+        return [
+            SmallField("qsa_qn", g.HD),
+            SmallField("qsa_kn", g.HD),
+        ] + dense_scales([(QKVG, qkvg_width(self.nh(g, ex), g.HD))])
 
     def outputs(self, g: Any, ex: ExecSpec) -> list[StateDecl]:
         return [

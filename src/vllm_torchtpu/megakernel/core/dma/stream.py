@@ -31,6 +31,21 @@ from .vmem import StreamParams
 NN = (((1,), (0,)), ((), ()))
 
 
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def unpack_fp4_carrier(w):
+    """uint32 carrier `[K // 8, N]` (nibble j of row r = e2m1 element `[8r + j, n]`)
+    -> f32 `[K, N]`. The interpret-mode stand-in for `pltpu.bitcast` to float4."""
+    rows, n = w.shape
+    nib = jnp.stack([(w >> (4 * j)) & 15 for j in range(8)], axis=1)  # [rows, 8, N]
+    nib = nib.reshape(rows * 8, n).astype(jnp.int32)
+    mag = jnp.zeros(nib.shape, F32)
+    for c, v in enumerate(_E2M1[1:], start=1):
+        mag = jnp.where((nib & 7) == c, jnp.float32(v), mag)
+    return jnp.where(nib >= 8, -mag, mag)
+
+
 class TwoRing:
     """Dual weight streaming ring: `dpool` for static, `epool` for dynamic weights.
 
@@ -67,6 +82,9 @@ class TwoRing:
         self._active_branches: tuple[int, ...] = tuple(range(len(sp.branch_counts)))
         self._cur_layer: Any = None
         self._ering_busy: bool = False
+        # Dense packed-fp4 kinds (QWEN4_EXP_FP4_DENSE): their tiles reach `mm` as
+        # uint32 carriers. Empty without them, so `mm` traces as before.
+        self._dense4: bool = bool(getattr(sp, "packed4", frozenset()))
 
     def begin_layer(self, lyr: Any) -> Any:
         """Reset `self.cursor` and per-branch segment offsets at layer `lyr`."""
@@ -235,12 +253,14 @@ class TwoRing:
 
     def mm(self, x, w, dims=NN):
         """Compute `dot_general(x, w, dims)` in `F32`, widening FP4 if needed."""
-        if (
-            jnp.dtype(w.dtype) == jnp.dtype(jnp.uint32)
-            and pool_alias.fp4_decode_experts()
+        if self.interpret and self._dense4 and jnp.dtype(w.dtype) == jnp.dtype(jnp.uint32):
+            w = unpack_fp4_carrier(w).astype(x.dtype)  # exact: e2m1 fits bf16
+        if jnp.dtype(w.dtype) == jnp.dtype(jnp.uint32) and (
+            pool_alias.fp4_decode_experts() or self._dense4
         ):
-            # Packed fp4 expert slab (u32 [K // 8, N], 8 e2m1 per word along K)
-            # -> fp4 [K, N] -> e4m3 at the MXU feed (exact).
+            # Packed fp4 slab (u32 [K // 8, N], 8 e2m1 per word along K): an FP4MK
+            # expert or a dense `WeightDecl.packed4` tile -> fp4 [K, N] -> e4m3 at
+            # the MXU feed (exact).
             w = pltpu.bitcast(w, jnp.float4_e2m1fn).astype(jnp.float8_e4m3fn)
         if jnp.dtype(w.dtype) == jnp.dtype(jnp.float4_e2m1fn):
             w = w.astype(jnp.float8_e4m3fn)
@@ -471,6 +491,7 @@ class TwoRing:
         """Paired/unrolled dense matmul: `acc[:, :N] = xsrc[:, :K] @ W(kind)`."""
         sp = self.sp
         n_t, t_k = sp.nt[kind], sp.tk[kind]
+        x_k = t_k * (8 if kind in getattr(sp, "packed4", ()) else 1)  # logical rows
         acc = self.scr["acc"]
         DMU = min(sp.dmm_unroll, sp.NBD)
         # Column-chunk width (four 128-lane tiles) for paired accumulator updates.
@@ -483,10 +504,10 @@ class TwoRing:
             ws, xs = [], []
             for u in range(U):
                 ws.append(self.dtake(kind, g0 + t + u))
-                k0 = (t + u) * t_k
+                k0 = (t + u) * x_k
                 if not isinstance(k0, int):
-                    k0 = pl.multiple_of(k0, t_k)
-                xs.append(xsrc[:, pl.ds(k0, t_k)])
+                    k0 = pl.multiple_of(k0, x_k)
+                xs.append(xsrc[:, pl.ds(k0, x_k)])
             for c0, cw in chunks:
                 p = self.mm(xs[0], ws[0][:, c0 : c0 + cw])
                 for u in range(1, U):
@@ -593,6 +614,7 @@ class TwoRing:
         """`acc[:, :N] = xsrc[:, :K] @ W(kind)`, advancing `self.cursor`."""
         sp = self.sp
         n_t, t_k = sp.nt[kind], sp.tk[kind]
+        x_k = t_k * (8 if kind in getattr(sp, "packed4", ()) else 1)  # logical rows
         dmm_ctx = None
         if g0 is None:
             if self._branch_offsets is not None:
@@ -672,8 +694,8 @@ class TwoRing:
         def body(t, carry):
             g = g0 + t
             w = self.dtake(kind, g)
-            k0 = pl.multiple_of(t * t_k, t_k)
-            acc[:, :N] += self.mm(xsrc[:, pl.ds(k0, t_k)], w[...])
+            k0 = pl.multiple_of(t * x_k, x_k)
+            acc[:, :N] += self.mm(xsrc[:, pl.ds(k0, x_k)], w[...])
             if not use_lazy:
                 self._give_tile(g0, t, 0, tuple(range(n_t)), dmm_ctx)
             return carry

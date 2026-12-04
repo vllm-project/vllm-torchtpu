@@ -768,6 +768,13 @@ def build_wholestep_call(
             sh = info["wshape"][name]
             if kernel.is_tupled_weight(sh):
                 out += [None] * len(sh)
+            elif info["plan"].weight_decls.get(name) is not None and (
+                info["plan"].weight_decls[name].packed4
+            ):
+                # A packed fp4 operand (QWEN4_EXP_FP4_DENSE) arrives as float4 with
+                # eight rows per uint32 carrier row; the kernel bitcasts its ref.
+                t = (R * sh[0][0],) + tuple(sh[0][1:])
+                out.append((*t[:-2], 8 * t[-2], t[-1]))
             else:
                 out.append((R * sh[0][0],) + tuple(sh[0][1:]))
         return out

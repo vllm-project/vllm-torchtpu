@@ -49,7 +49,15 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import
     Qwen38Geometry,
 )
 
-from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
+from .qwen38_weights import (
+    _hc_mix_operands,
+    _lin_in,
+    _shared,
+    fp4_dense_kinds,
+    fp4_operand,
+    fp4_pack_dense,
+    kn,
+)
 
 
 def _need_fp4_plan(p: Any) -> None:
@@ -304,7 +312,25 @@ def pack_wholestep_operands(
         if lm_s is not None:
             row(LM_SCALE, L - 1, lm_s)
 
-    if "moe_hdn_s" in p.smalls_layout:  # VLLM_TPU_MK_HC_FP8 (spec hc_fp8)
+    fp4_kinds = fp4_dense_kinds(p)
+    if fp4_kinds:  # QWEN4_EXP_FP4_DENSE: per-column FP4 (HC mix included)
+
+        def layer_js(name: str) -> list[int]:
+            if name in ("qkvg", "idx_w", "o_proj") or name.startswith("qsa_full_"):
+                return att
+            if name in ("lin_in", "lin_out") or name.startswith("gdn_"):
+                return gdn_j
+            return list(range(L))
+
+        def set_scale(field: str, j: int, off: int, vals: torch.Tensor) -> None:
+            if field not in sm:
+                sm[field] = torch.zeros(
+                    (L, p.smalls_layout[field][1]), dtype=torch.float32, device=dev
+                )
+            sm[field][j, off : off + vals.numel()] = vals.float()
+
+        fp4_pack_dense(p, w, layer_js, set_scale, g.H)
+    elif "moe_hdn_s" in p.smalls_layout:  # VLLM_TPU_MK_HC_FP8 (spec hc_fp8)
         _hc_fp8(w, row, "qsa_full", g.NHC, att)
         if gdn_j:
             _hc_fp8(w, row, "gdn", g.NHC, gdn_j)
@@ -335,6 +361,11 @@ def pack_wholestep_operands(
             "es2",
         ):  # [L, EW, K, X] -> 3-D [L*EW, K, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
+        elif name in fp4_kinds:  # [L, K, N // 2] codes -> [L * nt, 8 * tk, N // 2]
+            nt, tk = p.nt[name], p.tk[name]
+            t = w[name]
+            shape = (t.shape[0] * nt, 8 * tk, t.shape[-1])
+            out.append(fp4_operand(t, nt * tk * 8, shape))
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]

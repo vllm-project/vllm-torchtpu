@@ -73,7 +73,7 @@ from vllm_torchtpu.megakernel.core.spec import ScratchReq
 
 from . import indexer as ix
 from . import union_attn as ua
-from .qsa_full import POOL
+from .qsa_full import POOL, dense_mm
 from .qsa_full_b import CKTAB, GPK, IDX_N, IDX_W, MTAB, NVIS
 from .qsa_full_c import CTXQ, IR_NEW, KR_NEW
 from .qsa_full_lean import (
@@ -460,7 +460,7 @@ class _IdxMixin:
         ctx._slot = slot
         lean, batch, recent = self.union_lean, self._bg, self._br
         with ctx.stream.sc("qsa_idx_proj", 2), ctx.stream.segment(lazy=False):
-            yi = rnd(ctx.stream.dmatmul(IDX_W, scr["xb"], IDX_N))
+            yi = rnd(dense_mm(ctx, slot, IDX_W, scr["xb"], IDX_N))
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         iq = ix.index_query(

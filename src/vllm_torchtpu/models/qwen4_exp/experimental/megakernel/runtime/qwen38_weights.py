@@ -37,8 +37,59 @@ from vllm_torchtpu.megakernel.core.ops import round_up as rup
 from vllm_torchtpu.megakernel.core.spec import ModelSpec
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
     Qwen38Geometry,
+    fp4_dense_kinds,
+    fp4_scale_field,
 )
 
+
+def fp4_pack_dense(
+    p: Any,
+    w: dict[str, Any],
+    layer_js: Any,
+    set_scale: Any,
+    h: int,
+) -> None:
+    """Quantize every per-channel FP4 weight of the plan in `w` (QWEN4_EXP_FP4_DENSE).
+
+    `w[name]` is the BF16 K-major stack `[L_name, K, N]` (FP4-grid values when the
+    FP4 checkpoint is loaded); it becomes uint8 e2m1 codes `[L_name, K, N // 2]`
+    (fp4pc.quant_kn, absmax/6 per column) and its scales go to
+    `set_scale(field, j, offset, values)` for kernel layer `j = layer_js(name)[i]`.
+    HC up-projections the plan pairs (`<p>_hup_p<i>`) are paired here first."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.fp4pc import quant_kn
+
+    kinds = fp4_dense_kinds(p)
+    for name in kinds:
+        pre, _, tail = name.rpartition("_")
+        if name not in w and tail.startswith("p") and pre.endswith("_hup"):
+            b = 2 * int(tail[1:])
+            base = pre[: -len("_hup")]
+            w[name] = torch.cat([w[f"{base}_hup{b}"], w[f"{base}_hup{b + 1}"]], dim=-1)
+    for name in list(w):  # unpaired singles the plan no longer streams
+        pre, _, tail = name.rpartition("_")
+        if tail.startswith("hup") and tail[3:].isdigit() and name not in p.weight_decls:
+            w.pop(name)
+    for name in kinds:
+        if name not in w:
+            continue
+        stack = w[name]
+        field, off = fp4_scale_field(name, h)
+        codes = []
+        for i, j in enumerate(layer_js(name)):
+            q, s = quant_kn(stack[i], native=False)
+            codes.append(q)
+            set_scale(field, j, off, s)
+        w[name] = torch.stack(codes)
+
+
+def fp4_operand(t: torch.Tensor, rows: int, shape: tuple[int, ...]) -> torch.Tensor:
+    """uint8 e2m1 codes `[..., K, N // 2]`, zero-padded to `rows` K rows and reshaped
+    to `shape` (in codes), as a native `float4_e2m1fn_x2` operand in its own buffer."""
+    from vllm_torchtpu.megakernel.adapter.expert_views import fp4mk_native
+
+    if t.shape[-2] < rows:
+        t = F.pad(t, (0, 0, 0, rows - t.shape[-2]))
+    return fp4mk_native(t.reshape(shape).contiguous())
 
 def _need_fp4_plan(p: Any) -> None:
     """The layer's experts are fp4: the plan must declare them so too."""
@@ -160,6 +211,7 @@ def head_groups(model: Any, g: Qwen38Geometry) -> list[list[int]]:
 
 
 SMALL_OPERAND_BYTES = 32 << 20
+_F4X2 = getattr(torch, "float4_e2m1fn_x2", None)
 
 
 def pack_segment_operands(
@@ -273,6 +325,23 @@ def pack_segment_operands(
         if lm_s is not None:
             row(LM_SCALE, L - 1, lm_s)
 
+    fp4_kinds = fp4_dense_kinds(p)
+    if fp4_kinds:  # QWEN4_EXP_FP4_DENSE
+        gdn_js = list(range(L - len(gdn), L))
+
+        def layer_js(name: str) -> list[int]:
+            gdn_w = name in ("lin_in", "lin_out") or name.startswith("gdn_")
+            return gdn_js if gdn_w else list(range(L))
+
+        def set_scale(field: str, j: int, off: int, vals: torch.Tensor) -> None:
+            if field not in sm:
+                sm[field] = torch.zeros(
+                    (L, p.smalls_layout[field][1]), dtype=torch.float32, device=dev
+                )
+            sm[field][j, off : off + vals.numel()] = vals.float()
+
+        fp4_pack_dense(p, w, layer_js, set_scale, g.H)
+
     S = p.smalls_width
     smalls = torch.zeros((L, 1, S), dtype=torch.float32, device=dev)
     for name, val in sm.items():
@@ -291,6 +360,10 @@ def pack_segment_operands(
             # (see below); unpack_local_weight restores the singleton under jit.
             t = w[name]
             out.append(t.reshape(*t.shape[:-3], t.shape[-3] * t.shape[-2], t.shape[-1]))
+        elif name in fp4_kinds:  # [L, nt * 8 * tk, N // 2] codes -> float4
+            rows = p.nt[name] * p.tk[name] * 8
+            t = w[name]
+            out.append(fp4_operand(t, rows, (t.shape[0], rows, t.shape[-1])))
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]
@@ -307,7 +380,9 @@ def pack_segment_operands(
         # keeps that history, a host round-trip does not (the small operands:
         # 'smalls', the expert scales, the HC injection weight).
         out = [
-            t.cpu().to(t.device)
+            t
+            if t.dtype == _F4X2  # fp4mk_native: already its own fresh buffer
+            else t.cpu().to(t.device)
             if t.numel() * t.element_size() <= SMALL_OPERAND_BYTES
             else (t.clone() if t._base is not None else t)
             for t in out
