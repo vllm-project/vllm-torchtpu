@@ -86,14 +86,13 @@ steps:
           - |
             .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh \
               qwen3-coder-30b-fp8-tp8-ep \
-              qwen3.5-35b-fp8-tp4-ep \
-              gemma-4-31b-fp8-dp4-tp2-multimodal \
-              gemma-4-26b-fp8-dp4-tp2-multimodal
+              qwen3.5-35b-fp8-tp4-ep
 
       # The General suite configs only v7x runs: nvfp4 needs native fp4, and
       # DeepSeek-V2 in bf16 does not fit in a v6e 2x4 slice.
-      - label: "Perf/Eval: General suite (nvfp4, deepseek-v2)"
+      - label: "Perf/Eval: General suite (nvfp4, deepseek-v2, gemma-4)"
         <<: *perf_step
+        parallelism: 2
         if: *v7x_only
         env: *general_suite_env
         plugins:
@@ -102,7 +101,9 @@ steps:
           - |
             .buildkite/kubernetes/run.sh bash ./scripts/vllm/benchmarking/run_eval_configs.sh \
               qwen3-30b-a3b-nvfp4-tp8-ep \
-              deepseek-v2-tp8-ep
+              deepseek-v2-tp8-ep \
+              gemma-4-31b-fp8-dp4-tp2-multimodal \
+              gemma-4-26b-fp8-dp4-tp2-multimodal
 
       - label: "Perf/Eval: qwen3-0.6b-tp1"
         <<: *perf_step
