@@ -399,6 +399,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP_MERGE_PALLAS_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -2849,6 +2850,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP heads merge (several KV heads per DCP group,
+    # `msa_dcp_heads.merge_partials`) of steps of at most this many rows
+    # (whole 8-row tiles, at most 1024) as one Pallas call per layer
+    # (`models.minimax_m3.kernels.msa_dcp_merge_remote`): remote DMAs of the
+    # bf16 partials' head blocks and the f32 LSEs, then the f32 merge in rank
+    # order and the unrotation, instead of the LSE all-gather + weighting +
+    # bf16 reduce-scatter (or the two all-to-alls of the a2a merge). Takes
+    # precedence over TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS and
+    # TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A on the rows it covers. Bitwise
+    # equal to the a2a merge, not to the bf16 reduce-scatter. 0 (default) = off.
+    "TPU_MINIMAX_M3_DCP_MERGE_PALLAS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_MERGE_PALLAS_MAX_TOKENS", 0
     ),
     # MiniMax M3 decode-only steps of at most this many rows at DCP 4 (several
     # KV heads per group, `msa_dcp_heads`, 4-bit caches) run the DCP attention
