@@ -11,13 +11,31 @@ No adapter is in this tree yet. The CPU tests in
 
 ## Registration
 
-A model directory calls `register_model_adapter(architectures, factory)` from
-its registration hook. `TPUModelRunner.load_model` then calls
-`factory(runner)` for `model_config.architecture`, before weight loading. The
-factory returns a `ModelAdapter` subclass instance, or `None` to keep the
-ordinary path for this configuration. A result of another type raises
-`TypeError`. If a different factory is registered for the same architecture,
-it replaces the earlier one with a warning.
+A model directory calls
+`register_model_adapter(architectures, factory, setup=None)` from its
+registration hook. `architectures` is a collection of architecture names (a
+bare string, an empty collection, an empty name or a non-callable `factory` or
+`setup` raises). If a different factory is registered for the same
+architecture, it replaces the earlier one with a warning.
+
+- `setup(vllm_config)`, if given, runs first thing in
+  `TPUModelRunner.__init__` for that architecture, for what the model needs
+  registered before the runner builds (its proposer, compile key or shared
+  feature plan).
+- `TPUModelRunner.load_model` calls `factory(runner)` for
+  `model_config.architecture`, before weight loading. The factory returns one
+  of:
+  - a `ModelAdapter` subclass instance: the adapter owns the step inputs and
+    the KV cache (the contract below) and its hooks apply;
+  - a bare `ModelHooks` instance: `runner.model_adapter` stays `None`, the
+    runner keeps its own inputs and cache, and only the hook points below
+    apply;
+  - `None`: the ordinary path for this configuration.
+
+  A result of another type raises `TypeError`.
+
+`runner.model_hooks` is always set: `ModelHooks()` (every hook a no-op) with
+no registration or a `None` result, so the call sites do not branch.
 
 ## Contract
 
@@ -33,6 +51,25 @@ it replaces the earlier one with a warning.
 | `precompile_fused_inputs(paddings, rows_options)` | Optional. In `capture_model`, after the backbone. | Precompiles the adapter input programs. The default does nothing. |
 | `build_attention_metadata(ctx, num_reqs_padded)` | Optional. Start of `_build_attention_metadata`, from `_prepare_inputs` (each step chunk) and the EAGLE drafter's `_build_draft_attn_metadata` (draft walks). Not from `_dummy_run` (which calls `dummy_run` first) nor DFlash (`build_attention_metadata_for_layers`). | Returns every layer's metadata, or `None` (the default) for the runner's own group walk. Owned metadata skips `stage_block_table_uploads` and `AttentionMetadataBuilder.build`, so when `ctx.unified_mamba_state_indices` is a list (unified pool with spec decode) the adapter appends each mamba group's per-request state block ids, which the runner reads after the forward. TODO(DRZDONG): removed once each piece of the Qwen3.8 adapter's metadata logic (#3567) is ported into the shared walk as a default-off `SharedFeatures` field (one PR per piece, each with an A/B) and no adapter overrides this hook. |
 | `kv_cache_memory_budget()` | Optional. In `TPUWorker.determine_available_memory`. | Returns the KV cache bytes if the adapter sizes its cache itself, else `None` (the default). A number replaces the measured budget. |
+
+## Hook points (`ModelHooks`)
+
+`ModelHooks` (`src/vllm_torchtpu/runner/model_adapters.py`) holds the
+runner's generic hook points; `ModelAdapter` subclasses it. Each hook is named
+for where it runs, never for a model, and its default leaves the runner's own
+path unchanged. A model overrides only the hooks it needs, in its
+`models/<model>/experimental/` directory.
+
+| Hook | Call site | Default | Limits |
+| --- | --- | --- | --- |
+| `on_load(runner)` | Last step of `load_model` (target, draft and samplers loaded). | No-op. | Runs on every rank. |
+| `before_capture(runner)` | Start of `capture_model`, once the token buckets are final, before the stock precompile. | No-op. | Also runs with `enforce_eager`. |
+| `after_warmup(runner)` | End of `capture_model`; every later step serves real requests. | No-op. | Also runs with `enforce_eager`. |
+| `try_forward(runner, inputs)` | Start of `forward_model`, with its arguments as `ForwardInputs`. | `None`: the stock model forward. | A result `(hidden_states, aux_hidden_states)` replaces the forward, so it must have the stock shapes and layout. |
+| `on_kv_cache_config(runner, kv_cache_config)` | `initialize_kv_cache`, after the prefill checkpoint units are set, before the cache is allocated. | No-op. | Must not allocate the cache; a `ModelAdapter` does that in `initialize_kv_cache`. |
+| `sample_verify_chunk(runner, chunk)` | Top of `_sample_spec_verify_chunk`, with its arguments as `VerifyChunk`. | `None`: the stock rejection sampler. | A result is the chunk's `[num_reqs, 1 + K]` selected tokens. |
+| `verify_logits(runner, scheduler_output, hidden_states, logits_indices)` | `execute_model`, for each spec-verify chunk. | `None`: the stock logits. | Not called for top-tokens or distributed-sampling chunks, nor in a step where a request asks for logprobs (`gather_logprobs` reads the stock logits). A result that is not stock logits needs a `sample_verify_chunk` that reads it. |
+| `precompile(runner)` | `capture_model`, after the stock spec-decode precompiles (after the stock passes without an async drafter), inside `_precompile_timed` (no_grad). | No-op. | Not called with `enforce_eager`. Runs after the KV cache is sized: programs warmed here keep HBM that the KV budget does not subtract, so measure HBM after `capture_model` when a model adds programs here. |
 
 ## Supported configurations and limits
 
@@ -55,6 +92,8 @@ supported. An adapter supports:
 - CPU: `tests/runner/test_model_adapters.py` covers registration, selection in
   `load_model`, the configuration check, the KV cache delegation and its state
   check, the dummy run delegation and the precompile call.
+  `tests/runner/test_model_hooks.py` covers the registration checks, `setup`,
+  a bare `ModelHooks` result and each hook point at its call site.
   `tests/runner/test_kv_save_nan_check.py` runs `execute_model` through the
   adapter path over two chunks, and `tests/worker/test_tpu_worker.py` covers
   the adapter KV budget.
