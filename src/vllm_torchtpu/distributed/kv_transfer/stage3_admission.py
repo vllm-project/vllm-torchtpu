@@ -104,8 +104,15 @@ def prepare(
     budget_s: float,
     now: float,
     group: Any,
+    wait_hook: Callable[[], bool] | None = None,
 ) -> BatchedAdmission:
-    """Run one MIN all-reduce of ``local_free`` and candidate not-expired flags."""
+    """Run one MIN all-reduce of ``local_free`` and candidate not-expired flags.
+
+    ``wait_hook`` (VLLM_TPU_KVL_INWAIT): issues the same collective
+    asynchronously; while it has not completed, ``wait_hook()`` runs one unit
+    of caller host work (returning False when none remains), then waits for the
+    collective. Every rank issues the same collective at the same point.
+    """
     deadlines: dict[str, float] = {}
     flags = []
     for dest, _ in candidates:
@@ -123,7 +130,15 @@ def prepare(
     if candidates and world_size > 1 and payload.numel():
         import torch.distributed as dist
 
-        dist.all_reduce(payload, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        if wait_hook is None:
+            dist.all_reduce(payload, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        else:
+            work = dist.all_reduce(
+                payload, op=dist.ReduceOp.MIN, group=group.cpu_group, async_op=True
+            )
+            while not work.is_completed() and wait_hook():
+                pass
+            work.wait()
         collectives = 1
     n_free = 0 if local_free is None else int(local_free.numel())
     reduced_free = (
