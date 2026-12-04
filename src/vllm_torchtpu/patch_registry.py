@@ -130,6 +130,10 @@ PATCHES = (
     # scheduler binds with contiguous_alloc.install (off by default).
     Patch("vllm_torchtpu.offload.contiguous_alloc:patch_block_pool", _ENGINE),
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
+    # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
+    Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),
+    # Pin waiting requests' cached prefix (inert unless VLLM_TPU_PIN_WAITING_PREFIX).
+    Patch("vllm_torchtpu.core.pin_waiting_prefix:patch_pin_waiting_prefix", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
