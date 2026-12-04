@@ -2370,6 +2370,7 @@ class TPURaidenConnectorWorker:
         self._stage3_submitted_load_tokens: dict[str, int] = {}
         self._stage3_submitted_load_metas: dict[str, LoadMeta] = {}
         self._stage3_load_start_times: dict[str, float] = {}
+        self._stage3_load_deadlines: dict[str, float] = {}
         # Consumer-side facades for the producers' controllers, keyed by
         # controller address: the consumer coordinates each load with the
         # SOURCE controller directly (it plans, arms this worker, and
@@ -5295,7 +5296,13 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_loads[destination_req_id] = uuid
             self._stage3_submitted_load_tokens[destination_req_id] = num_tokens
             self._stage3_submitted_load_metas[destination_req_id] = req_meta
-            self._stage3_load_start_times[destination_req_id] = time.perf_counter()
+            now_mono = time.perf_counter()
+            self._stage3_load_start_times[destination_req_id] = now_mono
+            load_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+            if load_timeout_s > 0:
+                self._stage3_load_deadlines[destination_req_id] = (
+                    now_mono + load_timeout_s
+                )
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             batched = admission is not None and destination_req_id in admission
@@ -5331,6 +5338,7 @@ class TPURaidenConnectorWorker:
                 self._stage3_submitted_loads.pop(destination_req_id, None)
                 self._stage3_submitted_load_tokens.pop(destination_req_id, None)
                 self._stage3_load_start_times.pop(destination_req_id, None)
+                self._stage3_load_deadlines.pop(destination_req_id, None)
                 continue
             else:
                 # Still no room after the wait budget: fail the load rather
@@ -6437,6 +6445,7 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_loads.pop(req_id, None)
             self._stage3_submitted_load_tokens.pop(req_id, None)
             self._stage3_load_start_times.pop(req_id, None)
+            self._stage3_load_deadlines.pop(req_id, None)
             self._stage3_controller_accepted.discard(req_id)
             self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_pending_submits.pop(req_id, None)
@@ -6561,6 +6570,33 @@ class TPURaidenConnectorWorker:
                 failed_recving = list(set(failed_recving) | expired_uncertain)
                 for req_id in expired_uncertain:
                     self._stage3_pending_controller_failures.pop(req_id, None)
+            if self._stage3_load_deadlines:
+                now_mono = time.perf_counter()
+                expired_loads = {
+                    req_id
+                    for req_id, deadline in self._stage3_load_deadlines.items()
+                    if deadline <= now_mono
+                    and req_id in self._stage3_controller_accepted
+                    and req_id not in self._stage3_inflight_submits
+                    and req_id not in self._stage3_terminal_loads
+                    and req_id not in terminal_recvs
+                }
+                if expired_loads:
+                    for req_id in sorted(expired_loads):
+                        self._stage3_load_deadlines.pop(req_id, None)
+                        start = self._stage3_load_start_times.get(req_id)
+                        elapsed = now_mono - start if start is not None else -1.0
+                        logger.error(
+                            "Stage-3 consumer load timed out req_id=%s uuid=%s "
+                            "elapsed_s=%.1f tp_rank=%d",
+                            req_id,
+                            self._stage3_submitted_loads.get(req_id, "unknown"),
+                            elapsed,
+                            self.tp_rank,
+                        )
+                    failed_recving = list(set(failed_recving) | expired_loads)
+            for req_id in terminal_recvs:
+                self._stage3_load_deadlines.pop(req_id, None)
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
         if self.is_producer:
