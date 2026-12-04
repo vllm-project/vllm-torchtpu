@@ -19,10 +19,10 @@ Qwen4Exp layer structure, config fields and weight names under new names.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
+import transformers.configuration_utils as _hf_config_utils
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
-from transformers.configuration_utils import SubConfigSpec
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
@@ -30,6 +30,7 @@ from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 
 if TYPE_CHECKING:
+    from transformers.configuration_utils import SubConfigSpec
     from vllm.config import VllmConfig
 
 # Architectures a Qwen4-MoE checkpoint can declare; both serve the Qwen4Exp
@@ -58,13 +59,22 @@ class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
     model_type = "qwen4_moe_vision"
 
 
+def _sub_config_spec(config_class: type) -> SubConfigSpec:
+    # SubConfigSpec was added in transformers 5.20.0; older versions wrap bare
+    # config classes on subclass creation.
+    spec_cls = _hf_config_utils.__dict__.get("SubConfigSpec")
+    if spec_cls is None:
+        return cast("SubConfigSpec", config_class)
+    return spec_cls(config_class=config_class)
+
+
 class Qwen4MoeConfig(Qwen4ExpConfig):
     """Qwen4Exp config under the Qwen4-MoE model type."""
 
     model_type = "qwen4_moe"
     sub_configs_defaults: ClassVar[dict[str, SubConfigSpec]] = {
-        "vision_config": SubConfigSpec(config_class=Qwen4MoeVisionConfig),
-        "text_config": SubConfigSpec(config_class=Qwen4MoeTextConfig),
+        "vision_config": _sub_config_spec(Qwen4MoeVisionConfig),
+        "text_config": _sub_config_spec(Qwen4MoeTextConfig),
     }
 
 
