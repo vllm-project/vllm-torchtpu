@@ -253,3 +253,90 @@ def test_row_split_dynamo_fullgraph(monkeypatch, synthetic):
         out = fn(**batch, row_split_rank=rank, row_split_tp=tp)
     torch._dynamo.reset()
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("min_rows,split", [(16, False), (12, True), (0, True)])
+def test_min_rows_gate(monkeypatch, min_rows, split):
+    """TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: a 12-row bucket below the minimum
+    passes no split arguments (the flag-off graph, so bitwise the flag-off
+    tokens); at or above it, the split, whose tokens equal the unsplit ones."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", str(min_rows))
+    batch = _batch(0, synthetic=True)
+    sampler = rs.RejectionSampler()
+    rank = torch.tensor([0], dtype=torch.int32)
+    sampler.verify_row_split = (rank, 4)
+    args = sampler._row_split_args(batch["target_logits"], None)
+    assert (args == (rank, 4)) is split
+    expected = rs._random_rejection_sample_with_segment_impl(**batch)
+    if split:
+        outs, _ = _split_run(batch, 4)
+        assert all(torch.equal(o, expected) for o in outs)
+    else:
+        # Below the minimum the sampler gets exactly the flag-off call (no
+        # extra arguments), so its tokens are the flag-off tokens bit for bit.
+        sampler.verify_row_split = None
+        assert sampler._row_split_args(batch["target_logits"], None) == args
+        assert torch.equal(
+            rs._random_rejection_sample_with_segment_impl(**batch), expected
+        )
+
+
+def test_min_rows_gate_fault(monkeypatch):
+    """Positive control: a gate that split below the minimum would hand the
+    sampler split arguments; the check above would see them."""
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "32")
+    sampler = rs.RejectionSampler()
+    sampler.verify_row_split = (torch.tensor([0], dtype=torch.int32), 4)
+    assert sampler._row_split_args(torch.zeros(12, 8), None) == ()
+    monkeypatch.setenv("TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS", "8")
+    assert sampler._row_split_args(torch.zeros(12, 8), None) != ()
+
+
+def test_min_rows_keeps_placeholders(monkeypatch):
+    """The new env leaves the sampler graph's inputs unchanged where it does
+    not change the decision (both values split at 40/48 rows)."""
+    from tests.utils.placeholder_signature import assert_flag_keeps_placeholders
+
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    vocab = 64
+
+    def make_args(t):
+        g = torch.Generator().manual_seed(t)
+        n_req, per = 8, t // 8  # request-shaped inputs keep one shape
+        return (
+            torch.randint(0, vocab, (t,), generator=g, dtype=torch.int32),
+            torch.randn(t, vocab, generator=g),
+            torch.full((n_req,), per, dtype=torch.int32),
+            torch.zeros(n_req, dtype=torch.int32),
+            torch.arange(t, dtype=torch.int64) // per,
+            (torch.arange(t) % per).to(torch.int32),
+            torch.ones(t, 1),
+            torch.zeros(t, 1, dtype=torch.int32),
+            torch.full((t, 1), 0.95),
+            torch.rand(t, generator=g),
+            torch.rand(t, vocab, generator=g),
+        )
+
+    sampler = rs.RejectionSampler()
+    sampler.verify_row_split = (torch.tensor([1], dtype=torch.int32), 4)
+
+    def fn(draft, logits, nd, bonus, seg, grp, temps, tk, tpp, au, ru):
+        return sampler(
+            draft_token_ids=draft, num_draft_tokens=nd, target_logits=logits,
+            bonus_token_ids=bonus, segment_ids=seg, group_indices=grp,
+            max_draft_tokens=8, temperatures=temps, top_k=tk, top_p=tpp,
+            accept_u=au, recover_u=ru, do_sampling=True,
+        )
+
+    def stub(x, dim=0):
+        return torch.cat([x] * 4, dim=dim)
+
+    with mock.patch.object(
+        rs, "_random_rejection_sample_with_segment",
+        rs._random_rejection_sample_with_segment_impl,
+    ), mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+        assert_flag_keeps_placeholders(
+            fn, make_args, flag="TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS",
+            monkeypatch=monkeypatch, num_tokens=(40, 48), values=(0, 32),
+        )
