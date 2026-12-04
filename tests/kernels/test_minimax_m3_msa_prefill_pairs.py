@@ -271,3 +271,28 @@ def test_pairs_need_max_free(prefill_config):
             scale_cache=x["sc"],
             interpret=True,
         )
+
+
+@pytest.mark.parametrize("heads", [4, 12])
+def test_pairs_few_query_heads(prefill_config, heads):
+    """Fewer query heads than the kernel's row alignment (head-parallel calls
+    split a KV head's queries): the same rows as the full head set's."""
+    x = _inputs(1, 200, seed=6)
+    pos = x["pos"]
+    args = (
+        x["kv"],
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    full_out, full_lse = attend(x["q"], *args)
+    out, lse = attend(x["q"][:, :heads], *args)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(full_out)[:heads])
+    np.testing.assert_array_equal(np.asarray(lse), np.asarray(full_lse)[:heads])
