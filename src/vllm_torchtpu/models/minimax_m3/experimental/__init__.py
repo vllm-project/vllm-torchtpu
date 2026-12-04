@@ -11,4 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MiniMax M3 on TPU (experimental tier: hill-climbing, not in the support matrix)."""
+
+"""MiniMax M3 on TPU (experimental tier: hill-climbing, not in the support matrix).
+
+The package registration (`vllm_torchtpu.models.minimax_m3.register`) names
+this tier's modules by path; nothing here runs at plugin load.
+"""
