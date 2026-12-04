@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch._dynamo
 
+from tests.model_features_test_utils import turn_on
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     RejectionSampler,
@@ -101,7 +102,14 @@ def test_rejection_sampler_greedy_all_accepted(device):
     assert torch.equal(output, expected)
 
 
-def test_rejection_sampler_greedy_with_mismatches(device):
+@pytest.mark.parametrize("onehot_table_lookup", [False, True])
+def test_rejection_sampler_greedy_with_mismatches(
+    device, monkeypatch, onehot_table_lookup
+):
+    if onehot_table_lookup:
+        turn_on(monkeypatch, onehot_table_lookup=True)
+    # Trace the sampler again with this flag value.
+    torch._dynamo.reset()
     sampler = RejectionSampler()
 
     # Batch size = 2, max_draft_tokens = 3

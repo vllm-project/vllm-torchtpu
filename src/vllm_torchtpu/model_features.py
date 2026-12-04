@@ -53,6 +53,16 @@ class SharedFeatures:
     is accepted for a ``float``; a ``bool`` only for a ``bool``).
     """
 
+    # layers/core/table_lookup.py: look up short per-request tables (query
+    # starts, sequence lengths, segment ids) by token with one vector compare
+    # instead of a gather, which is far slower on XLA:TPU for such tables (and
+    # a bucketize in the same compare-and-sum form). Integer-exact.
+    # Off by default: it changes the compiled programs of every model that
+    # calls the helpers, and it has only run in DeepSeek-V4.1-Flash serving.
+    # TODO(CarmenDong): make it the default and remove this field once a TPU
+    # run of a second model shows no step-time regression.
+    onehot_table_lookup: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
