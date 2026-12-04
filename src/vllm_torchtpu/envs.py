@@ -353,6 +353,7 @@ if TYPE_CHECKING:
     TPU_QWEN4_HC_DECODE_UP_T: bool = False
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
 
 
 def env_with_choices(
@@ -2160,6 +2161,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
+    # Let only one thread synchronize a sampled-token copy at a time (the
+    # async-output thread and the deferred previous-results wait share one).
+    "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
+        "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
+    ),
 }
 
 
