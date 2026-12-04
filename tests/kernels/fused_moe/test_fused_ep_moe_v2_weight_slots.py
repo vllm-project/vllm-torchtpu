@@ -15,6 +15,7 @@ import types
 from typing import NamedTuple
 
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as push_kernel
@@ -606,7 +607,13 @@ def _builder_kwargs(monkeypatch, module, builder, entry, call):
 
     monkeypatch.setattr(module, builder, spy)
     hidden, inter = 256, 128
-    mesh = types.SimpleNamespace(axis_names=("ep",), shape={"ep": call.ep})
+    # One host: the v2 layer reads each device's process_index to pick its
+    # routing-exchange path.
+    mesh = types.SimpleNamespace(
+        axis_names=("ep",),
+        shape={"ep": call.ep},
+        devices=np.array([types.SimpleNamespace(process_index=0)] * call.ep),
+    )
     layout = (
         dict(expert_slot=jnp.arange(call.logical, dtype=jnp.int32)[:, None])
         if call.slots > call.logical
