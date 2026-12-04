@@ -25,7 +25,8 @@ disagree about a code rule, the bot follows `AGENTS.md`.
 
 ## Settings in config.yaml
 
-The values in `config.yaml` today are the defaults.
+The values in `config.yaml` today are the defaults, except
+`max_inline_comments`, which is 20, and `re_review_on_push`, which is `true`.
 
 | Setting | Possible values | Default | What it does |
 | --- | --- | --- | --- |
@@ -36,6 +37,7 @@ The values in `config.yaml` today are the defaults.
 | `ignore_paths` | Glob patterns in double quotes, separated by commas, or empty | empty | Files the bot does not review. It leaves them out of the diff it reviews and drops nits and questions about them. A PR that changes only ignored files gets no automatic review. |
 | `cooldown_minutes` | Whole number, 15 to 1440 | `60` | Shortest time between two reviews of one PR. A request that comes sooner waits until the time is up, and the bot replies with how long. |
 | `automatic_reviews` | `on`, `off` | `on` | `on`: the bot reviews a PR once without being asked, when the PR is ready (see below). `off`: it reviews only when someone asks. |
+| `re_review_on_push` | `true`, `false` | `false` | `true`: the bot reviews a PR again after each new push, without being asked. `cooldown_minutes` still sets the shortest time between two reviews. `false`: later reviews happen only on request. |
 | `title_keywords_to_skip` | Words in double quotes, separated by commas, or empty | empty | More words that stop an automatic review when they appear anywhere in a PR title, ignoring case. They add to the built-in markers below. Asking for a review still works. |
 | `code_review_instructions` | File paths in double quotes, separated by commas, or empty | `AGENTS.md` | The files the bot treats as this repo's code rules and checks every change against. `AGENTS.md` means every AGENTS.md, at the root and in folders. Other paths replace it. Empty means no code rules, and the bot is told not to apply AGENTS.md, for a repo whose AGENTS.md holds instructions for other tools. Files these link to count too. |
 
@@ -95,7 +97,8 @@ true:
 - A bot did not open it.
 - A human reviewer is requested, and no human has reviewed it yet.
 
-Later reviews happen only on request.
+Later reviews happen only on request, unless `re_review_on_push` is
+`true`. Then the bot also reviews each new push.
 
 ## Other controls
 
