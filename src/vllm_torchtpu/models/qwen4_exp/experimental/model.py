@@ -44,10 +44,17 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
+    SupportsPP,
 )
 from vllm.model_executor.models.qwen3_next import Qwen3NextMLP, Qwen3NextSparseMoeBlock
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    PPMissingLayer,
+    WeightsMapper,
+    is_pp_missing_parameter,
+)
 from vllm.model_executor.parameter import BasevLLMParameter
+from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu.compilation import bucket_filter
@@ -78,8 +85,41 @@ from .ple import PLEInputs, merged_embed_all_reduce
 from .ple_geometry import ple_state_shape
 from .pool_layout import POOLED_GDN_CONV_STATE_DTYPE
 from .pooled_ple import Qwen4ExpPooledPLE
+from .pp import is_first_stage, is_last_stage, pipeline_size, stage_layers
 
 logger = init_logger(__name__)
+
+_VLLM_VOCAB_PARALLEL_EMBEDDING = VocabParallelEmbedding
+
+
+def replicated_lookup(table: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    """TP-summed vocab-parallel embedding lookup from one replicated table.
+
+    ``VocabParallelEmbedding`` returns the owner rank's row for every id in
+    ``[0, table.shape[0])`` and an exact zero row for every other id (negative
+    or vocab padding). Looking up the assembled full table gives the same
+    values without a TP all-reduce.
+    """
+    ids = input_ids.long()
+    valid = (ids >= 0) & (ids < table.shape[0])
+    rows = torch.nn.functional.embedding(ids * valid, table)
+    return rows.masked_fill(~valid.unsqueeze(-1), 0)
+
+
+class _ReplicatedTargetEmbedding(VocabParallelEmbedding):
+    """VocabParallelEmbedding that reads ``_q38_repl_table`` when bound.
+
+    Used by ``Qwen4ExpBackbone`` when ``VLLM_TPU_TARGET_EMBED_REPL=1`` so every
+    target forward path (stock, segment, whole-step, megakernel) skips the
+    embedding all-reduce once ``Qwen4ExpMTP.bind_replicated_embedding`` binds
+    the shared replicated table onto this module.
+    """
+
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        table = getattr(self, "_q38_repl_table", None)
+        if table is not None:
+            return replicated_lookup(table, input_)
+        return super().forward(input_)
 
 
 def _attn_out_full_name(layer, family: str, relative: str) -> str | None:
@@ -811,6 +851,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         "input_ids": 0,
         "positions": 0,
         "inputs_embeds": 0,
+        "intermediate_tensors": 0,
         "valid_tokens": 0,
     }
 )
@@ -826,20 +867,36 @@ class Qwen4ExpBackbone(nn.Module):
         # Row multiple the sequence-parallel graph pads its HC streams to;
         # set by Qwen4ExpForCausalLM with QWEN4_EXP_PREFILL_SP_PAD_HC.
         self.sp_pad_rows = 0
-        self.embed_tokens = VocabParallelEmbedding(t.vocab_size, t.hidden_size)
+        # Pipeline stages: this worker builds only its own decoder layers
+        # (the rest are PPMissingLayer placeholders, so every layer keeps its
+        # global index and name); the first stage embeds, the last mixes.
+        self.stage = stage_layers(cfg)
+        self.first_stage, self.last_stage = is_first_stage(cfg), is_last_stage(cfg)
+        embed_cls = (
+            _ReplicatedTargetEmbedding
+            if envs.VLLM_TPU_TARGET_EMBED_REPL
+            and VocabParallelEmbedding is _VLLM_VOCAB_PARALLEL_EMBEDDING
+            else VocabParallelEmbedding
+        )
+        self.embed_tokens = (
+            embed_cls(t.vocab_size, t.hidden_size)
+            if self.first_stage
+            else PPMissingLayer()
+        )
         self.layers = nn.ModuleList(
             [
                 Qwen4ExpDecoderLayer(cfg, i, f"model.layers.{i}")
+                if i in self.stage
+                else PPMissingLayer()
                 for i in range(t.num_hidden_layers)
             ]
         )
         self.host_ple_index = next(
             (
                 i
-                for i, layer in enumerate(
-                    cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
-                )
-                if layer.ple is not None and layer.ple.cpu_offload
+                for i in self.stage
+                if (ple := cast(Qwen4ExpDecoderLayer, self.layers[i]).ple) is not None
+                and ple.cpu_offload
             ),
             None,
         )
@@ -848,7 +905,9 @@ class Qwen4ExpBackbone(nn.Module):
         # request-owned KV, ring and tags remain separate for every layer.
         attentions = [
             layer.self_attn
-            for layer in self.layers
+            for layer in (
+                cast(Qwen4ExpDecoderLayer, self.layers[i]) for i in self.stage
+            )
             if layer.layer_type == "full_attention"
         ]
         for attention in attentions[1:]:
@@ -857,12 +916,41 @@ class Qwen4ExpBackbone(nn.Module):
         hc_up_tile = int(qwen_cfg.get("hc_prefill_up_tile", 0))
         hc_norm_tile = int(qwen_cfg.get("hc_prefill_norm_tile", 0))
         hc_full_tile = _hc_prefill_mode_arg(qwen_cfg, "hc_prefill_full_tile", None)
-        self.hyper_connection_mixer = GatedResidual(
-            hc_config(t),
-            use_combine=False,
-            prefill_up_tile=hc_up_tile,
-            prefill_norm_tile=hc_norm_tile,
-            prefill_full_tile=hc_full_tile,
+        self.hyper_connection_mixer = (
+            GatedResidual(
+                hc_config(t),
+                use_combine=False,
+                prefill_up_tile=hc_up_tile,
+                prefill_norm_tile=hc_norm_tile,
+                prefill_full_tile=hc_full_tile,
+            )
+            if self.last_stage
+            else PPMissingLayer()
+        )
+        self.hidden_width = self.hc_count * t.hidden_size
+
+    def _embed_tokens(self, input_ids: torch.Tensor) -> torch.Tensor:
+        emb = self.embed_tokens
+        table = getattr(emb, "_q38_repl_table", None)
+        if table is not None:
+            return replicated_lookup(table, input_ids)
+        return emb(input_ids)
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        # The multi-stream hidden state [T, hc_count * H] crosses stages
+        # before the final mixer collapses it. The TPU hand-off sends
+        # hidden_states + residual as one tensor and hands the next stage a
+        # zero residual; this model has no separate residual, so it rides as
+        # zeros and the sum is exact.
+        return IntermediateTensors(
+            {
+                key: torch.zeros(
+                    (batch_size, self.hidden_width), dtype=dtype, device=device
+                )
+                for key in ("hidden_states", "residual")
+            }
         )
 
     def forward(
@@ -870,6 +958,7 @@ class Qwen4ExpBackbone(nn.Module):
         input_ids,
         positions,
         inputs_embeds=None,
+        intermediate_tensors: IntermediateTensors | None = None,
         *,
         query_start_loc,
         ngram_context,
@@ -887,6 +976,7 @@ class Qwen4ExpBackbone(nn.Module):
             positions,
             inputs_embeds,
             sequence_parallel=False,
+            intermediate_tensors=intermediate_tensors,
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
             state_slots=state_slots,
@@ -903,6 +993,7 @@ class Qwen4ExpBackbone(nn.Module):
         inputs_embeds,
         *,
         sequence_parallel: bool,
+        intermediate_tensors: IntermediateTensors | None = None,
         query_start_loc,
         ngram_context,
         state_slots,
@@ -918,13 +1009,16 @@ class Qwen4ExpBackbone(nn.Module):
         ple_token = None
         ple: Any = None
         ple_inputs: Any = None
+        stage = getattr(self, "stage", range(len(self.layers)))
+        first_stage = getattr(self, "first_stage", True)
+        last_stage = getattr(self, "last_stage", True)
         if self.host_ple_index is not None:
             ple = cast(Qwen4ExpDecoderLayer, self.layers[self.host_ple_index]).ple
             assert ple is not None
             ple_inputs = PLEInputs(input_ids, query_start_loc, ngram_context)
             if (
                 plan.value("VLLM_TPU_PLE_HOST_OVERLAP")
-                and self.host_ple_index > 0
+                and self.host_ple_index > stage.start
                 and not sequence_parallel
                 # The replicated prefill graph's token-shard all-gathers keep
                 # the single boundary too.
@@ -941,25 +1035,34 @@ class Qwen4ExpBackbone(nn.Module):
                 ple_raw_embeddings = ple.lookup_for_model(
                     ple_inputs, query_start_loc[-1:]
                 )
-        hidden = inputs_embeds
-        if hidden is None and not (sequence_parallel and self._sp_embed_rs()):
-            hidden = self.embed_tokens(input_ids)
         num_tokens = input_ids.shape[0]
         sp_pad = self.sp_pad_rows if sequence_parallel else 0
         # VLLM_TPU_SP_MICROBATCH_OVERLAP: the step's token halves.
         sp_microbatch = None
-        if sequence_parallel:
-            sp.check_divisible(num_tokens)
-            if sp.microbatch_groups() > 1:
-                sp_microbatch = sp.MicroBatchPlan(
-                    num_tokens, sp.microbatch_groups(), sp.fold_align_grid()
+        if first_stage:
+            hidden = inputs_embeds
+            if hidden is None and not (sequence_parallel and self._sp_embed_rs()):
+                hidden = self._embed_tokens(input_ids)
+            if sequence_parallel:
+                sp.check_divisible(num_tokens)
+                if sp.microbatch_groups() > 1:
+                    sp_microbatch = sp.MicroBatchPlan(
+                        num_tokens, sp.microbatch_groups(), sp.fold_align_grid()
+                    )
+                    sp.check_divisible(num_tokens, sp_microbatch.groups)
+                hidden = (
+                    self._sp_embed_shard(input_ids)
+                    if hidden is None
+                    else sp.shard(hidden)
                 )
-                sp.check_divisible(num_tokens, sp_microbatch.groups)
-            hidden = (
-                self._sp_embed_shard(input_ids) if hidden is None else sp.shard(hidden)
-            )
-        rows = hidden.shape[0]
-        hidden = sp.pad_shard(hidden.repeat(1, self.hc_count), sp_pad)
+            rows = hidden.shape[0]
+            hidden = sp.pad_shard(hidden.repeat(1, self.hc_count), sp_pad)
+        else:
+            # A later stage resumes from the previous stage's streams (TP1
+            # stages: no sequence-parallel sharding to undo).
+            assert intermediate_tensors is not None and not sequence_parallel
+            hidden = intermediate_tensors["hidden_states"]
+            rows = hidden.shape[0]
         # One step-metadata memo for every GDN layer of this forward.
         gdn_step_metadata_cache = (
             GdnStepMetadataCache()
@@ -967,7 +1070,8 @@ class Qwen4ExpBackbone(nn.Module):
             or envs.VLLM_TPU_GDN_STEP_KERNEL_METADATA
             else None
         )
-        for index, layer in enumerate(self.layers):
+        for index in stage:
+            layer = self.layers[index]
             if ple_token is not None and index == self.host_ple_index:
                 ple_raw_embeddings = ple.lookup_finish(ple_token, ple_inputs, hidden)
             hidden = layer(
@@ -988,6 +1092,10 @@ class Qwen4ExpBackbone(nn.Module):
                 replicated_token_shard=replicated_token_shard,
                 sp_microbatch=sp_microbatch,
             )
+        if not last_stage:
+            return IntermediateTensors(
+                {"hidden_states": hidden, "residual": torch.zeros_like(hidden)}
+            )
         mixed = self.hyper_connection_mixer.mix(hidden)[0]
         if sp_pad:
             mixed, hidden = sp.unpad(mixed, rows), sp.unpad(hidden, rows)
@@ -1006,6 +1114,7 @@ class Qwen4ExpBackbone(nn.Module):
         emb = self.embed_tokens
         return bool(
             envs.VLLM_TPU_QWEN4_EXP_SP_EMBED_RS
+            and getattr(emb, "_q38_repl_table", None) is None
             and getattr(emb, "tp_size", 1) > 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results`
             # field; its forward always all-reduces.
@@ -1070,6 +1179,7 @@ class Qwen4ExpBackbone(nn.Module):
         emb = self.embed_tokens
         if (
             not mk_envs.VLLM_TPU_MK_PLE_TRIM
+            or getattr(emb, "_q38_repl_table", None) is not None
             or emb.tp_size == 1
             # The pinned vLLM's VocabParallelEmbedding has no `reduce_results` field
             # (newer releases do): its forward always all-reduces, so a missing field
@@ -1157,7 +1267,7 @@ class Qwen4ExpBackbone(nn.Module):
             else None
         )
         combined = {} if merged is None else merged[1]
-        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        embedding = self._embed_tokens(input_ids) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         qsa_layers = [
@@ -1293,7 +1403,7 @@ class Qwen4ExpBackbone(nn.Module):
             input_ids, ids64, query_start_loc, ngram_context, segment_call.head_groups
         )
         combined = {} if merged is None else merged[1]
-        embedding = self.embed_tokens(input_ids) if merged is None else merged[0]
+        embedding = self._embed_tokens(input_ids) if merged is None else merged[0]
         hidden = embedding.repeat(1, self.hc_count)
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.layers)
         for h, group in enumerate(segment_call.head_groups):
@@ -1712,7 +1822,7 @@ class Qwen4ExpSegmentCutModel(nn.Module):
         )
 
 
-class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
+class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     requires_raw_input_tokens = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={"model.language_model.": "model."}
@@ -1810,10 +1920,21 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             bucket_filter.assign(
                 route, [m for m in (model, model_sp, model_rp) if m is not None]
             )
-        self.lm_head = ParallelLMHead(
-            self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
+        self.lm_head = (
+            ParallelLMHead(
+                self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
+            )
+            if self.model.last_stage
+            else PPMissingLayer()
         )
         self.logits_processor = LogitsProcessor(self.config.vocab_size)
+        if pipeline_size(vllm_config) > 1 and self.model_sp is not None:
+            raise NotImplementedError("Qwen4Exp pipeline stages run TP1, without SP")
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        return self.model.make_empty_intermediate_tensors(batch_size, dtype, device)
 
     @staticmethod
     def _sp_microbatch_rows(vllm_config, tp_size, rows):
@@ -1886,7 +2007,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             return self.model(input_ids, positions, inputs_embeds, **kwargs)
 
     def embed_input_ids(self, input_ids):
-        return self.model.embed_tokens(input_ids)
+        return self.model._embed_tokens(input_ids)
 
     # compute_logits is exactly lm_head + logits_processor, so the
     # vocabulary-parallel greedy argmax (TPU_GREEDY_TOP_TOKENS) reproduces it.
@@ -1962,8 +2083,9 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         # Called once per checkpoint tensor: resolve this rank's experts once.
         if "_unused_check_local_ids" not in self.__dict__:
             layers = cast(Sequence[Qwen4ExpDecoderLayer], self.model.layers)
+            stage = getattr(self.model, "stage", range(len(layers)))
             self._unused_check_local_ids = (
-                local_expert_ids(layers[0].mlp) if layers else None
+                local_expert_ids(layers[stage.start].mlp) if len(stage) else None
             )
         return is_remote_expert_block_scale(weight_name, self._unused_check_local_ids)
 
@@ -1972,8 +2094,12 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         loaded, source = set(), set()
         moe_mapper = moe_weights_mapper()
         layers = cast(Sequence[Qwen4ExpDecoderLayer], self.model.layers)
-        moe_loaders = [AutoWeightsLoader(layer.mlp) for layer in layers]
-        local_ids = local_expert_ids(layers[0].mlp) if layers else None
+        moe_loaders = {i: AutoWeightsLoader(layers[i].mlp) for i in self.model.stage}
+        local_ids = (
+            local_expert_ids(layers[self.model.stage.start].mlp)
+            if len(self.model.stage)
+            else None
+        )
         # Exactly the Qwen3.5 checkpoint projection mapping. HC remains
         # separate checkpoint-native parameters (no NVIDIA packed-HC mapper).
         gdn_map = {
@@ -1991,6 +2117,8 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                     continue
                 mapped = self.hf_to_vllm_mapper._map_name(original)
                 name = original if mapped is None else mapped
+                if is_pp_missing_parameter(name, self):
+                    continue
                 if name in source:
                     raise ValueError(f"Duplicate checkpoint tensor {original}")
                 source.add(name)
@@ -2052,7 +2180,8 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
                 loader = getattr(param, "weight_loader", default_weight_loader)
                 loader(param, weight)
                 loaded.add(name)
-        for i, layer in enumerate(layers):
+        for i in self.model.stage:
+            layer = layers[i]
             verify_moe_checkpoint(
                 layer.mlp, f"model.layers.{i}.mlp.", source, moe_mapper, f"layer{i}"
             )

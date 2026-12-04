@@ -188,20 +188,74 @@ def get_qsa_kv_cache_bytes_per_block(groups, cfg) -> int:
     return fn(groups)
 
 
+def _stage_bytes_per_block(cfg, groups, specs) -> int:
+    """Bytes one block ID takes on the busiest pipeline stage."""
+    from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
+
+    size = int(getattr(cfg.parallel_config, "pipeline_parallel_size", 1) or 1)
+    if size == 1:
+        return get_qsa_kv_cache_bytes_per_block(groups, cfg)
+    from vllm.distributed.utils import get_pp_indices
+
+    from .pp import owns_cache
+
+    num_layers = cfg.model_config.hf_text_config.num_hidden_layers
+    worst = 0
+    for rank in range(size):
+        layers = range(*get_pp_indices(num_layers, rank, size))
+        local = {
+            name: spec
+            for name, spec in specs.items()
+            if owns_cache(name, layers, rank == size - 1)
+        }
+        projected = _project_kv_cache_groups_to_worker(groups, local)
+        worst = max(worst, get_qsa_kv_cache_bytes_per_block(projected, cfg))
+    return worst
+
+
+def ensure_kv_group_size_rule(cfg=None, layout=None) -> None:
+    """Install the TPU KV cache group size rule in this process now.
+
+    The platform installs it at activation, but the config hook and pooled cache
+    can plan groups earlier. Under pipeline parallelism without multi-owner
+    packed compressed/main KV, Qwen4Exp relies on the ``"gcd"`` rule so its
+    lone PLE layer does not collapse group size to 1; default
+    ``TPU_KV_CACHE_GROUP_SIZE_RULE`` to ``"gcd"`` when unset (respecting any
+    explicit override) before applying the vLLM planner patch.
+    """
+    from vllm_torchtpu import _patch_vllm_kv_cache_group_size
+
+    pp = (
+        int(
+            getattr(getattr(cfg, "parallel_config", None), "pipeline_parallel_size", 1)
+            or 1
+        )
+        if cfg is not None
+        else 1
+    )
+    multi_packed = layout is not None and (
+        len({owner for _, owner, _ in getattr(layout, "compressed_owners", ())}) > 1
+        or len({owner for _, owner, _ in getattr(layout, "main_owners", ())}) > 1
+    )
+    if pp > 1 and not multi_packed:
+        envs.ensure_default_kv_group_size_rule("gcd")
+    _patch_vllm_kv_cache_group_size()
+
+
 def native_cache_capacity(cfg, specs=None):
     """Size scheduler block IDs with the same upstream planner used at runtime."""
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
-    groups = get_kv_cache_groups(
-        cfg, native_cache_specs(cfg) if specs is None else specs
-    )
+    ensure_kv_group_size_rule(cfg)
+    specs = native_cache_specs(cfg) if specs is None else specs
+    groups = get_kv_cache_groups(cfg, specs)
     blocks_per_request = sum(
         group.kv_cache_spec.max_num_blocks_per_req(cfg, cfg.model_config.max_model_len)
         for group in groups
     )
     # One null block is reserved by the scheduler's pool.
     pages = 1 + cfg.scheduler_config.max_num_seqs * blocks_per_request
-    bytes_per_block = get_qsa_kv_cache_bytes_per_block(groups, cfg)
+    bytes_per_block = _stage_bytes_per_block(cfg, groups, specs)
     # QWEN4_EXP_MAX_POOL_BYTES (unset -> 48 GiB); 0 leaves it uncapped.
     max_pool_bytes = plan.value("QWEN4_EXP_MAX_POOL_BYTES")
     max_pool_bytes = 48 * 1024**3 if max_pool_bytes is None else int(max_pool_bytes)
@@ -330,7 +384,21 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config):
         # Reuse upstream's text/config normalization, including removal of
         # mrope even though this class truthfully does not support vision.
-        Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        # Upstream refuses pipeline parallelism because its non-first ranks
+        # never see the raw input_ids the n-gram PLE lookup needs. The TPU
+        # runner passes input_ids to every stage and Qwen4ExpAdapter builds
+        # the n-gram context for every stage, so run its other checks at PP1;
+        # validate_config admits the TPU pipeline shape.
+        parallel = vllm_config.parallel_config
+        has_pp = hasattr(parallel, "pipeline_parallel_size")
+        stages = getattr(parallel, "pipeline_parallel_size", 1)
+        if has_pp:
+            parallel.pipeline_parallel_size = 1
+        try:
+            Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
+        finally:
+            if has_pp:
+                parallel.pipeline_parallel_size = stages
         plan.bind(vllm_config)
         validate_config(vllm_config)
         # Served on every agentx config: each worker pinned to its chip's node
@@ -360,6 +428,7 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             from .pool_layout import pooled_cache_specs
 
             layout, specs = pooled_cache_specs(vllm_config)
+            ensure_kv_group_size_rule(vllm_config, layout)
             vllm_config.cache_config.block_size = layout.block_size
             # Upstream reserves this override for prefix caching. The model's
             # native pool specs carry the physical state-page span themselves.
@@ -566,9 +635,9 @@ def validate_config(cfg):
     # use_sequence_parallel_moe is derived by upstream before this model
     # hook. TPU's existing platform_activation patch disables it afterward;
     # rejecting that intermediate property would block every mixed TP/DP.
+    pp = int(p.pipeline_parallel_size or 1)
     if (
-        p.pipeline_parallel_size != 1
-        or p.prefill_context_parallel_size != 1
+        p.prefill_context_parallel_size != 1
         or p.decode_context_parallel_size != 1
         or p.enable_dbo
         or p.enable_eplb
@@ -576,9 +645,22 @@ def validate_config(cfg):
         or p.enable_elastic_ep
     ):
         raise ValueError(
-            "Qwen4Exp TPU requires PP/CP1, "
+            "Qwen4Exp TPU requires CP1, "
             "linear expert placement and no DBO/EPLB/elastic EP"
         )
+    if pp != 1:
+        if pp < 1 or p.data_parallel_size != 1:
+            raise ValueError(
+                "Qwen4Exp TPU requires PP/CP1 with DP>1 "
+                "(pipeline parallelism requires TP1 stages with DP1)"
+            )
+        if not pooled or tp != 1 or cfg.speculative_config is not None:
+            raise ValueError(
+                "Qwen4Exp TPU pipeline parallelism requires TP1 stages, "
+                "the unified pool with QWEN4_EXP_PACK_COMPRESSED_K=0, and MTP "
+                "off (or prefill-only MTP K=1 on a PD producer with "
+                "QWEN4_EXP_PD_DRAFT_KV=1)"
+            )
     from .pool_layout import main_kv_dcp
 
     # The QSA main-KV split over TP rank pairs is this model's own path (vLLM's

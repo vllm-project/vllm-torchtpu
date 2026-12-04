@@ -62,11 +62,15 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
+from vllm_torchtpu import (  # experimental-env-read: shared runner flags
+    envs as shared_envs,
+)
 from vllm_torchtpu import stall_watchdog
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
 )
+from vllm_torchtpu.distributed.pp_ring import PPRing
 from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
@@ -120,6 +124,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.runner import (
     distributed_sampling,
+    gc_worker,
     greedy_top_tokens,
     prompt_logprobs,
     spec_boundary_state,
@@ -137,6 +142,7 @@ from vllm_torchtpu.runner.tpu_runner import (
     _compute_num_reqs_in_chunk,
     _get_padded_num_reqs_with_upper_limit,
     _get_padded_token_len,
+    _pp_step,
     _rollback_offsets_migrate,
     _rollback_offsets_migrate_compiled,
     _rollback_offsets_seed,
@@ -166,6 +172,20 @@ from vllm_torchtpu.tracing.utils import (
     extract_request_ids_for_tracing,
 )
 from vllm_torchtpu.utils import synchronize_tensors
+
+try:
+    from vllm_torchtpu.runner import hostdiet
+except ImportError:
+    hostdiet = None  # type: ignore[assignment]
+
+try:
+    from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
+except ImportError:
+    _l6_seedspec = None  # type: ignore[assignment]
+try:
+    from vllm_torchtpu.runner import seedfix as _seedfix
+except ImportError:
+    _seedfix = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -809,6 +829,8 @@ class Qwen38Runner(TPUModelRunner):
     def _init_speculative_decoding(self) -> None:
         self.drafter = None
         self.rejection_sampler = None
+        if hasattr(self, "_init_vps_state"):
+            self._init_vps_state()
         # Full speculative verify windows (1 + K tokens) lead the verify
         # segment and their count goes into request_distribution[1]
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
@@ -915,7 +937,11 @@ class Qwen38Runner(TPUModelRunner):
         return t
 
     def _upload_keyed(
-        self, slot: str, host: torch.Tensor, values: bytes
+        self,
+        slot: str,
+        host: torch.Tensor,
+        values: bytes,
+        non_blocking: bool = True,
     ) -> torch.Tensor:
         """`_upload_unless_unchanged` with the caller's value key (for dtypes
         numpy cannot view)."""
@@ -923,7 +949,7 @@ class Qwen38Runner(TPUModelRunner):
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
-        dev = host.to(self.device, non_blocking=True)
+        dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
 
@@ -1016,20 +1042,25 @@ class Qwen38Runner(TPUModelRunner):
         if device == self.device and envs.VLLM_TPU_SAMPLING_PARAMS_REUSE:
             # Requests' sampling parameters rarely change between steps: reuse
             # the previous uploads while the values match (keyed in float32,
-            # as numpy has no bfloat16).
+            # as numpy has no bfloat16). Blocking copies because sample_tokens()
+            # runs after the input-staging fence.
             return (
                 self._upload_keyed(
                     "sampling_temps",
                     temps_cpu.unsqueeze(1),
                     temps_cpu.float().numpy().tobytes(),
+                    non_blocking=False,
                 ),
                 self._upload_unless_unchanged(
                     "sampling_top_k"
                     if not pad_top_k
                     else f"sampling_top_k_p{pad_top_k}",
                     top_k_cpu.unsqueeze(1),
+                    non_blocking=False,
                 ),
-                self._upload_unless_unchanged("sampling_top_p", top_p_cpu.unsqueeze(1)),
+                self._upload_unless_unchanged(
+                    "sampling_top_p", top_p_cpu.unsqueeze(1), non_blocking=False
+                ),
             )
         return (
             temps_cpu.unsqueeze(1).to(device, non_blocking=True),
@@ -1169,10 +1200,15 @@ class Qwen38Runner(TPUModelRunner):
             else None
         )
         sampled_cpu: torch.Tensor | None = None
+        if _l6_seedspec is not None:
+            _l6_seedspec.resolve(self, previous)
+        seedspec_pend = self.__dict__.get("_seedspec_pending")
         for i in range(num_reqs):
             row = start_index + i
             req_id = req_ids[row]
             assert req_id is not None
+            if _l6_seedspec is not None and seedspec_pend and req_id in seedspec_pend:
+                _l6_seedspec.settle(self, req_id, previous)
             computed = int(num_computed[row])
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             end_position = computed + scheduled - 1
@@ -1186,7 +1222,21 @@ class Qwen38Runner(TPUModelRunner):
                 # Host positions assume every previous draft was accepted.
                 # Only near a block edge can the correction change the seed
                 # destination; reuse the pending sampling copy in that case.
-                if end_position // col_stride != (end_position - drafts) // col_stride:
+                if end_position // col_stride != (
+                    end_position - drafts
+                ) // col_stride and not (
+                    sampled_cpu is None
+                    and _l6_seedspec is not None
+                    and _l6_seedspec.edge(
+                        self,
+                        req_id,
+                        previous,
+                        previous_row,
+                        drafts,
+                        end_position,
+                        col_stride,
+                    )
+                ):
                     if sampled_cpu is None:
                         sampled_cpu = previous.wait_for_copy()
                         assert sampled_cpu is not None
@@ -1216,8 +1266,14 @@ class Qwen38Runner(TPUModelRunner):
         # checkpoint 0 of the new group, so the read offset resets to 0.
         # That index lives in the device-resident read-offset buffer, hence
         # the device-side gather in `_spec_seed_copies`.
+        # A window-log GDN group (VLLM_TPU_GDN_WINDOW_LOG) slides the same way,
+        # but only checkpoint 0 holds a state: the resumed state is checkpoint
+        # 0 with the first read-offset draft positions of its log applied.
+        # Its copy is checkpoint 0 of the old group, whole block rows with the
+        # log, and the offset moves with it rather than resetting.
         window = self._mamba_ckpt_window
         spec_seed = self.mamba_slot_read_offsets is not None and window > 1
+        log_gids = getattr(self, "_mamba_window_log_gids", ())
 
         # Keyed by the set of raw buffers a group lives on; groups sharing
         # the same buffers are seeded by one program.
@@ -1235,9 +1291,13 @@ class Qwen38Runner(TPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
+        # Window-log groups: (old checkpoint 0, new checkpoint 0) whose read
+        # offset migrates.
+        log_offset_pairs: list[tuple[int, int]] = []
         for gid, raws in self._mamba_copy_plan:
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
+            window_log = gid in log_gids
             pairs: list[tuple[int, int]] = []
             spec_rows: list[list[int]] = []
             for row, prev, curr in crossings:
@@ -1248,6 +1308,18 @@ class Qwen38Runner(TPUModelRunner):
                 pairs.append((src, dst))
                 if spec_seed:
                     new_owner = req_ids[row] not in self._mamba_offset_seeded
+                    if window_log:
+                        # Every column names checkpoint 0, so the device-side
+                        # selection copies it whatever the offset. A new
+                        # owner's offset is 0: a recycled source block can
+                        # carry another request's offset.
+                        row_ckpts = [src] * window
+                        if new_owner:
+                            spec_dsts.append(dst)
+                        else:
+                            log_offset_pairs.append((src, dst))
+                        spec_rows.append([src, int(new_owner), 1, dst, *row_ckpts])
+                        continue
                     # The pre-crossing group's checkpoint blocks. A column
                     # the manager has not filled reads past the row or lands
                     # on the null block; either way fall back to the state
@@ -1259,11 +1331,11 @@ class Qwen38Runner(TPUModelRunner):
                         col = prev + t
                         ckpt = int(bt[row, col]) if col < row_width else 0
                         row_ckpts.append(ckpt if ckpt != 0 else src)
+                    spec_dsts.append(dst)
                     spec_rows.append([src, int(new_owner), 1, dst, *row_ckpts])
             if not pairs:
                 continue
             if spec_seed:
-                spec_dsts.extend(d for _, d in pairs)
                 key = tuple(id(raw) for raw in raws)
                 per_raw_spec.setdefault(key, (raws, []))[1].extend(spec_rows)
                 continue
@@ -1281,6 +1353,18 @@ class Qwen38Runner(TPUModelRunner):
             entry[1].extend(p[0] for p in pairs)
             entry[2].extend(p[1] for p in pairs)
 
+        if spec_seed and log_offset_pairs:
+            # Writes only new checkpoint 0 blocks, which no other crossing
+            # reads, so it is free to run before the reset and the selection.
+            log_offset_pairs = self._pad_to_bucket(log_offset_pairs, pad=(0, 0))
+            src_t = stage_h2d_upload(
+                self, torch.tensor([s for s, _ in log_offset_pairs], dtype=torch.long)
+            )
+            dst_t = stage_h2d_upload(
+                self, torch.tensor([d for _, d in log_offset_pairs], dtype=torch.long)
+            )
+            assert self.mamba_slot_read_offsets is not None
+            _rollback_offsets_migrate(self.mamba_slot_read_offsets, src_t, dst_t)
         if spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
             dst_t = stage_h2d_upload(
@@ -1411,6 +1495,13 @@ class Qwen38Runner(TPUModelRunner):
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
+        draft_asm = getattr(getattr(self, "drafter", None), "_draft_asm", None)
+        if draft_asm is not None:
+            tail, drafts = draft_asm.assemble_tail(
+                self, drafts, next_tokens_per_chunk, state
+            )
+            if tail is not None:
+                return tail
         drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
@@ -1442,6 +1533,8 @@ class Qwen38Runner(TPUModelRunner):
                 self.max_num_reqs
                 * (1 + self.speculative_config.num_speculative_tokens),
             )
+            if draft_asm is not None:
+                draft_asm.check_tail(src, num_rejected)
             return (
                 [src],
                 {r: r for r in range(num_reqs)},
@@ -1497,6 +1590,12 @@ class Qwen38Runner(TPUModelRunner):
         spec_num_rejected = (
             torch.cat(num_rejected_chunks) if num_rejected_chunks else None
         )
+        if (
+            draft_asm is not None
+            and len(next_tokens_tpu_chunks) == 1
+            and spec_num_rejected is not None
+        ):
+            draft_asm.check_tail(next_tokens_tpu_chunks[0], spec_num_rejected)
         return (
             next_tokens_tpu_chunks,
             next_token_indices,
@@ -1553,6 +1652,8 @@ class Qwen38Runner(TPUModelRunner):
         top_tokens: bool = False,
         min_toks: "min_tokens_mask.MinTokensState | None" = None,
         processors: "Sequence[chunk_processors.SpecChunkProcessor]" = (),
+        candidates: bool = False,
+        check_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """VLLM_TPU_VERIFY_FUSED: a non-greedy chunk without a grammar verifies
         in one program (`_sample_spec_verify_fused`), as in the served
@@ -1573,6 +1674,7 @@ class Qwen38Runner(TPUModelRunner):
         if (
             envs.VLLM_TPU_VERIFY_FUSED
             and not top_tokens
+            and not candidates
             and not all_greedy
             and grammar_output is None
             and logits.device.type == "tpu"
@@ -1597,6 +1699,8 @@ class Qwen38Runner(TPUModelRunner):
             top_tokens,
             min_toks,
             processors,
+            candidates=candidates,
+            check_logits=check_logits,
         )
 
     def _sample_spec_verify_fused(
@@ -1673,6 +1777,18 @@ class Qwen38Runner(TPUModelRunner):
                 device=logits.device,
                 generator=sampling_generator,
             )
+            seed_plan = getattr(self, "_seed_plan", None)
+            if seed_plan is not None and _seedfix is not None:
+                _seedfix.overlay_verify(
+                    self,
+                    seed_plan,
+                    bonus_u,
+                    accept_u,
+                    recover_u,
+                    cur_start_idx,
+                    cur_end_idx,
+                    md,
+                )
             uniforms = (bonus_u, accept_u, recover_u)
         args = (
             logits,
@@ -1967,7 +2083,7 @@ class Qwen38Runner(TPUModelRunner):
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return self._local_logits(selected)
 
-    def _sample_spec_verify_candidates(
+    def _sample_spec_verify_vocab_shard_candidates(
         self,
         local_logits: torch.Tensor | None,
         md: "SpecDecodeMetadata",
@@ -2198,7 +2314,7 @@ class Qwen38Runner(TPUModelRunner):
         seed_args = None
         if hidden_rows is not None:
             seed_args = self._candidate_seed_args(md, scheduler_output)
-        out = self._sample_spec_verify_candidates(
+        out = self._sample_spec_verify_vocab_shard_candidates(
             logits.local,
             md,
             cur_start_idx,
@@ -2318,7 +2434,7 @@ class Qwen38Runner(TPUModelRunner):
             plain = hidden_rows is None and read_offsets[0] is not None
             for ro in [None, *read_offsets] if plain else read_offsets:
                 for seed in seeds if hidden_rows is not None else [None]:
-                    out = self._sample_spec_verify_candidates(
+                    out = self._sample_spec_verify_vocab_shard_candidates(
                         warm_local if hidden_rows is None else None,
                         warm_md,
                         0,
@@ -2511,9 +2627,22 @@ class Qwen38Runner(TPUModelRunner):
 
                 # Get batched arange.
                 # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
-                arange = np.concatenate(
-                    [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
-                )
+                if (
+                    hostdiet is not None
+                    and hostdiet.reqvec_enabled()
+                    and num_reqs >= hostdiet.REQVEC_MIN_REQS
+                ):
+                    hostdiet.count("reqvec_arange")
+                    n64 = num_scheduled_tokens_per_req.astype(np.int64)
+                    arange = np.arange(
+                        int(n64.sum()), dtype=self.arange_np.dtype
+                    ) - np.repeat(np.cumsum(n64) - n64, n64).astype(
+                        self.arange_np.dtype
+                    )
+                else:
+                    arange = np.concatenate(
+                        [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
+                    )
 
             # Get positions.
             positions_np = self.positions_np[:total_num_scheduled_tokens]
@@ -2717,7 +2846,21 @@ class Qwen38Runner(TPUModelRunner):
                     padded_total_num_scheduled_tokens, -1, dtype=np.int32
                 )
                 acc = 0
-                for i in range(num_reqs):
+                if (
+                    hostdiet is not None
+                    and hostdiet.reqvec_enabled()
+                    and self._hd_rejected_index(
+                        seq_idx_np,
+                        pos_idx_np,
+                        start_index,
+                        num_reqs,
+                        num_scheduled_tokens_per_req,
+                    )
+                ):
+                    num_reqs_loop = 0
+                else:
+                    num_reqs_loop = num_reqs
+                for i in range(num_reqs_loop):
                     req_id = self.input_batch.req_ids[start_index + i]
                     n_sched = int(num_scheduled_tokens_per_req[i])
                     pos = self._pre_async_results.req_id_to_index_copy.get(req_id)
@@ -2736,12 +2879,29 @@ class Qwen38Runner(TPUModelRunner):
                 if steady is not None:
                     steady.subtract_key = subtract_key
                     steady.subtract_idx = subtract_idx
-            seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
-                seq_lens,
-                self.position_ids,
-                self._pre_async_results.spec_decode_num_rejected_tokens,
-                *subtract_idx,
-            )
+            if (
+                getattr(
+                    shared_envs, "VLLM_TPU_POSTFWD_FUSED", False
+                )  # experimental-env-read: shared
+                and self.position_ids.ndim == 1
+            ):
+                postfwd_pending: (
+                    tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+                ) = (
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    subtract_idx[0],
+                    subtract_idx[1],
+                )
+            else:
+                postfwd_pending = None
+                seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
+                    seq_lens,
+                    self.position_ids,
+                    self._pre_async_results.spec_decode_num_rejected_tokens,
+                    *subtract_idx,
+                )
+        else:
+            postfwd_pending = None
 
         # For decode-only case, cache constant device tensors to skip H2D.
         # query_start_loc, logits_indices, and request_distribution don't
@@ -2951,6 +3111,15 @@ class Qwen38Runner(TPUModelRunner):
                 request_distribution = combined_device[0:3]
                 mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
+        if postfwd_pending is not None:
+            seq_lens = self._postfwd_fused_prepare(
+                seq_lens,
+                postfwd_pending,
+                start_index,
+                num_reqs,
+                num_scheduled_tokens_per_req,
+                spec_decode_metadata,
+            )
 
         prefill_ckpt_offsets = None
         if self._prefill_ckpt_units is not None:
@@ -3053,6 +3222,7 @@ class Qwen38Runner(TPUModelRunner):
         )
 
     @torch.no_grad()
+    @_pp_step
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -3063,10 +3233,23 @@ class Qwen38Runner(TPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        _vfy = self.__dict__.get("_vfy")
+        if _vfy is not None:
+            _vfy.begin_step(self)
+        _agree = self.__dict__.get("_l4_agree")
+        if _agree is not None:
+            _agree.tick(self)
+        if hostdiet is not None and hostdiet.any_enabled():
+            hostdiet.step()
+        _d98_tick = self.__dict__.get("_d98_step_tick")
+        if _d98_tick is not None:
+            _d98_tick()
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if self._mtp_prefill_only:
+            scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         # Zero-token steps do not count as progress: an engine that keeps
@@ -3150,6 +3333,11 @@ class Qwen38Runner(TPUModelRunner):
             # Post this step's receives first, so the previous stage can send
             # while this one prepares its inputs.
             self._pp_handoff.begin_step(self._pp_forward_rows(scheduler_output))
+        pp_wave = getattr(self, "_pp_wave", None)
+        if isinstance(pp_wave, PPRing) and not self._pp_is_first:
+            # Post this step's receives first, so the previous stage can send
+            # while this one prepares its inputs.
+            pp_wave.begin_step(self._pp_forward_rows(scheduler_output))
 
         # Run the multimodal (vision) encoder. vLLM's base
         # GPUModelRunner.execute_model does this; our override must do it
@@ -3237,9 +3425,23 @@ class Qwen38Runner(TPUModelRunner):
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
+        vps_step = (
+            not top_tokens
+            and not candidate_logits
+            and not can_use_distributed
+            and self._vps_step_eligible()
+        )
+        vps_list: list[bool] = []
+        vps_fb_list: list[int] = []
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
+        candidate_step = (
+            not top_tokens
+            and not candidate_logits
+            and self._shard_candidates_this_step()
+        )
+        candidate_chunks: list[bool] = []
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -3294,29 +3496,41 @@ class Qwen38Runner(TPUModelRunner):
                 # read offset; clear it before this chunk's forward gathers it.
                 self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            fuse_extract = bool(
-                envs.VLLM_TPU_SUBST_EXTRACT_FUSED
-                and self.scheduler_config.async_scheduling
-                and spec_decode_metadata is not None
-                and len(cur_input_indices) > 0
-            )
             self._subst_extract_out = None
             self._pending_substitution = None
-            if fuse_extract:
-                assert spec_decode_metadata is not None
-                self._subst_extract_req = (
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
             pending_extract = None
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
-            )
-            self.__dict__.pop("_subst_extract_req", None)
+            postfwd_out = self.__dict__.pop("_postfwd_fused_out", None)
+            if (
+                postfwd_out is not None
+                and spec_decode_metadata is not None
+                and postfwd_out[0] == start_index
+            ):
+                input_ids = postfwd_out[1]
+                spec_decode_metadata.draft_token_ids = postfwd_out[2]
+            else:
+                postfwd_out = None
+                fuse_extract = bool(
+                    envs.VLLM_TPU_SUBST_EXTRACT_FUSED
+                    and self.scheduler_config.async_scheduling
+                    and spec_decode_metadata is not None
+                    and len(cur_input_indices) > 0
+                )
+                if fuse_extract:
+                    assert spec_decode_metadata is not None
+                    self._subst_extract_req = (
+                        spec_decode_metadata.final_logits_indices,
+                        spec_decode_metadata.target_logits_indices,
+                    )
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids, cur_input_indices, pre_next_tokens_indices
+                )
+                self.__dict__.pop("_subst_extract_req", None)
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
-            if (
+            if postfwd_out is not None:
+                pass
+            elif (
                 self.scheduler_config.async_scheduling
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
@@ -3396,8 +3610,10 @@ class Qwen38Runner(TPUModelRunner):
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
             intermediate_tensors = None
-            if self._pp_handoff is not None:
-                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
+            if self._pp_forward_handoff is not None:
+                intermediate_tensors = self._pp_forward_handoff.start_forward(
+                    num_tokens_padded
+                )
                 self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
             trace_kwargs: dict[str, Any] = {}
@@ -3524,16 +3740,16 @@ class Qwen38Runner(TPUModelRunner):
             if not self._pp_is_last:
                 # The next stage continues this chunk; logits and sampling
                 # happen on the last stage.
-                assert self._pp_handoff is not None
-                self._pp_handoff.end_forward(
+                assert self._pp_forward_handoff is not None
+                self._pp_forward_handoff.end_forward(
                     self._pp_outgoing_tensors(hidden_states.tensors, num_tokens_padded),
                     num_tokens_padded,
                 )
                 start_index = end_index
                 chunk_index += 1
                 continue
-            if self._pp_handoff is not None:
-                self._pp_handoff.end_forward(None, num_tokens_padded)
+            if self._pp_forward_handoff is not None:
+                self._pp_forward_handoff.end_forward(None, num_tokens_padded)
             # The last stage returns the final hidden states, not
             # IntermediateTensors.
             hidden_states = cast(torch.Tensor, hidden_states)
@@ -3541,6 +3757,31 @@ class Qwen38Runner(TPUModelRunner):
             layout_plan = self._last_sequence_layout_plan
             chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
                 None
+            )
+            use_candidates = False
+            vps_skip_topk = (
+                self._vps_fb_path
+                and getattr(
+                    shared_envs, "VLLM_TPU_L4_SAMP_FB_ORDER", False
+                )  # experimental-env-read: vps
+            )
+            vps_chunk = (
+                vps_step
+                and not vps_skip_topk
+                and spec_decode_metadata is not None
+                and self._sampler_topk_candidates(start_index, end_index, None) > 0
+            )
+            vps_fb = 0
+            if vps_step and spec_decode_metadata is not None and self._vps_fb_path:
+                fb_rows = self._vps_fallback_rows(start_index, end_index)
+                vps_chunk = fb_rows is not None
+                vps_fb = fb_rows or 0
+            vfy_defer = (
+                vps_chunk
+                and spec_decode_metadata is not None
+                and self.__dict__.get("_vfy") is not None
+                and self._vfy is not None
+                and self._vfy.decide(self, target_num_chunks == 1)
             )
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
@@ -3565,11 +3806,28 @@ class Qwen38Runner(TPUModelRunner):
                 sample_hidden_states = self._maybe_select_logits_hidden_states(
                     hidden_states, layout_plan, logits_indices
                 )
-                if sample_hidden_states is None:
+                use_candidates = (
+                    candidate_step
+                    and spec_decode_metadata is not None
+                    and sample_hidden_states is None
+                )
+                if vfy_defer:
+                    logits, hidden_states = self._vfy_defer_logits(
+                        layout_plan,
+                        hidden_states,
+                        sample_hidden_states,
+                        logits_indices,
+                    )
+                elif sample_hidden_states is None:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if top_tokens:
+                    if vps_chunk:
+                        logits = self.compute_selected_local_logits(
+                            hidden_states,
+                            logits_indices,  # pyrefly: ignore[bad-argument-count]
+                        )
+                    elif top_tokens:
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
@@ -3591,10 +3849,18 @@ class Qwen38Runner(TPUModelRunner):
                                     hidden_states, logits_indices
                                 )
                             )
+                    elif use_candidates:
+                        logits = self.compute_selected_candidates(
+                            hidden_states, logits_indices
+                        )
                     else:
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
                         )
+                elif vps_chunk:
+                    logits = self.compute_local_logits_from_hidden_states(
+                        sample_hidden_states
+                    )
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -3614,7 +3880,11 @@ class Qwen38Runner(TPUModelRunner):
                         prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
 
             logits_list.append(logits)
+            vps_list.append(vps_chunk)
+            vps_fb_list.append(vps_fb)
             distributed_sampling_modes.append(chunk_dist_mode)
+            if not self.is_pooling_model:
+                candidate_chunks.append(use_candidates)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
             ctx = self._attn_metadata_builder_ctx
@@ -3686,7 +3956,14 @@ class Qwen38Runner(TPUModelRunner):
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
+            candidate_chunks=candidate_chunks,
+            vps_chunks=vps_list if any(vps_list) else [],
+            vps_fallback=vps_fb_list if any(vps_list) else [],
         )
+        if self._shard_head_owner is not None and any(
+            md is not None for md in spec_decode_metadata_list
+        ):
+            self._count_shard_step(candidate_step)
 
         if self.is_pooling_model:
             return self.sample_tokens(None)
@@ -3840,13 +4117,38 @@ class Qwen38Runner(TPUModelRunner):
         # Wait even when there is nothing to roll back: every caller drops or
         # replaces these results afterwards, and on non-output TP ranks they can
         # be the only owner of the in-flight D2H copy.
+        if gc_worker.is_log_on():
+            gc_worker.step_wait()
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
         pre_next_tokens_cpu = pre_next_tokens_cpu[: len(pre_req_ids)]
         max_gen_len = pre_next_tokens_cpu.shape[-1]
 
-        if max_gen_len == 1:
+        hd_commit = (
+            hostdiet is not None
+            and hostdiet.reqvec_enabled()
+            and max_gen_len > 1
+            and len(pre_request_seq_lens) >= hostdiet.REQVEC_MIN_REQS
+            and pre_next_tokens_cpu.device.type == "cpu"
+            and pre_next_tokens_cpu.dtype in (torch.int32, torch.int64)
+            and not pre_next_tokens_cpu.requires_grad
+        )
+        hd_rows: list[int] = []
+        hd_cols: list[int] = []
+        hd_vals: list[int] = []
+        if hd_commit:
+            hostdiet.count("reqvec_commit")
+            arr = pre_next_tokens_cpu.numpy()
+            valid_np = arr != INVALID_TOKEN_ID
+            gen_lens = valid_np.sum(axis=1).tolist()
+            flat = arr[valid_np].tolist()
+            valid_sampled_token_ids = []
+            off = 0
+            for n_ in gen_lens:
+                valid_sampled_token_ids.append(flat[off : off + n_])
+                off += n_
+        elif max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         elif envs.VLLM_TPU_HOST_TOKEN_LISTS:
             valid_sampled_token_ids = async_output_types.valid_token_lists(
@@ -3907,7 +4209,15 @@ class Qwen38Runner(TPUModelRunner):
                 f"req {req_id}: write end {end_tok_idx} exceeds max_model_len "
                 f"{self.input_batch.token_ids_cpu.shape[1]}"
             )
+            if hd_commit and start_idx >= 0:
+                n_s = end_tok_idx - start_idx
+                hd_rows.extend([req_idx] * n_s)
+                hd_cols.extend(range(start_idx, end_tok_idx))
+                hd_vals.extend(sampled_ids)
+                continue
             self.input_batch.token_ids_cpu[req_idx, target_slice] = sampled_ids
+        if hd_commit and hd_rows:
+            self.input_batch.token_ids_cpu[hd_rows, hd_cols] = hd_vals
 
     def _stage_seed_copies_late(
         self, scheduler_output: "SchedulerOutput", start_index: int, num_reqs: int
@@ -3934,6 +4244,7 @@ class Qwen38Runner(TPUModelRunner):
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
 
+    @_pp_step
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -3950,6 +4261,14 @@ class Qwen38Runner(TPUModelRunner):
 
         # Used to keep rand draws consistent across TP ranks.
         sampling_generator = self._get_sampling_generator()
+        # q38 L4 SEEDFIX (runner/seedfix.py): requests with their own seed
+        # overwrite their slices of the shared draws with their own generator's
+        # pieces (drawn here, one fixed set per request and step).
+        self._seed_plan = (
+            _seedfix.build_plan(self, scheduler_output)
+            if _seedfix is not None and self.input_batch.generators
+            else None
+        )
 
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
@@ -3969,6 +4288,16 @@ class Qwen38Runner(TPUModelRunner):
         assert not state.top_tokens or (
             grammar_output is None and not needs_logprobs and not min_toks
         ), "top_tokens chosen with grammar, logprobs or a request below min_tokens"
+        rep_pen = not self.input_batch.no_penalties
+        assert not getattr(state, "vps_chunks", None) or (
+            grammar_output is None
+            and not needs_logprobs
+            and not min_toks
+            and not rep_pen
+        ), (
+            "VPS verify chosen with grammar, logprobs, a request below "
+            "min_tokens, or repetition_penalty"
+        )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
         # request counts; kept at bucketed shapes so the async D2H copy hits
@@ -4011,18 +4340,42 @@ class Qwen38Runner(TPUModelRunner):
                 if len(state.draft_chunks) == len(state.logits_list)
                 else [None] * len(state.logits_list)
             )
-            for logits, num_reqs, md, mamba_indices, boundary_plan, chunk in zip(
+            candidate_chunks = state.candidate_chunks or [False] * len(
+                state.logits_list
+            )
+            vps_chunks = getattr(state, "vps_chunks", None) or [False] * len(
+                state.logits_list
+            )
+            vps_fbs = getattr(state, "vps_fallback", None) or [0] * len(
+                state.logits_list
+            )
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                chunk,
+                candidates,
+                vps_chunk,
+                vps_fb,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
                 draft_chunks,
+                candidate_chunks,
+                vps_chunks,
+                vps_fbs,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
                     self._fused_read_offsets = (mamba_indices, num_reqs)
                     self._fused_read_offsets_applied = False
+                    self._fused_row_offsets = None
+                    self._fused_read_offsets_row_vals = None
                     self._verify_seed_chunk = chunk
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
@@ -4036,13 +4389,20 @@ class Qwen38Runner(TPUModelRunner):
                             sampling_generator,
                             state.top_tokens,
                             min_toks,
+                            candidates=candidates,
+                            vps=vps_chunk,
+                            vps_fallback=vps_fb,
                         )
                     self._verify_seed_chunk = None
                     combined_selected_tokens.append(next_tokens)
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
                     if self._fused_read_offsets_applied:
-                        read_offsets = self._fused_row_offsets
+                        read_offsets = (
+                            self._fused_read_offsets_row_vals
+                            if self._fused_read_offsets_row_vals is not None
+                            else self._fused_row_offsets
+                        )
                     else:
                         read_offsets = self._update_mamba_slot_read_offsets(
                             mamba_indices, next_tokens, num_reqs
@@ -4179,7 +4539,11 @@ class Qwen38Runner(TPUModelRunner):
             # Rewind the generator state as if the token was not sampled.
             if seq_len < req_state.num_tokens:
                 generator = self.input_batch.generators.get(i)
-                if generator is not None:
+                # q38 L4 SEEDFIX: with the flag on a partial row drew nothing
+                # (seedfix.build_plan), so there is nothing to rewind.
+                if generator is not None and not (
+                    _seedfix is not None and _seedfix.enabled()
+                ):
                     # This relies on cuda-specific torch-internal impl details
                     generator.set_offset(generator.get_offset() - 4)
                 # Record the index of the request that should not be sampled,
@@ -4276,6 +4640,8 @@ class Qwen38Runner(TPUModelRunner):
                         return_device=is_async,
                         device_seed=device_seed,
                     )
+        if self.__dict__.pop("_vfy_seed", None) is not None and self._vfy is not None:
+            self._vfy.note("seed_unused")
         if self._adaptive_verification is not None:
             self._record_draft_confidences()
 
@@ -4445,8 +4811,6 @@ class Qwen38Runner(TPUModelRunner):
         with self._stage_timing.host_stage("output_assembly"):
             model_runner_output = ModelRunnerOutput(
                 req_ids=req_ids,
-                # Snapshot of the req_id_to_index for the VLLM scheduler.
-                req_id_to_index=dict(self.input_batch.req_id_to_index),
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
                 logprobs=None,  # Filled in AsyncTPUModelRunnerOutput get_output
                 prompt_logprobs_dict=prompt_logprobs.emit(
@@ -4466,6 +4830,9 @@ class Qwen38Runner(TPUModelRunner):
                 copy_state=copy_state,
                 discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
             )
+
+        if self._pp_last_async_output:
+            return async_output
 
         if not self.scheduler_config.async_scheduling:
             final_output = async_output.get_output()
