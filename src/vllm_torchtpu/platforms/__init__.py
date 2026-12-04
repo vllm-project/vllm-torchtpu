@@ -41,8 +41,12 @@ def _log_tpu_info() -> None:
 
 def register_tpu_platform() -> str:
     """vLLM out-of-tree platform plugin entry point."""
+    from vllm_torchtpu.platforms.runai_pull_lock import install as install_pull_lock
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
+    # Every process resolves the platform before it builds a ModelConfig, so
+    # each API server serializes its object-storage config pull.
+    install_pull_lock()
     _log_tpu_info()
     return f"{TpuPlatform.__module__}.{TpuPlatform.__qualname__}"
 
