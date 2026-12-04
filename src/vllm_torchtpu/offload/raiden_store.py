@@ -270,6 +270,9 @@ class RaidenOffloadingManager(OffloadingManager):
         self._capacity_keys = offload_logical_blocks_capacity
         self._device_block_size_factor = device_block_size_factor
         self._key_namespace = key_namespace
+        self._sub_hash_suffixes = tuple(
+            i.to_bytes(4, "big") for i in range(device_block_size_factor)
+        )
         # Cross-instance sharing: publishing blocks to the global registry
         # requires a peer-reachable store_server_ip.
         self._enable_global = bool(global_registry_address)
@@ -355,6 +358,17 @@ class RaidenOffloadingManager(OffloadingManager):
         self._block_status = store_types.BlockStatus
         self._block_id_cls = store_types.RaidenBlockId
         self._raiden_id = self._store.raiden_id
+        status = self._block_status
+        # Blocks a load can serve now.
+        self._servable_statuses = frozenset(
+            (status.HOST, status.HOST_AND_HBM, status.SHARED_STORAGE)
+        )
+        # Answers that hold no host-pool pin, so a probe must not release them.
+        self._skip_pin_statuses = frozenset((status.REMOTE, status.SHARED_STORAGE))
+        self._whole_host_statuses = frozenset((status.HOST, status.HOST_AND_HBM))
+        self._resident_statuses = frozenset(
+            (status.HOST, status.HOST_AND_HBM, status.REMOTE)
+        )
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
@@ -407,19 +421,18 @@ class RaidenOffloadingManager(OffloadingManager):
     def _sub_hashes(self, key: OffloadKey) -> list[bytes]:
         # The namespace prefix makes registry keys byte-distinct
         # across incompatible engines; locally it is inert.
-        return [
-            self._key_namespace + key + i.to_bytes(4, "big")
-            for i in range(self._device_block_size_factor)
-        ]
+        prefix = self._key_namespace + key
+        return [prefix + suffix for suffix in self._sub_hash_suffixes]
 
     def _expand_keys(self, keys: list[OffloadKey]) -> list[bytes]:
-        out: list[bytes] = []
-        for key in keys:
-            out.extend(self._sub_hashes(key))
-        return out
+        namespace = self._key_namespace
+        suffixes = self._sub_hash_suffixes
+        return [namespace + key + suffix for key in keys for suffix in suffixes]
 
     def _expand_device_blocks(self, device_block_ids: list[int]) -> list[int]:
         f = self._device_block_size_factor
+        if f == 1:
+            return list(device_block_ids)
         return [b * f + i for b in device_block_ids for i in range(f)]
 
     # -- pin bookkeeping -------------------------------------------------
@@ -620,48 +633,46 @@ class RaidenOffloadingManager(OffloadingManager):
         request colder than a load would serve it; it never ranks it warmer.
         """
         keys = list(keys)
+        inflight = self._inflight_store_keys
         warm = 0
         i = 0
         while i < len(keys):
-            if keys[i] in self._inflight_store_keys:
+            if keys[i] in inflight:
                 warm += 1
                 i += 1
                 continue
             j = i
-            while j < len(keys) and keys[j] not in self._inflight_store_keys:
+            while j < len(keys) and keys[j] not in inflight:
                 j += 1
-            run = [self._sub_hashes(key) for key in keys[i:j]]
-            matches = self._probe([h for subs in run for h in subs])
-            answered = self._count_warm_prefix(run, matches)
+            matches = self._probe(self._expand_keys(keys[i:j]))
+            answered = self._count_warm_prefix(j - i, matches)
             warm += answered
-            if answered < len(run):
+            if answered < j - i:
                 break
             i = j
         return warm
 
     def _count_warm_prefix(
-        self, run: list[list[bytes]], matches: list[tuple[bytes, Any]]
+        self, num_keys: int, matches: list[tuple[bytes, Any]]
     ) -> int:
-        """The leading keys of `run` (each a list of sub-hashes) that `matches`
-        covers in full with blocks a load can serve now or soon."""
-        status = self._block_status
-        servable = (status.HOST, status.HOST_AND_HBM, status.SHARED_STORAGE)
-        pos = 0
-        count = 0
-        for subs in run:
-            chunk = matches[pos : pos + len(subs)]
-            if len(chunk) < len(subs):
-                break
+        """The leading keys, of `num_keys` whose sub-hashes were probed in
+        order, that `matches` covers in full with blocks a load can serve now
+        or soon."""
+        factor = self._device_block_size_factor
+        servable = self._servable_statuses
+        hbm = self._block_status.HBM
+        for count in range(num_keys):
+            chunk = matches[count * factor : (count + 1) * factor]
+            if len(chunk) < factor:
+                return count
             for sub_hash, block in chunk:
                 if block.status in servable:
                     continue
-                if block.status == status.HBM and sub_hash in self._hash_to_admission:
+                if block.status == hbm and sub_hash in self._hash_to_admission:
                     # A save in flight: `lookup` answers HIT_PENDING.
                     continue
                 return count
-            pos += len(subs)
-            count += 1
-        return count
+        return num_keys
 
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
@@ -681,7 +692,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # that order, the prefix would end up least recent, so the LRU would
         # drop a conversation's head first and strand the rest (a hit needs
         # the prefix). Releasing the tail first leaves the prefix most recent.
-        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        skip = self._skip_pin_statuses
         for key in reversed(list(keys)):
             sub_hashes = self._sub_hashes(key)
             held = [
@@ -714,8 +725,8 @@ class RaidenOffloadingManager(OffloadingManager):
         released; peer (REMOTE) and storage-tier (SHARED_STORAGE) answers hold
         no pin, as in `touch`.
         """
-        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
-        whole_statuses = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        skip = self._skip_pin_statuses
+        whole_statuses = self._whole_host_statuses
         refreshed = 0
         for key in keys:
             if key in self._inflight_store_keys:
@@ -853,11 +864,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
         keys_to_store: list[OffloadKey] = []
-        resident_statuses = (
-            self._block_status.HOST,
-            self._block_status.HOST_AND_HBM,
-            self._block_status.REMOTE,
-        )
+        resident_statuses = self._resident_statuses
         for key in keys:
             if key in self._inflight_store_keys:
                 continue
