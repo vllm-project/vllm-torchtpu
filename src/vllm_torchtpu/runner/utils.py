@@ -31,6 +31,7 @@ from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.frontend_options import SECTION as FRONTEND_OPTIONS_SECTION
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
+from vllm_torchtpu.worker.worker_options import SECTION as WORKER_OPTIONS_SECTION
 
 logger = init_logger(__name__)
 
@@ -83,6 +84,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
         FRONTEND_OPTIONS_SECTION,
+        WORKER_OPTIONS_SECTION,
     }
 )
 

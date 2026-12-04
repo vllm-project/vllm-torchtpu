@@ -38,6 +38,7 @@ from vllm_torchtpu.runner.utils import (
     TPU_ARTIFACT_STORE_KEY,
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
+    WORKER_OPTIONS_SECTION,
 )
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
@@ -205,6 +206,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         FRONTEND_OPTIONS_SECTION,
+        WORKER_OPTIONS_SECTION,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
@@ -223,10 +225,10 @@ def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_fa
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
 
 
-@pytest.mark.parametrize("section", [FRONTEND_OPTIONS_SECTION])
+@pytest.mark.parametrize("section", [FRONTEND_OPTIONS_SECTION, WORKER_OPTIONS_SECTION])
 def test_host_only_sections_do_not_change_the_hash(patched_compile_factors, section):
-    """The API-server patches never change a compiled program, so turning
-    them on must not force a recompile."""
+    """The API-server patches and the worker's NUMA placement never change a
+    compiled program, so turning them on must not force a recompile."""
     baseline = patched_compile_factors(_StubVllmConfig({"some_plugin_knob": 1}))
     assert (
         patched_compile_factors(
