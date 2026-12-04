@@ -21,8 +21,9 @@ from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from .raiden_test_utils import FakeTensor, dsv4_materialization, glm_named_kv_caches
 
 
-def _manifest(*, page_tokens=4096):
+def _manifest(*, page_tokens=4096, dtype_tag="float8_e4m3fn"):
     storage = object()
+    token_bytes = 2048 if dtype_tag == "bfloat16" else 1024
     return rpm.PoolManifest(
         binding=rpm.BINDING_PRIVATE_TYPED,
         storages=[storage],
@@ -32,19 +33,19 @@ def _manifest(*, page_tokens=4096):
                 layer_name="model.layers.3.self_attn.attn",
                 storage_index=0,
                 base_offset_bytes=0,
-                block_stride_bytes=page_tokens * 1024,
+                block_stride_bytes=page_tokens * token_bytes,
                 num_blocks=16,
                 regions=(
                     rpm.RegionSpec(
                         name="fa_payload",
                         offset_bytes=0,
-                        stride_bytes=1024,
-                        unit_bytes=512,
+                        stride_bytes=token_bytes,
+                        unit_bytes=token_bytes // 2,
                         num_units=page_tokens,
                         units_per_stride=2,
                     ),
                 ),
-                dtype_tag="float8_e4m3fn",
+                dtype_tag=dtype_tag,
             )
         ],
     )
@@ -220,6 +221,82 @@ def test_measured_fa_layout_fingerprint_fails_closed(layout, message):
             _manifest(),
             layout_getter=lambda tensor: layout,
             package_version=lambda package: "unused",
+        )
+
+
+def test_measured_bf16_fa_layout_fingerprint_and_cross_dtype_isolation(monkeypatch):
+    monkeypatch.delenv("TPU_GDN_CONV_QK_PAIR_LAYOUT", raising=False)
+    versions = {"torch_tpu": "0.1.1.dev20260630090312", "libtpu": "0.0.42.1"}
+    bf16_p800 = _manifest(page_tokens=800, dtype_tag="bfloat16")
+    bf16_p832 = _manifest(page_tokens=832, dtype_tag="bfloat16")
+    fp8_manifest = _manifest(page_tokens=1600, dtype_tag="float8_e4m3fn")
+
+    fp_explicit, pay_explicit = rlf.measured_fa_layout_fingerprint(
+        bf16_p800,
+        layout_getter=lambda _t: ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16),
+        package_version=versions.__getitem__,
+    )
+    # XLA reports element_size_in_bits=0 for default non-subbyte bf16 layouts.
+    fp_zero_bits, pay_zero_bits = rlf.measured_fa_layout_fingerprint(
+        bf16_p832,
+        layout_getter=lambda _t: ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 0),
+        package_version=versions.__getitem__,
+    )
+    assert fp_explicit == fp_zero_bits
+    assert pay_explicit == pay_zero_bits
+    assert pay_explicit["tiles"] == [[2, 128], [2, 1]]
+    assert pay_explicit["element_size_in_bits"] == 16
+    assert pay_explicit["kv_layout"] == "layer-major"
+    assert rlf.fa_page_tokens(bf16_p800) == 800
+    assert rlf.fa_page_tokens(bf16_p832) == 832
+
+    fp_bm, pay_bm = rlf.measured_fa_layout_fingerprint(
+        bf16_p832,
+        block_major=True,
+        layout_getter=lambda _t: ([5, 4, 3, 2, 1, 0], [[2, 128], [2, 1]], 0),
+        package_version=versions.__getitem__,
+    )
+    assert pay_bm["kv_layout"] == "block-major"
+    assert fp_bm != fp_explicit
+
+    fp_fp8, _ = rlf.measured_fa_layout_fingerprint(
+        fp8_manifest,
+        layout_getter=lambda _t: ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 8),
+        package_version=versions.__getitem__,
+    )
+    assert fp_explicit != fp_fp8
+
+
+@pytest.mark.parametrize(
+    ("dtype_tag", "layout", "message"),
+    [
+        ("bfloat16", ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 16), "tile gate"),
+        ("bfloat16", ([4, 3, 2, 1, 0], [[8, 128], [2, 1]], 16), "tile gate"),
+        ("bfloat16", ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 8), "element-size"),
+        ("bfloat16", ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 32), "element-size"),
+        ("float8_e4m3fn", ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16), "tile gate"),
+        ("float32", ([4, 3, 2, 1, 0], [[1, 128]], 32), "dtype gate"),
+    ],
+)
+def test_measured_bf16_fa_layout_fingerprint_fails_closed(dtype_tag, layout, message):
+    with pytest.raises(RuntimeError, match=message):
+        rlf.measured_fa_layout_fingerprint(
+            _manifest(page_tokens=832, dtype_tag=dtype_tag),
+            layout_getter=lambda _t: layout,
+            package_version=lambda _p: "unused",
+        )
+
+
+def test_measured_fa_layout_fingerprint_rejects_mixed_fa_dtypes():
+    manifest = _manifest(page_tokens=800, dtype_tag="bfloat16")
+    manifest.pools.append(
+        _manifest(page_tokens=800, dtype_tag="float8_e4m3fn").pools[0]
+    )
+    with pytest.raises(ValueError, match="dtype_tag differs across pools"):
+        rlf.measured_fa_layout_fingerprint(
+            manifest,
+            layout_getter=lambda _t: ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16),
+            package_version=lambda _p: "unused",
         )
 
 

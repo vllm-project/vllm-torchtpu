@@ -60,6 +60,16 @@ EXPECTED_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(5)
 EXPECTED_BLOCK_MAJOR_FA_MINOR_TO_MAJOR = _row_major_minor_to_major(6)
 ROW_CACHE_MINOR_TO_MAJOR = _row_major_minor_to_major(4)
 EXPECTED_FA_TILES = ((4, 128), (4, 1))
+EXPECTED_BF16_FA_TILES = ((2, 128), (2, 1))
+_EXPECTED_FA_TILES_BY_BITS: dict[int, tuple[tuple[int, int], ...]] = {
+    8: EXPECTED_FA_TILES,
+    16: EXPECTED_BF16_FA_TILES,
+}
+_FA_LAYOUT_BY_DTYPE_TAG: dict[str, tuple[int, tuple[tuple[int, int], ...]]] = {
+    "float8_e4m3fn": (8, EXPECTED_FA_TILES),
+    "uint8": (8, EXPECTED_FA_TILES),
+    "bfloat16": (16, EXPECTED_BF16_FA_TILES),
+}
 FA_LAYOUT_FINGERPRINT_SCHEMA = "qwen35-fa-raw-layout-fingerprint-v1"
 GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA = "glm-mla-raw-layout-fingerprint-v1"
 KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
@@ -123,6 +133,26 @@ def expected_fa_minor_to_major(kv_layout: str | None) -> tuple[int, ...]:
     return EXPECTED_FA_MINOR_TO_MAJOR
 
 
+def expected_fa_layout_for_dtype(
+    dtype_tag: str,
+) -> tuple[int, tuple[tuple[int, int], ...]]:
+    """Return ``(element_bits, tiles)`` admitted by E0' for an FA ``dtype_tag``."""
+    spec = _FA_LAYOUT_BY_DTYPE_TAG.get(dtype_tag)
+    if spec is None:
+        raise RuntimeError(
+            f"FA layout failed E0' dtype gate: unsupported dtype_tag={dtype_tag!r}"
+        )
+    return spec
+
+
+def is_admitted_fa_tile_layout(
+    tiles: tuple[tuple[int, ...], ...], element_bits: int
+) -> bool:
+    """Return whether ``(tiles, element_bits)`` is an admitted E0' FA pair."""
+    expected = _EXPECTED_FA_TILES_BY_BITS.get(int(element_bits))
+    return expected is not None and tiles == expected
+
+
 def _default_layout_getter(tensor: Any) -> Any:
     from torch_tpu._internal.compile import tpu_torch_compile
 
@@ -153,6 +183,10 @@ def measured_fa_layout_fingerprint(
     if not fa_pools:
         raise ValueError("layout fingerprint requires an admitted FA pool")
     fa_pool = fa_pools[0]
+    fa_dtypes = {pool.dtype_tag for pool in fa_pools}
+    if len(fa_dtypes) != 1:
+        raise ValueError(f"FA dtype_tag differs across pools: {sorted(fa_dtypes)}")
+    expected_bits, expected_tiles = expected_fa_layout_for_dtype(fa_pool.dtype_tag)
     try:
         tensor = manifest.storages[fa_pool.storage_index]
     except IndexError as exc:
@@ -165,7 +199,9 @@ def measured_fa_layout_fingerprint(
     raw_minor_to_major, raw_tiles, raw_element_bits = layout
     minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
     tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
-    element_bits = int(raw_element_bits or 8)
+    # XLA reports element_size_in_bits=0 for default non-subbyte layouts;
+    # fall back to the admitted dtype width instead of hardcoding 8.
+    element_bits = int(raw_element_bits or expected_bits)
     kv_layout = "block-major" if block_major else "layer-major"
     expected_minor_to_major = expected_fa_minor_to_major(kv_layout)
     if minor_to_major != expected_minor_to_major:
@@ -174,15 +210,15 @@ def measured_fa_layout_fingerprint(
             f"measured={minor_to_major} "
             f"expected={expected_minor_to_major}"
         )
-    if tiles != EXPECTED_FA_TILES:
+    if tiles != expected_tiles:
         raise RuntimeError(
             "FA layout failed E0' tile gate: "
-            f"measured={tiles} expected={EXPECTED_FA_TILES}"
+            f"measured={tiles} expected={expected_tiles}"
         )
-    if element_bits != 8:
+    if element_bits != expected_bits:
         raise RuntimeError(
             "FA layout failed E0' element-size gate: "
-            f"measured={element_bits} expected=8"
+            f"measured={element_bits} expected={expected_bits}"
         )
 
     version = package_version or importlib.metadata.version
@@ -234,6 +270,7 @@ def measured_fa_layout_fingerprint(
 
 __all__ = [
     "DSV4_LAYOUT_FINGERPRINT_SCHEMA",
+    "EXPECTED_BF16_FA_TILES",
     "EXPECTED_BLOCK_MAJOR_FA_MINOR_TO_MAJOR",
     "EXPECTED_FA_MINOR_TO_MAJOR",
     "EXPECTED_FA_TILES",
@@ -241,8 +278,10 @@ __all__ = [
     "GLM_MLA_LAYOUT_FINGERPRINT_SCHEMA",
     "KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA",
     "canonical_layout_fingerprint",
+    "expected_fa_layout_for_dtype",
     "expected_fa_minor_to_major",
     "fa_page_tokens",
+    "is_admitted_fa_tile_layout",
     "measured_dsv4_layout_fingerprint",
     "measured_fa_layout_fingerprint",
     "measured_glm_layout_fingerprint",

@@ -4776,8 +4776,8 @@ class TPURaidenConnectorWorker:
             lower_kda_state_shard_spans,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
-            EXPECTED_FA_TILES,
             expected_fa_minor_to_major,
+            is_admitted_fa_tile_layout,
         )
         from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
             BINDING_ALIASED_RAW,
@@ -4810,17 +4810,17 @@ class TPURaidenConnectorWorker:
                 tuple(int(value) for value in tile) for tile in payload.get("tiles", ())
             )
             measured_element_bits = int(payload.get("element_size_in_bits", 0))
-            if (
-                measured_minor_to_major
-                != expected_fa_minor_to_major(payload.get("kv_layout"))
-                or measured_tiles != EXPECTED_FA_TILES
-                or measured_element_bits != 8
-            ):
+            if measured_minor_to_major != expected_fa_minor_to_major(
+                payload.get("kv_layout")
+            ) or not is_admitted_fa_tile_layout(measured_tiles, measured_element_bits):
                 raise RuntimeError(
                     "aliased raw GDN lowering is unsupported for the "
                     "admitted physical layout"
                 )
 
+        # Both FP8 T(4,128)(4,1) and BF16 T(2,128)(2,1) use 512-byte physical
+        # tiles, so 1024 B (2 tiles) is placement-exact for both dtypes (incl.
+        # TP=4 BF16 1024 B/tok and TP=2 BF16 2048 B/tok).
         physical_granule = 1024
         if _raiden_seq_on_lane_layout() and not self._stage3_kimi:
             if aliased_raw and payload.get("fa_kv_layout") != SOL_LAYOUT_TOKEN:

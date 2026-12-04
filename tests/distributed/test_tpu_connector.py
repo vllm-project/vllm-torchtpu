@@ -3456,6 +3456,73 @@ class TestTPURaidenConnectorWorker:
             with pytest.raises(RuntimeError, match="admitted physical layout"):
                 worker._stage3_state_pool_spans([17], 0, 8)
 
+    @pytest.mark.parametrize(
+        ("minor_to_major", "tiles", "element_bits", "kv_layout", "admitted"),
+        [
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16, "layer-major", True),
+            ([5, 4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16, "block-major", True),
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 16, "block-major", False),
+            ([4, 3, 2, 1, 0], [[4, 128], [4, 1]], 16, "layer-major", False),
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 8, "layer-major", False),
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 0, "layer-major", False),
+            ([4, 3, 2, 1, 0], [[2, 128], [2, 1]], 32, "layer-major", False),
+        ],
+    )
+    def test_stage3_gdn_registration_bf16_tile_gate(
+        self, minor_to_major, tiles, element_bits, kv_layout, admitted
+    ):
+        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            PoolByteSpan,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (  # noqa: E501
+            BINDING_ALIASED_RAW,
+            PoolEntry,
+            PoolManifest,
+            RegionSpec,
+        )
+
+        # Qwen 3.6 27B TP=2 BF16 K=3 coalesced GDN state (ssm=1,572,864 + conv=122,880).
+        live_bytes = 1_572_864 + 122_880
+        page_bytes = 832 * 2048
+        regions = (RegionSpec("gdn_state", 0, live_bytes, live_bytes, 1),)
+        manifest = PoolManifest(
+            binding=BINDING_ALIASED_RAW,
+            storages=[],
+            pools=[
+                PoolEntry(
+                    "gdn.state.g0",
+                    "linear.0",
+                    0,
+                    17 * page_bytes,
+                    65 * page_bytes,
+                    32,
+                    regions,
+                    "float32",
+                ),
+            ],
+        )
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=2, is_producer=True, dp_size=1, pcp_size=1
+        )
+        worker._raiden_manifest = manifest
+        worker._raiden_layout_fingerprint_payload = {
+            "minor_to_major": minor_to_major,
+            "tiles": tiles,
+            "element_size_in_bits": element_bits,
+            "kv_layout": kv_layout,
+        }
+        worker._raiden_work_unit = SimpleNamespace(job_name="prefill")
+        worker._stage3_state_group_count = 1
+
+        if admitted:
+            (reg,) = worker._stage3_state_pool_spans([17], 0, 1)
+            assert reg.tag == "gdn.state.g0"
+            assert reg.declared_bytes == live_bytes
+            assert reg.spans == (PoolByteSpan(0, 0, 0, 0, live_bytes, 0, 0, 1, 0),)
+        else:
+            with pytest.raises(RuntimeError, match="admitted physical layout"):
+                worker._stage3_state_pool_spans([17], 0, 1)
+
     def test_v3_stage3_producer_registers_rank_stripe_and_releases_on_done(self):
         worker = _make_raiden_worker(
             tp_rank=0,
