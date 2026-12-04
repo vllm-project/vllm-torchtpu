@@ -228,15 +228,23 @@ def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
 def test_pair_plan_orders_pages_and_local_pairs():
     keys = jnp.asarray([[[5, 2, -1], [2, 7, 5], [5, -1, -1], [-1, -1, -1]]], jnp.int32)
     local = jnp.asarray([[5, 2, 9, -1]], jnp.int32)
-    pairs, starts, meta = msa_prefill_pairs._plan(keys, local, key_bound=16)
-    bits = msa_prefill_pairs._tok_bits(4)
+    limit = jnp.asarray([[3, 7, 1, 0]], jnp.int32)
+    info, starts, meta = msa_prefill_pairs._plan(
+        keys, local, limit, key_bound=16, page_size=S, heads=HG
+    )
     num_pairs, num_pages = (int(v) for v in meta[0])
     assert (num_pairs, num_pages) == (6, 3)
-    p = np.asarray(pairs[0, :num_pairs])
-    got = [(k, loc, t) for k, loc, t in zip(p >> (bits + 1), (p >> bits) & 1, p & 3)]
+    words = np.asarray(info[0])
+    got = [(w & 0xFFFF) // HG for w in words[:num_pairs]]
+    visible = [w >> 16 for w in words[:num_pairs]]
     # Page 2: token 0, then token 1 (local); page 5: tokens 1, 2, then 0 (local).
-    assert got == [(2, 0, 0), (2, 1, 1), (5, 0, 1), (5, 0, 2), (5, 1, 0), (7, 0, 1)]
-    np.testing.assert_array_equal(np.asarray(starts[0, : num_pages + 1]), [0, 2, 5, 6])
+    assert got == [0, 1, 1, 2, 0, 1]
+    assert visible == [S, 7, S, S, 3, S]
+    # Past the pairs: the dummy token (a whole chunk) with no visible slot.
+    np.testing.assert_array_equal(words[num_pairs:], 4 * HG)
+    packed = np.asarray(starts[0, : num_pages + 1])
+    np.testing.assert_array_equal(packed & 0x7FFF, [0, 2, 5, 6])
+    np.testing.assert_array_equal(packed[:num_pages] >> 15, [2, 5, 7])
 
 
 def test_pairs_need_max_free(prefill_config):
