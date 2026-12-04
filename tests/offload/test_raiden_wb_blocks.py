@@ -622,3 +622,29 @@ def test_window_matches_a_full_walk_on_every_step(segmented):
         assert s._wb_window_blocks() == expected, step
         s._wb_forget_blocks(set().union(*expected.values()) if expected else set())
     assert 0 < s.wb_counters["window_scans"] < 600
+
+
+def test_loads_past_the_window_in_one_step_are_deferred():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    s, pool = _scheduler(window_blocks=4)
+    s._offload_stats = False
+    s._loss_trace = False
+    hits = iter([(5 * 128, True), (128, True), (3 * 128, True), (0, False)])
+    with patch.object(
+        OffloadingConnectorScheduler,
+        "get_num_new_matched_tokens",
+        lambda self, request, n, *a, **k: next(hits),
+    ):
+
+        def load():
+            return s.get_num_new_matched_tokens(SimpleNamespace(), 0)
+
+        assert load() == (640, True)  # the step's first load goes ahead
+        assert load() == (None, False)  # past the window: next step
+        s._wb_step_load_blocks = 0  # build_connector_meta: a new step
+        assert load() == (384, True)
+        assert load() == (0, False)  # no load: never deferred
+    assert s.wb_counters["deferred_loads"] == 1

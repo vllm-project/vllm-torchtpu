@@ -363,6 +363,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _fresh_block_ids: set[int] | None = None
     # Per-block write-back: rescan the window (`_watch_free_queue`).
     _wb_window_stale = True
+    # Per-block write-back: blocks host loads took this step (`_wb_defer_load`).
+    _wb_step_load_blocks = 0
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
@@ -693,11 +695,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             logger.info(
                 "KV write-back per block: %d chunks stored, %d held blocks left "
                 "the free queue (hit or reuse), %d holders released, window "
-                "scanned in %d steps",
+                "scanned in %d steps, %d host loads deferred",
                 c["stored_chunks"],
                 c["blocks_left_queue"],
                 c["released_requests"],
                 c["window_scans"],
+                c["deferred_loads"],
             )
         if self._offload_stats:
             mgr_stats = getattr(self._raiden_manager, "_stats", None) or {}
@@ -975,6 +978,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if self._staged_rescue and self._fresh_block_ids is not None
             else None
         )
+        self._wb_step_load_blocks = 0
         if self._write_back is not None and self._write_back.per_block:
             scheduler_output = self._write_back_output_blocks(scheduler_output)
             meta = self._wb_build_partial(scheduler_output)
@@ -1173,11 +1177,39 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         result = super().get_num_new_matched_tokens(
             request, num_computed_tokens, *args, **kwargs
         )
+        if result[0] and self._wb_defer_load(result[0]):
+            return None, False
         if self._offload_stats and result[0] is not None:
             self._count_stale_head(request, num_computed_tokens, result[0])
         if self._loss_trace and result[0] is not None:
             self._trace_miss(request, num_computed_tokens, result[0])
         return result
+
+    def _wb_defer_load(self, num_tokens: int) -> bool:
+        """Per-block write-back: hold a host load back to a later step when
+        the loads this step already took ``window_blocks`` fresh blocks. A
+        step's allocations come from the head of the free queue, and only
+        the first ``window_blocks`` of it were offered for storing after the
+        previous step, so a burst of loads (many conversations resuming at
+        once) would otherwise reallocate held blocks never stored. The first
+        load of a step always goes ahead. Counts the loaded blocks of the
+        first attention group only: an approximation of what the step
+        allocates."""
+        policy = self._write_back
+        if policy is None or not policy.per_block or self._block_pool is None:
+            return False
+        tokens_per_block = next(
+            g.tokens_per_block
+            for g in self.config.kv_group_configs
+            if not g.is_eagle_group
+        )
+        blocks = -(-num_tokens // tokens_per_block)
+        taken = self._wb_step_load_blocks
+        if taken and taken + blocks > policy.window_blocks:
+            self.wb_counters["deferred_loads"] += 1
+            return True
+        self._wb_step_load_blocks = taken + blocks
+        return False
 
     _LOSS_TRACE_MIN_TOKENS = 8192
 
