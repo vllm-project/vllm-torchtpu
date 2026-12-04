@@ -33,11 +33,14 @@ import torch
 from vllm.utils.network_utils import get_ip
 
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.rl.manifest_generator import (
+from vllm_torchtpu.weight_sync.manifest_generator import (
     ALLOWED_SYNC_DTYPES,
     generate_manifest_dict,
 )
-from vllm_torchtpu.rl.weight_conversion import TMP_KEY_PREFIX, validate_manifest
+from vllm_torchtpu.weight_sync.weight_conversion import (
+    TMP_KEY_PREFIX,
+    validate_manifest,
+)
 
 __all__ = [
     "BoundVariable",
@@ -203,7 +206,7 @@ def collect_variables_from_manifest(
     moe_tp_stripe = int(stripes.get("moe_tp_size", tp_stripe))
 
     # Synchronize all TPU parameters once before reading data_ptr() / binding.
-    # Lazy import keeps `vllm_torchtpu.rl` free of top-level JAX imports.
+    # Lazy import keeps `vllm_torchtpu.weight_sync` free of top-level JAX imports.
     tpu_tensors = [
         p.data
         for _, p in model.named_parameters(remove_duplicate=True)

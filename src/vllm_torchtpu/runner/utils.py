@@ -30,7 +30,7 @@ from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 from vllm_torchtpu import envs, profiler_trace
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
-from vllm_torchtpu.rl.raiden_worker_sync import (
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
     RAIDEN_RL_AUTO_H2D_KEY,
     RAIDEN_RL_BIND_IP_KEY,
     RAIDEN_RL_PARALLELISM_KEY,

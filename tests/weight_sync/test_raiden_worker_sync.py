@@ -26,13 +26,13 @@ import pytest
 import torch
 import torch.nn as nn
 
-from tests.rl._fakes import (
+from tests.weight_sync._fakes import (
     Qwen2ForCausalLM,
     Qwen3_5MoeForCausalLM,
     RMSNorm,
 )
-from vllm_torchtpu.rl import raiden_worker_sync
-from vllm_torchtpu.rl.manifest_generator import generate_manifest_dict
+from vllm_torchtpu.weight_sync import raiden_worker_sync
+from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest_dict
 
 
 @contextmanager

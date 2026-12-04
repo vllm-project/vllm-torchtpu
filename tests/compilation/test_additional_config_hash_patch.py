@@ -26,12 +26,6 @@ import pytest
 from vllm.config import VllmConfig
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
-from vllm_torchtpu.rl.raiden_worker_sync import (
-    RAIDEN_RL_AUTO_H2D_KEY,
-    RAIDEN_RL_BIND_IP_KEY,
-    RAIDEN_RL_PARALLELISM_KEY,
-    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
-)
 from vllm_torchtpu.runner.utils import (
     HASH_IGNORED_ADDITIONAL_CONFIG_KEYS,
     HELPER_COMPILE_CACHE_KEY,
@@ -43,6 +37,12 @@ from vllm_torchtpu.runner.utils import (
     TPU_ARTIFACT_STORE_KEY,
     TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
+)
+from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+    RAIDEN_RL_AUTO_H2D_KEY,
+    RAIDEN_RL_BIND_IP_KEY,
+    RAIDEN_RL_PARALLELISM_KEY,
+    RAIDEN_RL_VERIFY_WEIGHTS_KEY,
 )
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY

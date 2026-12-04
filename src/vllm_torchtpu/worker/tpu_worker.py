@@ -1281,7 +1281,7 @@ class TPUWorker(WorkerBase):
     ) -> dict[str, Any]:
         """Bind live TPU model parameters on this worker to Raiden."""
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
-        from vllm_torchtpu.rl import raiden_worker_sync
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
 
         if self._weight_update_active:
             raise RuntimeError(
