@@ -375,7 +375,8 @@ class KVCacheManager:
                 is_tq_mla = turboquant.is_turboquant_kv_cache_dtype(cache_dtype_str)
                 packed_page_size = (
                     None
-                    if is_tq_mla or self.runner._hybrid_uniform_page_size_bytes is not None
+                    if is_tq_mla
+                    or self.runner._hybrid_uniform_page_size_bytes is not None
                     else packed_rope_page_size_bytes(
                         attn_module, block_size, self.runner.kv_cache_dtype
                     )
@@ -906,9 +907,10 @@ class KVCacheManager:
         `gpu_memory_utilization` cap minus
         `utils.estimate_kv_connector_hbm_reserve` (HBM a connector allocates
         after profile_run, such as the offload H2D
-        staging pool). Sizing overrides against this budget keeps them from
-        filling the connector reserve back up with KV blocks and defeating
-        the worker-side subtraction.
+        staging pool) and `TPUModelRunner.pp_handoff_hbm_reserve_bytes` (the
+        buffered pipeline hand-off's buffers). Sizing overrides against this
+        budget keeps them from filling these reserves back up with KV blocks
+        and defeating the worker-side subtraction.
         """
         if kv_cache_memory_bytes := self.runner.cache_config.kv_cache_memory_bytes:
             return kv_cache_memory_bytes
@@ -918,7 +920,8 @@ class KVCacheManager:
         return utils.min_across_ep_dp(
             self.runner.vllm_config.parallel_config,
             budget.available
-            - utils.estimate_kv_connector_hbm_reserve(self.runner.vllm_config),
+            - utils.estimate_kv_connector_hbm_reserve(self.runner.vllm_config)
+            - self.runner.pp_handoff_hbm_reserve_bytes(),
         )
 
     def _maybe_set_compact_mamba_num_blocks_override(
