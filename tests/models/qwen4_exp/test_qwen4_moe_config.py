@@ -18,7 +18,17 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+import pytest
+import vllm.model_executor.models.config as models_config_mod
+from transformers import (
+    PretrainedConfig,
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+    Qwen4ExpVisionConfig,
+)
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from vllm.model_executor.models import ModelRegistry
+from vllm.transformers_utils import config as vllm_hf_config
 from vllm.transformers_utils.config import get_config, get_hf_text_config
 
 from vllm_torchtpu.layers import register_layers
@@ -26,9 +36,11 @@ from vllm_torchtpu.models.qwen4_exp.config import (
     Qwen4MoeConfig,
     Qwen4MoeTextConfig,
     Qwen4MoeVisionConfig,
+    register_qwen4_moe_hf_config,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 # A shrunken Qwen4-MoE config.json: the checkpoint's keys and spellings
@@ -83,6 +95,25 @@ _QWEN4_MOE_CONFIG = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _restore_registries() -> Iterator[None]:
+    """Undo the process-wide registrations each test makes."""
+    registries: list[dict] = [
+        ModelRegistry.models,
+        models_config_mod.MODELS_CONFIG_MAP,
+        vllm_hf_config._CONFIG_REGISTRY,
+        CONFIG_MAPPING._extra_content,
+    ]
+    # dict.copy keeps the raw values; LazyConfigDict.__getitem__ would import.
+    saved = [dict.copy(registry) for registry in registries]
+    try:
+        yield
+    finally:
+        for registry, snapshot in zip(registries, saved, strict=True):
+            registry.clear()
+            dict.update(registry, snapshot)
+
+
 def test_vllm_parses_qwen4_moe_config_as_qwen4_exp(tmp_path: Path) -> None:
     register_layers()
     (tmp_path / "config.json").write_text(json.dumps(_QWEN4_MOE_CONFIG))
@@ -106,10 +137,48 @@ def test_vllm_parses_qwen4_moe_config_as_qwen4_exp(tmp_path: Path) -> None:
     assert text_config.ple_layer_ids == [2]
 
 
+def test_vllm_parses_text_only_qwen4_moe_config(tmp_path: Path) -> None:
+    # A Qwen4MoeForCausalLM checkpoint declares the text model type at the top.
+    register_layers()
+    text_only = {
+        **_QWEN4_MOE_CONFIG["text_config"],
+        "architectures": ["Qwen4MoeForCausalLM"],
+    }
+    (tmp_path / "config.json").write_text(json.dumps(text_only))
+
+    config = get_config(tmp_path, trust_remote_code=False)
+
+    assert type(config) is Qwen4MoeTextConfig
+    assert config.architectures == ["Qwen4MoeForCausalLM"]
+    assert get_hf_text_config(config) is config
+    assert config.layer_types == [
+        "linear_attention",
+        "linear_attention",
+        "indexed_attention",
+    ]
+    assert config.ple_layer_ids == [2]
+
+
+def test_qwen4_moe_registration_keeps_vllm_configs() -> None:
+    # A later vLLM that parses qwen4_moe itself keeps its own config.
+    class UpstreamQwen4MoeConfig(PretrainedConfig):
+        model_type = "qwen4_moe"
+
+    vllm_hf_config._CONFIG_REGISTRY["qwen4_moe"] = UpstreamQwen4MoeConfig
+    vllm_hf_config._CONFIG_REGISTRY.pop("qwen4_moe_text", None)
+
+    register_qwen4_moe_hf_config()
+
+    assert vllm_hf_config._CONFIG_REGISTRY["qwen4_moe"] is UpstreamQwen4MoeConfig
+    assert vllm_hf_config._CONFIG_REGISTRY["qwen4_moe_text"] is Qwen4MoeTextConfig
+
+
 def test_qwen4_moe_registration_leaves_qwen4_exp_model_types() -> None:
     # vLLM's config registry sets model_type on the class it registers.
     register_layers()
 
     assert Qwen4ExpConfig.model_type == "qwen4_exp"
     assert Qwen4ExpTextConfig.model_type == "qwen4_exp_text"
+    assert Qwen4ExpVisionConfig.model_type == "qwen4_exp_vision"
     assert Qwen4MoeConfig.model_type == "qwen4_moe"
+    assert Qwen4MoeTextConfig.model_type == "qwen4_moe_text"

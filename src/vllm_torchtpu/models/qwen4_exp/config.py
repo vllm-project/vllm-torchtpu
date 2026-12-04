@@ -40,10 +40,12 @@ QWEN4_MOE_ARCHITECTURES = (
 )
 
 
-# transformers has no qwen4_moe config yet. These subclasses parse Qwen4-MoE
-# checkpoints with the Qwen4Exp fields, which keeps transformers' relabeling of
-# full_attention layers to indexed_attention. They are separate classes because
-# vLLM's config registry sets model_type on the class it registers.
+# TODO: drop these subclasses and register_qwen4_moe_hf_config() once the
+# pinned transformers or vLLM parses qwen4_moe configs itself.
+# These subclasses parse Qwen4-MoE checkpoints with the Qwen4Exp fields, which
+# keeps transformers' relabeling of full_attention layers to indexed_attention.
+# They are separate classes because vLLM's config registry sets model_type on
+# the class it registers.
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
     """Qwen4Exp text config under the Qwen4-MoE model type."""
 
@@ -67,8 +69,14 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
 
 
 def register_qwen4_moe_hf_config() -> None:
-    """Let vLLM parse qwen4_moe checkpoints, which transformers cannot yet."""
-    _CONFIG_REGISTRY[Qwen4MoeConfig.model_type] = Qwen4MoeConfig
+    """Let vLLM parse Qwen4-MoE checkpoints, which transformers cannot yet.
+
+    Registers the multimodal (``qwen4_moe``) and text-only (``qwen4_moe_text``)
+    model types. A model type vLLM already registers keeps vLLM's config.
+    """
+    for config_class in (Qwen4MoeConfig, Qwen4MoeTextConfig):
+        if config_class.model_type not in _CONFIG_REGISTRY:
+            _CONFIG_REGISTRY[config_class.model_type] = config_class
 
 
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
