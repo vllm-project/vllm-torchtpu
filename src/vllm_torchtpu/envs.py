@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_EXCLUSIVE: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_MAMBA_CHECKPOINT_RETENTION: bool = False
+    VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY: bool = False
     VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: bool = False
     VLLM_TPU_PP_LAST_ASYNC_OUTPUT: bool = False
     VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER: bool = False
@@ -1539,6 +1540,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (core/mamba_checkpoint_retention.py). Default off. Host-only.
     "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION": env_bool(
         "VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", default=False
+    ),
+    # DEV / microbench only (q38 RBPAR): skip the spec-decode mamba boundary-state
+    # copies (runner/spec_boundary_state.py: no plan_copies upload, no
+    # copy_states program, no precompile of it) to price them in an A/B. Prefix
+    # hits on decode-filled mamba blocks may then resume from a state a few
+    # tokens short of the block boundary, so never serve with it on. Default
+    # off; hashed into the compile key on purpose (not in the ignored set).
+    "VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY": env_bool(
+        "VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY", default=False
     ),
     # Scheduler: the Mamba checkpoint a request resumed from stays pinned with
     # its own checkpoints until the request is freed, then leaves after its KV;

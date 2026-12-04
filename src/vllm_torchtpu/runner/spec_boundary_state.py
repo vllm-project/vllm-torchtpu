@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
 if TYPE_CHECKING:
@@ -115,7 +116,12 @@ def enabled(runner: TPUModelRunner) -> bool:
     """Whether verify steps write boundary states into the blocks they
     complete: speculative decoding on the unified pool in align mode,
     with block hashes (prefix caching or a KV connector) to reuse them.
+
+    `VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY=1` (DEV / microbench only) turns it off,
+    so plan_copies, copy_states and their precompile all skip.
     """
+    if envs.VLLM_TPU_DEV_SKIP_SPEC_BOUNDARY:
+        return False
     return (
         runner.mamba_slot_read_offsets is not None
         and runner._mamba_ckpt_window > 1
