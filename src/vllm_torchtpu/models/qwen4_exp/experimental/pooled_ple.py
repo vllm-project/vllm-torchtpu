@@ -118,6 +118,8 @@ def channel_shard_spec(
         transfer is not None and getattr(transfer, "kv_role", None) == "kv_consumer"
     ):
         reasons.append("QWEN4_EXP_PREFILL_SP is set")
+    if envs.VLLM_TPU_PLE_UNIFORM_COND:
+        reasons.append("VLLM_TPU_PLE_UNIFORM_COND is set")
     if getattr(getattr(cfg, "cache_config", None), "kv_cache_layout", None) == "HND":
         reasons.append("the HND pool layout is not supported")
     split = tp_size // streams if streams and tp_size % streams == 0 else 0
