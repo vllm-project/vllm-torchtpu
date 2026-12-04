@@ -26,7 +26,9 @@ expert weight ring with grouped whole-expert FP4 slots:
 
 The all-reduce takes the chip-pair and piece settings of ``moe_tp_decode``
 (``ag_pairs``, ``exchange_pieces``): the same output bits, and the kernel name
-gains ``-pairs_<rows>`` / ``-pieces_<rows>``.
+gains ``-pairs_<rows>`` / ``-pieces_<rows>``. ``rs_pairs`` reduce-scatters by
+chip pairs as well (``all_reduce._exchange_rs_pairs``; one more bf16 rounding
+of each chip's sum), and the kernel name gains ``-rspairs_<rows>``.
 
 Compact schedule (``compact``; one expert per ring slot): with top-8 of 256
 experts a local expert holds about ``M / 32`` routed rows, so the dense
@@ -45,8 +47,10 @@ instead. Every routed row gets the dense schedule's ops in the same order and
 each ``owner_ref`` element the same additions in the same expert order, so the
 output bits are the same for finite routed weights and scales. The combine is
 staged into the output one column block at a time for
-``all_reduce.epilogue_staged``, so no ``[M, H]`` temporary is live. Kernel
-names gain ``-cp``.
+``all_reduce.epilogue_staged``, so no ``[M, H]`` temporary is live; on a
+chip-paired path one column chunk at a time, right before the all-reduce
+first reads it, so the combine overlaps the copies. Kernel names gain
+``-cp``.
 """
 
 import functools
@@ -226,6 +230,7 @@ def kernel_name(
     pair_rows: int = 0,
     piece_rows: int = 0,
     compact: bool = False,
+    rs_pair_rows: int = 0,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -242,6 +247,8 @@ def kernel_name(
         name += f"-pairs_{pair_rows}"
     if piece_rows:
         name += f"-pieces_{piece_rows}"
+    if rs_pair_rows:
+        name += f"-rspairs_{rs_pair_rows}"
     if fast:
         name += "-fast"
     if compact:
@@ -268,6 +275,7 @@ def can_use_moe_tp_decode_nvfp4(
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
     compact: bool = False,
+    rs_pairs: int = 0,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
     (``compact``: its compact schedule, which needs one expert per ring
@@ -328,7 +336,7 @@ def can_use_moe_tp_decode_nvfp4(
     if not all_reduce.supported(n_ranks, m, h, info):
         return False
     try:
-        spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+        spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs)
     except ValueError:
         return False
     g = group_size(i, experts)
@@ -426,6 +434,23 @@ def _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale):
             owner_ref[pl.ds(0, m), cols], shared_ref[:, cols], routed_scale
         ).astype(jnp.float32)
         out_ref[:, cols] = jnp.where(row < nv, part, 0.0).astype(out_ref.dtype)
+
+
+def _stage_partial_chunk(
+    owner_ref, shared_ref, out_ref, col_idx, cw, rows, nv, routed_scale
+):
+    """_stage_partial of column chunk col_idx (cw columns) and rows [0, rows),
+    in blocks of at most 256 columns (bounded vector registers), for
+    all_reduce.epilogue_staged's stage_chunk."""
+    sub = 256 if cw % 256 == 0 else 128
+    r = pl.ds(0, rows)
+    row = lax.broadcasted_iota(jnp.int32, (rows, sub), 0)
+    for off in range(0, cw, sub):
+        cols = pl.ds(pl.multiple_of(col_idx * cw + off, sub), sub)
+        part = _combine(owner_ref[r, cols], shared_ref[r, cols], routed_scale)
+        out_ref[r, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
+            out_ref.dtype
+        )
 
 
 def _compact_experts(
@@ -909,8 +934,20 @@ def _kernel(
             fast=fast,
             w2_n_chunk=w2_n_chunk,
         )
-        _stage_partial(owner_ref, shared_ref, out_ref, n_valid, routed_scale)
-        all_reduce.epilogue_staged(ar_spec, rank, n_valid, out_ref, ar_scr)
+        cw = h // ar_spec.n
+        all_reduce.epilogue_staged(
+            ar_spec,
+            rank,
+            n_valid,
+            out_ref,
+            ar_scr,
+            stage_all=lambda: _stage_partial(
+                owner_ref, shared_ref, out_ref, n_valid, routed_scale
+            ),
+            stage_chunk=lambda t, rows, nv: _stage_partial_chunk(
+                owner_ref, shared_ref, out_ref, t, cw, rows, nv, routed_scale
+            ),
+        )
         return
     _quantize_blocks_f32(x_ref[...], xq_ref, xs_ref)
 
@@ -1047,6 +1084,7 @@ def _kernel(
         "ag_pairs",
         "exchange_pieces",
         "compact",
+        "rs_pairs",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -1075,6 +1113,7 @@ def moe_tp_decode_nvfp4(
     ag_pairs: int = 0,
     exchange_pieces: int = 0,
     compact: bool = False,
+    rs_pairs: int = 0,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -1109,6 +1148,9 @@ def moe_tp_decode_nvfp4(
         least this many rows exchange by lane-group piece (0: none).
       compact: the compact schedule (module docstring), the same output bits
         for finite routed weights and scales; needs one expert per ring slot.
+      rs_pairs: the all-reduce's trim and full paths that exchange at least
+        this many rows reduce-scatter and all-gather by chip pairs (0: none);
+        needs mesh indices 2i and 2i + 1 on one chip.
 
     Returns:
       bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
@@ -1129,7 +1171,7 @@ def moe_tp_decode_nvfp4(
             f"w2_n_chunk {w2_n_chunk} must be positive and a multiple of "
             f"{info.num_lanes}"
         )
-    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces)
+    ar_spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, exchange_pieces, rs_pairs)
     g = group_size(i, experts)
     if compact and (g != 1 or b13 > info.num_lanes):
         raise ValueError(
@@ -1289,6 +1331,7 @@ def moe_tp_decode_nvfp4(
             ar_spec.pair_rows,
             ar_spec.piece_rows,
             compact,
+            ar_spec.rs_pair_rows,
         ),
     )(
         *metas,

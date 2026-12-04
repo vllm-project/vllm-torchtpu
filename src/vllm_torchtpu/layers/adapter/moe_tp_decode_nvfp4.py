@@ -89,6 +89,9 @@ class _OpStatics(fp8_decode._OpStatics):
     # TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: the kernel's compact schedule
     # from this many rows where it is admitted (0: never). Same output bits.
     compact_min_rows: int = 0
+    # TPU_MOE_TP_DECODE_RS_PAIRS: the all-reduce paths that exchange at least
+    # this many rows reduce-scatter and all-gather by chip pairs (0: none).
+    rs_pairs: int = 0
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -200,6 +203,7 @@ def _admit(
 
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    rs_pairs = int(envs.TPU_MOE_TP_DECODE_RS_PAIRS)
 
     def _build_statics(
         base: dict[str, Any],
@@ -267,6 +271,7 @@ def _admit(
             exchange_pieces=exchange_pieces,
             pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
             compact_min_rows=int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS),
+            rs_pairs=rs_pairs,
         )
 
     return fp8_decode._admit_common(
@@ -280,6 +285,7 @@ def _admit(
             kernel.can_use_moe_tp_decode_nvfp4,
             ag_pairs=ag_pairs,
             exchange_pieces=exchange_pieces,
+            rs_pairs=rs_pairs,
         ),
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
@@ -464,6 +470,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
             compact=compact,
+            rs_pairs=statics.rs_pairs,
         )
 
     def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
@@ -489,6 +496,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
             compact=compact,
+            rs_pairs=statics.rs_pairs,
         )
 
     return fp8_decode._make_op_body(
@@ -536,6 +544,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         log_obj=logger,
         ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
         pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
+        rs_pair_rows=int(envs.TPU_MOE_TP_DECODE_RS_PAIRS),
     )
 
 

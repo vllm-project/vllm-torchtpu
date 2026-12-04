@@ -127,9 +127,9 @@ _E0_BUFFERS: dict[tuple[str, int], torch.Tensor] = {}
 # TPU_MOE_PREFILL_ROTATED_COLLECTIVES: (chip coords, core on chip) per mesh
 # index of each op mesh the rotated collectives run over (None: XLA's).
 _ROTATED_PLACES: dict[Any, list | None] = {}
-# (rows, hidden, chip-pair rows, piece rows) of every all-reduce the
-# self-test has passed, across the TP decode MoE adapters.
-_SELFTESTED_BUCKETS: set[tuple[int, int, int, int]] = set()
+# (rows, hidden, chip-pair rows, piece rows, *other all-reduce options set) of
+# every all-reduce the self-test has passed, across the TP decode MoE adapters.
+_SELFTESTED_BUCKETS: set[tuple] = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1086,19 +1086,24 @@ def _e0_tensor(device: torch.device, experts_start: int) -> torch.Tensor:
 
 
 def _selftest(
-    topo: _Topology, buckets, device, ag_pairs: int = 0, pieces: int = 0
+    topo: _Topology,
+    buckets,
+    device,
+    ag_pairs: int = 0,
+    pieces: int = 0,
+    **ar_options: int,
 ) -> list[tuple[int, int, int]]:
     """Run the kernel's all-reduce alone for every armed (rows, hidden) and row
-    path through the op's mesh and rank operand, with the kernel's chip-pair
-    and piece settings; returns this rank's failing (rows, hidden, n_valid).
-    Collective: every rank makes the same calls."""
+    path through the op's mesh and rank operand, with the kernel's chip-pair,
+    piece and other all_reduce.make_spec settings; returns this rank's failing
+    (rows, hidden, n_valid). Collective: every rank makes the same calls."""
     n_ranks = int(topo.mesh.size)
     rank = _rank_tensor(device, topo.mesh_index)
     failures = []
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for m, h in buckets:
-            spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, pieces)
+            spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, pieces, **ar_options)
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
             mine = torch.from_numpy(x[topo.mesh_index]).to(torch.bfloat16).to(device)
@@ -1226,12 +1231,14 @@ def _arm_layers(
     ag_pairs: int = 0,
     pieces: int = 0,
     rotated: bool = False,
+    **ar_options: int,
 ) -> int:
     """Shared arm loop across TP decode MoE adapters. `ag_pairs` / `pieces`:
     the kernel's all-reduce chip-pair and piece settings, which the self-test
-    runs with (TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES); `rotated`:
-    resolve the rotated collectives' places for the split op
-    (TPU_MOE_PREFILL_ROTATED_COLLECTIVES)."""
+    runs with (TPU_MOE_TP_DECODE_AG_PAIRS / _EXCHANGE_PIECES), as with
+    `ar_options`, its other all_reduce.make_spec settings (rs_pair_rows:
+    TPU_MOE_TP_DECODE_RS_PAIRS); `rotated`: resolve the rotated collectives'
+    places for the split op (TPU_MOE_PREFILL_ROTATED_COLLECTIVES)."""
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 
     topo = _topology()  # collective: first, on every rank
@@ -1263,7 +1270,8 @@ def _arm_layers(
     ).hexdigest()[:16]
     mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
-    if plan and ag_pairs > 0:
+    ar_options = {k: v for k, v in ar_options.items() if v}
+    if plan and (ag_pairs > 0 or ar_options.get("rs_pair_rows", 0) > 0):
         assert not isinstance(topo, str)
         places = _chip_places(topo)
         all_reduce.check_chip_pairs(places)
@@ -1281,20 +1289,19 @@ def _arm_layers(
         assert not isinstance(topo, str)
         if topo.mesh not in _ROTATED_PLACES:
             _ROTATED_PLACES[topo.mesh] = _rotated_places(topo)
-    uncovered = [
-        b for b in buckets if (*b, ag_pairs, pieces) not in _SELFTESTED_BUCKETS
-    ]
+    settings = (ag_pairs, pieces, *sorted(ar_options.items()))
+    uncovered = [b for b in buckets if (*b, *settings) not in _SELFTESTED_BUCKETS]
     if plan and uncovered:
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
-        failures = _selftest(topo, uncovered, device, ag_pairs, pieces)
+        failures = _selftest(topo, uncovered, device, ag_pairs, pieces, **ar_options)
         seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
         if any(s["failures"] for s in seen):
             raise RuntimeError(
                 f"{log_tag}: the all-reduce self-test failed (per rank: mesh "
                 f"index, failing (rows, hidden, n_valid)): {seen}"
             )
-        _SELFTESTED_BUCKETS.update((*b, ag_pairs, pieces) for b in uncovered)
+        _SELFTESTED_BUCKETS.update((*b, *settings) for b in uncovered)
     for runner, adm in plan:
         assert not isinstance(topo, str)
         layer = runner.routed_experts

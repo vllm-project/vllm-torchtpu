@@ -53,6 +53,19 @@ piece's sum waits for an earlier piece's all-gather. Every element gets the
 same sum and lands in the same place, so the output bits are the same. The
 fold path (one lane group per chunk) stays serial.
 
+Chip-paired reduce-scatter (spec.rs_pair_rows): a trim or full path that
+exchanges at least rs_pair_rows rows reduce-scatters in two stages
+(_exchange_rs_pairs). Stage 1: each rank sends its chip-mate the chunks the
+mate's parity owns on every chip, and adds the mate's copy of each chunk it
+owns or forwards to its own, in f32, rounded to bf16 (the chip's sum). Stage
+2: it sends each chip sum to the rank of its parity on that chip, which adds
+its own chip's sum (kept in f32 after the same rounding) and the n / 2 - 1
+received ones in chip-slot order. So the reduce-scatter's inter-chip copies drop
+from n - 2 to n / 2 - 1 per rank, at half the bytes; the all-gather runs by
+chip pairs as above. The chip sums are rounded to bf16 once more than the flat
+sum, so the output bits differ from the flat all-reduce's (exact on integer
+inputs such as the self-test's). Needs mesh indices 2i and 2i + 1 on one chip.
+
 n_valid must be the same on every rank (one replicated value). The barrier
 semaphore gets one signal from every rank at entry and is waited for n
 signals before each path's first remote copy, so every peer's buffers are
@@ -113,6 +126,7 @@ class AllReduceSpec:
     lanes: int
     pair_rows: int = 0  # 0, tile_rows or m: fewest rows gathered by chip pairs
     piece_rows: int = 0  # 0 or fewest rows exchanged by lane-group piece
+    rs_pair_rows: int = 0  # 0, tile_rows or m: fewest rows RS'd by chip pairs
 
     @property
     def chunk(self) -> int:
@@ -135,6 +149,11 @@ class AllReduceSpec:
         pairs."""
         return 0 < self.pair_rows <= rows
 
+    def rs_pairs(self, rows: int) -> bool:
+        """Whether a trim or full path exchanging `rows` rows reduce-scatters
+        by chip pairs."""
+        return 0 < self.rs_pair_rows <= rows
+
     def pieced(self, rows: int) -> bool:
         """Whether a trim or full path exchanging `rows` rows exchanges by
         lane-group piece."""
@@ -142,12 +161,19 @@ class AllReduceSpec:
 
 
 def make_spec(
-    n: int, m: int, h: int, pair_rows: int = 0, piece_rows: int = 0
+    n: int,
+    m: int,
+    h: int,
+    pair_rows: int = 0,
+    piece_rows: int = 0,
+    rs_pair_rows: int = 0,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
     paths that exchange at least this many rows exchange by lane-group piece
-    (0: none; none when a chunk is one lane group)."""
+    (0: none; none when a chunk is one lane group). rs_pair_rows: the trim
+    and full paths that exchange at least this many rows reduce-scatter and
+    all-gather by chip pairs (_exchange_rs_pairs; 0: none)."""
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
         raise ValueError(
@@ -162,6 +188,12 @@ def make_spec(
         raise ValueError(f"the chip-pair all-gather needs an even n, not {n}")
     else:
         pair_rows = tile_rows if pair_rows <= tile_rows else m
+    if not 0 < rs_pair_rows <= m:
+        rs_pair_rows = 0
+    elif n % 2:
+        raise ValueError(f"the chip-pair reduce-scatter needs an even n, not {n}")
+    else:
+        rs_pair_rows = tile_rows if rs_pair_rows <= tile_rows else m
     lane_groups = h // n // info.num_lanes
     if not 0 < piece_rows <= m or lane_groups < 2:
         piece_rows = 0
@@ -172,7 +204,9 @@ def make_spec(
             f"the piece exchange needs at most {n} lane groups per chunk, not "
             f"{lane_groups}"
         )
-    return AllReduceSpec(n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows)
+    return AllReduceSpec(
+        n, m, h, tile_rows, info.num_lanes, pair_rows, piece_rows, rs_pair_rows
+    )
 
 
 def kernel_name(spec: AllReduceSpec) -> str:
@@ -181,6 +215,8 @@ def kernel_name(spec: AllReduceSpec) -> str:
         name += f"-pairs_{spec.pair_rows}"
     if spec.piece_rows:
         name += f"-pieces_{spec.piece_rows}"
+    if spec.rs_pair_rows:
+        name += f"-rspairs_{spec.rs_pair_rows}"
     return name
 
 
@@ -200,15 +236,50 @@ def check_chip_pairs(places) -> None:
         or len(set(chips)) != n // 2
     ):
         raise ValueError(
-            "chip-pair all-gather: mesh indices 2i and 2i + 1 must be the two "
+            "chip pairs: mesh indices 2i and 2i + 1 must be the two "
             f"cores of one chip, one pair per chip; mesh coords {chips}, "
             f"cores {cores}"
         )
 
 
+def _flat_paths(spec: AllReduceSpec) -> tuple[bool, bool]:
+    """(whether a fold path, whether a trim or full path) runs the flat
+    reduce-scatter, which receives in `recv`."""
+    trim_flat = spec.tile_rows < spec.m and not spec.rs_pairs(spec.tile_rows)
+    return spec.fold, not spec.rs_pair_rows or trim_flat
+
+
+def _recv_shape(spec: AllReduceSpec) -> tuple[int, int, int] | None:
+    """The flat reduce-scatter's receive slots: [n, m, chunk], or with chip
+    pairs only as many rows and columns as the flat paths left exchange (the
+    trim path's tile_rows rows, or the fold path's one lane group)."""
+    fold, trim_full = _flat_paths(spec)
+    if not spec.rs_pair_rows:
+        return (spec.n, spec.m, spec.chunk)
+    if not (fold or trim_full):
+        return None
+    return (spec.n, spec.tile_rows, spec.chunk if trim_full else spec.lanes)
+
+
 def _scratch_names(spec: AllReduceSpec) -> tuple[str, ...]:
+    recv = ("recv",) if _recv_shape(spec) else ()
     fold = ("q",) if spec.fold else ()
-    return ("recv", "red", *fold, "rs_send", "rs_recv", "ag_send", "ag_recv", "loc")
+    rs_pairs = (
+        ("mates", "chip_sums", "slices", "mate_send", "mate_recv")
+        if spec.rs_pair_rows
+        else ()
+    )
+    return (
+        *recv,
+        "red",
+        *fold,
+        *rs_pairs,
+        "rs_send",
+        "rs_recv",
+        "ag_send",
+        "ag_recv",
+        "loc",
+    )
 
 
 def scratch_shapes(spec: AllReduceSpec) -> list:
@@ -216,18 +287,33 @@ def scratch_shapes(spec: AllReduceSpec) -> list:
     rs_recv, ag_send: n semaphores each (with pieces, rs_recv's first
     lane_groups count the pieces); ag_recv: n, or with pieces one per (owner,
     piece) for the chip-pair forwards, the first n per sender for the flat
-    all-gather."""
+    all-gather. Chip pairs (rs_pair_rows): the mate's chunks (one slot per
+    chip, the last for my own chip), the chip sums I send and the ones I
+    receive (one slot per other chip), and their semaphores."""
     n, m, w = spec.n, spec.m, spec.chunk
-    ag_recv = n * spec.lane_groups if spec.piece_rows else n
+    pieced_flat = spec.piece_rows and _flat_paths(spec)[1]
+    ag_recv = n * spec.lane_groups if pieced_flat else n
+    recv = _recv_shape(spec)
     fold = (
         [pltpu.VMEM((spec.tile_rows, spec.h // spec.lane_groups), BF16)]
         if spec.fold
         else []
     )
+    rs_pairs = []
+    if spec.rs_pair_rows:
+        chips = n // 2
+        rs_pairs = [
+            pltpu.VMEM((chips, m, w), BF16),
+            pltpu.VMEM((chips - 1, m, w), BF16),
+            pltpu.VMEM((chips - 1, m, w), BF16),
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((chips,)),
+        ]
     return [
-        pltpu.VMEM((n, m, w), BF16),
+        *([pltpu.VMEM(recv, BF16)] if recv else []),
         pltpu.VMEM((m, w), BF16),
         *fold,
+        *rs_pairs,
         *[pltpu.SemaphoreType.DMA((n,)) for _ in range(3)],
         pltpu.SemaphoreType.DMA((ag_recv,)),
         pltpu.SemaphoreType.DMA((2,)),
@@ -239,7 +325,13 @@ def vmem_bytes(spec: AllReduceSpec, info) -> int:
     temporaries (two [m, h] matrices, k + 1 fold blocks): an estimate."""
     t = functools.partial(tiled_bytes, info=info)
     n, m, h, w = spec.n, spec.m, spec.h, spec.chunk
-    total = t((n, m, w), BF16) + t((m, w), BF16) + 2 * t((m, h), F32)
+    total = t((m, w), BF16) + 2 * t((m, h), F32)
+    recv = _recv_shape(spec)
+    if recv:
+        total += t(recv, BF16)
+    if spec.rs_pair_rows:
+        chips = n // 2
+        total += t((chips, m, w), BF16) + 2 * t((chips - 1, m, w), BF16)
     if spec.fold:
         block = (spec.tile_rows, h // spec.lane_groups)
         total += t(block, BF16) + (spec.lane_groups + 1) * t(block, F32)
@@ -430,6 +522,127 @@ def _exchange_pairs(spec, me, buf, rows, cols, s):
         copy.wait_send()
 
 
+def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
+    """All-reduce of buf ([rows, cols], in place) by chip pairs: 2-stage
+    reduce-scatter, then the chip-paired all-gather. stage_chunk(t), when
+    given, stages chunk t of buf right before its first read or send, so the
+    caller's staging overlaps the copies.
+
+    1. Stage-1 copies to my mate: the chunks its parity owns on the other
+       chips (remote chips first), then its own chunk.
+    2. As each lands, my chunk of that chip plus the mate's copy, in f32,
+       rounded to bf16, goes to the rank of my parity on that chip.
+    3. My own chunk: my copy plus the mate's in f32, rounded through bf16,
+       plus the n / 2 - 1 received chip sums in chip-slot order, rounded to
+       bf16 into buf.
+    4. The all-gather by chip pairs, each chunk of my parity forwarded to my
+       mate as it lands.
+    mates.at[slot] holds the mate's copy of my chunk on remote chip
+    (chip + slot + 1) % chips, its last slot the mate's copy of my own;
+    slices.at[slot] the chip sum from chip (chip - slot - 1) % chips."""
+    n, cw = spec.n, cols // spec.n
+    chips = n // 2
+    parity = lax.rem(me, 2)
+    chip = lax.div(me, 2)
+    mate = lax.bitwise_xor(me, 1)
+    rr = pl.ds(0, rows)
+    remote_chips = [lax.rem(chip + step, chips) for step in range(1, chips)]
+
+    def chunk(t):
+        return _cols(buf, t, cw)
+
+    def stage(t):
+        if stage_chunk is not None:
+            stage_chunk(t)
+
+    def mate_view(slot):
+        return s["mates"].at[slot, rr, pl.ds(0, cw)]
+
+    def slice_view(slot):
+        return s["slices"].at[slot, rr, pl.ds(0, cw)]
+
+    def put(src, dst, t, send_sem, recv_sem):
+        copy = pltpu.make_async_remote_copy(
+            src, dst, send_sem, recv_sem, device_id=(t,), device_id_type=_MESH
+        )
+        copy.start()
+        return copy
+
+    mate_sends = []
+    for slot, to in enumerate(remote_chips):
+        col = 2 * to + (1 - parity)
+        stage(col)
+        mate_sends.append(
+            put(
+                chunk(col),
+                mate_view(slot),
+                mate,
+                s["mate_send"].at[0],
+                s["mate_recv"].at[slot],
+            )
+        )
+    stage(mate)
+    mate_sends.append(
+        put(
+            chunk(mate),
+            mate_view(chips - 1),
+            mate,
+            s["mate_send"].at[0],
+            s["mate_recv"].at[chips - 1],
+        )
+    )
+
+    rs = []
+    for slot, to in enumerate(remote_chips):
+        col = 2 * to + parity
+        stage(col)
+        landed = mate_view(slot)
+        pltpu.make_async_copy(landed, landed, s["mate_recv"].at[slot]).wait_recv()
+        chip_sum = s["chip_sums"].at[slot, rr, pl.ds(0, cw)]
+        chip_sum[...] = (chunk(col)[...].astype(F32) + landed[...].astype(F32)).astype(
+            BF16
+        )
+        rs.append(
+            put(chip_sum, slice_view(slot), col, s["rs_send"].at[0], s["rs_recv"].at[0])
+        )
+
+    stage(me)
+    own_mate = mate_view(chips - 1)
+    pltpu.make_async_copy(own_mate, own_mate, s["mate_recv"].at[chips - 1]).wait_recv()
+    acc = chunk(me)[...].astype(F32) + own_mate[...].astype(F32)
+    acc = acc.astype(BF16).astype(F32)
+    # The mate's sends read chunks of buf, which the all-gather overwrites.
+    for copy in mate_sends:
+        copy.wait_send()
+    if chips > 1:
+        # One wait for every chip sum: they share rs_recv.at[0], and their
+        # bytes add up to the [chips - 1, rows, cw] view.
+        landed = s["slices"].at[:, rr, pl.ds(0, cw)]
+        pltpu.make_async_copy(landed, landed, s["rs_recv"].at[0]).wait_recv()
+        acc = acc + _sum_slots(lambda q: s["slices"][q, rr, pl.ds(0, cw)], chips - 1)
+    red = s["red"].at[rr, pl.ds(0, cw)]
+    red[...] = acc.astype(BF16)
+    chunk(me)[...] = red[...]
+
+    def put_ag(src, t, owner):
+        return put(src, chunk(owner), t, s["ag_send"].at[0], s["ag_recv"].at[owner])
+
+    def land(q):
+        pltpu.make_async_copy(chunk(q), chunk(q), s["ag_recv"].at[q]).wait_recv()
+
+    ag = [put_ag(red, 2 * to + parity, me) for to in remote_chips]
+    ag.append(put_ag(red, mate, me))
+    for k in range(1, chips):
+        q = lax.rem(me + (n - 2 * k), n)
+        land(q)
+        ag.append(put_ag(chunk(q), mate, q))
+    land(mate)
+    for k in range(1, chips):
+        land(lax.rem(mate + (n - 2 * k), n))
+    for copy in (*rs, *ag):
+        copy.wait_send()
+
+
 def _piece_views(spec, me, buf, rows, cols, s):
     """Views of one exchange in lane-group pieces: chunk and slot, each whole
     and by piece c (columns c * lanes .. c * lanes + lanes - 1 of the chunk),
@@ -599,10 +812,27 @@ def _exchange_pairs_pieces(spec, me, buf, rows, cols, s):
         copy.wait_send()
 
 
-def _run_path(spec, kind, me, nv, partial, out_ref, s, barrier):
+def _run_path(
+    spec,
+    kind,
+    me,
+    nv,
+    partial,
+    out_ref,
+    s,
+    barrier,
+    stage_all=None,
+    stage_chunk=None,
+):
     """One row path (fold / trim / full): stage, barrier wait, exchange.
-    partial None: out_ref already holds the staged partial (epilogue_staged)."""
+    partial None: out_ref already holds the staged partial (epilogue_staged),
+    or stage_all() stages it lazily, or, on a chip-paired path,
+    stage_chunk(t, rows, nv) one column chunk at a time."""
     m, h, tr = spec.m, spec.h, spec.tile_rows
+    paired = kind != "fold" and spec.rs_pairs(m if kind == "full" else tr)
+    by_chunk = paired and partial is None and stage_chunk is not None
+    if partial is None and stage_all is not None and not by_chunk:
+        stage_all()
     if kind == "fold":
         # Staged rows < nv hold bf16(partial), the others +0: what _masked gives.
         first = (
@@ -619,6 +849,19 @@ def _run_path(spec, kind, me, nv, partial, out_ref, s, barrier):
             _stage_rows(out_ref, partial, nv)
         buf = out_ref if rows == m else out_ref.at[pl.ds(0, rows)]
     pl.semaphore_wait(barrier, spec.n)
+    if paired:
+        if by_chunk and rows < m:
+            out_ref[pl.ds(rows, m - rows), :] = jnp.zeros((m - rows, h), out_ref.dtype)
+        _exchange_rs_pairs(
+            spec,
+            me,
+            buf,
+            rows,
+            cols,
+            s,
+            stage_chunk=(lambda t: stage_chunk(t, rows, nv)) if by_chunk else None,
+        )
+        return
     if kind != "fold" and spec.pairs(rows):
         exchange = _exchange_pairs_pieces if spec.pieced(rows) else _exchange_pairs
     elif kind != "fold" and spec.pieced(rows):
@@ -660,19 +903,43 @@ def epilogue(spec: AllReduceSpec, rank, n_valid, partial, out_ref, scr) -> None:
     _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr)
 
 
-def epilogue_staged(spec: AllReduceSpec, rank, n_valid, out_ref, scr) -> None:
-    """epilogue for a caller that has already staged its partial in out_ref:
+def epilogue_staged(
+    spec: AllReduceSpec,
+    rank,
+    n_valid,
+    out_ref,
+    scr,
+    *,
+    stage_all=None,
+    stage_chunk=None,
+) -> None:
+    """epilogue for a caller that stages its partial in out_ref itself:
     out_ref[r] = bf16(partial[r]) for r < clamp(n_valid, 0, m) and +0 for
     the other rows, the store epilogue makes first (e.g. one column block at
-    a time, so no [m, h] value is live). Plan VMEM with staged_vmem_bytes."""
+    a time, so no [m, h] value is live). Without callbacks out_ref holds it
+    already; else the path stages it, stage_all() at once or, on a
+    chip-paired path, stage_chunk(t, rows, nv) column chunk t of rows
+    [0, rows) right before its first read, so staging overlaps the copies.
+    Plan VMEM with staged_vmem_bytes."""
     if tuple(out_ref.shape) != (spec.m, spec.h):
         raise ValueError(
             f"{kernel_name(spec)}: out {out_ref.shape} != ({spec.m}, {spec.h})"
         )
-    _epilogue_paths(spec, rank, n_valid, None, out_ref, scr)
+    _epilogue_paths(
+        spec,
+        rank,
+        n_valid,
+        None,
+        out_ref,
+        scr,
+        stage_all=stage_all,
+        stage_chunk=stage_chunk,
+    )
 
 
-def _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr) -> None:
+def _epilogue_paths(
+    spec, rank, n_valid, partial, out_ref, scr, stage_all=None, stage_chunk=None
+) -> None:
     """The zero / fold / trim / full dispatch of epilogue (partial None:
     epilogue_staged)."""
     s = dict(zip(_scratch_names(spec), scr, strict=True))
@@ -682,7 +949,7 @@ def _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr) -> None:
 
     @pl.when(nv == 0)
     def _zero():
-        if partial is not None:
+        if partial is not None or stage_all is not None:
             out_ref[...] = jnp.zeros(out_ref.shape, out_ref.dtype)
         pl.semaphore_wait(barrier, spec.n)
 
@@ -691,20 +958,42 @@ def _epilogue_paths(spec, rank, n_valid, partial, out_ref, scr) -> None:
 
         @pl.when((nv > 0) & (nv <= spec.fold_rows))
         def _fold_path():
-            _run_path(spec, "fold", rank, nv, partial, out_ref, s, barrier)
+            _run_path(spec, "fold", rank, nv, partial, out_ref, s, barrier, stage_all)
 
         lo = spec.fold_rows
     if tr < m:
 
         @pl.when((nv > lo) & (nv <= tr))
         def _trim_path():
-            _run_path(spec, "trim", rank, nv, partial, out_ref, s, barrier)
+            _run_path(
+                spec,
+                "trim",
+                rank,
+                nv,
+                partial,
+                out_ref,
+                s,
+                barrier,
+                stage_all=stage_all,
+                stage_chunk=stage_chunk,
+            )
 
         lo = tr
 
     @pl.when(nv > lo)
     def _full_path():
-        _run_path(spec, "full", rank, nv, partial, out_ref, s, barrier)
+        _run_path(
+            spec,
+            "full",
+            rank,
+            nv,
+            partial,
+            out_ref,
+            s,
+            barrier,
+            stage_all=stage_all,
+            stage_chunk=stage_chunk,
+        )
 
 
 # ---------------------------------------------------------------------------
