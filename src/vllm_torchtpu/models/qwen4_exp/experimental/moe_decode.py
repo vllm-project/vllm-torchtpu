@@ -102,7 +102,7 @@ from .kernels.fused_moe_decode.kernel import (
     ar2d_applies,
     routed_tile_rows,
 )
-from .ops.jax_ops import build_jax_op
+from .ops.jax_ops import pallas_op
 
 # Not set by any served agentx config: the reference default.
 FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS = 0
@@ -449,12 +449,12 @@ def _build_op(
             rank,
         )
 
-    name = "pallas::qwen4_exp_fused_moe_decode"
+    name = "fused_moe_decode"
     if _OPS:
-        name = f"pallas::qwen4_exp_fused_moe_decode_{len(_OPS)}"
+        name = f"fused_moe_decode_{len(_OPS)}"
     # torch_tpu types the partition specs as tuples of axis names, but takes
     # (and fused_moe_ep passes) jax PartitionSpecs.
-    op = build_jax_op(
+    op = pallas_op(
         name,
         fn,
         mesh=mesh,
