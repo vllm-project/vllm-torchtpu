@@ -409,3 +409,53 @@ def test_cs_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
     torch._dynamo.reset()
     out = torch.compile(lambda *a: _cs_call(op, *a) + 1, backend="eager", fullgraph=True)(*meta)
     assert out.shape[0] == 16
+
+
+def _c32_ctx(reqs):
+    return ",".join(str(1500 + 250 * i) for i in range(reqs))
+
+
+@pytest.mark.parametrize("reqs", [12, 16, 20, 32])  # T 96 / 128 / 160 / 256 (c32 pair buckets)
+def test_pair_semaphores_balanced(reqs):
+    """j-2f9c4c80: pair+rows+mt+pk+rp left the table-row ring semaphores
+    (scratch 22) nonzero at exit (rp's entry windows, which pair mode never
+    adopts). `effective_opt` now drops rp (and es / et / cs) with pair; every
+    table-row / exchange semaphore is 0 at exit (`_CHECK_SEMS`), bitwise vs
+    the unfused call."""
+    _run("fp4", _c32_ctx(reqs), "0", "0", "checksems,shared,maxfree,bigtable,opt=pair+rows+mt+pk+rp+et+cs")
+
+
+def test_pair_rp_fault_detected():
+    """With the pair guard lifted (`_ALLOW_UNSAFE_PAIR`), rp's unwaited
+    windows show as nonzero semaphores: the check can fail."""
+    import subprocess
+    import sys
+
+    from tests.models.minimax_m3.test_msa_dcp_fused import ROOT, _WORKER
+
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS="--xla_force_host_platform_device_count=2",
+        PYTHONPATH=f"{ROOT}:{ROOT}/src",
+    )
+    res = subprocess.run(
+        [sys.executable, _WORKER, "fp4", _c32_ctx(12), "0", "0",
+         "unsafe,checksems,shared,maxfree,bigtable,opt=pair+rows+mt+pk+rp"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=3000,
+    )  # fmt: skip
+    assert res.returncode != 0 and "nonzero at exit" in res.stderr + res.stdout
+
+
+@pytest.mark.parametrize("ctx,pad", [("5000", "0"), ("5000,3000,700", "8")])
+def test_non_pair_stack_semaphores_balanced(ctx, pad):
+    """The c4 / c16 stack (no pair) keeps its table-row and exchange
+    semaphores balanced and stays bitwise."""
+    _run("fp4", ctx, pad, "0", "checksems,shared,maxfree,bigtable,opt=" + STACK)
+
+
+def test_effective_opt_guards():
+    e = msa_dcp_fused.effective_opt
+    assert e(96, "pair+rows+mt+pk+rp+et+es+cs") == {"pair", "rows", "mt", "pk"}
+    assert e(256, "rows+mt+pk+rp+et+cs") == {"rows", "mt", "pk", "rp", "et"}
+    assert e(128, "rows+mt+pk+rp+et+cs") == {"rows", "mt", "pk", "rp", "et", "cs"}

@@ -180,6 +180,10 @@ def main():
         assert not np.array_equal(alt, got_g), "given: selection ignored"
         print("OK")
         return
+    if "checksems" in modes:  # every DMA semaphore 0 at the fused call's exit
+        msa_dcp_fused._CHECK_SEMS = True
+    if "unsafe" in modes:  # keep the items pair mode drops (fault repro)
+        msa_dcp_fused._ALLOW_UNSAFE_PAIR = True
     want = run(msa_dcp.attend_and_merge, cand)
     for m in modes:  # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT for the fused calls
         if m.startswith("opt="):
