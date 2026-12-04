@@ -52,7 +52,7 @@ from vllm_torchtpu.megakernel.core.spec import (
 )
 
 from . import indexer as ix
-from .qsa_full import OFFSET, POOL, ROPE, SCALES, QSAFullBlock
+from .qsa_full import OFFSET, POOL, ROPE, SCALES, QSAFullBlock, dense_decl, dense_mm, dense_scales
 
 CK = "qsa_ck"
 CKTAB = "qsa_cktab"  # [requests, max_groups // 32] kernel pages of the FP8 carrier
@@ -282,10 +282,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
     def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
         # Declaration order is the stream's consumption order: qkvg, idx_w, then o_proj.
         qkvg, o_proj = super().weights(g, ex)
-        return [qkvg, WeightDecl(IDX_W, K=g.H, N=IDX_N, dtype=BF16), o_proj]
+        return [qkvg, dense_decl(IDX_W, g.H, IDX_N), o_proj]
 
     def smalls(self, g: Any, ex: ExecSpec) -> list[SmallField]:
-        return super().smalls(g, ex) + [SmallField("qsa_iqn", ix.IDX_DIM)]
+        return (
+            super().smalls(g, ex)
+            + [SmallField("qsa_iqn", ix.IDX_DIM)]
+            + dense_scales([(IDX_W, IDX_N)])
+        )
 
     def meta_rows(self, ex: ExecSpec) -> int:
         """Rows of the per-request tables: requests, times the QSA layers if
@@ -598,7 +602,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         MB, T, K, G = ex.MB, ex.T, self.budget, self.max_groups
         S, rot = G // 128, self.rot
         with ctx.stream.segment(lazy=False):
-            yi = rnd(ctx.stream.dmatmul(IDX_W, scr["xb"], IDX_N))
+            yi = rnd(dense_mm(ctx, slot, IDX_W, scr["xb"], IDX_N))
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         iq = ix.index_query(
@@ -727,4 +731,4 @@ class QSAFullIndexedBlock(QSAFullBlock):
             scr["xb2"][:, pl.ds(h * g.HD, g.HD)] = o.astype(BF16)
         kv.wait()
         with ctx.stream.segment(lazy=False):
-            return ctx.stream.dmatmul("o_proj", scr["xb2"], g.H)
+            return dense_mm(ctx, slot, "o_proj", scr["xb2"], g.H)

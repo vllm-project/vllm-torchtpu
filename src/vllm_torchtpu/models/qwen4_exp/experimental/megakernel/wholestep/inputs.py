@@ -289,6 +289,114 @@ def _hc_fp8(weights: dict, smalls: dict, name: str, g: Any, rows: Any, L: int) -
     smalls[f"{name}_hup_s"] = up if rows is None else _rows(up, rows, L)
 
 
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def fp4_columns(w: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """`w [..., K, N]` -> (uint32 e2m1 codes `[..., K, N]` (bit 3 = sign), f32 scales
+    `[..., N]`): absmax / 6 per column, round to nearest even (`fp4pc.quant_kn`)."""
+    wf = w.astype(F32)
+    s = jnp.max(jnp.abs(wf), axis=-2) / 6.0
+    inv = jnp.where(s > 0, 1.0 / jnp.where(s > 0, s, 1.0), 0.0)
+    y = jnp.clip(wf * inv[..., None, :], -6.0, 6.0)
+    a = jnp.abs(y)
+    mag = sum(
+        (c(a, t)).astype(jnp.uint32)
+        for c, t in (
+            (jnp.greater, 0.25),
+            (jnp.greater_equal, 0.75),
+            (jnp.greater, 1.25),
+            (jnp.greater_equal, 1.75),
+            (jnp.greater, 2.5),
+            (jnp.greater_equal, 3.5),
+            (jnp.greater, 5.0),
+        )
+    )
+    return mag + jnp.signbit(y).astype(jnp.uint32) * 8, s
+
+
+def fp4_values(codes: jax.Array) -> jax.Array:
+    """e2m1 codes -> f32 values."""
+    lut = jnp.asarray(_E2M1 + tuple(-v for v in _E2M1), F32)
+    return lut[codes.astype(jnp.int32)]
+
+
+def fp4_carrier(codes: jax.Array) -> jax.Array:
+    """codes `[..., K, N]` -> uint32 carrier `[..., K // 8, N]`: nibble j of row r is
+    element `[8r + j, n]` (`WeightDecl.packed4`, `pltpu.bitcast`'s packing)."""
+    *lead, k, n = codes.shape
+    c = codes.astype(jnp.uint32).reshape(*lead, k // 8, 8, n)
+    return sum(c[..., j, :] << (4 * j) for j in range(8))
+
+
+def fp4_round(w: jax.Array) -> jax.Array:
+    """`w` on its per-column FP4 grid (the FP4 checkpoint's values), in `w`'s dtype."""
+    c, s = fp4_columns(w)
+    return (fp4_values(c) * s[..., None, :]).astype(w.dtype)
+
+
+def fp4_round_inputs(d: dict[str, Any]) -> None:
+    """Put every dense weight of `d` the FP4 kernel reads (QWEN4_EXP_FP4_DENSE) on its
+    per-column FP4 grid, in place, so the reference sees the FP4 model. Scaled FP8
+    weights (`lin_in`, `lin_out`, `sh13`, `sh2` with `<name>_s`) become e2m1 values
+    (exact in FP8) with the FP4 scales; BF16 ones become `bf16(code * scale)`."""
+    w_l = d["inp"].w_l
+    for name, sname in (
+        ("lin_in", "lin_in_s"),
+        ("lin_out", "lin_out_s"),
+        ("sh13", "sh13_s"),
+        ("sh2", "sh2_s"),
+    ):
+        if name not in w_l:
+            continue
+        w = w_l[name]
+        eff = w.astype(F32)
+        if sname in w_l:
+            eff = eff * jnp.asarray(w_l[sname], F32)[..., None, :]
+        c, s = fp4_columns(eff)
+        w_l[name] = fp4_values(c).astype(w.dtype)
+        if sname in w_l:
+            w_l[sname] = s.astype(jnp.asarray(w_l[sname]).dtype)
+        else:
+            w_l[name] = (fp4_values(c) * s[..., None, :]).astype(w.dtype)
+    for name in ("qkvg", "o_proj", "idx_w"):
+        if name in d:
+            d[name] = fp4_round(d[name])
+    for hc in d["hc"].values():
+        for k in ("down", "inj", "up"):
+            hc[k] = fp4_round(hc[k])
+
+
+def _fp4_pack(spec: Any, ex: ExecSpec, g: Any, weights: dict, smalls: dict,
+              rows_of: Any, L: int) -> None:
+    """Replace the plan's packed-fp4 weights in `weights` by uint32 carriers and fold
+    their per-column scales into the scale small fields (QWEN4_EXP_FP4_DENSE)."""
+    from vllm_torchtpu.megakernel.core import planner
+
+    from ..models.qwen38 import fp4_dense_kinds, fp4_scale_field
+
+    p = planner.plan(spec, ex)
+    for name in fp4_dense_kinds(p):
+        if name not in weights:
+            continue
+        c, s = fp4_columns(weights[name])
+        weights[name] = fp4_carrier(c)
+        field, off = fp4_scale_field(name, g.H)
+        rows = rows_of(name)
+        s_l = s if rows is None else _rows(s, rows, L)
+        if field in smalls and name in ("lin_in", "lin_out", "sh13", "sh2"):
+            cur = jnp.asarray(smalls[field], F32)
+            if cur.ndim == 2:
+                cur = jnp.broadcast_to(cur[None], (s_l.shape[0], *cur.shape))
+            smalls[field] = cur.at[..., off : off + s.shape[-1]].multiply(s_l)
+        else:
+            cur = smalls.get(field)
+            if cur is None:
+                width = p.smalls_layout[field][1]
+                cur = jnp.zeros((s_l.shape[0], L, width), F32)
+            smalls[field] = cur.at[..., off : off + s.shape[-1]].set(s_l)
+
+
 def pack_wholestep(
     spec: Any,
     g: Qwen38Geometry,
@@ -296,11 +404,13 @@ def pack_wholestep(
     d: dict[str, Any],
     L: int,
     hc_fp8: bool = False,
+    fp4: bool = False,
 ) -> tuple[dict, dict]:
     """`(weights, states)` per-rank operands (leading `R`, not yet folded).
 
     `hc_fp8`: the layers' HC mix weights as FP8 + per-column scales (a spec built with
-    `hc_fp8=True`)."""
+    `hc_fp8=True`). `fp4`: the spec's packed-fp4 dense weights (QWEN4_EXP_FP4_DENSE)
+    as uint32 carriers with their scales (after `fp4_round_inputs(d)`)."""
     R, T = ex.R, ex.T
     hc, w_l, st_l = d["hc"], d["inp"].w_l, d["inp"].st_l
     att_rows = att_layers(g, L, d.get("first", "gdn"))
@@ -366,7 +476,17 @@ def pack_wholestep(
             else {}
         ),
     }
-    if hc_fp8:
+    if fp4:
+
+        def rows_of(name: str) -> Any:
+            if name in ("qkvg", "idx_w", "o_proj") or name.startswith("qsa_full_"):
+                return att_rows
+            if name in ("lin_in", "lin_out") or name.startswith("gdn_"):
+                return gdn_rows
+            return None
+
+        _fp4_pack(spec, ex, g, weights, smalls, rows_of, L)
+    elif hc_fp8:
         _hc_fp8(weights, smalls, "moe", g, None, L)
         _hc_fp8(weights, smalls, "qsa_full", g, att_rows, L)
         if gdn_rows:

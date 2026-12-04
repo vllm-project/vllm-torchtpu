@@ -59,9 +59,13 @@ def _run(
     zero: tuple[str, ...] = (),
     identical_experts: bool = False,
     hc_fp8: bool = False,
+    fp4: bool = False,
+    interpret: bool = True,
 ):
+    """`fp4`: QWEN4_EXP_FP4_DENSE must be set by the caller (the spec reads it); the
+    inputs go on their FP4 grid so the reference sees the FP4 model."""
     R = 2
-    ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=True, tiles=_TILES)
+    ex = ExecSpec(R=R, B=2 * T, T=T, ctx=128, interpret=interpret, tiles=_TILES)
     # Router gain: eight chained layers drift enough for a near-tied top-k router logit
     # to flip one row's expert set; the library tests use the same knob for the same
     # reason.
@@ -84,9 +88,11 @@ def _run(
                 d["hc"][name][k] = (q.astype(jnp.float32) * sc[..., None, :]).astype(
                     w.dtype
                 )
+    if fp4:
+        wi.fp4_round_inputs(d)
     ref, kv_ref = wi.wholestep_reference(G, ex, d, L)
     spec = wholestep_spec(G, R, L=L, qsa=dict(budget=BUDGET), hc_fp8=hc_fp8)
-    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, hc_fp8=hc_fp8)
+    w_mk, states = wi.pack_wholestep(spec, G, ex, d, L, hc_fp8=hc_fp8, fp4=fp4)
     mesh = Mesh(np.array(jax.devices()[:R]), ("tp",))
     pos_mk, hid_mk, w_mk, st_mk = shard_step_inputs(
         mesh, ex, d["inp"].pos, d["inp"].x, w_mk, states
@@ -157,6 +163,46 @@ def test_two_groups_fp8_hc_weights_match_reference():
     res, _, _, _, _ = _run(identical_experts=True)
     assert not np.array_equal(res8, res)
     _assert_within_budget(res8, ref8)
+
+
+def test_two_groups_fp4_dense_weights_match_reference(monkeypatch):
+    """QWEN4_EXP_FP4_DENSE: GDN in/out, shared expert, HC mix and QSA projections as
+    per-output-channel FP4 (uint32 carriers, scaled after the dot). The kernel matches
+    a reference built from the same FP4-grid weights inside the BF16 budget, every
+    dense weight is a packed carrier, and the result differs from the BF16 kernel."""
+    from vllm_torchtpu.megakernel.core import planner
+    from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+        fp4_dense_kinds,
+    )
+
+    monkeypatch.setenv("QWEN4_EXP_FP4_DENSE", "1")
+    ex = ExecSpec(R=2, B=8, T=4, ctx=128, interpret=True, tiles=_TILES)
+    kinds = set(fp4_dense_kinds(planner.plan(wholestep_spec(G, 2, L=L, qsa=dict(budget=BUDGET)), ex)))
+    want = {"lin_in", "lin_out", "sh13", "sh2", "qkvg", "o_proj"} | {
+        f"{n}_{w}" for n in ("gdn", "qsa_full", "moe") for w in ("hdn", "hup0", "hup1", "hup2", "hup3")
+    }
+    assert kinds == want, sorted(kinds ^ want)
+    res4, ref4, _, kv4, kv_ref4 = _run(identical_experts=True, fp4=True)
+    _assert_within_budget(res4, ref4)
+    for o in range(kv4.shape[1]):
+        for r in range(kv4.shape[0]):
+            _assert_within_budget(kv4[r : r + 1, o], kv_ref4[r, o], layers=4 * (o + 1))
+    monkeypatch.delenv("QWEN4_EXP_FP4_DENSE")
+    res, _, _, _, _ = _run(identical_experts=True)
+    assert not np.array_equal(res4, res)
+
+
+@pytest.mark.skipif(
+    jax.devices()[0].platform != "tpu", reason="Mosaic lowering needs a TPU"
+)
+@pytest.mark.parametrize("fp4", [False, True])
+def test_two_groups_on_tpu(monkeypatch, fp4):
+    """The same whole-step kernel lowered by Mosaic (packed-fp4 static rings: uint32
+    views of the dense pool, `pltpu.bitcast` widening); BF16 is the control."""
+    if fp4:
+        monkeypatch.setenv("QWEN4_EXP_FP4_DENSE", "1")
+    res, ref, _, _, _ = _run(identical_experts=True, fp4=fp4, interpret=False)
+    _assert_within_budget(res, ref)
 
 
 def test_two_groups_random_experts_statistical():

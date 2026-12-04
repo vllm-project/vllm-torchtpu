@@ -133,6 +133,10 @@ class StreamParams:
     dmm_unroll: int = 0
     dense_acc_pair: bool = False
     rel_fetch: bool = False
+    # Static kinds declared `WeightDecl.packed4` (uint32 carriers of eight
+    # float4_e2m1fn rows along K): their `tk` counts carrier rows, the matching
+    # activation slice is `8 * tk` wide.
+    packed4: frozenset[str] = frozenset()
 
     def layer_start_tile(self, lyr: Any) -> Any:
         """Return global static stream tile index at the start of layer `lyr`."""
@@ -497,6 +501,9 @@ def build_scratch(
         dmm_unroll=tiles.dmm_unroll,
         dense_acc_pair=tiles.dense_acc_pair,
         rel_fetch=tiles.rel_fetch,
+        packed4=frozenset(
+            k for k in p.static_kinds if p.weight_decls[k].packed4
+        ),
     )
     core_plan = CorePlan(
         plan=p,

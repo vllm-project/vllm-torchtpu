@@ -100,7 +100,7 @@ from vllm_torchtpu.megakernel.core.spec import ScratchReq, StateDecl
 from . import indexer as ix
 from . import union_attn as ua
 from .indexer import exclusive_prefix
-from .qsa_full import POOL, SCALES
+from .qsa_full import POOL, SCALES, dense_mm
 from .qsa_full_b import IDX_N, IDX_W, MTAB, NVIS
 from .qsa_full_c import (
     CK_NEW,
@@ -620,7 +620,7 @@ class _LeanMixin(_ProbeMixin):
         ctx._slot = slot
         lean, batch, recent = self.union_lean, self._bg, self._br
         with ctx.stream.sc("qsa_idx_proj", 2), ctx.stream.segment(lazy=False):
-            yi = rnd(ctx.stream.dmatmul(IDX_W, scr["xb"], IDX_N))
+            yi = rnd(dense_mm(ctx, slot, IDX_W, scr["xb"], IDX_N))
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         iq = ix.index_query(

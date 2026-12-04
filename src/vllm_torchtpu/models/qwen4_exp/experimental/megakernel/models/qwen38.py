@@ -40,7 +40,7 @@ from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule as GDNBlock
 from vllm_torchtpu.megakernel.core.modules.hc import HCSublayer
 from vllm_torchtpu.megakernel.core.modules.moe import MoEModule as MoEBlock
 from vllm_torchtpu.megakernel.core.modules.moe.params import MoEParams
-from vllm_torchtpu.megakernel.core.ops import BF16
+from vllm_torchtpu.megakernel.core.ops import BF16, U32
 from vllm_torchtpu.megakernel.core.ops import round_up as rup
 from vllm_torchtpu.megakernel.core.spec import (
     LayerType,
@@ -221,8 +221,65 @@ def moe_weight_dtypes() -> dict[str, str] | None:
     return {"e13": "fp4", "e2": "fp4"} if q_envs.QWEN4_EXP_MOE_FP4 else None
 
 
+def fp4_dense() -> bool:
+    """QWEN4_EXP_FP4_DENSE: the dense weights (GDN in/out, shared expert, HC mix,
+    QSA projections) are per-output-channel FP4, packed as uint32 carriers of eight
+    e2m1 rows along K (`WeightDecl.packed4`) and scaled after the dot like FP8."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs as q_envs
+
+    return bool(q_envs.QWEN4_EXP_FP4_DENSE)
+
+
+def fp4_decl(w: WeightDecl) -> WeightDecl:
+    """`w` as a per-output-channel FP4 weight: uint32 carrier rows of eight K rows."""
+    if w.K % 128:
+        raise ValueError(f"fp4 weight {w.name}: K={w.K} is not a multiple of 128")
+    return dataclasses.replace(w, dtype=U32, K=w.K // 8, packed4=True)
+
+
+# QWEN4_EXP_FP4_DENSE: the f32 per-column scale small field of each FP4 weight.
+_FP4_SCALE_FIELDS = {
+    "lin_in": "in_s",
+    "lin_out": "out_s",
+    "sh13": "sh13_s",
+    "sh2": "sh2_s",
+    "qkvg": "qkvg_s",
+    "idx_w": "idx_w_s",
+    "o_proj": "o_proj_s",
+}
+
+
+def fp4_dense_kinds(p: Any) -> list[str]:
+    """Static-ring weights a plan declares as per-channel FP4 carriers."""
+    return [
+        n for n, d in p.weight_decls.items() if d.packed4 and d.stream_ring == "static"
+    ]
+
+
+def fp4_scale_field(name: str, h: int) -> tuple[str, int]:
+    """`(small field, column offset)` holding the scales of FP4 weight `name`."""
+    if name in _FP4_SCALE_FIELDS:
+        return _FP4_SCALE_FIELDS[name], 0
+    pre, _, tail = name.rpartition("_")
+    if tail == "hdn":
+        return f"{pre}_hdn_s", 0
+    if tail.startswith("hup") and tail[3:].isdigit():  # <p>_hup<b>: stream b
+        return f"{pre}_hup_s", int(tail[3:]) * h
+    if tail.startswith("p") and tail[1:].isdigit() and pre.endswith("_hup"):
+        return f"{pre}_s", 2 * int(tail[1:]) * h  # <p>_hup_p<i>: streams 2i, 2i + 1
+    raise KeyError(f"no FP4 scale field for weight {name!r}")
+
+
 def _bf16(decls: list[WeightDecl], names: tuple[str, ...]) -> list[WeightDecl]:
-    return [dataclasses.replace(w, dtype=BF16) if w.name in names else w for w in decls]
+    """The checkpoint's BF16 dense weights (scales are ones); per-channel FP4 instead
+    under QWEN4_EXP_FP4_DENSE (scales from the pack)."""
+    fp4 = fp4_dense()
+    return [
+        (fp4_decl(w) if fp4 else dataclasses.replace(w, dtype=BF16))
+        if w.name in names
+        else w
+        for w in decls
+    ]
 
 
 class Qwen38GDN(GDNBlock):
@@ -287,7 +344,9 @@ def segment_spec(
     else:
         gdn_cls = Qwen38GDN
     gi = g.inner(R, L, head=True)
-    hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
+    hc = dict(
+        inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK, fp4_weights=fp4_dense()
+    )
     mixer: Any = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hc)
     moe = HCSublayer(
         Qwen38MoE(geometry=gi, moe_tp=False, weight_dtypes=moe_weight_dtypes()),

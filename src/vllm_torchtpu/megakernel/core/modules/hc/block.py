@@ -47,7 +47,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from ...exec_spec import ExecSpec
 from ...module import Module as Block
-from ...ops import BF16, F32, FP8, rmsnorm
+from ...ops import BF16, F32, FP8, U32, rmsnorm
 from ...ops import round_bf16 as rnd
 from ...ops import round_up as rup
 from ...spec import ScratchReq, SmallField, StateDecl, WeightDecl
@@ -85,6 +85,7 @@ class HCSublayer(Block):
         ar_slot: int = 0,
         fp8_weights: bool = False,
         fused_up: bool = False,
+        fp4_weights: bool = False,
     ) -> None:
         self.inner = inner
         self.gi = inner_geometry
@@ -95,7 +96,11 @@ class HCSublayer(Block):
         self.allreduce = bool(allreduce)
         self.emit_residual = bool(emit_residual)
         self.ar_slot = int(ar_slot)
-        self.fp8 = bool(fp8_weights) and self.mix
+        # `fp4_weights`: the mix weights are per-column-scaled FP4 (uint32 carriers,
+        # `WeightDecl.packed4`), scaled like FP8 through `<name>_hdn_s` / `_hup_s`;
+        # `self.fp8` then means "scaled" for every use below.
+        self.fp4 = bool(fp4_weights) and self.mix
+        self.fp8 = (bool(fp8_weights) or self.fp4) and self.mix
         self.fused_up = bool(fused_up)
         self.prefix = getattr(inner, "prefix", "")
 
@@ -134,20 +139,20 @@ class HCSublayer(Block):
         self._check(g)
         n = self.name
         if self.mix:
-            dt = FP8 if self.fp8 else BF16
+            dt = U32 if self.fp4 else FP8 if self.fp8 else BF16
+            kp = 8 if self.fp4 else 1  # packed4: K counts uint32 carrier rows
+
+            def decl(name: str, k: int, n: int) -> WeightDecl:
+                return WeightDecl(name, K=k // kp, N=n, dtype=dt, packed4=self.fp4)
+
             if self.paired_fp8_up_for(ex):
                 ups = [
-                    WeightDecl(f"{n}_hup_p{p}", K=self.k_up, N=2 * self.h, dtype=dt)
+                    decl(f"{n}_hup_p{p}", self.k_up, 2 * self.h)
                     for p in range(self.nhc // 2)
                 ]
             else:
-                ups = [
-                    WeightDecl(f"{n}_hup{b}", K=self.k_up, N=self.h, dtype=dt)
-                    for b in range(self.nhc)
-                ]
-            own = [
-                WeightDecl(f"{n}_hdn", K=self.width, N=self.n_down, dtype=dt),
-            ] + ups
+                ups = [decl(f"{n}_hup{b}", self.k_up, self.h) for b in range(self.nhc)]
+            own = [decl(f"{n}_hdn", self.width, self.n_down)] + ups
         else:
             own = [WeightDecl(f"{n}_hinj", K=self.width, N=128, dtype=BF16)]
         return own + list(self.inner.weights(self.gi, ex))

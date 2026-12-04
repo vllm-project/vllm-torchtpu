@@ -36,6 +36,7 @@ from ..models.qwen38 import (
     Qwen38Geometry,
     Qwen38MoE,
     Qwen38ResidualGeometry,
+    fp4_dense,
     moe_weight_dtypes,
 )
 from .qsa_full import QSAFullBlock
@@ -78,7 +79,9 @@ def wholestep_spec(
         gdn_cls = Qwen38GDN
     gi = g.inner(R, L)  # L = 1: one QSA layer, no GDN
     hc = dict(inner_geometry=gi, nhc=g.NHC, lowrank=g.LOWRANK)
-    hcl = dict(hc, fp8_weights=hc_fp8)  # the layers' sublayers (not the tail)
+    # The layers' sublayers (not the tail); QWEN4_EXP_FP4_DENSE makes their mix
+    # weights per-column FP4 (over `hc_fp8`).
+    hcl = dict(hc, fp8_weights=hc_fp8, fp4_weights=fp4_dense())
     gdn = HCSublayer(gdn_cls(geometry=gi), ar_slot=0, **hcl)
     if indexed is not None and step:  # stage C: + the step's own tokens and group
         from .qsa_full_c import QSAFullStepBlock, QSAFullStepGroupBlock
