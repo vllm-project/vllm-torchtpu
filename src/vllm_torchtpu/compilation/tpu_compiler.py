@@ -294,6 +294,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS",
     # Host garbage-collection timing only.
     "VLLM_TPU_GC_AT_WAITS",
+    # Worker host copies of computed prompt tokens into the input batch only.
+    "VLLM_TPU_DECODE_SKIP_PROMPT_COPY",
     # Host-side prompt path only: API-server tokenization and prompt checks,
     # the prompt ids and block hashes the engine core receives, and the form
     # of the prompts the workers receive.

@@ -323,6 +323,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEND_NEW_PROMPT_IDS: int = 0
     VLLM_TPU_PROMPT_TOKEN_ARRAY: bool = False
     VLLM_TPU_GC_AT_WAITS: bool = False
+    VLLM_TPU_DECODE_SKIP_PROMPT_COPY: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     VLLM_TPU_MTP_FUSED_INDEXSHARE: bool = True
@@ -2350,6 +2351,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
     # Host-only.
     "VLLM_TPU_GC_AT_WAITS": env_bool("VLLM_TPU_GC_AT_WAITS"),
+    # Workers: skip host copies of already-computed prompt tokens in
+    # InputBatch.add_request / swap_states / condense when no penalties, prompt
+    # logprobs, prompt embeddings, or host-context draft proposers are active,
+    # materializing lazily if a prompt-reading consumer later joins the batch
+    # (runner/decode_prompt_copy.py). Ignored with kv_load_failure_policy
+    # "recompute". Host-only.
+    "VLLM_TPU_DECODE_SKIP_PROMPT_COPY": env_bool("VLLM_TPU_DECODE_SKIP_PROMPT_COPY"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
