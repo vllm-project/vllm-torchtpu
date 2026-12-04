@@ -73,6 +73,7 @@ def test_slot_read_matches_padded_heads(
         return out, kv_cache
 
     monkeypatch.setattr(wrapper, "ragged_paged_attention", rpa)
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_SLOT_READ", True)
     rng = np.random.default_rng(23 + offset)
     args, starts = _verify_step(rng, [300, 0, 41, 129, 7], 4, 20, 16, 128, 3)
     options = dict(max_query_len=4, **({"kv_head_offset": 1} if offset else {}))
@@ -104,6 +105,9 @@ def test_bf16_rows_keep_the_padded_route(kernels, monkeypatch):  # noqa: F811
 
 def test_slots_lower_one_schedule_for_tpu7x(monkeypatch):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: TPU7X)
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_SLOT_READ", True)
+    # The served decode options: one decode-only schedule for both slots.
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", True)
     rows, columns = 32, 64
     shape = jax.ShapeDtypeStruct
     specs = (

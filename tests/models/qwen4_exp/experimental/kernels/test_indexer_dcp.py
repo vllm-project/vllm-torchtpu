@@ -139,7 +139,7 @@ def test_dcp_decode_union_is_replicated(monkeypatch, reference_kernel, case, dat
     q_lens, context, tokens = DECODE_CASES[case]
     args = inputs(len(case), q_lens, context, tokens, data)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 4)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 1024)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 1024)
     check(args, max_query_len=max(q_lens))
 
 

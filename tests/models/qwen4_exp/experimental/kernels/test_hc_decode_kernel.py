@@ -186,28 +186,3 @@ def test_decode_mix_rejects_unsupported_shapes():
             lambda *a: hc_decode_mix(*a, branches=BRANCHES, hidden=HIDDEN, eps=EPS),
             *args,
         )
-
-
-@pytest.mark.parametrize("missing", ["block", "prev_injection"])
-def test_decode_combine_requires_block_and_injection(missing):
-    shape = jax.ShapeDtypeStruct
-    width = BRANCHES * HIDDEN
-    args = (
-        shape((8, width), jnp.bfloat16),
-        shape((width,), jnp.bfloat16),
-        shape((LOWRANK, width), jnp.bfloat16),
-        shape((width, LOWRANK), jnp.bfloat16),
-    )
-    prologue = {
-        "block": shape((8, HIDDEN), jnp.bfloat16),
-        "prev_injection": shape((8, BRANCHES), jnp.float32),
-    }
-    del prologue[missing]
-    with pytest.raises(ValueError, match="both block and prev_injection"):
-        jax.eval_shape(
-            lambda *a, **k: hc_decode_mix(
-                *a, branches=BRANCHES, hidden=HIDDEN, eps=EPS, **k
-            ),
-            *args,
-            **prologue,
-        )

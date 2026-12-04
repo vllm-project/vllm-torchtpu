@@ -111,7 +111,7 @@ def token_sharded(args, size, dcp=None):
 def test_decode_token_shards_match_whole_step(
     monkeypatch, reference_topk, case, dcp_rank
 ):
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 256)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 256)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 1 << 20)
     q_lens, context, tokens, size = CASES[case]
     # Integer data: q @ k is exact in any order, so the CPU GEMM's blocking by
