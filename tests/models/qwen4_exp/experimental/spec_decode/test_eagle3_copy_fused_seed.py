@@ -21,7 +21,7 @@ seed, scatter and pad programs.
 import pytest
 import torch
 
-# TODO(DRZDONG): drop this guard once #2608, #2627, #3221, #3380, #3566, #4192 are on
+# TODO(DRZDONG): drop this guard once #2608, #4212, #3221, #3380, #3566, #4192 are on
 # main. Until then the shared code this module needs is missing there and the module is
 # skipped.
 try:
@@ -37,7 +37,7 @@ try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
 except ImportError:
     pytest.skip(
-        "needs #2608, #2627, #3221, #3380, #3566, #4192 (not on main yet)",
+        "needs #2608, #4212, #3221, #3380, #3566, #4192 (not on main yet)",
         allow_module_level=True,
     )
 
