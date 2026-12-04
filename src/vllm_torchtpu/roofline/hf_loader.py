@@ -19,6 +19,7 @@ import contextlib
 import http.client
 import importlib
 import json
+import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,8 +27,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import Literal
 
+from .chips import CHIPS, ChipSpec
 from .constants import (
     BASE_DTYPE_BYTES,
+    BF16_BYTES,
     DEFAULT_HTTP_PORT,
     DEFAULT_HTTPS_PORT,
     DEFAULT_SSM_STATE_BYTES,
@@ -39,14 +42,19 @@ from .constants import (
     HTTP_OK,
     HTTP_TIMEOUT_S,
     INT8_BYTES,
+    LAYER_TYPE_MAP,
     MXFP4_BYTES,
     NVFP4_BYTES,
     SIXTEEN_BITS,
     WEIGHT_BLOCK_DIM_LEN,
     WEIGHT_ONLY_QUANT_METHODS,
 )
-from .geometry import ModelIdentity, _first_non_none, resolve_model_identity
-from .modules import Dtypes
+from .geometry import (
+    ModelIdentity,
+    _first_non_none,
+    resolve_model_identity,
+)
+from .modules import Dtypes, HfConfigDiff
 
 _MIN_PRINTABLE_ASCII = 32
 _DEL_ASCII = 127
@@ -272,6 +280,21 @@ def load_hf_config_with_identity(
     return config, identity
 
 
+def _extract_ssm_state_dtype(
+    scopes: tuple[Mapping[str, object], ...],
+) -> tuple[float, str, Literal["config", "default"]]:
+    """Extract raw recurrent SSM state byte width, canonical label, and source."""
+    ssm_dtype_raw = _first_non_none(scopes, "mamba_ssm_dtype", "ssm_dtype")
+    if ssm_dtype_raw:
+        ssm_name = str(ssm_dtype_raw).lower().removeprefix("torch.")
+        if ssm_name not in BASE_DTYPE_BYTES:
+            msg = f"Unknown mamba_ssm_dtype: {ssm_dtype_raw!r}"
+            raise ValueError(msg)
+        canon_name = "float32" if ssm_name == "fp32" else ssm_name
+        return BASE_DTYPE_BYTES[ssm_name], canon_name, "config"
+    return DEFAULT_SSM_STATE_BYTES, "float32", "default"
+
+
 def _extract_base_and_ssm_dtypes(
     text_config: Mapping[str, object],
     config: Mapping[str, object],
@@ -292,16 +315,7 @@ def _extract_base_and_ssm_dtypes(
         msg = f"Unknown base dtype: {base_name!r}; supported: {supp}"
         raise ValueError(msg)
     base_b = BASE_DTYPE_BYTES[base_name]
-
-    ssm_dtype_raw = _first_non_none(scopes, "mamba_ssm_dtype", "ssm_dtype")
-    if ssm_dtype_raw:
-        ssm_name = str(ssm_dtype_raw).lower().removeprefix("torch.")
-        if ssm_name not in BASE_DTYPE_BYTES:
-            msg = f"Unknown mamba_ssm_dtype: {ssm_dtype_raw!r}"
-            raise ValueError(msg)
-        state_b = BASE_DTYPE_BYTES[ssm_name]
-    else:
-        state_b = DEFAULT_SSM_STATE_BYTES
+    state_b, _, _ = _extract_ssm_state_dtype(scopes)
     return base_b, state_b, base_name
 
 
@@ -497,10 +511,57 @@ def _extract_role_quant_params(
     )
 
 
+_MTP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.?\*?$")
+_LAYER_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)(?:\.\*|\*)?$")
+_MTP_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?mtp(?:\.layers(?:\.\d+)?)?\.mlp\.?\*?$")
+_LAYER_MLP_WHOLE_RE = re.compile(r"(?:.*\.)?layers\.(\d+)\.mlp(?:\.\*|\*)?$")
+_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|\*|$)")
+_ROUTER_GATE_RE = re.compile(r"(?:^|\.)(?:shared_expert_)?gate(?:\.|$|\*)")
+
+
+def _mtp_ignore_scope(
+    entry: str,
+    num_layers: int,
+) -> Literal["whole", "experts", "none"]:
+    """Classify whether an ignore pattern skips whole MTP or only MTP experts."""
+    norm = entry.strip().lower()
+    if norm in ("mtp", "mtp*", "mtp.*", "mtp.layers*") or _MTP_WHOLE_RE.fullmatch(norm):
+        return "whole"
+    if num_layers > 0:
+        whole_match = _LAYER_WHOLE_RE.fullmatch(norm)
+        if whole_match is not None and int(whole_match.group(1)) >= num_layers:
+            return "whole"
+    if _MTP_MLP_WHOLE_RE.fullmatch(norm):
+        return "experts"
+    if num_layers > 0:
+        mlp_match = _LAYER_MLP_WHOLE_RE.fullmatch(norm)
+        if mlp_match is not None and int(mlp_match.group(1)) >= num_layers:
+            return "experts"
+    idx_match = _LAYER_INDEX_RE.search(norm) if num_layers > 0 else None
+    in_mtp_scope = "mtp" in norm or (
+        idx_match is not None and int(idx_match.group(1)) >= num_layers
+    )
+    is_experts_only = (
+        in_mtp_scope
+        and "experts" in norm
+        and "shared_expert" not in norm
+        and _ROUTER_GATE_RE.search(norm) is None
+        and "norm" not in norm
+    )
+    return "experts" if is_experts_only else "none"
+
+
+def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
+    """Return whether one ignore pattern skips whole MTP or MTP routed experts."""
+    return _mtp_ignore_scope(entry, num_layers) != "none"
+
+
 def _extract_ignored_modules(
     qcfg: Mapping[str, object],
-) -> tuple[bool, bool, bool]:
-    """Detect whether attention, lm_head, and aux layers skip quantization."""
+    *,
+    num_layers: int = 0,
+) -> tuple[bool, bool, bool, Literal["whole", "experts", "none"]]:
+    """Detect whether attention, lm_head, aux, and MTP layers skip quantization."""
     ign_raw = (
         qcfg.get("modules_to_not_convert")
         or qcfg.get("ignore")
@@ -554,7 +615,13 @@ def _extract_ignored_modules(
         if has_ign_list
         else not bool(qcfg.get("quantize_aux", False))
     )
-    return attn_ignored, lm_ignored, aux_ignored
+    mtp_scopes = {_mtp_ignore_scope(x, num_layers) for x in ignored}
+    mtp_scope: Literal["whole", "experts", "none"] = (
+        "whole"
+        if "whole" in mtp_scopes
+        else ("experts" if "experts" in mtp_scopes else "none")
+    )
+    return attn_ignored, lm_ignored, aux_ignored, mtp_scope
 
 
 def _derive_nvfp4_dense(
@@ -969,8 +1036,226 @@ def _parse_kv_cache_scheme(
     raise ValueError(msg)
 
 
-def dtypes_from_hf_config(config: Mapping[str, object]) -> Dtypes:
-    """Derive Dtypes from torch_dtype, quantization_config, and ignored module lists."""
+def _classify_recurrent_family(
+    text_config: Mapping[str, object],
+    config: Mapping[str, object],
+) -> Literal["kda", "gdn", "none"]:
+    """Classify recurrent state family from HF config without geometry validation."""
+    scopes = (text_config, config) if text_config is not config else (text_config,)
+    raw_layers = _first_non_none(scopes, "layer_types")
+    mapped_families: set[str] = set()
+    if isinstance(raw_layers, Sequence) and not isinstance(raw_layers, (str, bytes)):
+        for tok in raw_layers:
+            norm = str(tok).strip().lower()
+            mapped = LAYER_TYPE_MAP.get(norm)
+            if mapped is not None:
+                mapped_families.add(mapped)
+    model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+    if (
+        "kda" in mapped_families
+        or any(tok in model_type for tok in ("kda", "kimi_linear", "kimi_k3"))
+        or isinstance(_first_non_none(scopes, "linear_attn_config"), Mapping)
+        or _first_non_none(scopes, "kda_num_heads") is not None
+    ):
+        return "kda"
+    hybrid_pattern = str(_first_non_none(scopes, "hybrid_override_pattern") or "")
+    if (
+        "gdn" in mapped_families
+        or "M" in hybrid_pattern
+        or _first_non_none(scopes, "linear_num_value_heads") is not None
+        or _first_non_none(scopes, "linear_num_key_heads") is not None
+    ):
+        return "gdn"
+    return "none"
+
+
+_StateSrc = Literal["quantization_config", "config", "default"]
+_ResolvedStateSrc = Literal[
+    "quantization_config", "config", "tpu_serving_bound", "flag", "default"
+]
+
+
+@dataclass(frozen=True, slots=True)
+class _RawRoleDtypes:
+    """Raw HuggingFace role precisions prior to TPU serving-bound overrides."""
+
+    w_dense: float
+    w_expert: float
+    w_aux: float
+    kv_b: float
+    kv_dt: str
+    kv_explicit: bool
+    conv_b: float
+    router_b: float
+    lm_head: float
+    act_mode: Literal["a4", "a8", "a16"]
+    w_dense_src: Literal["quantization_config", "flag", "default"]
+    w_expert_src: Literal["quantization_config", "flag", "default"]
+    w_dense_dt: str
+    w_expert_dt: str
+    w_aux_dt: str = "bfloat16"
+    w_mtp: float | None = None
+    w_mtp_dtype: str | None = None
+    w_mtp_scope: Literal["whole", "experts"] | None = None
+
+
+def _extract_raw_role_dtypes(
+    qcfg: Mapping[str, object],
+    base_b: float,
+    base_name: str,
+    *,
+    num_layers: int = 0,
+) -> _RawRoleDtypes:
+    """Extract raw HuggingFace per-role byte widths and dtype labels."""
+    if not qcfg:
+        act_mode: Literal["a4", "a8", "a16"] = "a8" if base_b <= FP8_BYTES else "a16"
+        return _RawRoleDtypes(
+            w_dense=base_b,
+            w_expert=base_b,
+            w_aux=base_b,
+            kv_b=base_b,
+            kv_dt=base_name,
+            kv_explicit=False,
+            conv_b=base_b,
+            router_b=base_b,
+            lm_head=base_b,
+            act_mode=act_mode,
+            w_dense_src="default",
+            w_expert_src="default",
+            w_dense_dt=base_name,
+            w_expert_dt=base_name,
+            w_aux_dt=base_name,
+            w_mtp=None,
+            w_mtp_dtype=None,
+        )
+    dense_qp, expert_qp = _extract_role_quant_params(qcfg)
+    attn_ignored, lm_ignored, aux_ignored, mtp_scope = _extract_ignored_modules(
+        qcfg, num_layers=num_layers
+    )
+    fp8_b_dense = _fp8_block_bytes(qcfg, dense_qp)
+    fp8_b_expert = _fp8_block_bytes(qcfg, expert_qp)
+    w_dense, w_expert = _derive_quantized_weight_bytes(
+        (dense_qp, expert_qp),
+        (fp8_b_dense, fp8_b_expert),
+        base_b,
+        qcfg,
+        attn_ignored=attn_ignored,
+    )
+    kv_b, kv_dt, kv_explicit = _parse_kv_cache_scheme(qcfg, base_b, base_name)
+    quant_conv = bool(qcfg.get("quantize_conv", False))
+    quant_router = bool(qcfg.get("quantize_router", False)) or (
+        bool(qcfg.get("quantize_aux", False)) and not aux_ignored
+    )
+    w_dense_dt = _derive_dense_dtype_name(
+        dense_qp, qcfg, (w_dense, fp8_b_dense), base_name, attn_ignored=attn_ignored
+    )
+    return _RawRoleDtypes(
+        w_dense=w_dense,
+        w_expert=w_expert,
+        w_aux=base_b if aux_ignored else w_dense,
+        kv_b=kv_b,
+        kv_dt=kv_dt,
+        kv_explicit=kv_explicit,
+        conv_b=w_dense if quant_conv else base_b,
+        router_b=w_dense if quant_router else base_b,
+        lm_head=base_b if lm_ignored else w_dense,
+        act_mode=_derive_activation_mode(dense_qp, expert_qp, qcfg),
+        w_dense_src="quantization_config",
+        w_expert_src="quantization_config",
+        w_dense_dt=w_dense_dt,
+        w_expert_dt=_derive_expert_dtype_name(
+            expert_qp, qcfg, w_expert, fp8_b_expert, base_name
+        ),
+        w_aux_dt=base_name if aux_ignored else w_dense_dt,
+        w_mtp=base_b if mtp_scope != "none" else None,
+        w_mtp_dtype=base_name if mtp_scope != "none" else None,
+        w_mtp_scope=None if mtp_scope == "none" else mtp_scope,
+    )
+
+
+def _apply_tpu_serving_bound_policy(
+    recurrent_family: str,
+    raw_kv: tuple[float, str, bool],
+    raw_state: tuple[float, str, _StateSrc],
+    chip: ChipSpec | None,
+) -> tuple[
+    tuple[
+        float,
+        str,
+        Literal["quantization_config", "tpu_serving_bound", "flag", "default"],
+    ],
+    tuple[float, str, _ResolvedStateSrc],
+    tuple[HfConfigDiff, ...],
+]:
+    """Apply TPU theoretical serving-bound KV/GDN precisions and record diffs."""
+    kv_b, kv_dt, kv_explicit = raw_kv
+    kv_src: Literal["quantization_config", "tpu_serving_bound", "flag", "default"] = (
+        "quantization_config" if kv_explicit else "default"
+    )
+    state_b, state_dt, state_src = raw_state
+    resolved_state_src: _ResolvedStateSrc = state_src
+    diffs: list[HfConfigDiff] = []
+
+    eff_chip = chip or CHIPS["tpu7x"]
+    if (
+        kv_b > FP8_BYTES
+        and eff_chip.fp8_flops > 0.0
+        and eff_chip.supports_fp8_matmul is not False
+    ):
+        hf_kv_desc = kv_dt if kv_explicit else f"{kv_dt} (unset)"
+        diffs.append(
+            HfConfigDiff(
+                field="kv_dtype",
+                hf_config=hf_kv_desc,
+                effective="fp8",
+                source="tpu_serving_bound",
+                reason=(
+                    f"Chip {eff_chip.name} supports FP8 matmul; TPU theoretical "
+                    "serving bound assumes FP8 KV cache unless HF config "
+                    "specifies a narrower scheme or --kv-dtype overrides."
+                ),
+            )
+        )
+        kv_b = FP8_BYTES
+        kv_dt = "fp8"
+        kv_src = "tpu_serving_bound"
+
+    if recurrent_family == "gdn" and state_b > BF16_BYTES:
+        hf_state_desc = (
+            f"{state_dt} (mamba_ssm_dtype)"
+            if state_src == "config"
+            else f"{state_dt} (unset)"
+        )
+        diffs.append(
+            HfConfigDiff(
+                field="state_dtype",
+                hf_config=hf_state_desc,
+                effective="bf16",
+                source="tpu_serving_bound",
+                reason=(
+                    "GDN recurrent state runs at BF16 under the TPU theoretical "
+                    "serving bound unless overridden via --state-dtype."
+                ),
+            )
+        )
+        state_b = BF16_BYTES
+        state_dt = "bf16"
+        resolved_state_src = "tpu_serving_bound"
+
+    return (
+        (kv_b, kv_dt, kv_src),
+        (state_b, state_dt, resolved_state_src),
+        tuple(diffs),
+    )
+
+
+def dtypes_from_hf_config(
+    config: Mapping[str, object],
+    *,
+    chip: ChipSpec | None = None,
+    serving_bound: bool = True,
+) -> Dtypes:
+    """Derive Dtypes from HF quantization config and TPU theoretical serving bounds."""
     text_config = _as_mapping(config.get("text_config")) or config
     scopes = (text_config, config) if text_config is not config else (text_config,)
     qcfg = _as_mapping(_first_non_none(scopes, "quantization_config"))
@@ -980,88 +1265,50 @@ def dtypes_from_hf_config(config: Mapping[str, object]) -> Dtypes:
     raw_expert_dt = _first_non_none(scopes, "expert_dtype")
     if raw_expert_dt and len(qcfg) > 0 and "expert_dtype" not in qcfg:
         qcfg = {**qcfg, "expert_dtype": raw_expert_dt}
-    has_qcfg = len(qcfg) > 0
 
-    base_b, state_b, base_name = _extract_base_and_ssm_dtypes(
-        text_config, config, has_qcfg=has_qcfg
+    num_layers = _to_int(_first_non_none(scopes, "num_hidden_layers", "num_layers"))
+    base_b, _, base_name = _extract_base_and_ssm_dtypes(
+        text_config, config, has_qcfg=len(qcfg) > 0
     )
-    if not has_qcfg:
-        act_mode = "a8" if base_b <= FP8_BYTES else "a16"
-        return Dtypes(
-            w_dense=base_b,
-            w_expert=base_b,
-            w_aux=base_b,
-            kv=base_b,
-            state=state_b,
-            conv=base_b,
-            router=base_b,
-            lm_head=base_b,
-            act=act_mode,
-            w_dense_source="default",
-            w_expert_source="default",
-            kv_source="default",
-            w_dense_dtype=base_name,
-            w_expert_dtype=base_name,
-            kv_dtype=base_name,
+    raw_state = _extract_ssm_state_dtype(scopes)
+    raw_roles = _extract_raw_role_dtypes(qcfg, base_b, base_name, num_layers=num_layers)
+    if serving_bound:
+        (kv_b, kv_dt, kv_src), (state_b, state_dt, state_src), diffs = (
+            _apply_tpu_serving_bound_policy(
+                _classify_recurrent_family(text_config, config),
+                (raw_roles.kv_b, raw_roles.kv_dt, raw_roles.kv_explicit),
+                raw_state,
+                chip,
+            )
         )
-
-    dense_qp, expert_qp = _extract_role_quant_params(qcfg)
-    attn_ignored, lm_ignored, aux_ignored = _extract_ignored_modules(qcfg)
-    fp8_b_dense = _fp8_block_bytes(qcfg, dense_qp)
-    fp8_b_expert = _fp8_block_bytes(qcfg, expert_qp)
-
-    w_dense, w_expert = _derive_quantized_weight_bytes(
-        (dense_qp, expert_qp),
-        (fp8_b_dense, fp8_b_expert),
-        base_b,
-        qcfg,
-        attn_ignored=attn_ignored,
-    )
-
-    kv_b, kv_dt, kv_explicit = _parse_kv_cache_scheme(qcfg, base_b, base_name)
-
-    quant_conv = bool(qcfg.get("quantize_conv", False))
-    conv_b = w_dense if quant_conv else base_b
-
-    quant_router = bool(qcfg.get("quantize_router", False)) or (
-        bool(qcfg.get("quantize_aux", False)) and not aux_ignored
-    )
-    router_b = w_dense if quant_router else base_b
-
-    act_mode = _derive_activation_mode(dense_qp, expert_qp, qcfg)
-
-    w_dense_src: Literal["quantization_config", "flag", "default"] = (
-        "quantization_config"
-    )
-    w_dense_dt = _derive_dense_dtype_name(
-        dense_qp, qcfg, (w_dense, fp8_b_dense), base_name, attn_ignored=attn_ignored
-    )
-
-    w_expert_src: Literal["quantization_config", "flag", "default"] = (
-        "quantization_config"
-    )
-    w_expert_dt = _derive_expert_dtype_name(
-        expert_qp, qcfg, w_expert, fp8_b_expert, base_name
-    )
-
-    kv_src: Literal["quantization_config", "flag", "default"] = (
-        "quantization_config" if kv_explicit else "default"
-    )
+    else:
+        kv_b = raw_roles.kv_b
+        kv_dt = raw_roles.kv_dt
+        kv_src = "quantization_config" if raw_roles.kv_explicit else "default"
+        state_b, state_dt, state_src = raw_state
+        diffs = ()
 
     return Dtypes(
-        w_dense=w_dense,
-        w_expert=w_expert,
-        w_aux=base_b if aux_ignored else w_dense,
+        w_dense=raw_roles.w_dense,
+        w_expert=raw_roles.w_expert,
+        w_aux=raw_roles.w_aux,
         kv=kv_b,
         state=state_b,
-        conv=conv_b,
-        router=router_b,
-        lm_head=base_b if lm_ignored else w_dense,
-        act=act_mode,
-        w_dense_source=w_dense_src,
-        w_expert_source=w_expert_src,
+        conv=raw_roles.conv_b,
+        router=raw_roles.router_b,
+        lm_head=raw_roles.lm_head,
+        act=raw_roles.act_mode,
+        w_dense_source=raw_roles.w_dense_src,
+        w_expert_source=raw_roles.w_expert_src,
         kv_source=kv_src,
-        w_dense_dtype=w_dense_dt,
-        w_expert_dtype=w_expert_dt,
+        w_dense_dtype=raw_roles.w_dense_dt,
+        w_expert_dtype=raw_roles.w_expert_dt,
+        w_aux_dtype=raw_roles.w_aux_dt,
         kv_dtype=kv_dt,
+        state_source=state_src,
+        state_dtype=state_dt,
+        hf_config_diffs=diffs,
+        w_mtp=raw_roles.w_mtp,
+        w_mtp_dtype=raw_roles.w_mtp_dtype,
+        w_mtp_scope=raw_roles.w_mtp_scope,
     )

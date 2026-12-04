@@ -62,6 +62,17 @@ _DIST_SAMPLING_SCALAR_BYTES: float = 2.0 * FP32_BYTES
 
 
 @dataclass(frozen=True, slots=True)
+class HfConfigDiff:
+    """Record TPU serving-bound or CLI flag overrides differing from HF config."""
+
+    field: str
+    hf_config: str
+    effective: str
+    source: Literal["tpu_serving_bound", "flag"]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class Dtypes:
     """Element widths in bytes for each tensor role and activation peak."""
 
@@ -76,10 +87,113 @@ class Dtypes:
     act: Literal["a4", "a8", "a16"] = "a8"
     w_dense_source: Literal["quantization_config", "flag", "default"] = "default"
     w_expert_source: Literal["quantization_config", "flag", "default"] = "default"
-    kv_source: Literal["quantization_config", "flag", "default"] = "default"
+    kv_source: Literal[
+        "quantization_config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
     w_dense_dtype: str = "bfloat16"
     w_expert_dtype: str = "bfloat16"
+    w_aux_dtype: str = "bfloat16"
     kv_dtype: str = "bfloat16"
+    state_source: Literal[
+        "quantization_config", "config", "tpu_serving_bound", "flag", "default"
+    ] = "default"
+    state_dtype: str = "float32"
+    hf_config_diffs: tuple[HfConfigDiff, ...] = ()
+    w_mtp: float | None = None
+    w_mtp_dtype: str | None = None
+    w_mtp_scope: Literal["whole", "experts"] | None = None
+    w_mtp_dense: float | None = None
+    w_mtp_dense_dtype: str | None = None
+    w_mtp_expert: float | None = None
+    w_mtp_expert_dtype: str | None = None
+    w_mtp_aux: float | None = None
+
+
+def _infer_mtp_role_label(
+    width_bytes: float,
+    explicit_label: str | None,
+    fallback_label: str,
+) -> str:
+    """Return explicit or width-inferred dtype label for an MTP role."""
+    if explicit_label:
+        return explicit_label
+    if width_bytes >= BF16_BYTES:
+        return "bfloat16"
+    if width_bytes >= FP8_BYTES:
+        return "fp8"
+    return fallback_label
+
+
+def resolve_mtp_dtypes(dtypes: Dtypes) -> Dtypes:
+    """Resolve effective role weights, labels, and activations for MTP draft passes."""
+    if dtypes.w_mtp is not None:
+        mtp_label = _infer_mtp_role_label(
+            dtypes.w_mtp, dtypes.w_mtp_dtype, dtypes.w_expert_dtype
+        )
+        if dtypes.w_mtp_scope == "experts":
+            eff_dense = dtypes.w_dense
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_aux
+            dense_label = dtypes.w_dense_dtype
+            expert_label = mtp_label
+            aux_label = dtypes.w_aux_dtype
+        else:
+            eff_dense = dtypes.w_mtp
+            eff_expert = dtypes.w_mtp
+            eff_aux = dtypes.w_mtp
+            dense_label = mtp_label
+            expert_label = mtp_label
+            aux_label = mtp_label
+    elif (
+        dtypes.w_mtp_dense is not None
+        or dtypes.w_mtp_expert is not None
+        or dtypes.w_mtp_aux is not None
+    ):
+        eff_dense = (
+            dtypes.w_mtp_dense if dtypes.w_mtp_dense is not None else dtypes.w_dense
+        )
+        eff_expert = (
+            dtypes.w_mtp_expert if dtypes.w_mtp_expert is not None else dtypes.w_expert
+        )
+        eff_aux = dtypes.w_mtp_aux if dtypes.w_mtp_aux is not None else dtypes.w_aux
+        dense_label = (
+            _infer_mtp_role_label(
+                eff_dense, dtypes.w_mtp_dense_dtype, dtypes.w_dense_dtype
+            )
+            if dtypes.w_mtp_dense is not None
+            else dtypes.w_dense_dtype
+        )
+        expert_label = (
+            _infer_mtp_role_label(
+                eff_expert, dtypes.w_mtp_expert_dtype, dtypes.w_expert_dtype
+            )
+            if dtypes.w_mtp_expert is not None
+            else dtypes.w_expert_dtype
+        )
+        aux_label = (
+            _infer_mtp_role_label(eff_aux, None, dtypes.w_aux_dtype)
+            if dtypes.w_mtp_aux is not None
+            else dtypes.w_aux_dtype
+        )
+    else:
+        return dtypes
+
+    min_mtp_weight = min(eff_dense, eff_expert)
+    mtp_act: Literal["a4", "a8", "a16"] = (
+        "a16"
+        if min_mtp_weight >= BF16_BYTES
+        else ("a8" if min_mtp_weight >= FP8_BYTES else dtypes.act)
+    )
+    return replace(
+        dtypes,
+        w_dense=eff_dense,
+        w_expert=eff_expert,
+        w_aux=eff_aux,
+        w_dense_dtype=dense_label,
+        w_expert_dtype=expert_label,
+        w_aux_dtype=aux_label,
+        act=mtp_act,
+    )
 
 
 def activation_wire_bytes(act: str) -> float:
@@ -3079,3 +3193,31 @@ def pass_costs(
     out.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
 
     return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutAxes:
+    """Parallelism axis degrees formatted into a canonical layout label."""
+
+    tp: int = 1
+    dp: int = 1
+    ep: int = 1
+    pp: int = 1
+    pcp: int = 1
+    kv_split: int = 1
+
+
+def format_layout_label(axes: LayoutAxes | Parallel) -> str:
+    """Format non-1 parallelism axes joined with ' x ' (returns 'TP1' when all 1)."""
+    parts: list[str] = []
+    for prefix, degree in (
+        ("TP", axes.tp),
+        ("DP", axes.dp),
+        ("EP", axes.ep),
+        ("PP", axes.pp),
+        ("PCP", axes.pcp),
+        ("DCP", axes.kv_split),
+    ):
+        if degree > 1:
+            parts.append(f"{prefix}{degree}")
+    return " x ".join(parts) if parts else "TP1"
