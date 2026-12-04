@@ -1087,6 +1087,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MOE_FUSED_EP_KERNEL_IMPL=push: ship the expert kernel's result tiles
     # through its HBM contribution slab instead of straight from VMEM, so the
     # remote pushes do not hold a VMEM staging slot while the fabric drains.
+    # The decode build ships from VMEM (push kernel DECODE_PUSH_TOKENS).
     "MOE_FUSED_EP_PUSH_HBM_STAGING": env_bool(
         "MOE_FUSED_EP_PUSH_HBM_STAGING", default=True
     ),

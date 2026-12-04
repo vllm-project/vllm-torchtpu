@@ -51,6 +51,8 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     run_tables,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+    DECODE_HEIGHT_RUNGS,
+    DECODE_PUSH_TOKENS,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
@@ -416,11 +418,13 @@ def fused_ep_moe_push(
     and a value above the experts per shard is clamped to it with a warning.
     `tc_exchange` runs the routing exchange as a TensorCore remote-DMA kernel
     instead of XLA's all-gather. `height_rungs_override` is the tile-height
-    ladder's rung count (0 = the default; see kernel.tile_height_rungs).
+    ladder's rung count or its heights (0 = the default; see
+    kernel.tile_height_rungs and kernel.DECODE_HEIGHT_RUNGS).
     `tail_barrier=False` drops the kernel's closing all-pairs barrier (see
     kernel._build_push_moe_kernel), `onehot_slots` maps the layout's
     slots without gathers (see `_to_slots`), `hbm_staging` ships result
-    tiles through the HBM contribution slab and `dispatch_ahead` is how many
+    tiles through the HBM contribution slab (ignored, even when True, by the
+    decode build: see kernel.DECODE_PUSH_TOKENS) and `dispatch_ahead` is how many
     visit positions the TensorCore's dispatch pushes run ahead of its compute
     (see the kernel), `matmul_scale_repeat` builds the scale slab's per-pair
     activation scales with `_repeat_bits` instead of jnp.repeat, and
@@ -671,9 +675,22 @@ def fused_ep_moe_push(
         raise ValueError(
             "exchange_row_gather needs the TensorCore exchange (tc_exchange)"
         )
-    height_rungs_override = int(height_rungs_override)
+    if not isinstance(height_rungs_override, tuple):
+        height_rungs_override = int(height_rungs_override)
     tail_barrier = bool(tail_barrier)
     hbm_staging = bool(hbm_staging)
+    if (
+        t_local <= DECODE_PUSH_TOKENS
+        and height_rungs_override == 0
+        and capacity == DECODE_HEIGHT_RUNGS[-1]
+    ):
+        # The decode build: its ladder, and tiles shipped straight from VMEM,
+        # since at these sizes the fabric is never the busy resource the
+        # staging slab keeps the tile loop off (see the kernel's
+        # `hbm_staging`). A caller that sets its own ladder (the DSpark
+        # drafter's tuning) keeps the build it asked for.
+        height_rungs_override = DECODE_HEIGHT_RUNGS
+        hbm_staging = False
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
     kfn = build_push_moe_kernel(

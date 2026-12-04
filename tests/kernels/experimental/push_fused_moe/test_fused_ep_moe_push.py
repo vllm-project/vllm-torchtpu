@@ -750,6 +750,48 @@ def test_served_dims_program_knobs_are_bit_exact(shape):
     assert _rel(wrong, want) > CONTROL_BOUND
 
 
+def test_served_dims_decode_ladder_is_bit_exact():
+    """A decode-sized step (16 rows a shard) takes the decode ladder and ships
+    its tiles from VMEM; every ladder gives the same bits. Hot experts carry
+    rows from every shard, so the 16-, 64- and 128-row bodies all run."""
+    g_local, rows, topk = 48, 16, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 111, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 112, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    gating = gating.at[1::3].set(-jnp.inf)  # padded rows route nowhere
+    bias = np.zeros(e_total, np.float32)
+    bias[np.random.default_rng(113).choice(e_total, 3, replace=False)] = 3.0
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        hbm_staging=True,
+    )
+    want = np.asarray(fused_ep_moe_push(x, *weights, gating, **common))
+    assert np.isfinite(want.astype(np.float32)).all()
+    for rungs in (1, 2, 4, (32, 128)):
+        got = fused_ep_moe_push(
+            x, *weights, gating, height_rungs_override=rungs, **common
+        )
+        np.testing.assert_array_equal(np.asarray(got), want, err_msg=str(rungs))
+    wrong = fused_ep_moe_push(x, *_roll(weights), gating, **common)
+    assert _rel(wrong, want) > CONTROL_BOUND
+
+
 # The MoE-front switches change no arithmetic.
 FRONT_SWITCHES = (
     "matmul_scale_repeat",

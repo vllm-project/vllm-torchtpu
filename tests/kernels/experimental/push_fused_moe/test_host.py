@@ -776,3 +776,19 @@ def test_wide_pair_tables_admit_only_their_sizes():
     assert not wide_pair_tables_apply(288, 6, 64)  # not whole [8, 128] tiles
     assert not wide_pair_tables_apply(16384, 6, 256)  # rows overflow 16 bits
     assert WIDE_PAIRS_MAX < 1 << 15
+
+
+def test_tile_height_ladders():
+    """An int override is an equally spaced ladder; a tuple is taken as the
+    heights themselves, which must rise to the tile height in whole blocks."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+        DECODE_HEIGHT_RUNGS,
+        tile_height_rungs,
+    )
+
+    assert tile_height_rungs(128) == (64, 128)
+    assert tile_height_rungs(128, 4) == (32, 64, 96, 128)
+    assert tile_height_rungs(128, DECODE_HEIGHT_RUNGS) == DECODE_HEIGHT_RUNGS
+    for bad in ((64, 16, 128), (16, 64), (16, 16, 128), (15, 128), (0, 128)):
+        with pytest.raises(ValueError):
+            tile_height_rungs(128, bad)

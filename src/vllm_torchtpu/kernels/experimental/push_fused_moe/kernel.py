@@ -80,6 +80,14 @@ N_DISPATCH_TABLES = 2
 # slope at the served g25 / g9 shapes on eight shards: 271 -> 257 and
 # 130 -> 116 us a call, bit-exact).
 HEIGHT_RUNGS = 2
+# A decode-sized build (push_tokens <= DECODE_PUSH_TOKENS) gets its own ladder:
+# its experts mostly carry a handful of rows, and the 16-row body takes about
+# 0.5 us less per visited expert than the 64-row one (decode layer at the
+# served DSv4.1 dims, one requesting rank, 1-7 experts on the busiest owner:
+# 5.56 -> 5.0 us per expert, bit-exact); the 64 and 128 rungs keep the
+# heavier tiles of a full 64-row bucket where they were.
+DECODE_PUSH_TOKENS = 64
+DECODE_HEIGHT_RUNGS = (16, 64, 128)
 
 
 class _CopyGroup:
@@ -103,8 +111,18 @@ def tile_height_rungs(tile_m, override=0):
     v2 emits the ladder only where a routed expert is expected to fit in one
     tile (rows_alloc <= ep * g_local * tile_m); this build always emits it,
     which is what the push dispatch was measured with. `override` (0 = the
-    default HEIGHT_RUNGS) is the rung count the caller chose.
+    default HEIGHT_RUNGS) is the rung count the caller chose, or a tuple of
+    rising heights ending at tile_m (DECODE_HEIGHT_RUNGS).
     """
+    if isinstance(override, tuple):
+        if (
+            list(override) != sorted(set(override))
+            or override[0] <= 0
+            or override[-1] != tile_m
+            or any(h % ROWBLK for h in override)
+        ):
+            raise ValueError(f"tile heights {override} must rise to {tile_m}")
+        return override
     rungs = override or HEIGHT_RUNGS
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
