@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from vllm_torchtpu.rl.weight_conversion import (
+from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
     OpSpec,
