@@ -930,6 +930,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS": env_nonnegative_int(
         "VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS", 0
     ),
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     "VLLM_TPU_VERIFY_FUSED": env_bool("VLLM_TPU_VERIFY_FUSED"),
     "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS": env_bool(
         "VLLM_TPU_VERIFY_FUSED_READ_OFFSETS"
@@ -941,6 +943,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_ZERO_PADDED_SEQ_LENS": env_bool("VLLM_TPU_ZERO_PADDED_SEQ_LENS"),
 }
+
+
+def raw_env(env_name: str) -> str | None:
+    """Raw environment value (or None when unset) for diagnostic bind lines."""
+    return os.environ.get(env_name)  # experimental-env-read: served reference flags
 
 
 def __getattr__(name: str) -> Any:
