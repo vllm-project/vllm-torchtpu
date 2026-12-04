@@ -344,7 +344,45 @@ def part_torch():
         check(f"torch/quant_rows/{k}x{n}", tuple(qr.shape) == (n, k // 2) and err < 0.2, rel_err=err)
 
 
-PARTS = {"linear": part_linear, "hc": part_hc, "moe": part_moe, "torch": part_torch}
+def part_tune():
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.fp4_linear import (
+        fp4_dot_xla,
+        fp4_matmul,
+    )
+
+    shapes = {"gdn_qkvz": (2560, 2048), "qsa_o": (768, 2560), "mtp_fc": (2560, 2560),
+              "ple_key": (2560, 10240), "qsa_o_group": (3072, 2560)}
+    key = jax.random.key(5)
+    for name, (k, n) in shapes.items():
+        w = (jax.random.normal(jax.random.fold_in(key, n), (k, n)) * 0.02).astype(jnp.bfloat16)
+        q, s, c = quant_kn(w)
+        for m in (64, 256, 384):
+            x = jax.random.normal(jax.random.fold_in(key, m), (m, k)).astype(jnp.bfloat16)
+            ref = jnp.dot(x.astype(jnp.float32), lut(c) * s[None, :])
+            row = {"shape": name, "M": m}
+            row["bf16_dot"] = round(loop_time(lambda a, b: jnp.dot(a, b, preferred_element_type=jnp.float32).astype(jnp.bfloat16), (x, w)), 2)
+            try:
+                y = jax.jit(fp4_dot_xla)(x, q, s).astype(jnp.float32)
+                row["xla_fp4_err"] = float(jnp.max(jnp.abs(y - ref)) / jnp.max(jnp.abs(ref)))
+                row["xla_fp4"] = round(loop_time(fp4_dot_xla, (x, q, s)), 2)
+            except Exception as exc:
+                row["xla_fp4"] = repr(exc)[:200]
+            for tk in sorted({k, 512, 1024, 2048} & {d for d in (512, 1024, 2048, k) if k % d == 0}):
+                for tn in (128, 256, 512, 1024, 2048):
+                    if n % tn:
+                        continue
+                    t = (m, tk, tn)
+                    try:
+                        f = lambda a, b, cc, t=t: fp4_matmul(a, b, cc, tile=t)
+                        y = jax.jit(f)(x, q, s).astype(jnp.float32)
+                        e = float(jnp.max(jnp.abs(y - ref)) / jnp.max(jnp.abs(ref)))
+                        row[f"k{tk}n{tn}"] = round(loop_time(f, (x, q, s)), 2) if e < 2e-2 else f"err{e:.3f}"
+                    except Exception as exc:
+                        row[f"k{tk}n{tn}"] = "x:" + repr(exc)[:80]
+            print("TUNE " + json.dumps(row), flush=True)
+
+
+PARTS = {"tune": part_tune, "linear": part_linear, "hc": part_hc, "moe": part_moe, "torch": part_torch}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or list(PARTS):

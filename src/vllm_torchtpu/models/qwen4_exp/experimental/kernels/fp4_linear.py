@@ -71,7 +71,14 @@ def _kernel(x_ref, w_ref, s_ref, o_ref, acc_ref, *, mode: str, nk: int):
         o_ref[...] = (acc_ref[...] * s_ref[...]).astype(o_ref.dtype)
 
 
-def fp4_matmul(x: jax.Array, w: jax.Array, s: jax.Array, *, mode: str = "e4m3") -> jax.Array:
+def fp4_matmul(
+    x: jax.Array,
+    w: jax.Array,
+    s: jax.Array,
+    *,
+    mode: str = "e4m3",
+    tile: tuple[int, int, int] | None = None,
+) -> jax.Array:
     """`x` bf16 `[M, K]`, `w` float4_e2m1fn `[K, N]`, `s` f32 `[N]` -> bf16 `[M, N]`."""
     if mode not in MODES:
         raise ValueError(f"fp4_matmul: mode {mode!r} not in {MODES}")
@@ -81,7 +88,7 @@ def fp4_matmul(x: jax.Array, w: jax.Array, s: jax.Array, *, mode: str = "e4m3") 
         raise ValueError(f"fp4_matmul: x {x.shape} w {w.shape} s {s.shape}")
     if w.dtype != jnp.float4_e2m1fn:
         raise ValueError(f"fp4_matmul: weight dtype {w.dtype}, want float4_e2m1fn")
-    tm, tk, tn = tiles(m, k, n)
+    tm, tk, tn = tile or tiles(m, k, n)
     nk = k // tk
     grid = (pl.cdiv(m, tm), n // tn, nk)
     return pl.pallas_call(
@@ -139,3 +146,12 @@ def make_core(nk: bool, max_rows: int):
         return linear_or_fp4(x, w, q, s, nk=nk, max_rows=max_rows)
 
     return core
+
+
+def fp4_dot_xla(x: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
+    """XLA reference form: widen in the dot operand and scale the f32 product."""
+    y = jax.lax.dot_general(
+        x, w.astype(jnp.bfloat16), (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return (y * s[None, :]).astype(x.dtype)
