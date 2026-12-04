@@ -308,6 +308,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
     # Scheduler arrival prefix-cache LRU refresh (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
+    # Host-only worker CPU pinning / probe and stage timing disable.
+    "VLLM_TPU_CPU_PIN",
+    "VLLM_TPU_CPU_PIN_RESERVE",
+    "VLLM_TPU_CPU_PROBE_S",
+    "VLLM_TPU_STAGE_TIMING_OFF",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

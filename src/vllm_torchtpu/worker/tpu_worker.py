@@ -1033,12 +1033,19 @@ class TPUWorker(WorkerBase):
         )
 
         install_post_warmup_compile_log()
-        if cpu_pinning.enabled(self.vllm_config):
+        pin_mode = envs.VLLM_TPU_CPU_PIN
+        pin_requested = pin_mode != "off" or cpu_pinning.enabled(self.vllm_config)
+        if pin_requested:
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
+                if envs.VLLM_TPU_CPU_PROBE_S > 0:
+                    cpu_pinning.apply(self.rank, self.local_rank, mode="off")
             else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+                effective_mode = pin_mode if pin_mode != "off" else "numa"
+                cpu_pinning.apply(self.rank, self.local_rank, mode=effective_mode)
+        elif envs.VLLM_TPU_CPU_PROBE_S > 0:
+            cpu_pinning.apply(self.rank, self.local_rank, mode="off")
         if envs.VLLM_TPU_ENVS_FREEZE:
             # Last: the environment is final once warmup is over.
             envs.freeze_reads()

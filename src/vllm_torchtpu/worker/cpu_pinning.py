@@ -45,6 +45,8 @@ off.
 
 import glob
 import os
+import threading
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm_torchtpu.logger import init_logger
@@ -93,6 +95,86 @@ def my_chip_devices() -> list[tuple[int, str]]:
         if target.startswith("/dev/vfio/") and group.isdigit():
             devices.update(_group_devices(group))
     return sorted(devices)
+
+
+def _cpulist(text: str) -> list[int]:
+    cpus: list[int] = []
+    for part in text.split(","):
+        if "-" in part:
+            lo, hi = part.split("-")
+            cpus.extend(range(int(lo), int(hi) + 1))
+        elif part:
+            cpus.append(int(part))
+    return cpus
+
+
+def all_chip_devices() -> list[tuple[int, str]]:
+    """(node, PCI address) of every TPU vfio group on the host."""
+    devices = set()
+    for path in glob.glob("/dev/vfio/[0-9]*"):
+        devices.update(_group_devices(os.path.basename(path)))
+    return sorted(devices)
+
+
+def physical_cores(node: int) -> list[tuple[int, ...]]:
+    """The node's physical cores, each as its sorted SMT sibling tuple."""
+    cores = []
+    for cpu in _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist")):
+        sib = tuple(
+            _cpulist(
+                _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            )
+        )
+        if sib not in cores:
+            cores.append(sib)
+    return sorted(cores)
+
+
+def plan(
+    mode: str,
+    node: int,
+    slot: int,
+    slots: int,
+    reserve: int,
+) -> set[int]:
+    """CPUs for the ``slot``-th of ``slots`` workers on ``node``."""
+    cores = physical_cores(node)
+    if mode == "numa":
+        return {cpu for core in cores for cpu in core}
+    usable = cores[: max(slots, len(cores) - reserve)]
+    per = max(1, len(usable) // slots)
+    mine = usable[slot * per : (slot + 1) * per]
+    return {cpu for core in mine for cpu in core}
+
+
+def _probe(interval: float, rank: int) -> None:
+    last: dict[int, tuple[int, int]] = {}
+    while True:
+        time.sleep(interval)
+        busy = []
+        migrated = 0
+        for task in os.listdir("/proc/self/task"):
+            try:
+                stat = _read(f"/proc/self/task/{task}/stat").rsplit(")", 1)[1].split()
+                status = _read(f"/proc/self/task/{task}/status")
+            except OSError:
+                continue
+            cpu, ticks = int(stat[36]), int(stat[11]) + int(stat[12])
+            nvcsw = int(status.rsplit("nonvoluntary_ctxt_switches:", 1)[1].split()[0])
+            prev = last.get(int(task))
+            last[int(task)] = (cpu, ticks)
+            if prev is not None:
+                migrated += prev[0] != cpu
+                if ticks - prev[1] > 0:
+                    busy.append((ticks - prev[1], int(task), cpu, nvcsw))
+        busy.sort(reverse=True)
+        logger.info(
+            "CPUPROBE rank=%d threads=%d migrated=%d top(ticks,tid,cpu,nvcsw)=%s",
+            rank,
+            len(last),
+            migrated,
+            busy[:6],
+        )
 
 
 def node_cpus(node: int) -> set[int]:
@@ -153,8 +235,25 @@ def enabled(vllm_config: "VllmConfig") -> bool:
     return value
 
 
-def apply(rank: int, local_rank: int) -> None:
-    """Pin this worker's threads to its chip's node; warns and skips when it cannot."""
+def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
+    """Pin this worker's threads to its chip's node (or a core slice on it);
+    warns and skips when it cannot."""
+    from vllm_torchtpu import envs
+
+    if envs.VLLM_TPU_CPU_PROBE_S > 0:
+        threading.Thread(
+            target=_probe,
+            args=(envs.VLLM_TPU_CPU_PROBE_S, rank),
+            name="cpu-probe",
+            daemon=True,
+        ).start()
+    if mode is None:
+        env_mode = envs.VLLM_TPU_CPU_PIN
+        mode = env_mode if env_mode != "off" else "numa"
+    if mode == "off":
+        return
+    if mode not in ("numa", "slice"):
+        raise ValueError(f"VLLM_TPU_CPU_PIN={mode!r}: expected off, numa or slice")
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if not mine:
@@ -171,8 +270,27 @@ def apply(rank: int, local_rank: int) -> None:
         )
         return
     node = nodes.pop()
+    slot = 0
+    slots = 1
     try:
-        on_node = node_cpus(node)
+        if mode == "slice":
+            # Slot = this worker's device(s) among the node's TPU devices, so
+            # workers sharing a node split its cores whatever their local ranks.
+            # When a worker owns multiple devices on the node, union their slices.
+            peers = [d for d in all_chip_devices() if d[0] == node]
+            slots = max(1, len(peers))
+            owned_slots = [peers.index(d) for d in mine if d in peers]
+            if not owned_slots:
+                owned_slots = [local_rank % slots]
+            slot = owned_slots[0]
+            on_node = set().union(
+                *(
+                    plan(mode, node, s, slots, envs.VLLM_TPU_CPU_PIN_RESERVE)
+                    for s in owned_slots
+                )
+            )
+        else:
+            on_node = node_cpus(node)
     except (OSError, ValueError) as err:
         logger.warning(
             "CPU pin skipped: rank %d: cannot read node %d CPUs: %s", rank, node, err
@@ -192,11 +310,25 @@ def apply(rank: int, local_rank: int) -> None:
         )
         return
     n = pin_all_threads(cpus)
-    logger.info(
-        "CPU pin: rank %d local_rank %d node %d cpus %s (%d threads)",
-        rank,
-        local_rank,
-        node,
-        sorted(cpus),
-        n,
-    )
+    if mode == "slice":
+        logger.info(
+            "CPU pin: rank %d local_rank %d node %d mode %s "
+            "slot %d/%d cpus %s (%d threads)",
+            rank,
+            local_rank,
+            node,
+            mode,
+            slot,
+            slots,
+            sorted(cpus),
+            n,
+        )
+    else:
+        logger.info(
+            "CPU pin: rank %d local_rank %d node %d cpus %s (%d threads)",
+            rank,
+            local_rank,
+            node,
+            sorted(cpus),
+            n,
+        )
