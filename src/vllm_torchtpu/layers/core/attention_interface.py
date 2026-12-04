@@ -82,6 +82,24 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     return {"gather_and_attention_chunk_size": chunk}
 
 
+def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
+    """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
+    if not envs.TPU_MLA_SPARSE_SPLIT_Q:
+        return False
+    if sparse_mla_kernel.supports_split_q(ql_nope, q_pe):
+        return True
+    logger.warning_once(
+        "TPU_MLA_SPARSE_SPLIT_Q=1 requires 128-aligned q_nope dim and packed "
+        "per-device query heads, got ql_nope (heads, dim)=%s/%s and q_pe "
+        "(heads, dim)=%s/%s; falling back to [ql_nope, q_pe] concat.",
+        tuple(ql_nope.shape[1:]),
+        ql_nope.dtype,
+        tuple(q_pe.shape[1:]),
+        q_pe.dtype,
+    )
+    return False
+
+
 def sharded_flash_attention(
     mesh: Mesh,
     causal: bool = True,
@@ -981,6 +999,8 @@ def sparse_mla_attention(
     cache_layout = nope_spec.layout.value
     chunk_kwargs = sparse_mla_chunk_kwargs()
     packed_rope_kwargs = {"packed_rope": True} if rope_spec.packed_rope else {}
+    # TurboQuant decides its own split below, on the rotated q.
+    split_q = not use_tq and _resolve_sparse_mla_split_q(ql_nope, q_pe)
 
     def _sparse_mla_ragged_paged_attention(
         ql_nope,
@@ -1037,7 +1057,7 @@ def sparse_mla_attention(
             and ql_nope.shape[1] % sparse_mla_kernel.get_dtype_packing(ql_nope.dtype)
             == 0
         )
-        if use_tq_split_q:
+        if use_tq_split_q or split_q:
             q, split_kwargs = ql_nope, {"q_pe": q_pe}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1074,10 +1094,11 @@ def sparse_mla_attention(
         )
 
         lkv_dim = ql_nope.shape[-1]
-        if not use_tq_split_q:
+        if not (use_tq_split_q or split_q):
             # The kernel's output is lkv_dim + rope_dim wide because it attends
             # over concatenated (nope + rope) keys. Only the nope part is the MLA
             # value (P @ latent); drop the rope tail before the W_UV projection.
+            # On the split-q path it is already lkv_dim wide.
             output = output[..., :lkv_dim]
         if tq_tables is not None and not tq_prerotated:
             # Values were aggregated in the rotated basis: (P c H) H = P c.
@@ -1631,9 +1652,7 @@ def sparse_mla_attention_dcp(
         *extra_,
     ):
         if tq_tables is not None:
-            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(
-                kv_c_normed, k_pe, tq_tables
-            )
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
             if not tq_prerotated:
                 ql_nope = _tq_rotate(ql_nope, tq_tables)
         # Trailing operands, in order: the q rope table (TPU_MLA_DECODE_PROLOGUE),
@@ -1913,8 +1932,7 @@ def sparse_mla_attention_dcp(
             ),
             **(
                 {"gather_window_cache": True}
-                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE
-                and not decode_bucket
+                if envs.TPU_PREFILL_GATHER_WINDOW_CACHE and not decode_bucket
                 else {}
             ),
         )
@@ -1925,9 +1943,7 @@ def sparse_mla_attention_dcp(
             from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp
 
             ql_heads = (
-                ql_nope.shape[1] // lkv_dim
-                if ql_nope.ndim == 2
-                else ql_nope.shape[1]
+                ql_nope.shape[1] // lkv_dim if ql_nope.ndim == 2 else ql_nope.shape[1]
             )
             per = ql_heads // dcp_size
             tl_rows = num_tokens * per

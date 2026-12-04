@@ -36,6 +36,7 @@ from unittest import mock
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from absl.testing import parameterized
 
 from vllm_torchtpu import envs
@@ -281,6 +282,109 @@ class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
                 NOPE_SPEC,
                 ROPE_SC_SPEC,
             )
+
+
+class SparseMlaSupportsSplitQTest(parameterized.TestCase):
+    def test_supports_split_q(self):
+        """`supports_split_q` enforces the kernel's `q_pe=` envelope."""
+        q_ok = jnp.ones((4, 2, LKV_DIM), jnp.bfloat16)
+        pe_ok = jnp.ones((4, 2, ROPE_DIM), jnp.bfloat16)
+        self.assertTrue(sparse_mla_kernel.supports_split_q(q_ok, pe_ok))
+        # Non-3D inputs.
+        self.assertFalse(sparse_mla_kernel.supports_split_q(q_ok[0], pe_ok[0]))
+        # Unpacked bf16 head count (1 < packing 2).
+        self.assertFalse(
+            sparse_mla_kernel.supports_split_q(q_ok[:, :1, :], pe_ok[:, :1, :])
+        )
+        # Nope dim not a multiple of 128 (e.g. 448 = 3 * 128 + 64).
+        self.assertFalse(sparse_mla_kernel.supports_split_q(q_ok[..., :448], pe_ok))
+        # Mismatched leading shape or dtype.
+        self.assertFalse(sparse_mla_kernel.supports_split_q(q_ok[:2], pe_ok))
+        self.assertFalse(
+            sparse_mla_kernel.supports_split_q(q_ok, pe_ok.astype(jnp.float32))
+        )
+
+
+def _call_sparse_mla(ql_nope, q_pe):
+    """Runs the non-DCP entry point on minimal inputs; returns its output."""
+    tokens = ql_nope.shape[0]
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("x",))
+    _, _, out = attention_interface.sparse_mla_attention(
+        ql_nope,
+        q_pe,
+        jnp.zeros((tokens, LKV_DIM), jnp.float8_e4m3fn),
+        jnp.zeros((tokens, ROPE_DIM), jnp.float8_e4m3fn),
+        jnp.zeros(NOPE_SPEC.shape, NOPE_SPEC.jax_dtype),
+        jnp.zeros(ROPE_SPEC.shape, ROPE_SPEC.jax_dtype),
+        jnp.zeros((tokens, 1), jnp.int32),
+        jnp.ones((1,), jnp.int32),
+        jnp.zeros((tokens,), jnp.int32),
+        jnp.array([0, tokens], jnp.int32),
+        jnp.array([0, 0, 1], jnp.int32),
+        mesh,
+        NOPE_SPEC,
+        ROPE_SPEC,
+    )
+    return out
+
+
+@pytest.mark.parametrize(
+    "split_q, num_heads, expect_split",
+    [
+        (False, 2, False),
+        (False, 1, False),
+        (True, 2, True),
+        # Unpacked per-device head count (1 < bf16 packing 2) falls back to the
+        # concat path (`prepare_q_inputs` pads heads) instead of raising in
+        # the kernel's input checks.
+        (True, 1, False),
+    ],
+)
+def test_split_q_plumbing(split_q: bool, num_heads: int, expect_split: bool):
+    """The non-DCP entry point passes `q_pe` separately when
+    `TPU_MLA_SPARSE_SPLIT_Q` is on and heads are packed, and otherwise concats
+    `[ql_nope, q_pe]`, warning once when the flag asked for a split the shapes
+    cannot take. Either way the output is `lkv_dim` wide."""
+    tokens = 4
+    ql_nope = jnp.ones((tokens, num_heads, LKV_DIM), jnp.bfloat16)
+    q_pe = jnp.ones((tokens, num_heads, ROPE_DIM), jnp.bfloat16)
+    recorded: dict[str, object] = {}
+
+    def fake_kernel(q, kv_nope, kv_rope, *args, **kwargs):
+        del kv_nope, kv_rope, args
+        recorded["q_shape"] = q.shape
+        recorded["q_pe_shape"] = kwargs["q_pe"].shape if "q_pe" in kwargs else None
+        return q
+
+    with (
+        mock.patch.object(attention_interface.envs, "TPU_MLA_SPARSE_SPLIT_Q", split_q),
+        mock.patch.object(
+            attention_interface,
+            "sparse_mla_ragged_paged_attention",
+            side_effect=fake_kernel,
+        ),
+        mock.patch.object(
+            attention_interface,
+            "update_sparse_mla_kv_cache",
+            side_effect=lambda nope, rope, *a, **kw: (nope, rope),
+        ),
+        mock.patch.object(attention_interface.logger, "warning_once") as mock_warn,
+    ):
+        out = _call_sparse_mla(ql_nope, q_pe)
+
+    assert out.shape == (tokens, num_heads, LKV_DIM)
+    if expect_split:
+        assert recorded["q_shape"] == (tokens, num_heads, LKV_DIM)
+        assert recorded["q_pe_shape"] == (tokens, num_heads, ROPE_DIM)
+    else:
+        assert recorded["q_pe_shape"] is None
+        assert recorded["q_shape"] == (tokens, num_heads, LKV_DIM + ROPE_DIM)
+    if split_q and not expect_split:
+        mock_warn.assert_called_once()
+        assert mock_warn.call_args.args[1] == (num_heads, LKV_DIM)
+        assert mock_warn.call_args.args[3] == (num_heads, ROPE_DIM)
+    else:
+        mock_warn.assert_not_called()
 
 
 class MergePiecesMinTokensTest(parameterized.TestCase):
