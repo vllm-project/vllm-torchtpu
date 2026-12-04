@@ -38,7 +38,9 @@ from typing import Any
 
 API = "https://api.buildkite.com/v2"
 CONTEXT = "nightly-failures"
-_FAILED_STATES = frozenset({"failed", "timed_out", "broken", "expired"})
+# Not "broken": Buildkite gives that to jobs that never ran because a
+# dependency failed, and listing them would bury the job that did fail.
+_FAILED_STATES = frozenset({"failed", "timed_out", "expired"})
 # A Buildkite annotation body is capped at 1 MiB; this keeps it well under.
 _MAX_JOBS_LISTED = 200
 
@@ -87,7 +89,9 @@ def collect(build: Mapping[str, Any], fetch: Fetch) -> list[ChildResult]:
     """Fetch the build triggered by each trigger job of `build`."""
     results: list[ChildResult] = []
     for job in build.get("jobs") or []:
-        if job.get("type") != "trigger":
+        # A retried trigger step leaves its earlier attempt in the list, marked
+        # `retried`; only the latest attempt's child build counts.
+        if job.get("type") != "trigger" or job.get("retried"):
             continue
         label = _job_name(job)
         triggered = job.get("triggered_build")

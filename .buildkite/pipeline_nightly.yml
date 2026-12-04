@@ -32,7 +32,6 @@
 steps:
   - label: ":docker: Build candidate images (ci, dev, prod)"
     key: build_candidates
-    if: build.branch == "main"
     agents:
       queue: cpu_64_core
     timeout_in_minutes: 180

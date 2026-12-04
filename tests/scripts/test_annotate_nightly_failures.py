@@ -115,7 +115,8 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
                 job("unit", "passed"),
                 job("e2e", "timed_out"),
                 job("perf", "failed", soft_failed=True),
-                job("verify", "broken"),
+                job("verify", "expired"),
+                job("never-ran", "broken"),
                 {"id": "w", "type": "waiter", "state": "failed"},
             ],
         )
@@ -172,27 +173,46 @@ class TestAnnotateNightlyFailures(unittest.TestCase):
         self.assertEqual(style, "success")
         self.assertIn("1 soft-failed job(s) (not blocking)", body)
 
+    def test_retried_trigger_uses_latest_attempt(self) -> None:
+        old = trigger("Functional", "vllm-torchtpu-functional", 2)
+        old["retried"] = True
+        parent = {"jobs": [old, trigger("Functional", "vllm-torchtpu-functional", 3)]}
+        responses = {
+            f"{API}/vllm-torchtpu-nightly/builds/12": parent,
+            f"{API}/vllm-torchtpu-functional/builds/3": child(
+                "vllm-torchtpu-functional", 3, "passed", []
+            ),
+        }
+        [(style, body)] = self._run(responses)
+        self.assertEqual(style, "success")
+        self.assertNotIn("#2", body)
+
     def test_untriggered_child_is_reported(self) -> None:
         parent = {"jobs": [trigger("Functional", "vllm-torchtpu-functional", None)]}
         [(style, body)] = self._run({f"{API}/vllm-torchtpu-nightly/builds/12": parent})
         self.assertEqual(style, "error")
         self.assertIn("#### Functional: waiting", body)
 
-    def test_long_lists_are_capped(self) -> None:
-        jobs = [job(f"j{i}", "failed") for i in range(anf._MAX_JOBS_LISTED + 5)]
-        style, body = anf.render(
-            [
-                anf.ChildResult(
-                    "F",
-                    "f",
-                    1,
-                    "failed",
-                    "u",
-                    failed=anf.failed_jobs(child("f", 1, "failed", jobs))[0],
-                )
-            ]
-        )
+    def test_long_lists_are_capped_across_children(self) -> None:
+        cap = anf._MAX_JOBS_LISTED
+        first = [job(f"a{i}", "failed") for i in range(cap - 2)]
+        second = [job(f"b{i}", "failed") for i in range(7)]
+        results = [
+            anf.ChildResult(
+                name,
+                name,
+                1,
+                "failed",
+                "u",
+                failed=anf.failed_jobs(child(name, 1, "failed", jobs))[0],
+            )
+            for name, jobs in (("F", first), ("P", second))
+        ]
+        style, body = anf.render(results)
         self.assertEqual(style, "error")
+        # The cap is shared: the second child gets only the 2 jobs left.
+        self.assertIn("- [b1]", body)
+        self.assertNotIn("- [b2]", body)
         self.assertIn("- ... and 5 more", body)
 
     def test_without_token_points_at_the_tiles(self) -> None:

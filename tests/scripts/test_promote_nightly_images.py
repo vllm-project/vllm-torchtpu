@@ -47,8 +47,12 @@ _DOCKER = """
 if args[:3] == ["buildx", "imagetools", "inspect"]:
     fmt = args[args.index("--format") + 1]
     if "Image" in fmt:
+        if os.environ.get("TEST_LKG_ERROR"):
+            print(os.environ["TEST_LKG_ERROR"], file=sys.stderr)
+            sys.exit(1)
         lkg = os.environ.get("TEST_LKG_COMMIT")
         if lkg is None:
+            print("ERROR: docker.io/x:lkg: not found", file=sys.stderr)
             sys.exit(1)
         labels = {"org.opencontainers.image.revision": lkg} if lkg else {}
         print(json.dumps({"config": {"Labels": labels}, "rootfs": {}}))
@@ -155,10 +159,12 @@ class TestPromoteNightlyImages(unittest.TestCase):
                 self.assertEqual(len(creates), 6)
                 for create in creates:
                     self.assertIn("--prefer-index=false", create)
+                # Every copy's source is that target's own tested digest.
+                for create, target in zip(creates, ("ci", "dev", "prod") * 2):
+                    self.assertEqual(
+                        create[-1], f"{_GAR}/vllm-torchtpu-{target}@{_DIGEST[target]}"
+                    )
                 ci_tags = self._tags(creates[0])
-                self.assertEqual(
-                    creates[0][-1], f"{_GAR}/vllm-torchtpu-ci@{_DIGEST['ci']}"
-                )
                 self.assertEqual(
                     ci_tags,
                     [
@@ -172,18 +178,21 @@ class TestPromoteNightlyImages(unittest.TestCase):
                     [self._tags(c) for c in creates[3:]],
                     [[f"{_GAR}/vllm-torchtpu-{t}:lkg"] for t in ("ci", "dev", "prod")],
                 )
-                self.assertEqual(
-                    metas,
-                    [
-                        ("nightly_date_tag", "nightly-20261203"),
-                        ("nightly-lkg-commit", self.commits[2]),
-                    ],
-                )
+                self.assertEqual(metas, [("nightly_date_tag", "nightly-20261203")])
 
     def test_missing_lkg_image_promotes(self) -> None:
         proc, creates, _ = self._run(self.commits[1], None)
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(len(creates), 6)
+
+    def test_unreadable_lkg_fails_instead_of_promoting(self) -> None:
+        proc, creates, metas = self._run(
+            self.commits[0], None, TEST_LKG_ERROR="ERROR: unauthorized: denied"
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("cannot read", proc.stderr)
+        self.assertEqual(creates, [])
+        self.assertEqual(metas, [])
 
     def test_older_commit_is_skipped(self) -> None:
         proc, creates, metas = self._run(self.commits[0], self.commits[2])
@@ -237,7 +246,7 @@ class TestPromoteNightlyImages(unittest.TestCase):
         self.assertFalse(
             any(t.endswith(":lkg") for c in creates for t in self._tags(c))
         )
-        self.assertNotIn("nightly-lkg-commit", [k for k, _ in metas])
+        self.assertEqual(metas, [])
 
 
 if __name__ == "__main__":

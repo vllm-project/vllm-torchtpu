@@ -21,8 +21,8 @@
 #   Docker Hub  dev as :nightly and :nightly-YYYYMMDD-<commit>-<vllm>
 #               (with PUBLISH_DOCKERHUB=1)
 # The lkg tags move last, so lkg always names a fully promoted build. The lkg
-# dev image's org.opencontainers.image.revision label is the LKG pointer the
-# canaries read (the qualified commit).
+# dev image's org.opencontainers.image.revision label records the qualified
+# commit, which the ordering check below reads.
 #
 # The step runs one at a time (concurrency_group), and a commit older than the
 # current lkg is skipped, so a slow run never moves the tags back.
@@ -58,22 +58,35 @@ candidate() {
 # helper) that the Docker Hub login below never leaks out of.
 DOCKER_CONFIG="$(mktemp -d)"
 export DOCKER_CONFIG
-trap 'docker logout >/dev/null 2>&1 || true; rm -rf "${DOCKER_CONFIG}"' EXIT
+trap 'docker logout >/dev/null 2>&1 || true; rm -rf "${DOCKER_CONFIG:?}"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 [[ -f "${HOME}/.docker/config.json" ]] && cp "${HOME}/.docker/config.json" "${DOCKER_CONFIG}/"
 
-# The value of label $2 on image $1, or nothing if the image or label is
-# missing. Handles both a single-platform image and an index.
+# The value of label $2 on image $1: nothing if the image does not exist or has
+# no such label. Any other failure to read it (auth, network, a bad response)
+# fails the step, so a run can never mistake "could not read lkg" for "no lkg"
+# and move the tags back. Handles both a single-platform image and an index.
 image_label() {
-  docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>/dev/null \
-    | python3 -c '
+  local out err
+  err="$(mktemp)"
+  if ! out="$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>"${err}")"; then
+    if grep -qiE "not found|manifest unknown|name unknown" "${err}"; then
+      rm -f "${err}"
+      return 0
+    fi
+    cat "${err}" >&2
+    rm -f "${err}"
+    die "cannot read $1 to check its ${2}; not promoting."
+  fi
+  rm -f "${err}"
+  printf '%s' "${out}" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 images = [data] if "config" in data or "rootfs" in data else list(data.values())
 labels = (images[0].get("config") or {}).get("Labels") or {} if images else {}
 print(labels.get(sys.argv[1], ""))
-' "$2" 2>/dev/null || true
+' "$2" || die "cannot parse the labels of $1; not promoting."
 }
 
 manifest_digest() {
@@ -88,6 +101,12 @@ if [[ -z "${LKG_COMMIT}" ]]; then
 elif [[ "${LKG_COMMIT}" == "${COMMIT}" ]]; then
   echo "lkg is already ${COMMIT:0:12}; promoting again (a retry)."
 else
+  # Ordering needs both commits and the history between them; a shallow CI
+  # checkout has neither, so fetch the full history first.
+  if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+    git fetch --quiet --unshallow origin \
+      || die "cannot unshallow the checkout to order ${LKG_COMMIT} against ${COMMIT}."
+  fi
   if ! git cat-file -e "${LKG_COMMIT}^{commit}" 2>/dev/null; then
     git fetch --quiet origin "${LKG_COMMIT}" \
       || die "cannot fetch the lkg commit ${LKG_COMMIT} to order it against ${COMMIT}."
@@ -125,7 +144,6 @@ for target in ci dev prod; do
     "${REGISTRY}/torchtpu-vllm-${target}:nightly-${DATE}"
   ROWS+="| ${target} | \`$(digest_of "$(candidate "${target}")")\` |"$'\n'
 done
-buildkite-agent meta-data set nightly_date_tag "nightly-${DATE}"
 
 DOCKERHUB_NOTE=""
 if [[ "${PUBLISH_DOCKERHUB}" == "1" ]]; then
@@ -151,7 +169,9 @@ fi
 for target in ci dev prod; do
   copy_digest "$(candidate "${target}")" "${REGISTRY}/vllm-torchtpu-${target}:lkg"
 done
-buildkite-agent meta-data set nightly-lkg-commit "${COMMIT}"
+# Set only once every tag moved: the experimental image step runs only when it
+# is set, and builds from the dev image this run tagged nightly-YYYYMMDD.
+buildkite-agent meta-data set nightly_date_tag "nightly-${DATE}"
 
 buildkite-agent annotate --style success --context nightly-promote <<EOF
 Promoted \`${COMMIT:0:12}\` (vLLM \`${VLLM_REF}\`) to GAR \`latest\`, \`nightly-${DATE}\` and \`lkg\`.${DOCKERHUB_NOTE}

@@ -9,9 +9,9 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
-| `vllm-torchtpu-nightly` | Daily 02:00 PT | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` digest, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
+| `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` digest, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
 | `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `KUBE_OWNS_NIGHTLY=1`, `CI_IMAGE`) | Unit, integration, verify, and light perf |
-| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `HEAVY_PERF=1`, `CI_IMAGE`) | Light and heavy perf/eval |
+| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `HEAVY_PERF=1`, `CI_IMAGE`) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
 | `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
@@ -243,7 +243,8 @@ secret). When both pass, `scripts/promote_nightly_images.sh` copies the tested
 digests, one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last,
 `lkg` in GAR, and the `dev` digest to Docker Hub as `nightly` and
 `nightly-YYYYMMDD-<commit>-<vllm>`. It skips a commit older than the current
-`lkg`, whose commit label is the LKG pointer the canaries use.
+`lkg` (read from that image's commit label). The canaries layer over `:lkg`
+through `BASE_IMAGE_OVERRIDE`.
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or

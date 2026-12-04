@@ -43,6 +43,10 @@ steps:
       message: "Nightly performance qualification of ${BUILDKITE_COMMIT}"
       env:
         CI_SUITE: performance
+        # NIGHTLY=1 so a docs-only HEAD still runs every step (bootstrap.py
+        # skips docs-only commits otherwise) and the perf dashboard tags the
+        # rows as nightly.
+        NIGHTLY: "1"
         HEAVY_PERF: "1"
         CI_IMAGE: "${CANDIDATE_DEV_IMAGE}"
 

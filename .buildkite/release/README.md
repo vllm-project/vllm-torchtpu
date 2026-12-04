@@ -96,8 +96,8 @@ only (`nightly-YYYYMMDD` and `latest`).
 
 ## Cut-over from vllm-torchtpu-nightly-image
 
-Until this is done both pipelines run, and the old one can still publish a
-release and holds a Docker Hub token in the CI cluster. Both nightly steps
+Until this is done both pipelines run, and the old one still holds a Docker
+Hub token in the CI cluster (it no longer publishes releases). Both nightly steps
 push the same tags (`nightly-YYYYMMDD` and `latest` in GAR, `nightly` on
 Docker Hub), so while both are scheduled on `main` the tags point at
 whichever finished last. To compare them, give the new pipeline's schedule

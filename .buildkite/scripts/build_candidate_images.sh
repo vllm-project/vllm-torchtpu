@@ -35,9 +35,14 @@ REGISTRY="${NIGHTLY_REGISTRY:-us-central1-docker.pkg.dev/cloud-ullm-inference-ci
 if [[ "${REGISTRY}" != *.pkg.dev/* ]]; then
   die "NIGHTLY_REGISTRY must be a GAR (*.pkg.dev/*) registry, got '${REGISTRY}'."
 fi
+# Only main is qualified and promoted. Fail rather than pass an empty build:
+# release/ci_gate.py accepts a green vllm-torchtpu-nightly status.
+if [[ -n "${BUILDKITE_BRANCH:-}" && "${BUILDKITE_BRANCH}" != "main" ]]; then
+  die "vllm-torchtpu-nightly qualifies main only, not '${BUILDKITE_BRANCH}'."
+fi
 COMMIT="${BUILDKITE_COMMIT:-$(git -C "${REPO_ROOT}" rev-parse HEAD)}"
 [[ "${COMMIT}" =~ ^[0-9a-f]{40}$ ]] || die "BUILDKITE_COMMIT '${COMMIT}' is not a full commit SHA."
-DATE="$(date -u +%Y%m%d)"
+DATE="$(date +%Y%m%d)"
 # The pyproject.toml pin, which build_image.sh builds with.
 VLLM_REF="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)"
 CANDIDATE_TAG="candidate-${DATE}-${COMMIT:0:12}-${BUILDKITE_BUILD_NUMBER:-local}"
