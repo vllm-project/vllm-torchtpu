@@ -48,6 +48,21 @@ logger = logging.getLogger(__name__)
 
 FP4CK_SCALE_ATTR = "_fp4ck_channel_scale"
 _EXPERT_RE = re.compile(r"\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)$")
+# The converted linears (tools/fp4ckpt defaultRe). Other checkpoint tensors may carry their
+# own `.weight_scale` (the FP8 PLE n-gram embedding does) and pass through untouched.
+_FP4_BASE_RE = re.compile(
+    r"^(model\.language_model|mtp)\.(layers\.\d+\.)?("
+    r"mlp\.experts\.\d+\.(gate|up|down)_proj|"
+    r"mlp\.shared_expert\.(gate|up|down)_proj|"
+    r"linear_attn\.(in_proj_qkv|in_proj_z|out_proj)|"
+    r"self_attn\.(q_proj|k_proj|v_proj|o_proj)|"
+    r"self_attn\.indexer\.index_qk_proj|"
+    r"(attn|mlp)_hyper_connection\.input_mix_weight_(down|up)|"
+    r"hyper_connection_mixer\.input_mix_weight_(down|up)|"
+    r"fc_embedding|fc_hidden|"
+    r"ple\.(key|value)_proj"
+    r")$"
+)
 # e4m3 bytes of the e2m1 values 0, 0.5, 1, 1.5, 2, 3, 4, 6; code bit 3 = sign.
 _E4M3_OF_E2M1 = (0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C)
 
@@ -95,6 +110,9 @@ def rewrite(
         elif name.endswith(".weight_scale"):
             base, kind, other = name.removesuffix(".weight_scale"), "s", "q"
         else:
+            yield name, tensor
+            continue
+        if not _FP4_BASE_RE.match(base):
             yield name, tensor
             continue
         mate = pending.pop((base, other), None)
