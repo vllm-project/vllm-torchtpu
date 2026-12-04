@@ -315,6 +315,7 @@ if TYPE_CHECKING:
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
+    TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING: bool = False
     TPU_SCHED_KV_PREFETCH_WAITING: int = 0
     TPU_SCHED_KV_PREFETCH_RESERVE_BLOCKS: int = 64
     TPU_PREFIX_AWARE_TIER_WARMTH: bool = False
@@ -2548,6 +2549,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Concurrent pool-reshard transfers to provision bounded host staging for.
     "TPU_RAIDEN_POOL_STAGING_LEASES": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
+    ),
+    # Bounded host staging for the GLM pools of a Raiden GLM producer that is
+    # a TP1 / PCP1 / DCP1 pipeline stage: each GLM storage gets an arena of
+    # TPU_RAIDEN_POOL_STAGING_LEASES x ceil(max_model_len / block_size) pages
+    # instead of the full host mirror of its device pool; that many pages
+    # must stay below the pool's (the default 8 leases are too many at 1M
+    # context). Any other Raiden connector worker with it set refuses to
+    # start, and a stage whose arena tpu_sync does not bound on every storage
+    # refuses to boot.
+    "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING": env_bool(
+        "TPU_RAIDEN_PRODUCER_GLM_BOUNDED_STAGING"
     ),
     # Decode KV prefetch past a full running set (core/kv_prefetch_scheduler.py):
     # up to this many waiting requests start their remote KV pull while every
