@@ -49,6 +49,8 @@ Core mechanisms:
 from __future__ import annotations
 
 import os
+import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -94,6 +96,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    get_offload_group_idx,
+    make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -102,7 +106,7 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.offload import contiguous_alloc
+from vllm_torchtpu.offload import contiguous_alloc, victim
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -251,6 +255,287 @@ class _ParkedStore:
     acks: int = 0
 
 
+def divergent_hits_restore_state(
+    kv_cache_config: KVCacheConfig, offloaded_group_ids: Iterable[int]
+) -> bool:
+    """Whether every load from this host tier restores every prefix-cacheable
+    recurrent-state (Mamba/GDN/PLE) group at its ending boundary
+    (``VLLM_TPU_OFFLOAD_DIVERGENT_HITS``)."""
+    state = {
+        gid
+        for gid, group in enumerate(kv_cache_config.kv_cache_groups)
+        if group.kv_cache_spec.prefix_cacheable
+        and isinstance(group.kv_cache_spec, MambaSpec)
+    }
+    return bool(state) and state <= set(offloaded_group_ids)
+
+
+# -- Asynchronous victim evict-ahead (VLLM_TPU_OFFLOAD_VICTIM_ASYNC; 0 = off) --
+#
+# The victim policy stores a block when BlockPool.get_new_blocks evicts it and
+# hands that block to its new owner in the same schedule pass, so the store must
+# drain before the pass's metadata ships (_store_victims). With the knob set to
+# N > 0, the scheduler also evicts ahead: after the pass's own victims drain, it
+# takes up to N cached blocks from the head of each pool's free queue, removes
+# them from the free queue and prefix cache, submits their store job without
+# waiting, and parks them out of the free queue until the manager reports the
+# job terminal. Parked blocks still count as free; an allocation needing more
+# blocks than the free queue holds drains this pool's parked jobs oldest-first.
+
+_VASYNC: _VictimAsync | None = None
+
+
+def _patch_block_pool_victim_async() -> None:
+    """Wrap ``BlockPool.get_new_blocks`` and ``BlockPool.get_num_free_blocks``
+    at class level; inert unless a ``_VictimAsync`` is active. Installed after
+    ``victim.patch_block_pool_victims`` so its allocation window and victim
+    recording stay inside this wrapper. Idempotent."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    victim.patch_block_pool_victims()
+    if BlockPool.__dict__.get("_tpu_vasync_patch", False):
+        return
+    orig_get = BlockPool.get_new_blocks
+    orig_free = BlockPool.get_num_free_blocks
+
+    def get_new_blocks(self, num_blocks):
+        vasync = _VASYNC
+        if vasync is None:
+            return orig_get(self, num_blocks)
+        vasync.before_alloc(self, num_blocks)
+        seen = len(vasync.tap.pending)
+        out = orig_get(self, num_blocks)
+        if len(vasync.tap.pending) > seen:
+            # This pool evicts blocks the policy stores: evict ahead on it.
+            vasync.pools.setdefault(id(self), self)
+        return out
+
+    def get_num_free_blocks(self):
+        vasync = _VASYNC
+        n = orig_free(self)
+        return n if vasync is None else n + vasync.parked_blocks(self)
+
+    BlockPool.get_new_blocks = get_new_blocks
+    BlockPool.get_num_free_blocks = get_num_free_blocks
+    BlockPool._tpu_vasync_patch = True
+
+
+@dataclass
+class _ParkedVictims:
+    """Source blocks of one asynchronous victim store job, held out of the
+    free queue and prefix cache until the job is terminal."""
+
+    pool: Any
+    blocks: list[Any]
+    queued_at: float
+
+
+class _VictimAsync:
+    """``VLLM_TPU_OFFLOAD_VICTIM_ASYNC`` state of one scheduler connector
+    (EngineCore process; scheduler thread is the sole caller)."""
+
+    def __init__(self, sched: TPURaidenOffloadingScheduler, reserve: int):
+        self.sched = sched
+        self.reserve = reserve
+        self.tap = sched._victim_tap
+        self.fatal = bool(sched.__dict__.get("_fatal_drain", False))
+        # Pools whose allocations evicted a block the policy stores.
+        self.pools: dict[int, Any] = {}
+        # job_id -> parked blocks, in submission order.
+        self.parked: dict[int, _ParkedVictims] = {}
+        self.count: dict[int, int] = {}
+        # Records of other jobs a reclaim polled before build_connector_meta;
+        # the next poll_finished_jobs returns them first.
+        self.stash: list[Any] = []
+        # Jobs a timed-out drain gave up (single store only): their late
+        # records are dropped, never echoed.
+        self.abandoned: set[int] = set()
+        self.reclaimed_at: int | None = None
+        manager = sched._raiden_manager
+        self._poll = manager.poll_finished_jobs
+        self._drain = manager.drain_jobs
+        # Route every poll through _route so parked victim jobs release their
+        # blocks and never reach workers (update_connector_output does not
+        # track victim job IDs).
+        manager.poll_finished_jobs = self.poll_finished_jobs
+
+    def parked_blocks(self, pool: Any) -> int:
+        return self.count.get(id(pool), 0)
+
+    def _tel(self, name: str, n: int = 1) -> None:
+        tel = self.sched.telemetry
+        tel[name] = tel.get(name, 0) + n
+
+    def _release(self, rec: _ParkedVictims, success: bool) -> None:
+        pool = rec.pool
+        self.count[id(pool)] -= len(rec.blocks)
+        pool.free_block_queue.prepend_n(rec.blocks)
+        self._tel("victim_async_done" if success else "victim_async_failed")
+        self._tel("victim_async_released_blocks", len(rec.blocks))
+        self._tel(
+            "victim_async_park_us", int((time.perf_counter() - rec.queued_at) * 1e6)
+        )
+
+    def _route(self, finished: list[Any]) -> list[Any]:
+        """Release blocks of every parked job in ``finished``; return the rest."""
+        rest = []
+        for f in finished:
+            rec = self.parked.pop(f.job_id, None)
+            if rec is not None:
+                self._release(rec, f.success)
+            elif f.job_id in self.abandoned:
+                self.abandoned.discard(f.job_id)
+            else:
+                rest.append(f)
+        return rest
+
+    def poll_finished_jobs(self) -> list[Any]:
+        out = self.stash + self._route(self._poll())
+        self.stash = []
+        return out
+
+    def reclaim(self) -> None:
+        """Non-blocking: release blocks of parked jobs already terminal."""
+        if self.parked:
+            self.stash.extend(self._route(self._poll()))
+
+    def before_alloc(self, pool: Any, num_blocks: int) -> None:
+        if self.parked and self.reclaimed_at != self.tap.step:
+            # Once per pass, before its first allocation.
+            self.reclaimed_at = self.tap.step
+            self.reclaim()
+        queue = pool.free_block_queue
+        if num_blocks <= queue.num_free_blocks or not self.count.get(id(pool), 0):
+            return
+        # The free queue would run dry: synchronously drain this pool's parked
+        # jobs, oldest first, until the queue covers the allocation.
+        self.reclaim()
+        t0 = time.perf_counter()
+        for job_id in [j for j, r in self.parked.items() if r.pool is pool]:
+            if num_blocks <= queue.num_free_blocks:
+                break
+            if job_id not in self.parked:
+                continue
+            done = self._drain({job_id})
+            finished = [f for f in done if f.job_id == job_id]
+            if not finished and self.fatal:
+                # The blocks stay parked: the engine stops.
+                raise RuntimeError(
+                    "TPURaidenOffloadingConnector: parked victim store job "
+                    f"{job_id} ({len(self.parked[job_id].blocks)} blocks) did not "
+                    "finish within the drain timeout; its source blocks are about to "
+                    "be reused under a live transfer, so the engine stops before they "
+                    "return to the free queue (VLLM_TPU_OFFLOAD_VICTIM_ASYNC). Rerun."
+                )
+            rec = self.parked.pop(job_id)
+            if not finished:
+                # Without tier classes a timed-out drain poisons the job so it
+                # finalizes as a failure and publishes nothing.
+                self.abandoned.add(job_id)
+            self._release(rec, bool(finished) and finished[0].success)
+            self._tel("victim_async_fallback_jobs")
+        self._tel("victim_async_fallbacks")
+        self._tel("victim_async_fallback_us", int((time.perf_counter() - t0) * 1e6))
+
+    def top_up(self, step: int) -> None:
+        """Evict ahead: park eligible cached blocks from the head of each
+        pool's free queue and store them asynchronously until ``reserve``
+        leading/parked blocks need no store when allocated."""
+        from vllm.v1.core.kv_cache_utils import get_block_hash, get_group_id
+
+        t0 = time.perf_counter()
+        sched = self.sched
+        manager = sched._raiden_manager
+        min_age, groups = sched._victim_min_age, sched._victim_groups
+        freed_at = self.tap.freed_at
+        tracker = sched.__dict__.get("_superseded_tracker")
+        for pool in list(self.pools.values()):
+            queue = pool.free_block_queue
+            watched = getattr(pool, "_reuse_watchers", None) or {}
+            have = self.count.get(id(pool), 0)
+            take: list[Any] = []
+            keys: list[OffloadKey] = []
+            seen: set[OffloadKey] = set()
+            tail = queue.fake_free_list_tail
+            block = queue.fake_free_list_head.next_free_block
+            # Every block walked needs no store when allocated: it stays (as it
+            # needs none) or is parked and returns hashless.
+            while block is not None and block is not tail and have < self.reserve:
+                have += 1
+                block_hash = block.block_hash
+                if block_hash is None or block.is_null or block.block_id in watched:
+                    # Hashless (nothing to store), or readable until reused
+                    # (unpin_blocks): leave where it is.
+                    block = block.next_free_block
+                    continue
+                group = get_group_id(block_hash)
+                freed = freed_at.get(block.block_id)
+                if group not in groups or freed is None or step - freed < min_age:
+                    # Not stored when an allocation evicts it either
+                    # (victim.select_victims): leave where it is.
+                    block = block.next_free_block
+                    continue
+                key = make_offload_key(get_block_hash(block_hash), group)
+                if key not in seen:
+                    seen.add(key)
+                    take.append(block)
+                    keys.append(key)
+                block = block.next_free_block
+            if not take:
+                continue
+            for block in take:
+                queue.remove(block)
+                # Outside an allocation the victim hook records nothing.
+                pool._maybe_evict_cached_block(block)
+            self._tel("victim_async_seen", len(take))
+            if tracker is not None:
+                kept_pairs, ck_skipped = tracker.filter_victims(
+                    [(k, b.block_id) for k, b in zip(keys, take)]
+                )
+                if ck_skipped:
+                    self._tel("ck_skip_superseded", ck_skipped)
+                kept_keys = {k for k, _ in kept_pairs}
+                to_prepare = [k for k in keys if k in kept_keys]
+            else:
+                to_prepare = keys
+            want = (
+                set(manager.prepare_victim_store(to_prepare)) if to_prepare else set()
+            )
+            store = [(k, b) for k, b in zip(keys, take) if k in want]
+            idle = [b for k, b in zip(keys, take) if k not in want]
+            resident_count = len(to_prepare) - len(store)
+            if idle:
+                # Already on the host (or superseded-skipped): nothing to wait
+                # for; return hashless blocks to the free-queue head.
+                queue.prepend_n(idle)
+            if resident_count:
+                self._tel("victim_async_resident", resident_count)
+            if store:
+                job_id = sched._generate_job_id()
+                manager.submit_store_job(
+                    job_id, [k for k, _ in store], [b.block_id for _, b in store]
+                )
+                self.parked[job_id] = _ParkedVictims(
+                    pool, [b for _, b in store], time.perf_counter()
+                )
+                self.count[id(pool)] = self.count.get(id(pool), 0) + len(store)
+                self._tel("victim_async_stores")
+                self._tel("victim_async_store_keys", len(store))
+        self._tel("victim_async_topup_us", int((time.perf_counter() - t0) * 1e6))
+
+    def telemetry(self) -> str:
+        return (
+            f"victim_async_parked={sum(self.count.values())} "
+            f"victim_async_jobs={len(self.parked)} "
+            f"victim_async_reserve={self.reserve}"
+        )
+
+    def deactivate(self) -> None:
+        global _VASYNC
+        if _VASYNC is self:
+            _VASYNC = None
+
+
 class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     """Scheduler for the store-backed offload path.
 
@@ -286,6 +571,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        # VLLM_TPU_OFFLOAD_DIVERGENT_HITS: every tier load restores the state
+        # groups at its boundary (read by supports_divergent_local_hybrid_hits).
+        self._restores_state = divergent_hits_restore_state(
+            kv_cache_config, [g.group_idx for g in self.config.kv_group_configs]
+        )
         policy = WriteBackPolicy.from_extra_config(spec.extra_config or {})
         if policy is not None:
             if self._sliding_window_groups:
@@ -307,6 +597,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 on_flush=self._touch_on_flush,
             )
         self._host_store = HostStoreTuning.from_extra_config(spec.extra_config or {})
+        if victim.host_tier_policy() == "victim":
+            if self._write_back is not None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_TIER_POLICY=victim "
+                    "cannot be combined with store_policy='write_back'"
+                )
+            self._enable_victim_policy(spec, vllm_config)
+        if tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC:
+            self._enable_victim_async(tpu_envs.VLLM_TPU_OFFLOAD_VICTIM_ASYNC)
+        self._superseded_tracker: victim.SupersededCheckpointTracker | None = None
+        if tpu_envs.VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED:
+            self._superseded_tracker = victim.SupersededCheckpointTracker()
+            logger.info(
+                "TPURaidenOffloadingConnector: superseded turn checkpoint skip "
+                "enabled (VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED=1, victim=%s)",
+                bool(self.__dict__.get("_victim", False)),
+            )
         self._lru_refresh_on_finish = self._host_store.lru_refresh >= 2
         if self._host_store.lru_refresh:
             logger.info(
@@ -345,6 +652,236 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 self._staged_rescue,
                 self._staged.rescue_split,
             )
+
+    @property
+    def restores_state_with_every_load(self) -> bool:
+        """Every tier load restores each state group at its boundary."""
+        return bool(self.__dict__.get("_restores_state", False))
+
+    def host_resident_tokens(self, request: Request, num_local_tokens: int) -> int:
+        """Prompt tokens past ``num_local_tokens`` that every offloaded group
+        holds in the host pool, as a load lookup would find them.
+
+        An estimate that changes nothing: no pins, no lookup events, no
+        request state. A full-attention group counts its run of resident
+        chunks from the chunk the local hit ends in. A group that keeps a
+        window (sliding window, Mamba state) needs the window of chunks that
+        ends at the boundary, and the boundary moves down until every such
+        group has it. The trailing chunk of an EAGLE/MTP group does not count,
+        and no partial tail is looked up.
+        """
+        manager = self._raiden_manager
+        hashes = request.block_hashes
+        groups = self.config.kv_group_configs
+        # The last prompt token is always computed.
+        end = request.num_tokens - 1
+        if self._sliding_window_groups and self._mamba_align_size is not None:
+            end -= end % self._mamba_align_size
+
+        def keys(group, first: int, stop: int) -> list[OffloadKey]:
+            step = group.hashes_per_chunk
+            return [
+                make_offload_key(hashes[(chunk + 1) * step - 1], group.group_idx)
+                for chunk in range(first, stop)
+            ]
+
+        for group in groups:
+            if group.sliding_window_size_in_chunks is not None:
+                continue
+            tpc = group.tokens_per_chunk
+            first = num_local_tokens // tpc
+            stop = min(end // tpc, len(hashes) // group.hashes_per_chunk)
+            run = manager.host_resident_prefix(keys(group, first, stop))
+            if group.is_eagle_group:
+                run = max(run - 1, 0)
+            end = min(end, (first + run) * tpc)
+            if end <= num_local_tokens:
+                return 0
+        windowed = [g for g in groups if g.sliding_window_size_in_chunks is not None]
+        moved = True
+        while moved:
+            moved = False
+            for group in windowed:
+                tpc = group.tokens_per_chunk
+                window = group.sliding_window_size_in_chunks
+                stop = end // tpc
+                while stop * tpc > num_local_tokens:
+                    want = keys(group, max(stop - window, 0), stop)
+                    if manager.host_resident_prefix(want) == len(want):
+                        break
+                    stop -= 1
+                if stop * tpc < end:
+                    end = stop * tpc
+                    moved = True
+                if end <= num_local_tokens:
+                    return 0
+        return end - num_local_tokens
+
+    @property
+    def telemetry(self) -> dict[str, int]:
+        return self.__dict__.setdefault("_telemetry", {})
+
+    def telemetry_line(self) -> str:
+        counters = " ".join(f"{k}={v}" for k, v in self.telemetry.items())
+        line = (
+            f"offload-tier telemetry: {counters} "
+            f"fence_pending={len(self._fence_pending)}"
+        )
+        vasync = self.__dict__.get("_vasync")
+        if vasync is not None:
+            line += " " + vasync.telemetry()
+        return line
+
+    # -- victim policy (VLLM_TPU_OFFLOAD_TIER_POLICY=victim; offload/victim.py) --
+
+    def _enable_victim_policy(self, spec, vllm_config) -> None:
+        if int(getattr(spec, "blocks_per_chunk", 1)) != 1:
+            raise ValueError(
+                f"{victim.POLICY_ENV}=victim stores evicted blocks one key per "
+                f"block; blocks_per_chunk={spec.blocks_per_chunk} is not supported"
+            )
+        pp = int(getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) or 1)
+        # Young-block guard: the scheduler keeps at most PP batches in flight
+        # (plus one under async scheduling), so a block freed this many steps
+        # ago has no write pending on any stage.
+        self._victim_min_age = pp + 2
+        self._victim_groups = {g.group_idx for g in self.config.kv_group_configs}
+        self._victim_tap = victim.VictimTap()
+        victim.activate(self._victim_tap)
+        self._raiden_manager.set_victim_mode(True)
+        self._victim = True
+        logger.info(
+            "TPURaidenOffloadingConnector: host-tier policy victim (store on HBM "
+            "eviction, keep on load); groups %s, young-block guard %d steps",
+            sorted(self._victim_groups),
+            self._victim_min_age,
+        )
+
+    def _enable_victim_async(self, reserve: int) -> None:
+        """``VLLM_TPU_OFFLOAD_VICTIM_ASYNC=N``: evict ahead up to ``N`` blocks
+        per pool and store them asynchronously (see ``_VictimAsync``)."""
+        global _VASYNC
+        if not self.__dict__.get("_victim", False):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: VLLM_TPU_OFFLOAD_VICTIM_ASYNC needs "
+                f"{victim.POLICY_ENV}=victim (it stores the blocks HBM evicts)"
+            )
+        if _VASYNC is not None and _VASYNC.sched is not self:
+            raise RuntimeError(
+                "a VLLM_TPU_OFFLOAD_VICTIM_ASYNC scheduler is already active"
+            )
+        _patch_block_pool_victim_async()
+        self._vasync = _VictimAsync(self, reserve)
+        _VASYNC = self._vasync
+        logger.info(
+            "TPURaidenOffloadingConnector: victim stores asynchronous (evict ahead "
+            "up to %d blocks per pool, parked out of the free queue until each "
+            "store job is terminal; an allocation the free queue cannot hold drains "
+            "them first); %s",
+            reserve,
+            "drain timeout fatal" if self._vasync.fatal else "drain timeout poisons",
+        )
+
+    def _store_victims(self) -> None:
+        """Store this step's evicted blocks and drain them before the step's
+        metadata ships, so the new owners' forward passes cannot overwrite a
+        block before its bytes reach the host."""
+        tap = self._victim_tap
+        keep, counts = victim.select_victims(
+            tap.take(), tap.step, self._victim_min_age, self._victim_groups
+        )
+        tel = self.telemetry
+        for name, n in counts.items():
+            tel[name] = tel.get(name, 0) + n
+        if keep:
+            tracker = self.__dict__.get("_superseded_tracker")
+            if tracker is not None:
+                keep, ck_skipped = tracker.filter_victims(keep)
+                if ck_skipped:
+                    tel["ck_skip_superseded"] = (
+                        tel.get("ck_skip_superseded", 0) + ck_skipped
+                    )
+        if keep:
+            manager = self._raiden_manager
+            source = dict(keep)
+            keys = manager.prepare_victim_store([k for k, _ in keep])
+            tel["victim_resident"] = (
+                tel.get("victim_resident", 0) + len(keep) - len(keys)
+            )
+            if keys:
+                job_id = self._generate_job_id()
+                t0 = time.perf_counter()
+                manager.submit_store_job(job_id, keys, [source[k] for k in keys])
+                done = manager.drain_jobs({job_id})
+                tel["victim_drain_us"] = tel.get("victim_drain_us", 0) + int(
+                    (time.perf_counter() - t0) * 1e6
+                )
+                ok = any(f.job_id == job_id and f.success for f in done)
+                tel["victim_stores" if ok else "victim_store_failed"] = (
+                    tel.get("victim_stores" if ok else "victim_store_failed", 0) + 1
+                )
+                if ok:
+                    tel["victim_store_keys"] = tel.get("victim_store_keys", 0) + len(
+                        keys
+                    )
+                    # Per KV cache group, so the telemetry line shows which
+                    # groups (attention blocks or recurrent checkpoints) fill
+                    # the tier.
+                    for group, n in sorted(
+                        Counter(get_offload_group_idx(k) for k in keys).items()
+                    ):
+                        name = f"victim_store_keys_g{group}"
+                        tel[name] = tel.get(name, 0) + n
+        vasync = self.__dict__.get("_vasync")
+        if vasync is not None:
+            # After this pass's own victims drained, before its metadata ships.
+            vasync.top_up(tap.step)
+        tap.advance()
+
+    def _state_checkpoint_keys_at(
+        self, req_id: str, boundary_tokens: int
+    ) -> list[OffloadKey]:
+        """State-group offload keys anchored at ``boundary_tokens`` for ``req_id``."""
+        if boundary_tokens <= 0:
+            return []
+        req_status = self._req_status.get(req_id)
+        if req_status is None:
+            return []
+        keys: list[OffloadKey] = []
+        for g, gs in zip(self.config.kv_group_configs, req_status.group_states):
+            if not isinstance(g.kv_cache_spec, MambaSpec):
+                continue
+            tpc = g.tokens_per_chunk
+            if tpc <= 0 or boundary_tokens % tpc != 0:
+                continue
+            idx = boundary_tokens // tpc - 1
+            if 0 <= idx < len(gs.offload_keys):
+                keys.append(gs.offload_keys[idx])
+        return keys
+
+    def _state_checkpoint_tpc(self) -> int:
+        tpcs = [
+            g.tokens_per_chunk
+            for g in self.config.kv_group_configs
+            if isinstance(g.kv_cache_spec, MambaSpec) and g.tokens_per_chunk > 0
+        ]
+        return max(tpcs) if tpcs else 0
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens, *args, **kwargs):
+        out = super().get_num_new_matched_tokens(
+            request, num_computed_tokens, *args, **kwargs
+        )
+        tracker = self.__dict__.get("_superseded_tracker")
+        if tracker is not None and out[0] is not None:
+            total_hit = int(num_computed_tokens) + int(out[0])
+            if total_hit > 0:
+                state_keys = self._state_checkpoint_keys_at(
+                    request.request_id, total_hit
+                )
+                tracker.record_resume(request.request_id, total_hit, state_keys)
+            else:
+                tracker.record_resume(request.request_id, 0, ())
+        return out
 
     def bind_gpu_block_pool(self, gpu_block_pool) -> None:
         """The scheduler's block pool (vLLM binds it on every connector):
@@ -466,6 +1003,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             meta = write_back.build(scheduler_output, super().build_connector_meta)
             urgent_reqs = write_back.take_urgent()
         assert isinstance(meta, OffloadingConnectorMetadata)
+        if self.__dict__.get("_victim", False):
+            # Before anything else ships: this step's allocations may reuse
+            # the victims' blocks.
+            self._store_victims()
         if self._staged is not None:
             return self._build_staged_meta(
                 meta, self._staged, urgent_reqs, reallocated=reallocated
@@ -574,6 +1115,33 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
 
     def request_finished(self, request: Request, *args, **kwargs):
+        tracker = self.__dict__.get("_superseded_tracker")
+        if tracker is not None:
+            prompt = int(
+                getattr(
+                    request,
+                    "num_prompt_tokens",
+                    getattr(request, "num_tokens", 0),
+                )
+                or 0
+            )
+            computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+            completed_prompt = prompt > 0 and computed >= prompt
+            tpc = self._state_checkpoint_tpc()
+            new_boundary = (max(prompt - 1, 0) // tpc) * tpc if tpc > 0 else 0
+            newly = tracker.on_request_finished(
+                request.request_id,
+                new_boundary,
+                completed_prompt=completed_prompt,
+            )
+            if newly:
+                demote_fn = getattr(self._raiden_manager, "demote_keys", None)
+                if callable(demote_fn):
+                    demoted = int(demote_fn(newly))
+                    if demoted:
+                        self.telemetry["ck_demote_superseded"] = (
+                            self.telemetry.get("ck_demote_superseded", 0) + demoted
+                        )
         if self._lru_refresh_on_finish:
             self._refresh_chain(request.request_id)
         elif self._host_store.touch_on_finish and self._write_back is None:
@@ -776,6 +1344,15 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     )
         super().update_connector_output(connector_output)
 
+    def shutdown(self) -> None:
+        vasync = self.__dict__.get("_vasync")
+        if vasync is not None:
+            vasync.deactivate()
+        tap = self.__dict__.get("_victim_tap")
+        if tap is not None:
+            victim.deactivate(tap)
+        super().shutdown()
+
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
     """Top-level facade connector for the store-backed (V2) raiden KV offload path."""
@@ -805,16 +1382,18 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        """Complete a deeper full-attention local hit, behind the Stage-3 flag.
+        """Complete a deeper full-attention local hit when enabled.
 
-        Upstream offload lookup treats a Mamba group as a one-chunk window, so
-        a hit from this store ends where it holds the recurrent state for its
-        last chunk: a load restores the state the local hit lacks, and a miss
-        lets the scheduler reconcile to the common boundary. Decode composes
-        this connector with TPURaidenConnector in TPUMultiConnector, which
-        needs every child to agree before Stage-3 suffix loads can run. Gated
-        on the prefix-aware flag so standalone offload keeps today's lookup.
+        Enabled when either:
+        - ``VLLM_TPU_OFFLOAD_DIVERGENT_HITS=1`` and the host tier offloads every
+          prefix-cacheable state group, or
+        - The Stage-3 prefix-aware load flag is enabled (for decode composing
+          this connector with TPURaidenConnector in TPUMultiConnector).
         """
+        if tpu_envs.VLLM_TPU_OFFLOAD_DIVERGENT_HITS:
+            scheduler = self.__dict__.get("connector_scheduler")
+            if scheduler is not None and scheduler.restores_state_with_every_load:
+                return True
         # Deferred: tpu_connector is heavy and only this property needs it.
         from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
             _prefix_aware_load_enabled,
@@ -903,6 +1482,22 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             ] = []
 
     # -- scheduler-side hooks ----------------------------------------------
+    def host_tier_hit_tokens(self, request: Request, num_local_tokens: int) -> int:
+        """Prompt tokens past ``num_local_tokens`` a load from the host pool
+        would give ``request`` now, estimated without touching connector or
+        store state (``TPURaidenOffloadingScheduler.host_resident_tokens``)
+        and held to the bound of the groups this connector does not offload.
+        """
+        scheduler = self.connector_scheduler
+        assert scheduler is not None
+        if request.skip_reading_prefix_cache:
+            return 0
+        hit = scheduler.host_resident_tokens(request, num_local_tokens)
+        if hit == 0:
+            return 0
+        bound = self._max_loadable_tokens(request, num_local_tokens)
+        return hit if bound is None else min(hit, bound)
+
     def reset_cache(self) -> bool | None:
         # External cache reset is unsupported by the Raiden store. Report
         # failure through the endpoint's documented channel instead of raising an
