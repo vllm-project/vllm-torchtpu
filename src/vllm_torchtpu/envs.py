@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
+    VLLM_TPU_KVL_INWAIT: bool = False
 
 
 def env_with_choices(
@@ -1487,6 +1488,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
         "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
     ),
+    # Staged PD consumer: plan landed loads' repacks inside host waits
+    # (token copy, message queue, Stage-3 admission collective) and run the
+    # step's Stage-3 submit pass before deferred repacks. Host-only.
+    "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
 }
 
 
