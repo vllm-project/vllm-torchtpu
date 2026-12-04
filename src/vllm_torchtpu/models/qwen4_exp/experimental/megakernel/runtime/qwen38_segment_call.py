@@ -30,10 +30,19 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.megakernel.core.ops import round_up as rup
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import ExecSpec, Tiles
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import (
+    HIER_AR2D,
+    HIER_EXACT_WIDTH,
+    make_tiles,
+    moe_skip_pad,
+)
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models import qwen38
-from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import make_flat_segment_step
+from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38_step import (
+    make_flat_segment_step,
+)
 
 from .qwen38_gdn_state import gather_gdn_states, scatter_gdn_ckpts
 from .qwen38_scatter import scatter_gdn_ckpts_fast
@@ -67,6 +76,38 @@ def ring_depths(B: int) -> tuple[int, int]:
     return (6, 4) if B <= 64 else (2, 3)
 
 
+def _safe_valid_rows(qsl: Any, B: int) -> Any:
+    """Return active row count `[1] int32` from `query_start_loc`, or `[B]` if empty."""
+    shape = getattr(qsl, "shape", ())
+    if shape and shape[0] > 0:
+        return jnp.clip(qsl[-1], 0, B).reshape(1).astype(jnp.int32)
+    return jnp.asarray([B], jnp.int32)
+
+
+def moe_e7_hier(B: int, default_hier: int) -> int:
+    """Resolve E7 MoE collective hierarchy (`HIER_AR2D=6`, `HIER_EXACT_WIDTH=5`)."""
+    ar2d_on = bool(envs.VLLM_TPU_MK_MOE_E7 or envs.VLLM_TPU_MK_MOE_AR2D)
+    exact_on = bool(envs.VLLM_TPU_MK_MOE_E7 or envs.VLLM_TPU_MK_MOE_EXACT_WIDTH)
+    min_tok = int(envs.VLLM_TPU_MK_MOE_AR2D_MIN_TOKENS)
+    mr = rup(B, 8)
+    ar2d_rows_ok = (
+        (mr >= 32 and mr % 16 == 0)
+        if envs.VLLM_TPU_MK_MOE_AR2D_ANY16
+        else (mr % 64 == 0)
+    )
+    if (
+        ar2d_on
+        and min_tok > 0
+        and min_tok <= B
+        and ar2d_rows_ok
+        and HIER_AR2D is not None
+    ):
+        return HIER_AR2D
+    if exact_on and HIER_EXACT_WIDTH is not None:
+        return HIER_EXACT_WIDTH
+    return default_hier
+
+
 def segment_tiles(
     B: int, hier: int | None = None, rings: tuple[int, int] | None = None
 ) -> Tiles:
@@ -77,9 +118,34 @@ def segment_tiles(
     all-reduce growth per row, frees VMEM for the expert ring).
     """
     nbe, nbd = rings or DEFAULT_RINGS or ring_depths(B)
-    h = DEFAULT_HIER if hier is None else hier
-    return Tiles(ebank=2 << 20, nbe=nbe, nbd=nbd, vmem_mib=62, hier=h).with_blocks(
-        {"moe": {"pipe_ep": PIPE_EP, "moe_unroll": True}}
+    h = moe_e7_hier(B, DEFAULT_HIER) if hier is None else hier
+    skip_pad = bool(envs.VLLM_TPU_MK_MOE_E7 or envs.VLLM_TPU_MK_MOE_SKIP_PAD)
+    exact_width = bool(envs.VLLM_TPU_MK_MOE_E7 or envs.VLLM_TPU_MK_MOE_EXACT_WIDTH)
+    moe_cfg: dict[str, Any] = {
+        "pipe_ep": PIPE_EP,
+        "moe_unroll": True,
+        "skip_pad": skip_pad,
+        "exact_width": exact_width,
+    }
+    if envs.VLLM_TPU_MK_MOE_DIRECT_STORE:
+        moe_cfg["r2_direct_store"] = True
+    if envs.VLLM_TPU_MK_MOE_TOPK_LANES:
+        moe_cfg["topk_lanes"] = True
+    if envs.VLLM_TPU_MK_MOE_LOCAL_WN:
+        moe_cfg["local_wn"] = True
+    modules: dict[str, dict[str, Any]] = {"moe": moe_cfg}
+    if envs.VLLM_TPU_MK_GDN_VEC_REC:
+        modules["gdn"] = {"vec_rec": True}
+    return make_tiles(
+        ebank=2 << 20,
+        nbe=nbe,
+        nbd=nbd,
+        vmem_mib=62,
+        hier=h,
+        ar2d_any16=bool(envs.VLLM_TPU_MK_MOE_AR2D_ANY16),
+        ar2d_single_slot=bool(envs.VLLM_TPU_MK_AR2D_SINGLE_SLOT),
+        xlayer_prefetch=bool(envs.VLLM_TPU_MK_XLAYER_PREFETCH),
+        modules=modules,
     )
 
 
@@ -135,10 +201,12 @@ def gdn_blocks(
         )
     ):
         # One vmapped pass instead of ~8 small ops per GDN layer (33 in the whole step).
-        # The slot-offset table is the runner's one `mamba_slot_read_offsets` (indexed by
-        # physical slot, the same tensor in every mamba group's metadata), so all layers'
+        # The slot-offset table is the runner's one `mamba_slot_read_offsets` (indexed
+        # by
+        # physical slot, the same tensor in every mamba group's metadata), so all
+        # layers'
         # offsets come from one vector gather: per-layer `off[st]` lowered to scalar
-        # dynamic slices, two vector->scalar stalls of ~34 us per step (xprof j-30c70bee
+        # dynamic slices, two vector->scalar stalls of ~34 us per step (bench
         # fusion.1614/1615); stacking the table per layer would copy 33 x 113728 int32.
         st, ck, qsl, seq = (jnp.stack([lay[k] for lay in metas]) for k in (0, 2, 3, 4))
         idx = metas[0][1][jax.vmap(lambda s: _fit(s, NS))(st)]
@@ -162,7 +230,6 @@ def build_segment_call(
     pool_gdn: bool = True,
     fast_scatter: bool = True,
     flat_smalls: bool = False,
-    tail: dict[str, Any] | None = None,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`(fn, in_specs, out_specs, donate_argnums)` of segment kind `L` at `B` rows.
 
@@ -190,19 +257,16 @@ def build_segment_call(
         interpret=interpret,
     )
     pool_gdn = pool_gdn and has_gdn
+    skip_pad = moe_skip_pad(ex)
     spec = qwen38.segment_spec(
-        g, R, L=L, head=head, pool_gdn=pool_gdn,
-        gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH, tail=tail,
+        g,
+        R,
+        L=L,
+        head=head,
+        pool_gdn=pool_gdn,
+        gdn_prefetch=envs.VLLM_TPU_MK_GDN_STATE_PREFETCH,
     )
-    greedy = None
-    if tail is not None:
-        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.tail import TOP, mesh_greedy_tokens
-
-        assert not has_gdn, "the greedy tail is the MTP draft's L=1 segment"
-        greedy = mesh_greedy_tokens(mesh)
-    fn, _, _, n_w = make_flat_segment_step(
-        mesh, spec, ex, extra_outs=(TOP,) if greedy is not None else ()
-    )
+    fn, _, _, n_w = make_flat_segment_step(mesh, spec, ex)
     # `flat_smalls`: the packer passed "smalls" as `[L * S / 128, 128]` (no
     # size-1 tiling dim, so torch_tpu does not re-lay it out on every call).
     smalls_at = None
@@ -275,10 +339,12 @@ def build_segment_call(
                 named.update(gdn_pool=pool, gdn_rb=rb, gdn_hi=hi.astype(jnp.int32))
             else:
                 states = gather(pool, rb, hi)
+            if skip_pad:
+                named["moe_valid_rows"] = _safe_valid_rows(meta[3], B)
+        elif skip_pad:
+            named["moe_valid_rows"] = jnp.asarray([B], jnp.int32)
         xs = tuple(named[k] for k in fn.extra_names)
         outs = fn(pos, x, *xs, *w, *states)
-        if greedy is not None:
-            return unpad(outs[0]), greedy(outs[1])[:B]
         if not has_gdn:
             return (unpad(outs[0]),)
         res, conv_ck, rec_ck = outs
@@ -288,4 +354,50 @@ def build_segment_call(
     if has_gdn:
         in_specs += (tp,) + (rep,) * n_meta
         return call, in_specs, (tp, tp), (n_lead + n_w,)
-    return call, in_specs, (tp,) if greedy is None else (tp, rep), ()
+    return call, in_specs, (tp,), ()
+
+
+GDN_SHARED = 3  # read offsets, query start loc, seq lens: shared across GDN layers
+
+
+def _fit_requests(x: Any, n: int) -> Any:
+    """`_fit` along axis 1 (the request axis of stacked `[NL, rows, ...]` ids)."""
+    x = x[:, :n]
+    if x.shape[1] < n:
+        x = jnp.pad(x, ((0, 0), (0, n - x.shape[1])) + ((0, 0),) * (x.ndim - 2))
+    return x
+
+
+def gdn_blocks_shared(
+    off: Any,
+    qsl: Any,
+    seq: Any,
+    sts: Any,
+    cks: Any,
+    NS: int,
+    write: bool,
+    n_blocks: int | None = None,
+) -> tuple[Any, Any, Any]:
+    """`gdn_blocks` for `len(sts)` layers sharing `off` / `qsl` / `seq`."""
+    assert len(sts) == len(cks) > 0, (len(sts), len(cks))
+
+    def inside(x: Any) -> Any:
+        return x if n_blocks is None else jnp.where((x >= 0) & (x < n_blocks), x, 0)
+
+    if (
+        len({tuple(s.shape) for s in sts}) == 1
+        and len({tuple(c.shape) for c in cks}) == 1
+    ):
+        st = _fit_requests(jnp.stack(sts), NS)
+        ck = _fit_requests(jnp.stack(cks)[:, :, :T_VERIFY], NS)
+    else:
+        st = jnp.stack([_fit(s, NS) for s in sts])
+        ck = jnp.stack([_fit(c[:, :T_VERIFY], NS) for c in cks])
+    qsl = _fit(qsl, NS + 1)
+    q_len = qsl[1:] - qsl[:-1]
+    live = q_len > 0
+    rb = jnp.take_along_axis(ck, off[st][:, :, None], axis=2)[:, :, 0]
+    rb = inside(jnp.where(live[None, :], rb, 0))
+    wb = inside(jnp.where(live[None, :, None] & write, ck, 0))
+    hi = live & ((_fit(seq, NS) - q_len) > 0)
+    return rb, wb, jnp.broadcast_to(hi[None, :], rb.shape)

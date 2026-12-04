@@ -1018,6 +1018,11 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 update_rows_(carried, shared)
             else:
                 shared = carried[: hidden.shape[0]]
+            from vllm_torchtpu.models.qwen4_exp.experimental.hixglue import (
+                logical_cols as _hxg_logical_cols,
+            )
+
+            shared = _hxg_logical_cols(shared, self.max_selected_tokens)
         use_shared = shared is not None and shared_ops is not None and not pick_rows
         if use_shared:
             op = shared_ops[rows is not None]
@@ -1072,9 +1077,13 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         (bind_shared_selection); nothing without a draft bound."""
         sink = getattr(self, "_selection_sink", None)
         if sink is not None:
+            from vllm_torchtpu.models.qwen4_exp.experimental.hixglue import (
+                pad_cols as _hxg_pad_cols,
+            )
+
             # Both writes go through the donating row update: a slice copy_
             # into the buffer copied all of it every step (~42 us at 8192 rows).
-            update_rows_(sink, selected)
+            update_rows_(sink, _hxg_pad_cols(selected, sink.shape[-1]))
 
     def select_for_kernel(self, hidden, positions, metadata: QSAMetadata):
         """Cache writes and the indexer only; the attention runs in the Qwen3.8

@@ -33,10 +33,10 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from .. import kernel, planner
-from ..exec_spec import ExecSpec
-from ..ops import F32
-from ..spec import ModelSpec
+from vllm_torchtpu.megakernel.core import kernel, planner
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
+from vllm_torchtpu.megakernel.core.ops import F32
+from vllm_torchtpu.megakernel.core.spec import ModelSpec
 
 _PASSTHROUGH = ("es",)
 
