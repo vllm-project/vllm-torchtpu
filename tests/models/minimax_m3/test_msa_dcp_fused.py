@@ -166,17 +166,20 @@ def test_fused_opt_k16_levers_match_unfused_bitwise(ctx):
     _run("fp4", ctx, "0", "0", "shared,maxfree,opt=pair+rows+mt+rls+one")
 
 
-def test_fused_opt_g32_close_to_unfused():
+@pytest.mark.parametrize("ctx,pad", [(_WIDE_UNIONS, "0"), ("12000,9000,15000", "8")])
+def test_fused_opt_g32_close_to_unfused(ctx, pad):
     """"g32" (32-page groups): tiles of 25-32 pages run one group instead of
     two, so the sums round differently; within bf16 rounding of the unfused
-    call."""
-    _run("fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+g32")
+    call, padding rows zero."""
+    _run("fp4", ctx, pad, "0", "maxfree,close,opt=pair+rows+mt+rls+one+g32")
 
 
 def test_fused_opt_pv1_close_to_unfused():
     """"pv1" (p @ v one dot a page, chained in the MXU): f32 rounding apart,
     within bf16 rounding of the unfused call."""
-    _run("fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+pv1+g32")
+    _run(
+        "fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+pv1+g32"
+    )
 
 
 def test_fused_opt_g32_bitwise_below_24_pages():
@@ -195,7 +198,9 @@ def test_fused_opt_parse():
     assert msa_dcp_fused.fused_opt("") == frozenset()
     assert msa_dcp_fused.fused_opt("pair+rows") == {"pair", "rows"}
     assert msa_dcp_fused.fused_opt("pair+rows+mt") == {"pair", "rows", "mt"}
-    assert msa_dcp_fused.fused_opt("pair+rls+one+pv1+g32") == {"pair", "rls", "one", "pv1", "g32"}
+    assert msa_dcp_fused.fused_opt("pair+rls+one+pv1+g32") == {
+        "pair", "rls", "one", "pv1", "g32"
+    }
     with pytest.raises(ValueError):
         msa_dcp_fused.fused_opt("bogus")
 
