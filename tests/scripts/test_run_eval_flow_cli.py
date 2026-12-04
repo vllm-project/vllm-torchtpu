@@ -42,8 +42,11 @@ _COPIED_FILES = (
     "run_eval_flow.sh",
     "run_benchmarks.sh",
     "upload_results.py",
+    "agentx_points.py",
+    "bench_metrics.py",
     "bq_utils.py",
     "check_regression.py",
+    "baseline_policy.py",
     "publish_perf_dashboard.py",
 )
 
@@ -111,14 +114,20 @@ fi
 """
 
 # Stands in for a repo Python script, so a test can read the arguments the flow
-# gave it and the script never reaches a database or the network.
+# gave it and the script never reaches a database or the network. Guarded by
+# __main__ so importing a stubbed script from a sibling (such as
+# upload_results.py importing check_regression) never records the importer's
+# argv into the stub's log.
 _PYTHON_RECORD_ARGV = """import os
 import pathlib
 import sys
 
-log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (pathlib.Path(__file__).stem + ".args")
-with log.open("a") as f:
-    f.writelines(arg + "\\n" for arg in sys.argv[1:])
+if __name__ == "__main__":
+    log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (
+        pathlib.Path(__file__).stem + ".args"
+    )
+    with log.open("a") as f:
+        f.writelines(arg + "\\n" for arg in sys.argv[1:])
 """
 
 # evalscope must leave a report behind, or the flow fails the suite.
@@ -1665,6 +1674,7 @@ def _run_with_perf_check(
 ) -> subprocess.CompletedProcess[str]:
     """Runs the flow on an ``accelerator_type`` chip with its perf check on."""
     flow.stub_python_script("check_regression")
+    flow.stub_python_script("upload_results")
     return flow.run_unchecked(
         "--skip-db-upload",
         *args,
@@ -1718,12 +1728,29 @@ def test_eval_only_local_boot_uses_skip_bench_cells_and_runs_cleanup(flow):
     proc = flow.run("--perf-suites", "none", "--eval-suites", "mmlu_pro")
 
     assert "Skipping vllm bench serve cells (--skip-bench-cells)." in proc.stdout
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
     vllm_argv = flow.argv("vllm")
     assert vllm_argv[:2] == ["serve", _CONFIG_MODEL]
     assert "bench" not in vllm_argv
     assert flow.values("lm_eval", "--tasks") == ["mmlu_pro"]
     # Initial cleanup before booting + EXIT trap cleanup on finish.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
+
+
+def test_upload_results_runs_cleanly_in_flow_sandbox(flow):
+    proc = flow.run(
+        "--perf-suites",
+        "none",
+        "--eval-suites",
+        "mmmu_pro",
+        env={"BUILDKITE_COMMIT": "deadbeef"},
+    )
+
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
+    assert "SQL for BigQuery (accuracy):" in proc.stdout
+    assert "=== Skipping BigQuery upload ===" in proc.stdout
 
 
 def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):

@@ -1112,8 +1112,11 @@ class TpuPlatform(Platform):
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
+        from vllm_torchtpu.compilation import helper_cache
+
         _validate_phased_profiling_config(vllm_config)
         _validate_peer_replay_config(vllm_config)
+        helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
@@ -1947,6 +1950,12 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
         raise ValueError(
             "TPU_MOE_SEQUENCE_PARALLEL=1 does not support pipeline parallelism "
             f"(pipeline_parallel_size={parallel_config.pipeline_parallel_size})."
+        )
+    if parallel_config.prefill_context_parallel_size > 1:
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 does not support prefill context "
+            "parallelism (prefill_context_parallel_size="
+            f"{parallel_config.prefill_context_parallel_size})."
         )
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         logger.warning(
