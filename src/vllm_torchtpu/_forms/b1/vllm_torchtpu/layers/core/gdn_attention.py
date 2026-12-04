@@ -40,7 +40,10 @@ from vllm_torchtpu.kernels.gdn.v3 import pcp_wrapper as gdn_v3_pcp_wrapper
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.kernels.gdn.v3.input_layout import Conv1DInput, QKVColumns
 from vllm_torchtpu.kernels.gdn.v3.metadata import GdnSlotRows
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_mesh_shape_product
+
+logger = init_logger(__name__)
 
 _GDN_TP_AXIS_NAME = "tp"
 
@@ -876,6 +879,10 @@ def pooled_gdn_zero_initialize_out(
     )
 
 
+# Row counts traced under VLLM_TPU_GDN_DECODE_BATCHED_ONLY (log once each).
+_BATCHED_ONLY_TRACED: set = set()
+
+
 def run_jax_gdn_attention_pooled_local(
     mixed_qkv: jnp.ndarray | Conv1DInput,
     b: jnp.ndarray,
@@ -948,6 +955,12 @@ def run_jax_gdn_attention_pooled_local(
     zero_initialize_out = pooled_gdn_zero_initialize_out(
         num_rows, seq_lens.shape[0], num_spec_tokens
     )
+    batched_only = bool(tpu_envs.VLLM_TPU_GDN_DECODE_BATCHED_ONLY)
+    if batched_only and num_rows not in _BATCHED_ONLY_TRACED:
+        _BATCHED_ONLY_TRACED.add(num_rows)
+        logger.info(
+            "q38 ix-r2 GDN BATCHED_ONLY traced: rows %d (no PER_SEQ call)", num_rows
+        )
     recurrent_state, output = gdn_v3_wrapper.fused_conv1d_gdn(
         mixed_qkv,
         b,
@@ -976,6 +989,7 @@ def run_jax_gdn_attention_pooled_local(
         zero_initialize_out=zero_initialize_out,
         factored_window=window_factored,
         slot_rows=slot_rows,
+        batched_only=batched_only,
     )
     return recurrent_state, output
 

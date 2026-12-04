@@ -153,6 +153,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GDN_WINDOW_FACTORED: bool = False
     VLLM_TPU_GDN_LEAN_GLUE: bool = False
     VLLM_TPU_GDN_NORM_WEIGHT_F32: bool = False
+    VLLM_TPU_GDN_DECODE_BATCHED_ONLY: bool = False
     VLLM_TPU_GDN_G1_BODY: bool = False
     VLLM_TPU_GDN_PREFILL_BF16_QKV_2D: bool = False
     VLLM_TPU_GDN_PREFILL_DENSE_CONV: bool = False
@@ -821,6 +822,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with a float32 weight that cast is the identity and leaves the decode
     # program. bf16 -> f32 is exact: same values. Compile-hashed.
     "VLLM_TPU_GDN_NORM_WEIGHT_F32": env_bool("VLLM_TPU_GDN_NORM_WEIGHT_F32"),
+    # q38 ix-r2: pooled GDN calls run only the BATCHED kernel (no PER_SEQ call
+    # and no copy of BATCHED's output for PER_SEQ's aliased input). Correct only
+    # when no step carries a prefill or mixed request: the runner raises on such
+    # a step (TPUModelRunner._check_gdn_batched_only). For a decode engine whose
+    # requests arrive with their prompt computed (PD consumer). Compile-hashed.
+    "VLLM_TPU_GDN_DECODE_BATCHED_ONLY": env_bool("VLLM_TPU_GDN_DECODE_BATCHED_ONLY"),
     # q38 G1BODY: the BATCHED LOG-mode factored GDN tile runs the issue-lean
     # body (kernels/gdn/v3/compute_g1.py; sequences in sublanes, the served
     # per-sequence MXU products unchanged). Kernel name suffix "_g1".

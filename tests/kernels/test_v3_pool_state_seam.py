@@ -828,3 +828,44 @@ class TestPooledCallerV3:
         np.testing.assert_allclose(
             np.asarray(pooled_out2), np.asarray(dense_out2), rtol=1e-3, atol=1e-3
         )
+
+
+@pytest.mark.tpu_test
+def test_batched_only_decode_matches_both_kernels():
+    """Checks VLLM_TPU_GDN_DECODE_BATCHED_ONLY's pooled call on a decode-only step."""
+    n, rows = 4, 8
+    idx = jnp.array([1, 2, 3, 4], dtype=jnp.int32)
+    keys = iter(jax.random.split(jax.random.key(12), 2))
+    pool = _write_states(
+        _garbage_pool(3),
+        jax.random.normal(next(keys), (n, N_V, D_K, D_V)),
+        jax.random.normal(next(keys), (n, KERNEL_SIZE - 1, DIM)).astype(jnp.bfloat16),
+        idx,
+    )
+    # `rows` - n bucket-padding rows past the last sequence.
+    kwargs = _rand_inputs(5, rows) | dict(
+        query_start_loc=jnp.arange(n + 1),
+        distribution=jnp.array([n, n, n], dtype=jnp.int32),
+        seq_lens=jnp.full((n,), 9, dtype=jnp.int32),
+    )
+    pool_both, out_both = _run_seam(jnp.copy(pool), idx, kwargs)
+    pool_only, out_only = wrapper.fused_conv1d_gdn(
+        conv_state=None,
+        recurrent_state=None,
+        state_indices=idx,
+        state_source=jnp.copy(pool),
+        state_plan=_plan(pool),
+        batched_only=True,
+        **kwargs,
+    )
+    tol = dict(rtol=1e-2, atol=1e-2)
+    np.testing.assert_allclose(np.asarray(out_only), np.asarray(out_both), **tol)
+    assert np.isfinite(np.asarray(out_only, dtype=np.float32)).all()
+    ssm_both, conv_both = _read_states(pool_both, idx)
+    ssm_only, conv_only = _read_states(pool_only, idx)
+    np.testing.assert_allclose(np.asarray(ssm_only), np.asarray(ssm_both), **tol)
+    np.testing.assert_allclose(
+        np.asarray(conv_only, dtype=np.float32),
+        np.asarray(conv_both, dtype=np.float32),
+        **tol,
+    )

@@ -1972,6 +1972,23 @@ class TPUModelRunner(GPUModelRunner):
 
         self.num_xla_graphs += new_compiled_graphs
 
+    def _check_gdn_batched_only(self, scheduler_output, num_windowed_reqs: int) -> None:
+        """Rejects the steps VLLM_TPU_GDN_DECODE_BATCHED_ONLY cannot compute."""
+        # The GDN calls run only the BATCHED kernel, which leaves a prefill or
+        # mixed request's rows and states unwritten. The spec-decode warmup's
+        # synthetic prefill and mixed steps pass: their values are not used.
+        num_reqs = self.input_batch.num_reqs
+        if num_windowed_reqs >= num_reqs or getattr(self, "in_spec_warmup", False):
+            return
+        req_id = self.input_batch.req_ids[num_windowed_reqs]
+        raise RuntimeError(
+            "VLLM_TPU_GDN_DECODE_BATCHED_ONLY: a step with "
+            f"{num_reqs - num_windowed_reqs} prefill/mixed request(s) of {num_reqs} "
+            f"(first {req_id!r}: {scheduler_output.num_scheduled_tokens[req_id]} "
+            "tokens without draft tokens); the GDN layers run only the BATCHED "
+            "kernel and would skip their rows"
+        )
+
     def _reorder_batch_for_rpa(
         self, scheduler_output: "SchedulerOutput"
     ) -> tuple[int, int]:
@@ -4567,6 +4584,8 @@ class TPUModelRunner(GPUModelRunner):
         num_decode_reqs, num_windowed_reqs = self._reorder_batch_for_rpa(
             scheduler_output
         )
+        if envs.VLLM_TPU_GDN_DECODE_BATCHED_ONLY:
+            self._check_gdn_batched_only(scheduler_output, num_windowed_reqs)
         local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
             scheduler_output
         )
