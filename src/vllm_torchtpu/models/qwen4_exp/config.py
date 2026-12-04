@@ -11,19 +11,63 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Config checks for the TPU Qwen4Exp text model."""
+"""Config checks for the TPU Qwen4Exp text model.
+
+Also serves Qwen4-MoE checkpoints (``model_type: qwen4_moe``), which have the
+Qwen4Exp layer structure, config fields and weight names under new names.
+"""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
+from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
+from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+# Architectures a Qwen4-MoE checkpoint can declare; both serve the Qwen4Exp
+# text model.
+QWEN4_MOE_ARCHITECTURES = (
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
+
+
+# transformers has no qwen4_moe config yet. These subclasses parse Qwen4-MoE
+# checkpoints with the Qwen4Exp fields, which keeps transformers' relabeling of
+# full_attention layers to indexed_attention. They are separate classes because
+# vLLM's config registry sets model_type on the class it registers.
+class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    """Qwen4Exp text config under the Qwen4-MoE model type."""
+
+    model_type = "qwen4_moe_text"
+
+
+class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
+    """Qwen4Exp vision config under the Qwen4-MoE model type."""
+
+    model_type = "qwen4_moe_vision"
+
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    """Qwen4Exp config under the Qwen4-MoE model type."""
+
+    model_type = "qwen4_moe"
+    sub_configs_defaults: ClassVar[dict[str, type]] = {
+        "vision_config": Qwen4MoeVisionConfig,
+        "text_config": Qwen4MoeTextConfig,
+    }
+
+
+def register_qwen4_moe_hf_config() -> None:
+    """Let vLLM parse qwen4_moe checkpoints, which transformers cannot yet."""
+    _CONFIG_REGISTRY[Qwen4MoeConfig.model_type] = Qwen4MoeConfig
 
 
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
