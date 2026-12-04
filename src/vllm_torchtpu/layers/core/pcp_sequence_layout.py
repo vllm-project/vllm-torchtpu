@@ -494,6 +494,7 @@ class PcpSequenceLayoutPlanner:
         if plan.logits_local_indices_cpu is None or plan.logits_owner_mask_cpu is None:
             return None
 
+        _l6_fskip.S.n += 1
         local_indices = plan.logits_local_indices_cpu.to(
             hidden_states.device, non_blocking=True
         )
