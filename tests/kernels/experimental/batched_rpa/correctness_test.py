@@ -173,15 +173,14 @@ def ref_ragged_paged_attention(
         if soft_cap is not None:
             attn = soft_cap * jnp.tanh(attn / soft_cap)
 
-        if use_causal_mask:
-            q_span = (kv_len - q_len) + jax.lax.broadcasted_iota(
-                jnp.int32, attn.shape, 1
-            )
-            kv_span = jax.lax.broadcasted_iota(jnp.int32, attn.shape, 2)
-            mask = q_span >= kv_span
-            if sliding_window is not None:
-                mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
-            attn = jnp.where(mask, attn, mask_value)
+        q_span = (kv_len - q_len) + jax.lax.broadcasted_iota(jnp.int32, attn.shape, 1)
+        kv_span = jax.lax.broadcasted_iota(jnp.int32, attn.shape, 2)
+        # Non-causal attention sees the whole sequence; a sliding window bounds
+        # only the left edge, as the causal window.
+        mask = q_span >= kv_span if use_causal_mask else jnp.ones_like(attn, bool)
+        if sliding_window is not None:
+            mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
+        attn = jnp.where(mask, attn, mask_value)
         attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
 
         out = jnp.einsum("hqk,khd->qhd", attn, v).astype(out_dtype)
@@ -700,11 +699,16 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.HEAD_ALONG_SUBLANE,
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
+        sliding_window=[None, 5, 128, 1000],
     )
-    def test_ragged_paged_attention_non_causal_spec_decode(self, dtype, kv_layout):
+    def test_ragged_paged_attention_non_causal_spec_decode(
+        self, dtype, kv_layout, sliding_window
+    ):
         # DFlash draft blocks: K + 1 = 16 queries per sequence attend to every KV
-        # position, including the block's own later tokens. KV lengths cross
-        # page and KV-tile boundaries, so the last tile is often partial.
+        # position, including the block's own later tokens, and with a sliding
+        # window to the `window - 1` positions before each query. KV lengths
+        # cross page and KV-tile boundaries, so the last tile is often partial;
+        # windows of 5 and 128 start mid-tile.
         q_len = 16
         seq_lens = [
             (q_len, kv_len) for kv_len in (16, 17, 129, 256, 257, 597, 1107, 1328)
@@ -723,6 +727,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             distribution=jnp.array([len(seq_lens)] * 3, dtype=jnp.int32),
             decode_query_size=q_len,
             use_causal_mask=False,
+            sliding_window=sliding_window,
         )
 
     @parameterized.product(
@@ -736,12 +741,14 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             configs.KVLayout.HEAD_ALONG_SUBLANE,
             configs.KVLayout.SEQ_ALONG_LANE,
         ],
+        sliding_window=[None, 5, 128],
     )
     def test_ragged_paged_attention_non_causal_mixed(
-        self, dtype, block_sizes, kv_layout
+        self, dtype, block_sizes, kv_layout, sliding_window
     ):
         # Ragged prefill and decode in the MIXED stage. Early Q tiles of a
-        # prefill must now visit KV tiles past their diagonal.
+        # prefill must now visit KV tiles past their diagonal; a sliding window
+        # still bounds each query's left edge (DFlash's context-KV update).
         seq_lens = [(192, 328), (1, 129), (64, 64), (7, 300), (130, 515), (1, 18)]
         bq_sz, bkv_sz, bq_csz = block_sizes
         self._test_ragged_paged_attention(
@@ -757,6 +764,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             bq_csz=bq_csz,
             kv_layout=kv_layout,
             use_causal_mask=False,
+            sliding_window=sliding_window,
         )
 
     @parameterized.product(

@@ -55,7 +55,8 @@ class ModelConfigs:
         sliding_window: Size of the sliding attention window.
         causal: If False, every query attends to all of its sequence's KV
             positions, including later ones in the same step (e.g. DFlash
-            draft blocks).
+            draft blocks). With a sliding window, a query at position q sees
+            keys from q - sliding_window + 1 to the end of its sequence.
     """
 
     num_q_heads: int
@@ -674,10 +675,6 @@ class RpaConfigs:
 
         # Non-causal attention: features whose non-causal semantics are undefined.
         if not self.model.causal:
-            if self.model.sliding_window is not None:
-                raise NotImplementedError(
-                    "Non-causal attention does not support sliding window."
-                )
             if self.serve.cp_group_size is not None:
                 raise NotImplementedError(
                     "Non-causal attention does not support Context Parallel."

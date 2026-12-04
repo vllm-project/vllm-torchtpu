@@ -42,7 +42,7 @@ def _make_cfgs(
 ) -> configs.RpaConfigs:
     return configs.RpaConfigs(
         block=configs.BlockSizes(
-            bq_sz=BQ_SZ, bq_c_sz=BQ_SZ, bkv_sz=BKV_SZ, batch_size=2
+            bq_sz=BQ_SZ, bq_c_sz=BQ_SZ, bkv_sz=BKV_SZ, batch_size=len(_SEQS)
         ),
         model=configs.ModelConfigs(
             num_q_heads=NUM_Q_HEADS,
@@ -53,9 +53,9 @@ def _make_cfgs(
             causal=causal,
         ),
         serve=configs.ServingConfigs(
-            num_seqs=2,
+            num_seqs=len(_SEQS),
             page_size=16,
-            total_q_tokens=2 * BQ_SZ,
+            total_q_tokens=len(_SEQS) * BQ_SZ,
             num_page_indices=64,
             dtype_q=jnp.bfloat16,
             dtype_kv=jnp.bfloat16,
@@ -69,18 +69,21 @@ def _make_cfgs(
     )
 
 
-# (q_base, k_id, total_kv_len) per batch element: a full tile, then the last
-# tile of a sequence whose KV ends mid-tile.
-_SEQS = [(48, 32, 64), (100, 96, 107)]
+# (q_base, k_id, total_kv_len) per batch element: a full tile, the last tile of
+# a sequence whose KV ends mid-tile, and a tile wholly before every query's
+# window (for W <= 65).
+_SEQS = [(48, 32, 64), (100, 96, 107), (128, 32, 140)]
 
 
-def _expected_mask(cfgs, bq_start, rows, causal):
+def _expected_mask(cfgs, bq_start, rows, causal, sliding_window=None):
     heads = cfgs.aligned_num_q_heads_per_kv_head
     out = []
     for q_base, k_id, total in _SEQS:
         q_pos = q_base + bq_start + np.arange(rows)[:, None] // heads
         k_pos = k_id + np.arange(BKV_SZ)[None, :]
         m = (q_pos >= k_pos) if causal else (k_pos < total)
+        if sliding_window is not None:
+            m = m & (q_pos - k_pos < sliding_window)
         out.append(np.broadcast_to(m, (NUM_KV_HEADS, rows, BKV_SZ)))
     return out
 
@@ -102,20 +105,52 @@ def _stitch_meta():
     )
 
 
+# Windows that cut through both sequences' tiles (the second sequence's
+# queries sit at 100..115 over keys 96..127), one that covers them whole, and
+# none.
+@pytest.mark.parametrize("sliding_window", [None, 1, 4, 20, 1000])
 @pytest.mark.parametrize("causal", [True, False], ids=["causal", "noncausal"])
 @pytest.mark.parametrize("bq_start", [0, 8])
-def test_generate_mask(causal, bq_start):
-    cfgs = _make_cfgs(causal)
+def test_generate_mask(causal, bq_start, sliding_window):
+    cfgs = _make_cfgs(causal, sliding_window=sliding_window)
     rows = (BQ_SZ - bq_start) * cfgs.aligned_num_q_heads_per_kv_head
     masks = kernel.generate_mask(
-        (2, NUM_KV_HEADS, rows, BKV_SZ),
+        (len(_SEQS), NUM_KV_HEADS, rows, BKV_SZ),
         bq_start=bq_start,
         step_meta=_step_meta(),
         stitch_meta=_stitch_meta(),
         cfgs=cfgs,
     )
-    for actual, expected in zip(masks, _expected_mask(cfgs, bq_start, rows, causal)):
-        np.testing.assert_array_equal(np.asarray(actual), expected)
+    expected = _expected_mask(cfgs, bq_start, rows, causal, sliding_window)
+    for actual, want in zip(masks, expected):
+        np.testing.assert_array_equal(np.asarray(actual), want)
+
+
+def test_noncausal_window_sees_later_keys_of_its_block():
+    # A DFlash draft block: queries 100..115 of the second sequence see the
+    # whole block (keys up to 106, its end), not just keys at or before them,
+    # and nothing more than `window - 1` positions back.
+    cfgs = _make_cfgs(causal=False, sliding_window=8)
+    heads = cfgs.aligned_num_q_heads_per_kv_head
+    mask = np.asarray(
+        kernel.generate_mask(
+            (len(_SEQS), NUM_KV_HEADS, BQ_SZ * heads, BKV_SZ),
+            bq_start=0,
+            step_meta=_step_meta(),
+            stitch_meta=_stitch_meta(),
+            cfgs=cfgs,
+        )[1]
+    )[0]
+    first_query = mask[0]  # position 100, keys 96 + column
+    assert first_query[4:11].all()  # keys 100..106: itself and later ones
+    assert first_query[0:4].all()  # keys 96..99: within its window of 8
+    assert not first_query[11:].any()  # past the sequence's end
+    q106 = mask[6 * heads]  # position 106, window 99..106
+    assert not q106[:3].any()  # keys 96..98: before its window
+    assert q106[3:11].all()  # keys 99..106: inside its window
+    assert not q106[11:].any()  # past the sequence's end
+    last_query = mask[-1]  # position 115: keys 108.. are in its window
+    assert not last_query.any()  # the sequence ends at 106, before the window
 
 
 def test_noncausal_mask_drops_stale_tile_tail():
@@ -125,7 +160,7 @@ def test_noncausal_mask_drops_stale_tile_tail():
     rows = BQ_SZ * cfgs.aligned_num_q_heads_per_kv_head
     mask = np.asarray(
         kernel.generate_mask(
-            (2, NUM_KV_HEADS, rows, BKV_SZ),
+            (len(_SEQS), NUM_KV_HEADS, rows, BKV_SZ),
             bq_start=0,
             step_meta=_step_meta(),
             stitch_meta=_stitch_meta(),
@@ -197,13 +232,12 @@ def _validate_inputs(cfgs):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(sliding_window=128),
         # CP with FULL scope is rejected for causal attention too.
         dict(cp_group_size=2, attention_scope=configs.AttentionScope.CACHE_ONLY),
         dict(attention_scope=configs.AttentionScope.CACHE_ONLY),
         dict(attention_scope=configs.AttentionScope.NEW_TOKENS_ONLY),
     ],
-    ids=["sliding_window", "cp", "cache_only", "new_tokens_only"],
+    ids=["cp", "cache_only", "new_tokens_only"],
 )
 def test_noncausal_rejects_unsupported_features(kwargs, tpu7x_info):
     with pytest.raises(NotImplementedError, match="Non-causal"):
@@ -213,6 +247,10 @@ def test_noncausal_rejects_unsupported_features(kwargs, tpu7x_info):
 
 def test_noncausal_full_scope_passes_validation(tpu7x_info):
     _validate_inputs(_make_cfgs(causal=False))
+
+
+def test_noncausal_accepts_sliding_window(tpu7x_info):
+    _validate_inputs(_make_cfgs(causal=False, sliding_window=128))
 
 
 def test_schedule_multiplier_doubles_only_for_noncausal_mixed():
