@@ -23,7 +23,7 @@ All environment variables read by `vllm-torchtpu` are declared and validated in 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `DP_SCHED_ENABLED` | `False` | Enables TPU data-parallel request scheduling optimizations. |
-| `TPU_PP_DYNAMIC_CHUNKS` | `True` | Dynamically sizes microbatch chunks in Pipeline Parallelism (`--pipeline-parallel-size`). |
+| `TPU_PP_DYNAMIC_CHUNKS` | `True` | Dynamically sizes microbatch chunks in Pipeline Parallelism (`--pipeline-parallel-size`). With `--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler` the pipeline runs `PipelinePrefixAwareScheduler`, which keeps the prefix-aware admission order; any other configured scheduler turns chunk sizing off. |
 | `TPU_PP_CHUNK_SLACK` | `0.1` | Slack ratio for dynamic pipeline-parallel chunk sizing. |
 | `TPU_RAIDEN_SCHEDULER_COMPLETION` | `False` | Opt-in. With `TPURaidenOffloadingConnector`, the engine polls the Raiden store at the start of each step and completes finished host-tier loads on the scheduler, so a request whose load landed is scheduled in that step instead of after every worker echoes the load; failed loads still go through the workers. Pairs with `TPU_PP_EARLY_LOAD_COMPLETION` under Pipeline Parallelism. A `TPUMultiConnector` forwards the poll to its offloading child; transfers between engines keep their per-rank reports. Other KV connectors keep the echo and log why. |
 | `TPU_PP_MTP_PASS1_ONLY` | `True` | Under `TPU_PP_MTP_PREFILL_KV` on a pure KV producer (`kv_producer`, `num_speculative_tokens` 1, no async scheduling, no EP-DP lockstep), the last pipeline stage runs only the MTP draft's KV-only pass and frees the MTP layer's MLP at load. `0` keeps the full draft layer. |

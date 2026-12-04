@@ -22,6 +22,7 @@ then chunks are cut by token count alone.
 import math
 from typing import Any, cast
 
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 
@@ -35,12 +36,24 @@ SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
-    """Whether this configuration sizes pipeline steps by time; the platform
-    installs the scheduler class only when it does."""
-    return (
-        vllm_config is not None
-        and vllm_config.parallel_config.pipeline_parallel_size > 1
-        and vllm_config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+    """Whether this configuration sizes pipeline steps by time: a pipeline
+    whose scheduler class is TpuPipelineChunkScheduler or a subclass. The
+    platform installs such a class only when it does. A class name that does
+    not import is not one."""
+    if vllm_config is None or vllm_config.parallel_config.pipeline_parallel_size <= 1:
+        return False
+    scheduler_cls = vllm_config.scheduler_config.scheduler_cls
+    if scheduler_cls is None:
+        return False
+    if scheduler_cls == SCHEDULER_CLS:
+        return True
+    if isinstance(scheduler_cls, str):
+        try:
+            scheduler_cls = resolve_obj_by_qualname(scheduler_cls)
+        except (ImportError, AttributeError, ValueError):
+            return False
+    return isinstance(scheduler_cls, type) and issubclass(
+        scheduler_cls, TpuPipelineChunkScheduler
     )
 
 

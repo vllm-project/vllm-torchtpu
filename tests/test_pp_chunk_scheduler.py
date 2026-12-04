@@ -314,6 +314,22 @@ def test_uses_dynamic_chunks_follows_the_installed_scheduler_class():
     assert not uses_dynamic_chunks(None)
 
 
+class _Subclass(TpuPipelineChunkScheduler):
+    pass
+
+
+def test_uses_dynamic_chunks_takes_a_subclass_by_class_or_name():
+    assert uses_dynamic_chunks(_config(cls=TpuPipelineChunkScheduler))
+    assert uses_dynamic_chunks(_config(cls=_Subclass))
+    assert uses_dynamic_chunks(_config(cls=f"{__name__}._Subclass"))
+    assert not uses_dynamic_chunks(_config(pp=1, cls=_Subclass))
+    assert not uses_dynamic_chunks(_config(cls=Scheduler))
+    assert not uses_dynamic_chunks(
+        _config(cls="vllm.v1.core.sched.scheduler.Scheduler")
+    )
+    assert not uses_dynamic_chunks(_config(cls=f"{__name__}.Missing"))
+
+
 class _Executor:
     def __init__(self, reports):
         self.reports = reports
