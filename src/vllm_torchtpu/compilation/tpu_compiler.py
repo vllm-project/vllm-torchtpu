@@ -612,6 +612,9 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
     return factors
 
 
