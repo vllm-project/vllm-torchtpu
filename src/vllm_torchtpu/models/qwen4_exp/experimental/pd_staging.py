@@ -2568,6 +2568,35 @@ class StagedConsumer:
     # QWEN4_EXP_PD_REPACK_L2, set by __init__; off for shells unless set.
     _repack_l2 = False
     _op_l2 = None
+    _paired_modules: dict = {}
+
+    @staticmethod
+    def _paired():
+        """(pd_paired, st): the paired main-KV landing module and this module,
+        which pd_paired's functions take as ``st`` (both also work loaded by
+        path, as pd_route does)."""
+        got = StagedConsumer._paired_modules.get("m")
+        if got is None:
+            import sys
+
+            try:
+                from . import pd_paired
+            except ImportError:  # loaded by path (tests, CPU proofs): no package
+                import importlib.util as ilu
+                import pathlib
+
+                spec = ilu.spec_from_file_location(
+                    "qwen4_exp_pd_paired",
+                    pathlib.Path(__file__).with_name("pd_paired.py"),
+                )
+                assert spec is not None and spec.loader is not None
+                pd_paired = ilu.module_from_spec(spec)
+                spec.loader.exec_module(pd_paired)
+            st = sys.modules.get(__name__)
+            if getattr(st, "StagedConsumer", None) is not StagedConsumer:
+                st = types.SimpleNamespace(**globals())
+            got = StagedConsumer._paired_modules["m"] = (pd_paired, st)
+        return got
 
     def __init__(
         self,
@@ -2809,7 +2838,12 @@ class StagedConsumer:
                 )
             else:
                 self._repack_l2 = True
-                self._l2_fn = make_repack_l2()
+                if self._main_pairs:
+                    pd_paired, st = self._paired()
+                    self._l2_fn = pd_paired.make_repack_l2_paired(st)
+                    self._l2_op_name = "pallas::qwen4_pd_staged_repack_l2p"
+                else:
+                    self._l2_fn = make_repack_l2()
                 assert self._l2_gdn is not None
                 logger.info(
                     "Qwen PD repack L2 rank%d: on (GDN template %d runs per "
@@ -2818,6 +2852,14 @@ class StagedConsumer:
                     len(self._l2_gdn),
                     int(pool.shape[1]),
                 )
+        if self._main_pairs:
+            logger.info(
+                "Qwen PD paired main KV rank%d: on, %d owners %s, landing %s",
+                rank.tp_rank,
+                len(self._main_pairs),
+                " ".join("+".join(p) for p in self._main_pairs.values()),
+                "l2" if self._repack_l2 else "chunks",
+            )
 
     # --- allocation (identical on every rank of the engine) ---
 
@@ -3672,8 +3714,6 @@ class StagedConsumer:
         why: list[str] = []
         if self.route is None:
             why.append("needs QWEN4_EXP_PD_ROUTED_DST staging")
-        if getattr(self, "_main_pairs", None):
-            why.append("not with QWEN4_EXP_PACK_MAIN_KV")
         if getattr(self, "_l2_gdn", None) is None:
             why.append("GDN conv channels are not whole 1 KiB rows")
         kr = int(self.pool.shape[1])
@@ -3698,6 +3738,7 @@ class StagedConsumer:
             # index repack when Fix E cached draft rows sit below zero_end.
             stats["fallbacks"] += 1
             return None
+        pairs = self._main_pairs
         try:
             runs, landed, zeroed, rows = l2_routed_runs(
                 g=self.route,
@@ -3708,7 +3749,12 @@ class StagedConsumer:
                 skip=skip,
                 draft_end=zero_end,
                 dst_compressed=self._dst_compressed,
-                dst_owner=self._dst_owner,
+                # paired owners land as PAIR runs (below), every other owner as today
+                dst_owner=(
+                    {n: gi for n, gi in self._dst_owner.items() if n not in pairs}
+                    if pairs
+                    else self._dst_owner
+                ),
                 gdn_names=self._gdn_names,
                 state_entry=self._state_entry,
                 dst_block=self.dst_block,
@@ -3716,6 +3762,28 @@ class StagedConsumer:
                 template=self._l2_gdn,
             )
             desc = l2_pieces(runs, int(self.pool.shape[1]))
+            if pairs:
+                pd_paired, st = self._paired()
+                pair_runs, n_paired = pd_paired.l2_paired_main_runs(
+                    st,
+                    g=self.route,
+                    rank=self.rank,
+                    src_pages=self.reservations[uuid],
+                    dst_tables=dst_tables,
+                    num_tokens=num_tokens,
+                    skip=skip,
+                    pairs=pairs,
+                    dst_owner=self._dst_owner,
+                    dst_block=self.dst_block,
+                )
+                desc = pd_paired.l2_with_pairs(
+                    st,
+                    desc,
+                    pd_paired.l2_pieces_paired(
+                        st, pair_runs, int(self.pool.shape[1])
+                    ),
+                )
+                rows = (rows[0] + n_paired, rows[1], rows[2])
             if not l2_check_disjoint(desc):
                 raise ValueError("overlapping destination runs")
         except (ValueError, IndexError) as e:

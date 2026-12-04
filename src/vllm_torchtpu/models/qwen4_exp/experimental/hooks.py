@@ -92,6 +92,7 @@ def register_runtime() -> None:
         paths=(
             "vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",
             "vllm_torchtpu/models/qwen4_exp/experimental/pd_staging.py",
+            "vllm_torchtpu/models/qwen4_exp/experimental/pd_paired.py",
         ),
         env_factors=plan.compile_key_factors,
     )
