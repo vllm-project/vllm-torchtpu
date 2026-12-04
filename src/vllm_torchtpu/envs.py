@@ -143,6 +143,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_PREFILL_LAZY_SOFTMAX: str = ""
     VLLM_TPU_QSA_PREFILL_LANE_SUM: str = ""
     VLLM_TPU_QSA_PREFILL_BOUND_STAB: str = ""
+    VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU: int = 0
     VLLM_TPU_QSA_PREFILL_PAGE_COPIES: bool = False
     VLLM_TPU_QSA_PREFILL_UNION_WALK: int = 0
     VLLM_TPU_QSA_PREFILL_UNION_MIN_CONTEXT: int = 32768
@@ -1169,6 +1170,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "0" off, unset: additional-config qwen4_exp.qsa_prefill_bound_stab
     # (default off). The env takes precedence.
     "VLLM_TPU_QSA_PREFILL_BOUND_STAB": env_str("VLLM_TPU_QSA_PREFILL_BOUND_STAB", ""),
+    # QSA sparse prefill, reduced-VPU kernel (VLLM_TPU_QSA_PREFILL_VPU): the
+    # per-row key-norm bound stabilizer (no online row max, no rescale; the
+    # wrapper's guard re-runs a call with the online softmax when a row leaves
+    # the full-precision range). Its own switch: VLLM_TPU_QSA_PREFILL_BOUND_STAB
+    # keeps meaning the LANE_SUM kernel only. 1 = the bound; 2 = the bound plus
+    # one unit per KV tile for query blocks whose scores fit BOUND_UNIT_SCORES
+    # (one KV head). NOT bit-identical (stabilizer, FP32 summation order).
+    "VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU": env_nonnegative_int(
+        "VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU", 0
+    ),
     # qwen4_exp QSA sparse prefill: fetch each KV tile with one DMA per
     # page-sized run instead of one per 128-row selection segment, when KV
     # tiles and pages nest (TP8: 1024-row tiles over 512-row pages; DCP: one

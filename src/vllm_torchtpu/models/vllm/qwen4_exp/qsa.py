@@ -867,10 +867,15 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         from vllm_torchtpu.kernels.qwen4_exp import block_sparse_gqa_prefill as bsp
 
         options = get_current_vllm_config().additional_config.get("qwen4_exp", {})
-        if not bsp.bound_stab_enabled(
+        routes = []
+        if bsp.bound_stab_enabled(
             envs.VLLM_TPU_QSA_PREFILL_BOUND_STAB,
             options.get("qsa_prefill_bound_stab", False),
         ):
+            routes.append("lane_sum")
+        if envs.VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU:
+            routes.append("vpu")  # the reduced-VPU kernel (its own switch)
+        if not routes:
             return
         k_norm = getattr(self, "k_norm", None)
         # Target layers only. The MTP draft's keys can be far longer (its
@@ -882,7 +887,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
 
         weight = k_norm.weight.detach().to("cpu", torch.float32)
         bound = math.sqrt(self.head_dim) * float((1 + weight).abs().max())
-        bsp.note_key_norm_bound(bound)
+        bsp.note_key_norm_bound(bound, routes=routes)
         logger.info(
             "QSA bound stabilizer: %s key norm bound %.4f (process max %.4f)",
             getattr(self, "prefix", "?"),

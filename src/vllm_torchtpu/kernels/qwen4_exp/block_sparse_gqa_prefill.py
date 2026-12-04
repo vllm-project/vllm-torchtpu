@@ -97,6 +97,14 @@ BOUND_STAB_MARGIN = 1.1
 BOUND_STAB_SHIFT = 60.0
 BOUND_STAB_GUARD = -55.0  # rerun when lse - stabilizer < this (log mass)
 BOUND_STAB_GUARD_HIGH = 65.0  # rerun when lse - stabilizer > this (bound violated)
+# Kernel routes that take the noted bound: None = the LANE_SUM kernel only (the
+# original VLLM_TPU_QSA_PREFILL_BOUND_STAB); the QSA layers set it from their
+# switches ("lane_sum": BOUND_STAB, "vpu": VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU).
+_BOUND_ROUTES = None
+# VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU=2, one KV head: a query block whose unit
+# (tokens x query heads, by KV tile) holds at most this many scores runs as one
+# unit per KV tile (TP8: 512 x 3 x 1024, 6 MiB of FP32 scores).
+BOUND_UNIT_SCORES = 1536 * 1024
 
 
 def bound_stab_enabled(env_value: str, config_value) -> bool:
@@ -112,13 +120,22 @@ def bound_stab_enabled(env_value: str, config_value) -> bool:
     return bool(config_value)
 
 
-def note_key_norm_bound(bound: float) -> None:
-    """Raise the process-wide key norm bound to ``bound`` (max over layers)."""
-    global _KEY_NORM_BOUND
+def note_key_norm_bound(bound: float, routes=None) -> None:
+    """Raise the process-wide key norm bound to ``bound`` (max over layers).
+    ``routes``: the kernels that take it ("lane_sum", "vpu"); None leaves them
+    (LANE_SUM only unless a caller named routes)."""
+    global _KEY_NORM_BOUND, _BOUND_ROUTES
     bound = float(bound)
     if not math.isfinite(bound) or bound <= 0:
         raise ValueError(f"bad QSA key norm bound {bound}")
     _KEY_NORM_BOUND = bound if _KEY_NORM_BOUND is None else max(_KEY_NORM_BOUND, bound)
+    if routes is not None:
+        _BOUND_ROUTES = frozenset(routes) | (_BOUND_ROUTES or frozenset())
+
+
+def bound_routes() -> frozenset:
+    """The kernel routes that take the noted bound (see ``_BOUND_ROUTES``)."""
+    return frozenset({"lane_sum"}) if _BOUND_ROUTES is None else _BOUND_ROUTES
 
 
 def key_norm_bound():
@@ -203,15 +220,18 @@ def default_query_tile(query_block):
 
 
 def bound_kernel_eligible(*, ratio, query_block, query_tile, kv_tile, dcp, cache_dtype):
-    """Whether ``_block_sparse_gqa_prefill`` (BF16 io) runs the LANE_SUM
-    kernel, the only one that can use the bound stabilizer. Mirrors its
+    """Whether ``_block_sparse_gqa_prefill`` (BF16 io) runs a kernel that
+    takes the bound stabilizer: the LANE_SUM kernel (route "lane_sum"; its
     feature gates: no reduced-VPU path, no BF16_MXU split, no lazy softmax,
-    128-aligned KV tiles, LANE_SUM requested."""
-    if not lane_sum_features() or kv_tile % 128:
+    128-aligned KV tiles, LANE_SUM requested), or the reduced-VPU path (route
+    "vpu", VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU; 128-aligned KV tiles)."""
+    routes = bound_routes()
+    if ratio * 32 == 128 and vpu_features():
+        # Any VPU feature set (even "mask" alone) disables LANE_SUM.
+        return "vpu" in routes and kv_tile % 128 == 0
+    if "lane_sum" not in routes or not lane_sum_features() or kv_tile % 128:
         return False
     query_tile = query_tile or default_query_tile(query_block)
-    if ratio * 32 == 128 and vpu_features():
-        return False  # any VPU feature set (even "mask" alone) disables LANE_SUM
     bf16_mxu = (
         envs.VLLM_TPU_QSA_PREFILL_BF16_MXU
         and query_tile % 16 == 0
@@ -580,7 +600,7 @@ def _kernel(
     lane_ref = refs[7] if lane_sum else None
     bf16_mass = "bf16mass" in lane_sum
     if bound_stab:
-        assert lane_sum and not lazy and not bf16_mxu
+        assert (lane_sum or vpu) and not lazy and not bf16_mxu
     block = pl.program_id(0)
     # The model produces BF16 queries.  A BF16 call boundary can avoid a large
     # FP32 input window while preserving the existing FP32 QK accumulation.
@@ -1084,6 +1104,22 @@ def _kernel(
                 (groups_per_tile, q_heads_per_kv, row_group, kv_tile),
             ).reshape(rows, kv_tile)
             score = jnp.where(row_visible, score, -jnp.inf)
+            if bound_stab:
+                # VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU: the row's stabilizer was
+                # set before the walk (max_ref): no row max, no rescale.
+                prob = jnp.exp(score - m[:, None])
+                prob_sum = jnp.sum(prob, axis=1)
+                if pv16:
+                    prob = prob.astype(jnp.bfloat16)
+                weighted = lax.dot(
+                    prob,
+                    value,
+                    dimension_numbers=(([1], [0]), ([], [])),
+                    preferred_element_type=jnp.float32,
+                )
+                mass_ref[query_tile_index, head, :] = mass + prob_sum
+                accumulator_ref[query_tile_index, head, :, :] = acc + weighted
+                continue
             next_m = jnp.maximum(m, jnp.max(score, axis=1))
             finite_m = jnp.where(jnp.isneginf(next_m), 0.0, next_m)
             alpha = jnp.where(jnp.isneginf(next_m), 1.0, jnp.exp(m - next_m))
@@ -1713,13 +1749,28 @@ def _block_sparse_gqa_prefill(
     # VLLM_TPU_QSA_PREFILL_VPU: the per-segment bits need one 128-key
     # selection word per lane row (ratio 4); BF16 operands need BF16 queries.
     vpu = vpu_features() if ratio * 32 == 128 and bf16_io else ()
+    if (
+        bound_stab
+        and key_norm_bound is not None
+        and vpu
+        and envs.VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU >= 2
+        and kv_heads == 1
+        and query_block * query_heads * kv_tile <= BOUND_UNIT_SCORES
+    ):
+        # The bound stabilizer leaves no row max or rescale between KV tiles,
+        # so the whole query block is one unit per tile: one QK, softmax and PV
+        # whose rows the scheduler streams through the MXU and VPU together.
+        # Each row's arithmetic is unchanged up to the FP32 summation order
+        # Mosaic picks for the taller PV dot.
+        query_tile = query_block
     if query_tile % 16:
         vpu = tuple(name for name in vpu if name == "mask")
     if vpu:
         logger.info_once(
-            "QSA sparse prefill VPU path on: features=%s "
+            "QSA sparse prefill VPU path on: features=%s, query subtile %d "
             "(VLLM_TPU_QSA_PREFILL_VPU=%s)",
             ",".join(vpu),
+            query_tile,
             envs.VLLM_TPU_QSA_PREFILL_VPU,
         )
         live_lengths = jnp.where(lengths > 0, lengths, jnp.iinfo(jnp.int32).max)
@@ -1772,7 +1823,7 @@ def _block_sparse_gqa_prefill(
             ",".join(lane_sum),
             envs.VLLM_TPU_QSA_PREFILL_LANE_SUM,
         )
-    use_bound = bool(bound_stab and lane_sum and key_norm_bound is not None)
+    use_bound = bool(bound_stab and (lane_sum or vpu) and key_norm_bound is not None)
     if use_bound:
         logger.info_once(
             "QSA sparse prefill bound stabilizer on: per-layer key norm bound "

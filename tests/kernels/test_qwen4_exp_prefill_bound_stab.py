@@ -43,6 +43,8 @@ def interpret(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER", True)
     monkeypatch.setattr(bsp, "_KEY_NORM_BOUND", None)
     monkeypatch.setattr(bsp, "_TRACE_BOUND", [None])
+    monkeypatch.setattr(bsp, "_BOUND_ROUTES", None)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU", 0)
 
 
 def make_case(rng, pieces, budget):
@@ -447,3 +449,103 @@ def test_guard_cast_first_bitwise(interpret, monkeypatch, align):
     np.testing.assert_array_equal(
         bits(got[0].astype(jnp.float32)), bits(want[0].astype(jnp.float32))
     )
+
+
+def attend_gated_tile(case, query_tile):
+    """The served no-DCP c16 call: gated, no lse, ``query_tile`` subtiles."""
+    query, blocks, lengths, table, cache, starts, _ = case
+    gate = jnp.zeros_like(query)
+    jax.clear_caches()
+    return jax.jit(
+        lambda q, c: bsp.block_sparse_gqa_attention(
+            q, gate, blocks, lengths, table, c, starts, kv_heads=1, ratio=RATIO,
+            k_scale=K_SCALE, v_scale=V_SCALE, query_block=256, kv_tile=PAGE,
+            query_tile=query_tile, kv_head_offset=1,
+        )[0]
+    )(query, cache)
+
+
+def _assert_bf16_close(got, want, tol):
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    assert not np.array_equal(got, want)  # a different rounding, so the bound ran
+    scale = np.maximum(np.abs(want).max(-1, keepdims=True), 1e-30)
+    assert float((np.abs(got - want) / scale).max()) < tol
+
+
+def test_bound_routes_keep_each_switch_on_its_kernel(interpret, monkeypatch):
+    """BOUND_STAB (route "lane_sum") never reaches the VPU kernel, and
+    BOUND_STAB_VPU (route "vpu") never reaches the LANE_SUM kernel."""
+    kw = dict(ratio=RATIO, query_block=256, query_tile=256, kv_tile=PAGE, dcp=True,
+              cache_dtype=jnp.float8_e4m3fn)
+    bsp.note_key_norm_bound(30.0, routes=("lane_sum",))
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_VPU", "2")
+    assert not bsp.bound_kernel_eligible(**kw)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_VPU", "")
+    assert bsp.bound_kernel_eligible(**kw)
+    monkeypatch.setattr(bsp, "_BOUND_ROUTES", None)
+    bsp.note_key_norm_bound(30.0, routes=("vpu",))
+    assert not bsp.bound_kernel_eligible(**kw)  # LANE_SUM kernel, vpu route only
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_VPU", "2")
+    assert bsp.bound_kernel_eligible(**kw)
+    assert not bsp.bound_kernel_eligible(**{**kw, "kv_tile": 192})
+
+
+@pytest.mark.parametrize("level", [1, 2])
+@pytest.mark.parametrize("vpu", ["1", "2"])
+def test_vpu_path_takes_the_bound_under_its_switch(interpret, monkeypatch, vpu, level):
+    """VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU: the reduced-VPU kernel runs the bound
+    stabilizer (level 2: one unit per KV tile from 128-row subtiles); both
+    routes match the online softmax within the BF16-probability tolerance, and
+    an absurd bound makes the guard re-run the online softmax bit for bit."""
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_VPU", vpu)
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU", level)
+    case = make_case(np.random.default_rng(13), CASES["two"], 24)
+    want_dcp = attend(case, 0, 1)
+    want_tile = attend_gated_tile(case, 128)
+    bsp.note_key_norm_bound(case[-1], routes=("vpu",))
+    got_dcp = attend(case, 0, 1)
+    got_tile = attend_gated_tile(case, 128)
+    out_w, lse_w = (np.asarray(x) for x in want_dcp)
+    out_g, lse_g = (np.asarray(x) for x in got_dcp)
+    np.testing.assert_array_equal(np.isfinite(lse_g), np.isfinite(lse_w))
+    fin = np.isfinite(lse_w)
+    np.testing.assert_allclose(lse_g[fin], lse_w[fin], atol=4e-3)
+    _assert_bf16_close(out_g, out_w, 8e-3)
+    _assert_bf16_close(got_tile, want_tile, 1e-2)
+    bsp.note_key_norm_bound(1e4)  # every row underflows: the guard re-runs
+    for a, b in zip(attend(case, 0, 1), want_dcp):
+        np.testing.assert_array_equal(bits(a), bits(b))
+    np.testing.assert_array_equal(
+        bits(attend_gated_tile(case, 128).astype(jnp.float32)),
+        bits(want_tile.astype(jnp.float32)),
+    )
+
+
+def test_qsa_layer_notes_routes_from_its_switches(monkeypatch):
+    """The QSA layer notes the bound for "lane_sum" under BOUND_STAB, for "vpu"
+    under BOUND_STAB_VPU, and not at all with neither."""
+    from types import SimpleNamespace as NS
+
+    import torch
+    import vllm.config
+
+    from vllm_torchtpu.models.vllm.qwen4_exp import qsa as qsa_layer
+
+    cfg = NS(additional_config={})
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: cfg)
+    layer = NS(k_norm=NS(weight=torch.zeros(DIM)), prefix="model.layers.3.self_attn",
+               head_dim=DIM)
+    for stab, stab_vpu, want in [
+        ("", 0, None), ("1", 0, {"lane_sum"}), ("", 1, {"vpu"}),
+        ("1", 2, {"lane_sum", "vpu"}),
+    ]:
+        monkeypatch.setattr(bsp, "_KEY_NORM_BOUND", None)
+        monkeypatch.setattr(bsp, "_BOUND_ROUTES", None)
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BOUND_STAB", stab)
+        monkeypatch.setattr(envs, "VLLM_TPU_QSA_PREFILL_BOUND_STAB_VPU", stab_vpu)
+        qsa_layer.Qwen4ExpQSA._note_key_norm_bound(layer)
+        if want is None:
+            assert bsp._KEY_NORM_BOUND is None and bsp._BOUND_ROUTES is None
+        else:
+            assert bsp._KEY_NORM_BOUND == pytest.approx(DIM**0.5)
+            assert set(bsp.bound_routes()) == want
