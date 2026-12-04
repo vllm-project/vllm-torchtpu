@@ -601,6 +601,42 @@ def test_timing_recorded_with_sink(monkeypatch):
     assert [s[:2] for s in cpu] == [("0", "cpu_step")] and device == []
 
 
+def test_sink_timing_off_records_nothing_even_with_sink(monkeypatch):
+    # q38 D1b (VLLM_TPU_STAGE_TIMING_OFF): SinkStageTiming overrides stage()
+    # and never reads VLLM_TPU_HD_STAGE_CPU, so this key is its only off switch.
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_OFF", "1")
+    monkeypatch.setattr(qr, "has_kv_transfer_group", lambda: True)
+
+    def no_event(*args, **kwargs):
+        raise AssertionError("no TpuEvent with VLLM_TPU_STAGE_TIMING_OFF=1")
+
+    monkeypatch.setattr(qr, "TpuEvent", no_event)
+    timing = SinkStageTiming(0)
+    with timing.stage("main_forward"):
+        pass
+    with timing.host_stage("cpu_step"):
+        pass
+    assert timing.take_samples() == ([], [])
+
+
+def test_sink_timing_off_unset_still_records(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_OFF", "0")
+    monkeypatch.setattr(qr, "has_kv_transfer_group", lambda: True)
+    created = []
+
+    def event(*args, **kwargs):
+        e = MagicMock(spec=["record", "query", "elapsed_time"])
+        e.query.return_value = False
+        created.append(e)
+        return e
+
+    monkeypatch.setattr(qr, "TpuEvent", event)
+    timing = SinkStageTiming(0)
+    with timing.stage("main_forward"):
+        pass
+    assert len(created) == 2
+
+
 def test_init_swaps_in_the_sink_stage_timing(monkeypatch):
     def init(self, *args, **kwargs):
         self._stage_timing = stage_timing.RunnerStageTiming(3)

@@ -334,6 +334,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
     VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK: bool = False
+    VLLM_TPU_STAGE_TIMING_OFF: bool = False
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
 
@@ -2063,6 +2064,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK": env_bool(
         "VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK", default=False
     ),
+    # q38 D1b (RBPAR port): no runner stage timing at all -- no TpuEvent
+    # records and no samples -- even with a KV connector, on every runner
+    # (runner/stage_timing.py and the Qwen38Runner's SinkStageTiming, which
+    # VLLM_TPU_HD_STAGE_CPU does not reach). Set it per role (the PD decode).
+    # Default off. Host-only.
+    "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False

@@ -25,7 +25,10 @@ from torch_tpu._internal.stream.streams import TpuEvent
 from vllm.distributed.kv_transfer import has_kv_transfer_group
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import hostdiet
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -48,12 +51,22 @@ class RunnerStageTiming:
         self._pending: deque[_PendingTiming] = deque()
         # Whether a KV connector exists to report samples through.
         self._sink = False
+        # VLLM_TPU_STAGE_TIMING_OFF (q38 D1b): no events and no samples; every
+        # stage body runs bare. Read once, at startup.
+        self._off = bool(envs.VLLM_TPU_STAGE_TIMING_OFF)
+        if self._off:
+            logger.info(
+                "Runner stage timing: off (VLLM_TPU_STAGE_TIMING_OFF=1) rank=%s",
+                self._rank,
+            )
 
     def _has_sink(self) -> bool:
         """Samples only reach the metrics through a KV connector's stats
         (`TPUModelRunner.get_finished_kv_transfers`); without one they are
         discarded every step, so skip recording them -- each device timing
         costs two TpuEvent records on the serving thread."""
+        if self._off:
+            return False
         if not envs.VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK:
             return True
         if not self._sink:
@@ -72,6 +85,9 @@ class RunnerStageTiming:
 
     @contextlib.contextmanager
     def stage(self, stage: str) -> Iterator[None]:
+        if self._off:
+            yield
+            return
         if hostdiet.stage_cpu_enabled():
             hostdiet.count("stage_cpu")
             with self.host_stage(stage):

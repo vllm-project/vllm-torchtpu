@@ -420,7 +420,10 @@ class SinkStageTiming(RunnerStageTiming):
         """Samples only reach the metrics through a KV connector's stats
         (`TPUModelRunner.get_finished_kv_transfers`); without one they are
         discarded every step, so skip recording them -- each device timing
-        costs two TpuEvent records on the serving thread."""
+        costs two TpuEvent records on the serving thread.
+        VLLM_TPU_STAGE_TIMING_OFF (q38 D1b) records nothing at all."""
+        if self._off:
+            return False
         if not self._sink:
             # Re-checked until true: warmup can run before the connector exists.
             self._sink = has_kv_transfer_group()
