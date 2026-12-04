@@ -4574,10 +4574,11 @@ class TPUModelRunner(GPUModelRunner):
             else:
                 has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    synchronize_tensors(wait=False)
                 self._execute_mm_encoder(scheduler_output)
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    # Flush deferred encoder ops so they do not fuse with text prep.
+                    synchronize_tensors(wait=False)
 
         # Profile the current batch composition (prefill vs decode) if phased profiling
         # is enabled.
