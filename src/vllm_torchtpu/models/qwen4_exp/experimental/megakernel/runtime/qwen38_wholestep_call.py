@@ -37,6 +37,7 @@ from vllm_torchtpu.megakernel.core.ops import BF16 as REC
 from vllm_torchtpu.megakernel.core.ops import F32
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel._core_compat import (
+    HIER_AR2D,
     HIER_EXACT_WIDTH,
     moe_skip_pad,
     replace_tiles,
@@ -224,6 +225,11 @@ def indexed_options(B: int | None = None) -> dict[str, Any]:
         union_phys=UNION_ATTN and UNION_PHYS,
         dcp=main_kv_dcp(),
         compressed_dcp=compressed_dcp(),
+        **(
+            {"skip_rowcompact": True}
+            if UNION_ATTN and envs.VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT
+            else {}
+        ),
         **({"fast_thr": True} if envs.VLLM_TPU_MK_INDEXER_FAST_THR else {}),
         **_d08s1_options(),
         **_idx_options(),
@@ -380,19 +386,89 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     hier = envs.VLLM_TPU_MK_HIER
     if hier:
         t = dataclasses.replace(t, hier=int(hier))
+    ar2d_hier = HIER_AR2D if HIER_AR2D is not None else 4
+    if (
+        envs.VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE
+        and main_kv_dcp() > 1
+        and B >= 128
+        and not (t.hier == ar2d_hier and getattr(t, "ar2d_single_slot", False))
+    ):
+        t = dataclasses.replace(t, nbe=max(2, t.nbe - 1))
     if envs.VLLM_TPU_MK_ROW_BUCKET:
         t = with_moe_tunables(t, row_bucket=True)
     if envs.VLLM_TPU_MK_HC_MOE_FUSED:
         t = with_moe_tunables(t, rb_hoist=True)
     if envs.VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC and B >= 8:
         t = with_moe_tunables(t, dedup_vec=True)
+    t = _vmem_cuts(t, B)
     rings = envs.VLLM_TPU_MK_RINGS or _ring_s1(B)
     if rings:
         nbe, nbd = (int(x) for x in rings.split(":"))
         t = dataclasses.replace(t, nbe=nbe, nbd=nbd)
-    if _gdnink_rel_fetch(B):
+    if (envs.VLLM_TPU_MK_REL_FETCH_LARGE and B >= 48) or _gdnink_rel_fetch(B):
         t = replace_tiles(t, rel_fetch=True)
     return t
+
+
+_SUPPORTED_VMEM_CUTS = frozenset({"alias", "vmem64", "ring"})
+
+# (expert, dense) ring slots per bucket under opt-in `ring` VMEM cut.
+VMEM_CUT_RINGS: dict[int, tuple[int, int]] = {
+    24: (12, 8),
+    32: (12, 7),
+    48: (12, 4),
+    64: (12, 4),
+    80: (12, 3),
+    96: (9, 3),
+    128: (6, 3),
+}
+
+# Opt-in extra ring depths unlocked when `hier == HIER_AR2D`, `ar2d_single_slot`,
+# and `main_kv_dcp() <= 1`.
+VMEM_CUT_RINGS_AR2D_SS: dict[int, tuple[int, int]] = {
+    64: (12, 5),
+    80: (12, 4),
+    96: (12, 3),
+    128: (9, 3),
+}
+
+
+def _vmem_cuts(t: Tiles, B: int) -> Tiles:
+    """Apply opt-in `VLLM_TPU_MK_SCRATCH_ALIAS` and `VLLM_TPU_MK_VMEM_CUTS`.
+
+    `VLLM_TPU_MK_VMEM_CUTS` runs for `B >= VLLM_TPU_MK_VMEM_CUT_ROWS` and
+    supports `alias` (`Tiles.scratch_alias`), `vmem64` (scoped limit 62 -> 64 MiB),
+    and `ring` (`VMEM_CUT_RINGS` / `VMEM_CUT_RINGS_AR2D_SS`). Unsupported tokens
+    raise `ValueError`. `VLLM_TPU_MK_RINGS` / `VLLM_TPU_MK_RING_S1` override after.
+    """
+    upd: dict[str, Any] = {}
+    if envs.VLLM_TPU_MK_SCRATCH_ALIAS:
+        upd["scratch_alias"] = True
+    raw = str(envs.VLLM_TPU_MK_VMEM_CUTS or "")
+    cuts = {x.strip() for x in raw.split(",") if x.strip()}
+    unknown = sorted(cuts - _SUPPORTED_VMEM_CUTS)
+    if unknown:
+        raise ValueError(
+            f"VLLM_TPU_MK_VMEM_CUTS={raw!r} contains unsupported tokens {unknown}; "
+            f"supported: {sorted(_SUPPORTED_VMEM_CUTS)}"
+        )
+    if cuts and int(envs.VLLM_TPU_MK_VMEM_CUT_ROWS) <= B:
+        if "alias" in cuts:
+            upd["scratch_alias"] = True
+        if "vmem64" in cuts:
+            upd["vmem_mib"] = 64
+        if "ring" in cuts and not (main_kv_dcp() > 1 and B <= 32):
+            ar2d_hier = HIER_AR2D if HIER_AR2D is not None else 4
+            if (
+                t.hier == ar2d_hier
+                and getattr(t, "ar2d_single_slot", False)
+                and main_kv_dcp() <= 1
+                and B in VMEM_CUT_RINGS_AR2D_SS
+            ):
+                upd["nbe"], upd["nbd"] = VMEM_CUT_RINGS_AR2D_SS[B]
+            elif B in VMEM_CUT_RINGS:
+                upd["nbe"], upd["nbd"] = VMEM_CUT_RINGS[B]
+    return replace_tiles(t, **upd) if upd else t
 
 
 def gdn_meta_shared(B: int | None = None) -> bool:
