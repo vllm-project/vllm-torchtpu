@@ -417,17 +417,23 @@ class GatedResidual(common_hc.GatedResidual):
         max_tile = decode_tile_rows(envs.TPU_QWEN4_HC_DECODE_TILE_ROWS)
         cmp = bool(envs.TPU_QWEN4_HC_DECODE_COMPARE)
         wide = envs.TPU_QWEN4_HC_DECODE_WIDE
+        wide_min_rows = envs.TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS
         inject_fold = bool(envs.TPU_QWEN4_HC_DECODE_INJECT_FOLD)
         w1_sched = envs.TPU_QWEN4_HC_DECODE_W1_SCHED == "1"
+        up_t = bool(envs.TPU_QWEN4_HC_DECODE_UP_T)
         extra_kw: dict = {}
         if up_transposed:
             extra_kw["up_transposed"] = True
+        if up_t:
+            extra_kw["up_t"] = True
         if max_tile:
             extra_kw["max_tile"] = max_tile
         if cmp:
             extra_kw["cmp"] = True
         if wide:
             extra_kw["wide"] = wide
+            if wide_min_rows:
+                extra_kw["wide_min_rows"] = wide_min_rows
         if inject_fold:
             extra_kw["inject_fold"] = True
         if w1_sched:
