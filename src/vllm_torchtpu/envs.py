@@ -364,6 +364,7 @@ if TYPE_CHECKING:
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
     VLLM_TPU_PLAN_FEATURES_CACHE: bool = False
+    VLLM_TPU_SAMPLING_COPY_FULL: bool = False
 
 
 def env_with_choices(
@@ -2211,6 +2212,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # models/qwen4_exp/experimental/plan.py at import).
     "VLLM_TPU_PLAN_FEATURES_CACHE": env_bool(
         "VLLM_TPU_PLAN_FEATURES_CACHE", default=False
+    ),
+    # Copy full fixed-length 1-D sampling parameter buffers in InputBatch
+    # instead of [:num_reqs] slices (runner/sampling_copy_full.py).
+    "VLLM_TPU_SAMPLING_COPY_FULL": env_bool(
+        "VLLM_TPU_SAMPLING_COPY_FULL", default=False
     ),
 }
 
