@@ -24,12 +24,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../" && pwd)"
 # branch its schedule names, so a release branch cut from main after this
 # change needs only a new schedule, not a code change.
 #
-# With PUBLISH_DOCKERHUB=1 (set by pipeline_nightly_image.yml) one of the
-# images is also pushed to DOCKERHUB_REPO: main pushes dev as
-# nightly-YYYYMMDD-<commit>-<vllm> and moves nightly; an approved build of
-# releases/vX.Y.Z pushes prod as vX.Y.Z, or under RELEASE_VERSION for a
-# pre-release. The approver chooses whether to move latest (never for a
-# pre-release) and whether an existing tag may be overwritten.
+# With PUBLISH_DOCKERHUB=1 (set by pipeline_nightly_image.yml) main also
+# pushes the dev image to DOCKERHUB_REPO as nightly-YYYYMMDD-<commit>-<vllm>
+# and moves nightly. A release branch stops at GAR: releases reach Docker Hub
+# only through vllm-torchtpu-release (release/README.md).
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/../release/lib.sh"
 
@@ -54,45 +52,20 @@ case "${BRANCH}" in
     ;;
 esac
 
-# Docker Hub gets a release only from a build someone approved. A scheduled
-# nightly of a release branch skips the approval step, so it stops at GAR.
-if [[ "${BRANCH}" == releases/v* ]] && ! buildkite-agent meta-data exists dockerhub_move_latest; then
+if [[ "${BRANCH}" == releases/v* ]]; then
   PUBLISH_DOCKERHUB=0
 fi
 if [[ "${PUBLISH_DOCKERHUB}" == "1" ]]; then
   DOCKERHUB_REPO="${DOCKERHUB_REPO:?DOCKERHUB_REPO must be set when PUBLISH_DOCKERHUB=1}"
   DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:?DOCKERHUB_USERNAME must be set when PUBLISH_DOCKERHUB=1}"
-  MOVE_LATEST="yes"
-  OVERWRITE="no"
-  if [[ "${BRANCH}" == releases/v* ]]; then
-    DOCKERHUB_TARGET="prod"
-    # RELEASE_VERSION (e.g. v0.29.0rc1, set on New Build) publishes a
-    # pre-release under its own tag instead of vX.Y.Z. GAR keeps the branch
-    # version, and a pre-release never moves latest.
-    DOCKERHUB_VERSION="${RELEASE_VERSION:-${VERSION}}"
-    DOCKERHUB_VERSION="${DOCKERHUB_VERSION#v}"
-    if ! is_valid_release_version "${DOCKERHUB_VERSION}"; then
-      die "RELEASE_VERSION '${RELEASE_VERSION}' is not usable as an image tag; expected e.g. v0.29.0rc1."
-    fi
-    DOCKERHUB_TAG="v${DOCKERHUB_VERSION}"
-    DOCKERHUB_LATEST_TAG="latest"
-    # The approver's choices in the block step of pipeline_nightly_image.yml.
-    MOVE_LATEST="$(buildkite-agent meta-data get dockerhub_move_latest --default no)"
-    OVERWRITE="$(buildkite-agent meta-data get dockerhub_overwrite --default no)"
-    if [[ -n "${RELEASE_VERSION:-}" ]] || is_prerelease "${DOCKERHUB_VERSION}"; then
-      MOVE_LATEST="no"
-    fi
-  else
-    # The pyproject.toml pin, which build_image.sh builds with.
-    VLLM_COMMIT_HASH="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)"
-    DOCKERHUB_TARGET="dev"
-    VLLM_REF="${VLLM_COMMIT_HASH}"
-    if [[ "${VLLM_REF}" =~ ^[0-9a-f]{40}$ ]]; then
-      VLLM_REF="${VLLM_REF:0:7}"
-    fi
-    DOCKERHUB_TAG="nightly-${DATE}-${BUILDKITE_COMMIT:0:7}-${VLLM_REF}"
-    DOCKERHUB_LATEST_TAG="nightly"
+  # The pyproject.toml pin, which build_image.sh builds with.
+  VLLM_COMMIT_HASH="$(python3 "${SCRIPT_DIR}/bootstrap.py" vllm-pin)"
+  DOCKERHUB_TARGET="dev"
+  VLLM_REF="${VLLM_COMMIT_HASH}"
+  if [[ "${VLLM_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+    VLLM_REF="${VLLM_REF:0:7}"
   fi
+  DOCKERHUB_TAG="nightly-${DATE}-${BUILDKITE_COMMIT:0:7}-${VLLM_REF}"
 
   # Log in to a private, temporary Docker config that only the Docker Hub
   # commands below use: the image builds still pull the base image
@@ -107,14 +80,6 @@ if [[ "${PUBLISH_DOCKERHUB}" == "1" ]]; then
   trap 'exit 130' INT
   trap 'exit 143' TERM
   dockerhub_login "${DOCKERHUB_CONFIG}" "${DOCKERHUB_USERNAME}"
-
-  # Released tags are immutable unless the approver chose to overwrite.
-  # Checked before the build, so a refused release builds nothing.
-  if [[ "${BRANCH}" == releases/v* && "${OVERWRITE}" != "yes" ]] \
-    && DOCKER_CONFIG="${DOCKERHUB_CONFIG}" docker manifest inspect "${DOCKERHUB_REPO}:${DOCKERHUB_TAG}" >/dev/null 2>&1; then
-    echo "ERROR: ${DOCKERHUB_REPO}:${DOCKERHUB_TAG} already exists; choose Overwrite in the approval step to replace it." >&2
-    exit 1
-  fi
 fi
 
 echo "--- Cleaning up old Docker images and cache"
@@ -161,12 +126,7 @@ for TARGET in "${TARGETS[@]}"; do
 
   # The same image goes to Docker Hub; nothing is rebuilt.
   if [[ "${PUBLISH_DOCKERHUB}" == "1" && "${TARGET}" == "${DOCKERHUB_TARGET}" ]]; then
-    DOCKERHUB_IMAGES=("${DOCKERHUB_REPO}:${DOCKERHUB_TAG}")
-    if [[ "${MOVE_LATEST}" == "yes" ]]; then
-      DOCKERHUB_IMAGES+=("${DOCKERHUB_REPO}:${DOCKERHUB_LATEST_TAG}")
-    else
-      echo "--- Not moving ${DOCKERHUB_LATEST_TAG} to ${DOCKERHUB_TAG}."
-    fi
+    DOCKERHUB_IMAGES=("${DOCKERHUB_REPO}:${DOCKERHUB_TAG}" "${DOCKERHUB_REPO}:nightly")
     for DOCKERHUB_IMAGE in "${DOCKERHUB_IMAGES[@]}"; do
       echo "--- :docker: Pushing ${DOCKERHUB_IMAGE} to Docker Hub"
       docker tag "${DATE_IMAGE}" "${DOCKERHUB_IMAGE}"
