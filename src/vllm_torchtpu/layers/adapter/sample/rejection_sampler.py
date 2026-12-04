@@ -993,12 +993,12 @@ def _verify_rows_block(
     token, draft probability bits), the rank-local half of
     `_split_verify_rows`."""
     per_rank = target_logits.shape[0] // tp
-    logits = _rank_vocab_rows(target_logits, rank, per_rank)
+    logits = _verify_block_rows(target_logits, rank, per_rank)
     draft = _rank_rows(draft_token_ids, rank, per_rank)
     temps = _rank_rows(temperatures, rank, per_rank)
     row_top_k = _rank_rows(top_k, rank, per_rank)
     row_top_p = _rank_rows(top_p, rank, per_rank)
-    u = _rank_vocab_rows(recover_u, rank, per_rank)
+    u = _verify_block_rows(recover_u, rank, per_rank)
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,
@@ -1507,6 +1507,25 @@ def _synthetic_sample_and_assemble_keyed_impl(
 synthetic_sample_and_assemble_keyed = torch.compile(
     backend="tpu", fullgraph=True, dynamic=False
 )(_synthetic_sample_and_assemble_keyed_impl)
+
+
+def _verify_block_rows(
+    x: torch.Tensor, rank: torch.Tensor, per_rank: int
+) -> torch.Tensor:
+    """`_rank_rows` for a vocabulary-wide ``[rows, vocab]`` verify input.
+    When the block is not a whole number of 16-row tiles (e.g. 36 rows of a
+    288-row verify over 8 ranks), the block reshape relayouts the whole
+    ``[rows, vocab]`` array on TPU, so gather this rank's rows instead. Same
+    rows, same values. Under TPU_SPEC_VERIFY_ROW_SPLIT_SLICE the block is
+    one dynamic slice (`_rank_vocab_rows`)."""
+    if _ROW_BLOCK_OP is not None:
+        return _rank_vocab_rows(x, rank, per_rank)
+    if per_rank % 16 == 0:
+        return _rank_rows(x, rank, per_rank)
+    rows = rank.to(torch.int64) * per_rank + torch.arange(
+        per_rank, dtype=torch.int64, device=x.device
+    )
+    return x.index_select(0, rows)
 
 
 def _rank_rows(x: torch.Tensor, rank: torch.Tensor, per_rank: int) -> torch.Tensor:
