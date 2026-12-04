@@ -808,6 +808,7 @@ def test_kda_forward_dispatches_to_both_custom_ops(monkeypatch) -> None:
         return mixed_qkv[:, :4].view(-1, 2, 2)
 
     layer.dispatched_kda_op = dispatched_kda_op
+    layer.pooled_kda_op = _failing_op("pooled_kda_op")
 
     output = layer(torch.arange(2), torch.ones(2, 4))
     assert calls == ["dispatched"]
@@ -950,12 +951,12 @@ def _patch_kda_construction_deps(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(kda_attention, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
-        kda_attention,
+        kimi_custom_ops,
         "build_kimi_dispatched_kda_op",
         lambda *a, **k: lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        kda_attention,
+        kimi_custom_ops,
         "build_kimi_pooled_kda_op",
         lambda *a, **k: lambda *args, **kwargs: None,
     )
@@ -1057,7 +1058,7 @@ def test_kda_construction_passes_speculative_window_to_op(
         received.update(kwargs)
         return lambda *args, **kwargs: None
 
-    monkeypatch.setattr(kda_attention, "build_kimi_dispatched_kda_op", build_op)
+    monkeypatch.setattr(kimi_custom_ops, "build_kimi_dispatched_kda_op", build_op)
     with set_current_vllm_config(vllm_config):
         layer = kimi_attention.KimiDeltaAttention(
             config, vllm_config, prefix="model.layers.0.kda"
@@ -1253,7 +1254,7 @@ def test_metadata_returns_none_without_a_forward_context(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(kimi_custom_ops, "is_forward_context_available", lambda: False)
 
     assert layer._metadata() is None
 
@@ -1266,9 +1267,9 @@ def test_metadata_returns_none_for_a_non_dict_attn_metadata(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kimi_custom_ops, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        kda_attention,
+        kimi_custom_ops,
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata="not-a-dict"),
     )
@@ -1284,9 +1285,9 @@ def test_metadata_rejects_wrong_layer_metadata_type(
     layer = KimiDeltaAttention.__new__(KimiDeltaAttention)
     nn.Module.__init__(layer)
     layer.prefix = "p"
-    monkeypatch.setattr(kda_attention, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kimi_custom_ops, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(
-        kda_attention,
+        kimi_custom_ops,
         "get_forward_context",
         lambda: SimpleNamespace(attn_metadata={"p": "wrong-type"}),
     )
@@ -1300,9 +1301,11 @@ def test_core_attention_pooled_rejects_pcp_streaming() -> None:
     streaming metadata and says so up front."""
     layer = _make_bare_kda_layer()
     metadata = SimpleNamespace(mamba_slot_read_offsets=None, use_pcp_streaming=True)
+    layer.kv_cache = (torch.empty(1),)
+    layer._metadata = lambda: metadata
 
     with pytest.raises(NotImplementedError, match="PCP streaming prefill"):
-        layer._core_attention_pooled(None, None, None, None, None, metadata)
+        layer._core_attention(None, None, None, None)
 
 
 def test_core_attention_pooled_forwards_speculative_verify_metadata() -> None:
@@ -1331,11 +1334,11 @@ def test_core_attention_pooled_forwards_speculative_verify_metadata() -> None:
         return expected_output
 
     layer.pooled_kda_op = pooled_kda_op
-    output = layer._core_attention_pooled(
-        mixed_qkv, raw_gate, beta, output_gate, pool, metadata
-    )
+    layer.kv_cache = (pool,)
+    layer._metadata = lambda: metadata
+    output = layer._core_attention(mixed_qkv, raw_gate, beta, output_gate)
 
-    assert output is expected_output
+    torch.testing.assert_close(output, expected_output.flatten(1))
     assert len(calls) == 1
     expected_args = (
         mixed_qkv,
@@ -1368,9 +1371,11 @@ def test_core_attention_pooled_requires_state_indices() -> None:
         mamba_state_indices=None,
         use_pcp_streaming=False,
     )
+    layer.kv_cache = (torch.empty(1),)
+    layer._metadata = lambda: metadata
 
     with pytest.raises(RuntimeError, match="requires mamba_state_indices"):
-        layer._core_attention_pooled(None, None, None, None, None, metadata)
+        layer._core_attention(None, None, None, None)
 
 
 def test_kda_custom_ops_compile_as_one_full_graph(
@@ -1435,11 +1440,11 @@ def test_kda_custom_ops_compile_as_one_full_graph(
     layer.A_log = nn.Parameter(torch.zeros(2))
     layer.dt_bias = nn.Parameter(torch.zeros(4))
     layer.use_full_rank_gate = False
+    layer.pooled_kda_op = _failing_op("pooled_kda_op")
     layer.dispatched_kda_op = kimi_custom_ops.build_kimi_dispatched_kda_op(
         "test_compile",
         lower_bound=None,
         eps=1e-5,
-        state_dim_first=True,
     )
 
     sconv_cache = torch.zeros(1, 12, 2)
@@ -2155,6 +2160,12 @@ def test_packed_kda_keeps_parameter_abi_across_token_buckets(monkeypatch):
     layer.o_proj = Projection(384, 7168)
     layer._metadata = lambda: None
     layer.kv_cache = None
+    layer.dispatched_kda_op = _failing_op("dispatched_kda_op")
+    layer.pooled_kda_op = _failing_op("pooled_kda_op")
+    layer.conv_weight_fused = torch.empty(0)
+    layer.A_log = nn.Parameter(torch.zeros(3))
+    layer.dt_bias = nn.Parameter(torch.zeros(384))
+    layer.o_norm = SimpleNamespace(weight=torch.ones(128))
 
     def forward(x):
         sp = x.shape[0] >= 8192
