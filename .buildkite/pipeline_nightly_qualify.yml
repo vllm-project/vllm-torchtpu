@@ -1,0 +1,95 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Steps 2-4 of vllm-torchtpu-nightly (see pipeline_nightly.yml).
+# scripts/build_candidate_images.sh uploads this file with CANDIDATE_DEV_IMAGE
+# (<registry>/vllm-torchtpu-dev@sha256:...) in its environment; the upload
+# interpolates it and the BUILDKITE_* variables below.
+
+steps:
+  # Both children test this exact commit with the candidate dev image. Each
+  # keeps its own build history and pass rate, and can also run on its own
+  # (by hand or on a schedule). Clicking a tile opens the child build.
+  - trigger: vllm-torchtpu-functional
+    label: ":test_tube: Functional (unit, integration, verify, light perf)"
+    key: qualify_functional
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "Nightly functional qualification of ${BUILDKITE_COMMIT}"
+      env:
+        CI_SUITE: functional
+        NIGHTLY: "1"
+        KUBE_OWNS_NIGHTLY: "1"
+        CI_IMAGE: "${CANDIDATE_DEV_IMAGE}"
+
+  - trigger: vllm-torchtpu-performance
+    label: ":racing_car: Performance (light and heavy perf/eval)"
+    key: qualify_performance
+    build:
+      commit: "${BUILDKITE_COMMIT}"
+      branch: "${BUILDKITE_BRANCH}"
+      message: "Nightly performance qualification of ${BUILDKITE_COMMIT}"
+      env:
+        CI_SUITE: performance
+        HEAVY_PERF: "1"
+        CI_IMAGE: "${CANDIDATE_DEV_IMAGE}"
+
+  # Runs however the children ended, so a failed nightly lists the failed jobs
+  # at the top of this build; a retry there reruns just that job.
+  - label: ":memo: Summarize failed functional and performance jobs"
+    key: annotate_failures
+    depends_on:
+      - qualify_functional
+      - qualify_performance
+    allow_dependency_failure: true
+    soft_fail: true
+    agents:
+      queue: cpu
+    secrets:
+      - BUILDKITE_API_TOKEN
+    commands:
+      - python3 .buildkite/scripts/annotate_nightly_failures.py
+
+  # Only when both children passed. One promotion at a time, and
+  # promote_nightly_images.sh skips a commit older than the current lkg, so a
+  # slow run never moves the tags back.
+  - label: ":rocket: Promote qualified images (GAR latest, nightly, lkg; Docker Hub nightly)"
+    key: promote_nightly_images
+    depends_on:
+      - qualify_functional
+      - qualify_performance
+    concurrency: 1
+    concurrency_group: vllm-torchtpu-nightly-promote
+    agents:
+      queue: cpu_64_core
+    env:
+      PUBLISH_DOCKERHUB: "1"
+      DOCKERHUB_REPO: "vllm/vllm-torchtpu"
+      DOCKERHUB_USERNAME: "vllm"
+    secrets:
+      - DOCKERHUB_TOKEN_VLLM_TORCHTPU
+    commands:
+      - bash .buildkite/scripts/promote_nightly_images.sh
+
+  # Built from the dev image the promotion just tagged nightly-YYYYMMDD; a run
+  # that promoted nothing (an older commit) sets no nightly_date_tag.
+  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+    key: publish_nightly_experimental_gar
+    depends_on: promote_nightly_images
+    soft_fail: true
+    agents:
+      queue: cpu_64_core
+    commands:
+      - if buildkite-agent meta-data exists nightly_date_tag; then bash .buildkite/scripts/publish_nightly_experimental_gar.sh; else echo "Nothing promoted; skipping."; fi

@@ -32,6 +32,7 @@
 /.buildkite/scripts/publish_wheel.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /.buildkite/scripts/wheel_utils.py @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /.buildkite/scripts/publish_nightly_images.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
+/.buildkite/scripts/promote_nightly_images.sh @QiliangCui @CienetStingLin @theminghuang @charlesli640
 /support_matrices/verified_commit_hashes.csv @QiliangCui @CienetStingLin @theminghuang @charlesli640
 
 # Platform Support & Envs

@@ -9,8 +9,9 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
 | `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
-| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `functional` (auto-selected by slug) | Unit, integration, verify, and light perf |
-| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly` (pending: pipeline not created yet) | `performance` (auto-selected by slug) | Light and heavy perf/eval |
+| `vllm-torchtpu-nightly` | Daily 02:00 PT | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` digest, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
+| `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `KUBE_OWNS_NIGHTLY=1`, `CI_IMAGE`) | Unit, integration, verify, and light perf |
+| `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `HEAVY_PERF=1`, `CI_IMAGE`) | Light and heavy perf/eval |
 | `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC | `default` + `torch-tpu` leg (auto-selected by slug); schedule adds `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
 | `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
@@ -58,7 +59,8 @@ supported during cut-over. `.buildkite/release/ci_gate.py` accepts a passing
 `buildkite/vllm-torchtpu-performance` (with a heavy v7x step) builds, and still falls back to
 `buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
 (`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
-nightly-image cut-over in `.buildkite/release/README.md` completes.
+nightly-image cut-over in `.buildkite/release/README.md` completes and the
+pipeline is renamed to `vllm-torchtpu-nightly` (`pipeline_nightly.yml`).
 
 ## Lanes, labels, and scheduling
 
@@ -226,6 +228,22 @@ A release publishes the
 `docs/getting_started/docker.md`). `pipeline_nightly_image.yml` is the same
 nightly step for the `vllm-torchtpu-nightly-image` pipeline, which runs until
 the new pipeline's schedule takes over.
+
+`vllm-torchtpu-nightly` (`pipeline_nightly.yml`) publishes only images that
+passed. `scripts/build_candidate_images.sh` builds the `ci`, `dev` and `prod`
+images of the commit once (no `-omni`), checks that `prod` imports
+`vllm_torchtpu`, pushes them to GAR as `candidate-<date>-<commit>-<build>`
+(with the commit and vLLM ref as OCI labels), and uploads
+`pipeline_nightly_qualify.yml` with the `dev` digest. That triggers
+`vllm-torchtpu-functional` and `vllm-torchtpu-performance` at the same commit
+with `CI_IMAGE=<dev digest>`, so neither rebuilds it.
+`scripts/annotate_nightly_failures.py` then annotates the nightly build with a
+link to every failed job of either child (it needs the `BUILDKITE_API_TOKEN`
+secret). When both pass, `scripts/promote_nightly_images.sh` copies the tested
+digests, one promotion at a time, to `latest`, `nightly-YYYYMMDD` and, last,
+`lkg` in GAR, and the `dev` digest to Docker Hub as `nightly` and
+`nightly-YYYYMMDD-<commit>-<vllm>`. It skips a commit older than the current
+`lkg`, whose commit label is the LKG pointer the canaries use.
 
 Unit tests run on CPU by default. For a test file that requires a single-host
 TPU, add `pytestmark = pytest.mark.tpu_test` after its imports (or
