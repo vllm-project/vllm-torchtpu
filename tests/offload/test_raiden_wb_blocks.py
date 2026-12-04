@@ -506,3 +506,119 @@ def test_hold_all_partial_store_offers_chunks_below_next_stored():
         s._wb_build_partial(out)
     assert seen == [[keys[0]]]
     assert gs.next_stored_chunk_idx == 3  # restored
+
+
+def test_window_rescanned_only_after_a_block_leaves_the_queue():
+    s, pool = _scheduler(window_blocks=2)
+    keys, _ = _held(s, "r", [1, 2, 3, 4])
+    _step(s)
+    assert s.wb_counters["window_scans"] == 1
+    # Nothing left the queue: the window still holds only stored blocks.
+    _step(s)
+    assert s.wb_counters["window_scans"] == 1
+    assert s._wb_allowed == {}
+    # An allocation moves blocks 3 and 4 to the head.
+    assert [b.block_id for b in pool.get_new_blocks(2)] == [1, 2]
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+    assert s._wb_allowed == {"r": {keys[2], keys[3]}}
+
+
+def test_prefix_hit_on_a_free_block_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=2)
+    _held(s, "r", [5, 6])
+    _step(s)
+    pool.touch([pool.blocks[5]])  # a prefix hit takes block 5 off the queue
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+
+
+def test_new_holder_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=2)
+    _step(s)
+    keys, _ = _held(s, "r", [1, 9])
+    _step(s)
+    assert s.wb_counters["window_scans"] == 2
+    assert s._wb_allowed == {"r": {keys[0]}}
+
+
+def test_held_block_freed_without_a_new_holder_marks_the_window_stale():
+    s, pool = _scheduler(window_blocks=4, num_blocks=8)
+    blocks = pool.get_new_blocks(7)  # the free queue is empty
+    shared = blocks[0]
+    shared.set_block_hash(b"h", 16)
+    pool.touch([shared])  # a second request holds it too
+    _held(s, "a", [shared.block_id])  # the first one finished and holds it
+    pool.free_blocks([shared])
+    _step(s)
+    assert s._wb_allowed == {}  # still referenced: not in the queue
+    # The second request lets go (a preemption: no new holder): the block
+    # joins the short queue, inside the window.
+    pool.free_blocks([shared])
+    _step(s)
+    assert s._wb_allowed == {"a": {"a-k0"}}
+
+
+@pytest.mark.parametrize("segmented", [False, True])
+def test_window_matches_a_full_walk_on_every_step(segmented):
+    """Random allocations, prefix hits (of free and of running blocks), frees
+    with and without a new holder: each step's window equals a full walk of
+    the first ``window_blocks`` free blocks, on vLLM's free queue and on the
+    reuse-aware segmented one."""
+    import random
+
+    from vllm_torchtpu.core.reuse_aware_eviction import SegmentedFreeBlockQueue
+
+    def full_walk(s, pool):
+        picked = {}
+        queue = pool.free_block_queue
+        block = queue.fake_free_list_head.next_free_block
+        for _ in range(s._write_back.window_blocks):
+            if block is queue.fake_free_list_tail:
+                break
+            for req_id in s._wb_owners.get(block.block_id, ()):
+                picked.setdefault(req_id, set()).add(block.block_id)
+            block = block.next_free_block
+        return picked
+
+    rng = random.Random(0)
+    s, pool = _scheduler(window_blocks=6, num_blocks=48)
+    if segmented:
+        queue = SegmentedFreeBlockQueue.adopt(
+            pool.free_block_queue, len(pool.blocks), 2, 0.3
+        )
+        pool.free_block_queue = queue
+        watched_touch = pool.touch
+
+        def touch(blocks):
+            for b in blocks:
+                queue.hits[b.block_id] += 1
+            watched_touch(blocks)
+
+        pool.touch = touch
+    running: list[list] = []
+    for step in range(600):
+        op = rng.random()
+        free = pool.get_num_free_blocks()
+        if op < 0.35 and free > 4:
+            blocks = pool.get_new_blocks(rng.randint(1, min(8, free - 1)))
+            for b in blocks:
+                if rng.random() < 0.8:
+                    b.set_block_hash(f"h{step}-{b.block_id}".encode(), 16)
+            running.append(blocks)
+        elif op < 0.5:
+            hashed = [b for b in pool.blocks[1:] if b.block_hash]
+            if hashed:
+                hit = rng.sample(hashed, min(len(hashed), rng.randint(1, 3)))
+                pool.touch(hit)
+                running.append(hit)
+        elif running:
+            blocks = running.pop(rng.randrange(len(running)))
+            pool.free_blocks(blocks)
+            keyed = [b.block_id for b in blocks if b.block_hash]
+            if keyed and rng.random() < 0.7:  # else a preemption: no holder
+                _held(s, f"r{step}", keyed)
+        expected = full_walk(s, pool)
+        assert s._wb_window_blocks() == expected, step
+        s._wb_forget_blocks(set().union(*expected.values()) if expected else set())
+    assert 0 < s.wb_counters["window_scans"] < 600

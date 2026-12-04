@@ -363,6 +363,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _loss_trace = False
     _staged_rescue = False
     _fresh_block_ids: set[int] | None = None
+    # Per-block write-back: rescan the window (`_watch_free_queue`).
+    _wb_window_stale = True
     # Unstaged unless the connector config asks for staging
     # (class default also covers instances built without __init__).
     _staged: StagedTransferScheduler | None = None
@@ -495,6 +497,58 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             block_pool.get_new_blocks = get_new_blocks
             block_pool._tpu_raiden_fresh_watch = True
             self._fresh_block_ids = fresh
+        if (
+            self._write_back is not None
+            and self._write_back.per_block
+            and not getattr(block_pool, "_tpu_raiden_queue_watch", False)
+        ):
+            self._watch_free_queue(block_pool)
+            block_pool._tpu_raiden_queue_watch = True
+
+    def _watch_free_queue(self, block_pool) -> None:
+        """Mark the write-back window stale when it may hold a held block
+        the last scan did not take: a block left the free queue (an
+        allocation or a prefix hit moves the blocks behind it closer to the
+        head), or a held block re-entered it (a free, which may place it
+        anywhere). New holders mark it in `_wb_register`."""
+        pool_get_new_blocks = block_pool.get_new_blocks
+        pool_touch = block_pool.touch
+        pool_free_blocks = block_pool.free_blocks
+
+        def get_new_blocks(num_blocks: int) -> list:
+            self._wb_window_stale = True
+            return pool_get_new_blocks(num_blocks)
+
+        def touch(blocks) -> None:
+            if not self._wb_window_stale and any(
+                b.ref_cnt == 0 and not b.is_null for b in blocks
+            ):
+                self._wb_window_stale = True
+            pool_touch(blocks)
+
+        def frees_held(blocks: list) -> None:
+            if not self._wb_window_stale and any(
+                b.block_id in self._wb_owners for b in blocks
+            ):
+                self._wb_window_stale = True
+
+        def free_blocks(ordered_blocks) -> None:
+            ordered_blocks = list(ordered_blocks)
+            frees_held(ordered_blocks)
+            pool_free_blocks(ordered_blocks)
+
+        block_pool.get_new_blocks = get_new_blocks
+        block_pool.touch = touch
+        block_pool.free_blocks = free_blocks
+        pool_unpin_blocks = getattr(block_pool, "unpin_blocks", None)
+        if pool_unpin_blocks is not None:
+
+            def unpin_blocks(blocks, on_reuse) -> None:
+                blocks = list(blocks)
+                frees_held(blocks)
+                pool_unpin_blocks(blocks, on_reuse)
+
+            block_pool.unpin_blocks = unpin_blocks
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
         """TPU_RAIDEN_FLUSH_REAL_REUSE: the blocks whose pending stores must be
@@ -585,6 +639,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             blocks.update(b for b in group_state.block_ids[start:end] if b != 0)
         if not blocks:
             return False
+        self._wb_window_stale = True
         self._wb_blocks[req_id] = blocks
         for bid in blocks:
             self._wb_owners.setdefault(bid, set()).add(req_id)
@@ -642,10 +697,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._write_back is not None and self._write_back.per_block:
             logger.info(
                 "KV write-back per block: %d chunks stored, %d held blocks left "
-                "the free queue (hit or reuse), %d holders released",
+                "the free queue (hit or reuse), %d holders released, window "
+                "scanned in %d steps",
                 c["stored_chunks"],
                 c["blocks_left_queue"],
                 c["released_requests"],
+                c["window_scans"],
             )
         if self._offload_stats:
             mgr_stats = getattr(self._raiden_manager, "_stats", None) or {}
@@ -784,8 +841,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         out, by holder."""
         policy = self._write_back
         assert policy is not None and self._block_pool is not None
-        queue = self._block_pool.free_block_queue
         picked: dict[str, set[int]] = {}
+        # Exact only because the caller forgets every block a scan picks.
+        if not self._wb_window_stale:
+            return picked
+        self._wb_window_stale = False
+        self.wb_counters["window_scans"] += 1
+        queue = self._block_pool.free_block_queue
         block = queue.fake_free_list_head.next_free_block
         for _ in range(policy.window_blocks):
             if block is None or block is queue.fake_free_list_tail:
