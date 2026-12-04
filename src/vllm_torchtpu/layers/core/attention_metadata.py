@@ -42,6 +42,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 logger = init_logger(__name__)
 
@@ -494,6 +495,7 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     else:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
+    _l6_fskip.S.n += 1
     return host.to(runner.device, non_blocking=True)
 
 
@@ -904,6 +906,7 @@ _install_block_table_dirty_tracking()
 def _inc_upload(flat: torch.Tensor, device: Any) -> torch.Tensor:
     """The staged block-table H2D, used by the full and the incremental pack
     alike (tests swap it for a copy so a stale reused upload is visible on CPU)."""
+    _l6_fskip.S.n += 1
     return flat.to(device, non_blocking=True)
 
 
@@ -1120,8 +1123,12 @@ def stage_block_table_uploads(
         staged_dev = prev[2]
         reused_key = stage_key
     else:
-        staged_dev = _pack_and_upload(
-            runner, ctx, entries, num_reqs_padded, table_geom, stage_key
+        staged_dev = (
+            _pack_and_upload_inc(runner, ctx, entries, num_reqs_padded)
+            if _STAGE_INC
+            else _pack_and_upload(
+                runner, ctx, entries, num_reqs_padded, table_geom, stage_key
+            )
         )
     _issue_walk_products(
         runner,
@@ -1136,8 +1143,6 @@ def stage_block_table_uploads(
 
 
 def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_key):
-    if _STAGE_INC:
-        return _pack_and_upload_inc(runner, ctx, entries, num_reqs_padded)
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
     # drains, so a later chunk or draft walk must not refill a shared scratch
