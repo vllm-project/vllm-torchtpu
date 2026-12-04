@@ -148,6 +148,41 @@ def _inputs(rows, seed=1):
     return qkv, positions
 
 
+def _assert_matches_the_eager_path(got, want):
+    """The fused projection's (q, k, v, gate) against the eager one's.
+
+    v and the gate are slices of the projection on both paths: equal. Both
+    paths norm q and k in f32, round them to bf16 and rotate them in f32, but
+    on different backends: XLA:CPU (the kernel, in the Pallas interpreter) and
+    torch. Their f32 norms differ in the last few bits (the mean's reduction
+    order and the rsqrt), and on XLA:CPU those bits depend on the vector
+    instructions of the host CPU. Where an f32 value is that close to a bf16
+    rounding tie, the two paths round it one bf16 step apart: a normed
+    element, which the rope carries into the two outputs of its pair, or an
+    output. So a few q/k elements may differ, by a few bf16 steps; a wrong
+    weight, rope or split moves most of them by far more, and a bf16 rounding
+    skipped or added moves many of them.
+    """
+    for name, a, b in zip(("q", "k", "v", "gate"), got, want):
+        assert a.shape == b.shape and a.dtype == b.dtype, name
+        if name in ("v", "gate"):
+            torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
+            continue
+        diff = (a.float() - b.float()).abs()
+        # One bf16 step of the largest output (2**-7 of its binade). The rope
+        # keeps each pair's length, so no normed element is more than one
+        # binade above the largest output, and its step is at most 2 steps.
+        # Through |cos|, |sin| <= 1 and the output's own rounding, one flip
+        # moves an output by at most 3 steps; 4 if both of a pair flip.
+        step = 2.0 ** (torch.frexp(b.float().abs().max()).exponent.item() - 8)
+        assert diff.max().item() <= 4 * step, (name, diff.max().item(), step)
+        # A flip needs a value within a few f32 units in the last place of a
+        # bf16 tie (a few in 2**16 values) and moves at most 2 outputs: allow
+        # 1 element in 2048, and at least 2 flips.
+        changed = int((diff != 0).sum())
+        assert changed <= max(4, b.numel() // 2048), (name, changed, b.numel())
+
+
 @pytest.mark.parametrize("rows", [1, 13, 64])
 def test_fused_projection_matches_the_eager_path(rows):
     layer = _layer()
@@ -155,10 +190,7 @@ def test_fused_projection_matches_the_eager_path(rows):
     want = Qwen3NextAttention._project_qkv_gate(layer, qkv, positions)
     got = fused.project_qkv_gate(layer, qkv, positions)
     assert got[2] is not None
-    for name, a, b in zip(("q", "k", "v", "gate"), got, want):
-        assert a.shape == b.shape and a.dtype == b.dtype, name
-        # Both round the normed q/k to bf16 and rotate in f32.
-        torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
+    _assert_matches_the_eager_path(got, want)
 
 
 def test_text_only_mrope_positions_take_the_first_row():
@@ -221,8 +253,7 @@ def test_the_norm_weights_loaded_after_construction_reach_the_kernel():
     for arg, weight in zip(args[2:4], loaded):
         torch.testing.assert_close(arg, weight.float() + 1.0, atol=0, rtol=0)
     want = Qwen3NextAttention._project_qkv_gate(layer, qkv, positions)
-    for name, a, b in zip(("q", "k", "v", "gate"), got, want):
-        torch.testing.assert_close(a, b, atol=0, rtol=0, msg=name)
+    _assert_matches_the_eager_path(got, want)
 
 
 @pytest.fixture
