@@ -51,10 +51,10 @@ dependencies = [
     # * before v5.18: qwen_sparse_attention
     # * from v5.18 on: indexed_attention
     #   (https://github.com/huggingface/transformers/pull/48974)
-    # qwen4_exp/ accepts only indexed_attention, hence the floor. vLLM 0.33.0
-    # takes transformers>=5.16.1,<5.21.0 and vllm-omni 0.32.0rc1 takes
+    # qwen4_exp/ accepts only indexed_attention, hence the floor. vLLM 0.34.0
+    # takes transformers>=5.16.1,<5.23.0 and vllm-omni 0.32.0rc1 takes
     # >=5.16.1,<5.20.0. No upper bound in base dependencies, so upstream vLLM
-    # HEAD canary builds (vllm-torchtpu-integration) can resolve. Monitored for
+    # HEAD canary builds (vllm-torchtpu-canary-vllm) can resolve. Monitored for
     # potential structured-output spec-decode divergence (#1093) on
     # transformers>=5.17.
     "transformers>=5.18.0",
@@ -65,11 +65,8 @@ dependencies = [
     "numba==0.65.0",
     # sentencepiece 0.2.2 wheel is not available in the transient torch-tpu registry
     "sentencepiece<0.2.2",
-    # See the JAX fori-loop lowering monkey-patch in
-    # src/vllm_torchtpu/env_override.py; it works around a Pallas remainder-loop
-    # bloat this JAX pin regresses on (validated on Qwen3.5-397B DP=8 EP).
-    "jax==0.11.2",
-    "jaxlib==0.11.2",
+    "jax==0.12.0",
+    "jaxlib==0.12.0",
     # tpu-sync-torch requires libtpu>=0.0.47. The workarounds in
     # src/vllm_torchtpu/env_override.py (SC-offload threshold gate) and the
     # per-config LIBTPU_INIT_ARGS additions under
@@ -81,6 +78,21 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# vLLM v0.34.0's `audio` extra (update with the vllm pin) plus TorchAudio.
+multimodal = [
+    "av",
+    "scipy",
+    "soundfile",
+    "soxr",
+    "mistral_common[audio]",
+    # The PyPI torchaudio is a CUDA build that fails to load libcudart, and
+    # transformers imports torchaudio whenever it is installed, so every vLLM
+    # import would fail. Take the CPU build instead (see [tool.uv.sources]).
+    # 2.11.0 is the newest torchaudio release; it declares no torch requirement
+    # and imports against torch 2.13.0.
+    "torchaudio==2.11.0",
+]
+
 # These are required for running any benchmarking
 # See more information at scripts/vllm/benchmarking/README.md
 benchmarking = [
@@ -101,17 +113,13 @@ benchmarking = [
 ]
 
 # vLLM-Omni optional dependency. vllm-omni keeps major.minor aligned with vLLM.
-# 0.32.0rc1 is not on PyPI yet; until it is, add the `omni-git` dependency
-# group below, which supplies it from its git tag.
+# Does not install with the pinned vLLM (0.34); kept until the omni code is
+# removed, as omni support moves to vllm-omni-torchtpu.
 omni = [
     "vllm-omni==0.32.0rc1",
-    # vllm-omni pulls torchaudio through s3tokenizer. The PyPI torchaudio is a
-    # CUDA build that fails to load libcudart, and transformers imports
-    # torchaudio whenever it is installed, so every vLLM import would fail.
-    # Take the CPU build instead (see [tool.uv.sources]). 2.11.0 is the newest
-    # torchaudio release; it declares no torch requirement and imports against
-    # torch 2.13.0.
-    "torchaudio==2.11.0",
+    # vllm-omni pulls torchaudio through s3tokenizer; the multimodal extra pins
+    # its CPU build.
+    "vllm-torchtpu-core[multimodal]",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
@@ -119,9 +127,6 @@ omni = [
 # the dotted class path when this platform should activate, else None. See
 # https://docs.vllm.ai/en/latest/design/plugin_system/
 torchtpu = "vllm_torchtpu.platforms:register_tpu_platform"
-
-[project.entry-points."vllm_omni.platform_plugins"]
-torchtpu = "vllm_torchtpu.omni:register_omni_tpu_platform"
 
 [project.entry-points."vllm.general_plugins"]
 torchtpu_layers = "vllm_torchtpu.layers:register_layers"
@@ -137,12 +142,12 @@ torchtpu_layers = "vllm_torchtpu.layers:register_layers"
 vllm = [
     # Note: we **intentionally** build vllm from source, see README.
     # Keep vllm_test_utils on the same upstream tag below.
-    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.33.0",
+    "vllm @ git+https://github.com/vllm-project/vllm.git@v0.34.0",
 ]
 
-# Source for the `omni` extra's vllm-omni==0.32.0rc1 while that release is not
-# on PyPI: install `--extra omni --group omni-git`. Drop this group, and the
-# flag, once it is.
+# Git source for the `omni` extra's vllm-omni==0.32.0rc1, which is not on PyPI.
+# Like the extra, it does not install with the pinned vLLM and goes away with
+# the omni code.
 omni-git = [
     "vllm-omni @ git+https://github.com/vllm-project/vllm-omni.git@v0.32.0rc1",
 ]
@@ -157,7 +162,7 @@ test = [
     "pytest-cov",
     "parameterized",
     # Not published on PyPI; lives in vLLM's tests/ directory.
-    "vllm_test_utils @ git+https://github.com/vllm-project/vllm.git@v0.33.0#subdirectory=tests/vllm_test_utils",
+    "vllm_test_utils @ git+https://github.com/vllm-project/vllm.git@v0.34.0#subdirectory=tests/vllm_test_utils",
 ]
 
 [tool.pytest.ini_options]
@@ -226,6 +231,11 @@ ignore = [
 # tools/check_b023_baseline.py counts the findings per file and fails when a
 # file gains one. Both move together.
 "src/vllm_torchtpu/kernels/**" = ["B023"]
+# The Kimi-K3 megakernel is moved as-is from its source branch across 6 slices (Stack A);
+# cleanup PRs (Stack B, stacked on 6/6) remove these rules after the full port lands.
+"src/vllm_torchtpu/models/kimi_k3/megakernel/{__init__,config,layout}.py" = ["E501"]
+"src/vllm_torchtpu/models/kimi_k3/megakernel/common/**" = ["B023", "E501"]
+"src/vllm_torchtpu/models/kimi_k3/megakernel/runtime_shim/**" = ["E501", "S110"]
 
 # Library code logs through vllm_torchtpu.logger. Tests, scripts and
 # command-line tools print to the terminal on purpose.
@@ -234,6 +244,9 @@ ignore = [
 
 [tool.ruff.format]
 docstring-code-format = true
+exclude = [
+    "src/vllm_torchtpu/models/kimi_k3/megakernel/common/**",
+]
 
 [tool.pymarkdown]
 # The docs site (Python-Markdown) only nests a list indented by 4 spaces. MD007
@@ -243,6 +256,12 @@ plugins.md007.enabled = false
 
 [tool.pyrefly]
 project-includes = ["src"]
+# Copies of vLLM v0.33.0 Model Runner V1 code (see vllm_torchtpu.runner.vllm_v1
+# and R-3.1). They keep upstream's typing, which pyrefly rejects in places;
+# retyping them would rewrite upstream code that moving to Model Runner V2
+# retires. Code that imports them is still checked. pyrefly keeps its default
+# excludes on top of this list.
+project-excludes = ["src/vllm_torchtpu/runner/vllm_v1/**"]
 
 # Errors listed in the baseline file do not fail the check; any error not
 # listed does. To retire an entry, fix the code and delete the entry, or
@@ -293,7 +312,6 @@ ignore-missing-imports = [
     "transformers", "transformers.*",
     "vllm", "vllm.*",
     "vllm_omni", "vllm_omni.*",
-    "zmq", "zmq.*",
 ]
 
 [tool.setuptools]

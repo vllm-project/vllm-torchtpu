@@ -19,6 +19,9 @@ The biggest range takes far longer than the others, so startup is bounded by
 when it starts: local rank 0 must start on it, not reach it after the smallest.
 """
 
+import itertools
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -27,7 +30,7 @@ from vllm.config.utils import Range
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu import _patch_vllm_compile_all_ranges
-from vllm_torchtpu.compilation import shape_variants, tpu_compiler
+from vllm_torchtpu.compilation import peer_replay, shape_variants, tpu_compiler
 
 SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
@@ -94,6 +97,7 @@ def _compile(
     # In vLLM's order: smallest range first.
     backend = SimpleNamespace(
         graph=object(),
+        vllm_config=None,
         range_entries={
             Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
             for s in SIZES
@@ -291,8 +295,16 @@ def _compile_deferred(
     ranks_per_host=8,
     disable_cache=False,
     num_subgraphs=1,
+    routed=None,
 ):
-    """Run compile_deferred over several traces' accepted buckets."""
+    """Run compile_deferred over several traces' accepted buckets.
+
+    ``routed[i]`` is ``(module, buckets)`` for trace ``i``: the stand-in of the
+    compiled module whose routed call traced it (``_tpu_serves``, set by
+    defer()) and the buckets that module serves. The bucket filter removes the
+    other buckets before defer() runs, so the trace holds entries only for its
+    module's buckets.
+    """
     _host(monkeypatch, ranks_per_host)
     monkeypatch.setenv("LOCAL_RANK", str(local_rank))
     calls = []
@@ -310,16 +322,19 @@ def _compile_deferred(
     backends = []
     for trace_idx, group in enumerate(groups):
         for subgraph_idx in range(num_subgraphs):
+            sizes = SIZES if routed is None else routed[trace_idx][1]
             entries = {}
-            for s in SIZES:
+            for s in sizes:
                 entry = piecewise_backend.RangeEntry(compile_range=Range(s, s))
                 entry._tpu_deferred = "compile" if s in group else "hand_over"
                 entries[Range(s, s)] = entry
             backends.append(
                 SimpleNamespace(
                     graph=object(),
+                    vllm_config=None,
                     range_entries=entries,
                     _tpu_trace=trace_idx,
+                    _tpu_serves=None if routed is None else routed[trace_idx][0],
                     vllm_backend=SimpleNamespace(
                         compiler_manager=SimpleNamespace(
                             compile=compile, disable_cache=disable_cache
@@ -354,6 +369,35 @@ def test_deferred_splits_buckets_across_traces_with_host_slot(
         with pytest.raises(shape_variants.ShapeSpecializationError):
             backends[0].range_entries[Range(4096, 4096)].runnable()
     assert owned == [[4096, 32, 16], [2048, 64], [1024, 128], [512, 256]]
+
+
+def test_deferred_keeps_each_routed_modules_last_trace_live(
+    compile_all_ranges, monkeypatch
+):
+    """With buckets routed to two compiled modules, a partial retrace keeps the
+    other module's older trace live: trace 0 (module A) and trace 2 (module B,
+    which replaced its trace 1) both get their refused buckets handed over."""
+    module_a, module_b = object(), object()
+    small = [s for s in SIZES if s < 1024]
+    large = [s for s in SIZES if s >= 1024]
+
+    calls, _, backends = _compile_deferred(
+        monkeypatch,
+        1,
+        groups=(small[:-1], [1024], [2048, 4096]),
+        ranks_per_host=None,
+        routed=[(module_a, small), (module_b, large), (module_b, large)],
+    )
+    # 8 accepted buckets + one hand-over for each of the two live traces.
+    assert len(calls) == 8 + 1 + 1
+    assert all(
+        list(b.range_entries) == [Range(s, s) for s in buckets]
+        for b, buckets in zip(backends, (small, large, large))
+    )
+    backends[0].range_entries[Range(small[-1], small[-1])].runnable()
+    backends[2].range_entries[Range(1024, 1024)].runnable()
+    with pytest.raises(shape_variants.ShapeSpecializationError):
+        backends[1].range_entries[Range(4096, 4096)].runnable()
 
 
 def test_deferred_splits_subgraphs_across_ranks_and_counts_distinct_traces(
@@ -406,3 +450,507 @@ def test_deferred_falls_back_when_cache_disabled_or_host_unknown(
     calls_nocache, _, _ = _compile_deferred(monkeypatch, 1, disable_cache=True)
     assert all(wait == 0.0 for _, wait in calls_nocache[:9])
     assert sorted(end for end, _ in calls_nocache[:9]) == SIZES
+
+
+def test_peer_replay_claims_list_schedules_and_respects_claim_wait(
+    compile_all_ranges, monkeypatch, tmp_path
+):
+    """peer_replay_scheduler='claims' claims unclaimed ranges via O_EXCL files
+    (recording rank_<r>_<dp> dir names and subgraph index) and replays
+    peer-claimed ranges with bounded wait."""
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "1")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "42")
+    monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", lambda graph: "fp" * 16)
+
+    def _read_owner(path: str) -> str:
+        with open(path) as f:
+            return f.read().strip()
+
+    monkeypatch.setattr(peer_replay, "_read_claim_owner", _read_owner)
+    cache_dir = str(tmp_path / "hash1" / "rank_0_1" / "backbone")
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "peer_replay_scheduler": "claims",
+            PEER_REPLAY_RUN_ID_KEY: "test_run",
+        }
+    )
+
+    def _run_claim_rank(pre_claim: dict[int, str] | None = None):
+        _host(monkeypatch, 8)
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setattr(peer_replay, "_claim_call_counter", itertools.count(1))
+        calls = []
+
+        def compile(graph, args, *rest, compile_range, **kwargs):
+            calls.append(
+                (
+                    compile_range.end,
+                    getattr(tpu_compiler._peer_wait, "timeout_s", 0.0),
+                    getattr(tpu_compiler._peer_wait, "allowed_dirs", None),
+                )
+            )
+            return lambda *a: a
+
+        backend = SimpleNamespace(
+            graph=object(),
+            vllm_config=vllm_config,
+            range_entries={
+                Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
+                for s in [16, 64, 256]
+            },
+            vllm_backend=SimpleNamespace(
+                compiler_manager=SimpleNamespace(
+                    compile=compile,
+                    disable_cache=False,
+                    compiler=SimpleNamespace(cache_dir=cache_dir),
+                ),
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=0,
+            total_piecewise_compiles=1,
+            _log_compile_start=lambda compile_range: None,
+        )
+        if pre_claim:
+            cdir = (
+                tmp_path
+                / "hash1"
+                / "peer_claims"
+                / "test_run"
+                / "backbone"
+                / ("fp" * 12)
+                / "1"
+            )
+            cdir.mkdir(parents=True, exist_ok=True)
+            for size, owner in pre_claim.items():
+                (cdir / f"{size}_{size}_sg0").write_text(owner)
+        compile_all_ranges(backend)
+        return calls
+
+    calls = _run_claim_rank(pre_claim={256: "rank_0_0", 16: ""})
+    # 64 is unclaimed -> rank_0_1 claims and compiles it (wait=0, allowed_dirs=None).
+    # 16 has an empty claim file -> wait=0.0, allowed_dirs=None (immediate fallback).
+    # 256 was claimed by rank_0_0 -> waits up to 42s with allowed_dirs={"rank_0_0"}.
+    assert calls == [
+        (64, 0.0, None),
+        (16, 0.0, None),
+        (256, 42.0, {"rank_0_0"}),
+    ]
+
+
+def test_peer_replay_claims_falls_back_to_rotated_without_fingerprint(
+    compile_all_ranges, monkeypatch, tmp_path
+):
+    """When a graph cannot be fingerprinted, claims falls back to the rotated
+    order (wait=0) instead of the static deal."""
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", lambda graph: None)
+    _host(monkeypatch, 8)
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    calls = []
+    cache_dir = str(tmp_path / "hash1" / "rank_0_0" / "backbone")
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "peer_replay_scheduler": "claims",
+            PEER_REPLAY_RUN_ID_KEY: "test_run",
+        }
+    )
+    backend = SimpleNamespace(
+        graph=object(),
+        vllm_config=vllm_config,
+        range_entries={
+            Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
+            for s in SIZES
+        },
+        vllm_backend=SimpleNamespace(
+            compiler_manager=SimpleNamespace(
+                compile=lambda g, a, *r, compile_range, **kw: (
+                    calls.append(
+                        (
+                            compile_range.end,
+                            getattr(tpu_compiler._peer_wait, "timeout_s", 0.0),
+                        )
+                    )
+                    or (lambda *x: x)
+                ),
+                disable_cache=False,
+                compiler=SimpleNamespace(cache_dir=cache_dir),
+            ),
+            inductor_config={},
+            is_encoder=False,
+        ),
+        compilation_config=None,
+        piecewise_compile_index=0,
+        total_piecewise_compiles=1,
+        _log_compile_start=lambda compile_range: None,
+    )
+    compile_all_ranges(backend)
+    assert all(wait == 0.0 for _, wait in calls)
+    assert sorted(end for end, _ in calls) == SIZES
+
+
+def test_peer_replay_claims_falls_back_on_oserror(
+    compile_all_ranges, monkeypatch, tmp_path
+):
+    """Read-only / unwritable claim directories fall back to rotated order."""
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", lambda graph: "fp" * 16)
+    monkeypatch.setattr(
+        os,
+        "makedirs",
+        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("read-only")),
+    )
+    _host(monkeypatch, 8)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    calls = []
+    cache_dir = str(tmp_path / "hash1" / "rank_0_0" / "backbone")
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "peer_replay_scheduler": "claims",
+            PEER_REPLAY_RUN_ID_KEY: "test_run",
+        }
+    )
+    backend = SimpleNamespace(
+        graph=object(),
+        vllm_config=vllm_config,
+        range_entries={
+            Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
+            for s in SIZES
+        },
+        vllm_backend=SimpleNamespace(
+            compiler_manager=SimpleNamespace(
+                compile=lambda g, a, *r, compile_range, **kw: (
+                    calls.append(
+                        (
+                            compile_range.end,
+                            getattr(tpu_compiler._peer_wait, "timeout_s", 0.0),
+                        )
+                    )
+                    or (lambda *x: x)
+                ),
+                disable_cache=False,
+                compiler=SimpleNamespace(cache_dir=cache_dir),
+            ),
+            inductor_config={},
+            is_encoder=False,
+        ),
+        compilation_config=None,
+        piecewise_compile_index=0,
+        total_piecewise_compiles=1,
+        _log_compile_start=lambda compile_range: None,
+    )
+    compile_all_ranges(backend)
+    assert all(wait == 0.0 for _, wait in calls)
+    assert sorted(end for end, _ in calls) == SIZES
+
+
+def test_peer_replay_claims_real_compilers_two_ranks_and_deferred_subgraphs(
+    compile_all_ranges, monkeypatch, tmp_path
+):
+    """End-to-end test with real TpuCompilerAdaptor instances:
+    1) Two ranks sharing one frontend run token compile each range once, and a
+       waiter waits for the claim owner even when another rank already saved
+       an artifact for the same key.
+    2) compile_deferred with two subgraphs sharing a range and fingerprint
+       claims and compiles both without colliding on one claim file.
+    """
+    import threading
+
+    import torch
+
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    _host(monkeypatch, 2)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "1")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "5")
+    monkeypatch.setattr(tpu_compiler, "_PEER_POLL_S", 0.01)
+
+    replayed_calls = []
+    owner_entered = threading.Event()
+    gate = threading.Event()
+    compiled_by_rank: list[tuple[str, int]] = []
+
+    def _make_adaptor(rank_dir: str):
+        adaptor = tpu_compiler.TpuCompilerAdaptor()
+        adaptor.initialize_cache(
+            cache_dir=str(tmp_path / "hash1" / rank_dir / "backbone")
+        )
+        return adaptor
+
+    def _make_backend(adaptor, graph, sg_idx: int, ranges: list[int]):
+        def cm_compile(g, args, *rest, compile_range, key=None, **kwargs):
+            k = key or f"range_{compile_range.start}_{compile_range.end}_sg{sg_idx}"
+            fn, _ = adaptor.compile(g, args, {}, compile_range, key=k)
+            return fn
+
+        return SimpleNamespace(
+            graph=graph,
+            _tpu_trace=0,
+            vllm_config=SimpleNamespace(
+                additional_config={
+                    "peer_replay_scheduler": "claims",
+                    PEER_REPLAY_RUN_ID_KEY: "dp_e2e_run",
+                }
+            ),
+            range_entries={
+                Range(s, s): piecewise_backend.RangeEntry(compile_range=Range(s, s))
+                for s in ranges
+            },
+            vllm_backend=SimpleNamespace(
+                compiler_manager=SimpleNamespace(
+                    compile=cm_compile,
+                    disable_cache=False,
+                    compiler=adaptor,
+                ),
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=sg_idx,
+            total_piecewise_compiles=2,
+            _log_compile_start=lambda compile_range: None,
+        )
+
+    def tracked_backend(graph, inputs):
+        # Identify caller via thread name or call order.
+        name = threading.current_thread().name
+        if name == "owner-r0":
+            owner_entered.set()
+            gate.wait(timeout=2.0)
+        size = (
+            int(inputs[0].shape[0]) if hasattr(inputs[0], "shape") else int(inputs[0])
+        )
+        compiled_by_rank.append((name, size))
+
+        class Entry:
+            def __call__(self, *a):
+                return f"compiled-{name}"
+
+            def serialize(self):
+                return f"entry-{name}"
+
+        return Entry()
+
+    monkeypatch.setattr(tpu_compiler, "_tpu_backend", tracked_backend)
+    monkeypatch.setattr(
+        tpu_compiler,
+        "_deserialize_entry",
+        lambda entry: replayed_calls.append(entry) or (lambda *a: entry),
+    )
+
+    graph0 = torch.fx.symbolic_trace(lambda x: x + 1)
+    graph1 = torch.fx.symbolic_trace(lambda x: x + 1)
+    other_graph = torch.fx.symbolic_trace(lambda x: x * 9)
+
+    # Pre-populate rank_2_0 with an artifact for the same key from another graph:
+    # waiter rank_0_1 must still wait for claim owner rank_0_0, not fail on rank_2_0.
+    r2 = _make_adaptor("rank_2_0")
+    r2.compile(
+        other_graph, [torch.zeros(64, 4)], {}, Range(64, 64), key="range_64_64_sg0"
+    )
+
+    r0 = _make_adaptor("rank_0_0")
+    r1 = _make_adaptor("rank_0_1")
+    b0 = _make_backend(r0, graph0, 0, [64])
+    b1 = _make_backend(r1, graph0, 0, [64])
+
+    # Pre-seed args on range_entries so compile_entry can pass example_inputs.
+    b0.range_entries[Range(64, 64)].args = [torch.zeros(64, 4)]
+    b1.range_entries[Range(64, 64)].args = [torch.zeros(64, 4)]
+
+    def _compile_entry(b, e):
+        re_fn = b.vllm_backend.compiler_manager.compile(
+            b.graph, e.args, compile_range=e.compile_range
+        )
+        e.runnable = re_fn
+        e.compiled = True
+
+    def run_r0():
+        monkeypatch.setattr(peer_replay, "_claim_call_counter", itertools.count(1))
+        peer_replay.compile_claimed(
+            [(b0, b0.range_entries[Range(64, 64)])], _compile_entry
+        )
+
+    def run_r1():
+        monkeypatch.setattr(peer_replay, "_claim_call_counter", itertools.count(1))
+        peer_replay.compile_claimed(
+            [(b1, b1.range_entries[Range(64, 64)])], _compile_entry
+        )
+
+    t0 = threading.Thread(target=run_r0, name="owner-r0")
+    t1 = threading.Thread(target=run_r1, name="waiter-r1")
+    t0.start()
+    assert owner_entered.wait(timeout=2.0)
+    t1.start()
+    # Wait deterministically until waiter-r1 enters _replay_from_peer.
+    waiter_polled = threading.Event()
+    orig_peer_paths = tpu_compiler.TpuCompilerAdaptor._peer_paths
+
+    def spy_peer_paths(self, key, allowed_dirs=None):
+        if threading.current_thread().name == "waiter-r1":
+            waiter_polled.set()
+        return orig_peer_paths(self, key, allowed_dirs=allowed_dirs)
+
+    monkeypatch.setattr(tpu_compiler.TpuCompilerAdaptor, "_peer_paths", spy_peer_paths)
+    assert waiter_polled.wait(timeout=2.0)
+    gate.set()
+    t0.join(timeout=5.0)
+    t1.join(timeout=5.0)
+
+    # Range 64 was compiled only once (by owner-r0) and replayed by waiter-r1.
+    assert [c for c in compiled_by_rank if c[0] != "MainThread"] == [("owner-r0", 64)]
+    assert "entry-owner-r0" in replayed_calls
+    fp0 = tpu_compiler._graph_fingerprint(graph0)
+    assert fp0 is not None
+    claims_run_dir = (
+        tmp_path / "hash1" / "peer_claims" / "dp_e2e_run" / "backbone" / fp0[:24]
+    )
+    claim_files_part1 = {
+        p.name: p.read_text() for p in claims_run_dir.rglob("64_64_sg0")
+    }
+    assert claim_files_part1 == {"64_64_sg0": "rank_0_0"}
+
+    # Part 2: compile_deferred with two subgraphs sharing a range and fingerprint.
+    compiled_by_rank.clear()
+    monkeypatch.setattr(peer_replay, "_claim_call_counter", itertools.count(1))
+    b_sg0 = _make_backend(r0, graph0, 0, [32])
+    b_sg1 = _make_backend(r0, graph1, 1, [32])
+    e0 = b_sg0.range_entries[Range(32, 32)]
+    e1 = b_sg1.range_entries[Range(32, 32)]
+    e0.args = [torch.zeros(32, 4)]
+    e1.args = [torch.zeros(32, 4)]
+    e0._tpu_deferred = "compile"
+    e1._tpu_deferred = "compile"
+    assert shape_variants._deferred_compiler is not None
+    shape_variants._deferred_compiler([b_sg0, b_sg1])
+    assert len(compiled_by_rank) == 2
+    assert e0.compiled
+    assert e1.compiled
+    sg0_files = list(claims_run_dir.rglob("32_32_sg0"))
+    sg1_files = list(claims_run_dir.rglob("32_32_sg1"))
+    assert len(sg0_files) == 1
+    assert len(sg1_files) == 1
+    assert sg0_files[0].read_text() == "rank_0_0"
+    assert sg1_files[0].read_text() == "rank_0_0"
+
+
+def test_peer_replay_prunes_each_cache_root_once_per_process(
+    compile_all_ranges, monkeypatch, tmp_path
+):
+    """Stale claim directories are pruned once per cache root (not only on call 1)."""
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    _host(monkeypatch, 2)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", lambda graph: "fp" * 16)
+    monkeypatch.setattr(peer_replay, "_claim_call_counter", itertools.count(1))
+    monkeypatch.setattr(peer_replay, "_pruned_claims_roots", set())
+
+    stale_cutoff = time.time() - peer_replay._STALE_CLAIM_AGE_S - 60.0
+    for root in ("profile_cache", "torch_compile_cache"):
+        stale = tmp_path / root / "hash1" / "peer_claims" / "old_run"
+        stale.mkdir(parents=True)
+        os.utime(stale, (stale_cutoff, stale_cutoff))
+
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "peer_replay_scheduler": "claims",
+            PEER_REPLAY_RUN_ID_KEY: "fresh_run",
+        }
+    )
+
+    for root in ("profile_cache", "torch_compile_cache"):
+        backend = SimpleNamespace(
+            graph=object(),
+            vllm_config=vllm_config,
+            range_entries={
+                Range(16, 16): piecewise_backend.RangeEntry(compile_range=Range(16, 16))
+            },
+            vllm_backend=SimpleNamespace(
+                compiler_manager=SimpleNamespace(
+                    compile=lambda *a, **k: (lambda *x: x),
+                    disable_cache=False,
+                    compiler=SimpleNamespace(
+                        cache_dir=str(
+                            tmp_path / root / "hash1" / "rank_0_0" / "backbone"
+                        )
+                    ),
+                ),
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=0,
+            total_piecewise_compiles=1,
+            _log_compile_start=lambda compile_range: None,
+        )
+        compile_all_ranges(backend)
+
+    assert not (
+        tmp_path / "profile_cache" / "hash1" / "peer_claims" / "old_run"
+    ).exists()
+    assert not (
+        tmp_path / "torch_compile_cache" / "hash1" / "peer_claims" / "old_run"
+    ).exists()
+
+
+def test_claims_profile_cache_compiles_without_peer_claims(
+    compile_all_ranges, tmp_path, monkeypatch
+):
+    """Profile-run buckets under profile_cache must compile in every engine."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import peer_replay
+    from vllm_torchtpu.runner.utils import PEER_REPLAY_RUN_ID_KEY
+
+    monkeypatch.setattr(envs, "TPU_PARALLEL_PRECOMPILE", True)
+    monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", True)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+
+    claimed_calls = []
+    monkeypatch.setattr(
+        peer_replay,
+        "compile_claimed",
+        lambda *args, **kwargs: claimed_calls.append(args) or True,
+    )
+
+    compiled_ranges = []
+    profile_dir = tmp_path / "profile_cache" / "hash1"
+    vllm_config = SimpleNamespace(
+        additional_config={
+            "peer_replay_scheduler": "claims",
+            PEER_REPLAY_RUN_ID_KEY: "run1",
+        },
+        compilation_config=SimpleNamespace(cache_dir=str(profile_dir)),
+    )
+    backend = SimpleNamespace(
+        graph=object(),
+        vllm_config=vllm_config,
+        range_entries={
+            Range(16, 16): piecewise_backend.RangeEntry(compile_range=Range(16, 16))
+        },
+        vllm_backend=SimpleNamespace(
+            compiler_manager=SimpleNamespace(
+                compile=lambda *a, **k: (compiled_ranges.append(a) or (lambda *x: x)),
+                disable_cache=False,
+                compiler=SimpleNamespace(
+                    cache_dir=str(profile_dir / "rank_0_0" / "backbone")
+                ),
+            ),
+            inductor_config={},
+            is_encoder=False,
+        ),
+        compilation_config=None,
+        piecewise_compile_index=0,
+        total_piecewise_compiles=1,
+        _log_compile_start=lambda compile_range: None,
+    )
+    compile_all_ranges(backend)
+
+    assert claimed_calls == []
+    assert len(compiled_ranges) == 1

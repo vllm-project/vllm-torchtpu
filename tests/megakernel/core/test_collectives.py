@@ -375,7 +375,7 @@ def _check_r2_traced_slot_and_group_copies_in_process() -> None:
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[racy_scr[k] for k in racy_names],
         compiler_params=pltpu.CompilerParams(collective_id=0),
-        interpret=pltpu.InterpretParams(detect_races=True),
+        interpret=pltpu.InterpretParams(detect_races=True, on_race="warn"),
     )
     racy_step = jax.jit(
         jax.shard_map(
