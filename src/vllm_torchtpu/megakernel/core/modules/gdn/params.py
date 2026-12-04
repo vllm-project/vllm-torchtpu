@@ -90,6 +90,7 @@ class GDNParams:
     conv_is_f32: bool = False
     conv_stage: bool = False
     head_major: bool = False
+    vec_rec: bool = False
     gate: str = "silu"
     in_scaled: bool = True
     out_scaled: bool = True
@@ -108,6 +109,8 @@ class GDNTunables:
     conv_stage: bool = False  # Stage fused-path conv taps through VMEM `sb`
     # Head-major recurrence (per-head state update; reassociates the sums)
     gdn_head_major: bool = False
+    # Vectorized conv_step and recurrence across GDN heads (VLLM_TPU_MK_GDN_VEC_REC)
+    vec_rec: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -116,6 +119,7 @@ class GDNTunables:
         "gdn_bufs": "exact",  # state ring depth (scheduling)
         "conv_stage": "approx",  # fused-path conv staging
         "gdn_head_major": "approx",  # head-major state update (reassociates)
+        "vec_rec": "approx",  # vectorized conv_step and recurrence
     }
 
 
@@ -319,6 +323,7 @@ def derive_params(
         conv_is_f32=conv_is_f32,
         conv_stage=bool(tt.conv_stage),
         head_major=bool(tt.gdn_head_major),
+        vec_rec=bool(tt.vec_rec),
         gate=eff_gate,
         in_scaled=bool(in_scaled),
         out_scaled=bool(out_scaled),

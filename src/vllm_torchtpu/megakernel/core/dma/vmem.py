@@ -31,8 +31,9 @@ from ..errors import MegakernelConfigError
 from ..exec_spec import ExecSpec
 from ..ops import BF16, F32, FP8, round_up
 from ..planner import Plan, extra_inputs, plan
+from ..pool.config import cache_exec
 from ..profiles.default import chip_budget
-from ..spec import ModelSpec, ScratchReq
+from ..spec import ModelSpec, ScratchReq, SwitchSlot
 from . import pool_alias
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ _PACKED_FP8_PAGE_BUFFERS: frozenset[str] = frozenset(
         "gdn_in_page",
         "gdn_out_page",
         "kv_scat_page",
+        "qa_ring",
     }
 )
 
@@ -61,27 +63,44 @@ def _vmem_storage_bytes(
 
     When `packed=True` (set for `_PACKED_FP8_PAGE_BUFFERS`), sublane-packed
     32-bit word layouts `(..., rows_u32, packing, cols)` (such as paged KV
-    `(..., HD // 4, 4, BLK)` fp8) already pack `packing` elements per 32-bit
-    sublane word along `shape[-3]`, so their physical row extent is
+    `(..., HD // 4, 4, BLK)` fp8) and `(..., rows_u32, 1, packing, cols)` (such
+    as `qa_ring` `(slots, TILE, 1, 4, 256)` fp8) pack `packing` elements per
+    32-bit sublane word along `rows_u32`, so their physical row extent is
     `rows_u32 * packing`. Unmarked buffers are never guessed packed from their
     shape.
     """
     dt = jnp.dtype(dtype)
-    packing = 32 // (dt.itemsize * 8)
+    packing = 32 // pool_alias.dtype_bits(dt)
     if not shape:
         sh2: tuple[int, ...] = (1, 1)
     elif len(shape) == 1:
         sh2 = (1, shape[0])
+    elif shape[-2] == 1:
+        # Mosaic uses single-sublane (1, 128) tiling for 1-row VMEM buffers
+        # (e.g. `sm`, `fn`, `es`, `qgl_recv`) rather than 8-sublane (8, 128)
+        # tiling; each 128-lane chunk occupies one 32-bit sublane word (4 B).
+        return math.prod(shape[:-1]) * round_up(shape[-1], 128) * 4
     elif packed and len(shape) >= 3 and packing > 1 and shape[-2] == packing:
-        sh2 = (*shape[:-3], shape[-3] * shape[-2], shape[-1])
+        if len(shape) >= 4 and shape[-3] == 1:
+            sh2 = (*shape[:-4], shape[-4] * shape[-2], shape[-1])
+        else:
+            sh2 = (*shape[:-3], shape[-3] * shape[-2], shape[-1])
     else:
         sh2 = shape
     return pool_alias.storage_size(sh2, dt)
 
 
-def _vmem_buffer_bytes(name: str, shape: tuple[int, ...], dtype: Any) -> int:
+def _vmem_buffer_bytes(
+    name: str,
+    shape: tuple[int, ...],
+    dtype: Any,
+    *,
+    packed: bool = False,
+) -> int:
     """Return VMEM storage bytes for named scratch buffer `name`."""
-    return _vmem_storage_bytes(shape, dtype, packed=(name in _PACKED_FP8_PAGE_BUFFERS))
+    return _vmem_storage_bytes(
+        shape, dtype, packed=(packed or name in _PACKED_FP8_PAGE_BUFFERS)
+    )
 
 
 @dataclass(frozen=True)
@@ -184,6 +203,7 @@ class CorePlan:
     NMIX: int
     smem_bytes: int = 0
     smem_shapes: dict[str, tuple[tuple[int, ...], Any]] | None = None
+    scratch_aliases: tuple[tuple[str, str, int, int, tuple[int, ...], Any], ...] = ()
 
     def module(self, name: str) -> Any:
         return self.modules[name]
@@ -286,7 +306,14 @@ def build_scratch(
     NMIX = p.shared_widths["mix"]
     typed = bool(ex.interpret)
 
-    cp = comm_params(ex, tiles, H)
+    all_mods = model_spec.all_modules()
+    need_part = any(not getattr(m, "owns_part", False) for m in all_mods)
+    need_ring = any(i is not None for i in p.slot_ar_index)
+    cp = comm_params(
+        ex,
+        tiles if need_ring else dataclasses.replace(tiles, rsag=False, hier=0),
+        H,
+    )
 
     vshape = {k: (tk[k], kinds[k][1]) for k in kinds}
     vdtype = {k: kinds[k][2] for k in kinds}
@@ -304,24 +331,31 @@ def build_scratch(
         "xb2": pltpu.VMEM((MB, KX2), BF16),
         "acc": pltpu.VMEM((MB, NACC), F32),
         "ybuf": pltpu.VMEM((MB, NY), F32),
-        "part": pltpu.VMEM((MB, H), F32),
         "mix": pltpu.VMEM((MB, NMIX), F32),
-        **ring_scratch(cp),
         "fn": pltpu.VMEM((1, H), F32),
         "fn_sem": pltpu.SemaphoreType.DMA(()),
     }
+    if need_part:
+        scratch["part"] = pltpu.VMEM((MB, H), F32)
+    if need_ring:
+        scratch.update(ring_scratch(cp))
+        scratch.update(stage_scratch(cp))
     if p.dynamic_kinds:
         scratch["esem"] = pltpu.SemaphoreType.DMA((NBE,))
-
-    scratch.update(stage_scratch(cp))
+    if tiles.hbm_io:
+        scratch["hio_sem"] = pltpu.SemaphoreType.DMA(())
 
     persistent_phases = frozenset({"persistent"})
     phase_map: dict[str, frozenset[str]] = {k: persistent_phases for k in scratch}
+    packed_buffers: set[str] = set()
 
     module_plans: dict[str, Any] = dict(p.module_params)
     for m in model_spec.all_modules():
         reqs = _normalize_scratch_reqs(m.scratch(g, ex, p))
         _merge_scratch(scratch, phase_map, reqs)
+        for r in reqs:
+            if r.packed:
+                packed_buffers.add(r.name)
 
     if typed:
         for k in p.static_kinds:
@@ -337,11 +371,38 @@ def build_scratch(
             scratch["epool"] = pltpu.VMEM((NBE, 2, g.HD // 4, 4, kve[0].BLK), FP8)
             phase_map["epool"] = persistent_phases
     else:
-        scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
-        phase_map["dpool"] = persistent_phases
+        if p.static_kinds:
+            scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
+            phase_map["dpool"] = persistent_phases
         if p.dynamic_kinds:
-            scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
-            phase_map["epool"] = persistent_phases
+            fp4_kinds = [
+                k for k in p.dynamic_kinds if pool_alias.dtype_bits(vdtype[k]) == 4
+            ]
+            for k in fp4_kinds:
+                # Hold each fp4 slab as packed uint32 words (8 e2m1 per word
+                # along K): [K, N] fp4 -> [K // 8, N] u32 so Mosaic allocates
+                # 4 bits per element instead of 1 byte per element.
+                k_t, n_t = vshape[k][-2], vshape[k][-1]
+                if k_t % 64 or n_t % 128:
+                    raise MegakernelConfigError(
+                        f"fp4 expert tile {k}{list(vshape[k])} does not pack to "
+                        "uint32 words (K % 64 == 0 and N % 128 == 0 needed: "
+                        "8 e2m1 per word x 8 sublanes)"
+                    )
+                scratch["ering_" + k] = pltpu.VMEM(
+                    (NBE,) + tuple(vshape[k][:-2]) + (k_t // 8, n_t), jnp.uint32
+                )
+                phase_map["ering_" + k] = persistent_phases
+            kve_e = [mp for mp in module_plans.values() if getattr(mp, "KVE", False)]
+            if len(fp4_kinds) < len(p.dynamic_kinds) or kve_e:
+                scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
+                phase_map["epool"] = persistent_phases
+
+    scratch_aliases: tuple[tuple[str, str, int, int, tuple[int, ...], Any], ...] = ()
+    if (not typed) and bool(tiles.scratch_alias):
+        scratch_aliases = _pack_gdn_qsa_scratch_alias(
+            model_spec, g, ex, p, scratch, phase_map
+        )
 
     vmem_bytes = 0
     vmem_shapes: dict[str, tuple[tuple[int, ...], Any]] = {}
@@ -361,12 +422,14 @@ def build_scratch(
         ms = getattr(v, "memory_space", None)
         if ms == pltpu.MemorySpace.VMEM:
             sh = tuple(v.shape)
-            vmem_bytes += _vmem_buffer_bytes(k, sh, v.dtype)
+            vmem_bytes += _vmem_buffer_bytes(
+                k, sh, v.dtype, packed=(k in packed_buffers)
+            )
             vmem_shapes[k] = (sh, v.dtype)
         elif ms == pltpu.MemorySpace.SMEM:
             sh = tuple(v.shape)
             smem_bytes += math.prod(sh) * jnp.dtype(v.dtype).itemsize
-            smem_shapes[k] = (sh, v.dtype)
+            smem_shapes[k] = (tuple(sh), v.dtype)
         elif ms == pltpu.MemorySpace.SEMAPHORE:
             continue
         else:
@@ -377,7 +440,7 @@ def build_scratch(
         breakdown = sorted(
             (
                 (
-                    _vmem_buffer_bytes(k, sh, dt),
+                    _vmem_buffer_bytes(k, sh, dt, packed=(k in packed_buffers)),
                     k,
                     sh,
                     dt,
@@ -449,6 +512,7 @@ def build_scratch(
         NMIX=NMIX,
         smem_bytes=smem_bytes,
         smem_shapes=smem_shapes,
+        scratch_aliases=scratch_aliases,
     )
     return core_plan, scratch
 
@@ -634,3 +698,160 @@ def fit_default_tiles(
                 budget / (1024 * 1024),
             )
     return dataclasses.replace(ex, tiles=t_fit)
+
+
+# Strictly dead-on-exit, local (non-RDMA) scratch keys eligible for disjoint
+# SwitchSlot (GDN vs QSA) VMEM pool aliasing with zero extra DMA waits.
+# Excludes async-writeback buffers (`convb`, `logb`, `recb` stay alive across
+# GDN layers until drained) and remote-RDMA targets (`qgu_recv`, `qg_recv`,
+# `qd_q`, `qd_or`, `qd_lr`).
+_GDN_TIER1_ALIAS_KEYS: tuple[str, ...] = ("pg_conv", "pg_log", "sbuf")
+_QSA_TIER1_ALIAS_KEYS: tuple[str, ...] = (
+    "qi_s",
+    "qu_code",
+    "qi_q",
+    "qc_rk",
+    "qc_rv",
+    "qf_kv",
+    "qf_rope",
+    "qf_kr",
+)
+
+
+def _is_exact_pool_alias_vmem(spec: Any) -> bool:
+    """True when `spec` is a VMEM array whose tiled storage has zero padding."""
+    if (
+        not hasattr(spec, "shape")
+        or "VMEM" not in str(getattr(spec, "memory_space", "")).upper()
+    ):
+        return False
+    shape = tuple(spec.shape)
+    if len(shape) < 2:
+        return False
+    dtype = jnp.dtype(spec.dtype)
+    nbytes = math.prod(shape) * dtype.itemsize
+    if nbytes <= 0 or nbytes % 4096 != 0:
+        return False
+    return pool_alias.storage_size(shape, dtype) == nbytes
+
+
+def _pack_gdn_qsa_scratch_alias(
+    model_spec: ModelSpec,
+    g: Any,
+    ex: ExecSpec,
+    p: Plan,
+    scratch: dict[str, Any],
+    phase_map: dict[str, frozenset[str]],
+) -> tuple[tuple[str, str, int, int, tuple[int, ...], Any], ...]:
+    """Alias mutually-exclusive SwitchSlot GDN/QSA Tier-1 VMEM onto `gq_pool`.
+
+    Only activates on real TPU (`not typed`) models whose `layer_type.slots`
+    contains a 2-branch `SwitchSlot` separating the two candidate owners, and
+    only re-aliases buffers that pass exact `(8*packing, 128)` tiling and belong
+    exclusively to one branch.
+    """
+    if cache_exec(ex).FUSED:
+        return ()
+
+    mod_key_sets: dict[int, set[str]] = {}
+    key_owner_count: dict[str, int] = {}
+    for m in model_spec.all_modules():
+        reqs = _normalize_scratch_reqs(m.scratch(g, ex, p))
+        ks = {r.name for r in reqs}
+        mod_key_sets[id(m)] = ks
+        for k in ks:
+            key_owner_count[k] = key_owner_count.get(k, 0) + 1
+
+    gdn_set = set(_GDN_TIER1_ALIAS_KEYS)
+    qsa_set = set(_QSA_TIER1_ALIAS_KEYS)
+    pair: tuple[set[str], set[str]] | None = None
+    for slot_entry in model_spec.layer_type.slots:
+        if not isinstance(slot_entry, SwitchSlot):
+            continue
+        active = slot_entry.active_branches
+        if len(active) != 2:
+            continue
+        k0 = mod_key_sets.get(id(active[0]), set())
+        k1 = mod_key_sets.get(id(active[1]), set())
+        if (
+            (k0 & gdn_set)
+            and (k1 & qsa_set)
+            and not (k0 & qsa_set)
+            and not (k1 & gdn_set)
+        ):
+            pair = (k0, k1)
+            break
+        if (
+            (k1 & gdn_set)
+            and (k0 & qsa_set)
+            and not (k1 & qsa_set)
+            and not (k0 & gdn_set)
+        ):
+            pair = (k1, k0)
+            break
+    if pair is None:
+        return ()
+
+    own_gdn, own_qsa = pair
+
+    def _eligible(
+        order: tuple[str, ...], owner_keys: set[str]
+    ) -> list[tuple[str, int, tuple[int, ...], Any]]:
+        out: list[tuple[str, int, tuple[int, ...], Any]] = []
+        for k in order:
+            if k not in owner_keys or key_owner_count.get(k, 0) != 1:
+                continue
+            spec = scratch.get(k)
+            if spec is None or not _is_exact_pool_alias_vmem(spec):
+                continue
+            sh = tuple(spec.shape)
+            dt = jnp.dtype(spec.dtype)
+            nbytes = math.prod(sh) * dt.itemsize
+            out.append((k, nbytes // 128, sh, dt))
+        return out
+
+    g_items = _eligible(_GDN_TIER1_ALIAS_KEYS, own_gdn)
+    q_items = _eligible(_QSA_TIER1_ALIAS_KEYS, own_qsa)
+    if not g_items or not q_items:
+        return ()
+
+    tot_g = sum(r for _, r, _, _ in g_items)
+    tot_q = sum(r for _, r, _, _ in q_items)
+    overlap_cap = min(tot_g, tot_q)
+
+    def _trim(items: list[tuple[str, int, tuple[int, ...], Any]], cap: int):
+        kept: list[tuple[str, int, tuple[int, ...], Any]] = []
+        acc = 0
+        for it in items:
+            if acc >= cap:
+                break
+            kept.append(it)
+            acc += it[1]
+        return kept, acc
+
+    g_pack, g_rows = _trim(g_items, overlap_cap)
+    q_pack, q_rows = _trim(q_items, overlap_cap)
+    pool_rows = max(g_rows, q_rows)
+    if (g_rows + q_rows) <= pool_rows:
+        return ()
+
+    pool_key = "gq_pool"
+    if pool_key in scratch:
+        return ()
+
+    aliases: list[tuple[str, str, int, int, tuple[int, ...], Any]] = []
+    off = 0
+    for k, nr, sh, dt in g_pack:
+        scratch.pop(k)
+        phase_map.pop(k, None)
+        aliases.append((k, pool_key, off, nr, sh, dt))
+        off += nr
+    off = 0
+    for k, nr, sh, dt in q_pack:
+        scratch.pop(k)
+        phase_map.pop(k, None)
+        aliases.append((k, pool_key, off, nr, sh, dt))
+        off += nr
+    scratch[pool_key] = pltpu.VMEM((pool_rows, 128), U8)
+    phase_map[pool_key] = frozenset({"gdn", "qsa"})
+    return tuple(aliases)

@@ -35,6 +35,12 @@ def swiglu_bf16(h: Any, dim: int) -> jax.Array:
 
 
 def _expert_wcol(m: MoEEmit, e: Any) -> jax.Array:
+    if m.mp.local_wn:
+        return jnp.sum(
+            jnp.where(m.lane128 == lax.bitwise_and(e, 127), m.scr["wn"][...], 0.0),
+            axis=1,
+            keepdims=True,
+        )
     return jnp.sum(
         jnp.where(m.lane_e8 == e, m.scr["wn"][...], 0.0), axis=1, keepdims=True
     )
@@ -211,6 +217,7 @@ def experts_piped(m: MoEEmit, l_idx, n_hit):
 def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
     ex, mp, scr, stream, tk = m.ex, m.mp, m.scr, m.stream, m.tk
     MB, MR = ex.MB, ex.MR
+    R_ACT = MR if (mp.exact_width and MR < MB) else MB
     H, IR, NSS, T13, T2, TE = mp.H, mp.IR, mp.NSS, mp.T13, mp.T2, mp.TE
 
     @pl.when(n_hit > 0)
@@ -222,20 +229,24 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
         DIRECT0 = mp.r2_direct_store
 
         if not DIRECT0:
-            acc13[...] = jnp.zeros((MB, BN), F32)
+            acc13[0:R_ACT, :BN] = jnp.zeros((R_ACT, BN), F32)
         for t in range(T13):
             w13 = etake(m, "e13", t)
             k0 = t * TK13
-            mm13 = stream.mm(xb[:, k0 : k0 + TK13], w13[...])
+            mm13 = stream.mm(xb[0:R_ACT, k0 : k0 + TK13], w13[...])
             if DIRECT0 and t == 0:
-                acc13[:, :BN] = mm13
+                acc13[0:R_ACT, :BN] = mm13
             else:
-                acc13[:, :BN] += mm13
+                acc13[0:R_ACT, :BN] += mm13
             _release_tile(m, t, l_idx, t, T13)
         es_wait(m, 0)
         has_es = "es" in m.W
-        h0 = acc13[:, :BN] * scr["es"][0, :, :BN] if has_es else acc13[:, :BN]
-        xb2[:, :IR] = swiglu_bf16(h0, IR).astype(BF16)
+        h0 = (
+            acc13[0:R_ACT, :BN] * scr["es"][0, :, :BN]
+            if has_es
+            else acc13[0:R_ACT, :BN]
+        )
+        xb2[0:R_ACT, :IR] = swiglu_bf16(h0, IR).astype(BF16)
 
         def body_ep(i, _):
             e = scr["elist"][i]
@@ -245,8 +256,8 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
             base_nxt13 = (i + 1) * TE
 
             if not DIRECT0:
-                acc[:, :H] = jnp.zeros((MB, H), F32)
-                acc13[...] = jnp.zeros((MB, BN), F32)
+                acc[0:R_ACT, :H] = jnp.zeros((R_ACT, H), F32)
+                acc13[0:R_ACT, :BN] = jnp.zeros((R_ACT, BN), F32)
 
             for s_step in range(T2):
                 u2 = base_w2 + s_step
@@ -259,14 +270,14 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
                 w13_0 = etake(m, "e13", u13_0)
                 k2 = s_step * TK2
                 k13_0 = t0 * TK13
-                mm2 = stream.mm(xb2[:, k2 : k2 + TK2], w2[...])
-                mm13_0 = stream.mm(xb[:, k13_0 : k13_0 + TK13], w13_0[...])
+                mm2 = stream.mm(xb2[0:R_ACT, k2 : k2 + TK2], w2[...])
+                mm13_0 = stream.mm(xb[0:R_ACT, k13_0 : k13_0 + TK13], w13_0[...])
                 if DIRECT0 and s_step == 0:
-                    acc[:, :H] = mm2
-                    acc13[:, :BN] = mm13_0
+                    acc[0:R_ACT, :H] = mm2
+                    acc13[0:R_ACT, :BN] = mm13_0
                 else:
-                    acc[:, :H] += mm2
-                    acc13[:, :BN] += mm13_0
+                    acc[0:R_ACT, :H] += mm2
+                    acc13[0:R_ACT, :BN] += mm13_0
                 if mp.group_rel:
                     egive_group(m, [(u2, T13 + s_step), (u13_0, t0)], l_idx)
                 else:
@@ -275,7 +286,9 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
 
                 w13_1 = etake(m, "e13", u13_1)
                 k13_1 = t1 * TK13
-                acc13[:, :BN] += stream.mm(xb[:, k13_1 : k13_1 + TK13], w13_1[...])
+                acc13[0:R_ACT, :BN] += stream.mm(
+                    xb[0:R_ACT, k13_1 : k13_1 + TK13], w13_1[...]
+                )
                 egive(m, u13_1, l_idx, t1)
 
             wcol = _expert_wcol(m, e)
@@ -288,9 +301,11 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
 
             es_wait(m, i + 1)
             h_nxt = (
-                acc13[:, :BN] * scr["es"][s_nxt, :, :BN] if has_es else acc13[:, :BN]
+                acc13[0:R_ACT, :BN] * scr["es"][s_nxt, :, :BN]
+                if has_es
+                else acc13[0:R_ACT, :BN]
             )
-            xb2[:, :IR] = swiglu_bf16(h_nxt, IR).astype(BF16)
+            xb2[0:R_ACT, :IR] = swiglu_bf16(h_nxt, IR).astype(BF16)
             return 0
 
         lax.fori_loop(0, n_hit - 1, body_ep, 0)
@@ -300,16 +315,16 @@ def experts_piped_ep(m: MoEEmit, l_idx, n_hit):
         s_last = i_last % NSS
         base_last_w2 = i_last * TE + T13
         if not DIRECT0:
-            acc[:, :H] = jnp.zeros((MB, H), F32)
+            acc[0:R_ACT, :H] = jnp.zeros((R_ACT, H), F32)
         for s_step in range(T2):
             u2 = base_last_w2 + s_step
             w2 = etake(m, "e2", u2)
             k2 = s_step * TK2
-            mm2 = stream.mm(xb2[:, k2 : k2 + TK2], w2[...])
+            mm2 = stream.mm(xb2[0:R_ACT, k2 : k2 + TK2], w2[...])
             if DIRECT0 and s_step == 0:
-                acc[:, :H] = mm2
+                acc[0:R_ACT, :H] = mm2
             else:
-                acc[:, :H] += mm2
+                acc[0:R_ACT, :H] += mm2
             _release_tile(m, u2, l_idx, s_step, T2, T13)
         wcol_last = _expert_wcol(m, e_last)
         y_last = (
