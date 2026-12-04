@@ -92,4 +92,10 @@ def test_window(monkeypatch):
 
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS", 65, raising=False)
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", 224, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MIN_ROWS", 0, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_W8A8_MAX_ROWS", 0, raising=False)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 224, raising=False)
     assert [t for t in (48, 64, 96, 128, 224, 256) if index_q_local_window(t)] == [96, 128, 224]
+    # c32: qkv runs split-e4m3 up to 96 rows -> only T96 computes locally.
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS", 96, raising=False)
+    assert [t for t in (48, 64, 96, 128, 224, 256) if index_q_local_window(t)] == [96]
