@@ -256,6 +256,11 @@
       "concise_description": "Object of class `NoneType` has no attribute `vmem_capacity_bytes`"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/hyperconnection.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `LiteralString | int` is not assignable to parameter `object` with type `int` in function `list.append`"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `None`"
@@ -1126,6 +1131,51 @@
       "concise_description": "`rec_stride` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unbound-name",
+      "concise_description": "`a` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unbound-name",
+      "concise_description": "`b` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `numel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `numel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_segment_call.py",
       "name": "unbound-name",
       "concise_description": "`TOP` may be uninitialized"
@@ -1266,9 +1316,49 @@
       "concise_description": "`partial` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `cpu_offload`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `parallel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `parallel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `lookup_partial`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/moe_decode.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `local_valid_count` in module `vllm_torchtpu.layers.adapter.token_padding`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/moe_method.py",
+      "name": "bad-override",
+      "concise_description": "Class member `Qwen4ExpFp8MoEMethod.apply_monolithic` overrides parent class `VllmFp8MoEMethodTPU` in an inconsistent manner"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ops/gdn_attention_op.py",
       "name": "unsupported-operation",
       "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ple.py",
+      "name": "bad-assignment",
+      "concise_description": "`tuple[list[int], ...]` is not assignable to attribute `_hash_constants` with type `tuple[list[int], list[int], list[Literal[0] | int]]`"
     },
     {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/spec_decode/eagle3.py",

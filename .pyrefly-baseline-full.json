@@ -831,14 +831,9 @@
       "concise_description": "No matching overload found for function `vllm.model_executor.layers.fused_moe.routed_experts.RoutedExperts.weight_loader` called with arguments: (Unknown, Tensor, Unknown, Unknown, Unknown, Unknown, return_success=bool | Unknown)"
     },
     {
-      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
-      "name": "bad-function-definition",
-      "concise_description": "Default `_ScalarType` is not assignable to parameter `recurrent_state_dtype` with type `dtype`"
-    },
-    {
-      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
-      "name": "bad-function-definition",
-      "concise_description": "Default `_ScalarType` is not assignable to parameter `conv_state_dtype` with type `dtype`"
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/attention.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `SupportsCompileFactors` has no attribute `get`"
     },
     {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
@@ -864,6 +859,21 @@
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
       "name": "bad-function-definition",
       "concise_description": "Default `_ScalarType` is not assignable to parameter `recurrent_state_dtype` with type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
+      "name": "bad-function-definition",
+      "concise_description": "Default `_ScalarType` is not assignable to parameter `conv_state_dtype` with type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/gdn_attention.py",
+      "name": "bad-function-definition",
+      "concise_description": "Default `_ScalarType` is not assignable to parameter `recurrent_state_dtype` with type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/hyperconnection.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `LiteralString | int` is not assignable to parameter `object` with type `int` in function `list.append`"
     },
     {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
@@ -1991,6 +2001,71 @@
       "concise_description": "`rec_stride` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_draft.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `Tensor`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_draft.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `pool_index`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_draft.py",
+      "name": "bad-index",
+      "concise_description": "Cannot index into `Module`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_draft.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `op`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_draft.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `Tensor`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Literal[True]` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unbound-name",
+      "concise_description": "`a` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "unbound-name",
+      "concise_description": "`b` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `update`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "bad-index",
+      "concise_description": "Cannot index into `Module`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_driver.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_segment_call.py",
       "name": "unbound-name",
       "concise_description": "`TOP` may be uninitialized"
@@ -2181,6 +2256,36 @@
       "concise_description": "`partial` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/model.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/moe_decode.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Unknown, Unknown] | Unknown` is not assignable to declared return type `Array`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/moe_decode.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `local_valid_count` in module `vllm_torchtpu.layers.adapter.token_padding`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/moe_method.py",
+      "name": "bad-override",
+      "concise_description": "Class member `Qwen4ExpFp8MoEMethod.apply_monolithic` overrides parent class `VllmFp8MoEMethodTPU` in an inconsistent manner"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/mtp.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `Tensor`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/mtp.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `Tensor`"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ops/gdn_attention_op.py",
       "name": "bad-function-definition",
       "concise_description": "Default `_ScalarType` is not assignable to parameter `conv_state_dtype` with type `dtype`"
@@ -2229,6 +2334,16 @@
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ops/gdn_attention_op.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Tensor | Unknown | None` is not assignable to parameter `*inputs` with type `Tensor` in function `kmeta_impl`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ple.py",
+      "name": "unsupported-operation",
+      "concise_description": "`+` is not supported between `Tensor` and `Sequence[int]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/ple.py",
+      "name": "bad-assignment",
+      "concise_description": "`tuple[list[int], ...]` is not assignable to attribute `_hash_constants` with type `tuple[list[int], list[int], list[Literal[0] | int]]`"
     },
     {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/sample/candidate_sampling.py",
