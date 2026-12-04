@@ -75,6 +75,13 @@ class MoEParams:
     zero_centered_norm: bool
     # Resolved `MoETunables.dedup_vec` (EP `dedup_local` path, ER <= 128).
     dedup_vec: bool = False
+    # Redundant-copy slots `ER .. EW - 1` live in their own operands (`e13x` / `e2x` /
+    # `esx`, `MoEBlock(split_copies=True)`), so the rank's own experts can stay views
+    # of the model's expert weights.
+    SPLIT: bool = False
+    # Resolved `MoETunables.copy_rounds`: the copies are placed per step in vector code
+    # (`topk.place_copies_rows`) and the hit list is a marked scalar walk.
+    copy_rounds: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,6 +115,12 @@ class MoETunables:
     # with lane compares instead of the per-pick SMEM `seen` loop. Same experts in
     # the same order, so bitwise (VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC).
     dedup_vec: bool = False
+    # Redundant copies (`ECOPY`) placed in vector code: R - 1 rounds of pairwise load
+    # balancing between each owner rank and the rank holding its round's copies, every
+    # pick marked with its first appearance and slot for the scalar hit-list walk
+    # (supersedes `route_vec` and `ecopy_opt`). Not bit-identical to no copies: a moved
+    # expert's output joins another rank's partial (VLLM_TPU_MK_EXPERT_COPIES).
+    copy_rounds: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -123,6 +136,7 @@ class MoETunables:
         "moe_unroll": "approx",  # unrolled expert tiles (not exact on TPU, bisect)
         "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
         "dedup_vec": "exact",  # same hit list and order as the scalar dedup
+        "copy_rounds": "approx",  # another expert placement (reduction grouping)
     }
 
 
@@ -151,6 +165,7 @@ def derive_moe_params(
     *,
     moe_tp: bool,
     e_slots: int,
+    split_copies: bool = False,
 ) -> MoEParams:
     """Resolve `MoEParams` from model geometry, `ExecSpec`, and `StreamPlan`."""
     tiles = ex.resolve_tiles(g)
@@ -196,6 +211,17 @@ def derive_moe_params(
         and g.TOPK <= 128
         and ex.B * g.TOPK < DEDUP_BIG
     )
+    copy_rounds = bool(
+        tt.copy_rounds
+        and ecopy
+        and ex.R > 1
+        and 128 % ex.R == 0  # per-owner counts repeat with period R across 128 lanes
+        and g.E % 128 == 0
+        and ew <= 128  # a pick's slot packs into 7 bits (SLOT_BIT .. FIRST_BIT)
+        and g.E <= 512  # and its expert id into 9
+        and g.TOPK <= 128
+    )
+    route_vec = route_vec and not copy_rounds
     rb_lanes = 128
     rb = bool(
         tt.row_bucket
@@ -240,4 +266,6 @@ def derive_moe_params(
         eps=g.eps,
         zero_centered_norm=bool(getattr(g, "zero_centered_norm", True)),
         dedup_vec=dedup_vec,
+        SPLIT=bool(ecopy and split_copies),
+        copy_rounds=copy_rounds,
     )

@@ -457,6 +457,25 @@ def _apply_tile_overrides(t: Tiles, over: dict[str, Any]) -> Tiles:
     return t.with_blocks(blocks) if blocks else t
 
 
+def expert_slots(g: Any, R: int) -> int:
+    """Routed-expert slots per rank of the main whole-step kernel: the rank's own
+    `E / R` plus VLLM_TPU_MK_EXPERT_COPIES copies of other ranks' experts (0: no
+    copies, `E / R` slots)."""
+    copies = envs.VLLM_TPU_MK_EXPERT_COPIES
+    if not copies:
+        return 0
+    er = g.E // R
+    # default_eplb_cores: copy slot k holds its owner's expert (layer + k) % (E / R),
+    # distinct only below E / R copies.
+    assert 0 < copies < er, f"VLLM_TPU_MK_EXPERT_COPIES={copies}, E / R = {er}"
+    if envs.VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC:
+        raise ValueError(
+            "VLLM_TPU_MK_EXPERT_COPIES excludes VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC (the "
+            "copies' hit list is the marked scalar walk); unset one of them"
+        )
+    return er + copies
+
+
 def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     """`_wholestep_tiles`; with main-KV DCP-2 up to 32 rows the expert ring drops one more 2 MiB
     slot: the pair exchange buffers and the doubled-head union attention put b32 (f32 state)
@@ -495,6 +514,10 @@ def wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     # cost over 45 layers exceeds the 11 us scalar loop), so b4 keeps the scalar loop.
     if envs.VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC and B >= 8:
         t = t.with_blocks({"moe": {"dedup_vec": True}})
+    # VLLM_TPU_MK_EXPERT_COPIES: the copies are placed per step in vector code
+    # (`MoETunables.copy_rounds`), not by the scalar Po2C passes.
+    if envs.VLLM_TPU_MK_EXPERT_COPIES:
+        t = t.with_blocks({"moe": {"copy_rounds": True}})
     # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / block knobs (BUCKET_TUNE, by row bucket).
     if envs.VLLM_TPU_MK_BUCKET_TUNE:
         t = _apply_tile_overrides(t, BUCKET_TUNE.get(B, {}))
@@ -668,6 +691,8 @@ def build_wholestep_call(
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             gdn_prefetch=gdn_prefetch_on(B),
+            # the main kernel only (the one-layer tail kernel keeps E / R slots)
+            expert_slots=expert_slots(g, R) if layers > 1 else 0,
         )
 
     export_main = export and not tail

@@ -23,6 +23,7 @@ from jax import lax
 
 from ...ops import I32
 from .context import MoEEmit
+from .topk import FIRST_BIT, SLOT_BIT
 
 
 def dedup_vec(m: MoEEmit, NCP: int, MROW: int, nb_picks: int) -> tuple[Any, Any, Any]:
@@ -292,4 +293,38 @@ def dedup_local_vec(m: MoEEmit) -> Any:
         n_hit = scr["hits"][1, 0]
         for i in range(n_copy):
             scr["elist"][i] = scr["hits"][0, i]
+    return n_hit
+
+
+def dedup_local_slots(m: MoEEmit) -> Any:
+    """Hit list of the experts this rank streams once the redundant copies are placed
+    (`MoEParams.copy_rounds`): `hits` holds `place_copies_rows`' marked picks, so the
+    walk stores each pick's expert in `elist` and its slot in `wlist` and counts the
+    first-appearance flags (no `seen` stamps). Only `[0, n_hit)` is ever read."""
+    ex, mp, scr, sc = m.ex, m.mp, m.scr, m.sc
+    B, WIDE, TOPK = ex.B, ex.WIDE, mp.TOPK
+
+    def pick(b, k, n):
+        v = scr["hits"][b, k]
+        scr["elist"][n] = lax.bitwise_and(v, (1 << SLOT_BIT) - 1)
+        scr["wlist"][n] = lax.bitwise_and(
+            lax.shift_right_logical(v, SLOT_BIT), (1 << (FIRST_BIT - SLOT_BIT)) - 1
+        )
+        return n + lax.shift_right_logical(v, FIRST_BIT)
+
+    n_hit = jnp.int32(0)
+    with sc("route_dedup", 2):
+        if WIDE:
+
+            def row(b, n):
+                return lax.fori_loop(
+                    0, TOPK, functools.partial(pick, b), n, unroll=True
+                )
+
+            n_hit = lax.fori_loop(0, B, row, n_hit, unroll=2)
+        else:
+            for b in range(B):
+                n_hit = lax.fori_loop(
+                    0, TOPK, functools.partial(pick, b), n_hit, unroll=True
+                )
     return n_hit
