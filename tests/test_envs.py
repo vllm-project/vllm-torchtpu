@@ -22,6 +22,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config import CacheConfig, VllmConfig
+from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -41,6 +42,7 @@ def vllm_config():
     config.scheduler_config.max_num_batched_tokens = 32
     config.speculative_config = None
     config.lora_config = None
+    config.aux_output_config = AuxOutputConfig()
     config.parallel_config.nnodes = 1
     config.parallel_config.data_parallel_size = 1
     config.parallel_config.prefill_context_parallel_size = 1
@@ -66,3 +68,31 @@ def test_startup_accepts_the_knob_unset(
     monkeypatch.delenv(REMOVED, raising=False)
 
     TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize("value", ["1", "0", ""])
+def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, value):
+    """The setting moved to additional_config; naming the old knob fails."""
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.setenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", value)
+
+    with pytest.raises(ValueError, match='"tpu_moe_topk_weights_float32": true'):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tpu_moe_silu_bf16",
+        "tpu_moe_topk_weights_float32",
+        "tpu_rope_in_graph",
+        "tpu_dense_sequence_parallel",
+    ],
+)
+def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    vllm_config.additional_config = {key: "true"}
+
+    with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
