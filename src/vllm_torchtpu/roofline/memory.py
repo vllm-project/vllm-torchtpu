@@ -29,6 +29,7 @@ from .modules import (
     Dtypes,
     Parallel,
     dsa_indexer_layer_weight_elems,
+    ffn_dense_weight_bytes,
     kv_bytes_per_token_per_layer,
     resolve_mtp_dtypes,
 )
@@ -267,7 +268,7 @@ def _compute_ffn_component_bytes(
                 * geometry.hidden
                 * geometry.dense_inter
             )
-            * dtypes.w_dense
+            * ffn_dense_weight_bytes(dtypes)
             * stage_scale
             / tp
         )
@@ -303,7 +304,7 @@ def _compute_ffn_component_bytes(
         if geometry.routed_expert_hidden > 0:
             w_routed_ffn += (
                 float(n_moe_ffn * 2 * geometry.hidden * geometry.routed_expert_hidden)
-                * dtypes.w_dense
+                * ffn_dense_weight_bytes(dtypes)
                 * stage_scale
                 / tp
             )
@@ -316,7 +317,7 @@ def _compute_ffn_component_bytes(
             w_shared_ffn = (
                 float(n_moe_ffn * geometry.ffn_num_matrices * geometry.hidden)
                 * shared_rank_width
-                * dtypes.w_dense
+                * ffn_dense_weight_bytes(dtypes)
                 * stage_scale
             )
         w_router = (
@@ -354,10 +355,14 @@ def _compute_mtp_ffn_bytes(
     if geometry.mtp_inter > 0:
         return (
             float(geometry.ffn_num_matrices * geometry.hidden * geometry.mtp_inter)
-            * mtp_dtypes.w_dense
+            * ffn_dense_weight_bytes(mtp_dtypes)
             / tp
         )
-    dense_scale = mtp_dtypes.w_dense / dtypes.w_dense if dtypes.w_dense > 0.0 else 1.0
+    dense_scale = (
+        ffn_dense_weight_bytes(mtp_dtypes) / dtypes.w_dense
+        if dtypes.w_dense > 0.0
+        else 1.0
+    )
     mtp_ffn = 0.0
     if geometry.num_experts > 0:
         if geometry.moe_inter > 0 or n_moe_ffn > 0:

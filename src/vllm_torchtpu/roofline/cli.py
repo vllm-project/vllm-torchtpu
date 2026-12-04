@@ -30,14 +30,13 @@ from .chips import (
     override_chip_ici_bw,
 )
 from .constants import (
-    BF16_BYTES,
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     EXAMPLE_CONCURRENCIES,
     EXAMPLE_SLO_TIERS,
     EXPERT_DTYPE_BYTES,
-    FP8_BYTES,
     KV_DTYPE_BYTES,
+    MIN_DISAGG_INSTANCES,
     STATE_DTYPE_BYTES,
     UNIT_GIGA,
     UNIT_KILO,
@@ -45,7 +44,11 @@ from .constants import (
     UNIT_MICRO,
     WEIGHT_DTYPE_BYTES,
 )
-from .geometry import UnsupportedArchitectureError, from_hf_config
+from .geometry import (
+    UnsupportedArchitectureError,
+    config_has_routed_experts,
+    from_hf_config,
+)
 from .hf_loader import dtypes_from_hf_config, load_hf_config_with_identity
 from .modules import (
     Dtypes,
@@ -54,10 +57,13 @@ from .modules import (
     Parallel,
     StepShape,
     format_layout_label,
+    raise_activation_mode,
+    required_activation_mode,
 )
 from .serving import ServingRequest, plan
 from .solver import (
     EXAMPLE_SCENARIOS,
+    ParetoPoint,
     PoolMeshPlan,
     ScenarioOverrides,
     ServingPlan,
@@ -257,8 +263,10 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Maximum pool instances (allowed without --max-chips only in "
-            "--mode disagg --pairs)."
+            "Maximum prefill plus decode instances per disagg pair; needs "
+            "--pairs (allowed without --max-chips only in --mode disagg). "
+            "Unset caps pair search at the default instance count and warns "
+            "when --max-chips would allow more."
         ),
     )
     parser.add_argument(
@@ -319,8 +327,9 @@ def _add_scenario_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help=(
-            "Override prefill chunk token budget (TrafficScenario.prefill_chunk; "
-            f"default: {DEFAULT_PREFILL_CHUNK})."
+            "Mixed-mode prefill chunk token budget (TrafficScenario.prefill_chunk; "
+            f"default: {DEFAULT_PREFILL_CHUNK}). Disagg prefill sizes its "
+            "pipeline chunks itself, so --mode disagg rejects this flag."
         ),
     )
     _add_dtype_override_args(parser)
@@ -574,6 +583,54 @@ def _format_hf_config_diffs(dtypes: Dtypes) -> str:
     return f"# HF config diffs: {diff_parts}\n"
 
 
+def _format_pool_label(point: ParetoPoint) -> str:
+    """Format one candidate's pools as instances x topology(axes).
+
+    Args:
+        point: Mixed or disagg candidate.
+
+    Returns:
+        ``<n>x<topology>(<axes>)P+<n>x<topology>(<axes>)D`` for a pair, else
+        ``1x<topology>(<axes>)``.
+    """
+    if point.prefill_pool is not None:
+        return (
+            f"{point.prefill_pool.instances}x{point.prefill_pool.topology}"
+            f"({_format_pool_axes(point.prefill_pool)})P+"
+            f"{point.decode_pool.instances}x{point.decode_pool.topology}"
+            f"({_format_pool_axes(point.decode_pool)})D"
+        )
+    return f"1x{point.decode_pool.topology}({_format_pool_axes(point.decode_pool)})"
+
+
+def _format_solve_settings(serving_plan: ServingPlan) -> str:
+    """Format the HBM setting, active spec_k, and recommended layout lines.
+
+    Args:
+        serving_plan: Solved serving plan.
+
+    Returns:
+        Two ``#``-prefixed text lines, each ending in a newline.
+    """
+    spec_text = f", spec_k={serving_plan.spec_k}" if serving_plan.spec_k > 0 else ""
+    lines = [
+        f"# Settings: hbm_utilization={serving_plan.hbm_utilization:g}, "
+        f"hbm_reserve_gb={serving_plan.hbm_reserve_gb:g}{spec_text}\n"
+    ]
+    recommended = serving_plan.recommended
+    if recommended is None:
+        lines.append("# Recommended: none (no candidate met the SLO)\n")
+    else:
+        lines.append(
+            f"# Recommended: {recommended.mode} c={recommended.concurrency} "
+            f"chips={recommended.total_chips} {_format_pool_label(recommended)} "
+            f"qps={recommended.request_rate_qps:.3f} "
+            f"ttft_ms={recommended.est_ttft_ms:.1f} "
+            f"tpot_ms={recommended.est_tpot_ms:.2f}\n"
+        )
+    return "".join(lines)
+
+
 def _write_solve_text_output(
     serving_plan: ServingPlan,
     dtypes: Dtypes | None = None,
@@ -590,6 +647,7 @@ def _write_solve_text_output(
         )
         if dtypes.hf_config_diffs:
             sys.stdout.write(_format_hf_config_diffs(dtypes))
+    sys.stdout.write(_format_solve_settings(serving_plan))
     if serving_plan.candidates:
         sys.stdout.write(
             f"{'mode':<7}  {'c':>5}  {'chips':>5}  {'pareto':>6}  {'pools':<32}  "
@@ -597,18 +655,7 @@ def _write_solve_text_output(
             f"{'est_qps':>9}  {'est_ttft_ms':>11}  {'est_tpot_ms':>11}\n"
         )
         for point in serving_plan.candidates:
-            if point.prefill_pool is not None:
-                pools = (
-                    f"{point.prefill_pool.instances}x{point.prefill_pool.topology}"
-                    f"({_format_pool_axes(point.prefill_pool)})P+"
-                    f"{point.decode_pool.instances}x{point.decode_pool.topology}"
-                    f"({_format_pool_axes(point.decode_pool)})D"
-                )
-            else:
-                pools = (
-                    f"1x{point.decode_pool.topology}"
-                    f"({_format_pool_axes(point.decode_pool)})"
-                )
+            pools = _format_pool_label(point)
             mark = "*" if point.is_pareto else ""
             sys.stdout.write(
                 f"{point.mode:<7}  {point.concurrency:>5}  {point.total_chips:>5}  "
@@ -621,7 +668,13 @@ def _write_solve_text_output(
     has_paired = any(
         point.prefill_pool is not None for point in serving_plan.candidates
     )
-    if (serving_plan.prefill_pools or serving_plan.decode_pools) and not has_paired:
+    pool_rows = len(serving_plan.prefill_pools) + len(serving_plan.decode_pools)
+    if pool_rows and has_paired:
+        sys.stdout.write(
+            f"# {pool_rows} prefill/decode pool rows omitted because pairs are "
+            "shown; pass --json for the pool tables.\n"
+        )
+    if pool_rows and not has_paired:
         if serving_plan.candidates:
             sys.stdout.write("\n")
         sys.stdout.write(
@@ -661,6 +714,11 @@ def _dispatch_solve(
     model_ref: str | None = None,
 ) -> int:
     """Execute the solve subcommand and write JSON or table output."""
+    if args.max_num_batched_tokens is not None and args.mode == "disagg":
+        parser.error(
+            "--max-num-batched-tokens only bounds mixed-mode chunked prefill; "
+            "disagg prefill sizes pipeline chunks automatically."
+        )
     scenario = _resolve_scenario(args, parser)
     if not (
         args.max_chips is not None
@@ -672,13 +730,15 @@ def _dispatch_solve(
         )
     _require_positive_int("--max-chips", args.max_chips)
     _require_positive_int("--max-instances", args.max_instances)
-    if (
-        args.mode == "disagg"
-        and args.pairs
-        and args.max_instances is not None
-        and args.max_instances < _MIN_DISAGG_PAIR_INSTANCES
-    ):
-        parser.error("--max-instances must be >= 2 when running --mode disagg --pairs.")
+    if args.pairs and args.mode == "mixed":
+        parser.error("--pairs needs --mode auto or --mode disagg.")
+    if args.max_instances is not None and not args.pairs:
+        parser.error("--max-instances only bounds pair search; pass --pairs.")
+    if args.max_instances is not None and args.max_instances < MIN_DISAGG_INSTANCES:
+        parser.error(
+            f"--max-instances must be >= {MIN_DISAGG_INSTANCES} with --pairs "
+            "(one prefill and one decode instance)."
+        )
     _require_positive_int("--top-k", args.top_k)
     _require_non_negative_finite("--hbm-reserve-gb", args.hbm_reserve_gb)
     chip, custom_topos = _resolve_chip_and_topos(args)
@@ -741,17 +801,18 @@ def _parse_hf_overrides(raw: str | None) -> dict[str, object] | None:
     return parsed
 
 
-_MIN_DISAGG_PAIR_INSTANCES = 2
-
 _DTYPE_LABEL_ALIASES: dict[str, str] = {
     "bfloat16": "bf16",
     "float16": "fp16",
     "float32": "fp32",
+    "fp8_block": "fp8",
+    "float8_e4m3fn": "fp8",
+    "float8_e5m2": "fp8",
 }
 
 
 def _normalize_dtype_label(label: str) -> str:
-    """Normalize equivalent HF and CLI dtype labels for diff comparison."""
+    """Normalize HF and CLI dtype labels that name the same storage format."""
     lowered = label.strip().lower()
     return _DTYPE_LABEL_ALIASES.get(lowered, lowered)
 
@@ -785,82 +846,152 @@ def _update_cli_diff_for_role(
     return changed
 
 
+def _split_mtp_roles(dtypes: Dtypes) -> Dtypes:
+    """Split a scoped ``w_mtp`` into the per-role MTP fields it covers.
+
+    Args:
+        dtypes: Dtypes that may carry one scoped ``w_mtp`` width.
+
+    Returns:
+        Dtypes with ``w_mtp`` cleared and each covered role, with its label,
+        moved to the matching ``w_mtp_<role>`` field.
+    """
+    if dtypes.w_mtp is None:
+        return dtypes
+    width, label, scope = dtypes.w_mtp, dtypes.w_mtp_dtype, dtypes.w_mtp_scope
+    covers_dense = scope == "whole"
+    covers_ffn_dense = scope == "mlp"
+    return replace(
+        dtypes,
+        w_mtp=None,
+        w_mtp_dtype=None,
+        w_mtp_scope=None,
+        w_mtp_expert=dtypes.w_mtp_expert if dtypes.w_mtp_expert is not None else width,
+        w_mtp_expert_dtype=dtypes.w_mtp_expert_dtype or label,
+        w_mtp_dense=(
+            width if covers_dense and dtypes.w_mtp_dense is None else dtypes.w_mtp_dense
+        ),
+        w_mtp_dense_dtype=(
+            label
+            if covers_dense and dtypes.w_mtp_dense_dtype is None
+            else dtypes.w_mtp_dense_dtype
+        ),
+        w_mtp_aux=(
+            width if covers_dense and dtypes.w_mtp_aux is None else dtypes.w_mtp_aux
+        ),
+        w_mtp_aux_dtype=(
+            label
+            if covers_dense and dtypes.w_mtp_aux_dtype is None
+            else dtypes.w_mtp_aux_dtype
+        ),
+        w_mtp_ffn_dense=(
+            width
+            if covers_ffn_dense and dtypes.w_mtp_ffn_dense is None
+            else dtypes.w_mtp_ffn_dense
+        ),
+        w_mtp_ffn_dense_dtype=(
+            label
+            if covers_ffn_dense and dtypes.w_mtp_ffn_dense_dtype is None
+            else dtypes.w_mtp_ffn_dense_dtype
+        ),
+    )
+
+
 def _clear_mtp_role(
     dtypes: Dtypes,
     role: Literal["dense", "expert", "aux"],
+    flag_bytes: float,
 ) -> Dtypes:
-    """Split uniform w_mtp by role if needed and clear only the targeted MTP role."""
-    if dtypes.w_mtp is not None:
-        if dtypes.w_mtp_scope == "experts":
-            dtypes = replace(
-                dtypes,
-                w_mtp=None,
-                w_mtp_dtype=None,
-                w_mtp_scope=None,
-                w_mtp_expert=(
-                    dtypes.w_mtp if dtypes.w_mtp_expert is None else dtypes.w_mtp_expert
-                ),
-                w_mtp_expert_dtype=(
-                    dtypes.w_mtp_dtype
-                    if dtypes.w_mtp_expert_dtype is None
-                    else dtypes.w_mtp_expert_dtype
-                ),
-            )
-        else:
-            dtypes = replace(
-                dtypes,
-                w_mtp=None,
-                w_mtp_dtype=None,
-                w_mtp_scope=None,
-                w_mtp_dense=(
-                    dtypes.w_mtp if dtypes.w_mtp_dense is None else dtypes.w_mtp_dense
-                ),
-                w_mtp_dense_dtype=(
-                    dtypes.w_mtp_dtype
-                    if dtypes.w_mtp_dense_dtype is None
-                    else dtypes.w_mtp_dense_dtype
-                ),
-                w_mtp_expert=(
-                    dtypes.w_mtp if dtypes.w_mtp_expert is None else dtypes.w_mtp_expert
-                ),
-                w_mtp_expert_dtype=(
-                    dtypes.w_mtp_dtype
-                    if dtypes.w_mtp_expert_dtype is None
-                    else dtypes.w_mtp_expert_dtype
-                ),
-                w_mtp_aux=(
-                    dtypes.w_mtp if dtypes.w_mtp_aux is None else dtypes.w_mtp_aux
-                ),
-            )
+    """Let a role flag reprice the MTP roles it covers.
+
+    Dense and aux flags reprice the MTP dense and aux projections outright. An
+    MTP MLP part that the checkpoint keeps at a wider format (routed experts,
+    or the shared expert under an MLP ignore entry) follows a flag only when
+    the flag is at least as wide, so widening the main experts can never make
+    the draft experts cheaper.
+
+    Args:
+        dtypes: Dtypes after the main-role flag was applied.
+        role: Main role the flag set.
+        flag_bytes: Width the flag set, in bytes per element.
+
+    Returns:
+        Dtypes with ``w_mtp`` split by role and the covered MTP roles cleared.
+    """
+    dtypes = _split_mtp_roles(dtypes)
+
+    def follows_flag(mtp_width: float | None) -> bool:
+        """Return whether an MTP role at ``mtp_width`` follows the flag.
+
+        Args:
+            mtp_width: Width the checkpoint keeps the MTP role at, or None.
+
+        Returns:
+            True when the role is set and the flag is at least as wide.
+        """
+        return mtp_width is not None and flag_bytes >= mtp_width - _DTYPE_BYTES_TOL
+
     if role == "dense":
-        return replace(dtypes, w_mtp_dense=None, w_mtp_dense_dtype=None)
+        dtypes = replace(dtypes, w_mtp_dense=None, w_mtp_dense_dtype=None)
+        if follows_flag(dtypes.w_mtp_ffn_dense):
+            dtypes = replace(dtypes, w_mtp_ffn_dense=None, w_mtp_ffn_dense_dtype=None)
+        return dtypes
     if role == "expert":
-        return replace(dtypes, w_mtp_expert=None, w_mtp_expert_dtype=None)
-    return replace(dtypes, w_mtp_aux=None)
+        if follows_flag(dtypes.w_mtp_expert):
+            dtypes = replace(dtypes, w_mtp_expert=None, w_mtp_expert_dtype=None)
+        return dtypes
+    return replace(dtypes, w_mtp_aux=None, w_mtp_aux_dtype=None)
 
 
-def _apply_act_override_or_infer(dtypes: Dtypes, args: argparse.Namespace) -> Dtypes:
-    """Apply explicit --act or recompute activation mode after weight overrides."""
+def _apply_act_override_or_infer(
+    dtypes: Dtypes,
+    args: argparse.Namespace,
+    *,
+    weights_changed: bool,
+    has_routed_experts: bool = True,
+) -> Dtypes:
+    """Apply an explicit --act, or raise the activation mode after weight overrides.
+
+    Args:
+        dtypes: Dtypes after weight, expert, and aux overrides.
+        args: Parsed CLI arguments.
+        weights_changed: Whether a weight or expert flag changed a role format.
+        has_routed_experts: Whether the model has routed experts; when it does
+            not, the unused expert width does not take part in the rule.
+
+    Returns:
+        Dtypes with the explicit activation mode, or with the mode raised to what
+        the changed weights require. The config mode is never lowered, and is
+        left as is when no dense or expert format changed.
+    """
     if args.act is not None:
         if args.act in ("a4", "fp4", "nvfp4"):
             return replace(dtypes, act="a4")
         if args.act in ("a8", "fp8"):
             return replace(dtypes, act="a8")
         return replace(dtypes, act="a16")
-    if args.weight_dtype is None and args.expert_weight_dtype is None:
+    if not weights_changed:
         return dtypes
-    min_weight = min(dtypes.w_dense, dtypes.w_expert)
-    explicit_fp4 = args.weight_dtype in ("nvfp4", "mxfp4") or (
-        args.expert_weight_dtype in ("nvfp4", "mxfp4")
+    expert_bytes = dtypes.w_expert if has_routed_experts else dtypes.w_dense
+    return replace(
+        dtypes,
+        act=raise_activation_mode(
+            dtypes.act, required_activation_mode(dtypes.w_dense, expert_bytes)
+        ),
     )
-    inferred_act: Literal["a4", "a8", "a16"] = (
-        "a16"
-        if min_weight >= BF16_BYTES
-        else (
-            "a8" if min_weight >= FP8_BYTES else ("a4" if explicit_fp4 else dtypes.act)
-        )
-    )
-    return replace(dtypes, act=inferred_act)
+
+
+def _flag_matches_role_dtype(flag_label: str, role_label: str) -> bool:
+    """Return whether a dtype flag names the format a role already uses.
+
+    Args:
+        flag_label: Dtype flag value, for example ``fp8`` or ``bf16``.
+        role_label: Resolved dtype label of the role, for example ``fp8_block``.
+
+    Returns:
+        True when both labels name the same storage format, so the flag is a no-op.
+    """
+    return _normalize_dtype_label(flag_label) == _normalize_dtype_label(role_label)
 
 
 def resolve_dtypes_from_args(
@@ -879,13 +1010,18 @@ def resolve_dtypes_from_args(
         else Dtypes()
     )
     diffs = list(dtypes.hf_config_diffs)
-    if args.weight_dtype is not None:
+    weights_changed = False
+    if args.weight_dtype is not None and not _flag_matches_role_dtype(
+        args.weight_dtype, dtypes.w_dense_dtype
+    ):
+        weights_changed = True
         w_bytes = WEIGHT_DTYPE_BYTES[args.weight_dtype]
         dtypes = replace(
             dtypes,
             w_dense=w_bytes,
             w_dense_source="flag",
             w_dense_dtype=args.weight_dtype,
+            **dict.fromkeys(dtypes.tied_to_dense, w_bytes),
         )
         if _update_cli_diff_for_role(
             diffs,
@@ -894,8 +1030,11 @@ def resolve_dtypes_from_args(
             (raw_dtypes.w_dense, raw_dtypes.w_dense_dtype),
             (w_bytes, args.weight_dtype),
         ):
-            dtypes = _clear_mtp_role(dtypes, "dense")
-    if args.expert_weight_dtype is not None:
+            dtypes = _clear_mtp_role(dtypes, "dense", w_bytes)
+    if args.expert_weight_dtype is not None and not _flag_matches_role_dtype(
+        args.expert_weight_dtype, dtypes.w_expert_dtype
+    ):
+        weights_changed = True
         exp_bytes = EXPERT_DTYPE_BYTES[args.expert_weight_dtype]
         dtypes = replace(
             dtypes,
@@ -910,8 +1049,10 @@ def resolve_dtypes_from_args(
             (raw_dtypes.w_expert, raw_dtypes.w_expert_dtype),
             (exp_bytes, args.expert_weight_dtype),
         ):
-            dtypes = _clear_mtp_role(dtypes, "expert")
-    if args.aux_dtype is not None:
+            dtypes = _clear_mtp_role(dtypes, "expert", exp_bytes)
+    if args.aux_dtype is not None and not _flag_matches_role_dtype(
+        args.aux_dtype, dtypes.w_aux_dtype
+    ):
         aux_bytes = WEIGHT_DTYPE_BYTES[args.aux_dtype]
         dtypes = replace(dtypes, w_aux=aux_bytes, w_aux_dtype=args.aux_dtype)
         if _update_cli_diff_for_role(
@@ -921,7 +1062,7 @@ def resolve_dtypes_from_args(
             (raw_dtypes.w_aux, raw_dtypes.w_aux_dtype),
             (aux_bytes, args.aux_dtype),
         ):
-            dtypes = _clear_mtp_role(dtypes, "aux")
+            dtypes = _clear_mtp_role(dtypes, "aux", aux_bytes)
     if args.kv_dtype is not None:
         kv_bytes = KV_DTYPE_BYTES[args.kv_dtype]
         dtypes = replace(
@@ -953,7 +1094,12 @@ def resolve_dtypes_from_args(
             (raw_dtypes.state, raw_dtypes.state_dtype),
             (st_bytes, st_label),
         )
-    dtypes = _apply_act_override_or_infer(dtypes, args)
+    dtypes = _apply_act_override_or_infer(
+        dtypes,
+        args,
+        weights_changed=weights_changed,
+        has_routed_experts=config_has_routed_experts(config),
+    )
     return replace(dtypes, hf_config_diffs=tuple(diffs))
 
 

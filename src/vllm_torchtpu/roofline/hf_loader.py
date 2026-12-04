@@ -522,8 +522,17 @@ _ROUTER_GATE_RE = re.compile(r"(?:^|\.)(?:shared_expert_)?gate(?:\.|$|\*)")
 def _mtp_ignore_scope(
     entry: str,
     num_layers: int,
-) -> Literal["whole", "experts", "none"]:
-    """Classify whether an ignore pattern skips whole MTP or only MTP experts."""
+) -> Literal["whole", "mlp", "experts", "none"]:
+    """Classify whether an ignore pattern skips whole MTP, its MLP, or its experts.
+
+    Args:
+        entry: One ignore or modules-to-not-convert pattern.
+        num_layers: Main-model layer count; layer indices at or above it are MTP.
+
+    Returns:
+        ``whole`` for the full MTP block, ``mlp`` for the MTP MLP including its
+        shared expert, ``experts`` for the routed MTP experts only, else ``none``.
+    """
     norm = entry.strip().lower()
     if norm in ("mtp", "mtp*", "mtp.*", "mtp.layers*") or _MTP_WHOLE_RE.fullmatch(norm):
         return "whole"
@@ -532,11 +541,11 @@ def _mtp_ignore_scope(
         if whole_match is not None and int(whole_match.group(1)) >= num_layers:
             return "whole"
     if _MTP_MLP_WHOLE_RE.fullmatch(norm):
-        return "experts"
+        return "mlp"
     if num_layers > 0:
         mlp_match = _LAYER_MLP_WHOLE_RE.fullmatch(norm)
         if mlp_match is not None and int(mlp_match.group(1)) >= num_layers:
-            return "experts"
+            return "mlp"
     idx_match = _LAYER_INDEX_RE.search(norm) if num_layers > 0 else None
     in_mtp_scope = "mtp" in norm or (
         idx_match is not None and int(idx_match.group(1)) >= num_layers
@@ -552,7 +561,7 @@ def _mtp_ignore_scope(
 
 
 def _is_mtp_ignored_entry(entry: str, num_layers: int) -> bool:
-    """Return whether one ignore pattern skips whole MTP or MTP routed experts."""
+    """Return whether one ignore pattern skips whole MTP, its MLP, or its experts."""
     return _mtp_ignore_scope(entry, num_layers) != "none"
 
 
@@ -560,7 +569,7 @@ def _extract_ignored_modules(
     qcfg: Mapping[str, object],
     *,
     num_layers: int = 0,
-) -> tuple[bool, bool, bool, Literal["whole", "experts", "none"]]:
+) -> tuple[bool, bool, bool, Literal["whole", "mlp", "experts", "none"]]:
     """Detect whether attention, lm_head, aux, and MTP layers skip quantization."""
     ign_raw = (
         qcfg.get("modules_to_not_convert")
@@ -616,10 +625,10 @@ def _extract_ignored_modules(
         else not bool(qcfg.get("quantize_aux", False))
     )
     mtp_scopes = {_mtp_ignore_scope(x, num_layers) for x in ignored}
-    mtp_scope: Literal["whole", "experts", "none"] = (
-        "whole"
-        if "whole" in mtp_scopes
-        else ("experts" if "experts" in mtp_scopes else "none")
+    # The widest ignored scope wins: whole covers mlp, and mlp covers experts.
+    mtp_scope: Literal["whole", "mlp", "experts", "none"] = next(
+        (scope for scope in ("whole", "mlp", "experts") if scope in mtp_scopes),
+        "none",
     )
     return attn_ignored, lm_ignored, aux_ignored, mtp_scope
 
@@ -1029,7 +1038,8 @@ def _parse_kv_cache_scheme(
     if "int8" in kv_scheme:
         return (INT8_BYTES, "int8", True)
     if any(tok in kv_scheme for tok in _FP8_KV_SCHEME_TOKENS):
-        return (FP8_BYTES, kv_scheme, True)
+        # Same label as the Mapping form, so every FP8 spelling compares equal.
+        return (FP8_BYTES, "fp8", True)
     if kv_scheme in BASE_DTYPE_BYTES:
         return (BASE_DTYPE_BYTES[kv_scheme], kv_scheme, True)
     msg = f"Unsupported kv_cache_scheme string: {raw_kv!r}"
@@ -1096,7 +1106,8 @@ class _RawRoleDtypes:
     w_aux_dt: str = "bfloat16"
     w_mtp: float | None = None
     w_mtp_dtype: str | None = None
-    w_mtp_scope: Literal["whole", "experts"] | None = None
+    w_mtp_scope: Literal["whole", "mlp", "experts"] | None = None
+    tied_to_dense: tuple[Literal["lm_head", "router", "conv"], ...] = ()
 
 
 def _extract_raw_role_dtypes(
@@ -1170,6 +1181,15 @@ def _extract_raw_role_dtypes(
         w_mtp=base_b if mtp_scope != "none" else None,
         w_mtp_dtype=base_name if mtp_scope != "none" else None,
         w_mtp_scope=None if mtp_scope == "none" else mtp_scope,
+        tied_to_dense=tuple(
+            role
+            for role, tied in (
+                ("lm_head", not lm_ignored),
+                ("router", quant_router),
+                ("conv", quant_conv),
+            )
+            if tied
+        ),
     )
 
 
@@ -1311,4 +1331,5 @@ def dtypes_from_hf_config(
         w_mtp=raw_roles.w_mtp,
         w_mtp_dtype=raw_roles.w_mtp_dtype,
         w_mtp_scope=raw_roles.w_mtp_scope,
+        tied_to_dense=raw_roles.tied_to_dense,
     )
