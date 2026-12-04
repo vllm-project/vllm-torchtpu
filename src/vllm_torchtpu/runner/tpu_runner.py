@@ -8145,18 +8145,11 @@ class TPUModelRunner(GPUModelRunner):
             if self._is_async_drafter:
                 self._async_drafter.precompile()
                 if self._pp_mtp_kv_only:
-                    # Before the first prefill compiles the draft (or pass 1)
-                    # at whatever buckets its config holds. Only the last
-                    # stage holds a drafter, and the hand-off warmups above
-                    # are done, so a refusal here leaves no stage waiting.
-                    self._check_draft_buckets()
-                    # The real-path warmups run the target forward on this
-                    # stage alone, which would wait on a hand-off no other
-                    # stage sends; and no step verifies drafts here. The
-                    # draft forward compiles on the first prefill.
+                    # No step verifies drafts under a pipeline; the prefill
+                    # warmup below runs instead, on every stage.
                     logger.info(
-                        "Skipping rejection and spec-decode warmups for MTP "
-                        "prefill KV under pipeline parallelism"
+                        "Skipping rejection replay and decode/verify warmup "
+                        "for MTP prefill KV under pipeline parallelism"
                     )
                 elif self._pcp_enabled and self._mtp_enabled:
                     logger.info(
@@ -8174,6 +8167,15 @@ class TPUModelRunner(GPUModelRunner):
                     # request would otherwise compile new graphs. Warm those
                     # through the real two-phase spec-decode path.
                     self._warmup_spec_decode()
+            if self._pp_mtp_kv_only:
+                # Outside the drafter guard above: only the last stage holds
+                # a drafter, but its forward takes its input from the
+                # hand-off, so every stage runs the same synthetic prefills.
+                self._warmup_pp_mtp_prefill()
+                # After the warmup, not before: a stage that raised first
+                # would leave the others waiting at the warmup's hand-off. A
+                # no-op on a stage without a drafter.
+                self._check_draft_buckets()
 
     def _check_draft_buckets(self) -> None:
         """Refuse to start a stage whose MTP draft lacks a target token bucket.
@@ -8196,6 +8198,155 @@ class TPUModelRunner(GPUModelRunner):
                 f"target buckets {self.num_tokens_paddings}, draft compile "
                 f"sizes {draft_sizes}"
             )
+
+    def _warmup_pp_mtp_prefill(self) -> None:
+        """Warm MTP prefill KV under a pipeline: synthetic prefills, one per
+        token bucket, through the hand-off on every stage.
+
+        Only the last stage holds the drafter, but its forward takes its input
+        from the hand-off, so every stage runs the same steps in the same
+        order, as for a served prefill, and each stage sends what the next
+        one receives. The steps fill every token bucket a served step can
+        reach (`_pp_mtp_warmup_prompts`), so the draft's programs (pass 1
+        alone under TPU_PP_MTP_PASS1_ONLY) compile here rather than on a live
+        prefill with every other stage waiting, and a compile archive written
+        by this start holds them all. No retry: a stage retrying alone would
+        leave the others waiting. No decode or verify step: under a pipeline
+        nothing verifies a draft.
+        """
+        if not envs.SPEC_WARMUP:
+            return
+        steps = self._pp_mtp_warmup_prompts()
+        drafter = getattr(self, "drafter", None)
+        pass1_drafter = (
+            drafter
+            if isinstance(drafter, Eagle3Proposer) and drafter._pass1_only
+            else None
+        )
+        n0 = self.num_xla_graphs
+        if pass1_drafter is not None:
+            # The pass-1-only evidence line marks a live step: the warmup's
+            # proposes stay quiet, and the flag is reset below.
+            pass1_drafter._pass1_only_logged = True
+        try:
+            with (
+                _suspend_kv_transfer_group(),
+                self._precompile_timed("MTP real prefill warmup"),
+            ):
+                for prompt_lens in steps:
+                    if not self._warmup_one_pp_mtp_prefill(prompt_lens):
+                        raise RuntimeError(
+                            f"MTP prefill warmup failed at P={sum(prompt_lens)}; "
+                            "refusing to start a producer whose first live "
+                            "proposal would hit the same failure"
+                        )
+        finally:
+            if pass1_drafter is not None:
+                pass1_drafter._pass1_only_logged = False
+        logger.info(
+            "MTP prefill warmup at P=%s compiled %d graphs",
+            [sum(prompt_lens) for prompt_lens in steps],
+            self.num_xla_graphs - n0,
+        )
+
+    def _pp_mtp_warmup_prompts(self) -> list[list[int]]:
+        """The prompt lengths of each MTP prefill warmup step under a pipeline.
+
+        One step per token bucket a served step can reach. A bucket counts
+        this rank's rows, and under prefill context parallelism a step of
+        that many rows per rank is pcp times as long; the scheduler's step
+        caps it, so the smallest bucket that holds the cap takes the capped
+        step. A step longer than one prompt can be (the scheduler computes at
+        most max_model_len - 1 tokens of a request) is split into several
+        requests, as profile_run splits a bucket. The list follows the config
+        alone, so every stage runs the same steps.
+        """
+        pcp = max(1, int(self.parallel_config.prefill_context_parallel_size))
+        longest = int(self.max_model_len) - 1
+        budget = min(
+            int(self.scheduler_config.max_num_batched_tokens),
+            int(self.scheduler_config.max_num_seqs) * longest,
+        )
+        totals = sorted(
+            {min(int(bucket) * pcp, budget) for bucket in self.num_tokens_paddings}
+        )
+        steps = []
+        for total in totals:
+            full, rest = divmod(total, longest)
+            steps.append([longest] * full + ([rest] if rest else []))
+        return steps
+
+    def _warmup_one_pp_mtp_prefill(self, prompt_lens: list[int]) -> bool:
+        """Run one synthetic prefill step through target sampling and the K1
+        propose, then close the pipeline hand-off's burst."""
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+        rids = [f"__pp_mtp_prefill_warmup_{i}__" for i in range(len(prompt_lens))]
+        assert self.kv_cache_config is not None
+        top = int(self.kv_cache_config.num_blocks)
+        group_block_sizes = [
+            int(group.kv_cache_spec.block_size)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        # Each request takes its own blocks, from the top of the pool down.
+        next_free = [top] * len(group_block_sizes)
+        block_ids: list[tuple[list[int], ...]] = []
+        for P in prompt_lens:
+            max_pos = min(self.max_model_len, P + 1)
+            per_group = []
+            for gi, group_block_size in enumerate(group_block_sizes):
+                num_blocks = min(
+                    cdiv(max_pos, group_block_size),
+                    cdiv(self.max_model_len, group_block_size),
+                )
+                per_group.append(list(range(next_free[gi] - num_blocks, next_free[gi])))
+                next_free[gi] -= num_blocks
+            block_ids.append(tuple(per_group))
+        needed = top - min(next_free, default=top)
+        if top <= needed + 1:
+            raise RuntimeError(
+                "MTP prefill warmup has not enough KV blocks for its "
+                f"synthetic requests: num_blocks={top}, required>{needed + 1}"
+            )
+
+        attempt_succeeded = True
+        try:
+            scheduler_output = SchedulerOutput.make_empty()
+            scheduler_output.scheduled_new_reqs = [
+                NewRequestData(
+                    req_id=rid,
+                    prompt_token_ids=[0] * P,
+                    mm_features=[],
+                    sampling_params=SamplingParams(temperature=0.0),
+                    pooling_params=None,
+                    block_ids=blocks,
+                    num_computed_tokens=0,
+                    lora_request=None,
+                )
+                for rid, P, blocks in zip(rids, prompt_lens, block_ids)
+            ]
+            scheduler_output.num_scheduled_tokens = dict(zip(rids, prompt_lens))
+            scheduler_output.total_num_scheduled_tokens = sum(prompt_lens)
+            self.execute_model(scheduler_output)
+            self.sample_tokens(None)
+            # Carry the step to the last stage and close the burst, as the
+            # engine does before it waits for its newest step (a no-op
+            # without the lockstep wave).
+            self.pp_settle()
+            self.take_draft_token_ids()
+        except Exception:
+            attempt_succeeded = False
+            logger.exception("MTP prefill warmup P=%d failed", sum(prompt_lens))
+        finally:
+            cleanup_succeeded = self._warmup_spec_decode_cleanup(rids)
+
+        if not cleanup_succeeded:
+            raise RuntimeError(
+                "MTP prefill warmup cleanup failed; refusing to start with "
+                "residual synthetic request state"
+            )
+        return attempt_succeeded
 
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.
