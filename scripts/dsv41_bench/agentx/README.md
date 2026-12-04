@@ -51,6 +51,7 @@ Compare against GPUs only at 3600 s.
 | + `VLLM_TPU_SRPT_ORDER_WAITING=1` | 900 | 701.3 | 122.0 |
 | + `VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET=1` | 900 | 752.4 | 115.3 |
 | + `DSV41_EXTRA_COMPILE_SIZES=160`, heads off (the full recipe) | 900 | 773.3 | 117.1 |
+| the same full recipe, this README's one command | 3600 | 1006.1 | 118.0 |
 
 The 900 s runs score lower than the 3600 s run because the first minutes of
 cache warm-up weigh more in a short run.
