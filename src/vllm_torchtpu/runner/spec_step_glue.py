@@ -212,6 +212,21 @@ def substitute_fresh_ids(
     )
     req = extract_indices
     if req is not None and req[0].shape[0] == n and req[1].shape[0] == n:
+        if (
+            runner._substitution_in_step_inputs()
+            # Only the int32 source the adapter warms its input program for
+            # (`_step_substitution_sources`); an int64 source takes the
+            # compiled substitution below, which is warmed for both.
+            and next_src.dtype == torch.int32
+        ):
+            # The adapter's input program substitutes and gathers the drafts;
+            # `input_ids` only sizes the step until then.
+            runner._pending_substitution = (next_src, *req)
+            logger.info_once(
+                "Steady-decode input ids and verified drafts come from "
+                "the model adapter's input program"
+            )
+            return input_ids
         ids, drafts = subst_prefix_extract_compiled(next_src, n, input_ids.dtype, *req)
         runner._subst_extract_out = drafts
         logger.info_once(
