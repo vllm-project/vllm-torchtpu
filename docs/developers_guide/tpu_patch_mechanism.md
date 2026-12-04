@@ -62,7 +62,10 @@ registry does not reload modules.
 To add TPU patches or workarounds for a new model architecture or family:
 
 1. Implement the patch callback in `src/vllm_torchtpu/models/vllm/<model_name>_patch.py`
-   (e.g., `maybe_patch_<model>`).
+   (e.g., `maybe_patch_<model>`). A model with its own directory,
+   `src/vllm_torchtpu/models/<model>/`, keeps the callback in that directory's
+   `hooks.py` instead (for example
+   `vllm_torchtpu.models.qwen3_5.hooks:maybe_install_fused_qk_norm_rope`).
 2. Inside the callback:
     - Accept `model_config: Optional["ModelConfig"] = None`.
     - Inspect `model_config` to check if it matches the target model family.

@@ -55,6 +55,15 @@ class Qwen35Settings:
     """The Qwen3.5 settings of one engine. Fields are added by the change that
     implements them; keep them sorted by name."""
 
+    fused_qk_norm_rope: bool | None = None
+    """Run the gated q split, the per-head q/k RMS norms and the partial NeoX
+    rope of every attention layer (``Qwen3NextAttention``, the MTP draft's
+    included) as one Pallas kernel (``ops/fused_qk_norm_rope.py``) instead of
+    vLLM's eager split, norms and rope. Unset, it is on exactly on the
+    validation entries' legs and off elsewhere (``hooks.fused_qk_norm_rope``).
+    ``true`` turns it on for any Qwen3.5 engine; a layer the kernel cannot
+    compute keeps the eager path and says why. ``false`` turns it off."""
+
 
 def _field_types() -> dict[str, Any]:
     hints = typing.get_type_hints(Qwen35Settings)

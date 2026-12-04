@@ -100,6 +100,11 @@ class TestTpuCompilerCache:
         num_gpu_blocks=1024,
         mamba_cache_mode="none",
         prefix_match_unit=None,
+        architecture="Qwen3_5MoeForCausalLM",
+        kv_role=None,
+        tp=1,
+        dcp=1,
+        qwen3_5=None,
     ):
         return SimpleNamespace(
             cache_config=SimpleNamespace(
@@ -111,7 +116,13 @@ class TestTpuCompilerCache:
                 prefix_match_unit=prefix_match_unit,
             ),
             model_config=SimpleNamespace(
-                max_model_len=4096, architecture="Qwen3_5MoeForCausalLM"
+                max_model_len=4096,
+                architecture=architecture,
+                architectures=[architecture],
+                # Qwen3.5-397B-A17B's text config.
+                hf_text_config=SimpleNamespace(
+                    num_experts=512, hidden_size=4096, num_hidden_layers=60
+                ),
             ),
             scheduler_config=SimpleNamespace(
                 max_num_batched_tokens=2048,
@@ -119,9 +130,14 @@ class TestTpuCompilerCache:
             ),
             parallel_config=SimpleNamespace(
                 data_parallel_size=1,
-                decode_context_parallel_size=1,
+                tensor_parallel_size=tp,
+                decode_context_parallel_size=dcp,
                 prefill_context_parallel_size=1,
             ),
+            kv_transfer_config=(
+                None if kv_role is None else SimpleNamespace(kv_role=kv_role)
+            ),
+            additional_config={} if qwen3_5 is None else {"qwen3_5": qwen3_5},
             speculative_config=None,
         )
 
@@ -165,6 +181,43 @@ class TestTpuCompilerCache:
         assert disabled != enabled
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
+
+    def test_tpu_hash_covers_the_qwen3_5_fused_kernel_decision(self, monkeypatch):
+        """Each Qwen3.5 attention layer decides when it is built, outside
+        tracing, whether it traces the fused q/k norm + rope (the setting, or
+        the default rule in models/qwen3_5/hooks.py). Two engines whose
+        decisions differ get different keys; the same decision, by the rule
+        or by the setting, gives the same key."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.models.qwen3_5 import hooks
+
+        monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+        qwen3_5 = "Qwen3_5MoeForConditionalGeneration"
+        # A validation entry's decode leg (TP8 + DCP4), where the rule holds.
+        leg = dict(architecture=qwen3_5, kv_role="kv_consumer", tp=8, dcp=4)
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            leg_by_rule = compute_tpu_compilation_hash(self._config(**leg))
+            leg_set_on = compute_tpu_compilation_hash(
+                self._config(**leg, qwen3_5={"fused_qk_norm_rope": True})
+            )
+            leg_set_off = compute_tpu_compilation_hash(
+                self._config(**leg, qwen3_5={"fused_qk_norm_rope": False})
+            )
+            # One engine without KV transfer (as C1), where the rule does not
+            # hold, by the rule and with the setting on.
+            plain_by_rule = compute_tpu_compilation_hash(
+                self._config(architecture=qwen3_5)
+            )
+            plain_set_on = compute_tpu_compilation_hash(
+                self._config(architecture=qwen3_5, qwen3_5={"fused_qk_norm_rope": True})
+            )
+
+        assert leg_by_rule != leg_set_off
+        assert plain_by_rule != plain_set_on
+        assert leg_by_rule == leg_set_on
 
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without

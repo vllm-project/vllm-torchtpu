@@ -273,6 +273,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
+    # The Qwen3.5 kernels and their custom-op bridges.
+    "vllm_torchtpu/models/qwen3_5/kernels",
+    "vllm_torchtpu/models/qwen3_5/ops",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
@@ -416,6 +419,7 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
     # Deferred: tpu_info imports Pallas and the quantize helpers import JAX,
     # which this module otherwise avoids.
     from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
+    from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
     from vllm_torchtpu.tpu_info import get_libtpu_cache_key
 
     cache_config = vllm_config.cache_config
@@ -453,6 +457,11 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # Read when the quantize kernels are traced, and set by a model's
         # numerics rule rather than by the config, so hash its value.
         "quantize_reciprocal_scale": quantized_matmul_util.RECIPROCAL_SCALE,
+        # Qwen3.5's fused kernels are armed per layer when the model is built,
+        # outside tracing, from a setting or the default rule in
+        # models/qwen3_5/hooks.py (checkpoint, chip, KV role, layout), so
+        # hash the outcome, as for the GDN checkpoint gate above.
+        "qwen3_5_fused_kernels": qwen3_5_hooks.fused_kernel_cache_factors(vllm_config),
         "scheduler": {
             "max_model_len": vllm_config.model_config.max_model_len,
             "max_num_batched_tokens": scheduler_config.max_num_batched_tokens,
