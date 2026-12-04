@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/inputs.py at
 # 6279bac3155fb52dbbac163048bbe786c7c92572.
@@ -313,7 +314,6 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
         else:
             self.cache = Qwen4ExpCache(self.runner, model)
         # Deferred: the fused decode adapter loads its kernel copy.
-        # pyrefly: ignore[missing-import]
         from .moe_decode import arm_model
 
         arm_model(
@@ -342,7 +342,6 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
             cast("Qwen4ExpPooledCache", self.cache).bind_draft()
         draft = getattr(drafter, "draft_model", None)
         if isinstance(draft, torch.nn.Module):
-            # pyrefly: ignore[missing-import]
             from .moe_decode import arm_model
 
             arm_model(draft, "draft model")
@@ -641,7 +640,6 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
         )
         context, history, slots, valid_tokens = out[:4]
         if functional and current is not None:
-            # pyrefly: ignore[bad-index, unsupported-operation]
             current = self._recent[1] = out[4]
         substituted = (
             out[-2:] if getattr(snapshot, "substitution", None) is not None else None

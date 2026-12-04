@@ -24,6 +24,16 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+# TODO(DRZDONG): drop this guard once #4078 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.runner import steady_decode_metadata  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #4078 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
