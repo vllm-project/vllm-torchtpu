@@ -65,7 +65,7 @@ GLM_PP8 = (9, 10, 10, 10, 10, 10, 10, 9)
 NUM_LAYERS = 79
 CLASSES = ("mla.nope", "mla.rope", "dsa.idx")
 # A pipeline stage of this tree admits the SEQ_ALONG_LANE indexer page.
-STAGE_SAL = False
+STAGE_SAL = True
 
 # GLM-5.2's config.json facts the indexer and draft layers follow. vLLM's
 # IndexCache rule (deepseek_v2.py) gives layer l an indexer iff
