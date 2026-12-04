@@ -98,22 +98,22 @@ def test_extra_tensors_rejected_before_collectives(
     get_group.assert_not_called()
 
 
-def test_moe_group_with_sequence_parallel(monkeypatch, communicator):
+def test_moe_group_with_sequence_parallel(monkeypatch):
     ep_group = Mock(world_size=8)
     dp_group = Mock(world_size=1)
     monkeypatch.setattr(comm, "get_ep_group", lambda: ep_group)
     monkeypatch.setattr(comm, "get_dp_group", lambda: dp_group)
-    assert communicator._moe_group(is_sequence_parallel=True) is ep_group
+    assert comm.moe_collective_group(is_sequence_parallel=True) is ep_group
 
 
-def test_moe_group_without_sequence_parallel(monkeypatch, communicator):
+def test_moe_group_without_sequence_parallel(monkeypatch):
     dp_group_1 = Mock(world_size=1)
     monkeypatch.setattr(comm, "get_dp_group", lambda: dp_group_1)
-    assert communicator._moe_group(is_sequence_parallel=False) is None
+    assert comm.moe_collective_group(is_sequence_parallel=False) is None
 
     dp_group_4 = Mock(world_size=4)
     monkeypatch.setattr(comm, "get_dp_group", lambda: dp_group_4)
-    assert communicator._moe_group(is_sequence_parallel=False) is dp_group_4
+    assert comm.moe_collective_group(is_sequence_parallel=False) is dp_group_4
 
 
 @pytest.mark.parametrize(
