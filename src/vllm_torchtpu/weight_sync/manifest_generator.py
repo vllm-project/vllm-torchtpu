@@ -60,7 +60,9 @@ _UNQUANTIZED_NAMES = frozenset({"", "none", "unquantized", "tpu-unquantized"})
 # Exact-class whitelists (by class name so CPU tests work without torch_tpu).
 _VOCAB_CLASSES = frozenset({"VocabParallelEmbedding", "ParallelLMHead"})
 _ROW_LINEAR_CLASSES = frozenset({"RowParallelLinear", "TpuRowParallelLinear"})
-_REPLICATED_LINEAR_CLASSES = frozenset({"ReplicatedLinear", "GateLinear"})
+_REPLICATED_LINEAR_CLASSES = frozenset(
+    {"ReplicatedLinear", "GateLinear", "TpuGateLinear"}
+)
 _COL_LINEAR_CLASSES = frozenset({"ColumnParallelLinear"})
 _MERGED_COL_CLASSES = frozenset({"MergedColumnParallelLinear"})
 _QKV_CLASSES = frozenset({"QKVParallelLinear"})
@@ -322,6 +324,13 @@ def _check_supported(
                 f"Quantized method {type(qm).__name__!r} on {mod_name!r} "
                 "is not supported."
             )
+        if getattr(mod, "allow_tpu_bf16x3_router_gemm", False) or (
+            getattr(mod, "_bf16x3_weight", None) is not None
+        ):
+            raise NotImplementedError(
+                f"TpuGateLinear with cached _bf16x3_weight buffer on {mod_name!r} "
+                "is not supported."
+            )
         orig_h = getattr(mod, "orig_total_num_heads", None)
         tot_h = getattr(mod, "total_num_heads", None)
         if isinstance(orig_h, int) and isinstance(tot_h, int) and orig_h != tot_h:
@@ -415,17 +424,18 @@ def _validate_orig_to_new_stacked(
     """Allow ``orig_to_new_stacked`` only when it mirrors ``packed_modules_mapping``.
 
     Standard vLLM models (e.g. ``Qwen2Model``, ``LlamaModel``, ``Gemma2Model``,
-    ``Qwen3_5Model``) declare ``orig_to_new_stacked`` for the same fused
-    projections already expanded via ``packed_modules_mapping`` /
-    ``_DEFAULT_PACKED`` during module reflection. Fail closed on custom
-    targets, list fan-out shard IDs, multi-segment rewrites, or mismatched
-    shard ordering.
+    ``Qwen3_5Model``, ``Qwen3MoeModel``) declare ``orig_to_new_stacked`` for
+    the same fused projections already expanded via ``packed_modules_mapping``
+    / ``_DEFAULT_PACKED`` during module reflection (including same-parent
+    scoped entries like ``.mlp.gate_proj -> .mlp.gate_up_proj``). Fail closed
+    on custom targets, list fan-out shard IDs, cross-module rewrites, or
+    mismatched shard ordering.
     """
     if not isinstance(stacked, Mapping):
         raise NotImplementedError(
             "hf_to_vllm_mapper.orig_to_new_stacked must be a mapping."
         )
-    grouped: dict[str, list[tuple[str, tuple[int, ...], str]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[str, tuple[int, ...], str]]] = {}
     for orig_sub, target in stacked.items():
         if (
             not isinstance(orig_sub, str)
@@ -438,13 +448,24 @@ def _validate_orig_to_new_stacked(
                 f"{orig_sub!r}: {target!r} is not supported."
             )
         new_sub, shard_id = target
-        orig_leaf = orig_sub.removeprefix(".")
-        new_leaf = new_sub.removeprefix(".")
-        if not orig_leaf or not new_leaf or "." in orig_leaf or "." in new_leaf:
+        orig_clean = orig_sub.removeprefix(".")
+        new_clean = new_sub.removeprefix(".")
+        orig_parts = orig_clean.split(".")
+        new_parts = new_clean.split(".")
+        if (
+            not orig_clean
+            or not new_clean
+            or any(not p for p in orig_parts)
+            or any(not p for p in new_parts)
+            or orig_parts[:-1] != new_parts[:-1]
+        ):
             raise NotImplementedError(
-                "hf_to_vllm_mapper.orig_to_new_stacked multi-segment entry "
-                f"{orig_sub!r} -> {new_sub!r} is not supported."
+                "hf_to_vllm_mapper.orig_to_new_stacked cross-module or "
+                f"malformed entry {orig_sub!r} -> {new_sub!r} is not supported."
             )
+        parent = ".".join(new_parts[:-1])
+        orig_leaf = orig_parts[-1]
+        new_leaf = new_parts[-1]
         if isinstance(shard_id, str) and shard_id in _QKV_SHARD_ORDER:
             kind, slots = "qkv", (_QKV_SHARD_ORDER[shard_id],)
         elif isinstance(shard_id, int) and not isinstance(shard_id, bool):
@@ -461,13 +482,14 @@ def _validate_orig_to_new_stacked(
                 "hf_to_vllm_mapper.orig_to_new_stacked shard_id "
                 f"{shard_id!r} for {orig_sub!r} is not supported."
             )
-        grouped.setdefault(new_leaf, []).append((kind, slots, orig_leaf))
+        grouped.setdefault((parent, new_leaf), []).append((kind, slots, orig_leaf))
 
-    for new_leaf, entries in grouped.items():
+    for (parent, new_leaf), entries in grouped.items():
         expected = packed.get(new_leaf) or _DEFAULT_PACKED.get(new_leaf)
+        label = f"{parent}.{new_leaf}" if parent else new_leaf
         if expected is None:
             raise NotImplementedError(
-                f"hf_to_vllm_mapper.orig_to_new_stacked target {new_leaf!r} "
+                f"hf_to_vllm_mapper.orig_to_new_stacked target {label!r} "
                 "is not covered by packed_modules_mapping."
             )
         kinds = {kind for kind, _, _ in entries}
@@ -482,7 +504,7 @@ def _validate_orig_to_new_stacked(
             or ordered != expected
         ):
             raise NotImplementedError(
-                f"hf_to_vllm_mapper.orig_to_new_stacked for {new_leaf!r} "
+                f"hf_to_vllm_mapper.orig_to_new_stacked for {label!r} "
                 f"does not match packed_modules_mapping {expected!r}."
             )
 
