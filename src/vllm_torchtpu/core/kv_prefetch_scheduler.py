@@ -35,8 +35,13 @@ loop can only start async loads:
 When a slot frees, FCFS selection serves ``skipped_waiting`` (the held
 requests) first, so a KV-ready request takes the slot on the same step. Ported
 from the Qwen3.5 PrefixAwareScheduler's decode prefetch.
+
+XCLIMB_SCHED_KV_PREFETCH_WAITING=N, when set, overrides
+TPU_SCHED_KV_PREFETCH_WAITING. The variable is host-only: it is not in the
+plugin's compile environment and the compile-cache keys skip ``XCLIMB_*``.
 """
 
+import os
 import time
 from typing import TYPE_CHECKING
 
@@ -58,6 +63,13 @@ _NO_ROOM = 1 << 40
 _SchedulerBase = Scheduler if TYPE_CHECKING else object
 
 
+def _prefetch_waiting_override() -> int | None:
+    """XCLIMB_SCHED_KV_PREFETCH_WAITING (None when unset or empty): host-only
+    override of TPU_SCHED_KV_PREFETCH_WAITING that preserves compile-cache keys."""
+    raw = os.getenv("XCLIMB_SCHED_KV_PREFETCH_WAITING", "").strip()
+    return max(0, int(raw)) if raw else None
+
+
 class _KvPrefetchMixin(_SchedulerBase):
     """Overrides for vLLM's Scheduler; see the module docstring."""
 
@@ -71,7 +83,12 @@ class _KvPrefetchMixin(_SchedulerBase):
             and transfer is not None
             and transfer.is_kv_consumer
         )
-        n = int(envs.TPU_SCHED_KV_PREFETCH_WAITING)
+        n_override = _prefetch_waiting_override()
+        n = (
+            int(envs.TPU_SCHED_KV_PREFETCH_WAITING)
+            if n_override is None
+            else n_override
+        )
         if n and not consumer:
             logger.info(
                 "TPU_SCHED_KV_PREFETCH_WAITING=%d ignored: not a KV consumer", n

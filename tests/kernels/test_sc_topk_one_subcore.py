@@ -40,13 +40,30 @@ CAPACITY = 2 * sc_topk.MAX_SLICE_WORDS
     "b,n,capacity,expected",
     [
         (256, N, CAPACITY, CAPACITY),
+        (112, N, CAPACITY, CAPACITY),
+        (96, N, CAPACITY, CAPACITY),
+        (80, N, CAPACITY, CAPACITY),
+        (64, N, CAPACITY, CAPACITY),
+        (48, N, CAPACITY, CAPACITY),
         (32, N, CAPACITY, CAPACITY),
         (17, N, CAPACITY, CAPACITY),
         (16, N, CAPACITY, 0),
         (256, N // 2, CAPACITY, 0),
         (256, N, 0, 0),
     ],
-    ids=["prefill-chunk", "one-wave", "17-rows", "16-rows", "already-p1", "off"],
+    ids=[
+        "prefill-chunk",
+        "dec-112",
+        "dec-96",
+        "dec-80",
+        "dec-64",
+        "dec-48",
+        "one-wave",
+        "17-rows",
+        "16-rows",
+        "already-p1",
+        "off",
+    ],
 )
 def test_which_calls_hold_the_one_subcore_body(b, n, capacity, expected):
     assert sc_topk._one_subcore_capacity(b, n, K, capacity) == expected
@@ -56,6 +73,22 @@ def test_which_calls_hold_the_one_subcore_body(b, n, capacity, expected):
 def test_capacity_must_fit_one_subcore(capacity):
     with pytest.raises(ValueError):
         sc_topk._one_subcore_capacity(256, N, K, capacity)
+
+
+@pytest.mark.parametrize(
+    "tokens,expected_p",
+    [(48, 4), (64, 4), (80, 2), (96, 2), (112, 2), (128, 2)],
+)
+def test_coop_v2_tested_shapes_cover_intermediate_decode_buckets(tokens, expected_p):
+    """Every 16-aligned DCP8 decode bucket T=48..128 maps its Stage-2 a2a_merge
+    row count (b = T // 8, n = 16384) to an allow-listed single-wave COOP_V2 shape."""
+    b_a2a = tokens // 8
+    n_a2a = 8 * K
+    p = sc_topk._pick_partition(b_a2a, n_a2a, K)
+    assert p == expected_p
+    assert sc_topk._cdiv(b_a2a, 32 // p) == 1
+    assert (b_a2a, n_a2a, p) in sc_topk.COOP_V2_TESTED_SHAPES
+    assert (b_a2a, N, sc_topk._pick_partition(b_a2a, N, K)) in sc_topk.COOP_V2_TESTED_SHAPES
 
 
 def _require_sparsecore():

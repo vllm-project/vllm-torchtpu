@@ -45,6 +45,8 @@ scales) where the layer's experts fit whole.
 import dataclasses
 import faulthandler
 import hashlib
+import os
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -126,6 +128,7 @@ _E0_BUFFERS: dict[tuple[str, int], torch.Tensor] = {}
 # index of each op mesh the rotated collectives run over (None: XLA's).
 _ROTATED_PLACES: dict[Any, list | None] = {}
 _SELFTEST_DONE = False
+_SELFTESTED_BUCKETS: set[tuple[int, int]] = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,9 +165,59 @@ class _OpStatics:
     # least this many rows exchange by lane-group piece (reduce-scatter and
     # all-gather overlap; 0: none). Same bits.
     exchange_pieces: int = 0
+    # TPU_MOE_TP_DECODE_RS_PAIRS: the all-reduce paths that exchange at least
+    # rs_pairs rows run a 2-stage chip-paired reduce-scatter (0: flat RS).
+    rs_pairs: int = 0
+    ar_fast_pairs: bool = False
+    # Opt-in all-reduce schedule knobs (read via os.getenv, default off).
+    ar_hop_xor: int = 0
+    ar_fp_pieces: int = 1
+    ar_flat_opt: bool = False
+    ar_small_fold: str = ""
     # TPU_MOE_TP_DECODE_PAD_ROWS: a token count between two kernel row counts
     # runs the kernel on the next one (see _kernel_rows). Same bits per row.
     pad_rows: bool = False
+
+
+def _resolve_rs_pairs() -> int:
+    """TPU_MOE_TP_DECODE_RS_PAIRS (0 disables chip-paired reduce-scatter)."""
+    return int(envs.TPU_MOE_TP_DECODE_RS_PAIRS)
+
+
+def _env_bool(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _resolve_ar_opts(rs_pairs: int, ar_fast_pairs: bool) -> tuple[bool, int, bool, str]:
+    """Resolve opt-in all-reduce schedule overrides via os.getenv without
+    registering new envs.py keys (preserves compile caches when unset)."""
+    ar_hop_opt = _env_bool("TPU_MOE_TP_DECODE_AR_HOP_OPT")
+    raw_fp_pieces = os.getenv("TPU_MOE_TP_DECODE_AR_FP_PIECES", "").strip()
+    ar_fp_pieces = int(raw_fp_pieces) if raw_fp_pieces else 1
+    if not (ar_fast_pairs and rs_pairs > 0) or ar_fp_pieces < 2:
+        ar_fp_pieces = 1
+    ar_flat_opt = _env_bool("TPU_MOE_TP_DECODE_AR_FLAT_OPT")
+    ar_small_fold = os.getenv("TPU_MOE_TP_DECODE_AR_SMALL_FOLD", "").strip().lower()
+    return ar_hop_opt, ar_fp_pieces, ar_flat_opt, ar_small_fold
+
+
+def _ar_opt_kwargs(
+    ar_hop_xor: int,
+    ar_fp_pieces: int,
+    ar_flat_opt: bool,
+    ar_small_fold: str,
+) -> dict[str, Any]:
+    """Non-default all-reduce kwargs (empty when all opt-in knobs are off)."""
+    out: dict[str, Any] = {}
+    if ar_hop_xor:
+        out["ar_hop_xor"] = ar_hop_xor
+    if ar_fp_pieces > 1:
+        out["ar_fp_pieces"] = ar_fp_pieces
+    if ar_flat_opt:
+        out["ar_flat_opt"] = True
+    if ar_small_fold:
+        out["ar_small_fold"] = ar_small_fold
+    return out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -182,9 +235,14 @@ def moe_tp_decode_supported(quant_method: Any) -> bool:
 
 
 def _sds(t: torch.Tensor) -> jax.ShapeDtypeStruct:
-    return jax.ShapeDtypeStruct(
-        tuple(t.shape), pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[t.dtype]
-    )
+    shape = tuple(t.shape)
+    if (
+        hasattr(torch, "float4_e2m1fn_x2")
+        and t.dtype == torch.float4_e2m1fn_x2
+        and shape
+    ):
+        shape = (*shape[:-1], shape[-1] * 2)
+    return jax.ShapeDtypeStruct(shape, pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[t.dtype])
 
 
 def _topology() -> _Topology | str:
@@ -341,6 +399,15 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
     hidden = layer.w13_weight.shape[1]
     experts = layer.global_num_experts
     topk = int(cfg.experts_per_token)
+    fast = bool(envs.TPU_MOE_TP_DECODE_FAST)
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    exchange_pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    rs_pairs = _resolve_rs_pairs()
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
+    _, ar_fp_pieces, ar_flat_opt, ar_small_fold = _resolve_ar_opts(
+        rs_pairs, ar_fast_pairs
+    )
+    ar_opts = _ar_opt_kwargs(0, ar_fp_pieces, ar_flat_opt, ar_small_fold)
     weights = (
         layer.e_score_correction_bias,
         layer.w13_weight,
@@ -358,6 +425,11 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             *(_sds(t) for t in weights),
             topk=topk,
             n_ranks=n_ranks,
+            ag_pairs=ag_pairs,
+            exchange_pieces=exchange_pieces,
+            rs_pairs=rs_pairs,
+            ar_fast_pairs=ar_fast_pairs,
+            **ar_opts,
         )
     )
     if not rows:
@@ -380,9 +452,14 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             and hidden % _PREFILL_Q_BLOCK == 0
             else None
         ),
-        fast=bool(envs.TPU_MOE_TP_DECODE_FAST),
-        ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
-        exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
+        fast=fast,
+        ag_pairs=ag_pairs,
+        exchange_pieces=exchange_pieces,
+        rs_pairs=rs_pairs,
+        ar_fast_pairs=ar_fast_pairs,
+        ar_fp_pieces=ar_fp_pieces,
+        ar_flat_opt=ar_flat_opt,
+        ar_small_fold=ar_small_fold,
         pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
     )
     return _Admitted(
@@ -525,6 +602,18 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
     """The op's per-rank body under shard_map over `axis`: the fused kernel at
     the token counts it admits, else this rank's partial from the usual path
     and a psum."""
+    ar = dict(
+        ag_pairs=statics.ag_pairs,
+        exchange_pieces=statics.exchange_pieces,
+        rs_pairs=statics.rs_pairs,
+        ar_fast_pairs=statics.ar_fast_pairs,
+        **_ar_opt_kwargs(
+            statics.ar_hop_xor,
+            statics.ar_fp_pieces,
+            statics.ar_flat_opt,
+            statics.ar_small_fold,
+        ),
+    )
 
     def body(
         x,
@@ -559,7 +648,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             xp = jnp.pad(x, ((0, m - n), (0, 0)))
             sp = jnp.pad(scores, ((0, m - n), (0, 0)))
             if kernel.can_use_moe_tp_decode(
-                xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+                xp, sp, bias, *weights, topk=statics.topk, n_ranks=n_ranks, **ar
             ):
                 return kernel.moe_tp_decode(
                     xp,
@@ -574,11 +663,10 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                     n_ranks=n_ranks,
                     fast=statics.fast,
                     hbm_operands=statics.hbm_operands,
-                    ag_pairs=statics.ag_pairs,
-                    exchange_pieces=statics.exchange_pieces,
+                    **ar,
                 )[:n]
         if kernel.can_use_moe_tp_decode(
-            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks, **ar
         ):
             return kernel.moe_tp_decode(
                 x,
@@ -593,8 +681,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
                 n_ranks=n_ranks,
                 fast=statics.fast,
                 hbm_operands=statics.hbm_operands,
-                ag_pairs=statics.ag_pairs,
-                exchange_pieces=statics.exchange_pieces,
+                **ar,
             )
         if statics.prefill_above is not None and n > statics.prefill_above:
             return _prefill_chain(
@@ -857,7 +944,17 @@ def _e0_tensor(device: torch.device, experts_start: int) -> torch.Tensor:
 
 
 def _selftest(
-    topo: _Topology, buckets, device, ag_pairs: int = 0, pieces: int = 0
+    topo: _Topology,
+    buckets,
+    device,
+    ag_pairs: int = 0,
+    pieces: int = 0,
+    rs_pairs: int = 0,
+    ar_fast_pairs: bool = False,
+    ar_hop_xor: int = 0,
+    ar_fp_pieces: int = 1,
+    ar_flat_opt: bool = False,
+    ar_small_fold: str = "",
 ) -> list[tuple[int, int, int]]:
     """Run the kernel's all-reduce alone for every armed (rows, hidden) and row
     path through the op's mesh and rank operand, with the kernel's chip-pair
@@ -869,7 +966,19 @@ def _selftest(
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
         for m, h in buckets:
-            spec = all_reduce.make_spec(n_ranks, m, h, ag_pairs, pieces)
+            spec = all_reduce.make_spec(
+                n_ranks,
+                m,
+                h,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                fast_pairs=ar_fast_pairs,
+                hop_xor=ar_hop_xor,
+                fp_pieces=ar_fp_pieces,
+                flat_opt=ar_flat_opt,
+                small_fold=ar_small_fold,
+            )
             op = _selftest_op(topo.mesh, spec)
             x = all_reduce.selftest_inputs(spec)
             mine = torch.from_numpy(x[topo.mesh_index]).to(torch.bfloat16).to(device)
@@ -911,7 +1020,7 @@ def _rotated_places(topo: _Topology) -> list | None:
 
 def _rotated_tables(mesh) -> tuple | None:
     """The rotated collectives' peer tables (all-gather, reduce-scatter) over
-    `mesh`, numpy int32, when arming found it a 2x2x2 slice; else None."""
+    `mesh`, numpy int32, when arming found it a 2x2x2 or 2x2x1 slice; else None."""
     places = _ROTATED_PLACES.get(mesh)
     if places is None:
         return None
@@ -920,6 +1029,7 @@ def _rotated_tables(mesh) -> tuple | None:
         rotated_collectives.peer_table(places, "reduce_scatter"),
         combine_scatter.scatter_table(places)
         if envs.TPU_MOE_PREFILL_COMBINE_SCATTER
+        and len(places) in combine_scatter.SUPPORTED_CORES
         else None,
     )
 
@@ -1008,19 +1118,28 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
     ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
     pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
-    if plan and ag_pairs > 0:
+    rs_pairs = _resolve_rs_pairs()
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
+    ar_hop_opt, ar_fp_pieces, ar_flat_opt, ar_small_fold = _resolve_ar_opts(
+        rs_pairs, ar_fast_pairs
+    )
+    ar_hop_xor = 0
+    if plan and (ag_pairs > 0 or rs_pairs > 0 or ar_hop_opt):
         assert not isinstance(topo, str)
         places = _chip_places(topo)
-        all_reduce.check_chip_pairs(places)
-        ids = [int(d.id) for d in topo.mesh.devices.flat]
-        logger.info(
-            "moe_tp_decode: chip-pair all-gather pairs (mesh indices: device "
-            "ids @ chip coords): %s",
-            "; ".join(
-                f"{i},{i + 1}: {ids[i]},{ids[i + 1]} @ {places[i][0]}"
-                for i in range(0, len(ids), 2)
-            ),
-        )
+        if ag_pairs > 0 or rs_pairs > 0:
+            all_reduce.check_chip_pairs(places)
+            ids = [int(d.id) for d in topo.mesh.devices.flat]
+            logger.info(
+                "moe_tp_decode: chip-pair all-reduce pairs (mesh indices: device "
+                "ids @ chip coords): %s",
+                "; ".join(
+                    f"{i},{i + 1}: {ids[i]},{ids[i + 1]} @ {places[i][0]}"
+                    for i in range(0, len(ids), 2)
+                ),
+            )
+        if ar_hop_opt:
+            ar_hop_xor = all_reduce.detect_2x2_diag_xor(places)
     if plan and envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES:
         assert not isinstance(topo, str)
         if topo.mesh not in _ROTATED_PLACES:
@@ -1028,7 +1147,30 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     if plan and not _SELFTEST_DONE:
         assert not isinstance(topo, str)
         device = plan[0][0].routed_experts.w13_weight.device
-        failures = _selftest(topo, buckets, device, ag_pairs, pieces)
+        has_ar_opts = bool(
+            ar_hop_xor or ar_fp_pieces > 1 or ar_flat_opt or ar_small_fold
+        )
+        failures = (
+            _selftest(
+                topo,
+                buckets,
+                device,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                ar_fast_pairs,
+                ar_hop_xor,
+                ar_fp_pieces,
+                ar_flat_opt,
+                ar_small_fold,
+            )
+            if has_ar_opts
+            else _selftest(
+                topo, buckets, device, ag_pairs, pieces, rs_pairs, ar_fast_pairs
+            )
+            if rs_pairs
+            else _selftest(topo, buckets, device, ag_pairs, pieces)
+        )
         seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
         if any(s["failures"] for s in seen):
             raise RuntimeError(
@@ -1036,6 +1178,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
                 f"index, failing (rows, hidden, n_valid)): {seen}"
             )
         _SELFTEST_DONE = True
+        _SELFTESTED_BUCKETS.update(buckets)
     for runner, adm in plan:
         assert not isinstance(topo, str)
         layer = runner.routed_experts
@@ -1055,6 +1198,8 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
             )
         if mode == "all" or (mode == "drafter" and id(runner) not in known):
             statics = dataclasses.replace(statics, hbm_operands=True)
+        if ar_hop_xor:
+            statics = dataclasses.replace(statics, ar_hop_xor=ar_hop_xor)
         setattr(layer.quant_method, _OP_ATTR, _get_op(topo.mesh, statics))
         runner._shared_experts = None
         runner._forward_entry = runner._select_forward()
@@ -1068,8 +1213,8 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
     )
     log(
         "moe_tp_decode: armed %d/%d target and %d/%d drafter MoE layers (mesh "
-        "index %d, kernel token counts %s, chip-pair all-gather %s, piece "
-        "exchange %s, sig %s); refused: %s",
+        "index %d, kernel token counts %s, chip-pair all-gather %s, chip-pair "
+        "reduce-scatter %s, piece exchange %s, sig %s); refused: %s",
         len(plan) - armed_drafter,
         len(target),
         armed_drafter,
@@ -1077,6 +1222,11 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
         mesh_index,
         sorted({m for m, _ in buckets}),
         f"from {ag_pairs} rows" if ag_pairs else "off",
+        (
+            f"from {rs_pairs} rows (bf16{', fast_pairs' if ar_fast_pairs else ''})"
+            if rs_pairs
+            else "off"
+        ),
         f"from {pieces} rows" if pieces else "off",
         sig,
         refused or "none",
@@ -1179,3 +1329,564 @@ def arm_token_split_op(layer: Any, slot: Any) -> tuple[Any, int, torch.Tensor] |
         setattr(method, _OP_SPLIT_PREQUANT_ATTR, _get_op(mesh, statics, True, True))
     setattr(layer, TOKEN_SPLIT_MOE_ATTR, slot)
     return mesh, statics.prefill_above, layer._moe_tp_decode_rank
+
+
+def _admit_common(
+    runner: Any,
+    n_ranks: int,
+    *,
+    quant_cls: type,
+    pre_check: Callable[[], str | None],
+    get_scales: Callable[[Any], tuple[Any, Any] | str],
+    row_buckets: tuple[int, ...],
+    can_use_fn: Callable[..., bool],
+    no_rows_msg: Callable[[Any, tuple[Any, Any], tuple[Any, ...]], str],
+    build_statics: Callable[
+        [
+            dict[str, Any],
+            Any,
+            int,
+            int,
+            tuple[Any, Any],
+            tuple[Any, ...],
+        ],
+        _OpStatics | str,
+    ],
+    accept_qm: Callable[[Any, Any], str | None] | None = None,
+) -> _Admitted | str:
+    """Shared admission checks across TP decode MoE adapters."""
+    from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+        ZeroExpertRouter,
+    )
+
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
+
+    layer = runner.routed_experts
+    qm = layer.quant_method
+    cfg = runner.moe_config
+    par = cfg.moe_parallel_config
+    if accept_qm is not None:
+        qm_reason = accept_qm(qm, layer)
+        if qm_reason is not None:
+            return qm_reason
+    elif type(qm) is not quant_cls:
+        return f"quant method {type(qm).__name__} is not {quant_cls.__name__}"
+    if qm._tpu_activation_str != "silu":
+        return f"activation {qm._tpu_activation_str!r} is not silu"
+    if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):
+        return "a fused EP MoE kernel serves this layer"
+    reason = pre_check()
+    if reason is not None:
+        return reason
+    if par.use_ep:
+        if par.ep_size * par.tp_size != n_ranks:
+            return (
+                f"needs EP x TP MoE over {n_ranks} ranks "
+                f"(ep {par.ep_size}, tp {par.tp_size})"
+            )
+        if getattr(layer, "expert_placement_strategy", "linear") != "linear":
+            return "EP placement is not linear"
+        local_experts = layer.w13_weight.shape[0]
+        if local_experts * par.ep_size != layer.global_num_experts:
+            return (
+                f"{local_experts} local experts x ep {par.ep_size} != "
+                f"{layer.global_num_experts} experts"
+            )
+        experts_start = moe_routing.get_experts_start(layer)
+        assert experts_start is not None
+    elif par.tp_size != n_ranks:
+        return f"needs TP MoE over {n_ranks} ranks (ep {par.ep_size}, tp {par.tp_size})"
+    else:
+        experts_start = 0
+    if par.dp_size != 1 or par.pcp_size != 1 or cfg.is_sequence_parallel:
+        return "needs dp 1, pcp 1 and no sequence-parallel MoE"
+    if par.enable_eplb:
+        return "EPLB is on"
+    if runner.gate is None or runner.shared_expert_gate is not None:
+        return "needs the runner to hold the gate and no shared-expert gate"
+    if runner.routed_input_transform is not None:
+        return "a routed input transform is set"
+    if runner.routed_output_transform is not None:
+        return "a routed output transform is set"
+    if cfg.skip_final_all_reduce:
+        return "skip_final_all_reduce is set"
+    if isinstance(runner.router, ZeroExpertRouter):
+        return "zero-expert router"
+    if (
+        getattr(layer, "w13_bias", None) is not None
+        or getattr(layer, "w2_bias", None) is not None
+    ):
+        return "the routed experts have biases"
+    grouped = (
+        layer.use_grouped_topk
+        and layer.num_expert_group > 1
+        and layer.topk_group < layer.num_expert_group
+    )
+    if layer.scoring_func != "sigmoid" or not layer.renormalize or grouped:
+        return "routing is not sigmoid + renormalized ungrouped top-k"
+    if layer.e_score_correction_bias is None:
+        return "no e_score_correction_bias"
+    if layer.custom_routing_function is not None:
+        return "custom routing function"
+    if getattr(layer, "hash_indices_table", None) is not None:
+        return "hash routing"
+    if moe_routing._SIMULATION_STRATEGY is not None:
+        return "routing simulation is on"
+    if moe_routing._ROUTER_TOPK != "rowmax":
+        return f"TPU_MOE_ROUTER_TOPK={moe_routing._ROUTER_TOPK} (needs rowmax)"
+    if layer.routed_scaling_factor != 1.0:
+        return f"layer routed_scaling_factor {layer.routed_scaling_factor} != 1"
+    if not kernel.exact_in_bf16(runner.routed_scaling_factor):
+        return f"routed_scaling_factor {runner.routed_scaling_factor} is not bf16"
+    shared = _shared_slice(runner)
+    if isinstance(shared, str):
+        return shared
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    scales = get_scales(layer)
+    if isinstance(scales, str):
+        return scales
+    hidden = int(_sds(w13).shape[1])
+    experts = layer.global_num_experts
+    topk = int(cfg.experts_per_token)
+    weights = (
+        layer.e_score_correction_bias,
+        w13,
+        w2,
+        *scales,
+        *shared,
+    )
+    rows = tuple(
+        m
+        for m in row_buckets
+        if can_use_fn(
+            jax.ShapeDtypeStruct((m, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((m, experts), jnp.float32),
+            *(_sds(t) for t in weights),
+            topk=topk,
+            n_ranks=n_ranks,
+        )
+    )
+    if not rows:
+        return no_rows_msg(w13, scales, shared)
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    rs_pairs = _resolve_rs_pairs()
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
+    _, ar_fp_pieces, ar_flat_opt, ar_small_fold = _resolve_ar_opts(
+        rs_pairs, ar_fast_pairs
+    )
+    base_statics = dict(
+        topk=topk,
+        routed_scale=float(runner.routed_scaling_factor),
+        activation=qm._tpu_activation_str,
+        use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+        onehot_threshold=resolve_onehot_permute_threshold(),
+        use_ep=bool(par.use_ep),
+        router_bias=bool(moe_routing._ROUTER_TOPK_BIAS),
+        fast=bool(envs.TPU_MOE_TP_DECODE_FAST),
+        ag_pairs=ag_pairs,
+        exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
+        rs_pairs=rs_pairs,
+        ar_fast_pairs=ar_fast_pairs,
+        ar_fp_pieces=ar_fp_pieces,
+        ar_flat_opt=ar_flat_opt,
+        ar_small_fold=ar_small_fold,
+        pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
+    )
+    statics = build_statics(base_statics, runner, hidden, topk, scales, shared)
+    if isinstance(statics, str):
+        return statics
+    return _Admitted(
+        shared=shared,
+        rows=rows,
+        hidden=hidden,
+        statics=statics,
+        experts_start=int(experts_start),
+    )
+
+
+def _admit_runner(
+    runner: Any,
+    topo: _Topology | str,
+    admit_fn: Callable[[Any, int], _Admitted | str],
+) -> _Admitted | str:
+    """Run topology, padding-mask, and layer admission gates for ``runner``."""
+    if isinstance(topo, str):
+        return topo
+    if not envs.TPU_MOE_SKIP_PADDED_TOKENS or token_padding._padding_state is None:
+        return "needs TPU_MOE_SKIP_PADDED_TOKENS=1 (n_valid comes from its mask)"
+    return admit_fn(runner, int(topo.mesh.size))
+
+
+def _kernel_rows_for(n: int, pad_rows: bool, row_buckets: tuple[int, ...]) -> int:
+    """Row count to run an ``n``-row call on over ``row_buckets``."""
+    larger = [m for m in row_buckets if m > n]
+    if n in row_buckets or not larger:
+        return n
+    if n < row_buckets[0] or pad_rows:
+        return larger[0]
+    return n
+
+
+def _make_op_body(
+    statics: _OpStatics,
+    n_ranks: int,
+    axis: str,
+    *,
+    row_buckets: tuple[int, ...],
+    can_use_fn: Callable[..., bool],
+    decode_fn: Callable[..., jax.Array],
+    above_fn: Callable[..., jax.Array] | None = None,
+):
+    """Per-rank body under ``shard_map`` over ``axis``."""
+
+    def body(
+        x,
+        scores,
+        bias,
+        pad_mask,
+        w13,
+        w2,
+        s13,
+        s2,
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        rank,
+        e0,
+        *prequant,
+    ):
+        n = x.shape[0]
+        is_pad = pad_mask[:n]
+        n_valid = n - jnp.sum(is_pad.astype(jnp.int32))
+        weights = (w13, w2, s13, s2, sw13, ss13, sw2, ss2)
+        m = _kernel_rows_for(n, statics.pad_rows, row_buckets)
+        if m != n:
+            xp = jnp.pad(x, ((0, m - n), (0, 0)))
+            sp = jnp.pad(scores, ((0, m - n), (0, 0)))
+            if can_use_fn(xp, sp, bias, *weights):
+                return decode_fn(
+                    xp, sp, bias, n_valid, rank.reshape(()), *weights, e0.reshape(())
+                )[:n]
+        if can_use_fn(x, scores, bias, *weights):
+            return decode_fn(
+                x, scores, bias, n_valid, rank.reshape(()), *weights, e0.reshape(())
+            )
+        if (
+            above_fn is not None
+            and statics.prefill_above is not None
+            and n > statics.prefill_above
+        ):
+            return above_fn(
+                x,
+                scores,
+                bias,
+                is_pad,
+                *weights,
+                statics=statics,
+                axis=axis,
+                e0=e0,
+                prequant=prequant,
+            ).astype(x.dtype)
+        partial = _tp_chain(x, scores, bias, is_pad, *weights, statics, e0.reshape(()))
+        return lax.psum(partial, axis)
+
+    return body
+
+
+def _build_jax_op(
+    cache: dict[tuple, Any],
+    mesh: Any,
+    statics: _OpStatics,
+    *,
+    op_prefix: str,
+    make_body: Callable[[Any, int, str], Any],
+    prequant: bool = False,
+    split: bool = False,
+    extra_key: tuple[Any, ...] = (),
+):
+    key = (mesh, statics, prequant, split, extra_key)
+    op = cache.get(key)
+    if op is not None:
+        return op
+    axis = mesh.axis_names[0]
+    specs = (P(axis), P(axis), P(), P()) + (P(axis),) * (12 if prequant else 10)
+    body = make_body(statics, int(mesh.size), axis)
+
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    def run(*args):
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    def fn(
+        x: jax.Array,
+        scores: jax.Array,
+        bias: jax.Array,
+        pad_mask: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        s13: jax.Array,
+        s2: jax.Array,
+        sw13: jax.Array,
+        ss13: jax.Array,
+        sw2: jax.Array,
+        ss2: jax.Array,
+        rank: jax.Array,
+        e0: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x, scores, bias, pad_mask, w13, w2, s13, s2, sw13, ss13, sw2, ss2, rank, e0
+        )
+
+    def fn_prequant(
+        x: jax.Array,
+        scores: jax.Array,
+        bias: jax.Array,
+        pad_mask: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        s13: jax.Array,
+        s2: jax.Array,
+        sw13: jax.Array,
+        ss13: jax.Array,
+        sw2: jax.Array,
+        ss2: jax.Array,
+        rank: jax.Array,
+        e0: jax.Array,
+        x_q: jax.Array,
+        x_scale: jax.Array,
+    ) -> jax.Array:
+        return run(
+            x,
+            scores,
+            bias,
+            pad_mask,
+            w13,
+            w2,
+            s13,
+            s2,
+            sw13,
+            ss13,
+            sw2,
+            ss2,
+            rank,
+            e0,
+            x_q,
+            x_scale,
+        )
+
+    name = op_prefix + (f"_{len(cache)}" if cache else "")
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name,
+        fn_prequant if prequant else fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+    cache[key] = op
+    return op
+
+
+def _arm_layers(
+    model: torch.nn.Module,
+    draft_model: torch.nn.Module | None,
+    *,
+    is_already_armed: Callable[[Any], bool],
+    admit_fn: Callable[..., _Admitted | str],
+    get_op_fn: Callable[[Any, Any], Any],
+    op_attr: str,
+    buffers: tuple[str, ...],
+    env_flag: str,
+    log_tag: str,
+    log_obj: Any,
+) -> int:
+    """Shared arm loop across TP decode MoE adapters."""
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    topo = _topology()  # collective: first, on every rank
+    target = [m for m in model.modules() if isinstance(m, MoERunner)]
+    known = {id(r) for r in target}
+    drafter = (
+        []
+        if draft_model is None
+        else [
+            m
+            for m in draft_model.modules()
+            if isinstance(m, MoERunner) and id(m) not in known
+        ]
+    )
+    plan: list[tuple[Any, _Admitted]] = []
+    refused: dict[str, int] = {}
+    for runner in target + drafter:
+        if is_already_armed(runner._quant_method):
+            continue
+        res = _admit_runner(runner, topo, admit_fn)
+        if isinstance(res, str):
+            refused[res] = refused.get(res, 0) + 1
+        else:
+            plan.append((runner, res))
+    buckets = sorted({(m, adm.hidden) for _, adm in plan for m in adm.rows})
+    entries = [(r.layer_name, repr(adm.statics)) for r, adm in plan]
+    sig = hashlib.sha256(
+        repr((entries, len(target), len(drafter), buckets)).encode()
+    ).hexdigest()[:16]
+    mesh_index = -1 if isinstance(topo, str) else topo.mesh_index
+    _check_ranks_agree(dict(sig=sig, mesh_index=mesh_index, armed=len(plan)))
+    ag_pairs = int(envs.TPU_MOE_TP_DECODE_AG_PAIRS)
+    pieces = int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES)
+    rs_pairs = _resolve_rs_pairs()
+    ar_fast_pairs = bool(envs.TPU_MOE_TP_DECODE_AR_FAST_PAIRS) and rs_pairs > 0
+    ar_hop_opt, ar_fp_pieces, ar_flat_opt, ar_small_fold = _resolve_ar_opts(
+        rs_pairs, ar_fast_pairs
+    )
+    ar_hop_xor = 0
+    if plan and (ag_pairs > 0 or rs_pairs > 0 or ar_hop_opt):
+        assert not isinstance(topo, str)
+        places = _chip_places(topo)
+        if ag_pairs > 0 or rs_pairs > 0:
+            all_reduce.check_chip_pairs(places)
+        if ar_hop_opt:
+            ar_hop_xor = all_reduce.detect_2x2_diag_xor(places)
+    if plan and envs.TPU_MOE_PREFILL_ROTATED_COLLECTIVES:
+        assert not isinstance(topo, str)
+        if topo.mesh not in _ROTATED_PLACES:
+            _ROTATED_PLACES[topo.mesh] = _rotated_places(topo)
+    uncovered = [b for b in buckets if b not in _SELFTESTED_BUCKETS]
+    if plan and uncovered:
+        assert not isinstance(topo, str)
+        device = plan[0][0].routed_experts.w13_weight.device
+        has_ar_opts = bool(
+            ar_hop_xor or ar_fp_pieces > 1 or ar_flat_opt or ar_small_fold
+        )
+        failures = (
+            _selftest(
+                topo,
+                uncovered,
+                device,
+                ag_pairs,
+                pieces,
+                rs_pairs,
+                ar_fast_pairs,
+                ar_hop_xor,
+                ar_fp_pieces,
+                ar_flat_opt,
+                ar_small_fold,
+            )
+            if has_ar_opts
+            else _selftest(
+                topo, uncovered, device, ag_pairs, pieces, rs_pairs, ar_fast_pairs
+            )
+            if rs_pairs
+            else _selftest(topo, uncovered, device, ag_pairs, pieces)
+            if (ag_pairs or pieces)
+            else _selftest(topo, uncovered, device)
+        )
+        seen = _gather(dict(mesh_index=topo.mesh_index, failures=failures))
+        if any(s["failures"] for s in seen):
+            raise RuntimeError(
+                f"{log_tag}: the all-reduce self-test failed (per rank: mesh "
+                f"index, failing (rows, hidden, n_valid)): {seen}"
+            )
+        _SELFTESTED_BUCKETS.update(uncovered)
+    for runner, adm in plan:
+        assert not isinstance(topo, str)
+        layer = runner.routed_experts
+        bias = layer.e_score_correction_bias.detach().to(torch.float32).contiguous()
+        rank = _rank_tensor(layer.w13_weight.device, topo.mesh_index)
+        e0 = _e0_tensor(layer.w13_weight.device, adm.experts_start)
+        for name, tensor in zip(buffers, (*adm.shared, bias, rank, e0)):
+            layer.register_buffer(name, tensor, persistent=False)
+        statics = adm.statics
+        mode = envs.TPU_MOE_TP_DECODE_HBM_OPERANDS
+        if mode not in ("", "0", "drafter", "all"):
+            raise ValueError(
+                f"TPU_MOE_TP_DECODE_HBM_OPERANDS={mode!r}: use '', 'drafter' or 'all'"
+            )
+        if mode == "all" or (mode == "drafter" and id(runner) not in known):
+            statics = dataclasses.replace(statics, hbm_operands=True)
+        if ar_hop_xor:
+            statics = dataclasses.replace(statics, ar_hop_xor=ar_hop_xor)
+        setattr(layer.quant_method, op_attr, get_op_fn(topo.mesh, statics))
+        runner._shared_experts = None
+        runner._forward_entry = runner._select_forward()
+        runner.routed_scaling_factor = 1.0
+    armed_drafter = sum(1 for r, _ in plan if id(r) not in known)
+    log = log_obj.info if plan or not envs.is_set(env_flag) else log_obj.warning
+    log(
+        f"{log_tag}: armed %d/%d target and %d/%d drafter MoE layers (mesh "
+        "index %d, kernel token counts %s, sig %s); refused: %s",
+        len(plan) - armed_drafter,
+        len(target),
+        armed_drafter,
+        len(drafter),
+        mesh_index,
+        sorted({m for m, _ in buckets}),
+        sig,
+        refused or "none",
+    )
+    return len(plan)
+
+
+def _forward_armed(
+    quant_method: Any,
+    layer: Any,
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    *,
+    op_attr: str,
+    buffers: tuple[str, ...],
+    scale_attrs: tuple[str, str],
+    log_tag: str,
+    op_prequant_attr: str | None = None,
+    op_split_attr: str | None = None,
+    op_split_prequant_attr: str | None = None,
+) -> torch.Tensor:
+    padding = token_padding._padding_state
+    assert padding is not None, f"{log_tag} needs the token-padding mask"
+    sw13, ss13, sw2, ss2, bias, rank, e0 = (getattr(layer, n) for n in buffers)
+    scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)
+    split = False
+    if op_split_attr is not None:
+        split_slot = getattr(layer, TOKEN_SPLIT_MOE_ATTR, None)
+        split = split_slot is not None and split_slot.value is not None
+        if split:
+            assert split_slot is not None
+            split_slot.value = None
+    op = getattr(quant_method, op_split_attr if split else op_attr)
+    extra: tuple = ()
+    if op_prequant_attr is not None:
+        slot = getattr(layer, PREQUANT_MOE_ATTR, None)
+        prequant = None if slot is None else slot.value
+        if slot is not None and prequant is not None:
+            slot.value = None
+            target_attr = (
+                op_split_prequant_attr
+                if split and op_split_prequant_attr is not None
+                else op_prequant_attr
+            )
+            op = getattr(quant_method, target_attr)
+            extra = tuple(prequant)
+    s13_attr, s2_attr = scale_attrs
+    return op(
+        x,
+        scores,
+        bias,
+        padding.local_padding_mask,
+        layer.w13_weight,
+        layer.w2_weight,
+        getattr(layer, s13_attr),
+        getattr(layer, s2_attr),
+        sw13,
+        ss13,
+        sw2,
+        ss2,
+        rank,
+        e0,
+        *extra,
+    )

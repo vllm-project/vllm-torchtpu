@@ -14,8 +14,6 @@
 """Out-of-tree (OOT) custom operator layers and wrappers for
 Multi-Head Latent Attention (MLA)."""
 
-import copy
-import functools
 import re
 from typing import Any, cast
 
@@ -26,7 +24,7 @@ from torch.nn import Parameter
 from torch_tpu._internal import pallas
 from vllm.compilation import backends as vllm_compilation_backends
 from vllm.config import CacheConfig, get_current_vllm_config_or_none
-from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -51,7 +49,6 @@ from vllm.v1.attention.backends.mla.prefill import selector
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.dcp import (
-    DCP_LANE_AXIS_NAME,
     dcp_lane_operand,
     dcp_rank_operand,
     get_dcp_group,
@@ -75,14 +72,20 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.config import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
+from vllm_torchtpu.kernels.mla.absorb_q import (
+    HEAD_TAIL_LANES,
+    absorb_q,
+)
+from vllm_torchtpu.kernels.mla.absorb_q import MIN_TOKENS as ABSORB_Q_MIN_TOKENS
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.kernels.quantized_matmul import fp8_skinny
-from vllm_torchtpu.layers.adapter import dcp_token_split, small_all_reduce_op
+from vllm_torchtpu.layers.adapter import small_all_reduce_op
 from vllm_torchtpu.layers.adapter.attention import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE,
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
     _retain_buffers,
+    fused_qb_flat_q_enabled,
     uses_query_replication,
     uv_before_merge_runs,
 )
@@ -91,7 +94,6 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     FP8_PALLAS_HBM_PIN_ATTR,
     FP8_PALLAS_N_ATTR,
     FP8_PALLAS_SCALE,
-    FP8_PALLAS_SCHED_GROUP_ATTR,
     FP8_PALLAS_WEIGHT,
     KEEP_VLLM_LAYOUT_ATTR,
     PREQUANT_ATTR,
@@ -99,6 +101,8 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     PrequantSlot,
     _fp8_linear_pallas_hbm_pinned_jax,
     _fp8_linear_pallas_jax,
+    _prequantized_matmul_jax,
+    _quantized_matmul_jax,
     get_prequantized_matmul_op,
     is_xla_fp8_projection,
     prequantized_matmul,
@@ -124,6 +128,409 @@ def _fake_after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
 # Registered at import: Dynamo cannot trace a lock-guarded registration.
 _after = pallas.jax_op("pallas::after", _after_jax)
 _after.register_fake(_fake_after)
+
+
+def _standalone_fused_qb_absorb_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+    *,
+    flat_out: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Standalone `q_b_proj + absorb_q_head` for prefill layers without a
+    token split (e.g. dense MLP layers 0..2 or when TPU_PREFILL_SEQ_PARALLEL=0)."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_head,
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        xla_prequantized_matmul,
+    )
+
+    q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(
+        q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out
+    ):
+        return fused_qb_absorb(
+            q_q, q_scale, w_qb, s_qb, w_uk_bf16, flat_out=flat_out
+        )
+    q_proj = xla_prequantized_matmul(q_q, q_scale, w_qb, s_qb, jnp.bfloat16)
+    ql_nope, q_pe = absorb_q_head(q_proj, w_uk_bf16)
+    if flat_out:
+        return ql_nope.reshape(ql_nope.shape[0], -1), q_pe.reshape(q_pe.shape[0], -1)
+    return ql_nope, q_pe
+
+
+def _standalone_fused_qb_absorb_flat_jax(
+    q_c: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _standalone_fused_qb_absorb_jax(
+        q_c, w_qb, s_qb, w_uk_t, flat_out=True
+    )
+
+
+def _fake_standalone_fused_qb_absorb(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del w_qb, s_qb
+    t = q_c.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        q_c.new_empty((t, heads, rank_dim)),
+        q_c.new_empty((t, heads, HEAD_TAIL_LANES)),
+    )
+
+
+def _fake_standalone_fused_qb_absorb_flat(
+    q_c: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del w_qb, s_qb
+    t = q_c.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        q_c.new_empty((t, heads * rank_dim)),
+        q_c.new_empty((t, heads * HEAD_TAIL_LANES)),
+    )
+
+
+_STANDALONE_FUSED_QB_ABSORB_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb", _standalone_fused_qb_absorb_jax
+)
+_STANDALONE_FUSED_QB_ABSORB_OP.register_fake(_fake_standalone_fused_qb_absorb)
+
+_STANDALONE_FUSED_QB_ABSORB_FLAT_OP = pallas.jax_op(
+    "pallas::mla_standalone_fused_qb_absorb_flat",
+    _standalone_fused_qb_absorb_flat_jax,
+)
+_STANDALONE_FUSED_QB_ABSORB_FLAT_OP.register_fake(
+    _fake_standalone_fused_qb_absorb_flat
+)
+
+
+def _standalone_prequant_fused_qb_absorb_jax(
+    q_q: jax.Array,
+    q_scale: jax.Array,
+    w_qb: jax.Array,
+    s_qb: jax.Array,
+    w_uk_t: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Standalone prequantized `q_b_proj + absorb_q_head` for decode/mixed
+    non-overlap backbone layers (e.g. `skip_topk`)."""
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_full,
+        can_use_fused_qb_absorb,
+        fused_qb_absorb,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_prequantized_matmul
+
+    q_s_f32 = q_scale.astype(jnp.float32).reshape(-1)
+    s_qb_f32 = s_qb.astype(jnp.float32).reshape(-1)
+    w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+    if can_use_fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16, min_tokens=16):
+        return fused_qb_absorb(q_q, q_s_f32, w_qb, s_qb_f32, w_uk_bf16)
+    q_proj = xla_prequantized_matmul(
+        q_q, q_s_f32.reshape(q_q.shape[0], 1), w_qb, s_qb_f32, jnp.bfloat16
+    )
+    return absorb_q_full(q_proj, w_uk_bf16)
+
+
+def _fake_standalone_prequant_fused_qb_absorb(
+    q_q: torch.Tensor,
+    q_scale: torch.Tensor,
+    w_qb: torch.Tensor,
+    s_qb: torch.Tensor,
+    w_uk_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del q_scale, w_qb, s_qb
+    t = q_q.shape[0]
+    heads, _, rank_dim = w_uk_t.shape
+    return (
+        w_uk_t.new_empty((t, heads, rank_dim)),
+        w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+    )
+
+
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP = pallas.jax_op(
+    "pallas::mla_standalone_prequant_fused_qb_absorb",
+    _standalone_prequant_fused_qb_absorb_jax,
+)
+_STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP.register_fake(
+    _fake_standalone_prequant_fused_qb_absorb
+)
+
+_DECODE_QB_PAIRS_OPS: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_decode_qb_absorb_pairs_op(
+    mesh: Any,
+    world: int,
+    lane_axis: str | None,
+    *,
+    prequant: bool,
+):
+    """Build or fetch the sharded 2-way intra-chip head-sharded `fused_qb_absorb` op."""
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.distributed.sharded_jax_op import sharded_jax_op
+    from vllm_torchtpu.kernels.mla.absorb_q import (
+        absorb_q_full,
+        can_use_fused_qb_absorb,
+        can_use_fused_qb_absorb_chip_pairs,
+        fused_qb_absorb,
+        fused_qb_absorb_chip_pairs,
+    )
+    from vllm_torchtpu.kernels.quantized_matmul.util import (
+        quantize_tensor as jax_quantize_tensor,
+        xla_prequantized_matmul,
+    )
+
+    key = (id(mesh), world, lane_axis, prequant)
+    cached = _DECODE_QB_PAIRS_OPS.get(key)
+    if cached is not None:
+        return cached
+
+    spec = P(DCP_AXIS_NAME)
+    out_specs = (spec, spec)
+    eff_lane_axis = lane_axis if (lane_axis is not None and lane_axis in mesh.axis_names) else None
+
+    if prequant:
+
+        def _body_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank, lane=None):
+            q_s_f32 = (
+                q_scale
+                if q_scale.dtype == jnp.float32
+                else q_scale.astype(jnp.float32)
+            )
+            s_qb_f32 = (
+                s_qb if s_qb.dtype == jnp.float32 else s_qb.astype(jnp.float32)
+            )
+            w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+            if can_use_fused_qb_absorb_chip_pairs(
+                q_q,
+                w_qb,
+                s_qb_f32,
+                w_uk_bf16,
+                num_cores=world,
+                prequant=True,
+                q_scale=q_s_f32,
+            ):
+                return fused_qb_absorb_chip_pairs(
+                    q_q,
+                    w_qb,
+                    s_qb_f32,
+                    w_uk_bf16,
+                    rank,
+                    num_cores=world,
+                    axis=DCP_AXIS_NAME,
+                    lane_axis=eff_lane_axis,
+                    lane=lane,
+                    q_scale=q_s_f32,
+                )
+            q_s_1d = (
+                q_s_f32[:, 0]
+                if (q_s_f32.ndim == 2 and q_s_f32.shape[1] > 1)
+                else q_s_f32.reshape(-1)
+            )
+            s_qb_1d = s_qb_f32.reshape(-1)
+            if can_use_fused_qb_absorb(
+                q_q, q_s_1d, w_qb, s_qb_1d, w_uk_bf16, min_tokens=16
+            ):
+                return fused_qb_absorb(q_q, q_s_1d, w_qb, s_qb_1d, w_uk_bf16)
+            q_proj = xla_prequantized_matmul(
+                q_q, q_s_1d.reshape(q_q.shape[0], 1), w_qb, s_qb_1d, jnp.bfloat16
+            )
+            return absorb_q_full(q_proj, w_uk_bf16)
+
+        in_specs = (spec,) * 6
+
+        def fn_pq(
+            q_q: jax.Array,
+            q_scale: jax.Array,
+            w_qb: jax.Array,
+            s_qb: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda a, b, c, d, e, rk: _body_pq(a, b, c, d, e, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(q_q, q_scale, w_qb, s_qb, w_uk_t, rank)
+
+        def fake_pq(q_q, q_scale, w_qb, s_qb, w_uk_t, rank):
+            del q_scale, w_qb, s_qb, rank
+            t = q_q.shape[0]
+            heads, _, rank_dim = w_uk_t.shape
+            return (
+                w_uk_t.new_empty((t, heads, rank_dim)),
+                w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+            )
+
+        op_name = f"pallas::mla_decode_qb_absorb_pairs_pq_{world}"
+
+        op = sharded_jax_op(
+            op_name,
+            fn_pq,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=out_specs,
+            fake=fake_pq,
+        )
+    else:
+
+        def _body_bf16(q_c, w_qb, s_qb, w_uk_t, rank, lane=None):
+            s_qb_f32 = (
+                s_qb if s_qb.dtype == jnp.float32 else s_qb.astype(jnp.float32)
+            )
+            w_uk_bf16 = w_uk_t.astype(jnp.bfloat16)
+            if can_use_fused_qb_absorb_chip_pairs(
+                q_c,
+                w_qb,
+                s_qb_f32,
+                w_uk_bf16,
+                num_cores=world,
+                prequant=False,
+            ):
+                return fused_qb_absorb_chip_pairs(
+                    q_c,
+                    w_qb,
+                    s_qb_f32,
+                    w_uk_bf16,
+                    rank,
+                    num_cores=world,
+                    axis=DCP_AXIS_NAME,
+                    lane_axis=eff_lane_axis,
+                    lane=lane,
+                )
+            s_qb_1d = s_qb_f32.reshape(-1)
+            q_q, q_scale = jax_quantize_tensor(q_c, w_qb.dtype)
+            q_proj = xla_prequantized_matmul(
+                q_q, q_scale, w_qb, s_qb_1d, jnp.bfloat16
+            )
+            return absorb_q_full(q_proj, w_uk_bf16)
+
+        in_specs = (spec,) * 5
+
+        def fn_bf16(
+            q_c: jax.Array,
+            w_qb: jax.Array,
+            s_qb: jax.Array,
+            w_uk_t: jax.Array,
+            rank: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return jax.shard_map(
+                lambda a, b, c, d, rk: _body_bf16(a, b, c, d, rk),
+                mesh=mesh,
+                in_specs=in_specs,
+                out_specs=out_specs,
+                check_vma=False,
+            )(q_c, w_qb, s_qb, w_uk_t, rank)
+
+        def fake_bf16(q_c, w_qb, s_qb, w_uk_t, rank):
+            del w_qb, s_qb, rank
+            t = q_c.shape[0]
+            heads, _, rank_dim = w_uk_t.shape
+            return (
+                w_uk_t.new_empty((t, heads, rank_dim)),
+                w_uk_t.new_empty((t, heads, HEAD_TAIL_LANES)),
+            )
+
+        op_name = f"pallas::mla_decode_qb_absorb_pairs_bf16_{world}"
+
+        op = sharded_jax_op(
+            op_name,
+            fn_bf16,
+            mesh=mesh,
+            input_partition_specs=in_specs,
+            output_partition_specs=out_specs,
+            fake=fake_bf16,
+        )
+
+    _DECODE_QB_PAIRS_OPS[key] = op
+    return op
+
+
+def arm_decode_qb_absorb_pairs(model: torch.nn.Module) -> int:
+    """TPU_DECODE_FUSED_QB_ABSORB_CHIP_PAIRS: arm standalone decode MLA wrappers
+    to shard `q_b_proj + absorb_q` 2-way across each physical TPU chip's two
+    cores (zero ICI traffic, 2x weight HBM reduction). Call on the target model
+    only, after post-load hooks and before warmup."""
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm_torchtpu.distributed.dcp import DCP_LANE_AXIS_NAME
+    from vllm_torchtpu.layers.adapter.cp_mla_attention import _dcp_chip_pairs_ok
+
+    dcp_group = get_dcp_group()
+    if dcp_group is None:
+        return 0
+    world = int(dcp_group.world_size)
+    if world < 2 or world % 2 != 0:
+        return 0
+    tp_group = get_tp_group()
+    if tuple(int(r) for r in tp_group.ranks) != tuple(int(r) for r in dcp_group.ranks):
+        return 0
+    mesh = get_or_create_dcp_mesh()
+    if int(mesh.shape[DCP_AXIS_NAME]) != world or not _dcp_chip_pairs_ok(
+        mesh, dcp_group
+    ):
+        return 0
+
+    lane_axes = tuple(a for a in mesh.axis_names if a != DCP_AXIS_NAME)
+    lane_axis = lane_axes[0] if lane_axes else DCP_LANE_AXIS_NAME
+    if lane_axis in mesh.axis_names and int(mesh.shape[lane_axis]) > 1:
+        return 0  # one DCP lane only
+    rank_t = dcp_rank_operand(torch.device("tpu"))
+
+    op_pq = _get_decode_qb_absorb_pairs_op(mesh, world, lane_axis, prequant=True)
+    op_bf16 = _get_decode_qb_absorb_pairs_op(mesh, world, lane_axis, prequant=False)
+
+    n = 0
+    for w in model.modules():
+        if not isinstance(w, VllmTPUMultiHeadLatentAttentionWrapper):
+            continue
+        if (
+            not w.dcp_q_replicate
+            or w.q_b_proj is None
+            or not getattr(w, "decode_prologue", False)
+            or not getattr(w, "_rope_neox_permuted", False)
+            or w.qk_head_dim % 128 != 0
+            or (w.qb_absorb_overlap and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk))
+            or (w.qb_overlap and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and w.skip_topk))
+        ):
+            continue
+        w_uk_t = _w_uk_t_for_absorb(w.mla_attn, w.dcp_q_replicate)
+        if w_uk_t is None or w_uk_t.shape[0] % 32 != 0:
+            continue
+        operands = _qb_absorb_operands(w.q_b_proj, use_prequant=True)
+        if operands is None or operands[2] != "prequant":
+            continue
+        _, qb_s, _ = operands
+        w.register_buffer("_qb_pairs_rank", rank_t, persistent=False)
+        w.register_buffer(
+            "_qb_pairs_sqb",
+            qb_s.detach().float().reshape(1, -1).clone(),
+            persistent=False,
+        )
+        w._qb_pairs_op_pq = op_pq
+        w._qb_pairs_op_bf16 = op_bf16
+        n += 1
+    return n
 
 # Skip indexer scoring when every sequence in the batch is shorter than
 # `index_topk`, where the top-k is the identity and the scores decide nothing.
@@ -153,6 +560,63 @@ def _streamidx_decode_ring() -> int:
     return STREAMIDX_DECODE_RING_SLOTS if envs.TPU_STREAMIDX_DECODE_RING else 0
 
 
+def _min_bkv_pages_for_smem(
+    bkv_p: int,
+    *,
+    num_tokens: int,
+    num_seqs: int,
+    pages_per_seq: int,
+    page_size: int,
+    chunk_tokens: int | None,
+    bq_sz: int,
+    static_q_len: int | None,
+    smem_cap: int,
+) -> int:
+    """Widen `bkv_p` by powers of two if needed so `StreamIndex` metadata fits SMEM."""
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        metadata as _streamidx_meta,
+    )
+
+    def _cdiv(a: int, b: int) -> int:
+        return (a + b - 1) // b
+
+    if static_q_len == 1:
+        total_max_bq = num_seqs
+    elif static_q_len is not None:
+        total_max_bq = num_seqs * max(1, _cdiv(static_q_len, bq_sz))
+    else:
+        max_q_ub = _streamidx_meta.next_power_of_2(num_tokens)
+        total_max_bq = max(1, _cdiv(max_q_ub, bq_sz)) + num_seqs
+
+    if (
+        chunk_tokens is not None
+        and num_tokens % chunk_tokens == 0
+        and num_tokens > chunk_tokens
+    ):
+        num_chunks = num_tokens // chunk_tokens
+        per_chunk_bq = min(
+            total_max_bq, _cdiv(chunk_tokens, bq_sz) + min(num_seqs, chunk_tokens)
+        )
+        total_bq_ub = min(
+            num_chunks * per_chunk_bq,
+            total_max_bq + num_chunks - 1,
+            max(1, _cdiv(_streamidx_meta.next_power_of_2(num_tokens), bq_sz))
+            + num_chunks
+            + num_seqs
+            - 1,
+        )
+    else:
+        total_bq_ub = total_max_bq
+
+    while page_size * bkv_p < 8192:
+        max_bkv = max(1, _cdiv(pages_per_seq, bkv_p))
+        req_steps = max(1024, _cdiv(total_bq_ub * max_bkv, 1024) * 1024)
+        if req_steps <= smem_cap:
+            break
+        bkv_p *= 2
+    return bkv_p
+
+
 def _streamidx_block_sizes(
     num_tokens: int,
     small_bucket_bq: int | None,
@@ -160,6 +624,12 @@ def _streamidx_block_sizes(
     small_bucket_tokens: int,
     mixed_bkvp: int | None = None,
     decode_pack: bool = False,
+    *,
+    num_seqs: int = 0,
+    pages_per_seq: int = 0,
+    page_size: int = 0,
+    chunk_tokens: int | None = None,
+    smem_cap: int | None = None,
 ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """(num_kv_pages_per_block, num_queries_per_block) for a padded token bucket.
 
@@ -167,24 +637,99 @@ def _streamidx_block_sizes(
     (q_len = gamma + 1) in a 128-row block scores ~124 padding rows. Buckets up
     to `small_bucket_tokens` take the small-bucket sizes instead; larger
     buckets take `mixed_bkvp` (TPU_STREAMIDX_MIXED_KV_PAGES) kv pages per MIXED
-    block when it is set.
+    block when it is set, or auto-widen `bkv_p` when 1M-context page counts
+    would otherwise exceed the 1 MiB SMEM metadata step budget.
     """
-    if small_bucket_bq is None or num_tokens > small_bucket_tokens:
-        if mixed_bkvp is None:
-            return STREAMIDX_KV_PAGES_PER_BLOCK, STREAMIDX_QUERIES_PER_BLOCK
-        return (
-            STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (mixed_bkvp,),
-            STREAMIDX_QUERIES_PER_BLOCK,
-        )
-    if small_bucket_bkvp:
-        bkvp = small_bucket_bkvp
-    elif decode_pack:
-        bkvp = STREAMIDX_PACK_BKVP[num_tokens > STREAMIDX_PACK_BKVP_CAP_TOKENS]
+    is_large_bucket = small_bucket_bq is None or num_tokens > small_bucket_tokens
+    if is_large_bucket:
+        if mixed_bkvp is not None:
+            kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (mixed_bkvp,)
+        else:
+            kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK
+        q_per_block = STREAMIDX_QUERIES_PER_BLOCK
+        explicit_mix = mixed_bkvp is not None
     else:
-        bkvp = STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP
-    return (
-        STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (bkvp,),
-        STREAMIDX_QUERIES_PER_BLOCK[:2] + (small_bucket_bq,),
+        assert small_bucket_bq is not None
+        if small_bucket_bkvp:
+            bkvp = small_bucket_bkvp
+        elif decode_pack:
+            bkvp = STREAMIDX_PACK_BKVP[num_tokens > STREAMIDX_PACK_BKVP_CAP_TOKENS]
+        else:
+            bkvp = STREAMIDX_SMALL_BUCKET_DEFAULT_BKVP
+        kv_pages = STREAMIDX_KV_PAGES_PER_BLOCK[:2] + (bkvp,)
+        q_per_block = STREAMIDX_QUERIES_PER_BLOCK[:2] + (small_bucket_bq,)
+        explicit_mix = bool(small_bucket_bkvp)
+
+    if pages_per_seq > 0 and num_seqs > 0 and page_size > 0:
+        if smem_cap is None:
+            from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+                metadata as _streamidx_meta,
+            )
+
+            try:
+                smem_cap = (
+                    _streamidx_meta.generate_max_steps(num_seqs, pages_per_seq)
+                    if jax.default_backend() == "tpu"
+                    else 0
+                )
+            except ValueError:
+                smem_cap = 0
+        if smem_cap > 0:
+            dec_bkvp = _min_bkv_pages_for_smem(
+                kv_pages[0],
+                num_tokens=num_tokens,
+                num_seqs=num_seqs,
+                pages_per_seq=pages_per_seq,
+                page_size=page_size,
+                chunk_tokens=chunk_tokens,
+                bq_sz=q_per_block[0],
+                static_q_len=1,
+                smem_cap=smem_cap,
+            )
+            mix_bkvp = (
+                kv_pages[2]
+                if explicit_mix
+                else _min_bkv_pages_for_smem(
+                    kv_pages[2],
+                    num_tokens=num_tokens,
+                    num_seqs=num_seqs,
+                    pages_per_seq=pages_per_seq,
+                    page_size=page_size,
+                    chunk_tokens=chunk_tokens,
+                    bq_sz=q_per_block[2],
+                    static_q_len=None,
+                    smem_cap=smem_cap,
+                )
+            )
+            return (dec_bkvp, kv_pages[1], mix_bkvp), q_per_block
+    return kv_pages, q_per_block
+
+
+def _indexer_block_sizes(
+    q: jax.Array,
+    cache_kv: jax.Array,
+    kv_layout: KVLayout,
+    small_bucket: tuple[int | None, int | None, int],
+    mixed_bkvp: int | None,
+    decode_pack: bool,
+    seq_lens: jax.Array,
+    page_indices: jax.Array,
+    chunk_tokens: int | None,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    page_size = (
+        cache_kv.shape[3]
+        if kv_layout == KVLayout.SEQ_ALONG_LANE
+        else cache_kv.shape[1] * cache_kv.shape[2]
+    )
+    return _streamidx_block_sizes(
+        q.shape[0],
+        *small_bucket,
+        mixed_bkvp,
+        decode_pack,
+        num_seqs=seq_lens.shape[0],
+        pages_per_seq=page_indices.shape[0] // seq_lens.shape[0],
+        page_size=page_size,
+        chunk_tokens=chunk_tokens,
     )
 
 
@@ -319,30 +864,6 @@ def _resolve_indexer_kv_cache_mode(
     return "pallas", kv_layout
 
 
-def _indexer_lane_split_takes(
-    num_tokens: int,
-    num_lanes: int,
-    dcp_size: int,
-    *,
-    enabled: bool,
-    hist_merge: bool,
-    a2a_merge: bool,
-    a2a_min_tokens: int,
-    min_tokens: int,
-) -> bool:
-    """Whether this static bucket takes TPU_DCP_INDEXER_LANE_SPLIT. The token
-    split gates on it too, so the two never disagree on a bucket."""
-    return (
-        enabled
-        and num_lanes > 1
-        and _dcp_indexer_a2a_for_bucket(num_tokens, True, a2a_min_tokens)
-        and (hist_merge or a2a_merge)
-        and num_tokens > fp8_skinny.MAX_M
-        and num_tokens >= min_tokens
-        and num_tokens % (num_lanes * dcp_size) == 0
-    )
-
-
 def _dcp_indexer_a2a_for_bucket(
     num_tokens: int, enabled: bool, min_tokens: int
 ) -> bool:
@@ -379,6 +900,54 @@ def _qb_overlap_operands(layer: Any) -> tuple[torch.Tensor, torch.Tensor] | None
     if getattr(layer, "gather_output", False):
         return None
     return layer.weight, layer.weight_scale
+
+
+def _qb_absorb_operands(
+    layer: Any, *, use_prequant: bool = False
+) -> tuple[torch.Tensor, torch.Tensor, str] | None:
+    """`(w_q, w_s, mode)` for `TPU_INDEXER_OVERLAP_QB_ABSORB`, or None when
+    `layer` uses a layout or bias the overlapped op does not mirror bit-for-bit."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    weight = getattr(layer, "weight", None)
+    scale = getattr(layer, "weight_scale", None)
+    if (
+        not isinstance(getattr(layer, "quant_method", None), VllmFp8LinearMethodTPU)
+        or weight is None
+        or weight.dtype != torch.float8_e4m3fn
+        or weight.dim() != 2
+        or scale is None
+        or getattr(layer, "bias", None) is not None
+        or getattr(layer, "gather_output", False)
+        or getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+        or getattr(layer, FP8_PALLAS_WEIGHT, None) is not None
+    ):
+        return None
+    if use_prequant:
+        if scale.dim() != 1:
+            return None
+        return weight, scale, "prequant"
+    if getattr(layer, FP8_PALLAS_N_ATTR, None) is not None:
+        if scale.dim() != 1:
+            return None
+        mode = (
+            "pallas_hbm" if getattr(layer, FP8_PALLAS_HBM_PIN_ATTR, False) else "pallas"
+        )
+        return weight, scale, mode
+    if scale.dim() in (1, 4):
+        return weight, scale, "xla"
+    return None
+
+
+def _w_uk_t_for_absorb(mla_attn: Any, dcp_q_replicate: bool) -> torch.Tensor | None:
+    """Unscaled `W_UK_T` tensor `attention.py` absorbs `q_nope` against, or None."""
+    if dcp_q_replicate:
+        if getattr(mla_attn, "W_UK_T_dcp_qrep_scale", None) is not None:
+            return None
+        return getattr(mla_attn, "W_UK_T_dcp_qrep", None)
+    if getattr(mla_attn, "W_UK_T_scale", None) is not None:
+        return None
+    return getattr(mla_attn, "W_UK_T", None)
 
 
 def _topk_rows_update_jax(buf: jax.Array, rows: jax.Array) -> jax.Array:
@@ -558,95 +1127,6 @@ def _is_draft_layer_prefix(prefix: str, num_hidden_layers: int | None) -> bool:
     return m is not None and int(m.group(1)) >= num_hidden_layers
 
 
-def _is_draft_prefix(prefix: str) -> bool:
-    """`_is_draft_layer_prefix` against the current model's layer count."""
-    model_config = getattr(get_current_vllm_config_or_none(), "model_config", None)
-    num_layers = getattr(
-        getattr(model_config, "hf_config", None), "num_hidden_layers", None
-    )
-    return _is_draft_layer_prefix(
-        prefix, num_layers if isinstance(num_layers, int) else None
-    )
-
-
-def _check_token_split_env() -> None:
-    """TPU_DCP_MLA_TOKEN_SPLIT's prerequisites and exclusions; raises."""
-    needs = (
-        "TPU_DCP_INDEXER_LANE_SPLIT",
-        "TPU_DCP_INDEXER_HIST_MERGE",
-        "TPU_DCP_RANK_OPERAND",
-    )
-    missing = [name for name in needs if not getattr(envs, name)]
-    if missing:
-        raise ValueError(f"TPU_DCP_MLA_TOKEN_SPLIT needs {', '.join(missing)}")
-    if envs.TPU_DCP_MLA_OPROJ_ALL_REDUCE:
-        raise ValueError(
-            "TPU_DCP_MLA_TOKEN_SPLIT is exclusive with TPU_DCP_MLA_OPROJ_ALL_REDUCE"
-        )
-    edge = envs.bucket_gate_edge(envs.TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS)
-    for name in (
-        "TPU_DCP_INDEXER_LANE_SPLIT_MIN_TOKENS",
-        "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
-    ):
-        if edge < envs.bucket_gate_edge(getattr(envs, name)):
-            raise ValueError(
-                f"TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS must be at least {name}: "
-                "every token-split bucket must take the indexer lane split"
-            )
-
-
-def _gather_linear_output_channels(
-    layer: torch.nn.Module, group: Any, index: torch.Tensor
-) -> torch.nn.Module:
-    """A processed linear's copy whose output channels are `index` into its
-    own output channels all-gathered over `group` (rank-major). `weight` is
-    `[n_in, n_out]` when flipped (WEIGHT_FLIPPED_ATTR), else `[n_out, n_in]`;
-    any other parameter is per output channel on its last or first axis (FP8
-    `weight_scale` `[..., n_out]` / `[n_out]`, a bias) or a scalar, and any
-    other layout raises. The decode kernel copy (TPU_FP8_LINEAR_PALLAS) is
-    dropped, so `apply` takes the XLA matmul."""
-    flipped = getattr(layer, WEIGHT_FLIPPED_ATTR, False)
-    weight = cast(torch.Tensor, layer.weight)
-    n_out = weight.shape[1 if flipped else 0]
-    new = copy.copy(layer)
-    new._parameters = {}
-    new._buffers = dict(layer._buffers)
-    new._modules = {}
-    for attr in (
-        FP8_PALLAS_N_ATTR,
-        FP8_PALLAS_SCHED_GROUP_ATTR,
-        FP8_PALLAS_HBM_PIN_ATTR,
-    ):
-        new.__dict__.pop(attr, None)
-    for name, param in layer.named_parameters(recurse=False):
-        if name in (FP8_PALLAS_WEIGHT, FP8_PALLAS_SCALE):
-            continue
-        t = param.data
-        if name == "weight":
-            axis = 1 if flipped else 0
-        elif t.ndim >= 1 and t.shape[-1] == n_out:
-            axis = t.ndim - 1
-        elif t.ndim >= 1 and t.shape[0] == n_out:
-            axis = 0
-        elif t.numel() == 1:
-            new._parameters[name] = param
-            continue
-        else:
-            raise NotImplementedError(
-                f"token split: {name} {tuple(t.shape)} is not per output channel"
-            )
-        gathered = group.all_gather(t.contiguous(), dim=axis)
-        out = _index_select_bits(gathered, axis, index)
-        new._parameters[name] = Parameter(out, requires_grad=False)
-    if hasattr(new, "output_size_per_partition"):
-        # pyrefly: ignore[bad-argument-type]
-        new.output_size_per_partition = index.numel()
-    tensors = [p for p in new._parameters.values() if p is not None]
-    if tensors and tensors[0].device.type == "tpu":
-        synchronize_tensors(tensors)
-    return new
-
-
 def _streamidx_shared_meta_for(prefix: str) -> bool:
     """TPU_STREAMIDX_SHARED_META for the indexer at `prefix`: off for the MTP
     draft layer. Its rows are q_len 1, so the DECODE pass runs, and under the
@@ -681,6 +1161,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
         dcp_size = dcp_size if isinstance(dcp_size, int) else 1
         self.topk_op_dcp = None
+        self.topk_op_dcp_qb = None
+        self.topk_op_dcp_qb_absorb: dict[str, Any] = {}
         self.dcp_size = dcp_size
         if dcp_size > 1:
             if pcp_size > 1:
@@ -691,28 +1173,27 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     "once."
                 )
             assert parallel_config is not None
-            # TPU_DCP_MLA_TOKEN_SPLIT: the same op also takes lane_local=True
-            # (this lane's rows), so both sides lift its operands by one name.
-            self.ts_lanes = 1
-            with_ts = bool(
-                envs.TPU_DCP_MLA_TOKEN_SPLIT
-                and not _is_draft_prefix(self.k_cache.prefix)
-            )
-            if with_ts:
-                _check_token_split_env()
-                self.ts_lanes = get_or_create_dcp_mesh().size // dcp_size
-            self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size, parallel_config.cp_kv_cache_interleave_size, with_ts=with_ts
-            )
+            interleave_size = parallel_config.cp_kv_cache_interleave_size
+            self.topk_op_dcp = self._build_streamidx_dcp_op(dcp_size, interleave_size)
             # TPU_INDEXER_QB_OVERLAP: the same op, also running the MLA q_b
             # projection under the SparseCore top-k (see `forward_oot`).
-            self.topk_op_dcp_qb = None
-            if envs.TPU_INDEXER_QB_OVERLAP:
+            use_qb_absorb_overlap = (
+                envs.TPU_INDEXER_OVERLAP_QB_ABSORB
+                and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            )
+            if envs.TPU_INDEXER_QB_OVERLAP and not use_qb_absorb_overlap:
                 self.topk_op_dcp_qb = self._build_streamidx_dcp_op(
                     dcp_size,
-                    parallel_config.cp_kv_cache_interleave_size,
+                    interleave_size,
                     qb_overlap=True,
                 )
+            if use_qb_absorb_overlap:
+                for qb_mode in ("prequant", "pallas", "pallas_hbm", "xla"):
+                    self.topk_op_dcp_qb_absorb[qb_mode] = (
+                        self._build_streamidx_dcp_qb_absorb_op(
+                            dcp_size, interleave_size, qb_mode
+                        )
+                    )
 
     def _build_streamidx_op(self):
         topk = self.topk_tokens
@@ -760,11 +1241,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                     k_packed, ((0, 0), (0, lkv_dim - k_packed.shape[-1]))
                 )
 
-                # Insert this step's K rows into the KV cache.
+                # Insert this step's K rows into the KV cache. `compare_all`
+                # avoids the while loop of gathers the default `scan` method
+                # lowers to (see `kv_cache_utils._row_positions`).
                 tok = jnp.arange(k_packed.shape[0], dtype=jnp.int32)
-                seq_id = jnp.searchsorted(cu_q_lens[1:], tok, side="right").astype(
-                    jnp.int32
-                )
+                seq_id = jnp.searchsorted(
+                    cu_q_lens[1:], tok, side="right", method="compare_all"
+                ).astype(jnp.int32)
                 q_len = cu_q_lens[seq_id + 1] - cu_q_lens[seq_id]
                 pos = seq_lens[seq_id] - q_len + (tok - cu_q_lens[seq_id])
                 page = jnp.where(
@@ -789,8 +1272,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
-                q.shape[0], *small_bucket, mixed_bkvp, decode_pack
+            kv_pages_per_block, queries_per_block = _indexer_block_sizes(
+                q,
+                cache_kv,
+                kv_layout,
+                small_bucket,
+                mixed_bkvp,
+                decode_pack,
+                seq_lens,
+                page_indices,
+                chunk_tokens,
             )
             topk_indices = streamindex_topk(
                 q,
@@ -842,6 +1333,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 decode_ring,
                 shared_meta,
                 kv_cache_mode,
+                envs.TPU_SC_TOPK_COOP_V2,
+                envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY,
             ),
             build_op,
         )
@@ -855,11 +1348,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         return op
 
     def _build_streamidx_dcp_op(
-        self,
-        dcp_size: int,
-        interleave_size: int,
-        qb_overlap: bool = False,
-        with_ts: bool = False,
+        self, dcp_size: int, interleave_size: int, qb_overlap: bool = False
     ):
         """The DCP twin of `_build_streamidx_op`.
 
@@ -876,11 +1365,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         the schedule: `streamindex_topk_dcp(overlap_fn=...)` pins it under the
         local SparseCore top-k, so on decode the TensorCore runs it while the
         top-k it would otherwise idle on is in flight.
-
-        `with_ts` (TPU_DCP_MLA_TOKEN_SPLIT): the returned op also takes
-        `lane_local=True`, returning only this lane's `[num_tokens / lanes,
-        topk]` rows (no lane all-gather); every bucket it is called on that
-        way must take the lane split.
         """
         topk = self.topk_tokens
         mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
@@ -890,9 +1374,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         hist_merge = envs.TPU_DCP_INDEXER_HIST_MERGE
         a2a_merge = envs.TPU_DCP_INDEXER_A2A_MERGE
         a2a_min_tokens = envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS
-        lane_split_env = envs.TPU_DCP_INDEXER_LANE_SPLIT
-        lane_split_min_tokens = envs.TPU_DCP_INDEXER_LANE_SPLIT_MIN_TOKENS
-        chunk_gather = envs.TPU_DCP_INDEXER_LANE_SPLIT_CHUNK_GATHER
+        a2a_small_coll = envs.TPU_DCP_INDEXER_A2A_SMALL_COLL
         small_bucket = (
             envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
             envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
@@ -912,27 +1394,21 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         global_group = None
         if envs.TPU_IDX_TOPK_SCHED_GROUPS:
             global_group = register_indexer_layer(self.k_cache.prefix)
-        # TPU_DCP_RANK_OPERAND: this rank's DCP index arrives as a sharded
-        # i32 operand (one element per rank) instead of the iota all_to_all.
-        rank_operand = envs.TPU_DCP_RANK_OPERAND
+        # TPU_DCP_RANK_OPERAND / TPU_DCP_INDEXER_A2A_SMALL_COLL: this rank's DCP
+        # index arrives as a sharded i32 operand (one element per rank) instead
+        # of the iota all_to_all.
+        rank_operand = bool(envs.TPU_DCP_RANK_OPERAND or a2a_small_coll)
         rank_tensor = dcp_rank_operand() if rank_operand else None
-        # TPU_DCP_INDEXER_SMALL_AG: the kernel all-gather addresses its peers
-        # by (lane, rank), both as data: the lane rides in its own operand
-        # after the rank. (Not folded into the rank tensor: that one is shared
-        # with the attention ops, and the indexer capturing it first is what
-        # keeps its lifted name the same across buckets.)
+        # TPU_DCP_INDEXER_SMALL_AG / TPU_DCP_INDEXER_A2A_SMALL_COLL: the kernel
+        # collectives address peers by (lane, rank), both as data: the lane
+        # rides in its own operand after the rank.
         small_ag = bool(
             envs.TPU_DCP_INDEXER_SMALL_AG
             and envs.TPU_SC_TOPK_DCP_MERGE_FLAT
             and rank_operand
         )
-        # TPU_DCP_INDEXER_LANE_SPLIT slices each lane's tokens by the same operand.
-        pass_lane = small_ag or bool(lane_split_env and rank_operand)
-        lane_tensor = dcp_lane_operand() if pass_lane else None
-        assert not with_ts or (pass_lane and not qb_overlap), (
-            "with_ts needs the lane operand and no q_b overlap"
-        )
-        num_lanes = mesh.size // dcp_size
+        use_lane = bool(small_ag or a2a_small_coll)
+        lane_tensor = dcp_lane_operand() if use_lane else None
         k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
         qb_overlap_fn = _fp8_linear_pallas_jax
         if qb_overlap:
@@ -957,8 +1433,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             distribution: jax.Array,
             qb_args: tuple[jax.Array, ...],  # (x, w_q, w_s), replicated, or ()
             rank_ids_arg: jax.Array | None,  # TPU_DCP_RANK_OPERAND: i32[dcp]
-            lane_ids_arg: jax.Array | None = None,  # TPU_DCP_INDEXER_SMALL_AG
-            lane_local: bool = False,
+            lane_ids_arg: jax.Array | None = None,  # small collective lane id
         ) -> tuple[jax.Array, ...]:
             writer, kv_layout = _resolve_indexer_kv_cache_mode(
                 cache_kv, k_packed, mode=kv_cache_mode
@@ -982,8 +1457,16 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             )
 
             q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
-            kv_pages_per_block, queries_per_block = _streamidx_block_sizes(
-                q.shape[0], *small_bucket, mixed_bkvp, decode_pack
+            kv_pages_per_block, queries_per_block = _indexer_block_sizes(
+                q,
+                cache_kv,
+                kv_layout,
+                small_bucket,
+                mixed_bkvp,
+                decode_pack,
+                seq_lens,
+                page_indices,
+                chunk_tokens,
             )
             overlap = {}
             if qb_overlap:
@@ -995,27 +1478,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 )
             # The histogram merge, if on, replaces the all-to-all one.
             large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
-            lane_split = lane_ids_arg is not None and _indexer_lane_split_takes(
-                q.shape[0],
-                num_lanes,
-                dcp_size,
-                enabled=lane_split_env,
-                hist_merge=hist_merge,
-                a2a_merge=a2a_merge,
-                a2a_min_tokens=a2a_min_tokens,
-                min_tokens=lane_split_min_tokens,
-            )
-            if lane_local and not (lane_split and hist_merge):
-                raise ValueError(
-                    f"TPU_DCP_MLA_TOKEN_SPLIT: the {q.shape[0]}-token bucket "
-                    "does not take the indexer lane split with the hist merge"
-                )
-            if lane_split:
-                logger.info_once(
-                    "DCP indexer lane split: %d-token bucket over %d lanes",
-                    q.shape[0],
-                    num_lanes,
-                )
             out = streamindex_topk_dcp(
                 q,
                 weights,
@@ -1041,12 +1503,10 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 dcp_rank_ids=rank_ids_arg,
                 dcp_lane_ids=lane_ids_arg,
                 small_all_gather=small_ag,
+                a2a_small_coll=a2a_small_coll,
                 decode_pack=decode_pack,
                 decode_ring=decode_ring,
                 shared_meta=shared_meta,
-                lane_split=lane_split,
-                lane_local=lane_local,
-                chunk_gather=chunk_gather,
                 **overlap,
             )
             if qb_overlap:
@@ -1157,33 +1617,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 rank_ids,
             )
 
-        def _streamidx_topk_dcp_rank_lane_ts_jax(
-            q_bytes: jax.Array,
-            weights: jax.Array,
-            cache_kv: jax.Array,
-            k_packed: jax.Array,
-            seq_lens: jax.Array,
-            page_indices: jax.Array,
-            cu_q_lens: jax.Array,
-            distribution: jax.Array,
-            rank_ids: jax.Array,  # i32[dcp], sharded: shard r holds r
-            lane_ids: jax.Array,  # i32[dcp], sharded: each shard its lane
-        ) -> tuple[jax.Array, jax.Array]:
-            return _streamidx_topk_dcp_impl(  # pyrefly: ignore[bad-return]
-                q_bytes,
-                weights,
-                cache_kv,
-                k_packed,
-                seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
-                (),
-                rank_ids,
-                lane_ids,
-                lane_local=True,
-            )
-
         def _streamidx_topk_dcp_rank_lane_jax(
             q_bytes: jax.Array,
             weights: jax.Array,
@@ -1246,7 +1679,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             (True, True, False): _streamidx_topk_dcp_qb_rank_jax,
             (False, True, True): _streamidx_topk_dcp_rank_lane_jax,
             (True, True, True): _streamidx_topk_dcp_qb_rank_lane_jax,
-        }[(bool(qb_overlap), bool(rank_operand), pass_lane)]
+        }[(bool(qb_overlap), bool(rank_operand), use_lane)]
 
         replicated = jax.sharding.PartitionSpec()
         sharded = jax.sharding.PartitionSpec(DCP_AXIS_NAME)
@@ -1257,7 +1690,9 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # once the mesh and the specs are arguments, and the reason it exists --
         # `jax_placeholders` specializing the dynamic token dim while scaling
         # sharded dims to global size -- applies identically here.
-        jax_op_kwargs = dict(
+        jax_op = pcp_streaming_jax_op(
+            op_name,
+            jax_fn,
             donate_argnums=(2,),
             mesh=mesh,
             input_partition_specs=(
@@ -1271,7 +1706,7 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 replicated,  # distribution
                 *((replicated,) * 3 if qb_overlap else ()),  # x, w_q, w_s
                 *((sharded,) if rank_operand else ()),  # rank ids
-                *((sharded,) if pass_lane else ()),  # lane ids
+                *((sharded,) if use_lane else ()),  # lane ids
             ),
             output_partition_specs=(
                 sharded,  # new cache_kv
@@ -1279,12 +1714,6 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 *((replicated,) if qb_overlap else ()),  # q
             ),
         )
-        jax_op = pcp_streaming_jax_op(op_name, jax_fn, **jax_op_kwargs)
-        jax_op_ts = None
-        if with_ts:
-            jax_op_ts = pcp_streaming_jax_op(
-                op_name + "_ts", _streamidx_topk_dcp_rank_lane_ts_jax, **jax_op_kwargs
-            )
 
         # We must overwrite the default fake implementation as vLLM uses
         # dynamic dimensions for the query.
@@ -1298,15 +1727,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             cu_q_lens,
             distribution,
             *rest,  # (qb_x, qb_w, qb_s) with qb_overlap, then rank, lane ids
-            lane_local=False,
             **kwargs,
         ):
             del weights, k_packed, seq_lens, page_indices, cu_q_lens, distribution
             del kwargs
-            rows = q_bytes.shape[0] // num_lanes if lane_local else q_bytes.shape[0]
             outs = (
                 torch.empty_like(cache_kv),
-                q_bytes.new_empty((rows, topk), dtype=torch.int32),
+                q_bytes.new_empty((q_bytes.shape[0], topk), dtype=torch.int32),
             )
             if qb_overlap:
                 qb_x, qb_w = rest[0], rest[1]
@@ -1314,25 +1741,436 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
             return outs
 
         jax_op.register_fake(_fake_streamidx_topk_dcp)
-        if jax_op_ts is not None:
-            jax_op_ts.register_fake(
-                functools.partial(_fake_streamidx_topk_dcp, lane_local=True)
-            )
 
-        def op(*args, lane_local: bool = False):
+        def op(*args):
             if rank_tensor is not None:
                 args = (*args, rank_tensor)
             if lane_tensor is not None:
                 args = (*args, lane_tensor)
-            if lane_local:
-                assert jax_op_ts is not None, "built without with_ts"
-                new_cache, local_topk, *rest = jax_op_ts(*args)
-            else:
-                new_cache, local_topk, *rest = jax_op(*args)
+            new_cache, local_topk, *rest = jax_op(*args)
             args[2].copy_(new_cache)
             if qb_overlap:
                 return local_topk, rest[0]
             return local_topk
+
+        return op
+
+    def _build_streamidx_dcp_qb_absorb_op(
+        self, dcp_size: int, interleave_size: int, qb_mode: str
+    ):
+        """`TPU_INDEXER_OVERLAP_QB_ABSORB` variant of `_build_streamidx_dcp_op`.
+
+        Schedules `q_b` under the local SparseCore top-k (`overlap_fn`) and
+        `W_UK` absorption (`absorb_q`) under the Stage-2 SparseCore merge /
+        compaction (`merge_overlap_fn`), returning `(local_topk, q, ql_nope)` so
+        `PallasMLAttentionBackendImpl.forward` skips `_absorb_q` after the
+        indexer wait.
+        """
+        topk = self.topk_tokens
+        mesh = get_or_create_dcp_mesh(axis_name=DCP_AXIS_NAME)
+        chunk_tokens = envs.TPU_STREAMIDX_CHUNK_TOKENS
+        hist_merge = envs.TPU_DCP_INDEXER_HIST_MERGE
+        a2a_merge = envs.TPU_DCP_INDEXER_A2A_MERGE
+        a2a_min_tokens = envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS
+        a2a_small_coll = envs.TPU_DCP_INDEXER_A2A_SMALL_COLL
+        pin_max_tokens = 224
+        small_bucket = (
+            envs.TPU_STREAMIDX_SMALL_BUCKET_BQ,
+            envs.TPU_STREAMIDX_SMALL_BUCKET_BKVP,
+            envs.TPU_STREAMIDX_SMALL_BUCKET_TOKENS,
+        )
+        kv_cache_mode = (
+            envs.VLLM_TPU_INDEXER_KV_CACHE_MODE
+            if envs.is_indexer_kv_cache_mode_explicit()
+            else None
+        )
+        skip_empty_decode = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE
+        skip_empty_decode_chunked = envs.TPU_STREAMIDX_SKIP_EMPTY_DECODE_CHUNKED
+        mixed_bkvp = envs.TPU_STREAMIDX_MIXED_KV_PAGES
+        decode_pack = envs.TPU_STREAMIDX_DECODE_PACK
+        decode_ring = _streamidx_decode_ring()
+        shared_meta = self._shared_meta
+        global_group = None
+        if envs.TPU_IDX_TOPK_SCHED_GROUPS:
+            global_group = register_indexer_layer(self.k_cache.prefix)
+        rank_operand = bool(envs.TPU_DCP_RANK_OPERAND or a2a_small_coll)
+        rank_tensor = dcp_rank_operand() if rank_operand else None
+        small_ag = bool(
+            envs.TPU_DCP_INDEXER_SMALL_AG
+            and envs.TPU_SC_TOPK_DCP_MERGE_FLAT
+            and rank_operand
+        )
+        use_lane = bool(small_ag or a2a_small_coll)
+        lane_tensor = dcp_lane_operand() if use_lane else None
+        k_write_compact = envs.TPU_INDEXER_K_WRITE_COMPACT
+        is_prequant = qb_mode == "prequant"
+
+        qb_fn = {
+            "prequant": _prequantized_matmul_jax,
+            "pallas": _fp8_linear_pallas_jax,
+            "pallas_hbm": _fp8_linear_pallas_hbm_pinned_jax,
+            "xla": _quantized_matmul_jax,
+        }[qb_mode]
+
+        def _absorb_fn(
+            q_out: jax.Array, w_uk_t: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            heads, nope_dim, _ = w_uk_t.shape
+            head_dim = q_out.shape[1] // heads
+            q_nope = q_out.reshape(q_out.shape[0], heads, head_dim)[..., :nope_dim]
+            ql_nope = absorb_q(q_nope, w_uk_t.astype(q_nope.dtype))
+            return q_out, ql_nope
+
+        replicated = jax.sharding.PartitionSpec()
+        sharded = jax.sharding.PartitionSpec(DCP_AXIS_NAME)
+
+        def _impl(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            ov_args: tuple[jax.Array, ...],
+            w_uk_t: jax.Array,
+            rank_ids_arg: jax.Array | None,
+            lane_ids_arg: jax.Array | None = None,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            writer, kv_layout = _resolve_indexer_kv_cache_mode(
+                cache_kv, k_packed, mode=kv_cache_mode
+            )
+            cache_kv = _cp_scatter_indexer_k(
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                mesh=mesh,
+                cp_size=dcp_size,
+                interleave_size=interleave_size,
+                axis_name=DCP_AXIS_NAME,
+                writer=writer,
+                kv_layout=kv_layout,
+                rank_ids=rank_ids_arg,
+                compact=k_write_compact,
+            )
+            q = jax.lax.bitcast_convert_type(q_bytes, jnp.float8_e4m3fn)
+            kv_pages_per_block, queries_per_block = _indexer_block_sizes(
+                q,
+                cache_kv,
+                kv_layout,
+                small_bucket,
+                mixed_bkvp,
+                decode_pack,
+                seq_lens,
+                page_indices,
+                chunk_tokens,
+            )
+            large = _dcp_indexer_a2a_for_bucket(q.shape[0], True, a2a_min_tokens)
+            local_topk, (q_out, ql_nope) = streamindex_topk_dcp(
+                q,
+                weights,
+                cache_kv,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                mesh=mesh,
+                k=topk,
+                compression_ratio=1,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                num_kv_pages_per_block=kv_pages_per_block,
+                num_queries_per_block=queries_per_block,
+                kv_layout=kv_layout,
+                skip_empty_decode=skip_empty_decode,
+                skip_empty_decode_chunked=skip_empty_decode_chunked,
+                chunk_tokens=chunk_tokens,
+                a2a_merge=large and a2a_merge and not hist_merge,
+                hist_merge=large and hist_merge,
+                global_scheduling_group_id=global_group,
+                dcp_rank_ids=rank_ids_arg,
+                dcp_lane_ids=lane_ids_arg,
+                small_all_gather=small_ag,
+                a2a_small_coll=a2a_small_coll,
+                decode_pack=decode_pack,
+                decode_ring=decode_ring,
+                shared_meta=shared_meta,
+                overlap_fn=qb_fn,
+                overlap_args=ov_args,
+                merge_overlap_fn=_absorb_fn,
+                merge_overlap_args=(w_uk_t,),
+                overlap_pin_max_tokens=pin_max_tokens,
+                overlap_out_specs=(replicated, replicated),
+            )
+            return cache_kv, local_topk, q_out, ql_nope
+
+        def _qba_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_x: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_x, qb_w, qb_s),
+                w_uk_t,
+                None,
+            )
+
+        def _qba_rank_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_x: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+            rank_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_x, qb_w, qb_s),
+                w_uk_t,
+                rank_ids,
+            )
+
+        def _qba_rank_lane_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_x: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+            rank_ids: jax.Array,
+            lane_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_x, qb_w, qb_s),
+                w_uk_t,
+                rank_ids,
+                lane_ids,
+            )
+
+        def _qba_pq_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_xq: jax.Array,
+            qb_xs: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_xq, qb_xs, qb_w, qb_s),
+                w_uk_t,
+                None,
+            )
+
+        def _qba_pq_rank_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_xq: jax.Array,
+            qb_xs: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+            rank_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_xq, qb_xs, qb_w, qb_s),
+                w_uk_t,
+                rank_ids,
+            )
+
+        def _qba_pq_rank_lane_jax(
+            q_bytes: jax.Array,
+            weights: jax.Array,
+            cache_kv: jax.Array,
+            k_packed: jax.Array,
+            seq_lens: jax.Array,
+            page_indices: jax.Array,
+            cu_q_lens: jax.Array,
+            distribution: jax.Array,
+            qb_xq: jax.Array,
+            qb_xs: jax.Array,
+            qb_w: jax.Array,
+            qb_s: jax.Array,
+            w_uk_t: jax.Array,
+            rank_ids: jax.Array,
+            lane_ids: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return _impl(
+                q_bytes,
+                weights,
+                cache_kv,
+                k_packed,
+                seq_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                (qb_xq, qb_xs, qb_w, qb_s),
+                w_uk_t,
+                rank_ids,
+                lane_ids,
+            )
+
+        jax_fn = {
+            (False, False, False): _qba_jax,
+            (False, True, False): _qba_rank_jax,
+            (False, True, True): _qba_rank_lane_jax,
+            (True, False, False): _qba_pq_jax,
+            (True, True, False): _qba_pq_rank_jax,
+            (True, True, True): _qba_pq_rank_lane_jax,
+        }[(is_prequant, rank_operand, use_lane)]
+
+        n_qba_specs = 5 if is_prequant else 4
+        op_name = (
+            f"pallas::streamidx_topk_dcp_{self.k_cache.prefix.replace('.', '_')}"
+            f"_qba_{qb_mode}"
+        )
+        jax_op = pcp_streaming_jax_op(
+            op_name,
+            jax_fn,
+            donate_argnums=(2,),
+            mesh=mesh,
+            input_partition_specs=(
+                replicated,  # q_bytes
+                replicated,  # weights
+                sharded,  # cache_kv
+                replicated,  # k_packed
+                replicated,  # seq_lens
+                replicated,  # page_indices
+                replicated,  # cu_q_lens
+                replicated,  # distribution
+                *((replicated,) * n_qba_specs),  # q_b args + w_uk_t
+                *((sharded,) if rank_operand else ()),  # rank ids
+                *((sharded,) if use_lane else ()),  # lane ids
+            ),
+            output_partition_specs=(
+                sharded,  # new cache_kv
+                sharded,  # local_topk
+                replicated,  # q_out
+                replicated,  # ql_nope
+            ),
+        )
+
+        def _fake_qba(
+            q_bytes,
+            weights,
+            cache_kv,
+            k_packed,
+            seq_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            *rest,
+            **kwargs,
+        ):
+            del k_packed, seq_lens, page_indices, cu_q_lens, distribution, kwargs
+            if is_prequant:
+                qb_xq, _, qb_w, _, w_uk_t = rest[:5]
+                q_out = weights.new_empty(
+                    (qb_xq.shape[0], qb_w.shape[1]), dtype=torch.bfloat16
+                )
+                ql_nope = weights.new_empty(
+                    (qb_xq.shape[0], w_uk_t.shape[0], w_uk_t.shape[2]),
+                    dtype=torch.bfloat16,
+                )
+            else:
+                qb_x, qb_w, _, w_uk_t = rest[:4]
+                q_out = qb_x.new_empty((qb_x.shape[0], qb_w.shape[1]))
+                ql_nope = qb_x.new_empty(
+                    (qb_x.shape[0], w_uk_t.shape[0], w_uk_t.shape[2])
+                )
+            return (
+                torch.empty_like(cache_kv),
+                q_bytes.new_empty((q_bytes.shape[0], topk), dtype=torch.int32),
+                q_out,
+                ql_nope,
+            )
+
+        jax_op.register_fake(_fake_qba)
+
+        def op(*args):
+            if rank_tensor is not None:
+                args = (*args, rank_tensor)
+            if lane_tensor is not None:
+                args = (*args, lane_tensor)
+            new_cache, local_topk, q_out, ql_nope = jax_op(*args)
+            args[2].copy_(new_cache)
+            return local_topk, q_out, ql_nope
 
         return op
 
@@ -1343,16 +2181,24 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         k: torch.Tensor,
         weights: torch.Tensor,
         qb_overlap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-        token_split: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        qb_absorb_overlap: tuple[str, tuple[torch.Tensor, ...]] | None = None,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor | None]
+        | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+    ):
         """`qb_overlap=(x, w_q, w_s)` (TPU_INDEXER_QB_OVERLAP) also returns the
         MLA q_b projection of `x`, computed under the SparseCore top-k: a pair
         `(topk, q)`, `q` None where the op did not run (the caller then runs
-        the projection itself). `token_split` (TPU_DCP_MLA_TOKEN_SPLIT): only
-        this lane's rows."""
-        rows, q = self._forward_impl(
-            hidden_states, q_values, k, weights, qb_overlap, token_split
+        the projection itself).
+
+        `qb_absorb_overlap=(mode, args)` (TPU_INDEXER_OVERLAP_QB_ABSORB) also
+        absorbs `W_UK` under the merge wait and returns `(topk, q, ql_nope)`."""
+        rows, q, ql_nope = self._forward_impl(
+            hidden_states, q_values, k, weights, qb_overlap, qb_absorb_overlap
         )
+        if qb_absorb_overlap is not None:
+            return rows, q, ql_nope
         return rows if qb_overlap is None else (rows, q)
 
     def _forward_impl(
@@ -1362,8 +2208,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         k: torch.Tensor,
         weights: torch.Tensor,
         qb_overlap: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
-        token_split: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        qb_absorb_overlap: tuple[str, tuple[torch.Tensor, ...]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         assert q_values.dtype == torch.float8_e4m3fn, (
             f"streamindex_topk expects fp8 q, got {q_values.dtype}"
         )
@@ -1384,13 +2230,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         if isinstance(attn_metadata, dict):
             metadata = attn_metadata.get(self.k_cache.prefix)
         if not isinstance(metadata, AttentionMetadata):
-            return self.topk_indices_buffer, None
+            return self.topk_indices_buffer, None, None
 
         # uint8 [num_blocks, block_size_per_kv_packing, kv_packing, lkv_dim],
         # lkv_dim = head_dim + 1 padded to a 128 multiple
         kv_cache = self.k_cache.kv_cache
         if kv_cache.numel() == 0:
-            return self.topk_indices_buffer, None
+            return self.topk_indices_buffer, None, None
 
         seq_lens = metadata.seq_lens
         page_indices = metadata.block_tables
@@ -1399,22 +2245,46 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         distribution = torch.stack([rd[0], rd[0], rd[2]])
 
         q_b_out = None
-        num_rows = hidden_states.shape[0]
+        ql_nope_out = None
+        qba_ops = getattr(self, "topk_op_dcp_qb_absorb", None)
         topk_op_dcp_qb = getattr(self, "topk_op_dcp_qb", None)
-        if token_split:
-            assert self.topk_op_dcp is not None
-            topk_indices = self.topk_op_dcp(
-                q_values.view(torch.uint8),
-                weights,
-                kv_cache,
-                k_quant_packed,
-                seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
-                lane_local=True,
-            )
-            num_rows = num_rows // self.ts_lanes
+        if qb_absorb_overlap is not None and qba_ops:
+            qb_mode, qba_args = qb_absorb_overlap
+            qba_op = qba_ops.get(qb_mode)
+            if qba_op is not None:
+                topk_indices, q_b_out, ql_nope_out = qba_op(
+                    q_values.view(torch.uint8),
+                    weights,
+                    kv_cache,
+                    k_quant_packed,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                    *qba_args,
+                )
+            elif self.topk_op_dcp is not None:
+                topk_indices = self.topk_op_dcp(
+                    q_values.view(torch.uint8),
+                    weights,
+                    kv_cache,
+                    k_quant_packed,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                )
+            else:
+                topk_indices = self.topk_op(
+                    q_values.view(torch.uint8),
+                    weights,
+                    kv_cache,
+                    k_quant_packed,
+                    seq_lens,
+                    page_indices,
+                    cu_q_lens,
+                    distribution,
+                )
         elif qb_overlap is not None and topk_op_dcp_qb is not None:
             # Same op plus the MLA q_b projection, run under the top-k.
             topk_indices, q_b_out = topk_op_dcp_qb(
@@ -1459,14 +2329,14 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         # The top-k ops return a (topk, q) pair only with a q_b layer, which
         # this path never passes.
         rows = self._write_topk_rows(
-            num_rows,
+            hidden_states.shape[0],
             topk_indices,  # pyrefly: ignore[bad-argument-type]
         )
         if envs.TPU_INDEXER_TOPK_SHARED_READ:
             # Read back what the skip_topk layers will read, so the attention
             # index prep is one CSE class across them.
-            return self.topk_indices_buffer, q_b_out
-        return rows, q_b_out
+            return self.topk_indices_buffer, q_b_out, ql_nope_out
+        return rows, q_b_out, ql_nope_out
 
     def _write_topk_rows(
         self, num_tokens: int, topk_indices: torch.Tensor
@@ -1634,7 +2504,7 @@ class VllmTPUIndexer(Indexer):
             synchronize_tensors(updated)
         self._rope_neox_permuted = True
 
-    # Widens Indexer.forward: an optional q_b_layer, and (topk, q) when given.
+    # Widens Indexer.forward: an optional q_b_layer (plus optional w_uk_t / q_c_fp8).
     def forward(  # pyrefly: ignore[bad-override]
         self,
         hidden_states: torch.Tensor,
@@ -1642,14 +2512,23 @@ class VllmTPUIndexer(Indexer):
         positions,
         rotary_emb,
         q_b_layer: torch.nn.Module | None = None,
-        token_split: bool = False,
         kw: torch.Tensor | None = None,
         q_index: torch.Tensor | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        w_uk_t: torch.Tensor | None = None,
+        q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> (
+        torch.Tensor
+        | tuple[torch.Tensor, torch.Tensor | None]
+        | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+    ):
         """`q_b_layer` (TPU_INDEXER_QB_OVERLAP): also return `q_b_layer(qr)`,
         run inside the top-k op, as `(topk, q)`; `q` None where the op could
-        not take it (the caller runs `q_b_layer` itself). `token_split`
-        (TPU_DCP_MLA_TOKEN_SPLIT, no `q_b_layer`): this lane's rows only.
+        not take it (the caller runs `q_b_layer` itself).
+
+        `w_uk_t` (TPU_INDEXER_OVERLAP_QB_ABSORB): also absorb `W_UK` inside the
+        top-k op's merge wait and return `(topk, q, ql_nope)`; `q` and `ql_nope`
+        are None where the op could not take it. When `q_c_fp8` is provided
+        (TPU_FUSED_NORM_QKVA), `q_b` uses `_prequantized_matmul_jax` directly.
 
         `kw` (TPU_PREFILL_SEQ_PARALLEL): `wk_weights_proj` of every token of
         the step, computed by the caller; `hidden_states` then holds only this
@@ -1687,7 +2566,15 @@ class VllmTPUIndexer(Indexer):
             q_fp8, q_scale = qprep_op(q.reshape(-1, self.n_head * self.head_dim), c, s_)
             q_scale = q_scale.view(-1, self.n_head, 1)
             return self._finish_forward(
-                hidden_states, qr, q_fp8, q_scale, k, weights, q_b_layer, token_split
+                hidden_states,
+                qr,
+                q_fp8,
+                q_scale,
+                k,
+                weights,
+                q_b_layer,
+                w_uk_t=w_uk_t,
+                q_c_fp8=q_c_fp8,
             )
         if permuted and rope_half_split_leading_supported(rotary_emb):
             # Half-split columns: rope the whole head in place, no split/cat.
@@ -1727,11 +2614,29 @@ class VllmTPUIndexer(Indexer):
         q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
         q_scale = q_scale.view(-1, self.n_head, 1)
         return self._finish_forward(
-            hidden_states, qr, q_fp8, q_scale, k, weights, q_b_layer, token_split
+            hidden_states,
+            qr,
+            q_fp8,
+            q_scale,
+            k,
+            weights,
+            q_b_layer,
+            w_uk_t=w_uk_t,
+            q_c_fp8=q_c_fp8,
         )
 
     def _finish_forward(
-        self, hidden_states, qr, q_fp8, q_scale, k, weights, q_b_layer, token_split
+        self,
+        hidden_states,
+        qr,
+        q_fp8,
+        q_scale,
+        k,
+        weights,
+        q_b_layer,
+        *,
+        w_uk_t=None,
+        q_c_fp8=None,
     ):
         # q_scale is fp32, so fold it in and cast back: the kernel expects the
         # weights in the activation dtype.
@@ -1741,9 +2646,28 @@ class VllmTPUIndexer(Indexer):
         )
         weights = weights.squeeze(-1).to(weights_dtype)
 
-        if token_split:
-            assert q_b_layer is None
-            return self.indexer_op(hidden_states, q_fp8, k, weights, token_split=True)
+        if w_uk_t is not None:
+            if q_b_layer is None:
+                return self.indexer_op(hidden_states, q_fp8, k, weights), None, None
+            operands = _qb_absorb_operands(q_b_layer, use_prequant=q_c_fp8 is not None)
+            if operands is None:
+                return self.indexer_op(hidden_states, q_fp8, k, weights), None, None
+            qb_w, qb_s, qb_mode = operands
+            if qb_mode == "prequant":
+                assert q_c_fp8 is not None
+                qb_xq, qb_xs = q_c_fp8
+                qba_args: tuple[torch.Tensor, ...] = (qb_xq, qb_xs, qb_w, qb_s, w_uk_t)
+            else:
+                qb_x = qr.reshape(-1, qr.shape[-1])
+                qba_args = (qb_x, qb_w, qb_s, w_uk_t)
+            return self.indexer_op(
+                hidden_states,
+                q_fp8,
+                k,
+                weights,
+                qb_absorb_overlap=(qb_mode, qba_args),
+            )
+
         if q_b_layer is None:
             return self.indexer_op(hidden_states, q_fp8, k, weights)
         operands = _qb_overlap_operands(q_b_layer)
@@ -2200,29 +3124,6 @@ class VllmTPUMLAAttention(MLAAttention):
             elif hasattr(self.kv_b_proj, key):
                 delattr(self.kv_b_proj, key)
 
-        # TPU_DCP_MLA_TOKEN_SPLIT: every TP rank's heads in the wrapper's
-        # `dcp_token_split.head_order` (see there).
-        self.W_UK_T_ts = None
-        self.W_UK_T_ts_scale = None
-        self.W_UV_ts = None
-        self.W_UV_ts_scale = None
-        order = getattr(self, "token_split_head_order", None)
-        if order is not None and self.dcp_q_replicate:
-            tp_group = get_tp_group()
-            index = torch.tensor(order, dtype=torch.int64)
-
-            def _all_heads(t):
-                if t is None:
-                    return None
-                return _index_select_bits(
-                    tp_group.all_gather(t.contiguous(), dim=0), 0, index
-                )
-
-            self.W_UK_T_ts = _all_heads(self.W_UK_T)
-            self.W_UK_T_ts_scale = _all_heads(getattr(self, "W_UK_T_scale", None))
-            self.W_UV_ts = _all_heads(self.W_UV)
-            self.W_UV_ts_scale = _all_heads(getattr(self, "W_UV_scale", None))
-
         if self.W_UK_T.device.type == "tpu":
             tensors = [self.W_UK_T, self.W_UV]
             if hasattr(self, "W_UK_T_scale"):
@@ -2236,10 +3137,6 @@ class VllmTPUMLAAttention(MLAAttention):
                     self.W_UV_dcp_qrep_scale,
                     self.W_O_dcp_qrep,
                     self.W_O_dcp_qrep_scale,
-                    self.W_UK_T_ts,
-                    self.W_UK_T_ts_scale,
-                    self.W_UV_ts,
-                    self.W_UV_ts_scale,
                 )
                 if t is not None
             )
@@ -2257,19 +3154,10 @@ class VllmTPUMLAAttention(MLAAttention):
         self.sparse_mla_dcp_rope_op = None
         self.sparse_mla_dcp_send_op = None
         self.sparse_mla_dcp_fused_op = None
-        self.sparse_mla_dcp_ts_op = None
-        self.ts_lane_a2a_op = None
         if dcp_size > 1:
             self.sparse_mla_dcp_op = impl._build_sparse_mla_dcp_op(
                 self, dcp_size, impl.dcp_interleave_size
             )
-            if self.W_UK_T_ts is not None:
-                self.sparse_mla_dcp_ts_op = impl._build_sparse_mla_dcp_op(
-                    self, dcp_size, impl.dcp_interleave_size, lane_split=True
-                )
-                self.ts_lane_a2a_op = dcp_token_split.get_lane_all_to_all_op(
-                    impl._dcp_mesh, DCP_LANE_AXIS_NAME
-                )
             # TPU_MLA_DECODE_PROLOGUE: the variant that takes the raw q head
             # and ropes q_pe in the attention kernel (query replication only).
             if envs.TPU_MLA_DECODE_PROLOGUE and self.dcp_q_replicate:
@@ -2324,7 +3212,7 @@ class VllmTPUMLAAttention(MLAAttention):
             output=output,
             topk_indices=kwargs.get("topk_indices"),
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
-            token_split=kwargs.get("token_split", False),
+            ql_nope_absorbed=kwargs.get("ql_nope_absorbed"),
             skip_uv=kwargs.get("skip_uv", False),
         )
 
@@ -2340,6 +3228,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
     # prefill_token_split (TPU_PREFILL_LATENT_GATHER_FP8).
     _nq_slot: PrequantSlot | None
     _nq_qb_slot: PrequantSlot | None
+    _qb_pairs_op_pq: Any = None
+    _qb_pairs_op_bf16: Any = None
     fp8_q_latent_projections: int
 
     def __init__(
@@ -2471,52 +3361,39 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     f"{self.qk_nope_head_dim} + {self.qk_rope_head_dim}"
                 )
 
+        indexer_dcp_size = getattr(
+            self.indexer,
+            "dcp_size",
+            getattr(getattr(self.indexer, "indexer_op", None), "dcp_size", 1),
+        )
+        self.qb_absorb_overlap = bool(
+            envs.TPU_INDEXER_OVERLAP_QB_ABSORB
+            and not envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+            and self.is_sparse
+            and self.indexer is not None
+            and indexer_dcp_size > 1
+            and not self.skip_topk
+            and self.q_lora_rank is not None
+        )
         # TPU_INDEXER_QB_OVERLAP: hand q_b to the indexer, which runs it under
-        # its SparseCore top-k (`VllmTPUSparseAttnIndexer.forward_oot`).
+        # its SparseCore top-k (`VllmTPUSparseAttnIndexer.forward_oot`). Kept
+        # False when `qb_absorb_overlap` is active so `rmsnorm.arm_norm_qkva`
+        # still emits prequantized `q_c_fp8` on decode buckets.
         self.qb_overlap = bool(
             envs.TPU_INDEXER_QB_OVERLAP
+            and not self.qb_absorb_overlap
             and self.is_sparse
             and self.indexer is not None
             and not self.skip_topk
             and self.q_lora_rank is not None
         )
 
-        # TPU_DCP_MLA_TOKEN_SPLIT (prototype): backbone layers with query
-        # replication over more than one DCP lane; on once the post-load hook
-        # (registered after the rope permutes) has built the 64-head q_b.
-        self.token_split = False
-        self.ts_lanes = 1
-        ts_layer = (
-            envs.TPU_DCP_MLA_TOKEN_SPLIT
-            and self.q_lora_rank is not None
-            and not _is_draft_prefix(prefix)
-        )
-        if ts_layer and not self.mla_attn.dcp_q_replicate:
-            logger.warning_once(
-                "TPU_DCP_MLA_TOKEN_SPLIT needs query replication "
-                "(VLLM_DCP_Q_REPLICATE); off"
-            )
-        if ts_layer and self.mla_attn.dcp_q_replicate:
-            _check_token_split_env()
-            from vllm.distributed import get_tensor_model_parallel_world_size
-
-            lanes = get_tensor_model_parallel_world_size() // self.dcp_group_size
-            if lanes <= 1:
-                logger.warning_once(
-                    "TPU_DCP_MLA_TOKEN_SPLIT needs more than one DCP lane "
-                    "(tp // dcp > 1); off"
-                )
-            else:
-                self.ts_lanes = lanes
-                # pyrefly: ignore[bad-argument-type]
-                self.mla_attn.token_split_head_order = dcp_token_split.head_order(
-                    self.dcp_group_size, lanes, self.num_heads
-                )
-
         # TPU_MLA_ROPE_NEOX_PERMUTE: set once the q / k_pe projection columns
         # are in half-split order, which is what switches `forward` to NeoX
         # rope -- the two can never disagree.
         self._rope_neox_permuted = False
+        self._qb_pairs_op_pq: Any = None
+        self._qb_pairs_op_bf16: Any = None
         # Both permutes are on by default; a rope they cannot reorder keeps
         # the interleaved layout unless the env was set explicitly.
         if envs.TPU_MLA_ROPE_NEOX_PERMUTE:
@@ -2541,73 +3418,6 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     "indexer rope head (indexer_rope_interleave); got "
                     f"{type(self.indexer_rope_emb).__name__} is_neox_style={neox}"
                 )
-        if self.ts_lanes > 1:
-            hooks = self.mla_attn.__dict__.setdefault("post_load_hooks", [])
-            hooks.append(self.build_token_split_q)
-
-    def build_token_split_q(self) -> None:
-        """TPU_DCP_MLA_TOKEN_SPLIT: the q projection over every head in
-        `dcp_token_split.head_order`, from the processed (rope-permuted) q_b."""
-        layer = self._q_proj_layer()
-        assert layer is not None
-        if getattr(layer, PREQUANT_ATTR, None) is not None:
-            logger.warning_once(
-                "TPU_DCP_MLA_TOKEN_SPLIT: q_b takes a prequantized input; off"
-            )
-            # Drop what the load built for it, so no HBM stays on a dead path.
-            for name in (
-                "W_UK_T_ts",
-                "W_UK_T_ts_scale",
-                "W_UV_ts",
-                "W_UV_ts_scale",
-                "sparse_mla_dcp_ts_op",
-                "ts_lane_a2a_op",
-            ):
-                setattr(self.mla_attn, name, None)
-            return
-        if self.mla_attn.W_UK_T_ts is None:
-            return
-        index = dcp_token_split.q_column_index(
-            self.dcp_group_size, self.ts_lanes, self.num_heads, self.qk_head_dim
-        )
-        q_b_ts = _gather_linear_output_channels(layer, get_tp_group(), index)
-        # Plain attribute: not a submodule of the model.
-        self.__dict__["q_b_ts"] = q_b_ts
-        # Parameter names each side retains of the other's q projection.
-        self._ts_qb_names = tuple(n for n, _ in layer.named_parameters(recurse=False))
-        self._ts_qb_ts_names = tuple(
-            n for n, p in q_b_ts._parameters.items() if p is not None
-        )
-        self.ts_rank = dcp_rank_operand()
-        self.ts_lane = dcp_lane_operand()
-        self.token_split = True
-
-    def _token_split_applies(
-        self, num_tokens: int, prefill_group, llama_4_scaling
-    ) -> bool:
-        """TPU_DCP_MLA_TOKEN_SPLIT for this bucket, fixed at trace time: the
-        backbone is traced once per bucket; the MTP drafter never splits."""
-        if not getattr(self, "token_split", False) or not self.is_sparse:
-            return False
-        if prefill_group is not None or llama_4_scaling is not None:
-            return False
-        if self.kimi_preprocess is not None:
-            return False
-        if vllm_compilation_backends.model_tag != "backbone":
-            return False
-        if num_tokens <= envs.bucket_gate_edge(envs.TPU_DCP_MLA_TOKEN_SPLIT_MIN_TOKENS):
-            return False
-        # Only where the indexer's lane split (hist merge) gives lane-local rows.
-        return _indexer_lane_split_takes(
-            num_tokens,
-            self.ts_lanes,
-            self.dcp_group_size,
-            enabled=envs.TPU_DCP_INDEXER_LANE_SPLIT,
-            hist_merge=envs.TPU_DCP_INDEXER_HIST_MERGE,
-            a2a_merge=False,
-            a2a_min_tokens=envs.TPU_DCP_INDEXER_A2A_MIN_TOKENS,
-            min_tokens=envs.TPU_DCP_INDEXER_LANE_SPLIT_MIN_TOKENS,
-        )
 
     def permute_rope_to_half_split(self) -> None:
         """Put the q and k_pe rope columns in half-split order (see
@@ -2647,36 +3457,92 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         permute_linear_output_channels(kv_layer, kv_index)
         self._rope_neox_permuted = True
 
-    def _norm_and_gather_latents(self, qkv_lora, hidden_states, tokens, token_split):
+    def _want_fused_qb_flat_q(self) -> bool:
+        return (
+            bool(getattr(self, "is_sparse", False))
+            and bool(getattr(self, "dcp_q_replicate", False))
+            and bool(envs.TPU_MLA_SPARSE_SPLIT_Q)
+            and fused_qb_flat_q_enabled(self.mla_attn)
+        )
+
+    def _norm_and_gather_latents(
+        self, qkv_lora, hidden_states, tokens, token_split, llama_4_scaling=None
+    ):
         """TPU_PREFILL_LATENT_NORMS_LOCAL: the q and kv latent RMSNorms on this
         core's rows, before the all-gather (they work on each row alone), then
         one all-gather of the normed q latent, the normed kv latent, k_pe and
         the indexer keys. Returns q_c, kv_c_normed, k_pe, the indexer's
-        keyword arguments and q: None, or with TPU_PREFILL_LATENT_GATHER_FP8
-        q_b_proj's output from the gathered fp8 q latent (q_c is then None; a
-        layer with its own indexer also gets the indexer's wq_b output from
-        it, as the `q_index` keyword)."""
+        keyword arguments, q, and ql_nope_absorbed (non-None only when
+        TPU_PREFILL_FUSED_QB_ABSORB runs fused q_b_proj + absorb_q_head)."""
         q_c, kv_c, k_pe = qkv_lora.split(
             [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
         assert self.q_a_layernorm is not None
         parts = [self.q_a_layernorm(q_c), self.kv_a_layernorm(kv_c), k_pe]
         count = getattr(self, "fp8_q_latent_projections", 0)
-        if token_split.quantized_gather and count:
+        want_quant = bool(getattr(token_split, "quantized_gather", False))
+        want_fused = bool(getattr(token_split, "fused_qb_absorb", False))
+        w_uk_t = (
+            _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+            if (
+                want_fused
+                and count
+                and envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                and self.dcp_q_replicate
+                and getattr(self, "decode_prologue", False)
+                and getattr(self, "_rope_neox_permuted", False)
+                and llama_4_scaling is None
+                and self.qk_head_dim % 128 == 0
+                and vllm_compilation_backends.model_tag == "backbone"
+                and tokens > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+            )
+            else None
+        )
+        if count and (w_uk_t is not None or want_quant):
             projections = self._q_latent_projection_modules()
+            flat_kw = (
+                {"flat_out": True}
+                if (
+                    w_uk_t is not None
+                    and getattr(token_split, "fused_qb_absorb_flat", False)
+                    and self._want_fused_qb_flat_q()
+                )
+                else {}
+            )
             if count == 1:
+                if w_uk_t is not None:
+                    ql_nope, q_pe, kv_c_normed, k_pe = (
+                        token_split.gather_quantized_absorb_columns(
+                            tokens, projections, w_uk_t, *parts, **flat_kw
+                        )
+                    )
+                    return None, kv_c_normed, k_pe, {}, q_pe, ql_nope
                 q, kv_c_normed, k_pe = token_split.gather_quantized_columns(
                     tokens, projections, *parts
                 )
-                return None, kv_c_normed, k_pe, {}, q
+                return None, kv_c_normed, k_pe, {}, q, None
             assert self.indexer is not None
             parts.append(
                 cast(VllmTPUIndexer, self.indexer).wk_weights_proj(hidden_states)[0]
             )
+            if w_uk_t is not None:
+                ql_nope, q_pe, q_index, kv_c_normed, k_pe, kw = (
+                    token_split.gather_quantized_absorb_columns(
+                        tokens, projections, w_uk_t, *parts, **flat_kw
+                    )
+                )
+                return (
+                    None,
+                    kv_c_normed,
+                    k_pe,
+                    {"kw": kw, "q_index": q_index},
+                    q_pe,
+                    ql_nope,
+                )
             q, q_index, kv_c_normed, k_pe, kw = token_split.gather_quantized_columns(
                 tokens, projections, *parts
             )
-            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_index}, q
+            return None, kv_c_normed, k_pe, {"kw": kw, "q_index": q_index}, q, None
         if self._reads_indexer_keys():
             assert self.indexer is not None
             parts.append(
@@ -2684,7 +3550,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             )
         gathered = token_split.gather_columns(tokens, *parts)
         index_kw = {"kw": gathered[3]} if len(gathered) > 3 else {}
-        return gathered[0], gathered[1], gathered[2], index_kw, None
+        return gathered[0], gathered[1], gathered[2], index_kw, None, None
 
     def _q_latent_projection_modules(self) -> tuple:
         """The projections that read the normed q latent: q_b_proj, and the
@@ -2729,6 +3595,119 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
 
+    def _qb_pairs_rank_args(self) -> tuple[torch.Tensor, ...]:
+        return (cast(torch.Tensor, getattr(self, "_qb_pairs_rank")),)
+
+    def _qb_pairs_retained_buffers(self) -> tuple[torch.Tensor, ...]:
+        sqb = getattr(self, "_qb_pairs_sqb", None)
+        if sqb is None:
+            return self._qb_pairs_rank_args()
+        return (*self._qb_pairs_rank_args(), cast(torch.Tensor, sqb))
+
+    def _project_standalone_prequant_q_b(
+        self,
+        q_c: torch.Tensor | None,
+        q_c_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        llama_4_scaling: torch.Tensor | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Project ``q_c`` via decode fused q_b absorb (chip-pairs or single) or plain q_b_proj."""
+        assert self.q_b_proj is not None
+        decode_fused_min = envs.TPU_DECODE_FUSED_QB_ABSORB_MIN_TOKENS
+        qb_pairs_pq = getattr(self, "_qb_pairs_op_pq", None)
+        qb_pairs_bf16 = getattr(self, "_qb_pairs_op_bf16", None)
+        base_ok = (
+            decode_fused_min > 0
+            and self.dcp_q_replicate
+            and getattr(self, "decode_prologue", False)
+            and getattr(self, "_rope_neox_permuted", False)
+            and llama_4_scaling is None
+            and self.qk_head_dim % 128 == 0
+            and (
+                vllm_compilation_backends.model_tag == "backbone"
+                or qb_pairs_pq is not None
+            )
+        )
+        if base_ok and q_c_fp8 is not None:
+            w_uk_t_dec = (
+                _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                if (
+                    q_c_fp8[0].device.type == "tpu"
+                    and q_c_fp8[0].dim() == 2
+                    and q_c_fp8[0].shape[0] > envs.bucket_gate_edge(decode_fused_min)
+                )
+                else None
+            )
+            operands_dec = (
+                _qb_absorb_operands(self.q_b_proj, use_prequant=True)
+                if w_uk_t_dec is not None
+                else None
+            )
+            if (
+                w_uk_t_dec is not None
+                and operands_dec is not None
+                and operands_dec[2] == "prequant"
+            ):
+                qb_w, qb_s, _ = operands_dec
+                qb_xq, qb_xs = q_c_fp8
+                if qb_pairs_pq is not None and qb_xq.shape[0] <= 128:
+                    sqb_arg = cast(torch.Tensor, getattr(self, "_qb_pairs_sqb", qb_s))
+                    ql_nope, q_pe = qb_pairs_pq(
+                        qb_xq,
+                        qb_xs,
+                        qb_w,
+                        sqb_arg,
+                        w_uk_t_dec,
+                        *self._qb_pairs_rank_args(),
+                    )
+                    if sqb_arg is not qb_s:
+                        q_pe = _retain_buffers(q_pe, qb_s)
+                    return ql_nope, q_pe
+                ql_nope, q_pe = _STANDALONE_PREQUANT_FUSED_QB_ABSORB_OP(
+                    qb_xq, qb_xs, qb_w, qb_s, w_uk_t_dec
+                )
+                if qb_pairs_pq is not None:
+                    q_pe = _retain_buffers(q_pe, *self._qb_pairs_retained_buffers())
+                return ql_nope, q_pe
+        elif (
+            base_ok
+            and q_c is not None
+            and q_c_fp8 is None
+            and qb_pairs_bf16 is not None
+            and q_c.device.type == "tpu"
+            and q_c.dtype == torch.bfloat16
+            and q_c.dim() == 2
+            and q_c.shape[0] > envs.bucket_gate_edge(decode_fused_min)
+            and q_c.shape[0] <= 128
+        ):
+            w_uk_t_dec = _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+            operands_dec = (
+                _qb_absorb_operands(self.q_b_proj, use_prequant=True)
+                if w_uk_t_dec is not None
+                else None
+            )
+            if (
+                w_uk_t_dec is not None
+                and operands_dec is not None
+                and operands_dec[2] == "prequant"
+            ):
+                qb_w, qb_s, _ = operands_dec
+                sqb_arg = cast(torch.Tensor, getattr(self, "_qb_pairs_sqb", qb_s))
+                ql_nope, q_pe = qb_pairs_bf16(
+                    q_c, qb_w, sqb_arg, w_uk_t_dec, *self._qb_pairs_rank_args()
+                )
+                if sqb_arg is not qb_s:
+                    q_pe = _retain_buffers(q_pe, qb_s)
+                return ql_nope, q_pe
+        assert q_c is not None
+        qb_slot = getattr(self, "_nq_qb_slot", None)
+        if q_c_fp8 is not None and qb_slot is not None:
+            # q_b_proj's XLA matmul takes the norm's fp8 q_c.
+            qb_slot.value = q_c_fp8
+        q_out = self.q_b_proj(q_c)[0]
+        if qb_pairs_pq is not None:
+            q_out = _retain_buffers(q_out, *self._qb_pairs_retained_buffers())
+        return None, q_out
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         if hasattr(super(), "process_weights_after_loading"):
             # torch's stubs resolve this hasattr-guarded method as a Tensor.
@@ -2757,12 +3736,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         k_pe = None
         output_gate = None
         early_topk = None
-        # TPU_DCP_MLA_TOKEN_SPLIT; not on a sequence-parallel step, whose
-        # hidden_states hold only this core's rows.
-        lane_token_split = token_split is None and self._token_split_applies(
-            hidden_states.shape[0], prefill_group, llama_4_scaling
-        )
-        lanes = self.ts_lanes if lane_token_split else 1
+        ql_nope_absorbed = None
+        used_standalone_prequant_qb = False
         index_kw: dict[str, torch.Tensor] = {}
         # TPU_FUSED_NORM_QKVA: at decode buckets the input norm already ran
         # fused_qkv_a_proj and the latent norms (rmsnorm.arm_norm_qkva).
@@ -2808,8 +3783,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     if len(prologue) > 3:
                         q_c_fp8 = (prologue[3], prologue[4])
                     # The other side of the rows branch reads these; lift them.
-                    q_c = _retain_buffers(
-                        q_c,
+                    assert kv_c_normed is not None
+                    kv_c_normed = _retain_buffers(
+                        kv_c_normed,
                         cast(torch.Tensor, self.fused_qkv_a_proj.weight),
                         cast(torch.Tensor, self.fused_qkv_a_proj.weight_scale),
                         cast(torch.Tensor, self.q_a_layernorm.weight),
@@ -2823,8 +3799,19 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     and envs.TPU_PREFILL_LATENT_NORMS_LOCAL
                     and not self.gate_is_fused
                 ):
-                    q_c, kv_c_normed, k_pe, index_kw, q = self._norm_and_gather_latents(
-                        qkv_lora, hidden_states, positions.shape[0], token_split
+                    (
+                        q_c,
+                        kv_c_normed,
+                        k_pe,
+                        index_kw,
+                        q,
+                        ql_nope_absorbed,
+                    ) = self._norm_and_gather_latents(
+                        qkv_lora,
+                        hidden_states,
+                        positions.shape[0],
+                        token_split,
+                        llama_4_scaling=llama_4_scaling,
                     )
                     qkv_lora = None
                 elif token_split is not None and self._reads_indexer_keys():
@@ -2859,19 +3846,33 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                             dim=-1,
                         )
                     q_c = self.q_a_layernorm(q_c)
-                if getattr(self, "token_split", False) and q_c is not None:
-                    # Lift the rank and lane operands here on both sides, before
-                    # any op that captures them, so both name them alike.
-                    q_c = _retain_buffers(q_c, self.ts_rank, self.ts_lane)
-                if lane_token_split:
-                    assert q_c is not None
-                    # This lane's tokens, every head (the q_b overlap is off here).
-                    q_c_lane = dcp_token_split.lane_rows(q_c, self.ts_lane, lanes)
-                    # A LinearBase kept in __dict__, so typed as a Tensor.
-                    q_b_ts = cast(Any, self.q_b_ts)
-                    q = q_b_ts.quant_method.apply(
-                        q_b_ts, q_c_lane, getattr(q_b_ts, "bias", None)
+                w_uk_t_ov = None
+                if (
+                    q is None
+                    and getattr(self, "qb_absorb_overlap", False)
+                    and self.kimi_preprocess is None
+                    and llama_4_scaling is None
+                    and not (envs.TPU_QB_OVERLAP_HONORS_SKIP_TOPK and self.skip_topk)
+                ):
+                    w_uk_t_ov = _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                if w_uk_t_ov is not None:
+                    assert self.indexer is not None
+                    early_topk, q, ql_nope_absorbed = self.indexer(
+                        hidden_states,
+                        q_c,
+                        positions,
+                        self.indexer_rope_emb,
+                        q_b_layer=self.q_b_proj,
+                        w_uk_t=w_uk_t_ov,
+                        q_c_fp8=q_c_fp8,
+                        **index_kw,
                     )
+                    if q is None:
+                        qb_slot = getattr(self, "_nq_qb_slot", None)
+                        if q_c_fp8 is not None and qb_slot is not None:
+                            qb_slot.value = q_c_fp8
+                        q = self.q_b_proj(q_c)[0]
+                        ql_nope_absorbed = None
                 elif q is None and (
                     getattr(self, "qb_overlap", False)
                     and self.kimi_preprocess is None
@@ -2890,11 +3891,53 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                     if q is None:
                         q = self.q_b_proj(q_c)[0]
                 elif q is None:
-                    qb_slot = getattr(self, "_nq_qb_slot", None)
-                    if q_c_fp8 is not None and qb_slot is not None:
-                        # q_b_proj's XLA matmul takes the norm's fp8 q_c.
-                        qb_slot.value = q_c_fp8
-                    q = self.q_b_proj(q_c)[0]
+                    w_uk_t_standalone = (
+                        _w_uk_t_for_absorb(self.mla_attn, self.dcp_q_replicate)
+                        if (
+                            envs.TPU_PREFILL_FUSED_QB_ABSORB
+                            and (
+                                envs.TPU_MLA_ABSORB_Q_FROM_HEAD
+                                or envs.environment_variables[
+                                    "TPU_MLA_ABSORB_Q_FROM_HEAD"
+                                ]()
+                            )
+                            and self.dcp_q_replicate
+                            and getattr(self, "decode_prologue", False)
+                            and getattr(self, "_rope_neox_permuted", False)
+                            and llama_4_scaling is None
+                            and self.qk_head_dim % 128 == 0
+                            and vllm_compilation_backends.model_tag == "backbone"
+                            and q_c is not None
+                            and q_c_fp8 is None
+                            and q_c.device.type == "tpu"
+                            and q_c.dtype == torch.bfloat16
+                            and q_c.dim() == 2
+                            and q_c.shape[0]
+                            > envs.bucket_gate_edge(ABSORB_Q_MIN_TOKENS)
+                            and is_xla_fp8_projection(self.q_b_proj)
+                            and getattr(self.q_b_proj, PREQUANT_ATTR, None) is None
+                        )
+                        else None
+                    )
+                    if w_uk_t_standalone is not None:
+                        standalone_op = (
+                            _STANDALONE_FUSED_QB_ABSORB_FLAT_OP
+                            if self._want_fused_qb_flat_q()
+                            else _STANDALONE_FUSED_QB_ABSORB_OP
+                        )
+                        ql_nope_absorbed, q = standalone_op(
+                            q_c,
+                            cast(torch.Tensor, self.q_b_proj.weight),
+                            cast(torch.Tensor, self.q_b_proj.weight_scale),
+                            w_uk_t_standalone,
+                        )
+                    else:
+                        used_standalone_prequant_qb = True
+                        ql_nope_absorbed, q = (
+                            self._project_standalone_prequant_q_b(
+                                q_c, q_c_fp8, llama_4_scaling
+                            )
+                        )
             else:
                 assert self.kv_a_proj_with_mqa is not None, (
                     "kv_a_proj_with_mqa is required when q_lora_rank is None"
@@ -2914,25 +3957,43 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
-        q = q.view(-1, self.num_heads * self.dcp_group_size * lanes, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-
-        # Add head dim of 1 to k_pe
-        assert k_pe is not None
-        k_pe = k_pe.unsqueeze(1)
-
+        if getattr(self, "_qb_pairs_op_pq", None) is not None and not used_standalone_prequant_qb:
+            q = _retain_buffers(q, *self._qb_pairs_retained_buffers())
         q_rope_table = None
         fold_q_rope = (
             getattr(self, "decode_prologue", False)
             and getattr(self, "_rope_neox_permuted", False)
             and llama_4_scaling is None
-            and not lane_token_split
         )
+        fused_qb = ql_nope_absorbed is not None and (
+            q.dim() == 3 or ql_nope_absorbed.dim() == 2
+        )
+        if fused_qb:
+            # TPU_PREFILL_FUSED_QB_ABSORB: q already holds the 128 tail lanes
+            # per head ([T, H, 128] or flat [T, H * 128]) and ql_nope_absorbed
+            # holds [T, H, kv_lora_rank] or flat [T, H * kv_lora_rank].
+            q_nope = q_pe = q
+        else:
+            q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
+
+        # Add head dim of 1 to k_pe
+        assert k_pe is not None
+        k_pe = k_pe.unsqueeze(1)
+
         if fold_q_rope:
-            # k_pe exactly as below (the unused q half is dead code to XLA);
-            # q_pe is roped in the attention kernel from the raw q head.
+            # k_pe exactly as below (the unused q half is dead code to XLA;
+            # under TPU_PREFILL_FUSED_QB_ABSORB it is k_pe's own, so q is not
+            # read); q_pe is roped in the attention kernel from the raw q head.
             k_pe_dtype = k_pe.dtype
-            _, k_pe = rope_half_split(self.rotary_emb, positions, q_pe, k_pe)
+            _, k_pe = rope_half_split(
+                self.rotary_emb,
+                positions,
+                k_pe if fused_qb else q_pe,
+                k_pe,
+            )
             assert k_pe is not None
             k_pe = k_pe.to(dtype=k_pe_dtype)
             q_rope_table = mla_q_rope_table(self.rotary_emb, positions, q)
@@ -2940,17 +4001,9 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             q_pe_dtype = q_pe.dtype
             k_pe_dtype = k_pe.dtype
             if getattr(self, "_rope_neox_permuted", False):
-                rope = functools.partial(rope_half_split, self.rotary_emb)
+                q_pe, k_pe = rope_half_split(self.rotary_emb, positions, q_pe, k_pe)
             else:
-                rope = self.rotary_emb
-            if lane_token_split:
-                # q holds this lane's tokens, k every token.
-                q_pos = dcp_token_split.lane_rows(positions, self.ts_lane, lanes)
-                q_pe, _ = rope(q_pos, q_pe, q_pe[..., :1, :])
-                _, k_pe = rope(positions, k_pe, k_pe)
-            else:
-                q_pe, k_pe = rope(positions, q_pe, k_pe)
-            assert k_pe is not None
+                q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
             # RoPE caches/frequencies can be fp32 and promote the rotated
             # tensors.  Dense MLA requires new KV values to exactly match the
             # cache dtype, and queries should remain in the activation dtype.
@@ -2962,14 +4015,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             if early_topk is not None:
                 topk_index = early_topk
             elif self.indexer is not None and not self.skip_topk:
-                ts_kwargs = {"token_split": True} if lane_token_split else {}
                 topk_index = self.indexer(
-                    hidden_states,
-                    q_c,
-                    positions,
-                    self.indexer_rope_emb,
-                    **ts_kwargs,
-                    **index_kw,
+                    hidden_states, q_c, positions, self.indexer_rope_emb, **index_kw
                 )
             else:
                 # reuse the indices an earlier layer wrote into the shared buffer.
@@ -2988,12 +4035,16 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         q_dcp_replicated = None
         if self.dcp_q_replicate:
             if q_rope_table is not None:
-                # The raw q head view (q_pe un-roped) + the rope table.
+                # The raw q head view (q_pe un-roped) + the rope table;
+                # TPU_PREFILL_FUSED_QB_ABSORB_FLAT_Q hands 2-D [T, H * 128] q
+                # (and [T, H * 512] ql_nope_absorbed).
                 q_dcp_replicated = (q_nope, q, q_rope_table)
             elif self.is_sparse:
                 q_dcp_replicated = (q_nope, q_pe)
             q_proj_layer = cast(DCPGroupColumnParallelLinear, self._q_proj_layer())
-            if q_dcp_replicated is not None and topk_indices is not None:
+            if fused_qb:
+                pass  # this rank's shard is dead and never sliced
+            elif q_dcp_replicated is not None and topk_indices is not None:
                 # The sparse DCP path reads only q_dcp_replicated, so this
                 # rank's shard is dead. Slice the same heads on every rank: a
                 # rank-dependent slice makes every rank trace a different graph,
@@ -3004,10 +4055,15 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 local_view = q_proj_layer._local_view
                 q_nope, q_pe = local_view(q_nope), local_view(q_pe)
 
+        uv_before_merge_all = (
+            q_dcp_replicated is not None
+            and getattr(self.mla_attn, "W_UV_dcp_qrep", None) is not None
+            and envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS <= 0
+        )
         uv_in_oproj = (
             envs.TPU_FUSED_UV_OPROJ
+            and not uv_before_merge_all
             and token_split is None
-            and not lane_token_split
             and prefill_group is None
             and output_gate is None
             and getattr(self, "g_proj", None) is None
@@ -3021,21 +4077,17 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             (q_nope, q_pe),
             kv_c_normed,
             k_pe,
-            output_shape=(q.shape[0] * lanes, self.num_heads * self.v_head_dim),
+            output_shape=(q.shape[0], self.num_heads * self.v_head_dim),
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
-            token_split=lane_token_split,
+            ql_nope_absorbed=ql_nope_absorbed,
             skip_uv=uv_in_oproj,
         )
-        if getattr(self, "token_split", False) and isinstance(attn_out, torch.Tensor):
-            # Each branch also lifts the other's q projection, through the
-            # attribute path the other side reads it by (_retain_buffers).
-            if lane_token_split:
-                src, names = self._q_proj_layer(), self._ts_qb_names
-            else:
-                src, names = self.q_b_ts, self._ts_qb_ts_names
-            attn_out = _retain_buffers(attn_out, *[getattr(src, n) for n in names])
-        if uv_in_oproj:
+        if (
+            uv_in_oproj
+            and isinstance(attn_out, torch.Tensor)
+            and attn_out.shape[-1] == self.num_heads * self.kv_lora_rank
+        ):
             return small_all_reduce_op.uv_row_parallel(
                 attn_out, self.mla_attn, self.o_proj
             )
