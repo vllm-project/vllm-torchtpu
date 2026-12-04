@@ -1306,7 +1306,9 @@ class Qwen4ExpBackbone(nn.Module):
                     block, positions64, metadata
                 )
             else:
-                attention = layer.self_attn.attend(block, positions64, metadata)
+                attention = layer.self_attn.attend(
+                    block, positions64, metadata, request_shard=False
+                )
             hidden = segment_call(s, hidden, attention)
         mixed = self.hyper_connection_mixer.mix(hidden, small_rows=True)[0]
         if self.emit_mtp_hidden:
