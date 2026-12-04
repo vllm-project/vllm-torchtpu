@@ -1244,12 +1244,11 @@ class DraftOne(DraftAsm):
         key = _key(*args)
         new_key = st.mode == "warm" and key not in self.warm["one"]
         rss0 = draft_asm._rss_bytes() if new_key else None
-        serves = self._one_serves(args[4].shape[0])
         mtp_model = getattr(p.draft_model, "model", None)
         num_tokens = args[0].shape[0]
         with (
             set_model_tag("eagle_head"),
-            bucket_filter.serving(lambda n, serves=serves: n in serves),
+            bucket_filter.serving(module),
             draft_asm.set_forward_context(
                 md,
                 p.draft_vllm_config,
