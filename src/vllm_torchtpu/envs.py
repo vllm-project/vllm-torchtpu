@@ -2245,9 +2245,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #   "sal" (default): Pallas coalesced_kv_append(_dcp) in SEQ_ALONG_LANE layout
     #     (falls back to "has" when block_size < 128 or when Raiden GLM admission
     #     is active with the default mode; without TPU_RAIDEN_GLM_DCP_IDENTITY,
-    #     Raiden GLM admission accepts an explicit "sal" only on a DCP decode
-    #     whose interleave is the block size, fed whole pages by a pipeline
-    #     prefill).
+    #     Raiden GLM admission accepts an explicit "sal" only for whole-page
+    #     transfers: on a DCP decode whose interleave is the block size, and on
+    #     the pipeline TP1 prefill feeding it whole pages).
     #   "has": Pallas coalesced_kv_append(_dcp) in HEAD_ALONG_SUBLANE layout.
     #   "xla": XLA .at[].set scatter in HEAD_ALONG_SUBLANE layout.
     "VLLM_TPU_INDEXER_KV_CACHE_MODE": lambda: (

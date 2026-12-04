@@ -1283,8 +1283,8 @@ def indexer_kv_layout(
     `KVLayout.HEAD_ALONG_SUBLANE` (logging a one-time warning) so cache
     allocation and op execution always agree on the layout. Explicitly
     requesting `sal` under Raiden GLM admission keeps `SEQ_ALONG_LANE`: the
-    connector then accepts it only on a DCP decode fed whole pages by a
-    pipeline TP1 prefill at interleave == block size.
+    connector then accepts it only for whole-page transfers, from a pipeline
+    TP1 prefill to a DCP decode at interleave == block size (on both legs).
     `TPU_RAIDEN_GLM_DCP_IDENTITY` transfers ship whole pages too, so they need
     no packed-row geometry either.
     """
