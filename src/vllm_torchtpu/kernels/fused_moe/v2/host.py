@@ -28,6 +28,26 @@ from jax.experimental.pallas import tpu as pltpu
 
 FP8_MAX = 448.0
 FP8 = jnp.float8_e4m3fn
+# The eight-bit format TPU v6e's matrix unit reads natively (bias 11, no
+# infinities, 0x80 is the only NaN, max 30). v6e has no e4m3fn MXU format:
+# Mosaic lowers an e4m3fn operand as this one with a negative-zero fix on
+# every lhs and rhs vector and a scale multiply on every result vector.
+# Opt-in for the four-bit form's activations only (VLLM_TPU_MOE_FP4_B11).
+FP8_B11 = jnp.float8_e4m3b11fnuz
+FP8_B11_MAX = 30.0
+
+
+def fp4_b11_mode():
+    """VLLM_TPU_MOE_FP4_B11, read at build time. 0 (default): e4m3fn, as
+    on TPU7x. 1: the four-bit form widens its weights to, and quantizes its
+    activations (token rows and the intermediate) to, float8_e4m3b11fnuz.
+    For v6e, which has no e4m3fn MXU format; the wire stays e4m3fn."""
+    raw = os.environ.get("VLLM_TPU_MOE_FP4_B11", "0") or "0"
+    if raw not in ("0", "1"):
+        raise ValueError(f"VLLM_TPU_MOE_FP4_B11 must be 0 or 1, got {raw!r}")
+    return int(raw)
+
+
 # Storage only: there is no four-bit MXU, so each block is widened to e4m3.
 FP4 = jnp.float4_e2m1fn
 # Default scale block along the contraction axis for a block-scaled weight.
@@ -389,9 +409,15 @@ WEIGHT_FORMAT_NAMES = tuple(WEIGHT_FORMS)
 
 
 def weight_form(weight_format):
-    """The record for a format; raises naming the accepted set."""
+    """The record for a format; raises naming the accepted set.
+
+    The four-bit form's activations are e4m3b11fnuz instead of e4m3fn when
+    fp4_b11_mode() is on; its wire is e4m3fn either way."""
     try:
-        return WEIGHT_FORMS[WeightFormat(weight_format)]
+        form = WEIGHT_FORMS[WeightFormat(weight_format)]
+        if form.name == WeightFormat.FP4 and fp4_b11_mode():
+            form = form._replace(act_dtype=FP8_B11, act_max=FP8_B11_MAX)
+        return form
     except ValueError:
         raise NotImplementedError(
             f"the fused EP MoE kernel takes weight formats "

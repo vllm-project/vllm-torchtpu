@@ -778,7 +778,12 @@ def _build_split_ops(
 
     group, positions = sorted_gather
     ep = mesh.shape[EP_AXIS_NAME]
-    quantized = weight_form(WeightFormat(weight_format)).quantized_activations
+    form = weight_form(WeightFormat(weight_format))
+    quantized = form.quantized_activations
+    # e4m3b11fnuz rows (VLLM_TPU_MOE_FP4_B11) cross torch as uint8 bytes:
+    # torch has no b11 dtype and an e4m3fn container would read b11's +-30
+    # as NaNs (see layer._to_wire_container).
+    b11_rows = jnp.dtype(form.act_dtype) == jnp.dtype(jnp.float8_e4m3b11fnuz)
 
     def extra_kw(extra):
         if has_score_bias:
@@ -897,7 +902,11 @@ def _build_split_ops(
     def _route_fake(x, w1, *_args, **_kwargs):
         t_wire = replica_wire_rows(x.shape[0], replica_width, U32_SUBLANE_TILE)
         width = _exchange_layout(t_wire, topk, w1.shape[0] * ep, quantized)[-1]
-        q_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
+        q_dtype = (
+            (torch.uint8 if b11_rows else torch.float8_e4m3fn)
+            if quantized
+            else torch.bfloat16
+        )
         return (
             x.new_empty(
                 (t_wire, x.shape[1] // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK),

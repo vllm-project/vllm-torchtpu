@@ -1,0 +1,4 @@
+FP4 b11 relative_l2=0.05298858096020842 worst_token=0.0596972466984244 (e4m3fn 0.05333203294475449)
+TEST PASS test_fp4_b11_activations_track_the_dense_reference (EP=4)
+FP4 block512 relative_l2=0.05333203294475449 worst_token=0.059439834052859686
+TEST PASS test_fp4_block512_tracks_dense_reference_and_routing_plan (EP=4, flag off)

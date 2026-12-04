@@ -1,0 +1,8 @@
+device=TPU v6 lite EP=4 hidden=5120 inter=2560 act=silu_and_mul_with_clamp experts=48 (12/rank) topk=6 max_tile_rows=512 modes=['fn', 'b11m2'] N_LO=3 N_HI=23 REPS=7 jax=0.11.2
+weights: -0 nibble fraction w1=0.0538 w2=0.0538
+NUM tokens/rank=192 outliers=False cap=256 fn    : max|d|=0.001946 (|ref|max=0.0289) rel_l2=0.05328 worst_tok_rel_l2=0.0569 cos=0.998580 min_tok_cos=0.99839 finite=True
+NUM tokens/rank=192 outliers=False cap=256 b11m2 : max|d|=0.001701 (|ref|max=0.0289) rel_l2=0.05324 worst_tok_rel_l2=0.0559 cos=0.998582 min_tok_cos=0.99844 finite=True
+NUM   b11m2 vs fn: max|d|=0.002686 (|ref|max=0.0286) rel_l2=0.07610 worst_tok_rel_l2=0.0825 cos=0.997103 min_tok_cos=0.99667 finite=True
+NUM tokens/rank=192 outliers=True cap=256 fn    : max|d|=0.01521 (|ref|max=0.275) rel_l2=0.05199 worst_tok_rel_l2=0.0626 cos=0.998650 min_tok_cos=0.99804 finite=True
+NUM tokens/rank=192 outliers=True cap=256 b11m2 : max|d|=0.01812 (|ref|max=0.275) rel_l2=0.05132 worst_tok_rel_l2=0.0654 cos=0.998683 min_tok_cos=0.99821 finite=True
+NUM   b11m2 vs fn: max|d|=0.02637 (|ref|max=0.27) rel_l2=0.07343 worst_tok_rel_l2=0.0962 cos=0.997301 min_tok_cos=0.99639 finite=True

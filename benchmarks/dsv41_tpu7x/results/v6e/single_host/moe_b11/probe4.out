@@ -1,0 +1,12 @@
+FFN outliers=False MOSAIC fn : rel_l2 vs f32 = 0.04597 worst_row = 0.0547
+FFN outliers=False XLA    fn : rel_l2 vs f32 = 0.04584 worst_row = 0.0541
+FFN outliers=False xquant fn: rel_l2 = 0.02667
+FFN outliers=False MOSAIC b11: rel_l2 vs f32 = 0.04579 worst_row = 0.0549
+FFN outliers=False XLA    b11: rel_l2 vs f32 = 0.04570 worst_row = 0.0559
+FFN outliers=False xquant b11: rel_l2 = 0.02664
+FFN outliers=True MOSAIC fn : rel_l2 vs f32 = 0.04076 worst_row = 0.0631
+FFN outliers=True XLA    fn : rel_l2 vs f32 = 0.04075 worst_row = 0.0630
+FFN outliers=True xquant fn: rel_l2 = 0.02094
+FFN outliers=True MOSAIC b11: rel_l2 vs f32 = 0.04050 worst_row = 0.0600
+FFN outliers=True XLA    b11: rel_l2 vs f32 = 0.04037 worst_row = 0.0605
+FFN outliers=True xquant b11: rel_l2 = 0.02082

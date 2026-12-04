@@ -1,0 +1,21 @@
+device=TPU v6 lite EP=4 hidden=5120 inter=2560 act=silu_and_mul_with_clamp experts=48 (12/rank) topk=6 max_tile_rows=512 modes=['fn', 'b11m1', 'b11m2'] N_LO=3 N_HI=13 REPS=3 jax=0.11.2
+weights: -0 nibble fraction w1=0.0538 w2=0.0538
+NUM tokens/rank=192 outliers=False cap=256 fn    : max|d|=0.001946 (|ref|max=0.0289) rel_l2=0.05328 worst_tok_rel_l2=0.0569 cos=0.998580 min_tok_cos=0.99839 finite=True
+NUM tokens/rank=192 outliers=False cap=256 b11m1 : max|d|=0.005981 (|ref|max=0.0289) rel_l2=0.14182 worst_tok_rel_l2=0.3305 cos=0.989937 min_tok_cos=0.94591 finite=True
+NUM tokens/rank=192 outliers=False cap=256 b11m2 : max|d|=0.005981 (|ref|max=0.0289) rel_l2=0.14182 worst_tok_rel_l2=0.3305 cos=0.989937 min_tok_cos=0.94591 finite=True
+NUM   b11m1 vs fn: max|d|=0.005981 (|ref|max=0.0286) rel_l2=0.15226 worst_tok_rel_l2=0.3348 cos=0.988405 min_tok_cos=0.94443 finite=True
+NUM   b11m2 vs fn: max|d|=0.005981 (|ref|max=0.0286) rel_l2=0.15226 worst_tok_rel_l2=0.3348 cos=0.988405 min_tok_cos=0.94443 finite=True
+NUM   b11m1 vs b11m2 bitexact=True
+NUM tokens/rank=192 outliers=True cap=256 fn    : max|d|=0.01521 (|ref|max=0.275) rel_l2=0.05199 worst_tok_rel_l2=0.0626 cos=0.998650 min_tok_cos=0.99804 finite=True
+NUM tokens/rank=192 outliers=True cap=256 b11m1 : max|d|=0.3185 (|ref|max=0.275) rel_l2=0.77246 worst_tok_rel_l2=1.3759 cos=0.701385 min_tok_cos=0.08260 finite=True
+NUM tokens/rank=192 outliers=True cap=256 b11m2 : max|d|=0.3185 (|ref|max=0.275) rel_l2=0.77246 worst_tok_rel_l2=1.3759 cos=0.701385 min_tok_cos=0.08260 finite=True
+NUM   b11m1 vs fn: max|d|=0.3257 (|ref|max=0.27) rel_l2=0.77382 worst_tok_rel_l2=1.3613 cos=0.700054 min_tok_cos=0.08272 finite=True
+NUM   b11m2 vs fn: max|d|=0.3257 (|ref|max=0.27) rel_l2=0.77382 worst_tok_rel_l2=1.3613 cos=0.700054 min_tok_cos=0.08272 finite=True
+NUM   b11m1 vs b11m2 bitexact=True
+INPUT tokens/rank=192 routing=uniform: rows/expert mean=96 max=113 hot=- rows/rank=[1135, 1149, 1172, 1152] max-rank tiles@128/256/512=12/12/12
+BUILD cap=256 tokens/rank=192: prefetch_distance=2 vmem_est=86.3MiB limit=125.4MiB fits=True
+OK   cap=256 tokens/rank=192 routing=uniform fn           :   0.914 ms/layer (medians   0.922; compile 21s) finite=True
+OK   cap=256 tokens/rank=192 routing=uniform b11m1        :   0.940 ms/layer (medians   0.947; compile 22s) finite=True
+OK   cap=256 tokens/rank=192 routing=uniform b11m2        :   0.844 ms/layer (medians   0.848; compile 19s) finite=True
+OK   cap=256 tokens/rank=192 routing=uniform fn           :   0.915 ms/layer (medians   0.919; compile 21s) finite=True
+SUMMARY cap=256 tokens/rank=192 routing=uniform: fn=0.915 b11m1=0.940 (+0.024) b11m2=0.844 (-0.071)

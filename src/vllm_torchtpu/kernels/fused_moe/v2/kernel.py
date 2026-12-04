@@ -36,6 +36,7 @@ from vllm_torchtpu.kernels.fused_moe.v2 import host
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     FP4,
     FP8,
+    FP8_B11,
     FP8_MAX,
     HIDDEN_LANE_BLOCK,
     OUT_PARITIES,
@@ -80,7 +81,7 @@ def _native_fp4() -> bool:
     return megablox_common.tpu_generation() >= 7
 
 
-def _widen_fp4(words, native: bool):
+def _widen_fp4(words, native: bool, target=FP8):
     """Packed u32 [qb/8, N] -> fp8 [qb, N] holding the fp4 (e2m1) values exactly.
 
     Without a native fp4 read, the fp8 (e4m3) byte of each value is built with
@@ -94,9 +95,24 @@ def _widen_fp4(words, native: bool):
     the value in float32.
     """
     if native:
-        return pltpu.bitcast(words, FP4).astype(FP8)
+        # A float conversion: e2m1 -0 lands on +0 in a format without -0.
+        return pltpu.bitcast(words, FP4).astype(target)
     t = pltpu.bitcast(words, jnp.int4).astype(jnp.int16)
     k = t & 7
+    if target == FP8_B11:
+        # e4m3b11fnuz (VLLM_TPU_MOE_FP4_B11): the same magnitudes are 0x00,
+        # 0x50, 0x58, 0x5C, 0x60, 0x64, 0x68, 0x6C -- 80 * k for k < 2 and
+        # 80 + 4 * k from there. The format has no negative zero: 0x80 is
+        # its NaN, so e2m1 -0 (nibble 0x8) must not keep its sign. Folding
+        # the sign in BEFORE the select does that for free: with
+        # base = sign | 80, k < 2 gives base * k (0 for either zero) and
+        # k >= 2 gives base + 4 * k (no carry into bit 7, as 80 + 28 < 128)
+        # -- the same eight int16 ops as the e4m3fn build below. Any extra
+        # int16 op here costs ~0.15 ms per layer on v6e (measured: the
+        # widening is VALU-bound), which is the whole gain of the format.
+        base = (t & 128) | 80
+        byte = jnp.where(k >= 2, base + 4 * k, base * k)
+        return pltpu.bitcast(byte.astype(jnp.int8), FP8_B11)
     mag = jnp.where(k >= 2, 48 + 4 * k, 48 * k)
     return pltpu.bitcast((mag | (t & 128)).astype(jnp.int8), FP8)
 
@@ -248,7 +264,7 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     return tuple(range(step, tile_m + 1, step))
 
 
-def _row_scale(amax):
+def _row_scale(amax, qmax=FP8_MAX):
     """The row scale and its inverse, with the rows that have no usable one.
 
     A row whose maximum is zero has nothing to scale by, and a row whose
@@ -261,36 +277,44 @@ def _row_scale(amax):
     way, by the caller zeroing the row whole against `usable`: an obviously
     empty row rather than a quietly wrong one.
     """
-    scale = amax.astype(jnp.float32) / FP8_MAX
+    scale = amax.astype(jnp.float32) / qmax
     usable = jnp.isfinite(scale) & (scale > 0)
     scale = jnp.where(usable, scale, 0.0)
     sinv = jnp.where(usable, 1.0 / jnp.where(usable, scale, 1.0), 0.0)
     return scale, sinv, usable
 
 
-def rowquant_fp8(x, block_size=None):
-    """Per-row or per-block dynamic fp8 quant, reducing and applying in bf16."""
+def _qmax(dtype):
+    return host.FP8_B11_MAX if dtype == FP8_B11 else FP8_MAX
+
+
+def rowquant_fp8(x, block_size=None, dtype=FP8):
+    """Per-row or per-block dynamic fp8 quant, reducing and applying in bf16.
+
+    dtype is e4m3fn or (VLLM_TPU_MOE_FP4_B11) e4m3b11fnuz, quantized
+    against its own peak."""
+    qmax = _qmax(dtype)
     if block_size is not None and block_size < x.shape[-1]:
         n_blocks = x.shape[-1] // block_size
         xb = x.reshape(*x.shape[:-1], n_blocks, block_size)
         amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
-        scale, sinv, usable = _row_scale(amax)
+        scale, sinv, usable = _row_scale(amax, qmax)
         return (
-            _quant_apply(xb, sinv.astype(x.dtype), usable).reshape(x.shape),
+            _quant_apply(xb, sinv.astype(x.dtype), usable, dtype).reshape(x.shape),
             scale.squeeze(-1),
         )
     amax = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
-    scale, sinv, usable = _row_scale(amax)
-    return _quant_apply(x, sinv.astype(x.dtype), usable), scale
+    scale, sinv, usable = _row_scale(amax, qmax)
+    return _quant_apply(x, sinv.astype(x.dtype), usable, dtype), scale
 
 
 def _absmax_rows(x):
     return jnp.max(jnp.abs(x), axis=-1, keepdims=True)
 
 
-def _quant_apply(x, sinv_native, usable):
+def _quant_apply(x, sinv_native, usable, dtype=FP8):
     """Quantize a row, or zero it whole where its scale is unusable."""
-    return jnp.where(usable, x * sinv_native, jnp.zeros_like(x)).astype(FP8)
+    return jnp.where(usable, x * sinv_native, jnp.zeros_like(x)).astype(dtype)
 
 
 def wire_row_and_scale(
@@ -353,6 +377,7 @@ def _intermediate_rows(
     w1b,
     requantize=True,
     mid_block_size=None,
+    q_dtype=FP8,
 ):
     """acc1's gate and up halves through the activation, as the second
     matmul's left-hand side.
@@ -403,7 +428,7 @@ def _intermediate_rows(
             up = up + w1b[:, inter + c0 : inter + c1]
         chunk = _apply_act(gate, up, act_fn).astype(jnp.bfloat16)
         if use_subchannel:
-            cq, cs = rowquant_fp8(chunk)
+            cq, cs = rowquant_fp8(chunk, dtype=q_dtype)
             mid_chunks.append(cq)
             mid_scales.append(cs)
         else:
@@ -417,10 +442,11 @@ def _intermediate_rows(
         return jnp.concatenate(mid_chunks, axis=-1), jnp.concatenate(
             mid_scales, axis=-1
         )
-    mid_scale, mid_sinv, usable = _row_scale(amax)
+    mid_scale, mid_sinv, usable = _row_scale(amax, _qmax(q_dtype))
     sinv_bf16 = mid_sinv.astype(jnp.bfloat16)
     mid_q = jnp.concatenate(
-        [_quant_apply(chunk, sinv_bf16, usable) for chunk in mid_chunks], axis=-1
+        [_quant_apply(chunk, sinv_bf16, usable, q_dtype) for chunk in mid_chunks],
+        axis=-1,
     )
     return mid_q, mid_scale
 
@@ -595,6 +621,9 @@ def expert_ffn_blockscale(
         w1b=w1b,
         requantize=requantize,
         mid_block_size=mid_block_size,
+        # The second matmul's lhs in the first one's eight-bit format, so
+        # an e4m3b11fnuz build (VLLM_TPU_MOE_FP4_B11) never mixes formats.
+        q_dtype=FP8_B11 if act_q.dtype == FP8_B11 else FP8,
     )
     per_block_mid = mid_scale is not None and mid_scale.shape[-1] == n_blocks2
     acc2 = contract(
@@ -1382,6 +1411,7 @@ def _build_fused_ep_moe_kernel(
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
             native_fp4 = _native_fp4()
+            widen_to = form.act_dtype
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
@@ -1396,6 +1426,7 @@ def _build_fused_ep_moe_kernel(
                         pl.ds(n_start, n_end - n_start),
                     ],
                     native_fp4,
+                    widen_to,
                 )
                 # slab_retired starts the next expert's gate/up DMA into the
                 # same VMEM slot. That is only safe after the last read of
@@ -1422,6 +1453,7 @@ def _build_fused_ep_moe_kernel(
                         pl.ds(n_start, n_end - n_start),
                     ],
                     native_fp4,
+                    widen_to,
                 )
                 if chunk_hooks is not None:
                     chunk_hooks[1](2, b, n_start)
@@ -2554,6 +2586,7 @@ def _build_fused_ep_moe_kernel(
             + ("" if requantize_mid else "_noreq")
             + (f"_wb{eff_wire_block}" if eff_wire_block is not None else "")
             + ("_wbf16" if wire is host.BF16 and form.wire_dtype is FP8 else "")
+            + ("_b11" if form.act_dtype == FP8_B11 else "")
         )
         name = (
             f"fused_ep_moe_v2"
@@ -2709,7 +2742,8 @@ def build_fused_ep_moe_kernel(**kwargs):
         ] <= host.ragged_stride_bound(1024, 8, kwargs["ep"] * kwargs["g_local"], cap)
     coalesce = bool(coalesce or envs.VLLM_DSV41_MOE_V2_COALESCED_PUSH)
     kwargs = {**kwargs, "coalesce_peer_push": coalesce}
-    key = tuple(sorted(kwargs.items()))
+    # VLLM_TPU_MOE_FP4_B11 is read inside the build, so it keys the cache.
+    key = (*sorted(kwargs.items()), ("fp4_b11_mode", host.fp4_b11_mode()))
     fn = _BUILD_CACHE.get(key)
     if fn is None:
         with _BUILD_CACHE_LOCK:

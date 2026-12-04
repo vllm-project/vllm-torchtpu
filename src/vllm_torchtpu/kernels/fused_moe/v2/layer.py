@@ -28,6 +28,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     BF16,
     FP8,
+    FP8_B11,
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
     QB4,
@@ -42,6 +43,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     build_routing_tables,
     build_routing_tables_sharded,
     expert_visit_list,
+    fp4_b11_mode as host_fp4_b11_mode,
     local_slab_rows,
     max_tile_rows,
     pair_block_hist,
@@ -643,6 +645,20 @@ def fused_ep_moe_v2(
         score_bias_l = next(operands) if has_score_bias else None
         return w1s_l, w2s_l, gate_l, hash_l, topk_w_l, score_bias_l, operands
 
+    def _to_wire_container(q):
+        # e4m3b11fnuz rows (VLLM_TPU_MOE_FP4_B11) cross the collectives and
+        # the torch route/compute boundary as uint8: torch has no b11 dtype,
+        # and a FLOAT container is not safe -- b11's +-30 (0x7F/0xFF) are
+        # e4m3fn NaNs, which XLA is free to canonicalize. Free bitcast.
+        if q.dtype == FP8_B11:
+            return lax.bitcast_convert_type(q, jnp.uint8)
+        return q
+
+    def _from_wire_container(q):
+        if form.act_dtype == FP8_B11 and q.dtype == jnp.uint8:
+            return lax.bitcast_convert_type(q, FP8_B11)
+        return q
+
     def quantize_local(x_l, rank_l, gate_l, hash_l, topk_w_l):
         """Split this shard's rows out of a replica group and quantize them.
 
@@ -667,7 +683,9 @@ def fused_ep_moe_v2(
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
         if form.quantized_activations:
-            q_l, row_scale_l = rowquant_fp8(rows_bf16, block_size=act_block_size)
+            q_l, row_scale_l = rowquant_fp8(
+                rows_bf16, block_size=act_block_size, dtype=form.act_dtype
+            )
         else:
             # The rows go on the wire as they arrived. There is no scale to
             # carry, so nothing downstream builds or ships one.
@@ -982,7 +1000,9 @@ def fused_ep_moe_v2(
         gate_l, hash_l, topk_w_l, q_l, row_scale_l = quantize_local(
             x_l, rank_l, gate_l, hash_l, topk_w_l
         )
-        q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+        q_g = _from_wire_container(
+            lax.all_gather(_to_wire_container(q_l), ax, axis=0, tiled=True)
+        )
         topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
             gate_l, hash_l, topk_w_l, score_bias_l, row_scale_l
         )
@@ -1018,7 +1038,7 @@ def fused_ep_moe_v2(
             gate_l, hash_l, topk_w_l, score_bias_l, row_scale_l
         )
         pad = t_wire - t_local
-        q_l = jnp.pad(q_l, ((0, pad), (0, 0), (0, 0)))
+        q_l = _to_wire_container(jnp.pad(q_l, ((0, pad), (0, 0), (0, 0))))
         topk_weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
         packed = jnp.pad(packed, (0, wire_width - layout[-1]))
         return q_l, topk_weights, packed[None, :]
@@ -1026,6 +1046,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
+        q_g = _from_wire_container(q_g)
         w1s_l, w2s_l, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
@@ -1143,6 +1164,8 @@ def fused_ep_moe_v2(
         coalesce_peer_push,
         stage,
         gather_positions,
+        # Read at build time by weight_form; changes the activation dtype.
+        host_fp4_b11_mode(),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

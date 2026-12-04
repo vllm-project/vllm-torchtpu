@@ -1,0 +1,11 @@
+XLA   convert bf16->b11: mismatching bytes 0/131072
+XLA   convert bf16->fn: mismatching bytes 0/131072
+MOSAIC convert bf16->b11: mismatching bytes 0/131072
+MOSAIC convert bf16->fn: mismatching bytes 0/131072
+MOSAIC dot b11xb11: rel err vs exact decoded = 2.18e-08 max|d|=0.000107
+MOSAIC dot fnxfn: rel err vs exact decoded = 1.4e-08 max|d|=9.16e-05
+MOSAIC dot b11 subnormal 0.000244: decoded=0.000244 got=0.000244 (per element)
+MOSAIC dot fn subnormal 0.00391: decoded=0.00391 got=0.00391 (per element)
+WIDEN fn: distinct values [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, -0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], -0 bytes=8119
+WIDEN b11-clear: non-NaN values equal fn = True; NaNs=0 (fn -0 count 8119); max|d|=0
+WIDEN b11-noclear: non-NaN values equal fn = True; NaNs=8119 (fn -0 count 8119); max|d|=0

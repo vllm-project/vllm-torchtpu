@@ -1,0 +1,33 @@
+WIDEN fn: distinct values [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, -0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], -0 bytes=8119
+WIDEN b11: non-NaN values equal fn = True; NaNs=0 (fn -0 count 8119); max|d|=0
+FP4 b11 relative_l2=0.05298858096020842 worst_token=0.0596972466984244 (e4m3fn 0.05333203294475449)
+TEST PASS test_fp4_b11_activations_track_the_dense_reference (EP=4)
+FP4 block512 relative_l2=0.05333203294475449 worst_token=0.059439834052859686
+TEST PASS test_fp4_block512_tracks_dense_reference_and_routing_plan (EP=4, flag off)
+device=TPU v6 lite EP=4 hidden=5120 inter=2560 act=silu_and_mul_with_clamp experts=48 (12/rank) topk=6 max_tile_rows=512 modes=['fn', 'b11', 'b11c'] N_LO=3 N_HI=23 REPS=7 jax=0.11.2
+weights: -0 nibble fraction w1=0.0538 w2=0.0538
+NUM tokens/rank=192 outliers=False cap=512 fn    : max|d|=0.001946 (|ref|max=0.0289) rel_l2=0.05328 worst_tok_rel_l2=0.0569 cos=0.998580 min_tok_cos=0.99839 finite=True
+NUM tokens/rank=192 outliers=False cap=512 b11   : max|d|=0.001701 (|ref|max=0.0289) rel_l2=0.05324 worst_tok_rel_l2=0.0559 cos=0.998582 min_tok_cos=0.99844 finite=True
+NUM tokens/rank=192 outliers=False cap=512 b11c  : max|d|=0.001701 (|ref|max=0.0289) rel_l2=0.05324 worst_tok_rel_l2=0.0559 cos=0.998582 min_tok_cos=0.99844 finite=True
+NUM   b11 vs fn: max|d|=0.002686 (|ref|max=0.0286) rel_l2=0.07610 worst_tok_rel_l2=0.0825 cos=0.997103 min_tok_cos=0.99667 finite=True
+NUM   b11c vs fn: max|d|=0.002686 (|ref|max=0.0286) rel_l2=0.07610 worst_tok_rel_l2=0.0825 cos=0.997103 min_tok_cos=0.99667 finite=True
+NUM   b11 vs b11c bitexact=True
+NUM tokens/rank=192 outliers=True cap=512 fn    : max|d|=0.01521 (|ref|max=0.275) rel_l2=0.05199 worst_tok_rel_l2=0.0626 cos=0.998650 min_tok_cos=0.99804 finite=True
+NUM tokens/rank=192 outliers=True cap=512 b11   : max|d|=0.01812 (|ref|max=0.275) rel_l2=0.05132 worst_tok_rel_l2=0.0654 cos=0.998683 min_tok_cos=0.99821 finite=True
+NUM tokens/rank=192 outliers=True cap=512 b11c  : max|d|=0.01812 (|ref|max=0.275) rel_l2=0.05132 worst_tok_rel_l2=0.0654 cos=0.998683 min_tok_cos=0.99821 finite=True
+NUM   b11 vs fn: max|d|=0.02637 (|ref|max=0.27) rel_l2=0.07343 worst_tok_rel_l2=0.0962 cos=0.997301 min_tok_cos=0.99639 finite=True
+NUM   b11c vs fn: max|d|=0.02637 (|ref|max=0.27) rel_l2=0.07343 worst_tok_rel_l2=0.0962 cos=0.997301 min_tok_cos=0.99639 finite=True
+NUM   b11 vs b11c bitexact=True
+INPUT tokens/rank=192 routing=uniform: rows/expert mean=96 max=113 hot=- rows/rank=[1135, 1149, 1172, 1152] max-rank tiles@128/256/512=12/12/12
+INPUT tokens/rank=192 routing=skew: rows/expert mean=96 max=301 hot=[301, 295, 284, 272] rows/rank=[1350, 1136, 1169, 953] max-rank tiles@128/256/512=16/14/12
+BUILD cap=512 tokens/rank=192: prefetch_distance=2 vmem_est=109.9MiB limit=125.4MiB fits=True
+OK   cap=512 tokens/rank=192 routing=uniform fn           :   1.246 ms/layer (medians   1.251; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    fn           :   1.246 ms/layer (medians   1.254; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=uniform b11          :   1.065 ms/layer (medians   1.070; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    b11          :   1.065 ms/layer (medians   1.071; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=uniform b11c         :   1.065 ms/layer (medians   1.069; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    b11c         :   1.066 ms/layer (medians   1.074; compile 27s) finite=True
+OK   cap=512 tokens/rank=192 routing=uniform fn           :   1.251 ms/layer (medians   1.251; compile 32s) finite=True
+OK   cap=512 tokens/rank=192 routing=skew    fn           :   1.248 ms/layer (medians   1.256; compile 32s) finite=True
+SUMMARY cap=512 tokens/rank=192 routing=uniform: fn=1.251 b11=1.065 (-0.186) b11c=1.065 (-0.186)
+SUMMARY cap=512 tokens/rank=192 routing=skew: fn=1.248 b11=1.065 (-0.184) b11c=1.066 (-0.182)

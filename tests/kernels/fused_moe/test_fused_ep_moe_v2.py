@@ -979,6 +979,79 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
     assert _relative_l2(out, wrong) > ROTATED_CONTROL_FACTOR * error
 
 
+def _clear_fp4_negative_zero(w):
+    """e2m1 -0 (nibble 0x8) -> +0, the same value."""
+    u = lax.bitcast_convert_type(w, jnp.uint4)
+    u = jnp.where(u == jnp.uint4(8), jnp.uint4(0), u)
+    return lax.bitcast_convert_type(u, jnp.float4_e2m1fn)
+
+
+def test_fp4_b11_activations_track_the_dense_reference(monkeypatch):
+    """VLLM_TPU_MOE_FP4_B11: fp4 weights widened to, and activations
+    quantized to, float8_e4m3b11fnuz -- the eight-bit format v6e's matrix
+    unit reads natively.
+
+    Held to the same bands as the e4m3fn build. The control that it
+    actually engaged is that it is NOT bit-exact with the e4m3fn build (a
+    different row-scale grid). The weights carry e2m1 -0 nibbles, which
+    would widen to the b11 NaN (0x80) if the widening kept their sign, so
+    the same weights with those nibbles cleared must give the same bits.
+    """
+    mesh = _mesh()
+    weights, scales, decoded = _make_fp4_weights(
+        mesh, 42, hidden=1024, inter=512, e_total=32, rhs_qb=512
+    )
+    assert bool(jnp.any(lax.bitcast_convert_type(weights[0], jnp.uint4) == 8))
+    x, gating = _make_inputs(mesh, 43, tokens=256, hidden=1024, e_total=32)
+    common = dict(
+        topk=4,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+    )
+    ref = _dense_reference(mesh, x, *decoded, None, None, gating, topk=4)
+    monkeypatch.setenv("VLLM_TPU_MOE_FP4_B11", "0")
+    fn_out = np.asarray(fused_ep_moe_v2(x, *weights, *scales, gating, **common))
+    monkeypatch.setenv("VLLM_TPU_MOE_FP4_B11", "1")
+    out = np.asarray(fused_ep_moe_v2(x, *weights, *scales, gating, **common))
+    cleared = [_clear_fp4_negative_zero(w) for w in weights]
+    out2 = np.asarray(fused_ep_moe_v2(x, *cleared, *scales, gating, **common))
+    assert np.isfinite(out).all()
+    error = _relative_l2(out, ref)
+    worst = _worst_token_relative_l2(out, ref)
+    print(
+        f"FP4 b11 relative_l2={error} worst_token={worst} "
+        f"(e4m3fn {_relative_l2(fn_out, ref)})"
+    )
+    assert error < FP8_RELATIVE_BOUND
+    assert worst < FP8_TOKEN_BOUND
+    assert not np.array_equal(out, fn_out)
+    np.testing.assert_array_equal(out2, out)
+
+    # The split stages: route's rows reach the caller (torch, in serving) as
+    # uint8 bytes, and compute from them is the fused layer bit for bit.
+    q, router_weights, payload = fused_ep_moe_v2(
+        x, *weights, *scales, gating, stage="route", **common
+    )
+    assert q.dtype == jnp.uint8
+    q_g = jax.device_put(
+        np.concatenate([np.asarray(q)] * EP), NamedSharding(mesh, P(AXIS))
+    )
+    split = fused_ep_moe_v2(
+        x,
+        *weights,
+        *scales,
+        gating,
+        stage="compute",
+        routed=(q_g, router_weights, payload),
+        **common,
+    )
+    np.testing.assert_array_equal(np.asarray(split), out)
+
+
 # --------------------------------------------------------------------------- #
 # The weight-DMA schedule.
 #
