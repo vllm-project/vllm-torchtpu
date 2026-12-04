@@ -1457,9 +1457,9 @@ def _get_msa_dcp_fp4_op(
             head_major=True,
         )
     split_max = index_split_max_tokens()
-    split_score_op = split_merge_op = None
+    split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
-        split_score_op, split_merge_op = _get_msa_dcp_split_ops(
+        split_score_op, split_merge_op, split_merge_mine_op = _get_msa_dcp_split_ops(
             topk, init_blocks, local_blocks, dcp, kv_heads, suffix, scale_row0=scale_row0
         )
         logger.info_once(
@@ -1617,11 +1617,26 @@ def _get_msa_dcp_fp4_op(
             # Full layers of an index-reuse step (Shared layers took the
             # branch above): the merged candidates equal the score op's bit
             # for bit, so the reuse selection is unchanged.
-            # Both gathers are a few tens of KiB per rank: latency-bound, the
-            # Pallas small all-gather when armed (`tp_all_gather`).
-            index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[
-                :, ::kv_head_replicas
-            ].contiguous()
+            # Both exchanges are a few tens of KiB per rank: latency-bound, by
+            # the Pallas group exchange among this DCP rank's members of the
+            # lanes when armed (`tp_group_exchange`; each lane's members hold
+            # the same index head), else the small all-gather (`tp_all_gather`).
+            # Both fit their 256 KiB cap at every bucket of the split window
+            # (<= 512 tokens), so the window's traces all take the same path.
+            # Under the exchange's gate (one head per rank, replicated over the
+            # DCP group) the index heads are the lanes.
+            tp_size = get_tp_group().world_size
+            heads_total = index_q.shape[1] * tp_size // kv_head_replicas
+            stride = kv_head_replicas if index_q.shape[1] == 1 else 0
+            heads = pallas_all_reduce.tp_group_exchange(
+                index_q.contiguous(), stride, gather=True
+            )
+            if heads is not None:
+                index_q = heads.squeeze(2).transpose(0, 1).contiguous()
+            else:
+                index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[
+                    :, ::kv_head_replicas
+                ].contiguous()
             if kv_heads > 1:
                 k, v = _gather_group_rows(
                     (k, v), group, dcp, kv_head_replicas, dcp_rank
@@ -1642,8 +1657,17 @@ def _get_msa_dcp_fp4_op(
                 dcp_lane,
                 q.contiguous(),
             )
-            parts = pallas_all_reduce.tp_all_gather(parts.unsqueeze(0), dim=0)
-            candidates = split_merge_op(parts, dcp_rank, dcp_lane)
+            mine = None
+            if heads is not None:
+                by_lane = parts.reshape(heads_total, -1, *parts.shape[1:])
+                mine = pallas_all_reduce.tp_group_exchange(
+                    by_lane, stride, gather=False
+                )
+            if mine is not None:
+                candidates = split_merge_mine_op(mine)
+            else:
+                parts = pallas_all_reduce.tp_all_gather(parts.unsqueeze(0), dim=0)
+                candidates = split_merge_op(parts, dcp_rank, dcp_lane)
         elif (
             indexed_op is not None
             and index_reuse is None
@@ -1978,7 +2002,18 @@ def _get_msa_dcp_split_ops(
             (parts.shape[2], kv_heads * 2 * topk)
         )
     )
-    return score_op, merge_op
+
+    def _merge_mine_jax(mine: jax.Array) -> jax.Array:
+        # mine [lanes, G, T, 2K]: this rank's heads from its member in every lane.
+        return msa_dcp.split_merge(mine, 0, kv_heads, topk)
+
+    merge_mine_op = pallas.jax_op(
+        f"pallas::minimax_m3_msa_dcp_split_merge_mine_{suffix}", _merge_mine_jax
+    )
+    merge_mine_op.register_fake(
+        lambda mine: mine.new_empty((mine.shape[2], kv_heads * 2 * topk))
+    )
+    return score_op, merge_op, merge_mine_op
 
 
 def _fused_decode_op(
