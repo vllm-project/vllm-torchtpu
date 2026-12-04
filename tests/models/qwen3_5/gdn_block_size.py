@@ -83,6 +83,9 @@ def platform_block_size(
     parallel.decode_context_parallel_size = 1
     parallel.pipeline_parallel_size = max(1, 8 // tp)
     cfg.scheduler_config = SimpleNamespace(max_num_seqs=32)
+    # A leg's --additional-config sets no tpu_kv_transfer section, which
+    # attention.kv_transfer_kernel_page reads.
+    cfg.additional_config = {}
     cfg.speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens
     )
