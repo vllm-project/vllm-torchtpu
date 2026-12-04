@@ -470,14 +470,25 @@ def test_pooled_kda_manager_block_split():
     pool_block_tokens = BLOCK_SIZE * PACK
 
     pool = _pack_pool(conv_init, ssm_init, block_ids)
-    out_ref, pool_ref = _run_pooled(
-        inputs, pool, block_ids, distribution, pool_block_tokens=pool_block_tokens
-    )
-
+    # Snapshot seed bytes and build the split view before calling `_run_pooled`,
+    # since the direct non-speculative path donates its `pool` buffer on TPU.
+    seed = np.asarray(pool.view(jnp.uint16)).copy()
     split = BLOCK_SIZE  # one pool row per kernel block
-    pool_split = pool.reshape(NUM_BLOCKS * split, 1, PACK, LANES)
+    pool_split = pool.reshape(NUM_BLOCKS * split, 1, PACK, LANES).copy()
+
+    out_ref, pool_ref = _run_pooled(
+        inputs,
+        pool.copy(),
+        block_ids,
+        distribution,
+        pool_block_tokens=pool_block_tokens,
+    )
     out_split, pool_split_after = _run_pooled(
-        inputs, pool_split, block_ids, distribution, pool_block_tokens=pool_block_tokens
+        inputs,
+        pool_split.copy(),
+        block_ids,
+        distribution,
+        pool_block_tokens=pool_block_tokens,
     )
 
     np.testing.assert_allclose(
@@ -509,7 +520,6 @@ def test_pooled_kda_manager_block_split():
     after = np.asarray(pool_split_after.view(jnp.uint16)).reshape(
         NUM_BLOCKS, BLOCK_SIZE, PACK, LANES
     )
-    seed = np.asarray(pool.view(jnp.uint16))
     for block in range(NUM_BLOCKS):
         if block not in block_ids:
             np.testing.assert_array_equal(after[block], seed[block])
@@ -726,24 +736,26 @@ def test_pooled_kda_direct_matches_gather_scatter(
     pool_block_tokens = BLOCK_SIZE * _pool_pack(pool_dtype)
     state_indices = jnp.asarray(block_ids, dtype=jnp.int32)
     distribution = jnp.asarray([decode_end, num_seqs, num_seqs], dtype=jnp.int32)
-    operands = (
-        inputs["mixed_qkv"],
-        inputs["raw_gate"],
-        inputs["beta"],
-        inputs["output_gate"],
-        pool,
-        inputs["conv_weight"],
-        inputs["a_log"],
-        inputs["dt_bias"],
-        inputs["norm_weight"],
-        inputs["query_start_loc"],
-        state_indices,
-        inputs["seq_lens"],
-        distribution,
-    )
+
+    def _make_operands(pool_arr):
+        return (
+            inputs["mixed_qkv"],
+            inputs["raw_gate"],
+            inputs["beta"],
+            inputs["output_gate"],
+            pool_arr,
+            inputs["conv_weight"],
+            inputs["a_log"],
+            inputs["dt_bias"],
+            inputs["norm_weight"],
+            inputs["query_start_loc"],
+            state_indices,
+            inputs["seq_lens"],
+            distribution,
+        )
 
     out_gathered, pool_gathered = _pooled_kda_core(
-        *operands,
+        *_make_operands(pool.copy()),
         lower_bound=LOWER_BOUND,
         eps=EPS,
         pool_block_tokens=pool_block_tokens,
@@ -751,7 +763,7 @@ def test_pooled_kda_direct_matches_gather_scatter(
         num_spec_tokens=0,
     )
     out_direct, pool_direct = _pooled_kda_core(
-        *operands,
+        *_make_operands(pool.copy()),
         lower_bound=LOWER_BOUND,
         eps=EPS,
         pool_block_tokens=pool_block_tokens,
