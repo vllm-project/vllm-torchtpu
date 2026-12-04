@@ -1101,6 +1101,161 @@
       "concise_description": "`tuple[int, ...]` is not assignable to dict key `key` with type `None`"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/blocks/moe/routing.py",
+      "name": "unbound-name",
+      "concise_description": "`cp_rb` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/models/qwen38_gdn_pool.py",
+      "name": "unbound-name",
+      "concise_description": "`rec_dst` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/models/qwen38_gdn_pool.py",
+      "name": "unbound-name",
+      "concise_description": "`rec_stride` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_segment_call.py",
+      "name": "unbound-name",
+      "concise_description": "`TOP` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/runtime/qwen38_wholestep_cache.py",
+      "name": "unbound-name",
+      "concise_description": "`old` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/indexer.py",
+      "name": "unbound-name",
+      "concise_description": "`key` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/inputs.py",
+      "name": "bad-index",
+      "concise_description": "Index 1 out of range for tuple with 1 elements"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/qsa_full_c.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `int` has no attribute `start`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/qsa_full_c.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `int` has no attribute `wait_send`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/qsa_full_c.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 4 positional arguments, got 5 in function `tail`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/qsa_full_c.py",
+      "name": "unbound-name",
+      "concise_description": "`sbase` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/qsa_full_c.py",
+      "name": "unbound-name",
+      "concise_description": "`sbase` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `nhc` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `lowrank` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `mix` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `allreduce` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `emit_residual` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `fp8_weights` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `nhc` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `lowrank` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `mix` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `allreduce` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `emit_residual` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `fp8_weights` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `nhc` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `lowrank` with type `int` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `mix` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `allreduce` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/spec.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `Qwen35Geometry | int` is not assignable to parameter `fp8_weights` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.megakernel.blocks.hc.block.HCSublayer.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/tail.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `bank`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/megakernel/wholestep/union_attn.py",
+      "name": "unbound-name",
+      "concise_description": "`partial` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/models/vllm/kimi_k3/model.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `object` has no attribute `ndim`"
