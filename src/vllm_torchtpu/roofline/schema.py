@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from .chips import count_hosts
@@ -26,11 +26,14 @@ from .constants import (
     DEFAULT_HBM_RESERVE_GB,
     DEFAULT_PREFILL_CHUNK,
     SLO_VERDICT_ESTIMATE_MEETS,
+    SLO_VERDICT_RANK,
     SLO_VERDICT_RULED_OUT,
+    SLO_VERDICT_UNDECIDED,
     TOPOLOGY_AXES,
     SloVerdict,
 )
 from .modules import LayoutAxes, format_layout_label
+from .occupancy import ExpertActivationModel
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -172,6 +175,8 @@ class SearchStats:
     slo_met: int
     frontier: int
     core_grid: int = 0
+    not_ruled_out: int = 0
+    envelope_feasible: int = 0
     pairs_evaluated: bool = True
 
 
@@ -198,6 +203,7 @@ class PoolMeshPlan:
     hbm_state_gb: float = 0.0
     resident_batch_cap: int | None = None
     residual: Literal["replicated", "sp"] = "replicated"
+    physical_batch_cap: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,11 +246,20 @@ class ParetoPoint:
     p_mixed: float
     binding: str
     slo_met: bool
-    slo_verdict: SloVerdict | None = None
+    bound_tpot_ms: float = 0.0
+    bound_ttft_ms: float = 0.0
+    slo_verdict: SloVerdict = SLO_VERDICT_ESTIMATE_MEETS
     decode_floor: FloorTimes | None = None
     kv_cache_capacity_tokens: int | None = None
     effective_prefix_hit_rate: float | None = None
     decode_effective_prefix_hit_rate: float | None = None
+    min_decode_seqs: float = 0.0
+    floor_throughput_per_chip: float = 0.0
+    floor_output_throughput_per_chip: float = 0.0
+    floor_output_throughput_per_slice: float = 0.0
+    floor_request_rate_qps: float = 0.0
+    envelope_tpot_ms: float = 0.0
+    envelope_ttft_ms: float = 0.0
     is_pareto: bool = False
     output_throughput_per_slice: float = 0.0
     request_rate_qps: float = 0.0
@@ -267,6 +282,8 @@ class ServingPlan:
     hbm_reserve_gb: float = DEFAULT_HBM_RESERVE_GB
     collective_latency_s: float = 0.0
     spec_k: int = 0
+    spec_tokens: int = 0
+    mtp_layers: int = 0
     sort_by: SortBy = "throughput"
     model_id: str = ""
     search: SearchStats | None = None
@@ -277,6 +294,10 @@ class ServingPlan:
     pins: dict[str, object] | None = None
     hbm_utilization: float = 1.0
     hbm_limit_source: Literal["default", "reserve_gb", "utilization"] | None = None
+    activation_model: ExpertActivationModel = field(
+        default_factory=ExpertActivationModel
+    )
+    ruled_out_candidates: tuple[ParetoPoint, ...] = ()
 
 
 class HfConfigDiffPayload(TypedDict):
@@ -296,6 +317,8 @@ class ProvenancePayload(TypedDict):
     basis: str
     hf_config_diffs: NotRequired[list[HfConfigDiffPayload]]
     hbm_utilization: NotRequired[float]
+    supplied_values: NotRequired[list[dict[str, object]]]
+    ranking_basis: NotRequired[str]
 
 
 class TopKEntry(TypedDict):
@@ -369,7 +392,11 @@ class SolvePayload(TypedDict):
     dtypes: NotRequired[dict[str, object]]
     concurrency_top_k: NotRequired[dict[str, list[TopKEntry]]]
     bound_families_by_concurrency: NotRequired[dict[str, list[BoundFamilyEntry]]]
+    solver_assumptions: NotRequired[list[dict[str, object]]]
     reference: NotRequired[ReferenceLayoutReport | Mapping[str, object]]
+    activation_regime: NotRequired[str]
+    spec_tokens: NotRequired[int]
+    mtp_layers: NotRequired[int]
 
 
 class CeilingRow(TypedDict):
@@ -382,12 +409,18 @@ class CeilingRow(TypedDict):
     request_rate_qps: float
     est_ttft_ms: float
     est_tpot_ms: float
+    bound_tpot_ms: float
     concurrency: int
     total_chips: int
     decode_instances: int
     prefill_instances: int | None
     mode: str
     binding_unit: str
+    min_decode_seqs: float
+    floor_throughput_per_chip: float
+    floor_output_throughput_per_chip: float
+    floor_output_throughput_per_slice: float
+    floor_request_rate_qps: float
     slo_met: bool
     is_pareto: bool
     decode_topology: str
@@ -555,19 +588,71 @@ def _point_struct_key(
 def candidate_sort_key(
     point: ParetoPoint,
     sort_by: SortBy,
-) -> tuple[bool, bool, float, float, int, str]:
-    """Build unified candidate sort key shared by solver, emit, and families."""
-    not_ruled_out = effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT
+) -> tuple[int, float, float, float, int, str]:
+    """Build unified candidate sort key shared by solver, emit, and families.
+
+    Orders by 3-valued SLO verdict rank, primary estimate metric, secondary
+    estimate metric (breaking ties toward Pareto-optimal points), ceiling
+    throughput tie-break, total chips, and structural identity.
+    """
+    verdict_rank = -SLO_VERDICT_RANK[effective_slo_verdict(point)]
     primary, secondary = (
         (point.est_interactivity_tok_s, point.output_throughput_per_chip)
         if sort_by == "interactivity"
         else (point.output_throughput_per_chip, point.est_interactivity_tok_s)
     )
     return (
-        not point.slo_met,
-        not not_ruled_out,
+        verdict_rank,
         -primary,
         -secondary,
+        -point.floor_output_throughput_per_chip,
         point.total_chips,
         str(_point_struct_key(point)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PoolVerdictQuery:
+    """Inputs needed to compute the 3-valued verdict of an isolated pool record."""
+
+    role: str
+    concurrency: int
+    slo_met: bool
+    ttft_floor_ms: float | None
+    tpot_floor_ms: float | None
+    ttft_slo_ms: float | None
+    tpot_slo_ms: float | None
+    osl: int
+
+
+def decode_tokens(osl: int) -> int:
+    """Return decode-phase output tokens excluding the first prefill token."""
+    return max(0, osl - 1)
+
+
+def tpot_slo_applies(osl: int, tpot_slo_ms: float | None) -> bool:
+    """Return whether TPOT SLO applies (requires at least one decode token)."""
+    return tpot_slo_ms is not None and decode_tokens(osl) > 0
+
+
+def pool_record_verdict(query: PoolVerdictQuery) -> SloVerdict:
+    """Return consistent 3-valued SLO verdict shared by solver stats and HTML."""
+    if query.slo_met:
+        return SLO_VERDICT_ESTIMATE_MEETS
+    # Decode pools at c > 1 evaluate tpot_floor_ms at b_local(c), which is not a
+    # single-request lower bound when occupancy falls below c.
+    tpot_ruled = (
+        tpot_slo_applies(query.osl, query.tpot_slo_ms)
+        and query.tpot_slo_ms is not None
+        and query.tpot_floor_ms is not None
+        and query.tpot_floor_ms > query.tpot_slo_ms
+        and (query.role != "decode" or query.concurrency <= 1)
+    )
+    ttft_ruled = (
+        query.ttft_slo_ms is not None
+        and query.ttft_floor_ms is not None
+        and query.ttft_floor_ms > query.ttft_slo_ms
+    )
+    return (
+        SLO_VERDICT_RULED_OUT if (tpot_ruled or ttft_ruled) else SLO_VERDICT_UNDECIDED
     )

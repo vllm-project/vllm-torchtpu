@@ -2147,7 +2147,7 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         think_time_s=0.0,
         concurrencies=(_DISAGG_RATIO_CONC,),
         kv_working_set_turns=1.0,
-        ttft_slo_ms=500_000.0,
+        ttft_slo_ms=2_000_000.0,
         tpot_slo_ms=_REACHABLE_AT_C1_UNMET_AT_C128_TPOT_MS,
     )
     mixed_plan = rf.solve_serving_plan(
@@ -2157,11 +2157,28 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         mixed_scenario,
         SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
     )
-    assert mixed_plan.recommended is None
+    assert mixed_plan.recommended is not None
+    assert mixed_plan.recommended.slo_met is False
+    assert mixed_plan.recommended.slo_verdict == rf.SLO_VERDICT_UNDECIDED
+    assert rf.UNDECIDED_SLO_WARNING in mixed_plan.warnings
     assert any(
         "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in mixed_plan.warnings
     )
     assert any("SLO_UNMET" in w for w in mixed_plan.warnings)
+
+    ruled_out_tpot_ms = 0.001
+    ruled_out_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        dc_replace(mixed_scenario, tpot_slo_ms=ruled_out_tpot_ms),
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert ruled_out_plan.recommended is None
+    assert any(
+        "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in ruled_out_plan.warnings
+    )
+    assert any("SLO_UNMET" in w for w in ruled_out_plan.warnings)
 
     pool_only_scenario = rf.TrafficScenario(
         name="pool-only-slo-unmet",
@@ -2673,19 +2690,10 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
         ),
         FloorOptions(dtypes=bundle.dtypes, topology=topo),
     )
-    eff_isl_unclamped = max(
-        1, math.ceil((1.0 - scenario.prefix_hit_rate) * scenario.isl)
-    )
-    n_chunks_unclamped = max(1, math.ceil(eff_isl_unclamped / scenario.prefill_chunk))
-    pp_factor_unclamped = 1.0 + float(sample.pool.pp - 1) / float(
-        max(1, n_chunks_unclamped)
-    )
-    unclamped_floor_ms = (
-        sf_unclamped.hard_floor_s * pp_factor_unclamped * UNIT_MILLIS_PER_SECOND
-    )
+    unclamped_floor_ms = sf_unclamped.hard_floor_s * UNIT_MILLIS_PER_SECOND
     assert sample.ttft_floor_ms is not None
     assert sample.ttft_floor_ms == pytest.approx(
-        sf_clamped.hard_floor_s * pp_factor * UNIT_MILLIS_PER_SECOND, rel=1e-6
+        sf_clamped.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
     )
     assert sample.ttft_floor_ms <= sample.ttft_ms + 1e-9
     assert sample.ttft_floor_ms > unclamped_floor_ms
@@ -3056,6 +3064,72 @@ def test_mixed_request_rate_monotonic_across_dp_boundaries() -> None:
         >= dec_by_c[dp_step_e].request_rate_per_instance
     )
     _assert_short_think_monotonic_dp(bundle, chip, topo)
+
+
+def test_disagg_clamped_pp_prefill_floor_matches_bound_ttft() -> None:
+    """Verify clamped PP>1 prefill pool ttft_floor_ms omits pipeline bubble factor."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topology = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.build_example_scenario(
+        "agentic-64k",
+        overrides=ScenarioOverrides(concurrencies=(256,)),
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        rf.SolveOptions(
+            mode="disagg",
+            include_pairs=False,
+            max_chips=4,
+            topologies=(topology,),
+        ),
+    )
+    clamped_pp_records = [
+        record
+        for record in plan.prefill_pools
+        if record.pool.pp > 1
+        and bundle.geometry.num_layers % record.pool.pp == 0
+        and record.effective_prefix_hit_rate is not None
+        and record.effective_prefix_hit_rate < scenario.prefix_hit_rate
+    ]
+    assert clamped_pp_records
+    for record in clamped_pp_records:
+        assert record.effective_prefix_hit_rate is not None
+        assert record.ttft_floor_ms is not None
+        pool_parallel = pool_to_parallel(record.pool, topology)
+        step_result = step_floor(
+            bundle.geometry,
+            chip,
+            pool_parallel,
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=scenario.isl,
+                prefix_hit_rate=record.effective_prefix_hit_rate,
+            ),
+            FloorOptions(dtypes=bundle.dtypes, topology=topology),
+        )
+        eff_isl = max(
+            1, math.ceil((1.0 - record.effective_prefix_hit_rate) * scenario.isl)
+        )
+        chunk_count = max(1, math.ceil(eff_isl / scenario.prefill_chunk))
+        pp_bubble_factor = 1.0 + float(record.pool.pp - 1) / float(max(1, chunk_count))
+        assert pp_bubble_factor > 1.0
+        assert record.ttft_floor_ms == pytest.approx(
+            step_result.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
+        )
+        assert record.ttft_floor_ms < (
+            step_result.hard_floor_s * pp_bubble_factor * UNIT_MILLIS_PER_SECOND
+        )
+        assert record.ttft_ms == pytest.approx(
+            step_result.serial_estimate_s * pp_bubble_factor * UNIT_MILLIS_PER_SECOND,
+            rel=1e-6,
+        )
 
 
 def test_solve_output_throughput_and_qps_headline(
@@ -3635,3 +3709,143 @@ def test_traffic_scenario_rejects_duplicate_concurrencies() -> None:
             concurrencies=(8, 16, 8),
             kv_working_set_turns=1.0,
         )
+
+
+def test_pool_physical_batch_cap_matches_standalone_bound_apis() -> None:
+    """PoolMeshPlan exposes full physical_batch_cap while keeping clamped residency."""
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+
+    qwen_bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    open_loop_c1 = rf.TrafficScenario(
+        name="open-loop-c1",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=None,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    mixed_c1 = rf.solve_serving_plan(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        SolveOptions(mode="mixed", topologies=(topo,)),
+    )
+    open_loop_tp = 8
+    closed_loop_conc = 64
+    mixed_pt = next(
+        pt
+        for pt in mixed_c1.candidates
+        if pt.decode_pool.tp == open_loop_tp and pt.decode_pool.dp == 1
+    )
+    assert mixed_pt.decode_pool.resident_batch_cap == 1
+    mixed_phys_cap = mixed_pt.decode_pool.physical_batch_cap
+    assert mixed_phys_cap is not None
+    assert mixed_phys_cap > mixed_pt.decode_pool.resident_batch_cap
+    mixed_par = pool_to_parallel(mixed_pt.decode_pool)
+    assert rf.bound_tpot_ms(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        decode_par=mixed_par,
+        decode_topo=topo,
+        replica_batch_cap=mixed_phys_cap,
+        concurrency=1,
+    ) == pytest.approx(mixed_pt.bound_tpot_ms, rel=1e-9)
+    assert rf.request_rate_bound(
+        qwen_bundle.geometry,
+        qwen_bundle.dtypes,
+        chip,
+        open_loop_c1,
+        decode_par=mixed_par,
+        decode_topo=topo,
+        replica_batch_cap=mixed_phys_cap,
+        concurrency=1,
+    ) == pytest.approx(mixed_pt.floor_request_rate_qps, rel=1e-9)
+
+    glm_bundle = load_locked_bundle("glm_5_2_fp8.json")
+    closed_c64 = rf.TrafficScenario(
+        name="closed-loop-c64",
+        isl=2048,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=1.0,
+        ttft_slo_ms=5000.0,
+        tpot_slo_ms=50.0,
+    )
+    disagg_c64 = rf.solve_serving_plan(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=True,
+            max_chips=topo.num_chips * 2,
+            topologies=(topo,),
+        ),
+    )
+    disagg_pt = next(
+        pt
+        for pt in disagg_c64.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.pp > 1
+        and pt.decode_pool.pp > 1
+        and pt.decode_pool.resident_batch_cap is not None
+        and pt.decode_pool.resident_batch_cap <= closed_loop_conc
+    )
+    assert disagg_pt.prefill_pool is not None
+    dec_pool = disagg_pt.decode_pool
+    dec_phys_cap = dec_pool.physical_batch_cap
+    assert dec_phys_cap is not None
+    assert dec_phys_cap >= (dec_pool.resident_batch_cap or 0)
+    expected_res = min(
+        dec_phys_cap,
+        math.ceil(64 / max(1, dec_pool.instances * dec_pool.dp)),
+    )
+    assert dec_pool.resident_batch_cap == expected_res
+    assert rf.bound_tpot_ms(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        prefill_par=pool_to_parallel(disagg_pt.prefill_pool),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(dec_pool),
+        decode_topo=topo,
+        prefill_instances=disagg_pt.prefill_pool.instances,
+        decode_instances=dec_pool.instances,
+        replica_batch_cap=dec_phys_cap,
+        concurrency=64,
+    ) == pytest.approx(disagg_pt.bound_tpot_ms, rel=1e-9)
+    assert rf.request_rate_bound(
+        glm_bundle.geometry,
+        glm_bundle.dtypes,
+        chip,
+        closed_c64,
+        prefill_par=pool_to_parallel(disagg_pt.prefill_pool),
+        prefill_topo=topo,
+        decode_par=pool_to_parallel(dec_pool),
+        decode_topo=topo,
+        prefill_instances=disagg_pt.prefill_pool.instances,
+        decode_instances=dec_pool.instances,
+        replica_batch_cap=dec_phys_cap,
+        concurrency=64,
+    ) == pytest.approx(disagg_pt.floor_request_rate_qps, rel=1e-9)
+    dec_rec = next(
+        rec
+        for rec in disagg_c64.decode_pools
+        if rec.pool.physical_batch_cap is not None
+        and rec.pool.resident_batch_cap is not None
+        and rec.pool.resident_batch_cap < rec.pool.physical_batch_cap
+    )
+    rec_phys_cap = dec_rec.pool.physical_batch_cap
+    assert rec_phys_cap is not None
+    assert rec_phys_cap >= (dec_rec.pool.resident_batch_cap or 0)

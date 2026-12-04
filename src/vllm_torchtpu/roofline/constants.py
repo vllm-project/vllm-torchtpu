@@ -391,14 +391,14 @@ STEP_FLOOR_CACHE_MAXSIZE: int = 32768
 UNIT_COLL_CACHE_MAXSIZE: int = 32768
 BLOCK_PARALLEL_ENABLED: int = 2
 
+UNDECIDED_SLO_WARNING: str = (
+    "Recommended layout is UNDECIDED: physical lower bounds meet SLOs, "
+    "but the uncalibrated serial estimate exceeds at least one SLO."
+)
+
 # Informational warning emitted when closed-loop think_time_s is omitted or zero.
 UNKNOWN_THINK_TIME_WARNING: str = (
     "Think time omitted: closed-loop concurrency throttling is not applied."
-)
-
-ZERO_THINK_TIME_WARNING: str = (
-    "Closed-loop scenario evaluated with zero think time: decode residency "
-    "matches concurrency up to the HBM capacity limit without client request pauses."
 )
 
 NO_FEASIBLE_LAYOUT_WARNING: str = (
@@ -412,3 +412,108 @@ HULL_CONCAVITY_SLOPE_TOLERANCE: float = 1e-9
 # Absorbs 6-decimal JSON rounding (0.5e-6 half-ULP with 2x margin,
 # unit: experts) when comparing exported knots to the Bernoulli cap.
 HULL_BERNOULLI_CAP_TOLERANCE: float = 1e-6
+
+_SOLVER_ASSUMPTION_ROWS: tuple[tuple[str, str, str, object, str, str, str], ...] = (
+    (
+        "bound_ttft_envelope_formula",
+        "",
+        "assumption",
+        "hit-rate-adjusted padded prefill step_floor",
+        "formula",
+        (
+            "TTFT bounds evaluate padded prefill via step_floor at scenario "
+            "prefix hit rate."
+        ),
+        "solver",
+    ),
+    (
+        "bound_tpot_residency",
+        "",
+        "assumption",
+        "batch=1 open-loop; fixed-point closed-loop dual-SLO",
+        "formula",
+        (
+            "TPOT bounds use batch=1 for open-loop or single-SLO workloads and "
+            "fixed-point residency for closed-loop dual-SLO."
+        ),
+        "solver",
+    ),
+    (
+        "bound_capacity_ceiling",
+        "",
+        "assumption",
+        "continuous unpadded linear work-conservation",
+        "req/s",
+        (
+            "pool_capacity_bound divides continuous unpadded HBM, matmul, vector, "
+            "and per-link-axis cuts at (1 - h) * isl / pcp."
+        ),
+        "solver",
+    ),
+    (
+        "eff_prefill_rounding",
+        "",
+        "assumption",
+        (
+            "continuous (1 - h) * isl / pcp for capacity bounds; "
+            "ceil(...) for padded step_floor/estimates"
+        ),
+        "tokens",
+        (
+            "Unpadded pool_capacity_bound uses continuous (1 - h) * isl / pcp; "
+            "padded bound_ttft_ms and estimates use ceil rounding."
+        ),
+        "modules",
+    ),
+    (
+        "hbm_reserve_gb",
+        "--hbm-reserve-gb",
+        "constraint",
+        DEFAULT_HBM_RESERVE_GB,
+        "GB",
+        "Optional HBM reserve subtracted from physical per-core memory.",
+        "cli",
+    ),
+    (
+        "prefill_chunk_tokens",
+        "--max-num-batched-tokens",
+        "constraint",
+        DEFAULT_PREFILL_CHUNK,
+        "tokens",
+        "Default chunk size for chunked prefill under mixed concurrency "
+        "(overridable via --max-num-batched-tokens).",
+        "cli",
+    ),
+    (
+        "collective_latency_us",
+        "--collective-latency-us",
+        "calibration",
+        0.0,
+        "us",
+        "Optional per-hop ICI calibration latency added only to estimates "
+        "(0 means none added).",
+        "cli",
+    ),
+    (
+        "ep_uniform_routing",
+        "--moe-activation",
+        "constraint",
+        "bernoulli",
+        "mode",
+        "Default routed MoE activation unless a supplied hull is active.",
+        "occupancy",
+    ),
+)
+
+SOLVER_ASSUMPTIONS: tuple[dict[str, object], ...] = tuple(
+    {
+        "name": name,
+        "flag": flag,
+        "kind": kind,
+        "value": value,
+        "unit": unit,
+        "description": desc,
+        "source": src,
+    }
+    for name, flag, kind, value, unit, desc, src in _SOLVER_ASSUMPTION_ROWS
+)
