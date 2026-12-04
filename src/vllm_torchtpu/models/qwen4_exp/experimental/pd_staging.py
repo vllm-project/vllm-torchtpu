@@ -2465,6 +2465,22 @@ class RepackPlan:
     l2: bool = False
 
 
+# q38 KVL-INWAIT: ``last_draft_rows`` was not set by the planning call.
+_ROWS_UNSET = object()
+
+
+@dataclasses.dataclass
+class PlannedRepack:
+    """One load's ``RepackPlan`` made ahead of the step that names it
+    (``VLLM_TPU_KVL_INWAIT``, ``plan_repack_ahead``), with what
+    ``plan_repack``'s draft counters read at that point."""
+
+    plan: RepackPlan
+    skip: int
+    zero_end: int
+    draft_rows: object
+
+
 # ---------------------------------------------------------------------------
 # The consumer: staging carrier, allocator, manifest and the repack call
 # ---------------------------------------------------------------------------
@@ -3726,6 +3742,70 @@ class StagedConsumer:
         )
         return RepackPlan(chunks=list(chunks))
 
+    def plan_repack_ahead(
+        self, uuid: int, dst_tables, num_tokens: int
+    ) -> PlannedRepack:
+        """``plan_repack`` before the load's named step (``VLLM_TPU_KVL_INWAIT``):
+        same planning work without mutating draft counters, which
+        ``repack_planned`` updates when the load lands. Host-only: numpy, no
+        device work and no collective."""
+        state = self.__dict__
+        saved = state.pop("last_draft_rows", _ROWS_UNSET)
+        try:
+            skip, first = self.skips.get(uuid, (0, None))
+            zero_end = self.draft_zero_end(uuid, num_tokens)
+            if getattr(self, "_repack_l2", False):
+                tables = self._l2_plan(uuid, dst_tables, num_tokens, count_draft=False)
+                if tables is not None:
+                    rows = state.get("last_draft_rows", _ROWS_UNSET)
+                    return PlannedRepack(
+                        plan=RepackPlan(chunks=tables, l2=True),
+                        skip=skip,
+                        zero_end=zero_end,
+                        draft_rows=rows,
+                    )
+            pages = self.reservations[uuid]
+            idx = self.indices(
+                pages,
+                dst_tables,
+                num_tokens,
+                skip,
+                first,
+                draft_zero_until=zero_end,
+                draft_cached_until=self.draft_cached_start(uuid),
+            )
+            rows = state.get("last_draft_rows", _ROWS_UNSET)
+            main, copied, gdn = self._repack_shape
+            chunker = repack_chunks_packed if self._fast() else repack_chunks
+            chunks = chunker(
+                *idx,
+                main,
+                gdn,
+                copy_size=copied,
+                split_gdn=self._split_gdn,
+                null_rows=self._null_rows,
+            )
+            plan = RepackPlan(chunks=list(chunks))
+        finally:
+            state.pop("last_draft_rows", None)
+            if saved is not _ROWS_UNSET:
+                state["last_draft_rows"] = saved
+        return PlannedRepack(plan=plan, skip=skip, zero_end=zero_end, draft_rows=rows)
+
+    def repack_planned(
+        self, uuid: int, dst_tables, num_tokens: int, planned: PlannedRepack
+    ) -> None:
+        """``repack`` with a plan ``plan_repack_ahead`` made
+        (``VLLM_TPU_KVL_INWAIT``): updates draft counters, runs the plan, and
+        runs landing verify."""
+        if planned.draft_rows is not _ROWS_UNSET:
+            self.last_draft_rows = planned.draft_rows
+        self._count_draft(uuid, planned.skip, planned.zero_end)
+        self.run_repack(planned.plan)
+        skip, _ = self.skips.get(uuid, (0, None))
+        if self._verify_due(skip):
+            self._run_verify(uuid, dst_tables, num_tokens)
+
     def run_repack(self, plan: RepackPlan) -> None:
         if getattr(plan, "l2", False):
             self._run_l2(plan.chunks)
@@ -3751,7 +3831,9 @@ class StagedConsumer:
             why.append("needs [K0 V0 K1 V1] rows (2 KV heads)")
         return why
 
-    def _l2_plan(self, uuid: int, dst_tables, num_tokens: int):
+    def _l2_plan(
+        self, uuid: int, dst_tables, num_tokens: int, *, count_draft: bool = True
+    ):
         """One load's L2 descriptor tables, or None to fall back."""
         stats = self.__dict__.setdefault(
             "l2_stats", dict(loads=0, fallbacks=0, descriptors=0, tables=0)
@@ -3823,7 +3905,8 @@ class StagedConsumer:
             return None
         self.last_plan_rows = rows
         self.last_draft_rows = (landed, zeroed)
-        self._count_draft(uuid, skip, zero_end)
+        if count_draft:
+            self._count_draft(uuid, skip, zero_end)
         tables = l2_tables(desc)
         stats["loads"] += 1
         stats["descriptors"] += len(desc)
