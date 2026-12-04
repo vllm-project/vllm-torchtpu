@@ -49,6 +49,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_attention_lse,
     msa_dcp,
     msa_dcp_fused4,
+    msa_dcp_merge_remote,
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
@@ -227,13 +228,26 @@ def merge_partials(
     a2a: bool = False,
     interpret: bool = False,
     fold: bool = False,
+    rank: jax.Array | None = None,
 ) -> jax.Array:
     """`ops.msa.merge_head_partials` inside the SPMD program: head-major
     partials ``out [H, T, D]``, ``lse [H, T]`` -> this rank's heads,
     unrotated, ``[T, H / dcp, D]``. `a2a`: merge by `_merge_partials_a2a`
     whatever the row count. `fold` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS):
     no merge collective: every head's weighted partial of this rank,
-    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj)."""
+    unrotated, ``[T, H, D]`` (summed over the ranks after o_proj).
+    `rank` (this rank's DCP rank, scalar): steps that
+    `_merge_pallas_applies` merge by `msa_dcp_merge_remote` (the a2a
+    merge's bits in one Pallas call)."""
+    if not fold and rank is not None and _merge_pallas_applies(out, axis):
+        return msa_dcp_merge_remote.merge_partials_remote(
+            out,
+            lse,
+            rank,
+            axis=axis,
+            dcp=jax.lax.axis_size(axis),
+            interpret=interpret,
+        )
     if not fold and (a2a or out.shape[1] <= _merge_a2a_max_tokens()):
         return _merge_partials_a2a(out, lse, axis, interpret=interpret)
     lse = lse.astype(jnp.float32).T  # token-major across the gather
@@ -322,6 +336,39 @@ def weight_partials(
         interpret=interpret,
         name="minimax_m3_msa_dcp_weight_partials",
     )(weight, out)
+
+
+_merge_pallas_logged: set = set()
+
+
+def _merge_pallas_applies(out: jax.Array, axis: str) -> bool:
+    """Whether the merge of head-major partials `out` takes
+    `msa_dcp_merge_remote` (`TPU_MINIMAX_M3_DCP_MERGE_PALLAS_MAX_TOKENS`, 0 =
+    off). Logs each (rows, heads) shape once at trace time: the proof that
+    a bucket's merge runs the Pallas call."""
+    from vllm_torchtpu import envs
+
+    limit = envs.TPU_MINIMAX_M3_DCP_MERGE_PALLAS_MAX_TOKENS
+    if not limit:
+        return False
+    num_heads, num_tokens, head_dim = out.shape
+    dcp = jax.lax.axis_size(axis)
+    ok = msa_dcp_merge_remote.eligible(num_tokens, num_heads, head_dim, dcp, limit)
+    key = (num_tokens, num_heads, dcp, ok)
+    if key not in _merge_pallas_logged:
+        _merge_pallas_logged.add(key)
+        init_logger(__name__).warning(
+            "%s=%d: MSA DCP heads merge of a %d-row step (%d heads, DCP %d) %s.",
+            msa_dcp_merge_remote.ENV,
+            limit,
+            num_tokens,
+            num_heads,
+            dcp,
+            "runs as one Pallas call (remote DMA + f32 merge)"
+            if ok
+            else "keeps the XLA merge (not eligible)",
+        )
+    return ok
 
 
 _merge_a2a_logged = False
@@ -437,6 +484,7 @@ def _dcp_attend(
         a2a=merge_a2a,
         interpret=interpret,
         fold=fold,
+        rank=rank,
     )
 
 
