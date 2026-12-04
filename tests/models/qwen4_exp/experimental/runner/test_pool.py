@@ -31,6 +31,16 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 
+# TODO(DRZDONG): drop this guard once #2608 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
     pin_plan,
     q4exp_text_config,
