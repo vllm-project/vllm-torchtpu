@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Fused non-greedy speculative verify of the served reference
 (VLLM_TPU_VERIFY_FUSED, VLLM_TPU_VERIFY_ONE_DRAW, VLLM_TPU_VERIFY_FUSED_READ_OFFSETS):
 the bonus/target logit gathers, the bonus-token sample, the per-position

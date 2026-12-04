@@ -17,6 +17,16 @@ separate gathers, bonus sample and rejection sampler, on CPU (eager bodies)."""
 import pytest
 import torch
 
+# TODO(DRZDONG): drop this guard once #4079 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.compilation import direct_dispatch  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #4079 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as shared_rs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner import verify
 

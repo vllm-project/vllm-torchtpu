@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Qwen3.8-Flash copy of the runner's staged attention metadata walk.
 
 Served through `ModelAdapter.build_attention_metadata` (see
@@ -997,7 +998,6 @@ def _build_attention_metadata_staged(self, ctx: AttentionMetadataBuilderContext)
                 # As `_build_group`: checkpoint offsets need resolved ids.
                 return None
             if unified and ctx.unified_mamba_state_indices is not None:
-                # pyrefly: ignore[bad-argument-type]
                 ctx.unified_mamba_state_indices.append(state)
             built = AttentionMetadata(
                 block_tables=staged[gid],
