@@ -101,6 +101,9 @@ class _OpStatics(fp8_decode._OpStatics):
     # TPU_MOE_TP_DECODE_AR_FP_PIECES: column pieces per chunk on the
     # all-reduce's chip-paired paths (0: whole chunks).
     fp_pieces: int = 0
+    # TPU_MOE_TP_DECODE_NVFP4_OPT: the kernel's optimized schedule, with a
+    # 1024-column w2 tile at 16 rows and one expert per ring slot.
+    opt: bool = False
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -216,6 +219,7 @@ def _admit(
     flat_opt = bool(envs.TPU_MOE_TP_DECODE_AR_FLAT_OPT)
     small_fold = bool(envs.TPU_MOE_TP_DECODE_AR_SMALL_FOLD)
     fp_pieces = int(envs.TPU_MOE_TP_DECODE_AR_FP_PIECES)
+    opt = bool(envs.TPU_MOE_TP_DECODE_NVFP4_OPT)
 
     def _build_statics(
         base: dict[str, Any],
@@ -287,6 +291,7 @@ def _admit(
             flat_opt=flat_opt,
             small_fold=small_fold,
             fp_pieces=fp_pieces,
+            opt=opt,
         )
 
     return fp8_decode._admit_common(
@@ -304,6 +309,7 @@ def _admit(
             ar_flat_opt=flat_opt,
             ar_small_fold=small_fold,
             ar_fp_pieces=fp_pieces,
+            opt=opt,
         ),
         no_rows_msg=lambda w13, scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
@@ -476,6 +482,17 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             e0.reshape(()),
         )
 
+    def _w2_n_chunk(m: int, w2) -> int:
+        # opt: a narrower w2 tile where the down projection has the fewest
+        # rows and one expert per slot (16 rows at EP2xTP4).
+        if (
+            not statics.opt
+            or m >= 32
+            or kernel.group_size(w2.shape[1], w2.shape[0]) >= 2
+        ):
+            return statics.w2_n_chunk
+        return 1024
+
     def _can_use(x, scores, bias, *weights, compact: bool = False) -> bool:
         return kernel.can_use_moe_tp_decode_nvfp4(
             x,
@@ -484,7 +501,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             *weights,
             topk=statics.topk,
             n_ranks=n_ranks,
-            w2_n_chunk=statics.w2_n_chunk,
+            w2_n_chunk=_w2_n_chunk(x.shape[0], weights[1]),
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
             compact=compact,
@@ -493,6 +510,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ar_hop_xor=statics.hop_xor,
             ar_small_fold=statics.small_fold,
             ar_fp_pieces=statics.fp_pieces,
+            opt=statics.opt,
         )
 
     def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
@@ -514,7 +532,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             fast=statics.fast,
             hbm_operands=statics.hbm_operands,
             split_meta=statics.split_meta,
-            w2_n_chunk=statics.w2_n_chunk,
+            w2_n_chunk=_w2_n_chunk(x.shape[0], weights_and_e0[1]),
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
             compact=compact,
@@ -523,6 +541,7 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             ar_hop_xor=statics.hop_xor,
             ar_small_fold=statics.small_fold,
             ar_fp_pieces=statics.fp_pieces,
+            opt=statics.opt,
         )
 
     return fp8_decode._make_op_body(

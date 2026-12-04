@@ -4388,6 +4388,7 @@ def test_arm_finds_the_hop_order(monkeypatch):
         "TPU_MOE_TP_DECODE_AR_FLAT_OPT": "1",
         "TPU_MOE_TP_DECODE_AR_HOP_OPT": "1",
         "TPU_MOE_TP_DECODE_AR_SMALL_FOLD": "1",
+        "TPU_MOE_TP_DECODE_NVFP4_OPT": "1",
     }.items():
         monkeypatch.setenv(k, v)
     devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
@@ -4408,6 +4409,7 @@ def test_arm_finds_the_hop_order(monkeypatch):
     assert calls == [{"flat_opt": 1, "hop_xor": 3, "small_fold": 1}]
     statics = h.nvfp4_statics[-1]
     assert statics.flat_opt and statics.small_fold and statics.hop_xor == 3
+    assert statics.opt
 
 
 def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypatch):

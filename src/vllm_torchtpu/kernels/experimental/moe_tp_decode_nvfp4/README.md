@@ -121,6 +121,7 @@ first.
 | `TPU_MOE_TP_DECODE_AR_HOP_OPT` | `0` | On 8 cores over 4 chips forming a 2x2 torus (detected at arming), the chip-paired and `TPU_MOE_TP_DECODE_AR_FLAT_OPT` exchanges send to the diagonal chip first and add the neighbour chips' data first (a different `f32` summation order). |
 | `TPU_MOE_TP_DECODE_AR_SMALL_FOLD` | `0` | A call with few valid rows (up to a third or a half of a 16-row tile) is folded in place into a third or a half of the columns and all-reduced that way (the folded exchange is flat: bitwise identical to the flat all-reduce). |
 | `TPU_MOE_TP_DECODE_AR_FP_PIECES` | `0` | With `TPU_MOE_TP_DECODE_RS_PAIRS`, the chip-paired paths send, sum and all-gather each column chunk in this many pieces (`2` or `3`; bitwise identical). |
+| `TPU_MOE_TP_DECODE_NVFP4_OPT` | `0` | Runs the optimized schedule of the dense and compact paths (see the kernel docstring). Its fast routing sums the picked scores in one reduction after the picks, so routing weights can differ in the last bit. |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
 ## Compact schedule
