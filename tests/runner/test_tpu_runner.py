@@ -28,6 +28,7 @@ from runner_output_test_utils import (
     _blocking_logprobs_lists,
     _sample_tokens_runner,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -3928,6 +3929,40 @@ def test_skipping_topk_topp_is_exact_at_the_default_sampling_params(dtype):
     skip = sample_fn(runner, flat_logits, ones, u, top_5, top_p, apply_topk_topp=False)
     assert (flat_logits.float().gather(-1, full.long()) >= fifth).all()
     assert not (flat_logits.float().gather(-1, skip.long()) >= fifth).all()
+
+
+class _DivisionDtypes(TorchDispatchMode):
+    """Records the operand dtypes of each aten.div run under it."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket is torch.ops.aten.div:
+            self.seen.append(tuple(arg.dtype for arg in args[:2]))
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_temperature_divides_in_float32_and_rounds_once(dtype):
+    """The tempered logits are the float32 quotient, rounded once to the
+    logits dtype. Two logits one bfloat16 ulp apart at temperature 1.3
+    (bfloat16 1.296875): 7.8125 / 1.296875 = 6.024... rounds to 6.03125 and
+    7.78125 / 1.296875 is exactly 6.0, so a top_k=1 cut keeps only the
+    first. On CPU a bfloat16 division gives the same values, so the test
+    also checks the division's operand dtype: compiled TPU programs do not
+    all round a bfloat16 division the same way."""
+    logits = torch.tensor([[7.8125, 7.78125]], dtype=dtype)
+    temperatures = torch.tensor([[1.296875]], dtype=dtype)
+    with _DivisionDtypes() as divisions:
+        scaled = apply_temperature(logits, temperatures)
+    assert divisions.seen == [(torch.float32, torch.float32)]
+    assert scaled.dtype == dtype
+    if dtype == torch.bfloat16:
+        assert scaled.tolist() == [[6.03125, 6.0]]
+    else:
+        assert torch.equal(scaled, logits / temperatures)
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
