@@ -160,7 +160,7 @@ def _check_cli_solve(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None
 
 
 def _check_pp_prefill_ttft(chip: rf.ChipSpec) -> None:
-    """Verify PP > 1 prefill TTFT reflects pipeline bubble reduction across chunks."""
+    """Verify disagg prefill picks its own PP chunk count and ignores chunk size."""
     pp_geom = rf.from_hf_config(
         {
             "model_type": "qwen3_5_moe",
@@ -211,18 +211,44 @@ def _check_pp_prefill_ttft(chip: rf.ChipSpec) -> None:
     records_256 = _by_key(plans_by_chunk[256])
     records_2048 = _by_key(plans_by_chunk[2048])
     pp_gt1_matched = 0
-    for key, rec_2048 in records_2048.items():
-        rec_256 = records_256[key]
-        assert rec_2048.ttft_ms is not None
-        assert rec_256.ttft_ms is not None
-        assert rec_2048.ttft_floor_ms is not None
-        assert rec_256.ttft_floor_ms is not None
-        assert rec_256.ttft_ms >= rec_256.ttft_floor_ms
-        if rec_2048.pool.pp > 1:
-            pp_gt1_matched += 1
-            assert rec_256.ttft_ms < rec_2048.ttft_ms
-        else:
-            assert rec_256.ttft_ms == pytest.approx(rec_2048.ttft_ms, rel=1e-9)
+    isl_tokens = 1024
+    for key, rec in records_2048.items():
+        assert rec.ttft_ms is not None
+        assert rec.ttft_floor_ms is not None
+        assert rec.ttft_ms >= rec.ttft_floor_ms
+        # Disagg prefill sizes its own pipeline chunks, so the mixed-mode chunk
+        # budget never changes a prefill row.
+        assert records_256[key].ttft_ms == pytest.approx(rec.ttft_ms, rel=1e-12)
+        pp = rec.pool.pp
+        dp = float(max(1, rec.pool.dp))
+        # n chunks through the pipeline give TTFT x rate = dp * (n + pp - 1) / n,
+        # which lies in [dp, dp * pp]; PP 1 runs one whole-prompt step.
+        pipeline_ratio = rec.ttft_ms / 1000.0 * rec.request_rate_per_instance
+        if pp == 1:
+            assert pipeline_ratio == pytest.approx(dp, rel=1e-9)
+            continue
+        pp_gt1_matched += 1
+        assert dp * (1.0 - 1e-9) <= pipeline_ratio <= dp * pp * (1.0 + 1e-9)
+        whole_step = step_floor(
+            pp_geom,
+            chip,
+            pool_to_parallel(rec.pool, rf.TOPOLOGIES[rec.pool.topology]),
+            StepShape(
+                batch=0,
+                rows_per_seq=0,
+                context=0,
+                state_writes=0,
+                prefill_tokens=isl_tokens,
+                prefix_hit_rate=0.0,
+            ),
+            FloorOptions(
+                dtypes=rf.Dtypes(kv=1.0), topology=rf.TOPOLOGIES[rec.pool.topology]
+            ),
+        )
+        # One whole-prompt chunk is among the searched counts.
+        assert rec.ttft_ms <= (
+            pp * whole_step.serial_estimate_s * 1000.0 * (1.0 + 1e-9)
+        )
     assert pp_gt1_matched >= 1
 
 
@@ -959,7 +985,7 @@ def test_disagg_think_time_preserves_decode_working_set_hit_rate_clamp() -> None
     def _dec_key(record: rf.PoolFloorRecord) -> tuple[object, ...]:
         """Extract structural decode pool identity for tt=0 vs tt=60 matching."""
         d = record.pool
-        return (d.topology, d.tp, d.dp, d.ep, d.pp, d.pcp, d.kv_split)
+        return (d.topology, d.tp, d.dp, d.ep, d.pp, d.pcp, d.kv_split, d.residual)
 
     tt60_by_key = {
         _dec_key(r): r.effective_prefix_hit_rate
@@ -974,8 +1000,10 @@ def test_disagg_think_time_preserves_decode_working_set_hit_rate_clamp() -> None
         and r.effective_prefix_hit_rate < clamped_ceiling
     ]
     assert matched
+    # Think time keeps the working set at all clients, and the decode pool
+    # holds only active clients resident, so the freed KV can only raise hit.
     for h0, h60 in matched:
-        assert h60 == pytest.approx(h0, abs=1e-6)
+        assert h60 >= h0 - 1e-6
 
     def _pair_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
         """Extract structural paired-candidate identity for tt=0 vs tt=60 matching."""
@@ -2193,7 +2221,7 @@ def test_disagg_point_records_decode_effective_prefix_hit_rate() -> None:
 
 
 def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
-    """Verify mixed PP > 1 TTFT scales by pipeline bubble from clamped chunk count."""
+    """Verify mixed PP > 1 TTFT prices every chunk of the clamped chunk count."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
     tpu_chip = rf.CHIPS["tpu7x"]
     topology = rf.TOPOLOGIES["2x2x2"]
@@ -2234,22 +2262,7 @@ def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
     clamped_chunks = max(1, math.ceil(clamped_isl / scenario.prefill_chunk))
     assert clamped_chunks > unclamped_chunks
 
-    expected_pp_factor = 1.0 + float(target_pp_degree - 1) / float(clamped_chunks)
     parallel = pool_to_parallel(candidate.decode_pool)
-    prefill_floor = rf.step_floor(
-        bundle.geometry,
-        tpu_chip,
-        parallel,
-        rf.StepShape(
-            batch=0,
-            rows_per_seq=0,
-            context=0,
-            state_writes=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=effective_hit_rate,
-        ),
-        rf.FloorOptions(dtypes=bundle.dtypes, topology=topology),
-    )
     eval_context = _SolveContext(
         geometry=bundle.geometry,
         dtypes=bundle.dtypes,
@@ -2300,14 +2313,11 @@ def test_mixed_pp_gt_one_uses_clamped_chunk_count_for_ttft() -> None:
         ),
         decode_rows,
     )
-    clamped_own_s = max(
-        prefill_floor.serial_estimate_s * expected_pp_factor,
-        float(clamped_chunks) * mix_verify_serial_s,
-    )
-    expected_ttft_ms = clamped_own_s * 1000.0
+    clamped_chunk_ttft_ms = float(clamped_chunks) * mix_verify_serial_s * 1000.0
     unclamped_ttft_ms = float(unclamped_chunks) * mix_verify_serial_s * 1000.0
-    assert expected_ttft_ms > unclamped_ttft_ms
-    assert candidate.est_ttft_ms == pytest.approx(expected_ttft_ms, rel=1e-6)
+    assert clamped_chunk_ttft_ms > unclamped_ttft_ms
+    # The chunk cycle prices every clamped chunk, plus the pipeline fill.
+    assert candidate.est_ttft_ms >= clamped_chunk_ttft_ms * (1.0 - 1e-9)
 
 
 @pytest.mark.parametrize("serving_mode", ["disagg", "auto"])
@@ -2488,6 +2498,51 @@ def test_disagg_prefill_working_set_uses_isl_only() -> None:
             assert target_pt.effective_prefix_hit_rate < scenario.prefix_hit_rate
 
 
+def _chunk_step_floor(
+    bundle: LockedBundle,
+    parallel: rf.Parallel,
+    topology: rf.SliceTopology,
+    scenario: rf.TrafficScenario,
+    hit_rate: float,
+) -> rf.StepFloor:
+    """Return the floor of one step that prefills the whole uncached prompt.
+
+    Disagg prefill at PP 1 runs the uncached prompt as one step that attends
+    over the cached prefix.
+
+    Args:
+        bundle: Locked fixture bundle.
+        parallel: Prefill layout.
+        topology: Slice topology.
+        scenario: Scenario with prompt length.
+        hit_rate: Prefix-cache hit rate.
+
+    Returns:
+        Floor of the single prefill step.
+    """
+    uncached_tokens = max(1, math.ceil((1.0 - hit_rate) * scenario.isl))
+    n_chunks = 1
+    chunk_tokens = uncached_tokens / n_chunks
+    prior_tokens = (scenario.isl - uncached_tokens) + 0.5 * (
+        uncached_tokens - chunk_tokens
+    )
+    span_tokens = prior_tokens + chunk_tokens
+    return step_floor(
+        bundle.geometry,
+        rf.CHIPS["tpu7x"],
+        parallel,
+        StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            state_writes=0,
+            prefill_tokens=round(span_tokens),
+            prefix_hit_rate=prior_tokens / span_tokens,
+        ),
+        FloorOptions(dtypes=bundle.dtypes, topology=topology),
+    )
+
+
 def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
     """Verify standalone prefill_pools clamp prefix hit rate and TTFT per c."""
     bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
@@ -2541,58 +2596,23 @@ def test_prefill_pool_records_clamp_prefix_hit_per_concurrency() -> None:
     sample = clamped_records[0]
     assert sample.effective_prefix_hit_rate is not None
     sample_par = pool_to_parallel(sample.pool, topo)
-    sf_clamped = step_floor(
-        bundle.geometry,
-        chip,
-        sample_par,
-        StepShape(
-            batch=0,
-            rows_per_seq=0,
-            context=0,
-            state_writes=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=sample.effective_prefix_hit_rate,
-        ),
-        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    assert sample.pool.pp == 1
+    whole_clamped = _chunk_step_floor(
+        bundle, sample_par, topo, scenario, sample.effective_prefix_hit_rate
     )
-    eff_isl_c = max(
-        1, math.ceil((1.0 - sample.effective_prefix_hit_rate) * scenario.isl)
-    )
-    n_chunks_c = max(1, math.ceil(eff_isl_c / scenario.prefill_chunk))
-    pp_factor = 1.0 + float(sample.pool.pp - 1) / float(max(1, n_chunks_c))
     assert sample.ttft_ms == pytest.approx(
-        sf_clamped.serial_estimate_s * pp_factor * UNIT_MILLIS_PER_SECOND, rel=1e-6
+        whole_clamped.serial_estimate_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
     )
     assert sample.request_rate_per_instance == pytest.approx(
-        float(max(1, sample.pool.dp)) / sf_clamped.serial_estimate_s, rel=1e-6
+        float(max(1, sample.pool.dp)) / whole_clamped.serial_estimate_s, rel=1e-6
     )
-    sf_unclamped = step_floor(
-        bundle.geometry,
-        chip,
-        sample_par,
-        StepShape(
-            batch=0,
-            rows_per_seq=0,
-            context=0,
-            state_writes=0,
-            prefill_tokens=scenario.isl,
-            prefix_hit_rate=scenario.prefix_hit_rate,
-        ),
-        FloorOptions(dtypes=bundle.dtypes, topology=topo),
+    whole_unclamped = _chunk_step_floor(
+        bundle, sample_par, topo, scenario, scenario.prefix_hit_rate
     )
-    eff_isl_unclamped = max(
-        1, math.ceil((1.0 - scenario.prefix_hit_rate) * scenario.isl)
-    )
-    n_chunks_unclamped = max(1, math.ceil(eff_isl_unclamped / scenario.prefill_chunk))
-    pp_factor_unclamped = 1.0 + float(sample.pool.pp - 1) / float(
-        max(1, n_chunks_unclamped)
-    )
-    unclamped_floor_ms = (
-        sf_unclamped.hard_floor_s * pp_factor_unclamped * UNIT_MILLIS_PER_SECOND
-    )
+    unclamped_floor_ms = whole_unclamped.hard_floor_s * UNIT_MILLIS_PER_SECOND
     assert sample.ttft_floor_ms is not None
     assert sample.ttft_floor_ms == pytest.approx(
-        sf_clamped.hard_floor_s * pp_factor * UNIT_MILLIS_PER_SECOND, rel=1e-6
+        whole_clamped.hard_floor_s * UNIT_MILLIS_PER_SECOND, rel=1e-6
     )
     assert sample.ttft_floor_ms <= sample.ttft_ms + 1e-9
     assert sample.ttft_floor_ms > unclamped_floor_ms

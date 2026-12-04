@@ -30,6 +30,7 @@ from .constants import (
     EXAMPLE_CONCURRENCIES,
     EXAMPLE_SLO_TIERS,
     LINEAR_ATTENTION_LAYER_TOKENS,
+    MIN_DISAGG_INSTANCES,
     NO_FEASIBLE_LAYOUT_WARNING,
     UNIT_GIGA,
     UNIT_MILLIS_PER_SECOND,
@@ -45,14 +46,17 @@ from .modules import Dtypes, Parallel, StepShape
 from .step import FloorOptions, SpecShape, StepFloor, spec_cycle_floor, step_floor
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from .geometry import ModelGeometry
 
 type _SortBy = Literal["throughput", "interactivity"]
 _THINK_FIXED_POINT_MAX_ITERS = 6
-_MIN_DISAGG_PAIR_INSTANCES = 2
 _MIN_MIXED_RESIDENT_BATCH = 2
+# Coarse operating-batch probes per mixed point before the local refinement.
+_OPERATING_BATCH_COARSE_PROBES = 16
+# Chunk counts searched per pipeline stage for disagg prefill with PP > 1.
+_PP_CHUNK_SEARCH_PER_STAGE = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -771,9 +775,6 @@ class _SolveContext:
     decode_cache: dict[tuple[object, ...], StepFloor] = field(
         default_factory=dict, compare=False, hash=False
     )
-    prefill_cache: dict[tuple[object, ...], StepFloor] = field(
-        default_factory=dict, compare=False, hash=False
-    )
     step_cache: dict[tuple[object, ...], StepFloor] = field(
         default_factory=dict, compare=False, hash=False
     )
@@ -794,6 +795,7 @@ class _PrefillOption:
     kv_bytes_per_tok: float = 0.0
     fixed_kv_per_seq_b: float = 0.0
     offload_b_per_core: float = 0.0
+    floor_parallels: tuple[Parallel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -812,12 +814,11 @@ class _DisaggDecodeState:
 
 @dataclass(frozen=True)
 class _MixedPointBounds:
-    """Precomputed base weights, capacity limits, and TTFT floor for mixed search."""
+    """Precomputed base weights and capacity limits for mixed search."""
 
     w_base_b: float
     kv_bytes_per_tok: float
     b_hbm_max: int
-    sf_ttft: StepFloor
     fixed_kv_per_seq_b: float = 0.0
 
 
@@ -1002,6 +1003,96 @@ def _eval_decode_floor(
     return result
 
 
+def _binding_of_largest(*terms: tuple[float, str]) -> str:
+    """Return the binding label of the largest timed term (first on ties).
+
+    Args:
+        *terms: ``(seconds, binding)`` pairs that are summed or compared.
+
+    Returns:
+        The binding of the term with the largest time.
+    """
+    return max(terms, key=lambda term: term[0])[1]
+
+
+def _split_rows_evenly(rows: int, bins: int) -> tuple[tuple[int, int], ...]:
+    """Split rows across bins as evenly as possible.
+
+    Args:
+        rows: Number of rows to place (non-negative).
+        bins: Number of bins (at least 1).
+
+    Returns:
+        ``(rows_per_bin, bin_count)`` buckets with non-zero counts, ascending rows.
+    """
+    base_rows, extra_bins = divmod(max(0, rows), max(1, bins))
+    buckets = ((base_rows, max(1, bins) - extra_bins), (base_rows + 1, extra_bins))
+    return tuple(bucket for bucket in buckets if bucket[1] > 0)
+
+
+def pp_microbatch_plan(
+    batch: int,
+    pp: int,
+    *,
+    fill_all_stages: bool = False,
+) -> tuple[tuple[int, int], ...]:
+    """Split one step's decode rows into pipeline-parallel microbatches.
+
+    A decode-only step uses ``min(pp, batch)`` microbatches. A step that also
+    carries prefill tokens uses ``pp`` microbatches (``fill_all_stages``): the
+    prefill chunk is cut into ``pp`` sequential sub-chunks that pipeline through
+    the stages regardless of how many decode rows ride along, so some
+    microbatches may carry zero decode rows.
+
+    Args:
+        batch: Decode rows in the step.
+        pp: Pipeline stages.
+        fill_all_stages: Whether to use ``pp`` microbatches even when
+            ``batch < pp``.
+
+    Returns:
+        ``(rows_per_microbatch, microbatch_count)`` buckets, ascending rows.
+    """
+    stages = max(1, pp)
+    microbatches = stages if fill_all_stages else min(stages, max(1, batch))
+    return _split_rows_evenly(batch, microbatches)
+
+
+def _pp_cycle_serial(
+    plan: tuple[tuple[int, int], ...],
+    pp: int,
+    stage_floor: Callable[[int], StepFloor],
+    full_floor: Callable[[int], StepFloor],
+) -> tuple[float, str]:
+    """Price one PP cycle from a microbatch plan.
+
+    Every stage processes every microbatch once per cycle. With fewer
+    microbatches than stages, one microbatch's traversal of the whole model
+    bounds the cycle.
+
+    Args:
+        plan: ``(rows, count)`` buckets from ``pp_microbatch_plan``.
+        pp: Pipeline stages.
+        stage_floor: Floor of one stage for a microbatch with the given rows.
+        full_floor: Floor of the whole model (PP 1) for one such microbatch.
+
+    Returns:
+        ``(serial_cycle_s, binding)`` where the binding belongs to the term
+        that sets the returned time.
+    """
+    bucket_floors = tuple((count, stage_floor(rows)) for rows, count in plan)
+    terms = tuple(
+        (float(count) * floor.serial_estimate_s, floor.binding)
+        for count, floor in bucket_floors
+    )
+    cycle_s = sum(term_s for term_s, _ in terms)
+    if sum(count for _, count in plan) < pp:
+        traversal = full_floor(max(rows for rows, _ in plan))
+        if traversal.serial_estimate_s > cycle_s:
+            return traversal.serial_estimate_s, traversal.binding
+    return cycle_s, _binding_of_largest(*terms)
+
+
 def _eval_pp_decode_cycle(
     eval_context: _SolveContext,
     topology: SliceTopology,
@@ -1011,37 +1102,22 @@ def _eval_pp_decode_cycle(
 ) -> tuple[float, str]:
     """Return (serial_cycle_s, binding) accounting for PP stages."""
     batch = max(1, local_batch)
-    pp = parallel.pp
-    if pp <= 1:
+    if parallel.pp <= 1:
         floor = _eval_decode_floor(
             eval_context, topology, parallel, batch, shared_prefix_tokens
         )
         return floor.serial_estimate_s, floor.binding
-    if batch < pp:
-        stage_floor = _eval_decode_floor(
-            eval_context, topology, parallel, 1, shared_prefix_tokens
-        )
-        full_mb_floor = _eval_decode_floor(
-            eval_context, topology, replace(parallel, pp=1), 1, shared_prefix_tokens
-        )
-        serial_cycle_s = max(
-            full_mb_floor.serial_estimate_s,
-            float(batch) * stage_floor.serial_estimate_s,
-        )
-        return serial_cycle_s, stage_floor.binding
-    b_lo, n_lo, b_hi, n_hi = _split_dp_replica_buckets(batch, batch, pp)
-    floor_lo = _eval_decode_floor(
-        eval_context, topology, parallel, b_lo, shared_prefix_tokens
+    full_parallel = replace(parallel, pp=1)
+    return _pp_cycle_serial(
+        pp_microbatch_plan(batch, parallel.pp),
+        parallel.pp,
+        lambda rows: _eval_decode_floor(
+            eval_context, topology, parallel, rows, shared_prefix_tokens
+        ),
+        lambda rows: _eval_decode_floor(
+            eval_context, topology, full_parallel, rows, shared_prefix_tokens
+        ),
     )
-    if n_hi <= 0:
-        return float(pp) * floor_lo.serial_estimate_s, floor_lo.binding
-    floor_hi = _eval_decode_floor(
-        eval_context, topology, parallel, b_hi, shared_prefix_tokens
-    )
-    time_lo = float(n_lo) * floor_lo.serial_estimate_s
-    time_hi = float(n_hi) * floor_hi.serial_estimate_s
-    binding = floor_lo.binding if time_lo >= time_hi else floor_hi.binding
-    return time_lo + time_hi, binding
 
 
 def _eval_pp_decode_cycle_with_hard(
@@ -1063,7 +1139,7 @@ def _eval_pp_decode_cycle_with_hard(
         )
         return serial_cycle_s, floor.hard_floor_s, binding
     par_pp1 = replace(parallel, pp=1)
-    floor_mb = max(1, batch // pp)
+    floor_mb = pp_microbatch_plan(batch, pp)[0][0]
     full_floor_mb = _eval_decode_floor(
         eval_context, topology, par_pp1, floor_mb, shared_prefix_tokens
     )
@@ -1107,6 +1183,42 @@ def _eval_cached_step_floor(
     return result
 
 
+def _pp_microbatch_shape(
+    base_shape: StepShape,
+    rows: int,
+    microbatches: int,
+) -> StepShape:
+    """Build one PP microbatch shape carrying ``rows`` decode rows.
+
+    Prefill tokens are split evenly across ``microbatches`` sequential
+    sub-chunks; each sub-chunk attends to the cached prefix plus, on average,
+    half of the earlier sub-chunks.
+
+    Args:
+        base_shape: Whole-step shape.
+        rows: Decode rows in this microbatch.
+        microbatches: Number of microbatches in the step.
+
+    Returns:
+        The microbatch step shape.
+    """
+    if base_shape.prefill_tokens <= 0 or microbatches <= 1:
+        return replace(base_shape, batch=rows)
+    cached_prior = float(base_shape.prefill_tokens) * base_shape.prefix_hit_rate
+    total_new = float(base_shape.prefill_tokens) * max(
+        0.0, 1.0 - base_shape.prefix_hit_rate
+    )
+    mb_new = total_new / float(microbatches)
+    avg_prior_mb = cached_prior + CAUSAL_MIDPOINT_HALF * (total_new - mb_new)
+    mb_span = avg_prior_mb + mb_new
+    return replace(
+        base_shape,
+        batch=rows,
+        prefill_tokens=max(1, round(mb_span)),
+        prefix_hit_rate=(avg_prior_mb / mb_span if mb_span > 0.0 else 0.0),
+    )
+
+
 def _eval_pp_step_serial(
     eval_context: _SolveContext,
     topology: SliceTopology,
@@ -1122,70 +1234,25 @@ def _eval_pp_step_serial(
             eval_context, topology, parallel, replace(base_shape, batch=batch)
         )
         return floor.serial_estimate_s, floor.binding
-    num_microbatches = min(pp, batch)
-    micro_batch = math.ceil(batch / num_microbatches)
-    if base_shape.prefill_tokens > 0 and num_microbatches > 1:
-        cached_prior = float(base_shape.prefill_tokens) * base_shape.prefix_hit_rate
-        total_new = float(base_shape.prefill_tokens) * max(
-            0.0, 1.0 - base_shape.prefix_hit_rate
-        )
-        mb_new = total_new / float(num_microbatches)
-        avg_prior_mb = cached_prior + CAUSAL_MIDPOINT_HALF * (total_new - mb_new)
-        mb_span = avg_prior_mb + mb_new
-        mb_shape = replace(
-            base_shape,
-            batch=micro_batch,
-            prefill_tokens=max(1, round(mb_span)),
-            prefix_hit_rate=(avg_prior_mb / mb_span if mb_span > 0.0 else 0.0),
-        )
-    else:
-        mb_shape = replace(base_shape, batch=micro_batch)
-    stage_floor = _eval_cached_step_floor(eval_context, topology, parallel, mb_shape)
-    if batch < pp:
-        full_mb_floor = _eval_cached_step_floor(
-            eval_context, topology, replace(parallel, pp=1), mb_shape
-        )
-        return (
-            max(
-                full_mb_floor.serial_estimate_s,
-                float(num_microbatches) * stage_floor.serial_estimate_s,
-            ),
-            stage_floor.binding,
-        )
-    return float(pp) * stage_floor.serial_estimate_s, stage_floor.binding
-
-
-def _prefill_step_floor(
-    eval_context: _SolveContext,
-    topology: SliceTopology,
-    parallel: Parallel,
-    prefix_hit_rate: float,
-) -> StepFloor:
-    """Evaluate prompt prefill floor for a given topology, parallel, and hit rate."""
-    cache_key = (topology.name, parallel, prefix_hit_rate)
-    cached = eval_context.prefill_cache.get(cache_key)
-    if cached is not None:
-        return cached
-    result = step_floor(
-        eval_context.geometry,
-        eval_context.chip,
-        parallel,
-        StepShape(
-            batch=0,
-            rows_per_seq=0,
-            context=0,
-            state_writes=0,
-            prefill_tokens=eval_context.scenario.isl,
-            prefix_hit_rate=prefix_hit_rate,
+    plan = pp_microbatch_plan(batch, pp, fill_all_stages=base_shape.prefill_tokens > 0)
+    microbatches = sum(count for _, count in plan)
+    full_parallel = replace(parallel, pp=1)
+    return _pp_cycle_serial(
+        plan,
+        pp,
+        lambda rows: _eval_cached_step_floor(
+            eval_context,
+            topology,
+            parallel,
+            _pp_microbatch_shape(base_shape, rows, microbatches),
         ),
-        FloorOptions(
-            dtypes=eval_context.dtypes,
-            collective_latency_s=eval_context.collective_latency_s,
-            topology=topology,
+        lambda rows: _eval_cached_step_floor(
+            eval_context,
+            topology,
+            full_parallel,
+            _pp_microbatch_shape(base_shape, rows, microbatches),
         ),
     )
-    eval_context.prefill_cache[cache_key] = result
-    return result
 
 
 def _clamp_resident_batch(
@@ -1244,6 +1311,7 @@ def _find_prefill_options(
         ):
             best_opt: _PrefillOption | None = None
             min_mode_floor_ttft_ms = math.inf
+            feasible_parallels: list[Parallel] = []
             for parallel in _candidate_residual_parallels(
                 eval_context.geometry, base_parallel
             ):
@@ -1260,25 +1328,17 @@ def _find_prefill_options(
                 )
                 if hbm_b > eval_context.hbm_limit_b:
                     continue
-                prefill_floor = _prefill_step_floor(
+                feasible_parallels.append(parallel)
+                prefill_timing = _prefill_chunk_timing(
                     eval_context,
                     topology,
                     parallel,
                     eval_context.scenario.prefix_hit_rate,
                 )
-                pp_factor = 1.0 + float(parallel.pp - 1) / float(
-                    max(1, eval_context.n_chunks)
-                )
-                ttft_ms = (
-                    prefill_floor.serial_estimate_s * pp_factor * UNIT_MILLIS_PER_SECOND
-                )
-                floor_ttft_ms = (
-                    prefill_floor.hard_floor_s * pp_factor * UNIT_MILLIS_PER_SECOND
-                )
+                ttft_ms = prefill_timing.ttft_s * UNIT_MILLIS_PER_SECOND
+                floor_ttft_ms = prefill_timing.hard_ttft_s * UNIT_MILLIS_PER_SECOND
                 min_mode_floor_ttft_ms = min(min_mode_floor_ttft_ms, floor_ttft_ms)
-                rate_p = float(max(1, parallel.dp)) / max(
-                    1e-9, prefill_floor.serial_estimate_s
-                )
+                rate_p = prefill_timing.rate_per_s
                 w_base_p = hbm_footprint_per_core_bytes(
                     eval_context.geometry,
                     eval_context.dtypes,
@@ -1302,7 +1362,7 @@ def _find_prefill_options(
                     floor_ttft_ms=floor_ttft_ms,
                     rate_p=rate_p,
                     hbm_gb=hbm_b / UNIT_GIGA,
-                    binding=prefill_floor.binding,
+                    binding=prefill_timing.binding,
                     w_base_b=w_base_p,
                     kv_bytes_per_tok=kv_b_p,
                     fixed_kv_per_seq_b=fixed_kv_p,
@@ -1314,7 +1374,11 @@ def _find_prefill_options(
                 continue
             min_req_ttft_ms = min(min_req_ttft_ms, min_mode_floor_ttft_ms)
             prefill_options.append(
-                replace(best_opt, floor_ttft_ms=min_mode_floor_ttft_ms)
+                replace(
+                    best_opt,
+                    floor_ttft_ms=min_mode_floor_ttft_ms,
+                    floor_parallels=tuple(feasible_parallels),
+                )
             )
     return prefill_options, min_req_ttft_ms
 
@@ -1370,20 +1434,102 @@ class _ClampedMixedState:
     service_time_s: float
 
 
+def _chunk_span(
+    isl: int, prefill_chunk: int, hit_rate: float
+) -> tuple[int, float, float]:
+    """Split one request's new prompt tokens into equal chunk steps.
+
+    The n chunk steps together charge exactly the uncached prompt tokens, so
+    one token past a chunk multiple adds one more step of about the same total
+    work rather than one more full chunk.
+
+    Args:
+        isl: Prompt length in tokens.
+        prefill_chunk: Scheduler chunk size in tokens.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+
+    Returns:
+        (n_chunks, avg_chunk_tokens, avg_prior_tokens): the chunk-step count,
+        the new tokens per step, and the mean prior context per step.
+    """
+    eff_isl = max(1, math.ceil((1.0 - hit_rate) * isl))
+    n_chunks = max(1, math.ceil(eff_isl / max(1, prefill_chunk)))
+    avg_chunk_tokens, avg_prior_tokens = _chunk_span_for_count(isl, n_chunks, hit_rate)
+    return n_chunks, avg_chunk_tokens, avg_prior_tokens
+
+
+def _chunk_span_for_count(
+    isl: int, n_chunks: int, hit_rate: float
+) -> tuple[float, float]:
+    """Split one request's new prompt tokens into ``n_chunks`` equal steps.
+
+    Args:
+        isl: Prompt length in tokens.
+        n_chunks: Number of equal chunk steps.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+
+    Returns:
+        (avg_chunk_tokens, avg_prior_tokens): the new tokens per step and the
+        mean prior context per step.
+    """
+    eff_isl = max(1, math.ceil((1.0 - hit_rate) * isl))
+    cached_prefix = max(0, isl - eff_isl)
+    avg_chunk_tokens = float(eff_isl) / float(max(1, n_chunks))
+    # Chunk k starts after k * avg tokens; the mean over k = 0..n-1 is
+    # (n - 1) / 2 chunks, i.e. half of the tokens outside one chunk.
+    avg_prior_tokens = cached_prefix + CAUSAL_MIDPOINT_HALF * (
+        float(eff_isl) - avg_chunk_tokens
+    )
+    return avg_chunk_tokens, avg_prior_tokens
+
+
 def _eval_pure_chunk_step_floor(
     eval_context: _SolveContext,
     topology: SliceTopology,
     parallel: Parallel,
     hit_rate: float,
 ) -> StepFloor:
-    """Evaluate one pure-prefill chunk floor for single-request and tail overflow."""
-    eff_isl_c = max(1, math.ceil((1.0 - hit_rate) * eval_context.scenario.isl))
-    cached_prefix_c = max(0, eval_context.scenario.isl - eff_isl_c)
-    chunk_tok_c = min(eff_isl_c, eval_context.scenario.prefill_chunk)
-    avg_prior = cached_prefix_c + CAUSAL_MIDPOINT_HALF * float(
-        max(0, eff_isl_c - chunk_tok_c)
+    """Evaluate one pure-prefill chunk floor at the scenario chunk size.
+
+    Args:
+        eval_context: Solve context with the prompt and chunk size.
+        topology: Slice topology.
+        parallel: Parallel layout.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+
+    Returns:
+        Floor of one chunk step.
+    """
+    n_chunks, _, _ = _chunk_span(
+        eval_context.scenario.isl, eval_context.scenario.prefill_chunk, hit_rate
     )
-    mix_span = avg_prior + float(chunk_tok_c)
+    return _eval_chunk_step_floor_for_count(
+        eval_context, topology, parallel, (hit_rate, n_chunks)
+    )
+
+
+def _eval_chunk_step_floor_for_count(
+    eval_context: _SolveContext,
+    topology: SliceTopology,
+    parallel: Parallel,
+    hit_and_count: tuple[float, int],
+) -> StepFloor:
+    """Evaluate one prefill step that carries 1 / n of the uncached prompt.
+
+    Args:
+        eval_context: Solve context with the prompt length.
+        topology: Slice topology.
+        parallel: Parallel layout.
+        hit_and_count: (prefix-cache hit rate, number of equal chunk steps).
+
+    Returns:
+        Floor of one chunk step.
+    """
+    hit_rate, n_chunks = hit_and_count
+    chunk_tokens, avg_prior = _chunk_span_for_count(
+        eval_context.scenario.isl, n_chunks, hit_rate
+    )
+    mix_span = avg_prior + chunk_tokens
     return _eval_cached_step_floor(
         eval_context,
         topology,
@@ -1399,6 +1545,82 @@ def _eval_pure_chunk_step_floor(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PrefillTiming:
+    """Chunked prefill timing for one request on one layout."""
+
+    ttft_s: float
+    hard_ttft_s: float
+    rate_per_s: float
+    binding: str
+
+
+def _prefill_chunk_timing(
+    eval_context: _SolveContext,
+    topology: SliceTopology,
+    parallel: Parallel,
+    hit_rate: float,
+    *,
+    chunk_cap: int | None = None,
+) -> _PrefillTiming:
+    """Price one request's prefill as equal chunk steps through the PP pipeline.
+
+    The n chunks enter the pipeline one step apart, so the first token leaves
+    after ``n + pp - 1`` chunk steps and the pipeline finishes one request
+    every ``n`` steps per DP replica. With PP 1 there is no fill to hide, so
+    the prompt runs as the fewest chunks the cap allows. With PP > 1 the chunk
+    count that gives the lowest TTFT is searched over every count up to
+    ``max(min_chunks + 2 * pp, 4 * pp)``, so smaller chunks are used only when
+    they shorten the fill more than they add per-step cost. The search does
+    not stop early: TTFT is not convex in the count.
+
+    Args:
+        eval_context: Solve context with the scenario prompt.
+        topology: Slice topology.
+        parallel: Parallel layout.
+        hit_rate: Prefix-cache hit rate applied to the prompt.
+        chunk_cap: Largest chunk in tokens, or None when prefill picks its own
+            chunk size (disagg prefill).
+
+    Returns:
+        TTFT, hard-floor TTFT, request rate, and binding at the chosen count.
+        The hard-floor TTFT is the lowest over the searched counts, so it never
+        exceeds the TTFT.
+    """
+    eff_isl = max(1, math.ceil((1.0 - hit_rate) * eval_context.scenario.isl))
+    min_chunks = (
+        1 if chunk_cap is None else max(1, math.ceil(eff_isl / max(1, chunk_cap)))
+    )
+    pp = max(1, parallel.pp)
+    max_chunks = (
+        min_chunks
+        if pp <= 1
+        else min(eff_isl, max(min_chunks + pp * _PP_CHUNK_SEARCH_PER_STAGE, pp * 4))
+    )
+    best_chunks = min_chunks
+    best_floor = _eval_chunk_step_floor_for_count(
+        eval_context, topology, parallel, (hit_rate, min_chunks)
+    )
+    best_ttft_s = float(min_chunks + pp - 1) * best_floor.serial_estimate_s
+    best_hard_ttft_s = float(min_chunks + pp - 1) * best_floor.hard_floor_s
+    for n_chunks in range(min_chunks + 1, max_chunks + 1):
+        floor = _eval_chunk_step_floor_for_count(
+            eval_context, topology, parallel, (hit_rate, n_chunks)
+        )
+        ttft_s = float(n_chunks + pp - 1) * floor.serial_estimate_s
+        hard_ttft_s = float(n_chunks + pp - 1) * floor.hard_floor_s
+        if ttft_s < best_ttft_s:
+            best_chunks, best_floor, best_ttft_s = n_chunks, floor, ttft_s
+        best_hard_ttft_s = min(best_hard_ttft_s, hard_ttft_s)
+    return _PrefillTiming(
+        ttft_s=best_ttft_s,
+        hard_ttft_s=best_hard_ttft_s,
+        rate_per_s=float(max(1, parallel.dp))
+        / max(1e-9, float(best_chunks) * best_floor.serial_estimate_s),
+        binding=best_floor.binding,
+    )
+
+
 def _eval_mixed_step_floors(
     eval_context: _SolveContext,
     topology: SliceTopology,
@@ -1407,16 +1629,10 @@ def _eval_mixed_step_floors(
     eff_hit_rate: float,
 ) -> _MixedStepFloors:
     """Evaluate PP-aware decode, mixed-chunk, and pure-chunk serial step floors."""
-    eff_isl_c = max(1, math.ceil((1.0 - eff_hit_rate) * eval_context.scenario.isl))
-    cached_prefix_c = max(0, eval_context.scenario.isl - eff_isl_c)
-    n_chunks_c = max(
-        1, math.ceil(eff_isl_c / max(1, eval_context.scenario.prefill_chunk))
+    n_chunks_c, chunk_tokens, avg_prior = _chunk_span(
+        eval_context.scenario.isl, eval_context.scenario.prefill_chunk, eff_hit_rate
     )
-    chunk_tok_c = min(eff_isl_c, eval_context.scenario.prefill_chunk)
-    avg_prior = cached_prefix_c + CAUSAL_MIDPOINT_HALF * float(
-        max(0, eff_isl_c - chunk_tok_c)
-    )
-    mix_span = avg_prior + float(chunk_tok_c)
+    mix_span = avg_prior + chunk_tokens
     mix_pre_total = round(mix_span)
     mix_hit_rate = avg_prior / mix_span if mix_span > 0.0 else 0.0
     shared_tok = round(eff_hit_rate * eval_context.scenario.isl)
@@ -1437,7 +1653,7 @@ def _eval_mixed_step_floors(
             pure_chunk_serial_s=pure_chunk_serial_s,
         )
     decode_rows = resident_batch - 1
-    prev_decode_serial_s, _ = _eval_pp_decode_cycle(
+    prev_decode_serial_s, prev_decode_binding = _eval_pp_decode_cycle(
         eval_context, topology, parallel, decode_rows, shared_tok
     )
     if eval_context.spec_k > 0:
@@ -1456,8 +1672,10 @@ def _eval_mixed_step_floors(
         )
     else:
         ver_only_serial_s = prev_decode_serial_s
-    draft_serial_s = max(0.0, prev_decode_serial_s - ver_only_serial_s)
-    mix_verify_full_s, mix_binding = _eval_pp_step_serial(
+    # Both cycles share one microbatch plan and the spec cycle adds the draft
+    # modules to the same verify shape, so this difference is the draft share.
+    draft_serial_s = prev_decode_serial_s - ver_only_serial_s
+    mix_verify_full_s, mix_verify_binding = _eval_pp_step_serial(
         eval_context,
         topology,
         parallel,
@@ -1473,12 +1691,18 @@ def _eval_mixed_step_floors(
         decode_rows,
     )
     mix_full_serial_s = mix_verify_full_s + draft_serial_s
-    pipelined_serial_s = prev_decode_serial_s + pure_chunk_serial_s
-    mix_serial_s = (
-        min(mix_full_serial_s, pipelined_serial_s)
-        if parallel.pp > 1
-        else mix_full_serial_s
+    mix_serial_s = mix_full_serial_s
+    mix_binding = _binding_of_largest(
+        (mix_verify_full_s, mix_verify_binding),
+        (draft_serial_s, prev_decode_binding),
     )
+    pipelined_serial_s = prev_decode_serial_s + pure_chunk_serial_s
+    if parallel.pp > 1 and pipelined_serial_s < mix_full_serial_s:
+        mix_serial_s = pipelined_serial_s
+        mix_binding = _binding_of_largest(
+            (prev_decode_serial_s, prev_decode_binding),
+            (pure_chunk_serial_s, pure_chunk_floor.binding),
+        )
     return _MixedStepFloors(
         n_chunks_c=n_chunks_c,
         decode_serial_s=decode_serial_s,
@@ -1522,7 +1746,9 @@ def _solve_mixed_cycle_timings(
             ttft_own_s = n_chunks * t_pure + pp_bubble_s
             replica_req_time_s = ttft_own_s + decode_req_s
         else:
-            ttft_own_s = n_chunks * t_mix
+            # The first token still drains the pipeline after the last chunk,
+            # at every resident batch.
+            ttft_own_s = n_chunks * t_mix + pp_bubble_s
             replica_req_time_s = (
                 n_chunks * t_mix
                 + ((n_chunks + dec_steps) / batch_f - n_chunks) * t_decode
@@ -1539,7 +1765,7 @@ def _solve_mixed_cycle_timings(
             mixed_chunks_per_req * t_mix + (n_chunks - mixed_chunks_per_req) * t_pure
         )
         decode_req_s = dec_steps * t_mix
-        ttft_own_s = batch_f * replica_req_time_s - decode_req_s
+        ttft_own_s = batch_f * replica_req_time_s - decode_req_s + pp_bubble_s
         eff_decode_step_s = t_mix
         p_mix = 1.0
     binding = (
@@ -1566,11 +1792,9 @@ def _split_dp_replica_buckets(
     """Split served requests across active DP replicas as (b_lo, n_lo, b_hi, n_hi)."""
     eff_dp = max(1, dp)
     c_served_int = max(1, min(active_concurrency, resident_batch * eff_dp))
-    active_replicas = min(eff_dp, c_served_int)
-    b_lo = c_served_int // active_replicas
-    n_hi = c_served_int % active_replicas
-    n_lo = active_replicas - n_hi
-    b_hi = b_lo + (1 if n_hi > 0 else 0)
+    buckets = _split_rows_evenly(c_served_int, min(eff_dp, c_served_int))
+    b_lo, n_lo = buckets[0]
+    b_hi, n_hi = buckets[1] if len(buckets) > 1 else (b_lo, 0)
     return b_lo, n_lo, b_hi, n_hi
 
 
@@ -1658,19 +1882,12 @@ def _eval_clamped_mixed_state(
         chip=eval_context.chip,
     )
     cap_tok_int = None if math.isinf(cap_tok) else int(cap_tok)
-    sf_ttft_c = (
-        _prefill_step_floor(eval_context, topology, parallel, eff_hit_rate)
-        if eff_hit_rate != eval_context.scenario.prefix_hit_rate
-        else bounds.sf_ttft
-    )
     agg = _solve_mixed_dp_buckets(
         eval_context, topology, parallel, active_c_int, (resident_batch, eff_hit_rate)
     )
-    pp_factor = 1.0 + float(parallel.pp - 1) / float(max(1, agg.n_chunks_c))
-    ttft_in_server_s = max(
-        sf_ttft_c.serial_estimate_s * pp_factor,
-        agg.ttft_own_s,
-    )
+    # The chunk cycle owns in-server TTFT at every resident batch, including
+    # the lone request and its pipeline fill.
+    ttft_in_server_s = agg.ttft_own_s
     service_time_s = ttft_in_server_s + agg.decode_req_s
     return _ClampedMixedState(
         resident_batch=resident_batch,
@@ -1725,6 +1942,113 @@ def _solve_mixed_think_batch(
     return local_batch, active_c_int
 
 
+def _achieved_mixed_rate(
+    eval_context: _SolveContext, concurrency: int, state: _ClampedMixedState
+) -> float:
+    """Return the request rate a mixed state serves: server cap or client loop.
+
+    Args:
+        eval_context: Solve context with the think time.
+        concurrency: Client count.
+        state: Clamped mixed state at one operating batch.
+
+    Returns:
+        The lower of the server cap rate and the closed-loop client rate.
+    """
+    client_rate = float(concurrency) / max(
+        1e-9, state.service_time_s + eval_context.scenario.think_time_s
+    )
+    return min(state.agg.server_cap_rate, client_rate)
+
+
+def _rate_maximizing_mixed_state(
+    eval_context: _SolveContext,
+    layout: tuple[SliceTopology, Parallel],
+    concurrency_pair: tuple[int, int],
+    bounds: _MixedPointBounds,
+    hbm_state: _ClampedMixedState,
+) -> tuple[_ClampedMixedState, float]:
+    """Pick the operating batch, at most the HBM cap, with the highest served rate.
+
+    Below the knee batch, where the other residents' chunks fit inside one
+    request's decode steps, a larger batch only adds decode rows. Past it,
+    every decode step carries a chunk, so more residents can lower the rate.
+    A scheduler then holds the extra clients in the queue, so the served rate
+    stays at its maximum past the knee; the queue wait shows up in the
+    Little's-law TTFT.
+
+    Args:
+        eval_context: Solve context.
+        layout: (slice topology, parallel layout) of the mixed pool.
+        concurrency_pair: (clients, active clients).
+        bounds: Weight and KV bounds of the layout.
+        hbm_state: State at the HBM-clamped resident batch.
+
+    Returns:
+        The state with the highest served rate over operating batches from the
+        knee to the HBM-clamped batch, and that rate. Ties keep the smaller
+        batch. The search scores a coarse grid of at most
+        ``_OPERATING_BATCH_COARSE_PROBES`` batches, then every batch within one
+        grid stride of the best coarse batch.
+    """
+    topology, parallel = layout
+    concurrency, active_c_int = concurrency_pair
+    dec_steps = _decode_steps_per_req(
+        eval_context.scenario.osl, eval_context.effective_accept_len
+    )
+    knee_batch = max(
+        1, math.floor(dec_steps / float(max(1, hbm_state.agg.n_chunks_c))) + 1
+    )
+    scored: dict[int, tuple[_ClampedMixedState, float]] = {
+        hbm_state.resident_batch: (
+            hbm_state,
+            _achieved_mixed_rate(eval_context, concurrency, hbm_state),
+        )
+    }
+    if dec_steps <= 0.0 or knee_batch >= hbm_state.resident_batch:
+        return scored[hbm_state.resident_batch]
+
+    def score(probe_batch: int) -> None:
+        """Evaluate one operating batch once and record its served rate.
+
+        Args:
+            probe_batch: Operating batch per DP replica.
+        """
+        if probe_batch in scored:
+            return
+        probe = _eval_clamped_mixed_state(
+            eval_context,
+            topology,
+            parallel,
+            (concurrency, active_c_int, probe_batch),
+            bounds,
+        )
+        if probe is not None:
+            scored[probe_batch] = (
+                probe,
+                _achieved_mixed_rate(eval_context, concurrency, probe),
+            )
+
+    # Coarse pass over the knee-to-cap range, then every batch within one
+    # stride of the best coarse batch.
+    stride = max(
+        1,
+        math.ceil(
+            (hbm_state.resident_batch - knee_batch) / _OPERATING_BATCH_COARSE_PROBES
+        ),
+    )
+    for probe_batch in range(knee_batch, hbm_state.resident_batch, stride):
+        score(probe_batch)
+    coarse_best = max(scored, key=lambda batch: (scored[batch][1], -batch))
+    for probe_batch in range(
+        max(knee_batch, coarse_best - stride + 1),
+        min(hbm_state.resident_batch, coarse_best + stride),
+    ):
+        score(probe_batch)
+    best_batch = max(scored, key=lambda batch: (scored[batch][1], -batch))
+    return scored[best_batch]
+
+
 def _evaluate_mixed_point(
     eval_context: _SolveContext,
     topology: SliceTopology,
@@ -1748,16 +2072,17 @@ def _evaluate_mixed_point(
     )
     if state is None:
         return None
+    # The pool keeps the HBM-clamped resident capacity; the operating batch
+    # may be smaller when that serves more requests per second.
     resident_batch = state.resident_batch
     hbm_b = state.hbm_b
+    state, rate_req_s = _rate_maximizing_mixed_state(
+        eval_context, (topology, parallel), (concurrency, active_c_int), bounds, state
+    )
     cap_tok_int = state.cap_tok_int
     eff_hit_rate = state.eff_hit_rate
     agg = state.agg
     ttft_in_server_s = state.ttft_in_server_s
-    client_rate = float(concurrency) / max(
-        1e-9, state.service_time_s + eval_context.scenario.think_time_s
-    )
-    rate_req_s = min(agg.server_cap_rate, client_rate)
     ll_ttft_s = max(
         0.0,
         float(concurrency) / max(1e-9, rate_req_s)
@@ -1880,16 +2205,16 @@ def _evaluate_mixed_base_parallel(
             )
         if eval_context.mode not in ("auto", "mixed") or b_hbm_max < 1:
             continue
-        prefill_step_floor = _prefill_step_floor(
-            eval_context,
-            topology,
-            parallel,
-            eval_context.scenario.prefix_hit_rate,
-        )
-        pp_factor = 1.0 + float(parallel.pp - 1) / float(max(1, eval_context.n_chunks))
         min_req_ttft_ms = min(
             min_req_ttft_ms,
-            prefill_step_floor.hard_floor_s * pp_factor * UNIT_MILLIS_PER_SECOND,
+            _prefill_chunk_timing(
+                eval_context,
+                topology,
+                parallel,
+                eval_context.scenario.prefix_hit_rate,
+                chunk_cap=eval_context.scenario.prefill_chunk,
+            ).hard_ttft_s
+            * UNIT_MILLIS_PER_SECOND,
         )
         fitting_modes.append(
             (
@@ -1898,7 +2223,6 @@ def _evaluate_mixed_base_parallel(
                     w_base_b=w_base_b,
                     kv_bytes_per_tok=kv_bytes_core,
                     b_hbm_max=b_hbm_max,
-                    sf_ttft=prefill_step_floor,
                     fixed_kv_per_seq_b=fixed_kv_per_seq_b,
                 ),
             )
@@ -2115,20 +2439,45 @@ def _eval_single_decode_pool_record(
     dec: _DisaggDecodeState,
     concurrency: int,
 ) -> PoolFloorRecord | None:
-    """Evaluate one standalone decode pool state (single residual mode) at c."""
+    """Evaluate one standalone decode pool state (single residual mode) at c.
+
+    The decode pool table keeps, per layout, the residual mode with the higher
+    standalone decode rate. A disagg pair ranks the same modes by its coupled
+    request rate, which also includes prefill TTFT and the client loop, so a
+    pair can keep a different residual mode than the pool table for one
+    decode state.
+
+    Args:
+        eval_context: Solve context.
+        dec: Decode state for one residual mode.
+        concurrency: Client count.
+
+    Returns:
+        The decode pool record, or None when decode has no steps or the
+        state does not fit in HBM.
+    """
     dec_steps = _decode_steps_per_req(
         eval_context.scenario.osl, eval_context.effective_accept_len
     )
     if dec_steps <= 0.0:
         return None
     dp = max(1, dec.parallel.dp)
-    local_batch = max(1, math.ceil(concurrency / dp))
+    working_set_batch = max(1, math.ceil(concurrency / dp))
+    # A standalone decode pool has no prefill stage, so its clients spend
+    # only decode time between think periods.
+    active_c_int = _solve_decode_think_concurrency(
+        eval_context,
+        dec,
+        (concurrency, dp, working_set_batch),
+        0.0,
+        _DisaggPairCaches(),
+    )
+    local_batch = max(1, math.ceil(active_c_int / dp))
     b_start = min(local_batch, dec.b_hbm_max)
     clamped = _clamp_resident_batch(eval_context, dec.parallel, b_start)
     if clamped is None:
         return None
     resident_batch, hbm_d = clamped
-    working_set_batch = max(1, math.ceil(concurrency / dp))
     cap_tok, eff_hit_rate = kv_capacity_and_hit_rate(
         eval_context.geometry,
         eval_context.dtypes,
@@ -2152,7 +2501,7 @@ def _eval_single_decode_pool_record(
     decode_agg = _eval_decode_bucket_aggregate(
         eval_context,
         dec,
-        (concurrency, resident_batch, dp, shared_tok),
+        (active_c_int, resident_batch, dp, shared_tok),
         with_hard=True,
     )
     rate_d = decode_agg.rate_d_cap
@@ -2367,6 +2716,71 @@ def _cached_eval_pp_decode_cycle(
     return result
 
 
+def _solve_decode_think_concurrency(
+    eval_context: _SolveContext,
+    dec: _DisaggDecodeState,
+    clients: tuple[int, int, int],
+    ttft_s: float,
+    caches: _DisaggPairCaches,
+) -> int:
+    """Resolve the Little's-law active client count seen by a decode state.
+
+    Decode pool records and disagg pairs both price decode at this count, so
+    one decode state shows one TPOT under think time.
+
+    Args:
+        eval_context: Solve context with the scenario and think time.
+        dec: Decode state to price.
+        clients: (concurrency, decode replicas, working-set batch per replica).
+        ttft_s: Time to first token each request spends before decode.
+        caches: Pair caches for clamp, KV fit, and decode floors.
+
+    Returns:
+        Active clients in [1, concurrency]; all clients at zero think time.
+    """
+    concurrency, total_dec_replicas, working_set_decode = clients
+    if eval_context.scenario.think_time_s <= 0.0:
+        return concurrency
+    dec_steps_per_req = _decode_steps_per_req(
+        eval_context.scenario.osl, eval_context.effective_accept_len
+    )
+    active_c_int = concurrency
+    seen = {active_c_int}
+    for _ in range(_THINK_FIXED_POINT_MAX_ITERS):
+        probe_batch = min(
+            dec.b_hbm_max, max(1, math.ceil(active_c_int / total_dec_replicas))
+        )
+        clamped = _cached_clamp_resident(eval_context, dec, probe_batch, caches)
+        if clamped is None:
+            break
+        res_batch, _ = clamped
+        _, eff_hit_decode = _cached_decode_kv_fit(
+            eval_context, dec, res_batch, working_set_decode, caches
+        )
+        shared_tok = round(eff_hit_decode * eval_context.scenario.isl)
+        decode_agg = _eval_decode_bucket_aggregate(
+            eval_context,
+            dec,
+            (active_c_int, res_batch, total_dec_replicas, shared_tok),
+            caches=caches,
+        )
+        service_time_s = ttft_s + dec_steps_per_req * decode_agg.decode_serial_s
+        active_concurrency = (
+            float(concurrency)
+            * service_time_s
+            / max(1e-9, service_time_s + eval_context.scenario.think_time_s)
+        )
+        next_c_int = max(1, min(concurrency, math.ceil(active_concurrency)))
+        if next_c_int == active_c_int:
+            break
+        if next_c_int in seen:
+            active_c_int = max(active_c_int, next_c_int)
+            break
+        seen.add(next_c_int)
+        active_c_int = next_c_int
+    return active_c_int
+
+
 def _solve_disagg_think_batch(
     eval_context: _SolveContext,
     dec: _DisaggDecodeState,
@@ -2374,10 +2788,18 @@ def _solve_disagg_think_batch(
     target: _DisaggRatioTarget,
     caches: _DisaggPairCaches | None = None,
 ) -> tuple[int, int]:
-    """Resolve Little's-law active batch and concurrency under clamped KV hit."""
-    dec_steps_per_req = _decode_steps_per_req(
-        eval_context.scenario.osl, eval_context.effective_accept_len
-    )
+    """Resolve Little's-law active batch and concurrency under clamped KV hit.
+
+    Args:
+        eval_context: Solve context with the scenario and think time.
+        dec: Decode state of the pair.
+        pref: Prefill option of the pair, whose TTFT counts as service time.
+        target: Concurrency and instance counts of the pair.
+        caches: Optional pair caches; a fresh cache is used when None.
+
+    Returns:
+        (local batch per decode replica, active clients).
+    """
     total_dec_replicas = max(1, target.decode_instances * dec.parallel.dp)
     local_batch = max(1, math.ceil(target.concurrency / total_dec_replicas))
     if eval_context.scenario.think_time_s <= 0.0:
@@ -2393,43 +2815,13 @@ def _solve_disagg_think_batch(
     _, ttft_eff_ms, _ = _cached_prefill_kv_eval(
         eval_context, pref, working_set_prefill, pair_caches
     )
-    active_c_int = target.concurrency
-    seen = {active_c_int}
-    for _ in range(_THINK_FIXED_POINT_MAX_ITERS):
-        probe_batch = min(
-            dec.b_hbm_max, max(1, math.ceil(active_c_int / total_dec_replicas))
-        )
-        clamped = _cached_clamp_resident(eval_context, dec, probe_batch, pair_caches)
-        if clamped is None:
-            break
-        res_batch, _ = clamped
-        _, eff_hit_decode = _cached_decode_kv_fit(
-            eval_context, dec, res_batch, working_set_decode, pair_caches
-        )
-        shared_tok = round(eff_hit_decode * eval_context.scenario.isl)
-        decode_agg = _eval_decode_bucket_aggregate(
-            eval_context,
-            dec,
-            (active_c_int, res_batch, total_dec_replicas, shared_tok),
-            caches=pair_caches,
-        )
-        service_time_s = (
-            ttft_eff_ms / UNIT_MILLIS_PER_SECOND
-            + dec_steps_per_req * decode_agg.decode_serial_s
-        )
-        active_concurrency = (
-            float(target.concurrency)
-            * service_time_s
-            / max(1e-9, service_time_s + eval_context.scenario.think_time_s)
-        )
-        next_c_int = max(1, min(target.concurrency, math.ceil(active_concurrency)))
-        if next_c_int == active_c_int:
-            break
-        if next_c_int in seen:
-            active_c_int = max(active_c_int, next_c_int)
-            break
-        seen.add(next_c_int)
-        active_c_int = next_c_int
+    active_c_int = _solve_decode_think_concurrency(
+        eval_context,
+        dec,
+        (target.concurrency, total_dec_replicas, working_set_decode),
+        ttft_eff_ms / UNIT_MILLIS_PER_SECOND,
+        pair_caches,
+    )
     local_batch = max(1, math.ceil(active_c_int / total_dec_replicas))
     return local_batch, active_c_int
 
@@ -2447,18 +2839,26 @@ def _resolve_effective_prefill(
     cached_p = cache.get(p_key)
     if cached_p is not None:
         return cached_p
-    eff_isl_p = max(1, math.ceil((1.0 - eff_hit_rate) * eval_context.scenario.isl))
-    n_chunks_p = max(
-        1, math.ceil(eff_isl_p / max(1, eval_context.scenario.prefill_chunk))
-    )
-    sf_p_eff = _prefill_step_floor(
+    timing = _prefill_chunk_timing(
         eval_context, pref.topology, pref.parallel, eff_hit_rate
     )
-    pp_factor = 1.0 + float(pref.parallel.pp - 1) / float(max(1, n_chunks_p))
-    ttft_p_eff = sf_p_eff.serial_estimate_s * pp_factor * UNIT_MILLIS_PER_SECOND
-    floor_p_eff = sf_p_eff.hard_floor_s * pp_factor * UNIT_MILLIS_PER_SECOND
-    rate_p_eff = float(max(1, pref.parallel.dp)) / max(1e-9, sf_p_eff.serial_estimate_s)
-    cached_p = (ttft_p_eff, floor_p_eff, rate_p_eff, sf_p_eff.binding)
+    # The floor is the minimum over HBM-feasible residual modes, the same rule
+    # as the unclamped option, so it stays continuous across the clamp.
+    floor_p_eff = min(
+        (
+            _prefill_chunk_timing(
+                eval_context, pref.topology, parallel, eff_hit_rate
+            ).hard_ttft_s
+            for parallel in pref.floor_parallels
+        ),
+        default=timing.hard_ttft_s,
+    )
+    cached_p = (
+        timing.ttft_s * UNIT_MILLIS_PER_SECOND,
+        floor_p_eff * UNIT_MILLIS_PER_SECOND,
+        timing.rate_per_s,
+        timing.binding,
+    )
     cache[p_key] = cached_p
     return cached_p
 
@@ -2647,12 +3047,12 @@ def _evaluate_single_disagg_pair(
         coupled_rate,
         rate_d_cap,
     ) = _compute_disagg_metrics(eval_context, target, batch_stats, decode_agg)
-    # One fixed-point decode occupancy pass when prefill starves decode.
+    # One Little's-law decode occupancy pass whenever the coupled rate leaves
+    # decode below its own cap, whichever side (prefill or clients) binds.
     dec_steps_per_req = _decode_steps_per_req(
         eval_context.scenario.osl, eval_context.effective_accept_len
     )
-    prefill_rate = float(target.prefill_instances) * rate_p_eff
-    if dec_steps_per_req > 0.0 and prefill_rate < rate_d_cap:
+    if dec_steps_per_req > 0.0 and coupled_rate < rate_d_cap:
         c_occ = max(
             1,
             min(
@@ -2752,7 +3152,7 @@ def _search_disagg_instance_ratios(
         if eval_context.max_instances is not None
         else DEFAULT_MAX_INSTANCES
     )
-    if eff_max_inst < _MIN_DISAGG_PAIR_INSTANCES:
+    if eff_max_inst < MIN_DISAGG_INSTANCES:
         return []
     max_single_role = eff_max_inst - 1
     if eval_context.max_chips is None:
@@ -2904,6 +3304,7 @@ class _WarningPoolContext:
     pools_meet_slo: bool = True
     disagg_pairs_skipped: bool = False
     disagg_pairs_budget_empty: bool = False
+    pair_instances_capped: bool = False
 
 
 def _collect_warnings(
@@ -2961,7 +3362,34 @@ def _collect_warnings(
             "NO_DISAGG_PAIR_FITS_BUDGET: prefill and decode pools fit individually, "
             "but no prefill+decode pair fits within the chip/instance budget"
         )
+    if ctx.pair_instances_capped:
+        warnings.append(
+            f"PAIR_INSTANCES_CAPPED: max_instances is unset, so the pair search "
+            f"stops at {DEFAULT_MAX_INSTANCES} prefill+decode instances before "
+            f"max_chips is used up (set max_instances to search further)"
+        )
     return tuple(warnings)
+
+
+def _pair_instance_cap_binds(
+    opts: SolveOptions, topologies: Sequence[SliceTopology]
+) -> bool:
+    """Return whether the default instance cap, not max_chips, bounds pair search.
+
+    Args:
+        opts: Solve options with the chip and instance budgets.
+        topologies: Slice topologies the solve evaluates.
+
+    Returns:
+        True when pairs are searched with no explicit instance cap and the chip
+        budget fits more than the default number of the smallest instances.
+    """
+    if not opts.include_pairs or opts.mode not in ("auto", "disagg"):
+        return False
+    if opts.max_instances is not None or opts.max_chips is None or not topologies:
+        return False
+    min_chips = min(topology.num_chips for topology in topologies)
+    return opts.max_chips // max(1, min_chips) > DEFAULT_MAX_INSTANCES
 
 
 def solve_serving_plan(
@@ -3081,10 +3509,11 @@ def solve_serving_plan(
             pools_meet_slo=pools_meet_slo,
             disagg_pairs_skipped=opts.mode in ("auto", "disagg")
             and not opts.include_pairs,
-            disagg_pairs_budget_empty=opts.mode == "disagg"
+            disagg_pairs_budget_empty=opts.mode in ("auto", "disagg")
             and opts.include_pairs
-            and not ordered_candidates
+            and not any(point.mode == "disagg" for point in ordered_candidates)
             and has_feasible_pools,
+            pair_instances_capped=_pair_instance_cap_binds(opts, topos),
         ),
     )
     slo_met_candidates = [point for point in ordered_candidates if point.slo_met]
