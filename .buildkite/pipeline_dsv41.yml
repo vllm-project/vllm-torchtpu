@@ -193,8 +193,8 @@ steps:
             tests/core/test_packed_prompt_ids.py
             -q --junitxml=perf_eval_results/dsv41-kernel-config.xml
 
-      # The opt-in serving features: SRPT prefill ordering, API-server segment
-      # tokenization and the data-parallel request routers. The scheduler
+      # The opt-in serving features: SRPT prefill ordering, API-server renderer
+      # pool and segment tokenization, the DP request routers. The scheduler
       # tests read facebook/opt-125m's config from the Hugging Face Hub. The
       # platform test checks that the DP scheduler keeps a custom scheduler
       # class such as SRPT.
@@ -213,8 +213,10 @@ steps:
             tests/entrypoints/test_segment_tokenize.py
             tests/entrypoints/test_segment_tokenize_trie_split.py
             tests/entrypoints/test_detok_prime_suffix.py
+            tests/entrypoints/test_renderer_workers.py
             tests/core/test_dp_prompt_backlog.py
             tests/core/test_dp_prefix_affinity.py
+            tests/core/test_dp_prefix_affinity_backlog_guard.py
             tests/platforms/test_tpu_platform.py::TestTpuPlatform::test_dp_sched_respects_custom_scheduler_cls
             -q --junitxml=perf_eval_results/dsv41-serving-cpu.xml
 

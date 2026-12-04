@@ -203,6 +203,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_SEGMENT_TOKENIZE_TRIE_SPLIT: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
+    VLLM_TPU_RENDERER_NUM_WORKERS: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -215,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
     VLLM_TPU_DP_PREFIX_AFFINITY_LOAD_MARGIN: int = 2
     VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE: int = 65536
+    VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD: bool = False
     VLLM_TPU_PREFIX_KEEP_SWA_TAIL: bool = False
     VLLM_TPU_ENGRAM_GATHER_THREADS: int = 2
     VLLM_TPU_PACKED_PROMPT_IDS: bool = False
@@ -1327,6 +1329,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole prompt (detok_prime_suffix.py). Same text out. A rollout
     # switch: remove it and keep the patch on once serving runs confirm it.
     "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
+    # API server: worker threads of the renderer pool that runs chat templates
+    # and tokenization (renderer_workers.py). 0 keeps vLLM's value
+    # (--renderer-num-workers, default 1).
+    "VLLM_TPU_RENDERER_NUM_WORKERS": env_nonnegative_int(
+        "VLLM_TPU_RENDERER_NUM_WORKERS", 0
+    ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
@@ -1383,6 +1391,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE": env_positive_int(
         "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE", 65536
+    ),
+    # Keep the prefix holder past LOAD_MARGIN while its pending prompt tokens
+    # exceed the least backlogged engine's by at most the remembered prefix
+    # (needs VLLM_TPU_DP_PROMPT_BACKLOG; core/dp_prefix_affinity.py).
+    "VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD": env_bool(
+        "VLLM_TPU_DP_PREFIX_AFFINITY_BACKLOG_GUARD"
     ),
     # Engine core, SWA bounded replay: keep the sliding-window pages before each
     # prompt's last block boundary, so the next turn's prefix hit there adopts
