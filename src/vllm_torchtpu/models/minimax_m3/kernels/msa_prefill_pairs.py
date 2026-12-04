@@ -205,7 +205,7 @@ def _kernel(
     o_ring,  # [_DEPTH, PAIR_BLOCK * H, 2D] p @ [v | 1]
     info_smem,
     starts_smem,
-    blocks_smem,  # a block's first pair | its page << 15
+    blocks_smem,  # a block's first pair | its physical page << 15
     slot_smem,  # [_DEPTH * PAIR_BLOCK] the blocks' info words (padding: dummy)
     ring_sems,
     copy_sems,
@@ -284,9 +284,11 @@ def _kernel(
 
     def list_page(page, count):
         first, end = start_of(page), start_of(page + 1)
+        key = (starts_smem[page] >> 15) & ((1 << 17) - 1)
+        phys = page_table_lib.load(table_ref, key)
 
         def one(j, count):
-            blocks_smem[count] = (first + j * PAIR_BLOCK) | page << 15
+            blocks_smem[count] = (first + j * PAIR_BLOCK) | phys << 15
             return count + 1
 
         return jax.lax.fori_loop(
@@ -299,19 +301,17 @@ def _kernel(
     # last turn copies.
     turns = (num_blocks + _TURN - 1) // _TURN
 
+    pad_phys = page_table_lib.load(table_ref, 0)
+
     def pad(j, carry):
-        blocks_smem[j] = num_pairs | num_pages << 15
+        blocks_smem[j] = num_pairs | pad_phys << 15
         return carry
 
     jax.lax.fori_loop(num_blocks, turns * _TURN + 2 * _TURN + 2, pad, 0)
 
     def start_copy(j, slot):
         """Block j's page into ring slot `slot` (padding blocks: page 0)."""
-        page = blocks_smem[j] >> 15
-        key = jnp.where(
-            page < num_pages, (starts_smem[page] >> 15) & ((1 << 17) - 1), 0
-        )
-        for copy in page_copies(slot, page_table_lib.load(table_ref, key)):
+        for copy in page_copies(slot, blocks_smem[j] >> 15):
             copy.start()
 
     for j in range(_TURN + 2):
@@ -341,9 +341,9 @@ def _kernel(
     scale = sm_scale * _LOG2_E
 
     def block(j):
-        entry = blocks_smem[j]
-        base = entry & ((1 << 15) - 1)
-        return base, start_of((entry >> 15) + 1) - base
+        """Block j's first pair and pair count: blocks cut the pairs in order."""
+        base = blocks_smem[j] & ((1 << 15) - 1)
+        return base, (blocks_smem[j + 1] & ((1 << 15) - 1)) - base
 
     def half(slot, lanes):
         """K (lanes 0) or V (lanes 1) of the page in ring slot `slot`, bf16."""
@@ -553,6 +553,8 @@ def msa_sparse_attention_lse_pairs(
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     page_size = msa_fp4.page_tokens(kv_cache)
+    if kv_cache.shape[0] > 1 << 16:
+        raise ValueError(f"{kv_cache.shape[0]} cache pages: want at most 2^16")
     if chunk * topk >= 1 << 15 or chunk * topk % _COPY_WORDS:
         raise ValueError(
             f"{chunk} tokens x top-{topk} pairs: want fewer than 2^15, "
