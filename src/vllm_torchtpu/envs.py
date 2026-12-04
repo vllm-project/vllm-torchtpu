@@ -1594,6 +1594,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS", 288
     ),
+    # Also skip the fold on whole-tile buckets (T % 128 == 0) whose routed
+    # rows exceed the VMEM cap when the unfolded path runs the bounded one-hot
+    # kernels: the 2-branch cond loses there too (c32 twin T256 +4.5 us per
+    # MoE layer, device time). Default off (those buckets fold as before).
+    "TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND": env_bool(
+        "TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND", default=False
+    ),
     # Smallest decode bucket TPU_MOE_DECODE_STREAM_FOLD_ANY_T folds (48 by
     # default: c4/c16 buckets up to T40 keep the route_prep path).
     "TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS": env_int(

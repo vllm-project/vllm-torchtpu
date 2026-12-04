@@ -1700,6 +1700,21 @@ def _stream_fold_plan(
         # only from T=288 (twin T160 -1, T192 -7, T224 +4.5, T288 -15,
         # T352 -16 us/layer). Those buckets keep the unfolded path.
         return None
+    if (
+        envs.TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND
+        and bounded
+        and rcap < rows
+    ):
+        # Whole-tile buckets too: a capped fold over the bounded kernels
+        # needs the cond and loses (c32 twin T256). Keep the unfolded path.
+        if (num_tokens, -2) not in _fold_logged:
+            _fold_logged.add((num_tokens, -2))
+            logger.info(
+                "TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND=1: T=%d routed rows "
+                "%d > rows in VMEM %d, bounded unfolded path kept",
+                num_tokens, rows, rcap,
+            )
+        return None
     if any_t and (num_tokens, -1) not in _fold_logged:
         _fold_logged.add((num_tokens, -1))
         logger.info(

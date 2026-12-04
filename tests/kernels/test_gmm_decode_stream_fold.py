@@ -596,3 +596,42 @@ def test_fused_moe_func_fold_any_t_row_mask_bitwise(monkeypatch, num_tokens, loc
     out = run()
     assert folds and masks == [True], (folds, masks)
     np.testing.assert_array_equal(out, ref)
+
+
+def test_fold_plan_skip_bounded_cond(monkeypatch):
+    """TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND: capped (cond) buckets over
+    the bounded kernels keep the unfolded path, whole-tile ones included;
+    buckets whose rows all fit and capped buckets over the dense path fold."""
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMBINE", "512")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_MAX_TOKENS", "512")
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_ANY_T", "1")
+    monkeypatch.setenv("TPU_GMM_V2_DECODE_STREAM", "1536:3@2048")
+    monkeypatch.setattr(M, "_use_bounded_onehot", lambda t, *a: t <= 256)
+    monkeypatch.setattr(S, "eligible", lambda *a: None)
+    fp4, k, f, g = jnp.float4_e2m1fn, 6144, 3072, 18
+    w1 = jax.ShapeDtypeStruct((g, k, 2 * f), fp4)
+    w2 = jax.ShapeDtypeStruct((g, f, k), fp4)
+    s1 = jax.ShapeDtypeStruct((g, k // 128, 1, 2 * f), jnp.float32)
+    s2 = jax.ShapeDtypeStruct((g, f // 128, 1, k), jnp.float32)
+
+    def plan(t):
+        return M._stream_fold_plan(
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
+            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048, tc_shared=False,
+        )
+
+    cells = (48, 64, 96, 128, 256, 288, 384, 512)
+    off = {t: plan(t) for t in cells}
+    assert off[256] == (1536, 3, 512)  # whole-tile, capped: cond over bounded
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_SKIP_BOUNDED_COND", "1")
+    on = {t: plan(t) for t in cells}
+    assert on[256] is None
+    for t in cells:
+        if t != 256:
+            assert on[t] == off[t], (t, on[t], off[t])
+    assert on[96] == (1536, 3, 384) and on[128] == (1536, 3, 512)
+    assert on[384] == (1536, 3, 512)  # capped over the dense path still folds
