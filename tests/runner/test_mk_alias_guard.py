@@ -56,9 +56,13 @@ def sidecar(**kw):
     return {"inputs": inputs, "side_effects": "checked", "flag_rows": None}
 
 
-def bind_through(monkeypatch, tmp_path, weights, side):
-    """CutOp.bind on a fake build whose step takes ROLES, its weights laid as
-    `weights` and its export's sidecar `side`. Returns the op."""
+def bind_through(
+    monkeypatch, tmp_path, weights, side, roles=None, model=None, want=None
+):
+    """CutOp.bind on a fake build whose step takes `roles` (default ROLES),
+    its weights laid as `weights`, its export's sidecar `side`, the engine's
+    model `model` and the engine tensors' wanted digests `want` (as _weights
+    leaves them). Returns the op."""
     import torch_tpu._internal.pallas as tp_pallas
     import vllm.distributed as vd
 
@@ -69,6 +73,7 @@ def bind_through(monkeypatch, tmp_path, weights, side):
     cfg.write_text(json.dumps({"rows": 128, "mla_pool_pages": pages, "libtpu": "x"}))
     monkeypatch.setenv("CMP_RECORD_ROOT", str(tmp_path / "records"))
     spec = {"rows": 128, "T": 4, "ctx_cap": 131072, "world": 4, "member": 1, "dsa": {}}
+    roles = roles or ROLES
     sv = types.SimpleNamespace(
         db=types.SimpleNamespace(mla_pool_pages=pages),
         kinds=[],
@@ -76,8 +81,8 @@ def bind_through(monkeypatch, tmp_path, weights, side):
         flag_rows=[],
         runs=None,
         builts=[object()],
-        order=ORDER,
-        source=lambda n, tabs: ROLES[n],
+        order=list(roles),
+        source=lambda n, tabs: roles[n],
         carried="",
         exit="normed",
         pair=[],
@@ -107,12 +112,17 @@ def bind_through(monkeypatch, tmp_path, weights, side):
     monkeypatch.setattr(MP, "table_host_dtypes", lambda sv, rank: {})
     monkeypatch.setattr(MP, "check_float_tables", lambda names, laid: None)
     monkeypatch.setattr(
-        MP, "lay_rotary", lambda host, dev, pack, shared: (host, None, 0, 0)
+        MP, "lay_rotary", lambda host, dev, pack, shared, bf16=False: (host, None, 0, 0)
     )
     op = MP.CutOp.__new__(MP.CutOp)
     op.root, op.config_path, op.rows, op.info = str(tmp_path), str(cfg), 128, {}
     op._oproj_begin = lambda rank: None
-    op._weights = lambda sv, rank, shared: dict(weights)
+
+    def lay(sv_, rank, shared):
+        op.engine_want = want
+        return dict(weights)
+
+    op._weights = lay
     op._check_trig = lambda sv: None
     op._digests = lambda host: {}
 
@@ -132,7 +142,7 @@ def bind_through(monkeypatch, tmp_path, weights, side):
         start_layer=0,
         end_layer=0,
     )
-    model = types.SimpleNamespace(
+    model = model or types.SimpleNamespace(
         named_parameters=lambda remove_duplicate=False: [],
         named_buffers=lambda remove_duplicate=False: [],
     )

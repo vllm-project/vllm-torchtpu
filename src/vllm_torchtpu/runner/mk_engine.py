@@ -96,6 +96,10 @@ OP_STATUS_KEYS = (
     "weights_bytes_shared",
     "rotary_bytes_laid",
     "rotary_bytes_shared",
+    "rotary_dtype",
+    "engine_operands",
+    "engine_bytes",
+    "engine_content",
     "scratch_bytes",
     "index_pools",
     "exit",
@@ -1422,6 +1426,13 @@ class MkEngine:
                 str(r): op.ro_digest_check()
                 for r, op in sorted(self.ops.items())
                 if getattr(op, "ro_bind", None) is not None
+            },
+            # (TPU_MK_ENGINE_CHECK: each engine tensor the op takes in place
+            # still the engine's, CutOp.engine_live)
+            "engine_live": {
+                str(r): op.engine_live()
+                for r, op in sorted(self.ops.items())
+                if getattr(op, "engine_pos", ()) and envs.TPU_MK_ENGINE_CHECK
             },
         }
 

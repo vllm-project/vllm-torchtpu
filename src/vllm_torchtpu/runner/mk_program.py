@@ -741,6 +741,11 @@ class ProgramOp:
     # composed program has neither.
     union: MT.UnionFlags | None = None
     flags: MT.StepFlags | None = None
+    # The MLA weights the step takes in place as the engine holds them (the
+    # config's "mla_engine", decode_mla.ENGINE; CutOp), and each one's wanted
+    # digest from the step's own lay (TPU_MK_ENGINE_CHECK, `_weights`).
+    engine_set: frozenset = frozenset()
+    engine_want: dict | None = None
 
     def __init__(self) -> None:
         self.root = envs.TPU_MK_PROGRAM_ROOT
@@ -983,13 +988,32 @@ class ProgramOp:
                 "TP ranks"
             )
         t0 = time.monotonic()
-        wo, split["oproj_read_s"] = self._oproj_take(g)
-        split["oproj_wait_s"] = round(time.monotonic() - t0, 1)
+        if "wout" in self.engine_set:
+            wo: dict = {}
+        else:
+            wo, split["oproj_read_s"] = self._oproj_take(g)
+            split["oproj_wait_s"] = round(time.monotonic() - t0, 1)
         cpu = _cpu_device()
         t0 = time.monotonic()
         with jax.default_device(cpu) if cpu is not None else _null():
             host = sv.weights(rank, get, lambda li: wo[li])
         split["lay_s"] = round(time.monotonic() - t0, 1)
+        self.engine_want = None
+        if engine_inputs(sv) and envs.TPU_MK_ENGINE_CHECK:
+            # (what each engine tensor taken in place must hold: the step's own
+            # lay of it from the same sources, `_engine_content`)
+            t0 = time.monotonic()
+            want: dict[str, tuple] = {}
+            with jax.default_device(cpu) if cpu is not None else _null():
+                for li in range(len(sv.db.layer_table)):
+                    for n, a in sv.engine_lay(rank, get, li).items():
+                        want[n] = (
+                            digest_host(a),
+                            [int(v) for v in a.shape],
+                            a.dtype.name,
+                        )
+            self.engine_want = want
+            split["engine_lay_s"] = round(time.monotonic() - t0, 1)
         split.update(
             d2h_s=round(d2h["s"], 1), d2h_reads=d2h["n"], d2h_bytes=d2h["bytes"]
         )
@@ -1379,6 +1403,11 @@ class CutOp(ProgramOp):
     # operands the module may write by it (mk_alias.operand_writes).
     export_side: dict | None = None
     alias_writes: dict | None = None
+    # The engine tensors the step takes in place (Serve.role "engine"): their
+    # operand positions and the last check that each engine source is still
+    # the bound tensor.
+    engine_pos: tuple[int, ...] = ()
+    engine_last: dict | None = None
 
     def __init__(self, rows: int | None = None) -> None:
         """`rows`: the bucket this op serves, one op a bucket (design 23.5),
@@ -1448,7 +1477,13 @@ class CutOp(ProgramOp):
         if envs.TPU_MK_CUT_WRITER == "stock":
             writer = functools.partial(KA.scatter_rows, kv_layout="seq_along_lane")
         self.info["index_writer"] = envs.TPU_MK_CUT_WRITER
-        self._oproj_begin(int(get_tensor_model_parallel_rank()))
+        self.engine_set = engine_set(cfg)
+        self.engine_model = runner.model
+        if "wout" in self.engine_set:
+            # (the o_proj of the rank's own heads in place: no group o_proj)
+            self._oproj_pending = None
+        else:
+            self._oproj_begin(int(get_tensor_model_parallel_rank()))
         cpu = _cpu_device()
         with jax.default_device(cpu) if cpu is not None else _null():
             sv = MS.CutServe(cfg, mesh, ranks=16, index_writer=writer)
@@ -1551,6 +1586,7 @@ class CutOp(ProgramOp):
         donate: list[int] = []
         scratch: dict[str, torch.Tensor] = {}
         viewed: list[str] = []
+        engine_pos: list[int] = []
         for i, n in enumerate(sv.order):
             role, det, shp, dt = sv.source(n, tabs)
             tdt = torch_dtype(dt) if dt is not None else None
@@ -1584,6 +1620,17 @@ class CutOp(ProgramOp):
                     raise ValueError(
                         f"{n}: engine {tuple(x.shape)} {x.dtype}, step {shp} {tdt}"
                     )
+            elif role == "engine":
+                # (an MLA weight in place as the engine holds it: the
+                # parameter, or the attention module's tensor, Serve.role)
+                li, src, _what = det
+                x = self._engine_source(src)
+                if x is None or x.dtype != tdt or x.numel() != _numel(shp):
+                    held = None if x is None else (tuple(x.shape), x.dtype)
+                    raise ValueError(
+                        f"{n}: the engine's {src} is {held}, the step takes {shp} {tdt}"
+                    )
+                engine_pos.append(i)
             elif role == "weight":
                 x = weights.pop(n)
             elif role == "plan":
@@ -1598,7 +1645,7 @@ class CutOp(ProgramOp):
                 x = _zeros(shp, tdt, dev)
                 scratch[n] = x
             if (
-                role in ("pool", "index", "expert")
+                role in ("pool", "index", "expert", "engine")
                 and x is not None
                 and tuple(x.shape) != tuple(shp)
             ):
@@ -1615,6 +1662,14 @@ class CutOp(ProgramOp):
         self.info["reshaped_in_op"] = len(viewed)
         check_bases([r[0] for r in self.roles], args)
         self.args = args
+        self.engine_pos = tuple(engine_pos)
+        if engine_pos:
+            self.info["engine_operands"] = len(engine_pos)
+            self.info["engine_bytes"] = int(
+                sum(args[i].numel() * args[i].element_size() for i in engine_pos)
+            )
+            if envs.TPU_MK_ENGINE_CHECK:
+                self._engine_content()
         self.donate = donate
         self.scratch_bufs = scratch
         self.res_pos = next(
@@ -1636,16 +1691,21 @@ class CutOp(ProgramOp):
         self.cos_sin_host = rot.cos_sin_cache.detach().to("cpu")
         pack = bool(envs.TPU_MK_CUT_ROTARY_PACK)
         self.cos_sin, self.cos_sin_pack, laid, reused = lay_rotary(
-            self.cos_sin_host, self.device, pack, shared
+            self.cos_sin_host,
+            self.device,
+            pack,
+            shared,
+            bf16=bool(envs.TPU_MK_CUT_ROTARY_BF16),
         )
         self.info["rotary_bytes_laid"] = laid
         self.info["rotary_bytes_shared"] = reused
+        self.info["rotary_dtype"] = str(self.cos_sin.dtype).removeprefix("torch.")
         if pack and self.device.type != "cpu":
             from torch_tpu._internal.compile import tpu_torch_compile as ttc
 
             # (the layout the gather in fill reads the table in)
             self.info["rotary_layout"] = list(
-                ttc.get_default_layout(torch.float32, list(self.cos_sin.shape))[0]
+                ttc.get_default_layout(self.cos_sin.dtype, list(self.cos_sin.shape))[0]
             )
         self._check_trig(sv)
         if envs.TPU_MK_CUT_DIGESTS:
@@ -2920,6 +2980,9 @@ class CutOp(ProgramOp):
             side_effects="checked" if side_off else "on",
             flag_rows=self._flag_rows(),
         )
+        if engine_inputs(sv):
+            # (the operands that are the engine's own tensors, and which)
+            self.export_side["engine_aliases"] = sv.engine_aliases()
         if written is not None:
             self.export_side["operand_writes"] = written
         if folder and self.rank == 0:
@@ -3488,8 +3551,97 @@ class CutOp(ProgramOp):
         return rep
 
     # Operand roles the module only reads (Ruling 244.4): experts, laid
-    # weights, the laid tables and plans, the run-time zero.
-    RO_ROLES = frozenset({"expert", "weight", "table", "lane_table", "plan", "zero"})
+    # weights, the engine tensors taken in place, the laid tables and plans,
+    # the run-time zero.
+    RO_ROLES = frozenset(
+        {"expert", "weight", "engine", "table", "lane_table", "plan", "zero"}
+    )
+
+    def _engine_source(self, src: str) -> torch.Tensor | None:
+        """The engine's tensor `src` (Serve.role "engine": a parameter's or
+        buffer's name, or a module path and attribute such as the attention
+        module's W_UK_T_dcp_qrep, which is neither), or None."""
+        t = self.named.get(src)
+        if t is not None:
+            return t
+        path, _, attr = src.rpartition(".")
+        try:
+            mod = self.engine_model.get_submodule(path)
+        except AttributeError:
+            return None
+        t = getattr(mod, attr, None)
+        return t if isinstance(t, torch.Tensor) else None
+
+    def _engine_content(self) -> None:
+        """Refuses the bind where an engine tensor taken in place does not
+        hold the step's own lay of it (`engine_want`, Serve.engine_lay from
+        the sources the copied weights read): the DCP group's heads in
+        another order than the step's, a stale or other tensor under the
+        name. Each bound tensor is digested on its device as it is."""
+        t0 = time.monotonic()
+        want = self.engine_want or {}
+        bad = []
+        for i in self.engine_pos:
+            n = self.roles[i][0]
+            x = self.args[i]
+            got = digest_device(x)
+            w = want.get(n)
+            if w is None or w[0] != got:
+                bad.append(
+                    {
+                        "operand": n,
+                        "source": self.roles[i][2][1],
+                        "digest": got,
+                        "want": None if w is None else w[0],
+                    }
+                )
+        rep = {
+            "rank": self.rank,
+            "rows": self.spec["rows"],
+            "operands": len(self.engine_pos),
+            "differ": len(bad),
+            "first": bad[:4],
+            "s": round(time.monotonic() - t0, 1),
+        }
+        self.info["engine_content"] = {k: rep[k] for k in ("operands", "differ", "s")}
+        logger.info("MK_ENGINE_CONTENT %s", json.dumps(rep))
+        if bad:
+            raise ValueError(
+                f"cut step b{self.spec['rows']} rank {self.rank}: {len(bad)} of "
+                f"{len(self.engine_pos)} engine tensors taken in place do not hold "
+                f"the step's lay of them, first {bad[:2]}"
+            )
+
+    def engine_live(self) -> dict | None:
+        """Whether each engine source is still the tensor the bind took (the
+        same storage on the same device, in the same shape and dtype): an
+        engine that replaced one no longer reads what the step reads. Logged
+        as MK_ENGINE_LIVE; None without engine tensors."""
+        if not self.engine_pos:
+            return None
+        moved = []
+        for i in self.engine_pos:
+            n, _role, det = self.roles[i][:3]
+            x = self.args[i]
+            cur = self._engine_source(det[1])
+            if (
+                cur is None
+                or cur.device != x.device
+                or cur.dtype != x.dtype
+                or tuple(cur.shape) != tuple(x.shape)
+                or cur.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+            ):
+                moved.append(n)
+        rep = {
+            "calls": int(getattr(self, "calls", 0)),
+            "operands": len(self.engine_pos),
+            "moved": len(moved),
+            "first": moved[:8],
+        }
+        if self.engine_last is None or self.engine_last != rep:
+            logger.info("MK_ENGINE_LIVE %s", json.dumps({"rank": self.rank, **rep}))
+        self.engine_last = rep
+        return rep
 
     def _ro_digests(self) -> dict[str, int]:
         """`digest_device` of every bound operand of a role in RO_ROLES, whole,
@@ -4892,43 +5044,52 @@ def rotary_rows(cos_sin: torch.Tensor, pos: torch.Tensor, pack: int) -> torch.Te
     return out
 
 
-def _pack_rotary(host: torch.Tensor) -> tuple[torch.Tensor, int]:
-    """The rotary cache [positions, rot] as float32 rows of 128 words, 128 /
+def _pack_rotary(
+    host: torch.Tensor, dtype: torch.dtype = torch.float32
+) -> tuple[torch.Tensor, int]:
+    """The rotary cache [positions, rot] as `dtype` rows of 128 elements, 128 /
     rot positions a row (rot 64: two), and that count; the cache as it is
     (count 1) where rot does not divide 128. A [positions, 64] float32 device
     tensor is laid position-minor, which the row gather relays whole every
-    step; a 128-word row is laid row-major."""
+    step; a 128-element row is laid row-major."""
     n, rot = int(host.shape[0]), int(host.shape[1])
     if rot >= 128 or 128 % rot:
-        return host.float().contiguous(), 1
+        return host.to(dtype).contiguous(), 1
     k = 128 // rot
-    h = host.float()
+    h = host.to(dtype)
     if n % k:
         h = torch.cat([h, h.new_zeros((k - n % k, rot))])
     return h.reshape(-1, 128).contiguous(), k
 
 
 def lay_rotary(
-    host: torch.Tensor, dev, pack: bool, shared: dict | None = None
+    host: torch.Tensor,
+    dev,
+    pack: bool,
+    shared: dict | None = None,
+    bf16: bool = False,
 ) -> tuple[torch.Tensor, int, int, int]:
     """Lays the rotary table `fill` reads on the device, once for the buckets
-    that share it. The table is the engine's cache `host` packed to 128-word
+    that share it. The table is the engine's cache `host` packed to 128-element
     rows (`_pack_rotary`) when `pack`, else the op's own float32 copy
-    (`_own_rotary`). Returns the device table, its positions a row, the bytes
-    laid and the bytes taken from `shared`. With `shared` (the cut op's
-    buckets, CutOp.bind), a table that another bucket's bind laid with the
-    same shape, dtype and bytes is that bucket's tensor: fill only reads it."""
+    (`_own_rotary`); with `bf16` (and `pack`) the rows are bf16, the dtype of
+    the engine's cache, which `fill` reads to the same bf16 trig. Returns the
+    device table, its positions a row, the bytes laid and the bytes taken from
+    `shared`. With `shared` (the cut op's buckets, CutOp.bind), a table that
+    another bucket's bind laid with the same shape, dtype and bytes is that
+    bucket's tensor: fill only reads it."""
     import numpy as np
 
     if pack:
-        table, k = _pack_rotary(host)
+        table, k = _pack_rotary(host, torch.bfloat16 if bf16 else torch.float32)
     else:
         table, k = host.float().contiguous(), 1
     nbytes = int(table.numel() * table.element_size())
     if shared is None:
         return table.to(dev), k, nbytes, 0
+    words = table.view(torch.int16) if table.dtype == torch.bfloat16 else table
     digest = hashlib.blake2b(
-        table.numpy().reshape(-1).view(np.uint8).data, digest_size=16
+        words.numpy().reshape(-1).view(np.uint8).data, digest_size=16
     ).hexdigest()
     key = (ROTARY_KEY, tuple(table.shape), str(table.dtype), digest)
     if key in shared:
@@ -4982,6 +5143,27 @@ def _not_base(t: torch.Tensor) -> str | None:
     if t.untyped_storage().nbytes() != t.numel() * t.element_size():
         return "a part of its storage"
     return None
+
+
+def engine_set(cfg: dict) -> frozenset:
+    """The MLA weights config `cfg` takes in place as the engine holds them
+    (its "mla_engine", decode_mla.ENGINE); empty for a builder without them."""
+    DM = importlib.import_module("bottomup.compose.decode_mla")
+    if not hasattr(DM, "ENGINE"):
+        if cfg.get("mla_engine"):
+            raise ValueError(
+                "the config takes MLA weights in place (mla_engine), the "
+                "builder on the path has no such form"
+            )
+        return frozenset()
+    return DM.option_set(cfg.get("mla_engine"), DM.ENGINE, "mla_engine")
+
+
+def engine_inputs(sv) -> dict:
+    """The step's layered inputs that are engine tensors (Serve.engine_inputs),
+    empty for a builder without them."""
+    f = getattr(sv, "engine_inputs", None)
+    return f() if f is not None else {}
 
 
 def check_bases(names: list[str], xs: list) -> None:

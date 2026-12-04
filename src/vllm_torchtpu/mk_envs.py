@@ -92,6 +92,16 @@ if TYPE_CHECKING:
     # (rot 64), so the step's row gather reads it in the layout it is laid in
     # instead of relaying the whole [positions, 64] table every step.
     TPU_MK_CUT_ROTARY_PACK: bool = True
+    # The cut op's rotary table in bf16, the dtype of the engine's cache, at
+    # half the bytes of the float32 table; the fill rounds the trig to bf16,
+    # so the step reads the same values either way.
+    TPU_MK_CUT_ROTARY_BF16: bool = False
+    # The engine tensors the cut step takes in place (Serve.role "engine"):
+    # at bind, each one's digest against the step's own lay of it
+    # (Serve.engine_lay), a bind refused on a difference; after the op's
+    # first call and in the adapter's status, each engine source still the
+    # bound tensor. Host-side only: no compiled graph reads it.
+    TPU_MK_ENGINE_CHECK: bool = True
     # The cut op's call goes straight to the kernel torch_tpu registered for
     # the bound module (its fingerprint, output shapes and devices taken at
     # the first call), without hashing and validating every operand a call.
@@ -314,6 +324,8 @@ environment_variables: dict[str, Any] = {
     "TPU_MK_CUT_OWN_FLAGS": env_bool("TPU_MK_CUT_OWN_FLAGS", default=True),
     "TPU_MK_CUT_TABLE_CHECK": env_bool("TPU_MK_CUT_TABLE_CHECK", default=True),
     "TPU_MK_CUT_ROTARY_PACK": env_bool("TPU_MK_CUT_ROTARY_PACK", default=True),
+    "TPU_MK_CUT_ROTARY_BF16": env_bool("TPU_MK_CUT_ROTARY_BF16", default=False),
+    "TPU_MK_ENGINE_CHECK": env_bool("TPU_MK_ENGINE_CHECK", default=True),
     "TPU_MK_CUT_FAST_CALL": env_bool("TPU_MK_CUT_FAST_CALL", default=True),
     "TPU_MK_CUT_FLAGS_AT_RELEASE": env_bool(
         "TPU_MK_CUT_FLAGS_AT_RELEASE", default=True

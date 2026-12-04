@@ -488,6 +488,9 @@ _MK_COMPILE_ENV_IGNORED = {
     # The cut op's digests of the operands it only reads, at bind and in the
     # adapter's status.
     "TPU_MK_RO_DIGEST",
+    # The cut op's checks of the engine tensors it takes in place, at bind,
+    # after its first call and in the adapter's status.
+    "TPU_MK_ENGINE_CHECK",
     # The megakernel step program's share order: the program's own graph,
     # whose compile-cache folder carries it in its name (MkEngine._build).
     "TPU_MK_CUT_SHARE_ORDER",

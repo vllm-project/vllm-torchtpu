@@ -24,14 +24,27 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Operand roles the module only reads: the experts, the laid weights, tables
-# and plans and the run-time zero (CutOp.RO_ROLES, Ruling 244.4), and the
-# step's rotary trig and grid page table, which the engine fills on the device
-# each step for the kernels to read (serving-roofline
-# bottomup/compose/mk_serve.py Serve.role).
+# Operand roles the module only reads: the experts, the laid weights, the
+# engine tensors taken in place, tables and plans and the run-time zero
+# (CutOp.RO_ROLES, Ruling 244.4), and the step's rotary trig and grid page
+# table, which the engine fills on the device each step for the kernels to
+# read (serving-roofline bottomup/compose/mk_serve.py Serve.role).
 READ_ONLY_ROLES = frozenset(
-    {"expert", "weight", "table", "lane_table", "plan", "zero", "trig", "gptab"}
+    {
+        "expert",
+        "weight",
+        "engine",
+        "table",
+        "lane_table",
+        "plan",
+        "zero",
+        "trig",
+        "gptab",
+    }
 )
+# The role of an engine tensor the step takes in place (Serve.role): the
+# engine reads it every step, so the module must never write it.
+ENGINE_ROLE = "engine"
 # Operand roles the module writes (Serve.role, CutServe.role; design F4): the
 # latent pools in place, the index pools through their page writers, the
 # step's rows, scratch, a part's staged index records and the caller's gather
@@ -284,15 +297,48 @@ def check(roles, xs, writes: dict[str, str], what: str) -> list[dict[str, Any]]:
     return recs
 
 
+def engine_written(roles, writes: dict[str, str]) -> list[str]:
+    """The engine tensors taken in place (role ENGINE_ROLE) that the module
+    may write by `writes` (operand_writes), each with why."""
+    return [
+        f"{n}: {writes[n]}"
+        for n, role, *_ in roles
+        if role == ENGINE_ROLE and n in writes
+    ]
+
+
+def check_engine(roles, writes: dict[str, str], what: str) -> int:
+    """Refuses (ValueError) a module that may write an engine tensor it takes
+    in place; returns the count of such tensors it only reads."""
+    bad = engine_written(roles, writes)
+    if bad:
+        raise ValueError(
+            f"{what}: the module may write {len(bad)} engine tensors it takes in "
+            f"place, which the engine reads every step: {'; '.join(bad[:4])}"
+        )
+    return sum(1 for _n, role, *_ in roles if role == ENGINE_ROLE)
+
+
 def bind_check(op, args) -> None:
     """The bound operands against the module's writes (`check`), once the
-    export's sidecar is known; keeps the writes for the first call."""
+    export's sidecar is known, and the engine tensors taken in place against
+    them (`check_engine`); keeps the writes for the first call."""
     op.alias_writes = operand_writes(op.roles, op.export_side)
     rows = op.spec["rows"]
+    op.info["engine_read_only"] = check_engine(
+        op.roles, op.alias_writes, f"cut step b{rows} rank {op.rank}: bind"
+    )
     recs = check(
         op.roles, args, op.alias_writes, f"cut step b{rows} rank {op.rank}: bind"
     )
     op.info["bind_aliases"] = len(recs)
+
+
+def engine_on() -> bool:
+    """TPU_MK_ENGINE_CHECK."""
+    from vllm_torchtpu import mk_envs
+
+    return bool(mk_envs.TPU_MK_ENGINE_CHECK)
 
 
 def first_call(op, xs) -> None:
@@ -305,6 +351,14 @@ def first_call(op, xs) -> None:
     rows = op.spec["rows"]
     recs = check(op.roles, xs, writes, f"cut step b{rows} rank {op.rank}: call")
     op.info["aliases"] = recs
+    check_engine(op.roles, writes, f"cut step b{rows} rank {op.rank}: call")
+    live = op.engine_live() if getattr(op, "engine_pos", ()) and engine_on() else None
+    if live and live["moved"]:
+        raise ValueError(
+            f"cut step b{rows} rank {op.rank}: call: {live['moved']} engine "
+            f"tensors the bind took in place are no longer the engine's: "
+            f"{live['first']}"
+        )
     logger.info(
         "MK_ALIASES %s",
         json.dumps(

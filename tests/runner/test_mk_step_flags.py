@@ -937,7 +937,7 @@ def bind_through(monkeypatch, tmp_path, own_rows, guard_rows, side=None):
     monkeypatch.setattr(MP, "check_float_tables", lambda names, laid: None)
     monkeypatch.setattr(MP, "check_bases", lambda names, xs: None)
     monkeypatch.setattr(
-        MP, "lay_rotary", lambda host, dev, pack, shared: (host, None, 0, 0)
+        MP, "lay_rotary", lambda host, dev, pack, shared, bf16=False: (host, None, 0, 0)
     )
     op = MP.CutOp.__new__(MP.CutOp)
     op.root, op.config_path, op.rows, op.info = str(tmp_path), str(cfg), 128, {}
