@@ -13,8 +13,8 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL: the qk norm + rope kernel's extra index
 heads equal their owner rank's index_q bit for bit, the base outputs are
-unchanged, and the weight columns / head merge keep the split scoring's
-all-gather order (interpret / CPU)."""
+unchanged, and the weight columns keep the split scoring's all-gather
+order (interpret / CPU)."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -23,7 +23,7 @@ import torch
 
 from vllm_torchtpu.models.minimax_m3.kernels import qk_norm_rope as K
 
-NQ, NKV, D, NE = 8, 1, 128, 3
+NQ, NKV, D, NE = 8, 1, 128, 4
 KW = dict(num_heads=NQ, num_kv_heads=NKV, head_dim=D, eps=1e-6, q_head_major=True,
           interpret=True)
 
@@ -68,11 +68,8 @@ def test_width_checked():
 
 
 @pytest.mark.parametrize("rank", range(8))
-def test_columns_and_merge_follow_gather_order(rank):
-    from vllm_torchtpu.models.minimax_m3.attention import (
-        extra_index_q_columns,
-        merge_index_q_heads,
-    )
+def test_columns_follow_gather_order(rank):
+    from vllm_torchtpu.models.minimax_m3.attention import extra_index_q_columns
 
     tp, replicas, k, t = 8, 2, 64, 5
     heads = tp // replicas
@@ -80,18 +77,13 @@ def test_columns_and_merge_follow_gather_order(rank):
     head_scale = torch.rand(heads, D)
     gathered = torch.stack([head_cols[r // replicas] for r in range(tp)])
     gscale = torch.stack([head_scale[r // replicas] for r in range(tp)])
-    own = rank // replicas
-    cols, scales = extra_index_q_columns(gathered, gscale, own, replicas)
-    assert cols.shape == (k, (heads - 1) * D) and scales.shape == ((heads - 1) * D,)
-    # Local [K, N + extra] GEMM -> per-head outputs, merged = all-gather order.
+    cols, scales = extra_index_q_columns(gathered, gscale, rank // replicas, replicas)
+    assert cols.shape == (k, heads * D) and scales.shape == (heads * D,)
     x = torch.randn(t, k)
-    own_q = (x @ gathered[rank]).view(t, 1, D)
-    extra_q = (x @ cols).view(t, heads - 1, D)
-    merged = merge_index_q_heads(own_q, extra_q, own)
+    local = (x @ cols).view(t, heads, D)
     allgather = torch.stack([x @ gathered[r] for r in range(tp)], dim=1)[:, ::replicas]
-    torch.testing.assert_close(merged, allgather, rtol=0, atol=0)
-    want_scale = torch.cat([head_scale[h] for h in range(heads) if h != own])
-    torch.testing.assert_close(scales, want_scale, rtol=0, atol=0)
+    torch.testing.assert_close(local, allgather, rtol=0, atol=0)
+    torch.testing.assert_close(scales, head_scale.reshape(-1), rtol=0, atol=0)
 
 
 def test_window(monkeypatch):
