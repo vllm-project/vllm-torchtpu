@@ -132,9 +132,10 @@ SCHED_LOOKAHEAD_MIB = 64
 ONEPASS_ROWS = 320
 
 
-def wide_applies(tokens: int) -> bool:
+def wide_applies(tokens: int, min_rows: int = 0) -> bool:
     """Whether ``tokens`` rows run this kernel (a concrete count)."""
-    return MIN_TOKENS <= tokens <= MAX_TOKENS and tokens % ROW_UNIT == 0
+    floor = min_rows if min_rows > 0 else MIN_TOKENS
+    return floor <= tokens <= MAX_TOKENS and tokens % ROW_UNIT == 0
 
 
 def row_blocks(tokens: int, max_rows: int = BLOCK_ROWS) -> tuple:
@@ -622,6 +623,7 @@ def hc_decode_mix_wide(
     fold: bool = False,
     sched_dma: bool = False,
     sched_onepass: bool = False,
+    min_rows: int = 0,
 ):
     """``hc_decode.hc_decode_mix`` for ``wide_applies`` row counts.
 
@@ -662,6 +664,7 @@ def hc_decode_mix_wide(
         fold=fold,
         sched_dma=sched_dma,
         sched_onepass=sched_onepass,
+        min_rows=int(min_rows),
     )
 
 
@@ -694,6 +697,7 @@ def kernel_name(
         "fold",
         "sched_dma",
         "sched_onepass",
+        "min_rows",
     ),
 )
 def _hc_decode_mix_wide(
@@ -715,6 +719,7 @@ def _hc_decode_mix_wide(
     fold=False,
     sched_dma=False,
     sched_onepass=False,
+    min_rows=0,
 ):
     tokens, width = x.shape
     lowrank = down.shape[0]
@@ -732,7 +737,7 @@ def _hc_decode_mix_wide(
     if (
         mode not in MODES
         or timing not in TIMINGS
-        or not wide_applies(tokens)
+        or not wide_applies(tokens, min_rows)
         or width != branches * hidden
         or hidden % CHUNK
         or weight.shape != (width,)
@@ -864,6 +869,7 @@ def hc_decode_mix_wide_auto(
     interpret=False,
     fold=False,
     sched=False,
+    min_rows=0,
 ):
     """``hc_decode_mix_wide`` where ``wide_applies``, else ``hc_decode_mix``.
 
@@ -881,11 +887,19 @@ def hc_decode_mix_wide_auto(
         prev_injection=prev_injection,
         interpret=interpret,
     )
-    if wide_applies(x.shape[0]):
+    if wide_applies(x.shape[0], min_rows):
         if sched:
             kwargs.update(sched_dma=True, sched_onepass=True)
         return hc_decode_mix_wide(
-            x, weight, down, up, inject_weight, mode=mode, fold=fold, **kwargs
+            x,
+            weight,
+            down,
+            up,
+            inject_weight,
+            mode=mode,
+            fold=fold,
+            min_rows=min_rows,
+            **kwargs,
         )
     return hc_decode_mix(
         x, weight, down, up, inject_weight, max_tile=max_tile, **kwargs
