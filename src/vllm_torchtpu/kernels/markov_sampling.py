@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused BF16 Markov projection, base-logit addition and greedy selection.
+"""Fused BF16 Markov projection, base-logit addition and greedy or sampled
+selection.
 
 The BF16 ordered key preserves NaNs-first and lowest-index tie behavior.
 The 16384-column tile is measured for K256/V129280 on TPU v7x at the request
@@ -25,7 +26,7 @@ def slot_rows(num_reqs: int) -> int | None:
 
 
 def _accumulators(m):
-    """Two [m, 256] float32 accumulators on each MXU (`_tile_top1`'s)."""
+    """Two [m, 256] float32 accumulators on each MXU (`_scheduled_scores`')."""
     return [
         [
             jax.empty_ref(
@@ -37,32 +38,26 @@ def _accumulators(m):
     ]
 
 
-def _tile_top1(lhs, w, base_cols, valid, *, group, tile0, acc=None):
-    """Each row's top-1 (value, column) over one ``group``-column tile of
-    ``base + lhs @ w.T`` under a double-slot MXU schedule.
+def _scheduled_scores(lhs, w, base_cols, *, group, select, carry, acc=None):
+    """Run ``select`` over every 256-column block of one ``group``-column tile
+    of ``base + lhs @ w.T`` under a double-slot MXU schedule, and return its
+    final carry.
 
     Two RHS staging slots and two accumulators per MXU (the CSA2 pattern):
     chunk c+1 is pushed into the other slot before chunk c is accumulated, and
     chunk c-1 is popped only after chunk c is issued, so push, accumulate and
-    pop of adjacent chunks overlap. Keys are max-reduced elementwise across
-    chunks (they carry the column, so the winner is unchanged) with one
-    cross-lane max per tile, and are built with fewer VALU ops.
+    pop of adjacent chunks overlap.
 
     base_cols(start) -> the [m, 256] base columns at tile column ``start``,
-    or None for columns that hold no candidate; valid(start, col) -> the
-    candidate mask of those columns, or None when all are candidates.
-    Returns [m, 1] float32 values (-inf for a row without a candidate) and
-    int32 columns (the int32 max for none). ``acc`` reuses
-    `_accumulators(m)` across calls in one kernel.
+    or None for columns that hold no candidate (skipped);
+    ``select(carry, start, scores)`` gets each block's column offset in the
+    tile and its BF16-rounded FP32 scores. ``acc`` reuses `_accumulators(m)`
+    across calls in one kernel.
     """
     m = lhs.shape[0]
-    key_shift = (group - 1).bit_length()
-    low_bits = (1 << key_shift) - 1
     chunks = group // 512
     if acc is None:
         acc = _accumulators(m)
-    col = jnp.arange(256, dtype=jnp.int32)[None, :]
-    rev0 = jnp.int32(group - 1) - col
 
     def push(c):
         for mx in range(2):
@@ -74,7 +69,7 @@ def _tile_top1(lhs, w, base_cols, valid, *, group, tile0, acc=None):
         for mx in range(2):
             pltpu.matmul_acc_lhs(acc[mx][c % 2], lhs, load_staged_rhs=c % 2)
 
-    def keys(c, lane):
+    def pop(c, carry):
         mat = [pltpu.matmul_pop(acc[mx][c % 2]) for mx in range(2)]
         for mx in range(2):
             start = c * 512 + mx * 256
@@ -86,32 +81,60 @@ def _tile_top1(lhs, w, base_cols, valid, *, group, tile0, acc=None):
                 .astype(jnp.bfloat16)
                 .astype(jnp.float32)
             )
-            # Ordered key: mag = bits & 0x7fff folds +-0 (mag == 0)
-            # and detects NaN (mag > 0x7f80); the sign flip is one XOR.
-            raw = jax.lax.bitcast_convert_type(scores, jnp.int32)
-            bits = jax.lax.shift_right_logical(raw, 16)
-            mag = bits & 0x7FFF
-            flip = jnp.int32(0x8000) | (
-                jax.lax.shift_right_arithmetic(raw, 31) & 0x7FFF
-            )
-            rank = bits ^ flip
-            rank = jnp.where(mag == 0, jnp.int32(0x8000), rank)
-            rank = jnp.where(mag > 0x7F80, jnp.int32(0xFFFF), rank)
-            mask = valid(start, col)
-            if mask is not None:
-                rank = jnp.where(mask, rank, jnp.int32(0))
-            lane = jnp.maximum(lane, (rank << key_shift) | (rev0 - start))
-        return lane
+            carry = select(carry, start, scores)
+        return carry
 
-    lane = jnp.zeros((m, 256), jnp.int32)
     push(0)
     for c in range(chunks):
         if c + 1 < chunks:
             push(c + 1)
         issue(c)
         if c > 0:
-            lane = keys(c - 1, lane)
-    lane = keys(chunks - 1, lane)
+            carry = pop(c - 1, carry)
+    return pop(chunks - 1, carry)
+
+
+def _tile_top1(lhs, w, base_cols, valid, *, group, tile0, acc=None):
+    """Each row's top-1 (value, column) over one ``group``-column tile of
+    ``base + lhs @ w.T`` (`_scheduled_scores`, whose ``base_cols`` and
+    ``acc`` it takes). Keys are max-reduced elementwise across chunks (they
+    carry the column, so the winner is unchanged) with one cross-lane max per
+    tile, and are built with fewer VALU ops.
+
+    valid(start, col) -> the candidate mask of the columns at ``start``, or
+    None when all are candidates. Returns [m, 1] float32 values (-inf for a
+    row without a candidate) and int32 columns (the int32 max for none).
+    """
+    m = lhs.shape[0]
+    key_shift = (group - 1).bit_length()
+    low_bits = (1 << key_shift) - 1
+    col = jnp.arange(256, dtype=jnp.int32)[None, :]
+    rev0 = jnp.int32(group - 1) - col
+
+    def keys(lane, start, scores):
+        # Ordered key: mag = bits & 0x7fff folds +-0 (mag == 0)
+        # and detects NaN (mag > 0x7f80); the sign flip is one XOR.
+        raw = jax.lax.bitcast_convert_type(scores, jnp.int32)
+        bits = jax.lax.shift_right_logical(raw, 16)
+        mag = bits & 0x7FFF
+        flip = jnp.int32(0x8000) | (jax.lax.shift_right_arithmetic(raw, 31) & 0x7FFF)
+        rank = bits ^ flip
+        rank = jnp.where(mag == 0, jnp.int32(0x8000), rank)
+        rank = jnp.where(mag > 0x7F80, jnp.int32(0xFFFF), rank)
+        mask = valid(start, col)
+        if mask is not None:
+            rank = jnp.where(mask, rank, jnp.int32(0))
+        return jnp.maximum(lane, (rank << key_shift) | (rev0 - start))
+
+    lane = _scheduled_scores(
+        lhs,
+        w,
+        base_cols,
+        group=group,
+        select=keys,
+        carry=jnp.zeros((m, 256), jnp.int32),
+        acc=acc,
+    )
     packed = jnp.max(lane, axis=1, keepdims=True).astype(jnp.uint32)
     best_rank = packed >> jnp.uint32(key_shift)
     winner = (jnp.uint32(group - 1) - (packed & jnp.uint32(low_bits))).astype(
@@ -143,6 +166,63 @@ def _pipelined_kernel(x, w, base, vo, io, *, group, vocab_size):
     io[0, :, :] = winner
 
 
+def gumbel_noise(bits: jax.Array) -> jax.Array:
+    """Standard Gumbel draws from 32 random bits each: -log(-log(u)) with u
+    from the top 23 bits, clipped to (0, 1)."""
+    uniform = (
+        jax.lax.bitcast_convert_type(
+            jax.lax.shift_right_logical(bits, 9) | 0x3F800000, jnp.float32
+        )
+        - 1.0
+    )
+    finfo = jnp.finfo(jnp.float32)
+    return -jnp.log(-jnp.log(jnp.clip(uniform, finfo.tiny, 1.0 - finfo.eps)))
+
+
+def _sampled_kernel(seeds, x, w, base, temperature, vo, io, *, group, vocab_size):
+    """Per-tile Gumbel-max winners: each row's largest ``score + T * G`` with
+    ``G`` standard Gumbel noise from the hardware PRNG and ``T`` the row's
+    temperature, so the winner over all tiles is a draw from softmax(score / T)
+    (a row at T = 0 takes its argmax). Scores are `_pipelined_kernel`'s BF16
+    values; a NaN score ranks first, ties keep the lowest column."""
+    m = x.shape[0]
+    col = jnp.arange(256, dtype=jnp.int32)[None, :]
+    tile0 = pl.program_id(0) * group
+    no_column = jnp.iinfo(jnp.int32).max
+    # One stream per call (seeds[0]), slot (seeds[1]) and tile.
+    pltpu.prng_seed(seeds[0], seeds[1] * 4096 + pl.program_id(0))
+    row_temperature = temperature[...]
+
+    def draw(carry, start, scores):
+        value, index = carry
+        noisy = scores + row_temperature * gumbel_noise(
+            pltpu.prng_random_bits(scores.shape)
+        )
+        noisy = jnp.where(jnp.isnan(scores), jnp.inf, noisy)
+        column = tile0 + start + col
+        noisy = jnp.where(column < vocab_size, noisy, -jnp.inf)
+        # Blocks come in column order: a tie keeps the earlier column.
+        take = noisy > value
+        return jnp.where(take, noisy, value), jnp.where(take, column, index)
+
+    value, index = _scheduled_scores(
+        x[...],
+        w,
+        lambda start: base[:, pl.ds(start, 256)],
+        group=group,
+        select=draw,
+        carry=(
+            jnp.full((m, 256), -jnp.inf, jnp.float32),
+            jnp.full((m, 256), no_column, jnp.int32),
+        ),
+    )
+    best = jnp.max(value, axis=1, keepdims=True)
+    vo[0, :, :] = best
+    io[0, :, :] = jnp.min(
+        jnp.where(value == best, index, no_column), axis=1, keepdims=True
+    )
+
+
 def supports_group(group: int) -> bool:
     """Whether a ``group``-column tile fits the kernel: whole 512-column
     chunks, and a 16-bit score plus the column in one int32 key."""
@@ -156,60 +236,79 @@ def slot_candidates(
     *,
     slot: int,
     group: int = 16384,
+    temperature: jax.Array | None = None,
+    seed: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Each ``group``-column tile's top-1 (value, index) of one slot's
     ``base + x @ w.T`` scores: two [tiles, rows] arrays (``reduce_candidates``
     picks the winner). A tile with no column below ``w.shape[0]`` reports
-    -inf at the int32 max index."""
+    -inf at the int32 max index.
+
+    With ``temperature`` ([rows, 1] float32) and ``seed`` (int32 scalar of
+    this call's draws), a tile's candidate is its Gumbel-max winner
+    (`_sampled_kernel`) instead of its largest score: the winner over tiles is
+    then a draw from softmax(scores / temperature) per row."""
     m = x.shape[0]
     assert m % 16 == 0 and x.shape[1] == w.shape[1] == 256
     assert base.shape == (5 * m, w.shape[0]) and 0 <= slot < 5
     assert x.dtype == w.dtype == base.dtype == jnp.bfloat16
     assert supports_group(group), group
+    assert (temperature is None) == (seed is None)
     vocab_size = w.shape[0]
     nt = (vocab_size + group - 1) // group
+    sampled = temperature is not None
 
     def buf(shape, fn):
         return pl.BlockSpec(
             shape, fn, memory_space=pltpu.VMEM, pipeline_mode=pl.Buffered(2)
         )
 
-    value, index = pl.pallas_call(
-        functools.partial(
-            _pipelined_kernel,
-            group=group,
-            vocab_size=vocab_size,
+    in_specs = [
+        pl.BlockSpec(
+            (m, 256),
+            lambda i, *_: (jnp.int32(0), jnp.int32(0)),
+            memory_space=pltpu.VMEM,
         ),
+        buf((group, 256), lambda i, *_: (i, jnp.int32(0))),
+        buf(
+            (pl.Element(m), pl.Element(group)),
+            lambda i, *_: (
+                jnp.int32(slot * m),
+                i * jnp.int32(group // 128) * jnp.int32(128),
+            ),
+        ),
+    ]
+    operands = [x, w, base]
+    if sampled:
+        assert temperature.shape == (m, 1) and temperature.dtype == jnp.float32
+        in_specs.append(
+            pl.BlockSpec(
+                (m, 1),
+                lambda i, *_: (jnp.int32(0), jnp.int32(0)),
+                memory_space=pltpu.VMEM,
+            )
+        )
+        operands = [jnp.stack([seed, jnp.int32(slot)]).astype(jnp.int32), *operands]
+        operands.append(temperature)
+    kernel = _sampled_kernel if sampled else _pipelined_kernel
+    value, index = pl.pallas_call(
+        functools.partial(kernel, group=group, vocab_size=vocab_size),
         out_shape=(
             jax.ShapeDtypeStruct((nt, m, 1), jnp.float32),
             jax.ShapeDtypeStruct((nt, m, 1), jnp.int32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=1 if sampled else 0,
             grid=(nt,),
-            in_specs=(
-                pl.BlockSpec(
-                    (m, 256),
-                    lambda i: (jnp.int32(0), jnp.int32(0)),
-                    memory_space=pltpu.VMEM,
-                ),
-                buf((group, 256), lambda i: (i, jnp.int32(0))),
-                buf(
-                    (pl.Element(m), pl.Element(group)),
-                    lambda i: (
-                        jnp.int32(slot * m),
-                        i * jnp.int32(group // 128) * jnp.int32(128),
-                    ),
-                ),
-            ),
+            in_specs=tuple(in_specs),
             out_specs=(
-                buf((1, m, 1), lambda i: (i, jnp.int32(0), jnp.int32(0))),
-                buf((1, m, 1), lambda i: (i, jnp.int32(0), jnp.int32(0))),
+                buf((1, m, 1), lambda i, *_: (i, jnp.int32(0), jnp.int32(0))),
+                buf((1, m, 1), lambda i, *_: (i, jnp.int32(0), jnp.int32(0))),
             ),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        name=f"markov_pipelined_n{group}_key",
-    )(x, w, base)
+        name=f"markov_pipelined_n{group}_{'gumbel' if sampled else 'key'}",
+    )(*operands)
     return value[:, :, 0], index[:, :, 0]
 
 
@@ -228,10 +327,14 @@ def sample_slot(
     base: jax.Array,
     *,
     slot: int,
+    temperature: jax.Array | None = None,
+    seed: jax.Array | None = None,
 ) -> jax.Array:
     assert x.shape[0] in SLOT_ROWS
     assert w.shape == (129280, 256)
-    return reduce_candidates(*slot_candidates(x, w, base, slot=slot)).astype(jnp.int64)
+    return reduce_candidates(
+        *slot_candidates(x, w, base, slot=slot, temperature=temperature, seed=seed)
+    ).astype(jnp.int64)
 
 
 # The chained sampler's remote-DMA collective id: 0-5 are taken by the MoE,

@@ -22,7 +22,9 @@ equal shapes.
   the base logits and Markov head; each slot's per-tile winners are reduced
   over ranks with the kernel's own rule (NaN first, then the largest BF16
   score, then the lowest token id), so the tokens equal the replicated
-  sampler's.
+  sampler's. With per-request temperatures the slots are sampled instead:
+  each slice reports its Gumbel-max winner and the same reduction picks the
+  draw over the full vocabulary.
 
 Rows are exchanged as all-to-alls of copies rather than all-gathers, as the
 Engram HBM lookup does (`deepseek_v41/common/engram_hbm.py`), to stay off the
@@ -251,8 +253,11 @@ def dspark_samples(
     world: int,
     vocab_size: int,
     weight_scale: jax.Array | None = None,
+    temperature: jax.Array | None = None,
+    seed: jax.Array | None = None,
 ) -> jax.Array:
-    """Greedy DSpark block tokens for this rank's requests.
+    """Greedy, or with ``temperature`` sampled, DSpark block tokens for this
+    rank's requests.
 
     hidden: [slots * n, K] normed head inputs, slot-major (slot s holds rows
         s*n .. s*n+n-1), n requests per slot (zero-padded);
@@ -262,7 +267,14 @@ def dspark_samples(
         and [S, K] LM head slices (vocabulary rows from rank*S; zero rows past
         S or the vocabulary);
     rank: [1, 1] this rank's mesh index;
-    weight_scale: as `target_logits`'.
+    weight_scale: as `target_logits`';
+    temperature: [n] float32, each request's sampling temperature: its slots
+        are drawn from softmax(scores / temperature) by Gumbel-max on every
+        slice (`slot_candidates`), the winner over slices being the draw over
+        the full vocabulary; a request at 0 takes the greedy token (up to the
+        greedy kernel's NaN order);
+    seed: int32 scalar of this call's draws, different on every rank so the
+        slices draw independently (with ``temperature``).
     Returns [n, slots] int32 token ids.
     """
     n = anchors.shape[0]
@@ -281,9 +293,23 @@ def dspark_samples(
         every_row, weight_shard, num_tiles=shard // SLICE_TILE, scales=scales
     )
     me = rank[0, 0]
-    prev = _gather_rows(anchors.astype(jnp.int32), world).reshape(world * n)
-    if chain_supported(world * n):
-        # One kernel for the chain; columns past the vocabulary or the slice
+    every_temperature = None
+    if temperature is None:
+        prev = _gather_rows(anchors.astype(jnp.int32), world).reshape(world * n)
+    else:
+        # The rows' temperatures ride with their anchors.
+        words = jnp.stack(
+            [
+                anchors.astype(jnp.int32),
+                jax.lax.bitcast_convert_type(temperature, jnp.int32),
+            ],
+            axis=1,
+        )
+        every = _gather_rows(words, world).reshape(world * n, 2)
+        prev = every[:, 0]
+        every_temperature = jax.lax.bitcast_convert_type(every[:, 1:], jnp.float32)
+    if temperature is None and chain_supported(world * n):
+        # One kernel for the greedy chain; columns past the vocabulary or the slice
         # are not candidates (the widened -inf columns below never win).
         every = markov_chain(
             prev,
@@ -310,7 +336,13 @@ def dspark_samples(
         # The replicated sampler's kernel on this slice: the same per-token
         # BF16 scores.
         value, index = slot_candidates(
-            markov_embed[prev], markov_shard, base, slot=slot, group=cols
+            markov_embed[prev],
+            markov_shard,
+            base,
+            slot=slot,
+            group=cols,
+            temperature=every_temperature,
+            seed=seed,
         )
         index = jnp.where(index == no_index, no_index, index + me * shard)
         both = jnp.stack([jax.lax.bitcast_convert_type(value, jnp.int32), index])

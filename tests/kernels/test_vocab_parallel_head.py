@@ -160,6 +160,123 @@ def test_dspark_samples_resolve_ties_and_nans_across_ranks():
         np.testing.assert_array_equal(np.asarray(got), expected)
 
 
+def _sampled(mesh, hidden, anchors, embed, markov, weight, temperature, state):
+    fn = jax.shard_map(
+        lambda h, a, e, m, w, r, t, s: vph.dspark_samples(
+            h,
+            a,
+            e,
+            m,
+            w,
+            r,
+            world=8,
+            vocab_size=VOCAB,
+            temperature=t,
+            seed=s[0, 0] ^ s[0, 1],
+        ),
+        mesh=mesh,
+        in_specs=(ROWS, P(vph.AXIS), P(), ROWS, ROWS, ROWS, P(vph.AXIS), ROWS),
+        out_specs=ROWS,
+        check_vma=False,
+    )
+    markov_rows = vph.markov_rows(vph.shard_rows(VOCAB, 8))
+    return jax.jit(fn)(
+        hidden,
+        anchors,
+        embed,
+        _slices(markov, 8, markov_rows),
+        _slices(weight, 8),
+        jnp.arange(8, dtype=jnp.int32)[:, None],
+        temperature,
+        state,
+    )
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("n", [8, 32])
+def test_sampled_dspark_samples_at_zero_temperature_are_the_greedy_tokens(n):
+    mesh = _mesh()
+    keys = jax.random.split(jax.random.PRNGKey(n + 1), 5)
+    hidden = jax.random.normal(keys[0], (8 * 5 * n, WIDTH)).astype(jnp.bfloat16)
+    anchors = jax.random.randint(keys[1], (8 * n,), 0, VOCAB, jnp.int32)
+    embed = jax.random.normal(keys[2], (VOCAB, RANK)).astype(jnp.bfloat16)
+    markov = (jax.random.normal(keys[3], (VOCAB, RANK)) * 0.05).astype(jnp.bfloat16)
+    weight = (jax.random.normal(keys[4], (VOCAB, WIDTH)) * 0.02).astype(jnp.bfloat16)
+    want = _samples(mesh, hidden, anchors, embed, markov, weight)
+    state = jnp.stack(
+        [jnp.arange(8, dtype=jnp.int32) * 7919, jnp.ones(8, jnp.int32)], 1
+    )
+    got = _sampled(
+        mesh,
+        hidden,
+        anchors,
+        embed,
+        markov,
+        weight,
+        jnp.zeros((8 * n,), jnp.float32),
+        state,
+    )
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.multichip
+def test_sampled_dspark_samples_follow_the_softmax_across_ranks():
+    """Zero hidden rows give zero base logits and one Markov dimension sets
+    every token's score: five tokens straddle the rank 0 / rank 1 slices and
+    end the vocabulary, the rest score -30. Every slot of every request draws
+    from softmax(score / T) at its request's temperature; T = 0 requests take
+    the argmax; padded slice rows never come out."""
+    mesh = _mesh()
+    n, draws = 8, 40
+    shard = vph.shard_rows(VOCAB, 8)
+    tokens_at = np.array([3, shard - 1, shard, 5 * shard + 17, VOCAB - 1])
+    scores = np.array([1.0, 0.5, 0.0, -0.5, 0.25], np.float32)
+    full = np.full((VOCAB,), -30.0, np.float32)
+    full[tokens_at] = scores
+    embed = jnp.zeros((VOCAB, RANK), jnp.bfloat16).at[:, 0].set(1)
+    markov = (
+        jnp.zeros((VOCAB, RANK), jnp.bfloat16)
+        .at[:, 0]
+        .set(jnp.asarray(full, jnp.bfloat16))
+    )
+    weight = jnp.zeros((VOCAB, WIDTH), jnp.bfloat16)
+    hidden = jnp.zeros((8 * 5 * n, WIDTH), jnp.bfloat16)
+    anchors = jnp.zeros((8 * n,), jnp.int32)
+    # Per rank: 4 requests at T = 1, 3 at T = 0.5, 1 greedy.
+    per_rank = np.array([1.0] * 4 + [0.5] * 3 + [0.0], np.float32)
+    temperature = jnp.asarray(np.tile(per_rank, 8))
+    state = jnp.stack(
+        [jnp.arange(8, dtype=jnp.int32) * 7919, jnp.zeros(8, jnp.int32)], 1
+    )
+    got = []
+    for step in range(draws):
+        got.append(
+            np.asarray(
+                _sampled(
+                    mesh,
+                    hidden,
+                    anchors,
+                    embed,
+                    markov,
+                    weight,
+                    temperature,
+                    state.at[:, 1].set(step),
+                )
+            ).reshape(8, n, 5)
+        )
+    got = np.stack(got)  # [draws, rank, request, slot]
+    assert set(np.unique(got)) <= set(tokens_at.tolist())
+    np.testing.assert_array_equal(got[:, :, 7], tokens_at[0])
+    for t, requests in ((1.0, slice(0, 4)), (0.5, slice(4, 7))):
+        sample = got[:, :, requests].reshape(-1)
+        observed = np.array([(sample == c).sum() for c in tokens_at])
+        probs = np.exp(scores / t - (scores / t).max())
+        expected = probs / probs.sum() * sample.size
+        chi2 = float(((observed - expected) ** 2 / expected).sum())
+        # 4 degrees of freedom: chi2 < 23 fails a correct sampler ~1e-4 of runs.
+        assert chi2 < 23, (t, chi2, observed, expected)
+
+
 def _target_samples_fn(mesh, vocab):
     return jax.jit(
         jax.shard_map(

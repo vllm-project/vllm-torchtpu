@@ -58,3 +58,61 @@ def test_unsupported_shape_is_rejected():
         sample_slot(
             jnp.zeros((1, 256)), jnp.zeros((128, 256)), jnp.zeros((5, 128)), slot=0
         )
+
+
+@pytest.mark.parametrize("rows", [16, 64])
+@pytest.mark.parametrize("slot", [0, 3])
+def test_sampled_slot_at_zero_temperature_is_the_greedy_slot(slot, rows):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Compiled MXU kernel requires TPU")
+    keys = jax.random.split(jax.random.PRNGKey(rows + slot), 3)
+    x = jax.random.normal(keys[0], (rows, 256)).astype(jnp.bfloat16)
+    weight = (jax.random.normal(keys[1], (129280, 256)) * 0.05).astype(jnp.bfloat16)
+    base = jax.random.normal(keys[2], (5 * rows, 129280)).astype(jnp.bfloat16)
+    # Ties: the lowest column wins in both kernels.
+    base = base.at[slot * rows + 1].set(0).at[slot * rows + 1, 16384:].set(-1)
+    want = jax.jit(functools.partial(sample_slot, slot=slot))(x, weight, base)
+    got = jax.jit(
+        lambda x, w, b, t, s: sample_slot(x, w, b, slot=slot, temperature=t, seed=s)
+    )(x, weight, base, jnp.zeros((rows, 1), jnp.float32), jnp.int32(12345))
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def test_sampled_slot_follows_the_softmax_at_each_rows_temperature():
+    """Five finite scores per row on both sides of the 16384-column tile
+    edge and at the last token: each row's draws match softmax(score / T) at
+    its own temperature, a row at T = 0 always takes its argmax, and draws
+    change with the seed."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Compiled MXU kernel requires TPU")
+    rows, slot, draws = 16, 2, 300
+    columns = np.array([7, 16383, 16384, 70000, 129279])
+    scores = np.array([1.0, 0.5, 0.0, -0.5, 0.25], np.float32)
+    temperature = np.repeat(np.array([0.5, 1.0, 2.0, 0.0]), 4).astype(np.float32)
+    values = jnp.full((rows, 129280), -jnp.inf, jnp.bfloat16)
+    values = values.at[:, jnp.asarray(columns)].set(jnp.asarray(scores, jnp.bfloat16))
+    base = jnp.zeros((5 * rows, 129280), jnp.bfloat16)
+    base = base.at[slot * rows : (slot + 1) * rows].set(values)
+    x = jnp.zeros((rows, 256), jnp.bfloat16)
+    weight = jnp.zeros((129280, 256), jnp.bfloat16)
+    fn = jax.jit(
+        lambda s: sample_slot(
+            x,
+            weight,
+            base,
+            slot=slot,
+            temperature=jnp.asarray(temperature)[:, None],
+            seed=s,
+        )
+    )
+    tokens = np.stack([np.asarray(fn(jnp.int32(seed))) for seed in range(draws)])
+    assert set(np.unique(tokens)) <= set(columns.tolist())
+    np.testing.assert_array_equal(tokens[:, 12:], columns[0])
+    for group, t in enumerate((0.5, 1.0, 2.0)):
+        got = tokens[:, 4 * group : 4 * group + 4].reshape(-1)
+        observed = np.array([(got == c).sum() for c in columns])
+        probs = np.exp(scores / t - (scores / t).max())
+        expected = probs / probs.sum() * got.size
+        chi2 = float(((observed - expected) ** 2 / expected).sum())
+        # 4 degrees of freedom: chi2 < 23 fails a correct sampler ~1e-4 of runs.
+        assert chi2 < 23, (t, chi2, observed, expected)
