@@ -70,7 +70,7 @@ def _vmem_storage_bytes(
     shape.
     """
     dt = jnp.dtype(dtype)
-    packing = 32 // (dt.itemsize * 8)
+    packing = 32 // pool_alias.dtype_bits(dt)
     if not shape:
         sh2: tuple[int, ...] = (1, 1)
     elif len(shape) == 1:
@@ -375,8 +375,28 @@ def build_scratch(
             scratch["dpool"] = pltpu.VMEM((NBD * BROWS, 128), U8)
             phase_map["dpool"] = persistent_phases
         if p.dynamic_kinds:
-            scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
-            phase_map["epool"] = persistent_phases
+            fp4_kinds = [
+                k for k in p.dynamic_kinds if pool_alias.dtype_bits(vdtype[k]) == 4
+            ]
+            for k in fp4_kinds:
+                # Hold each fp4 slab as packed uint32 words (8 e2m1 per word
+                # along K): [K, N] fp4 -> [K // 8, N] u32 so Mosaic allocates
+                # 4 bits per element instead of 1 byte per element.
+                k_t, n_t = vshape[k][-2], vshape[k][-1]
+                if k_t % 64 or n_t % 128:
+                    raise MegakernelConfigError(
+                        f"fp4 expert tile {k}{list(vshape[k])} does not pack to "
+                        "uint32 words (K % 64 == 0 and N % 128 == 0 needed: "
+                        "8 e2m1 per word x 8 sublanes)"
+                    )
+                scratch["ering_" + k] = pltpu.VMEM(
+                    (NBE,) + tuple(vshape[k][:-2]) + (k_t // 8, n_t), jnp.uint32
+                )
+                phase_map["ering_" + k] = persistent_phases
+            kve_e = [mp for mp in module_plans.values() if getattr(mp, "KVE", False)]
+            if len(fp4_kinds) < len(p.dynamic_kinds) or kve_e:
+                scratch["epool"] = pltpu.VMEM((NBE * EBROWS, 128), U8)
+                phase_map["epool"] = persistent_phases
 
     scratch_aliases: tuple[tuple[str, str, int, int, tuple[int, ...], Any], ...] = ()
     if (not typed) and bool(tiles.scratch_alias):

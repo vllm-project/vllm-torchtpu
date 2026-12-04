@@ -151,7 +151,11 @@ def torch_cpu_to_jax(
             "without it JAX narrows it to 32 bits. Pass a 32-bit tensor or "
             "enable x64"
         )
-    if t_c.dtype == torch.float8_e4m3fn:
+    if t_c.dtype == _F4X2:
+        arr = jax.lax.bitcast_convert_type(
+            jnp.asarray(t_c.view(torch.uint8).numpy()), jnp.float4_e2m1fn
+        ).reshape(*t_c.shape[:-1], -1)
+    elif t_c.dtype == torch.float8_e4m3fn:
         arr = jnp.asarray(t_c.view(torch.uint8).numpy()).view(jnp.float8_e4m3fn)
     elif t_c.dtype == torch.bfloat16:
         arr = jnp.asarray(t_c.view(torch.uint16).numpy()).view(jnp.bfloat16)
@@ -188,6 +192,7 @@ def jax_to_torch_cpu(a: jax.Array, like: torch.Tensor) -> torch.Tensor:
 
 _OP_IDS = itertools.count()
 
+_F4X2 = getattr(torch, "float4_e2m1fn_x2", None)
 _TORCH_TO_JAX_DTYPE: dict[torch.dtype, Any] = {
     torch.float64: jnp.float64,
     torch.float32: jnp.float32,
@@ -201,6 +206,8 @@ _TORCH_TO_JAX_DTYPE: dict[torch.dtype, Any] = {
     torch.uint8: jnp.uint8,
     torch.bool: jnp.bool_,
 }
+if _F4X2 is not None:
+    _TORCH_TO_JAX_DTYPE[_F4X2] = jnp.float4_e2m1fn
 _JAX_TO_TORCH_DTYPE = {jnp.dtype(j): t for t, j in _TORCH_TO_JAX_DTYPE.items()}
 # The dtypes JAX narrows to 32 bits unless `jax_enable_x64` is on.
 _X64_DTYPES = frozenset({torch.int64, torch.uint64, torch.float64})
@@ -231,9 +238,13 @@ def _out_structs(
     structs = []
     for i, t in enumerate(operands):
         shape = tuple(t.shape)
+        dt = _TORCH_TO_JAX_DTYPE[t.dtype]
+        if dt == jnp.float4_e2m1fn:
+            # torch.float4_e2m1fn_x2 packs two e2m1 values per byte along the last dim.
+            shape = shape[:-1] + (2 * int(shape[-1]),)
         if mesh is not None:
             shape = get_global_shape(shape, mesh, in_specs[i])
-        structs.append(jax.ShapeDtypeStruct(shape, _TORCH_TO_JAX_DTYPE[t.dtype]))
+        structs.append(jax.ShapeDtypeStruct(shape, dt))
     outs = jax.tree.leaves(jax.eval_shape(fn, *structs))
     if len(outs) != n_out:
         raise ValueError(f"step returned {len(outs)} outputs, out_specs has {n_out}")

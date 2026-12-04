@@ -316,7 +316,14 @@ def plan(
         )
 
     tk = {
-        k: k_tile(K, N, dt, tiles.ebank if k in dynamic_kinds else tiles.bank)
+        k: k_tile(
+            K,
+            N,
+            dt,
+            (tiles.ebank // 2 if pool_alias.dtype_bits(dt) == 4 else tiles.ebank)
+            if k in dynamic_kinds
+            else tiles.bank,
+        )
         for k, (K, N, dt) in kinds.items()
     }
     nt = {k: kinds[k][0] // tk[k] for k in kinds}

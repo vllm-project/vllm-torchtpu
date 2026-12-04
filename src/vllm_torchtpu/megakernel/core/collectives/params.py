@@ -78,6 +78,7 @@ class CommParams:
     AR_ROUNDS: tuple[int, ...]  # Active round indices (`(0,)` .. `tuple(range(10))`).
     AR_PEERS: int  # Remote peer DMA descriptors per round per slot.
     N_HIER3: int  # Number of butterfly rounds (`max(1, log2(R))`) for `HIER == 3`.
+    AR2D_SINGLE_SLOT: bool = False  # 1-slot buffers/sems for synchronous HIER=4 AR2D.
 
 
 def comm_params(
@@ -189,6 +190,7 @@ def comm_params(
         AR_ROUNDS=AR_ROUNDS,
         AR_PEERS=AR_PEERS,
         N_HIER3=N_HIER3,
+        AR2D_SINGLE_SLOT=(HIER == HIER_AR2D and bool(tiles.ar2d_single_slot)),
     )
 
 
@@ -197,11 +199,12 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
     R, HIER, RSAG, AR_R, AR_C = cp.R, cp.HIER, cp.RSAG, cp.AR_R, cp.AR_C
     CW, HC2, N_HIER3 = cp.CW, cp.HC2, cp.N_HIER3
     _, ar2d_arp, _, _ = ar2d_row_dims(AR_R) if HIER == HIER_AR2D else (0, AR_R, 0, 0)
+    ar2d_slots = 1 if (HIER == HIER_AR2D and cp.AR2D_SINGLE_SLOT) else 2
     return {
         "send": pltpu.VMEM(
             (N_HIER3, 2, AR_R, AR_C)
             if HIER == 3
-            else (2, 2, ar2d_arp, HC2)
+            else (ar2d_slots, 2, ar2d_arp, HC2)
             if HIER == HIER_AR2D
             else (2, 2, AR_R, HC2)
             if HIER == 2
@@ -215,7 +218,7 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
         "recv": pltpu.VMEM(
             (N_HIER3, 2, 2, AR_R, AR_C)
             if HIER == 3
-            else (2, AR_R, HC2)
+            else (ar2d_slots, AR_R, HC2)
             if HIER == HIER_AR2D
             else (2, R, AR_R, CW)
             if HIER == HIER_EXACT_WIDTH
@@ -228,8 +231,12 @@ def ring_scratch(cp: CommParams) -> dict[str, Any]:
             else (2, R, AR_R, AR_C),
             BF16,
         ),
-        "ar_ssem": pltpu.SemaphoreType.DMA((len(cp.AR_ROUNDS), 2, cp.AR_PEERS)),
-        "ar_rsem": pltpu.SemaphoreType.DMA((len(cp.AR_ROUNDS), 2, cp.AR_PEERS)),
+        "ar_ssem": pltpu.SemaphoreType.DMA(
+            (len(cp.AR_ROUNDS), ar2d_slots, cp.AR_PEERS)
+        ),
+        "ar_rsem": pltpu.SemaphoreType.DMA(
+            (len(cp.AR_ROUNDS), ar2d_slots, cp.AR_PEERS)
+        ),
     }
 
 
@@ -247,14 +254,15 @@ def stage_scratch(cp: CommParams) -> dict[str, Any]:
             "ag_recv": pltpu.VMEM((2, AR_R, AR_C), BF16),
         }
     if cp.HIER == HIER_AR2D:
+        nslots = 1 if cp.AR2D_SINGLE_SLOT else 2
         part = AR_C // 4
         _, ar_r_p, rq, rh_p = ar2d_row_dims(AR_R)
         return {
-            "ag_send": pltpu.VMEM((2, ar_r_p, HC2), BF16),
-            "ag_recv": pltpu.VMEM((2, 2, AR_R, HC2), BF16),
-            "s2_send": pltpu.VMEM((2, 4, rh_p, part), BF16),
-            "s2_recv": pltpu.VMEM((2, 2, rq, part), BF16),
-            "ar2d_bf": pltpu.VMEM((2, 2, rh_p, part), BF16),
+            "ag_send": pltpu.VMEM((nslots, ar_r_p, HC2), BF16),
+            "ag_recv": pltpu.VMEM((nslots, 2, AR_R, HC2), BF16),
+            "s2_send": pltpu.VMEM((nslots, 4, rh_p, part), BF16),
+            "s2_recv": pltpu.VMEM((nslots, 2, rq, part), BF16),
+            "ar2d_bf": pltpu.VMEM((nslots, 2, rh_p, part), BF16),
         }
     if cp.HIER == 1:
         return {
