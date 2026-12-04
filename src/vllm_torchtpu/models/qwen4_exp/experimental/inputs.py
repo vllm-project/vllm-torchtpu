@@ -206,15 +206,15 @@ def fused_step_inputs(
     ``substitution`` (VLLM_TPU_SUBST_IN_STEP_INPUTS) = (source, logits
     indices, target logits indices): ``ids`` only gives the step's token
     count and dtype, and the program first runs the runner's steady-decode
-    substitution (``_subst_prefix_extract_impl``: the ids are the source's
-    first tokens, the verified drafts their gather), then appends the ids
-    and the drafts to its outputs.
+    substitution (``spec_step_glue.subst_prefix_extract_impl``: the ids are
+    the source's first tokens, the verified drafts their gather), then
+    appends the ids and the drafts to its outputs.
     """
     if substitution is not None:
-        from vllm_torchtpu.runner.tpu_runner import _subst_prefix_extract_impl
+        from vllm_torchtpu.runner.spec_step_glue import subst_prefix_extract_impl
 
         source, logits_indices, target_indices = substitution
-        ids, drafts = _subst_prefix_extract_impl(
+        ids, drafts = subst_prefix_extract_impl(
             source, ids.shape[0], ids.dtype, logits_indices, target_indices
         )
     rows = starts.shape[0] - 1

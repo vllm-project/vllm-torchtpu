@@ -1051,3 +1051,46 @@ def test_dense_rejection_output_matches_scatter_assembly(seed):
         got = rs.assemble_rejection_output_dense(*args)
         assert got.dtype == want.dtype
         assert torch.equal(got, want), (batch, num_draft, accepted)
+
+
+def test_candidate_sampling_params_pad_top_k_one(monkeypatch):
+    """The candidate verify's sampling parameters: the requests' values, and
+    top_k 1 (not the shared helper's 0) on the padding rows; with the memo on,
+    unchanged requests get the previous tensors back."""
+    from vllm_torchtpu import model_features
+    from vllm_torchtpu.models.qwen4_exp.experimental.runner.steps import (
+        RunnerSteps,
+    )
+
+    temps = np.array([0.5, 0.7], dtype=np.float32)
+    top_k = np.array([5, 200], dtype=np.int32)  # 200 >= vocab: no cutoff (0)
+    top_p = np.array([0.9, 1.0], dtype=np.float32)
+    batch = types.SimpleNamespace(
+        temperature_cpu=temps,
+        top_k_cpu=top_k,
+        top_p_cpu=top_p,
+        temperature_cpu_tensor=torch.from_numpy(temps),
+        top_k_cpu_tensor=torch.from_numpy(top_k),
+        top_p_cpu_tensor=torch.from_numpy(top_p),
+    )
+    runner = types.SimpleNamespace(
+        input_batch=batch, vocab_size=100, device=torch.device("cpu")
+    )
+    steps = types.SimpleNamespace(runner=runner)
+    cpu = torch.device("cpu")
+    for memo in (False, True):
+        monkeypatch.setattr(
+            model_features,
+            "_current",
+            model_features.SharedFeatures(sampling_params_memo=memo),
+        )
+        t, k, p = RunnerSteps._candidate_sampling_params(
+            steps, 0, 2, 4, torch.float32, cpu
+        )
+        assert t.squeeze(1).tolist() == pytest.approx([0.5, 0.7, 1.0, 1.0])
+        assert k.squeeze(1).tolist() == [5, 0, 1, 1]
+        assert p.squeeze(1).tolist() == pytest.approx([0.9, 1.0, 1.0, 1.0])
+        again = RunnerSteps._candidate_sampling_params(
+            steps, 0, 2, 4, torch.float32, cpu
+        )
+        assert (again[1] is k) is memo
