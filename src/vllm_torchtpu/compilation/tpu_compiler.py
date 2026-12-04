@@ -298,8 +298,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
     "VLLM_TPU_GDN_SEED_COPY_PACKED_CHECK",
-    # Scheduler arrival prefix-cache LRU refresh (host-only).
+    # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
+    "VLLM_TPU_PIN_WAITING_PREFIX",
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC",
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC",
     # Host-only worker CPU pinning / probe / IRQ dump and stage timing disable.
     "VLLM_TPU_CPU_PIN",
     "VLLM_TPU_CPU_PIN_RESERVE",
