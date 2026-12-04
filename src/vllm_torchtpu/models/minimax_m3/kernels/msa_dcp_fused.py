@@ -116,10 +116,14 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #   (rls + one, 4-bit max-free, served-like unions of 9-35 pages a tile, kernel
 #   bench on one core: -0.3..-10% a call at T16..128.)
 # The same pages into the same slots and the same per-tile softmax: bitwise.
+#   g32: groups of `_G32_PAGES` pages, at widths `_G32_WIDTHS` below: a tile
+#     whose union holds 25-32 pages runs one group, not a full 24-page group
+#     and a second one. Not bitwise against the unfused call (whose 24-page
+#     groups add two partial sums): f32 rounding apart.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
-    "one",
+    "one", "g32",
 )
 
 
@@ -129,6 +133,8 @@ _FUSED_OPT_ITEMS = (
 # (scores in; tested without pair, and one 128-row block at most).
 _NOT_WITH_PAIR = ("es", "et", "rp", "cs")
 CS_MAX_TOKENS = 128
+_G32_PAGES = 32
+_G32_WIDTHS = (8, 16, 24)
 
 
 def effective_opt(num_tokens: int, spec: str | None = None) -> frozenset:
@@ -210,7 +216,7 @@ _COLLECTIVE_ID = 0
 _BLOCK_Q = msa_attention.SMALL_BATCH_BLOCK_Q
 # The largest step the fused call takes (VMEM and the unrolled key stores).
 # Steps attend in the unfused program's groups (`msa_dcp._SMALL_BATCH_PAGES_PER_STEP`,
-# `msa_dcp.DECODE_STEP_WIDTHS`), so they stay bitwise.
+# `msa_dcp.DECODE_STEP_WIDTHS`; `fused_opt` "g32" excepted), so they stay bitwise.
 MAX_TOKENS = 256
 # Smallest scoped-VMEM limit candidate (`tight_vmem`): larger limits cost
 # ~2.5 us per call on v7x.
@@ -255,10 +261,19 @@ def _body_levers(opt: frozenset) -> frozenset:
     return frozenset(levers | {"k16"}) if levers else frozenset()
 
 
-def _layout(num_tokens: int, topk: int):
-    """Tiles, groups per tile, work-list offsets and length of a step."""
+def _groups(opt: frozenset) -> tuple[int, tuple[int, ...]]:
+    """Pages per group and the narrower step widths of `fused_opt` items."""
+    if "g32" in opt:
+        return _G32_PAGES, _G32_WIDTHS
+    return msa_dcp._SMALL_BATCH_PAGES_PER_STEP, msa_dcp.DECODE_STEP_WIDTHS
+
+
+def _layout(
+    num_tokens: int, topk: int, pages: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
+):
+    """Tiles, groups per tile, work-list offsets and length of a step of
+    `pages`-page groups."""
     tiles = num_tokens // _BLOCK_Q
-    pages = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
     groups_per_tile = msa_attention._groups_per_tile(_BLOCK_Q, topk, pages)
     offsets, length = msa_attention_lse._work_offsets(
         tiles, _BLOCK_Q, topk, pages, tiles
@@ -462,6 +477,8 @@ def _body(
     async_in=None,
     cand_fill=None,
     levers: frozenset = frozenset(),
+    pages_per_step: int = msa_dcp._SMALL_BATCH_PAGES_PER_STEP,
+    step_widths: tuple[int, ...] = msa_dcp.DECODE_STEP_WIDTHS,
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -470,8 +487,7 @@ def _body(
     candidate exchange, no merge)."""
     given = selection == "given"
     num_heads, num_tokens, head_dim = q_ref.shape
-    tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk)
-    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
+    tiles, groups_per_tile, offsets, _ = _layout(num_tokens, topk, pages_per_step)
     max_groups = tiles * groups_per_tile
     union_len = max_groups * pages_per_step
     me = rank_ref[0]
@@ -705,7 +721,7 @@ def _body(
             tiles_per_step=tiles,
             groups_per_tile=groups_per_tile,
             transposed=False,
-            step_widths=msa_dcp.DECODE_STEP_WIDTHS,
+            step_widths=step_widths,
             carry_full_width=True,
             pages_per_step=pages_per_step,
             precision=msa_attention_lse.max_free_levers() | attn_probe | levers,
@@ -928,14 +944,14 @@ def fused_attend_and_merge(
     )
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
-    tiles, _, _, length = _layout(num_tokens, topk)
-    pages_per_step = msa_dcp._SMALL_BATCH_PAGES_PER_STEP
+    opt = effective_opt(num_tokens)
+    pages_per_step, step_widths = _groups(opt)
+    tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
     _, rows_per_page, packing, _ = kv_cache.shape
     row_width = 2 * head_dim
     group_heads = 2 * num_heads
     rows = group_heads * _BLOCK_Q
     ring = 1 + (msa_attention_lse._FP4_PREFETCH if scale_cache is not None else 1)
-    opt = effective_opt(num_tokens)
     probes = probe()
     pair = "pair" in opt
     if "sh" in opt and kv_cache.shape[-1] != 2 * head_dim:
@@ -1111,6 +1127,8 @@ def fused_attend_and_merge(
             **({"union_sub": True} if "wu" in opt else {}),
             **({"probes": probes} if probes else {}),
             levers=_body_levers(opt),
+            pages_per_step=pages_per_step,
+            step_widths=step_widths,
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
