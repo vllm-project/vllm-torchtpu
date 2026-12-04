@@ -15,9 +15,11 @@
 """The experimental tier's torch custom-op boundary outside the op wrappers.
 
 `moe_decode.py` and `sample/candidate_sampling.py` build their `jax_op`
-through `build_jax_op`, so every custom-op boundary of the tier sits under
-`ops/`, which the compile cache key hashes (the two modules themselves are
-registered in `hooks.register_runtime`).
+through `pallas_op` / `qwen4_exp_op`, so every custom-op boundary of the tier
+sits under `ops/`, which the compile cache key hashes (the two modules
+themselves are registered in `hooks.register_runtime`). Each builder fixes
+the op's namespace prefix as a literal, so the experimental contract check
+(`tests/models/test_experimental_contract.py`) can read it.
 """
 
 from collections.abc import Callable
@@ -26,6 +28,11 @@ from typing import Any
 from torch_tpu._internal import pallas
 
 
-def build_jax_op(name: str, fn: Callable[..., Any], **kwargs: Any) -> Any:
-    """`torch_tpu`'s `pallas.jax_op(name, fn, **kwargs)`, unchanged."""
-    return pallas.jax_op(name, fn, **kwargs)
+def pallas_op(op: str, fn: Callable[..., Any], **kwargs: Any) -> Any:
+    """`torch_tpu`'s `pallas.jax_op("pallas::qwen4_exp_<op>", fn, **kwargs)`."""
+    return pallas.jax_op(f"pallas::qwen4_exp_{op}", fn, **kwargs)
+
+
+def qwen4_exp_op(op: str, fn: Callable[..., Any], **kwargs: Any) -> Any:
+    """`torch_tpu`'s `pallas.jax_op("qwen4_exp::<op>", fn, **kwargs)`."""
+    return pallas.jax_op(f"qwen4_exp::{op}", fn, **kwargs)
