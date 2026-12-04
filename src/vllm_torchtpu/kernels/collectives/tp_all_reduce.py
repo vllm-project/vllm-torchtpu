@@ -43,6 +43,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 BF16, F32 = jnp.bfloat16, jnp.float32
 COLLECTIVE_ID = 0
+# `group_exchange`'s barrier: only a group's members signal it, so a rank of
+# another group running ahead into a TP-wide kernel cannot complete its count.
+GROUP_COLLECTIVE_ID = 5
 _MESH = pl.DeviceIdType.MESH
 _TILE_ROWS = 16  # bf16 sublane tiling
 _LANES = 128
@@ -224,6 +227,88 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
     )
     out = out.reshape(n, m * w)[:, : x.size]
     return out.reshape(n * x.shape[0], *x.shape[1:])
+
+
+@functools.cache
+def _group_call(n: int, stride: int, m: int, w: int, dtype, gather: bool):
+    """`group_exchange`'s kernel: rank r = a * stride + b talks to the g = n /
+    stride ranks b, b + stride, ... (its group); out block j is what group
+    member j sent it."""
+    g = n // stride
+
+    def kernel(rank_ref, x_ref, out_ref, send_sem, recv_sem):
+        me = rank_ref[0]
+        a, b = me // stride, lax.rem(me, stride)
+
+        def peer(j):
+            return (b + j * stride,)
+
+        barrier = pltpu.get_barrier_semaphore()
+        for j in range(g):
+            pl.semaphore_signal(barrier, inc=1, device_id=peer(j), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, g)
+
+        def block(j):
+            return x_ref if gather else x_ref.at[j]
+
+        sends = []
+        for step in range(1, g):
+            j = lax.rem(a + step, g)
+            copy = pltpu.make_async_remote_copy(
+                block(j),
+                out_ref.at[a],
+                send_sem.at[step],
+                recv_sem.at[a],
+                device_id=peer(j),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        out_ref[a] = x_ref[...] if gather else x_ref[a]
+        for step in range(1, g):
+            t = lax.rem(a + g - step, g)
+            recv = pltpu.make_async_copy(out_ref.at[t], out_ref.at[t], recv_sem.at[t])
+            recv.wait_recv()
+        for copy in sends:
+            copy.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((g, m, w), dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=[pltpu.SemaphoreType.DMA((g,)) for _ in range(2)],
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=GROUP_COLLECTIVE_ID),
+        name=f"tp_group_{'gather' if gather else 'all_to_all'}-m_{m}-n_{n}-s_{stride}",
+    )
+
+
+def group_exchange(
+    x: jax.Array, rank: jax.Array, n: int, stride: int, gather: bool
+) -> jax.Array:
+    """Exchange of small 32-bit blocks within the groups of ranks {b, b +
+    stride, ...} (the g = n / stride ranks sharing ``rank % stride``):
+    `gather` sends x [rows, ...] to every member (out [g * rows, ...], the
+    concatenation in group order); else block j of x [g, rows, ...] goes to
+    member j (out block j is member j's block for this rank). One barrier
+    among the group and one direct copy per peer: g - 1 copies of a block
+    where `all_gather_small` makes n - 1 of all of x. Call under shard_map."""
+    g = n // stride
+    rows = x.shape[0] if gather else x.shape[1]
+    numel = x.size if gather else x.size // g
+    m, w = gather_view(numel, x.dtype.itemsize)
+    flat = x.reshape(1 if gather else g, -1)
+    flat = jnp.pad(flat, ((0, 0), (0, m * w - numel))).reshape(-1, m, w)
+    out = _group_call(n, stride, m, w, x.dtype, gather)(
+        rank.reshape(1).astype(jnp.int32), flat[0] if gather else flat
+    )
+    tail = x.shape[1:] if gather else x.shape[2:]
+    out = out.reshape(g, m * w)[:, :numel]
+    return out.reshape(g * rows, *tail) if gather else out.reshape(g, rows, *tail)
 
 
 def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:

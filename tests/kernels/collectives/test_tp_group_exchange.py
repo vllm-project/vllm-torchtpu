@@ -1,0 +1,119 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The Pallas group exchange (`tp_all_reduce.group_exchange`) in interpret mode
+over 8 CPU devices: every rank gets exactly its group members' blocks."""
+
+import functools
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+from jax.experimental import pallas as pl  # noqa: E402
+from jax.experimental.pallas import tpu as pltpu  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as kernel  # noqa: E402
+
+N = 8
+
+
+@pytest.fixture
+def interpret(monkeypatch):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    monkeypatch.setattr(
+        kernel.pl,
+        "pallas_call",
+        functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
+    )
+    kernel._group_call.cache_clear()
+    yield
+    kernel._group_call.cache_clear()
+
+
+def _run(xs, stride, gather):
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    ranks = np.arange(N, dtype=np.int32).reshape(N, 1)
+    f = jax.shard_map(
+        lambda x, r: kernel.group_exchange(x, r, N, stride, gather),
+        mesh=mesh,
+        in_specs=(P("x"), P("x")),
+        out_specs=P("x"),
+        check_vma=False,
+    )
+    return np.asarray(jax.jit(f)(xs, ranks))
+
+
+@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("shape", [(16, 1), (5, 3), (96, 64)])
+def test_group_gather(interpret, stride, shape):
+    g = N // stride
+    xs = np.arange(N * np.prod(shape), dtype=np.float32).reshape(N, *shape)
+    out = _run(xs.reshape(N * shape[0], *shape[1:]), stride, True)
+    out = out.reshape(N, g * shape[0], *shape[1:])
+    for r in range(N):
+        members = [r % stride + j * stride for j in range(g)]
+        np.testing.assert_array_equal(out[r], np.concatenate([xs[m] for m in members]))
+
+
+@pytest.mark.parametrize("stride", [2, 4])
+@pytest.mark.parametrize("shape", [(16, 1), (3, 5, 2), (96, 32)])
+def test_group_all_to_all(interpret, stride, shape):
+    g = N // stride
+    xs = np.arange(N * g * np.prod(shape), dtype=np.int32).reshape(N, g, *shape)
+    out = _run(xs.reshape(N * g, *shape), stride, False).reshape(N, g, *shape)
+    for r in range(N):
+        a, b = divmod(r, stride)
+        for j in range(g):
+            np.testing.assert_array_equal(out[r, j], xs[b + j * stride, a])
+
+
+@pytest.mark.parametrize("dcp", [2, 4])
+def test_index_split_exchange_matches_gather(interpret, dcp):
+    """The index-split decode path's two exchanges (ops/msa.py): the group
+    gather of the index queries and the group all-to-all of the part
+    candidates give what the all-gathers and their selections gave. The path
+    takes them with one index head per rank replicated over its DCP group,
+    hence one KV head per rank."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    T, D, topk, lanes, kv_heads = 24, 128, 4, N // dcp, 1
+    rng = np.random.default_rng(dcp)
+    # Index queries: rank r holds head r // dcp (each lane's members alike).
+    heads_q = rng.standard_normal((lanes, T, D)).astype(np.float32)
+    iq = np.stack([heads_q[r // dcp] for r in range(N)])[:, :, None]  # [N, T, 1, D]
+    # The all-gather along dim 1, every dcp-th head.
+    want_q = np.concatenate(list(iq), axis=1)[:, ::dcp]
+    got = _run(iq.reshape(N * T, 1, D), dcp, True).reshape(N, lanes, T, 1, D)
+    for r in range(N):
+        np.testing.assert_array_equal(got[r, :, :, 0].transpose(1, 0, 2), want_q)
+    # Part candidates: rank r's packed lists [lanes * G, T, 2 * topk].
+    H = lanes * kv_heads
+    s = -np.sort(-rng.standard_normal((N, H, T, topk)).astype(np.float32), axis=-1)
+    b = np.stack([rng.permutation(1000)[:topk] for _ in range(N * H * T)]).reshape(
+        N, H, T, topk
+    )
+    parts = np.concatenate([s, b.astype(np.float32)], axis=-1)
+    mine = _run(parts.reshape(N * lanes, kv_heads, T, 2 * topk), dcp, False).reshape(
+        N, lanes, kv_heads, T, 2 * topk
+    )
+    for r in range(N):
+        lane, member = divmod(r, dcp)
+        old = parts.reshape(lanes, dcp, H, T, 2 * topk)[:, member]
+        want = msa_dcp.split_merge(old, lane, kv_heads, topk)
+        got = msa_dcp.split_merge(mine[r], 0, kv_heads, topk)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
