@@ -169,21 +169,39 @@ def _fake_epilogue(spec, rank, n_valid, partial, out_ref, scr) -> None:
 
 
 def _fake_epilogue_staged(
-    spec, rank, n_valid, out_ref, scr, *, stage_all=None, stage_chunk=None
+    spec,
+    rank,
+    n_valid,
+    out_ref,
+    scr,
+    *,
+    stage_all=None,
+    stage_chunk=None,
+    stage_piece=None,
 ) -> None:
     """The compact schedule stages its partial in out_ref itself (rows >=
     n_valid +0), which is what _fake_epilogue writes: stage it, at once or
-    (_STAGE_BY_CHUNK) one column chunk at a time, as a chip-paired path
+    (_STAGE_BY) one column chunk or piece at a time, as a chip-paired path
     does."""
     del rank, scr
-    if _STAGE_BY_CHUNK[0]:
+    cw = spec.h // spec.n
+    if _STAGE_BY[0] == "chunk":
         for t in range(spec.n):
             stage_chunk(jnp.int32(t), spec.m, n_valid)
+    elif _STAGE_BY[0] == "piece":
+        for t in range(spec.n):
+            stage_piece(jnp.int32(t), 0, 256, spec.m, n_valid)
+            stage_piece(jnp.int32(t), 256, cw - 256, spec.m, n_valid)
+    elif _STAGE_BY[0] == "piece_128":
+        # Pieces at 128-column offsets, as fp_pieces = 2 cuts a 768-column chunk.
+        for t in range(spec.n):
+            stage_piece(jnp.int32(t), 0, 384, spec.m, n_valid)
+            stage_piece(jnp.int32(t), 384, cw - 384, spec.m, n_valid)
     else:
         stage_all()
 
 
-_STAGE_BY_CHUNK = [False]
+_STAGE_BY = [""]
 
 
 class _JnpWithMatmul:
@@ -528,15 +546,16 @@ def test_compact_bitwise_vs_dense_xla_cpu_dots(cpu_kernel):
     _cp_parity(cpu_kernel, "ep2tp4", 64, "uniform", matmul=_row_chunked_matmul, seed=5)
 
 
-def test_compact_stages_by_chunk_as_at_once(cpu_kernel):
-    """_stage_partial_chunk over every column chunk writes the bits
-    _stage_partial does."""
+@pytest.mark.parametrize("by", ["chunk", "piece", "piece_128"])
+def test_compact_stages_by_chunk_as_at_once(cpu_kernel, by):
+    """_stage_partial_chunk / _stage_partial_piece over every column chunk
+    write the bits _stage_partial does."""
     cfg = _CFGS["ep2tp4_b256"]
     weights = _weights(cfg, 9)
     routing = _routing(cfg, 48, "uniform", 45, 10)
     outs = []
-    for by_chunk in (False, True):
-        _STAGE_BY_CHUNK[0] = by_chunk
+    for stage_by in ("", by):
+        _STAGE_BY[0] = stage_by
         cpu_kernel(_exact_matmul)
         try:
             outs.append(
@@ -552,7 +571,7 @@ def test_compact_stages_by_chunk_as_at_once(cpu_kernel):
                 )[0]
             )
         finally:
-            _STAGE_BY_CHUNK[0] = False
+            _STAGE_BY[0] = ""
     np.testing.assert_array_equal(outs[0].view(np.uint16), outs[1].view(np.uint16))
 
 
@@ -635,6 +654,7 @@ def test_compact_tpu7x_lowering(monkeypatch):
                 hbm_operands=True,
                 compact=True,
                 rs_pairs=32,
+                ar_fp_pieces=3,
             )
 
         fn = jax.jit(
@@ -644,7 +664,7 @@ def test_compact_tpu7x_lowering(monkeypatch):
         )
         hlo = fn.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
         assert "tpu_custom_call" in hlo
-        assert f"-m_{m}-" in hlo and f"-rspairs_{m}-fast-cp" in hlo
+        assert f"-m_{m}-" in hlo and f"-rspairs_{m}-p3-fast-cp" in hlo
     tp8 = _shapes(64, GLM52_TP8)
     assert not kernel.can_use_moe_tp_decode_nvfp4(
         *tp8, topk=8, n_ranks=N_RANKS, compact=True

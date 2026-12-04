@@ -32,7 +32,9 @@ of each chip's sum), and the kernel name gains ``-rspairs_<rows>``.
 ``ar_flat_opt`` sums the flat exchange in place
 (``all_reduce._exchange_in_place``) and ``ar_hop_xor`` orders the copies by chip
 distance; names gain ``-flo`` / ``-hop<xor>``. ``ar_small_fold`` adds the
-all-reduce's in-place third and half fold paths (``-sfold``).
+all-reduce's in-place third and half fold paths (``-sfold``); ``ar_fp_pieces``
+pipelines its chip-paired paths in column pieces (``-p<n>``; the compact
+schedule stages its combine by piece for it).
 
 Compact schedule (``compact``; one expert per ring slot): with top-8 of 256
 experts a local expert holds about ``M / 32`` routed rows, so the dense
@@ -238,6 +240,7 @@ def kernel_name(
     flat_opt: bool = False,
     hop_xor: int = 0,
     small_fold: bool = False,
+    fp_pieces: int = 1,
 ) -> str:
     g = group_size(i, experts)
     name = (
@@ -262,6 +265,8 @@ def kernel_name(
         name += f"-hop{hop_xor}"
     if small_fold:
         name += "-sfold"
+    if fp_pieces > 1:
+        name += f"-p{fp_pieces}"
     if fast:
         name += "-fast"
     if compact:
@@ -292,6 +297,7 @@ def can_use_moe_tp_decode_nvfp4(
     ar_flat_opt: bool = False,
     ar_hop_xor: int = 0,
     ar_small_fold: bool = False,
+    ar_fp_pieces: int = 1,
 ) -> bool:
     """Trace-time admission for the NVFP4 W4A8 TP/EPxTP decode kernel
     (``compact``: its compact schedule, which needs one expert per ring
@@ -362,6 +368,7 @@ def can_use_moe_tp_decode_nvfp4(
             flat_opt=ar_flat_opt,
             hop_xor=ar_hop_xor,
             small_fold=ar_small_fold,
+            fp_pieces=ar_fp_pieces,
         )
     except ValueError:
         return False
@@ -472,6 +479,22 @@ def _stage_partial_chunk(
     r = pl.ds(0, rows)
     row = lax.broadcasted_iota(jnp.int32, (rows, sub), 0)
     for off in range(0, cw, sub):
+        cols = pl.ds(pl.multiple_of(col_idx * cw + off, sub), sub)
+        part = _combine(owner_ref[r, cols], shared_ref[r, cols], routed_scale)
+        out_ref[r, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
+            out_ref.dtype
+        )
+
+
+def _stage_partial_piece(
+    owner_ref, shared_ref, out_ref, col_idx, cw, c_off, c_w, rows, nv, routed_scale
+):
+    """_stage_partial_chunk of columns [c_off, c_off + c_w) of column chunk
+    col_idx, for all_reduce.epilogue_staged's stage_piece."""
+    sub = 256 if (cw % 256 == 0 and c_off % 256 == 0 and c_w % 256 == 0) else 128
+    r = pl.ds(0, rows)
+    row = lax.broadcasted_iota(jnp.int32, (rows, sub), 0)
+    for off in range(c_off, c_off + c_w, sub):
         cols = pl.ds(pl.multiple_of(col_idx * cw + off, sub), sub)
         part = _combine(owner_ref[r, cols], shared_ref[r, cols], routed_scale)
         out_ref[r, cols] = jnp.where(row < nv, part.astype(jnp.float32), 0.0).astype(
@@ -973,6 +996,18 @@ def _kernel(
             stage_chunk=lambda t, rows, nv: _stage_partial_chunk(
                 owner_ref, shared_ref, out_ref, t, cw, rows, nv, routed_scale
             ),
+            stage_piece=lambda t, c_off, c_w, rows, nv: _stage_partial_piece(
+                owner_ref,
+                shared_ref,
+                out_ref,
+                t,
+                cw,
+                c_off,
+                c_w,
+                rows,
+                nv,
+                routed_scale,
+            ),
         )
         return
     _quantize_blocks_f32(x_ref[...], xq_ref, xs_ref)
@@ -1114,6 +1149,7 @@ def _kernel(
         "ar_flat_opt",
         "ar_hop_xor",
         "ar_small_fold",
+        "ar_fp_pieces",
     ),
 )
 def moe_tp_decode_nvfp4(
@@ -1146,6 +1182,7 @@ def moe_tp_decode_nvfp4(
     ar_flat_opt: bool = False,
     ar_hop_xor: int = 0,
     ar_small_fold: bool = False,
+    ar_fp_pieces: int = 1,
 ):
     """The layer's bf16 [N, D] output, summed over the n_ranks TP/EPxTP mesh.
 
@@ -1183,8 +1220,8 @@ def moe_tp_decode_nvfp4(
       rs_pairs: the all-reduce's trim and full paths that exchange at least
         this many rows reduce-scatter and all-gather by chip pairs (0: none);
         needs mesh indices 2i and 2i + 1 on one chip.
-      ar_flat_opt, ar_hop_xor, ar_small_fold: all_reduce.make_spec's flat_opt,
-        hop_xor and small_fold.
+      ar_flat_opt, ar_hop_xor, ar_small_fold, ar_fp_pieces:
+        all_reduce.make_spec's flat_opt, hop_xor, small_fold and fp_pieces.
 
     Returns:
       bf16(sum over ranks of shared + routed_scale * routed), rows >= n_valid
@@ -1215,6 +1252,7 @@ def moe_tp_decode_nvfp4(
         flat_opt=ar_flat_opt,
         hop_xor=ar_hop_xor,
         small_fold=ar_small_fold,
+        fp_pieces=ar_fp_pieces,
     )
     g = group_size(i, experts)
     if compact and (g != 1 or b13 > info.num_lanes):
@@ -1379,6 +1417,7 @@ def moe_tp_decode_nvfp4(
             ar_spec.flat_opt,
             ar_spec.hop_xor,
             ar_spec.small_fold,
+            ar_spec.fp_pieces,
         ),
     )(
         *metas,

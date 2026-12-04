@@ -71,6 +71,15 @@ chip pairs as above. The chip sums are rounded to bf16 once more than the flat
 sum, so the output bits differ from the flat all-reduce's (exact on integer
 inputs such as the self-test's). Needs mesh indices 2i and 2i + 1 on one chip.
 
+Chip-pair pieces (spec.fp_pieces, 2 or 3): the chip-paired exchange encodes,
+sends, sums and all-gathers each chunk in that many column pieces
+(_exchange_rs_pairs_pieces), so piece 0's chip sums cross chips while the
+later pieces are encoded, and piece 0's all-gather starts before the later
+pieces are summed. With a caller that stages by piece (epilogue_staged's
+stage_piece), piece 0's Stage-1 copies leave before the rest of the chunks
+are staged. Every element gets the same sums in the same order as without
+pieces.
+
 Peer order (spec.flat_opt, spec.hop_xor): flat_opt sums the own chunk where
 it lies (no local copy) and the received slots in the order they arrive
 (_exchange_in_place). hop_xor, on 8 ranks over 4 chips in a 2x2 torus
@@ -143,6 +152,7 @@ class AllReduceSpec:
     flat_opt: bool = False  # flat exchange: own chunk in place, arrival order
     hop_xor: int = 0  # 0, or the diagonal chip's index XOR (8 ranks, 2x2 chips)
     small_fold: bool = False  # the third and half in-place fold paths
+    fp_pieces: int = 1  # 1, 2 or 3 column pieces per chunk on chip-paired paths
 
     @property
     def chunk(self) -> int:
@@ -203,6 +213,7 @@ def make_spec(
     flat_opt: bool = False,
     hop_xor: int = 0,
     small_fold: bool = False,
+    fp_pieces: int = 1,
 ) -> AllReduceSpec:
     """pair_rows: the trim and full paths that exchange at least this many
     rows all-gather by chip pairs (0: none). piece_rows: the trim and full
@@ -213,7 +224,9 @@ def make_spec(
     exchange reads the own chunk in place and sums in arrival order
     (_exchange_in_place). hop_xor: detect_2x2_diag_xor's result, which orders
     the flat_opt and chip-paired copies by distance (only on 8 ranks).
-    small_fold: the third and half in-place fold paths."""
+    small_fold: the third and half in-place fold paths. fp_pieces (2 or 3,
+    a divisor of the lane groups per chunk): the chip-paired paths' pieces
+    per chunk (_exchange_rs_pairs_pieces; else 1)."""
     info = pltpu.get_tpu_info()
     if not supported(n, m, h, info):
         raise ValueError(
@@ -246,6 +259,8 @@ def make_spec(
         )
     if not (rs_pair_rows or flat_opt) or n != 8 or hop_xor not in (1, 2, 3):
         hop_xor = 0
+    if not rs_pair_rows or fp_pieces not in (2, 3) or lane_groups % fp_pieces:
+        fp_pieces = 1
     return AllReduceSpec(
         n,
         m,
@@ -258,6 +273,7 @@ def make_spec(
         bool(flat_opt),
         hop_xor,
         bool(small_fold),
+        fp_pieces,
     )
 
 
@@ -275,6 +291,8 @@ def kernel_name(spec: AllReduceSpec) -> str:
         name += f"-hop{spec.hop_xor}"
     if spec.small_fold:
         name += "-sfold"
+    if spec.fp_pieces > 1:
+        name += f"-p{spec.fp_pieces}"
     return name
 
 
@@ -400,15 +418,19 @@ def _scratch_names(spec: AllReduceSpec) -> tuple[str, ...]:
 
 def scratch_shapes(spec: AllReduceSpec) -> list:
     """The epilogue's scratch, in the order `epilogue` takes it. rs_send,
-    rs_recv, ag_send: n semaphores each (with pieces, rs_recv's first
-    lane_groups count the pieces); ag_recv: n, or with pieces one per (owner,
-    piece) for the chip-pair forwards, the first n per sender for the flat
-    all-gather. Chip pairs (rs_pair_rows): the mate's chunks (one slot per
-    chip, the last for my own chip), the chip sums I send and the ones I
-    receive (one slot per other chip), and their semaphores."""
+    ag_send: n semaphores each; rs_recv: n, or with fp_pieces one per (piece,
+    chip slot) when that is more (with exchange pieces, its first lane_groups
+    count the pieces); ag_recv: n, or with pieces one per (owner, piece) for
+    the chip-pair forwards, the first n per sender for the flat all-gather.
+    Chip pairs (rs_pair_rows): the mate's chunks (one slot per chip, the last
+    for my own chip), the chip sums I send and the ones I receive (one slot
+    per other chip), and their semaphores (mate_recv: one per chip, plus one
+    per remote chip for the later pieces with fp_pieces)."""
     n, m, w = spec.n, spec.m, spec.chunk
     pieced_flat = spec.piece_rows and _flat_paths(spec)[1]
-    ag_recv = n * spec.lane_groups if pieced_flat else n
+    ag_recv = max(n * spec.lane_groups if pieced_flat else n, n * spec.fp_pieces)
+    # Pieces: one reduce-scatter semaphore per (piece, chip slot).
+    rs_recv = max(n, spec.fp_pieces * (n // 2 - 1))
     recv = _recv_shape(spec)
     fold = (
         [pltpu.VMEM((spec.tile_rows, spec.h // spec.lane_groups), BF16)]
@@ -418,19 +440,23 @@ def scratch_shapes(spec: AllReduceSpec) -> list:
     rs_pairs = []
     if spec.rs_pair_rows:
         chips = n // 2
+        # Pieces: the rest of each remote chunk lands on its own semaphore.
+        mate_recv = chips + chips - 1 if spec.fp_pieces > 1 else chips
         rs_pairs = [
             pltpu.VMEM((chips, m, w), BF16),
             pltpu.VMEM((chips - 1, m, w), BF16),
             pltpu.VMEM((chips - 1, m, w), BF16),
             pltpu.SemaphoreType.DMA((1,)),
-            pltpu.SemaphoreType.DMA((chips,)),
+            pltpu.SemaphoreType.DMA((mate_recv,)),
         ]
     return [
         *([pltpu.VMEM(recv, BF16)] if recv else []),
         pltpu.VMEM((m, w), BF16),
         *fold,
         *rs_pairs,
-        *[pltpu.SemaphoreType.DMA((n,)) for _ in range(3)],
+        pltpu.SemaphoreType.DMA((n,)),
+        pltpu.SemaphoreType.DMA((rs_recv,)),
+        pltpu.SemaphoreType.DMA((n,)),
         pltpu.SemaphoreType.DMA((ag_recv,)),
         pltpu.SemaphoreType.DMA((2,)),
     ]
@@ -725,7 +751,27 @@ def _exchange_pairs(spec, me, buf, rows, cols, s):
         copy.wait_send()
 
 
-def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
+def _chip_order(spec, chip):
+    """(remote chips in send order, remote chips in all-gather landing order)
+    of the chip-paired exchange: chip + 1, chip + 2, ... and the reverse, or
+    with spec.hop_xor the diagonal chip first and last."""
+    chips = spec.n // 2
+    hop = spec.hop_xor
+    if hop:
+        near = [d for d in (1, 2, 3) if d != hop]
+        return (
+            [lax.bitwise_xor(chip, d) for d in (hop, *near)],
+            [lax.bitwise_xor(chip, d) for d in (*near, hop)],
+        )
+    return (
+        [lax.rem(chip + step, chips) for step in range(1, chips)],
+        [lax.rem(chip + (chips - k), chips) for k in range(1, chips)],
+    )
+
+
+def _exchange_rs_pairs(
+    spec, me, buf, rows, cols, s, stage_chunk=None, stage_piece=None
+):
     """All-reduce of buf ([rows, cols], in place) by chip pairs: 2-stage
     reduce-scatter, then the chip-paired all-gather. stage_chunk(t), when
     given, stages chunk t of buf right before its first read or send, so the
@@ -746,7 +792,13 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
     spec.hop_xor the remote chips are chip ^ d for d = (diagonal, then the
     two neighbours), each chip sum has its own semaphore, the sums are added
     neighbours first, and the mate's sends are waited at the end (they
-    landed before any chunk they read is gathered over)."""
+    landed before any chunk they read is gathered over). With
+    spec.fp_pieces > 1, _exchange_rs_pairs_pieces."""
+    if spec.fp_pieces > 1:
+        _exchange_rs_pairs_pieces(
+            spec, me, buf, rows, cols, s, stage_chunk, stage_piece
+        )
+        return
     n, cw = spec.n, cols // spec.n
     chips = n // 2
     parity = lax.rem(me, 2)
@@ -754,15 +806,8 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
     mate = lax.bitwise_xor(me, 1)
     rr = pl.ds(0, rows)
     hop = spec.hop_xor
-    if hop:
-        near = [d for d in (1, 2, 3) if d != hop]
-        remote_chips = [lax.bitwise_xor(chip, d) for d in (hop, *near)]
-        # Chips in all-gather landing order: the neighbours first.
-        gather_chips = [lax.bitwise_xor(chip, d) for d in (*near, hop)]
-        sum_slots = (1, 2, 0)
-    else:
-        remote_chips = [lax.rem(chip + step, chips) for step in range(1, chips)]
-        gather_chips = [lax.rem(chip + (chips - k), chips) for k in range(1, chips)]
+    remote_chips, gather_chips = _chip_order(spec, chip)
+    sum_slots = (1, 2, 0)  # with hop: the neighbours' slots first
 
     def chunk(t):
         return _cols(buf, t, cw)
@@ -871,6 +916,149 @@ def _exchange_rs_pairs(spec, me, buf, rows, cols, s, stage_chunk=None):
     for c in gather_chips:
         land(2 * c + 1 - parity)
     for copy in (*rs, *ag, *(mate_sends if hop else ())):
+        copy.wait_send()
+
+
+def _exchange_rs_pairs_pieces(
+    spec, me, buf, rows, cols, s, stage_chunk=None, stage_piece=None
+):
+    """_exchange_rs_pairs in spec.fp_pieces column pieces per chunk: each
+    remote chip's piece p chip sum leaves as soon as it is encoded (pieces
+    0 of every chip first); my chunk's pieces are summed and all-gathered one
+    at a time; landed pieces are forwarded to my mate piece by piece. Every
+    element gets the same sums in the same order as _exchange_rs_pairs.
+
+    stage_piece(t, offset, width), when given, stages columns [offset,
+    offset + width) of chunk t; then piece 0 of each remote chunk goes to my
+    mate (and its chip sum out) before the rest of the chunks are staged and
+    sent. Else stage_chunk(t), when given, stages whole chunks. rs_recv.at[p]
+    (with hop_xor rs_recv.at[p * (chips - 1) + slot]) counts piece p's chip
+    sums; mate_recv.at[chips + slot] the rest of remote chunk slot when
+    staging by piece; ag_recv.at[owner * pieces + p] piece p of a chunk."""
+    n, cw = spec.n, cols // spec.n
+    chips = n // 2
+    pieces = spec.fp_pieces
+    pw = cw // pieces
+    parity = lax.rem(me, 2)
+    chip = lax.div(me, 2)
+    mate = lax.bitwise_xor(me, 1)
+    rr = pl.ds(0, rows)
+    hop = spec.hop_xor
+    remote_chips, gather_chips = _chip_order(spec, chip)
+    split = stage_piece is not None
+    first_w = pw if split else cw
+
+    def view(t, off, width):
+        return buf.at[:, pl.ds(pl.multiple_of(t * cw + off, pw), width)]
+
+    def stage(t, off, width):
+        if split:
+            stage_piece(t, off, width)
+        elif stage_chunk is not None and off == 0:
+            stage_chunk(t)
+
+    def mate_view(slot, off, width):
+        return s["mates"].at[slot, rr, pl.ds(off, width)]
+
+    def wait(ref, sem):
+        pltpu.make_async_copy(ref, ref, sem).wait_recv()
+
+    def put(src, dst, t, send_sem, recv_sem):
+        copy = pltpu.make_async_remote_copy(
+            src, dst, send_sem, recv_sem, device_id=(t,), device_id_type=_MESH
+        )
+        copy.start()
+        return copy
+
+    def rs_sem(slot, p):
+        return s["rs_recv"].at[p * (chips - 1) + slot if hop else p]
+
+    rs = []
+
+    def send_chip_sum(slot, to, p):
+        col = 2 * to + parity
+        cs = s["chip_sums"].at[slot, rr, pl.ds(p * pw, pw)]
+        mine = view(col, p * pw, pw)[...].astype(F32)
+        cs[...] = (mine + mate_view(slot, p * pw, pw)[...].astype(F32)).astype(BF16)
+        dst = s["slices"].at[slot, rr, pl.ds(p * pw, pw)]
+        rs.append(put(cs, dst, col, s["rs_send"].at[0], rs_sem(slot, p)))
+
+    def send_to_mate(t, slot, off, width, sem):
+        return put(
+            view(t, off, width),
+            mate_view(slot, off, width),
+            mate,
+            s["mate_send"].at[0],
+            s["mate_recv"].at[sem],
+        )
+
+    mate_sends = []
+    for slot, to in enumerate(remote_chips):
+        col = 2 * to + (1 - parity)
+        stage(col, 0, first_w)
+        mate_sends.append(send_to_mate(col, slot, 0, first_w, slot))
+    if not split:
+        stage(mate, 0, cw)
+        mate_sends.append(send_to_mate(mate, chips - 1, 0, cw, chips - 1))
+    for slot, to in enumerate(remote_chips):
+        stage(2 * to + parity, 0, first_w)
+        wait(mate_view(slot, 0, first_w), s["mate_recv"].at[slot])
+        send_chip_sum(slot, to, 0)
+    if split:
+        rest = cw - pw
+        for slot, to in enumerate(remote_chips):
+            col = 2 * to + (1 - parity)
+            stage(col, pw, rest)
+            mate_sends.append(send_to_mate(col, slot, pw, rest, chips + slot))
+        stage(mate, 0, cw)
+        mate_sends.append(send_to_mate(mate, chips - 1, 0, cw, chips - 1))
+    for p in range(1, pieces):
+        for slot, to in enumerate(remote_chips):
+            if split and p == 1:
+                stage(2 * to + parity, pw, cw - pw)
+                wait(mate_view(slot, pw, cw - pw), s["mate_recv"].at[chips + slot])
+            send_chip_sum(slot, to, p)
+
+    stage(me, 0, cw)
+    own_mate = mate_view(chips - 1, 0, cw)
+    wait(own_mate, s["mate_recv"].at[chips - 1])
+
+    def put_ag(src, t, owner, p):
+        dst = view(owner, p * pw, pw)
+        return put(src, dst, t, s["ag_send"].at[0], s["ag_recv"].at[owner * pieces + p])
+
+    ag = []
+    for p in range(pieces):
+        cols_p = pl.ds(p * pw, pw)
+        acc = view(me, p * pw, pw)[...].astype(F32) + own_mate[:, cols_p].astype(F32)
+        acc = acc.astype(BF16).astype(F32)
+        slices = [s["slices"].at[slot, rr, cols_p] for slot in range(chips - 1)]
+        if hop:
+            for slot in (1, 2, 0):
+                wait(slices[slot], rs_sem(slot, p))
+                acc = acc + slices[slot][...].astype(F32)
+        elif chips > 1:
+            for slot in range(chips - 1):
+                wait(slices[slot], rs_sem(slot, p))
+            acc = acc + _sum_slots(lambda q, sl=slices: sl[q][...], chips - 1)
+        mine = view(me, p * pw, pw)
+        mine[...] = acc.astype(BF16)
+        ag.extend(put_ag(mine, 2 * to + parity, me, p) for to in remote_chips)
+        ag.append(put_ag(mine, mate, me, p))
+
+    def land(q, p):
+        wait(view(q, p * pw, pw), s["ag_recv"].at[q * pieces + p])
+
+    for p in range(pieces):
+        for c in gather_chips:
+            q = 2 * c + parity
+            land(q, p)
+            ag.append(put_ag(view(q, p * pw, pw), mate, q, p))
+    for p in range(pieces):
+        land(mate, p)
+        for c in gather_chips:
+            land(2 * c + 1 - parity, p)
+    for copy in (*mate_sends, *rs, *ag):
         copy.wait_send()
 
 
@@ -1054,6 +1242,7 @@ def _run_path(
     barrier,
     stage_all=None,
     stage_chunk=None,
+    stage_piece=None,
 ):
     """One row path (fold / third / half / trim / full): stage, barrier wait,
     exchange.
@@ -1062,7 +1251,7 @@ def _run_path(
     stage_chunk(t, rows, nv) one column chunk at a time."""
     m, h, tr = spec.m, spec.h, spec.tile_rows
     paired = kind in ("trim", "full") and spec.rs_pairs(m if kind == "full" else tr)
-    by_chunk = paired and partial is None and stage_chunk is not None
+    by_chunk = paired and partial is None and (stage_chunk or stage_piece) is not None
     if partial is None and stage_all is not None and not by_chunk:
         stage_all()
     if kind == "fold":
@@ -1095,7 +1284,16 @@ def _run_path(
             rows,
             cols,
             s,
-            stage_chunk=(lambda t: stage_chunk(t, rows, nv)) if by_chunk else None,
+            stage_chunk=(
+                (lambda t: stage_chunk(t, rows, nv))
+                if by_chunk and stage_chunk is not None
+                else None
+            ),
+            stage_piece=(
+                (lambda t, off, width: stage_piece(t, off, width, rows, nv))
+                if by_chunk and stage_piece is not None
+                else None
+            ),
         )
         return
     flat = kind not in ("trim", "full")
@@ -1151,6 +1349,7 @@ def epilogue_staged(
     *,
     stage_all=None,
     stage_chunk=None,
+    stage_piece=None,
 ) -> None:
     """epilogue for a caller that stages its partial in out_ref itself:
     out_ref[r] = bf16(partial[r]) for r < clamp(n_valid, 0, m) and +0 for
@@ -1158,7 +1357,9 @@ def epilogue_staged(
     a time, so no [m, h] value is live). Without callbacks out_ref holds it
     already; else the path stages it, stage_all() at once or, on a
     chip-paired path, stage_chunk(t, rows, nv) column chunk t of rows
-    [0, rows) right before its first read, so staging overlaps the copies.
+    [0, rows) right before its first read, so staging overlaps the copies
+    (with spec.fp_pieces > 1, stage_piece(t, offset, width, rows, nv) by
+    piece when given, see _exchange_rs_pairs_pieces).
     Plan VMEM with staged_vmem_bytes."""
     if tuple(out_ref.shape) != (spec.m, spec.h):
         raise ValueError(
@@ -1173,11 +1374,20 @@ def epilogue_staged(
         scr,
         stage_all=stage_all,
         stage_chunk=stage_chunk,
+        stage_piece=stage_piece,
     )
 
 
 def _epilogue_paths(
-    spec, rank, n_valid, partial, out_ref, scr, stage_all=None, stage_chunk=None
+    spec,
+    rank,
+    n_valid,
+    partial,
+    out_ref,
+    scr,
+    stage_all=None,
+    stage_chunk=None,
+    stage_piece=None,
 ) -> None:
     """The zero / fold / third / half / trim / full dispatch of epilogue
     (partial None: epilogue_staged)."""
@@ -1224,6 +1434,7 @@ def _epilogue_paths(
                 barrier,
                 stage_all=stage_all,
                 stage_chunk=stage_chunk,
+                stage_piece=stage_piece,
             )
 
         lo = tr
@@ -1241,6 +1452,7 @@ def _epilogue_paths(
             barrier,
             stage_all=stage_all,
             stage_chunk=stage_chunk,
+            stage_piece=stage_piece,
         )
 
 
