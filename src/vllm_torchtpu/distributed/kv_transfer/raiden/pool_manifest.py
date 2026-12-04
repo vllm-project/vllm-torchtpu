@@ -1263,8 +1263,10 @@ def build_glm_mla_pool_manifest(
     ``indexer_seq_along_lane`` admits the indexer K cache in its
     SEQ_ALONG_LANE layout ([blocks, head_dim // 4 + 1, 4, block_size], one
     token per lane). A token range is no byte range there, so the page is
-    declared as a single unit, which only whole-page transfers
-    (TPU_RAIDEN_GLM_DCP_IDENTITY) can use.
+    declared as a single unit, which only whole-page transfers can use:
+    DCP identity (TPU_RAIDEN_GLM_DCP_IDENTITY), or a pipeline stage -> DCP
+    decode at interleave == block size, where every page belongs to one
+    decode rank.
     """
     if block_size_tokens <= 0:
         raise ManifestError("block_size_tokens must be positive")
@@ -1363,6 +1365,14 @@ def build_glm_mla_pool_manifest(
                 raise ManifestError(
                     f"cache {layer_name} SEQ_ALONG_LANE width {width} does not "
                     f"match the KV block size {block_size_tokens}"
+                )
+            # head_dim // packing key rows (head_dim a multiple of 128), then
+            # one row holding the scale. A packed-row page whose record width
+            # equals the block size (256) has block / packing rows instead.
+            if rows < 2 or (rows - 1) * packing % 128:
+                raise ManifestError(
+                    f"cache {layer_name} has {rows} rows of {packing}, not a "
+                    "SEQ_ALONG_LANE page (head_dim // 4 + 1 rows)"
                 )
         elif rows * tokens_per_row != block_size_tokens:
             raise ManifestError(
