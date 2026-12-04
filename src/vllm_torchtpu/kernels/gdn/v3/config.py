@@ -277,34 +277,42 @@ class GDNConfig:
             ),
         )
 
-    def qkv_pad_scratch_shape(self, num_lanes: int) -> tuple[int, int, int, int] | None:
+    def qkv_pad_scratch_shape(
+        self, tpu_info: pltpu.TpuInfo
+    ) -> tuple[int, int, int, int] | None:
         """Returns an odd-column VMEM scratch shape for conflict-free Q/K/V loads.
 
-        Strided per-head loads step by one row per token. When the row width is an
-        even multiple of `num_lanes` (for example 80 columns), consecutive tokens
-        land in the same VMEM bank and each 8-token load splits into partial loads
-        and merges. Adding one unused spacer column (80 -> 81) spreads 8 tokens
-        across all 8 banks so each loads in one instruction.
+        Strided per-head loads read one vector tile (`num_sublanes` rows, 8 on
+        current TPUs) at a time, stepping by one row per token. When the row width
+        is an even multiple of `num_lanes` (for example 80 columns), consecutive
+        tokens land in the same on-chip vector memory (VMEM) bank and each tile
+        load splits into partial loads and merges. Adding one unused spacer column
+        (80 -> 81) spreads consecutive tokens across distinct banks. Requiring
+        `chunk_size` to be a multiple of `num_sublanes` skips small chunks that do
+        not span all banks and keeps the flattened `(-1, num_lanes)` reshape in
+        `vmem_ldst.load_strided_heads` sublane-aligned when `cols + 1` is odd.
 
         Args:
-            num_lanes: TPU vector lane count.
+            tpu_info: Target TPU chip info supplying `num_lanes` and `num_sublanes`.
 
         Returns:
             `(seq_tile_size, chunk_size, 1, (cols + 1) * num_lanes)`, or `None` when
-            KDA is active, chunked strided loads are not used, head dims are not
-            multiples of `num_lanes`, or `dim_size // num_lanes` is already odd.
+            KDA is active, chunked strided loads are not used, `chunk_size` is not a
+            multiple of `num_sublanes`, head dims are not multiples of `num_lanes`, or
+            `dim_size // num_lanes` is already odd.
         """
-        if (
-            self.is_kda
-            or self.mode != GDNMode.PER_SEQ
-            or self.use_recurrent
-            or self.dim_size % num_lanes != 0
-            or self.kq_head_dim % num_lanes != 0
-            or self.v_head_dim % num_lanes != 0
-        ):
+        if self.is_kda or self.use_recurrent:
             return None
+
+        num_lanes = tpu_info.num_lanes
+        full_tile_chunks = self.chunk_size % tpu_info.num_sublanes == 0
+        lane_aligned_heads = (
+            self.kq_head_dim % num_lanes == 0 and self.v_head_dim % num_lanes == 0
+        )
         cols = self.dim_size // num_lanes
-        if cols % 2 != 0:
+        even_columns = cols % 2 == 0
+
+        if not (full_tile_chunks and lane_aligned_heads and even_columns):
             return None
         return (self.seq_tile_size, self.chunk_size, 1, (cols + 1) * num_lanes)
 

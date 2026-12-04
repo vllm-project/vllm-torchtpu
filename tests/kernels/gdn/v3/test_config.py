@@ -13,6 +13,7 @@
 # limitations under the License.
 """CPU unit tests for GDN kernel configuration and VMEM pad helpers."""
 
+import dataclasses
 from typing import cast
 from unittest import mock
 
@@ -32,6 +33,12 @@ _64MIB_VMEM_LIMIT = int(
 # Synthetic ample budget where VMEM never binds, testing headroom gating
 # without encoding an unreleased hardware capacity.
 _AMPLE_VMEM_LIMIT = 1 << 30
+
+
+def _tpu_info(num_sublanes: int = 8) -> pltpu.TpuInfo:
+    """Returns a TPU7x chip table with the requested `num_sublanes`."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    return dataclasses.replace(info, num_sublanes=num_sublanes)
 
 
 def _make_cfg(
@@ -99,6 +106,44 @@ class QkvPadScratchTest(parameterized.TestCase):
             want=None,
         ),
         dict(
+            testcase_name="chunk_size_below_sublanes_2",
+            overrides=dict(tile_size=2),
+            want=None,
+        ),
+        dict(
+            testcase_name="chunk_size_below_sublanes_4",
+            overrides=dict(tile_size=4),
+            want=None,
+        ),
+        dict(
+            testcase_name="chunk_size_not_sublane_multiple_12",
+            overrides=dict(tile_size=12),
+            want=None,
+        ),
+        dict(
+            testcase_name="chunk_size_exact_sublanes_8",
+            overrides=dict(
+                num_kq_heads=4, num_v_heads=32, dim_size=40 * 128, tile_size=8
+            ),
+            want=(1, 8, 1, 41 * 128),
+        ),
+        dict(
+            testcase_name="chunk_size_8_below_16_sublanes",
+            overrides=dict(
+                num_kq_heads=4, num_v_heads=32, dim_size=40 * 128, tile_size=8
+            ),
+            num_sublanes=16,
+            want=None,
+        ),
+        dict(
+            testcase_name="chunk_size_16_exact_16_sublanes",
+            overrides=dict(
+                num_kq_heads=4, num_v_heads=32, dim_size=40 * 128, tile_size=16
+            ),
+            num_sublanes=16,
+            want=(1, 16, 1, 41 * 128),
+        ),
+        dict(
             testcase_name="speculative_window",
             overrides=dict(window_size=2),
             want=None,
@@ -115,8 +160,11 @@ class QkvPadScratchTest(parameterized.TestCase):
             want=None,
         ),
     )
-    def test_qkv_pad_scratch_shape(self, overrides, want):
-        self.assertEqual(_make_cfg(**overrides).qkv_pad_scratch_shape(128), want)
+    def test_qkv_pad_scratch_shape(self, overrides, want, num_sublanes=8):
+        self.assertEqual(
+            _make_cfg(**overrides).qkv_pad_scratch_shape(_tpu_info(num_sublanes)),
+            want,
+        )
 
     @parameterized.named_parameters(
         dict(
@@ -175,7 +223,7 @@ class QkvPadScratchTest(parameterized.TestCase):
             dim_size=(2 * n_kq + n_v) * 128,
             tile_size=chunk_sz,
         )
-        qpad_shape = cfg.qkv_pad_scratch_shape(128)
+        qpad_shape = cfg.qkv_pad_scratch_shape(_tpu_info())
         self.assertIsNotNone(qpad_shape)
         self.assertEqual(
             tiling.fits_qkv_pad_scratch(cfg, qpad_shape, vmem_limit, 128),
@@ -234,6 +282,15 @@ class QkvPadScratchTest(parameterized.TestCase):
             n_v=8,
             attention_mode=config.AttentionMode.KDA,
             mixed_tile_size=16,
+            want_shape=None,
+            expect_skip_log=False,
+        ),
+        dict(
+            testcase_name="small_chunk_below_sublanes_omits_spacer",
+            n_kq=2,
+            n_v=8,
+            attention_mode=config.AttentionMode.GDN,
+            mixed_tile_size=4,
             want_shape=None,
             expect_skip_log=False,
         ),

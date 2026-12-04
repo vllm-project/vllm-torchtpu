@@ -771,7 +771,7 @@ def fused_conv1d_gdn(
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
         scratch_shapes = cfg.get_scratch_shape_dict()
-        qpad_shape = cfg.qkv_pad_scratch_shape(num_lanes)
+        qpad_shape = cfg.qkv_pad_scratch_shape(tpu_info)
         if qpad_shape is not None and not tiling.fits_qkv_pad_scratch(
             cfg, qpad_shape, vmem_limit_bytes, num_lanes
         ):
