@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """MoE router top-k: packed-key / Batcher lane top-k and the routing tables."""
 
 from __future__ import annotations

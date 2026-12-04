@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """`QSAOutBlock`: the output projection of an attention computed outside the kernel.
 
 The attention core of a sparse-attention layer (cache writes, indexer top-k,

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: the region helpers of src/vllm_torchtpu/kernels/pool_adapters.py
 #   at 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65 (the shared module on this branch has

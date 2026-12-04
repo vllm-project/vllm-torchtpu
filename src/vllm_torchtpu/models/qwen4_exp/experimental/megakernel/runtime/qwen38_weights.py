@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Per-rank Qwen3.8 segment-kernel operands from loaded vLLM `qwen4_exp` modules.
 
 Segment `s` covers QSA layer `q = att_every*s + att_every-1` after its

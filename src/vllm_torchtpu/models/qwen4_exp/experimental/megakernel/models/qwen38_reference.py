@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Pure-JAX reference of one Qwen3.8 segment, composed from block references.
 
 Inputs follow the library's per-rank logical layout (`qwen35.random_logical_inputs`

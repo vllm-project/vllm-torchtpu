@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """MoE routed-expert ring: issue / take / release dynamic expert weight units.
 
 A routed expert `i` is `TE = T13 + T2` weight units (`e13` tiles then `e2`

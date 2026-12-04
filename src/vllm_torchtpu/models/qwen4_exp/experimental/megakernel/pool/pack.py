@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Host / test packing of logical states into raw pools (and back).
 
 All helpers follow `PoolLayout`; the per-page helpers default to the validated

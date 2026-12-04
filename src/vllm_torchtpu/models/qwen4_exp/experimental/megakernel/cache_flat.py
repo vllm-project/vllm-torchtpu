@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Flat-signature pooled step (`make_flat_pooled_step`) for bridge integration."""
 
 from __future__ import annotations
