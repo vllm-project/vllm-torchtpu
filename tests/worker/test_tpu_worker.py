@@ -1325,8 +1325,8 @@ class TestRaidenRLWeightSync:
 
     def test_bind_lifecycle_rpcs_and_shutdown(self):
         from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-        from vllm_torchtpu.rl import raiden_worker_sync
         from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
 
         assert "TPU_RAIDEN_DATA_NICS" in TpuPlatform.additional_env_vars
         for legacy_env in (
@@ -1367,7 +1367,7 @@ class TestRaidenRLWeightSync:
                 return_value=2,
             ),
             patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
                 return_value=fake_sync,
             ) as mock_sync_cls,
         ):
@@ -1432,7 +1432,7 @@ class TestRaidenRLWeightSync:
                 return_value=0,
             ),
             patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
                 return_value=fake_sync,
             ) as mock_single,
         ):
@@ -1457,7 +1457,7 @@ class TestRaidenRLWeightSync:
                 return_value=1,
             ),
             patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
                 return_value=fake_sync,
             ) as mock_multi,
         ):
@@ -1470,7 +1470,7 @@ class TestRaidenRLWeightSync:
         assert mock_multi.call_args.kwargs["dp_size"] == 2
 
     def test_bind_raiden_sync_reads_additional_config_and_reuses_binding(self):
-        from vllm_torchtpu.rl import raiden_worker_sync
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
 
         cfg, worker = self._make_raiden_worker(tp_size=2)
         cfg.additional_config = {
@@ -1566,7 +1566,7 @@ class TestRaidenRLWeightSync:
                 return_value=0,
             ),
             patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
                 return_value=failing_sync,
             ) as mock_cls,
             pytest.raises(RuntimeError, match="meta failed"),
@@ -1638,7 +1638,9 @@ class TestRaidenRLWeightSync:
     def test_bind_raiden_sync_rejects_rebind_during_active_update_and_none_parallelism(
         self,
     ):
-        from vllm_torchtpu.rl.raiden_worker_sync import DEFAULT_RAIDEN_PARALLELISM
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            DEFAULT_RAIDEN_PARALLELISM,
+        )
 
         _, worker = self._make_raiden_worker(tp_size=2)
         fake_sync = MagicMock()
@@ -1656,7 +1658,7 @@ class TestRaidenRLWeightSync:
                 return_value=0,
             ),
             patch(
-                "vllm_torchtpu.rl.raiden_worker_sync.RaidenWorkerSync",
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
                 return_value=fake_sync,
             ) as mock_cls,
         ):
@@ -1690,7 +1692,7 @@ class TestRaidenRLWeightSync:
     def test_bind_raiden_sync_rejects_unsupported_modes(
         self, target: str, attr: str, value: object, match: str
     ):
-        from vllm_torchtpu.rl import raiden_worker_sync
+        from vllm_torchtpu.weight_sync import raiden_worker_sync
 
         cfg, worker = self._make_raiden_worker(tp_size=2)
         setattr(cfg.parallel_config if target == "parallel" else cfg, attr, value)
