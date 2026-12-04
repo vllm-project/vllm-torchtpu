@@ -28,7 +28,7 @@ import re
 from typing import Any
 
 import torch
-from vllm.logger import init_logger
+from vllm_torchtpu.logger import init_logger
 
 from . import envs
 from .fp4pc import quant_kn

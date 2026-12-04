@@ -35,16 +35,17 @@ every BF16 check stay as they are for the FP8 checkpoint:
 
 from __future__ import annotations
 
-import logging
 import re
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 import torch
 
+from vllm_torchtpu.logger import init_logger
+
 from .fp4pc import dequant_nk, unpack
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 FP4CK_SCALE_ATTR = "_fp4ck_channel_scale"
 _EXPERT_RE = re.compile(r"\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)$")
