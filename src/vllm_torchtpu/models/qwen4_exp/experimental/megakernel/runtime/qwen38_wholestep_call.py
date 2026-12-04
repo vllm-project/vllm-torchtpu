@@ -476,7 +476,33 @@ def gdn_meta_shared(B: int | None = None) -> bool:
     on = bool(envs.VLLM_TPU_MK_GDN_META_DEDUP)
     if not on or B is None:
         return on
+    if _hxg_gm_on():
+        return True
     return int(B) >= int(envs.VLLM_TPU_MK_GDN_META_DEDUP_MIN_ROWS)
+
+
+def _hxg_gm_on() -> bool:
+    from vllm_torchtpu.models.qwen4_exp.experimental import hixglue
+
+    return hixglue.on("VLLM_TPU_HXG_GDN_META")
+
+
+def gm_bind_line(rank: int, tag: str, gdn_shared: bool, buckets: Any) -> str:
+    """GM's per-rank bind line; refuses GM without `VLLM_TPU_MK_GDN_META_DEDUP=1`."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import hixglue
+
+    if not gdn_shared:
+        raise ValueError(
+            "VLLM_TPU_HXG_GDN_META=1 needs VLLM_TPU_MK_GDN_META_DEDUP=1 "
+            "(the shared-GDN-metadata program it extends)"
+        )
+    bucket_str = ",".join(str(int(b)) for b in buckets)
+    return hixglue.bind_line(
+        "VLLM_TPU_HXG_GDN_META",
+        rank,
+        f"whole step ({tag}): shared GDN metadata program at every bucket "
+        f"({bucket_str})",
+    )
 
 
 def expand_gdn_meta(args: Any, k: int, n_gdn: int) -> list[Any]:
