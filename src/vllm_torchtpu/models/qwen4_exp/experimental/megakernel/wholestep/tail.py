@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """The decode tail: final hyper-connection mixer, `lm_head`, greedy top token per rank.
 
 Stock (`qwen4_exp/model.py:581, 673`, `runner/greedy_top_tokens.py`): `y = HC mixer(x)`

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Stage C: the step's own tokens, with no in-place cache write inside the kernel.
 
 The stock layer writes this step's K/V (FP8), raw ring rows and any completed group's

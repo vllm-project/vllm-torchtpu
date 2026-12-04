@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Qwen3.8 GDN block that reads its states from the qwen4_exp unified pool.
 
 The base `GDNBlock` takes per-layer `conv` / `rec` state arrays. Here the

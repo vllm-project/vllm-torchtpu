@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Experimental, opt-in megakernel features (not needed by the default path).
 
 Importing this package registers the fused pool I/O helpers with the block

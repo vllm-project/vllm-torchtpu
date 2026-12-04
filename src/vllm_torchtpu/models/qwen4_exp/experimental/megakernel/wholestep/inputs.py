@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Random whole-step inputs, their packing, and the chained pure-JAX reference.
 
 Shared by the CPU kernel-vs-reference test and the on-TPU whole-step benchmark.

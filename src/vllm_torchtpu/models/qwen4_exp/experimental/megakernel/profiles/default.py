@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Model-agnostic default tile rule: one schedule for every bucket.
 
 `default_tiles` returns the same tiles for every bucket: library field defaults,

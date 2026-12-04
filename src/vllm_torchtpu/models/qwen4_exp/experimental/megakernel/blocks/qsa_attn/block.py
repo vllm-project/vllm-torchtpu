@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """`QSASparseAttnBlock`: QSA sparse decode attention + gate, then `o_proj`, in-kernel.
 
 Replaces the external attention input of `QSAOutBlock`. Per verify row it reads

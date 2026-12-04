@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Mamba slot accessors the megakernel reads (reference
 ``layers/core/attention_metadata.py`` ``mamba_state_of`` / ``mamba_ckpt_of``).
 

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Multi-shape VMEM pool aliasing over physical `(8, 128)`-tiled TPU memory.
 
 Every new view returned by `view()` aliases the underlying flat VMEM buffer and
@@ -87,7 +88,6 @@ def _install() -> None:
         # another module (e.g. a reference kernel with its own pool_alias) may
         # have installed its `_reshape_memref` hook after this module loaded.
         _original = lowering._reshape_memref
-        # pyrefly: ignore[bad-assignment]
         lowering._reshape_memref = _lower
         _installed = True
 

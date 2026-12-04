@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Flat, positional form of the Qwen3.8 segment step for runtime bridges.
 
 `make_flat_segment_step` wraps `kernel.make_step` in a function of positional

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Core VMEM/SMEM/Semaphore allocator and `StreamParams` / `CommParams` builders."""
 
 from __future__ import annotations

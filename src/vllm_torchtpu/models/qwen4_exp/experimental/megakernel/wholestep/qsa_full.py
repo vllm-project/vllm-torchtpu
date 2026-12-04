@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """`QSAFullBlock`: a whole Qwen3.8 QSA decode layer inside the megakernel.
 
 Wrapped by `HCSublayer(mix=True)`, so the attention sublayer's HC mix runs

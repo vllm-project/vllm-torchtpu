@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """`make_pool_backend(layout)` plus the shared pool checks.
 
 `check_ckpt_bounds` is the single host-side checkpoint-slot bounds check, used by

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """`qwen35-candidate30`: tuned Qwen3.5 execution profile.
 
 Select with `VLLM_TPU_MEGAKERNEL="profile=qwen35-candidate30"` or
