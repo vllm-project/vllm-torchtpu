@@ -279,7 +279,9 @@ def main(argv: list[str] | None = None) -> int:
             "check",
             f"--config={src_root / 'pyrefly.toml'}",
             "--output-format=min-text",
-            str(_SRC_REL),
+            # Explicit paths override pyrefly.toml's project-excludes, so list
+            # the core files (same scope as the AST checks) instead of the dir.
+            *(str(p.relative_to(root)) for p in _iter_py(src_root)),
             str(_TESTS_REL / "lint.py"),
         ]
         rc |= _run_tool("pyrefly", pf_args, root)
