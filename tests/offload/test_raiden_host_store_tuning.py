@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Raiden host-store tuning keys (`HostStoreTuning`): parsing, host-order
-DMA, consecutive-run block allocation and in-flight load/store bounds."""
+DMA, consecutive-run block allocation, in-flight load/store bounds and host-LRU
+refresh."""
 
 import weakref
 from types import SimpleNamespace
@@ -24,30 +25,37 @@ import torch
 from vllm import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     FreeKVCacheBlockQueue,
     KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.request import Request
+from vllm.v1.kv_offload.base import make_offload_key
+from vllm.v1.request import Request, RequestStatus
 
 from tests.offload.test_raiden_store_offload import (
     FakeBlockStatus,
     FakeKVCacheStore,
     _ctx,
     _Entry,
+    _group_key,
     _key,
+    _make_hashed_request,
+    _make_scheduler_args,
     make_manager,
     seed_host_entries,
     sub_hashes,
 )
+from tests.offload.test_raiden_wb_blocks import _step, _track
+from tests.offload.test_write_back_store import _finished_step, _pool
 from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 from vllm_torchtpu.offload.raiden_store import (
@@ -58,6 +66,7 @@ from vllm_torchtpu.offload.raiden_store import (
     _QueuedLoad,
     _run_starts,
 )
+from vllm_torchtpu.offload.raiden_write_back import WriteBackPolicy, WriteBackScheduler
 
 
 def test_defaults_are_off():
@@ -66,6 +75,13 @@ def test_defaults_are_off():
     assert tuning.host_order_dma is False
     assert tuning.contiguous_alloc_scan_factor <= 1
     assert tuning.non_default() == {}
+
+
+def test_non_default_names_the_keys_the_startup_log_reports():
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": True, "lru_refresh": 2, "max_inflight_store_mib": 0}
+    )
+    assert tuning.non_default() == {"host_order_dma": True, "lru_refresh": 2}
 
 
 def test_parse_like_env_vars():
@@ -105,6 +121,7 @@ def test_bad_values_raise(extra):
     [
         ({"max_inflight_store_mib": -1}, "max_inflight_store_mib must be >= 0"),
         ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
+        ({"lru_refresh": 3}, "lru_refresh must be 0, 1 or 2"),
         ({"max_inflight_load_runs": 12}, "max_inflight_load_runs needs"),
     ],
 )
@@ -539,6 +556,8 @@ _SERVED = {
     "max_inflight_load_mib": 128,
     "max_inflight_store_mib": 16,
     "max_inflight_load_runs": 12,
+    "lru_refresh": 2,
+    "touch_on_finish": True,
 }
 
 
@@ -585,6 +604,7 @@ def test_spec_parses_the_keys_and_hands_them_to_the_manager(
         spec.get_manager()
     kwargs = manager_cls.call_args.kwargs
     assert kwargs["host_order_dma"] is True
+    assert kwargs["lru_refresh_on_store"] is True
     assert kwargs["max_inflight_load_sub_blocks"] == load_sub_blocks
     assert kwargs["max_inflight_store_sub_blocks"] == store_sub_blocks
     assert kwargs["max_inflight_load_runs"] == 12
@@ -872,3 +892,182 @@ def test_drain_cancels_queued_load_pieces():
     assert finished.failed_device_block_ids == [5]
     assert all(store.entries[h].pin_count == 0 for h in sub_hashes(key))
     assert not m._queued_loads and not m.has_pending_work()
+
+
+_LRU_F = 2  # device_block_size_factor
+
+
+def _resident(store, key, status=FakeBlockStatus.HOST):
+    for h in sub_hashes(key, _LRU_F):
+        store.entries[h] = _Entry(status=status)
+
+
+def _releases(store):
+    return [c.args[0] for c in store.calls if c.name == "release"]
+
+
+def test_lru_refresh_and_touch_on_finish_parse_and_default_off():
+    assert HostStoreTuning.from_extra_config({}).lru_refresh == 0
+    assert HostStoreTuning.from_extra_config({"lru_refresh": "2"}).lru_refresh == 2
+    assert HostStoreTuning.from_extra_config({}).touch_on_finish is False
+    assert HostStoreTuning.from_extra_config({"touch_on_finish": "1"}).touch_on_finish
+
+
+def test_refresh_chain_releases_chain_head_last_and_stops_at_miss():
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=_LRU_F)
+    keys = [_group_key(i, 0) for i in range(4)]
+    for k in keys[:2] + keys[3:]:
+        _resident(store, k)
+    store.calls.clear()
+    assert m.refresh_chain(keys) == 2 * _LRU_F
+    # One pinned lookup, one release in reverse: k0's sub-hashes go back last.
+    expected = sub_hashes(keys[0], _LRU_F) + sub_hashes(keys[1], _LRU_F)
+    assert _releases(store) == [expected[::-1]]
+    # Every pin handed back; k3 (past the miss) is not touched.
+    assert all(e.pin_count == 0 for e in store.entries.values())
+
+
+def test_refresh_chain_gives_back_pins_past_the_host_run():
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=_LRU_F)
+    keys = [_group_key(i, 0) for i in range(3)]
+    _resident(store, keys[0])
+    _resident(store, keys[1], FakeBlockStatus.HBM)  # a save in flight
+    _resident(store, keys[2])
+    assert m.refresh_chain(keys) == _LRU_F
+    assert all(e.pin_count == 0 for e in store.entries.values())
+    # Only k0 is refreshed as a run; the HBM entry and what follows are
+    # released unrefreshed (balanced pins).
+    assert _releases(store)[-1] == sub_hashes(keys[0], _LRU_F)[::-1]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_prepare_store_refreshes_skipped_resident_keys_only_when_on(on):
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=_LRU_F, lru_refresh_on_store=on)
+    keys = [_group_key(i, 0) for i in range(4)]
+    _resident(store, keys[0])
+    _resident(store, keys[1])
+    store.calls.clear()
+    out = m.prepare_store(keys, _ctx())
+    assert out.keys_to_store == keys[2:]
+    resident = sub_hashes(keys[0], _LRU_F) + sub_hashes(keys[1], _LRU_F)
+    assert _releases(store) == ([resident[::-1]] if on else [])
+    assert all(e.pin_count == 0 for e in store.entries.values())
+
+
+def test_prepare_store_does_not_refresh_remote_keys():
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=_LRU_F, lru_refresh_on_store=True)
+    keys = [_group_key(0, 0)]
+    _resident(store, keys[0], FakeBlockStatus.REMOTE)
+    store.calls.clear()
+    out = m.prepare_store(keys, _ctx())
+    assert out.keys_to_store == []
+    assert _releases(store) == []
+    # No pinned lookup ran: the refresh never saw the REMOTE key.
+    assert all(not c.args[2] for c in store.calls_named("lookup"))
+    assert all(e.pin_count == 0 for e in store.entries.values())
+
+
+def _finish_on_real_base(extra_config):
+    """The real connector scheduler on the real upstream base over a fake
+    store, with `extra_config`: one request of two full blocks and a partial
+    one (5, 6, 7) computed, then the tokens of its last step fill block 7
+    and it finishes before another schedule step, so only vLLM's
+    `request_finished` adds that block's key. Returns the scheduler, the
+    chains `refresh_chain` got (copied at the call) and the three keys."""
+    block = 16
+    manager = make_manager(FakeKVCacheStore())
+    refreshed: list[list] = []
+    manager.refresh_chain = lambda keys: refreshed.append(list(keys)) or len(keys)
+    spec, vllm_config, kv_cache_config = _make_scheduler_args(manager, block_size=block)
+    spec.extra_config = extra_config
+    sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+    req = _make_hashed_request("a", 2 * block + 1, block)
+    sched.on_new_request(req)
+    sched.get_num_new_matched_tokens(req, 0)
+    blocks = [KVCacheBlock(b) for b in (5, 6, 7, 8)]
+    sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), 0)
+    out = SchedulerOutput.make_empty()
+    out.scheduled_new_reqs = [SimpleNamespace(req_id="a", block_ids=([5, 6, 7, 8],))]
+    out.num_scheduled_tokens = {"a": 2 * block + 1}
+    sched.build_connector_meta(out)
+    assert len(sched._req_status["a"].group_states[0].offload_keys) == 2
+    # The last step fills block 7; the last token is sampled, not computed.
+    req.append_output_token_ids(list(range(1000, 1000 + block - 1)))
+    req.num_computed_tokens = 3 * block - 1
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    sched.request_finished(req)
+    keys = [make_offload_key(h, 0) for h in req.block_hashes[:3]]
+    return sched, refreshed, keys
+
+
+def test_lru_refresh_2_refreshes_the_chain_the_base_finish_completed():
+    """The refresh runs after vLLM's `request_finished`, so the chain holds
+    the key it adds for the block the last step completed."""
+    _, refreshed, keys = _finish_on_real_base({"lru_refresh": 2})
+    assert refreshed == [keys]
+
+
+@pytest.mark.parametrize("extra", [{}, {"lru_refresh": 1}])
+def test_finish_refreshes_nothing_without_lru_refresh_2_or_touch(extra):
+    _, refreshed, _ = _finish_on_real_base(extra)
+    assert refreshed == []
+
+
+def test_touch_on_finish_refreshes_at_finish_with_write_through():
+    _, refreshed, keys = _finish_on_real_base({"touch_on_finish": True})
+    assert refreshed == [keys]
+
+
+@pytest.mark.parametrize("lru_refresh", [0, 2])
+def test_write_back_touch_on_finish_refreshes_at_the_flush(lru_refresh):
+    """With write-back `touch_on_finish` alone refreshes at the request's
+    flush; with `lru_refresh: 2` the finish already refreshed it and the
+    flush does not again."""
+    sched, refreshed, keys = _finish_on_real_base(
+        {
+            "store_policy": {"mode": "write_back", "window_blocks": 2},
+            "touch_on_finish": True,
+            "lru_refresh": lru_refresh,
+        }
+    )
+    at_finish = [keys] if lru_refresh else []
+    assert refreshed == at_finish
+    sched.bind_gpu_block_pool(_pool([1, 2, 3, 5, 6, 7]))
+    sched.build_connector_meta(_finished_step({"a"}))
+    assert refreshed == at_finish
+    sched.bind_gpu_block_pool(_pool([5, 6, 7, 1]))
+    sched.build_connector_meta(_finished_step())
+    assert refreshed == (at_finish if lru_refresh else [keys])
+
+
+def test_block_granularity_refreshes_a_holder_when_its_chunks_store():
+    """Block granularity calls `on_flush` in each step a holder has a keyed
+    chunk near the free-queue head, and not for a holder with none there."""
+    flushed: list[str] = []
+    wb = WriteBackScheduler(
+        WriteBackPolicy(window_blocks=2, granularity="block"),
+        req_status={},
+        manager=MagicMock(),
+        blocks_per_chunk=1,
+        on_flush=flushed.append,
+    )
+    wb.bind_block_pool(
+        BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    )
+    # The free queue starts 1, 2, ...: "r" has block 1 in the window, "q"
+    # holds only block 5 (its block 2 carries no key, so it is not held).
+    keys, _ = _track(wb, "r", [1, 3])
+    assert wb._register("r")
+    q_keys, q_state = _track(wb, "q", [5, 2])
+    q_state.offload_keys = q_keys[:1]
+    assert wb._register("q")
+    _step(wb)
+    assert wb.allowed == {"r": {keys[0]}}
+    assert flushed == ["r"]
+    # Nothing keyed is left in the window: no refresh in the next step.
+    _step(wb)
+    assert flushed == ["r"]

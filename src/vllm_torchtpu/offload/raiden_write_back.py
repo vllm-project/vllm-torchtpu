@@ -186,8 +186,12 @@ class WriteBackScheduler:
         manager: RaidenOffloadingManager,
         blocks_per_chunk: int,
         storable_chunks: Callable[[Any], list[int]] | None = None,
+        on_flush: Callable[[str], None] | None = None,
     ) -> None:
         self.policy = policy
+        # Called with each held request whose chunks this step stores
+        # (`touch_on_finish` refreshes its host chain).
+        self._on_flush = on_flush
         self._req_status = req_status
         self._manager = manager
         self._blocks_per_chunk = blocks_per_chunk
@@ -429,6 +433,8 @@ class WriteBackScheduler:
         flush = self._near_eviction()
         for req_id in flush:
             self._unregister(req_id)
+            if self._on_flush is not None:
+                self._on_flush(req_id)
         c["flushed_requests"] += len(flush)
         c["held_requests"] = len(self.blocks)
         self._maybe_log()
@@ -505,6 +511,8 @@ class WriteBackScheduler:
             if keys:
                 allowed[req_id] = keys
                 c["stored_chunks"] += len(keys)
+                if self._on_flush is not None:
+                    self._on_flush(req_id)
             release |= self._forget_blocks(chunk_bids | bids)
         self.allowed = allowed
         self.urgent = urgent & allowed.keys()
