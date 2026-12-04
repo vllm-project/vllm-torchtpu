@@ -42,7 +42,6 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
     FP8,
     FP8_MAX,
     PAIR,
-    ROW_BUCKETS,
     _combine,
     _compact_vector,
     _Meta,
@@ -55,6 +54,7 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode.kernel import (
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_block
 
 FP4 = jnp.float4_e2m1fn
+ROW_BUCKETS = (16, 32, 48, 64, 80, 96)
 _PACK4 = 8
 _Q_BLOCK = 512
 _H_ALIGN = 512

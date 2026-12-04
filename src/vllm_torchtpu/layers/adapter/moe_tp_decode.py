@@ -703,8 +703,8 @@ def _make_op_body(
         m = _kernel_rows(n, statics.pad_rows, row_buckets)
         if m != n:
             # A decode bucket the kernel has no size for (4 and 8 from
-            # TPU_TOKEN_BUCKET_EXTRA, below its smallest size; 48, between
-            # sizes, with TPU_MOE_TP_DECODE_PAD_ROWS): run the kernel on `m`
+            # TPU_TOKEN_BUCKET_EXTRA, below its smallest size; a count between
+            # two sizes, with TPU_MOE_TP_DECODE_PAD_ROWS): run the kernel on `m`
             # rows, the extra rows trailing padding. The kernel skips rows >=
             # n_valid (admission requires TPU_MOE_SKIP_PADDED_TOKENS) and every
             # row is independent, so the first n rows are bit for bit the m-row
