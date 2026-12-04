@@ -361,6 +361,8 @@ if TYPE_CHECKING:
     TPU_QWEN4_HC_DECODE_UP_T: bool = False
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
 
 
 def env_with_choices(
@@ -2191,6 +2193,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
     "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
+    # Incremental block-table staging (layers/core/attention_metadata.py):
+    # track dirty rows per BlockTable and pack only mutated rows when geometry
+    # is unchanged.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC", default=False
+    ),
+    # Compare each of the first N incremental packs with a full pack and raise
+    # on any difference (0 = off).
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK", 0
+    ),
 }
 
 
