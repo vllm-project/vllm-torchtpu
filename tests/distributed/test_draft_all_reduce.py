@@ -120,6 +120,26 @@ def test_f4_takes_the_decode_buckets(monkeypatch):
         assert ("rh", mode) in _route(monkeypatch, target, rows), rows
 
 
+@pytest.mark.parametrize("rows", ROWS)
+def test_i4_codec_precedence(monkeypatch, rows):
+    """The c48 / c64 arm env (RH_F4_MIN_ROWS=256, CODEC=i4): the target op
+    sends RH buckets of >= 256 rows that tile (256 / 384 / 512) to i4 and every
+    other RH bucket (64..192, 320, 448) to i8; the draft op stays bf16."""
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS", 256,
+                        raising=False)
+    monkeypatch.setattr(par.envs, "TPU_TP_PALLAS_ALL_REDUCE_RH_F4_CODEC", "i4",
+                        raising=False)
+    target, draft = _bodies("i8f4")
+    rh = [c for c in _route(monkeypatch, target, rows) if c[0] == "rh"]
+    if RH_MIN <= rows <= RH_MAX:
+        want = "i4" if rows in (256, 384, 512) else "i8"
+        assert rh == [("rh", want)], (rows, rh)
+    else:
+        assert rh == [], (rows, rh)
+    d = _route(monkeypatch, draft, rows)
+    assert all(c[1] == "bf16" for c in d if c[0] == "rh"), d
+
+
 @pytest.mark.parametrize("rows,ok", [(0, True), (128, False), (255, False), (256, True), (384, True)])
 def test_f4_row_floor(monkeypatch, rows, ok):
     """TPU_TP_PALLAS_ALL_REDUCE_RH_F4_MIN_ROWS below 256 is refused (the
