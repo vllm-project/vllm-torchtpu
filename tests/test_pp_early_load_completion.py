@@ -744,7 +744,12 @@ def _transfer(monkeypatch, raiden=True, stage3=True, producer=True):
         TPURaidenConnector,
     )
 
-    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden" if stage3 else "zmq")
+    transport = "raiden" if stage3 else "zmq"
+    monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", transport)
+    # A test that monkeypatch.setattr()s this env on the envs module restores
+    # it into the module __dict__ on undo, which pins it for the rest of the
+    # session and hides setenv; set the attribute too.
+    monkeypatch.setattr(envs, "TPU_KV_RESHARD_TRANSPORT", transport, raising=False)
     connector = object.__new__(TPURaidenConnector)
     connector.use_raiden = raiden
     connector._kv_transfer_config = SimpleNamespace(is_kv_producer=producer)
