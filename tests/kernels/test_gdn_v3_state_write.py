@@ -424,19 +424,23 @@ def _run_real_kernel_verify_and_commit() -> None:
         shared_conv_granule_offset=conv_offset,
     )
 
+    # Snapshot the seed pool on the host before invoking `fused_conv1d_gdn`,
+    # which donates its `states` buffer on TPU.
+    pool_in_u16 = np.asarray(pool_in.view(jnp.uint16)).copy()
+
     # 1. Verify (`StateWrite.NONE`): outputs match full-window reference, pool
     # bytes are untouched bit-for-bit.
     pool_after_verify, verify_out = wrapper.fused_conv1d_gdn(
         qkv=qkv,
         b=b,
         a=a,
-        states=pool_in,
+        states=pool_in.copy(),
         batched_state_write=config.StateWrite.NONE,
         **common,
     )
     np.testing.assert_array_equal(
         np.asarray(pool_after_verify.view(jnp.uint16)),
-        np.asarray(pool_in.view(jnp.uint16)),
+        pool_in_u16,
     )
     qkv_np = np.asarray(qkv, np.float32)
     b_np = np.asarray(b, np.float32)
@@ -469,7 +473,7 @@ def _run_real_kernel_verify_and_commit() -> None:
         qkv=qkv,
         b=b,
         a=a,
-        states=pool_in,
+        states=pool_in.copy(),
         batched_state_write=config.StateWrite.LAST,
         window_lens=accepted_lens,
         batched_only=True,
@@ -479,7 +483,7 @@ def _run_real_kernel_verify_and_commit() -> None:
     for untouched_blk in (0, 3):
         np.testing.assert_array_equal(
             np.asarray(pool_after_commit[untouched_blk].view(jnp.uint16)),
-            np.asarray(pool_in[untouched_blk].view(jnp.uint16)),
+            pool_in_u16[untouched_blk],
         )
     got_ssm, got_conv = _read_pool_states_at_offset(
         pool_after_commit,
