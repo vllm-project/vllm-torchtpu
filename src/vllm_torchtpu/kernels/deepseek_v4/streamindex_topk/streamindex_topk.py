@@ -1473,6 +1473,8 @@ def _effective_row_lengths(
         "return_scores",
         "flat_scores",
         "flat_idxs",
+        "exchange_axis",
+        "exchange_pieces",
         "skip_empty_decode",
         "skip_empty_decode_chunked",
         "decode_pack",
@@ -1510,6 +1512,8 @@ def streamindex_topk(
     return_scores: bool = False,
     flat_scores: bool = False,
     flat_idxs: bool = False,
+    exchange_axis: str | None = None,
+    exchange_pieces: int = 0,
     skip_empty_decode: bool = False,
     skip_empty_decode_chunked: bool = False,
     final_sc_tie: tuple = (),
@@ -1583,6 +1587,13 @@ def streamindex_topk(
         them; ignored otherwise. Same values.
       flat_idxs: return the indices flat, `[max_num_tokens * k]`, the same
         way. Same values.
+      exchange_axis, exchange_pieces: with `flat_scores`, cut the chunks into
+        `exchange_pieces` (>= 2, dividing the chunk count) equal pieces and
+        all-to-all the flat scores of every piece but the last over
+        `exchange_axis` while later chunks' SparseCore top-k calls run: piece
+        `i`'s exchange is tied (an `optimization_barrier` on that call's row
+        lengths) before the top-k of the last chunk of piece `i + 1`.
+        Returned last, as a tuple, in piece order. Values are untouched.
       skip_empty_decode: when the batch has no decode (q_len 1) sequence --
         every step under speculative decoding, whose decode rows have q_len
         gamma + 1 and go to the MIXED pass -- branch at runtime around the two
@@ -2121,6 +2132,19 @@ def streamindex_topk(
         topk_idxs = []
         topk_scores_list = []
         tied = ()
+        exchanging = exchange_axis is not None
+        if exchanging and not (
+            return_scores
+            and flat_scores
+            and exchange_pieces >= 2
+            and num_chunks % exchange_pieces == 0
+        ):
+            raise ValueError(
+                f"exchange_pieces={exchange_pieces} needs return_scores, "
+                f"flat_scores and a divisor of the chunk count {num_chunks}."
+            )
+        piece_chunks = num_chunks // exchange_pieces if exchanging else 0
+        exchanged = []
         for m in range(num_chunks):
             # Group g holds chunk g's SparseCore top-k and chunk g+1's TensorCore
             # scoring, so the scheduler emits `sc(g).start, tc(g+1), sc(g).done`.
@@ -2199,10 +2223,27 @@ def streamindex_topk(
                     after=topk_idxs[-1] if topk_idxs else None,
                 )
             elif return_scores:
+                row_lengths = eff_row_lengths[start : start + chunk_len]
+                if (
+                    exchanging
+                    and m >= 2 * piece_chunks - 1
+                    and (m + 1) % piece_chunks == 0
+                ):
+                    piece = (m + 1) // piece_chunks - 2
+                    ex = _tiled_all_to_all(
+                        jnp.concatenate(
+                            topk_scores_list[
+                                piece * piece_chunks : (piece + 1) * piece_chunks
+                            ]
+                        ),
+                        exchange_axis,
+                    )
+                    row_lengths, ex = lax.optimization_barrier((row_lengths, ex))
+                    exchanged.append(ex)
                 chunk_topk_idxs, chunk_topk_scores = sparsecore_topk(
                     scores,
                     k,
-                    row_lengths=eff_row_lengths[start : start + chunk_len],
+                    row_lengths=row_lengths,
                     write_empty_rows=True,
                     scheduling_group_id=sc_group,
                     return_scores=True,
@@ -2250,6 +2291,8 @@ def streamindex_topk(
             assert scores_out.shape == (max_num_tokens * k,), scores_out.shape
         else:
             scores_out = scores_out[:max_num_tokens, :k]
+        if exchanging:
+            extra = (*extra, tuple(exchanged))
         return (out, scores_out, *extra)
 
     def _fast_path(_):
@@ -2289,6 +2332,52 @@ def streamindex_topk(
 SMALL_AG_MAX_TOKENS = 8
 
 
+def _tiled_all_to_all(x: jax.Array, axis_name: str) -> jax.Array:
+    """Rank `j` gets every rank's `j`-th block of the flat `x`, rank-major."""
+    return lax.all_to_all(x, axis_name, split_axis=0, concat_axis=0, tiled=True)
+
+
+def _split_bitmask_merge(
+    exchanged: tuple[jax.Array, ...],  # every piece but the last, exchanged
+    last_piece_scores: jax.Array,  # this rank's flat scores of the last piece
+    idxs: jax.Array,  # i32[T, k] this rank's local candidates
+    *,
+    k: int,
+    dcp_size: int,
+    axis_name: str,
+    scheduling_group_id: int | None,
+) -> jax.Array:
+    """The bitmask merge (stages 2-4 of the all-to-all merge) run per piece of
+    the tokens: each piece's exact top-k bitmasks on its own SparseCore call,
+    exchanged back, and all pieces' masks compacted as one buffer of
+    `pieces * dcp_size` token blocks, which is token order. Same result as the
+    merge over all tokens: every token's top-k reads only its own row."""
+    pieces = len(exchanged) + 1
+    tokens_per_block = idxs.shape[0] // (pieces * dcp_size)
+    slot_words = align_to(tokens_per_block * (k // 32), 1024)
+    masks = [
+        _tiled_all_to_all(
+            sparsecore_topk_dcp_bitmask(
+                recv,
+                k,
+                num_rows=tokens_per_block,
+                dcp_size=dcp_size,
+                slot_words=slot_words,
+                scheduling_group_id=scheduling_group_id,
+            ),
+            axis_name,
+        )
+        for recv in (*exchanged, _tiled_all_to_all(last_piece_scores, axis_name))
+    ]
+    return dcp_sc_compact.pack_owned_winners_bitmask(
+        jnp.concatenate(masks),
+        idxs,
+        dcp_size=pieces * dcp_size,
+        tokens_per_core=tokens_per_block,
+        slot_words=slot_words,
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -2319,6 +2408,7 @@ SMALL_AG_MAX_TOKENS = 8
         "flat_merge",
         "small_all_gather",
         "a2a_small_coll",
+        "exchange_pieces",
         "decode_pack",
         "decode_ring",
         "shared_meta",
@@ -2364,6 +2454,7 @@ def streamindex_topk_dcp(
     flat_merge: bool | None = None,
     small_all_gather: bool | None = None,
     a2a_small_coll: bool | None = None,
+    exchange_pieces: int | None = None,
     decode_pack: bool = False,
     decode_ring: int = 0,
     shared_meta: bool = False,
@@ -2498,6 +2589,14 @@ def streamindex_topk_dcp(
         and the slot `all_gather` as Pallas remote-DMA small collectives over
         flat 1-D HBM buffers instead of XLA collectives. Same bytes, same
         result.
+      exchange_pieces: bitmask all-to-all merge on a chunked bucket only: cut
+        the tokens into this many pieces of whole chunks (the largest power of
+        two up to it that divides the chunk count and the tokens into
+        `pieces * dcp_size` blocks; < 2 is off), exchange every piece but the
+        last while later chunks' local SparseCore top-k calls run
+        (`streamindex_topk(exchange_axis=...)`) and the last after them, and
+        merge each piece on its own SparseCore call. None reads
+        `TPU_DCP_INDEXER_A2A_SPLIT`. Same result.
       dcp_lane_ids: optional i32[dcp_size] sharded over `dcp_axis_name`,
         each shard holding its index on the mesh's other (lane) axis
         (`dcp_lane_operand`): the small collectives' peer addresses under the
@@ -2593,6 +2692,22 @@ def streamindex_topk_dcp(
             or q.shape[0] == chunk_tokens
         )
     )
+    if exchange_pieces is None:
+        exchange_pieces = _envs.TPU_DCP_INDEXER_A2A_SPLIT
+    num_chunks = (
+        q.shape[0] // chunk_tokens
+        if chunk_tokens is not None and q.shape[0] % chunk_tokens == 0
+        else 1
+    )
+    pieces = 1
+    if bitmask_a2a and not a2a_small_coll and not pin:
+        while (
+            pieces * 2 <= exchange_pieces
+            and num_chunks % (pieces * 2) == 0
+            and q.shape[0] % (pieces * 2 * dcp_size) == 0
+        ):
+            pieces *= 2
+    split_exchange = pieces > 1
     ov_leaves = tuple(overlap_args) if overlap_fn is not None else ()
     mov_leaves = tuple(merge_overlap_args) if merge_overlap_fn is not None else ()
 
@@ -2662,6 +2777,8 @@ def streamindex_topk_dcp(
             return_scores=not hist_merge,
             flat_scores=bool(flat_merge or a2a_small_coll or bitmask_a2a),
             flat_idxs=bitmask_a2a,
+            exchange_axis=dcp_axis_name if split_exchange else None,
+            exchange_pieces=pieces,
             skip_empty_decode=skip_empty_decode,
             skip_empty_decode_chunked=skip_empty_decode_chunked,
             final_sc_tie=tuple(ov_args[:1]) if pin else (),
@@ -2680,6 +2797,8 @@ def streamindex_topk_dcp(
         else:
             if hist_merge:
                 idxs = local
+            elif split_exchange:
+                idxs, scores, exchanged = local
             else:
                 idxs, scores = local
             ov_in = tuple(ov_args)
@@ -2722,6 +2841,18 @@ def streamindex_topk_dcp(
             tokens_per_core = q.shape[0] // dcp_size
             rank_1d = jnp.reshape(dcp_rank, (1,))
             merge_pinned = pin and merge_overlap_fn is not None
+            if split_exchange:
+                return _ret(
+                    _split_bitmask_merge(
+                        exchanged,
+                        scores[(pieces - 1) * scores.shape[0] // pieces :],
+                        idxs.reshape(q.shape[0], k),
+                        k=k,
+                        dcp_size=dcp_size,
+                        axis_name=dcp_axis_name,
+                        scheduling_group_id=global_scheduling_group_id,
+                    )
+                )
             if bitmask_a2a:
                 mask_words = k // 32
                 slot_words = align_to(tokens_per_core * mask_words, 1024)

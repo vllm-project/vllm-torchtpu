@@ -405,6 +405,34 @@ def test_bitmask_a2a_merge_matches_the_all_gather_merge(
 
 @pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
+@pytest.mark.parametrize("chunk_tokens", [32, 64, 128])
+@pytest.mark.parametrize("pieces", [2, 4])
+def test_split_exchange_matches_the_whole_bitmask_merge(
+    dcp_size, chunk_tokens, pieces, monkeypatch
+):
+    """Exchanging and merging pieces of the tokens apart must give the merge
+    over all of them, slot for slot."""
+    _need_devices(dcp_size)
+    monkeypatch.setenv("TPU_DCP_INDEXER_BITMASK_A2A", "1")
+    jax.clear_caches()
+    _, args, kwargs = _dcp_case(dcp_size, 13)
+    kwargs.update(chunk_tokens=chunk_tokens, a2a_merge=True)
+
+    def num_a2a(n):
+        hlo = streamindex_topk_dcp.lower(*args, **kwargs, exchange_pieces=n).as_text()
+        return len(re.findall(r"all[_-]to[_-]all", hlo))
+
+    # A score and a mask exchange per extra piece; a two-chunk bucket takes 2.
+    used = min(pieces, Q_LEN // chunk_tokens)
+    assert num_a2a(pieces) == num_a2a(0) + 2 * (used - 1), "pieces not exchanged"
+
+    whole = np.asarray(streamindex_topk_dcp(*args, **kwargs, exchange_pieces=0))
+    split = np.asarray(streamindex_topk_dcp(*args, **kwargs, exchange_pieces=pieces))
+    np.testing.assert_array_equal(split, whole)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 4, 8])
 def test_all_to_all_round_trip_preserves_token_order(dcp_size):
     """The a2a scatter and the all-gather restore must agree on block order;
     if they do not, every rank merges a full, plausible, wrong token."""

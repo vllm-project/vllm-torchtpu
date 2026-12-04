@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     TPU_STREAMIDX_SMALL_BUCKET_BKVP: int | None = None
     TPU_STREAMIDX_SMALL_BUCKET_TOKENS: int = 64
     TPU_IDX_TOPK_SCHED_GROUPS: bool = False
+    TPU_DCP_INDEXER_A2A_SPLIT: int = 0
     TPU_DCP_RANK_OPERAND: bool = False
     TPU_SC_TOPK_COST_BYTES: int = 0
     VLLM_TPU_INDEXER_KV_CACHE_MODE: str = "sal"
@@ -2238,6 +2239,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one XLA scheduling group (fixed per-layer id), so the scheduler can run
     # q_b_proj while the TensorCore waits on the top-k. Same values.
     "TPU_IDX_TOPK_SCHED_GROUPS": env_bool("TPU_IDX_TOPK_SCHED_GROUPS"),
+    # Bitmask all-to-all indexer merge on a chunked (prefill) bucket: cut the
+    # tokens into this many pieces of whole chunks and exchange each piece's
+    # candidate scores while later chunks' SparseCore top-k calls run, instead
+    # of all of them after the last call; each piece merged on its own
+    # SparseCore call. 0 or 1 = off. Same values.
+    "TPU_DCP_INDEXER_A2A_SPLIT": env_nonnegative_int("TPU_DCP_INDEXER_A2A_SPLIT", 0),
     # DCP Pallas ops (indexer K write + top-k, sparse MLA) take this rank's
     # DCP index as a sharded int32 operand instead of learning it from an
     # all_to_all of an iota once per program (~8 us on 2x2x2 TP16xDCP16,
