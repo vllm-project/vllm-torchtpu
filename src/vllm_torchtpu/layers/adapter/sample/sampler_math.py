@@ -29,7 +29,11 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 
 def apply_temperature(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
     safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-    return logits / safe_temperatures
+    # Divide in float32 and round once to the logits dtype. Compiled TPU
+    # programs do not all round a bfloat16 division the same way, and at a
+    # top-k cut one bfloat16 ulp decides whether two logits tie.
+    quotient = logits.to(torch.float32) / safe_temperatures.to(torch.float32)
+    return quotient.to(logits.dtype)
 
 
 def sample_from_logits_impl(
