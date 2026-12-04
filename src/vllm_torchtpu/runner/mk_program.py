@@ -2248,10 +2248,12 @@ class CutOp(ProgramOp):
         else:
             self.info["index_pools"] = "copied back" if self.split_op else "donated"
 
-    # Operand roles TPU_MK_CUT_OPLOOP neither snapshots nor restores: weights
-    # and experts the op only reads, and the pools, where the op writes the
-    # step's own pages (the same bytes on every call from the same state).
-    OPLOOP_KEEP_ROLES = frozenset({"expert", "weight", "pool", "index"})
+    # Operand roles TPU_MK_CUT_OPLOOP neither snapshots nor restores: weights,
+    # experts and the engine tensors taken in place, which the op only reads
+    # (mk_alias.check_engine refuses a module that may write one), and the
+    # pools, where the op writes the step's own pages (the same bytes on every
+    # call from the same state).
+    OPLOOP_KEEP_ROLES = frozenset({"expert", "weight", "engine", "pool", "index"})
 
     def _oploop_first(self) -> bool:
         """Whether this call is the first served one and phases are set for it
