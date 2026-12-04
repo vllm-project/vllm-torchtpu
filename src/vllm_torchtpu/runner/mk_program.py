@@ -3770,7 +3770,8 @@ class CutOp(ProgramOp):
         """The step pack of this call: each step table as the fill laid it
         (its build values where the fill lays none), back to back, then the
         pack's tail. The first eager call refuses a member of another length
-        or dtype than its place."""
+        or dtype than its place, and logs as STEP_PACK_FILL the members the
+        fill laid and those left at their build values."""
         sp = self.step_pack
         assert sp is not None
         parts = []
@@ -3778,6 +3779,14 @@ class CutOp(ProgramOp):
             v = dyn.get(n)
             parts.append(sp["defaults"][n] if v is None else v.reshape(-1))
         if not sp["checked"] and not torch.compiler.is_compiling():
+            line = {
+                "rank": self.rank,
+                "members": len(sp["members"]),
+                "filled": sum(1 for n, _ln in sp["members"] if n in dyn),
+                "build_values": [n for n, _ln in sp["members"] if n not in dyn],
+            }
+            self.info["step_pack_fill"] = line
+            logger.info("STEP_PACK_FILL %s", json.dumps(line))
             bad = [
                 (n, tuple(v.shape), str(v.dtype))
                 for (n, ln), v in zip(sp["members"], parts)
