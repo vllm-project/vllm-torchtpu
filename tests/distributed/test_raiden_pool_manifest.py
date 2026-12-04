@@ -1099,6 +1099,48 @@ def test_glm_manifest_rejects_bad_sparsecore_geometry(overrides, message):
         )
 
 
+def test_glm_manifest_admits_seq_along_lane_indexer_as_whole_pages():
+    named = glm_named_kv_caches(idx_shape=(16, 33, 4, _GLM_BLOCK_SIZE))
+
+    def build(**kwargs):
+        return rpm.build_glm_mla_pool_manifest(
+            named_kv_caches=named,
+            raw_tensors=(),
+            block_size_tokens=_GLM_BLOCK_SIZE,
+            **kwargs,
+        )
+
+    (pool,) = build(indexer_seq_along_lane=True).pools_of_class(rpm.TAG_DSA_IDX)
+    page_bytes = 33 * 4 * _GLM_BLOCK_SIZE
+    assert pool.block_stride_bytes == page_bytes
+    assert [(region.unit_bytes, region.num_units) for region in pool.regions] == [
+        (page_bytes, 1)
+    ]
+    with pytest.raises(rpm.ManifestError, match="KV block size"):
+        build()
+
+
+def test_glm_manifest_rejects_packed_row_indexer_declared_seq_along_lane():
+    # At block size 256 the packed-row record width (256) equals the block
+    # size, so only the row count tells the two layouts apart.
+    named = glm_named_kv_caches(block_size_tokens=256, idx_shape=(16, 64, 4, 256))
+    with pytest.raises(rpm.ManifestError, match="64 rows of 4, not a SEQ_ALONG_LANE"):
+        rpm.build_glm_mla_pool_manifest(
+            named_kv_caches=named,
+            raw_tensors=(),
+            block_size_tokens=256,
+            indexer_seq_along_lane=True,
+        )
+    named = glm_named_kv_caches(block_size_tokens=256, idx_shape=(16, 33, 4, 256))
+    (pool,) = rpm.build_glm_mla_pool_manifest(
+        named_kv_caches=named,
+        raw_tensors=(),
+        block_size_tokens=256,
+        indexer_seq_along_lane=True,
+    ).pools_of_class(rpm.TAG_DSA_IDX)
+    assert pool.block_stride_bytes == 33 * 4 * 256
+
+
 def test_glm_manifest_rejects_rank3_indexer_cache():
     # Only the MLA caches have a SparseCore layout.
     named = glm_named_kv_caches()
