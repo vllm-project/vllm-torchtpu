@@ -78,15 +78,18 @@ def _requests(prompts=()):
 
 
 def _new(rid, computed, prompt_len):
+    # vLLM 0.34 sends a fresh request's prompt list as its prefill ids too.
+    prompt = [0] * prompt_len
     return NewRequestData(
         req_id=rid,
-        prompt_token_ids=[0] * prompt_len,
+        prompt_token_ids=prompt,
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
         block_ids=([],),
         num_computed_tokens=computed,
         lora_request=None,
+        prefill_token_ids=prompt,
     )
 
 
@@ -322,7 +325,6 @@ def _sampled(so, tokens):
     req_ids = list(so.num_scheduled_tokens)
     return ModelRunnerOutput(
         req_ids=req_ids,
-        req_id_to_index={r: i for i, r in enumerate(req_ids)},
         sampled_token_ids=[tokens] * len(req_ids),
     )
 

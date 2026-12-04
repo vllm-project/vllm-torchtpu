@@ -35,10 +35,10 @@ rather than an error:
    reading DCP, so the producer and consumer would disagree on the page owner.
    (``_raiden_glm_admission_topology`` refuses a consumer with both DP and TP
    above 1, so DCP above 1 cannot reach it there.) The check covers an engine
-   one of whose connectors runs that worker: a ``TPUConnector`` whose Raiden
-   backend is on (always for ``TPURaidenConnector``), on its own or as a
-   MultiConnector child, whatever its role. An engine whose connectors are all
-   others, an offload connector for example, never runs that naming. The check
+   one of whose connectors runs that worker: a ``TPURaidenConnector`` (or
+   ``TPUConnector``, its alias), on its own or as a MultiConnector child,
+   whatever its role. An engine whose connectors are all others, an offload
+   connector for example, never runs that naming. The check
    leaves PCP > 1 alone: pcp_validation.py refuses DCP with PCP on the default
    PCP path, and under the PCP manager every Raiden admission topology refuses
    a PCP > 1 consumer, and a PCP > 1 producer with DP > 1, so no name drops the
@@ -120,9 +120,10 @@ def _raiden_connector(vllm_config: Any) -> str | None:
     """The class name of the engine's first connector that runs
     ``TPURaidenConnectorWorker``, or None.
 
-    The classes are resolved as vLLM resolves them, MultiConnector children
-    on the configs MultiConnector builds them from, and a ``TPUConnector`` is
-    judged by the backend choice it makes itself.
+    The classes are resolved as vLLM resolves them, and MultiConnector
+    children on the configs MultiConnector builds them from. Every
+    ``TPURaidenConnector`` runs that worker; ``TPUConnector`` names the same
+    class.
     """
     # Deferred: the connector modules are heavy, and only an attention-DP
     # engine with DCP and a KV transfer config gets here.
@@ -132,8 +133,7 @@ def _raiden_connector(vllm_config: Any) -> str | None:
     )
 
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
-        TPUConnector,
-        _use_raiden_connector,
+        TPURaidenConnector,
     )
 
     connector_cls = KVConnectorFactory.get_connector_class(
@@ -144,9 +144,7 @@ def _raiden_connector(vllm_config: Any) -> str | None:
             if (name := _raiden_connector(child)) is not None:
                 return name
         return None
-    if issubclass(connector_cls, TPUConnector) and (
-        connector_cls.force_raiden_connector or _use_raiden_connector(vllm_config)
-    ):
+    if issubclass(connector_cls, TPURaidenConnector):
         return connector_cls.__name__
     return None
 
