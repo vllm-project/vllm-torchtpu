@@ -300,6 +300,8 @@ class TestCheckpointUnquantizedLayersQuantizeOnLoad:
         assert linear_layer.weight.dtype == torch.float8_e4m3fn
         assert linear_layer.weight.shape == (64, 32)
         assert linear_layer.weight_scale.shape == (32,)
+        weight = linear_layer.weight
+        assert weight.untyped_storage().nbytes() == weight.numel()
 
         monkeypatch.setattr(
             "vllm_torchtpu.layers.adapter.quantization.fp8.quantized_matmul",

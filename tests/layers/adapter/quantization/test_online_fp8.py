@@ -341,6 +341,63 @@ def test_existing_jax_matmul_accepts_online_weights(keep_layout, monkeypatch, sc
     assert (result.float() - reference).norm() / reference.norm() < 0.06
 
 
+def _owns_exact_storage(param):
+    return param.untyped_storage().nbytes() == param.numel() * param.element_size()
+
+
+@pytest.mark.parametrize("scheme", ["per_channel", "per_tensor"])
+@pytest.mark.parametrize("keep_layout", [False, True])
+def test_quantized_weight_owns_its_storage(keep_layout, scheme):
+    layer = linear(make_config(weight_scheme=scheme))
+    setattr(layer, KEEP_VLLM_LAYOUT_ATTR, keep_layout)
+    loader = layer.weight.weight_loader
+    layer.weight.weight_loader(layer.weight, torch.ones(16, 32, dtype=torch.bfloat16))
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    # Not an FP8 view over the front half of the BF16 checkpoint storage.
+    assert _owns_exact_storage(layer.weight)
+    assert _owns_exact_storage(layer.weight_scale)
+    assert layer.weight.weight_loader is loader
+
+
+def test_direct_reload_keeps_checkpoint_storage(monkeypatch):
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    monkeypatch.setattr(fp8, "direct_reload_enabled", lambda: True)
+    layer = linear(make_config())
+    param = layer.weight
+    storage = param.untyped_storage()
+    data_ptr, nbytes = storage.data_ptr(), storage.nbytes()
+    layer.weight.weight_loader(layer.weight, torch.ones(16, 32, dtype=torch.bfloat16))
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight is param
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert layer.weight.untyped_storage().data_ptr() == data_ptr
+    assert layer.weight.untyped_storage().nbytes() == nbytes
+
+
+@pytest.mark.parametrize("block", [None, [16, 32]])
+def test_fp8_checkpoint_weight_keeps_its_parameter(block):
+    # Same element size on both sides: nothing to free, so the checkpoint
+    # parameter object is kept and left unmarked.
+    config = VllmFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=block,
+    )
+    layer = linear(config)
+    param = layer.weight
+    assert param.dtype == torch.float8_e4m3fn
+    param.data.copy_(torch.ones(16, 32).to(torch.float8_e4m3fn))
+    for name, scale in layer.named_parameters():
+        if name != "weight":
+            scale.data.fill_(0.5)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert layer.weight is param
+    assert layer.weight.dtype == torch.float8_e4m3fn
+    assert not getattr(layer.weight, "requantization_source", False)
+
+
 def test_pcp_parameter_contract():
     from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
         VllmGatedDeltaNetAttention,
