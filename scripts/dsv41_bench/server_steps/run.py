@@ -236,6 +236,10 @@ def main() -> None:
     )
     if args.suite != "anchor" and decode:
         buckets = list(DECODE_BUCKETS)
+    # A bucket the steady verify rows fit (e.g. 160: 8 x 160 rows are a
+    # vocab-parallel head slice size, which 240 and 256 are not).
+    extra = os.environ.get("DSV41_EXTRA_COMPILE_SIZES", "")
+    buckets = sorted({*buckets, *(int(s) for s in extra.split(",") if s.strip())})
     env.update(
         TP="1",
         DP=str(scenario.dp_size),
