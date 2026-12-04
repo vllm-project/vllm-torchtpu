@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import jax
@@ -73,6 +74,9 @@ def gdn_rec(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
     Rows run in `_row_order`, each head's update in vregs (`_head_update`); the raw
     outputs are staged in `mix` and gated-normed for all rows after the loop.
     """
+    if _k8_rec_skip(ctx):
+        gdn_rec_kskip(ctx, gp, u, ybuf, slot)
+        return
     ex = ctx.ex
     scr = ctx.scr
     B, T, VER = ex.B, ex.T, ex.VER
@@ -501,3 +505,94 @@ def gdn_rec_chunked(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> None:
             rows(NF * CB, TR, s)
         if "gdn_state" not in skip:
             rec_chunk(ctx, gp, o, NF, s, True).start()
+
+
+# HIX-KERN K8 (`VLLM_TPU_MK_KERN_REC_SKIP`, default off): under live-row mode 1
+# (`ExecSpec.live_rows == 1`, `VER=True`), skips pad requests' recurrence work
+# using static per-request row offsets guarded by `pl.when(live)`.
+KERN_REC_SKIP_ENV = "VLLM_TPU_MK_KERN_REC_SKIP"
+# (B, T, vh) per traced flag-on recurrence (tests / engagement).
+GDN_KSKIP_TRACES: list[tuple[int, int, int]] = []
+
+
+def rec_skip_enabled() -> bool:
+    """Reader for `VLLM_TPU_MK_KERN_REC_SKIP` (default off; strict bool)."""
+    value = os.environ.get(KERN_REC_SKIP_ENV, "").strip().lower()
+    if value in ("", "0", "false"):
+        return False
+    if value in ("1", "true"):
+        return True
+    raise ValueError(
+        f"{KERN_REC_SKIP_ENV}={value!r}: must be unset, 0/false, or 1/true"
+    )
+
+
+def _k8_rec_skip(ctx: Any) -> bool:
+    return (
+        rec_skip_enabled()
+        and int(getattr(ctx.ex, "live_rows", 0)) == 1
+        and bool(ctx.ex.VER)
+        and "live_rows" in ctx.extra
+    )
+
+
+def gdn_rec_kskip(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None:
+    """Verify-row `gdn_rec` with pad requests skipped under `pl.when`."""
+    del u
+    ex = ctx.ex
+    scr = ctx.scr
+    B, T = ex.B, ex.T
+    kh, vh, KD, VD = gp.kh, gp.vh, gp.KD, gp.VD
+    QKV, Z, BA, A_OFF = gp.QKV, gp.Z, gp.BA, gp.A_OFF
+    l2_eps = gp.l2_eps
+    recb, sb = scr["recb"], scr["sbuf"]
+    alog = ctx.sm(slot, "alog")[0, :vh]
+    dtb = ctx.sm(slot, "dtb")[0, :vh]
+    gnw = ctx.sm(slot, "gnorm")[0, :].astype(BF16)
+    expand = vh // kh
+    assert B % T == 0, (B, T)
+    GDN_KSKIP_TRACES.append((B, T, vh))
+
+    def cols(x):
+        xc = jnp.swapaxes(jnp.broadcast_to(x[:, None, :], (kh, VD, KD)), 1, 2)
+        return jnp.broadcast_to(xc[:, None], (kh, expand, KD, VD)).reshape(vh, KD, VD)
+
+    def rows(s_: int) -> None:
+        for t_ in range(T):
+            b = s_ * T + t_
+            urow_ = scr["ub"][s_, t_ : t_ + 1, :]
+            q = urow_[0, : kh * KD].reshape(kh, KD)
+            k = urow_[0, kh * KD : 2 * kh * KD].reshape(kh, KD)
+            v = urow_[0, 2 * kh * KD :].reshape(vh, VD)
+            src = b if t_ == 0 else b - 1
+            q = q * lax.rsqrt(jnp.sum(q * q, axis=-1, keepdims=True) + l2_eps)
+            q = q * KD**-0.5
+            k = k * lax.rsqrt(jnp.sum(k * k, axis=-1, keepdims=True) + l2_eps)
+            qc, kc_ = cols(q), cols(k)
+            beta = round_bf16(jax.nn.sigmoid(ybuf[b, BA : BA + vh]))
+            a = ybuf[b, A_OFF : A_OFF + vh]
+            decay = -jnp.exp(alog) * jax.nn.softplus(a + dtb)
+            sb[...] = (
+                recb[src * vh : (src + 1) * vh].astype(F32)
+                * jnp.exp(decay)[:, None, None]
+            )
+            pred = jnp.sum(sb[...] * kc_, axis=1)
+            delta = (v - pred) * beta[:, None]
+            sb[...] = sb[...] + kc_ * delta[:, None, :]
+            out = round_bf16(jnp.sum(sb[...] * qc, axis=1))
+            recb[b * vh : (b + 1) * vh] = sb[...].astype(BF16)
+            val = out * lax.rsqrt(
+                jnp.mean(out * out, axis=-1, keepdims=True) + gp.eps
+            )
+            val = (gnw[None, :] * val.astype(BF16)).astype(F32)
+            zz = ybuf[b, QKV : QKV + Z].reshape(vh, VD)
+            scr["mix"][b, :Z] = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(Z)
+
+    for s in range(B // T):
+        live = ctx.extra["live_rows"][s * T] != 0
+        pl.when(live)(lambda s=s: rows(s))
+
+        @pl.when(jnp.logical_not(live))
+        def _(s=s):
+            for t_ in range(T):
+                scr["mix"][s * T + t_, :Z] = jnp.zeros((Z,), scr["mix"].dtype)
