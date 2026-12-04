@@ -632,3 +632,19 @@ def test_relane_counts_matches_the_reshape(count_at):
     want = words[:, count_at : count_at + ep * g].reshape(ep, ep, g)
     np.testing.assert_array_equal(np.asarray(got)[:, :, :g], want)
     np.testing.assert_array_equal(np.asarray(got)[:, :, g:], 0)
+
+
+def test_tile_height_ladders():
+    """An int override is an equally spaced ladder; a tuple is taken as the
+    heights themselves, which must rise to the tile height in whole blocks."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
+        DECODE_HEIGHT_RUNGS,
+        tile_height_rungs,
+    )
+
+    assert tile_height_rungs(128) == (64, 128)
+    assert tile_height_rungs(128, 4) == (32, 64, 96, 128)
+    assert tile_height_rungs(128, DECODE_HEIGHT_RUNGS) == DECODE_HEIGHT_RUNGS
+    for bad in ((64, 16, 128), (16, 64), (16, 16, 128), (15, 128), (0, 128)):
+        with pytest.raises(ValueError):
+            tile_height_rungs(128, bad)
