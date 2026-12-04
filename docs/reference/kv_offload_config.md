@@ -32,3 +32,15 @@ What it costs and changes:
   - The HBM reserve counts the rows only. The pack and unpack programs also build gathered temporaries, up to their largest bucket of `bucket_len(N)` block-row pairs (precompile and a step that moves more than one part reach it), and the reserve leaves those out.
   - The reserve applies only when the KV cache budget is profiled. With `--kv-cache-memory-bytes` or `--num-gpu-blocks-override`, the KV pool size is set directly and the rows are not taken out of it, so leave room for them yourself.
 - **Layouts it refuses.** The connector raises at startup when the layout registers one array per block already (a single-shape cache, see `VLLM_TPU_BLOCK_MAJOR_KV`). The runner raises when the layout reads the KV cache budget while it builds its KV cache specs (hybrid attention plus Mamba).
+
+## Host-store tuning keys
+
+The connector also reads optional host-store tuning keys. Each key is off by default: a config without them keeps the connector's default behavior. The connector parses them into `HostStoreTuning` (`vllm_torchtpu/offload/raiden_store.py`) when it starts, and a bad value or a key whose required key is missing raises at startup.
+
+When any key is set, the scheduler logs `host-store tuning on:` with the keys that differ from their defaults.
+
+Values can be JSON values or strings as an environment variable would carry them: an integer key takes an int or its decimal string (`3`, `"3"`), and a boolean key takes a bool or one of `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. A missing key, `null` or `""` reads as the default.
+
+### Keys
+
+No key yet: each key comes with the change that adds its mechanism.
