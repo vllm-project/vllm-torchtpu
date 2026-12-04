@@ -47,7 +47,7 @@ from vllm_torchtpu.megakernel.models.qwen38 import Qwen38Geometry
 from vllm_torchtpu.megakernel.spec import ModelSpec
 
 from .qwen38_weights import _hc_mix_operands, _lin_in, _shared, kn
-from .weight_collector import pack_expert_views_layer
+from .weight_collector import get_routed_experts, pack_expert_views_layer
 
 
 def own_operand(t: torch.Tensor) -> torch.Tensor:
@@ -140,6 +140,78 @@ def pack_tail_operands(
             scales.append(s)
         w[name] = blk[None]
     return w, hc.hc_norm.weight.data, torch.cat(scales) if fp8 else None
+
+
+def copy_slot_owners(me: int, R: int, copies: int) -> list[int]:
+    """Owner rank of each copy slot `k` of rank `me` (`default_eplb_cores`)."""
+    return [(me + 1 + k % (R - 1)) % R for k in range(copies)]
+
+
+def _all_gather_rows(t: torch.Tensor) -> torch.Tensor:
+    """`[R * n, ...]`: every TP rank's `t` `[n, ...]`, in rank order (FP8 as bytes)."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    if t.dtype == torch.float8_e4m3fn:
+        return _all_gather_rows(t.view(torch.uint8)).view(torch.float8_e4m3fn)
+    return tensor_model_parallel_all_gather(t.contiguous(), dim=0)
+
+
+def expert_copy_operands(
+    mlps: list[Any],
+    gi: Any,
+    R: int,
+    copies: int,
+    es_own: torch.Tensor,
+    me: int | None = None,
+    gather: Any = None,
+) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], torch.Tensor, Any]:
+    """This rank's `copies` redundant-copy slots per layer (VLLM_TPU_MK_EXPERT_COPIES).
+
+    Slot `k` of rank `r` in kernel layer `j` holds expert `(j + k) % ER` of rank
+    `(r + 1 + k % (R - 1)) % R`, as `default_eplb_cores` places it (the `ecopy` codes
+    the kernel routes by come from the same table). Every rank sends its experts
+    `(j + k) % ER`, `k < copies`, in one all-gather per layer and per tensor, and keeps
+    its slots' rows: byte copies of the FP8 weights and of the F32 scales.
+
+    Returns `e13x` (one `[copies, H, 2 IR]` per layer), `e2x` (one `[copies, IR, H]`
+    per layer), `esx` `[L * copies, 1, 2 IR + H]` (the 3-D operand form of
+    `[L, copies, 1, X]`) and the `ecopy` rows `[L, E]`. The big copies stay per layer,
+    so the copies never exist twice. `me` / `gather` default to the TP group's rank and
+    all-gather (tests pass their own).
+    """
+    import dataclasses
+
+    import numpy as np
+
+    from vllm_torchtpu.megakernel.models.qwen35 import default_eplb_cores
+
+    if me is None:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        me = get_tp_group().rank_in_group
+    gather = gather or _all_gather_rows
+    ER = gi.E // R
+    assert 0 < copies < ER, (copies, ER)
+    keep = [o * copies + k for k, o in enumerate(copy_slot_owners(me, R, copies))]
+    e13x, e2x, esx = [], [], []
+    for j, mlp in enumerate(mlps):
+        experts = get_routed_experts(mlp)
+        dev = experts.w13_weight.device
+        send = torch.tensor([(j + k) % ER for k in range(copies)], device=dev)
+        keep_t = torch.tensor(keep, device=dev)
+        e13x.append(gather(experts.w13_weight.data[send])[keep_t])
+        e2x.append(gather(experts.w2_weight.data[send])[keep_t])
+        esx.append(gather(es_own[j][send])[keep_t])
+    gl = dataclasses.replace(gi, L=len(mlps), e_slots=ER + copies, moe_tp=False)
+    cores = default_eplb_cores(gl, R)  # host lists (no device arrays)
+    ecopy = np.asarray(
+        [
+            planner.encode_ecopy(gl.E, ER, ER + copies, False, cores[j])
+            for j in range(gl.L)
+        ],
+        np.float32,
+    )
+    return tuple(e13x), tuple(e2x), torch.cat(esx), ecopy
 
 
 def pack_wholestep_operands(
@@ -243,6 +315,13 @@ def pack_wholestep_operands(
         e2.append(b_)
         es.append(c)
     w["e13"], w["e2"], w["es"] = tuple(e13), tuple(e2), torch.stack(es)
+    if "e13x" in p.weight_decls:  # spec expert_slots: copies of other ranks' experts
+        copies = p.weight_decls["e13x"].lead_dims[0]
+        w["e13x"], w["e2x"], w["esx"], ecopy = expert_copy_operands(
+            [layer.mlp for layer in layers], gi, ex.R, copies, w["es"]
+        )
+        for j in range(L):
+            row("ecopy", j, torch.from_numpy(ecopy[j]).to(dev))
     for j, layer in enumerate(layers):
         row("moe_hcn", j, layer.mlp_hyper_connection.hc_norm.weight.data)
         row("sh_gate", j, layer.mlp.shared_expert_gate.weight.data)
@@ -275,12 +354,14 @@ def pack_wholestep_operands(
             out.append(smalls)
         elif name == "final_norm":
             out.append(torch.zeros((1, g.NHC * g.H), dtype=torch.float32, device=dev))
-        elif name in ("e13", "e2"):
+        elif name in ("e13", "e2", "e13x", "e2x"):
             out.extend(w[name])
         elif (
             name == "es"
         ):  # [L, EW, 1, X] -> 3-D [L*EW, 1, X]; the call reshapes it back
             out.append(w[name].reshape(-1, *w[name].shape[2:]))
+        elif name == "esx":  # already 3-D [L * copies, 1, X]; the call reshapes it
+            out.append(w[name])
         else:
             nt, tk = p.nt[name], p.tk[name]
             t = w[name]

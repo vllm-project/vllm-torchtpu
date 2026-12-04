@@ -23,7 +23,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .context import MoEEmit
-from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_vec
+from .dedup import (
+    dedup_ecopy,
+    dedup_local,
+    dedup_local_slots,
+    dedup_local_vec,
+    dedup_vec,
+)
 from .ring import fetch_e, fetch_loop
 from .rowbucket import rb_tables
 from .topk import route_topk
@@ -91,6 +97,8 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
         n_tot, n_hit, n_cp = dedup_vec(m, NCP, MROW, nb_picks)
     if mp.dedup_vec:
         n_hit = dedup_local_vec(m)
+    elif mp.copy_rounds:  # copies placed in vector code: marked picks with slots
+        n_hit = dedup_local_slots(m)
     elif ECOPY:
         n_hit = dedup_ecopy(m, VEC, slot_ec, stamp, n_tot, n_hit, n_cp)
     else:

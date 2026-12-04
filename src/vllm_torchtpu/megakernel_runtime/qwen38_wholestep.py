@@ -42,7 +42,12 @@ from vllm_torchtpu.megakernel.wholestep.qsa_full_c import UNION_STATS_REQS
 
 from .qwen38_segment_call import T_VERIFY
 from .qwen38_wholestep_cache import QSALayerCache
-from .qwen38_wholestep_call import indexed_options, union_stats_on, wholestep_tiles
+from .qwen38_wholestep_call import (
+    expert_slots,
+    indexed_options,
+    union_stats_on,
+    wholestep_tiles,
+)
 
 logger = init_logger(__name__)
 
@@ -226,6 +231,8 @@ class Qwen38WholeStep(nn.Module):
                     **indexed_options(),
                 ),
                 hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+                # the main kernel only (the one-layer tail kernel keeps E / R slots)
+                expert_slots=expert_slots(g, R) if layers > 1 else 0,
             )
 
         self.L = len(ids)

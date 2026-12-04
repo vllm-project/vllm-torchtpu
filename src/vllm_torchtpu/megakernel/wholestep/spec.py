@@ -23,6 +23,7 @@ has the HC(MoE) sublayer. `L = 48` is the full model; the prototype uses `L = 8`
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -53,6 +54,7 @@ def wholestep_spec(
     tail: dict[str, Any] | None = None,
     hc_fp8: bool = False,
     gdn_prefetch: bool = False,
+    expert_slots: int = 0,
 ) -> ModelSpec:
     """`L` (a multiple of `att_every`) layers starting at a group boundary (layer 0 =
     GDN).
@@ -60,6 +62,9 @@ def wholestep_spec(
     `hc_fp8`: FP8 mix weights for the layers' HC(mixer) and HC(MoE) sublayers
     (`HCSublayer(fp8_weights=True)`); the tail's HC (`tail`) stays BF16.
     `gdn_prefetch` (`pool_gdn`): `Qwen38PoolGDN(state_prefetch=True)`.
+    `expert_slots`: routed-expert slots per rank (`MoEBlock` `e_slots`, 0: `E / R`);
+    above the rank's own `E / R` experts the slots hold copies of other ranks' experts
+    in their own operands (`split_copies`), placed per step by the MoE block.
 
     `indexed`: `QSAFullIndexedBlock` options (`max_groups`, `pages_per_seq`) — the
     indexer,
@@ -107,9 +112,18 @@ def wholestep_spec(
         mixer = SwitchSlot(
             "mixer", branches=(gdn, attn), branch_counts=(g.att_every - 1, 1)
         )
-    moe = HCSublayer(
-        Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hcl
-    )
+    if expert_slots:
+        gm = dataclasses.replace(gi, e_slots=expert_slots)
+        moe = HCSublayer(
+            Qwen38MoE(geometry=gm, moe_tp=False, split_copies=True),
+            ar_slot=1,
+            emit_residual=True,
+            **dict(hcl, inner_geometry=gm),
+        )
+    else:
+        moe = HCSublayer(
+            Qwen38MoE(geometry=gi, moe_tp=False), ar_slot=1, emit_residual=True, **hcl
+        )
     slots: tuple = (mixer, moe)
     if (
         tail is not None

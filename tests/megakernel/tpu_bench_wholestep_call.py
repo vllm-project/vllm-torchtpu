@@ -77,6 +77,58 @@ def _install_ledger() -> None:
     _k.build_scratch = wrapped
 
 
+def _field_smalls(ws, at, p, L, R, wstd, tp):
+    """`smalls` filled per field (same values on every rank) from a seed of the field name."""
+    import zlib
+
+    width = ws[at["smalls"][0]].shape[-1]
+    sm = np.zeros((L, 1, width), np.float32)
+    for name, (o, w) in p.smalls_layout.items():
+        rng = np.random.default_rng(zlib.crc32(name.encode()))
+        sm[:, 0, o : o + w] = rng.standard_normal((L, w)) * wstd
+    ws[at["smalls"][0]] = jax.device_put(jnp.asarray(np.tile(sm, (R, 1, 1))), tp)
+
+
+def _fill_copies(ws, at, p, sp, R, true_copies, tp):
+    """VLLM_TPU_MK_EXPERT_COPIES: the main kernel's `ecopy` codes in `smalls` (else they
+    are random and route nothing to the copies) and, with `true_copies`, the copy
+    operands filled with the experts `default_eplb_cores` places in their slots."""
+    import dataclasses
+
+    from vllm_torchtpu.megakernel import planner
+    from vllm_torchtpu.megakernel.models.qwen35 import default_eplb_cores
+
+    x = p.weight_decls["e13x"].lead_dims[0]
+    L = sp.config.L
+    gi = qwen38.FULL.inner(R, L)
+    er = gi.E // R
+    gl = dataclasses.replace(gi, e_slots=er + x, moe_tp=False)
+    cores = default_eplb_cores(gl, R)
+    codes = np.asarray(
+        [planner.encode_ecopy(gl.E, er, er + x, False, cores[j]) for j in range(L)],
+        np.float32,
+    )
+    o, w = p.smalls_layout["ecopy"]
+    sm = ws[at["smalls"][0]]  # [R * L, 1, width]
+    sm = sm.at[:, 0, o : o + w].set(jnp.asarray(np.tile(codes, (R, 1))))
+    ws[at["smalls"][0]] = jax.device_put(sm, tp)
+    if not true_copies:
+        return
+    for kind in ("e13", "e2"):
+        own, cp = at[kind], at[kind + "x"]
+        assert len(own) == len(cp) == L, (kind, len(own), len(cp))
+        for j in range(L):
+            src = ws[own[j]]  # [R * ER, T, tk, N] (every rank the same shard)
+            src = src.reshape(R, er, -1, src.shape[-1])  # [R, ER, K, N]
+            idx = jnp.asarray([(j + k) % er for k in range(x)])
+            ws[cp[j]] = jax.device_put(src[:, idx].reshape(R * x, *src.shape[2:]), tp)
+    es = ws[at["es"][0]]  # [R * L, ER, 1, X]
+    es = es.reshape(R, L, *es.shape[1:])
+    idx = jnp.asarray([[(j + k) % er for k in range(x)] for j in range(L)])
+    esx = es[:, jnp.arange(L)[:, None], idx]  # [R, L, x, 1, X]
+    ws[at["esx"][0]] = jax.device_put(esx.reshape(R * L, *esx.shape[2:]), tp)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--buckets", default="4,8,16")
@@ -129,6 +181,16 @@ def main():
     ap.add_argument("--save-res", default="",
                     help="directory: save the first call's residual output per bucket "
                          "(b<B>_ctx<ctx>.npy, F32) for an offline diff")
+    ap.add_argument("--true-copies", action="store_true",
+                    help="with VLLM_TPU_MK_EXPERT_COPIES and --same-ranks: each copy slot holds "
+                    "the expert default_eplb_cores places there (every rank has the same local "
+                    "experts, so a rank's own expert is the owner's), so the copies compute "
+                    "what their owners would; --save-res then diffs against a run without "
+                    "copies (numerics arm). Else the copy operands are random (timing only)")
+    ap.add_argument("--field-smalls", action="store_true",
+                    help="fill `smalls` per field from a field-name seed, so runs whose smalls "
+                    "layouts differ (VLLM_TPU_MK_EXPERT_COPIES adds `ecopy`) get the same values "
+                    "in every shared field (numerics arms; implied by --true-copies)")
     ap.add_argument("--fill-keys", action="store_true",
                     help="random FP8 in the requests' compressed-key and main-KV blocks (else "
                     "zeros: equal scores, attention of zeros), so a hash sees the selection")
@@ -157,6 +219,8 @@ def main():
     ap.add_argument("--ledger", action="store_true",
                     help="print each kernel's planned VMEM scratch (name, shape, dtype, MiB, phase)")
     a = ap.parse_args()
+    if a.true_copies and not (a.same_ranks and envs.VLLM_TPU_MK_EXPERT_COPIES):
+        ap.error("--true-copies needs --same-ranks and VLLM_TPU_MK_EXPERT_COPIES")
     _apply_removals(a.remove)
     if a.ledger:
         _install_ledger()
@@ -267,6 +331,7 @@ def main():
                 **indexed_options(B),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
+            expert_slots=wsc.expert_slots(g, R) if L > 1 else 0,
         )
         ex = ExecSpec(R=R, B=B, T=4, ctx=128, tiles=segment_tiles(B))
         specs = [spec]
@@ -298,15 +363,32 @@ def main():
             return jax.device_put(jnp.zeros(shape, dtype), tp)
 
         ws = []
-        for sp in specs:
+        at: dict[str, list[int]] = {}  # main spec: weight name -> positions in ws
+        for si, sp in enumerate(specs):
             _, info = kernel.make_step(mesh, sp, ex)
             p, wsh = info["plan"], info["wshape"]
             for n in p.w_names:
                 s = wsh[n]
-                if kernel.is_tupled_weight(s):
+                k0 = len(ws)
+                if n in ("e13x", "e2x", "esx") and not (a.trace_only or a.aot):
+                    # copies: zeros outside the weights' random stream, so every other
+                    # weight matches a run without copies (filled by _fill_copies)
+                    if kernel.is_tupled_weight(s):
+                        ws += [jax.device_put(jnp.zeros((R * x.shape[0],) + tuple(x.shape[1:]),
+                                                        x.dtype), tp) for x in s]
+                    else:
+                        ws.append(jax.device_put(jnp.zeros((R * s[0][0],) + tuple(s[0][1:]),
+                                                           s[1]), tp))
+                elif kernel.is_tupled_weight(s):
                     ws += [rnd((R * x.shape[0],) + tuple(x.shape[1:]), x.dtype) for x in s]
                 else:
                     ws.append(rnd((R * s[0][0],) + tuple(s[0][1:]), s[1]))
+                if si == 0:
+                    at[n] = list(range(k0, len(ws)))
+            if si == 0 and (a.field_smalls or a.true_copies) and not (a.trace_only or a.aot):
+                _field_smalls(ws, at, p, sp.config.L, R, a.wstd, tp)
+            if si == 0 and "e13x" in p.weight_decls and not (a.trace_only or a.aot):
+                _fill_copies(ws, at, p, sp, R, a.true_copies, tp)
         rng = np.random.default_rng(0)
         # GDN ids are manager blocks (4 kernel blocks each), QSA ids are kernel blocks
         # (128 tokens): draw them from disjoint ranges of the kernel-granularity pool.

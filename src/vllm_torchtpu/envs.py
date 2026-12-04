@@ -215,6 +215,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MK_QSA_UNION_SPLIT: int = 0
     VLLM_TPU_MK_QSA_UNION_SPLIT_BUCKETS: str = ""
     VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC: bool = False
+    VLLM_TPU_MK_EXPERT_COPIES: int = 0
     VLLM_TPU_MK_GDN_STATE_PREFETCH: bool = False
     VLLM_TPU_MK_GDN_REC_BATCHED: bool = False
     VLLM_TPU_MK_MOE_TOPK_LANES: bool = False
@@ -1538,6 +1539,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scalar SMEM dedup loop (`MoETunables.dedup_vec`). Exact: same experts, same
     # first-appearance order.
     "VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC": env_bool("VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC"),
+    # Whole-step megakernel MoE (main L-layer kernel; the one-layer tail and the draft
+    # keep E / R slots): each rank also holds copies of N experts of the other ranks per
+    # layer (slot k of rank r: expert (layer + k) % (E / R) of rank (r + 1 + k % (R - 1))
+    # % R, `default_eplb_cores`), and every step moves hit experts that have a copy from
+    # loaded to less loaded ranks (R - 1 rounds of pairwise balancing in vector code,
+    # `MoETunables.copy_rounds`), so the busiest rank streams fewer expert weights.
+    # N x 45 x 4.9 MB per rank (~4.6 GB at 21), allocated after the KV pool. NOT
+    # bit-identical: a moved expert's output joins another rank's partial, which is
+    # rounded to BF16 before the all-reduce, and the placement depends on the whole
+    # batch. Router scores and top-k are unchanged. Excludes
+    # VLLM_TPU_MK_MOE_ROUTE_DEDUP_VEC (the copies need the marked scalar walk). 0: no
+    # copies; at most E / R - 1.
+    "VLLM_TPU_MK_EXPERT_COPIES": env_int("VLLM_TPU_MK_EXPERT_COPIES", 0),
     # Whole-step megakernel: each GDN layer's pool state copies start before its HC mix
     # (`Qwen38PoolGDN.state_prefetch`, T10 port; default off). Exact: scheduling only.
     "VLLM_TPU_MK_GDN_STATE_PREFETCH": env_bool("VLLM_TPU_MK_GDN_STATE_PREFETCH"),
