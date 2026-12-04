@@ -13,7 +13,8 @@ and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major FP4
     all-reduce, with ``moe_tp_decode``'s chip-pair and piece settings), and
     slices ``[:n]``.
   - At ``n in (16, 32, 48, 64, 80, 96)``, runs ``moe_tp_decode_nvfp4``
-    directly.
+    directly; from ``TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS`` rows, on
+    layers with one expert per ring slot, its compact schedule.
   - At ``n > 96`` (mixed / prefill buckets), runs
     ``fused_moe_prefill_nvfp4_stage_a`` (W4A16 default, Stage-A whole-expert
     ring + fused online-FP8 shared expert + chunked RS/AG combine) when
@@ -85,6 +86,9 @@ class _OpStatics(fp8_decode._OpStatics):
     prefill_act_mode: "prefill_nvfp4.ActMode" = "w4a16"
     split_meta: bool = True
     w2_n_chunk: int = 2048
+    # TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: the kernel's compact schedule
+    # from this many rows where it is admitted (0: never). Same output bits.
+    compact_min_rows: int = 0
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
@@ -262,6 +266,7 @@ def _admit(
             ag_pairs=ag_pairs,
             exchange_pieces=exchange_pieces,
             pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
+            compact_min_rows=int(envs.TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS),
         )
 
     return fp8_decode._admit_common(
@@ -447,12 +452,8 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             e0.reshape(()),
         )
 
-    return fp8_decode._make_op_body(
-        statics,
-        n_ranks,
-        axis,
-        row_buckets=kernel.ROW_BUCKETS,
-        can_use_fn=lambda x, scores, bias, *weights: kernel.can_use_moe_tp_decode_nvfp4(
+    def _can_use(x, scores, bias, *weights, compact: bool = False) -> bool:
+        return kernel.can_use_moe_tp_decode_nvfp4(
             x,
             scores,
             bias,
@@ -462,26 +463,41 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             w2_n_chunk=statics.w2_n_chunk,
             ag_pairs=statics.ag_pairs,
             exchange_pieces=statics.exchange_pieces,
-        ),
-        decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
-            kernel.moe_tp_decode_nvfp4(
-                x,
-                scores,
-                bias,
-                n_valid,
-                rank,
-                *weights_and_e0,
-                routed_scale=statics.routed_scale,
-                topk=statics.topk,
-                n_ranks=n_ranks,
-                fast=statics.fast,
-                hbm_operands=statics.hbm_operands,
-                split_meta=statics.split_meta,
-                w2_n_chunk=statics.w2_n_chunk,
-                ag_pairs=statics.ag_pairs,
-                exchange_pieces=statics.exchange_pieces,
-            )
-        ),
+            compact=compact,
+        )
+
+    def _decode(x, scores, bias, n_valid, rank, *weights_and_e0):
+        # The compact schedule is a static choice per traced row count; the
+        # dense one where it is off at this row count or not admitted.
+        compact = 0 < statics.compact_min_rows <= x.shape[0] and _can_use(
+            x, scores, bias, *weights_and_e0[:-1], compact=True
+        )
+        return kernel.moe_tp_decode_nvfp4(
+            x,
+            scores,
+            bias,
+            n_valid,
+            rank,
+            *weights_and_e0,
+            routed_scale=statics.routed_scale,
+            topk=statics.topk,
+            n_ranks=n_ranks,
+            fast=statics.fast,
+            hbm_operands=statics.hbm_operands,
+            split_meta=statics.split_meta,
+            w2_n_chunk=statics.w2_n_chunk,
+            ag_pairs=statics.ag_pairs,
+            exchange_pieces=statics.exchange_pieces,
+            compact=compact,
+        )
+
+    return fp8_decode._make_op_body(
+        statics,
+        n_ranks,
+        axis,
+        row_buckets=kernel.ROW_BUCKETS,
+        can_use_fn=_can_use,
+        decode_fn=_decode,
         above_fn=_above,
     )
 

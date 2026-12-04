@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
+    TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 0
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1503,6 +1504,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # equals the larger bucket's bit for bit. moe_tp_decode_nvfp4 takes it too
     # (row counts 16, 32, 48, 64, 80, 96). Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
+    # moe_tp_decode_nvfp4: decode calls whose padded row count is at least this
+    # (0 = off) on layers with one expert per ring slot (e.g. I_rank >= 512 at
+    # EP2xTP4) run the kernel's compact schedule: each active expert's gate_up
+    # and down chains run on a 16-row slab of the rows routed to it instead of
+    # on all rows, and an expert routed more rows than that runs over all
+    # rows. Every row gets the same ops in the same order, so the output bits
+    # are the same. Kernel names gain -cp.
+    "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS": env_nonnegative_int(
+        "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", 0
+    ),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering

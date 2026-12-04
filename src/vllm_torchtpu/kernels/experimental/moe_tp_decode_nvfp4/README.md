@@ -49,6 +49,7 @@ def moe_tp_decode_nvfp4(
     hbm_operands: bool = False,
     split_meta: bool = True,
     w2_n_chunk: int = 2048,
+    compact: bool = False,    # the compact schedule (see "Compact schedule" below)
 ):  # -> [m, H] bf16, all-reduced across n_ranks, rows >= n_valid are +0.0
     ...
 ```
@@ -58,7 +59,9 @@ def moe_tp_decode_nvfp4(
 - `can_use_moe_tp_decode_nvfp4(..., *, topk, n_ranks, w2_n_chunk=2048)`
   validates TPU generation (TPU7x FP8 MXU), dtypes, divisibility, `b13 == 512`,
   `b2 in (128, 256, 512)` with `I_rank % b2 == 0`, `w2_n_chunk` lane alignment,
-  and VMEM budget (`need_bytes * 1.25 <= 0.875 * vmem_capacity_bytes`);
+  and VMEM budget (`need_bytes * 1.25 <= 0.875 * vmem_capacity_bytes`; with
+  `compact=True`, `need_bytes + max(4 MiB, 0.25 * fixed_bytes)`, where
+  `fixed_bytes` is the plan without the weight ring);
   `exact_in_bf16(routed_scale)` checks `routed_scale` before calling the kernel.
 - `group_size(I_rank, E_local)` selects the number of active experts batched
   into each gate/up K-block loop
@@ -112,7 +115,23 @@ first.
 | `TPU_MOE_TP_DECODE_AG_PAIRS` / `TPU_MOE_TP_DECODE_EXCHANGE_PIECES` | `0` / `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows all-gather by chip pairs / exchange in lane-group pieces, as in `moe_tp_decode` (bitwise identical; kernel names gain `-pairs_<rows>` / `-pieces_<rows>`). |
 | `TPU_MOE_TP_DECODE_PAD_ROWS` | `0` | A count between two buckets runs the next bucket with trailing padding rows instead of `_tp_chain` (each row's output equals the larger bucket's). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
+| `TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS` | `0` | From this padded row count, layers with one expert per ring slot (`g = 1`, e.g. `I_rank >= 512` at `EP2xTP4`) run the compact schedule (bitwise identical to the dense schedule). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
+
+## Compact schedule
+
+With top-8 of 256 experts a local expert holds about `m / 32` of the step's
+rows, so the dense schedule spends most of its MXU work on rows whose routing
+coefficient is 0. With `compact=True` (`TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS`)
+the kernel lists the rows routed to every local expert in a slot table after
+routing, and each ring item gathers its expert's rows of the quantized `x`, of
+their block scales and of the routing table into a 16-row slab, runs the gate/up
+and down chains on the slab, and adds each result row into its owner row. An
+expert routed more than 16 rows runs the dense chains over all `m` rows. Every
+routed row gets the dense schedule's operations in the same order, so the
+output is bit-identical. The combine is staged into the output one 512-column
+block at a time (`all_reduce.epilogue_staged`). It needs one expert per ring
+slot (`g = 1`), so `TP8` (`g = 2`) keeps the dense schedule.
 
 ## Flag precedence
 
