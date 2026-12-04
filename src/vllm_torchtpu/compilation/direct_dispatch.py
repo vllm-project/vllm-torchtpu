@@ -46,6 +46,7 @@ warmup (the key keeps each object argument alive).
 import enum
 import functools
 import inspect
+import re
 import types
 import weakref
 from collections.abc import Callable
@@ -54,6 +55,7 @@ from typing import Any
 import torch
 
 from vllm_torchtpu import model_features
+from vllm_torchtpu.compilation import helper_cache
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -244,16 +246,23 @@ class _Graph:
         return outs
 
 
+def _helper_name(fn: Callable, name: str | None = None) -> str:
+    if name is not None:
+        return name
+    mod = (getattr(fn, "__module__", "") or "").rsplit(".", 1)[-1]
+    qual = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", "helper")
+    raw = f"{mod}_{qual}" if mod else qual
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("_") or "helper"
+
+
 class _Backend:
-    """The "tpu" backend, wrapping each graph it returns in a `_Graph`.
-    Dynamo reads optional attributes off a backend (`backend_ctx_ctor`,
-    `compiler_name`, ...): they are the tpu backend's."""
+    """The "tpu" backend (via `helper_cache.backend` when enabled), wrapping
+    each graph it returns in a `_Graph`. Dynamo reads optional attributes off a
+    backend (`backend_ctx_ctor`, `compiler_name`, ...): they are forwarded."""
 
-    def __init__(self, region: "DirectDispatch"):
-        from torch._dynamo import lookup_backend
-
+    def __init__(self, region: "DirectDispatch", name: str | None = None):
         self._region = region
-        self.tpu = lookup_backend("tpu")
+        self.tpu = helper_cache.backend(_helper_name(region._fn, name))
 
     def __getattr__(self, name: str):
         if name in ("_region", "tpu"):  # not set yet (copy, unpickling)
@@ -273,10 +282,10 @@ class DirectDispatch:
     """`fn` compiled for the "tpu" backend, calling its graphs directly for
     inputs it has seen (module docstring)."""
 
-    def __init__(self, fn: Callable):
+    def __init__(self, fn: Callable, name: str | None = None):
         functools.update_wrapper(self, fn)
         self._fn = fn
-        self._backend = _Backend(self)
+        self._backend = _Backend(self, name=name)
         self._compiled = torch.compile(
             fn, backend=self._backend, fullgraph=True, dynamic=False
         )
@@ -363,14 +372,15 @@ def reset() -> None:
 
 
 class _CallTimeCompile:
-    """`tpu_compile`'s region: picks `DirectDispatch` or plain
-    `torch.compile` on its first call, by `SharedFeatures.direct_dispatch`
-    then, so a region built at module import (before
-    `model_features.configure`) still follows the configured feature."""
+    """`tpu_compile`'s region: picks `DirectDispatch` or `helper_compile`
+    on its first call, by `SharedFeatures.direct_dispatch` then, so a region
+    built at module import (before `model_features.configure`) still follows
+    the configured feature."""
 
-    def __init__(self, fn: Callable):
+    def __init__(self, fn: Callable, name: str | None = None):
         functools.update_wrapper(self, fn)
         self._fn = fn
+        self._name = name
         self._compiled: Callable | None = None
 
     def __get__(self, obj, objtype=None):
@@ -380,20 +390,21 @@ class _CallTimeCompile:
         compiled = self._compiled
         if compiled is None:
             if model_features.current().direct_dispatch:
-                compiled = DirectDispatch(self._fn)
+                compiled = DirectDispatch(self._fn, name=self._name)
             else:
-                compiled = torch.compile(
-                    self._fn, backend="tpu", fullgraph=True, dynamic=False
-                )
+                compiled = helper_cache.helper_compile(
+                    _helper_name(self._fn, self._name)
+                )(self._fn)
             self._compiled = compiled
         return compiled(*args, **kwargs)
 
 
-def tpu_compile(fn: Callable | None = None) -> Any:
+def tpu_compile(fn: Callable | None = None, *, name: str | None = None) -> Any:
     """`torch.compile(fn, backend="tpu", fullgraph=True, dynamic=False)`, with
-    direct graph calls when `SharedFeatures.direct_dispatch` is on at the
-    region's first call (so after `model_features.configure`, even for a
-    region built at module import); also a decorator."""
+    `helper_compile` caching when `helper_compile_cache` is enabled and direct
+    graph calls when `SharedFeatures.direct_dispatch` is on at the region's
+    first call (so after `model_features.configure`, even for a region built at
+    module import); also a decorator."""
     if fn is None:
-        return tpu_compile
-    return _CallTimeCompile(fn)
+        return lambda f: _CallTimeCompile(f, name=name)
+    return _CallTimeCompile(fn, name=name)

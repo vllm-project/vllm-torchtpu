@@ -152,6 +152,7 @@ if TYPE_CHECKING:
     USE_PIPELINED_DMA_STAGING: bool = False
     VLLM_TPU_BLOCK_MAJOR_KV: bool = False
     TPU_EVICT_WEIGHTS_PAGE_CACHE: bool = False
+    RUNAI_STREAMER_MEMORY_LIMIT: int | None = None
     TPU_SPARSE_MLA_NOPE_LAYOUT: str = "sparsecore"
     TPU_SPARSE_MLA_ROPE_LAYOUT: str = "sparsecore"
     TPU_KV_TRANSFER_PORT: str = "9100"
@@ -1093,11 +1094,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-block transfers from F independent DMAs into a single hardware DMA.
     # Refer to `vllm_torchtpu.offload.block_major_layout` for contract details.
     "VLLM_TPU_BLOCK_MAJOR_KV": env_bool("VLLM_TPU_BLOCK_MAJOR_KV"),
-    # Evict host page cache for checkpoint weight files via posix_fadvise
-    # after loading into TPU HBM.
+    # With DefaultModelLoader (dense and MoE models), evict the host page cache
+    # of the checkpoint weight files (posix_fadvise DONTNEED) once the runner
+    # has loaded every model (target and draft). The ranks of this engine's
+    # world group agree on the flag, on or off: if a rank has it off, no rank
+    # evicts. The agreement waits for every rank (one engine: separate engines
+    # on a host, such as data-parallel replicas run as separate engines, are
+    # not coordinated), bounded by the CPU group's timeout
+    # (--cpu-distributed-timeout-seconds; 30 min when unset); if a rank never
+    # arrives, every rank fails the load. Every prefetch thread is stopped
+    # first: the EP range prefetch (either way) and upstream's whole-file
+    # prefetch, which this flag replaces with a stoppable copy.
     "TPU_EVICT_WEIGHTS_PAGE_CACHE": env_bool(
         "TPU_EVICT_WEIGHTS_PAGE_CACHE", default=False
     ),
+    # Byte cap for Run:AI model streamer CPU buffers per rank (None when unset).
+    "RUNAI_STREAMER_MEMORY_LIMIT": env_optional_int("RUNAI_STREAMER_MEMORY_LIMIT"),
     # KV transfer / Raiden knobs. Each getter in distributed/utils.py
     # documents what its knob does; this is the parsing and the default.
     # Base port for the Raiden connector KV transfer control endpoints.
