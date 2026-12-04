@@ -37,7 +37,12 @@ from vllm_torchtpu.kernels.logits_head import (
     logits_head_slice,
     logits_head_slice_records,
 )
-from vllm_torchtpu.kernels.markov_sampling import reduce_candidates, slot_candidates
+from vllm_torchtpu.kernels.markov_sampling import (
+    chain_supported,
+    markov_chain,
+    reduce_candidates,
+    slot_candidates,
+)
 
 # Single character: torch_tpu's local-shape helper iterates a spec entry.
 AXIS = "d"
@@ -276,6 +281,22 @@ def dspark_samples(
         every_row, weight_shard, num_tiles=shard // SLICE_TILE, scales=scales
     )
     me = rank[0, 0]
+    prev = _gather_rows(anchors.astype(jnp.int32), world).reshape(world * n)
+    if chain_supported(world * n):
+        # One kernel for the chain; columns past the vocabulary or the slice
+        # are not candidates (the widened -inf columns below never win).
+        every = markov_chain(
+            prev,
+            base,
+            markov_embed,
+            markov_shard,
+            me,
+            jnp.clip(vocab_size - me * shard, 0, shard),
+            ep=world,
+            slots=slots,
+            min_limit=max(0, min(shard, vocab_size - (world - 1) * shard)),
+        )
+        return jax.lax.dynamic_slice_in_dim(every, me * n, n, axis=0)
     # Widened to the Markov slice; columns past the vocabulary score -inf, and
     # a real token at -inf still wins their tie, being lower.
     cols = markov_shard.shape[0]
@@ -283,7 +304,6 @@ def dspark_samples(
     valid = (col < shard) & (me * shard + col < vocab_size)
     base = jnp.pad(base, ((0, 0), (0, cols - shard)))
     base = jnp.where(valid[None, :], base, -jnp.inf).astype(base.dtype)
-    prev = _gather_rows(anchors.astype(jnp.int32), world).reshape(world * n)
     no_index = jnp.iinfo(jnp.int32).max
     tokens = []
     for slot in range(slots):
