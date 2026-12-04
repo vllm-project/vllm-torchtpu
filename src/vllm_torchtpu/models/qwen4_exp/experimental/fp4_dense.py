@@ -129,6 +129,7 @@ def arm_linear(layer: torch.nn.Module, name: str) -> bool:
     layer.register_buffer(FP4_S, s, persistent=False)
     layer._fp4_nk = nk
     _wrap_quant_method(layer)
+    _op(nk)  # build the jax op now: building it inside the dynamo trace fails
     return True
 
 
@@ -154,6 +155,7 @@ def arm_group_weight(attn: torch.nn.Module) -> bool:
     q, s = quant_kn(w.data.t())
     attn.register_buffer("fp4_group_w", q, persistent=False)
     attn.register_buffer("fp4_group_s", s, persistent=False)
+    _op(True)  # attention passes o_proj_group_weight [N, K] (see _op in arm_linear)
     return True
 
 
