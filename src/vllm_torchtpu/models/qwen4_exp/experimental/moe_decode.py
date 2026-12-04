@@ -76,6 +76,7 @@ compares a signature across the EP group and raises on any mismatch.
 """
 
 import functools
+import os
 from typing import Any, cast
 
 import jax
@@ -127,6 +128,20 @@ _SHARED_BUFFERS = (
 # One exported program per distinct closure; the mesh never enters a traced
 # frame (ops are built at arming time and only looked up in forward).
 _OPS: dict[tuple, Any] = {}
+# FUSED_MOE_DECODE_KERNEL_PRIME_EARLY: not registered in envs.py, so an unset
+# key leaves compile-cache factors unchanged; tpu_compiler keys it only when set.
+PRIME_EARLY_ENV = "FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"
+
+
+def prime_early_enabled() -> bool:
+    """FUSED_MOE_DECODE_KERNEL_PRIME_EARLY: unset, "" or "0" off; "1" on; any
+    other value raises (fail-closed)."""
+    v = os.environ.get(PRIME_EARLY_ENV, "").strip()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{PRIME_EARLY_ENV}={v!r}: want unset, 0 or 1")
 # Token cap of the kernel path (served 256); larger steps run the GMM MoE.
 MAX_TOKENS = 256
 # Minimum token count for non-pipelined routed-row compaction.
@@ -256,6 +271,7 @@ def _layer(
     compact_rows=0,
     compact_pipe_min=0,
     compact_pipe_rows=32,
+    prime_early=False,
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -333,6 +349,9 @@ def _layer(
                 ib,
             )
     ar2d = ar2d_applies(m, x.shape[1], n_ranks, ar2d_min, whole_experts=ib is None)
+    pe = {"prime_early": True} if prime_early else {}
+    if prime_early:
+        logger.info("Fused MoE decode PRIME-EARLY engaged for %d tokens", x.shape[0])
     if routed is not None:
         mode_desc = f"routed block {routed[0]} tile {routed[1]}"
     elif compact:
@@ -376,6 +395,7 @@ def _layer(
             valid_rows=padding_mask,
             **({"compact_rows": compact} if compact else {}),
             **({"compact_pipe": True} if pipe else {}),
+            **pe,
         )
     assert not padding_mask, "padding_mask needs fold"
     return _kernel_body(
@@ -397,6 +417,7 @@ def _layer(
         routed_scale=routed_scale,
         ar2d_min_tokens=ar2d_min,
         exact_width=exact_width,
+        **pe,
     )
 
 
@@ -417,6 +438,7 @@ def _build_op(
     compact_rows = envs.FUSED_MOE_DECODE_COMPACT_ROWS
     pipe_min = envs.FUSED_MOE_DECODE_COMPACT_PIPE
     pipe_rows = envs.FUSED_MOE_DECODE_COMPACT_PIPE_ROWS
+    prime_early = prime_early_enabled()
     if compact_rows < 0 or compact_rows % 16:
         raise ValueError(
             "FUSED_MOE_DECODE_COMPACT_ROWS must be 0 or a positive multiple of "
@@ -445,6 +467,8 @@ def _build_op(
         key = key + (("compact_rows", compact_rows),)
     if pipe_min:
         key = key + (("compact_pipe", pipe_min, pipe_rows),)
+    if prime_early:
+        key = key + (("prime_early",),)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -468,7 +492,14 @@ def _build_op(
             if pipe_min
             else {}
         ),
+        **({"prime_early": True} if prime_early else {}),
     )
+    if prime_early:
+        logger.info(
+            "Fused MoE decode PRIME-EARLY ARMED: %s=1 "
+            "(weight ring primed before the prologue)",
+            PRIME_EARLY_ENV,
+        )
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
