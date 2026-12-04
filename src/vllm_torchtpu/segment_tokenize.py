@@ -285,10 +285,40 @@ class RecentPrompts:
             self._prompts.popitem(last=False)
 
 
+def _trie_pattern(tokens: list[str]) -> str:
+    """A regex that matches the same leftmost-longest token as the longest-first
+    alternation of ``tokens``, after one character compare per trie level instead
+    of one attempt per token at every position that can start a token."""
+    trie: dict[str, dict] = {}
+    for tok in tokens:
+        node = trie
+        for ch in tok:
+            node = node.setdefault(ch, {})
+        node[""] = {}  # a token ends here
+    return _node_pattern(trie)
+
+
+def _node_pattern(node: dict[str, dict]) -> str:
+    # Children start with distinct characters, so at most one branch matches the
+    # text; the greedy ``?`` tries the longer token first, then the one ending here.
+    branches = [re.escape(ch) + _node_pattern(kid) for ch, kid in node.items() if ch]
+    if not branches:
+        return ""
+    if "" not in node and len(branches) == 1:
+        return branches[0]
+    return "(?:" + "|".join(branches) + ")" + ("?" if "" in node else "")
+
+
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
-    def __init__(self, backend: Any, max_cached_tokens: int, max_prompts: int = 0):
+    def __init__(
+        self,
+        backend: Any,
+        max_cached_tokens: int,
+        max_prompts: int = 0,
+        trie_split: bool = False,
+    ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
         self._backend = copy.deepcopy(backend)
@@ -300,7 +330,20 @@ class SegmentTokenizer:
         # Python's alternation takes the first alternative matching at the
         # leftmost position; longest-first order makes that leftmost-longest,
         # the same rule as tokenizers' Aho-Corasick added-token matcher.
-        self._split = re.compile("|".join(re.escape(a) for a in alts))
+        # With trie_split the same matches come from a prefix tree: the ~1,300
+        # added tokens of DeepSeek V4 nearly all start with "<", and the
+        # alternation tries each of them at every "<" of the text.
+        alternation = "|".join(re.escape(a) for a in alts)
+        try:
+            self._split = re.compile(_trie_pattern(alts) if trie_split else alternation)
+        except RecursionError:
+            # Building or compiling the trie recurses once per level: a token of
+            # ~1,000 chars or ~500 nested prefixes passes Python's limit.
+            logger.warning(
+                "VLLM_TPU_SEGMENT_TOKENIZE_TRIE_SPLIT: added tokens nest too "
+                "deep for a prefix-tree regex; splitting with the alternation."
+            )
+            self._split = re.compile(alternation)
         # Cached pieces are lists over one shared table of int objects: 8 B
         # per cached token, and ``list.extend`` copies pointers instead of
         # boxing a fresh int per token.
@@ -439,7 +482,12 @@ _INSTANCES: dict[int, tuple[Any, SegmentTokenizer | None]] = {}
 _INSTANCES_LOCK = threading.Lock()
 
 
-def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0):
+def get_segment_tokenizer(
+    tokenizer: Any,
+    max_cached_tokens: int,
+    max_prompts: int = 0,
+    trie_split: bool = False,
+):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
         if id(tokenizer) in _INSTANCES:
@@ -453,14 +501,15 @@ def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: i
         else:
             reason = SegmentTokenizer.eligible(backend)
         if reason is None:
-            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts)
+            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, trie_split)
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
-                "over %d recent prompts).",
+                "over %d recent prompts, trie split %s).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
+                trie_split,
             )
         else:
             logger.warning(
@@ -489,12 +538,15 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+    trie_split = envs.VLLM_TPU_SEGMENT_TOKENIZE_TRIE_SPLIT
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
         if kwargs.get("add_special_tokens") or self._wants_offsets(prompt, params):
             return orig(self, prompt, params)
-        seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts)
+        seg = get_segment_tokenizer(
+            self.get_tokenizer(), max_cached, max_prompts, trie_split
+        )
         if seg is None:
             return orig(self, prompt, params)
         ids = seg.encode(prompt["prompt"])
