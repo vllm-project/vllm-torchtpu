@@ -128,7 +128,8 @@ class SrptPrefillScheduler(AsyncScheduler):
 
     def _step_budget(self) -> int | None:
         """The load-chosen cap on this step's token and input budgets, raised
-        to what the running decodes need so none of them waits a step."""
+        to what the running decodes need, so with the FCFS policy (decodes run
+        first) none of them waits a step."""
         if self._load_budget is None:
             return None
         self._publish_load()
