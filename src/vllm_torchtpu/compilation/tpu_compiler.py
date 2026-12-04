@@ -729,6 +729,14 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
     if pe:
         factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
+    for name in (
+        "VLLM_TPU_QSA_STEP_PLAN",
+        "VLLM_TPU_QSA_UNION_META_FIRST",
+        "VLLM_TPU_QSA_SELECTED_SELECTS",
+    ):
+        val = os.environ.get(name, "").strip()
+        if val:
+            factors[name] = val
     return factors
 
 
