@@ -19,8 +19,11 @@
 #   version   RELEASE_VERSION (an rc, e.g. v0.30.0rc1) if set, else the branch:
 #             releases/v0.30.0 -> 0.30.0. Every later step reads it from the
 #             meta-data set here, so the images and wheels can't disagree.
-#   CI        vllm-torchtpu-ci passed a full (NIGHTLY=1) run of this commit
-#             (ci_gate.py). RELEASE_SKIP_CI_GATE=1 skips it, with a warning.
+#   CI        CI passed a full nightly-style run of this commit: a
+#             vllm-torchtpu-nightly build, the vllm-torchtpu-functional and
+#             vllm-torchtpu-performance builds, or a NIGHTLY=1
+#             vllm-torchtpu-ci build (ci_gate.py). RELEASE_SKIP_CI_GATE=1
+#             skips it, with a warning.
 #   PyPI      neither vllm-torchtpu-core nor vllm-torchtpu has this version yet.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

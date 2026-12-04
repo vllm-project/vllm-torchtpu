@@ -71,6 +71,14 @@ if [ -z "${CANARY_LEG}" ]; then
   fi
 fi
 
+# BASE_IMAGE_OVERRIDE (below) is the base a canary leg layers its wheel over;
+# without a leg there is nothing to layer, so it would silently test this
+# commit's own image instead.
+if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${CANARY_LEG}" && -z "${IMAGE_SUFFIX}" ]]; then
+  echo "[FATAL] BASE_IMAGE_OVERRIDE is set, but this is not a torch-tpu or tpu-sync canary build." >&2
+  exit 1
+fi
+
 # A rerun of a commit - a retried build, or a second build of the same commit -
 # finds its image in the registry already: publish it and skip the build, as
 # build_k3_engine_image.sh does for the engine image. The tag names this commit
@@ -139,14 +147,51 @@ case "${CANARY_LEG}" in
     ;;
 esac
 
-echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
-if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
-  echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
-  echo "Pushing base image to registry..."
-  docker push "${BASE_IMAGE_TAG}"
+# BASE_IMAGE_OVERRIDE=<image> (the dev target only): layer the wheel over that
+# image - the qualified LKG dev image vllm-torchtpu-nightly promotes, say
+# <registry>/vllm-torchtpu-dev:lkg - instead of this commit's own image, so a
+# failure points at the bumped wheel alone. A tag is pinned to its digest
+# first, so every step of the build tests the same base. The -omni image stays
+# per-commit.
+if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
+  if [[ "${BASE_IMAGE_OVERRIDE}" == *@sha256:* ]]; then
+    BASE_DIGEST="${BASE_IMAGE_OVERRIDE##*@}"
+    BASE_IMAGE_TAG="${BASE_IMAGE_OVERRIDE}"
+  else
+    BASE_DIGEST="$(docker buildx imagetools inspect "${BASE_IMAGE_OVERRIDE}" --format '{{.Manifest.Digest}}')" || {
+      echo "[FATAL] BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} is not in the registry." >&2
+      exit 1
+    }
+    BASE_NAME="${BASE_IMAGE_OVERRIDE}"
+    # Drop the tag, not a registry port: a tag is a ':' after the last '/'.
+    if [[ "${BASE_NAME##*/}" == *:* ]]; then
+      BASE_NAME="${BASE_NAME%:*}"
+    fi
+    BASE_IMAGE_TAG="${BASE_NAME}@${BASE_DIGEST}"
+  fi
+  if [[ ! "${BASE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "[FATAL] BASE_IMAGE_OVERRIDE=${BASE_IMAGE_OVERRIDE} resolved to '${BASE_DIGEST}', not a sha256 digest." >&2
+    exit 1
+  fi
+  BASE_TAG="base-${BASE_DIGEST:7:12}"
+  echo "--- Base image given: ${BASE_IMAGE_TAG} (from ${BASE_IMAGE_OVERRIDE})"
+  buildkite-agent meta-data set "CANARY_BASE_IMAGE" "${BASE_IMAGE_TAG}"
+  BASE_REVISION="$(docker buildx imagetools inspect "${BASE_IMAGE_TAG}" \
+    --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null || true)"
+  if [[ -n "${BASE_REVISION}" && "${BASE_REVISION}" != "${COMMIT_HASH}" ]]; then
+    buildkite-agent annotate --style info --context "canary-base-image" \
+      "Testing the wheel over base image commit \`${BASE_REVISION:0:12}\` (this build checked out \`${COMMIT_HASH:0:12}\`)." || true
+  fi
 else
-  echo "Reusing prebuilt base image from registry: ${BASE_IMAGE_TAG}"
+  echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
+  if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
+    echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
+    ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}"
+    echo "Pushing base image to registry..."
+    docker push "${BASE_IMAGE_TAG}"
+  else
+    echo "Reusing prebuilt base image from registry: ${BASE_IMAGE_TAG}"
+  fi
 fi
 
 echo "--- Resolving ${OVERRIDE_PACKAGE} nightly wheel for Python 3.12 (leg: ${CANARY_LEG})"

@@ -91,7 +91,8 @@ class PipelineProfile:
     canary_leg: str | None = None
 
 
-# Single mapping of standard (and legacy) canary Buildkite pipeline slugs to
+# Single mapping of standard (and legacy) canary Buildkite pipeline slugs, and
+# the functional and performance pipelines vllm-torchtpu-nightly triggers, to
 # their default suite, build kind, and canary leg.
 # TODO: Remove `vllm-torchtpu-integration` once Buildkite schedules and
 # triggers migrate to `vllm-torchtpu-canary-vllm`.
@@ -107,6 +108,12 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     ),
     "vllm-torchtpu-canary-tpu-sync": PipelineProfile(
         default_suite="default", build_kind="unclassed-nightly", canary_leg="tpu-sync"
+    ),
+    "vllm-torchtpu-functional": PipelineProfile(
+        default_suite="functional", build_kind="nightly"
+    ),
+    "vllm-torchtpu-performance": PipelineProfile(
+        default_suite="performance", build_kind="nightly"
     ),
 }
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
@@ -445,6 +452,10 @@ class Suite:
     about: str
     stages: tuple[tuple[str, ...], ...]
     nightly: bool = False
+    # Whether the heavy perf/eval steps of pipeline_perf.yml run (HEAVY_PERF);
+    # None follows the build's NIGHTLY, as those steps did when NIGHTLY gated
+    # them.
+    heavy_perf: bool | None = None
 
 
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
@@ -474,6 +485,20 @@ SUITES: dict[str, Suite] = {
             "perf",
             "image build and perf/eval only",
             stages=(("build", "perf"),),
+        ),
+        Suite(
+            "functional",
+            "every lane with the nightly tests and the light perf/eval steps,"
+            " no heavy perf",
+            stages=(_ALL_LANES,),
+            nightly=True,
+            heavy_perf=False,
+        ),
+        Suite(
+            "performance",
+            "image build and every perf/eval step, light and heavy",
+            stages=(("build", "perf"),),
+            heavy_perf=True,
         ),
         Suite(
             "vllm-canary",
@@ -757,12 +782,25 @@ def parse_merge_queue_comments_page(
     return found, latest_extras, latest_actor
 
 
-def prepare_upload_yaml(raw_yaml: str, *, job_priority: int, nightly: bool) -> str:
-    """Prepend `priority:` and substitute `build.env("NIGHTLY")` when needed."""
+def prepare_upload_yaml(
+    raw_yaml: str,
+    *,
+    job_priority: int,
+    nightly: bool,
+    heavy_perf: bool | None = None,
+) -> str:
+    """Prepend `priority:` and substitute the build.env flags bootstrap sets.
+
+    `heavy_perf` of None follows `nightly`.
+    """
     # build.env("NIGHTLY") is evaluated by Buildkite against the build's initial
     # environment, so a NIGHTLY=1 set by bootstrap (for the run-full-ci label)
     # never reaches it unless substituted before upload.
     body = raw_yaml.replace('build.env("NIGHTLY")', '"1"') if nightly else raw_yaml
+    # Bootstrap decides HEAVY_PERF (from the suite, or the build's HEAVY_PERF
+    # env), so it is always substituted.
+    heavy = nightly if heavy_perf is None else heavy_perf
+    body = body.replace('build.env("HEAVY_PERF")', '"1"' if heavy else '"0"')
     return f"priority: {job_priority}\n{body}"
 
 
@@ -1050,6 +1088,7 @@ def upload_with_priority(
     repo_root: pathlib.Path = _REPO_ROOT,
     job_priority: int,
     nightly: bool,
+    heavy_perf: bool | None = None,
     pr_tpu_concurrency_group: str | None,
     pr_tpu_jobs_per_author: int = PR_TPU_JOBS_PER_AUTHOR,
     env: Mapping[str, str],
@@ -1069,7 +1108,9 @@ def upload_with_priority(
         env = {**env, **tpu_generation.upload_env()}
     print(f"--- :pipeline: Uploading {upload} with priority {job_priority}")
     raw_yaml = (repo_root / yaml_file).read_text(encoding="utf-8")
-    payload = prepare_upload_yaml(raw_yaml, job_priority=job_priority, nightly=nightly)
+    payload = prepare_upload_yaml(
+        raw_yaml, job_priority=job_priority, nightly=nightly, heavy_perf=heavy_perf
+    )
 
     if tpu_generation is None and not pr_tpu_concurrency_group:
         _agent("pipeline", "upload", input_text=payload, env=env)
@@ -1209,6 +1250,9 @@ def upload_stages(
     stage_key = f"upload_stage_{stage_index}"
     job_priority = int(_env_or(child_env, "JOB_PRIORITY", str(PRIORITIES["other"][0])))
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
+    # run_bootstrap exports HEAVY_PERF; without it (an uploader run by hand),
+    # the heavy perf steps follow NIGHTLY.
+    heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
@@ -1245,6 +1289,7 @@ def upload_stages(
                 "CI_FLEET",
                 "JOB_PRIORITY",
                 "NIGHTLY",
+                "HEAVY_PERF",
                 "PR_TPU_CONCURRENCY_GROUP",
             )
             if child_env.get(k)
@@ -1299,6 +1344,7 @@ def upload_stages(
                 repo_root=repo_root,
                 job_priority=job_priority,
                 nightly=nightly,
+                heavy_perf=heavy_perf,
                 pr_tpu_concurrency_group=concurrency_group,
                 env=child_env,
                 tpu_generation=generation,
@@ -1464,7 +1510,15 @@ def run_bootstrap(
 
     suite = choose_suite(ctx)
     nightly = ctx.nightly_env or suite.nightly
+    # The suite decides the heavy perf steps; otherwise a build's HEAVY_PERF
+    # (a schedule or trigger step env) does, else they follow NIGHTLY.
+    if suite.heavy_perf is not None:
+        heavy_perf = suite.heavy_perf
+    else:
+        heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
+    if heavy_perf != nightly:
+        nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
     suite_note = f"CI suite: {suite.name}{nightly_tag}: {suite.about}"
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)
@@ -1502,9 +1556,10 @@ def run_bootstrap(
             env=child_env,
         )
 
-    # 5. Env exports (NIGHTLY, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # 5. Env exports (NIGHTLY, HEAVY_PERF, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
     if nightly:
         child_env["NIGHTLY"] = "1"
+    child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
     # upload_stages, here and in a later stage's uploader, reads the generations
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.

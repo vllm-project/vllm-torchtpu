@@ -535,6 +535,15 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             (
                 {
+                    "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance",
+                    "BUILDKITE_BRANCH": "main",
+                    "BUILDKITE_SOURCE": "trigger_job",
+                },
+                "nightly",
+                (6, "nightly"),
+            ),
+            (
+                {
                     "TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1",
                     "BUILDKITE_BRANCH": "main",
                     "BUILDKITE_SOURCE": "ui",
@@ -654,7 +663,7 @@ class TestBootstrapUnits(unittest.TestCase):
         with self.assertRaisesRegex(
             bp.BootstrapError,
             r"ERROR: CI_LANES was removed; set CI_SUITE=<name> "
-            r"\(suites: default full perf vllm-canary\)",
+            r"\(suites: default full perf functional performance vllm-canary\)",
         ):
             ctx({"CI_LANES": "perf"})
         for shape_var in ("KUBE_SHAPE_SINGLE", "KUBE_SHAPE_MULTI"):
@@ -1010,7 +1019,7 @@ class TestBootstrapUnits(unittest.TestCase):
             with self.assertRaisesRegex(
                 bp.BootstrapError,
                 rf"ERROR: unknown CI_SUITE '{bad_suite}'; "
-                r"suites are: default full perf vllm-canary",
+                r"suites are: default full perf functional performance vllm-canary",
             ):
                 bp.choose_suite(ctx({"CI_SUITE": bad_suite}))
 
@@ -1112,6 +1121,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 "default",
             ),
             ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-tpu-sync"}, "default"),
+            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-functional"}, "functional"),
+            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-performance"}, "performance"),
         ):
             self.assertEqual(
                 bp.choose_suite(ctx(slug_env)),
@@ -1153,7 +1164,7 @@ class TestBootstrapUnits(unittest.TestCase):
         # 5. Every suite in SUITES maps to existing .buildkite/pipeline_<lane>.yml.
         self.assertEqual(
             set(bp.SUITES),
-            {"default", "full", "perf", "vllm-canary"},
+            {"default", "full", "perf", "functional", "performance", "vllm-canary"},
         )
         for suite in bp.SUITES.values():
             self.assertTrue(suite.about)
@@ -2484,6 +2495,100 @@ class TestBootstrapUnits(unittest.TestCase):
             dict(_normalize_lane_uploads(mq_rel_s0, mq_rel_s1)),
             dict(_normalize_lane_uploads(direct_rel, None)),
         )
+
+    def test_heavy_perf_follows_the_suite(self) -> None:
+        bp = self.bp
+        # HEAVY_PERF is always substituted; without a suite's choice it follows
+        # NIGHTLY.
+        raw = 'if: \'build.env("HEAVY_PERF") == "1"\'\n'
+        for nightly, heavy_perf, value in (
+            (True, None, "1"),
+            (False, None, "0"),
+            (True, False, "0"),
+            (False, True, "1"),
+        ):
+            self.assertEqual(
+                bp.prepare_upload_yaml(
+                    raw, job_priority=1, nightly=nightly, heavy_perf=heavy_perf
+                ),
+                f'priority: 1\nif: \'"{value}" == "1"\'\n',
+            )
+
+        def perf_ifs(fx: _RunRecorder) -> dict[str, str]:
+            """The `if` of each perf-lane step that fx uploaded, by label."""
+            [content] = [c for tag, c, _ in fx.uploads if tag.startswith("perf")]
+            ifs: dict[str, str] = {}
+            pending = list(yaml.safe_load(content)["steps"])
+            while pending:
+                step = pending.pop()
+                if not isinstance(step, dict):
+                    continue
+                pending.extend(step.get("steps") or [])
+                if "group" not in step and "label" in step:
+                    ifs[step["label"]] = step.get("if", "")
+            return ifs
+
+        def heavy(fx: _RunRecorder) -> bool:
+            ifs = perf_ifs(fx)
+            [light] = [v for k, v in ifs.items() if "qwen3-0.6b-tp1" in k]
+            self.assertNotIn("HEAVY_PERF", light)
+            [big] = [v for k, v in ifs.items() if "Nightly general suite" in k]
+            self.assertNotIn("build.env", big)
+            return big.startswith('"1" == "1"')
+
+        functional = self._run_bootstrap(
+            {"CI_SUITE": "functional", "BUILDKITE_SOURCE": "schedule"}
+        )
+        self.assertTrue(
+            functional.annotations[0][2].startswith(
+                "CI suite: functional [NIGHTLY=1] [no heavy perf]: "
+            )
+        )
+        self.assertEqual(
+            {tag.split(":")[0] for tag, _, _ in functional.uploads},
+            {"build", "cpu", "build_wheels", "tests", "integration", "perf", "verify"},
+        )
+        for _, content, _ in functional.uploads:
+            self.assertNotIn('build.env("NIGHTLY")', content)
+        self.assertFalse(heavy(functional))
+        self.assertEqual(functional.uploads[-1][2]["HEAVY_PERF"], "0")
+
+        performance = self._run_bootstrap({"CI_SUITE": "performance"})
+        self.assertTrue(
+            performance.annotations[0][2].startswith(
+                "CI suite: performance [heavy perf]: "
+            )
+        )
+        self.assertEqual([u[0] for u in performance.uploads], [*_PERF, "build"])
+        self.assertTrue(heavy(performance))
+
+        # The suites that leave it to NIGHTLY run the heavy steps as before.
+        for env, expected in (
+            ({"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}, True),
+            ({"CI_SUITE": "perf"}, False),
+            ({"CI_SUITE": "perf", "NIGHTLY": "1"}, True),
+            # A build's HEAVY_PERF (a schedule or trigger env) decides when
+            # the suite does not; the suite's own choice wins.
+            ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, True),
+            ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, False),
+            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
+        ):
+            with self.subTest(env=env):
+                self.assertEqual(heavy(self._run_bootstrap(env)), expected)
+
+        # A later stage's uploader gets HEAVY_PERF in its step env.
+        for labels, expected in (
+            ("ready,run-perf-eval", False),
+            ("ready,run-full-ci", True),
+        ):
+            with self.subTest(labels=labels):
+                pr = self._run_bootstrap(
+                    {
+                        "BUILDKITE_PULL_REQUEST": "42",
+                        "BUILDKITE_PULL_REQUEST_LABELS": labels,
+                    }
+                )
+                self.assertEqual(heavy(self._run_next_stage(pr)), expected)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:
         bp = self.bp

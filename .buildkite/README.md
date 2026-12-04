@@ -36,12 +36,23 @@ publishes canonical `torch-tpu` or `tpu-sync` to Buildkite meta-data
 4. `TORCHTPU_NIGHTLY=1`: legacy boolean canary flag; defaults the leg to
    `torch-tpu` when none of the inputs above selects a leg.
 
+**Wheel canaries over the LKG image:** with
+`BASE_IMAGE_OVERRIDE=<image>` (for example
+`us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-dev:lkg`),
+`setup_docker_env.sh` layers the leg's wheel over that image instead of this
+commit's own `dev` image, so a failure points at the bumped wheel alone. It pins
+a tag to its digest first (published as `CANARY_BASE_IMAGE` meta-data), notes
+the image's commit when it differs from the build's, and refuses a build with no
+wheel leg. The `-omni` image stays per-commit.
+
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
 `vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
 `vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase, and
-`.buildkite/release/ci_gate.py` continues to gate releases on
+supported during cut-over. `.buildkite/release/ci_gate.py` accepts a passing
+`buildkite/vllm-torchtpu-nightly` build, or passing
+`buildkite/vllm-torchtpu-functional` (with a nightly v7x step) and
+`buildkite/vllm-torchtpu-performance` builds, and still falls back to
 `buildkite/vllm-torchtpu-ci` nightly statuses. `vllm-torchtpu-nightly-image`
 (`pipeline_nightly_image.yml`) runs alongside `vllm-torchtpu-release` until the
 nightly-image cut-over in `.buildkite/release/README.md` completes.
@@ -128,6 +139,7 @@ and no change to a step.
 
 The one thing a new step may need: if it can only run on v7x, give it its
 file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only`; in
+`pipeline_perf.yml`, `*v7x_only` or `*heavy_v7x_only`; in
 `pipeline_tests.yml`, `*pr_v7x_only` or `*nightly_v7x_only`), so v6e's upload
 leaves it out.
 
@@ -152,10 +164,21 @@ runs the full nightly suite across every lane: `cpu`, `tests`, `integration`,
 builds (`releases/vX.Y.Z` branches and release tags) select the `full` suite with
 `NIGHTLY=1` and run all of them across every lane. Between nightlies, schedules on
 `vllm-torchtpu-ci` that set `CI_SUITE=perf` run the perf lane alone; without
-`NIGHTLY` that is only the steps not gated on it. The schedules keep clear of
+`NIGHTLY` that is only the light steps. The schedules keep clear of
 the hours the nightly's perf steps take. The `vllm-torchtpu-canary-vllm`
 pipeline also runs the lane, because its LKG promotion waits on two of its
 steps.
+
+The perf lane's light steps (the general suites and `qwen3-0.6b-tp1`) always
+run with it. Its heavy steps (multi-hour models, multi-host, P/D) run only when
+`bootstrap.py` sets `HEAVY_PERF=1`, which it substitutes into the YAML before
+upload. A suite can decide it; otherwise a build's `HEAVY_PERF=1` (or `0`) env
+does; otherwise it follows `NIGHTLY`, so the `full` suite and the
+`run-full-ci` label run them, and `CI_SUITE=perf` runs them only with
+`NIGHTLY=1` or `HEAVY_PERF=1`. Two suites set it on their own:
+`CI_SUITE=functional` (every lane, `NIGHTLY=1`, light perf only) for
+`vllm-torchtpu-functional`, and `CI_SUITE=performance` (image build and the
+perf lane, light and heavy) for `vllm-torchtpu-performance`.
 
 A PR labeled `skip-tpu-ci` (it still needs `ready`) uploads only the `cpu` lane,
 the image build and the test wheels (skipping the `-omni` image and every TPU
