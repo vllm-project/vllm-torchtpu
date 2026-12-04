@@ -320,6 +320,7 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
     TPU_QWEN4_HC_DECODE_UP_T: bool = False
     TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
+    VLLM_TPU_PLE_UNIFORM_COND: bool = False
 
 
 def env_with_choices(
@@ -1968,6 +1969,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
         "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
     ),
+    # Device-side jax.lax.cond branch to uniform_window_conv in pooled PLE.
+    "VLLM_TPU_PLE_UNIFORM_COND": env_bool("VLLM_TPU_PLE_UNIFORM_COND", default=False),
 }
 
 
