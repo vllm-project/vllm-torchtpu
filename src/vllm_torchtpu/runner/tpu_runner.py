@@ -162,6 +162,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     attention_block_table_width,
+    retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
     zeros_h2d_source,
@@ -177,6 +178,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.lora.lora_manager import TPUWorkerLoRAManager
 from vllm_torchtpu.megakernel import adapter as megakernel_adapter
 from vllm_torchtpu.models.vllm import sp_prefill, sp_vision
+from vllm_torchtpu.models.vllm.multimodal_utils import StaticBucketedMMEmbeddings
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -4591,16 +4593,194 @@ class TPUModelRunner(GPUModelRunner):
         for num_tokens in self.num_tokens_paddings[1:]:
             merge(outputs(output_rows[0], 2), num_tokens)
 
+    _MM_STATIC_BUCKET_MAX_GROUP = 16
+    _MM_PAD_CACHE_MAX_SHAPES = 8
+
+    def _get_mm_pad_tensors(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        count: int,
+    ) -> list[torch.Tensor]:
+        """Return `count` distinct cached zero tensors for static MM padding.
+
+        Distinct pad tensors prevent input-buffer aliasing in `torch.cat`, so
+        each power-of-2 bucket compiles once regardless of the unpadded count.
+        """
+        if count <= 0:
+            return []
+        cache: (
+            dict[tuple[tuple[int, ...], torch.dtype, torch.device], list[torch.Tensor]]
+            | None
+        ) = getattr(self, "_mm_pad_cache", None)
+        if cache is None:
+            cache = {}
+            self._mm_pad_cache = cache
+        key = (shape, dtype, device)
+        pads = cache.get(key)
+        if pads is None:
+            if len(cache) >= self._MM_PAD_CACHE_MAX_SHAPES:
+                cache.pop(next(iter(cache)))
+            pads = []
+            cache[key] = pads
+        while len(pads) < count:
+            pads.append(torch.zeros(shape, dtype=dtype, device=device))
+        return pads[:count]
+
+    def _gather_mm_embed_entries(
+        self,
+        scheduler_output: "SchedulerOutput",
+    ) -> tuple[
+        list[tuple[torch.Tensor, int, int, int, int]] | None, torch.Tensor | None
+    ]:
+        """Gather unsliced cached MM embeddings and host offsets without TPU slicing.
+
+        Returns `(None, None)` when an unsupported feature (layout-free row
+        handles, pruning with mrope, sparse `is_embed`, overlapping multimodal
+        ranges, or non-2D encoder outputs) requires falling back to
+        `_gather_mm_embeddings`.
+        """
+        if getattr(self, "is_multimodal_pruning_enabled", False) and self.uses_mrope:
+            return None, None
+        manager = getattr(self, "encoder_cudagraph_manager", None)
+        if isinstance(manager, MMEncoderManager) and manager.layout_free:
+            return None, None
+        total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        entries: list[tuple[torch.Tensor, int, int, int, int]] = []
+        is_mm_embed = torch.zeros(
+            total_num_scheduled_tokens,
+            dtype=torch.bool,
+            device="cpu",
+            pin_memory=PIN_MEMORY,
+        )
+        req_start_idx = 0
+        for req_id in self.input_batch.req_ids:
+            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
+            req_state = self.requests[req_id]
+            num_computed_tokens = req_state.num_computed_tokens
+            win_end = num_computed_tokens + num_scheduled_tokens
+            for mm_feature in req_state.mm_features:
+                pos_info = mm_feature.mm_position
+                start_pos = pos_info.offset
+                num_encoder_tokens = pos_info.length
+                if start_pos + num_encoder_tokens <= num_computed_tokens:
+                    continue
+                if start_pos >= win_end:
+                    continue
+                if pos_info.is_embed is not None:
+                    return None, None
+                start_idx = max(num_computed_tokens - start_pos, 0)
+                end_idx = min(win_end - start_pos, num_encoder_tokens)
+                if start_idx >= end_idx:
+                    continue
+                mm_hash = mm_feature.identifier
+                encoder_output = self._get_encoder_output_from_cache(mm_hash)
+                if encoder_output is None:
+                    raise RuntimeError(f"Encoder cache miss for {mm_hash}.")
+                if (
+                    not isinstance(encoder_output, torch.Tensor)
+                    or encoder_output.ndim != 2
+                    or encoder_output.shape[0] < end_idx
+                ):
+                    return None, None
+                req_start_pos = req_start_idx + start_pos - num_computed_tokens
+                dst_start = req_start_pos + start_idx
+                dst_end = req_start_pos + end_idx
+                if is_mm_embed[dst_start:dst_end].any():
+                    return None, None
+                is_mm_embed[dst_start:dst_end] = True
+                entries.append((encoder_output, start_idx, end_idx, dst_start, dst_end))
+            req_start_idx += num_scheduled_tokens
+        return entries, is_mm_embed
+
+    def _build_static_bucketed_mm_embeds(
+        self,
+        mm_entries: list[tuple[torch.Tensor, int, int, int, int]],
+        tok_start: int,
+        tok_end: int,
+        padded_len: int,
+    ) -> list[torch.Tensor]:
+        """Build static-shape power-of-2 grouped merge descriptors for one chunk."""
+        if not mm_entries:
+            return []
+        grouped: dict[
+            tuple[tuple[int, ...], torch.dtype],
+            list[tuple[torch.Tensor, int, int, int, int]],
+        ] = {}
+        for tensor, src_s, src_e, dst_s, dst_e in mm_entries:
+            lo = max(dst_s, tok_start)
+            hi = min(dst_e, tok_end)
+            if lo >= hi:
+                continue
+            c_s0 = src_s + (lo - dst_s)
+            c_s1 = c_s0 + (hi - lo)
+            c_d0 = lo - tok_start
+            c_d1 = hi - tok_start
+            key = (tuple(tensor.shape), tensor.dtype)
+            grouped.setdefault(key, []).append((tensor, c_s0, c_s1, c_d0, c_d1))
+        if not grouped:
+            return []
+
+        # Fast pass-through for unsliced whole-item chunks whose count is
+        # already a bounded power of 2 (e.g., 1 or 2 single-frame images):
+        # `_flatten_embeddings` already produces a static `[m * L, H]` shape
+        # and avoids constructing extra host index/mask buffers.
+        if len(grouped) == 1:
+            (shape, _dtype), items = next(iter(grouped.items()))
+            m = len(items)
+            item_len = shape[0]
+            if (
+                m <= self._MM_STATIC_BUCKET_MAX_GROUP
+                and (m & (m - 1)) == 0
+                and all(s0 == 0 and s1 == item_len for _, s0, s1, _, _ in items)
+            ):
+                return [e[0] for e in items]
+
+        max_group = self._MM_STATIC_BUCKET_MAX_GROUP
+        groups: list[tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]] = []
+        for (shape, dtype), items in grouped.items():
+            item_len = shape[0]
+            for off in range(0, len(items), max_group):
+                sub = items[off : off + max_group]
+                m = len(sub)
+                bucket_m = 1 << (m - 1).bit_length()
+                pads = self._get_mm_pad_tensors(
+                    shape, dtype, sub[0][0].device, bucket_m - m
+                )
+                tensors = [e[0] for e in sub] + pads
+                idx_np = np.zeros(padded_len, dtype=np.int64)
+                mask_np = np.zeros(padded_len, dtype=np.bool_)
+                for slot, (_, s0, s1, d0, d1) in enumerate(sub):
+                    mask_np[d0:d1] = True
+                    idx_np[d0:d1] = np.arange(
+                        slot * item_len + s0,
+                        slot * item_len + s1,
+                        dtype=np.int64,
+                    )
+                groups.append(
+                    (tensors, torch.from_numpy(idx_np), torch.from_numpy(mask_np))
+                )
+        return StaticBucketedMMEmbeddings(groups)
+
     def _get_model_inputs(
         self,
         input_ids: torch.Tensor,
-        mm_embed_inputs: tuple[Sequence[torch.Tensor | EncoderEmbeds], torch.Tensor]
+        mm_embed_inputs: tuple[
+            Sequence[torch.Tensor | EncoderEmbeds] | StaticBucketedMMEmbeddings,
+            torch.Tensor,
+        ]
         | None,
     ):
         if self.supports_mm_inputs:
             mm_inputs, is_mm_embed = mm_embed_inputs or (None, None)
             mm_embeds = None
-            if mm_inputs is not None:
+            if isinstance(mm_inputs, StaticBucketedMMEmbeddings):
+                mm_embeds = mm_inputs
+                for _, idx_cpu, mask_cpu in mm_embeds.groups:
+                    retain_h2d_source(self, idx_cpu)
+                    retain_h2d_source(self, mask_cpu)
+            elif mm_inputs is not None:
                 mm_embeds = [
                     # Row handles: gathers at the token bucket's shape.
                     e.gather(
@@ -5027,17 +5207,22 @@ class TPUModelRunner(GPUModelRunner):
         # all scheduled tokens (req order); mm_embeds_flat is the concatenated
         # image embeddings. We slice both per request-chunk inside the loop.
         mm_embeds_flat = None
+        mm_embed_entries = None
         is_mm_embed_full = None
         mm_tok_cumsum = None
         mm_cumsum_np = None
         if self.supports_mm_inputs and self._pp_is_first:
-            mm_embeds_list, is_mm_embed_full = self._gather_mm_embeddings(
+            mm_embed_entries, is_mm_embed_full = self._gather_mm_embed_entries(
                 scheduler_output
             )
-            if mm_embeds_list:
-                mm_embeds_flat = _concat_mm_embeds(
-                    mm_embeds_list, lambda host: stage_h2d_upload(self, host)
+            if mm_embed_entries is None:
+                mm_embeds_list, is_mm_embed_full = self._gather_mm_embeddings(
+                    scheduler_output
                 )
+                if mm_embeds_list:
+                    mm_embeds_flat = _concat_mm_embeds(
+                        mm_embeds_list, lambda host: stage_h2d_upload(self, host)
+                    )
             req_tok = np.array(
                 [
                     scheduler_output.num_scheduled_tokens[r]
@@ -5174,7 +5359,25 @@ class TPUModelRunner(GPUModelRunner):
             # covers requests [start_index, end_index) in req order). Offsets
             # come from the host-side cumsum, so no per-chunk device sync.
             chunk_mm_inputs = None
-            if mm_cumsum_np is not None:
+            if mm_embed_entries:
+                assert is_mm_embed_full is not None and mm_tok_cumsum is not None
+                tok_start = int(mm_tok_cumsum[start_index])
+                tok_end = int(mm_tok_cumsum[end_index])
+                chunk_embeds = self._build_static_bucketed_mm_embeds(
+                    mm_embed_entries,
+                    tok_start,
+                    tok_end,
+                    int(input_ids.shape[0]),
+                )
+                # A chunk without multimodal embeddings (every decode step)
+                # embeds its ids directly: an all-False mask changes no value
+                # and would bypass a serving megakernel.
+                if chunk_embeds:
+                    chunk_mm_inputs = (
+                        chunk_embeds,
+                        is_mm_embed_full[tok_start:tok_end],
+                    )
+            elif mm_cumsum_np is not None:
                 assert is_mm_embed_full is not None and mm_tok_cumsum is not None
                 assert mm_embeds_flat is not None
                 tok_start = int(mm_tok_cumsum[start_index])
