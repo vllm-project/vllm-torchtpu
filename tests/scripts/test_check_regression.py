@@ -19,6 +19,8 @@ import math
 import pathlib
 import sys
 
+import pytest
+
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
     / "scripts"
@@ -33,6 +35,11 @@ check_regression = importlib.util.module_from_spec(_spec)
 # annotations by looking the module up in sys.modules at class-creation time.
 sys.modules["check_regression"] = check_regression
 _spec.loader.exec_module(check_regression)
+
+if str(_SCRIPT.parent) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT.parent))
+
+import baseline_policy  # noqa: E402
 
 _BASELINE_DIR = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -589,3 +596,765 @@ def test_check_regression_cli_output(tmp_path, monkeypatch, capsys):
         " allowed drop | delta | status |" in captured.out
     )
     assert "FAILED: 1 task(s) regressed beyond 8.14pp" in captured.err
+
+
+def test_check_eval_missing_primary_metric_fails_as_no_result():
+    # The results carry acc,none only. It must not stand in for the baseline's
+    # exact_match,strict_match, which it would pass against (0.95 vs. 0.90).
+    baseline = {"mmlu_llama": {"exact_match,strict_match": 0.90, "acc,none": 0.90}}
+    results = {"mmlu_llama": {"acc,none": 0.95}}
+    row = check_regression.check_eval(results, baseline, 0.015).rows[0]
+    assert (row.metric, row.status) == ("(no result)", "FAIL")
+
+
+def test_check_eval_compares_the_baseline_metric_by_name():
+    # exact_match,strict_match comes first in ACC_KEYS, but the baseline gates
+    # acc,none: the drop is 0.90 - 0.80, not 0.90 - 0.95.
+    baseline = {"mmlu_llama": {"acc,none": 0.90}}
+    results = {"mmlu_llama": {"exact_match,strict_match": 0.95, "acc,none": 0.80}}
+    row = check_regression.check_eval(results, baseline, 0.015).rows[0]
+    assert (row.metric, row.actual, row.status) == ("acc,none", 0.80, "FAIL")
+
+
+def _write_eval_run(run_dir, results):
+    run_dir.mkdir()
+    (run_dir / "results_x.json").write_text(json.dumps({"results": results}))
+    return run_dir
+
+
+def _run_cli(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["check_regression.py", *argv])
+    return check_regression.main()
+
+
+# How the error for a run with no selected task ends.
+_TASK_FILTER_HINT = (
+    "--task-filter takes comma-separated tasks or 'all' and defaults to "
+    "mmlu_llama, mmlu_llama_humanities, mmlu_llama_stem, "
+    "mmlu_llama_social_sciences, mmlu_llama_other, mmlu_pro, "
+    "humaneval_plus_tpu, mbpp_plus_tpu"
+)
+
+
+def test_calibrate_eval_rejects_bad_runs(tmp_path, monkeypatch, capsys):
+    good = _write_eval_run(tmp_path / "good", {"mmlu_pro": {"acc,none": 0.5}})
+    other = _write_eval_run(tmp_path / "other", {"mbpp": {"acc,none": 0.5}})
+    both = _write_eval_run(
+        tmp_path / "both", {"mmlu_pro": {"acc,none": 0.5}, "mbpp": {"acc,none": 0.5}}
+    )
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with pytest.raises(ValueError, match="no selected eval results under .*empty"):
+        check_regression.calibrate_eval([good, empty], None)
+    # The task filter removes the only task of the second run.
+    with pytest.raises(ValueError, match="no selected eval results under .*other"):
+        check_regression.calibrate_eval([good, other], {"mmlu_pro"})
+    with pytest.raises(ValueError, match="not in every run: mbpp acc,none"):
+        check_regression.calibrate_eval([good, both], None)
+
+    argv = ["--mode", "eval", "--calibrate", "--task-filter", "all"]
+    for bad, error in (
+        (
+            empty,
+            f"ERROR: no selected eval results under {empty} (tasks found: none); "
+            f"{_TASK_FILTER_HINT}\n",
+        ),
+        (both, "ERROR: not in every run: mbpp acc,none\n"),
+    ):
+        ret = _run_cli(
+            monkeypatch, *argv, "--results-dir", str(good), "--results-dir", str(bad)
+        )
+        assert ret == 2
+        captured = capsys.readouterr()
+        assert (captured.out, captured.err) == ("", error)
+
+
+def test_cli_calibrate_eval_names_task_filter_when_no_task_is_selected(
+    tmp_path, monkeypatch, capsys
+):
+    # Without --task-filter the default list selects mmlu_pro in the first run
+    # and leaves out mmmu_pro, the only task of the second.
+    good = _write_eval_run(tmp_path / "good", {"mmlu_pro": {"acc,none": 0.5}})
+    mmmu = _write_eval_run(tmp_path / "mmmu", {"mmmu_pro": {"acc,none": 0.5}})
+    argv = ["--mode", "eval", "--calibrate"]
+    ret = _run_cli(
+        monkeypatch, *argv, "--results-dir", str(good), "--results-dir", str(mmmu)
+    )
+    assert ret == 2
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == (
+        "",
+        f"ERROR: no selected eval results under {mmmu} (tasks found: mmmu_pro); "
+        f"{_TASK_FILTER_HINT}\n",
+    )
+
+
+@pytest.mark.parametrize(
+    ("run_results", "expected_baseline"),
+    [
+        # `extra` is in the first run only; the task filter removes it before
+        # the runs are compared, so it does not count as a metric lost by a
+        # run. The asymmetric values separate the median (0.5) from the mean
+        # (0.6).
+        pytest.param(
+            (
+                {"mmlu_pro": {"acc,none": 0.5}, "extra": {"acc,none": 0.1}},
+                {"mmlu_pro": {"acc,none": 0.5}},
+                {"mmlu_pro": {"acc,none": 0.8}},
+            ),
+            {"mmlu_pro": {"acc,none": 0.5}},
+            id="filtered_task_in_one_run",
+        ),
+        # The second run lacks only the stderr. It still calibrates, and the
+        # baseline takes the median of the stderrs the other two reported.
+        pytest.param(
+            (
+                {"mmlu_pro": {"acc,none": 0.5, "acc_stderr,none": 0.02}},
+                {"mmlu_pro": {"acc,none": 0.6}},
+                {"mmlu_pro": {"acc,none": 0.9, "acc_stderr,none": 0.04}},
+            ),
+            {"mmlu_pro": {"acc,none": 0.6, "acc_stderr,none": 0.03}},
+            id="stderr_missing_from_one_run",
+        ),
+    ],
+)
+def test_cli_calibrate_eval_writes_median_of_selected_tasks(
+    tmp_path, monkeypatch, capsys, run_results, expected_baseline
+):
+    runs = [
+        _write_eval_run(tmp_path / f"run{i}", results)
+        for i, results in enumerate(run_results)
+    ]
+    argv = ["--mode", "eval", "--calibrate", "--task-filter", "mmlu_pro"]
+    for run in runs:
+        argv += ["--results-dir", str(run)]
+    assert _run_cli(monkeypatch, *argv) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == expected_baseline
+    assert captured.err == ""
+
+
+# --- Freeze policy: a frozen baseline changes only with owner approval ---
+
+_TASK = {"mmlu_pro": {"acc,none": 0.90}}
+_RAISED = {"mmlu_pro": {"acc,none": 0.93}}
+_FROZEN = {"state": "frozen", "owner": "alice"}
+_APPROVAL_1 = {"approver": "alice", "reference": "https://example.invalid/pull/1"}
+_APPROVAL_2 = {"approver": "alice", "reference": "https://example.invalid/pull/2"}
+_NO_APPROVAL = (
+    "frozen baseline changed without a new _policy.approval record from owner 'alice'"
+)
+_FROZEN_DELETED = (
+    "frozen baseline cannot be deleted; unfreeze it with a new _policy.approval "
+    "record from owner 'alice' first"
+)
+_WRONG_APPROVER = (
+    "frozen baseline changed with approval from 'bob', but its owner is 'alice'"
+)
+
+
+@pytest.mark.parametrize("baseline", [_TASK, {"_policy": {}}])
+def test_parse_policy_defaults_to_development(baseline):
+    assert baseline_policy.parse_policy(baseline) == baseline_policy.BaselinePolicy(
+        state="development", owner=None, approval=None
+    )
+
+
+def test_parse_policy_frozen_with_approval():
+    policy = baseline_policy.parse_policy(
+        {
+            "_policy": {
+                "state": " frozen ",
+                "owner": " @Alice ",
+                "approval": {
+                    "approver": " @ALICE ",
+                    "reference": " https://example.invalid/pull/1 ",
+                },
+            }
+        }
+    )
+    assert policy == baseline_policy.BaselinePolicy(
+        state="frozen",
+        owner="alice",
+        approval=baseline_policy.BaselineApproval(
+            "alice", "https://example.invalid/pull/1"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "message"),
+    [
+        (None, "_policy must be an object"),
+        ("frozen", "_policy must be an object"),
+        (
+            {"status": "frozen", "owner": "alice"},
+            r"unknown _policy field\(s\): 'status'",
+        ),
+        ({"state": "golden"}, "_policy.state must be 'development' or 'frozen'"),
+        ({"state": "frozen"}, "_policy.owner must be a non-empty string"),
+        ({"state": "frozen", "owner": " "}, "_policy.owner must be a non-empty"),
+        ({"state": "frozen", "owner": "@"}, "_policy.owner must be a non-empty"),
+        ({"state": "frozen", "owner": " @@@ "}, "_policy.owner must be a non-empty"),
+        (
+            {"state": "frozen", "owner": "@ alice"},
+            "_policy.owner must be a non-empty string without whitespace",
+        ),
+        (
+            {"state": "frozen", "owner": "alice bob"},
+            "_policy.owner must be a non-empty string without whitespace",
+        ),
+        # A development block need not name an owner, but may not name a bad one.
+        ({"owner": ""}, "_policy.owner must be a non-empty string"),
+        ({"approval": "alice"}, "_policy.approval must be an object"),
+        (
+            {"approval": {"approver": "@", "reference": "https://example.invalid/1"}},
+            "_policy.approval.approver must be a non-empty string",
+        ),
+        (
+            {
+                "approval": {
+                    "approver": "@ alice",
+                    "reference": "https://example.invalid/1",
+                }
+            },
+            "_policy.approval.approver must be a non-empty string without whitespace",
+        ),
+        (
+            {"approval": {"approver": "alice"}},
+            "_policy.approval.reference must be a non-empty string",
+        ),
+        (
+            {
+                "approval": {
+                    "approver": "alice",
+                    "reference": "https://example.invalid/pull/1",
+                    "extra": "nope",
+                }
+            },
+            r"unknown _policy\.approval field\(s\): 'extra'",
+        ),
+    ],
+)
+def test_parse_policy_rejects_malformed_block(policy, message):
+    with pytest.raises(ValueError, match=message):
+        baseline_policy.parse_policy({"_policy": policy})
+    with pytest.raises(ValueError, match=f"^--baseline: .*{message}"):
+        baseline_policy.parse_policy({"_policy": policy}, label="--baseline")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        # New file, and development baselines, change freely.
+        (None, _RAISED, None),
+        (_TASK, _RAISED, None),
+        ({**_TASK, "_policy": {"state": "development"}}, _RAISED, None),
+        # Deleting an unfrozen baseline needs no approval; deleting a frozen
+        # baseline is rejected.
+        (_TASK, None, None),
+        ({**_TASK, "_policy": {"state": "development"}}, None, None),
+        ({**_TASK, "_policy": _FROZEN}, None, _FROZEN_DELETED),
+        # Freezing a development baseline needs no approval.
+        (_TASK, {**_RAISED, "_policy": _FROZEN}, None),
+        # A frozen baseline may change metadata, but not gated values.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                **_TASK,
+                "_policy": _FROZEN,
+                "_source": {"url": "https://example.invalid"},
+            },
+            None,
+        ),
+        ({**_TASK, "_policy": _FROZEN}, {**_RAISED, "_policy": _FROZEN}, _NO_APPROVAL),
+        # Dropping the policy block or the task does not unfreeze it.
+        ({**_TASK, "_policy": _FROZEN}, _TASK, _NO_APPROVAL),
+        ({**_TASK, "_policy": _FROZEN}, {"_policy": _FROZEN}, _NO_APPROVAL),
+        # Adding a gated key (such as a stderr that widens the eval gate) is
+        # also a gated-value change.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                "mmlu_pro": {"acc,none": 0.90, "acc_stderr,none": 0.05},
+                "_policy": _FROZEN,
+            },
+            _NO_APPROVAL,
+        ),
+        # GitHub handle normalization: @Alice and alice match case-insensitively.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                **_RAISED,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": "@Alice",
+                        "reference": "https://example.invalid/pull/1",
+                    },
+                },
+            },
+            None,
+        ),
+        (
+            {**_TASK, "_policy": {"state": "frozen", "owner": "@Alice"}},
+            {**_RAISED, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            None,
+        ),
+        # Unfreezing is a change, also when the owner stays.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {**_TASK, "_policy": {"state": "development", "owner": "alice"}},
+            _NO_APPROVAL,
+        ),
+        # Handing the file to another owner is a change too.
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {**_TASK, "_policy": {"state": "frozen", "owner": "bob"}},
+            _NO_APPROVAL,
+        ),
+        # An approval that was already in the old file does not count again,
+        # even with extra whitespace, leading '@', or different casing.
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {**_RAISED, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            _NO_APPROVAL,
+        ),
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {
+                **_RAISED,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": " @Alice ",
+                        "reference": "https://example.invalid/pull/1 ",
+                    },
+                },
+            },
+            _NO_APPROVAL,
+        ),
+        # Stripping or mutating an existing approval without a new owner
+        # approval is rejected (blocks two-step strip-then-replay).
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {**_TASK, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {
+                **_TASK,
+                "_policy": {
+                    **_FROZEN,
+                    "approval": {
+                        "approver": "bob",
+                        "reference": "https://example.invalid/pull/3",
+                    },
+                },
+            },
+            _WRONG_APPROVER,
+        ),
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_2}},
+            None,
+        ),
+        # Type-aware gated value equality covers bools, int vs float, and lists.
+        (
+            {"task": {"flag": True}, "_policy": _FROZEN},
+            {"task": {"flag": True}, "_policy": _FROZEN},
+            None,
+        ),
+        (
+            {"task": {"flag": True}, "_policy": _FROZEN},
+            {"task": {"flag": False}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {"task": {"acc,none": 1}, "_policy": _FROZEN},
+            {"task": {"acc,none": 1.0}, "_policy": _FROZEN},
+            None,
+        ),
+        (
+            {"task": {"acc,none": 1}, "_policy": _FROZEN},
+            {"task": {"acc,none": 1.5}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {"task": {"vals": [1, 2.0, True]}, "_policy": _FROZEN},
+            {"task": {"vals": [1.0, 2, True]}, "_policy": _FROZEN},
+            None,
+        ),
+        (
+            {"task": {"vals": [1, 2]}, "_policy": _FROZEN},
+            {"task": {"vals": [1]}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {"task": {"vals": [1]}, "_policy": _FROZEN},
+            {"task": {"vals": [True]}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {"task": {"acc,none": 1}, "_policy": _FROZEN},
+            {"task": {"acc,none": True}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {"task": {"acc,none": 0}, "_policy": _FROZEN},
+            {"task": {"acc,none": False}, "_policy": _FROZEN},
+            _NO_APPROVAL,
+        ),
+        (
+            {**_TASK, "_policy": {**_FROZEN, "approval": _APPROVAL_1}},
+            {**_RAISED, "_policy": {**_FROZEN, "approval": _APPROVAL_2}},
+            None,
+        ),
+        (
+            {**_TASK, "_policy": _FROZEN},
+            {
+                **_RAISED,
+                "_policy": {
+                    "state": "frozen",
+                    "owner": "bob",
+                    "approval": {
+                        "approver": "bob",
+                        "reference": "https://example.invalid/3",
+                    },
+                },
+            },
+            _WRONG_APPROVER,
+        ),
+    ],
+)
+def test_check_baseline_update(old, new, expected):
+    assert baseline_policy.check_baseline_update(old, new) == expected
+
+
+def test_check_baseline_update_requires_at_least_one_baseline():
+    with pytest.raises(ValueError, match="at least one of old or new baseline"):
+        baseline_policy.check_baseline_update(None, None)
+
+
+def test_format_update_result():
+    path = pathlib.Path("baseline.json")
+    assert (
+        baseline_policy.format_update_result(path, None)
+        == "PASS: baseline update follows its freeze policy."
+    )
+    assert (
+        baseline_policy.format_update_result(path, _NO_APPROVAL)
+        == f"FAILED: {path}: {_NO_APPROVAL}"
+    )
+
+
+def test_cli_update_mode(tmp_path, monkeypatch, capsys):
+    old_file = tmp_path / "old.json"
+    new_file = tmp_path / "new.json"
+    old_file.write_text(json.dumps({**_TASK, "_policy": _FROZEN}))
+    new_only = ["--mode", "update", "--baseline", str(new_file)]
+    with_previous = [*new_only, "--previous-baseline", str(old_file)]
+    passed = (0, "PASS: baseline update follows its freeze policy.\n", "")
+    new_no_owner = (
+        2,
+        "",
+        f"ERROR: --baseline {new_file}: _policy.owner must be a non-empty string\n",
+    )
+
+    def run(new_policy, argv):
+        new_file.write_text(json.dumps({**_RAISED, "_policy": new_policy}))
+        ret = _run_cli(monkeypatch, *argv)
+        captured = capsys.readouterr()
+        return ret, captured.out, captured.err
+
+    violation = (1, "", f"FAILED: {new_file}: {_NO_APPROVAL}\n")
+    assert run(_FROZEN, with_previous) == violation
+    # Without a previous file the same content is a new baseline.
+    assert run(_FROZEN, new_only) == passed
+    assert run({**_FROZEN, "approval": _APPROVAL_1}, with_previous) == passed
+    # Approver handle is normalized (leading '@' and case are ignored).
+    assert (
+        run(
+            {
+                **_FROZEN,
+                "approval": {
+                    "approver": "@Alice",
+                    "reference": "https://example.invalid/pull/1",
+                },
+            },
+            with_previous,
+        )
+        == passed
+    )
+    # A malformed block exits 2 and attributes the error to --baseline or
+    # --previous-baseline.
+    assert run({"state": "frozen"}, with_previous) == new_no_owner
+    assert run({"state": "frozen"}, new_only) == new_no_owner
+
+    bad_old = tmp_path / "bad_old.json"
+    bad_old.write_text(json.dumps({**_TASK, "_policy": {"state": "frozen"}}))
+    assert run(_FROZEN, [*new_only, "--previous-baseline", str(bad_old)]) == (
+        2,
+        "",
+        f"ERROR: --previous-baseline {bad_old}: _policy.owner must be a non-empty"
+        " string\n",
+    )
+
+    # Deleting a baseline (--previous-baseline without --baseline): frozen fails,
+    # development and no-policy pass, malformed previous exits 2.
+    ret = _run_cli(
+        monkeypatch, "--mode", "update", "--previous-baseline", str(old_file)
+    )
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        1,
+        "",
+        f"FAILED: {old_file}: {_FROZEN_DELETED}\n",
+    )
+
+    dev_old = tmp_path / "dev_old.json"
+    for dev_payload in (_TASK, {**_TASK, "_policy": {"state": "development"}}):
+        dev_old.write_text(json.dumps(dev_payload))
+        ret = _run_cli(
+            monkeypatch, "--mode", "update", "--previous-baseline", str(dev_old)
+        )
+        captured = capsys.readouterr()
+        assert (ret, captured.out, captured.err) == passed
+
+    ret = _run_cli(monkeypatch, "--mode", "update", "--previous-baseline", str(bad_old))
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        2,
+        "",
+        f"ERROR: --previous-baseline {bad_old}: _policy.owner must be a non-empty"
+        " string\n",
+    )
+
+    # Recalibrating with --calibrate drops _policy; update mode rejects replacing
+    # a frozen baseline with that output.
+    eval_run = _write_eval_run(tmp_path / "eval_run", _RAISED)
+    assert (
+        _run_cli(
+            monkeypatch,
+            "--mode",
+            "eval",
+            "--calibrate",
+            "--task-filter",
+            "mmlu_pro",
+            "--results-dir",
+            str(eval_run),
+        )  # fmt: skip
+        == 0
+    )
+    calibrated = capsys.readouterr().out
+    assert "_policy" not in json.loads(calibrated)
+    cal_file = tmp_path / "calibrated.json"
+    cal_file.write_text(calibrated)
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "update",
+        "--previous-baseline", str(old_file),
+        "--baseline", str(cal_file),
+    )  # fmt: skip
+    captured = capsys.readouterr()
+    assert (ret, captured.out, captured.err) == (
+        1,
+        "",
+        f"FAILED: {cal_file}: {_NO_APPROVAL}\n",
+    )
+
+
+# What each mode needs after the flags that select it; BASELINE and RESULTS
+# stand for real paths.
+_UPDATE = "--mode update"
+_MODE_ARGS = {
+    _UPDATE: ["--baseline", "BASELINE"],
+    "--mode perf": ["--results-dir", "RESULTS", "--baseline", "BASELINE"],
+    "--mode eval": ["--results-dir", "RESULTS", "--baseline", "BASELINE"],
+    "--mode perf --calibrate": ["--results-dir", "RESULTS"],
+    "--mode eval --calibrate": ["--results-dir", "RESULTS"],
+}
+_RESULT_MODES = [mode for mode in _MODE_ARGS if mode != _UPDATE]
+
+
+def _assert_usage_error(monkeypatch, capsys, argv, error):
+    """The command line exits 2 with `error` as its only message."""
+    with pytest.raises(SystemExit) as exc_info:
+        _run_cli(monkeypatch, *argv)
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(f"check_regression.py: error: {error}\n")
+
+
+@pytest.mark.parametrize(
+    ("argv", "error"),
+    [
+        (
+            ["--mode", "update"],
+            "--baseline or --previous-baseline is required in update mode",
+        ),
+        (
+            ["--mode", "perf", "--baseline", "b.json"],
+            "--results-dir is required in perf and eval modes",
+        ),
+        # Without the check this run would write an empty baseline and exit 0.
+        (
+            ["--mode", "eval", "--calibrate"],
+            "--results-dir is required in perf and eval modes",
+        ),
+    ],
+)
+def test_cli_requires_the_flags_a_mode_reads(monkeypatch, capsys, argv, error):
+    _assert_usage_error(monkeypatch, capsys, argv, error)
+
+
+# (mode, flags it does not take, the flags the error names)
+_NOT_VALID_CASES = [
+    (_UPDATE, ["--calibrate"], "--calibrate"),
+    (_UPDATE, ["--tolerance", "0.1"], "--tolerance"),
+    (_UPDATE, ["--results-dir", "RESULTS"], "--results-dir"),
+    (_UPDATE, ["--task-filter", "mmlu_pro"], "--task-filter"),
+    # 0 is a real value of this flag, not "flag not given".
+    (_UPDATE, ["--gate-ttft-max-concurrency", "0"], "--gate-ttft-max-concurrency"),
+    (_UPDATE, ["--tolerance", "0.1", "--calibrate"], "--calibrate, --tolerance"),
+    *[
+        (mode, ["--previous-baseline", "BASELINE"], "--previous-baseline")
+        for mode in _RESULT_MODES
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    ("mode", "flags", "named"),
+    _NOT_VALID_CASES,
+    ids=[f"{mode} {' '.join(flags)}" for mode, flags, _ in _NOT_VALID_CASES],
+)
+def test_cli_rejects_flags_the_mode_does_not_take(
+    tmp_path, monkeypatch, capsys, mode, flags, named
+):
+    """A flag given to a mode that does not take it is a usage error."""
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_TASK))
+    results = _write_eval_run(tmp_path / "results", _TASK)
+    paths = {"BASELINE": str(baseline), "RESULTS": str(results)}
+    argv = [paths.get(arg, arg) for arg in mode.split() + _MODE_ARGS[mode] + flags]
+    _assert_usage_error(monkeypatch, capsys, argv, f"{named}: not valid with {mode}")
+
+
+def test_cli_accepts_existing_perf_eval_and_calibrate_flags(
+    tmp_path, monkeypatch, capsys
+):
+    """Existing perf, eval, and calibrate CLI flags remain accepted."""
+    perf_dir = tmp_path / "perf_results"
+    perf_dir.mkdir()
+    (perf_dir / "isl1024_osl1024_c1.json").write_text(
+        json.dumps(
+            {
+                "completed": 64,
+                "num_prompts": 64,
+                "median_ttft_ms": 100.0,
+                "median_tpot_ms": 20.0,
+                "total_token_throughput": 1000.0,
+                "output_throughput": 500.0,
+            }
+        )
+    )
+    perf_baseline = tmp_path / "perf.baseline.json"
+    perf_baseline.write_text(
+        json.dumps(
+            {
+                "isl1024_osl1024_c1": {
+                    "completed": 64,
+                    "median_tpot_ms": 20.0,
+                    "total_token_throughput": 1000.0,
+                    "output_token_throughput": 500.0,
+                }
+            }
+        )
+    )
+    eval_dir = _write_eval_run(tmp_path / "eval_results", _TASK)
+    eval_baseline = tmp_path / "eval.baseline.json"
+    eval_baseline.write_text(json.dumps(_TASK))
+
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "perf", "--results-dir", str(perf_dir),
+        "--baseline", str(perf_baseline), "--tolerance", "0.1",
+    )  # fmt: skip
+    assert ret == 0
+    assert "PASS: all gated metrics within tolerance." in capsys.readouterr().out
+
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "eval", "--results-dir", str(eval_dir),
+        "--baseline", str(eval_baseline), "--tolerance", "0.1",
+    )  # fmt: skip
+    assert ret == 0
+    assert "PASS: all evaluated tasks within tolerance." in capsys.readouterr().out
+
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "perf", "--calibrate", "--results-dir", str(perf_dir),
+        "--gate-ttft-max-concurrency", "0",
+    )  # fmt: skip
+    assert ret == 0
+    cal_perf = json.loads(capsys.readouterr().out)
+    assert "median_ttft_ms" not in cal_perf["isl1024_osl1024_c1"]
+
+    ret = _run_cli(
+        monkeypatch,
+        "--mode", "eval", "--calibrate", "--results-dir", str(eval_dir),
+        "--task-filter", "all",
+    )  # fmt: skip
+    assert ret == 0
+    assert json.loads(capsys.readouterr().out) == _TASK
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        # A missing file, invalid JSON, and NaN/Infinity: reason follows label + path.
+        (None, "ERROR: cannot read {label} {bad}: "),
+        ("{not json", "ERROR: cannot read {label} {bad}: "),
+        ('{"mmlu_pro": {"acc,none": NaN}}', "ERROR: cannot read {label} {bad}: "),
+        ('{"mmlu_pro": {"acc,none": Infinity}}', "ERROR: cannot read {label} {bad}: "),
+        ("[]", "ERROR: {label} {bad} must hold a JSON object\n"),
+    ],
+)
+def test_cli_update_mode_unreadable_file_exits_2(
+    tmp_path, monkeypatch, capsys, content, error
+):
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps(_TASK))
+    bad = tmp_path / "bad.json"
+    if content is not None:
+        bad.write_text(content)
+    for baseline, previous, label in (
+        (bad, good, "--baseline"),
+        (good, bad, "--previous-baseline"),
+    ):
+        ret = _run_cli(
+            monkeypatch,
+            "--mode", "update", "--baseline", str(baseline),
+            "--previous-baseline", str(previous),
+        )  # fmt: skip
+        assert ret == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith(error.format(label=label, bad=bad))
+        assert captured.err.count("\n") == 1
+
+
+def test_shipped_baselines_load_as_strict_json():
+    """Every shipped baseline loads as NaN-free JSON and parses its `_policy`.
+
+    No shipped baseline carries a `_policy` block yet, so today this checks
+    strict loading; the policy schema is covered by the parse_policy tests.
+    """
+    files = sorted(_BASELINE_DIR.parent.rglob("*.baseline.json"))
+    assert files, f"no baselines found under {_BASELINE_DIR.parent}"
+    for path in files:
+        baseline_policy.parse_policy(baseline_policy.load_json_object(path))

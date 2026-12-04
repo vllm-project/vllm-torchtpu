@@ -180,12 +180,15 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""
+    import functools
+
     from vllm.compilation import caching
 
     original = caching.aot_compile_hash_factors
     if getattr(original, "_tpu_compiler_hash_patch", False):
         return
 
+    @functools.wraps(original)
     def tpu_aot_compile_hash_factors(vllm_config):
         from vllm_torchtpu.compilation import shape_variants
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
@@ -204,18 +207,16 @@ def _patch_vllm_aot_compile_cache_key() -> None:
 def _patch_vllm_config_hash_ignore_diagnostics() -> None:
     """Keep diagnostics-only ``additional_config`` keys out of cache keys.
 
-    ``VllmConfig.compute_hash()`` unconditionally folds
-    ``json.dumps(additional_config)`` into its result, and that hash feeds both
-    the AOT compile cache key (``caching.aot_compile_hash_factors``) and the
-    piecewise cache dir (``backends.py``). The phased profiler is configured
-    through ``additional_config``, so a per-run trace directory would force a
-    full recompile on every server start. Upstream takes the same care in
-    ``ProfilerConfig.compute_hash()`` ("this config will not affect the
-    computation graph"); this is the equivalent carve-out for the plugin-owned
+    ``VllmConfig.compile_factors()`` folds a dict ``additional_config`` in
+    whole, and the hash of those factors feeds both the AOT compile cache key
+    (``caching.aot_compile_hash_factors``) and the piecewise cache dir
+    (``backends.py``). The phased profiler is configured through
+    ``additional_config``, so a per-run trace directory would force a full
+    recompile on every server start. Upstream takes the same care in
+    ``ProfilerConfig.compile_factors()`` ("This config does not affect the
+    compiled graph"); this is the equivalent carve-out for the plugin-owned
     keys, mirroring ``_TPU_COMPILE_ENV_IGNORED`` for env vars.
     """
-    import copy
-
     from vllm.config import VllmConfig
 
     from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
@@ -223,30 +224,27 @@ def _patch_vllm_config_hash_ignore_diagnostics() -> None:
     if getattr(VllmConfig, "_tpu_additional_config_hash_patch", False):
         return
 
-    original = VllmConfig.compute_hash
+    original = VllmConfig.compile_factors
 
-    def compute_hash(self, *args, **kwargs) -> str:
-        additional_config = self.additional_config
-        if not isinstance(additional_config, dict):
-            return original(self, *args, **kwargs)
+    def compile_factors(self, *args, **kwargs):
+        factors = original(self, *args, **kwargs)
+        if not isinstance(self.additional_config, dict):
+            return factors
         filtered = {
             key: value
-            for key, value in additional_config.items()
+            for key, value in self.additional_config.items()
             if key not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
         }
-        if filtered == additional_config:
-            return original(self, *args, **kwargs)
-        # Hash a shallow copy with the filtered dict rather than mutating the
-        # live config: compute_hash() may run while other code holds the same
-        # VllmConfig, and a shallow copy shares every sub-config by reference
-        # (cheap, no re-validation -- __post_init__ is not re-run) while giving
-        # compute_hash its own additional_config to read.
-        proxy = copy.copy(self)
-        proxy.additional_config = filtered
-        return original(proxy, *args, **kwargs)
+        # Replace the entry rather than editing the dict, which is the live
+        # config's additional_config. Upstream leaves an empty one out.
+        if filtered:
+            factors["additional"] = filtered
+        else:
+            factors.pop("additional", None)
+        return factors
 
-    VllmConfig._tpu_upstream_compute_hash = original
-    VllmConfig.compute_hash = compute_hash
+    VllmConfig._tpu_upstream_compile_factors = original
+    VllmConfig.compile_factors = compile_factors
     VllmConfig._tpu_additional_config_hash_patch = True
     logger.info(
         "Applied TPU patch: exclude diagnostics-only additional_config keys "
@@ -541,6 +539,30 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+
+        scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
+        if scheduler == "claims":
+            cc = (
+                getattr(pairs[0][0].vllm_config, "compilation_config", None)
+                if pairs
+                else None
+            )
+            cache_dir = getattr(cc, "cache_dir", None)
+            if (
+                cache_dir
+                and os.path.basename(os.path.dirname(cache_dir)) == "profile_cache"
+            ):
+                compile_rotated(pairs, local_rank)
+                return
+
+            from vllm_torchtpu.compilation.peer_replay import compile_claimed
+
+            # Without claims, fall back to the rotated order, which never waits
+            # on a peer: the static deal below can hang a pipeline leg.
+            if not compile_claimed(pairs, compile_entry):
+                compile_rotated(pairs, local_rank)
+            return
 
         host = host_slot()
         if host is None:
@@ -625,12 +647,20 @@ def _patch_vllm_compile_all_ranges() -> None:
         if to_compile:
             compile_ranges(to_compile)
 
-        # Only the last trace stays live (shape_variants.retrace replaced the
-        # earlier ones), so only its refused buckets are handed over; an
-        # earlier trace's would be checked against a graph that never runs.
-        live = max((getattr(b, "_tpu_trace", 0) for b in backends), default=0)
+        # Only the last trace of each compiled module stays live
+        # (shape_variants.retrace replaced the earlier ones), so only its
+        # refused buckets are handed over; an earlier trace's would be checked
+        # against a graph that never runs. Modules are told apart by the
+        # compiled module whose routed call traced them
+        # (compilation/bucket_filter; None for a model that does not route
+        # buckets): a partial retrace keeps the other module's older trace live.
+        live: dict[object, int] = {}
+        for b in backends:
+            module = getattr(b, "_tpu_serves", None)
+            live[module] = max(live.get(module, 0), getattr(b, "_tpu_trace", 0))
         for backend, range_entry in to_hand_over:
-            if getattr(backend, "_tpu_trace", 0) == live:
+            module = getattr(backend, "_tpu_serves", None)
+            if getattr(backend, "_tpu_trace", 0) == live[module]:
                 compile_entry(backend, range_entry)
             else:
                 range_entry.runnable = shape_variants.refusing_runnable(
@@ -683,10 +713,13 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     this shim exposes the unified single-host DP*TP slice to TorchTPU without
     changing the worker rank arguments passed through vLLM.
     """
+    import contextlib
     import os as _os
 
+    from vllm.utils.system_utils import set_env_var
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
+    from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
     if getattr(WorkerProc, "_tpu_global_rank_env_patch", False):
@@ -695,40 +728,51 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
     def _wrapped(vllm_config, local_rank, rank, *args, **kwargs):
         pc = vllm_config.parallel_config
-        binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
-        _os.environ.update(binding.as_env())
-        # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank, so
-        # consecutive ranks (a two-device pipeline stage) can sit on different
-        # chips; TorchTPU reads TPU_VISIBLE_DEVICES at import, hence set here.
-        order = envs.VLLM_TPU_DEVICE_ORDER
-        if order:
-            device = [int(x) for x in order.split(",")][binding.local_rank]
-            _os.environ["TPU_VISIBLE_CHIPS"] = str(device)
-            _os.environ["TPU_VISIBLE_DEVICES"] = str(device)
+        # The binding goes through the parent's os.environ, so a spawn's env
+        # writes and process start must not overlap another's, whichever
+        # thread MultiprocExecutor starts it from. Large pipes let the start
+        # return before the child has imported.
+        with exclusive_spawn(pc.local_world_size):
+            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            env = binding.as_env()
+            # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
+            # so consecutive ranks (a two-device pipeline stage) can sit on
+            # different chips; TorchTPU reads TPU_VISIBLE_DEVICES at import,
+            # hence set here.
+            order = envs.VLLM_TPU_DEVICE_ORDER
+            if order:
+                device = [int(x) for x in order.split(",")][binding.local_rank]
+                env["TPU_VISIBLE_CHIPS"] = str(device)
+                env["TPU_VISIBLE_DEVICES"] = str(device)
+                logger.info(
+                    "Applied TPU patch: worker spawn env local rank %d -> device %d "
+                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    binding.local_rank,
+                    device,
+                    order,
+                )
             logger.info(
-                "Applied TPU patch: worker spawn env local rank %d -> device %d "
-                "(VLLM_TPU_DEVICE_ORDER=%s)",
+                "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
+                "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
+                "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
+                "init_local_rank=%d)",
+                binding.rank,
                 binding.local_rank,
-                device,
-                order,
+                binding.world_size,
+                binding.local_world_size,
+                rank,
+                local_rank,
+                binding.dp_rank,
+                binding.dp_size,
+                binding.local_rank_offset,
+                binding.init_local_rank,
             )
-        logger.info(
-            "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
-            "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
-            "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
-            "init_local_rank=%d)",
-            binding.rank,
-            binding.local_rank,
-            binding.world_size,
-            binding.local_world_size,
-            rank,
-            local_rank,
-            binding.dp_rank,
-            binding.dp_size,
-            binding.local_rank_offset,
-            binding.init_local_rank,
-        )
-        return _orig(vllm_config, local_rank, rank, *args, **kwargs)
+            # The child copies os.environ when it starts; restore the parent's
+            # afterwards so this binding does not leak into the next spawn.
+            with contextlib.ExitStack() as stack:
+                for name, value in env.items():
+                    stack.enter_context(set_env_var(name, value))
+                return _orig(vllm_config, local_rank, rank, *args, **kwargs)
 
     WorkerProc.make_worker_process = staticmethod(_wrapped)
     WorkerProc._tpu_global_rank_env_patch = True
@@ -861,11 +905,17 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
     keeps its own entry. The Raiden offloading spec sizes the host capacity
     from the bytes behind one block on all ranks, which under pipeline
     parallelism differ between stages, so both places record the sum first.
+    They also record the per-layer KV cache specs, which the scheduler's
+    config folds to one spec per group, so both decide alike whether the KV
+    cache has arrays of several shapes (`has_multi_shapes_kv_caches`).
     """
     from vllm.v1.engine import core as engine_core_module
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
-    from vllm_torchtpu.offload.raiden_store import record_all_ranks_kv_bytes_per_block
+    from vllm_torchtpu.offload.raiden_store import (
+        record_all_ranks_kv_bytes_per_block,
+        record_all_ranks_leaf_kv_cache_specs,
+    )
 
     marker = "_tpu_all_ranks_kv_bytes_patch"
     original_generate = engine_core_module.generate_scheduler_kv_cache_config
@@ -873,6 +923,7 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
 
         def generate_scheduler_kv_cache_config_tpu(kv_cache_configs):
             record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            record_all_ranks_leaf_kv_cache_specs(kv_cache_configs)
             return original_generate(kv_cache_configs)
 
         generate_scheduler_kv_cache_config_tpu.__dict__[marker] = True
@@ -885,6 +936,7 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
 
         def initialize_from_config_tpu(self, kv_cache_configs):
             record_all_ranks_kv_bytes_per_block(kv_cache_configs)
+            record_all_ranks_leaf_kv_cache_specs(kv_cache_configs)
             return original_initialize(self, kv_cache_configs)
 
         initialize_from_config_tpu.__dict__[marker] = True
@@ -1529,42 +1581,20 @@ def _patch_vllm_merge_multimodal_embeddings() -> None:
     `nonzero()` + `index_put_`, which creates dynamic coordinate shapes
     parameterized by the number of True entries. On TPU, this causes
     `tt_jit_index_put__nonzero` to recompile on every request with a different
-    image token count (~15s compilation each). We replace it with static prefix-sum
-    indexing and `torch.where`, which avoids `nonzero` and eliminates recompilation.
+    image token count (~15s compilation each). We install
+    `merge_multimodal_embeddings`, which uses static prefix-sum indexing and
+    `torch.where` instead, avoiding `nonzero` and the recompilation.
     """
     import sys
 
-    import torch
     import vllm.model_executor.models.utils as vllm_utils
-    from vllm.multimodal import NestedTensors
+
+    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
 
     if not getattr(vllm_utils, "_tpu_static_merge_mm_patch", False):
         orig_merge = vllm_utils._merge_multimodal_embeddings
-
-        def static_merge_multimodal_embeddings(
-            inputs_embeds: torch.Tensor,
-            multimodal_embeddings: NestedTensors,
-            is_multimodal: torch.Tensor,
-        ) -> torch.Tensor:
-            if len(multimodal_embeddings) == 0:
-                return inputs_embeds
-
-            mm_embeds_flat = vllm_utils._flatten_embeddings(multimodal_embeddings)
-            if mm_embeds_flat.numel() == 0:
-                return inputs_embeds
-
-            mm_embeds_flat = mm_embeds_flat.to(
-                dtype=inputs_embeds.dtype, device=inputs_embeds.device
-            )
-
-            idx = torch.cumsum(is_multimodal, dim=0, dtype=torch.int32) - 1
-            idx = torch.clamp(idx, 0, mm_embeds_flat.shape[0] - 1)
-            gathered = mm_embeds_flat[idx]
-            condition = is_multimodal.unsqueeze(-1)
-            return torch.where(condition, gathered, inputs_embeds)
-
         vllm_utils._original_merge_multimodal_embeddings = orig_merge
-        vllm_utils._merge_multimodal_embeddings = static_merge_multimodal_embeddings
+        vllm_utils._merge_multimodal_embeddings = merge_multimodal_embeddings
         vllm_utils._tpu_static_merge_mm_patch = True
         logger.info("Applied TPU patch: static _merge_multimodal_embeddings")
 
@@ -1728,127 +1758,60 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     )
 
 
-def _patch_dflash_bypass_v2_runner_check() -> None:
-    """Bypass V2 model runner check in DFlash for TPU execution.
+def _patch_vllm_tpu_runner_validation() -> None:
+    """Validate and default TPU runner capabilities on ``VllmConfig``.
 
-    Upstream ``qwen3_dflash._resolve_layer_attention`` enforces
-    ``use_v2_model_runner`` for mixed SWA/full attention DFlash drafters.
-    TPU uses TPUModelRunner which handles mixed attention without Triton V2 runner.
+    vLLM v0.33.0 disabled unrequested async scheduling and rejected V1-unsupported
+    features for its V1 model runner; v0.34.0 removed V1 and both checks. On TPU:
+    - ``VllmConfig.__post_init__`` disables unrequested async scheduling
+      (``async_scheduling is None``) when ``_tpu_async_scheduling_incompatibility``
+      reports an incompatible mode, before vLLM resolves the default to ``True``.
+    - ``VllmConfig._validate_model_runner`` rejects what ``TPUModelRunner`` does
+      not implement (``_validate_tpu_runner_features``).
+    - ``VllmConfig._validate_adaptive_verification`` uses TPU's check
+      (``validate_adaptive_verification_config``) instead of requiring full CUDA
+      graphs.
     """
-    try:
-        from vllm.model_executor.models import qwen3_dflash
-    except ImportError:
-        return
-
-    if getattr(qwen3_dflash, "_tpu_bypass_v2_runner_patch", False):
-        return
-
-    original_resolve = qwen3_dflash._resolve_layer_attention
-    _FLAG = "use_v2_model_runner"
-
-    def patched_resolve(config, layer_idx: int):
-        # Force the flag True for the duration of the upstream call only, by
-        # swapping the class attribute and restoring it. Deliberately not
-        # `unittest.mock.patch`: a test helper has no business in the load
-        # path, and — more usefully — looking the attribute up explicitly
-        # means that if upstream ever moves or renames it, this raises here
-        # instead of silently no-op'ing and letting the original V2 check
-        # reject the drafter with an unrelated-looking error.
-        from vllm.config import get_current_vllm_config
-
-        cfg_cls = type(get_current_vllm_config())
-        if not hasattr(cfg_cls, _FLAG):
-            raise RuntimeError(
-                f"VllmConfig no longer defines {_FLAG!r}; the TPU DFlash "
-                "bypass needs updating for this vLLM version."
-            )
-
-        # Restore exactly what was there: if the flag is inherited rather than
-        # defined on this class, putting it back with setattr would leave a
-        # permanent shadow on the subclass.
-        had_own = _FLAG in cfg_cls.__dict__
-        original_flag = cfg_cls.__dict__.get(_FLAG)
-        setattr(cfg_cls, _FLAG, property(lambda self: True))
-        try:
-            return original_resolve(config, layer_idx)
-        finally:
-            if had_own:
-                setattr(cfg_cls, _FLAG, original_flag)
-            else:
-                delattr(cfg_cls, _FLAG)
-
-    qwen3_dflash._resolve_layer_attention = patched_resolve
-    qwen3_dflash._tpu_bypass_v2_runner_patch = True
-    logger.info("Applied TPU patch: bypass DFlash V2 runner check on TPU.")
-
-
-def _patch_vllm_force_v1_runner_tpu() -> None:
-    """Keep TPU's V1 scheduler contract and validate its own capabilities.
-
-    vLLM 0.29 defaults to GPU Model Runner V2 when Triton is available and
-    rejects GPU V2-only features when V1 is selected. TPUModelRunner owns
-    PCP, DSpark (with adaptive verification), and mixed-attention DFlash
-    implementations, but consumes V1-shaped scheduler output. Keep that
-    default regardless of Triton and remove only those implemented features
-    from the native V1 rejection list. The other native checks and TPU's
-    combination checks still apply. Adaptive verification's native check
-    requires full CUDA graphs, so TPU validates it against its own runner.
-    An explicit VLLM_USE_V2_MODEL_RUNNER retains upstream precedence.
-    """
-    from collections.abc import Callable
-    from typing import Any, cast
-
     from vllm.config.vllm import VllmConfig
 
-    if getattr(VllmConfig, "_tpu_force_v1_runner_patch", False):
+    if getattr(VllmConfig, "_tpu_runner_validation_patch", False):
         return
 
-    original_prop = VllmConfig.use_v2_model_runner
-    if not isinstance(original_prop, property):
-        logger.warning(
-            "VllmConfig.use_v2_model_runner is no longer a property; skipping "
-            "the TPU V1-runner patch. TPU execution may misbehave until this "
-            "is updated for the current vLLM version."
-        )
-        return
-
-    original_fget = cast(Callable[[Any], bool], original_prop.fget)
-
-    def patched_use_v2(self):
-        import vllm.envs as envs
-
-        if envs.VLLM_USE_V2_MODEL_RUNNER is not None:
-            return original_fget(self)
-        device_config = getattr(self, "device_config", None)
-        if device_config is not None and device_config.device_type == "tpu":
-            return False
-        return original_fget(self)
-
-    original_unsupported = VllmConfig._get_v1_model_runner_unsupported_features
-
-    def patched_unsupported(self):
-        unsupported = original_unsupported(self)
-        device_config = getattr(self, "device_config", None)
-        if device_config is None or device_config.device_type != "tpu":
-            return unsupported
-        # These are limitations of the upstream GPU V1 runner. Do not bypass
-        # the validator: DFlash2 and future features must remain rejected
-        # until TPU implements them. Adaptive verification is DSpark-only.
-        implemented = {
-            "prefill context parallel",
-            "dspark speculative decoding",
-            "mixed sliding/full dflash drafts",
-        }
-        spec = self.speculative_config
-        if spec is not None and spec.method == "dspark":
-            implemented.add("adaptive draft verification")
-        return [feature for feature in unsupported if feature not in implemented]
-
+    original_post_init = VllmConfig.__post_init__
+    original_validate_runner = VllmConfig._validate_model_runner
     original_validate_adaptive = VllmConfig._validate_adaptive_verification
 
+    def on_tpu(config) -> bool:
+        device_config = getattr(config, "device_config", None)
+        return device_config is not None and device_config.device_type == "tpu"
+
+    def patched_post_init(self):
+        if on_tpu(self) and self.scheduler_config.async_scheduling is None:
+            from vllm_torchtpu.platforms.tpu_platform import (
+                _tpu_async_scheduling_incompatibility,
+            )
+
+            incompat = _tpu_async_scheduling_incompatibility(self)
+            if incompat is not None:
+                logger.warning_once(
+                    "Async scheduling is disabled because TPUModelRunner does "
+                    "not support it with %s.",
+                    incompat,
+                )
+                self.scheduler_config.async_scheduling = False
+        original_post_init(self)
+
+    def patched_validate_runner(self):
+        original_validate_runner(self)
+        if on_tpu(self):
+            from vllm_torchtpu.platforms.tpu_platform import (
+                _validate_tpu_runner_features,
+            )
+
+            _validate_tpu_runner_features(self)
+
     def patched_validate_adaptive(self):
-        device_config = getattr(self, "device_config", None)
-        if device_config is None or device_config.device_type != "tpu":
+        if not on_tpu(self):
             return original_validate_adaptive(self)
         from vllm_torchtpu.spec_decode.adaptive_verification import (
             validate_adaptive_verification_config,
@@ -1856,11 +1819,11 @@ def _patch_vllm_force_v1_runner_tpu() -> None:
 
         validate_adaptive_verification_config(self)
 
-    VllmConfig._get_v1_model_runner_unsupported_features = patched_unsupported
+    VllmConfig.__post_init__ = patched_post_init
+    VllmConfig._validate_model_runner = patched_validate_runner
     VllmConfig._validate_adaptive_verification = patched_validate_adaptive
-    VllmConfig.use_v2_model_runner = property(patched_use_v2)
-    VllmConfig._tpu_force_v1_runner_patch = True
-    logger.info("Applied TPU patch: force V1 model runner semantics on TPU.")
+    VllmConfig._tpu_runner_validation_patch = True
+    logger.info("Applied TPU patch: validate the model runner on TPU.")
 
 
 if "proxy" in envs.JAX_PLATFORMS:
@@ -1937,9 +1900,21 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     The set is cleared at `KVCacheManager.new_step_starts`, which
     `Scheduler.schedule` calls once per step before any lookup or allocation,
     and which an engine driving `KVCacheManager` directly calls each step too.
+
+    vLLM's routed-experts connector also calls `get_cached_block`, through
+    `AuxOutputSchedulerConnector._gpu_cached`, but it asks a different
+    question: whether a block is still in the KV cache. When a request
+    finishes, the connector keeps the routing of every block that is, so later
+    prefix hits can read it. The blocks the request's last step hashed are in
+    the cache and later steps hit them, so that lookup skips the set.
+    Otherwise their routing could be evicted while their KV stays cached, and
+    a later hit would fail with `BlockObjectStoreError`.
     """
     import functools
 
+    from vllm.distributed.aux_output_connector.connector import (
+        AuxOutputSchedulerConnector,
+    )
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
@@ -1949,6 +1924,7 @@ def _patch_vllm_same_step_prefix_hits() -> None:
     original_insert_block_hash = BlockPool._insert_block_hash
     original_get_cached_block = BlockPool.get_cached_block
     original_new_step_starts = KVCacheManager.new_step_starts
+    original_gpu_cached = AuxOutputSchedulerConnector._gpu_cached
 
     def unwritten_block_ids(pool) -> set[int]:
         return pool.__dict__.setdefault("_tpu_unwritten_block_ids", set())
@@ -1977,11 +1953,25 @@ def _patch_vllm_same_step_prefix_hits() -> None:
         unwritten_block_ids(self.block_pool).clear()
         return original_new_step_starts(self, *args, **kwargs)
 
-    for wrapper in (_insert_block_hash, get_cached_block, new_step_starts):
+    # The connector asks whether a block is still cached, so the set is taken
+    # out of the pool for the call and the filter lets every block through.
+    # Upstream's lookup still runs on the pool's own `get_cached_block`.
+    @functools.wraps(original_gpu_cached)
+    def _gpu_cached(self, block_hash):
+        pool_state = self._manager.block_pool.__dict__
+        unwritten = pool_state.pop("_tpu_unwritten_block_ids", None)
+        try:
+            return original_gpu_cached(self, block_hash)
+        finally:
+            if unwritten is not None:
+                pool_state["_tpu_unwritten_block_ids"] = unwritten
+
+    for wrapper in (_insert_block_hash, get_cached_block, new_step_starts, _gpu_cached):
         wrapper._tpu_same_step_prefix_hit_patch = True
     BlockPool._insert_block_hash = _insert_block_hash
     BlockPool.get_cached_block = get_cached_block
     KVCacheManager.new_step_starts = new_step_starts
+    AuxOutputSchedulerConnector._gpu_cached = _gpu_cached
     logger.info(
         "Applied TPU patch: no prefix-cache hits on blocks the "
         "current step has not written."
