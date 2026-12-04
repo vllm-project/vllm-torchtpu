@@ -3,7 +3,9 @@
 """Torch bridge for kernels/experimental/moe_tp_decode_nvfp4.
 
 Mirrors ``layers/adapter/moe_tp_decode.py`` for ``VllmNvfp4MoEMethod`` layers
-behind ``USE_MOE_TP_DECODE_NVFP4_KERNEL`` (default off):
+and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major FP4
+(``MOE_REQUANTIZE_WEIGHT_DTYPE=fp4``) behind ``USE_MOE_TP_DECODE_NVFP4_KERNEL``
+(default off):
   - At ``n < 16``, pads ``x`` and ``scores`` to ``m = 16``, runs
     ``moe_tp_decode_nvfp4`` (W4A8 grouped FP4 decode kernel + in-kernel
     all-reduce), and slices ``[:n]``.
@@ -81,8 +83,18 @@ class _OpStatics(fp8_decode._OpStatics):
 
 
 def moe_tp_decode_nvfp4_supported(quant_method: Any) -> bool:
-    """Whether arming gave this layer's NVFP4 quant method the fused TP op."""
+    """Whether arming gave this layer's quant method the fused TP op."""
     return getattr(quant_method, _OP_ATTR, None) is not None
+
+
+def _scale_attrs(quant_method: Any) -> tuple[str, str]:
+    """Names of the routed-expert block scales: FP8 layers requantized to FP4
+    keep the checkpoint's ``*_weight_scale_inv`` names."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+
+    if type(quant_method) is VllmFp8MoEMethodTPU:
+        return ("w13_weight_scale_inv", "w2_weight_scale_inv")
+    return ("w13_weight_scale", "w2_weight_scale")
 
 
 def _proposed_routed_sds(
@@ -144,7 +156,25 @@ def _admit(
     from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
         enable_pipelined_collective_and_compute,
     )
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
     from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
+
+    def _accept_fp4_requantized_fp8(qm: Any, layer: Any) -> str | None:
+        if type(qm) is not VllmFp8MoEMethodTPU:
+            return (
+                f"quant method {type(qm).__name__} is not VllmNvfp4MoEMethod "
+                "or VllmFp8MoEMethodTPU"
+            )
+        # Refuses FP8 or packed layers, such as the MTP drafter under
+        # VLLM_TPU_MOE_REQUANT_MTP=0, with a clearer reason than the kernel's.
+        # Before requantization the layer still holds FP8: judge the proposal.
+        w13 = layer.w13_weight if proposed_routed is None else proposed_routed[0]
+        if fp8_decode._sds(w13).dtype != jnp.float4_e2m1fn:
+            return (
+                f"the routed experts are {w13.dtype}, not unpacked FP4 "
+                "(MOE_REQUANTIZE_WEIGHT_DTYPE=fp4)"
+            )
+        return None
 
     def _pre_check() -> str | None:
         if enable_pipelined_collective_and_compute():
@@ -152,10 +182,11 @@ def _admit(
         return None
 
     def _get_scales(layer: Any) -> tuple[torch.Tensor, torch.Tensor] | str:
-        w13_scale = getattr(layer, "w13_weight_scale", None)
-        w2_scale = getattr(layer, "w2_weight_scale", None)
+        s13_attr, s2_attr = _scale_attrs(layer.quant_method)
+        w13_scale = getattr(layer, s13_attr, None)
+        w2_scale = getattr(layer, s2_attr, None)
         if w13_scale is None or w2_scale is None:
-            return "missing w13_weight_scale / w2_weight_scale"
+            return f"missing {s13_attr} / {s2_attr}"
         return (w13_scale, w2_scale)
 
     def _build_statics(
@@ -238,6 +269,7 @@ def _admit(
         build_statics=_build_statics,
         proposed_routed=proposed_routed,
         pre_load=pre_load,
+        accept_qm=_accept_fp4_requantized_fp8,
     )
 
 
@@ -249,6 +281,21 @@ def precheck_admission(
 ) -> str | None:
     """Return ``None`` if ``layer`` will arm after load-time requantization,
     else a human-readable refusal reason."""
+    proposed = _proposed_routed_sds(
+        layer,
+        requant_block=requant_block,
+        clamp_per_matrix=clamp_per_matrix,
+    )
+    if isinstance(proposed, str):
+        return proposed
+    return precheck_proposed_admission(layer, proposed)
+
+
+def precheck_proposed_admission(
+    layer: Any, proposed_routed: tuple[Any, Any, tuple[Any, Any]]
+) -> str | None:
+    """``precheck_admission`` for routed experts that will become
+    ``proposed_routed`` (w13, w2, (s13, s2) shape/dtype structs)."""
     runner = fp8_decode.routed_experts_runner(layer)
     if runner is None:
         return "routed experts layer has no MoERunner"
@@ -257,18 +304,11 @@ def precheck_admission(
         return None
     if fp8_decode.moe_tp_decode_supported(qm):
         return "moe_tp_decode already serves this layer"
-    proposed = _proposed_routed_sds(
-        layer,
-        requant_block=requant_block,
-        clamp_per_matrix=clamp_per_matrix,
-    )
-    if isinstance(proposed, str):
-        return proposed
     topo = fp8_decode._topology()
     res = fp8_decode._admit_runner(
         runner,
         topo,
-        lambda r, n: _admit(r, n, proposed_routed=proposed, pre_load=True),
+        lambda r, n: _admit(r, n, proposed_routed=proposed_routed, pre_load=True),
         pre_load=True,
     )
     return res if isinstance(res, str) else None
@@ -439,12 +479,13 @@ def _get_op(mesh: Any, statics: _OpStatics):
 
 
 def should_arm() -> bool:
-    """Whether ``load_model`` should call ``arm`` for NVFP4 MoE layers."""
+    """Whether ``load_model`` should call ``arm`` for NVFP4 or FP4-requantized
+    FP8 MoE layers."""
     return envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
 
 
 def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> int:
-    """Arm every admitted NVFP4 MoE layer of ``model`` and ``draft_model``."""
+    """Arm every admitted MoE layer of ``model`` and ``draft_model``."""
     return fp8_decode._arm_layers(
         model,
         draft_model,
@@ -464,7 +505,7 @@ def arm(model: torch.nn.Module, draft_model: torch.nn.Module | None = None) -> i
 def moe_tp_decode_nvfp4_forward(
     quant_method: Any, layer: Any, x: torch.Tensor, router_logits: torch.Tensor
 ) -> torch.Tensor:
-    """Forward of an armed NVFP4 layer: reduced ``shared + scale * routed``."""
+    """Forward of an armed layer: reduced ``shared + scale * routed``."""
     return fp8_decode._forward_armed(
         quant_method,
         layer,
@@ -472,6 +513,6 @@ def moe_tp_decode_nvfp4_forward(
         router_logits,
         op_attr=_OP_ATTR,
         buffers=_BUFFERS,
-        scale_attrs=("w13_weight_scale", "w2_weight_scale"),
+        scale_attrs=_scale_attrs(quant_method),
         log_tag="moe_tp_decode_nvfp4",
     )

@@ -2722,6 +2722,10 @@ def _load_nvfp4_adapter_for_test(monkeypatch: pytest.MonkeyPatch) -> Any:
         "vllm_torchtpu.layers.adapter.quantization.nvfp4",
         VllmNvfp4MoEMethod=nvfp4_qm_cls,
     )
+    _put_mod(
+        "vllm_torchtpu.layers.adapter.quantization.fp8",
+        VllmFp8MoEMethodTPU=type("VllmFp8MoEMethodTPU", (), {}),
+    )
 
     fp8_spec = importlib.util.spec_from_file_location(
         "vllm_torchtpu.layers.adapter.moe_tp_decode",

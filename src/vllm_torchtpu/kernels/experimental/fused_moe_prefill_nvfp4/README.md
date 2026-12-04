@@ -10,7 +10,9 @@ block 16 is not used (block-16 scales do not fit 4-chip HBM).
 FP4-block512 counterpart of `fused_moe_prefill_kernel_v2` (Stage A) for prefill and
 mixed-step MoE blocks whose routed weights are K-major `float4_e2m1fn` with
 block `float32` scales and whose shared expert weights are per-channel
-`float8_e4m3fn`.
+`float8_e4m3fn`. The routed experts of an FP8 checkpoint loaded with
+`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4` take the same form on the layers that
+`USE_MOE_TP_DECODE_NVFP4_KERNEL=1` admits.
 
 Designed for **`EP2 x TP4` (`expert_start` primary)** and **`TP8`
 (`expert_start=None` secondary)** on TPU v7x (`64 MiB` VMEM), sharing the exact
