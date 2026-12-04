@@ -475,7 +475,7 @@ def test_allreduce_ring_r1_and_skip_comm():
 
 
 def test_allreduce_ring_modes_vs_float64_host_sum():
-    """Verify flat, RS+AG, and hier 1/2/3/4 at R=4 and R=8 against `numpy.float64`."""
+    """Verify flat, RS+AG, and hier 1/2/3/6 at R=4 and R=8 against `numpy.float64`."""
     if len(jax.devices("cpu")) < 8:
         _spawn_with_cpu_devices(8, "r8_modes")
         return

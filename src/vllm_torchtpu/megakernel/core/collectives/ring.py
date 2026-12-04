@@ -257,7 +257,7 @@ class AllReduceRing:
             if HIER == 3:
                 send[0, slot] = val.astype(BF16)
                 recv[0, slot, c_idx] = send[0, slot]
-            elif HIER in (2, 4):
+            elif HIER in (2, 6):
                 send[slot, 0] = val[:, :HC2].astype(BF16)
                 send[slot, 1] = val[:, HC2:].astype(BF16)
                 recv[slot, c_idx] = send[slot, c_idx]
