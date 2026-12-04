@@ -2091,9 +2091,8 @@ def test_copy_ranges_retries_a_gcs_throttle(tmp_path):
 
 
 def test_copy_ranges_copies_a_file_whole(tmp_path):
-    """copy_ranges: a file copied by ranges on several threads (the last range
-    short) is the source byte for byte, renamed into place with no part file
-    left."""
+    """copy_ranges: a file copied by ranges (the last range short) is the
+    source byte for byte, renamed into place with no part file left."""
     from vllm_torchtpu.runner import mk_program as MP
 
     src = tmp_path / "src.bin"
@@ -2104,6 +2103,40 @@ def test_copy_ranges_copies_a_file_whole(tmp_path):
     assert n == data.size
     assert dst.read_bytes() == data.tobytes()
     assert not (tmp_path / "dst.bin.part").exists()
+
+
+def test_copy_ranges_reads_a_file_serially_in_small_ranges(tmp_path, monkeypatch):
+    """copy_ranges from a file: whatever `threads` and `chunk` ask, one read
+    runs at a time and none asks more than LOCAL_CHUNK bytes."""
+    import threading
+
+    from vllm_torchtpu.runner import mk_program as MP
+
+    monkeypatch.setattr(MP, "LOCAL_CHUNK", 4096)
+    src = tmp_path / "src.bin"
+    data = np.random.default_rng(5).integers(0, 256, 5 * 4096 + 7, dtype=np.uint8)
+    src.write_bytes(data.tobytes())
+    real = os.pread
+    lock = threading.Lock()
+    state = {"live": 0, "most": 0, "sizes": []}
+
+    def pread(fd, n, off):
+        with lock:
+            state["live"] += 1
+            state["most"] = max(state["most"], state["live"])
+            state["sizes"].append(n)
+        try:
+            return real(fd, n, off)
+        finally:
+            with lock:
+                state["live"] -= 1
+
+    monkeypatch.setattr(MP.os, "pread", pread)
+    dst = tmp_path / "dst.bin"
+    n = MP.copy_ranges(str(src), str(dst), None, threads=8, chunk=64 << 20)
+    assert n == data.size and dst.read_bytes() == data.tobytes()
+    assert state["most"] == 1
+    assert max(state["sizes"]) <= 4096 and len(state["sizes"]) == 6
 
 
 def test_np_dtype_is_the_host_arrays():

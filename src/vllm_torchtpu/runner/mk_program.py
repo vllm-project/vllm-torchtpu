@@ -206,6 +206,10 @@ def expected_key(value: str, rows: int | None) -> str | None:
 # each range's bytes.
 OPROJ_THREADS = 8
 OPROJ_CHUNK = 64 << 20
+# A file source (the Exos gcs mount included) is read on one thread in reads of
+# this many bytes: on the Exos mount two 64 MiB preads at once, or four 16 MiB
+# ones, stall past 100 s, while one reader at 4 MiB runs at 168 MB/s.
+LOCAL_CHUNK = 4 << 20
 # A GCS read that the service throttles or fails (HTTP 429, 5xx) is tried
 # again this many times, after 1, 2, 4 ... s (at most 30 s) and a jitter.
 GCS_TRIES = 8
@@ -5033,9 +5037,10 @@ def gather_dcp(
 def copy_ranges(
     src: str, dst: str, gcs: Any, threads: int = OPROJ_THREADS, chunk: int = OPROJ_CHUNK
 ) -> int:
-    """Copies file or gs:// object `src` to `dst` by ranges of `chunk` bytes,
-    `threads` at once (`gcs`: bottomup.weights.gcs, for gs://), through
-    `dst`.part, renamed into place once whole; returns the bytes."""
+    """Copies file or gs:// object `src` to `dst` through `dst`.part, renamed
+    into place once whole, and returns the bytes: a gs:// object by ranges of
+    `chunk` bytes, `threads` at once (`gcs`: bottomup.weights.gcs); a file on
+    one thread in ranges of at most LOCAL_CHUNK bytes."""
     from concurrent.futures import ThreadPoolExecutor
 
     fd_src = -1
@@ -5048,6 +5053,7 @@ def copy_ranges(
     else:
         size = os.path.getsize(src)
         fd_src = os.open(src, os.O_RDONLY)
+        threads, chunk = 1, min(chunk, LOCAL_CHUNK)
 
         def read(a: int, b: int) -> bytes:
             out = bytearray()
