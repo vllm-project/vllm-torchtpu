@@ -438,6 +438,8 @@ class GatedResidual(common_hc.GatedResidual):
             extra_kw["inject_fold"] = True
         if w1_sched:
             extra_kw["w1_sched"] = True
+        if getattr(self, "_fp4_operands", None) is not None:
+            extra_kw["fp4"] = True
         self._decode_mix_op = build_decode_mix_op(
             self.hc_count, self.hidden_size, eps, inject, **extra_kw
         )
@@ -663,6 +665,37 @@ class GatedResidual(common_hc.GatedResidual):
             weights += (self.block_inject_weight.weight,)
         return weights
 
+    def _decode_operands(self):
+        """The fused decode ops' weight operands: the BF16 weights, then (when
+        QWEN4_EXP_FP4_DENSE armed this module) their FP4 copies."""
+        fp4 = getattr(self, "_fp4_operands", None)
+        return self._decode_weights() + (fp4 if fp4 is not None else ())
+
+    def arm_fp4(self) -> bool:
+        """QWEN4_EXP_FP4_DENSE: FP4 copies of ``input_mix_weight_down`` / ``_up``
+        (per-output-channel f32 scales) for the fused decode mix, whose buckets
+        with ``cmp_applies`` rows then run the cmp kernel on them. Prefill and
+        other paths keep the BF16 weights."""
+        if (
+            self._decode_mix_op is None
+            or not self.use_mix
+            or getattr(self, "_fp4_operands", None) is not None
+        ):
+            return False
+        from .fp4_dense import quant_rows
+
+        down = self.input_mix_weight_down.weight.data
+        up = self.input_mix_weight_up.weight.data
+        if self._up_transposed:
+            up = up.t()
+        qd, sd = quant_rows(down)
+        qu, su = quant_rows(up)
+        for name, t in (("fp4_down", qd), ("fp4_down_s", sd), ("fp4_up", qu), ("fp4_up_s", su)):
+            self.register_buffer(name, t, persistent=False)
+        self._fp4_operands = (self.fp4_down, self.fp4_down_s, self.fp4_up, self.fp4_up_s)
+        self._build_decode_ops(up_transposed=self._up_transposed)
+        return True
+
     def _decode_fused(self, hyper_input) -> bool:
         """TPU_QWEN4_HC_DECODE_FUSED: one Pallas call for <= 512 BF16 rows."""
         if self._decode_mix_op is None or hyper_input.dim() != 2:
@@ -808,7 +841,7 @@ class GatedResidual(common_hc.GatedResidual):
             raise RuntimeError("mix was disabled for this hyper-connection")
         if self._decode_fused(hyper_input):
             assert self._decode_mix_op is not None
-            out = self._decode_mix_op(hyper_input, *self._decode_weights())
+            out = self._decode_mix_op(hyper_input, *self._decode_operands())
             if self.use_combine and hasattr(self, "block_inject_weight"):
                 mixed, injection = out
                 return mixed, (hyper_input, injection)
@@ -991,7 +1024,7 @@ class GatedResidual(common_hc.GatedResidual):
             and next_hc._decode_fused(hyper_input)
         ):
             outs = next_hc._decode_combine_mix_op(
-                hyper_input, block_output, gate, *next_hc._decode_weights()
+                hyper_input, block_output, gate, *next_hc._decode_operands()
             )
             if next_hc.use_combine and hasattr(next_hc, "block_inject_weight"):
                 mixed, injection, combined = outs

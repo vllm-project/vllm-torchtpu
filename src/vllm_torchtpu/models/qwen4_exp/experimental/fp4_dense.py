@@ -46,45 +46,42 @@ _LINEARS = re.compile(
     r"|ple\.(key_proj|value_proj))$"
 )
 
-_OP: Any = None
+_OPS: dict[bool, Any] = {}
 FP4_W, FP4_S = "fp4_w", "fp4_s"
 
 
-def _op():
-    global _OP
-    if _OP is None:
+def _op(nk: bool):
+    op = _OPS.get(nk)
+    if op is None:
         from torch_tpu._internal import pallas
 
-        from .kernels.fp4_linear import fp4_linear_jax
+        from .kernels.fp4_linear import make_core
 
-        op = pallas.jax_op("qwen4_exp::fp4_linear_w4a16_v1", fp4_linear_jax)
+        max_rows = envs.QWEN4_EXP_FP4_DENSE_MAX_ROWS
+        op = pallas.jax_op(
+            f"qwen4_exp::fp4_linear_w4a16_{'nk' if nk else 'kn'}_r{max_rows}_v1",
+            make_core(nk, max_rows),
+        )
 
         @op.register_fake
-        def fake(x, w, s):
-            return x.new_empty((*x.shape[:-1], 2 * w.shape[-1]), dtype=x.dtype)
+        def fake(x, w, q, s):
+            return x.new_empty((*x.shape[:-1], 2 * q.shape[-1]), dtype=x.dtype)
 
-        _OP = op
-    return _OP
-
-
-def fp4_linear(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-    """`x` bf16 `[..., K]` @ (`w` float4_e2m1fn_x2 `[K, N // 2]` * `s` f32 `[N]`)."""
-    return _op()(x, w, s)
+        _OPS[nk] = op
+    return op
 
 
-def rows_ok(x: torch.Tensor) -> bool:
-    """Whether a call of `x`'s rows is decode-sized (QWEN4_EXP_FP4_DENSE_MAX_ROWS)."""
-    rows = x.numel() // max(int(x.shape[-1]), 1)
-    return rows <= envs.QWEN4_EXP_FP4_DENSE_MAX_ROWS
+def fp4_linear(
+    x: torch.Tensor, w: torch.Tensor, q: torch.Tensor, s: torch.Tensor, nk: bool
+) -> torch.Tensor:
+    """`x` bf16 `[..., K]` times the layer weight: FP4 (`q` float4_e2m1fn_x2
+    `[K, N // 2]`, `s` f32 `[N]`) for calls of <= QWEN4_EXP_FP4_DENSE_MAX_ROWS
+    rows, else the BF16 `w` (`[N, K]` when `nk`, else `[K, N]`)."""
+    return _op(nk)(x, w, q, s)
 
 
-def use_fp4(x: torch.Tensor, owner: Any) -> bool:
-    """Whether a call of `x`'s rows on `owner` (armed) takes the FP4 kernel."""
-    return getattr(owner, FP4_W, None) is not None and rows_ok(x)
-
-
-def _kmajor(layer: torch.nn.Module) -> torch.Tensor | None:
-    """The layer's weight as `[K, N]` (K = in_features), or None if not 2-D dense."""
+def _kmajor(layer: torch.nn.Module) -> tuple[torch.Tensor, bool] | None:
+    """(the layer's weight as `[K, N]`, whether it is stored `[N, K]`), or None."""
     w = getattr(layer, "weight", None)
     if not isinstance(w, torch.Tensor) or w.dim() != 2 or w.dtype != torch.bfloat16:
         return None
@@ -96,7 +93,7 @@ def _kmajor(layer: torch.nn.Module) -> torch.Tensor | None:
     flipped = isinstance(
         getattr(layer, "quant_method", None), VllmUnquantizedLinearMethod
     ) and getattr(layer, WEIGHT_FLIPPED_ATTR, False)
-    return w.data if flipped else w.data.t()
+    return (w.data, False) if flipped else (w.data.t(), True)
 
 
 def _wrap_quant_method(layer: torch.nn.Module) -> None:
@@ -106,8 +103,11 @@ def _wrap_quant_method(layer: torch.nn.Module) -> None:
         return
 
     def apply(self, layer, x, bias=None):
-        if bias is None and use_fp4(x, layer):
-            return fp4_linear(x, getattr(layer, FP4_W), getattr(layer, FP4_S))
+        if bias is None and getattr(layer, FP4_W, None) is not None:
+            return fp4_linear(
+                x, layer.weight, getattr(layer, FP4_W), getattr(layer, FP4_S),
+                layer._fp4_nk,
+            )
         return cls.apply(self, layer, x, bias)
 
     sub = type(f"Fp4Dense{cls.__name__}", (cls,), {"apply": apply, "_fp4_dense": True})
@@ -115,19 +115,35 @@ def _wrap_quant_method(layer: torch.nn.Module) -> None:
 
 
 def arm_linear(layer: torch.nn.Module, name: str) -> bool:
-    w = _kmajor(layer)
-    if w is None:
+    got = _kmajor(layer)
+    if got is None:
         logger.warning("QWEN4_EXP_FP4_DENSE: %s not a 2-D BF16 dense weight; kept", name)
         return False
+    w, nk = got
     k, n = (int(d) for d in w.shape)
     if n % 128 or k % 64:
         logger.warning("QWEN4_EXP_FP4_DENSE: %s [K %d, N %d] off-tile; kept BF16", name, k, n)
         return False
     q, s = quant_kn(w)
-    setattr(layer, FP4_W, q)
-    setattr(layer, FP4_S, s)
+    layer.register_buffer(FP4_W, q, persistent=False)
+    layer.register_buffer(FP4_S, s, persistent=False)
+    layer._fp4_nk = nk
     _wrap_quant_method(layer)
     return True
+
+
+def quant_rows(w_nk: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """`[N, K]` weight -> (float4_e2m1fn_x2 `[N, K // 2]` packed along K, f32 `[N]`):
+    the per-output-channel format for kernels that read the weight `[N, K]`."""
+    from vllm_torchtpu.megakernel.adapter.expert_views import fp4mk_native
+
+    from .fp4pc import codes
+
+    f = w_nk.float()
+    sc = f.abs().amax(dim=1) / 6.0
+    inv = torch.where(sc == 0, torch.zeros_like(sc), 1.0 / sc)
+    c = codes(f * inv[:, None])
+    return fp4mk_native(c[:, 0::2] + c[:, 1::2] * 16), sc
 
 
 def arm_group_weight(attn: torch.nn.Module) -> bool:
@@ -136,7 +152,8 @@ def arm_group_weight(attn: torch.nn.Module) -> bool:
     if not isinstance(w, torch.Tensor) or w.dtype != torch.bfloat16:
         return False
     q, s = quant_kn(w.data.t())
-    attn.fp4_group_w, attn.fp4_group_s = q, s
+    attn.register_buffer("fp4_group_w", q, persistent=False)
+    attn.register_buffer("fp4_group_s", s, persistent=False)
     return True
 
 
@@ -156,6 +173,10 @@ def arm_model(model: torch.nn.Module, what: str = "model") -> int:
                 kept.append(name)
         if hasattr(module, "o_proj_group_weight") and arm_group_weight(module):
             armed += 1
+        if hasattr(module, "arm_fp4") and hasattr(module, "input_mix_weight_down"):
+            if module.arm_fp4():
+                armed += 1
+                bytes_fp4 += module.fp4_down.numel() + module.fp4_up.numel()
     logger.info(
         "QWEN4_EXP_FP4_DENSE engaged: %d dense linears of the %s quantized to FP4 "
         "(per-output-channel f32 scales, W4A16 at <= %d rows, %.1f MB); kept BF16: %s",

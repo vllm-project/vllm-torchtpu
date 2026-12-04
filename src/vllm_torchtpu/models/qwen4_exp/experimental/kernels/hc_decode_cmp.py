@@ -109,7 +109,12 @@ def _kernel(
     lookahead: int,
     overlap: bool,
     up_whole: bool,
+    fp4: bool = False,
 ):
+    # fp4 (QWEN4_EXP_FP4_DENSE): down/up arrive as float4_e2m1fn with f32
+    # per-output-channel scales (ds [1, lowrank], us [1, W]); each slab lands in
+    # its own fp4 VMEM buffer and widens exactly into the BF16 buffer the dot
+    # reads, and the scales apply to the f32 products.
     # mode (timing only): "full"; "dma" runs the copies and no compute;
     # "compute" runs the compute and no copies.
     compute = mode != "dma"
@@ -123,6 +128,7 @@ def _kernel(
     w_hbm, down_hbm, up_hbm = refs[:3]
     refs = refs[3:]
     injw_hbm = refs.pop(0) if inject else None
+    ds_hbm, us_hbm = (refs.pop(0), refs.pop(0)) if fp4 else (None, None)
     mixed_hbm = refs.pop(0)
     injo_hbm = refs.pop(0) if inject else None
     h_hbm = refs.pop(0) if prologue else None
@@ -132,6 +138,9 @@ def _kernel(
         blk_vm, pinj_vm = refs[:2]
         refs = refs[2:]
     injo_vm = refs.pop(0) if inject else None
+    if fp4:
+        dn4_vm, up4_vm, ds_vm, us_vm = refs[:4]
+        refs = refs[4:]
     (sems,) = refs
 
     rows = tokens
@@ -150,6 +159,7 @@ def _kernel(
     s_blk, s_pinj, s_w, s_inj = (3 * branches + i for i in range(4))
     s_h = 3 * branches + 4
     s_mixed, s_injo = 4 * branches + 4, 4 * branches + 5
+    s_ds, s_us = 4 * branches + 6, 4 * branches + 7
 
     def copy(src, dst, sem):
         if mode == "compute":
@@ -160,18 +170,19 @@ def _kernel(
         copy(res_hbm.at[:, stream(b)], res_vm.at[:, stream(b)], s_rows + b)
         for b in range(branches)
     ]
+    dn_dst = (lambda b: dn4_vm.at[:, stream(b)]) if fp4 else (
+        lambda b: dn_vm.at[pl.ds(0, lowrank), stream(b)]
+    )
+    up_dst = up4_vm if fp4 else up_vm
     dn_in = [
-        copy(
-            down_hbm.at[:, stream(b)],
-            dn_vm.at[pl.ds(0, lowrank), stream(b)],
-            s_dn + b,
-        )
-        for b in range(branches)
+        copy(down_hbm.at[:, stream(b)], dn_dst(b), s_dn + b) for b in range(branches)
     ]
     up_in = [
-        copy(up_hbm.at[stream(b), :], up_vm.at[stream(b), :], s_up + b)
+        copy(up_hbm.at[stream(b), :], up_dst.at[stream(b), :], s_up + b)
         for b in range(branches)
     ]
+    ds_in = copy(ds_hbm, ds_vm, s_ds) if fp4 else None
+    us_in = copy(us_hbm, us_vm, s_us) if fp4 else None
     w_in = copy(w_hbm, w_vm, s_w)
     blk_in = copy(blk_hbm, blk_vm, s_blk) if prologue else None
     pinj_in = copy(pinj_hbm, pinj_vm, s_pinj) if prologue else None
@@ -184,16 +195,19 @@ def _kernel(
     # copies started ahead of it and not yet waited hold less than
     # ``lookahead`` MiB.
     T, H, W, R = rows, hidden, width, lowrank
+    wb = 0.5 if fp4 else 2  # weight bytes per element
     queue = [(rows_in[0], T * H * 2)]
     if prologue:
         queue += [(blk_in, T * H * 2), (pinj_in, T * LANES * 4)]
     queue += [(w_in, W * 2)]
+    if fp4:
+        queue += [(ds_in, R * 4), (us_in, W * 4)]
     if inject:
         queue += [(inj_in, branches * W * 2)]
-    queue += [(dn_in[0], R * H * 2)]
+    queue += [(dn_in[0], int(R * H * wb))]
     for b in range(1, branches):
-        queue += [(rows_in[b], T * H * 2), (dn_in[b], R * H * 2)]
-    queue += [(c, H * LANES * 3 * 2) for c in up_in]
+        queue += [(rows_in[b], T * H * 2), (dn_in[b], int(R * H * wb))]
+    queue += [(c, int(H * LANES * 3 * wb)) for c in up_in]
     budget = lookahead << 20
     state = dict(started=0, waited=-1)
 
@@ -253,12 +267,17 @@ def _kernel(
             v = res_vm[prs, cols].astype(jnp.float32)
             xn_vm[prs, cols] = (v * rb * w1_vm[:, cols]).astype(jnp.bfloat16)
 
+    def widen(v):
+        return v.astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+
     def down_dot(c):
         if inject and c == 0:
             need(inj_in)
         need(dn_in[c])
         if not compute:
             return
+        if fp4:
+            dn_vm[pl.ds(0, lowrank), stream(c)] = widen(dn4_vm[:, stream(c)])
         part = jax.lax.dot_general(
             xn_vm[:, stream(c)],
             dn_vm[:, stream(c)],
@@ -297,6 +316,9 @@ def _kernel(
     # u / 2, and 2 sigmoid(bf16(u)) = 1 + tanh(bf16(u / 2)).
     if compute:
         y = y_vm[:, pl.ds(0, lowrank)]
+        if fp4:
+            need(ds_in)
+            y = y * ds_vm[...]
         z = y.astype(jnp.bfloat16).astype(jnp.float32) / branches
         z = z.astype(jnp.bfloat16).astype(jnp.float32)
         gate_half = (z * (0.5 * jax.nn.sigmoid(z))).astype(jnp.bfloat16)
@@ -320,16 +342,25 @@ def _kernel(
         injo_out = copy(injo_vm, injo_hbm, s_injo)
         injo_out.start()
 
+    if fp4:
+        need(us_in)
+
     def mix_term(u_half, b):
+        if fp4:
+            u_half = u_half * us_vm[:, stream(b)]
         u = u_half.astype(jnp.bfloat16).astype(jnp.float32)
         return (1.0 + jnp.tanh(u)) * xn_vm[:, stream(b)].astype(jnp.float32)
 
     if up_whole:
         for b in range(branches):
             need(up_in[b])
+            if fp4 and compute:
+                up_vm[stream(b), :] = widen(up4_vm[stream(b), :])
     for b in range(branches):
         if not up_whole:
             need(up_in[b])
+            if fp4 and compute:
+                up_vm[stream(b), :] = widen(up4_vm[stream(b), :])
         if not compute:
             continue
         if up_whole:
@@ -381,8 +412,13 @@ def hc_decode_mix_auto(
     prev_injection=None,
     max_tile=0,
     interpret=False,
+    down_s=None,
+    up_s=None,
 ):
     """``hc_decode_mix_cmp`` where ``cmp_applies``, else ``hc_decode_mix``.
+
+    FP4 weights (``down_s`` / ``up_s`` given) need ``cmp_applies``: the torch
+    side keeps BF16 weights for other row counts.
 
     The choice is made on the concrete row count of the traced bucket, so the
     torch-side gate (``decode_token_tile``) is unchanged.
@@ -395,6 +431,10 @@ def hc_decode_mix_auto(
         prev_injection=prev_injection,
         interpret=interpret,
     )
+    if down_s is not None:
+        return hc_decode_mix_cmp(
+            x, weight, down, up, inject_weight, down_s=down_s, up_s=up_s, **kwargs
+        )
     if cmp_applies(x.shape[0]):
         return hc_decode_mix_cmp(x, weight, down, up, inject_weight, **kwargs)
     return hc_decode_mix(
@@ -417,6 +457,8 @@ def hc_decode_mix_cmp(
     interpret=False,
     _mode="full",
     _opts=None,
+    down_s=None,
+    up_s=None,
 ):
     """``hc_decode.hc_decode_mix`` for ``cmp_applies`` row counts.
 
@@ -431,6 +473,8 @@ def hc_decode_mix_cmp(
         inject_weight,
         block,
         prev_injection,
+        down_s,
+        up_s,
         branches=branches,
         hidden=hidden,
         eps=eps,
@@ -451,6 +495,8 @@ def _hc_decode_mix_cmp(
     inject_weight,
     block,
     prev_injection,
+    down_s,
+    up_s,
     *,
     branches,
     hidden,
@@ -463,6 +509,8 @@ def _hc_decode_mix_cmp(
     lowrank = down.shape[0]
     prologue = block is not None
     inject = inject_weight is not None
+    fp4 = down_s is not None
+    wdt = jnp.float4_e2m1fn if fp4 else jnp.bfloat16
     down_rows = -(-(lowrank + (branches if inject else 0)) // LANES) * LANES
     if (
         not cmp_applies(tokens)
@@ -477,15 +525,18 @@ def _hc_decode_mix_cmp(
         or (prologue and prev_injection.dtype != jnp.float32)
         or any(
             a.dtype != jnp.bfloat16
-            for a in (x, weight, down, up)
+            for a in (x, weight)
             + ((inject_weight,) if inject else ())
             + ((block,) if prologue else ())
         )
+        or down.dtype != wdt
+        or up.dtype != wdt
+        or (fp4 and (down_s.shape != (lowrank,) or up_s.shape != (width,)))
     ):
         raise ValueError("HC decode mix (cmp) requires BF16 16-row pieces")
 
     any_space = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
-    n_in = (3 if prologue else 1) + (4 if inject else 3)
+    n_in = (3 if prologue else 1) + (4 if inject else 3) + (2 if fp4 else 0)
     out_shape = [jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16)]
     if inject:
         out_shape.append(jax.ShapeDtypeStruct((tokens, branches), jnp.float32))
@@ -509,9 +560,21 @@ def _hc_decode_mix_cmp(
         ]
     if inject:
         scratch.append(pltpu.VMEM((tokens, branches), jnp.float32))  # injo_vm
-    scratch.append(pltpu.SemaphoreType.DMA((4 * branches + 6,)))
+    if fp4:
+        scratch += [
+            pltpu.VMEM((lowrank, width), jnp.float4_e2m1fn),  # dn4_vm
+            pltpu.VMEM((width, lowrank), jnp.float4_e2m1fn),  # up4_vm
+            pltpu.VMEM((1, lowrank), jnp.float32),  # ds_vm
+            pltpu.VMEM((1, width), jnp.float32),  # us_vm
+        ]
+    scratch.append(pltpu.SemaphoreType.DMA((4 * branches + 8,)))
     args = [x, block, prev_injection] if prologue else [x]
     args += [weight, down, up] + ([inject_weight] if inject else [])
+    if fp4:
+        args += [
+            down_s.reshape(1, lowrank).astype(jnp.float32),
+            up_s.reshape(1, width).astype(jnp.float32),
+        ]
     outs = pl.pallas_call(
         functools.partial(
             _kernel,
@@ -523,6 +586,7 @@ def _hc_decode_mix_cmp(
             prologue=prologue,
             inject=inject,
             mode=mode,
+            fp4=fp4,
             **dict(opts),
         ),
         in_specs=[any_space] * n_in,
@@ -533,7 +597,8 @@ def _hc_decode_mix_cmp(
         interpret=interpret,
         # The served kernels' names with a suffix: profile classifiers that
         # match the served prefixes file these under the same rows.
-        name=f"qwen4exp_hc_decode{'_combine' if prologue else ''}_cmp",
+        name=f"qwen4exp_hc_decode{'_combine' if prologue else ''}_cmp"
+        f"{'_w4' if fp4 else ''}",
     )(*args)
     mixed = outs[0]
     injection = outs[1] if inject else None
