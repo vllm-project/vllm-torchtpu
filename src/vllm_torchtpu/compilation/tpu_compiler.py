@@ -713,6 +713,9 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
     if fp4_decode:
         factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
+    pe = os.environ.get("FUSED_MOE_DECODE_KERNEL_PRIME_EARLY", "").strip()
+    if pe:
+        factors["FUSED_MOE_DECODE_KERNEL_PRIME_EARLY"] = pe
     return factors
 
 
