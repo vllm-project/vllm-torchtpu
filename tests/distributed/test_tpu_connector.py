@@ -3178,6 +3178,8 @@ class TestTPURaidenConnectorWorker:
             kv_cache_raw_tensors=[],
             kv_cache_config=kv_cache_config,
             bm_pool_layout=None,
+            dsv41_materialized_kv=None,
+            shared_kv_cache_layers={},
         )
         engine = _FakeAdmissionRaidenEngine(
             transfer_address=f"{host}:31001", listener_address=f"{host}:31002"

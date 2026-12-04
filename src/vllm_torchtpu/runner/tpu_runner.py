@@ -953,6 +953,7 @@ class TPUModelRunner(GPUModelRunner):
         # block-table blocks in one attention-shaped pool per cache tensor.
         self._unified_kv_layout: bool = unified_kv_layout_enabled(self.vllm_config)
         self.kv_cache_raw_tensors: list[torch.Tensor] = []
+        self.dsv41_materialized_kv: Any | None = None
         # Populated by `_initialize_unified_kv_cache` when `VLLM_TPU_BLOCK_MAJOR_KV`
         # merges unified pools into a single block-major pool; `None` when each
         # layer region uses a separate pool (see `vllm_torchtpu.block_major_pool`).
