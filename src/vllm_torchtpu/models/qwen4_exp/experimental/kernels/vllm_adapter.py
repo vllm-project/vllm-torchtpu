@@ -28,6 +28,7 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode import hc_decode_mix
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_cmp import (
+    cmp_applies,
     hc_decode_mix_auto,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.kernels.hc_decode_wide import (
@@ -395,8 +396,15 @@ def build_decode_mix_op(
     w1_sched: bool = False,
     up_t: bool = False,
     wide_min_rows: int = 0,
+    fp4: bool = False,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
+
+    ``fp4`` (QWEN4_EXP_FP4_DENSE): the op also takes FP4 copies of the mix
+    weights (``down4`` float4 [lowrank, W], ``down_s`` f32 [lowrank], ``up4``
+    float4 [W, lowrank], ``up_s`` f32 [W]) after its BF16 operands, and buckets
+    where ``cmp_applies`` run the cmp kernel on them; other buckets run the BF16
+    weights as before. The choice is static per lowered bucket.
 
     Returns ``(mixed, injection)`` with ``inject`` (the combine's f32 gate,
     from the same normalized input), else ``mixed`` only.
@@ -445,10 +453,51 @@ def build_decode_mix_op(
         ) -> jax.Array:
             return mix(x, weight, down, _up(up), **static)[0]
 
+    if fp4:
+        bf16_core = core
+        w4 = dict(branches=branches, hidden=hidden, eps=eps)
+        if inject:
+
+            def core(
+                x: jax.Array,
+                weight: jax.Array,
+                down: jax.Array,
+                up: jax.Array,
+                inject_weight: jax.Array,
+                down4: jax.Array,
+                down_s: jax.Array,
+                up4: jax.Array,
+                up_s: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                if cmp_applies(x.shape[0]):
+                    return hc_decode_mix_auto(
+                        x, weight, down4, up4, inject_weight,
+                        down_s=down_s, up_s=up_s, **w4,
+                    )
+                return bf16_core(x, weight, down, up, inject_weight)
+
+        else:
+
+            def core(
+                x: jax.Array,
+                weight: jax.Array,
+                down: jax.Array,
+                up: jax.Array,
+                down4: jax.Array,
+                down_s: jax.Array,
+                up4: jax.Array,
+                up_s: jax.Array,
+            ) -> jax.Array:
+                if cmp_applies(x.shape[0]):
+                    return hc_decode_mix_auto(
+                        x, weight, down4, up4, down_s=down_s, up_s=up_s, **w4
+                    )[0]
+                return bf16_core(x, weight, down, up)
+
     op = pallas.jax_op(
         f"qwen4_exp::hc_decode_c{branches}_h{hidden}_e{eps_tag}"
         f"{'_inj' if inject else ''}_ut{int(up_transposed)}{up_t_tag}"
-        f"{tile_tag}{impl_tag}_v1",
+        f"{tile_tag}{impl_tag}{'_w4' if fp4 else ''}_v1",
         core,
     )
 
@@ -457,10 +506,27 @@ def build_decode_mix_op(
 
     if inject:
 
-        @op.register_fake
-        def fake(x, weight, down, up, inject_weight):
+        def fake_inj(x):
             gate = x.new_empty((x.shape[0], branches), dtype=torch.float32)
             return mixed_like(x), gate
+
+        if fp4:
+
+            @op.register_fake
+            def fake(x, weight, down, up, inject_weight, down4, down_s, up4, up_s):
+                return fake_inj(x)
+
+        else:
+
+            @op.register_fake
+            def fake(x, weight, down, up, inject_weight):
+                return fake_inj(x)
+
+    elif fp4:
+
+        @op.register_fake
+        def fake(x, weight, down, up, down4, down_s, up4, up_s):
+            return mixed_like(x)
 
     else:
 
@@ -485,8 +551,11 @@ def build_decode_combine_mix_op(
     w1_sched: bool = False,
     up_t: bool = False,
     wide_min_rows: int = 0,
+    fp4: bool = False,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
+
+    ``fp4``: as ``build_decode_mix_op``'s, the FP4 operands after the BF16 ones.
 
     Returns ``(mixed, injection, combined)`` when ``inject`` is True, else
     ``(mixed, combined)``; ``combined`` is the hyper input this HC mixed.
@@ -569,6 +638,58 @@ def build_decode_combine_mix_op(
             f"_noinj_ut{int(up_transposed)}{up_t_tag}{tile_tag}{impl_tag}_v1"
         )
 
+    if fp4:
+        bf16_core = core
+        w4 = dict(branches=branches, hidden=hidden, eps=eps)
+        op_name = op_name.removesuffix("_v1") + "_w4_v1"
+        if inject:
+
+            def core(
+                residual: jax.Array,
+                block: jax.Array,
+                prev_injection: jax.Array,
+                weight: jax.Array,
+                down: jax.Array,
+                up: jax.Array,
+                inject_weight: jax.Array,
+                down4: jax.Array,
+                down_s: jax.Array,
+                up4: jax.Array,
+                up_s: jax.Array,
+            ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                if cmp_applies(residual.shape[0]):
+                    return hc_decode_mix_auto(
+                        residual, weight, down4, up4, inject_weight,
+                        block=block, prev_injection=prev_injection,
+                        down_s=down_s, up_s=up_s, **w4,
+                    )
+                return bf16_core(
+                    residual, block, prev_injection, weight, down, up, inject_weight
+                )
+
+        else:
+
+            def core(
+                residual: jax.Array,
+                block: jax.Array,
+                prev_injection: jax.Array,
+                weight: jax.Array,
+                down: jax.Array,
+                up: jax.Array,
+                down4: jax.Array,
+                down_s: jax.Array,
+                up4: jax.Array,
+                up_s: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                if cmp_applies(residual.shape[0]):
+                    mixed, _, combined = hc_decode_mix_auto(
+                        residual, weight, down4, up4,
+                        block=block, prev_injection=prev_injection,
+                        down_s=down_s, up_s=up_s, **w4,
+                    )
+                    return mixed, combined
+                return bf16_core(residual, block, prev_injection, weight, down, up)
+
     op = pallas.jax_op(op_name, core)
 
     def mixed_like(residual):
@@ -579,12 +700,32 @@ def build_decode_combine_mix_op(
 
     if inject:
 
-        @op.register_fake
-        def fake(residual, block, prev_injection, weight, down, up, inject_weight):
+        def fake_inj(residual):
             gate = residual.new_empty(
                 (residual.shape[0], branches), dtype=torch.float32
             )
             return mixed_like(residual), gate, combined_like(residual)
+
+        if fp4:
+
+            @op.register_fake
+            def fake(
+                residual, block, prev_injection, weight, down, up, inject_weight,
+                down4, down_s, up4, up_s,
+            ):
+                return fake_inj(residual)
+
+        else:
+
+            @op.register_fake
+            def fake(residual, block, prev_injection, weight, down, up, inject_weight):
+                return fake_inj(residual)
+
+    elif fp4:
+
+        @op.register_fake
+        def fake(residual, block, prev_injection, weight, down, up, down4, down_s, up4, up_s):
+            return mixed_like(residual), combined_like(residual)
 
     else:
 
@@ -719,3 +860,4 @@ def build_prefill_combine_mix_op(
         )
 
     return op
+

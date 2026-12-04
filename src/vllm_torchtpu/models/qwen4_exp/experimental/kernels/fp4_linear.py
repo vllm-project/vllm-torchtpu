@@ -103,14 +103,39 @@ def fp4_matmul(x: jax.Array, w: jax.Array, s: jax.Array, *, mode: str = "e4m3") 
     )(x, w, s.reshape(1, n).astype(jnp.float32))
 
 
-def fp4_linear_jax(x: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
-    """The registered op: leading dims of `x` flattened, mode e4m3."""
+def linear_or_fp4(
+    x: jax.Array,
+    w: jax.Array,
+    q: jax.Array,
+    s: jax.Array,
+    *,
+    nk: bool,
+    max_rows: int,
+    mode: str = "e4m3",
+) -> jax.Array:
+    """The registered op: FP4 for decode-sized calls, the BF16 weight otherwise.
+
+    `x` bf16 `[..., K]`; `w` the layer's BF16 weight, `[N, K]` when `nk` else
+    `[K, N]`; `q` float4 `[K, N]`, `s` f32 `[N]`. The choice is made on the
+    concrete row count of the bucket being lowered (static), so the torch graph
+    takes the same inputs for every bucket and branches on nothing."""
     lead = x.shape[:-1]
-    y = fp4_matmul(x.reshape(-1, x.shape[-1]), w, s, mode="e4m3")
-    return y.reshape(*lead, w.shape[1])
+    x2 = x.reshape(-1, x.shape[-1])
+    n = q.shape[1]
+    if x2.shape[0] <= max_rows:
+        y = fp4_matmul(x2, q, s, mode=mode)
+    else:
+        dims = (((1,), (1,)), ((), ())) if nk else (((1,), (0,)), ((), ()))
+        y = jax.lax.dot_general(
+            x2, w, dims, preferred_element_type=jnp.float32
+        ).astype(x.dtype)
+    return y.reshape(*lead, n)
 
 
-def fp4_linear_bf16_jax(x: jax.Array, w: jax.Array, s: jax.Array) -> jax.Array:
-    lead = x.shape[:-1]
-    y = fp4_matmul(x.reshape(-1, x.shape[-1]), w, s, mode="bf16")
-    return y.reshape(*lead, w.shape[1])
+def make_core(nk: bool, max_rows: int):
+    """`linear_or_fp4` with its static arguments bound, as `pallas.jax_op` takes it."""
+
+    def core(x: jax.Array, w: jax.Array, q: jax.Array, s: jax.Array) -> jax.Array:
+        return linear_or_fp4(x, w, q, s, nk=nk, max_rows=max_rows)
+
+    return core

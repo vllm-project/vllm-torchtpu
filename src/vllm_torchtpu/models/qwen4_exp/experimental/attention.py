@@ -1306,10 +1306,16 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         if proj_merge:
             # This rank's share of every group head; the TP sum below (or the
             # caller's) adds the group's shares.
-            from .fp4_dense import fp4_linear, rows_ok
+            if getattr(self, "fp4_group_w", None) is not None:
+                from .fp4_dense import fp4_linear
 
-            if getattr(self, "fp4_group_w", None) is not None and rows_ok(output):
-                output = fp4_linear(output, self.fp4_group_w, self.fp4_group_s)
+                output = fp4_linear(
+                    output,
+                    cast(torch.Tensor, self.o_proj_group_weight),
+                    self.fp4_group_w,
+                    self.fp4_group_s,
+                    True,
+                )
             else:
                 output = torch.nn.functional.linear(
                     output, cast(torch.Tensor, self.o_proj_group_weight)
