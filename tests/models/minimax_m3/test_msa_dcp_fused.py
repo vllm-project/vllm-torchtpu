@@ -266,19 +266,28 @@ _WIDE_UNIONS = "12000,9000,15000,7000"
 
 
 @pytest.mark.parametrize("ctx", ["6000,2600,4100,900", _WIDE_UNIONS])
-def test_fused_opt_k16_levers_match_unfused_bitwise(ctx):
+@pytest.mark.parametrize("pair", ["pair+", ""])
+def test_fused_opt_k16_levers_match_unfused_bitwise(ctx, pair):
     """TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT "rls" + "one" (the attention body's
     u32 page read and one body per width, so the last group of a tile of
-    several runs at its own width): still bit for bit the unfused call's."""
-    _run("fp4", ctx, "0", "0", "shared,maxfree,opt=pair+rows+mt+rls+one")
+    several runs at its own width), with and without "pair": still bit for
+    bit the unfused call's."""
+    _run("fp4", ctx, "0", "0", f"shared,maxfree,opt={pair}rows+mt+rls+one")
 
 
-@pytest.mark.parametrize("ctx,pad", [(_WIDE_UNIONS, "0"), ("12000,9000,15000", "8")])
-def test_fused_opt_g32_close_to_unfused(ctx, pad):
+@pytest.mark.parametrize(
+    "ctx,pad,opt",
+    [
+        (_WIDE_UNIONS, "0", "pair+rows+mt+rls+one+g32"),
+        ("12000,9000,15000", "8", "pair+rows+mt+rls+one+g32"),
+        ("12000,9000,15000", "8", "rows+mt+rls+one+pv1+g32"),  # served, no pairs
+    ],
+)
+def test_fused_opt_g32_close_to_unfused(ctx, pad, opt):
     """"g32" (32-page groups): tiles of 25-32 pages run one group instead of
     two, so the sums round differently; within bf16 rounding of the unfused
     call, padding rows zero."""
-    _run("fp4", ctx, pad, "0", "maxfree,close,opt=pair+rows+mt+rls+one+g32")
+    _run("fp4", ctx, pad, "0", f"maxfree,close,opt={opt}")
 
 
 def test_fused_opt_pv1_close_to_unfused():
