@@ -24,6 +24,7 @@ packed row (4 tokens: 2560 B of latent, 1024 B of indexer).
 import numpy as np
 import pytest
 
+from vllm_torchtpu.distributed.kv_transfer.raiden import byte_spans
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     PoolByteSpan,
     lower_dsv4_row_spans,
@@ -766,6 +767,81 @@ def test_dsv4_row_spans_trim_the_tail_to_whole_rows():
         _DSV4_IDX, tag="dsv4.idx.g1", num_tokens=1500, block_ids=[1, 2]
     )
     assert idx.spans[-1].size_bytes == 33 * 1024
+
+
+@pytest.mark.parametrize(
+    "tag",
+    ["dsv4.csa.nope.g1", "dsv4.swa.g0", "dsv4.idx.g1"],
+)
+def test_dsv4_row_spans_from_the_full_page_cache_match_a_fresh_lowering(
+    tag, monkeypatch
+):
+    """Cached full-page spans equal the spans built page by page.
+
+    The cache starts empty so the cold build, the growth, and the reuse all
+    run whatever the test order. Two live byte sizes per page share ranks and
+    parallelism, so a cache keyed without that size would hand one the
+    other's spans.
+    """
+    monkeypatch.setattr(byte_spans, "_DSV4_FULL_PAGE_SPANS", {})
+    whole_page = tag == "dsv4.swa.g0"
+    page_tokens = 32 if whole_page else 128
+    for live in (32768, 65536):
+        row_bytes = live if whole_page else 512
+        rows_per_page = live // row_bytes
+        for parallelism in (1, 2, 4):
+            for rank in range(parallelism):
+                # Short first, so later calls grow the cached tuple, then
+                # short again, whole pages and a partial last page, so both
+                # branches slice a tuple longer than they need.
+                for num_tokens in (
+                    1,
+                    17,
+                    page_tokens,
+                    page_tokens + 1,
+                    5 * page_tokens,
+                    40 * page_tokens + 3,
+                    2 * page_tokens,
+                    2 * page_tokens + 3,
+                ):
+                    num_pages = (num_tokens + page_tokens - 1) // page_tokens
+                    blocks = list(range(10, 10 + num_pages))
+                    registration = lower_dsv4_row_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        transfer_rank=rank,
+                        parallelism=parallelism,
+                        page_tokens=page_tokens,
+                        live_bytes_per_block=live,
+                        row_bytes=row_bytes,
+                        block_ids=blocks,
+                    )
+                    tail_tokens = num_tokens - (num_pages - 1) * page_tokens
+                    # The SAL indexer cache sends every row of a partial page.
+                    tail_rows = (
+                        rows_per_page
+                        if tag.startswith("dsv4.idx")
+                        else -(-tail_tokens * rows_per_page // page_tokens)
+                    )
+                    expected = tuple(
+                        PoolByteSpan(
+                            src_block_ordinal=page,
+                            src_offset_bytes=0,
+                            dst_block_index=0,
+                            dst_offset_bytes=page * live,
+                            size_bytes=(
+                                tail_rows * row_bytes if page == num_pages - 1 else live
+                            ),
+                        )
+                        for page in range(num_pages)
+                        if page % parallelism == rank
+                    )
+                    assert registration.spans == expected
+                    assert registration.declared_bytes == sum(
+                        span.size_bytes for span in expected
+                    )
+                    assert registration.block_ids == tuple(blocks)
+    assert len(byte_spans._DSV4_FULL_PAGE_SPANS) == 2 * (1 + 2 + 4)
 
 
 def test_dsv4_row_spans_validation_failures():

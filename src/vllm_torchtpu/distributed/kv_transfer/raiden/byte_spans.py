@@ -707,21 +707,81 @@ def lower_dsv4_row_spans(
         else -(-tail_tokens * rows_per_page // page_tokens)
     )
     tail_bytes = tail_rows * row_bytes
+    # A full page's span depends only on (live_bytes_per_block, transfer_rank,
+    # parallelism) and the page ordinal, so those spans are built once per
+    # geometry and sliced per request. Only a partial last page needs a span
+    # of its own.
+    if tail_bytes == live_bytes_per_block:
+        full_spans = _dsv4_full_page_spans(
+            live_bytes_per_block, transfer_rank, parallelism, num_pages
+        )
+        num_owned = len(range(transfer_rank, num_pages, parallelism))
+        spans = full_spans[:num_owned]
+        declared_bytes = num_owned * live_bytes_per_block
+    else:
+        full_spans = _dsv4_full_page_spans(
+            live_bytes_per_block, transfer_rank, parallelism, num_pages - 1
+        )
+        num_full = len(range(transfer_rank, num_pages - 1, parallelism))
+        spans = full_spans[:num_full]
+        declared_bytes = num_full * live_bytes_per_block
+        last = num_pages - 1
+        if last % parallelism == transfer_rank:
+            spans += (
+                PoolByteSpan(
+                    src_block_ordinal=last,
+                    src_offset_bytes=0,
+                    dst_block_index=0,
+                    dst_offset_bytes=last * live_bytes_per_block,
+                    size_bytes=tail_bytes,
+                ),
+            )
+            declared_bytes += tail_bytes
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(map(int, block_ids)),
+        spans=spans,
+        declared_bytes=declared_bytes,
+        dst_space_version=1,
+    )
+
+
+# (live_bytes_per_block, transfer_rank, parallelism) -> this rank's full-page
+# spans, in page order, grown geometrically on demand. The keys are the pool
+# geometries an engine registered at admission, a small fixed set, so nothing
+# is evicted. Only the model-runner thread lowers spans, so the dict needs no
+# lock.
+_DSV4_FULL_PAGE_SPANS: dict[tuple[int, int, int], tuple[PoolByteSpan, ...]] = {}
+
+
+def _dsv4_full_page_spans(
+    live_bytes_per_block: int,
+    transfer_rank: int,
+    parallelism: int,
+    num_pages: int,
+) -> tuple[PoolByteSpan, ...]:
+    if num_pages <= 0:
+        return ()
+    key = (live_bytes_per_block, transfer_rank, parallelism)
+    needed = len(range(transfer_rank, num_pages, parallelism))
+    cached = _DSV4_FULL_PAGE_SPANS.get(key)
+    if cached is not None and len(cached) >= needed:
+        return cached
+    target_pages = (
+        max(num_pages, 2 * len(cached) * parallelism)
+        if cached is not None
+        else num_pages
+    )
+    pages = range(transfer_rank, target_pages, parallelism)
     spans = tuple(
         PoolByteSpan(
             src_block_ordinal=page,
             src_offset_bytes=0,
             dst_block_index=0,
             dst_offset_bytes=page * live_bytes_per_block,
-            size_bytes=(tail_bytes if page == num_pages - 1 else live_bytes_per_block),
+            size_bytes=live_bytes_per_block,
         )
-        for page in range(num_pages)
-        if page % parallelism == transfer_rank
+        for page in pages
     )
-    return PoolSpanRegistration(
-        tag=tag,
-        block_ids=tuple(int(block_id) for block_id in block_ids),
-        spans=spans,
-        declared_bytes=sum(span.size_bytes for span in spans),
-        dst_space_version=1,
-    )
+    _DSV4_FULL_PAGE_SPANS[key] = spans
+    return spans

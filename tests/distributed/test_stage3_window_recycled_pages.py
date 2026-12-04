@@ -31,6 +31,7 @@ import pytest
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     TPURaidenConnectorScheduler,
     _stage3_recycled_transfer_pages,
+    _stage3_trim_window_pages,
     _Stage3TransferGroup,
 )
 
@@ -106,3 +107,24 @@ def test_which_models_truncate_the_prompt(mamba_indices, windows, expected):
         for index, window in enumerate(windows)
     )
     assert scheduler._stage3_truncates_prompt() is expected
+
+
+@pytest.mark.parametrize("table", [list, tuple], ids=["list", "tuple"])
+def test_trim_window_pages_keeps_the_live_tail_and_rejects_bad_tables(table):
+    def trim(ids, num_tokens=160):
+        return _stage3_trim_window_pages(
+            table(ids),
+            num_tokens=num_tokens,
+            page_tokens=32,
+            window_tokens=64,
+            group_label="g0",
+        )
+
+    # (160 - 64 + 1) // 32 = 3 pages behind the window.
+    assert trim([0, 0, 0, 5, 6, 7]) == [5, 6, 7]
+    # Nothing behind the window yet: the table comes back whole.
+    assert trim([5, 6], num_tokens=64) == [5, 6]
+    with pytest.raises(ValueError, match="not the null block"):
+        trim([0, 9, 0, 5, 6, 7])
+    with pytest.raises(ValueError, match="repeats a page"):
+        trim([0, 0, 0, 5, 5, 7])

@@ -282,20 +282,23 @@ def _stage3_trim_window_pages(
     allocator freed the pages that fell behind the window and pointed them at
     the null block. Those entries get dropped here.
     """
-    ids = [int(block_id) for block_id in block_ids]
     skipped = min(
         _stage3_skipped_window_pages(
             num_tokens=num_tokens, page_tokens=page_tokens, window_tokens=window_tokens
         ),
-        len(ids),
+        len(block_ids),
     )
     if not skipped:
-        return ids
-    dropped, kept = ids[:skipped], ids[skipped:]
-    if any(block_id != _STAGE3_NULL_BLOCK_ID for block_id in dropped):
+        return list(map(int, block_ids))
+    # Long sliding-window requests drop thousands of leading null blocks across
+    # many groups on every send and load, so count them with the sequence's
+    # own count() and convert only the ids that are kept.
+    kept = list(map(int, block_ids[skipped:]))
+    if block_ids[:skipped].count(_STAGE3_NULL_BLOCK_ID) != skipped:
+        ids = list(map(int, block_ids))
         raise ValueError(
             "Stage-3 sliding-window trim dropped pages that are not the null "
-            f"block: group={group_label}, dropped={dropped}, ids={ids}, "
+            f"block: group={group_label}, dropped={ids[:skipped]}, ids={ids}, "
             f"skipped={skipped}, "
             f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
             f"window={window_tokens}"
@@ -303,7 +306,8 @@ def _stage3_trim_window_pages(
     if len(set(kept)) != len(kept):
         raise ValueError(
             "Stage-3 sliding-window block table still repeats a page after "
-            f"trimming: group={group_label}, kept={kept}, ids={ids}, "
+            f"trimming: group={group_label}, kept={kept}, "
+            f"ids={list(map(int, block_ids))}, "
             f"skipped={skipped}, "
             f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
             f"window={window_tokens}"
