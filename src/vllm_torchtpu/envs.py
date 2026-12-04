@@ -335,6 +335,8 @@ if TYPE_CHECKING:
     # q38 L4 SEEDFIX: seeded requests sample from their per-request generators.
     VLLM_TPU_SEEDED_SAMPLING: bool = False
     VLLM_TPU_STAGE_ENTRIES_CACHE: bool = False
+    VLLM_TPU_LAND_PACE: str = ""
+    VLLM_TPU_VERIFY_ASYNC: bool = False
     VLLM_TPU_DEFER_PREV_RESULTS_WAIT: bool = False
     VLLM_TPU_FUSED_READ_OFFSET_UPDATE: bool = False
     VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE: bool = False
@@ -2102,6 +2104,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_STAGE_ENTRIES_CACHE": env_bool(
         "VLLM_TPU_STAGE_ENTRIES_CACHE", default=False
     ),
+    # q38 SVGAP-3 LAND-PACE (models/qwen4_exp/experimental/land_pace.py), engine
+    # core of a staged PD consumer with QWEN4_EXP_PD_LANDX_DEFER_REPACK:
+    # "<budget_tokens>[:<max_hold_steps>]". Empty / unset / "0" is off.
+    "VLLM_TPU_LAND_PACE": env_str("VLLM_TPU_LAND_PACE", ""),
+    # q38 SVGAP-3 VERIFY-ASYNC (models/qwen4_exp/experimental/verify_async.py):
+    # staged decode landing verify (QWEN4_EXP_PD_VERIFY_SPLIT_KEYS) copies its
+    # read-back outputs to host non-blocking and compares/logs on a verify thread.
+    "VLLM_TPU_VERIFY_ASYNC": env_bool("VLLM_TPU_VERIFY_ASYNC", default=False),
     # Async scheduling: wait for the previous step's sampled-token copy after
     # launching this step's draft rather than before it (sample_tokens).
     "VLLM_TPU_DEFER_PREV_RESULTS_WAIT": env_bool(
