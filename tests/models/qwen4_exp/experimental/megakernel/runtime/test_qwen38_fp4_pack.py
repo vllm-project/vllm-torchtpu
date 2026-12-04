@@ -162,14 +162,19 @@ def test_test_packer_matches_runtime_quantizer():
         inputs as wi,
     )
 
+    import jax
+
     torch.manual_seed(2)
     w = torch.randn(256, 384).to(torch.bfloat16)
     q, s = fp4pc.quant_kn(w, native=False)
-    c_j, s_j = wi.fp4_columns(jnp.asarray(w.float().numpy()).astype(jnp.bfloat16))
+    # Same backend as torch (CPU): a TPU f32 divide may move a value that sits exactly
+    # on a rounding boundary, which random data has and FP4-grid data does not.
+    with jax.default_device(jax.devices("cpu")[0]):
+        c_j, s_j = wi.fp4_columns(jnp.asarray(w.float().numpy()).astype(jnp.bfloat16))
+        car = np.asarray(wi.fp4_carrier(c_j))
     assert np.array_equal(np.asarray(c_j, np.uint8), fp4pc.unpack(q).numpy())
     np.testing.assert_array_equal(np.asarray(s_j, np.float32), s.numpy())
     # The carrier packing: nibble j of row r is element [8r + j, n].
-    car = np.asarray(wi.fp4_carrier(c_j))
     c = np.asarray(c_j, np.uint32)
     assert car.shape == (32, 384)
     for j in range(8):

@@ -199,7 +199,15 @@ def test_two_groups_on_tpu(monkeypatch, fp4):
     if jax.devices()[0].platform != "tpu":
         pytest.skip("Mosaic lowering needs a TPU")
     if fp4:
+        from vllm_torchtpu.megakernel.core import planner
+        from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.models.qwen38 import (
+            fp4_dense_kinds,
+        )
+
         monkeypatch.setenv("QWEN4_EXP_FP4_DENSE", "1")
+        ex = ExecSpec(R=2, B=8, T=4, ctx=128, interpret=False, tiles=_TILES)
+        spec = wholestep_spec(G, 2, L=L, qsa=dict(budget=BUDGET))
+        assert len(fp4_dense_kinds(planner.plan(spec, ex))) == 21  # FP4 is live
     res, ref, _, _, _ = _run(identical_experts=True, fp4=fp4, interpret=False)
     _assert_within_budget(res, ref)
 
