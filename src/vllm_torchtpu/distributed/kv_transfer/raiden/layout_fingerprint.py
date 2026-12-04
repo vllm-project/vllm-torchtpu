@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -375,15 +376,56 @@ def _measure_packed_row_layouts(
         tag = class_tag(pool.tag)
         tensor = manifest.storages[pool.storage_index]
         shape = tuple(int(dim) for dim in getattr(tensor, "shape", ()))
-        word_rows = len(shape) == 3 and int(tensor.element_size()) == 4
+        itemsize = int(tensor.element_size())
+        # A rank-3/4 pool moving each page as one whole unit copies raw page
+        # bytes; dim 0 must remain outermost and tiles must divide shape[1:]
+        # without cross-page padding. A one-row page also has a single
+        # page-sized unit, so it stays under the stricter row rules. Flat
+        # 1D/2D shared pools are row arrays and require natural order plus
+        # aligned tile padding.
+        page_bytes = math.prod(shape[1:]) * itemsize if len(shape) >= 3 else 0
+        whole_page = (
+            len(pool.regions) == 1
+            and int(pool.regions[0].num_units) == 1
+            and page_bytes > 0
+            and int(pool.regions[0].unit_bytes) == page_bytes
+            and len(shape) in (3, 4)
+            and shape[1] > 1
+        )
+        word_rows_1d = len(shape) == 1 and itemsize == 4 and len(pool.regions) == 1
+        word_rows_2d = len(shape) == 2 and itemsize == 4 and len(pool.regions) == 1
+        word_rows = (
+            (len(shape) == 3 and (itemsize == 4 or whole_page))
+            or word_rows_2d
+            or word_rows_1d
+        )
         if len(shape) != 4 and not word_rows:
             raise RuntimeError(
-                f"admitted {pool.tag} storage must be rank-4: shape={shape}"
+                f"admitted {pool.tag} storage must be rank-4: shape={shape} "
+                f"element_size={itemsize}"
             )
-        known = shape_by_tag.setdefault(tag, shape)
-        if known != shape:
+        region = pool.regions[0] if (word_rows_2d or word_rows_1d) else None
+        if region is not None and (
+            int(region.unit_bytes) <= 0 or int(region.unit_bytes) % itemsize != 0
+        ):
             raise RuntimeError(
-                f"admitted {pool.tag} storages disagree on shape: {known} vs {shape}"
+                f"admitted {pool.tag} region unit_bytes={int(region.unit_bytes)} "
+                f"must be a positive multiple of element_size={itemsize}"
+            )
+        shape_key = (
+            (
+                int(region.num_units),
+                int(region.unit_bytes),
+                1 if word_rows_1d else shape[-1],
+            )
+            if region is not None
+            else shape
+        )
+        known = shape_by_tag.setdefault(tag, shape_key)
+        if known != shape_key:
+            raise RuntimeError(
+                f"admitted {pool.tag} storages disagree on shape: "
+                f"{known} vs {shape_key}"
             )
         layout = getter(tensor)
         if layout is None:
@@ -395,9 +437,23 @@ def _measure_packed_row_layouts(
         tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
         # The measured element bits are unreliable (0 for these tensors);
         # the dtype is authoritative.
-        element_bits = 8 * int(tensor.element_size())
-        rows, width = shape[1], shape[-1]
-        packing = 1 if word_rows else shape[2]
+        element_bits = 8 * itemsize
+        if region is not None:
+            rows = int(region.num_units)
+            width = shape[-1]
+            packing = 1
+            row_bytes = int(region.unit_bytes)
+            page_width = row_bytes // itemsize
+        else:
+            assert len(shape) >= 3
+            rows, width = shape[1], shape[-1]
+            if word_rows:
+                packing = 1
+            else:
+                assert len(shape) == 4
+                packing = shape[2]
+            row_bytes = packing * width * element_bits // 8
+            page_width = width
         if page_tokens is not None:
             if tag == TAG_MLA_NOPE:
                 page_rows_tokens = rows
@@ -411,37 +467,116 @@ def _measure_packed_row_layouts(
                     f"match page_tokens {page_tokens}"
                 )
         expected_order = (
-            _row_major_minor_to_major(3) if word_rows else ROW_CACHE_MINOR_TO_MAJOR
+            _row_major_minor_to_major(len(shape))
+            if word_rows
+            else ROW_CACHE_MINOR_TO_MAJOR
         )
-        if minor_to_major != expected_order:
+        if whole_page:
+            if (
+                len(minor_to_major) != len(shape)
+                or minor_to_major[-1] != 0
+                or set(minor_to_major) != set(range(len(shape)))
+            ):
+                raise RuntimeError(
+                    "Whole-page transfers require dim 0 to be the outermost "
+                    f"physical dim with a valid permutation: tag={pool.tag}, "
+                    f"layer={pool.layer_name}, minor_to_major={minor_to_major}, "
+                    f"shape={shape}"
+                )
+            if (
+                pool.base_offset_bytes % page_bytes != 0
+                or pool.block_stride_bytes % page_bytes != 0
+            ):
+                raise RuntimeError(
+                    "Whole-page transfers require page-aligned offsets and strides: "
+                    f"tag={pool.tag}, layer={pool.layer_name}, "
+                    f"page_bytes={page_bytes}, base_offset={pool.base_offset_bytes}, "
+                    f"block_stride={pool.block_stride_bytes}"
+                )
+        elif minor_to_major != expected_order:
             raise RuntimeError(
                 "Packed-row transfers require the natural physical order: "
                 f"tag={pool.tag}, layer={pool.layer_name}, "
                 f"minor_to_major={minor_to_major}"
             )
-        if word_rows:
+        if whole_page:
+            # Raw whole-page copies stay contiguous iff tiles do not span dim 0
+            # and divide every tiled page dimension with no padding.
+            if not tiles:
+                tiles_ok = True
+            else:
+                outer = tiles[0]
+                tiles_ok = (
+                    0 < len(outer) < len(shape)
+                    and all(
+                        tile_len > 0 and shape[dim_idx] % tile_len == 0
+                        for dim_idx, tile_len in zip(
+                            reversed(minor_to_major[: len(outer)]), outer
+                        )
+                    )
+                    and all(
+                        0 < len(sub) <= len(parent)
+                        and all(
+                            sub_len > 0 and parent_len % sub_len == 0
+                            for parent_len, sub_len in zip(parent[-len(sub) :], sub)
+                        )
+                        for parent, sub in zip(tiles, tiles[1:])
+                    )
+                )
+            tile_expectation = f"unpadded tiles dividing page dims of shape {shape}"
+        elif word_rows_1d:
+            # 1D 32-bit companion pools pad to the XLA tile length (e.g. 1024
+            # elements on TPU); fail closed here rather than in native
+            # KVCacheManager when the leading dimension is unaligned.
+            tiles_ok = not tiles or (
+                len(tiles) == 1
+                and len(tiles[0]) == 1
+                and tiles[0][0] > 0
+                and shape[0] % tiles[0][0] == 0
+            )
+            tile_expectation = f"1D tile dividing length {shape[0]}"
+        elif word_rows_2d:
+            tiles_ok = (
+                len(tiles) == 1
+                and len(tiles[0]) == 2
+                and tiles[0][0] > 0
+                and tiles[0][1] == width
+                and shape[0] % tiles[0][0] == 0
+            )
+            tile_expectation = f"2D tile (t, {width}) dividing leading rows {shape[0]}"
+        elif word_rows:
             # A row prefix is a byte prefix only under one tile level that
             # spans the row and divides the page. XLA shrinks the (8, 128)
             # tile on pages under 8 rows rather than padding them.
-            tiles_ok = len(tiles) == 1 and tiles[0][1] == width
-            tiles_ok = tiles_ok and rows % tiles[0][0] == 0
+            tiles_ok = (
+                len(tiles) == 1
+                and len(tiles[0]) == 2
+                and tiles[0][0] > 0
+                and tiles[0][1] == width
+                and rows % tiles[0][0] == 0
+            )
+            tile_expectation = f"2D tile (t, {width}) dividing page rows {rows}"
         else:
             tiles_ok = tiles == ((packing, 128), (packing, 1))
+            tile_expectation = f"(({packing},128),({packing},1))"
         if not tiles_ok:
             raise RuntimeError(
-                "Packed-row transfers require the packed tile shape "
-                f"(({packing},128),({packing},1)): tag={pool.tag}, "
-                f"layer={pool.layer_name}, tiles={tiles}"
+                f"Layout admission requires tile shape {tile_expectation}: "
+                f"tag={pool.tag}, layer={pool.layer_name}, shape={shape}, "
+                f"element_size={itemsize}, tiles={tiles}"
             )
-        measured = per_tag.setdefault(
-            tag,
-            {
-                "row_bytes": packing * width * element_bits // 8,
-                "minor_to_major": list(minor_to_major),
-                "tiles": [list(tile) for tile in tiles],
-                "element_size_in_bits": element_bits,
-            },
-        )
+        candidate: dict[str, Any] = {
+            "row_bytes": row_bytes,
+            "minor_to_major": list(minor_to_major),
+            "tiles": [list(tile) for tile in tiles],
+            "element_size_in_bits": element_bits,
+        }
         if include_page_shape:
-            measured["page_shape"] = [rows, packing, width]
+            candidate["page_shape"] = [rows, packing, page_width]
+        measured = per_tag.setdefault(tag, candidate)
+        if measured != candidate:
+            raise RuntimeError(
+                f"admitted {pool.tag} storages disagree on layout: "
+                f"{measured} vs {candidate}"
+            )
     return per_tag

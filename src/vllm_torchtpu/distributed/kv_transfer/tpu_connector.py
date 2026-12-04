@@ -2813,6 +2813,8 @@ class TPURaidenConnectorWorker:
             named_kv_caches=named_kv_caches,
             kv_cache_groups=kv_cache_groups,
             raw_tensors=raw_tensors,
+            dsv41_materialized_kv=runner.dsv41_materialized_kv,
+            shared_kv_cache_layers=runner.shared_kv_cache_layers,
         )
         rpm.verify_storage_binding(
             manifest=manifest,

@@ -34,6 +34,7 @@ TAG_MLA_ROPE = "mla.rope"
 # pages.
 TAG_DSV4_CSA_NOPE = "dsv4.csa.nope"
 TAG_DSV4_CSA_ROPE = "dsv4.csa.rope"
+TAG_DSV4_CSA_ROPE_SCALE = "dsv4.csa.rope.scale"
 TAG_DSV4_IDX = "dsv4.idx"
 TAG_DSV4_HCA = "dsv4.hca"
 TAG_DSV4_SWA = "dsv4.swa"
@@ -42,6 +43,14 @@ TAG_DSV4_SWA = "dsv4.swa"
 TAG_DSV4_STATE_CSA = "dsv4.state.csa"
 TAG_DSV4_STATE_IDX = "dsv4.state.idx"
 TAG_DSV4_STATE_HCA = "dsv4.state.hca"
+
+
+def dsv4_ratio_tag(base_tag: str, tokens_per_state: int) -> str:
+    """``dsv4.csa.nope`` + ratio 4 -> ``dsv4.csa.nope.r4``."""
+    ratio = int(tokens_per_state)
+    if ratio <= 0:
+        raise ValueError(f"tokens_per_state must be positive: {tokens_per_state}")
+    return f"{base_tag}.r{ratio}"
 
 
 def dsv4_group_tag(base_tag: str, group_index: int) -> str:

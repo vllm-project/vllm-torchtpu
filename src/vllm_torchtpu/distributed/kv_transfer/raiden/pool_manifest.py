@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
@@ -67,6 +67,7 @@ from .tags import (
     TAG_DSA_IDX,
     TAG_DSV4_CSA_NOPE,
     TAG_DSV4_CSA_ROPE,
+    TAG_DSV4_CSA_ROPE_SCALE,
     TAG_DSV4_HCA,
     TAG_DSV4_IDX,
     TAG_DSV4_STATE_CSA,
@@ -80,7 +81,9 @@ from .tags import (
     TAG_MLA_ROPE,
     class_tag,
     dsv4_group_tag,
+    dsv4_ratio_tag,
     layer_tag,
+    split_layer_tag,
 )
 
 if TYPE_CHECKING:
@@ -1448,6 +1451,15 @@ DSV4_STATE_CACHE_SUFFIX = ".compressor.state_cache"
 DSV4_INDEXER_CACHE_SUFFIX = ".indexer.k_cache"
 DSV4_CSA_COMPRESS_RATIO = 4
 DSV4_IDX_SAL_ROWS = 33
+# Packed FP8 Index-K record (128 FP8 channels + 4-byte scale) and the
+# 512-byte int32[128] owner rows its transposed pages are laid out in.
+DSV41_PACKED_FP8_INDEX_RECORD_BYTES = 132
+DSV41_OWNER_ROW_BYTES = 512
+
+
+def _is_dsv4_swa_layer(layer_name: str) -> bool:
+    return "swa_cache" in layer_name
+
 
 _DSV4_STATE_TAG_BY_KV_TAG = {
     TAG_DSV4_CSA_NOPE: TAG_DSV4_STATE_CSA,
@@ -1550,7 +1562,7 @@ def _dsv4_classify(
         for layer_name in group.layer_names:
             if layer_name.endswith(DSV4_STATE_CACHE_SUFFIX):
                 continue
-            if "swa_cache" in layer_name:
+            if _is_dsv4_swa_layer(layer_name):
                 continue
             kv_tag_by_layer[layer_name] = _dsv4_kv_tag(
                 layer_name, _layer_spec(group.kv_cache_spec, layer_name)
@@ -1584,7 +1596,7 @@ def _dsv4_classify(
                         arrays[0],
                     )
                 )
-            elif "swa_cache" in layer_name:
+            elif _is_dsv4_swa_layer(layer_name):
                 entries.append(
                     Dsv4LayerEntry(TAG_DSV4_SWA, layer_name, group_index, arrays[0])
                 )
@@ -1644,11 +1656,328 @@ def _dsv4_check_role_rows(
             )
 
 
+def _check_dsv41_group_block_counts(manifest: PoolManifest) -> None:
+    """Pools read through one block table must agree on the block count.
+
+    DSv4.1 pool tags carry their KV cache group (``.g<N>``) and every group's
+    pages travel with that group's own block table. Most groups share the
+    vLLM BlockPool's global block-id space, while a private SWA pool may own
+    a window-sized physical table, so uniformity is enforced per group. The
+    DSv4.0 builder keeps its one global block count.
+    """
+    counts: dict[str, set[int]] = {}
+    for pool in manifest.pools:
+        base, _ = split_layer_tag(pool.tag)
+        group = base.rsplit(".g", 1)[1] if ".g" in base else ""
+        counts.setdefault(group, set()).add(pool.num_blocks)
+    for group, block_counts in counts.items():
+        if len(block_counts) != 1:
+            raise ManifestError(
+                f"pools of group {group or '?'} disagree on num_blocks: "
+                f"{sorted(block_counts)}"
+            )
+
+
+def _build_dsv41_pool_manifest(
+    *,
+    kv_cache_groups: Sequence[Any],
+    raw_tensors: Sequence[Any],
+    materialized: Any,
+    shared_kv_cache_layers: Collection[str] = (),
+) -> PoolManifest:
+    """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row KV pools.
+
+    Every SWA cache (shared int32 token-pair, legacy plane-major, token-major,
+    block-outer multi-layer, or private BF16) is emitted as a single contiguous
+    whole-page ``dsv4.swa.g<N>`` pool. Moving the full page avoids packing
+    assumptions on partial tail pages (e.g. token-pair 16-bit halves) and keeps
+    one pool/tag per SWA layer instead of splitting into half-page planes.
+    """
+    layouts = materialized.native_cache_layouts
+    raw_by_layer = materialized.native_raw_cache
+    scale_pools = materialized.scale_pools
+    if materialized.rope_pools:
+        raise ManifestError(
+            "DSv4.1 Stage-3 admission does not support legacy rope_pools; "
+            "use scale_pools"
+        )
+    if not layouts:
+        raise ManifestError("DSv4.1 materialized KV cache has no native_cache_layouts")
+
+    storages = _StorageTable()
+    for raw in raw_tensors:
+        storages.index_for(raw)
+
+    shared_layers = set(shared_kv_cache_layers)
+    pools: list[PoolEntry] = []
+    # (group_idx, storage_idx) -> list of (base, stride, live, bbox_end, layer)
+    claimed_ranges: dict[tuple[int, int], list[tuple[int, int, int, int, str]]] = {}
+
+    def _claim_range(
+        group_idx: int,
+        storage_idx: int,
+        base_offset: int,
+        live_bytes: int,
+        stride: int,
+        num_blocks: int,
+        storage_nbytes: int,
+        layer: str,
+    ) -> None:
+        if num_blocks <= 0 or live_bytes <= 0 or stride <= 0 or base_offset < 0:
+            raise ManifestError(
+                f"DSv4.1 layer {layer} has invalid geometry: "
+                f"base_offset={base_offset}, live_bytes={live_bytes}, "
+                f"stride={stride}, num_blocks={num_blocks}"
+            )
+        if live_bytes > stride:
+            raise ManifestError(
+                f"DSv4.1 layer {layer} live size {live_bytes} "
+                f"exceeds block stride {stride}"
+            )
+        bbox_end = base_offset + (num_blocks - 1) * stride + live_bytes
+        if bbox_end > storage_nbytes:
+            raise ManifestError(
+                f"DSv4.1 layer {layer} byte range [{base_offset}, {bbox_end}) "
+                f"exceeds storage size {storage_nbytes}"
+            )
+        existing = claimed_ranges.setdefault((group_idx, storage_idx), [])
+        for prev_base, prev_stride, prev_live, prev_end, prev_layer in existing:
+            # Disjoint bounding intervals never overlap (layer-slab layouts).
+            if bbox_end <= prev_base or prev_end <= base_offset:
+                continue
+            # Interleaved block-outer layouts with matching stride are disjoint
+            # iff their modular offsets stay outside each other's live extent.
+            if stride == prev_stride:
+                delta = (base_offset - prev_base) % stride
+                if delta >= prev_live and (stride - delta) >= live_bytes:
+                    continue
+            raise ManifestError(
+                f"DSv4.1 layers {prev_layer} and {layer} overlap in "
+                f"(group={group_idx}, storage={storage_idx}): "
+                f"base={prev_base} stride={prev_stride} live={prev_live} vs "
+                f"base={base_offset} stride={stride} live={live_bytes}"
+            )
+        existing.append((base_offset, stride, live_bytes, bbox_end, layer))
+
+    for group_index, group in enumerate(kv_cache_groups):
+        for layer_name in group.layer_names:
+            if layer_name in shared_layers:
+                continue
+            if layer_name not in layouts:
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} has no native cache layout"
+                )
+            raw = raw_by_layer.get(layer_name)
+            if raw is None or isinstance(raw, tuple):
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} requires a single-bank raw pool"
+                )
+            shape, dtype, stride_bytes, offset_bytes = layouts[layer_name]
+            if len(shape) < 2:
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} shape must be at least rank-2: "
+                    f"got {shape}"
+                )
+            num_blocks, rows = int(shape[0]), int(shape[1])
+            itemsize = int(dtype.itemsize)
+            row_bytes = math.prod(int(d) for d in shape[2:]) * itemsize
+            stride_bytes = int(stride_bytes)
+            offset_bytes = int(offset_bytes)
+            raw_itemsize = _element_size(raw)
+            raw_nbytes = _nbytes(raw)
+            spec = _layer_spec(group.kv_cache_spec, layer_name)
+
+            scale = scale_pools.get(layer_name)
+            if isinstance(scale, tuple):
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} scale companion must be single-bank"
+                )
+
+            tokens_per_state: int | None = None
+            is_csa = False
+            if layer_name.endswith(DSV4_STATE_CACHE_SUFFIX):
+                kv_layer = dsv4_compressed_kv_layer_name(layer_name)
+                if kv_layer.endswith(DSV4_INDEXER_CACHE_SUFFIX):
+                    tag_base = TAG_DSV4_STATE_IDX
+                elif kv_layer in scale_pools:
+                    tag_base = TAG_DSV4_STATE_CSA
+                elif kv_layer in layouts:
+                    tag_base = TAG_DSV4_STATE_HCA
+                else:
+                    raise ManifestError(
+                        f"DSv4.1 compressor state cache {layer_name} "
+                        f"references unknown KV layer {kv_layer}"
+                    )
+            elif _is_dsv4_swa_layer(layer_name):
+                tag_base = TAG_DSV4_SWA
+            elif layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
+                tokens_per_state = _dsv4_spec_field(
+                    spec, "tokens_per_state", layer_name
+                )
+                tag_base = dsv4_ratio_tag(TAG_DSV4_IDX, tokens_per_state)
+            else:
+                tokens_per_state = _dsv4_spec_field(
+                    spec, "tokens_per_state", layer_name
+                )
+                is_csa = scale is not None
+                base = TAG_DSV4_CSA_NOPE if is_csa else TAG_DSV4_HCA
+                tag_base = dsv4_ratio_tag(base, tokens_per_state)
+            if scale is not None and not is_csa:
+                raise ManifestError(
+                    f"DSv4.1 layer {layer_name} ({tag_base}) cannot carry a "
+                    "RoPE scale companion"
+                )
+
+            storage_index = storages.index_for(raw)
+            owner_row_bytes = DSV41_OWNER_ROW_BYTES
+            if tag_base == TAG_DSV4_SWA:
+                # Transfer the full SWA page as one contiguous unit regardless
+                # of token-major, plane-major, token-pair, or tiled BF16 layout.
+                live_bytes = rows * row_bytes
+                if raw_itemsize == 4 and (
+                    offset_bytes % owner_row_bytes
+                    or stride_bytes % owner_row_bytes
+                    or live_bytes % owner_row_bytes
+                ):
+                    raise ManifestError(
+                        f"DSv4.1 word-pool SWA cache {layer_name} must align to "
+                        f"{owner_row_bytes}-byte owner rows: "
+                        f"page_bytes={live_bytes}, offset={offset_bytes}, "
+                        f"stride={stride_bytes}"
+                    )
+                unit_rows, unit_bytes = 1, live_bytes
+            elif layer_name.endswith(DSV4_INDEXER_CACHE_SUFFIX):
+                # DSv4.1 TPU uses packed FP8 Index-K: a page of `rows` 132-byte
+                # records transposed across ceil(rows * 132 / 512) whole
+                # 512-byte owner rows, transferred whole as one unit.
+                if itemsize != 1 or row_bytes != DSV41_PACKED_FP8_INDEX_RECORD_BYTES:
+                    raise ManifestError(
+                        f"DSv4.1 Index-K cache {layer_name} requires packed "
+                        f"{DSV41_PACKED_FP8_INDEX_RECORD_BYTES}-byte FP8 records: "
+                        f"got itemsize={itemsize}, row_bytes={row_bytes}"
+                    )
+                page_bytes = -(-rows * row_bytes // owner_row_bytes) * owner_row_bytes
+                if (
+                    offset_bytes % owner_row_bytes
+                    or stride_bytes % owner_row_bytes
+                    or stride_bytes < page_bytes
+                ):
+                    raise ManifestError(
+                        f"DSv4.1 packed FP8 Index-K cache {layer_name} pages must "
+                        f"be whole {owner_row_bytes}-byte owner rows: rows={rows}, "
+                        f"page_bytes={page_bytes}, offset={offset_bytes}, "
+                        f"stride={stride_bytes}"
+                    )
+                live_bytes = page_bytes
+                unit_rows, unit_bytes = 1, live_bytes
+            else:
+                if raw_itemsize == 4 and (
+                    offset_bytes % owner_row_bytes
+                    or stride_bytes % owner_row_bytes
+                    or row_bytes % owner_row_bytes
+                ):
+                    raise ManifestError(
+                        f"DSv4.1 word-pool cache {layer_name} must align to "
+                        f"{owner_row_bytes}-byte owner rows: "
+                        f"row_bytes={row_bytes}, offset={offset_bytes}, "
+                        f"stride={stride_bytes}"
+                    )
+                live_bytes = rows * row_bytes
+                unit_rows, unit_bytes = rows, row_bytes
+
+            _claim_range(
+                group_index,
+                storage_index,
+                offset_bytes,
+                live_bytes,
+                stride_bytes,
+                num_blocks,
+                raw_nbytes,
+                layer_name,
+            )
+            pools.append(
+                PoolEntry(
+                    tag=dsv4_group_tag(tag_base, group_index),
+                    layer_name=layer_name,
+                    storage_index=storage_index,
+                    base_offset_bytes=offset_bytes,
+                    block_stride_bytes=stride_bytes,
+                    num_blocks=num_blocks,
+                    regions=_dsv4_row_region(row_bytes=unit_bytes, num_rows=unit_rows),
+                    dtype_tag=_dtype_tag(raw),
+                )
+            )
+
+            if scale is not None:
+                scale_row_bytes = 4
+                scale_divisor = owner_row_bytes // scale_row_bytes
+                if row_bytes != owner_row_bytes:
+                    raise ManifestError(
+                        f"DSv4.1 scale companion for {layer_name} requires "
+                        f"{owner_row_bytes}-byte main rows (one scale per owner "
+                        f"row): got row_bytes={row_bytes}"
+                    )
+                if _element_size(scale) != scale_row_bytes:
+                    raise ManifestError(
+                        f"DSv4.1 scale companion for {layer_name} requires "
+                        f"{scale_row_bytes}-byte elements: got "
+                        f"{_element_size(scale)}"
+                    )
+                if offset_bytes % owner_row_bytes or stride_bytes % owner_row_bytes:
+                    raise ManifestError(
+                        f"DSv4.1 scale companion for {layer_name} requires "
+                        f"{owner_row_bytes}-byte aligned main offsets/strides: "
+                        f"offset={offset_bytes}, stride={stride_bytes}"
+                    )
+                assert tokens_per_state is not None
+                scale_offset = offset_bytes // scale_divisor
+                scale_stride = stride_bytes // scale_divisor
+                scale_storage_index = storages.index_for(scale)
+                scale_tag_base = dsv4_ratio_tag(
+                    TAG_DSV4_CSA_ROPE_SCALE, tokens_per_state
+                )
+                _claim_range(
+                    group_index,
+                    scale_storage_index,
+                    scale_offset,
+                    rows * scale_row_bytes,
+                    scale_stride,
+                    num_blocks,
+                    _nbytes(scale),
+                    f"{layer_name}.scale",
+                )
+                pools.append(
+                    PoolEntry(
+                        tag=dsv4_group_tag(scale_tag_base, group_index),
+                        layer_name=layer_name,
+                        storage_index=scale_storage_index,
+                        base_offset_bytes=scale_offset,
+                        block_stride_bytes=scale_stride,
+                        num_blocks=num_blocks,
+                        regions=_dsv4_row_region(
+                            row_bytes=scale_row_bytes, num_rows=rows
+                        ),
+                        dtype_tag=_dtype_tag(scale),
+                    )
+                )
+
+    if not pools:
+        raise ManifestError("DSv4.1 admission produced no pool entries")
+    manifest = PoolManifest(
+        binding=BINDING_ALIASED_RAW, storages=storages.storages, pools=pools
+    )
+    _check_dsv41_group_block_counts(manifest)
+    manifest.geometry_by_tag()
+    return manifest
+
+
 def build_dsv4_pool_manifest(
     *,
     named_kv_caches: Mapping[str, Any],
     kv_cache_groups: Sequence[Any],
     raw_tensors: Sequence[Any],
+    dsv41_materialized_kv: Any | None = None,
+    shared_kv_cache_layers: Collection[str] = (),
 ) -> PoolManifest:
     """Builds the Pool Manifest for DeepSeek-V4, one pool per (layer, array).
 
@@ -1664,6 +1993,17 @@ def build_dsv4_pool_manifest(
         raise ManifestError("named_kv_caches is empty")
     if not kv_cache_groups:
         raise ManifestError("DSv4 admission needs at least one KV cache group")
+    if dsv41_materialized_kv is not None:
+        return _build_dsv41_pool_manifest(
+            kv_cache_groups=kv_cache_groups,
+            raw_tensors=raw_tensors,
+            materialized=dsv41_materialized_kv,
+            shared_kv_cache_layers=shared_kv_cache_layers,
+        )
+    if shared_kv_cache_layers:
+        raise ManifestError(
+            "DSv4.0 private-typed admission does not support shared_kv_cache_layers"
+        )
 
     entries = _dsv4_classify(kv_cache_groups, named_kv_caches)
 
