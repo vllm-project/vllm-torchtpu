@@ -51,7 +51,9 @@
 # of the probe list. CDK brings the pair up itself through a JobSet and puts a
 # proxy in front, so there is nothing here to launch; pointing PROXY_HOST at
 # that proxy is the whole difference, so CDK and Buildkite exercise the same
-# lines of code.
+# lines of code. With ENABLE_PREFIX_CACHING=1 the prefix-hit probe also needs
+# PREFILL_HOST and PREFILL_PORT, because it tokenizes through the prefill
+# server.
 
 set -uo pipefail
 umask 000
@@ -92,10 +94,11 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-9216}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}"
 PREFILL_MAX_NUM_SEQS="${PREFILL_MAX_NUM_SEQS:-8}"
 DECODE_MAX_NUM_SEQS="${DECODE_MAX_NUM_SEQS:-8}"
-# DSv4 has no prefix-aware Stage-3 load. The connector pins skip_tokens to 0 on
-# a multi-group plan, so a decode-side prefix hit would leave Raiden writing the
-# producer payload over the adopted pages the hit is sharing. See the TODO in
-# TPURaidenConnectorScheduler._update_stage3_state_after_alloc.
+# Off by default. A decode-side prefix hit shares adopted cache pages, so a
+# multi-group plan may pull only the suffix past it. Turning this on also needs
+# TPU_RAIDEN_PREFIX_AWARE_LOAD=1 on the decode replica, which refuses to start
+# with prefix caching on and that flag off. The launcher reads the flag from
+# the environment.
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-0}"
 # DSv4 runs DP attention: every rank owns whole requests, so no page is striped
@@ -107,11 +110,18 @@ STARTUP_TIMEOUT_S="${STARTUP_TIMEOUT_S:-3600}"
 # Off because ENABLE_PREFIX_CACHING is off. The probe sends one prompt twice and
 # compares cold against warm, but with no prefix cache the second request takes
 # the same prefill-over-Raiden path as the first, so it compares a path against
-# itself. It does fail occasionally, on a 0.25 logprob gap between two identical
-# requests. That nondeterminism is real and unexplained, but it is not a
-# prefix-caching fact, and the single-server dsv4_offload lane is the cheaper
-# place to find out whether Raiden is involved in it at all.
+# itself. Left to the engine's own routing, the two requests land on different
+# DP ranks, and ranks differ in greedy output: that comparison failed on a
+# logprob gap or a different token, with and without prefix caching. Held to
+# one rank, the two requests returned identical logprobs.
 RUN_PREFIX_CACHE_E2E_DIVERGENCE="${RUN_PREFIX_CACHE_E2E_DIVERGENCE:-0}"
+# Every DP rank keeps its own prefix cache and the engine spreads requests
+# across ranks, so the divergence smoke and the prefix-hit probe hold their
+# requests to one rank. The same hold keeps cross-rank output differences out
+# of the comparison. The hold is the X-data-parallel-rank header, which the
+# toy proxy forwards to both engines; under ROLE=probe the caller's proxy has
+# to forward it too.
+PREFIX_PROBE_DP_RANK="${PREFIX_PROBE_DP_RANK:-0}"
 PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL="${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL:-0.2}"
 DSV4_PD_CONCURRENCY="${DSV4_PD_CONCURRENCY:-8}"
 # The large pass roughly doubles every fixture so the windowed groups carry
@@ -359,9 +369,32 @@ case "${ROLE}" in
       run_probe divergence \
         "${PYTHON_BIN}" "${repo_root}/scripts/vllm/integration/smoke_prefix_cache_e2e_divergence.py" \
         --host "${PROXY_HOST}" --port "${PROXY_PORT}" --model "${SERVED_MODEL_NAME}" \
-        --max-tokens 1 --logprob-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL}"
+        --max-tokens 1 --logprob-atol "${PREFIX_E2E_DIVERGENCE_LOGPROB_ATOL}" \
+        --data-parallel-rank "${PREFIX_PROBE_DP_RANK}"
     else
       echo "RUN_PREFIX_CACHE_E2E_DIVERGENCE=${RUN_PREFIX_CACHE_E2E_DIVERGENCE}; skipping divergence smoke"
+    fi
+
+    # The divergence smoke repeats one prompt, which never gives the decode
+    # replica a local hit: after a load it holds only the last window of each
+    # windowed group. This probe builds a hit on purpose and compares it with
+    # the cold run. The decode log is local under ROLE=all; elsewhere the
+    # caller passes DECODE_LOG or the probe compares outputs only. The probe
+    # tokenizes through the prefill server, so ROLE=probe also needs
+    # PREFILL_HOST and PREFILL_PORT to reach it.
+    if [[ "${ENABLE_PREFIX_CACHING}" == "1" ]]; then
+      prefix_hit_cmd=(
+        "${PYTHON_BIN}" "${repo_root}/scripts/vllm/integration/smoke_dsv4_pd_prefix_hit.py"
+        --proxy "http://${PROXY_HOST}:${PROXY_PORT}"
+        --tokenize-url "http://${target_prefill_host}:${PREFILL_PORT}/tokenize"
+        --model "${SERVED_MODEL_NAME}"
+        --data-parallel-rank "${PREFIX_PROBE_DP_RANK}"
+      )
+      decode_log="${DECODE_LOG:-${RUN_DIR}/logs/decode.log}"
+      if [[ -f "${decode_log}" ]]; then
+        prefix_hit_cmd+=(--decode-log "${decode_log}")
+      fi
+      run_probe prefix_hit "${prefix_hit_cmd[@]}"
     fi
 
     # --- did the transfer actually happen? --------------------------------

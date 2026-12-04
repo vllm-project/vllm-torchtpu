@@ -156,9 +156,11 @@ PREFILL_MAX_NUM_SEQS="${PREFILL_MAX_NUM_SEQS:-8}"
 DECODE_MAX_NUM_SEQS="${DECODE_MAX_NUM_SEQS:-8}"
 QUANTIZATION="${QUANTIZATION:-deepseek_v4_fp8}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8_e4m3}"
-# Off, unlike the Qwen3.5 launcher: DSv4's multi-group Stage-3 plan has no
-# prefix-aware load, so a decode-side hit shares pages Raiden would write over.
+# Off by default, unlike the Qwen3.5 launcher. A decode-side hit shares cache
+# pages, so DSv4's multi-group plan may pull only the suffix past it: turning
+# this on also needs TPU_RAIDEN_PREFIX_AWARE_LOAD=1 on the decode replica.
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-0}"
+TPU_RAIDEN_PREFIX_AWARE_LOAD="${TPU_RAIDEN_PREFIX_AWARE_LOAD:-0}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-0}"
 TPU_RAIDEN_TRANSFER_PARALLELISM="${TPU_RAIDEN_TRANSFER_PARALLELISM:-1}"
 RESTART_EXISTING="${RESTART_EXISTING:-1}"
@@ -216,6 +218,14 @@ if [[ "${TPU_RAIDEN_TRANSFER_PARALLELISM}" != "1" ]]; then
   echo "ERROR: DSv4 runs DP attention, so TPU_RAIDEN_TRANSFER_PARALLELISM must" \
     "be 1; got ${TPU_RAIDEN_TRANSFER_PARALLELISM}. The connector raises out of" \
     "request_finished on anything else." >&2
+  exit 2
+fi
+
+if [[ "${ENABLE_PREFIX_CACHING}" == "1" && "${TPU_RAIDEN_PREFIX_AWARE_LOAD}" != "1" \
+  && "${ROLE}" != "prefill" ]]; then
+  echo "ERROR: a DSv4 decode replica with ENABLE_PREFIX_CACHING=1 also needs" \
+    "TPU_RAIDEN_PREFIX_AWARE_LOAD=1; got ${TPU_RAIDEN_PREFIX_AWARE_LOAD}. The" \
+    "replica refuses that configuration when it parses its arguments." >&2
   exit 2
 fi
 
@@ -397,6 +407,7 @@ DECODE_MAX_NUM_SEQS=${DECODE_MAX_NUM_SEQS}
 QUANTIZATION=${QUANTIZATION}
 KV_CACHE_DTYPE=${KV_CACHE_DTYPE}
 ENABLE_PREFIX_CACHING=${ENABLE_PREFIX_CACHING}
+TPU_RAIDEN_PREFIX_AWARE_LOAD=${TPU_RAIDEN_PREFIX_AWARE_LOAD}
 ASYNC_SCHEDULING=${ASYNC_SCHEDULING}
 TPU_RAIDEN_TRANSFER_PARALLELISM=${TPU_RAIDEN_TRANSFER_PARALLELISM}
 PLAN_DUMP_DIR=${plan_dump_dir}
@@ -432,6 +443,7 @@ common_env_exports=(
   "export TPU_USE_RAIDEN_KV_CACHE_MANAGER=1"
   "export TPU_RAIDEN_DSV4_ADMISSION=1"
   "export TPU_RAIDEN_TRANSFER_PARALLELISM=${TPU_RAIDEN_TRANSFER_PARALLELISM}"
+  "export TPU_RAIDEN_PREFIX_AWARE_LOAD=${TPU_RAIDEN_PREFIX_AWARE_LOAD}"
   "export TPU_ENABLE_D2H_TRANSFER=1"
   "export TPU_HMA_D2H_COPY_IMPL=device_put"
   "export TPU_HMA_MIN_DONE_RECVING_BATCH=1"

@@ -162,6 +162,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_KIMIK3_ADMISSION` | `False` | Enables the Raiden Stage-3 hybrid-pool admission path for Kimi-K3 models. |
 | `TPU_RAIDEN_GLM_ADMISSION` | `False` | Enables the Raiden Stage-3 admission path for GLM models. |
 | `TPU_RAIDEN_DSV4_ADMISSION` | `False` | Enables the Raiden Stage-3 multi-group admission path for DeepSeek-V4 models (CSA, indexer, HCA, SWA, and compressor states). |
+| `TPU_RAIDEN_PREFIX_AWARE_LOAD` | `False` | On a decode replica with prefix caching on, keeps a decode-local prefix hit and pulls only the rest of the request from the prefill replica. Needs a tpu-sync client that supports `dst_skip_bytes`. With the flag off, or with a client that lacks that support, a single-group replica pulls the full payload over the hit, and a DeepSeek-V4 decode replica with prefix caching on refuses to start. |
 | `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | Address (`host:port`) of the Raiden P/D coordinator (`run_raiden_controller.py`). |
 | `TPU_RAIDEN_JOB_NAME` | `""` | Role name (`"prefill"` or `"decode"`) registered with the Raiden controller. |
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Engine replica identifier for Raiden KV transfer. |

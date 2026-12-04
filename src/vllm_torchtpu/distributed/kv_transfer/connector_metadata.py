@@ -77,9 +77,12 @@ class LoadMeta:
     # Stage-3 transfer-group plan's order. See SendMeta.group_block_ids.
     group_block_ids: list[list[int]] | None = None
     # Prefix-aware load: tokens satisfied by the decode-local prefix cache
-    # and excluded from the transfer. local_block_ids then holds only the
-    # suffix pages; the source store clips its plan at
-    # skip_tokens * token_bytes of the FA global destination byte space.
+    # and excluded from the transfer. A single-group load holds only the
+    # suffix pages in local_block_ids, and the source store clips its plan at
+    # skip_tokens * token_bytes of the FA global destination byte space. A
+    # multi-group (DSv4) load clips each tag of a group that keeps the hit at
+    # that group's own skipped pages, pulls every other group whole, and trims
+    # local_block_ids only when the primary group keeps the hit.
     skip_tokens: int = 0
     # Full local hit: nothing to transfer; the worker only releases the
     # producer's request-block registration instead of pulling.
