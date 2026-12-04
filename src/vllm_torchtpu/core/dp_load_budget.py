@@ -51,9 +51,10 @@ class Level(NamedTuple):
     tokens: int
 
 
-# Measured on DeepSeek-V4.1-Flash AgentX, DP8 lockstep on one 2x2x1 host with
-# max_num_batched_tokens=1024 (client concurrency 4-64 stays below 8 requests,
-# 128-256 sits between, 320 above 48).
+# Calibrated on one configuration only: DeepSeek-V4.1-Flash AgentX, DP8
+# lockstep on one 2x2x1 host with max_num_batched_tokens=1024. There client
+# concurrency 4 and 32 stay below 8 requests, 64 crosses it ~2.5 % of the
+# time, 128-256 sit between 8 and 48 and 320 mostly above 48.
 LEVELS = (Level(8.0, 256), Level(48.0, 512))
 TAU_S = 20.0
 HYSTERESIS = 0.75
@@ -162,8 +163,10 @@ class _Flock:
 
 
 def block_path(parallel_config) -> str:
-    """The shared block of one server's DP group: its ranks share the DP
-    master address, and another server on the host cannot hold the same port."""
+    """The shared block of one server's DP group, named by the DP master
+    address its ranks share. vLLM picks that port free at startup, so two
+    servers on one host get different blocks (with elastic EP every server
+    keeps the default port and they would share one)."""
     return (
         f"/dev/shm/vllm_tpu_dp_load_{os.getuid()}_"
         f"{parallel_config.data_parallel_master_ip}_"
