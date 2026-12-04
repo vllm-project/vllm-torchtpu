@@ -25,6 +25,7 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.spec_decode.draft_asm import DraftAsmResult
 
 
 @dataclass
@@ -161,7 +162,7 @@ class SpeculativeDecodingManager:
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
         device_seed: torch.Tensor | list[torch.Tensor] | None = None,
-    ) -> torch.Tensor | list[torch.Tensor] | None:
+    ) -> torch.Tensor | list[torch.Tensor] | DraftAsmResult | None:
         """Proposes draft token IDs based on the speculative decoding method.
 
         The single dispatch point for all draft proposing. eagle3 is called
@@ -255,7 +256,10 @@ class SpeculativeDecodingManager:
                     device_seed=device_seed,
                 )
             if return_device:
-                assert isinstance(result, torch.Tensor | list)
+                if not isinstance(result, torch.Tensor | list):
+                    from vllm_torchtpu.spec_decode.draft_asm import DraftAsmResult
+
+                    assert isinstance(result, DraftAsmResult)
                 return result
             assert isinstance(result, list)
             draft_token_ids = cast("list[list[int]]", result)
