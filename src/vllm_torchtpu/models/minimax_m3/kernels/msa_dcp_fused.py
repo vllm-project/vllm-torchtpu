@@ -51,6 +51,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -202,6 +203,16 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
             num_tokens < msa_dcp._DECODE_OPT_MIN_TOKENS
             or not msa_attention_lse.decode_opt()
         )
+    )
+
+
+def cs_eligible(num_tokens: int) -> bool:
+    """Whether a fused step of `num_tokens` rows may take OPT item "cs" (the
+    candidates picked inside the call, one `msa_dcp._SLOT_ROWS`-row slot
+    block). Under TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK a wider step takes
+    the path without "cs" instead of raising; off, every fused step may."""
+    return not envs.TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK or (
+        num_tokens <= msa_dcp._SLOT_ROWS
     )
 
 

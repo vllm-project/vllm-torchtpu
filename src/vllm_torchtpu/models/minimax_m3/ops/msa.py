@@ -1831,6 +1831,7 @@ def _get_msa_dcp_fp4_op(
                     and msa_dcp_fused.eligible(
                         k.shape[0], fused_max, dcp=dcp, kv_heads=kv_heads
                     )
+                    and msa_dcp_fused.cs_eligible(k.shape[0])
                 )
                 if cs_step:
                     score = score_cs_op
