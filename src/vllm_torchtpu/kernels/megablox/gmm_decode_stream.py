@@ -1024,7 +1024,7 @@ def fold_rcap(
 
 def gmm_decode_stream_fold(
     hidden: jax.Array,  # [T, K1] bf16
-    argsort_revert_indices: jax.Array,  # int32[T * topk]: routed row of (t, k)
+    argsort_revert_indices: jax.Array,  # int32[T * topk] or [topk, T]: row of (t, k)
     weights: jax.Array,  # [T, topk] bf16, zero for routes not computed here
     valid_count: jax.Array,  # int32[1]: routed rows in the expert-sorted prefix
     rhs1: jax.Array,  # [G, K1, 2F] fp4
