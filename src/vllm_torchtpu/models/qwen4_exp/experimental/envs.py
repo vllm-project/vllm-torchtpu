@@ -710,6 +710,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE": env_nonnegative_int(
         "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE", 512
     ),
+    "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD", default=False
+    ),
     "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
         "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
     ),
