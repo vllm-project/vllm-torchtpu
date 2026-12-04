@@ -14,13 +14,20 @@
 """Out-of-tree (OOT) MoE runner: the TPU side of vLLM's MoE forward path."""
 
 from collections.abc import Callable
+from typing import Any, cast
 
 import torch
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
 )
+from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
+    ZeroExpertRouter,
+)
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as _moe_runner
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
+    SharedExpertsOrder,
+)
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
@@ -29,6 +36,12 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
 from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.fused_moe_ep import fused_moe_ep_supported
 from vllm_torchtpu.layers.adapter.moe_tp_decode import moe_tp_decode_supported
+from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    OWNER_FACTS_ATTR,
+    OWNER_SHARED_OUTPUT_ATTR,
+    OwnerCombineRunnerFacts,
+    is_owner_combine_armed,
+)
 
 # Taken once at import, outside any trace: the MoE forward is traced by
 # torch.compile, and reading the upstream property from inside the trace does
@@ -58,6 +71,21 @@ class VllmMoERunner(MoERunner):
             # strategies without monolithic support). The TPU MoE methods
             # simulate routing themselves from the real logits (moe_routing).
             self.router.prepare_monolithic_logits = lambda router_logits: router_logits
+        try:
+            moe_config = self.moe_config
+        except AttributeError:
+            moe_config = None
+        if moe_config is not None:
+            setattr(
+                self.routed_experts,
+                OWNER_FACTS_ATTR,
+                OwnerCombineRunnerFacts(
+                    has_output_transform=self.routed_output_transform is not None,
+                    scaling_factor=float(self.routed_scaling_factor),
+                    zero_expert_router=issubclass(type(self.router), ZeroExpertRouter),
+                    has_shared_experts=self.shared_experts is not None,
+                ),
+            )
         # Before the weights load, and whatever the quant method and kernel:
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
@@ -127,6 +155,11 @@ class VllmMoERunner(MoERunner):
         # Not super()._fused_output_is_reduced: under torch.compile dynamo
         # reads that as truthy, and the routed output then skips its TP
         # all-reduce.
+        # A layer armed by ragged A2A owner combine returns the final sum,
+        # shared expert included, and fails closed if skip_final_all_reduce is
+        # enabled post-load.
+        if self._owner_combine_armed():
+            return True
         # A layer armed by fused_moe_decode reduces shared + routed itself.
         if getattr(self, "_fused_moe_decode_armed", False) and not getattr(
             self.moe_config, "skip_final_all_reduce", False
@@ -193,4 +226,102 @@ class VllmMoERunner(MoERunner):
             if self.shared_experts is not None:
                 return shared_output, hidden_states
             return hidden_states
+        if self._owner_combine_armed():
+            # The routed op returned the final sum, shared expert included.
+            if self.shared_experts is not None:
+                return None, hidden_states
+            return hidden_states
         return super()._maybe_combine(shared_output, hidden_states)
+
+    def _owner_combine_armed(self) -> bool:
+        """Return whether this layer's Ragged A2A op performs owner combine.
+
+        Decided once at weight load by ``arm_owner_combine``; enabling
+        ``moe_config.skip_final_all_reduce`` after arming fails closed so the
+        runner and quant method never diverge on TP reduction ownership.
+
+        Returns:
+            True iff the routed op returns TP-reduced output with shared expert.
+
+        Raises:
+            ValueError: If ``skip_final_all_reduce`` is enabled after arming.
+        """
+        if not is_owner_combine_armed(self.routed_experts):
+            return False
+        if self.moe_config is not None and bool(self.moe_config.skip_final_all_reduce):
+            msg = (
+                "skip_final_all_reduce cannot be enabled after Ragged A2A "
+                "owner combine is armed"
+            )
+            raise ValueError(msg)
+        return True
+
+    def _apply_quant_method(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_experts_input: torch.Tensor | None,
+        *args: object,
+        **kwargs: object,
+    ) -> "tuple[torch.Tensor | None, torch.Tensor | _moe_runner.UnfinalizedMoEOutput]":
+        """Run shared experts ahead of ``forward_monolithic`` for owner combine.
+
+        Args:
+            hidden_states: Input hidden states for this rank.
+            router_logits: Router logits for expert selection.
+            shared_experts_input: Optional input tensor for shared experts.
+            *args: Optional positional ``(input_ids, hidden_states_scale)`` args.
+            **kwargs: Optional keyword args (``input_ids``,
+                ``hidden_states_scale``, ``shared_experts_overlapping``).
+
+        Returns:
+            Tuple ``(shared_output, fused_output)``; ``shared_output`` is None
+            when folded into ``fused_output`` by owner combine.
+        """
+        if not self._owner_combine_armed():
+            return super()._apply_quant_method(
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                *cast("tuple[Any, ...]", args),
+                **cast("dict[str, Any]", kwargs),
+            )
+        input_ids = cast(
+            "torch.Tensor | None", args[0] if args else kwargs.get("input_ids")
+        )
+        hidden_states_scale = cast(
+            "torch.Tensor | None",
+            args[1] if len(args) > 1 else kwargs.get("hidden_states_scale"),
+        )
+        if hidden_states_scale is not None:
+            msg = (
+                "Ragged A2A owner combine does not support "
+                "pre-quantized hidden_states_scale"
+            )
+            raise NotImplementedError(msg)
+        self._maybe_apply_shared_experts(
+            shared_experts_input,
+            SharedExpertsOrder.NO_OVERLAP,
+        )
+        if (
+            kwargs.get("shared_experts_overlapping")
+            and self._shared_experts is not None
+        ):
+            cast("Any", self._shared_experts).wait()
+        shared = (
+            self._shared_experts.output if self._shared_experts is not None else None
+        )
+        router_logits = cast("Any", self.router).prepare_monolithic_logits(
+            router_logits
+        )
+        routed = self.routed_experts
+        setattr(routed, OWNER_SHARED_OUTPUT_ATTR, shared)
+        try:
+            fused_out = routed.forward_monolithic(
+                x=hidden_states,
+                router_logits=router_logits,
+                input_ids=input_ids,
+            )
+        finally:
+            setattr(routed, OWNER_SHARED_OUTPUT_ATTR, None)
+        return None, fused_out

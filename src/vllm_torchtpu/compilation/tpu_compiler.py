@@ -24,6 +24,7 @@ import dataclasses
 import gc
 import glob
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -302,6 +303,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
+    # And the canonical Ragged A2A MoE op (`pallas::ragged_a2a_moe_*`).
+    "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -460,6 +463,28 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
     return factors
 
 
+def _ragged_a2a_placed_layers() -> str | None:
+    """Return canonical placed layer indices for Ragged A2A compile-cache keying.
+
+    Only called when ``TPU_MOE_RAGGED_A2A`` is enabled so default-off runs
+    perform no placement file or GCS I/O.
+
+    Returns:
+        Comma-joined sorted placed layer indices when ``TPU_EXPERT_PLACEMENT``
+        is configured, else ``None``.
+    """
+    if not envs.TPU_EXPERT_PLACEMENT:
+        return None
+    # Deferred: importing layers.adapter loads the full layers package.
+    expert_placement = importlib.import_module(
+        "vllm_torchtpu.layers.adapter.expert_placement"
+    )
+    placement = expert_placement.current()
+    if placement is None:
+        return None
+    return ",".join(str(layer_idx) for layer_idx in sorted(placement.layers))
+
+
 def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
     """Hash TPU-specific factors used by both AOT and piecewise caches."""
     # Deferred: tpu_info imports Pallas, which this module otherwise avoids.
@@ -518,6 +543,13 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
             else None,
         },
     }
+    if envs.TPU_MOE_RAGGED_A2A:
+        # Ragged A2A sizes each layer's static exchange capacity from whether
+        # that layer appears in the active placement table; keep unplaced and
+        # placed cache sharing intact whenever TPU_MOE_RAGGED_A2A is off.
+        placed_layers = _ragged_a2a_placed_layers()
+        if placed_layers is not None:
+            factors["ragged_a2a_placed_layers"] = placed_layers
 
     repo_root = Path(__file__).resolve().parents[2]
     hash_obj = hashlib.sha256(
