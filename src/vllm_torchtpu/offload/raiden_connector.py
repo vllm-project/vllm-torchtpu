@@ -374,8 +374,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         its free queue tells write-back which finished requests near
         eviction. With ``late_store`` the pool's fresh blocks are watched, so
         a held chunk reallocated before the window reached it is stored in
-        that step. With ``contiguous_alloc_scan_factor`` > 1 its fresh blocks
-        come out as consecutive runs (`contiguous_alloc`)."""
+        that step (``flush_real_reuse`` watches them too). With
+        ``contiguous_alloc_scan_factor`` > 1 its fresh blocks come out as
+        consecutive runs (`contiguous_alloc`)."""
         policy = self._write_back.policy if self._write_back is not None else None
         # No deeper than the write-back window looks for requests to flush, so
         # a held request's blocks are reused no earlier than write-back can see
@@ -390,7 +391,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._write_back is not None:
             self._write_back.bind_block_pool(gpu_block_pool)
         late_store = policy is not None and policy.late_store
-        if not late_store:
+        if not (late_store or self._host_store.flush_real_reuse):
             return
         from vllm_torchtpu.offload.block_pool_watch import watch_new_blocks
 
@@ -401,10 +402,22 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._fresh_block_ids = fresh
 
     def _update_req_states(self, scheduler_output: SchedulerOutput) -> None:
+        """`flush_real_reuse`: the blocks whose pending stores must be flushed
+        this step are the blocks the pool handed out fresh (their contents
+        are about to be overwritten), not every block a scheduled request
+        lists: a new request's prefix-hit blocks keep their contents, and
+        flushing on them cancels a parked store of the very chain that is
+        being reused, or drains a launched one synchronously."""
         super()._update_req_states(scheduler_output)
+        fresh = self._fresh_block_ids
+        if fresh is None:
+            return
+        if self._host_store.flush_real_reuse:
+            # Every fresh block, including any the scheduler output does not
+            # list.
+            self._current_batch_allocated_block_ids = set(fresh)
         # The fresh blocks of this step were consumed by write-back.
-        if self._fresh_block_ids is not None:
-            self._fresh_block_ids.clear()
+        fresh.clear()
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""

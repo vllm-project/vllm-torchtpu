@@ -65,3 +65,4 @@ vllm serve ... --kv-transfer-config '{
 | `max_inflight_load_runs` | int | `0` (no bound) | `max_inflight_load_mib` | Raiden copies (runs of host- and HBM-consecutive sub-blocks) that local loads can have in flight at once. |
 | `lru_refresh` | int: 0, 1 or 2 | `0` (off) | | `1`: refresh the host LRU position of the resident keys a store skips, chain head last. `2`: also refresh a finished request's resident leading chain when it finishes. |
 | `touch_on_finish` | bool | `false` | | Refresh a finished request's resident leading chain: at its finish with write-through stores, at its write-back flush with `store_policy` write-back. Has no extra effect with `lru_refresh: 2`, which already refreshes at the finish. |
+| `flush_real_reuse` | bool | `false` | | Flush (cancel a pending or drain a launched) offload store only for blocks the block pool really hands out fresh in this step, not for prefix-hit blocks that vLLM also counts as allocated. |

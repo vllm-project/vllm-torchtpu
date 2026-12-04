@@ -393,6 +393,7 @@ _SERVED = {
     "max_inflight_load_runs": 12,
     "lru_refresh": 2,
     "touch_on_finish": True,
+    "flush_real_reuse": True,
 }
 
 
