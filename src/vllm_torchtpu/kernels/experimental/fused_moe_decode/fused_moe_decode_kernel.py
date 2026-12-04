@@ -75,6 +75,7 @@ _NUM_BUFFERS = 6
 # block gmm_v2 uses on the GMM path, so one outlier channel coarsens only its
 # own block. Each block's partial product is scaled before it is summed.
 _Q_BLOCK = 512
+Q_BLOCK = _Q_BLOCK
 
 
 # The expert loop, plus the layer's shared expert (its TP slice, gated by
@@ -112,17 +113,10 @@ def _kernel(
     xq_ref,
     xs_ref,
     acc_ref,
-    acc_bf16,
-    recv,
-    red,
     ids_ref,
     sem_ref,
     shared_sem,
-    a2a_send,
-    a2a_recv,
-    ag_send,
-    ag_recv,
-    *,
+    *collective_scratch,
     m,
     h,
     i,
@@ -166,14 +160,18 @@ def _kernel(
       xs_ref [h / _Q_BLOCK, m, 128] f32: their scales, one [m, 128] plane per
         column block, repeated over lanes.
       acc_ref [m, h] f32: this rank's partial sum.
-      acc_bf16 [m, h] bf16: the same, as the all-reduce source.
-      recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
-      red [m, c] bf16: this rank's reduced column chunk.
-      With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
-      peer d's tokens, the send slice for peer d) and red is unused.
       ids_ref [E] int32 (SMEM): active expert ids, compacted.
       sem_ref DMA [nb, 4]: ring slot transfers (w1, w2, w1 scale, w2 scale);
         [nb, 6] in blocked mode (gate and up blocks of w1 and w1 scale apart).
+      shared_sem DMA [4]: shared expert transfers.
+      When n_ranks > 1, trailing `collective_scratch` holds:
+        acc_bf16 [m, h] bf16: this rank's partial sum, as the all-reduce source.
+        recv [n, m, c] bf16: all-to-all receive slots, one per sending rank.
+        red [m, c] bf16: this rank's reduced column chunk.
+        With `rows` set, acc_bf16 and recv are [n, r_pad, h] (index d holds
+        peer d's tokens, the send slice for peer d) and red is unused.
+        a2a_send DMA [n], a2a_recv DMA: all-to-all.
+        ag_send DMA [n], ag_recv DMA: all-gather.
 
     ib (static): None streams whole experts, one ring slot per expert; an int
     streams each expert as i // ib units of ib intermediate columns (gate
@@ -181,9 +179,6 @@ def _kernel(
     adds its down-projection partial into the same f32 accumulator, which is
     exact because SiLU(gate) * up is elementwise in the intermediate and the
     down projection sums over it.
-      shared_sem DMA [4]: shared expert transfers.
-      a2a_send DMA [n], a2a_recv DMA: all-to-all.
-      ag_send DMA [n], ag_recv DMA: all-gather.
     """
     nblk = 1 if ib is None else i // ib
     me = rank_ref[0]
@@ -400,6 +395,8 @@ def _kernel(
             out_ref[...] = acc_ref[...].astype(out_ref.dtype)
         return
 
+    acc_bf16, recv, red, a2a_send, a2a_recv, ag_send, ag_recv = collective_scratch
+
     def all_to_all_sum(send_slice, dst):
         """Reduce-scatter semantics by a direct all-to-all and a local sum,
         which both output modes end with. send_slice(d) is this rank's partial
@@ -494,7 +491,7 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
     expert and the token-proportional buffers."""
     f32, bf16 = 4, 2
     shared = _unit_bytes(h, i_s, wt)
-    rows = m * (
+    per_token = (
         h * bf16  # hidden
         + (experts + (-experts) % 128) * f32  # coeff
         + 128 * f32  # shared gate
@@ -502,11 +499,14 @@ def _token_side_bytes(m, h, i_s, experts, n_ranks, wt):
         + h * wt  # quantized hidden
         + (h // _Q_BLOCK) * 128 * f32  # per-block row scales, over lanes
         + h * f32  # accumulator
-        + h * bf16  # accumulator in bf16, the all-reduce source
-        + n_ranks * (h // n_ranks) * bf16  # all-to-all receive slots
-        + (h // n_ranks) * bf16  # reduced chunk
     )
-    return shared + rows
+    if n_ranks > 1:
+        per_token += (
+            h * bf16  # accumulator in bf16, the all-reduce source
+            + n_ranks * (h // n_ranks) * bf16  # all-to-all receive slots
+            + (h // n_ranks) * bf16  # reduced chunk
+        )
+    return shared + m * per_token
 
 
 def plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block=None):
@@ -603,7 +603,9 @@ def fused_moe_decode(
         (Qwen3.5). None for an ungated shared expert (GLM-5.2, DeepSeek-V3).
       topk_weights: [tokens, k] route weights from the caller's router.
       topk_ids: [tokens, k] int32 expert ids of those routes.
-      n_ranks: ranks in the mesh, the all-reduce width.
+      n_ranks: ranks in the mesh, the all-reduce width. At n_ranks <= 1, skips
+        the entry barrier, collective scratch/semaphores, remote DMAs, and
+        collective_id, writing the FP32 accumulator directly to the output.
       expert_start: with expert parallelism, the global id of this rank's
         first expert; the rank holds experts [expert_start, expert_start + E)
         and topk_ids are global. Routes to other ranks' experts contribute
@@ -669,17 +671,34 @@ def fused_moe_decode(
     weight_dtype = w1.dtype
     ib, nb = plan_weight_ring(m, h, i, i_s, experts, n_ranks, weight_dtype, i_block)
     w = i if ib is None else ib  # ring slot width
-    chunk = h // n_ranks
     if rows is None:
         out_rows, wire = m, hidden.dtype
-        acc_bf16_shape, recv_shape, red_shape = (m, h), (n_ranks, m, chunk), (m, chunk)
     else:
         # BF16 packs 16 rows per tile; smaller send slices go over the wire in
         # FP32.
         wire = hidden.dtype if rows % 16 == 0 else jnp.float32
         out_rows = rows if rows % 16 == 0 else -(-rows // 8) * 8
-        acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
-        red_shape = (8, 128)  # unused
+    collective_scratch: list = []
+    if n_ranks > 1:
+        chunk = h // n_ranks
+        if rows is None:
+            acc_bf16_shape, recv_shape, red_shape = (
+                (m, h),
+                (n_ranks, m, chunk),
+                (m, chunk),
+            )
+        else:
+            acc_bf16_shape = recv_shape = (n_ranks, out_rows, h)
+            red_shape = (8, 128)  # unused
+        collective_scratch = [
+            pltpu.VMEM(acc_bf16_shape, wire),
+            pltpu.VMEM(recv_shape, wire),
+            pltpu.VMEM(red_shape, wire),
+            pltpu.SemaphoreType.DMA((n_ranks,)),
+            pltpu.SemaphoreType.DMA(()),
+            pltpu.SemaphoreType.DMA((n_ranks,)),
+            pltpu.SemaphoreType.DMA(()),
+        ]
     out = pl.pallas_call(
         functools.partial(
             _kernel,
@@ -711,16 +730,10 @@ def fused_moe_decode(
                 pltpu.VMEM((m, h), weight_dtype),
                 pltpu.VMEM((h // _Q_BLOCK, m, 128), jnp.float32),
                 pltpu.VMEM((m, h), jnp.float32),
-                pltpu.VMEM(acc_bf16_shape, wire),
-                pltpu.VMEM(recv_shape, wire),
-                pltpu.VMEM(red_shape, wire),
                 pltpu.SMEM((experts,), jnp.int32),
                 pltpu.SemaphoreType.DMA((nb, 4 if ib is None else 6)),
                 pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
-                pltpu.SemaphoreType.DMA((n_ranks,)),
-                pltpu.SemaphoreType.DMA(()),
+                *collective_scratch,
             ],
         ),
         compiler_params=pltpu.CompilerParams(

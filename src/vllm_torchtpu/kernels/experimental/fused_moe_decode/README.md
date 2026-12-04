@@ -78,7 +78,11 @@ Use it when all of these hold:
   `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
   `routed_scaling_factor` is not 1, and there are no routed input/output
   transforms.
-- `i`, `i_s` and `H / n_ranks` are multiples of 128, and `i_s <= i`.
+- `H` is a multiple of 512, `i`, `i_s` and `H / n_ranks` are multiples of 128,
+  and `i_s <= i`.
+- **Single-rank (`n_ranks=1`, TP=1 at `world_size == 1`)**: runs in local-only
+  mode, skipping the entry barrier, collective scratch/semaphores, remote DMAs,
+  and `collective_id`, and writing the FP32 accumulator directly to the output.
 - Experts of any size. Those whose 3 whole-expert slots do not fit VMEM
   (GLM-5.2 EP16) stream in blocks; see Design.
 

@@ -101,7 +101,7 @@ class DeepseekV2MLP(torch.nn.Module):
         return torch.full_like(x, 10.0)
 
 
-def _glm_runner(mlp, *, n=2, h=256, i=128, e=4, dtype=torch.bfloat16):
+def _glm_runner(mlp, *, n=2, h=512, i=128, e=4, dtype=torch.bfloat16):
     """A GLM-5.2-like EP layer: ungated shared expert, routed_scaling_factor 2.5."""
     qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
     qm._tpu_activation_str = "silu"
@@ -130,14 +130,14 @@ def test_glm_admission(monkeypatch):
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
     shared, expert_parallel, routed_scale = bridge._admit(
-        _glm_runner(DeepseekV2MLP(256, 128)), 2
+        _glm_runner(DeepseekV2MLP(512, 128)), 2
     )
     assert shared[4] is None and expert_parallel and routed_scale == 2.5
     # FP16 vLLM divides the shared output instead; an ungated MLP of another
     # class is not known to be gate_up -> SiluAndMul -> down.
-    fp16 = _glm_runner(DeepseekV2MLP(256, 128), dtype=torch.float16)
+    fp16 = _glm_runner(DeepseekV2MLP(512, 128), dtype=torch.float16)
     assert bridge._admit(fp16, 2) is None
-    other = DeepseekV2MLP(256, 128)
+    other = DeepseekV2MLP(512, 128)
     other.act_fn = torch.nn.GELU()
     assert bridge._admit(_glm_runner(other), 2) is None
 
@@ -150,7 +150,7 @@ def test_admission_declines_silu_bf16(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     assert bridge._admit(runner, 2) is not None
     runner._quant_method._tpu_activation_str = "silu_bf16"
     assert bridge._admit(runner, 2) is None
@@ -164,7 +164,7 @@ def test_admission_declines_topk_weights_float32(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128))
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
     runner._quant_method._tpu_topk_weights_float32 = True
     assert bridge._admit(runner, 2) is None
 
@@ -177,7 +177,7 @@ def test_admission_declines_attention_narrower_than_mesh(monkeypatch):
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    assert bridge._admit(_glm_runner(DeepseekV2MLP(256, 128)), 2) is None
+    assert bridge._admit(_glm_runner(DeepseekV2MLP(512, 128)), 2) is None
 
 
 def test_glm_fallback_scales_routed_only(monkeypatch):
@@ -280,13 +280,13 @@ def test_arm_runner_models_skips_a_draft_that_is_the_target(monkeypatch):
 
 
 def test_admit_tp1_single_rank(monkeypatch):
-    """A TP=1 non-EP FP8 MoE layer is admitted with n_ranks=1."""
+    """A TP=1 non-EP FP8 MoE layer is admitted with n_ranks=1 when h % 512 == 0."""
     import vllm.distributed
 
     monkeypatch.setattr(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
     )
-    runner = _glm_runner(DeepseekV2MLP(256, 128), n=1)
+    runner = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
     runner.moe_config.moe_parallel_config.use_ep = False
     admitted = bridge._admit(runner, 1)
     assert admitted is not None
@@ -294,86 +294,27 @@ def test_admit_tp1_single_rank(monkeypatch):
     assert shared[4] is None and not expert_parallel and routed_scale == 2.5
 
 
-@pytest.mark.parametrize("global_dev_id", [0, 1])
-def test_build_single_rank_mesh_aligns_device_id(monkeypatch, global_dev_id):
-    """Odd TPU v7x TensorCores report PJRT device id 1 while get_pallas_mesh()
-    hardcodes id 0 for world_size=1; _build_single_rank_mesh re-wraps when they
-    differ, keeps the mesh as-is when they match, and caches the result."""
-    import sys
-    import types
-
-    import vllm.distributed
-    from jax.sharding import Mesh
-
-    class _FakePallasDevice:
-        def __init__(self, *, id, process_index, device_kind):
-            self.id = id
-            self.process_index = process_index
-            self.device_kind = device_kind
-
-    ranked = Mesh(
-        np.array([_FakePallasDevice(id=0, process_index=0, device_kind="TPU7x")]),
-        axis_names=(EP_AXIS_NAME,),
-    )
-    tpu_mod = getattr(torch, "tpu", None)
-    pallas_mod = getattr(tpu_mod, "pallas", None) if tpu_mod is not None else None
-    if pallas_mod is not None:
-        monkeypatch.setattr(pallas_mod, "get_pallas_mesh", lambda axis_names: ranked)
-    else:
-        fake_tpu = types.ModuleType("torch.tpu")
-        fake_pallas = types.ModuleType("torch.tpu.pallas")
-        fake_pallas.get_pallas_mesh = lambda axis_names: ranked
-        fake_tpu.pallas = fake_pallas
-        monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
-        monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
-        monkeypatch.setitem(sys.modules, "torch.tpu.pallas", fake_pallas)
-    pallas_sub = types.ModuleType("torch_tpu._internal.pallas.pallas")
-    pallas_sub._PallasDevice = _FakePallasDevice
-    monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas.pallas", pallas_sub)
-    monkeypatch.setattr(bridge, "_SINGLE_RANK_MESH_CACHE", {})
-    monkeypatch.setattr(
-        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
-    )
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    monkeypatch.setattr(
-        "vllm_torchtpu.distributed.mesh_utils._get_tpu_global_device_id",
-        lambda: global_dev_id,
-    )
-
-    mesh = bridge._build_single_rank_mesh()
-    assert mesh is not None
-    assert mesh.shape == {EP_AXIS_NAME: 1}
-    dev = mesh.devices.flat[0]
-    assert int(dev.id) == global_dev_id
-    assert dev.process_index == 0
-    assert dev.device_kind == "TPU7x"
-    if global_dev_id == 0:
-        assert mesh is ranked
-    # Subsequent calls reuse the cached Mesh object so _OPS hits its id(mesh) key.
-    assert bridge._build_single_rank_mesh() is mesh
-
-
 @pytest.mark.parametrize(
-    "tp_size, dist_init, world_size",
-    [(2, True, 1), (1, False, 1), (1, True, 2)],
+    ("n_ranks", "h"),
+    [(1, 256), (1, 768), (2, 256)],
 )
-def test_build_single_rank_mesh_declines_non_single_rank(
-    monkeypatch, tp_size, dist_init, world_size
-):
+def test_admission_declines_hidden_not_multiple_of_q_block(monkeypatch, n_ranks, h):
+    """The kernel quantizes hidden states in blocks of Q_BLOCK (512) columns;
+    _admit must decline hidden sizes that divide n_ranks * 128 but not 512 so
+    the layer stays on GMM instead of crashing at trace time."""
     import vllm.distributed
 
     monkeypatch.setattr(
-        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: tp_size
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
     )
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: dist_init)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
-    assert bridge._build_single_rank_mesh() is None
+    runner = _glm_runner(DeepseekV2MLP(h, 128), n=n_ranks, h=h)
+    runner.moe_config.moe_parallel_config.use_ep = False
+    assert bridge._admit(runner, n_ranks) is None
 
 
 def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
     """When build_ep_mesh() returns None at TP=1, arm_fused_moe_decode falls
-    back to _build_single_rank_mesh() and uses mesh index 0."""
+    back to build_single_rank_mesh() and uses mesh index 0."""
     import vllm.distributed
     from jax.sharding import Mesh
     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
@@ -385,7 +326,7 @@ def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
 
         def __init__(self):
             torch.nn.Module.__init__(self)
-            base = _glm_runner(DeepseekV2MLP(256, 128), n=1)
+            base = _glm_runner(DeepseekV2MLP(512, 128), n=1, h=512)
             base.moe_config.moe_parallel_config.use_ep = False
             base.moe_config.experts_per_token = 2
             self.moe_config = base.moe_config
@@ -420,7 +361,7 @@ def test_arm_fused_moe_decode_single_rank_fallback(monkeypatch):
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1
     )
     monkeypatch.setattr(bridge, "build_ep_mesh", lambda: None)
-    monkeypatch.setattr(bridge, "_build_single_rank_mesh", lambda: fake_mesh)
+    monkeypatch.setattr(bridge, "build_single_rank_mesh", lambda: fake_mesh)
     monkeypatch.setattr(bridge, "_check_vmem", lambda *a, **k: None)
     monkeypatch.setattr(bridge, "_build_op", lambda *a, **k: "fake_op")
     monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
