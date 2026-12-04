@@ -261,6 +261,16 @@
       "concise_description": "Argument `LiteralString | int` is not assignable to parameter `object` with type `int` in function `list.append`"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/inputs.py",
+      "name": "unbound-name",
+      "concise_description": "`record` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/inputs.py",
+      "name": "unbound-name",
+      "concise_description": "`drafts` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `None`"
