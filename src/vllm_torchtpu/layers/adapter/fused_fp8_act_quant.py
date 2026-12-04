@@ -3107,10 +3107,740 @@ def _patch_split_m_ar_overlap(model: torch.nn.Module, min_rows: int) -> tuple[in
     return n_layers, split_min_rows
 
 
+def _bf16_linear_dims(layer: object) -> tuple[int, int]:
+    w = cast(torch.Tensor, cast(Any, layer).weight)
+    flipped = bool(getattr(layer, WEIGHT_FLIPPED_ATTR, False)) and not bool(
+        getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+    )
+    return (
+        (int(w.shape[0]), int(w.shape[1]))
+        if flipped
+        else (int(w.shape[1]), int(w.shape[0]))
+    )
+
+
+def _is_eligible_bf16_linear(layer: object) -> bool:
+    if not isinstance(
+        layer,
+        (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            QKVParallelLinear,
+            RowParallelLinear,
+        ),
+    ):
+        return False
+    qm = getattr(layer, "quant_method", None)
+    if type(qm).__name__ not in (
+        "VllmUnquantizedLinearMethod",
+        "UnquantizedLinearMethod",
+    ):
+        return False
+    if getattr(layer, "bias", None) is not None:
+        return False
+    if getattr(layer, "skip_bias_add", False) or getattr(layer, "gather_output", False):
+        return False
+    if getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None) is not None:
+        return False
+    if isinstance(layer, RowParallelLinear) and not getattr(
+        layer, "input_is_parallel", True
+    ):
+        return False
+    w: Any = getattr(layer, "weight", None)
+    return (
+        isinstance(w, torch.Tensor)
+        and w.ndim == 2
+        and w.dtype == torch.bfloat16
+        and not w.is_meta
+    )
+
+
+def _is_eligible_bf16_mlp(mlp: object) -> bool:
+    if getattr(mlp, "expert_gate", None) is not None:
+        return False
+    if not isinstance(getattr(mlp, "act_fn", None), SiluAndMul):
+        return False
+    gate_up: Any = getattr(mlp, "gate_up_proj", None)
+    down: Any = getattr(mlp, "down_proj", None)
+    if not isinstance(gate_up, MergedColumnParallelLinear) or not isinstance(
+        down, RowParallelLinear
+    ):
+        return False
+    if not _is_eligible_bf16_linear(gate_up) or not _is_eligible_bf16_linear(down):
+        return False
+    _, gu_out = _bf16_linear_dims(gate_up)
+    down_in, _ = _bf16_linear_dims(down)
+    return gu_out == 2 * down_in
+
+
+def _is_eligible_bf16_gqa_base(attn: object) -> bool:
+    if getattr(attn, "_tpu_fused_fp8_out_wrapped", False) or getattr(
+        attn, "_tpu_bf16_attn_wrapped", False
+    ):
+        return False
+    if type(attn).__name__ != "Qwen3NextAttention":
+        return False
+    if not bool(getattr(attn, "attn_output_gate", False)):
+        return False
+    if (
+        not callable(getattr(attn, "_project_qkv_gate", None))
+        or getattr(attn, "attn", None) is None
+    ):
+        return False
+    qkv_proj = getattr(attn, "qkv_proj", None)
+    o_proj = getattr(attn, "o_proj", None)
+    return (
+        isinstance(o_proj, RowParallelLinear)
+        and _is_eligible_bf16_linear(o_proj)
+        and _is_eligible_bf16_linear(qkv_proj)
+    )
+
+
+def _wrap_bf16_gqa_attention(
+    attn: torch.nn.Module,
+    min_rows: int,
+    *,
+    enable_pre_attn: bool,
+    enable_split_m: bool,
+) -> bool:
+    """Wrap unquantized BF16 Qwen3NextAttention for G3a pre-attn and/or split-M."""
+    if not _is_eligible_bf16_gqa_base(attn):
+        return False
+    attn_m = cast(Any, attn)
+    o_proj_m = cast(Any, attn_m.o_proj)
+    o_in_dim, _ = _bf16_linear_dims(o_proj_m)
+    reduce_results = bool(o_proj_m.reduce_results and o_proj_m.tp_size > 1)
+    num_heads = int(getattr(attn_m, "num_heads", 0) or 0)
+    num_kv_heads = int(getattr(attn_m, "num_kv_heads", 0) or 0)
+    head_dim = int(getattr(attn_m, "head_dim", 0) or 0)
+    q_size = int(getattr(attn_m, "q_size", 0) or 0)
+    kv_size = int(getattr(attn_m, "kv_size", 0) or (num_kv_heads * head_dim))
+    total_out = 2 * q_size + 2 * kv_size
+    q_per_kv = (num_heads // num_kv_heads) if num_kv_heads > 0 else 0
+    g_blk_w = math.gcd(q_size, total_out) if (q_size > 0 and total_out > 0) else 0
+
+    gqa_pre_attn_op: Callable[..., Any] | None = None
+    qk_eps = 0.0
+    qk_is_gemma = False
+    rotary_dim = 0
+    if (
+        enable_pre_attn
+        and num_kv_heads >= 1
+        and num_heads >= 2
+        and head_dim >= _COL_ALIGN
+        and head_dim % _COL_ALIGN == 0
+        and num_heads % num_kv_heads == 0
+        and q_per_kv >= 2
+        and q_per_kv % 2 == 0
+        and num_heads * head_dim == o_in_dim
+        and q_size == o_in_dim
+        and kv_size == num_kv_heads * head_dim
+        and not bool(getattr(attn_m, "use_fused_qk_norm_rope_gate", False))
+        and g_blk_w >= _COL_ALIGN
+        and g_blk_w % head_dim == 0
+        and q_size // g_blk_w <= 8
+    ):
+        q_norm = getattr(attn_m, "q_norm", None)
+        k_norm = getattr(attn_m, "k_norm", None)
+        rotary_emb = getattr(attn_m, "rotary_emb", None)
+        ok_qn, q_is_gemma = _is_eligible_norm(q_norm)
+        ok_kn, k_is_gemma = _is_eligible_norm(k_norm)
+        q_eps = float(getattr(q_norm, "variance_epsilon", -1.0)) if ok_qn else -1.0
+        k_eps = float(getattr(k_norm, "variance_epsilon", -2.0)) if ok_kn else -2.0
+        spec = getattr(rotary_emb, "_in_graph_spec", None)
+        r_dim = int(
+            getattr(spec, "rotary_dim", getattr(rotary_emb, "rotary_dim", 0)) or 0
+        )
+        r_neox = bool(
+            getattr(spec, "is_neox_style", getattr(rotary_emb, "is_neox_style", False))
+        )
+        r_hsz = int(getattr(rotary_emb, "head_size", 0) or 0)
+        kv_total = 2 * kv_size
+        if (
+            ok_qn
+            and ok_kn
+            and q_is_gemma == k_is_gemma
+            and q_eps == k_eps
+            and q_eps >= 0.0
+            and int(cast(torch.Tensor, cast(Any, q_norm).weight).shape[0]) == head_dim
+            and int(cast(torch.Tensor, cast(Any, k_norm).weight).shape[0]) == head_dim
+            and r_neox
+            and r_hsz == head_dim
+            and 0 < r_dim <= _COL_ALIGN
+            and r_dim % 2 == 0
+            and kv_total >= _COL_ALIGN
+            and kv_total % _COL_ALIGN == 0
+            and (2 * q_size) % kv_total == 0
+            and _deinterleave_qkv_proj_weights(attn_m, num_heads, num_kv_heads, head_dim)
+        ):
+            qk_eps = q_eps
+            qk_is_gemma = q_is_gemma
+            rotary_dim = r_dim
+            gqa_pre_attn_op = _get_gqa_qk_norm_rope_5d_op()
+
+    if gqa_pre_attn_op is None and not (enable_split_m and reduce_results):
+        return False
+
+    split_out_slot: list[Any] = [None]
+    split_in_slot: list[Any] = [None]
+
+    def _bf16_attn_forward(
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        pre = split_in_slot[0]
+        if pre is not None and hidden_states is pre[0]:
+            qkv = pre[1]
+        else:
+            qkv, _ = attn_m.qkv_proj(hidden_states)
+        used_fused_pre = False
+        if (
+            gqa_pre_attn_op is not None
+            and _can_run_fused_rows(qkv, min_rows)
+            and qkv.shape[1] == total_out
+        ):
+            # Emit FX placeholder uses for q_norm/k_norm before evaluating
+            # cos_sin_cache so placeholder lift order matches _project_qkv_gate
+            # across shape_variants retraces.
+            qw = attn_m.q_norm.weight.view(-1)
+            kw = attn_m.k_norm.weight.view(-1)
+            cs_pair = _eval_gqa_rope_cos_sin_128(
+                attn_m.rotary_emb, positions, qkv, qkv.shape[0], rotary_dim
+            )
+            if cs_pair is not None:
+                q, k, v = gqa_pre_attn_op(
+                    qkv,
+                    cs_pair[0],
+                    cs_pair[1],
+                    qw,
+                    kw,
+                    qk_eps,
+                    num_kv_heads,
+                    q_per_kv,
+                    head_dim,
+                    rotary_dim,
+                    qk_is_gemma,
+                )
+                gate = qkv[:, q_size : 2 * q_size]
+                used_fused_pre = True
+        if not used_fused_pre:
+            q, k, v, gate = attn_m._project_qkv_gate(qkv, positions)
+        attn_output = attn_m.attn(q, k, v)
+        if (
+            split_out_slot[0] is not None
+            and reduce_results
+            and attn_output.ndim == 2
+            and isinstance(attn_output.shape[0], int)
+            and attn_output.shape[0] % 256 == 0
+        ):
+            h0 = _split_m_first_rows(attn_output.shape[0])
+            a0_in = (
+                attn_output[:h0] * torch.sigmoid(gate[:h0])
+                if gate is not None
+                else attn_output[:h0]
+            )
+            o0 = o_proj_m.quant_method.apply(o_proj_m, a0_in)
+            a0 = tensor_model_parallel_all_reduce(o0)
+            a1_in = (
+                attn_output[h0:] * torch.sigmoid(gate[h0:])
+                if gate is not None
+                else attn_output[h0:]
+            )
+            o1 = o_proj_m.quant_method.apply(o_proj_m, a1_in)
+            split_out_slot[0] = (a0, o1)
+            return a0
+        if gate is not None:
+            attn_output = attn_output * torch.sigmoid(gate)
+        output, _ = o_proj_m(attn_output)
+        return output
+
+    attn_m.forward = _bf16_attn_forward
+    attn_m._tpu_bf16_attn_wrapped = True
+    attn_m._tpu_split_m_out_slot = split_out_slot
+    attn_m._tpu_split_m_in_slot = split_in_slot
+    attn_m._tpu_split_m_out_ready = reduce_results
+    attn_m._tpu_gqa_fused_pre_attn_enabled = bool(gqa_pre_attn_op is not None)
+    return True
+
+
+def _validate_bf16_gdn_split_m(attn: object) -> tuple[int, int, int] | None:
+    if getattr(attn, "_tpu_fused_fp8_out_wrapped", False) or getattr(
+        attn, "_tpu_bf16_attn_wrapped", False
+    ):
+        return None
+    if not callable(getattr(attn, "_apply_output_projection", None)):
+        return None
+    if not isinstance(getattr(attn, "norm", None), RMSNormGated):
+        return None
+    num_v_heads = getattr(attn, "num_v_heads", None)
+    tp_size = getattr(attn, "tp_size", None)
+    head_v_dim = getattr(attn, "head_v_dim", None)
+    head_k_dim = getattr(attn, "head_k_dim", None)
+    value_dim = getattr(attn, "value_dim", None)
+    if (
+        type(num_v_heads) is not int
+        or type(tp_size) is not int
+        or type(head_v_dim) is not int
+        or type(head_k_dim) is not int
+        or type(value_dim) is not int
+        or num_v_heads <= 0
+        or tp_size <= 0
+        or head_v_dim <= 0
+        or head_k_dim <= 0
+        or num_v_heads % tp_size != 0
+    ):
+        return None
+    local_num_v_heads = num_v_heads // tp_size
+    out_in_dim = local_num_v_heads * head_v_dim
+    if value_dim != out_in_dim * tp_size:
+        return None
+    if (
+        hasattr(attn, "in_proj_qkv")
+        or not hasattr(attn, "kv_cache")
+        or not callable(getattr(attn, "_has_active_pooled_pcp_state", None))
+        or bool(getattr(attn, "_pcp_streaming_configured", False))
+        or not callable(getattr(attn, "forward_projected", None))
+    ):
+        return None
+    geom = getattr(attn, "tp_head_geometry", None)
+    if geom is None or not callable(getattr(geom, "local_conv_dim", None)):
+        return None
+    qkv_size = int(geom.local_conv_dim(head_k_dim, head_v_dim))
+    if qkv_size <= 0:
+        return None
+    out_proj = getattr(attn, "out_proj", None)
+    if not isinstance(out_proj, RowParallelLinear) or not _is_eligible_bf16_linear(
+        out_proj
+    ):
+        return None
+    out_proj_m = cast(Any, out_proj)
+    if not (out_proj_m.reduce_results and out_proj_m.tp_size > 1):
+        return None
+    if _bf16_linear_dims(out_proj_m)[0] != out_in_dim:
+        return None
+    return local_num_v_heads, head_v_dim, qkv_size
+
+
+def _wrap_bf16_gdn_split_m(
+    attn: torch.nn.Module,
+    local_num_v_heads: int,
+    head_v_dim: int,
+    qkv_size: int,
+) -> tuple[list[Any], list[Any]]:
+    attn_m = cast(Any, attn)
+    orig_apply = attn_m._apply_output_projection
+    orig_forward = attn_m.forward
+    norm_m = cast(Any, attn_m.norm)
+    out_proj_m = cast(Any, attn_m.out_proj)
+    out_in_dim = local_num_v_heads * head_v_dim
+    split_out_slot: list[Any] = [None]
+    split_in_slot: list[Any] = [None]
+
+    def _bf16_apply_output_projection(
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        if (
+            split_out_slot[0] is not None
+            and isinstance(num_tokens, int)
+            and num_tokens % 256 == 0
+            and isinstance(z, torch.Tensor)
+            and z.shape
+            in ((num_tokens, local_num_v_heads, head_v_dim), (num_tokens, out_in_dim))
+        ):
+            h0 = _split_m_first_rows(num_tokens)
+            core_3d = core_attn_out.view(num_tokens, local_num_v_heads, head_v_dim)
+            y0 = norm_m(core_3d[:h0], z[:h0]).reshape(h0, out_in_dim)
+            o0 = out_proj_m.quant_method.apply(out_proj_m, y0)
+            a0 = tensor_model_parallel_all_reduce(o0)
+            y1 = norm_m(core_3d[h0:], z[h0:]).reshape(num_tokens - h0, out_in_dim)
+            o1 = out_proj_m.quant_method.apply(out_proj_m, y1)
+            split_out_slot[0] = (a0, o1)
+            return a0
+        return orig_apply(core_attn_out, z, num_tokens)
+
+    def _bf16_gdn_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        if attn_m._has_active_pooled_pcp_state(attn_m.kv_cache):
+            return orig_forward(hidden_states)
+        pre = split_in_slot[0]
+        if pre is not None and hidden_states is pre[0]:
+            mixed_qkvz, ba = pre[1], pre[2]
+            mixed_qkv, z = mixed_qkvz.split([qkv_size, out_in_dim], dim=-1)
+            z = z.reshape(z.size(0), local_num_v_heads, head_v_dim)
+            b, a = ba.chunk(2, dim=-1)
+            return attn_m.forward_projected(
+                mixed_qkv, z, b.contiguous(), a.contiguous()
+            )
+        return orig_forward(hidden_states)
+
+    attn_m._apply_output_projection = _bf16_apply_output_projection
+    attn_m.forward = _bf16_gdn_forward
+    attn_m._tpu_bf16_attn_wrapped = True
+    attn_m._tpu_split_m_out_slot = split_out_slot
+    attn_m._tpu_split_m_in_slot = split_in_slot
+    attn_m._tpu_split_m_out_ready = True
+    return split_out_slot, split_in_slot
+
+
+def _patch_bf16_split_m_ar_overlap(
+    model: torch.nn.Module, min_rows: int
+) -> tuple[int, int]:
+    """Wrap unquantized BF16 decoder stack for 2-wave split-M async SC AR overlap.
+
+    Bit-exact (0 ULP) sibling of ``_patch_split_m_ar_overlap`` for BF16 linear
+    layers (``TPU_FUSED_FP8_MLP=off``). Validates the entire stack before
+    mutating any module, preserves FX placeholder lift order across
+    ``shape_variants`` retraces, and rejoins dynamically at
+    ``container.aux_hidden_state_layers`` and the final layer.
+    """
+    split_min_rows = max(min_rows, int(envs.TPU_PREFILL_SPLIT_M_MIN_ROWS))
+
+    candidates: list[tuple[torch.nn.Module, torch.nn.ModuleList]] = []
+    seen_ids: set[int] = set()
+    for module in model.modules():
+        layers_attr = getattr(module, "layers", None)
+        if (
+            isinstance(layers_attr, torch.nn.ModuleList)
+            and id(layers_attr) not in seen_ids
+            and len(layers_attr) >= 2
+            and not any(
+                getattr(lyr, "_tpu_fused_fp8_wrapped", False)
+                or getattr(lyr, "_tpu_split_m_ar_wrapped", False)
+                for lyr in layers_attr
+            )
+            and all(
+                getattr(lyr, "layer_type", None)
+                in ("linear_attention", "full_attention")
+                for lyr in layers_attr
+            )
+        ):
+            seen_ids.add(id(layers_attr))
+            candidates.append((module, layers_attr))
+    if len(candidates) != 1:
+        return 0, split_min_rows
+
+    container, layers = candidates[0]
+    if getattr(container, "use_sequence_parallel", False):
+        return 0, split_min_rows
+    if getattr(container, "start_layer", 0) != 0 or getattr(
+        container, "end_layer", len(layers)
+    ) != len(layers):
+        return 0, split_min_rows
+
+    layer_specs: list[dict[str, Any]] = []
+    for lyr in layers:
+        if getattr(lyr, "layer_scale", False) or getattr(
+            lyr, "use_attn_reduce_scatter_for_moe", False
+        ):
+            return 0, split_min_rows
+        layer_type = getattr(lyr, "layer_type", None)
+        attn = getattr(
+            lyr,
+            "linear_attn" if layer_type == "linear_attention" else "self_attn",
+            None,
+        )
+        if attn is None or getattr(attn, "_tpu_fused_fp8_out_wrapped", False):
+            return 0, split_min_rows
+        in_norm = getattr(lyr, "input_layernorm", None)
+        post_norm = getattr(lyr, "post_attention_layernorm", None)
+        if not _is_eligible_norm(in_norm)[0] or not _is_eligible_norm(post_norm)[0]:
+            return 0, split_min_rows
+        in_width = int(cast(torch.Tensor, cast(Any, in_norm).weight).shape[0])
+        mlp = cast(Any, getattr(lyr, "mlp", None))
+        if mlp is None or not _is_eligible_bf16_mlp(mlp):
+            return 0, split_min_rows
+        if _bf16_linear_dims(mlp.gate_up_proj)[0] != in_width:
+            return 0, split_min_rows
+        down_proj = cast(Any, mlp.down_proj)
+        if not (down_proj.reduce_results and down_proj.tp_size > 1):
+            return 0, split_min_rows
+
+        gdn_geom: tuple[int, int, int] | None = None
+        in_proj_ba_m: Any = None
+        if layer_type == "linear_attention":
+            gdn_geom = _validate_bf16_gdn_split_m(attn)
+            if gdn_geom is None:
+                return 0, split_min_rows
+            qkvz = getattr(attn, "in_proj_qkvz", None)
+            in_proj_ba = getattr(attn, "in_proj_ba", None)
+            if not _is_eligible_bf16_linear(qkvz) or not _is_eligible_bf16_linear(
+                in_proj_ba
+            ):
+                return 0, split_min_rows
+            qkvz_in, qkvz_out = _bf16_linear_dims(qkvz)
+            ba_in, _ = _bf16_linear_dims(in_proj_ba)
+            local_nv, hvd, qkv_size = gdn_geom
+            if (
+                qkvz_in != in_width
+                or qkvz_out != qkv_size + local_nv * hvd
+                or ba_in != in_width
+            ):
+                return 0, split_min_rows
+            in_proj_m = cast(Any, qkvz)
+            in_proj_ba_m = cast(Any, in_proj_ba)
+        else:
+            if getattr(attn, "_tpu_bf16_attn_wrapped", False):
+                if not getattr(attn, "_tpu_split_m_out_ready", False):
+                    return 0, split_min_rows
+            else:
+                if not _is_eligible_bf16_gqa_base(attn):
+                    return 0, split_min_rows
+                o_proj_m = cast(Any, getattr(attn, "o_proj"))
+                if not (o_proj_m.reduce_results and o_proj_m.tp_size > 1):
+                    return 0, split_min_rows
+            qkv = getattr(attn, "qkv_proj", None)
+            if (
+                not _is_eligible_bf16_linear(qkv)
+                or _bf16_linear_dims(qkv)[0] != in_width
+            ):
+                return 0, split_min_rows
+            in_proj_m = cast(Any, qkv)
+
+        layer_specs.append(
+            {
+                "layer": cast(Any, lyr),
+                "layer_type": layer_type,
+                "attn": attn,
+                "gdn_geom": gdn_geom,
+                "in_norm": cast(Any, in_norm),
+                "post_norm": cast(Any, post_norm),
+                "mlp": mlp,
+                "gate_up_proj": cast(Any, mlp.gate_up_proj),
+                "act_fn": cast(Any, mlp.act_fn),
+                "down_proj": down_proj,
+                "in_proj": in_proj_m,
+                "in_proj_ba": in_proj_ba_m,
+            }
+        )
+
+    # All layers validated; now attach attention split-M slots.
+    for spec in layer_specs:
+        attn = spec["attn"]
+        if spec["layer_type"] == "linear_attention":
+            local_nv, hvd, qkv_size = spec["gdn_geom"]
+            out_slot, in_slot = _wrap_bf16_gdn_split_m(attn, local_nv, hvd, qkv_size)
+        else:
+            if not getattr(attn, "_tpu_bf16_attn_wrapped", False):
+                _wrap_bf16_gqa_attention(
+                    attn,
+                    min_rows=min_rows,
+                    enable_pre_attn=False,
+                    enable_split_m=True,
+                )
+            out_slot = cast(Any, attn)._tpu_split_m_out_slot
+            in_slot = cast(Any, attn)._tpu_split_m_in_slot
+        spec["out_slot"] = out_slot
+        spec["in_slot"] = in_slot
+
+    barrier_pair_op = optimization_barrier_pair_op()
+    concat_rows_op = _get_concat_rows_inplace_op()
+    n_layers = len(layer_specs)
+    carry: list[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+    ] = [None]
+
+    for idx, spec in enumerate(layer_specs):
+        layer_m = spec["layer"]
+        orig_fwd = layer_m.forward
+        is_last = idx == n_layers - 1
+
+        def _make_forward(
+            _idx: int = idx,
+            _is_last: bool = is_last,
+            _orig_fwd: Callable[..., Any] = orig_fwd,
+            _layer_type: str = spec["layer_type"],
+            _attn_m: Any = spec["attn"],
+            _out_slot: list[Any] = spec["out_slot"],
+            _in_slot: list[Any] = spec["in_slot"],
+            _in_norm_m: Any = spec["in_norm"],
+            _post_norm_m: Any = spec["post_norm"],
+            _mlp: Any = spec["mlp"],
+            _gate_up_proj: Any = spec["gate_up_proj"],
+            _act_fn: Any = spec["act_fn"],
+            _down_proj: Any = spec["down_proj"],
+            _in_proj_m: Any = spec["in_proj"],
+            _in_proj_ba_m: Any = spec["in_proj_ba"],
+        ) -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+            def _has_pcp() -> bool:
+                fn = getattr(_attn_m, "_has_active_pooled_pcp_state", None)
+                return bool(callable(fn) and fn(getattr(_attn_m, "kv_cache", None)))
+
+            def _mlp_full_fallback(
+                attn_out: torch.Tensor, res_full: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                y, res_out = _post_norm_m(attn_out, res_full)
+                return _mlp(y), res_out
+
+            def _mlp_two_wave(
+                a0: torch.Tensor,
+                o1: torch.Tensor,
+                res_h0: torch.Tensor,
+                res_h1: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                # Stage 2: consume a0, fence (y0, o1), overlap AR #2 with MLP(h0).
+                y0, res_h0 = _post_norm_m(a0, res_h0)
+                y0, o1 = barrier_pair_op(y0, o1)
+                a1 = tensor_model_parallel_all_reduce(o1)
+                gu0, _ = _gate_up_proj(y0)
+                d0 = _down_proj.quant_method.apply(_down_proj, _act_fn(gu0))
+                # Stage 3: consume a1, fence (y1, d0), overlap AR #3 with MLP(h1).
+                y1, res_h1 = _post_norm_m(a1, res_h1)
+                y1, d0 = barrier_pair_op(y1, d0)
+                m0 = tensor_model_parallel_all_reduce(d0)
+                gu1, _ = _gate_up_proj(y1)
+                d1 = _down_proj.quant_method.apply(_down_proj, _act_fn(gu1))
+                return m0, d1, res_h0, res_h1
+
+            def _can_enter_split(hidden_states: torch.Tensor) -> bool:
+                return (
+                    hidden_states.ndim == 2
+                    and hidden_states.dtype == torch.bfloat16
+                    and isinstance(hidden_states.size(0), int)
+                    and hidden_states.size(0) >= split_min_rows
+                    and hidden_states.size(0) % 256 == 0
+                    and not _has_pcp()
+                )
+
+            def _finish_or_carry(
+                m0: torch.Tensor,
+                d1: torch.Tensor,
+                res_h0: torch.Tensor,
+                res_h1: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                aux_layers = getattr(container, "aux_hidden_state_layers", None) or ()
+                if _is_last or (_idx + 1) in aux_layers:
+                    m0, d1 = barrier_pair_op(m0, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    return concat_rows_op(m0, m1), concat_rows_op(res_h0, res_h1)
+                carry[0] = (m0, d1, res_h0, res_h1)
+                return res_h0, res_h1
+
+            def _run_attn_and_mlp(
+                attn_in: torch.Tensor,
+                res_h0: torch.Tensor,
+                res_h1: torch.Tensor,
+                res_full: torch.Tensor | None,
+                positions: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                _out_slot[0] = True
+                try:
+                    if _layer_type == "linear_attention":
+                        attn_out = _attn_m(hidden_states=attn_in)
+                    else:
+                        attn_out = _attn_m(hidden_states=attn_in, positions=positions)
+                    out_pair = _out_slot[0]
+                finally:
+                    _in_slot[0] = None
+                    _out_slot[0] = None
+                if not isinstance(out_pair, tuple):
+                    rf = (
+                        res_full
+                        if res_full is not None
+                        else concat_rows_op(res_h0, res_h1)
+                    )
+                    return _mlp_full_fallback(attn_out, rf)
+                m0, d1, res_h0, res_h1 = _mlp_two_wave(
+                    out_pair[0], out_pair[1], res_h0, res_h1
+                )
+                return _finish_or_carry(m0, d1, res_h0, res_h1)
+
+            def _split_layer_forward(
+                hidden_states: torch.Tensor,
+                residual: torch.Tensor | None,
+                positions: torch.Tensor,
+                **kwargs: object,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                if _idx == 0:
+                    carry[0] = None
+                    if (
+                        residual is None
+                        and hidden_states.ndim == 2
+                        and isinstance(positions, torch.Tensor)
+                        and positions.ndim >= 1
+                    ):
+                        torch_check(
+                            hidden_states.shape[0] == positions.shape[-1],
+                            lambda: (
+                                "hidden_states and positions token counts must match"
+                            ),
+                        )
+                    if residual is None and _can_enter_split(hidden_states):
+                        res_full = hidden_states
+                        h_norm = _in_norm_m(hidden_states)
+                        h0 = _split_m_first_rows(res_full.size(0))
+                        return _run_attn_and_mlp(
+                            h_norm, res_full[:h0], res_full[h0:], res_full, positions
+                        )
+                    return _orig_fwd(hidden_states, residual, positions, **kwargs)
+
+                st = carry[0]
+                if st is None:
+                    aux_layers = (
+                        getattr(container, "aux_hidden_state_layers", None) or ()
+                    )
+                    if (
+                        _idx in aux_layers
+                        and residual is not None
+                        and _can_enter_split(hidden_states)
+                    ):
+                        h_norm, res_full = _in_norm_m(hidden_states, residual)
+                        h0 = _split_m_first_rows(res_full.size(0))
+                        return _run_attn_and_mlp(
+                            h_norm, res_full[:h0], res_full[h0:], res_full, positions
+                        )
+                    return _orig_fwd(hidden_states, residual, positions, **kwargs)
+                if hidden_states is not st[2]:
+                    return _orig_fwd(hidden_states, residual, positions, **kwargs)
+                carry[0] = None
+                m0, d1, res_h0, res_h1 = st
+                if _has_pcp():
+                    m0, d1 = barrier_pair_op(m0, d1)
+                    m1 = tensor_model_parallel_all_reduce(d1)
+                    return _orig_fwd(
+                        concat_rows_op(m0, m1),
+                        concat_rows_op(res_h0, res_h1),
+                        positions,
+                        **kwargs,
+                    )
+
+                # Stage 4: consume m0, fence (h0_norm, d1), overlap AR #4 with proj(h0).
+                h0_norm, res_h0 = _in_norm_m(m0, res_h0)
+                h0_norm, d1 = barrier_pair_op(h0_norm, d1)
+                m1 = tensor_model_parallel_all_reduce(d1)
+                if _layer_type == "linear_attention":
+                    p0, _ = _in_proj_m(h0_norm)
+                    ba0, _ = _in_proj_ba_m(h0_norm)
+                    h1_norm, res_h1 = _in_norm_m(m1, res_h1)
+                    p1, _ = _in_proj_m(h1_norm)
+                    ba1, _ = _in_proj_ba_m(h1_norm)
+                    _in_slot[0] = (
+                        res_h0,
+                        concat_rows_op(p0, p1),
+                        concat_rows_op(ba0, ba1),
+                    )
+                else:
+                    p0, _ = _in_proj_m(h0_norm)
+                    h1_norm, res_h1 = _in_norm_m(m1, res_h1)
+                    p1, _ = _in_proj_m(h1_norm)
+                    _in_slot[0] = (res_h0, concat_rows_op(p0, p1))
+
+                return _run_attn_and_mlp(res_h0, res_h0, res_h1, None, positions)
+
+            return _split_layer_forward
+
+        layer_m.forward = _make_forward()
+        layer_m._tpu_split_m_ar_wrapped = True
+
+    return n_layers, split_min_rows
+
+
 def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
     """Apply opt-in 1-pass Pallas FP8 activation quantization fusions in place."""
     mode = get_fused_fp8_mlp_mode()
-    if mode == "off":
+    want_gqa_pre = bool(envs.TPU_GQA_FUSED_PRE_ATTN)
+    want_split_m = bool(envs.TPU_PREFILL_SPLIT_M_AR_OVERLAP)
+    if mode == "off" and not want_gqa_pre and not want_split_m:
         return 0
     # Draft heads (MTP / Eagle) are not re-traced per bucket group by
     # shape_variants (_precompile_backbone only), so branching on token count
@@ -3168,8 +3898,26 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
 
     split_m_patched = 0
     split_m_min_rows = 0
-    if mode == "full" and envs.TPU_PREFILL_SPLIT_M_AR_OVERLAP:
+    if mode == "full" and want_split_m:
         split_m_patched, split_m_min_rows = _patch_split_m_ar_overlap(
+            model, min_rows=min_rows
+        )
+
+    bf16_gqa_pre_patched = 0
+    if want_gqa_pre:
+        for module in model.modules():
+            if _wrap_bf16_gqa_attention(
+                module,
+                min_rows=min_rows,
+                enable_pre_attn=True,
+                enable_split_m=False,
+            ):
+                bf16_gqa_pre_patched += 1
+
+    bf16_split_m_patched = 0
+    bf16_split_m_min_rows = 0
+    if want_split_m and split_m_patched == 0:
+        bf16_split_m_patched, bf16_split_m_min_rows = _patch_bf16_split_m_ar_overlap(
             model, min_rows=min_rows
         )
 
@@ -3197,4 +3945,16 @@ def patch_fused_fp8_mlp(model: torch.nn.Module) -> int:
             split_m_min_rows,
             int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT),
         )
+    if bf16_gqa_pre_patched > 0 or bf16_split_m_patched > 0:
+        logger.info(
+            "BF16 prefill opts: patched gqa_pre=%d (M >= %d, M %% %d == 0), "
+            "split_m_ar_overlap=%d (split_min_rows=%d, split_first_pct=%d).",
+            bf16_gqa_pre_patched,
+            min_rows,
+            _ROW_ALIGN,
+            bf16_split_m_patched,
+            bf16_split_m_min_rows,
+            int(envs.TPU_PREFILL_SPLIT_M_FIRST_PCT),
+        )
+        total += bf16_gqa_pre_patched + bf16_split_m_patched
     return total

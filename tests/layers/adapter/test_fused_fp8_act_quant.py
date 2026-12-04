@@ -588,3 +588,486 @@ def test_split_half_rows_preserves_256_alignment_and_row_offset():
             assert h0 % bm1 == 0
             if m >= 512:
                 assert bm0 >= 256 and bm1 >= 256
+
+
+def _fake_bf16_linear(
+    cls,
+    k: int,
+    n: int,
+    *,
+    flipped: bool = True,
+    keep_layout: bool = False,
+    reduce_results: bool = False,
+    tp_size: int = 1,
+    bias: bool = False,
+    seed: int = 0,
+):
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    gen = torch.Generator().manual_seed(seed)
+    lin = cls.__new__(cls)
+    torch.nn.Module.__init__(lin)
+    qm = VllmUnquantizedLinearMethod.__new__(VllmUnquantizedLinearMethod)
+    lin.quant_method = qm
+    lin.bias = torch.zeros(n, dtype=torch.bfloat16) if bias else None
+    lin.skip_bias_add = False
+    lin.gather_output = False
+    lin.input_is_parallel = True
+    lin.reduce_results = reduce_results
+    lin.tp_size = tp_size
+    w_kn = (torch.randn((k, n), generator=gen) * 0.05).to(torch.bfloat16)
+    if flipped and not keep_layout:
+        lin.weight = torch.nn.Parameter(w_kn, requires_grad=False)
+        setattr(lin, WEIGHT_FLIPPED_ATTR, True)
+    else:
+        lin.weight = torch.nn.Parameter(w_kn.t().contiguous(), requires_grad=False)
+        if keep_layout:
+            setattr(lin, KEEP_VLLM_LAYOUT_ATTR, True)
+            setattr(lin, WEIGHT_FLIPPED_ATTR, False)
+
+    def _apply(layer, x, b=None):
+        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False) or not getattr(
+            layer, WEIGHT_FLIPPED_ATTR, False
+        ):
+            return torch.nn.functional.linear(x, layer.weight, b)
+        out = torch.matmul(x, layer.weight)
+        return out if b is None else out + b
+
+    qm.apply = _apply
+
+    def _fwd(x):
+        out = qm.apply(lin, x, lin.bias)
+        if isinstance(lin, RowParallelLinear) and lin.reduce_results and lin.tp_size > 1:
+            out = mod.tensor_model_parallel_all_reduce(out)
+        return out, None
+
+    lin.forward = _fwd
+    return lin
+
+
+def _fake_gemma_norm(dim: int, eps: float = 1e-6, seed: int = 1):
+    gen = torch.Generator().manual_seed(seed)
+    norm = GemmaRMSNorm.__new__(GemmaRMSNorm)
+    torch.nn.Module.__init__(norm)
+    norm.weight = torch.nn.Parameter(
+        (torch.randn(dim, generator=gen) * 0.1).to(torch.bfloat16), requires_grad=False
+    )
+    norm.variance_epsilon = eps
+    norm.variance_size_override = None
+
+    def _fwd(x, residual=None):
+        if residual is not None:
+            residual = (x.float() + residual.float()).to(x.dtype)
+            xf = residual.float()
+        else:
+            xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        out = (xf * inv * (1.0 + norm.weight.float())).to(x.dtype)
+        return (out, residual) if residual is not None else out
+
+    norm.forward = _fwd
+    return norm
+
+
+def _make_bf16_gqa(
+    *,
+    hidden: int = 256,
+    num_heads: int = 4,
+    num_kv_heads: int = 2,
+    head_dim: int = 128,
+    tp_size: int = 2,
+    reduce_results: bool = True,
+    keep_layout: bool = False,
+    seed: int = 10,
+):
+    class Qwen3NextAttention(torch.nn.Module):
+        pass
+
+    q_size = num_heads * head_dim
+    kv_size = num_kv_heads * head_dim
+    total_out = 2 * q_size + 2 * kv_size
+    attn = Qwen3NextAttention()
+    attn.attn_output_gate = True
+    attn.num_heads = num_heads
+    attn.num_kv_heads = num_kv_heads
+    attn.head_dim = head_dim
+    attn.q_size = q_size
+    attn.kv_size = kv_size
+    attn.use_fused_qk_norm_rope_gate = False
+    attn.qkv_proj = _fake_bf16_linear(
+        MergedColumnParallelLinear,
+        hidden,
+        total_out,
+        flipped=not keep_layout,
+        keep_layout=keep_layout,
+        seed=seed,
+    )
+    attn.o_proj = _fake_bf16_linear(
+        RowParallelLinear,
+        q_size,
+        hidden,
+        reduce_results=reduce_results,
+        tp_size=tp_size,
+        seed=seed + 1,
+    )
+    attn.q_norm = _fake_gemma_norm(head_dim, seed=seed + 2)
+    attn.k_norm = _fake_gemma_norm(head_dim, seed=seed + 3)
+    attn.rotary_emb = type(
+        "_Rot",
+        (),
+        {
+            "rotary_dim": 64,
+            "is_neox_style": True,
+            "head_size": head_dim,
+            "__call__": lambda self, pos, q, k: (q, k),
+        },
+    )()
+
+    def _proj(qkv, positions):
+        qg, k, v = qkv.split([2 * q_size, kv_size, kv_size], dim=-1)
+        qg = qg.view(-1, num_heads, 2 * head_dim)
+        q, gate = qg.chunk(2, dim=-1)
+        q = attn.q_norm(q).reshape(-1, q_size)
+        gate = gate.reshape(-1, q_size)
+        k = attn.k_norm(k.view(-1, num_kv_heads, head_dim)).reshape(-1, kv_size)
+        q, k = attn.rotary_emb(positions, q, k)
+        return q, k, v, gate
+
+    attn._project_qkv_gate = _proj
+    attn.attn = lambda q, k, v: q
+    attn.kv_cache = None
+
+    def _fwd(positions, hidden_states):
+        qkv, _ = attn.qkv_proj(hidden_states)
+        q, k, v, gate = attn._project_qkv_gate(qkv, positions)
+        out = attn.attn(q, k, v)
+        if gate is not None:
+            out = out * torch.sigmoid(gate)
+        res, _ = attn.o_proj(out)
+        return res
+
+    attn.forward = _fwd
+    return attn
+
+
+def _make_bf16_gdn(
+    *,
+    hidden: int = 256,
+    num_v_heads: int = 4,
+    tp_size: int = 2,
+    head_k_dim: int = 64,
+    head_v_dim: int = 64,
+    qkv_size: int = 256,
+    keep_qkvz_layout: bool = True,
+    pcp_active: bool = False,
+    seed: int = 40,
+):
+    local_nv = num_v_heads // tp_size
+    out_in = local_nv * head_v_dim
+    gdn = torch.nn.Module()
+    gdn.num_v_heads = num_v_heads
+    gdn.tp_size = tp_size
+    gdn.head_k_dim = head_k_dim
+    gdn.head_v_dim = head_v_dim
+    gdn.value_dim = num_v_heads * head_v_dim
+    gdn.tp_head_geometry = SimpleNamespace(local_conv_dim=lambda hk, hv: qkv_size)
+    gdn._pcp_streaming_configured = False
+    gdn.kv_cache = None
+    gdn._pcp_active = pcp_active
+    gdn._has_active_pooled_pcp_state = lambda kv: gdn._pcp_active
+    gdn.in_proj_qkvz = _fake_bf16_linear(
+        MergedColumnParallelLinear,
+        hidden,
+        qkv_size + out_in,
+        flipped=not keep_qkvz_layout,
+        keep_layout=keep_qkvz_layout,
+        seed=seed,
+    )
+    gdn.in_proj_ba = _fake_bf16_linear(
+        MergedColumnParallelLinear, hidden, 2 * local_nv, seed=seed + 1
+    )
+    gdn.out_proj = _fake_bf16_linear(
+        RowParallelLinear,
+        out_in,
+        hidden,
+        reduce_results=True,
+        tp_size=tp_size,
+        seed=seed + 2,
+    )
+    norm = RMSNormGated.__new__(RMSNormGated)
+    torch.nn.Module.__init__(norm)
+    norm.weight = torch.nn.Parameter(
+        torch.ones(head_v_dim, dtype=torch.bfloat16), requires_grad=False
+    )
+    norm.eps = 1e-6
+    norm.forward = lambda x, z: (x * torch.nn.functional.silu(z)).to(x.dtype)
+    gdn.norm = norm
+
+    def _apply_out(core_attn_out, z, num_tokens):
+        c3 = core_attn_out.view(num_tokens, local_nv, head_v_dim)
+        y = gdn.norm(c3, z).reshape(num_tokens, out_in)
+        out, _ = gdn.out_proj(y)
+        return out
+
+    def _fwd_proj(mixed_qkv, z, b, a):
+        m = mixed_qkv.size(0)
+        core = mixed_qkv[:, :out_in].view(m, local_nv, head_v_dim) + b.mean(
+            dim=-1, keepdim=True
+        ).unsqueeze(-1)
+        return gdn._apply_output_projection(core, z, m)
+
+    def _fwd(hidden_states):
+        mixed_qkvz, _ = gdn.in_proj_qkvz(hidden_states)
+        ba, _ = gdn.in_proj_ba(hidden_states)
+        mixed_qkv, z = mixed_qkvz.split([qkv_size, out_in], dim=-1)
+        z = z.reshape(z.size(0), local_nv, head_v_dim)
+        b, a = ba.chunk(2, dim=-1)
+        return gdn.forward_projected(mixed_qkv, z, b.contiguous(), a.contiguous())
+
+    gdn._apply_output_projection = _apply_out
+    gdn.forward_projected = _fwd_proj
+    gdn.forward = _fwd
+    return gdn
+
+
+def _make_bf16_stack(hidden: int = 256, inter: int = 128, tp_size: int = 2):
+    container = torch.nn.Module()
+    container.use_sequence_parallel = False
+    container.start_layer = 0
+    container.end_layer = 3
+    container.aux_hidden_state_layers = ()
+    layers = torch.nn.ModuleList()
+    for i, ltype in enumerate(
+        ("linear_attention", "full_attention", "linear_attention")
+    ):
+        lyr = torch.nn.Module()
+        lyr.layer_type = ltype
+        lyr.layer_scale = False
+        lyr.use_attn_reduce_scatter_for_moe = False
+        lyr.input_layernorm = _fake_gemma_norm(hidden, seed=100 + i)
+        lyr.post_attention_layernorm = _fake_gemma_norm(hidden, seed=110 + i)
+        if ltype == "linear_attention":
+            lyr.linear_attn = _make_bf16_gdn(
+                hidden=hidden,
+                tp_size=tp_size,
+                keep_qkvz_layout=(i == 0),
+                seed=200 + i * 10,
+            )
+        else:
+            lyr.self_attn = _make_bf16_gqa(
+                hidden=hidden, tp_size=tp_size, seed=200 + i * 10
+            )
+        mlp = torch.nn.Module()
+        mlp.expert_gate = None
+        mlp.gate_up_proj = _fake_bf16_linear(
+            MergedColumnParallelLinear, hidden, 2 * inter, seed=300 + i * 10
+        )
+        mlp.down_proj = _fake_bf16_linear(
+            RowParallelLinear,
+            inter,
+            hidden,
+            reduce_results=True,
+            tp_size=tp_size,
+            seed=305 + i * 10,
+        )
+        act_fn = SiluAndMul.__new__(SiluAndMul)
+        torch.nn.Module.__init__(act_fn)
+        act_fn.forward = lambda x: torch.nn.functional.silu(x[:, :inter]) * x[:, inter:]
+        mlp.act_fn = act_fn
+        mlp.forward = lambda x, _m=mlp: _m.down_proj(_m.act_fn(_m.gate_up_proj(x)[0]))[0]
+        lyr.mlp = mlp
+
+        def _lyr_fwd(hidden_states, residual, positions, _l=lyr, **kwargs):
+            if residual is None:
+                residual = hidden_states
+                h = _l.input_layernorm(hidden_states)
+            else:
+                h, residual = _l.input_layernorm(hidden_states, residual)
+            if _l.layer_type == "linear_attention":
+                h = _l.linear_attn(hidden_states=h)
+            else:
+                h = _l.self_attn(hidden_states=h, positions=positions)
+            h, residual = _l.post_attention_layernorm(h, residual)
+            h = _l.mlp(h)
+            return h, residual
+
+        lyr.forward = _lyr_fwd
+        layers.append(lyr)
+    container.layers = layers
+    return container
+
+
+def _run_stack(container, x, positions):
+    h, res = x, None
+    aux = {}
+    aux_layers = getattr(container, "aux_hidden_state_layers", ()) or ()
+    for idx, lyr in enumerate(container.layers):
+        if idx in aux_layers:
+            aux[idx] = (h.clone(), res.clone())
+        h, res = lyr(h, res, positions)
+    return h, res, aux
+
+
+def test_bf16_gqa_pre_attn_patch_parity_and_guards(monkeypatch):
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "off")
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "0")
+    monkeypatch.setattr(mod, "tensor_model_parallel_all_reduce", lambda x: x)
+
+    pre_calls = []
+    monkeypatch.setattr(
+        mod,
+        "_eval_gqa_rope_cos_sin_128",
+        lambda rope, pos, qkv, m, rdim: (
+            torch.ones((m, 128), dtype=torch.float32),
+            torch.zeros((m, 128), dtype=torch.float32),
+        ),
+    )
+
+    def _fake_pre_op(qkv, cos, sin, qw, kw, eps, nkv, qpk, hd, rdim, is_gemma):
+        pre_calls.append((qkv.shape[0], qkv.shape[1], nkv, qpk, hd, rdim, is_gemma))
+        qs = nkv * qpk * hd
+        kvs = nkv * hd
+        return qkv[:, :qs], qkv[:, 2 * qs : 2 * qs + kvs], qkv[:, 2 * qs + kvs :]
+
+    monkeypatch.setattr(mod, "_get_gqa_qk_norm_rope_5d_op", lambda: _fake_pre_op)
+
+    for keep_layout in (False, True):
+        attn = _make_bf16_gqa(keep_layout=keep_layout, seed=7)
+        x_small = torch.randn((64, 256), dtype=torch.bfloat16)
+        pos_small = torch.arange(64)
+        ref_small = attn(pos_small, x_small)
+
+        root = torch.nn.Module()
+        root.self_attn = attn
+        assert mod.patch_fused_fp8_mlp(root) == 1
+        assert attn._tpu_gqa_fused_pre_attn_enabled
+        assert attn._tpu_qkv_deinterleaved
+        # Idempotent second call
+        assert mod.patch_fused_fp8_mlp(root) == 0
+
+        # Small batch uses de-interleaved _project_qkv_gate_contig: 0 ULP vs original
+        got_small = attn(pos_small, x_small)
+        assert torch.equal(got_small, ref_small)
+
+        # M=128 dispatches to fused 5D pre-attn kernel and keeps gate slice aligned
+        x_big = torch.randn((128, 256), dtype=torch.bfloat16)
+        attn(torch.arange(128), x_big)
+        assert pre_calls[-1] == (128, 1536, 2, 2, 128, 64, True)
+
+    # Draft models are skipped even when TPU_GQA_FUSED_PRE_ATTN=1
+    class Qwen3MtpModel(torch.nn.Module):
+        pass
+
+    draft = Qwen3MtpModel()
+    draft.self_attn = _make_bf16_gqa(seed=9)
+    assert mod.patch_fused_fp8_mlp(draft) == 0
+    assert not getattr(draft.self_attn, "_tpu_bf16_attn_wrapped", False)
+
+
+def test_bf16_split_m_ar_overlap_parity_aux_and_guards(monkeypatch):
+    ar_shapes = []
+
+    def _fake_ar(x):
+        ar_shapes.append(tuple(x.shape))
+        return x * 0.5
+
+    monkeypatch.setattr(mod, "tensor_model_parallel_all_reduce", _fake_ar)
+    monkeypatch.setattr(mod, "optimization_barrier_pair_op", lambda: (lambda a, b: (a, b)))
+    monkeypatch.setattr(
+        mod, "_get_concat_rows_inplace_op", lambda: (lambda a, b: torch.cat([a, b], dim=0))
+    )
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "off")
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_MIN_ROWS", "256")
+
+    gen = torch.Generator().manual_seed(99)
+    x512 = torch.randn((512, 256), generator=gen).to(torch.bfloat16)
+    pos512 = torch.arange(512)
+
+    ref_model = _make_bf16_stack()
+    ref_h, ref_res, _ = _run_stack(ref_model, x512, pos512)
+
+    for pct in (50, 44):
+        monkeypatch.setenv("TPU_PREFILL_SPLIT_M_FIRST_PCT", str(pct))
+        ar_shapes.clear()
+        test_model = _make_bf16_stack()
+        assert mod.patch_fused_fp8_mlp(test_model) == 3
+        assert mod.patch_fused_fp8_mlp(test_model) == 0
+        got_h, got_res, _ = _run_stack(test_model, x512, pos512)
+        assert torch.equal(got_h, ref_h)
+        assert torch.equal(got_res, ref_res)
+        # 3 layers x 2 ARs/layer x 2 waves = 12 half-size ARs (256 rows each for M=512)
+        assert len(ar_shapes) == 12
+        assert all(s == (256, 256) for s in ar_shapes)
+
+        # Dynamic aux_hidden_state_layers rejoin after layer 0 and re-enter at layer 1
+        ref_model.aux_hidden_state_layers = (1,)
+        test_model.aux_hidden_state_layers = (1,)
+        rh_a, rr_a, r_aux = _run_stack(ref_model, x512, pos512)
+        gh_a, gr_a, g_aux = _run_stack(test_model, x512, pos512)
+        assert torch.equal(gh_a, rh_a)
+        assert torch.equal(gr_a, rr_a)
+        assert torch.equal(g_aux[1][0], r_aux[1][0])
+        assert torch.equal(g_aux[1][1], r_aux[1][1])
+        ref_model.aux_hidden_state_layers = ()
+
+        # Small batch M=128 falls back to full-M AR
+        x128 = x512[:128]
+        rh_s, rr_s, _ = _run_stack(ref_model, x128, torch.arange(128))
+        ar_shapes.clear()
+        gh_s, gr_s, _ = _run_stack(test_model, x128, torch.arange(128))
+        assert torch.equal(gh_s, rh_s)
+        assert torch.equal(gr_s, rr_s)
+        assert ar_shapes == [(128, 256)] * 6
+
+        # Active pooled PCP state on layer 2 rejoins cleanly with 0-ULP parity
+        test_model.layers[2].linear_attn._pcp_active = True
+        gh_p, gr_p, _ = _run_stack(test_model, x512, pos512)
+        assert torch.equal(gh_p, ref_h)
+        assert torch.equal(gr_p, ref_res)
+
+    # Asymmetric split: M=1536, FIRST_PCT=44 -> align=512 -> h0=512, h1=1024
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_FIRST_PCT", "44")
+    x1536 = torch.randn((1536, 256), generator=gen).to(torch.bfloat16)
+    pos1536 = torch.arange(1536)
+    rh_15, rr_15, _ = _run_stack(ref_model, x1536, pos1536)
+    ar_shapes.clear()
+    asym = _make_bf16_stack()
+    assert mod.patch_fused_fp8_mlp(asym) == 3
+    gh_15, gr_15, _ = _run_stack(asym, x1536, pos1536)
+    assert torch.equal(gh_15, rh_15)
+    assert torch.equal(gr_15, rr_15)
+    assert ar_shapes == [(512, 256), (1024, 256)] * 6
+
+    # Combined G3a pre-attn + split-M wraps GQA once without double-wrapping
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "1")
+    monkeypatch.setattr(
+        mod,
+        "_eval_gqa_rope_cos_sin_128",
+        lambda rope, pos, qkv, m, rdim: None,
+    )
+    combo = _make_bf16_stack()
+    assert mod.patch_fused_fp8_mlp(combo) == 4  # 1 gqa_pre + 3 split_m layers
+    assert combo.layers[1].self_attn._tpu_gqa_fused_pre_attn_enabled
+    gh_c, gr_c, _ = _run_stack(combo, x512, pos512)
+    assert torch.equal(gh_c, ref_h)
+    assert torch.equal(gr_c, ref_res)
+
+    # All-or-nothing guard: ineligible layer leaves zero modules mutated
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
+    bad = _make_bf16_stack()
+    orig_gdn_fwd = bad.layers[0].linear_attn.forward
+    bad.layers[2].layer_scale = True
+    assert mod.patch_fused_fp8_mlp(bad) == 0
+    assert bad.layers[0].linear_attn.forward is orig_gdn_fwd
+    assert not getattr(bad.layers[0].linear_attn, "_tpu_bf16_attn_wrapped", False)
+
+    # FP8 MLP stack is untouched when TPU_FUSED_FP8_MLP=off
+    fp8_root = torch.nn.Module()
+    fp8_root.mlp = _fake_mlp()
+    assert mod.patch_fused_fp8_mlp(fp8_root) == 0
