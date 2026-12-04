@@ -27,7 +27,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
-from vllm_torchtpu.runner import gc_at_waits
+from vllm_torchtpu.runner import gc_at_waits, kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -232,6 +232,8 @@ class AsyncTPUCopyState:
     def _wait(self) -> None:
         if gc_at_waits.ENABLED and gc_at_waits.event_pending(self.copy_ready_event):
             gc_at_waits.collect_due()
+        if kvl_inwait.ACTIVE:
+            kvl_inwait.at_copy_wait(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
