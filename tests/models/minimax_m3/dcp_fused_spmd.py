@@ -228,6 +228,7 @@ def main():
         real = rows < num_real
         err = np.abs(want - got)[real].max() / np.abs(want[real]).max()
         assert err < 4e-3, f"relative error {err}"
+        assert not got[~real].any(), "padding rows"
         got = want
     differ = int((want != got).sum())
     assert differ == 0, f"differ {differ} of {want.size}"
