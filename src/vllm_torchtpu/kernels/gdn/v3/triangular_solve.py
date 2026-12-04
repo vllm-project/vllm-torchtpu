@@ -239,6 +239,21 @@ def _repeat_rows(x: jax.Array, reps: int) -> jax.Array:
     return x if reps == 1 else jnp.concat([x] * reps, axis=0)
 
 
+def _split_high_low_clamped(
+    x: jax.Array, fp8_dtype: jnp.dtype | None
+) -> list[jax.Array]:
+    """Splits `x` into high/low operands, clamping FP8 values to finite range."""
+    if fp8_dtype is not None:
+        # Cast to 16-bit bfloat16 before clamping so `clip` uses half as many
+        # vector registers; both FP8 maxes (448 and 57344) are exact in bfloat16,
+        # and values past them would otherwise cast to NaN (e4m3fn) or +/-inf
+        # (e5m2, whose high - low residual then cancels to NaN).
+        x = x if x.dtype == jnp.bfloat16 else x.astype(jnp.bfloat16)
+        limit = jnp.bfloat16(float(jnp.finfo(fp8_dtype).max))
+        x = jnp.clip(x, -limit, limit)
+    return fp8_matmul.split_high_low(x, fp8_dtype, truncate_e4m3=True)
+
+
 def _residual_high_low(
     rhs_bf16: jax.Array, ly_raw: jax.Array, fp8_dtype: jnp.dtype | None
 ) -> list[jax.Array]:
@@ -246,13 +261,12 @@ def _residual_high_low(
     ly_s = ly_raw * LY_INV
     # FP8 mode subtracts in bfloat16 to cut float32 vector register pressure;
     # BF16 mode keeps float32 subtraction before the final cast.
-    if fp8_dtype is not None:
-        return fp8_matmul.split_high_low(
-            rhs_bf16 - ly_s.astype(jnp.bfloat16), fp8_dtype, truncate_e4m3=True
-        )
-    return fp8_matmul.split_high_low(
-        rhs_bf16.astype(jnp.float32) - ly_s, fp8_dtype, truncate_e4m3=True
+    residual = (
+        rhs_bf16 - ly_s.astype(jnp.bfloat16)
+        if fp8_dtype is not None
+        else rhs_bf16.astype(jnp.float32) - ly_s
     )
+    return _split_high_low_clamped(residual, fp8_dtype)
 
 
 def _pad_block_rows(
@@ -300,9 +314,7 @@ class DoubledSolveState:
 
     def pop_u_limbs(self, v: int) -> list[jax.Array]:
         """Pops and returns the `[chunk, v_dim]` high/low operands of `S_D * u`."""
-        last_u = fp8_matmul.split_high_low(
-            self._last_du_map.pop(v), self._fp8_dtype, truncate_e4m3=True
-        )
+        last_u = _split_high_low_clamped(self._last_du_map.pop(v), self._fp8_dtype)
         if self._prefix_u_map is None:
             return last_u
         parts = self._prefix_u_map.pop(v) + [last_u]
@@ -705,9 +717,7 @@ class BlockDoublingSolver:
         single_du_map = {
             v: fp8_matmul.dot_general(
                 d_inv_map.pop(v),
-                fp8_matmul.split_high_low(
-                    rhs_bf16_map.pop(v), fp8_dtype, truncate_e4m3=True
-                ),
+                _split_high_low_clamped(rhs_bf16_map.pop(v), fp8_dtype),
                 _MM_DIMS,
             )
             for v in heads
@@ -730,15 +740,13 @@ class BlockDoublingSolver:
             v0, rhs_tail_map[v] = vd[:tb, :], vd[tb:, :]
             du0_map[v] = fp8_matmul.dot_general(
                 d_inv_map[v][:, :tb],
-                fp8_matmul.split_high_low(v0, fp8_dtype, truncate_e4m3=True),
+                _split_high_low_clamped(v0, fp8_dtype),
                 _MM_DIMS,
             )
         prefix_u_map: dict[int, list[list[jax.Array]]] = {}
         ly0_map: dict[int, jax.Array] = {}
         for v in heads:
-            u0_l = fp8_matmul.split_high_low(
-                du0_map.pop(v), fp8_dtype, truncate_e4m3=True
-            )
+            u0_l = _split_high_low_clamped(du0_map.pop(v), fp8_dtype)
             prefix_u_map[v] = [u0_l]
             lw = lw_map.pop(v)
             assert lw is not None
@@ -794,9 +802,7 @@ class BlockDoublingSolver:
                 if bi > 0:
                     y_l = _residual_high_low(y_cur, ly_map.pop(v), fp8_dtype)
                 else:
-                    y_l = fp8_matmul.split_high_low(
-                        y_cur, fp8_dtype, truncate_e4m3=True
-                    )
+                    y_l = _split_high_low_clamped(y_cur, fp8_dtype)
                 du_map[v] = fp8_matmul.dot_general(
                     d_inv_map[v], _pad_block_rows(y_l, bi, num_tb, tb), _MM_DIMS
                 )
@@ -808,9 +814,7 @@ class BlockDoublingSolver:
             else:
                 for v in heads:
                     prefix_u_map[v].append(
-                        fp8_matmul.split_high_low(
-                            du_map[v], fp8_dtype, truncate_e4m3=True
-                        )
+                        _split_high_low_clamped(du_map[v], fp8_dtype)
                     )
         return DoubledSolveState(fp8_dtype, last_du_map, prefix_u_map)
 
@@ -824,7 +828,12 @@ class BlockDoublingSolver:
         """Solves `(I + L) @ u = rhs` across `heads` using doubled block inverses.
 
         Consumes entries from `d_inv_map`, `lw_map`, and `rhs_bf16_map` as stages
-        finish to keep live VMEM buffers minimal.
+        finish to keep live on-chip memory (VMEM) buffers minimal. In 8-bit FP8
+        modes, right-hand sides, block residuals, and scaled outputs `S_D * u` are
+        clamped to the target FP8 finite maximum (`[-448, 448]` for `float8_e4m3fn`)
+        before splitting so extreme inputs saturate instead of overflowing to NaN;
+        callers should still pre-scale `rhs_bf16_map` to avoid clipping accuracy
+        loss.
 
         Args:
           d_inv_map: Per-head doubled block inverse `[tb, chunk]` from

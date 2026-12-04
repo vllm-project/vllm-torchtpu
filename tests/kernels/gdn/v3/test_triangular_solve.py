@@ -50,6 +50,48 @@ class TriangularSolveTest(parameterized.TestCase):
             return 1.5e-2
         return 2.5e-2
 
+    def _solve_block_doubling(
+        self,
+        solver: triangular_solve.BlockDoublingSolver,
+        strict_lower_map: dict[int, jax.Array],
+        rhs_map: dict[int, jax.Array],
+        *,
+        zero_lw: bool = False,
+        use_jit: bool = False,
+    ) -> dict[int, jax.Array]:
+        """Runs the whole block-doubling pipeline; returns per-head `u`."""
+        heads = list(strict_lower_map)
+
+        def solve(sl_map, r_map, *, drop_lw: bool):
+            d_init, cs_map, lw_map, rhs_bf16_map = {}, {}, {}, {}
+            for v in heads:
+                strict_lower = sl_map[v]
+                coef = solver.select_block_diag(strict_lower)
+                d_init[v] = solver.invert_base_blocks(coef)
+                l_s = (strict_lower * jnp.float32(triangular_solve.S_L)).astype(
+                    jnp.bfloat16
+                )
+                cs_map[v], lw = solver.slice_coupling(l_s)
+                # drop_lw is a control: without cross-block coupling the solve
+                # must miss the reference.
+                lw_map[v] = (
+                    None if lw is None else (jnp.zeros_like(lw) if drop_lw else lw)
+                )
+                rhs_bf16_map[v] = r_map[v].astype(jnp.bfloat16)
+            d_inv_map = solver.double_inverses(d_init, cs_map, heads)
+            solved = solver.solve_blocks(d_inv_map, lw_map, rhs_bf16_map, heads)
+            out = {}
+            for v in heads:
+                u_scaled = sum(
+                    limb.astype(jnp.float32) for limb in solved.pop_u_limbs(v)
+                )
+                out[v] = u_scaled / jnp.float32(triangular_solve.S_D)
+            return out
+
+        if use_jit:
+            solve = jax.jit(solve, static_argnames="drop_lw")
+        return solve(strict_lower_map, rhs_map, drop_lw=zero_lw)
+
     def _run_block_doubling_case(
         self,
         *,
@@ -74,36 +116,6 @@ class TriangularSolveTest(parameterized.TestCase):
             target_block_size=target_block_size,
         )
 
-        def solve(strict_lower_map, rhs_map, *, zero_lw: bool):
-            """Runs the whole block-doubling pipeline; returns per-head `u`."""
-            d_init, cs_map, lw_map, rhs_bf16_map = {}, {}, {}, {}
-            for v in heads:
-                strict_lower = strict_lower_map[v]
-                coef = solver.select_block_diag(strict_lower)
-                d_init[v] = solver.invert_base_blocks(coef)
-                l_s = (strict_lower * jnp.float32(triangular_solve.S_L)).astype(
-                    jnp.bfloat16
-                )
-                cs_map[v], lw = solver.slice_coupling(l_s)
-                # zero_lw is a control: without cross-block coupling the solve
-                # must miss the reference.
-                lw_map[v] = (
-                    None if lw is None else (jnp.zeros_like(lw) if zero_lw else lw)
-                )
-                rhs_bf16_map[v] = rhs_map[v].astype(jnp.bfloat16)
-            d_inv_map = solver.double_inverses(d_init, cs_map, heads)
-            solved = solver.solve_blocks(d_inv_map, lw_map, rhs_bf16_map, heads)
-            out = {}
-            for v in heads:
-                u_scaled = sum(
-                    limb.astype(jnp.float32) for limb in solved.pop_u_limbs(v)
-                )
-                out[v] = u_scaled / jnp.float32(triangular_solve.S_D)
-            return out
-
-        if use_jit:
-            solve = jax.jit(solve, static_argnames="zero_lw")
-
         strict_lower_map: dict[int, jax.Array] = {}
         rhs_map: dict[int, jax.Array] = {}
         refs: dict[int, jax.Array] = {}
@@ -123,11 +135,15 @@ class TriangularSolveTest(parameterized.TestCase):
 
         max_rel = self._max_rel_for_dtype(dt)
         if check_zero_lw_fails:
-            u_zero = solve(strict_lower_map, rhs_map, zero_lw=True)
+            u_zero = self._solve_block_doubling(
+                solver, strict_lower_map, rhs_map, zero_lw=True, use_jit=use_jit
+            )
             for v in heads:
                 self.assertGreater(_rel_l2(refs[v], u_zero[v]), max_rel)
 
-        got = solve(strict_lower_map, rhs_map, zero_lw=False)
+        got = self._solve_block_doubling(
+            solver, strict_lower_map, rhs_map, zero_lw=False, use_jit=use_jit
+        )
         for v in heads:
             self.assertLessEqual(_rel_l2(refs[v], got[v]), max_rel)
 
@@ -266,6 +282,117 @@ class TriangularSolveTest(parameterized.TestCase):
                 tpu_info=_tpu_info(),
                 target_block_size=64,
             )
+
+    @parameterized.product(
+        chunk=(64, 128, 256),
+        dtype=(jnp.float8_e4m3fn, jnp.float8_e5m2),
+    )
+    def test_block_doubling_fp8_clamps_overflow_without_nan(self, chunk: int, dtype):
+        dt = jnp.dtype(dtype)
+        fp8_max = float(jnp.finfo(dt).max)
+        max_u = fp8_max / triangular_solve.S_D
+        solver = triangular_solve.BlockDoublingSolver(
+            chunk, dt, tpu_info=_tpu_info(), target_block_size=64
+        )
+        strict_lower = jnp.zeros((chunk, chunk), dtype=jnp.float32)
+        # Column 0 fits in FP8 as an input but overflows S_D * u; column 1
+        # overflows both the input split and S_D * u; columns 2-3 stay in range.
+        col_vals = jnp.asarray([0.15 * fp8_max, -2.0 * fp8_max, 1.0, -1.0])
+        rhs = jnp.broadcast_to(col_vals[None, :], (chunk, 4))
+        got = np.asarray(
+            self._solve_block_doubling(solver, {0: strict_lower}, {0: rhs})[0]
+        )
+        self.assertTrue(np.all(np.isfinite(got)))
+        np.testing.assert_allclose(got[:, 0], max_u, rtol=1e-2)
+        np.testing.assert_allclose(got[:, 1], -max_u, rtol=1e-2)
+        np.testing.assert_allclose(got[:, 2], 1.0, rtol=1e-2)
+        np.testing.assert_allclose(got[:, 3], -1.0, rtol=1e-2)
+
+    @parameterized.parameters(64, 128, 256)
+    def test_block_doubling_e4m3_coupling_overflow_stays_finite(self, chunk: int):
+        dt = jnp.dtype(jnp.float8_e4m3fn)
+        fp8_max = float(jnp.finfo(dt).max)
+        max_u = fp8_max / triangular_solve.S_D
+        solver = triangular_solve.BlockDoublingSolver(
+            chunk, dt, tpu_info=_tpu_info(), target_block_size=64
+        )
+
+        # 63 mutually orthogonal unit keys followed by their normalized sum yield
+        # |L| <= 1 and |rhs| = 8, yet amplify row 63 to S_D * u ~= 572 > 448.
+        keys = np.zeros((chunk, 128), dtype=np.float32)
+        keys[:63, :63] = np.eye(63, dtype=np.float32)
+        keys[63:, :63] = 1.0 / np.sqrt(63.0)
+        strict_lower = jnp.tril(jnp.asarray(keys @ keys.T), k=-1)
+        rhs_np = np.full((chunk, 4), 8.0, dtype=np.float32)
+        rhs_np[:63, :] = -8.0
+        rhs = jnp.asarray(rhs_np)
+        ref = np.asarray(
+            jnp.linalg.solve(jnp.eye(chunk, dtype=jnp.float32) + strict_lower, rhs)
+        )
+        self.assertGreater(abs(float(ref[63, 0])) * triangular_solve.S_D, fp8_max)
+
+        got = np.asarray(
+            self._solve_block_doubling(solver, {0: strict_lower}, {0: rhs})[0]
+        )
+        self.assertTrue(np.all(np.isfinite(got)))
+        np.testing.assert_allclose(got[:63], -8.0, rtol=2e-2)
+        np.testing.assert_allclose(got[63], max_u, rtol=2e-2)
+
+        if chunk > 64:
+            # Block 0 stays in range (S_D * u0 = 320 <= 448), while cross-block
+            # coupling pushes the block-1 residual to +640 > 448.
+            res_l = np.zeros((chunk, chunk), dtype=np.float32)
+            res_l[64:, :16] = -1.0
+            res_rhs = np.zeros((chunk, 4), dtype=np.float32)
+            res_rhs[:64, :] = 40.0
+            got_res = np.asarray(
+                self._solve_block_doubling(
+                    solver, {0: jnp.asarray(res_l)}, {0: jnp.asarray(res_rhs)}
+                )[0]
+            )
+            self.assertTrue(np.all(np.isfinite(got_res)))
+            np.testing.assert_allclose(got_res[:64], 40.0, rtol=2e-2)
+            np.testing.assert_allclose(got_res[64:], max_u, rtol=2e-2)
+
+    def test_block_doubling_bf16_does_not_clamp_at_e4m3_max(self):
+        chunk = 128
+        solver = triangular_solve.BlockDoublingSolver(
+            chunk,
+            jnp.dtype(jnp.bfloat16),
+            tpu_info=_tpu_info(),
+            target_block_size=64,
+        )
+        strict_lower = jnp.zeros((chunk, chunk), dtype=jnp.float32)
+        # S_D * u = 480 > 448, which saturates at 56 in e4m3fn but stays 60 in bf16.
+        rhs = jnp.full((chunk, 4), 60.0, dtype=jnp.float32)
+        got = np.asarray(
+            self._solve_block_doubling(solver, {0: strict_lower}, {0: rhs})[0]
+        )
+        np.testing.assert_allclose(got, 60.0, rtol=1e-2)
+
+    @parameterized.parameters(64, 128)
+    def test_block_doubling_fp8_preserves_nan_inputs(self, chunk: int):
+        solver = triangular_solve.BlockDoublingSolver(
+            chunk,
+            jnp.dtype(jnp.float8_e4m3fn),
+            tpu_info=_tpu_info(),
+            target_block_size=64,
+        )
+        strict_lower = jnp.zeros((chunk, chunk), dtype=jnp.float32)
+        rhs_np = np.ones((chunk, 2), dtype=np.float32)
+        rhs_np[0, 0] = np.nan
+        if chunk > 64:
+            rhs_np[64, 0] = np.nan
+        got = np.asarray(
+            self._solve_block_doubling(
+                solver, {0: strict_lower}, {0: jnp.asarray(rhs_np)}
+            )[0]
+        )
+        self.assertTrue(np.isnan(got[0, 0]))
+        if chunk > 64:
+            self.assertTrue(np.isnan(got[64, 0]))
+        self.assertTrue(np.all(np.isfinite(got[:, 1])))
+        np.testing.assert_allclose(got[:, 1], 1.0, rtol=1e-2)
 
 
 if __name__ == "__main__":
