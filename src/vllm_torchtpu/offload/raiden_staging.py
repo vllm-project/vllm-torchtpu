@@ -359,8 +359,9 @@ class StagingBuffer:
 
 
 class StagingRows:
-    """Free list of staging rows (any rows will do; contiguity buys nothing,
-    the host slots are scattered anyway)."""
+    """Free list of staging rows. Any rows will do; with `host_order_dma` a
+    load takes its rows in id order, so a run of consecutive host blocks can
+    land in consecutive rows."""
 
     def __init__(self, num_rows: int):
         assert num_rows > 0
@@ -395,6 +396,9 @@ class _Part:
     keys: list[OffloadKey]
     device_block_ids: list[int]
     rows: list[int] | None = None
+    # Loads: the host block of each sub-hash of `keys` (expanded, in order),
+    # as `RaidenLoadStoreSpec.host_block_ids`; None if unknown.
+    host_block_ids: list[int] | None = None
     # Loads: time.monotonic() at launch (for the load rate in the stats).
     launched_at: float = 0.0
     # store: queued -> fencing -> launched; cancelled while fencing.
@@ -456,8 +460,12 @@ class StagedTransferScheduler:
         row_bytes: int = 0,
         log_interval_s: float = 60.0,
         clock: Callable[[], float] = time.monotonic,
+        host_order: bool = False,
     ):
         self._manager = manager
+        # `host_order_dma`: a load with host blocks takes its rows in
+        # host-block order (`add_load_job`).
+        self.host_order = host_order
         # Bytes of one row on one rank (stats only; 0 leaves bytes out).
         self.row_bytes = row_bytes
         self._log_interval_s = log_interval_s
@@ -487,16 +495,25 @@ class StagedTransferScheduler:
         is_store: bool,
         keys: list[OffloadKey],
         device_block_ids: list[int],
+        host_block_ids: list[int] | None = None,
     ) -> list[_Part]:
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        # Sub-hashes per key (`host_block_ids` has one host block for each).
+        per_key = len(host_block_ids) // len(keys) if host_block_ids else 0
         parts = []
         for start in range(0, len(keys), self.max_part_rows):
+            end = start + self.max_part_rows
             part = _Part(
                 part_id=self._next_part_id,
                 base_job_id=job_id,
                 is_store=is_store,
-                keys=keys[start : start + self.max_part_rows],
-                device_block_ids=device_block_ids[start : start + self.max_part_rows],
+                keys=keys[start:end],
+                device_block_ids=device_block_ids[start:end],
+                host_block_ids=(
+                    host_block_ids[start * per_key : end * per_key]
+                    if host_block_ids
+                    else None
+                ),
             )
             self._next_part_id += 1
             self._parts[part.part_id] = part
@@ -551,7 +568,15 @@ class StagedTransferScheduler:
         device_block_ids: list[int],
         req_id: str,
         pinned: bool = True,
+        host_block_ids: list[int] | None = None,
     ) -> None:
+        """`host_block_ids`: the host block of each sub-hash of `keys`, as
+        `RaidenLoadStoreSpec.host_block_ids`; each part hands its slice to
+        `submit_load_job`. With `host_order`, the job's keys are split into
+        parts in host-block order and each part takes its rows in id order,
+        so the manager's `_dma_order` copies a run of consecutive host blocks
+        into consecutive rows as one copy. Which key lands in which row is
+        free: the unpack moves each row to its key's device block."""
         job = _BaseJob(job_id=job_id, is_store=False, req_id=req_id)
         self._jobs[job_id] = job
         if not pinned:
@@ -572,7 +597,21 @@ class StagedTransferScheduler:
                 part.part_id, keys, device_block_ids, req_id, pinned=False
             )
             return
-        for part in self._split(job_id, False, keys, device_block_ids):
+        if self.host_order and host_block_ids and len(keys) > 1:
+            assert len(host_block_ids) % len(keys) == 0, (
+                len(host_block_ids),
+                len(keys),
+            )
+            per_key = len(host_block_ids) // len(keys)
+            order = sorted(range(len(keys)), key=lambda i: host_block_ids[i * per_key])
+            keys = [keys[i] for i in order]
+            device_block_ids = [device_block_ids[i] for i in order]
+            host_block_ids = [
+                host
+                for i in order
+                for host in host_block_ids[i * per_key : (i + 1) * per_key]
+            ]
+        for part in self._split(job_id, False, keys, device_block_ids, host_block_ids):
             job.outstanding.add(part.part_id)
             self._load_queue.append(part.part_id)
 
@@ -687,13 +726,21 @@ class StagedTransferScheduler:
                 # Loads first: stores wait until the head load fits.
                 return
             self._load_queue.popleft()
+            if self.host_order and part.host_block_ids:
+                rows.sort()
             part.rows = rows
             part.state = "launched"
             part.launched_at = self._clock()
             self.stats["load_parts"] += 1
             self.stats["load_blocks"] += len(part.keys)
             job = self._jobs[part.base_job_id]
-            self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+            self._manager.submit_load_job(
+                part.part_id,
+                part.keys,
+                rows,
+                job.req_id,
+                host_block_ids=part.host_block_ids,
+            )
         while self._store_queue:
             part = self._parts[self._store_queue[0]]
             rows = self.rows.take(len(part.keys))
