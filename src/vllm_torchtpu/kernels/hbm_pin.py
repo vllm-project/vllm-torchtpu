@@ -26,6 +26,21 @@ TPU_HBM_PIN_OPERANDS=0 turns the pins off (kill switch, default on).
 
 import jax
 from jax.experimental.pallas import tpu as pltpu
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Log once at module import (eager)
+from vllm_torchtpu import envs as _envs
+if _envs.TPU_HBM_PIN_OPERANDS:
+    logger.info_once(
+        "hbm_pin: TPU_HBM_PIN_OPERANDS=1: HBM memory-space constraints ON for Pallas"
+        " operands that kernels DMA (Markov w2p, decode block table)"
+    )
+else:
+    logger.info_once(
+        "hbm_pin: TPU_HBM_PIN_OPERANDS=0: HBM memory-space constraints OFF (kill switch)"
+    )
 
 
 def pin_hbm(x: jax.Array) -> jax.Array:
