@@ -26,10 +26,12 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4
 PAGE, D, TOPK, ROWS, HEADS = 128, 128, 16, 8, 4
 
 
-def _step(rng, dcp, ctx, pps=0):
+def _step(rng, dcp, ctx, pps=0, q=None, pad=0):
     reqs = len(ctx)
-    T = reqs * ROWS
-    seq_lens = np.asarray(ctx) + ROWS
+    q = np.full(reqs, ROWS) if q is None else np.asarray(q)
+    real = int(q.sum())
+    T = real + pad
+    seq_lens = np.asarray(ctx) + q
     logical = -(-seq_lens // (dcp * PAGE))
     max_seqs = reqs + 1
     pps = max(pps, int(logical.max()) + 1)
@@ -42,11 +44,12 @@ def _step(rng, dcp, ctx, pps=0):
         at += logical[j]
     sl = np.zeros(max_seqs, np.int32)
     sl[:reqs] = seq_lens
-    cu = np.full(max_seqs + 1, T, np.int32)
-    cu[: reqs + 1] = np.arange(reqs + 1) * ROWS
+    cu = np.full(max_seqs + 1, real, np.int32)
+    cu[1 : reqs + 1] = np.cumsum(q)
+    cu[0] = 0
     dist = np.array([0, 0, reqs], np.int32)
     meta = tuple(jnp.asarray(x) for x in (sl, tables.reshape(-1), cu, dist))
-    return T, num_pages, meta
+    return T, real, num_pages, meta
 
 
 def _caches(rng, num_pages, g, ties):
@@ -66,27 +69,32 @@ def _caches(rng, num_pages, g, ties):
 
 
 @pytest.mark.parametrize(
-    "dcp,ctx,ties,row0,slots,pps",
+    "dcp,ctx,ties,row0,slots,pps,q,pad",
     [
-        (2, [3000, 9000, 700, 5000], False, 0, 0, 0),
-        (2, [6000, 2500], True, 0, 0, 0),
-        (4, [9000, 4100, 12000], False, 0, 0, 0),
-        (4, [8000], True, 0, 0, 0),
+        (2, [3000, 9000, 700, 5000], False, 0, 0, 0, None, 0),
+        (2, [6000, 2500], True, 0, 0, 0, None, 0),
+        (4, [9000, 4100, 12000], False, 0, 0, 0, None, 0),
+        (4, [8000], True, 0, 0, 0, None, 0),
         # A layer's view of a shared scale page (TPU_MINIMAX_M3_KV4_SHARED_SCALES).
-        (2, [3000, 9000, 700, 5000], False, 2, 0, 0),
-        (4, [9000, 4100, 12000], False, 4, 0, 0),
+        (2, [3000, 9000, 700, 5000], False, 2, 0, 0, None, 0),
+        (4, [9000, 4100, 12000], False, 4, 0, 0, None, 0),
         # Tables whose parts are whole 128-column chunks: the parts pick with
-        # the slot kernel (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS).
-        (2, [3000, 9000, 700, 5000], False, 0, 6, 512),
-        (4, [9000, 4100, 12000], True, 0, 6, 256),
+        # the slot kernel (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS); also with
+        # padding tokens and ragged requests. Both sides
+        # pick with the slot kernel here; test_msa_dcp_slot_candidates checks
+        # it against local_candidates.
+        (2, [3000, 9000, 700, 5000], False, 0, 6, 512, None, 0),
+        (4, [9000, 4100, 12000], True, 0, 6, 256, None, 0),
+        (2, [3000, 9000, 700, 5000], False, 0, 6, 512, None, 8),
+        (2, [3000, 9000, 700], False, 0, 6, 512, [5, 8, 3], 0),
     ],
 )
-def test_split_equals_served(dcp, ctx, ties, row0, slots, pps, monkeypatch):
+def test_split_equals_served(dcp, ctx, ties, row0, slots, pps, q, pad, monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", str(slots))
     rng = np.random.default_rng(dcp * 100 + len(ctx) + 7 * ties)
     g = dcp // 2
     groups = HEADS // g
-    T, num_pages, meta = _step(rng, dcp, ctx, pps)
+    T, real, num_pages, meta = _step(rng, dcp, ctx, pps, q, pad)
     sl, tb, cu, dist = meta
     kw = dict(topk=TOPK, init_blocks=1, local_blocks=1, dcp=dcp, interpret=True)
     iq_all = jnp.asarray(rng.standard_normal((T, HEADS, D)), jnp.bfloat16)
@@ -126,8 +134,18 @@ def test_split_equals_served(dcp, ctx, ties, row0, slots, pps, monkeypatch):
         for grp in range(groups):
             got = np.asarray(msa_dcp.split_merge(parts, grp, g, TOPK))
             assert got.shape == served[grp].shape
-            np.testing.assert_array_equal(got, served[grp])
-            assert np.isfinite(got[:, :TOPK]).any()
+            # Padding tokens' picks are unused (and may differ).
+            np.testing.assert_array_equal(got[:real], served[grp][:real])
+            assert np.isfinite(got[:real, :TOPK]).any()
+
+
+@pytest.mark.parametrize("width,parts", [(4096, 4), (64, 2), (10, 4)])
+def test_split_part_tables(width, parts):
+    tables = np.arange(3 * width, dtype=np.int32).reshape(3, width) * 7 + 1
+    for part in range(parts):
+        cols = np.minimum(np.arange(-(-width // parts)) * parts + part, width - 1)
+        got = msa_dcp.split_part_tables(jnp.asarray(tables.reshape(-1)), 3, part, parts)
+        np.testing.assert_array_equal(np.asarray(got), tables[:, cols].reshape(-1))
 
 
 def test_merge_packed_order():
