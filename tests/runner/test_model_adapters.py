@@ -45,6 +45,7 @@ def _runner(arch=ARCH):
 @pytest.fixture(autouse=True)
 def _clean_registry(monkeypatch):
     monkeypatch.setattr(model_adapters, "_FACTORIES", {})
+    monkeypatch.setattr(model_adapters, "_SETUPS", {})
 
 
 class _Adapter(ModelAdapter):
@@ -95,9 +96,9 @@ def test_registered_factory_serves_only_its_architectures():
     assert select_model_adapter(runner) is None
 
 
-def test_a_factory_must_return_a_model_adapter():
+def test_a_factory_must_return_model_hooks():
     register_model_adapter([ARCH], lambda runner: NS())
-    with pytest.raises(TypeError, match="does not subclass ModelAdapter"):
+    with pytest.raises(TypeError, match="is not a ModelHooks"):
         select_model_adapter(_runner())
 
 
