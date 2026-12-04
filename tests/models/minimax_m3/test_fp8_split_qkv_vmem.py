@@ -123,6 +123,7 @@ _ATTN, _SHARED = "model.layers.3.self_attn.", "model.layers.3.mlp.shared_experts
         (False, "qkv_proj@48-96", _ATTN + "qkv_proj", "48-96"),
         (False, "o_proj,down_proj", _ATTN + "o_proj", "0-1073741824"),
         (False, "o_proj, down_proj@32-48", _SHARED + "down_proj", "32-48"),
+        (False, "o_proj;down_proj@32-48", _SHARED + "down_proj", "32-48"),
         (True, "qkv_proj@48-96", _ATTN + "qkv_proj", "48-96;0-1073741824"),
         (True, "o_proj@48-48", _ATTN + "qkv_proj", ""),  # the QKV flag's own path
         (False, "o_proj", _ATTN + "qkv_proj", ""),

@@ -1069,8 +1069,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # taken where its call fits the same 32 MiB limit; same values. "name@lo"
     # means lo rows and up; under TPU_MINIMAX_M3_FP8_SPLIT_BF16 a listed
     # linear's XLA-split buckets keep the bf16 split. A listed qkv_proj keeps
-    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM in its other buckets. "" (default)
-    # leaves only the QKV flag.
+    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM in its other buckets. ";" also
+    # separates entries (for a comma-separated env list such as a recipe's
+    # EXTRA_SERVER_ENV). "" (default) leaves only the QKV flag.
     "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
         "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
     ),

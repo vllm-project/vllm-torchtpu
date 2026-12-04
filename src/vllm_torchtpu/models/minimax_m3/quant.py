@@ -124,9 +124,10 @@ _split_e4m3_vmem.register_fake(
 
 def _linear_ranges(spec: str) -> list[tuple[str, int, int]]:
     """(module-name suffix, min rows, max rows) per entry of a
-    ``name[@lo-hi],...`` list (an open end of ``lo-hi`` is unbounded)."""
+    ``name[@lo-hi],...`` list (an open end of ``lo-hi`` is unbounded; ";"
+    also separates entries, for comma-separated env lists)."""
     out = []
-    for entry in spec.split(","):
+    for entry in spec.replace(";", ",").split(","):
         name, _, rows = entry.strip().partition("@")
         if not name:
             continue
