@@ -343,6 +343,7 @@ if TYPE_CHECKING:
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
     VLLM_TPU_QSA_BF16_REDUCE_PRECISION: bool = False
     VLLM_TPU_QSA_MAIN_PAD_TILE: bool = False
+    VLLM_TPU_QSA_INDEXER_BALANCED_SHARD: bool = False
     VLLM_TPU_QSA_PREFILL_ACTIVE_PREFIX: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD_MIN_ROWS: int = 0
@@ -2109,6 +2110,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # take the tiled writer kernels instead of the XLA scatter fallback.
     "VLLM_TPU_QSA_MAIN_PAD_TILE": env_bool(
         "VLLM_TPU_QSA_MAIN_PAD_TILE", default=False
+    ),
+    # With VLLM_TPU_QSA_INDEXER_TOKEN_SHARD (main-KV layouts, shards wider than
+    # request slots): balance shards across TP ranks by round-robining short
+    # verify requests from longest context (bitwise exact, default off).
+    "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD": env_bool(
+        "VLLM_TPU_QSA_INDEXER_BALANCED_SHARD", default=False
     ),
     # QSA prefill: inside run_aligned, dispatch active prefix tiers
     # (0, T//4, T//2, T) guarded by starts[-1] without changing the cache
