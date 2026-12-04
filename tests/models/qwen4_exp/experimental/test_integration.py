@@ -23,6 +23,17 @@ from torch import nn
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
+# TODO(DRZDONG): drop this guard once #2608, #3566 are on main. Until then the shared
+# code this module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.runner.model_adapters import ModelHooks  # noqa: F401
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608, #3566 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.test_parallel import config
 from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import model as qwen4_model

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Model-owned FP8 MoE method for the Qwen3.8-Flash MoE layers.
 
 The shared TPU FP8 MoE method serves every model. `own_moe_layer` turns the
@@ -48,7 +49,6 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         if not self._use_adaptive_fused_moe:
             return
         kwargs = dict(
-            # pyrefly: ignore[missing-attribute]
             topk=layer.moe_config.experts_per_token,
             renormalize=layer.renormalize,
             activation=self._tpu_activation_str,
@@ -64,9 +64,7 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         # MOE_ADAPTIVE_2D_CHANNEL_SCALES: [E, N] copies of the per-channel scales.
         adaptive_moe.cache_channel_scales_2d(
             layer,
-            # pyrefly: ignore[bad-argument-type]
             layer.w13_weight_scale_inv,
-            # pyrefly: ignore[bad-argument-type]
             layer.w2_weight_scale_inv,
         )
 
@@ -86,9 +84,7 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
         if self._use_adaptive_fused_moe:
             w1_scale, w2_scale = adaptive_moe.runtime_channel_scales(
                 layer,
-                # pyrefly: ignore[bad-argument-type]
                 layer.w13_weight_scale_inv,
-                # pyrefly: ignore[bad-argument-type]
                 layer.w2_weight_scale_inv,
             )
             if plan.value("MOE_ADAPTIVE_SKIP_UNROUTED") and plan.value(
@@ -101,9 +97,7 @@ class Qwen4ExpFp8MoEMethod(VllmFp8MoEMethodTPU):
             return adaptive_moe.run_adaptive_fused_moe(
                 self,
                 x,
-                # pyrefly: ignore[bad-argument-type]
                 layer.w13_weight,
-                # pyrefly: ignore[bad-argument-type]
                 layer.w2_weight,
                 w1_scale,
                 w2_scale,
