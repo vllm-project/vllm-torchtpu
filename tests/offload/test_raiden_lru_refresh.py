@@ -201,3 +201,18 @@ def test_stale_head_counter():
     s._count_stale_head(req, 0, 128)
     assert s.wb_counters["lookup_stale_head"] == 1
     assert s.wb_counters["lookup_partial"] == 2
+
+
+def test_keys_to_store_matches_prepare_store_and_refreshes_nothing():
+    store = FakeKVCacheStore()
+    m = make_manager(store, device_block_size_factor=F)
+    m._lru_refresh_on_store = True
+    keys = [_group_key(i, 0) for i in range(4)]
+    _resident(store, keys[0])
+    _resident(store, keys[1], FakeBlockStatus.REMOTE)
+    _resident(store, keys[2], FakeBlockStatus.HBM)  # a save that never landed
+    store.calls.clear()
+    assert m.keys_to_store(keys) == {keys[2], keys[3]}
+    assert _releases(store) == []
+    assert all(e.pin_count == 0 for e in store.entries.values())
+    assert set(m.prepare_store(keys, _ctx()).keys_to_store) == {keys[2], keys[3]}
