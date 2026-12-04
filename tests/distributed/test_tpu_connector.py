@@ -7792,3 +7792,22 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+def test_token_pcp_size_uses_pcp_splits_tokens():
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import _token_pcp_size
+    from vllm_torchtpu.distributed.pcp import (
+        _WHOLE_STEP_PCP_ARCHS,
+        register_whole_step_pcp_architectures,
+    )
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="WholeStepPcpTestArch"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
+    )
+    assert _token_pcp_size(cfg) == 4
+    register_whole_step_pcp_architectures("WholeStepPcpTestArch")
+    try:
+        assert _token_pcp_size(cfg) == 1
+    finally:
+        _WHOLE_STEP_PCP_ARCHS.discard("WholeStepPcpTestArch")
