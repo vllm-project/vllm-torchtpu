@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host timeline of a PD decode's admission path (VLLM_TPU_HOSTADMIT_PROBE).
 
-The variable names profile windows, ``"<start_s>:<duration_s>[@<hz>][i][+...]"``,
+The variable names profile windows, ``"<start_s>:<duration_s>[@<hz>][i][n][+...]"``,
 in seconds after the first Stage-3 load a process sees (on a KV producer: the
 first Stage-3 send registration in a worker, the first new request in the
 engine core). From that load until
@@ -13,7 +13,9 @@ In each window py-spy (VLLM_TPU_HOSTADMIT_PYSPY, the binary) samples the
 engine core (``py-spy record`` at ``hz``, default 400, with idle threads when
 the window ends in ``i``) and the worker ranks in
 VLLM_TPU_HOSTADMIT_PYSPY_RANKS ("0+3" or "all") with repeated ``py-spy dump``
-at up to ``hz``. Files land in ``$CDK_OUTPUT_DIR/hostadmit``; the event
+at up to ``hz``; in a window ending in ``n`` those dumps take native frames
+(``--native``, which stops the worker for each dump), and the engine core's
+record is unchanged. Files land in ``$CDK_OUTPUT_DIR/hostadmit``; the event
 buffers are written once after each run of adjacent windows.
 
 Unset (the default), nothing is wrapped and every hook returns at once.
@@ -83,25 +85,26 @@ _PRODUCER_EXTRA = (
 )
 
 
-def _windows(spec: str) -> list[tuple[float, float, int, bool]]:
-    """(start_s, duration_s, rate_hz, idle) per window, in start order."""
+def _windows(spec: str) -> list[tuple[float, float, int, bool, bool]]:
+    """(start_s, duration_s, rate_hz, idle, native) per window, in start order."""
     out = []
     for part in spec.replace(",", "+").split("+"):
         part = part.strip()
         if not part:
             continue
-        idle = part.endswith("i")
-        part = part.rstrip("i")
-        part, _, rate = part.partition("@")
+        flags = part[len(part.rstrip("in")) :]
+        idle, native = "i" in flags, "n" in flags
+        part, _, rate = part.rstrip("in").partition("@")
         start, _, dur = part.partition(":")
-        out.append((float(start), float(dur or 60), int(rate or _RATE_HZ), idle))
+        rate_hz = int(rate or _RATE_HZ)
+        out.append((float(start), float(dur or 60), rate_hz, idle, native))
     return sorted(out)
 
 
 def _dump_times(windows) -> list[float]:
     """One dump 15 s after each run of windows less than 30 s apart."""
     times = []
-    for start, dur, _, _ in windows:
+    for start, dur, *_ in windows:
         if times and start <= times[-1] - 15 + 30:
             times[-1] = max(times[-1], start + dur + 15)
         else:
@@ -423,12 +426,12 @@ def _pyspy_loop(binary: str) -> None:
         shutil.copy(binary, copy)
         os.chmod(copy, 0o755)
         binary = copy
-    for index, (start, dur, rate, idle) in enumerate(_WINDOWS):
+    for index, (start, dur, rate, idle, native) in enumerate(_WINDOWS):
         wait = (_S.anchor_ns + int(start * 1e9) - time.perf_counter_ns()) / 1e9
         if wait > 0:
             time.sleep(wait)
         if _S.role != "engine":
-            _dump_window(binary, tag, local, index, start, dur, rate)
+            _dump_window(binary, tag, local, index, start, dur, rate, native)
             continue
         out = os.path.join(local, f"{tag}-w{index:02d}.speedscope.json")
         cmd = [
@@ -486,18 +489,21 @@ def _pyspy_loop(binary: str) -> None:
         ).start()
 
 
-def _dump_window(binary, tag, local, index, start, dur, rate) -> None:
+def _dump_window(binary, tag, local, index, start, dur, rate, native=False) -> None:
     """Samples this process with repeated ``py-spy dump`` for one window.
 
     ``py-spy record`` spends about 40 s attaching to a worker (1,700+ OS
     threads) before its first sample, while one dump takes about 0.2 s, so
     workers sample with dumps: every thread's stack, each block headed by
-    ``=== <time_ns> <perf_counter_ns>``, at up to ``rate`` Hz.
+    ``=== <time_ns> <perf_counter_ns>``, at up to ``rate`` Hz. ``native``:
+    ``--native`` frames, which py-spy reads only with the process stopped.
     """
     out = os.path.join(local, f"{tag}-w{index:02d}.dumps.txt")
     end = _S.anchor_ns + int((start + dur) * 1e9)
     period = 1.0 / max(1, rate)
-    cmd = [binary, "dump", "--pid", str(os.getpid()), "--nonblocking"]
+    cmd = [binary, "dump", "--pid", str(os.getpid())]
+    cmd.append("--native" if native else "--nonblocking")
+    timeout = 30 if native else 10
     n = 0
     with open(out, "w") as f:
         while time.perf_counter_ns() < end:
@@ -505,7 +511,7 @@ def _dump_window(binary, tag, local, index, start, dur, rate) -> None:
             f.write(f"=== {time.time_ns()} {time.perf_counter_ns()}\n")
             try:
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=10, check=False
+                    cmd, capture_output=True, text=True, timeout=timeout, check=False
                 )
                 f.write(proc.stdout)
             except Exception as exc:
