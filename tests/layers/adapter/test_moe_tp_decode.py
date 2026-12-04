@@ -645,6 +645,19 @@ def test_pad_rows_arms_from_its_switch(harness, monkeypatch, pad_rows):
 
 
 @pytest.mark.parametrize(
+    ("rows_above_64", "counts"),
+    [(False, "[16, 32, 64]"), (True, "[16, 32, 64, 80, 96]")],
+)
+def test_rows_above_64_arms_from_its_switch(
+    harness, monkeypatch, rows_above_64, counts
+):
+    monkeypatch.setattr(envs, "TPU_MOE_TP_DECODE_ROWS_ABOVE_64", rows_above_64)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert harness.statics[0].rows_above_64 is rows_above_64
+    assert f"kernel token counts {counts}" in harness.logs[-1]
+
+
+@pytest.mark.parametrize(
     ("n", "pad_rows", "want"),
     [
         (4, False, 16),  # below the smallest size: always padded, as on main
@@ -664,16 +677,22 @@ def test_kernel_rows(n, pad_rows, want):
 
 
 @pytest.mark.parametrize(
-    ("tokens", "n_valid", "pad_rows", "want"),
+    ("tokens", "n_valid", "pad_rows", "rows_above_64", "want"),
     [
-        (48, 36, True, ("kernel", 64, 36)),
-        (48, 36, False, ("chain", 48)),
-        (8, 5, False, ("kernel", 16, 5)),
-        (32, 30, True, ("kernel", 32, 30)),
+        (48, 36, True, False, ("kernel", 64, 36)),
+        (48, 36, False, False, ("chain", 48)),
+        (8, 5, False, False, ("kernel", 16, 5)),
+        (32, 30, True, False, ("kernel", 32, 30)),
+        # 80 and 96 rows only with TPU_MOE_TP_DECODE_ROWS_ABOVE_64.
+        (80, 70, False, False, ("chain", 80)),
+        (80, 70, False, True, ("kernel", 80, 70)),
+        (72, 60, True, False, ("chain", 72)),
+        (72, 60, True, True, ("kernel", 80, 60)),
+        (88, 85, True, True, ("kernel", 96, 85)),
     ],
 )
 def test_op_body_pads_a_call_between_kernel_sizes(
-    monkeypatch, tokens, n_valid, pad_rows, want
+    monkeypatch, tokens, n_valid, pad_rows, rows_above_64, want
 ):
     import jax
     import jax.numpy as jnp
@@ -705,6 +724,7 @@ def test_op_body_pads_a_call_between_kernel_sizes(
         use_sparse_core=False,
         onehot_threshold=0,
         pad_rows=pad_rows,
+        rows_above_64=rows_above_64,
     )
     body = moe_tp_decode._op_body(statics, n_ranks=2, axis="d")
     f32, f8 = jnp.float32, jnp.float8_e4m3fn

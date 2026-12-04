@@ -172,6 +172,10 @@ NVFP4 columns:
   to `16` and slices `[:n]`, and any non-bucket `16 < n < 96` pads to the next
   bucket with `TPU_MOE_TP_DECODE_PAD_ROWS=1` and falls back to `_tp_chain`
   without it.
+- **FP8 layers at 80 and 96 rows:** with `TPU_MOE_TP_DECODE_ROWS_ABOVE_64=1`,
+  `moe_tp_decode` also serves FP8 layers at `n in (80, 96)` (and `64 < n < 96`
+  with `TPU_MOE_TP_DECODE_PAD_ROWS=1`), for example the FP8 MTP drafter layer
+  of a model whose target layers are requantized to FP4.
 
 ## Supported layouts (`TP8` and `EP2xTP4`)
 
