@@ -3559,17 +3559,46 @@ def _attention_kernel(
             # pushes may still be in flight.
             bo_sem_idx = pl.program_id(0)
 
-        def write_blse(batch_idx, m, l_sum):
+        def write_blse(batch_idx, m, l_sum, cols=None):
             # log-sum-exp in the *unshifted* frame, so a peer holding a
             # disjoint slice of the same token's top-k can merge with
             # o = sum_r softmax(lse_r) * o_r without knowing our max.
+            # `cols` (a list): collect the column for `store_blse_rows`.
             if not return_lse:
                 return
             lse_col = m + jnp.log(l_sum)
             if is_dcp_mode or lse_mask_empty:
                 kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
                 lse_col = jnp.where(kv_len > 0, lse_col, -jnp.inf)
-            store_blse(bo_sem_idx, batch_idx, lse_col)
+            if cols is not None:
+                cols.append((batch_idx, lse_col))
+            else:
+                store_blse(bo_sem_idx, batch_idx, lse_col)
+
+        # Lane-dense lse of a whole step at once: each token's [heads, 1]
+        # column into its own lane, then one transpose (exact moves), instead
+        # of a masked [heads, heads] max per token (`store_blse`).
+        rows_lse = (
+            return_lse
+            and lse_lane_dense
+            and not send
+            and num_q_heads <= 128
+            and num_q_heads % 8 == 0
+            and batch_size <= 128
+        )
+
+        def store_blse_rows(cols):
+            lanes = 128
+            lane = lax.broadcasted_iota(jnp.int32, (num_q_heads, lanes), 1)
+            acc = jnp.full((num_q_heads, lanes), -jnp.inf, jnp.float32)
+            for b, col in cols:
+                acc = jnp.where(lane == b, jnp.broadcast_to(col, acc.shape), acc)
+            if num_q_heads < lanes:
+                acc = jnp.concatenate(
+                    [acc, jnp.full((lanes - num_q_heads, lanes), -jnp.inf, acc.dtype)]
+                )
+            rows = jnp.transpose(acc)[:batch_size, :num_q_heads]
+            blse_x2_ref.at[bo_sem_idx][...] = rows
 
         # Wait for cur blocks if not ready yet
         wait_fetch_bq_batch(batch_start_seq_idx, bi_sem_idx)
@@ -3629,7 +3658,7 @@ def _attention_kernel(
             if return_lse:
                 _send_blse_batch(batch_start_seq_idx, bo_sem_idx, wait=True)
 
-        def pair_finish(k, par, p, l_sum, m, levers):
+        def pair_finish(k, par, p, l_sum, m, levers, cols=None):
             """PV, normalise and stores of token pair k (staged in slot par)."""
             h = num_q_heads
             for j in range(2):
@@ -3639,7 +3668,7 @@ def _attention_kernel(
                 m_j = m[j * h : (j + 1) * h]
                 out = attention_step2_pv(p_j, kv, l_j, levers)
                 store_out(bo_sem_idx, 2 * k + j, out)
-                write_blse(2 * k + j, m_j, l_j)
+                write_blse(2 * k + j, m_j, l_j, cols)
 
         def run_pairs(rows, levers):
             """Body lever "pair": QK of tokens 2k, 2k+1 stacked into one
@@ -3649,6 +3678,7 @@ def _attention_kernel(
             assert batch_size % 2 == 0
             h = num_q_heads
             prev = None
+            cols = [] if rows_lse else None
             for k in range(batch_size // 2):
                 par = k % 2
                 t0, t1 = 2 * k, 2 * k + 1
@@ -3683,10 +3713,12 @@ def _attention_kernel(
                 p = jnp.exp(s - m)
                 l_sum = jnp.sum(p, axis=1, keepdims=True)
                 if prev is not None:
-                    pair_finish(k - 1, *prev, levers)
+                    pair_finish(k - 1, *prev, levers, cols)
                 prev = (par, p, l_sum, m)
             assert prev is not None
-            pair_finish(batch_size // 2 - 1, *prev, levers)
+            pair_finish(batch_size // 2 - 1, *prev, levers, cols)
+            if cols is not None:
+                store_blse_rows(cols)
 
         def run_quad(rows, levers):
             """Decode lever "quad": the step's bsz tokens' QK scores stacked
