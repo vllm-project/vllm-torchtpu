@@ -906,6 +906,93 @@ def _sigmoid_gate_fp8_quant_5d_jax(
     )(*([rpa_5d] * num_kv_heads), *([qkv] * n_g_blks))
 
 
+def _sigmoid_gate_bf16_5d_jax(
+    attn_out: jax.Array,
+    qkv: jax.Array,
+    num_kv_heads: int,
+    q_per_kv: int,
+    head_dim: int,
+    row_offset: int = 0,
+    out_rows: int = 0,
+) -> jax.Array:
+    """Fuse RPAv3 5-D [kv, M, g, 2, hd] output + contiguous qkv gate -> BF16.
+
+    Pure-BF16 sibling of ``_sigmoid_gate_fp8_quant_5d_jax`` for load-time
+    de-interleaved ``qkv`` (``[Q, G, K, V]``). Reshaping ``attn_out`` back to
+    ``[num_kv_heads, M, q_per_kv // 2, 2, hd]`` lets XLA cancel the inverse
+    against RPAv3's ``prepare_outputs`` reshape, eliminating the 5-D transpose
+    copy, slice, and 5-D->2-D reshape with zero changes to RPAv3.
+    """
+    num_rows, out_w = attn_out.shape
+    eff_rows = num_rows if out_rows <= 0 else out_rows
+    pack = 2
+    g_cnt = q_per_kv // pack
+    # Double-buffered: rpa_5d(2B) + contiguous gate(2B) + y_bf16(2B) = 6B * 2 = 12B.
+    align_rows = math.gcd(eff_rows, row_offset) if row_offset > 0 else eff_rows
+    bm = _pick_bm(align_rows, out_w, 12)
+    if (
+        bm == 0
+        or row_offset < 0
+        or row_offset % bm != 0
+        or row_offset + eff_rows > num_rows
+    ):
+        raise ValueError(
+            f"Unsupported shape {attn_out.shape}, row_offset={row_offset}, "
+            f"out_rows={eff_rows} for fused_sigmoid_gate_bf16_5d_contig_slice."
+        )
+    g_blk_w = math.gcd(out_w, int(qkv.shape[1]))
+    n_g_blks = out_w // g_blk_w
+    if g_blk_w < _COL_ALIGN or g_blk_w % head_dim != 0 or n_g_blks > 8:
+        raise ValueError(
+            f"Unaligned contiguous gate layout qkv={qkv.shape}, out_w={out_w}, "
+            f"head_dim={head_dim} (gcd={g_blk_w}, n_blks={n_g_blks})."
+        )
+    g_start = n_g_blks
+    heads_per_blk = g_blk_w // head_dim
+    row_tile_start = row_offset // bm
+    rpa_5d = attn_out.reshape(num_rows, num_kv_heads, g_cnt, pack, head_dim).swapaxes(
+        0, 1
+    )
+
+    def _kernel(*refs):
+        akvs = [r[...] for r in refs[:num_kv_heads]]
+        g_refs = [r[...] for r in refs[num_kv_heads : num_kv_heads + n_g_blks]]
+        y_ref = refs[num_kv_heads + n_g_blks]
+        cols = []
+        for kv_idx, akv in enumerate(akvs):
+            for g in range(g_cnt):
+                for p in range(pack):
+                    h = kv_idx * q_per_kv + g * pack + p
+                    af = akv[:, g, p, :].astype(jnp.float32)
+                    gb = g_refs[h // heads_per_blk]
+                    ho = (h % heads_per_blk) * head_dim
+                    gf = gb[:, ho : ho + head_dim].astype(jnp.float32)
+                    # Match PyTorch bf16 `attn_output * torch.sigmoid(gate)` rounding.
+                    sig_bf = jax.nn.sigmoid(gf).astype(jnp.bfloat16).astype(jnp.float32)
+                    cols.append((af * sig_bf).astype(jnp.bfloat16))
+        y_ref[...] = jnp.concatenate(cols, axis=-1)
+
+    rpa_specs = [
+        pl.BlockSpec(
+            (None, bm, g_cnt, pack, head_dim),
+            lambda i, k=k: (k, row_tile_start + i, 0, 0, 0),
+        )
+        for k in range(num_kv_heads)
+    ]
+    gate_specs = [
+        pl.BlockSpec((bm, g_blk_w), lambda i, b=b: (row_tile_start + i, g_start + b))
+        for b in range(n_g_blks)
+    ]
+    return pl.pallas_call(
+        _kernel,
+        out_shape=jax.ShapeDtypeStruct((eff_rows, out_w), jnp.bfloat16),
+        grid=(eff_rows // bm,),
+        in_specs=rpa_specs + gate_specs,
+        out_specs=pl.BlockSpec((bm, out_w), lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
+    )(*([rpa_5d] * num_kv_heads), *([qkv] * n_g_blks))
+
+
 def _make_neox_swap_128(rotary_dim: int) -> np.ndarray:
     """Exact {0, 1} (128, 128) matrix swapping [0:half] <-> [half:rotary_dim]."""
     half = rotary_dim // 2
@@ -1134,6 +1221,7 @@ _fp8_dot_op: Callable[..., Any] | None = None
 _concat_rows_inplace_op: Callable[..., Any] | None = None
 _add_rmsnorm_pure_bf16_op: Callable[..., Any] | None = None
 _add_rmsnorm_ba_pure_bf16_op: Callable[..., Any] | None = None
+_sigmoid_gate_bf16_5d_contig_slice_op: Callable[..., Any] | None = None
 
 
 def _get_silu_mul_op() -> Callable[..., Any]:
@@ -1741,6 +1829,39 @@ def _get_add_rmsnorm_ba_pure_bf16_op() -> Callable[..., Any]:
 
         op.register_fake(_fake)
         _add_rmsnorm_ba_pure_bf16_op = op
+        return op
+
+
+def _get_sigmoid_gate_bf16_5d_contig_slice_op() -> Callable[..., Any]:
+    global _sigmoid_gate_bf16_5d_contig_slice_op
+    if _sigmoid_gate_bf16_5d_contig_slice_op is not None:
+        return _sigmoid_gate_bf16_5d_contig_slice_op
+    with _op_lock:
+        if _sigmoid_gate_bf16_5d_contig_slice_op is not None:
+            return _sigmoid_gate_bf16_5d_contig_slice_op
+        op = pallas.jax_op(
+            "pallas::fused_sigmoid_gate_bf16_5d_contig_slice",
+            _sigmoid_gate_bf16_5d_jax,
+        )
+
+        def _fake(
+            attn_out: torch.Tensor,
+            qkv: torch.Tensor,
+            num_kv_heads: int,
+            q_per_kv: int,
+            head_dim: int,
+            row_offset: int,
+            out_rows: int,
+        ):
+            del qkv, num_kv_heads, q_per_kv, head_dim, row_offset
+            return torch.empty(
+                (out_rows, attn_out.shape[1]),
+                dtype=torch.bfloat16,
+                device=attn_out.device,
+            )
+
+        op.register_fake(_fake)
+        _sigmoid_gate_bf16_5d_contig_slice_op = op
         return op
 
 
@@ -3411,6 +3532,7 @@ def _wrap_bf16_gqa_attention(
     g_blk_w = math.gcd(q_size, total_out) if (q_size > 0 and total_out > 0) else 0
 
     gqa_pre_attn_op: Callable[..., Any] | None = None
+    sigmoid_gate_5d_op: Callable[..., Any] | None = None
     qk_eps = 0.0
     qk_is_gemma = False
     rotary_dim = 0
@@ -3468,6 +3590,8 @@ def _wrap_bf16_gqa_attention(
             qk_is_gemma = q_is_gemma
             rotary_dim = r_dim
             gqa_pre_attn_op = _get_gqa_qk_norm_rope_5d_op()
+            if _pick_bm(_ROW_ALIGN, o_in_dim, 12) > 0:
+                sigmoid_gate_5d_op = _get_sigmoid_gate_bf16_5d_contig_slice_op()
 
     if gqa_pre_attn_op is None and not (enable_split_m and reduce_results):
         return False
@@ -3517,14 +3641,40 @@ def _wrap_bf16_gqa_attention(
         if not used_fused_pre:
             q, k, v, gate = attn_m._project_qkv_gate(qkv, positions)
         attn_output = attn_m.attn(q, k, v)
+        can_5d_post = (
+            sigmoid_gate_5d_op is not None
+            and gate is not None
+            and _can_run_fused_rows(attn_output, max(min_rows, _COL_ALIGN))
+            and attn_output.shape[0] % _COL_ALIGN == 0
+            and attn_output.shape[1] == o_in_dim
+            and attn_output.dtype == torch.bfloat16
+            and qkv.ndim == 2
+            and qkv.shape[0] == attn_output.shape[0]
+            and qkv.shape[1] == total_out
+            and qkv.dtype == torch.bfloat16
+        )
         if (
             split_out_slot[0] is not None
             and reduce_results
             and attn_output.ndim == 2
             and isinstance(attn_output.shape[0], int)
-            and attn_output.shape[0] % 256 == 0
+            and attn_output.shape[0] % (2 * _COL_ALIGN) == 0
         ):
-            h0 = _split_m_first_rows(attn_output.shape[0])
+            num_rows = attn_output.shape[0]
+            h0 = _split_m_first_rows(num_rows)
+            h1 = num_rows - h0
+            if can_5d_post and h0 % _COL_ALIGN == 0 and h1 % _COL_ALIGN == 0:
+                a0_in = sigmoid_gate_5d_op(
+                    attn_output, qkv, num_kv_heads, q_per_kv, head_dim, 0, h0
+                )
+                o0 = o_proj_m.quant_method.apply(o_proj_m, a0_in)
+                a0 = tensor_model_parallel_all_reduce(o0)
+                a1_in = sigmoid_gate_5d_op(
+                    attn_output, qkv, num_kv_heads, q_per_kv, head_dim, h0, h1
+                )
+                o1 = o_proj_m.quant_method.apply(o_proj_m, a1_in)
+                split_out_slot[0] = (a0, o1)
+                return a0
             a0_in = (
                 attn_output[:h0] * torch.sigmoid(gate[:h0])
                 if gate is not None
@@ -3540,7 +3690,17 @@ def _wrap_bf16_gqa_attention(
             o1 = o_proj_m.quant_method.apply(o_proj_m, a1_in)
             split_out_slot[0] = (a0, o1)
             return a0
-        if gate is not None:
+        if can_5d_post:
+            attn_output = sigmoid_gate_5d_op(
+                attn_output,
+                qkv,
+                num_kv_heads,
+                q_per_kv,
+                head_dim,
+                0,
+                attn_output.shape[0],
+            )
+        elif gate is not None:
             attn_output = attn_output * torch.sigmoid(gate)
         output, _ = o_proj_m(attn_output)
         return output
@@ -3551,6 +3711,7 @@ def _wrap_bf16_gqa_attention(
     attn_m._tpu_split_m_in_slot = split_in_slot
     attn_m._tpu_split_m_out_ready = reduce_results
     attn_m._tpu_gqa_fused_pre_attn_enabled = bool(gqa_pre_attn_op is not None)
+    attn_m._tpu_bf16_gqa_fused_post_attn_enabled = bool(sigmoid_gate_5d_op is not None)
     return True
 
 

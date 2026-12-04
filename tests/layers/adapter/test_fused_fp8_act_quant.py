@@ -934,6 +934,18 @@ def test_bf16_gqa_pre_attn_patch_parity_and_guards(monkeypatch):
         return qkv[:, :qs], qkv[:, 2 * qs : 2 * qs + kvs], qkv[:, 2 * qs + kvs :]
 
     monkeypatch.setattr(mod, "_get_gqa_qk_norm_rope_5d_op", lambda: _fake_pre_op)
+    post_calls = []
+
+    def _fake_post_op(attn_out, qkv, nkv, qpk, hd, row_offset, out_rows):
+        post_calls.append((attn_out.shape, qkv.shape, nkv, qpk, hd, row_offset, out_rows))
+        qs = nkv * qpk * hd
+        a_sl = attn_out[row_offset : row_offset + out_rows]
+        g_sl = qkv[row_offset : row_offset + out_rows, qs : 2 * qs]
+        return a_sl * torch.sigmoid(g_sl)
+
+    monkeypatch.setattr(
+        mod, "_get_sigmoid_gate_bf16_5d_contig_slice_op", lambda: _fake_post_op
+    )
 
     for keep_layout in (False, True):
         attn = _make_bf16_gqa(keep_layout=keep_layout, seed=7)
@@ -957,6 +969,7 @@ def test_bf16_gqa_pre_attn_patch_parity_and_guards(monkeypatch):
         x_big = torch.randn((128, 256), dtype=torch.bfloat16)
         attn(torch.arange(128), x_big)
         assert pre_calls[-1] == (128, 1536, 2, 2, 128, 64, True)
+        assert post_calls[-1] == ((128, 512), (128, 1536), 2, 2, 128, 0, 128)
 
     # Draft models are skipped even when TPU_GQA_FUSED_PRE_ATTN=1
     class Qwen3MtpModel(torch.nn.Module):
@@ -1044,19 +1057,33 @@ def test_bf16_split_m_ar_overlap_parity_aux_and_guards(monkeypatch):
     assert torch.equal(gr_15, rr_15)
     assert ar_shapes == [(512, 256), (1024, 256)] * 6
 
-    # Combined G3a pre-attn + split-M wraps GQA once without double-wrapping
+    # Combined G3a pre-attn + N13a 5D post-attn + split-M wraps GQA once without double-wrapping
     monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "1")
     monkeypatch.setattr(
         mod,
         "_eval_gqa_rope_cos_sin_128",
         lambda rope, pos, qkv, m, rdim: None,
     )
+    split_post_calls = []
+
+    def _fake_split_post_op(attn_out, qkv, nkv, qpk, hd, row_offset, out_rows):
+        split_post_calls.append((row_offset, out_rows, nkv, qpk, hd))
+        qs = nkv * qpk * hd
+        a_sl = attn_out[row_offset : row_offset + out_rows]
+        g_sl = qkv[row_offset : row_offset + out_rows, qs : 2 * qs]
+        return a_sl * torch.sigmoid(g_sl)
+
+    monkeypatch.setattr(
+        mod, "_get_sigmoid_gate_bf16_5d_contig_slice_op", lambda: _fake_split_post_op
+    )
     combo = _make_bf16_stack()
     assert mod.patch_fused_fp8_mlp(combo) == 4  # 1 gqa_pre + 3 split_m layers
     assert combo.layers[1].self_attn._tpu_gqa_fused_pre_attn_enabled
+    assert combo.layers[1].self_attn._tpu_bf16_gqa_fused_post_attn_enabled
     gh_c, gr_c, _ = _run_stack(combo, x512, pos512)
     assert torch.equal(gh_c, ref_h)
     assert torch.equal(gr_c, ref_res)
+    assert split_post_calls == [(0, 256, 2, 2, 128), (256, 256, 2, 2, 128)]
 
     # All-or-nothing guard: ineligible layer leaves zero modules mutated
     monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
@@ -1154,3 +1181,67 @@ def test_bf16_fused_add_rmsnorm_and_k4a_ba_parity(monkeypatch):
     monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "0")
     off_m = _make_bf16_stack()
     assert mod.patch_fused_fp8_mlp(off_m) == 0
+
+
+def test_bf16_gqa_sigmoid_gate_5d_asymmetric_and_guards(monkeypatch):
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "off")
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_MIN_ROWS", "256")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_FIRST_PCT", "44")
+    monkeypatch.setenv("TPU_BF16_FUSED_ADD_RMSNORM", "0")
+    monkeypatch.setattr(mod, "tensor_model_parallel_all_reduce", lambda x: x)
+    monkeypatch.setattr(
+        mod, "optimization_barrier_pair_op", lambda: (lambda a, b: (a, b))
+    )
+    monkeypatch.setattr(
+        mod, "_get_concat_rows_inplace_op", lambda: (lambda a, b: torch.cat((a, b), 0))
+    )
+    monkeypatch.setattr(
+        mod,
+        "_eval_gqa_rope_cos_sin_128",
+        lambda rope, pos, qkv, m, rdim: None,
+    )
+
+    calls = []
+
+    def _fake_post(attn_out, qkv, nkv, qpk, hd, row_offset, out_rows):
+        calls.append((attn_out.shape[0], row_offset, out_rows))
+        qs = nkv * qpk * hd
+        return attn_out[row_offset : row_offset + out_rows] * torch.sigmoid(
+            qkv[row_offset : row_offset + out_rows, qs : 2 * qs]
+        )
+
+    monkeypatch.setattr(
+        mod, "_get_sigmoid_gate_bf16_5d_contig_slice_op", lambda: _fake_post
+    )
+
+    torch.manual_seed(29)
+    ref = _make_bf16_stack()
+    torch.manual_seed(29)
+    cand = _make_bf16_stack()
+    assert mod.patch_fused_fp8_mlp(cand) == 4
+
+    # Asymmetric split-M (M=1536 -> 512 + 1024): 0-ULP parity
+    x_asym = torch.randn((1536, 256), dtype=torch.bfloat16) * 0.25
+    pos_asym = torch.arange(1536)
+    rh, rr, _ = _run_stack(ref, x_asym, pos_asym)
+    gh, gr, _ = _run_stack(cand, x_asym, pos_asym)
+    assert torch.equal(gh, rh)
+    assert torch.equal(gr, rr)
+    assert calls == [(1536, 0, 512), (1536, 512, 1024)]
+
+    # M=64 (< 128 alignment floor) bypasses 5D post-attn op cleanly
+    calls.clear()
+    x64 = x_asym[:64]
+    rh64, rr64, _ = _run_stack(ref, x64, torch.arange(64))
+    gh64, gr64, _ = _run_stack(cand, x64, torch.arange(64))
+    assert torch.equal(gh64, rh64)
+    assert torch.equal(gr64, rr64)
+    assert calls == []
+
+    # TPU_GQA_FUSED_PRE_ATTN=0 does NOT attach BF16 5D post-attn op
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
+    no_gqa = _make_bf16_stack()
+    mod.patch_fused_fp8_mlp(no_gqa)
+    assert not no_gqa.layers[1].self_attn._tpu_bf16_gqa_fused_post_attn_enabled
