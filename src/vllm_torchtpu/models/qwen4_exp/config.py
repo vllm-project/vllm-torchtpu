@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
+from transformers.configuration_utils import SubConfigSpec
 from vllm.model_executor.models.config import Qwen4ExpForCausalLMConfig
 from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
@@ -59,9 +60,9 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
     """Qwen4Exp config under the Qwen4-MoE model type."""
 
     model_type = "qwen4_moe"
-    sub_configs_defaults: ClassVar[dict[str, type]] = {
-        "vision_config": Qwen4MoeVisionConfig,
-        "text_config": Qwen4MoeTextConfig,
+    sub_configs_defaults: ClassVar[dict[str, SubConfigSpec]] = {
+        "vision_config": SubConfigSpec(config_class=Qwen4MoeVisionConfig),
+        "text_config": SubConfigSpec(config_class=Qwen4MoeTextConfig),
     }
 
 
