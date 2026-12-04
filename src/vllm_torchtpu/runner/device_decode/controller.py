@@ -395,7 +395,12 @@ class DeviceDecodeController:
         writes the slot rows that changed."""
         if self.slots is None:
             return
-        self._logits_processor_reqs.difference_update(scheduler_output.finished_req_ids)
+        # Finished and preempted requests leave, as their slots do. A
+        # preempted request comes back as a new request when it resumes.
+        self._logits_processor_reqs.difference_update(
+            scheduler_output.finished_req_ids
+            | (scheduler_output.preempted_req_ids or set())
+        )
         for new_req in scheduler_output.scheduled_new_reqs:
             params = new_req.sampling_params
             if params is not None and (params.min_p > 0.0 or params.logit_bias):
@@ -752,6 +757,7 @@ class DeviceDecodeController:
         idx_np = np.full(config.max_num_reqs, config.null_slot, dtype=np.int32)
         with r._precompile_timed("device_decode_dry_steps"), torch.no_grad():
             for shape in shapes:
+                idx_np.fill(config.null_slot)
                 idx_np[: shape.num_reqs] = 0
                 r._wait_input_staging_fence()
                 idx_mapping = torch.from_numpy(idx_np.copy()).to(r.device)
@@ -1129,12 +1135,19 @@ def _head_mismatch(
     vocab_size = scores.logits.shape[-1]
     rows = np.flatnonzero(got != want)
     if rows.size:
+        # A token outside the vocabulary has no score to tie on. Report its
+        # row before checking the others, which may be ties.
         outside = rows[(got[rows] < 0) | (got[rows] >= vocab_size)]
-        row_scores = scores.score_rows(rows) if not outside.size else None
+        if outside.size:
+            row = int(outside[0])
+            return (
+                f"request row {row} sampled token {int(got[row])} on the "
+                f"device and {int(want[row])} on the stock path, not a tie",
+                True,
+            )
+        row_scores = scores.score_rows(rows)
         for i, row in enumerate(rows.tolist()):
-            if row_scores is None or not _is_tie(
-                row_scores[i], int(got[row]), int(want[row])
-            ):
+            if not _is_tie(row_scores[i], int(got[row]), int(want[row])):
                 return (
                     f"request row {row} sampled token {int(got[row])} on the "
                     f"device and {int(want[row])} on the stock path, not a tie",
