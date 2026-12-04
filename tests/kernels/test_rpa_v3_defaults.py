@@ -60,6 +60,7 @@ def test_shared_prefix_decode_env_default_and_block_sizes():
         (jnp.float8_e4m3fn, 1664, 13312),
         (jnp.float8_e4m3fn, 1792, 14336),
         (jnp.bfloat16, 800, 8000),
+        (jnp.bfloat16, 832, 7488),
         (jnp.bfloat16, 1024, 8192),
     ],
 )
@@ -99,13 +100,14 @@ def test_small_static_verify_reuses_decode_tiling(kv_dtype, page_size, expected_
             case=rpa_v3.RpaCase.PREFILL,
             static_q_len=64,
         )
-        assert big["bq_sz"] >= 256
+        assert big["bq_sz"] >= 192
 
 
 @pytest.mark.parametrize(
     ("kv_dtype", "page_size", "expected_decode", "expected_mixed"),
     [
-        (jnp.bfloat16, 800, (1, 8000, 1, 800), (512, 1600, 128, 800)),
+        (jnp.bfloat16, 800, (1, 8000, 1, 800), (192, 6400, 64, 1280)),
+        (jnp.bfloat16, 832, (1, 7488, 1, 832), (256, 6656, 64, 512)),
         (jnp.bfloat16, 1024, (1, 8192, 1, 1024), (512, 2048, 128, 1024)),
         (jnp.float8_e4m3fn, 1600, (1, 12800, 1, 1600), (256, 6400, 128, 1280)),
         (jnp.float8_e4m3fn, 1664, (1, 13312, 1, 1664), (256, 6656, 128, 512)),
@@ -714,3 +716,155 @@ def test_p1664_4page_512_promotion_guards():
             case=rpa_v3.RpaCase.MIXED,
         )
         assert (f32_q["bkv_sz"], f32_q["bkv_csz"]) == (3328, 1664)
+
+
+@pytest.mark.parametrize(
+    ("page_size", "expected_base", "expected_opt"),
+    [
+        (800, (512, 1600, 128, 800), (192, 6400, 64, 1280)),
+        (832, (512, 1664, 128, 832), (256, 6656, 64, 512)),
+    ],
+)
+def test_bf16_8page_promotion_guards(page_size, expected_base, expected_opt):
+    """Verify BF16 8-page promotion guards and small-bucket divisibility."""
+    with mock.patch.object(rpa_v3, "get_tpu_version", return_value=7):
+
+        def _tup(d):
+            return (d["bq_sz"], d["bkv_sz"], d["bq_csz"], d["bkv_csz"])
+
+        opt = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            12,
+            2,
+            256,
+            page_size,
+            16384,
+            128,
+            328,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert _tup(opt) == expected_opt
+
+        # Short max_kv (< 8 pages) stays on 2-page baseline.
+        short = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            12,
+            2,
+            256,
+            page_size,
+            2048,
+            32,
+            7,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert _tup(short) == expected_base
+
+        # Wider KV or Q head counts stay on 2-page baseline for VMEM headroom.
+        wide_kv = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            12,
+            4,
+            256,
+            page_size,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert (wide_kv["bkv_sz"], wide_kv["bkv_csz"]) == expected_base[1::2]
+        wide_q = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            16,
+            2,
+            256,
+            page_size,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert _tup(wide_q) == expected_base
+
+        # Disabling allow_blocked_bf16 or using float32 queries stays on baseline.
+        no_blk = rpa_v3.get_default_block_sizes(
+            jnp.bfloat16,
+            jnp.bfloat16,
+            12,
+            2,
+            256,
+            page_size,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+            allow_blocked_bf16=False,
+        )
+        assert _tup(no_blk) == expected_base
+        f32_q = rpa_v3.get_default_block_sizes(
+            jnp.float32,
+            jnp.bfloat16,
+            12,
+            2,
+            256,
+            page_size,
+            8192,
+            32,
+            100,
+            case=rpa_v3.RpaCase.MIXED,
+        )
+        assert _tup(f32_q) == expected_base
+
+        # Small and large serving buckets preserve exact divisibility invariants.
+        for mnt in (
+            1,
+            8,
+            16,
+            24,
+            32,
+            48,
+            64,
+            96,
+            128,
+            192,
+            256,
+            384,
+            512,
+            1024,
+            16640,
+            19200,
+        ):
+            d = rpa_v3.get_default_block_sizes(
+                jnp.bfloat16,
+                jnp.bfloat16,
+                12,
+                2,
+                256,
+                page_size,
+                mnt,
+                128,
+                328,
+                case=rpa_v3.RpaCase.MIXED,
+            )
+            assert d["bq_csz"] > 0 and d["bq_sz"] % d["bq_csz"] == 0
+            assert d["bkv_sz"] == 8 * page_size and d["bkv_sz"] % d["bkv_csz"] == 0
+
+    # VMEM estimator reflects skip_bkv_stride_pad=True saving exactly 1/3 of bkv.
+    padded = rpa_v3.get_vmem_estimate_bytes(
+        2, 6, 256, 256, 8 * page_size, jnp.bfloat16, jnp.bfloat16, jnp.bfloat16
+    )
+    unpadded = rpa_v3.get_vmem_estimate_bytes(
+        2,
+        6,
+        256,
+        256,
+        8 * page_size,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        jnp.bfloat16,
+        skip_bkv_stride_pad=True,
+    )
+    assert padded - unpadded == 2 * (8 * page_size) * 2 * 256 * 2

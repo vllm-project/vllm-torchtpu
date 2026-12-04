@@ -251,13 +251,15 @@ def get_vmem_estimate_bytes(
     q_dtype,
     kv_dtype,
     out_dtype=jnp.float32,
+    *,
+    skip_bkv_stride_pad: bool = False,
 ):
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
     out_packing = get_dtype_packing(out_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
     bkv_stride = cdiv(actual_num_kv_heads * 2, kv_packing)
-    if has_bank_conflicts(bkv_stride):
+    if not skip_bkv_stride_pad and has_bank_conflicts(bkv_stride):
         bkv_stride += 1
     head_dim = align_to(actual_head_dim, 128)
 
@@ -2670,6 +2672,7 @@ def get_default_block_sizes(
                     else page_size,
                     max_kv,
                 )
+                bf16_8p_q: tuple[int, int] | None = None
                 if page_size % 128 == 0:
                     target_csz = 512 if kv_packing >= 4 else 1024
                     cand = min(target_csz, bkv_sz)
@@ -2708,9 +2711,46 @@ def get_default_block_sizes(
                                 bkv_sz = cand_bkv
                                 bkv_csz = cand_csz
                                 break
-                q_budget = 2048 if (bkv_csz > 1024 or bkv_csz < 800) else 4096
-                bq_sz = min(q_budget // num_q_heads_per_kv_head, max_q // 2)
-                bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
+                    elif (
+                        allow_blocked_bf16
+                        and kv_packing == 2
+                        and q_dtype == jnp.bfloat16
+                        and page_size >= 512
+                        and actual_num_kv_heads <= 2
+                        and actual_num_q_heads <= 12
+                        and num_q_heads_per_kv_head <= 8
+                        and 8 * page_size <= max_kv
+                        and (
+                            8 * page_size * num_kv_heads_x2 * head_dim * 4 // kv_packing
+                        )
+                        <= 13 * 1024 * 1024
+                    ):
+                        # Promote non-128-aligned BF16 KV pages (e.g. p=800 ->
+                        # 6400/1280 and p=832 -> 6656/512 blocked online
+                        # softmax) to 8-page 128-lane-aligned tiling paired
+                        # with unpadded bkv_stride=2 on TPU v7x.
+                        cand_bkv_8p = 8 * page_size
+                        if cand_bkv_8p % 512 == 0 and cand_bkv_8p // 512 > 8:
+                            bkv_sz = cand_bkv_8p
+                            bkv_csz = 512
+                            bf16_8p_q = (256, 64)
+                        else:
+                            for cand_csz in range(1536, 767, -128):
+                                if (
+                                    cand_bkv_8p % cand_csz == 0
+                                    and 2 <= cand_bkv_8p // cand_csz <= 8
+                                ):
+                                    bkv_sz = cand_bkv_8p
+                                    bkv_csz = cand_csz
+                                    bf16_8p_q = (192, 64)
+                                    break
+                if bf16_8p_q is not None:
+                    bq_sz = min(bf16_8p_q[0], max_q // 2)
+                    bq_csz = min(bf16_8p_q[1], max_q // 2)
+                else:
+                    q_budget = 2048 if (bkv_csz > 1024 or bkv_csz < 800) else 4096
+                    bq_sz = min(q_budget // num_q_heads_per_kv_head, max_q // 2)
+                    bq_csz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
         case _:
             raise NotImplementedError(f"Unsupported {tpu_version=}.")
 
@@ -2926,8 +2966,24 @@ def ragged_paged_attention(
             pl.BlockSpec(memory_space=pltpu.HBM),
         ]
 
+        is_small_static_verify = (
+            case == RpaCase.PREFILL and static_q_len is not None and static_q_len <= 8
+        )
+        # On TPU v7x BF16 with 2 packed KV-head pairs (bkv_stride=2), padding
+        # bkv_stride to 3 inflates bkv_x2_ref VMEM by +50% (+12.5-13.0 MiB at
+        # 8-page bkv_sz). Keep bkv_stride=2 for 8-page prefill/mixed blocks so
+        # (192,6400,64,1280) and (256,6656,64,512) fit within 64 MiB VMEM with
+        # bit-exact outputs (0 ULP vs stride 3).
+        skip_bkv_stride_pad = (
+            tpu_version >= 7
+            and get_dtype_packing(kv_cache.dtype) == 2
+            and num_kv_heads_x2_per_kv_packing == 2
+            and case != RpaCase.DECODE
+            and not is_small_static_verify
+            and bkv_sz >= 8 * page_size
+        )
         bkv_stride = num_kv_heads_x2_per_kv_packing
-        if has_bank_conflicts(bkv_stride):
+        if not skip_bkv_stride_pad and has_bank_conflicts(bkv_stride):
             bkv_stride += 1
 
         use_blocked_bf16_acc = (
@@ -2956,6 +3012,7 @@ def ragged_paged_attention(
             q.dtype,
             kv_cache.dtype,
             acc_dtype,
+            skip_bkv_stride_pad=skip_bkv_stride_pad,
         )
         # Reserve ~1/3 of VMEM for XLA HLO register spill slots in prefill/mixed.
         num_q_bufs = (
