@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     FUSED_MOE_DECODE_EXACT_WIDTH: bool = False
     FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS: int = 0
+    FUSED_MOE_DECODE_KERNEL_AR2D_CHECK: bool = False
     FUSED_MOE_DECODE_KERNEL_PADDING_MASK: bool = False
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_NONEP_GATHER: str = "xla"
@@ -2099,6 +2100,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank holds the same bits. 0: never.
     "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS": env_nonnegative_int(
         "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS", 0
+    ),
+    # q38 ix-r2: at arming, check that AR2D's partners (mesh indices me ^ 1,
+    # me ^ 2, me ^ 4) are each device's chip mate and its chip's two direct ICI
+    # neighbours, from the EP group's device ids in mesh order, and log them.
+    # When they are not (the EP mesh is not in device-id order, e.g. rank order
+    # under PCP, DCP or MOE_FUSED_EP_SORTED_GATHER), the layers arm without
+    # AR2D. Compile-hashed through the op key.
+    "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK": env_bool(
+        "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK"
     ),
     # The fused MoE decode kernel zeroes the target model's padded rows itself
     # (hidden states and route weights from the real-row count, read from the

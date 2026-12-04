@@ -503,3 +503,37 @@ def test_qwen38_fallback_bf16_shared_expert_gated(monkeypatch):
     gate = 1 / (1 + np.exp(-(xf @ bf[2])))
     np.testing.assert_allclose(got, xf + gate * shared, rtol=5e-2, atol=5e-2)
     assert not np.allclose(got, xf + shared, rtol=5e-2, atol=5e-2)
+
+
+def test_ar2d_partners_follow_the_tray_only_in_device_id_order():
+    assert bridge.ar2d_partners(range(8))[:2] == ((1, 2, 4), (0, 3, 5))
+    assert bridge.ar2d_partner_problem(range(8)) is None
+    # A tpu7x host's EP-rank order (local ranks 0..7 on these devices): the
+    # mesh-index partners of device 0 land on chips 2 and 3.
+    problem = bridge.ar2d_partner_problem([0, 1, 4, 5, 6, 7, 2, 3])
+    assert problem is not None and "devices 4, 6 on chips 2, 3" in problem
+    assert "mate device" in bridge.ar2d_partner_problem([0, 2, 1, 3, 4, 5, 6, 7])
+    assert "distinct" in bridge.ar2d_partner_problem([0, 0, 2, 3, 4, 5, 6, 7])
+
+
+@pytest.mark.parametrize(
+    "order,want",
+    [((0, 1, 2, 3, 4, 5, 6, 7), True), ((0, 1, 4, 5, 6, 7, 2, 3), False)],
+    ids=["device_id_order", "rank_order"],
+)
+def test_ar2d_check_declines_misplaced_partners(monkeypatch, caplog, order, want):
+    from vllm_torchtpu.distributed import ep_mesh
+
+    devices = (0, 1, 4, 5, 6, 7, 2, 3)  # device id of each EP rank
+    monkeypatch.setattr(ep_mesh, "ep_device_ids", lambda: devices)
+    monkeypatch.setattr(
+        ep_mesh, "ep_rank_order", lambda: tuple(devices.index(d) for d in order)
+    )
+    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS", 64)
+    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK", False)
+    caplog.set_level("INFO", logger=bridge.logger.name)
+    assert bridge._ar2d_allowed(8, "target model")
+    monkeypatch.setattr(envs, "FUSED_MOE_DECODE_KERNEL_AR2D_CHECK", True)
+    assert bridge._ar2d_allowed(4, "target model")
+    assert bridge._ar2d_allowed(8, "target model") is want
+    assert f"mesh device ids {order}" in caplog.text
