@@ -2686,13 +2686,19 @@ def fused_conv1d_gdn(
 
         assert replay_meta is not None and must_materialize is not None
 
-        # Hoist PER_SEQ metadata outside jax.lax.cond for all non-batched_only
-        # paths so XLA CSEs the s32[batch] gathers once across all 48 layers
-        # (preserving N11b [F23-opt2]).
-        dr_per_seq_metadata = None
-        if not batched_only:
-            dr_per_seq_metadata = metadata.compute_per_seq_metadata(
-                cfg=_make_cfg(config.GDNMode.PER_SEQ),
+        def _compute_dr_per_seq_meta(
+            *,
+            use_2d_act: bool = False,
+            tile_size_override: int | None = None,
+            sub_chunk_size: int = 0,
+        ) -> memory_ref.MetadataRef:
+            return metadata.compute_per_seq_metadata(
+                cfg=_make_cfg(
+                    config.GDNMode.PER_SEQ,
+                    use_2d_act=use_2d_act,
+                    tile_size_override=tile_size_override,
+                    sub_chunk_size=sub_chunk_size,
+                ),
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
                 state_indices=state_indices,
@@ -2703,6 +2709,15 @@ def fused_conv1d_gdn(
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
             )
+
+        # Hoist PER_SEQ metadata outside jax.lax.cond for non-batched_only
+        # paths so XLA CSEs it once across all 48 layers. When the 2-D super-tile
+        # runs as its own primary branch (`can_2d_per_seq and can_2d_super`), the
+        # chunk=64 3-D fallback metadata is only needed inside `_exec_per_seq`, so
+        # build it lazily inside branch 0 instead of eagerly on every prefill.
+        dr_per_seq_metadata = None
+        if not batched_only and not (can_2d_per_seq and can_2d_super):
+            dr_per_seq_metadata = _compute_dr_per_seq_meta()
 
         def _run_deferred_batched(st_in, q_, b_, a_):
             # Keep zero_initialize_out intact (parity with _run_3d): 3-D
@@ -2761,7 +2776,11 @@ def fused_conv1d_gdn(
                     q3,
                     b3,
                     a3,
-                    precomputed_metadata=dr_per_seq_metadata,
+                    precomputed_metadata=(
+                        dr_per_seq_metadata
+                        if dr_per_seq_metadata is not None
+                        else _compute_dr_per_seq_meta()
+                    ),
                 )
                 if not is_shared and conv_state_shape is not None:
                     os2 = (os2[0].reshape(conv_state_shape), os2[1])
@@ -2810,22 +2829,10 @@ def fused_conv1d_gdn(
             use_mixed_direct_2d_rt = jnp.logical_and(has_pf, starts_ok_2d)
 
             dr_per_seq_2d_metadata = (
-                metadata.compute_per_seq_metadata(
-                    cfg=_make_cfg(
-                        config.GDNMode.PER_SEQ,
-                        use_2d_act=True,
-                        tile_size_override=super_tile_size,
-                        sub_chunk_size=mixed_tile_size,
-                    ),
-                    seq_lens=seq_lens,
-                    query_start_loc=query_start_loc,
-                    state_indices=state_indices,
-                    read_offsets=read_offsets,
-                    start_seq=distribution[0],
-                    end_seq=distribution[-1],
-                    ckpt_indices=ckpt_indices,
-                    prefill_ckpt_offsets=prefill_ckpt_offsets,
-                    prefill_ckpt_indices=prefill_ckpt_indices,
+                _compute_dr_per_seq_meta(
+                    use_2d_act=True,
+                    tile_size_override=super_tile_size,
+                    sub_chunk_size=mixed_tile_size,
                 )
                 if can_2d_super
                 else dr_per_seq_metadata

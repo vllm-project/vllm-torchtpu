@@ -147,6 +147,18 @@ def _stock_ref(cfg, **kwargs):
             64,
             64,
         ),
+        (
+            "k3_prefill_16640_super",
+            16640,
+            128,
+            [8192, 8448],
+            0,
+            2,
+            [4096, 4096],
+            [60, 61],
+            256,
+            256,
+        ),
     ],
 )
 def test_compute_per_seq_metadata_matches_stock_exact(
@@ -217,13 +229,14 @@ def test_compute_per_seq_metadata_matches_stock_exact(
         )
 
 
-def test_smem_metadata_eliminates_hlo_gathers_on_tpu():
+@pytest.mark.parametrize("max_tokens", [16384, 16640])
+def test_smem_metadata_eliminates_hlo_gathers_on_tpu(max_tokens: int):
     if jax.default_backend() != "tpu":
         pytest.skip("Requires TPU backend.")
-    cfg = _cfg(16384, chunk_size=64, tile_size=64)
+    cfg = _cfg(max_tokens, chunk_size=256, tile_size=256)
     max_seqs = 128
-    sl = jnp.asarray([16384] + [0] * (max_seqs - 1), dtype=jnp.int32)
-    qsl = _qsl([16384], max_seqs)
+    sl = jnp.asarray([max_tokens] + [0] * (max_seqs - 1), dtype=jnp.int32)
+    qsl = _qsl([max_tokens], max_seqs)
     si = jnp.arange(max_seqs, dtype=jnp.int32)
     ro = jnp.zeros((max_seqs,), dtype=jnp.int32)
     pco = jnp.full((max_seqs,), -1, dtype=jnp.int32)

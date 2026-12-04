@@ -19,10 +19,24 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.gdn.v3 import config, memory_ref
 
-# Bounds for the TPU SMEM tile-map builder (5 * 16384 * 4B = 320 KiB SMEM).
+# Bounds for the TPU SMEM tile-map builder (5 * max_tokens * 4B in SMEM).
 _SMEM_META_MIN_TOKENS = 64
 _SMEM_META_MAX_TOKENS = 16384
+_SMEM_META_MAX_TOKENS_CAP = 32768
 _SMEM_META_MAX_SEQS = 2048
+
+
+def _smem_meta_max_tokens() -> int:
+    """Return max token length fitting in TPU SMEM with scalar headroom."""
+    try:
+        smem_bytes = int(getattr(pltpu.get_tpu_info(), "smem_capacity_bytes", 0))
+    except Exception:
+        return _SMEM_META_MAX_TOKENS
+    if smem_bytes <= 0:
+        return _SMEM_META_MAX_TOKENS
+    # Reserve 128 KiB for per-seq input SMEM tables and compiler scalar scratch.
+    budget_tokens = max(_SMEM_META_MAX_TOKENS, (smem_bytes - 131072) // 20)
+    return min(_SMEM_META_MAX_TOKENS_CAP, budget_tokens)
 
 
 def _build_per_seq_tile_maps_smem(
@@ -322,7 +336,7 @@ def compute_per_seq_metadata(
 
     use_smem_kernel = (
         jax.default_backend() == "tpu"
-        and _SMEM_META_MIN_TOKENS <= max_tokens <= _SMEM_META_MAX_TOKENS
+        and _SMEM_META_MIN_TOKENS <= max_tokens <= _smem_meta_max_tokens()
         and 1 <= max_seqs <= _SMEM_META_MAX_SEQS
         and cfg.chunk_size > 0
         and query_start_loc.dtype == jnp.int32
