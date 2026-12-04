@@ -36,8 +36,14 @@ entries (``validation/``). Every other engine keeps main's behaviour.
   setting is unset, on exactly the validation entries' legs
   (:func:`is_fused_kernel_leg`) and off on every other engine.
 
+- The fused GDN gated norm + FP8 output projection (setting
+  ``fused_gdn_norm_quant``): when the setting is unset, on exactly the
+  validation entries' legs and off on every other engine and on any engine
+  with LoRA.
+
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
-from here as well (:func:`maybe_install_fused_qk_norm_rope`).
+from here as well (:func:`maybe_install_fused_qk_norm_rope`,
+:func:`maybe_install_fused_gdn_norm_quant`).
 """
 
 from __future__ import annotations
@@ -188,12 +194,18 @@ def fused_qk_norm_rope(vllm_config: VllmConfig, log: bool = True) -> bool:
 
 def fused_kernel_cache_factors(vllm_config: VllmConfig) -> dict[str, bool]:
     """The fused kernels' on/off decisions for this engine, for the TPU
-    compile-cache key. Each layer takes its decision when it is built, outside
-    tracing, so the traced program depends on it while neither the config
-    hash nor the traced files show it. Empty for other models."""
+    compile-cache key. Each decision is taken outside tracing: an attention
+    layer's when it is built (:func:`fused_qk_norm_rope`), the GDN layers'
+    when vLLM's loader finishes the model (:func:`fused_gdn_norm_quant`, in
+    ``ops/gated_norm_quant_op.route_loaded_model``). The traced program
+    depends on them while neither the config hash nor the traced files show
+    them. Empty for other models."""
     if not settings.is_qwen3_5(vllm_config.model_config):
         return {}
-    return {"fused_qk_norm_rope": fused_qk_norm_rope(vllm_config, log=False)}
+    return {
+        "fused_gdn_norm_quant": fused_gdn_norm_quant(vllm_config, log=False),
+        "fused_qk_norm_rope": fused_qk_norm_rope(vllm_config, log=False),
+    }
 
 
 def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
@@ -217,6 +229,70 @@ def maybe_install_fused_qk_norm_rope(model_config) -> bool | None:
     return None
 
 
+def _refuse_fused_gdn_norm_quant_with_lora(
+    vllm_config: VllmConfig, chosen: bool | None
+) -> None:
+    """Refuse ``fused_gdn_norm_quant: true`` on an engine with LoRA: the fused
+    projection reads ``out_proj``'s weight and never calls ``out_proj``, so
+    the LoRA layer vLLM wraps around ``out_proj`` after loading would be
+    skipped without an error. The config hook calls this at engine start."""
+    if chosen and vllm_config.lora_config is not None:
+        raise ValueError(
+            f"additional_config[{settings.SECTION!r}]"
+            "['fused_gdn_norm_quant'] is true, but the engine serves LoRA "
+            "adapters: the fused GDN output projection never calls "
+            "out_proj, so an adapter on out_proj would be dropped. Unset "
+            "it or serve without LoRA."
+        )
+
+
+def fused_gdn_norm_quant(vllm_config: VllmConfig, log: bool = True) -> bool:
+    """Whether the engine runs the fused GDN gated norm + FP8 output
+    projection (setting ``fused_gdn_norm_quant``; unset:
+    :func:`is_fused_kernel_leg`). An engine with LoRA does not: unset, the
+    setting is then off; set to true, it is refused
+    (:func:`_refuse_fused_gdn_norm_quant_with_lora`, at engine start).
+    ``log=False`` skips the log lines that say the kernel is off."""
+    chosen = settings.get(vllm_config).fused_gdn_norm_quant
+    _refuse_fused_gdn_norm_quant_with_lora(vllm_config, chosen)
+    if vllm_config.lora_config is not None:
+        if log and chosen is None and settings.is_qwen3_5(vllm_config.model_config):
+            logger.info_once(
+                "Qwen3.5 fused GDN gated norm + FP8 output projection off: the "
+                "engine serves LoRA adapters, which the fused projection would "
+                "skip."
+            )
+        return False
+    return _fused_kernel_on(
+        vllm_config,
+        chosen,
+        "fused_gdn_norm_quant",
+        "fused GDN gated norm + FP8 output projection",
+        log,
+    )
+
+
+def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
+    """Wrap vLLM's post-load processing for the fused GDN gated norm + FP8
+    output projection (``ops/gated_norm_quant_op.install_after_loading``) in
+    a Qwen3.5 engine. The wrapper is inert unless :func:`fused_gdn_norm_quant`
+    holds for the engine config a model is loaded under.
+
+    Registered as a model-specific patch (``patch_registry``). Returns False
+    until a Qwen3.5 model config is available, so other models, Qwen3-Next
+    (which shares the GDN layer class) among them, never install it.
+    """
+    if getattr(model_config, "architectures", None) is None:
+        return False
+    if not settings.is_qwen3_5(model_config):
+        return False
+    # Imported here: the bridge imports this module for the rule.
+    from vllm_torchtpu.models.qwen3_5.ops import gated_norm_quant_op as bridge
+
+    bridge.install_after_loading()
+    return None
+
+
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:
     """Fill the Qwen3.5 TPU serving defaults the user did not set."""
     calibrated = _is_calibrated(vllm_config.model_config)
@@ -232,6 +308,10 @@ class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):
         # Fails at engine start on a qwen3_5 or tpu_* section this build does
         # not read, so a Qwen3.5 deployment never runs silently without it.
         additional_config_sections.check(vllm_config.additional_config)
-        # Fails at engine start on an unknown setting or a wrongly typed value.
-        settings.get(vllm_config)
+        # Fails at engine start on an unknown setting or a wrongly typed value,
+        # and on a setting that cannot run on this engine.
+        qwen3_5_settings = settings.get(vllm_config)
+        _refuse_fused_gdn_norm_quant_with_lora(
+            vllm_config, qwen3_5_settings.fused_gdn_norm_quant
+        )
         apply_serving_defaults(vllm_config)

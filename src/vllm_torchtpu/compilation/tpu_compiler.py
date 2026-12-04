@@ -457,9 +457,10 @@ def compute_tpu_compilation_hash(vllm_config: VllmConfig) -> str:
         # Read when the quantize kernels are traced, and set by a model's
         # numerics rule rather than by the config, so hash its value.
         "quantize_reciprocal_scale": quantized_matmul_util.RECIPROCAL_SCALE,
-        # Qwen3.5's fused kernels are armed per layer when the model is built,
-        # outside tracing, from a setting or the default rule in
-        # models/qwen3_5/hooks.py (checkpoint, chip, KV role, layout), so
+        # Qwen3.5's fused kernels are armed per layer when the model is built
+        # (q/k norm + rope) or loaded (GDN gated norm + FP8), outside tracing,
+        # from a setting or the default rule in models/qwen3_5/hooks.py
+        # (checkpoint, chip, KV role, layout; LoRA for the GDN kernel), so
         # hash the outcome, as for the GDN checkpoint gate above.
         "qwen3_5_fused_kernels": qwen3_5_hooks.fused_kernel_cache_factors(vllm_config),
         "scheduler": {

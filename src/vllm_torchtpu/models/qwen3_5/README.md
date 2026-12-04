@@ -52,6 +52,7 @@ that needs it:
 
 | Setting | Type | Default | What it does |
 | --- | --- | --- | --- |
+| `fused_gdn_norm_quant` | bool or null | null: on on the validation entries' legs, off elsewhere and with LoRA | `true` computes the GDN layers' gated norm and the out_proj's FP8 quantization in one kernel and runs the FP8 matmul on its rows, on any Qwen3.5 engine (refused at engine start with LoRA; loading raises on a GDN layer the kernel cannot serve); `false` keeps `RMSNormGated` and the FP8 linear. See [Fused kernels](#fused-kernels). |
 | `fused_qk_norm_rope` | bool or null | null: on on the validation entries' legs, off elsewhere | `true` runs the attention layers' gated q split, q/k norms and rope as one kernel on any Qwen3.5 engine; `false` keeps vLLM's eager path. See [Fused kernels](#fused-kernels). |
 
 Each change that adds a setting adds its row here.
@@ -85,6 +86,36 @@ vLLM's path unless the setting is `true`.
   heads per device run the fused q/k norm + rope + gate kernel.` when it
   runs; `Qwen3.5 fused q/k norm + rope off: ...` on a Qwen3.5 engine where
   the default leaves it off.
+
+### GDN gated norm + FP8 output projection (`fused_gdn_norm_quant`)
+
+- **What it fuses:** each GDN layer's `RMSNormGated` (`rmsnorm(o) * w *
+  silu(z)`) and its out_proj's per-token FP8 quantization, in one Pallas call
+  (`kernels/gated_norm_quant/`, bridge `ops/gated_norm_quant_op.py`); the
+  FP8 matmul then runs on the kernel's rows and the TP all-reduce follows as
+  in `out_proj`. The bridge sets the GDN layer's `fused_output_projection`
+  hook after the weights load.
+- **Numerics:** the normed rows are rounded to bf16, as `RMSNormGated`
+  returns them, and quantized by `quantize_block`, the fp8 linear's own
+  quantization, so on the host the rows, scales and outputs equal the
+  unfused path's bit for bit.
+- **When the model keeps `RMSNormGated` + the FP8 linear:** an engine with
+  LoRA (the fused projection never calls `out_proj`, so it would skip a LoRA
+  adapter), a model without GDN layers, or, with the setting unset, a GDN
+  layer the kernel cannot serve (a non-silu or gate-first norm, a grouped
+  norm, an out_proj that is not per-channel FP8 in the (k, n) layout, has a
+  bias, or runs W8A16 under `TPU_FP8_LINEAR_W8A16_MAX_ROWS`). One log line
+  names the layer and the reason. Steps of fewer than 16 rows compute the
+  same values with the JAX reference inside the op.
+- **An explicit `true` does not fall back:** with LoRA it is refused at
+  engine start, and a GDN layer the kernel cannot serve raises
+  `NotImplementedError` at load, naming the layer and the reason. A model
+  without GDN layers is left alone.
+- **Log lines:** `[GDN] <n> layers run the gated norm and out_proj fp8
+  quantization as one kernel` when it runs; `[GDN] Fused gated norm + FP8
+  quantization not used: <layer>: <reason>.` when a layer keeps the unfused
+  path; `Qwen3.5 fused GDN gated norm + FP8 output projection off: ...` on a
+  Qwen3.5 engine where the default leaves it off.
 
 ## Production Configs
 

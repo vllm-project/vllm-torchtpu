@@ -104,6 +104,7 @@ class TestTpuCompilerCache:
         kv_role=None,
         tp=1,
         dcp=1,
+        lora=False,
         qwen3_5=None,
     ):
         return SimpleNamespace(
@@ -137,6 +138,7 @@ class TestTpuCompilerCache:
             kv_transfer_config=(
                 None if kv_role is None else SimpleNamespace(kv_role=kv_role)
             ),
+            lora_config=SimpleNamespace() if lora else None,
             additional_config={} if qwen3_5 is None else {"qwen3_5": qwen3_5},
             speculative_config=None,
         )
@@ -218,6 +220,74 @@ class TestTpuCompilerCache:
         assert leg_by_rule != leg_set_off
         assert plain_by_rule != plain_set_on
         assert leg_by_rule == leg_set_on
+
+    def test_tpu_hash_covers_the_fused_gdn_norm_quant_decision(self, monkeypatch):
+        """The GDN output projections take the fused gated norm + FP8 kernel
+        when vLLM's loader finishes the model, outside tracing
+        (ops/gated_norm_quant_op.route_loaded_model), by the setting or the
+        default rule in models/qwen3_5/hooks.py, which reads the KV role and
+        LoRA. Among engines that differ only in the KV role, LoRA and the
+        setting, two get the same key exactly when the loader routes both or
+        neither, and an engine's key is the same each time it is computed."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.models.qwen3_5 import hooks
+        from vllm_torchtpu.models.qwen3_5.ops import gated_norm_quant_op
+
+        monkeypatch.setattr(hooks, "_chip_family", lambda: "7x")
+        # Every GDN layer can take the kernel, so the loader routes exactly
+        # when the engine's decision holds.
+        monkeypatch.setattr(
+            gated_norm_quant_op, "install_if_supported", lambda model, strict: 1
+        )
+
+        def engine(kv_role, lora=False, **gdn):
+            # TP8 + DCP4 is a validation entry's decode leg layout. The q/k
+            # decision is pinned on, so only the GDN decision can differ.
+            return self._config(
+                architecture="Qwen3_5MoeForConditionalGeneration",
+                kv_role=kv_role,
+                tp=8,
+                dcp=4,
+                lora=lora,
+                qwen3_5={"fused_qk_norm_rope": True, **gdn},
+            )
+
+        engines = {
+            # By the rule: on for the decode leg (kv_consumer); off for a
+            # prefill leg (kv_producer) at the same layout, and with LoRA.
+            "decode": engine("kv_consumer"),
+            "prefill": engine("kv_producer"),
+            "decode_lora": engine("kv_consumer", lora=True),
+            # By the setting.
+            "decode_set_on": engine("kv_consumer", fused_gdn_norm_quant=True),
+            "decode_set_off": engine("kv_consumer", fused_gdn_norm_quant=False),
+            "prefill_set_on": engine("kv_producer", fused_gdn_norm_quant=True),
+        }
+        routed, keys = {}, {}
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            for name, config in engines.items():
+                monkeypatch.setattr(
+                    gated_norm_quant_op, "get_current_vllm_config", lambda c=config: c
+                )
+                model = torch.nn.Module()
+                routed[name] = gated_norm_quant_op.route_loaded_model(model) > 0
+                keys[name] = compute_tpu_compilation_hash(config)
+                assert compute_tpu_compilation_hash(config) == keys[name]
+
+        assert routed == {
+            "decode": True,
+            "prefill": False,
+            "decode_lora": False,
+            "decode_set_on": True,
+            "decode_set_off": False,
+            "prefill_set_on": True,
+        }
+        for a in engines:
+            for b in engines:
+                assert (keys[a] == keys[b]) == (routed[a] == routed[b]), (a, b)
 
     def test_tpu_hash_covers_the_quantize_scale_form(self, monkeypatch):
         """The reciprocal-scale flag changes the traced quantize graph without
