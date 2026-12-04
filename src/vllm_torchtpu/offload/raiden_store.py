@@ -167,9 +167,14 @@ class HostStoreTuning:
       one copy per KV array. The fresh blocks are aligned only when one KV
       cache group is offloaded; with more (attention plus Mamba, say) they
       keep allocation order (logged once) and only the copy order applies.
+    - contiguous_alloc_scan_factor: the scheduler's block pool hands out fresh
+      blocks as the longest runs of consecutive ids among the oldest
+      min(factor x n, max(n, write-back window)) free blocks
+      (`contiguous_alloc`); <= 1 leaves the pool alone.
     """
 
     host_order_dma: bool = False
+    contiguous_alloc_scan_factor: int = 1
 
     @classmethod
     def from_extra_config(cls, extra_config: Mapping[str, Any]) -> HostStoreTuning:

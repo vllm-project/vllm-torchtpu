@@ -11,8 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Raiden host-store tuning keys (`HostStoreTuning`): parsing and host-order
-DMA."""
+"""Raiden host-store tuning keys (`HostStoreTuning`): parsing, host-order
+DMA and consecutive-run block allocation."""
 
 from types import SimpleNamespace
 
@@ -24,6 +24,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
+    FreeKVCacheBlockQueue,
+    KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
 )
@@ -40,6 +42,7 @@ from tests.offload.test_raiden_store_offload import (
     make_manager,
     sub_hashes,
 )
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 from vllm_torchtpu.offload.raiden_store import (
     HostStoreTuning,
@@ -52,17 +55,49 @@ def test_defaults_are_off():
     tuning = HostStoreTuning.from_extra_config({})
     assert tuning == HostStoreTuning()
     assert tuning.host_order_dma is False
+    assert tuning.contiguous_alloc_scan_factor <= 1
     assert tuning.non_default() == {}
+
+
+def test_parse_like_env_vars():
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": "1", "contiguous_alloc_scan_factor": "3"}
+    )
+    assert tuning.host_order_dma is True
+    assert tuning.contiguous_alloc_scan_factor == 3
+    tuning = HostStoreTuning.from_extra_config(
+        {"host_order_dma": True, "contiguous_alloc_scan_factor": 3}
+    )
+    assert tuning.host_order_dma is True
+    assert tuning.contiguous_alloc_scan_factor == 3
+    assert HostStoreTuning.from_extra_config({"host_order_dma": ""}) == (
+        HostStoreTuning()
+    )
 
 
 @pytest.mark.parametrize(
     "extra",
     [
         {"host_order_dma": "maybe"},
+        {"contiguous_alloc_scan_factor": "three"},
+        {"contiguous_alloc_scan_factor": True},
+        {"contiguous_alloc_scan_factor": 2.5},
+        {"contiguous_alloc_scan_factor": "+3"},
     ],
 )
 def test_bad_values_raise(extra):
     with pytest.raises(ValueError, match="kv_connector_extra_config"):
+        HostStoreTuning.from_extra_config(extra)
+
+
+@pytest.mark.parametrize(
+    "extra, match",
+    [
+        ({"contiguous_alloc_scan_factor": "-3"}, "contiguous_alloc_scan_factor"),
+    ],
+)
+def test_values_that_cannot_take_effect_raise(extra, match):
+    with pytest.raises(ValueError, match=match):
         HostStoreTuning.from_extra_config(extra)
 
 
@@ -265,10 +300,83 @@ def test_align_is_a_noop_without_host_blocks():
     assert dst.block_ids.tolist() == [1, 2, 3]
 
 
+def _scatter(pool):
+    """Free blocks 1..12 in a scattered order: odd ids first, then even."""
+    blocks = pool.get_new_blocks(12)
+    by_id = {b.block_id: b for b in blocks}
+    pool.free_blocks([by_id[i] for i in (1, 3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12)])
+
+
+def test_contiguous_alloc_takes_runs_from_the_oldest_blocks():
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    _scatter(pool)
+    contiguous_alloc.install(pool, scan_factor=3, max_scan=64)
+    got = [b.block_id for b in pool.get_new_blocks(4)]
+    ids = sorted(got)
+    assert ids == list(range(ids[0], ids[0] + 4))
+
+
+def test_patched_block_pool_leaves_unbound_pools_alone():
+    contiguous_alloc.patch_block_pool()
+    bound = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    unbound = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    _scatter(bound)
+    _scatter(unbound)
+    contiguous_alloc.install(bound, scan_factor=3, max_scan=64)
+    # Unbound: vLLM's own order (freed blocks without a hash come first).
+    assert [b.block_id for b in unbound.get_new_blocks(4)] == [1, 3, 5, 7]
+    ids = sorted(b.block_id for b in bound.get_new_blocks(4))
+    assert ids == list(range(ids[0], ids[0] + 4))
+
+
+def test_install_keeps_the_first_binding():
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    contiguous_alloc.install(pool, scan_factor=3, max_scan=64)
+    contiguous_alloc.install(pool, scan_factor=5, max_scan=8)
+    assert contiguous_alloc._bound_pools[pool] == (3, 64)
+
+
+def _queue(order, cached=()):
+    """vLLM's free queue handing out `order` (oldest first); `cached` ids
+    hold a prefix-cache hash."""
+    blocks = [KVCacheBlock(bid) for bid in order]
+    for block in blocks:
+        if block.block_id in cached:
+            block.block_hash = b"h"
+    return FreeKVCacheBlockQueue(blocks)
+
+
+def test_oldest_runs_never_looks_past_the_scan_window():
+    # The run 20..23 sits just past the 4-block window: not chosen.
+    got = contiguous_alloc.oldest_runs(_queue([1, 3, 5, 7, 20, 21, 22, 23]), 2, 4)
+    assert [b.block_id for b in got] == [1, 3]
+
+
+def test_oldest_runs_evicts_no_more_cached_blocks_than_the_oldest_n():
+    # The oldest two hold one cached block (3). The longest run 3..5 is all
+    # cached: it may take one cached block, the rest comes from other runs.
+    got = contiguous_alloc.oldest_runs(
+        _queue([10, 3, 4, 20, 5], cached={3, 4, 5}), 2, 5
+    )
+    assert [b.block_id for b in got] == [3, 10]
+    assert sum(b.block_hash is not None for b in got) == 1
+
+
+@pytest.mark.parametrize("factor", [None, 1, 3])
+def test_scheduler_installs_contiguous_alloc_only_when_asked(factor):
+    s = _bare_scheduler()
+    extra = {} if factor is None else {"contiguous_alloc_scan_factor": factor}
+    s._host_store = HostStoreTuning.from_extra_config(extra)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+    s.bind_gpu_block_pool(pool)
+    assert contiguous_alloc.is_installed(pool) == (factor == 3)
+
+
 # Every host-store key set, as the MiniMax M3 config hook sets them at 32
 # concurrent clients.
 _SERVED = {
     "host_order_dma": True,
+    "contiguous_alloc_scan_factor": 3,
 }
 
 

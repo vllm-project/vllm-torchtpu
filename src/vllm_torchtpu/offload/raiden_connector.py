@@ -103,6 +103,7 @@ from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.kernels.raiden_staging import padded_row_bytes
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import contiguous_alloc
 from vllm_torchtpu.offload.metrics import (
     RaidenOffloadingConnectorStats,
     TPURaidenOffloadingPromMetrics,
@@ -358,13 +359,26 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
 
     def bind_gpu_block_pool(self, gpu_block_pool) -> None:
         """The scheduler's block pool (vLLM binds it on every connector):
-        write-back reads its free queue. With ``late_store`` the pool's fresh
-        blocks are watched, so a held chunk reallocated before the window
-        reached it is stored in that step."""
-        if self._write_back is None:
-            return
-        self._write_back.bind_block_pool(gpu_block_pool)
-        if not self._write_back.policy.late_store:
+        its free queue tells write-back which finished requests near
+        eviction. With ``late_store`` the pool's fresh blocks are watched, so
+        a held chunk reallocated before the window reached it is stored in
+        that step. With ``contiguous_alloc_scan_factor`` > 1 its fresh blocks
+        come out as consecutive runs (`contiguous_alloc`)."""
+        policy = self._write_back.policy if self._write_back is not None else None
+        # No deeper than the write-back window looks for requests to flush, so
+        # a held request's blocks are reused no earlier than write-back can see
+        # them coming (one it has not flushed yet is dropped, as before).
+        contiguous_alloc.install(
+            gpu_block_pool,
+            scan_factor=self._host_store.contiguous_alloc_scan_factor,
+            max_scan=(
+                policy.window_blocks if policy else WriteBackPolicy.window_blocks
+            ),
+        )
+        if self._write_back is not None:
+            self._write_back.bind_block_pool(gpu_block_pool)
+        late_store = policy is not None and policy.late_store
+        if not late_store:
             return
         from vllm_torchtpu.offload.block_pool_watch import watch_new_blocks
 
