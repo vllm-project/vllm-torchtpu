@@ -1471,6 +1471,8 @@ def _effective_row_lengths(
         "cp_size",
         "interleave_size",
         "return_scores",
+        "flat_scores",
+        "flat_idxs",
         "skip_empty_decode",
         "skip_empty_decode_chunked",
         "decode_pack",
@@ -1506,6 +1508,8 @@ def streamindex_topk(
     cp_rank: jax.Array | int = 0,
     interleave_size: int = 1,
     return_scores: bool = False,
+    flat_scores: bool = False,
+    flat_idxs: bool = False,
     skip_empty_decode: bool = False,
     skip_empty_decode_chunked: bool = False,
     final_sc_tie: tuple = (),
@@ -1573,6 +1577,12 @@ def streamindex_topk(
         what makes a cross-rank merge possible. A local top-k over a sharded KV
         axis is not the global top-k, so the merge needs the scores the same way
         the DCP attention kernels need an LSE output.
+      flat_scores: with `return_scores`, return the scores flat,
+        `[max_num_tokens * k]`, joined from each chunk's flat SparseCore
+        output, so a caller that wants them flat pays no 2-D relayout of
+        them; ignored otherwise. Same values.
+      flat_idxs: return the indices flat, `[max_num_tokens * k]`, the same
+        way. Same values.
       skip_empty_decode: when the batch has no decode (q_len 1) sequence --
         every step under speculative decoding, whose decode rows have q_len
         gamma + 1 and go to the MIXED pass -- branch at runtime around the two
@@ -2197,7 +2207,9 @@ def streamindex_topk(
                     scheduling_group_id=sc_group,
                     return_scores=True,
                 )
-                topk_scores_list.append(chunk_topk_scores)
+                topk_scores_list.append(
+                    chunk_topk_scores.reshape(-1) if flat_scores else chunk_topk_scores
+                )
             else:
                 chunk_topk_idxs = sparsecore_topk(
                     scores,
@@ -2207,10 +2219,15 @@ def streamindex_topk(
                     scheduling_group_id=sc_group,
                     return_scores=False,
                 )
-            topk_idxs.append(chunk_topk_idxs)
+            topk_idxs.append(
+                chunk_topk_idxs.reshape(-1) if flat_idxs else chunk_topk_idxs
+            )
 
         out = topk_idxs[0] if len(topk_idxs) == 1 else jnp.concatenate(topk_idxs)
-        out = out[:max_num_tokens, :k]
+        if flat_idxs:
+            assert out.shape == (max_num_tokens * k,), out.shape
+        else:
+            out = out[:max_num_tokens, :k]
 
         extra = (tied,) if final_sc_tie else ()
         if cp_size == 1 and not return_scores:
@@ -2228,7 +2245,11 @@ def streamindex_topk(
             if len(topk_scores_list) == 1
             else jnp.concatenate(topk_scores_list)
         )
-        scores_out = scores_out[:max_num_tokens, :k]
+        if flat_scores:
+            # Each chunk's top-k is exactly [chunk_len, k], so no slice is needed.
+            assert scores_out.shape == (max_num_tokens * k,), scores_out.shape
+        else:
+            scores_out = scores_out[:max_num_tokens, :k]
         return (out, scores_out, *extra)
 
     def _fast_path(_):
@@ -2639,6 +2660,8 @@ def streamindex_topk_dcp(
             cp_rank=dcp_rank,
             interleave_size=interleave_size,
             return_scores=not hist_merge,
+            flat_scores=bool(flat_merge or a2a_small_coll or bitmask_a2a),
+            flat_idxs=bitmask_a2a,
             skip_empty_decode=skip_empty_decode,
             skip_empty_decode_chunked=skip_empty_decode_chunked,
             final_sc_tie=tuple(ov_args[:1]) if pin else (),
@@ -2660,10 +2683,6 @@ def streamindex_topk_dcp(
             else:
                 idxs, scores = local
             ov_in = tuple(ov_args)
-        if (flat_merge or a2a_small_coll or bitmask_a2a) and scores is not None:
-            # Flat from here on, so the overlap barrier below holds the local
-            # kernel's own [T * k] output rather than a 2-D relayout of it.
-            scores = scores.reshape(-1)
 
         merge_pinned_a2a = a2a_merge and pin and merge_overlap_fn is not None
         ov = None
@@ -2777,7 +2796,7 @@ def streamindex_topk_dcp(
                 return _ret(
                     dcp_sc_compact.pack_owned_winners_bitmask(
                         recv_masks,
-                        idxs,
+                        idxs.reshape(q.shape[0], k),
                         dcp_size=dcp_size,
                         tokens_per_core=tokens_per_core,
                         slot_words=slot_words,

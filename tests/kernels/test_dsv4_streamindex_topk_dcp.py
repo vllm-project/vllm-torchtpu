@@ -384,6 +384,27 @@ def test_a2a_merge_matches_the_all_gather_merge(dcp_size, chunk_tokens):
 
 @pytest.mark.multichip
 @pytest.mark.parametrize("dcp_size", [2, 4, 8])
+@pytest.mark.parametrize("chunk_tokens", [None, 64])
+def test_bitmask_a2a_merge_matches_the_all_gather_merge(
+    dcp_size, chunk_tokens, monkeypatch
+):
+    """The bitmask merge reads the local scores flat (`flat_scores`); slot for
+    slot it must still be the all-gather merge."""
+    _need_devices(dcp_size)
+    monkeypatch.setenv("TPU_DCP_INDEXER_BITMASK_A2A", "1")
+    jax.clear_caches()
+    _, args, kwargs = _dcp_case(dcp_size, 9)
+    kwargs["chunk_tokens"] = chunk_tokens
+    hlo = streamindex_topk_dcp.lower(*args, **kwargs, a2a_merge=True).as_text()
+    assert "sc_topk_bitmask" in hlo, "the a2a merge did not take the bitmask path"
+
+    gather = np.asarray(streamindex_topk_dcp(*args, **kwargs))
+    bitmask = np.asarray(streamindex_topk_dcp(*args, **kwargs, a2a_merge=True))
+    np.testing.assert_array_equal(bitmask, gather)
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("dcp_size", [2, 4, 8])
 def test_all_to_all_round_trip_preserves_token_order(dcp_size):
     """The a2a scatter and the all-gather restore must agree on block order;
     if they do not, every rank merges a full, plausible, wrong token."""
