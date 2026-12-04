@@ -211,6 +211,7 @@ from vllm_torchtpu.runner import (
     thinking_budget_tracker,
     vocab_shard_verify,
 )
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner import l6_seedspec as _l6_seedspec
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -3454,6 +3455,7 @@ class TPUModelRunner(GPUModelRunner):
         pre = np.pad(
             pre_np, (0, input_len - len(pre_np)), mode="constant", constant_values=-1
         )
+        _l6_fskip.S.n += 1
         cur_dev = torch.from_numpy(cur).to(self.device, non_blocking=True)
         pre_dev = torch.from_numpy(pre).to(self.device, non_blocking=True)
         self._postfwd_subst_cache = (key, cur_dev, pre_dev)
@@ -3597,6 +3599,7 @@ class TPUModelRunner(GPUModelRunner):
                     constant_values=-1,
                 )
 
+                _l6_fskip.S.n += 1
                 cur_input_indices = torch.from_numpy(
                     padded_token_in_tpu_cur_input_indices
                 ).to(self.device, non_blocking=True)
@@ -3622,6 +3625,7 @@ class TPUModelRunner(GPUModelRunner):
                 constant_values=-1,
             )
 
+            _l6_fskip.S.n += 1
             cur_input_indices = torch.from_numpy(
                 padded_token_in_tpu_cur_input_indices
             ).to(self.device, non_blocking=True)
@@ -4566,6 +4570,7 @@ class TPUModelRunner(GPUModelRunner):
             request_major_input_ids_cpu_padded.narrow(0, 0, global_num_tokens).copy_(
                 request_major_input_ids_cpu
             )
+            _l6_fskip.S.n += 1
             request_major_input_ids = request_major_input_ids_cpu_padded.to(
                 self.device, non_blocking=True
             )
@@ -4574,6 +4579,7 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
+        _l6_fskip.S.n += 1
         self.input_ids = self.input_ids_cpu[local_token_slice].to(
             self.device, non_blocking=True
         )
@@ -4775,15 +4781,18 @@ class TPUModelRunner(GPUModelRunner):
             if spec_decode_metadata is not None:
                 logits_indices = spec_decode_metadata.final_logits_indices
             elif logits_indices_cpu is not None:
+                _l6_fskip.S.n += 1
                 logits_indices = logits_indices_cpu.to(self.device, non_blocking=True)
             else:
                 # Indices at which we sample (positions of last token in the
                 # sequence). Padded to avoid recompiling when `num_reqs` varies.
+                _l6_fskip.S.n += 1
                 logits_indices = (
                     self.query_start_loc_cpu[1 : padded_num_reqs + 1] - 1
                 ).to(self.device, non_blocking=True)
 
             if self.mamba_slot_read_offsets is None:
+                _l6_fskip.S.n += 1
                 request_distribution = self._request_distribution_cpu.to(
                     self.device, non_blocking=True
                 )
@@ -4834,10 +4843,12 @@ class TPUModelRunner(GPUModelRunner):
                     not hasattr(self, "_cached_comb_dev")
                     or getattr(self, "_cached_comb_key", None) != chunk_comb_key
                 ):
+                    _l6_fskip.S.n += 1
                     self._cached_comb_dev = combined.to(self.device, non_blocking=True)
                     self._cached_comb_key = chunk_comb_key
                 combined_device = self._cached_comb_dev
             else:
+                _l6_fskip.S.n += 1
                 combined_device = combined.to(self.device, non_blocking=True)
             request_distribution = combined_device[0:3]
             mamba_request_distribution = combined_device[3:6]
@@ -4968,6 +4979,10 @@ class TPUModelRunner(GPUModelRunner):
         `stage_h2d_upload`) become covered by this one; `_wait_input_staging_fence`
         releases them once it has synchronized.
         """
+        if self._unfenced_h2d_sources:
+            _l6_fskip.S.n += 1
+        if _l6_fskip.skip():
+            return
         fence = torch.tpu.Event()
         fence.record()
         self._input_staging_fence = fence
@@ -5002,6 +5017,8 @@ class TPUModelRunner(GPUModelRunner):
         if prev is not None and prev[0] == key:
             return prev[1]
         dev = host.to(self.device, non_blocking=non_blocking)
+        if non_blocking:
+            _l6_fskip.S.n += 1
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
 
@@ -6399,6 +6416,7 @@ class TPUModelRunner(GPUModelRunner):
         # Skip only when no rank can disagree; see the docstring.
         if not any_new and not self._dp_lockstep_enabled():
             return
+        _l6_fskip.S.n += 1
         keep_dev.copy_(keep, non_blocking=True)
         # Stack groups and reset offsets across all groups in one compiled program.
         stacked = torch.stack(groups) if len(groups) > 1 else groups[0].unsqueeze(0)
@@ -11664,6 +11682,7 @@ class TPUModelRunner(GPUModelRunner):
             self.input_batch.top_p_cpu_tensor[cur_start_idx:cur_end_idx]
         )
 
+        _l6_fskip.S.n += 1
         return (
             temps_cpu.unsqueeze(1).to(device, non_blocking=True),
             top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
