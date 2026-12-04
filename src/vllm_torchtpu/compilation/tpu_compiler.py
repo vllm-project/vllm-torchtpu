@@ -213,6 +213,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # pools in the KV-transfer manifest.
     "TPU_RAIDEN_POOL_TAGS_PER_STAGE",
     "TPU_RAIDEN_PRODUCER_STAGE_LAYERS",
+    # Stand-in wheel versions for the GLM layout fingerprint payload only.
+    "TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS",
     "TPU_WORKER_ID",
     "VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE",
     "VLLM_XLA_CHECK_RECOMPILATION",

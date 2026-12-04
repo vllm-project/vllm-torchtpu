@@ -918,6 +918,9 @@ def test_stage_tags_without_glm_admission_warn():
 def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
     with (
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True, create=True),
+        patch(
+            f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", "", create=True
+        ),
         patch.object(
             rlf, "measured_glm_layout_fingerprint", return_value=("fp", {})
         ) as measured,
@@ -931,6 +934,7 @@ def test_the_fingerprint_declares_the_tag_table_only_when_grouped():
     measured.assert_called_once_with(
         "manifest",
         page_tokens=PAGE,
+        package_version=None,
         hash_indexer=False,
         indexer_seq_along_lane=True,
         nope_tokens_per_row=1,
@@ -1029,6 +1033,7 @@ def _register(controller, worker, manifest):
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "controller"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", ""),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER", True),
+        patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_FINGERPRINT_PEER_VERSIONS", ""),
         patch(f"{_MOD}._glm_indexer_seq_along_lane", return_value=False),
         patch(f"{_MOD}._glm_rope_half_split", return_value=(False, False)),
     ):
