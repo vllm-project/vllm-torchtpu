@@ -1270,3 +1270,255 @@ def test_bf16_gqa_sigmoid_gate_5d_asymmetric_and_guards(monkeypatch):
     mod.patch_fused_fp8_mlp(with_gqa)
     assert with_gqa.layers[1].self_attn._tpu_bf16_gqa_kv_packed_enabled
     assert len(called_packed) == 1
+
+
+def _attach_fake_bf16_gdn_epilogue(gdn, *, qkv_size: int = 256):
+    local_nv = gdn.num_v_heads // gdn.tp_size
+    out_in = local_nv * gdn.head_v_dim
+    qkvz_dim = qkv_size + out_in
+    epi_calls = []
+    norm_calls = []
+    raw_proj_calls = []
+    state = {"fire_epi": True}
+
+    orig_norm = gdn.norm.forward
+
+    def _tracked_norm(x, z):
+        norm_calls.append(tuple(x.shape))
+        return orig_norm(x, z)
+
+    gdn.norm.forward = _tracked_norm
+    gdn._tpu_gdn_bf16_epi_slot = [None]
+    gdn._tpu_gdn_bf16_epi_qkvz_dim = qkvz_dim
+
+    def _bf16_epi_op(mixed_qkvz, b, a):
+        m = mixed_qkvz.size(0)
+        epi_calls.append(m)
+        core = mixed_qkvz[:, :out_in].view(m, local_nv, gdn.head_v_dim) + b.mean(
+            dim=-1, keepdim=True
+        ).unsqueeze(-1)
+        z = mixed_qkvz[:, qkv_size:].reshape(m, local_nv, gdn.head_v_dim)
+        return orig_norm(core, z).reshape(m, out_in)
+
+    gdn._gdn_pooled_bf16_op = _bf16_epi_op
+
+    def _apply_out(core_attn_out, z, num_tokens):
+        slot = gdn._tpu_gdn_bf16_epi_slot
+        if slot is not None and core_attn_out is slot[0]:
+            out, _ = gdn.out_proj(core_attn_out)
+            return out
+        if isinstance(z, torch.Tensor) and z.shape == (num_tokens, qkvz_dim):
+            z = z[:, qkv_size:].reshape(num_tokens, local_nv, gdn.head_v_dim)
+        c3 = core_attn_out.view(num_tokens, local_nv, gdn.head_v_dim)
+        y = gdn.norm(c3, z).reshape(num_tokens, out_in)
+        out, _ = gdn.out_proj(y)
+        return out
+
+    def _fwd_proj(mixed_qkv, z, b, a):
+        m = mixed_qkv.size(0)
+        is_raw = z is mixed_qkv and mixed_qkv.shape == (m, qkvz_dim)
+        raw_proj_calls.append((m, is_raw))
+        if (
+            state["fire_epi"]
+            and gdn._gdn_pooled_bf16_op is not None
+            and is_raw
+            and m >= 1024
+            and m % 256 == 0
+            and mixed_qkv.dtype == torch.bfloat16
+            and b.dtype == torch.bfloat16
+            and a.dtype == torch.bfloat16
+        ):
+            y_bf16 = gdn._gdn_pooled_bf16_op(mixed_qkv, b, a)
+            gdn._tpu_gdn_bf16_epi_slot[0] = y_bf16
+            try:
+                return gdn._apply_output_projection(y_bf16, z, m)
+            finally:
+                gdn._tpu_gdn_bf16_epi_slot[0] = None
+        if is_raw:
+            mixed_qkv = mixed_qkv[:, :qkv_size]
+        core = mixed_qkv[:, :out_in].view(m, local_nv, gdn.head_v_dim) + b.mean(
+            dim=-1, keepdim=True
+        ).unsqueeze(-1)
+        return gdn._apply_output_projection(core, z, m)
+
+    def _fwd(hidden_states):
+        mixed_qkvz, _ = gdn.in_proj_qkvz(hidden_states)
+        ba, _ = gdn.in_proj_ba(hidden_states)
+        b, a = ba.chunk(2, dim=-1)
+        b, a = b.contiguous(), a.contiguous()
+        m = hidden_states.size(0)
+        if (
+            gdn._gdn_pooled_bf16_op is not None
+            and m >= 1024
+            and m % 256 == 0
+            and mixed_qkvz.shape == (m, qkvz_dim)
+            and mixed_qkvz.dtype == torch.bfloat16
+            and b.dtype == torch.bfloat16
+            and a.dtype == torch.bfloat16
+        ):
+            mixed_qkvz = mixed_qkvz.reshape(m, qkvz_dim)
+            return gdn.forward_projected(mixed_qkvz, mixed_qkvz, b, a)
+        mixed_qkv, z = mixed_qkvz.split([qkv_size, out_in], dim=-1)
+        z = z.reshape(z.size(0), local_nv, gdn.head_v_dim)
+        return gdn.forward_projected(mixed_qkv, z, b, a)
+
+    gdn._apply_output_projection = _apply_out
+    gdn.forward_projected = _fwd_proj
+    gdn.forward = _fwd
+    return epi_calls, norm_calls, raw_proj_calls, state
+
+
+def test_bf16_gdn_split_m_fused_bf16_epilogue_glue(monkeypatch):
+    ba_calls = []
+
+    def _fake_addnorm(x, residual, weight, eps, is_gemma):
+        rn = (x.float() + residual.float()).to(x.dtype)
+        xf = rn.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        wf = weight.float() + 1.0 if is_gemma else weight.float()
+        return (xf * inv * wf).to(x.dtype), rn
+
+    def _fake_addnorm_ba(x, residual, weight, w_ba, eps, is_gemma):
+        ba_calls.append(tuple(x.shape))
+        y, rn = _fake_addnorm(x, residual, weight, eps, is_gemma)
+        return y, rn, torch.matmul(y, w_ba)
+
+    monkeypatch.setattr(mod, "tensor_model_parallel_all_reduce", lambda x: x * 0.5)
+    monkeypatch.setattr(
+        mod, "optimization_barrier_pair_op", lambda: lambda a, b: (a, b)
+    )
+    monkeypatch.setattr(
+        mod,
+        "_get_concat_rows_inplace_op",
+        lambda: lambda a, b: torch.cat([a, b], dim=0),
+    )
+    monkeypatch.setattr(mod, "_get_add_rmsnorm_pure_bf16_op", lambda: _fake_addnorm)
+    monkeypatch.setattr(
+        mod, "_get_add_rmsnorm_ba_pure_bf16_op", lambda: _fake_addnorm_ba
+    )
+
+    monkeypatch.setenv("TPU_FUSED_FP8_MLP", "off")
+    monkeypatch.setenv("TPU_GQA_FUSED_PRE_ATTN", "0")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_AR_OVERLAP", "1")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_MIN_ROWS", "1280")
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_FIRST_PCT", "50")
+    monkeypatch.setenv("TPU_BF16_FUSED_ADD_RMSNORM", "1")
+
+    ref = _make_bf16_stack()
+    cand = _make_bf16_stack()
+    epi0, norm0, raw0, state0 = _attach_fake_bf16_gdn_epilogue(
+        cand.layers[0].linear_attn
+    )
+    epi2, norm2, raw2, state2 = _attach_fake_bf16_gdn_epilogue(
+        cand.layers[2].linear_attn
+    )
+    assert mod.patch_fused_fp8_mlp(cand) == 6
+
+    out_waves0 = []
+    out_waves2 = []
+    orig_apply0 = cand.layers[0].linear_attn.out_proj.quant_method.apply
+    orig_apply2 = cand.layers[2].linear_attn.out_proj.quant_method.apply
+
+    def _wrap_out(orig, log):
+        def _fn(layer, x, bias=None):
+            log.append(x.size(0))
+            return orig(layer, x, bias)
+
+        return _fn
+
+    cand.layers[0].linear_attn.out_proj.quant_method.apply = _wrap_out(
+        orig_apply0, out_waves0
+    )
+    cand.layers[2].linear_attn.out_proj.quant_method.apply = _wrap_out(
+        orig_apply2, out_waves2
+    )
+
+    def _clear():
+        for lst in (
+            ba_calls,
+            epi0,
+            norm0,
+            raw0,
+            epi2,
+            norm2,
+            raw2,
+            out_waves0,
+            out_waves2,
+        ):
+            lst.clear()
+
+    gen = torch.Generator().manual_seed(117)
+    # 1. Asymmetric split-M (M=1792 -> 1024 + 768): Spec B + split-M + K4a all fire
+    x1792 = torch.randn((1792, 256), generator=gen).to(torch.bfloat16) * 0.25
+    rh, rr, _ = _run_stack(ref, x1792, torch.arange(1792))
+    gh, gr, _ = _run_stack(cand, x1792, torch.arange(1792))
+    assert torch.equal(gh, rh)
+    assert torch.equal(gr, rr)
+    assert epi0 == [1792] and epi2 == [1792]
+    assert raw0 == [(1792, True)] and raw2 == [(1792, True)]
+    assert norm0 == [] and norm2 == []
+    assert out_waves0 == [1024, 768] and out_waves2 == [1024, 768]
+    assert ba_calls == [(1024, 256), (768, 256)]
+    assert cand.layers[0].linear_attn._tpu_gdn_bf16_epi_slot[0] is None
+    assert cand.layers[2].linear_attn._tpu_gdn_bf16_epi_slot[0] is None
+
+    # 2. Non-epilogue raw-z fallback (e.g. warmup / no kv_cache): split-M still runs
+    _clear()
+    state0["fire_epi"] = False
+    state2["fire_epi"] = False
+    gh_fb, gr_fb, _ = _run_stack(cand, x1792, torch.arange(1792))
+    assert torch.equal(gh_fb, rh)
+    assert torch.equal(gr_fb, rr)
+    assert epi0 == [] and epi2 == []
+    assert raw0 == [(1792, True)] and raw2 == [(1792, True)]
+    assert norm0 == [(1024, 2, 64), (768, 2, 64)]
+    assert norm2 == [(1024, 2, 64), (768, 2, 64)]
+    assert out_waves0 == [1024, 768] and out_waves2 == [1024, 768]
+    assert ba_calls == [(1024, 256), (768, 256)]
+
+    # 3. 1024 <= M < split_min_rows: Spec B fires via orig_apply (no norm, no split-M)
+    _clear()
+    state0["fire_epi"] = True
+    state2["fire_epi"] = True
+    x1024 = x1792[:1024]
+    rh1024, rr1024, _ = _run_stack(ref, x1024, torch.arange(1024))
+    gh1024, gr1024, _ = _run_stack(cand, x1024, torch.arange(1024))
+    assert torch.equal(gh1024, rh1024)
+    assert torch.equal(gr1024, rr1024)
+    assert epi0 == [1024] and epi2 == [1024]
+    assert norm0 == [] and norm2 == []
+    assert out_waves0 == [1024] and out_waves2 == [1024]
+    assert ba_calls == []
+
+    # 4. M=512 < 1024 with split_min_rows=256: pre-split path, split-M + K4a active
+    _clear()
+    monkeypatch.setenv("TPU_PREFILL_SPLIT_M_MIN_ROWS", "256")
+    cand_s = _make_bf16_stack()
+    epi_s0, norm_s0, raw_s0, _ = _attach_fake_bf16_gdn_epilogue(
+        cand_s.layers[0].linear_attn
+    )
+    epi_s2, norm_s2, raw_s2, _ = _attach_fake_bf16_gdn_epilogue(
+        cand_s.layers[2].linear_attn
+    )
+    assert mod.patch_fused_fp8_mlp(cand_s) == 6
+    x512 = x1792[:512]
+    rh512, rr512, _ = _run_stack(ref, x512, torch.arange(512))
+    gh512, gr512, _ = _run_stack(cand_s, x512, torch.arange(512))
+    assert torch.equal(gh512, rh512)
+    assert torch.equal(gr512, rr512)
+    assert epi_s0 == [] and epi_s2 == []
+    assert raw_s0 == [(512, False)] and raw_s2 == [(512, False)]
+    assert norm_s0 == [(256, 2, 64), (256, 2, 64)]
+    assert norm_s2 == [(256, 2, 64), (256, 2, 64)]
+    assert ba_calls == [(256, 256), (256, 256)]
+
+    # 5. Spec B off (_gdn_pooled_bf16_op is None): _bf16_gdn_forward pre-splits qkvz
+    _clear()
+    cand.layers[0].linear_attn._gdn_pooled_bf16_op = None
+    cand.layers[2].linear_attn._gdn_pooled_bf16_op = None
+    gh_off, gr_off, _ = _run_stack(cand, x1792, torch.arange(1792))
+    assert torch.equal(gh_off, rh)
+    assert torch.equal(gr_off, rr)
+    assert raw0 == [(1792, False)] and raw2 == [(1792, False)]
+    assert out_waves0 == [1024, 768] and out_waves2 == [1024, 768]
+    assert ba_calls == [(1024, 256), (768, 256)]

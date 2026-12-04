@@ -3941,6 +3941,31 @@ def _wrap_bf16_gdn_split_m(
         z: torch.Tensor,
         num_tokens: int,
     ) -> torch.Tensor:
+        bf16_slot = getattr(attn_m, "_tpu_gdn_bf16_epi_slot", None)
+        if bf16_slot is not None and core_attn_out is bf16_slot[0]:
+            if (
+                split_out_slot[0] is not None
+                and isinstance(num_tokens, int)
+                and num_tokens % (2 * _COL_ALIGN) == 0
+            ):
+                h0 = _split_m_first_rows(num_tokens)
+                y_2d = core_attn_out.reshape(num_tokens, out_in_dim)
+                o0 = out_proj_m.quant_method.apply(out_proj_m, y_2d[:h0])
+                a0 = tensor_model_parallel_all_reduce(o0)
+                o1 = out_proj_m.quant_method.apply(out_proj_m, y_2d[h0:])
+                split_out_slot[0] = (a0, o1)
+                return a0
+            return orig_apply(core_attn_out, z, num_tokens)
+        if (
+            split_out_slot[0] is not None
+            and isinstance(num_tokens, int)
+            and num_tokens % (2 * _COL_ALIGN) == 0
+            and isinstance(z, torch.Tensor)
+            and getattr(attn_m, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+            == qkv_size + out_in_dim
+            and z.shape == (num_tokens, qkv_size + out_in_dim)
+        ):
+            z = z[:, qkv_size:].reshape(num_tokens, local_num_v_heads, head_v_dim)
         if (
             split_out_slot[0] is not None
             and isinstance(num_tokens, int)
@@ -3966,12 +3991,27 @@ def _wrap_bf16_gdn_split_m(
         pre = split_in_slot[0]
         if pre is not None and hidden_states is pre[0]:
             mixed_qkvz, ba = pre[1], pre[2]
+            b, a = ba.chunk(2, dim=-1)
+            b, a = b.contiguous(), a.contiguous()
+            num_tokens = mixed_qkvz.size(0)
+            bf16_qkvz_dim = getattr(attn_m, "_tpu_gdn_bf16_epi_qkvz_dim", 0)
+            if (
+                getattr(attn_m, "_tpu_gdn_bf16_epi_slot", None) is not None
+                and getattr(attn_m, "_gdn_pooled_bf16_op", None) is not None
+                and bf16_qkvz_dim == qkv_size + out_in_dim
+                and isinstance(num_tokens, int)
+                and num_tokens >= 8 * _COL_ALIGN
+                and num_tokens % (2 * _COL_ALIGN) == 0
+                and mixed_qkvz.shape == (num_tokens, bf16_qkvz_dim)
+                and mixed_qkvz.dtype == torch.bfloat16
+                and b.dtype == torch.bfloat16
+                and a.dtype == torch.bfloat16
+            ):
+                mixed_qkvz = mixed_qkvz.reshape(num_tokens, bf16_qkvz_dim)
+                return attn_m.forward_projected(mixed_qkvz, mixed_qkvz, b, a)
             mixed_qkv, z = mixed_qkvz.split([qkv_size, out_in_dim], dim=-1)
             z = z.reshape(z.size(0), local_num_v_heads, head_v_dim)
-            b, a = ba.chunk(2, dim=-1)
-            return attn_m.forward_projected(
-                mixed_qkv, z, b.contiguous(), a.contiguous()
-            )
+            return attn_m.forward_projected(mixed_qkv, z, b, a)
         return orig_forward(hidden_states)
 
     attn_m._apply_output_projection = _bf16_apply_output_projection
