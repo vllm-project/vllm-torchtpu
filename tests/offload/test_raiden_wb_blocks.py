@@ -42,7 +42,9 @@ def _scheduler(window_blocks=2, num_blocks=16):
     s = _bare_scheduler([_group(0)])
     s.config.blocks_per_chunk = 1
     s.config.offload_prompt_only = True
-    s._write_back = WriteBackPolicy(window_blocks=window_blocks, granularity="block")
+    s._write_back = WriteBackPolicy(
+        window_blocks=window_blocks, granularity="block", store_ahead_factor=1
+    )
     s._contiguous_alloc_scan_factor = 1  # leave the pool's order alone
     s._flush_real_reuse = False
     s._wb_drop_covered = False
@@ -50,6 +52,7 @@ def _scheduler(window_blocks=2, num_blocks=16):
     s._fence_pending = {}
     s._wb_blocks = collections.OrderedDict()
     s._wb_owners = {}
+    s._wb_ahead_resident = set()
     s._maybe_log_write_back = lambda: None
     s.manager = MagicMock()
     pool = BlockPool(num_gpu_blocks=num_blocks, enable_caching=True, hash_block_size=16)
@@ -175,7 +178,10 @@ def test_late_store_policy_needs_block_granularity():
 def _late_scheduler(window_blocks=1):
     s, pool = _scheduler(window_blocks=window_blocks)
     s._write_back = WriteBackPolicy(
-        window_blocks=window_blocks, granularity="block", late_store=True
+        window_blocks=window_blocks,
+        granularity="block",
+        late_store=True,
+        store_ahead_factor=1,
     )
     # attach again: late_store installs the fresh-block watch
     s.attach_block_pool(pool)
@@ -447,6 +453,7 @@ def _host_load_holder(s, hold_all):
         window_blocks=s._write_back.window_blocks,
         granularity="block",
         hold_all_chunks=hold_all,
+        store_ahead_factor=1,
     )
     keys, gs = _held_unregistered(s, "r", [11, 12, 13, 14], next_stored=3)
     assert s._wb_register("r")
@@ -619,7 +626,7 @@ def test_window_matches_a_full_walk_on_every_step(segmented):
             if keyed and rng.random() < 0.7:  # else a preemption: no holder
                 _held(s, f"r{step}", keyed)
         expected = full_walk(s, pool)
-        assert s._wb_window_blocks() == expected, step
+        assert s._wb_window_blocks()[0] == expected, step
         s._wb_forget_blocks(set().union(*expected.values()) if expected else set())
     assert 0 < s.wb_counters["window_scans"] < 600
 
@@ -648,3 +655,42 @@ def test_loads_past_the_window_in_one_step_are_deferred():
         assert load() == (384, True)
         assert load() == (0, False)  # no load: never deferred
     assert s.wb_counters["deferred_loads"] == 1
+
+
+def test_store_ahead_stores_only_chunks_not_on_the_host():
+    s, pool = _scheduler(window_blocks=2)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", store_ahead_factor=2
+    )
+    keys, _ = _held(s, "r", [1, 2, 3, 4, 5])
+    # Block 3's chunk is on the host already, block 4's is not.
+    s._raiden_manager.keys_to_store = MagicMock(
+        side_effect=lambda ks: {k for k in ks if k != keys[2]}
+    )
+    s._touch_on_flush = MagicMock()
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[1], keys[3]}}
+    assert s._wb_blocks["r"] == {3, 5}  # resident 3 waits for the window
+    assert s._wb_ahead_resident == {3}
+    s._touch_on_flush.assert_called_once_with("r")  # a window pick
+    # Nothing changed: no rescan, no new probe of block 3.
+    _step(s)
+    assert s._raiden_manager.keys_to_store.call_count == 1
+    # Two blocks allocated: 3 and 5 are in the window now and stored there.
+    pool.get_new_blocks(2)
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[2], keys[4]}}
+    assert s._wb_ahead_resident == set()
+
+
+def test_store_ahead_only_holder_is_not_touched():
+    s, pool = _scheduler(window_blocks=2)
+    s._write_back = WriteBackPolicy(
+        window_blocks=2, granularity="block", store_ahead_factor=2
+    )
+    keys, _ = _held(s, "r", [3, 4])
+    s._raiden_manager.keys_to_store = MagicMock(side_effect=set)
+    s._touch_on_flush = MagicMock()
+    _step(s)
+    assert s._wb_allowed == {"r": {keys[0], keys[1]}}
+    s._touch_on_flush.assert_not_called()
