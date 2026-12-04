@@ -935,3 +935,60 @@ def test_precompile_head_compiles_every_variant_and_returns_its_keys(monkeypatch
         ]
         assert all(t.shape == (MAX_NUM_REQS + 1,) for t in slot_tensors)
         assert all(t.is_contiguous() for t in slot_tensors)
+
+
+class _Float32LogitsModel:
+    """bfloat16 hidden states in, float32 logits out: a compute_logits that
+    ends in `.float()`."""
+
+    hidden_size = 8
+
+    def compute_logits(self, hidden_states):
+        assert hidden_states.dtype == torch.bfloat16
+        return torch.zeros((hidden_states.shape[0], VOCAB), dtype=torch.float32)
+
+
+def test_precompile_head_compiles_for_the_logits_dtype_the_warmup_records(
+    monkeypatch,
+):
+    """With float32 logits from bfloat16 hidden states, the logits warmup
+    records float32 as `_logits_dtype`. precompile_head takes its logits
+    from `_dummy_logits`, so every head program warms on float32 logits, the
+    dtype a served step's logits have, and the first step does not compile
+    them again."""
+    warmed = []
+    monkeypatch.setattr(head, "synchronize_tensors", lambda _out: None)
+    real_decode_head = head.decode_head
+
+    def spy(logits, *args, **kwargs):
+        warmed.append(logits.dtype)
+        return real_decode_head(logits, *args, **kwargs)
+
+    monkeypatch.setattr(head, "decode_head", spy)
+    runner = _runner("random", 4, None)
+    runner.model = _Float32LogitsModel()
+    runner.model_config.get_hidden_size = lambda: _Float32LogitsModel.hidden_size
+    runner.is_pooling_model = False
+    runner.num_tokens_paddings = [16]
+    runner.num_reqs_paddings = [8, 16]
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._logits_dtype = None
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    for fn in (
+        TPUModelRunner._dummy_logits,
+        TPUModelRunner._precompile_compute_selected_logits,
+        TPUModelRunner.compute_selected_logits,
+    ):
+        setattr(runner, fn.__name__, fn.__get__(runner))
+    hidden = torch.zeros((16, _Float32LogitsModel.hidden_size), dtype=torch.bfloat16)
+    indices = torch.zeros(8, dtype=torch.int32)
+    with torch.compiler.set_stance("force_eager"):
+        runner._precompile_compute_selected_logits()
+        served = runner.compute_selected_logits(hidden, indices)
+    assert served.dtype == runner._logits_dtype == torch.float32
+    variants = SamplerVariant.all_variants(runner)
+
+    keys = precompile_head(runner, variants, [8, 16])
+
+    assert keys == [head_key(n, v) for n in (8, 16) for v in variants]
+    assert warmed == [served.dtype] * len(keys)
