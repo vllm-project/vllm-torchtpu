@@ -43,11 +43,20 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     _gather_prefill_ckpt_ids,
-    _pack_and_upload_inc,
     stage_h2d_upload,
-    stage_inc_enabled,
     zeros_h2d_source,
 )
+
+try:
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        _pack_and_upload_inc,
+        stage_inc_enabled,
+    )
+except ImportError:
+    _pack_and_upload_inc = None  # type: ignore[assignment]
+
+    def stage_inc_enabled() -> bool:
+        return False
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental import envs
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.steady_decode_metadata import (
@@ -526,7 +535,7 @@ def stage_block_table_uploads(
 
 
 def _pack_and_upload(runner, ctx, entries, num_reqs_padded, table_geom, stage_key):
-    if stage_inc_enabled():
+    if stage_inc_enabled() and _pack_and_upload_inc is not None:
         runner.__dict__.pop("_block_table_pack_delta", None)
         return _pack_and_upload_inc(
             runner,

@@ -58,7 +58,16 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     _use_per_layer_pool_tags,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.runner import kvl_inwait
+
+try:
+    from vllm_torchtpu.runner import kvl_inwait
+except ImportError:
+
+    class _NoOpKvlInwait:
+        ENABLED = False
+        ACTIVE = False
+
+    kvl_inwait = _NoOpKvlInwait  # type: ignore[assignment]
 
 from . import (
     envs,

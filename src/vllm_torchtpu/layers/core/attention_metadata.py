@@ -1090,7 +1090,7 @@ def _pack_and_upload_inc(
             table_geom.append((offset, num_reqs_padded, tnb))
             offset += num_reqs_padded * tnb
     if upload_reuse is None:
-        upload_reuse = bool(envs.VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE)
+        upload_reuse = bool(getattr(envs, "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", False))
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     scratch = runner.__dict__.get("_block_table_stage_cpu")
     if scratch is None or scratch.numel() < total:
