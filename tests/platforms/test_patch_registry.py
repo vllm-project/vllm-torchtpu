@@ -225,6 +225,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_block_hash_reuse",
         "patch_send_new_prompt_ids",
+        "patch_prompt_token_array",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

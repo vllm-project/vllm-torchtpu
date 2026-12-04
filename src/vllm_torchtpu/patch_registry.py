@@ -146,6 +146,9 @@ PATCHES = (
     # Prompt ids sent from the API server to the engine core
     # (VLLM_TPU_SEND_NEW_PROMPT_IDS).
     Patch("vllm_torchtpu.core.send_new_prompt_ids:patch_send_new_prompt_ids", _ENGINE),
+    # Prompts sent from the engine core to the workers
+    # (VLLM_TPU_PROMPT_TOKEN_ARRAY).
+    Patch("vllm_torchtpu.core.prompt_token_array:patch_prompt_token_array", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

@@ -291,8 +291,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_STATIC_POOLER",
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS",
     # Host-side prompt path only: API-server tokenization and prompt checks,
-    # and the prompt ids and block hashes the engine core receives.
+    # the prompt ids and block hashes the engine core receives, and the form
+    # of the prompts the workers receive.
     "VLLM_TPU_BLOCK_HASH_REUSE_PROMPTS",
+    "VLLM_TPU_PROMPT_TOKEN_ARRAY",
     "VLLM_TPU_SEGMENT_TOKENIZE_FASTOKENS",
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
     "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR",
