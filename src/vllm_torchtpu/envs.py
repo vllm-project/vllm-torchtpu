@@ -1574,6 +1574,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT": env_bool(
         "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT", default=False
     ),
+    # q38 L4 SEEDFIX (runner/seedfix.py; default off): a request with its own
+    # SamplingParams.seed is admitted (tpu_platform.validate_request) and its
+    # rows draw their uniforms from its per-request generator
+    # (input_batch.generators), overwriting their slices of the shared draws,
+    # so its output is reproducible by seed; unseeded rows read the same
+    # uniforms as without it. Off: seeded requests are rejected at admission,
+    # as before. Host-only (eager overlay; no compiled program changes): in
+    # _TPU_COMPILE_ENV_IGNORED.
+    "VLLM_TPU_SEEDED_SAMPLING": env_bool("VLLM_TPU_SEEDED_SAMPLING", default=False),
 }
 
 
