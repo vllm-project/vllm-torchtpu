@@ -51,6 +51,16 @@ def register() -> None:
 directory calls it from runner-side code that runs before the first compile,
 such as the runner's `__init__`.
 
+A model directory whose custom ops lower to a different program on each rank,
+although the traced call is the same on every rank, marks them with
+`graph_fingerprint.mark_rank_dependent("<namespace>::<name prefix>")`
+(`compilation/graph_fingerprint.py`), so a graph that calls one is never
+replayed across ranks. The registry is per process, like
+`register_compile_cache_key`: every rank must call it, from the same kind of
+runner-side code, before the first compile of such a graph. A rank that has
+not called it fingerprints the graph without the rank, so it could replay a
+peer's program and would skip the compile agreement its peers enter.
+
 ## Imports
 
 Because `register()` runs in every process for every model:
