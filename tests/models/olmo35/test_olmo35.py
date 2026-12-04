@@ -15,6 +15,7 @@
 and the model-specific forward math, on CPU.
 """
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,7 @@ import vllm_torchtpu.gdn_pool_layout as gdn_pool_layout
 import vllm_torchtpu.layers.adapter.kda_attention as kda_attention
 import vllm_torchtpu.models.olmo35.config as config_mod
 import vllm_torchtpu.models.olmo35.model as model_mod
-from vllm_torchtpu.models.olmo35.config import Olmo35Config
+from vllm_torchtpu.models.olmo35.config import Olmo3MoeConfig, Olmo35Config
 from vllm_torchtpu.models.vllm import register_models
 
 
@@ -45,6 +46,12 @@ def test_olmo35_is_registered():
     assert isinstance(AutoConfig.for_model("olmo35"), Olmo35Config)
     # Without this entry the default flags fail in the platform check again.
     assert MODELS_CONFIG_MAP["Olmo35ForCausalLM"] is config_mod.TPUOlmo35Config
+    # Ai2's release checkpoints declare another arch and model type.
+    release_entry = ModelRegistry.models.get("Olmo3MoeForCausalLM")
+    assert release_entry is not None, "Olmo3MoeForCausalLM is not registered"
+    assert release_entry.load_model_cls() is model_mod.Olmo35ForCausalLM
+    assert isinstance(AutoConfig.for_model("olmo3moe"), Olmo3MoeConfig)
+    assert MODELS_CONFIG_MAP["Olmo3MoeForCausalLM"] is config_mod.TPUOlmo35Config
     # Registering twice in one process is a no-op, not an error.
     register_models()
 
@@ -498,3 +505,280 @@ def test_attention_folds_the_scalable_softmax_factor_into_q(scalable_softmax):
         factor = torch.log(positions.float() + 1.0)[:, None] * layer.ssmax_scale
         q = q * factor[..., None]
     torch.testing.assert_close(captured["q"], q.reshape(3, -1).detach())
+
+
+# The model fields of Ai2's release config.json for OLMo 3.5 Small (checkpoint
+# h269-joint-c18), without the 40-entry layer_types list.
+_RELEASE_CONFIG = {
+    "architectures": ["Olmo3MoeForCausalLM"],
+    "attention_bias": False,
+    "attention_gate_full_precision": True,
+    "attention_gate_type": "elementwise",
+    "attention_hidden_size": 2048,
+    "auto_map": {
+        "AutoConfig": "configuration_olmo3moe.Olmo3MoeConfig",
+        "AutoModelForCausalLM": "modeling_olmo3moe.Olmo3MoeForCausalLM",
+    },
+    "bos_token_id": 100257,
+    "dense_layers_indices": [0],
+    "dense_layers_use_shared_expert": True,
+    "dense_mlp_intermediate_size": 12288,
+    "embed_norm": True,
+    "embed_scale": 39.191835884530846,
+    "eos_token_id": 100257,
+    "gating_function": "softmax",
+    "head_dim": 256,
+    "hidden_act": "silu",
+    "hidden_size": 1536,
+    "latent_moe_bias": False,
+    "latent_moe_dim": 768,
+    "latent_moe_up_proj_input_norm": False,
+    "linear_allow_neg_eigval": True,
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 256,
+    "linear_norm_eps": 1e-05,
+    "linear_num_key_heads": 8,
+    "linear_num_value_heads": 8,
+    "linear_value_head_dim": 512,
+    "max_position_embeddings": 262144,
+    "model_type": "olmo3moe",
+    "moe_intermediate_size": 3072,
+    "moe_use_core_numerics": True,
+    "n_routed_experts": 256,
+    "normalize_expert_weights": 1.0,
+    "num_attention_heads": 8,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 4,
+    "original_num_experts_per_tok": None,
+    "pad_token_id": 100277,
+    "qk_norm_per_head_gains": True,
+    "restore_weight_scale": True,
+    "rms_norm_eps": 1e-06,
+    "scalable_softmax": True,
+    "shared_expert_intermediate_size": 3072,
+    "sliding_window": 4096,
+    "tie_word_embeddings": False,
+    "use_head_qk_norm": True,
+    "use_peri_ln": True,
+    "use_rope": False,
+    "vocab_size": 100278,
+}
+_RELEASE_LAYER_TYPES = (["linear_attention"] * 7 + ["full_attention"]) * 5
+
+# What the model reads from the config above.
+_RELEASE_AS_OLMO35 = {
+    "vocab_size": 100278,
+    "hidden_size": 1536,
+    "num_hidden_layers": 40,
+    "num_attention_heads": 8,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "use_scalable_softmax": True,
+    "linear_num_heads": 8,
+    "linear_key_head_dim": 256,
+    "linear_value_head_dim": 512,
+    "linear_conv_kernel_dim": 4,
+    "linear_beta_scale": 2.0,
+    "linear_norm_eps": 1e-05,
+    "intermediate_size": 12288,
+    "first_k_dense_replace": 1,
+    "shared_expert_intermediate_size": 3072,
+    "moe_intermediate_size": 3072,
+    "moe_latent_size": 768,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "routed_scaling_factor": 8.0,
+    "hidden_act": "silu",
+    "rms_norm_eps": 1e-06,
+    "max_position_embeddings": 262144,
+    "tie_word_embeddings": False,
+    "layer_types": _RELEASE_LAYER_TYPES,
+}
+
+
+def _release_config(**overrides):
+    fields = {**_RELEASE_CONFIG, "layer_types": list(_RELEASE_LAYER_TYPES)}
+    fields.update(overrides)
+    return fields
+
+
+def test_release_config_reads_as_an_olmo35_config(tmp_path):
+    """Ai2's release config.json resolves through AutoConfig without remote
+    code, although it names a config class in `auto_map`, and gives the model
+    the same fields as the `olmo35` config of the same model."""
+    register_models()
+    (tmp_path / "config.json").write_text(json.dumps(_release_config()))
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert type(config) is Olmo3MoeConfig
+    assert isinstance(config, Olmo35Config)  # What model._config accepts.
+    assert {name: getattr(config, name) for name in _RELEASE_AS_OLMO35} == (
+        _RELEASE_AS_OLMO35
+    )
+    assert config.architectures == ["Olmo3MoeForCausalLM"]
+    assert config.pad_token_id == 100277
+
+    # A saved copy carries the Olmo35Config names and loads to the same fields.
+    config.save_pretrained(tmp_path / "saved")
+    saved = AutoConfig.from_pretrained(tmp_path / "saved")
+    assert type(saved) is Olmo3MoeConfig
+    assert {name: getattr(saved, name) for name in _RELEASE_AS_OLMO35} == (
+        _RELEASE_AS_OLMO35
+    )
+
+
+def test_release_config_without_weight_rescale_or_negative_eigenvalues():
+    """`restore_weight_scale` off leaves the renormalized top-k weights as
+    they are, and `linear_allow_neg_eigval` off keeps beta = sigmoid(b)."""
+    config = Olmo3MoeConfig(
+        **_release_config(restore_weight_scale=False, linear_allow_neg_eigval=False)
+    )
+    assert config.routed_scaling_factor == 1.0
+    assert config.linear_beta_scale == 1.0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"use_rope": True}, "use_rope"),
+        ({"gating_function": "sigmoid"}, "gating_function"),
+        ({"use_peri_ln": False}, "use_peri_ln"),
+        ({"attention_gate_type": "headwise"}, "attention_gate_type"),
+        ({"latent_moe_bias": True}, "latent_moe_bias"),
+        ({"original_num_experts_per_tok": 4}, "original_num_experts_per_tok"),
+        ({"linear_num_value_heads": 4}, "as many KDA value heads as key heads"),
+        ({"dense_layers_indices": [1]}, "dense_layers_indices"),
+        ({"normalize_expert_weights": 2.0}, "normalize_expert_weights"),
+        ({"normalize_expert_weights": None}, "normalize_expert_weights"),
+        ({"embed_scale": 1.0}, "embed_scale"),
+        ({"attention_hidden_size": 1024}, "attention_hidden_size"),
+        ({"layer_types": ["sliding_attention"] * 40}, "Unknown layer_types"),
+    ],
+)
+def test_release_config_rejects_what_the_model_does_not_implement(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        Olmo3MoeConfig(**_release_config(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("release_name", "name"),
+    [
+        ("model.embed_tokens.weight", "model.embed_tokens.weight"),
+        ("model.embed_norm.weight", "model.embedding_norm.weight"),
+        ("model.norm.weight", "model.norm.weight"),
+        ("lm_head.weight", "lm_head.weight"),
+        ("pre_attention_layernorm.weight", "attn_in_norm.weight"),
+        ("post_attention_layernorm.weight", "attn_out_norm.weight"),
+        ("pre_feedforward_layernorm.weight", "ffn_in_norm.weight"),
+        ("post_feedforward_layernorm.weight", "ffn_out_norm.weight"),
+        # KDA layers.
+        ("self_attn.q_proj.weight", "mixer.q_proj.weight"),
+        ("self_attn.beta_proj.weight", "mixer.b_proj.weight"),
+        ("self_attn.f_proj_1.weight", "mixer.f_a_proj.weight"),
+        ("self_attn.f_proj_2.weight", "mixer.f_b_proj.weight"),
+        ("self_attn.g_proj_1.weight", "mixer.g_a_proj.weight"),
+        ("self_attn.g_proj_2.weight", "mixer.g_b_proj.weight"),
+        ("self_attn.g_proj_2.bias", "mixer.g_b_proj.bias"),
+        ("self_attn.q_conv1d.weight", "mixer.q_conv1d.weight"),
+        ("self_attn.A_log", "mixer.A_log"),
+        ("self_attn.dt_bias", "mixer.dt_bias"),
+        ("self_attn.o_norm.weight", "mixer.o_norm.weight"),
+        ("self_attn.o_proj.weight", "mixer.o_proj.weight"),
+        # Attention layers.
+        ("self_attn.g_proj.weight", "mixer.g_proj.weight"),
+        ("self_attn.q_norm.weight", "mixer.q_norm"),
+        ("self_attn.k_norm.weight", "mixer.k_norm"),
+        ("self_attn.ssmax_scale", "mixer.ssmax_scale"),
+        # Dense and MoE feed-forward.
+        ("mlp.gate_proj.weight", "mlp.gate_proj.weight"),
+        ("mlp.down_proj.weight", "mlp.down_proj.weight"),
+        ("mlp.router.gate.weight", "moe.gate.weight"),
+        ("mlp.latent_down_proj.weight", "moe.latent_down.weight"),
+        ("mlp.latent_up_proj.weight", "moe.latent_up.weight"),
+        ("mlp.shared_expert.up_proj.weight", "moe.shared_experts.up_proj.weight"),
+        ("mlp.experts.255.gate_proj.weight", "moe.experts.255.gate_proj.weight"),
+    ],
+)
+def test_release_weight_names_map_onto_the_loader_names(release_name, name):
+    """Every kind of tensor name in Ai2's release layout maps to the name the
+    loader reads, and a name already in that layout is left alone."""
+    if not release_name.startswith(("model.", "lm_head.")):
+        release_name = f"model.layers.3.{release_name}"
+        name = f"model.layers.3.{name}"
+    assert model_mod._tpu_weight_name(release_name) == name
+    assert model_mod._tpu_weight_name(name) == name
+
+
+@pytest.mark.parametrize("routed_scale", [8.0, 1.0])
+def test_load_weights_reads_release_names(routed_scale):
+    """Release-layout names reach the same parameters, with the same shard
+    ids and the same routed scale, as the names of this module's layout."""
+    names = [
+        (
+            "model.layers.0.mixer.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+        ),
+        (
+            "model.layers.0.mixer.b_proj.weight",
+            "model.layers.0.self_attn.beta_proj.weight",
+        ),
+        (
+            "model.layers.0.mixer.g_a_proj.weight",
+            "model.layers.0.self_attn.g_proj_1.weight",
+        ),
+        (
+            "model.layers.1.mixer.q_proj.weight",
+            "model.layers.1.self_attn.q_proj.weight",
+        ),
+        (
+            "model.layers.1.mixer.v_proj.weight",
+            "model.layers.1.self_attn.v_proj.weight",
+        ),
+        (
+            "model.layers.1.moe.latent_down.weight",
+            "model.layers.1.mlp.latent_down_proj.weight",
+        ),
+        (
+            "model.layers.1.moe.latent_up.weight",
+            "model.layers.1.mlp.latent_up_proj.weight",
+        ),
+        (
+            "model.layers.1.moe.experts.1.gate_proj.weight",
+            "model.layers.1.mlp.experts.1.gate_proj.weight",
+        ),
+        (
+            "model.layers.1.moe.experts.0.down_proj.weight",
+            "model.layers.1.mlp.experts.0.down_proj.weight",
+        ),
+    ]
+    tensors = [
+        torch.arange(4, dtype=torch.float32).reshape(2, 2) + i
+        if "latent" in name
+        else torch.full((1,), float(i))
+        for i, (name, _) in enumerate(names)
+    ]
+
+    def load(layout):
+        model, calls = _tiny_model_for_loading(routed_scale)
+        loaded = model.load_weights(
+            [(pair[layout], tensor) for pair, tensor in zip(names, tensors)]
+        )
+        moe = model.model.layers[1].moe
+        return (
+            loaded,
+            {
+                key: [(v.tolist(), args, kwargs) for _, v, args, kwargs in value]
+                for key, value in calls.items()
+            },
+            moe.routed_expert_down_proj.weight.detach().clone(),
+            moe.routed_expert_up_proj.weight.detach().clone(),
+        )
+
+    loaded, calls, down, up = load(0)
+    release_loaded, release_calls, release_down, release_up = load(1)
+    assert release_loaded == loaded
+    assert release_calls == calls
+    assert all(calls.values())  # Every recording parameter was written.
+    torch.testing.assert_close(release_down, down)
+    torch.testing.assert_close(release_up, up)
+    torch.testing.assert_close(up, tensors[6] * routed_scale)
