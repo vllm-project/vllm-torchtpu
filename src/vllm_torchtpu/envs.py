@@ -1539,6 +1539,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DECODE_STREAM_FOLD_ANY_T": env_bool(
         "TPU_MOE_DECODE_STREAM_FOLD_ANY_T", default=False
     ),
+    # TPU_MOE_DECODE_STREAM_FOLD_ANY_T buckets whose routed rows exceed the
+    # VMEM cap (a 2-branch cond picks the fold or the unfolded path) fold
+    # only from this many tokens up, and only over the dense one-hot path
+    # (never over the bounded kernels): the cond costs ~13 us per MoE layer.
+    "TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS": env_int(
+        "TPU_MOE_DECODE_STREAM_FOLD_ANY_T_COND_MIN_TOKENS", 288
+    ),
     # Smallest decode bucket TPU_MOE_DECODE_STREAM_FOLD_ANY_T folds (48 by
     # default: c4/c16 buckets up to T40 keep the route_prep path).
     "TPU_MOE_DECODE_STREAM_FOLD_MIN_TOKENS": env_int(
