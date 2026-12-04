@@ -86,6 +86,8 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS: int = 0
+    VLLM_TPU_MOE_DECODE_AR_REDUCE: str = ""
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -965,6 +967,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    # MFC-AR: fused MoE decode buckets with at least this many rows (a multiple
+    # of 16 in [16, 256]; 0 / unset disables) emit the kernel's bf16 partial
+    # and reduce it outside the kernel via H8 or XLA psum (controlled by
+    # VLLM_TPU_MOE_DECODE_AR_REDUCE).
+    "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MOE_DECODE_AR_H8_MIN_ROWS", 0
+    ),
+    "VLLM_TPU_MOE_DECODE_AR_REDUCE": env_with_choices(
+        "VLLM_TPU_MOE_DECODE_AR_REDUCE", "", ["", "h8", "xla"]
     ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
