@@ -200,6 +200,23 @@ def test_failed_load_group_index_reaches_child_connector():
     assert _build().get_block_ids_with_load_errors_group_index() == 2
 
 
+def test_loaded_group_ids_come_from_the_child_that_loads_the_request():
+    # Upstream MultiConnector hands the hook to the request's own child, so
+    # the Raiden child's per-request answer reaches the scheduler unchanged.
+    connector = _build(KVConnectorRole.SCHEDULER)
+    raiden_child, offload_child = connector._connectors
+    raiden_child.get_loaded_kv_cache_group_ids = MagicMock(return_value=(0, 1, 2))
+    offload_child.get_loaded_kv_cache_group_ids = MagicMock(return_value=(0,))
+    request = SimpleNamespace(request_id="r1")
+
+    # In real use get_num_new_matched_tokens records which child loads the
+    # request; the fake children here cannot run it.
+    connector._requests_to_connector["r1"] = 0
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1, 2)
+    connector._requests_to_connector["r1"] = 1
+    assert connector.get_loaded_kv_cache_group_ids(request) == (0,)
+
+
 def test_conflicting_group_indices_across_children_raise():
     # A single scalar can't scope errors from two groups; mis-scoping would
     # make the scheduler recompute the wrong group's blocks, so it must fail

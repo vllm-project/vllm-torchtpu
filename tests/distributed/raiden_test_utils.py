@@ -222,10 +222,18 @@ class FakeDsv4Spec:
     green while production reads an attribute that no longer exists.
     """
 
-    def __init__(self, *, num_states, tokens_per_state=1, sliding_window=None):
+    def __init__(
+        self,
+        *,
+        num_states,
+        tokens_per_state=1,
+        sliding_window=None,
+        prefix_cacheable=True,
+    ):
         self.num_states = int(num_states)
         self.tokens_per_state = int(tokens_per_state)
         self.sliding_window = sliding_window
+        self.prefix_cacheable = bool(prefix_cacheable)
         # What the scheduler pages this group at, one row per
         # `tokens_per_state` tokens.
         self.block_size = self.num_states * self.tokens_per_state

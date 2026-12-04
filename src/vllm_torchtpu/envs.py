@@ -731,10 +731,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Decode-side prefix-cache-aware reshard loads: when true, the consumer
     # subtracts the local prefix-cache hit and transfers only the missing
-    # FA suffix (page-aligned dst_skip_bytes clip planned by the source
-    # store); GDN state always transfers whole. When false, or when the
-    # installed client lacks dst_skip_bytes support, local hits are ignored
-    # and the full payload is pulled into every destination page.
+    # suffix of each KV cache group the prefix cache covers (page-aligned
+    # dst_skip_bytes clip planned by the source store). Groups it does not
+    # cover, GDN state and ring-buffer slots among them, always transfer
+    # whole. When false, or when the installed client lacks dst_skip_bytes
+    # support, local hits are ignored and the full payload is pulled into
+    # every destination page. A multi-group (DSv4) decode replica with prefix
+    # caching on refuses to start in that case: a full pull would overwrite
+    # the cache pages a local hit shares.
     "TPU_RAIDEN_PREFIX_AWARE_LOAD": env_bool("TPU_RAIDEN_PREFIX_AWARE_LOAD", False),
     # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
     # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX

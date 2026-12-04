@@ -203,6 +203,15 @@ class _Stage3TransferGroup:
     # request, indexed modulo page_tokens. Not paged by tokens, never trimmed
     # by a sliding window, and always transferred whole as a single block.
     slot: bool = False
+    # Whether vLLM's prefix cache covers this group, as its spec reports. A
+    # decode-local prefix hit leaves the leading pages of such a group in
+    # place. Every other group is pulled whole, ring-buffer slots included.
+    prefix_cacheable: bool = True
+
+
+def _stage3_keeps_local_prefix(group: _Stage3TransferGroup) -> bool:
+    """Whether a decode-local prefix hit already holds this group's pages."""
+    return group.prefix_cacheable and not group.slot
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
@@ -375,6 +384,11 @@ def _stage3_transfer_groups(
                 # A slot group is never trimmed, so it carries no window.
                 window_tokens=None if is_slot else _stage3_group_window_tokens(leaf),
                 slot=is_slot,
+                # Read off the group spec, not the leaf: a wrapped group is
+                # prefix-cacheable only if every member is.
+                prefix_cacheable=(
+                    not is_slot and bool(group.kv_cache_spec.prefix_cacheable)
+                ),
             )
         )
     groups = tuple(group_list)
@@ -736,8 +750,9 @@ def _prefix_aware_load_requested() -> bool:
 def _prefix_aware_load_supported() -> bool:
     """Whether the installed reshard client can encode suffix clips.
 
-    Capability/version skew is a performance concern, not a serving-fatal
-    condition: callers fall back to decode-local computation on partial hits.
+    On a single-group plan a missing capability only costs performance: the
+    full payload is pulled over the local hit. A multi-group decode replica
+    with prefix caching on refuses to start without it.
     """
     try:
         from tpu_sync.api.torch import reshard_client as _reshard_client
@@ -745,8 +760,8 @@ def _prefix_aware_load_supported() -> bool:
         return bool(getattr(_reshard_client, "SUPPORTS_DST_SKIP_BYTES", False))
     except Exception as exc:  # pylint: disable=broad-except
         logger.warning(
-            "Could not probe tpu-sync dst_skip_bytes support; prefix-aware "
-            "loads will fall back to decode-local computation: %s",
+            "Could not probe tpu-sync dst_skip_bytes support; treating "
+            "prefix-aware loads as unavailable: %s",
             exc,
         )
         return False
@@ -996,6 +1011,22 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         run the send from start_load_kv -> process_send_load instead."""
         pass
 
+    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
+        """KV cache groups restored by this connector's load for ``request``.
+
+        vLLM does not zero the new blocks of a group named here, and does not
+        replay a sliding window over a group named here after a prefix hit.
+        The base class names the prefix-cacheable groups. With prefix-aware
+        loads on, a multi-group Stage-3 load restores every transfer group,
+        so all of them are named.
+        """
+        scheduler = self.connector_scheduler
+        if scheduler is not None:
+            loaded = scheduler.get_loaded_kv_cache_group_ids(request)
+            if loaded is not None:
+                return loaded
+        return super().get_loaded_kv_cache_group_ids(request)
+
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
         return self.connector_worker.get_finished(finished_req_ids)
@@ -1076,6 +1107,9 @@ class TPURaidenConnectorScheduler:
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         self._stage3_mamba_group_indices: list[int] = []
         self._stage3_mamba_num_speculative_blocks: int = 0
+        # Decoder: requests whose pending or finished Stage-3 load restores
+        # every transfer group, as get_loaded_kv_cache_group_ids reports.
+        self._stage3_exact_load_reqs: set[str] = set()
         # Decoder: prefill (source) req_id -> the admitted destination
         # req_id.
         self._stage3_active_source_req_ids: dict[str, str] = {}
@@ -1320,12 +1354,19 @@ class TPURaidenConnectorScheduler:
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
+        # A request re-enters here after a failed allocation, a failed load,
+        # or a finished load, and none of those is a pending load.
+        self._stage3_exact_load_reqs.discard(request.request_id)
         if not self._admit_kv_transfer_params(request) or cast(
             dict[str, Any], request.kv_transfer_params
         ).get("_remote_kv_processed"):
             return 0, False
 
-        assert num_computed_tokens % self.block_size == 0
+        # A multi-group plan pages each group at its own size, so a hit is
+        # checked against each group that keeps it (_stage3_local_hit_reason)
+        # and a misaligned one fails that load.
+        if len(self._stage3_transfer_groups) <= 1:
+            assert num_computed_tokens % self.block_size == 0
         # The controller planner has a byte-precise partial-tail entry. The
         # producer's scheduler-owned num_computed_tokens is the transfer
         # extent: in the deployed proxy's one-token-prefill flow this can be
@@ -1333,6 +1374,8 @@ class TPURaidenConnectorScheduler:
         assert request.kv_transfer_params is not None
         transfer_tokens = request.kv_transfer_params["num_tokens"]
         count = max(transfer_tokens - num_computed_tokens, 0)
+        if count > 0 and self._stage3_restores_all_groups(int(num_computed_tokens)):
+            self._stage3_exact_load_reqs.add(request.request_id)
         if count > 0 and dist_utils.get_raiden_inline_load():
             return count, False
         return count, count > 0
@@ -1402,11 +1445,22 @@ class TPURaidenConnectorScheduler:
                 )
         local_block_ids = list(grouped_block_ids[self._stage3_fa_group_index])
         multi_group = len(self._stage3_transfer_groups) > 1
-        primary_page_tokens = (
-            _stage3_primary_transfer_group(self._stage3_transfer_groups).page_tokens
-            if multi_group
-            else logical_block_tokens
-        )
+        primary_page_tokens = logical_block_tokens
+        external_tokens = int(num_external_tokens)
+        # vLLM hands over only what a local prefix hit does not hold. The
+        # pages that hit adopted are shared with other requests, so a failed
+        # multi-group load leaves them out of the blocks it reports.
+        adopted_pages = 0
+        if multi_group:
+            primary_group = _stage3_primary_transfer_group(self._stage3_transfer_groups)
+            primary_page_tokens = primary_group.page_tokens
+            if _stage3_keeps_local_prefix(primary_group):
+                adopted_pages = max(0, num_tokens - external_tokens) // (
+                    primary_page_tokens
+                )
+
+        def _fail(reason: str) -> None:
+            self._fail_load(request, local_block_ids[adopted_pages:], reason)
 
         def _incomplete_pages(ids: list[int], page_tokens: int) -> str | None:
             want = (num_tokens + page_tokens - 1) // page_tokens
@@ -1414,7 +1468,7 @@ class TPURaidenConnectorScheduler:
                 return None
             return (
                 "Stage-3 FA resharding requires the complete destination "
-                "page set (prefix-suffix pulls are unsupported): "
+                "page set, local prefix pages included: "
                 f"blocks={len(ids)}, expected={want}, "
                 f"num_tokens={num_tokens}, page_tokens={page_tokens}"
             )
@@ -1422,7 +1476,7 @@ class TPURaidenConnectorScheduler:
         expected_pages = (num_tokens + primary_page_tokens - 1) // primary_page_tokens
         reason = _incomplete_pages(local_block_ids, primary_page_tokens)
         if reason is not None:
-            self._fail_load(request, local_block_ids, reason)
+            _fail(reason)
             return
         group_block_ids: list[list[int]] | None = None
         if multi_group:
@@ -1437,32 +1491,36 @@ class TPURaidenConnectorScheduler:
                             )
                         )
                     except ValueError as exc:
-                        self._fail_load(request, local_block_ids, str(exc))
+                        _fail(str(exc))
                         return
                     continue
                 reason = _incomplete_pages(ids, group.page_tokens)
                 if reason is not None:
-                    self._fail_load(request, local_block_ids, reason)
+                    _fail(reason)
                     return
                 group_block_ids.append(ids)
-        external_tokens = int(num_external_tokens)
         if external_tokens > num_tokens:
-            self._fail_load(
-                request,
-                local_block_ids,
+            _fail(
                 "External token count exceeds the published reshard payload: "
-                f"external={external_tokens}, num_tokens={num_tokens}",
+                f"external={external_tokens}, num_tokens={num_tokens}"
             )
             return
-        # TODO: turn on prefix-aware loads for DSv4. The current path assumes
-        # an `fa` pool tag, one page size, and one block table, and DSv4 has
-        # none of those.
-        skip_tokens = (
-            num_tokens - external_tokens
-            if (self._stage3_prefix_aware_load_enabled and not multi_group)
-            else 0
-        )
-        if skip_tokens:
+        if multi_group:
+            # DSv4: a group that keeps the local hit pulls only its suffix,
+            # and every other group is pulled whole.
+            skip_tokens = num_tokens - external_tokens
+            reason = self._stage3_local_hit_reason(skip_tokens)
+            if reason is not None:
+                _fail(reason)
+                return
+            local_block_ids = local_block_ids[adopted_pages:]
+        else:
+            skip_tokens = (
+                num_tokens - external_tokens
+                if self._stage3_prefix_aware_load_enabled
+                else 0
+            )
+        if skip_tokens and not multi_group:
             # Partial local prefix hit: pull only the suffix, and only into
             # the trailing (newly allocated) pages — the leading adopted
             # cache pages are shared and must never be transfer targets.
@@ -1567,10 +1625,59 @@ class TPURaidenConnectorScheduler:
             return None
         return normalized
 
+    def _stage3_local_hit_reason(self, skip_tokens: int) -> str | None:
+        """Why a multi-group load cannot keep ``skip_tokens`` local tokens, or None.
+
+        Each group that keeps the hit drops whole leading pages, so the hit
+        has to end on a page boundary in every one of them.
+        """
+        if not skip_tokens:
+            return None
+        if not self._stage3_prefix_aware_load_enabled:
+            # validate_raiden_pd_config refuses prefix caching without
+            # prefix-aware loads, so this is a backstop: a full pull would
+            # overwrite the shared pages the hit adopted.
+            return (
+                "Stage-3 multi-group load over a local prefix hit requires "
+                f"TPU_RAIDEN_PREFIX_AWARE_LOAD=1: local_hit={skip_tokens}"
+            )
+        for group in self._stage3_transfer_groups:
+            if _stage3_keeps_local_prefix(group) and skip_tokens % group.page_tokens:
+                return (
+                    f"Stage-3 DSv4 local hit {skip_tokens} is not aligned to "
+                    f"group g{group.cache_group_index}'s "
+                    f"{group.page_tokens}-token pages"
+                )
+        return None
+
+    def _stage3_restores_all_groups(self, local_hit_tokens: int) -> bool:
+        """Whether a multi-group Stage-3 load restores every transfer group.
+
+        Only claimed with prefix-aware loads on, so a replica without the flag
+        gives vLLM the same answer it did before the hook existed.
+        """
+        return (
+            len(self._stage3_transfer_groups) > 1
+            and self._stage3_prefix_aware_load_enabled
+            and self._stage3_local_hit_reason(local_hit_tokens) is None
+        )
+
+    def get_loaded_kv_cache_group_ids(
+        self, request: "Request"
+    ) -> tuple[int, ...] | None:
+        if request.request_id in self._stage3_exact_load_reqs:
+            return tuple(
+                group.cache_group_index for group in self._stage3_transfer_groups
+            )
+        return None
+
     def _fail_load(
         self, request: "Request", local_block_ids: list[int], reason: str
     ) -> None:
         """Fails one admitted request's remote load."""
+        # The load restores nothing, so vLLM must not skip zeroing or window
+        # replay for a local prefill that follows.
+        self._stage3_exact_load_reqs.discard(request.request_id)
         logger.error(
             "Failing the remote KV load for req_id=%s: %s", request.request_id, reason
         )
@@ -1730,6 +1837,7 @@ class TPURaidenConnectorScheduler:
         group_block_ids: list[list[int]] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         req_id = request.request_id
+        self._stage3_exact_load_reqs.discard(req_id)
         early_uuid = self._stage3_early_sends.get(req_id)
         self._stage3_early_requests.pop(req_id, None)
         self._stage3_block_tables.pop(req_id, None)
@@ -2125,6 +2233,9 @@ class TPURaidenConnectorScheduler:
     def update_connector_output(self, connector_output: Any) -> None:
         for req_id in connector_output.finished_sending or ():
             self._stage3_finished_sends.pop(req_id, None)
+        for req_id in connector_output.failed_recving or ():
+            # A worker reported the load failed, so it restored no group.
+            self._stage3_exact_load_reqs.discard(req_id)
 
     def get_finished_count(self) -> int:
         parallel_config = self.vllm_config.parallel_config
@@ -5153,6 +5264,27 @@ class TPURaidenConnectorWorker:
             )
             return skip_tokens * token_bytes
 
+    def _stage3_dsv4_skipped_pages(
+        self, req_meta: Any, pool: _Stage3Dsv4Pool, *, num_tokens: int
+    ) -> int:
+        """Leading live pages of ``pool`` already resident in the local cache."""
+        skip_tokens = int(req_meta.skip_tokens)
+        group = self._stage3_dsv4_transfer_groups[pool.plan_position]
+        if not skip_tokens or not _stage3_keeps_local_prefix(group):
+            return 0
+        page_tokens = int(pool.page_tokens)
+        if skip_tokens < 0 or skip_tokens % page_tokens != 0:
+            raise ValueError(
+                f"DSv4 skip_tokens={skip_tokens} is not a non-negative multiple "
+                f"of tag {pool.tag!r} page_tokens={page_tokens}"
+            )
+        window_dropped = _stage3_skipped_window_pages(
+            num_tokens=num_tokens,
+            page_tokens=page_tokens,
+            window_tokens=group.window_tokens,
+        )
+        return max(0, skip_tokens // page_tokens - window_dropped)
+
     def _stage3_load_wire_args(
         self, req_meta: Any, local_blocks: list, num_tokens: int
     ) -> tuple[list[str], list[int], list[int], dict[str, Any], int, int]:
@@ -5169,7 +5301,9 @@ class TPURaidenConnectorWorker:
         """
         # ONE transfer carries every replicated cache class; tag order fixes
         # the H2D order ranks executor-side (the first tag = group 0 uploads
-        # first). Each tag replays over the same destination pages.
+        # first). Outside DSv4, each tag replays over the same destination
+        # pages.
+        dsv4_skip_bytes: list[int] = []
         if _use_raiden_dsv4_admission():
             # Each DSv4 tag replays over its own group's pages rather than
             # one shared list. Disjoint block IDs are the only thing
@@ -5180,9 +5314,21 @@ class TPURaidenConnectorWorker:
             dst_counts: list[int] = []
             for pool in self._stage3_dsv4_plan:
                 pages = group_blocks[pool.plan_position].pages
+                skipped = self._stage3_dsv4_skipped_pages(
+                    req_meta, pool, num_tokens=num_tokens
+                )
+                if skipped >= len(pages):
+                    raise ValueError(
+                        f"DSv4 skip_tokens={req_meta.skip_tokens} skips all "
+                        f"{len(pages)} live page(s) of tag {pool.tag!r} "
+                        f"(skipped={skipped}, num_tokens={num_tokens})"
+                    )
+                if skipped:
+                    pages = pages[skipped:]
                 transfer_tags.append(pool.tag)
                 dst_blocks.extend(pages)
                 dst_counts.append(len(pages))
+                dsv4_skip_bytes.append(skipped * int(pool.live_bytes_per_block))
         else:
             if _use_raiden_glm_admission():
                 transfer_tags = list(self._stage3_row_geometry)
@@ -5207,13 +5353,21 @@ class TPURaidenConnectorWorker:
                 dst_counts.append(1)
         # Prefix-aware suffix pull: clip the FA global destination byte space
         # at the locally-cached prefix; GDN state classes are not
-        # prefix-decomposable and always transfer whole (skip 0). Omit the
-        # kwarg entirely when there is no clip so skip-free requests stay
-        # byte-identical on the wire.
+        # prefix-decomposable and always transfer whole (skip 0). DSv4 clips
+        # each tag by its own group's skipped pages, which is 0 for a group
+        # that does not keep the hit; fa_skip_bytes is then the sum over tags.
+        # Omit the kwarg entirely when there is no clip so skip-free requests
+        # stay byte-identical on the wire.
         skip_tokens = int(req_meta.skip_tokens)
         fa_skip_bytes = 0
         clip_kwargs: dict[str, Any] = {}
-        if skip_tokens > 0:
+        if _use_raiden_dsv4_admission():
+            fa_skip_bytes = sum(dsv4_skip_bytes)
+            if fa_skip_bytes:
+                clip_kwargs["dst_skip_bytes"] = dsv4_skip_bytes + [0] * (
+                    len(transfer_tags) - fa_tag_count
+                )
+        elif skip_tokens > 0:
             fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
             clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
                 len(transfer_tags) - fa_tag_count

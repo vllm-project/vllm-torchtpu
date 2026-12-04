@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
 )
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
@@ -1447,7 +1448,7 @@ class TestTPURaidenConnectorScheduler:
             assert producer.request_finished(requests[2], [0]) == (False, {})
             assert "bounded-2" not in producer.reqs_to_send
             producer.update_connector_output(
-                SimpleNamespace(finished_sending={"bounded-0"})
+                KVConnectorOutput(finished_sending={"bounded-0"})
             )
             producer.request_finished(requests[2], [0])
 

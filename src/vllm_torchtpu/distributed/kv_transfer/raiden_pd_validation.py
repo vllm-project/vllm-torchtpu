@@ -44,6 +44,13 @@ USE_RAIDEN_CONNECTOR_REMOVED_MESSAGE = (
     "'use_raiden_connector' from kv_connector_extra_config)."
 )
 
+MULTI_GROUP_PREFIX_CACHING_MESSAGE = (
+    "A multi-group Stage-3 decode replica cannot serve prefix caching "
+    "without prefix-aware loads: a local prefix hit shares cache pages that "
+    "a full pull would overwrite. Set TPU_RAIDEN_PREFIX_AWARE_LOAD=1 with a "
+    "tpu-sync client that supports dst_skip_bytes, or pass "
+    "--no-enable-prefix-caching"
+)
 RAIDEN_PD_ADMISSION_REQUIRED_MESSAGE = (
     "TPURaidenConnector requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and one of "
     + ", ".join(f"{flag}=1" for flag in RAIDEN_PD_ADMISSION_FLAGS[:-1])
@@ -271,5 +278,22 @@ def validate_raiden_pd_config(
             tp_size_fallback=tp_size_fallback,
             seq_on_lane=seq_on_lane,
         )
+
+    # DSv4 admission is the multi-group plan, and a decode replica of one
+    # cannot serve a local prefix hit with a full pull. Refused here so the
+    # replica stops at config time rather than after loading the model.
+    if (
+        admission == "TPU_RAIDEN_DSV4_ADMISSION"
+        and kv_transfer_config is not None
+        and not kv_transfer_config.is_kv_producer
+        and vllm_config.cache_config.enable_prefix_caching
+    ):
+        # Imported here because tpu_connector imports this module.
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            _prefix_aware_load_enabled,
+        )
+
+        if not _prefix_aware_load_enabled():
+            raise ValueError(MULTI_GROUP_PREFIX_CACHING_MESSAGE)
 
     return admission
