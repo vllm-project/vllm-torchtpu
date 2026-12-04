@@ -301,6 +301,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # QWEN4_EXP_MOE_FP4_BLOCK contraction rows, K-major) at load. Default off.
     "QWEN4_EXP_MOE_FP4": env_bool("QWEN4_EXP_MOE_FP4"),
     "QWEN4_EXP_MOE_FP4_BLOCK": env_int("QWEN4_EXP_MOE_FP4_BLOCK", 128),
+    # Qwen3.8-Flash FP4 checkpoint (per-output-channel e2m1, see fp4pc.py): the decode
+    # step reads every dense linear (GDN in/out projections, QSA q/k/v/o and indexer,
+    # shared expert, HC mixers, MTP fc, PLE key/value) as FP4 with an f32 scale per
+    # output channel, quantized at pack / arm time from the loaded BF16 weights.
+    # Activations and KV are unchanged. Default off.
+    "QWEN4_EXP_FP4_DENSE": env_bool("QWEN4_EXP_FP4_DENSE"),
     "MOE_ADAPTIVE_SC_FUSED_GATHER": env_bool("MOE_ADAPTIVE_SC_FUSED_GATHER"),
     "MOE_ADAPTIVE_SC_SLAB_SCATTER": env_bool("MOE_ADAPTIVE_SC_SLAB_SCATTER"),
     "MOE_ADAPTIVE_SKIP_UNROUTED": env_bool("MOE_ADAPTIVE_SKIP_UNROUTED"),
