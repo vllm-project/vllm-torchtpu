@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
 
 logger = init_logger(__name__)
+# (rows, tp) pairs already logged by TPU_SPEC_VERIFY_ROW_SPLIT (once per process).
+_ROW_SPLIT_LOGGED: set = set()
 
 # Placeholder token ID for rejected tokens
 PLACEHOLDER_TOKEN_ID = -1
@@ -278,6 +280,18 @@ class RejectionSampler:
             or target_logits.shape[0] < envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         ):
             return ()
+        if not torch.compiler.is_compiling():
+            # Compliance proof: every verify row (requests x (K + 1), the full
+            # vocabulary each) is computed; only the rows are divided. Eager
+            # only: int() of a traced size would specialize it.
+            rows, tp = int(target_logits.shape[0]), int(split[1])
+            if (rows, tp) not in _ROW_SPLIT_LOGGED:
+                _ROW_SPLIT_LOGGED.add((rows, tp))
+                logger.warning(
+                    "TPU_SPEC_VERIFY_ROW_SPLIT=1: %d verify rows x vocab %d split over %d TP "
+                    "ranks (%d rows each, total computed rows %d)",
+                    rows, int(target_logits.shape[-1]), tp, rows // tp, rows,
+                )
         return split
 
 
