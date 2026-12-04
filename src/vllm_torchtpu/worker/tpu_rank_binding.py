@@ -38,12 +38,19 @@ Measured on tpu7x (ICI hops between consecutive PCP ranks, lower is better):
 The remap never beat the native binding, and on a single host it made it
 strictly worse. Removing it is both a simplification and a fix.
 
-The native binding is not *guaranteed* optimal -- it follows PCI bus
-enumeration order, which nothing promises will track ICI adjacency. It is used
-because it measures at least as well as every alternative on every topology
-tested. ``RANK_DEVICE_MAP`` in tpu_worker logs the resulting placement so a bad
-ordering is visible rather than silent; if one ever appears, the fix belongs in
-the PCP group's rank order, not here.
+The native binding is not *guaranteed* optimal -- it follows libtpu's chip
+index order, which nothing promises will track ICI adjacency, or even the PCI
+address order. It is used because it measures at least as well as every
+alternative on every topology tested. ``RANK_DEVICE_MAP`` in tpu_worker logs the
+resulting placement so a bad ordering is visible rather than silent; if one ever
+appears in the ring, the fix belongs in the PCP group's rank order, not here.
+
+One case does move chips under the ranks, and it is not in this module. When a
+single engine uses part of a v6e host, the multiproc spawn wrapper
+(``_patch_multiproc_worker_global_rank_env``) sets ``TPU_VISIBLE_CHIPS`` so the
+ranks take the chips in PCI address order; see
+``tpu_info.pci_ordered_device``. That is about which chips form a slice libtpu
+will start on, not about the ring, and ``LOCAL_RANK`` itself is unchanged.
 """
 
 from collections.abc import Mapping
