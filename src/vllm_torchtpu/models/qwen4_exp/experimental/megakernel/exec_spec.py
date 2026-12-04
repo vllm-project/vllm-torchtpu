@@ -87,7 +87,7 @@ class Tiles:
     # The shared dense accumulator `acc` sized to the blocks' declared widths only (no
     # `[MB, H]` floor; a block reading past its declared width fails at trace time).
     acc_fit: bool = False
-    # Skip scratch a build never touches (GDN `pg_raw*` staging under the chunk gather).
+    # Skip scratch a build never touches (a block's raw staging under the chunk gather).
     lean_scratch: bool = False
     # Per-block tunables (registered `Tunables` instances keyed by block name).
     blocks: Mapping[str, Any] = TunablesMap()

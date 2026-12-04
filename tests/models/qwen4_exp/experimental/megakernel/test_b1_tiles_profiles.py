@@ -462,15 +462,12 @@ def test_every_exact_profile_reproduces_its_reference(
 # ---------------------------------------------------------------------------
 
 
-_GPR_ELIGIBLE = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=True)
 _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 
 
 @pytest.mark.parametrize(
     "prof,B",
     [
-        (_GPR_ELIGIBLE, 8),
-        (_GPR_ELIGIBLE, 16),
         # The golden harness also pins GPR at B=24, there with an explicit
         # `pool_gather=True` (def_t4_b24_gpr).
         pytest.param(_GPR_AUTO, 24, marks=pytest.mark.slow),
@@ -479,11 +476,11 @@ _GPR_AUTO = mk.get_profile(_QWEN35_DEFAULT).with_overrides(pool_gather=None)
 def test_gpr_matches_split_bitwise_t4(prof: mk.Profile, B: int):
     """In-kernel GDN gather (GPR) vs split gather at T=4, Qwen3.5 baseline (CPU).
 
-    Bitwise with baseline tiles on non-WIDE (B=8, 16) and WIDE (B=24) buckets.
-    With qwen35-candidate30 tiles GPR is bitwise only on WIDE buckets (pools
-    differ at B=8, hidden and pools at B=16), which is why
-    `pool_gather=True` ("every eligible bucket") is classed approx and auto
-    GPR (WIDE only) exact in `pool.POOL_IO_NUMERICS`.
+    Bitwise on the WIDE (B=24) bucket, which auto GPR (`pool_gather=None`) is
+    limited to: classed exact in `pool.POOL_IO_NUMERICS`. On non-WIDE buckets
+    (B=8, 16) GPR can reassociate under the tuned tile schedules (pools and
+    hidden differ in a few bytes on CPU), which is why `pool_gather=True`
+    ("every eligible bucket") is classed approx and not checked bitwise here.
     """
     g, ex = _flip_exec(prof, T=4, B=B)
     spec = qwen35.qwen35_spec(g)

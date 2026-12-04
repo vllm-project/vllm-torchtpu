@@ -96,7 +96,10 @@ def test_tile_numerics_classes_from_evidence():
 def test_exact_flip_list_covers_registry():
     exact = {k for k, v in _library_numerics().items() if v == "exact"}
     # kv_scatter_vec_ns only affects the non-paged path (tested separately).
-    assert exact == {f for _, f, _, _, _ in EXACT_FLIPS} | {"gqa.kv_scatter_vec_ns"}
+    # The core I/O placement and scratch fields are checked bitwise on the whole
+    # step by test_vmem_cuts.py instead.
+    no_flip = {"gqa.kv_scatter_vec_ns", "hbm_io", "io_chunk", "acc_fit", "lean_scratch"}
+    assert exact == {f for _, f, _, _, _ in EXACT_FLIPS} | no_flip
 
 
 def test_tiles_field_defaults_turn_perf_flags_off():
