@@ -1389,9 +1389,8 @@ def split_candidates(
         scale_cache=scale_cache,
         scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
     )  # [H, T, P']
-    cand_scores, cand_blocks = local_candidates(
-        scores.reshape(num_heads * num_tokens, 1, -1),
-        jnp.tile(pos, num_heads),
+    scores = scores.reshape(num_heads * num_tokens, 1, -1)
+    picks = dict(
         block_size=block_size,
         topk=topk,
         init_blocks=init_blocks,
@@ -1400,7 +1399,18 @@ def split_candidates(
         dcp=vdcp,
         interpret=interpret,
     )
-    return pack_candidates(cand_scores, cand_blocks).reshape(num_heads, num_tokens, -1)
+    depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
+    if slot_candidates_supported(scores.shape[-1], topk, depth):
+        # Copies only the column chunks the rows see (a part's columns span
+        # max-model-len): ~1 / 4 of them at a 200k context.
+        packed = decode_candidates_packed(
+            scores, jnp.tile(pos, num_heads), depth=depth, **picks
+        )
+    else:
+        packed = pack_candidates(
+            *local_candidates(scores, jnp.tile(pos, num_heads), **picks)
+        )
+    return packed.reshape(num_heads, num_tokens, -1)
 
 
 def merge_packed_candidates(candidates: jax.Array, topk: int) -> jax.Array:

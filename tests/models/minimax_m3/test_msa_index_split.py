@@ -26,13 +26,13 @@ from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4
 PAGE, D, TOPK, ROWS, HEADS = 128, 128, 16, 8, 4
 
 
-def _step(rng, dcp, ctx):
+def _step(rng, dcp, ctx, pps=0):
     reqs = len(ctx)
     T = reqs * ROWS
     seq_lens = np.asarray(ctx) + ROWS
     logical = -(-seq_lens // (dcp * PAGE))
     max_seqs = reqs + 1
-    pps = int(logical.max()) + 1
+    pps = max(pps, int(logical.max()) + 1)
     num_pages = int(logical.sum()) + 2
     tables = np.zeros((max_seqs, pps), np.int32)
     perm = rng.permutation(np.arange(1, num_pages))
@@ -66,22 +66,27 @@ def _caches(rng, num_pages, g, ties):
 
 
 @pytest.mark.parametrize(
-    "dcp,ctx,ties,row0",
+    "dcp,ctx,ties,row0,slots,pps",
     [
-        (2, [3000, 9000, 700, 5000], False, 0),
-        (2, [6000, 2500], True, 0),
-        (4, [9000, 4100, 12000], False, 0),
-        (4, [8000], True, 0),
+        (2, [3000, 9000, 700, 5000], False, 0, 0, 0),
+        (2, [6000, 2500], True, 0, 0, 0),
+        (4, [9000, 4100, 12000], False, 0, 0, 0),
+        (4, [8000], True, 0, 0, 0),
         # A layer's view of a shared scale page (TPU_MINIMAX_M3_KV4_SHARED_SCALES).
-        (2, [3000, 9000, 700, 5000], False, 2),
-        (4, [9000, 4100, 12000], False, 4),
+        (2, [3000, 9000, 700, 5000], False, 2, 0, 0),
+        (4, [9000, 4100, 12000], False, 4, 0, 0),
+        # Tables whose parts are whole 128-column chunks: the parts pick with
+        # the slot kernel (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS).
+        (2, [3000, 9000, 700, 5000], False, 0, 6, 512),
+        (4, [9000, 4100, 12000], True, 0, 6, 256),
     ],
 )
-def test_split_equals_served(dcp, ctx, ties, row0):
+def test_split_equals_served(dcp, ctx, ties, row0, slots, pps, monkeypatch):
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", str(slots))
     rng = np.random.default_rng(dcp * 100 + len(ctx) + 7 * ties)
     g = dcp // 2
     groups = HEADS // g
-    T, num_pages, meta = _step(rng, dcp, ctx)
+    T, num_pages, meta = _step(rng, dcp, ctx, pps)
     sl, tb, cu, dist = meta
     kw = dict(topk=TOPK, init_blocks=1, local_blocks=1, dcp=dcp, interpret=True)
     iq_all = jnp.asarray(rng.standard_normal((T, HEADS, D)), jnp.bfloat16)
