@@ -1821,6 +1821,47 @@ def sample_bonus(
     return torch.argmax(final_logits, dim=-1, keepdim=True)
 
 
+def _sample_bonus_block(
+    bonus_block: torch.Tensor,
+    req_temperatures: torch.Tensor,
+    req_top_k: torch.Tensor,
+    req_top_p: torch.Tensor,
+    rng_counter: torch.Tensor,
+    rank: torch.Tensor | None,
+    tp: int,
+    topk_candidates: int,
+    apply_topk_topp: bool,
+    apply_top_k: bool,
+) -> torch.Tensor:
+    """TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: the keyed bonus tokens ``[reqs]``
+    from this rank's block ``rank`` of the bonus rows' logits
+    ``[reqs / tp, vocab]``. Each row samples on its global row's
+    `STREAM_BONUS` key and its own request's params, as in the unsplit
+    `sample_bonus`; the ranks then all-gather the tokens in rank order."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
+
+    per_rank = bonus_block.shape[0]
+    num_reqs = req_temperatures.shape[0]
+    if rank is None or per_rank * tp != num_reqs:
+        raise ValueError(
+            f"bonus logits {tuple(bonus_block.shape)} are not one rank's block of "
+            f"{num_reqs} bonus rows over {tp} ranks"
+        )
+    keys = stream_keys(rng_counter, per_rank, STREAM_BONUS, rank * per_rank)
+    tokens = sample_bonus(
+        bonus_block,
+        _rank_rows(req_temperatures, rank, per_rank),
+        keyed_uniform(keys, bonus_block.shape[-1]),
+        _rank_rows(req_top_k, rank, per_rank),
+        _rank_rows(req_top_p, rank, per_rank),
+        topk_candidates,
+        apply_topk_topp,
+        apply_top_k,
+    )  # [per_rank, 1] int64
+    gathered = tp_all_gather(tokens.to(torch.int32), dim=0)  # [reqs, 1]
+    return gathered.view(-1).to(tokens.dtype)
+
+
 def _random_rejection_sample_keyed_impl(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -1854,22 +1895,39 @@ def _random_rejection_sample_keyed_impl(
     exactly its rows' keys and the tokens equal the unsplit keyed verify's.
     ``target_logits`` may then hold only this rank's block
     (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD); the streams are drawn over every
-    verify row (the draft ids')."""
+    verify row (the draft ids'). ``bonus_logits`` may likewise hold only
+    this rank's block of the padded_num_reqs bonus rows
+    (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS): the block samples on its rows' keys
+    and the bonus tokens are all-gathered."""
     num_rows = draft_token_ids.shape[0]
-    bonus_u = keyed_uniform(
-        stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
-        bonus_logits.shape[-1],
-    )
-    bonus_token_ids = sample_bonus(
-        bonus_logits,
-        req_temperatures,
-        bonus_u,
-        req_top_k,
-        req_top_p,
-        topk_candidates,
-        apply_topk_topp,
-        apply_top_k,
-    ).view(-1)
+    if bonus_logits.shape[0] != req_temperatures.shape[0]:
+        bonus_token_ids = _sample_bonus_block(
+            bonus_logits,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            rng_counter,
+            row_split_rank,
+            row_split_tp,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        )
+    else:
+        bonus_u = keyed_uniform(
+            stream_keys(rng_counter, bonus_logits.shape[0], STREAM_BONUS),
+            bonus_logits.shape[-1],
+        )
+        bonus_token_ids = sample_bonus(
+            bonus_logits,
+            req_temperatures,
+            bonus_u,
+            req_top_k,
+            req_top_p,
+            topk_candidates,
+            apply_topk_topp,
+            apply_top_k,
+        ).view(-1)
     accept_u = keyed_row_uniform(stream_keys(rng_counter, num_rows, STREAM_ACCEPT))
     recover_keys = stream_keys(rng_counter, num_rows, STREAM_RECOVER)
     out = _random_rejection_sample_with_segment_impl(
