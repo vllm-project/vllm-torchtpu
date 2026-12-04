@@ -453,6 +453,7 @@ if TYPE_CHECKING:
     VLLM_TPU_GC_WORKER_LOG: bool = False
     VLLM_TPU_HD_REQVEC: bool = False
     VLLM_TPU_HD_STAGE_CPU: bool = False
+    VLLM_TPU_GC_AT_WAITS: bool = False
 
 
 def env_with_choices(
@@ -3273,6 +3274,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
     # TpuEvent pairs.
     "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
+    # Engine core and workers: due garbage collections run while the main
+    # thread waits on a message queue or a token copy (runner/gc_at_waits.py).
+    # Host-only.
+    "VLLM_TPU_GC_AT_WAITS": env_bool("VLLM_TPU_GC_AT_WAITS"),
 }
 
 
