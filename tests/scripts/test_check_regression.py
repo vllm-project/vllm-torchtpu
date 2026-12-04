@@ -1252,6 +1252,21 @@ def _assert_usage_error(monkeypatch, capsys, argv, error):
                 "perf",
                 "--results-dir",
                 "r",
+                "--agentx-gpu-reference",
+                "gpu.json",
+                "--chips",
+                "8",
+                "--min-roofline-ratio",
+                "0.8",
+            ],
+            "--min-roofline-ratio requires --roofline-targets",
+        ),
+        (
+            [
+                "--mode",
+                "perf",
+                "--results-dir",
+                "r",
                 "--roofline-targets",
                 "t.json",
                 "--config-name",
@@ -1268,6 +1283,21 @@ def _assert_usage_error(monkeypatch, capsys, argv, error):
                 "r",
                 "--baseline",
                 "b.json",
+                "--min-gpu-ratio",
+                "0.8",
+            ],
+            "--min-gpu-ratio requires --agentx-gpu-reference",
+        ),
+        (
+            [
+                "--mode",
+                "perf",
+                "--results-dir",
+                "r",
+                "--roofline-targets",
+                "t.json",
+                "--config-name",
+                "cfg",
                 "--min-gpu-ratio",
                 "0.8",
             ],
@@ -2647,21 +2677,68 @@ _GPU_REF = [
 ]
 
 
-def _write_aiperf_export(root, conc, output_tput, itl_p90_ms, *, unit="ms"):
+def _write_aiperf_export(
+    root,
+    conc,
+    output_tput,
+    itl_p90_ms,
+    *,
+    unit="ms",
+    request_count=100.0,
+    error_request_count=None,
+    input_config_conc=None,
+):
     out_dir = root / f"conc_{conc}" / "aiperf_artifacts"
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "output_token_throughput": {"unit": "tokens/sec", "avg": output_tput},
         "inter_token_latency": {"unit": unit, "p90": itl_p90_ms},
-        "input_config": {"phases": [{"kind": "profiling", "concurrency": conc}]},
+        "input_config": {
+            "phases": [
+                {
+                    "kind": "profiling",
+                    "concurrency": (
+                        conc if input_config_conc is None else input_config_conc
+                    ),
+                }
+            ]
+        },
     }
+    if request_count is not None:
+        payload["request_count"] = {"unit": "requests", "avg": request_count}
+    if error_request_count is not None:
+        payload["error_request_count"] = {
+            "unit": "requests",
+            "avg": error_request_count,
+        }
     (out_dir / "profile_export_aiperf.json").write_text(json.dumps(payload))
 
 
-def _write_agentx_aggregate(root, label, conc, output_tput, p90_intvty):
+def _write_agentx_aggregate(
+    root,
+    label,
+    conc,
+    output_tput,
+    p90_intvty,
+    *,
+    num_requests_successful=100,
+    error_dropped=0,
+    warmup_dropped=10,
+):
     root.mkdir(parents=True, exist_ok=True)
+    records_total = num_requests_successful + error_dropped + warmup_dropped
     payload = {
         "conc": conc,
+        "num_requests_total": records_total,
+        "num_requests_successful": num_requests_successful,
+        "request_accounting": {
+            "records_total": records_total,
+            "records_profiled": num_requests_successful,
+            "records_dropped_total": error_dropped + warmup_dropped,
+            "records_warmup_dropped": warmup_dropped,
+            "records_error_dropped": error_dropped,
+            "error_categories": {},
+        },
         "request_metrics": {
             "throughput": {
                 "output": {"tokens_per_second": output_tput},
@@ -2715,8 +2792,14 @@ def test_interpolate_gpu_reference(tmp_path, payload):
     assert agentx_gate.interpolate_gpu_reference(curve, 40.0) == pytest.approx(
         55.0, abs=1e-12
     )
-    assert agentx_gate.interpolate_gpu_reference(curve, 31.0) is None
+    # Below the curve's lowest interactivity clamps to the lowest point; above skips.
+    assert agentx_gate.interpolate_gpu_reference(curve, 31.0) == 60.0
+    assert agentx_gate.interpolate_gpu_reference(curve, 20.0) == 60.0
     assert agentx_gate.interpolate_gpu_reference(curve, 65.0) is None
+    assert agentx_gate.interpolate_gpu_reference(curve, 0.0) is None
+    assert agentx_gate.interpolate_gpu_reference(curve, -5.0) is None
+    assert agentx_gate.interpolate_gpu_reference(curve, float("nan")) is None
+    assert agentx_gate.interpolate_gpu_reference(curve, float("inf")) is None
 
 
 def test_interpolate_gpu_reference_multi_point_non_collinear(tmp_path):
@@ -2746,7 +2829,7 @@ def test_interpolate_gpu_reference_multi_point_non_collinear(tmp_path):
     assert agentx_gate.interpolate_gpu_reference(curve, 60.0) == pytest.approx(
         50.0, abs=1e-12
     )
-    assert agentx_gate.interpolate_gpu_reference(curve, 19.0) is None
+    assert agentx_gate.interpolate_gpu_reference(curve, 19.0) == 100.0
     assert agentx_gate.interpolate_gpu_reference(curve, 81.0) is None
 
 
@@ -2894,7 +2977,7 @@ def test_cli_perf_agentx_clean_result_with_bad_metrics_exits_2(
     )
 
 
-def test_load_agentx_results_edge_cases(tmp_path):
+def test_load_agentx_results_edge_cases(tmp_path, capsys):
     # 1) time_per_output_token fallback when inter_token_latency is absent.
     tpot_dir = tmp_path / "tpot_fallback"
     out_dir = tpot_dir / "conc_8" / "aiperf_artifacts"
@@ -2904,6 +2987,7 @@ def test_load_agentx_results_edge_cases(tmp_path):
             {
                 "output_token_throughput": {"unit": "tokens/sec", "avg": 320.0},
                 "time_per_output_token": {"unit": "s", "p90": 0.025},
+                "request_count": {"unit": "requests", "avg": 100.0},
             }
         )
     )
@@ -2986,21 +3070,34 @@ def test_load_agentx_results_edge_cases(tmp_path):
     assert by_key["run_b/c16"].invalid_reason is None
     assert by_key["top_c16"].invalid_reason is None
 
-    # 7) Symlink escaping results_dir does not inherit outside HARD_TIMEOUT.
+    # 7) Symlink escaping results_dir does not read outside exports or inherit timeout.
     outside = tmp_path / "outside"
     outside_sub = outside / "sub"
     outside_sub.mkdir(parents=True)
     (outside / "HARD_TIMEOUT").write_text("")
-    outside_file = outside_sub / "profile_export_aiperf.json"
-    outside_file.write_text("{}")
-    sym_root = tmp_path / "sym_root"
-    sym_root.mkdir()
-    (sym_root / "link").symlink_to(outside_sub)
-    assert not agentx_gate._has_hard_timeout_ancestor(
-        sym_root, sym_root / "link" / "profile_export_aiperf.json"
+    (outside_sub / "profile_export_aiperf.json").write_text(
+        json.dumps(
+            {
+                "output_token_throughput": {"unit": "tokens/sec", "avg": 320.0},
+                "inter_token_latency": {"unit": "ms", "p90": 25.0},
+                "request_count": {"unit": "requests", "avg": 100.0},
+            }
+        )
     )
+    _write_agentx_aggregate(
+        outside_sub, "outside", conc=8, output_tput=320.0, p90_intvty=40.0
+    )
+    sym_root = tmp_path / "sym_root"
+    (sym_root / "conc_8").mkdir(parents=True)
+    (sym_root / "conc_8" / "link").symlink_to(outside_sub)
+    assert agentx_gate.load_agentx_results(sym_root) == []
+    (sym_root / "linked_c8.json").symlink_to(outside_sub / "outside_c8.json")
+    linked_points = agentx_gate.load_agentx_results(sym_root)
+    assert len(linked_points) == 1
+    assert linked_points[0].key == "linked_c8"
+    assert linked_points[0].invalid_reason is None
 
-    # 8) Duplicate profile_export_aiperf.json under the same conc_<N> raises.
+    # 8) Duplicate profile_export_aiperf.json or aggregates in one scope raise.
     dup_dir = tmp_path / "dup_exports"
     _write_aiperf_export(dup_dir, conc=16, output_tput=396.0, itl_p90_ms=25.0)
     rerun_dir = dup_dir / "conc_16" / "rerun"
@@ -3017,27 +3114,54 @@ def test_load_agentx_results_edge_cases(tmp_path):
     with pytest.raises(ValueError, match="duplicate AgentX concurrency point 'c16'"):
         agentx_gate.load_agentx_results(dup_dir)
 
-    # 9) Top-level export with input_config concurrency does not hide a
-    # sibling conc_<N>/HARD_TIMEOUT marker.
-    top_timeout_dir = tmp_path / "top_export_with_conc_timeout"
-    top_timeout_dir.mkdir()
-    (top_timeout_dir / "profile_export_aiperf.json").write_text(
+    dup_agg_dir = tmp_path / "dup_aggs"
+    _write_agentx_aggregate(dup_agg_dir, "a", conc=8, output_tput=320.0, p90_intvty=40)
+    _write_agentx_aggregate(dup_agg_dir, "b", conc=8, output_tput=320.0, p90_intvty=40)
+    with pytest.raises(ValueError, match="duplicate AgentX aggregate for point 'c8'"):
+        agentx_gate.load_agentx_results(dup_agg_dir)
+
+    # 9) Exports outside conc_<N>/ are skipped consistently with agentx_points /
+    # upload_results, and sibling conc_<N>/HARD_TIMEOUT is still reported.
+    stray_only_dir = tmp_path / "stray_export_only"
+    stray_only_dir.mkdir()
+    stray_export = stray_only_dir / "profile_export_aiperf.json"
+    stray_export.write_text(
         json.dumps(
             {
                 "output_token_throughput": {"unit": "tokens/sec", "avg": 396.0},
                 "inter_token_latency": {"unit": "ms", "p90": 25.0},
+                "request_count": {"unit": "requests", "avg": 100.0},
                 "input_config": {"phases": [{"kind": "profiling", "concurrency": 16}]},
             }
         )
     )
-    (top_timeout_dir / "conc_16").mkdir()
-    (top_timeout_dir / "conc_16" / "HARD_TIMEOUT").write_text("")
-    points = agentx_gate.load_agentx_results(top_timeout_dir)
+    assert agentx_gate.load_agentx_results(stray_only_dir) == []
+    assert capsys.readouterr().err == (
+        f"Skipping {stray_export}: not under a conc_<N>/ directory, "
+        "so not an AgentX point.\n"
+    )
+
+    (stray_only_dir / "conc_16").mkdir()
+    (stray_only_dir / "conc_16" / "HARD_TIMEOUT").write_text("")
+    points = agentx_gate.load_agentx_results(stray_only_dir)
+    assert points == [agentx_gate.AgentxPoint("c16", 16, 0.0, 0.0, "HARD_TIMEOUT")]
+    assert "not under a conc_<N>/ directory" in capsys.readouterr().err
+
+    # 10) Concurrency comes from the conc_<N>/ folder name, not input_config.
+    folder_conc_dir = tmp_path / "folder_conc_wins"
+    _write_aiperf_export(
+        folder_conc_dir,
+        conc=16,
+        output_tput=352.0,
+        itl_p90_ms=25.0,
+        input_config_conc=8,
+    )
+    points = agentx_gate.load_agentx_results(folder_conc_dir)
     assert len(points) == 1
     assert points[0].key == "c16"
-    assert points[0].invalid_reason == "HARD_TIMEOUT"
+    assert points[0].concurrency == 16
 
-    # 10) Cancelled export under conc_<N>/ carries was_cancelled=true to a
+    # 11) Cancelled export under conc_<N>/ carries was_cancelled=true to a
     # clean top-level aggregate.
     cancel_agg_dir = tmp_path / "cancelled_to_aggregate"
     _write_aiperf_export(cancel_agg_dir, conc=4, output_tput=396.0, itl_p90_ms=25.0)
@@ -3055,7 +3179,7 @@ def test_load_agentx_results_edge_cases(tmp_path):
     assert points[0].key == "agentx_c4"
     assert points[0].invalid_reason == "was_cancelled=true"
 
-    # 11) Interrupted export (HARD_TIMEOUT or was_cancelled=true) with missing/null
+    # 12) Interrupted export (HARD_TIMEOUT or was_cancelled=true) with missing/null
     # latency unit records invalid_reason instead of raising ValueError.
     for case_name, extra_fields, create_timeout, expected_reason in (
         ("timeout_null_unit", {}, True, "HARD_TIMEOUT"),
@@ -3112,10 +3236,12 @@ def test_cli_perf_agentx_aiperf_and_aggregate_gates(tmp_path, monkeypatch, capsy
     out = capsys.readouterr().out
     assert "not modeled" in out
     assert "| `c16` | 40.00 | 44.00 | 55.00 | 80.00% | ADVISORY |" in out
+    assert out.endswith(_ROOFLINE_PASS)
 
     # Blocking at 0.80 passes; blocking at 0.85 fails with clear diagnostic.
     assert _run_cli(monkeypatch, *base_argv, "--min-gpu-ratio", "0.80") == 0
-    capsys.readouterr()
+    out = capsys.readouterr().out
+    assert out.endswith("PASS: all gated metrics within tolerance.\n")
     assert _run_cli(monkeypatch, *base_argv, "--min-gpu-ratio", "0.85") == 1
     err = capsys.readouterr().err
     assert (
@@ -3127,7 +3253,7 @@ def test_cli_perf_agentx_aiperf_and_aggregate_gates(tmp_path, monkeypatch, capsy
 
     # 2) <label>_c<N>.json wins over conc_<N>/.../profile_export_aiperf.json without
     # duplicating c16, ignores InferenceX's rank-based per_gpu (999999.0), and handles
-    # an out-of-range c1 point alongside an in-range c16 point.
+    # an above-range c1 point alongside an in-range c16 point.
     _write_agentx_aggregate(
         aiperf_dir, "agentx_k3", conc=1, output_tput=160.0, p90_intvty=120.0
     )
@@ -3136,9 +3262,407 @@ def test_cli_perf_agentx_aiperf_and_aggregate_gates(tmp_path, monkeypatch, capsy
     )
     assert _run_cli(monkeypatch, *base_argv, "--min-gpu-ratio", "0.85") == 0
     out = capsys.readouterr().out
-    assert "| `agentx_k3_c1` | 120.00 | 20.00 | - | - | SKIP (out of range) |" in out
+    assert "| `agentx_k3_c1` | 120.00 | 20.00 | - | - | SKIP (above range) |" in out
     assert "| `agentx_k3_c16` | 40.00 | 49.50 | 55.00 | 90.00% | PASS |" in out
     assert "`c16`" not in out
+    assert out.endswith("PASS: all gated metrics within tolerance.\n")
+
+
+def test_cli_perf_agentx_only_config_name_and_pass_lines(tmp_path, monkeypatch, capsys):
+    """AgentX-only CLI accepts --config-name alone and emits the right PASS line."""
+    ref_file = tmp_path / "gpu_ref.json"
+    ref_file.write_text(json.dumps(_GPU_REF))
+    run_dir = tmp_path / "agentx_only"
+    _write_agentx_aggregate(run_dir, "agentx", conc=4, output_tput=352.0, p90_intvty=40)
+    argv = [
+        "--mode",
+        "perf",
+        "--results-dir",
+        str(run_dir),
+        "--agentx-gpu-reference",
+        str(ref_file),
+        "--config-name",
+        "custom-agentx-label",
+        "--chips",
+        "8",
+    ]
+    assert _run_cli(monkeypatch, *argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert (
+        "## AgentX GPU reference speed check "
+        "(`custom-agentx-label`, 8 physical chips, advisory)" in captured.out
+    )
+    assert captured.out.endswith(_ROOFLINE_PASS)
+
+    assert _run_cli(monkeypatch, *argv, "--min-gpu-ratio", "0.8") == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert (
+        "## AgentX GPU reference speed check "
+        "(`custom-agentx-label`, 8 physical chips, min ratio: 80.00%)" in captured.out
+    )
+    assert captured.out.endswith("PASS: all gated metrics within tolerance.\n")
+
+
+def test_cli_perf_agentx_below_min_interactivity_clamps_to_lowest_point(
+    tmp_path, monkeypatch, capsys
+):
+    """Below-min interactivity compares against the lowest curve point; above skips."""
+    ref_file = tmp_path / "gpu_ref.json"
+    ref_file.write_text(json.dumps(_GPU_REF))
+    # Curve is [(32.0, 60.0), (64.0, 40.0)]. At 8 chips and min_ratio 0.8:
+    # lowest-point target is 60.0 * 0.8 = 48.0 tok/s/chip (384.0 tok/s total).
+    # 1) A below-min point that regressed (40.0 tok/s/chip = 66.67% of 60.0) fails
+    # even when another point in the same run is in-range and passing.
+    reg_dir = tmp_path / "regressed_below_min"
+    _write_agentx_aggregate(reg_dir, "agentx", conc=4, output_tput=396.0, p90_intvty=40)
+    _write_agentx_aggregate(
+        reg_dir, "agentx", conc=16, output_tput=320.0, p90_intvty=20.0
+    )
+    argv = [
+        "--mode",
+        "perf",
+        "--results-dir",
+        str(reg_dir),
+        "--agentx-gpu-reference",
+        str(ref_file),
+        "--chips",
+        "8",
+    ]
+    assert _run_cli(monkeypatch, *argv, "--min-gpu-ratio", "0.8") == 1
+    captured = capsys.readouterr()
+    assert "| `agentx_c4` | 40.00 | 49.50 | 55.00 | 90.00% | PASS |" in captured.out
+    assert (
+        "| `agentx_c16` | 20.00 | 40.00 | 60.00 | 66.67% | FAIL (clamped to min) |"
+        in captured.out
+    )
+    assert (
+        "FAILED: config=regressed_below_min point=agentx_c16 "
+        "metric=out_tok_s_per_chip@p90_interactivity=20.00 "
+        "measured=40.00 tok/s/chip (66.67%) "
+        "target>=48.00 tok/s/chip (80.00% of 60.00)" in captured.err
+    )
+
+    # Advisory mode reports ADVISORY (clamped to min) and exits 0.
+    assert _run_cli(monkeypatch, *argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert (
+        "| `agentx_c16` | 20.00 | 40.00 | 60.00 | 66.67% | ADVISORY (clamped to min) |"
+        in captured.out
+    )
+    assert captured.out.endswith(_ROOFLINE_PASS)
+
+    # 2) A below-min point clearing 80% of the lowest curve point passes, while an
+    # above-range point still stays SKIP (above range).
+    pass_dir = tmp_path / "passing_below_min"
+    _write_agentx_aggregate(
+        pass_dir, "agentx", conc=1, output_tput=160.0, p90_intvty=120.0
+    )
+    _write_agentx_aggregate(
+        pass_dir, "agentx", conc=16, output_tput=384.0, p90_intvty=20.0
+    )
+    assert (
+        _run_cli(
+            monkeypatch,
+            "--mode",
+            "perf",
+            "--results-dir",
+            str(pass_dir),
+            "--agentx-gpu-reference",
+            str(ref_file),
+            "--chips",
+            "8",
+            "--min-gpu-ratio",
+            "0.8",
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert (
+        "| `agentx_c1` | 120.00 | 20.00 | - | - | SKIP (above range) |" in captured.out
+    )
+    assert (
+        "| `agentx_c16` | 20.00 | 48.00 | 60.00 | 80.00% | PASS (clamped to min) |"
+        in captured.out
+    )
+    assert captured.out.endswith("PASS: all gated metrics within tolerance.\n")
+
+
+def test_cli_perf_agentx_completion_floor_aiperf_and_aggregate(
+    tmp_path, monkeypatch, capsys
+):
+    """Blocking AgentX gate enforces COMPLETION_FLOOR_RATIO (95%) on both formats."""
+    ref_file = tmp_path / "gpu_ref.json"
+    ref_file.write_text(json.dumps(_GPU_REF))
+
+    def run_agentx(results_dir, *extra):
+        ret = _run_cli(
+            monkeypatch,
+            "--mode",
+            "perf",
+            "--results-dir",
+            str(results_dir),
+            "--agentx-gpu-reference",
+            str(ref_file),
+            "--chips",
+            "8",
+            *extra,
+        )
+        captured = capsys.readouterr()
+        return ret, captured.out, captured.err
+
+    # 1) aiperf export: 94/100 fails even with passing throughput; advisory passes.
+    aiperf_dir = tmp_path / "aiperf_completion"
+    _write_aiperf_export(
+        aiperf_dir,
+        conc=16,
+        output_tput=396.0,
+        itl_p90_ms=25.0,
+        request_count=94.0,
+        error_request_count=6.0,
+    )
+    ret, out, err = run_agentx(aiperf_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "| `c16` | 40.00 | 49.50 | 55.00 | 90.00% | FAIL (incomplete) |" in out
+    assert err == (
+        "FAILED: config=aiperf_completion point=c16 metric=completed "
+        "completed=94/100 (94.00%) target>=95.00%\n"
+    )
+
+    ret, out, err = run_agentx(aiperf_dir)
+    assert (ret, err) == (0, "")
+    assert "| `c16` | 40.00 | 49.50 | 55.00 | 90.00% | ADVISORY |" in out
+
+    # Failing both throughput and completion reports both reasons and both FAILED lines.
+    _write_aiperf_export(
+        aiperf_dir,
+        conc=16,
+        output_tput=220.0,
+        itl_p90_ms=25.0,
+        request_count=94.0,
+        error_request_count=6.0,
+    )
+    ret, out, err = run_agentx(aiperf_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert (
+        "| `c16` | 40.00 | 27.50 | 55.00 | 50.00% | FAIL (throughput, incomplete) |"
+        in out
+    )
+    assert "metric=out_tok_s_per_chip@p90_interactivity=40.00" in err
+    assert "metric=completed completed=94/100 (94.00%) target>=95.00%" in err
+
+    # 95/100 (95.00%) clears the floor.
+    _write_aiperf_export(
+        aiperf_dir,
+        conc=16,
+        output_tput=396.0,
+        itl_p90_ms=25.0,
+        request_count=95.0,
+        error_request_count=5.0,
+    )
+    ret, out, err = run_agentx(aiperf_dir, "--min-gpu-ratio", "0.8")
+    assert (ret, err) == (0, "")
+    assert "| `c16` | 40.00 | 49.50 | 55.00 | 90.00% | PASS |" in out
+    assert out.endswith("PASS: all gated metrics within tolerance.\n")
+
+    # Missing request_count fails closed in blocking mode, stays ADVISORY when ungated.
+    missing_cnt_dir = tmp_path / "aiperf_missing_count"
+    _write_aiperf_export(
+        missing_cnt_dir,
+        conc=16,
+        output_tput=396.0,
+        itl_p90_ms=25.0,
+        request_count=None,
+    )
+    ret, out, err = run_agentx(missing_cnt_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "| `c16` | 40.00 | 49.50 | 55.00 | 90.00% | FAIL (incomplete) |" in out
+    assert "metric=completed missing request_count" in err
+    ret, out, err = run_agentx(missing_cnt_dir)
+    assert (ret, err) == (0, "")
+    assert "| `c16` | 40.00 | 49.50 | 55.00 | 90.00% | ADVISORY |" in out
+
+    # 100% errors (error_request_count present, request_count omitted) fails.
+    all_err_dir = tmp_path / "aiperf_all_errors"
+    _write_aiperf_export(
+        all_err_dir,
+        conc=16,
+        output_tput=396.0,
+        itl_p90_ms=25.0,
+        request_count=None,
+        error_request_count=10.0,
+    )
+    ret, _, err = run_agentx(all_err_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "metric=completed completed=0/10 (0.00%) target>=95.00%" in err
+
+    # 2) InferenceX aggregate with request_accounting: warmups do not cause false fails,
+    # while 6 error-dropped out of 100 profiled+errored requests fails.
+    agg_dir = tmp_path / "agg_completion"
+    _write_agentx_aggregate(
+        agg_dir,
+        "agentx",
+        conc=4,
+        output_tput=396.0,
+        p90_intvty=40.0,
+        num_requests_successful=94,
+        error_dropped=6,
+        warmup_dropped=40,
+    )
+    ret, out, err = run_agentx(agg_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "| `agentx_c4` | 40.00 | 49.50 | 55.00 | 90.00% | FAIL (incomplete) |" in out
+    assert "metric=completed completed=94/100 (94.00%) target>=95.00%" in err
+
+    _write_agentx_aggregate(
+        agg_dir,
+        "agentx",
+        conc=4,
+        output_tput=396.0,
+        p90_intvty=40.0,
+        num_requests_successful=95,
+        error_dropped=5,
+        warmup_dropped=40,
+    )
+    ret, out, err = run_agentx(agg_dir, "--min-gpu-ratio", "0.8")
+    assert (ret, err) == (0, "")
+    assert "| `agentx_c4` | 40.00 | 49.50 | 55.00 | 90.00% | PASS |" in out
+
+    # 3) InferenceX aggregate without request_accounting uses num_requests_total.
+    legacy_agg_dir = tmp_path / "legacy_agg_completion"
+    legacy_agg_dir.mkdir()
+    (legacy_agg_dir / "agentx_c4.json").write_text(
+        json.dumps(
+            {
+                "output_throughput": 396.0,
+                "p90_interactivity": 40.0,
+                "num_requests_successful": 94,
+                "num_requests_total": 100,
+            }
+        )
+    )
+    ret, _, err = run_agentx(legacy_agg_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "completed=94/100 (94.00%) target>=95.00%" in err
+
+    (legacy_agg_dir / "agentx_c4.json").write_text(
+        json.dumps(
+            {
+                "output_throughput": 396.0,
+                "p90_interactivity": 40.0,
+                "num_requests_successful": 95,
+                "num_requests_total": 100,
+            }
+        )
+    )
+    ret, _, err = run_agentx(legacy_agg_dir, "--min-gpu-ratio", "0.8")
+    assert (ret, err) == (0, "")
+
+    # 4) Paired export's completion failure propagates to a paired aggregate, and an
+    # above-range point with low completion fails instead of being skipped.
+    paired_dir = tmp_path / "paired_completion"
+    _write_aiperf_export(
+        paired_dir,
+        conc=4,
+        output_tput=396.0,
+        itl_p90_ms=25.0,
+        request_count=80.0,
+        error_request_count=20.0,
+    )
+    _write_agentx_aggregate(
+        paired_dir, "agentx", conc=4, output_tput=396.0, p90_intvty=40.0
+    )
+    ret, _, err = run_agentx(paired_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "point=agentx_c4 metric=completed completed=80/100 (80.00%)" in err
+
+    above_incomplete_dir = tmp_path / "above_range_incomplete"
+    _write_agentx_aggregate(
+        above_incomplete_dir,
+        "agentx",
+        conc=1,
+        output_tput=160.0,
+        p90_intvty=120.0,
+        num_requests_successful=2,
+        error_dropped=98,
+    )
+    ret, out, err = run_agentx(above_incomplete_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "| `agentx_c1` | 120.00 | 20.00 | - | - | FAIL (incomplete) |" in out
+    assert "completed=2/100 (2.00%) target>=95.00%" in err
+
+    # 5) completed_request_count on aiperf, num_requests_failed / missing accounting on
+    # aggregate, and combined clamped-to-min + incomplete labels.
+    comp_cnt_dir = tmp_path / "aiperf_completed_request_count"
+    art_dir = comp_cnt_dir / "conc_8" / "aiperf_artifacts"
+    art_dir.mkdir(parents=True)
+    (art_dir / "profile_export_aiperf.json").write_text(
+        json.dumps(
+            {
+                "output_token_throughput": {"unit": "tokens/sec", "avg": 396.0},
+                "inter_token_latency": {"unit": "ms", "p90": 25.0},
+                "request_count": {"unit": "requests", "avg": 94.0},
+                "completed_request_count": {"unit": "requests", "avg": 100.0},
+            }
+        )
+    )
+    ret, _, err = run_agentx(comp_cnt_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "completed=94/100 (94.00%) target>=95.00%" in err
+
+    partial_agg_dir = tmp_path / "partial_agg_counts"
+    partial_agg_dir.mkdir()
+    (partial_agg_dir / "agentx_c4.json").write_text(
+        json.dumps(
+            {
+                "output_throughput": 396.0,
+                "p90_interactivity": 40.0,
+                "num_requests_successful": 48,
+            }
+        )
+    )
+    ret, _, err = run_agentx(partial_agg_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "missing request_accounting or num_requests_total" in err
+    ret, out, err = run_agentx(partial_agg_dir)
+    assert (ret, err) == (0, "")
+    assert "| `agentx_c4` | 40.00 | 49.50 | 55.00 | 90.00% | ADVISORY |" in out
+
+    (partial_agg_dir / "agentx_c4.json").write_text(
+        json.dumps(
+            {
+                "output_throughput": 396.0,
+                "p90_interactivity": 40.0,
+                "num_requests_successful": 94,
+                "num_requests_failed": 6,
+            }
+        )
+    )
+    ret, _, err = run_agentx(partial_agg_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert "completed=94/100 (94.00%) target>=95.00%" in err
+
+    clamped_inc_dir = tmp_path / "clamped_incomplete"
+    _write_agentx_aggregate(
+        clamped_inc_dir,
+        "agentx",
+        conc=16,
+        output_tput=320.0,
+        p90_intvty=20.0,
+        num_requests_successful=90,
+        error_dropped=10,
+    )
+    ret, out, err = run_agentx(clamped_inc_dir, "--min-gpu-ratio", "0.8")
+    assert ret == 1
+    assert (
+        "| `agentx_c16` | 20.00 | 40.00 | 60.00 | 66.67% | "
+        "FAIL (throughput, incomplete, clamped to min) |" in out
+    )
+    assert "metric=out_tok_s_per_chip@p90_interactivity=20.00" in err
+    assert "metric=completed completed=90/100 (90.00%) target>=95.00%" in err
 
 
 def test_cli_perf_agentx_dot_results_dir_uses_resolved_name(
@@ -3210,7 +3734,10 @@ def test_cli_perf_agentx_all_out_of_range_and_bad_inputs(tmp_path, monkeypatch, 
         "0.8",
     )
     assert ret == 1
-    assert "measured=0 in-range points" in capsys.readouterr().err
+    assert (
+        "measured=0 gated points (all above max p90_interactivity=64.00)"
+        in capsys.readouterr().err
+    )
 
     # Missing chip count with --agentx-gpu-reference exits 2.
     ret = _run_cli(
@@ -3229,7 +3756,14 @@ def test_cli_perf_agentx_all_out_of_range_and_bad_inputs(tmp_path, monkeypatch, 
     flat_dir = tmp_path / "flat"
     flat_dir.mkdir()
     (flat_dir / "run_c4.json").write_text(
-        json.dumps({"output_throughput": 352.0, "p90_tpot_ms": 25.0})
+        json.dumps(
+            {
+                "output_throughput": 352.0,
+                "p90_tpot_ms": 25.0,
+                "num_requests_successful": 100,
+                "num_requests_total": 100,
+            }
+        )
     )
     assert (
         _run_cli(

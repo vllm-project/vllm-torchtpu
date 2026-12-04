@@ -132,22 +132,34 @@ Speed checks stay advisory (`exit 0`) until a ratio flag is passed.
   not-modeled note instead of a table and keeps the baseline exit code. Such a
   run needs no result files unless `--baseline` is also given.
 
-For AgentX runs (`profile_export_aiperf.json` or top-level
-`<label>_c<N>.json`), pass `--agentx-gpu-reference <json>`
+For AgentX runs (discovered via `agentx_points.py`: `conc_<N>/.../profile_export_aiperf.json`
+with concurrency taken from the `conc_<N>/` folder name, or top-level
+`<label>_c<N>.json`; exports outside `conc_<N>/` are skipped), pass
+`--agentx-gpu-reference <json>`
 (`[{"p90_interactivity", "out_tok_s_per_gpu"}, ...]` or `{"points": [...]}`)
-with `--chips <N>` to linearly interpolate the GPU reference at each point's
-P90 interactivity (`request_metrics.latency.intvty.p90`, `p90_interactivity`,
-or `1000.0 / p90_tpot_ms`, falling back to `inter_token_latency.p90` or
+with `--chips <N>` to compare each point against the GPU reference at its P90
+interactivity (`request_metrics.latency.intvty.p90`, `p90_interactivity`, or
+`1000.0 / p90_tpot_ms`, falling back to `inter_token_latency.p90` or
 `time_per_output_token.p90` with explicit latency unit conversion for `ms`,
-`s`, `us`/`µs`, and `ns`). Add `--min-gpu-ratio <float>` to require each
-point's output throughput per physical chip to reach that fraction of the
-interpolated GPU output throughput per GPU (`out_tok_s_per_gpu`). Points marked
-with `was_cancelled=true` or a `HARD_TIMEOUT` marker (including truncated JSON
-or missing latency units after a timeout/cancellation) fail the gate when
-`--min-gpu-ratio` is set. A point whose P90 interactivity is outside the
-reference curve's range is listed as `SKIP (out of range)` in blocking mode
-too, so the gate checks only the in-range points. The blocking gate fails when
-every point is out of range.
+`s`, `us`/`µs`, and `ns`). Linear interpolation applies across the curve; a
+point whose P90 interactivity falls below the curve's lowest point is compared
+against that lowest-interactivity point's GPU throughput (`clamped to min`) so
+an interactivity regression cannot skip the gate, while a point above the
+curve's highest interactivity is listed as `SKIP (above range)`. Add
+`--min-gpu-ratio <float>` to require each gated point's output throughput per
+physical chip to reach that fraction of the reference GPU throughput
+(`out_tok_s_per_gpu`) and to meet the 95% request completion floor
+(`COMPLETION_FLOOR_RATIO`: `request_count` vs `error_request_count` and
+optional `completed_request_count` on `profile_export_aiperf.json`, or
+`num_requests_successful` vs `request_accounting.records_error_dropped`,
+falling back to `num_requests_failed` or `num_requests_total`, on
+`<label>_c<N>.json`). Missing, invalid, or sub-95% completion fails the point
+in blocking mode (`FAIL (incomplete)`, or `FAIL (throughput, incomplete)` when
+both fail), even if its P90 interactivity is above the curve's range. Points
+marked with `was_cancelled=true` or a `HARD_TIMEOUT` marker (including
+truncated JSON or missing latency units after a timeout/cancellation) fail the
+gate when `--min-gpu-ratio` is set. The blocking gate also fails when every
+clean point is above the curve's range.
 
 The run exits `2` when a targets or GPU reference file is malformed, when a
 chip or ratio flag is invalid, when no chip count is known, or when a modeled
@@ -156,7 +168,8 @@ config's results directory has no `isl*_osl*_c*.json` files. With
 
 - when `--chips` is not given;
 - when the results directory has no AgentX result files;
-- when two `profile_export_aiperf.json` files give the same concurrency point;
+- when two `profile_export_aiperf.json` files or two `<label>_c<N>.json`
+  aggregates map to the same `(parent_dir, concurrency)` scope;
 - when a result file is not a readable JSON object and no `HARD_TIMEOUT`
   marker covers it;
 - when a clean result (no `HARD_TIMEOUT`, not cancelled) has a missing or
