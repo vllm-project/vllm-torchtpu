@@ -290,6 +290,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
     "VLLM_TPU_POOLING_KV_CACHE_TOKENS",
+    # Host garbage-collection timing only.
+    "VLLM_TPU_GC_AT_WAITS",
     # Host-side prompt path only: API-server tokenization and prompt checks,
     # the prompt ids and block hashes the engine core receives, and the form
     # of the prompts the workers receive.

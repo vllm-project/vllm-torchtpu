@@ -226,6 +226,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_block_hash_reuse",
         "patch_send_new_prompt_ids",
         "patch_prompt_token_array",
+        "patch_gc_at_waits",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
