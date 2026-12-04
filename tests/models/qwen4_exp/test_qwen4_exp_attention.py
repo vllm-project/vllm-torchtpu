@@ -271,6 +271,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
     }
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
     assert local("model.py") <= {"layers.attention", "layers.ple"}
+    assert local("mtp.py") <= {"model", "layers.attention"}
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────

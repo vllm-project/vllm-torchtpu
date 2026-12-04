@@ -17,11 +17,12 @@ root_package = vllm_torchtpu
 include_external_packages = True
 
 [importlinter:contract:qwen4-exp-layers]
-name = Core qwen4_exp flows top-down (model -> layers -> ops | adapter -> kernels)
+name = Core qwen4_exp flows top-down (mtp -> model -> layers -> ops | adapter -> kernels)
 type = layers
 containers =
     vllm_torchtpu.models.qwen4_exp
 layers =
+    mtp
     model
     layers
     ops | adapter
@@ -32,6 +33,7 @@ name = Core qwen4_exp must not import experimental/ or alibaba/
 type = forbidden
 source_modules =
     vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.ops
@@ -42,10 +44,11 @@ forbidden_modules =
     vllm_torchtpu.models.qwen4_exp.alibaba.**
 
 [importlinter:contract:qwen4-exp-model-only-via-layers]
-name = qwen4_exp model delegates through layers (no direct ops, adapter, kernels, or jax)
+name = qwen4_exp model and mtp delegate through layers (no direct ops, adapter, kernels, or jax)
 type = forbidden
 allow_indirect_imports = True
 source_modules =
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
 forbidden_modules =
     jax
@@ -57,9 +60,10 @@ forbidden_modules =
     vllm_torchtpu.models.qwen4_exp.kernels
 
 [importlinter:contract:qwen4-exp-no-envs-in-model-or-layers]
-name = qwen4_exp model and layers read config through VllmConfig, not envs.py
+name = qwen4_exp model, mtp, and layers read config through VllmConfig, not envs.py
 type = forbidden
 source_modules =
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
 forbidden_modules =
@@ -94,6 +98,7 @@ forbidden_modules =
     transformers
     vllm_torchtpu.envs
     vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.adapter
@@ -116,6 +121,7 @@ forbidden_modules =
     transformers
     vllm_torchtpu.envs
     vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.ops
@@ -139,6 +145,7 @@ forbidden_modules =
     transformers
     vllm_torchtpu.envs
     vllm_torchtpu.models.qwen4_exp.config
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.ops
@@ -152,11 +159,12 @@ forbidden_modules =
     vllm_torchtpu.executors
 
 [importlinter:contract:qwen4-exp-config-no-sublayers]
-name = qwen4_exp config does not depend on model, layers, ops, adapter, or kernels
+name = qwen4_exp config does not depend on mtp, model, layers, ops, adapter, or kernels
 type = forbidden
 source_modules =
     vllm_torchtpu.models.qwen4_exp.config
 forbidden_modules =
+    vllm_torchtpu.models.qwen4_exp.mtp
     vllm_torchtpu.models.qwen4_exp.model
     vllm_torchtpu.models.qwen4_exp.layers
     vllm_torchtpu.models.qwen4_exp.ops
