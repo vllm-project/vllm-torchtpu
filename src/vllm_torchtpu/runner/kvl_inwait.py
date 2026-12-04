@@ -77,12 +77,18 @@ def _quarantine_steps(worker) -> int:
     fn = getattr(staging, "quarantine_steps", None)
     if callable(fn):
         return int(fn())
-    try:
-        from vllm_torchtpu.models.vllm.qwen4_exp.pd_staging import quarantine_steps
-
-        return int(quarantine_steps())
-    except ImportError:
-        return int(getattr(staging, "_quarantine_steps", 0))
+    if staging is not None and hasattr(staging, "_quarantine_steps"):
+        return int(staging._quarantine_steps)
+    for mod_name in (
+        "vllm_torchtpu.models.qwen4_exp.experimental.pd_staging",
+        "vllm_torchtpu.models.vllm.qwen4_exp.pd_staging",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["quarantine_steps"])
+            return int(mod.quarantine_steps())
+        except (ImportError, AttributeError):
+            continue
+    return 0
 
 
 def refusals(worker) -> list[str]:
