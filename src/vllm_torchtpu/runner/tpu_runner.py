@@ -4806,13 +4806,8 @@ class TPUModelRunner(GPUModelRunner):
                         spec_decode_metadata
                     ):
                         assert spec_decode_metadata is not None
-                        logits = _SplitVerifyLogits(
-                            *self.compute_verify_logits_split(
-                                hidden_states,
-                                logits_indices,
-                                spec_decode_metadata.bonus_logits_indices,
-                                spec_decode_metadata.target_logits_indices,
-                            )
+                        logits = self._verify_split_logits(
+                            hidden_states, logits_indices, spec_decode_metadata
                         )
                     else:
                         logits = self.compute_selected_logits(
@@ -5410,6 +5405,42 @@ class TPUModelRunner(GPUModelRunner):
             and rows >= envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
         )
 
+    def _verify_bonus_split(self, num_reqs: int) -> bool:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_BONUS on a split-head verify with
+        ``num_reqs`` bonus rows: the keyed real verify samples them (its
+        uniforms are per global row, so a block draws exactly its rows'), and
+        they divide over the TP ranks. A static shape test, so serving and the
+        precompile decide alike."""
+        split = getattr(self.rejection_sampler, "verify_row_split", None)
+        return (
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT_BONUS
+            and envs.TPU_SAMPLER_KEYED_ROW_SPLIT
+            and self._keyed_real_verify()
+            and split is not None
+            and num_reqs % split[1] == 0
+        )
+
+    def _verify_split_logits(
+        self,
+        hidden_states: torch.Tensor,
+        logits_indices: torch.Tensor,
+        md: SpecDecodeMetadata,
+    ) -> _SplitVerifyLogits:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's logits for one verify chunk; the
+        bonus rows split too under TPU_SPEC_VERIFY_ROW_SPLIT_BONUS."""
+        split_bonus = self._verify_bonus_split(md.bonus_logits_indices.shape[0])
+        if split_bonus:
+            self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS")
+        return _SplitVerifyLogits(
+            *self.compute_verify_logits_split(
+                hidden_states,
+                logits_indices,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
+                split_bonus,
+            )
+        )
+
     def _synthetic_verify_logits(
         self,
         hidden_states: torch.Tensor,
@@ -5937,6 +5968,8 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_logits, target_block, md, None, cur_start_idx, cur_end_idx
             )
         num_rows = md.target_logits_indices.shape[0]
+        if bonus_logits.shape[0] != md.bonus_logits_indices.shape[0]:
+            raise ValueError("TPU_SPEC_VERIFY_ROW_SPLIT_BONUS needs the keyed verify")
         req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
             cur_start_idx, cur_end_idx, bonus_logits
         )
@@ -6006,8 +6039,14 @@ class TPUModelRunner(GPUModelRunner):
         assert self.rejection_sampler is not None and self.speculative_config
         assert md.draft_token_ids is not None
         self._log_spec_glue_once("TPU_SAMPLER_KEYED_RNG")
-        req_temperatures, req_top_k, req_top_p = self._build_padded_sampling_params(
-            cur_start_idx, cur_end_idx, bonus_logits
+        # padded_num_reqs: the bonus rows (bonus_logits may hold one rank's
+        # block of them, TPU_SPEC_VERIFY_ROW_SPLIT_BONUS).
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            md.bonus_logits_indices.shape[0],
+            bonus_logits.dtype,
+            bonus_logits.device,
         )
         out, self._synthetic_rng_counter = random_rejection_sample_keyed(
             md.draft_token_ids,
@@ -8294,13 +8333,19 @@ class TPUModelRunner(GPUModelRunner):
         # Serving's final_logits_indices is its own tensor (an aliased input
         # would compile another graph).
         final_logits_indices = torch.zeros_like(target_logits_indices)
+        split_bonus = self._verify_bonus_split(bonus_logits_indices.shape[0])
         bonus_logits, target_block = self.compute_verify_logits_split(
-            hidden, final_logits_indices, bonus_logits_indices, target_logits_indices
+            hidden,
+            final_logits_indices,
+            bonus_logits_indices,
+            target_logits_indices,
+            split_bonus,
         )
         synchronize_tensors(target_block)
         if envs.TPU_SAMPLER_KEYED_RNG:
             # TPU_SAMPLER_KEYED_ROW_SPLIT: serving runs the keyed program on
-            # the block (`_sample_split_verify`).
+            # the block (`_sample_split_verify`), on the bonus block too under
+            # TPU_SPEC_VERIFY_ROW_SPLIT_BONUS.
             self._precompile_real_verify_keyed(
                 bonus_logits,
                 target_block,
@@ -8308,6 +8353,7 @@ class TPUModelRunner(GPUModelRunner):
                 segment_ids,
                 group_indices,
                 draft_lengths,
+                bonus_rows=bonus_logits.shape[0] if split_bonus else None,
             )
             del bonus_logits
             return
@@ -8347,15 +8393,17 @@ class TPUModelRunner(GPUModelRunner):
         segment_ids: torch.Tensor,
         group_indices: torch.Tensor,
         draft_lengths: torch.Tensor,
+        bonus_rows: int | None = None,
     ) -> None:
         """`random_rejection_sample_keyed` (TPU_SAMPLER_KEYED_RNG's non-greedy
         real verify) at one (padded_logits_length, padded_num_reqs) pair, in
-        every sampler variant it can take."""
+        every sampler variant it can take. ``bonus_rows``: one rank's block of
+        the bonus rows (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS), else all of them."""
         assert self.rejection_sampler is not None
         assert self.speculative_config is not None
         num_reqs = draft_lengths.shape[0]
         bonus_logits = torch.zeros(
-            (num_reqs, dummy_logits.shape[-1]), dtype=dummy_logits.dtype
+            (bonus_rows or num_reqs, dummy_logits.shape[-1]), dtype=dummy_logits.dtype
         ).to(self.device)
         temps = torch.ones((num_reqs, 1), dtype=self._hidden_states_dtype).to(
             self.device
@@ -10666,6 +10714,7 @@ class TPUModelRunner(GPUModelRunner):
         logits_indices: torch.Tensor,
         bonus_logits_indices: torch.Tensor,
         target_logits_indices: torch.Tensor,
+        split_bonus: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: ``compute_selected_logits`` then
         ``spec_gather_bonus_and_target_logits``, without the full ``[rows,
@@ -10673,32 +10722,47 @@ class TPUModelRunner(GPUModelRunner):
         all-gathered (full vocabulary, as before); the target rows' shards go
         out in one all-to-all, so each rank receives only its block ``rank``
         of the target rows (``compute_selected_logit_rows``' exchange). The
-        same values: one LM head on the same rows, then data movement only."""
+        same values: one LM head on the same rows, then data movement only.
+
+        ``split_bonus`` (TPU_SPEC_VERIFY_ROW_SPLIT_BONUS): the bonus rows'
+        shards ride the same all-to-all, so the first output is this rank's
+        block of the bonus rows ``[reqs / tp, vocab]`` instead of every bonus
+        row (no bonus all-gather and no ``[reqs, vocab]`` relayout)."""
         from torch.distributed import _functional_collectives as funcol
         from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 
         vocab = self.model.logits_processor.org_vocab_size
         selected = torch.index_select(hidden_states, 0, logits_indices)
         shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
-        bonus = tensor_model_parallel_all_gather(
-            torch.index_select(shard, 0, bonus_logits_indices), -1
-        )[:, :vocab]
+        bonus_shard = torch.index_select(shard, 0, bonus_logits_indices)
+        if not split_bonus:
+            bonus = tensor_model_parallel_all_gather(bonus_shard, -1)[:, :vocab]
         target = torch.index_select(shard, 0, target_logits_indices)
         tp_group = get_tp_group()
         tp = tp_group.world_size
         num_rows, shard_vocab = target.shape
+        send = target.reshape(tp, num_rows // tp, shard_vocab)
+        if split_bonus:
+            # Rank r's slot carries its target block, then its bonus block.
+            num_bonus = bonus_shard.shape[0]
+            send = torch.cat(
+                [send, bonus_shard.reshape(tp, num_bonus // tp, shard_vocab)], dim=1
+            )
         recv = funcol.all_to_all_single(
-            target.reshape(tp, num_rows // tp, shard_vocab).contiguous(),
+            send.contiguous(),
             None,
             None,
             tp_group.device_group,
         )
         if isinstance(recv, funcol.AsyncCollectiveTensor):
             recv = funcol.wait_tensor(recv)
-        target_block = recv.permute(1, 0, 2).reshape(
-            num_rows // tp, tp * shard_vocab
-        )[:, :vocab]
-        return bonus, target_block
+        block = recv.permute(1, 0, 2).reshape(send.shape[1], tp * shard_vocab)[
+            :, :vocab
+        ]
+        if split_bonus:
+            per_rank = num_rows // tp
+            return block[per_rank:], block[:per_rank]
+        return bonus, block
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def synthetic_verify_head(
