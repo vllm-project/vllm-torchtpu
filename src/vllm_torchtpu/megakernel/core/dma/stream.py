@@ -234,7 +234,16 @@ class TwoRing:
                         self.flush(g_start, n_tiles)
 
     def mm(self, x, w, dims=NN):
-        """Compute `dot_general(x, w, dims)` in `F32`, casting `w` in interpret mode."""
+        """Compute `dot_general(x, w, dims)` in `F32`, widening FP4 if needed."""
+        if (
+            jnp.dtype(w.dtype) == jnp.dtype(jnp.uint32)
+            and pool_alias.fp4_decode_experts()
+        ):
+            # Packed fp4 expert slab (u32 [K // 8, N], 8 e2m1 per word along K)
+            # -> fp4 [K, N] -> e4m3 at the MXU feed (exact).
+            w = pltpu.bitcast(w, jnp.float4_e2m1fn).astype(jnp.float8_e4m3fn)
+        if jnp.dtype(w.dtype) == jnp.dtype(jnp.float4_e2m1fn):
+            w = w.astype(jnp.float8_e4m3fn)
         if self.interpret and x.dtype != w.dtype:
             w = w.astype(x.dtype)
         return lax.dot_general(x, w, dims, preferred_element_type=F32)
@@ -279,7 +288,7 @@ class TwoRing:
     def eview(self, kind: str, bank):
         """Return a typed VMEM view into expert ring bank `bank` for `kind`."""
         sp = self.sp
-        if sp.typed:
+        if sp.typed or ("ering_" + kind) in self.scr:
             return self.scr["ering_" + kind].at[bank]
         shp, dt = sp.vshape[kind], jnp.dtype(sp.vdtype[kind])
         return pool_alias.view(
@@ -298,6 +307,13 @@ class TwoRing:
 
     def ecopy(self, kind: str, src, bank):
         """Create an async DMA descriptor between `src` and expert bank `bank`."""
+        ring = "ering_" + kind
+        if ring in self.scr and jnp.dtype(self.scr[ring].dtype) == jnp.dtype(
+            jnp.uint32
+        ):
+            # FP4 expert ring holds packed u32 words [K // 8, N]; bitcast the
+            # fp4 HBM tile [K, N] so the DMA transfers 4 bits per element.
+            src = src.bitcast(jnp.uint32)
         return pltpu.make_async_copy(
             src, self.eview(kind, bank), self.scr["esem"].at[bank]
         )

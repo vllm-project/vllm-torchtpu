@@ -123,6 +123,7 @@ def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
         AR_ROUNDS=rounds,
         AR_PEERS=peers,
         N_HIER3=n_hier3,
+        AR2D_SINGLE_SLOT=(hier == HIER_AR2D and bool(tiles.ar2d_single_slot)),
     )
 
 
@@ -135,8 +136,9 @@ def hc_comm_scratch(ex: ExecSpec, h: int) -> list[ScratchReq]:
         send = (cp.N_HIER3, 2, AR_R, AR_C)
         recv = (cp.N_HIER3, 2, 2, AR_R, AR_C)
     elif cp.HIER == HIER_AR2D:
+        nslots = 1 if cp.AR2D_SINGLE_SLOT else 2
         _, ar_r_p, _, _ = ar2d_row_dims(AR_R)
-        send, recv = (2, 2, ar_r_p, HC2), (2, AR_R, HC2)
+        send, recv = (nslots, 2, ar_r_p, HC2), (nslots, AR_R, HC2)
     elif cp.HIER == HIER_EXACT_WIDTH:
         send, recv = (2, AR_R, AR_C), (2, R, AR_R, CW)
     elif cp.HIER == 2:
@@ -145,11 +147,16 @@ def hc_comm_scratch(ex: ExecSpec, h: int) -> list[ScratchReq]:
         send, recv = (2, AR_R, AR_C), (2, 2, AR_R, AR_C)
     else:
         send, recv = (2, AR_R, AR_C), (2, R, AR_R, AR_C)
+    sem_slots = 1 if (cp.HIER == HIER_AR2D and cp.AR2D_SINGLE_SLOT) else 2
     reqs = [
         ScratchReq("hc_send", pltpu.VMEM(send, BF16)),
         ScratchReq("hc_recv", pltpu.VMEM(recv, BF16)),
-        ScratchReq("hc_ar_ssem", pltpu.SemaphoreType.DMA((n_rounds, 2, peers))),
-        ScratchReq("hc_ar_rsem", pltpu.SemaphoreType.DMA((n_rounds, 2, peers))),
+        ScratchReq(
+            "hc_ar_ssem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))
+        ),
+        ScratchReq(
+            "hc_ar_rsem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))
+        ),
     ]
     if cp.HIER == HIER_EXACT_WIDTH:
         reqs += [
@@ -157,14 +164,15 @@ def hc_comm_scratch(ex: ExecSpec, h: int) -> list[ScratchReq]:
             ScratchReq("hc_ag_recv", pltpu.VMEM((2, AR_R, AR_C), BF16)),
         ]
     elif cp.HIER == HIER_AR2D:
+        nslots = 1 if cp.AR2D_SINGLE_SLOT else 2
         part = AR_C // 4
         _, ar_r_p, rq, rh_p = ar2d_row_dims(AR_R)
         reqs += [
-            ScratchReq("hc_ag_send", pltpu.VMEM((2, ar_r_p, HC2), BF16)),
-            ScratchReq("hc_ag_recv", pltpu.VMEM((2, 2, AR_R, HC2), BF16)),
-            ScratchReq("hc_s2_send", pltpu.VMEM((2, 4, rh_p, part), BF16)),
-            ScratchReq("hc_s2_recv", pltpu.VMEM((2, 2, rq, part), BF16)),
-            ScratchReq("hc_ar2d_bf", pltpu.VMEM((2, 2, rh_p, part), BF16)),
+            ScratchReq("hc_ag_send", pltpu.VMEM((nslots, ar_r_p, HC2), BF16)),
+            ScratchReq("hc_ag_recv", pltpu.VMEM((nslots, 2, AR_R, HC2), BF16)),
+            ScratchReq("hc_s2_send", pltpu.VMEM((nslots, 4, rh_p, part), BF16)),
+            ScratchReq("hc_s2_recv", pltpu.VMEM((nslots, 2, rq, part), BF16)),
+            ScratchReq("hc_ar2d_bf", pltpu.VMEM((nslots, 2, rh_p, part), BF16)),
         ]
     elif cp.HIER == 1:
         reqs += [
