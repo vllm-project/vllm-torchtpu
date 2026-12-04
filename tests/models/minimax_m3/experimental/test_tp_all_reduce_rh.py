@@ -1,0 +1,387 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Large decode buckets (rows >= 96): the flat Pallas all-reduce is exact
+there too (regression for the D1 "max_rel 1e28" report, a metric artifact),
+and the recursive-halving kernel (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS) in
+interpret mode over 8 CPU devices."""
+
+import dataclasses
+import functools
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+from jax import lax  # noqa: E402
+from jax.experimental import pallas as pl  # noqa: E402
+from jax.experimental.pallas import tpu as pltpu  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
+    tp_all_reduce as flat,  # noqa: E402,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
+    tp_all_reduce_hier as hier,  # noqa: E402,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.kernels.collectives import (
+    tp_all_reduce_rh as rh,  # noqa: E402,
+)
+
+N = 8
+H = 6144
+
+
+@dataclasses.dataclass(frozen=True)
+class _Dev:
+    id: int
+    coords: tuple
+    core_on_chip: int
+
+
+def _devices(order):
+    return [_Dev(i, ((i // 2) % 2, (i // 2) // 2, 0), i % 2) for i in order]
+
+
+ORDERS = [tuple(range(N)), (3, 6, 0, 5, 1, 7, 2, 4)]
+
+
+@pytest.mark.parametrize("balanced", [True, False])
+@pytest.mark.parametrize("order", ORDERS)
+def test_layout_table(order, balanced):
+    devs = _devices(order)
+    tab = rh.layout_table(devs, balanced)
+    owned = sorted(int(tab[rh.OWN, i]) for i in range(N))
+    assert owned == list(range(N))
+    for i, d in enumerate(devs):
+        sib, p2, p3 = (int(tab[r, i]) for r in (rh.SIB, rh.P2, rh.P3))
+        assert devs[sib].coords == d.coords and devs[sib].core_on_chip != d.core_on_chip
+        for p in (p2, p3):
+            assert devs[p].core_on_chip == d.core_on_chip and devs[p].coords != d.coords
+        # Partners are symmetric and p3 owns P3OWN.
+        assert tab[rh.SIB, sib] == i and tab[rh.P2, p2] == i and tab[rh.P3, p3] == i
+        assert tab[rh.OWN, p3] == tab[rh.P3OWN, i]
+        order_i = list(tab[rh.ORDER : rh.ORDER + 4, i])
+        assert order_i[3] == tab[rh.OWN, i] and order_i[2] == tab[rh.P3OWN, i]
+        # p2 owns one of the first two, and they are p2's last two.
+        assert tab[rh.OWN, p2] in order_i[:2]
+        assert list(tab[rh.ORDER + 2 : rh.ORDER + 4, p2]) == order_i[:2]
+        assert list(tab[rh.SIBORDER : rh.SIBORDER + 4, i]) == list(
+            tab[rh.ORDER : rh.ORDER + 4, sib]
+        )
+    if balanced:  # core 0 crosses x first, core 1 y first
+        for i, d in enumerate(devs):
+            dx = devs[int(tab[rh.P2, i])].coords[0] != d.coords[0]
+            assert dx == (d.core_on_chip == 0)
+
+
+@pytest.fixture
+def interpret(monkeypatch):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    for m in (rh, flat):
+        monkeypatch.setattr(
+            m.pl,
+            "pallas_call",
+            functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams()),
+        )
+    rh._call.cache_clear()
+    flat._call.cache_clear()
+    yield
+    rh._call.cache_clear()
+    flat._call.cache_clear()
+
+
+def _shard(fn, n_in=1):
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    return jax.jit(
+        jax.shard_map(
+            fn, mesh=mesh, in_specs=(P("x"),) * n_in, out_specs=P("x"), check_vma=False
+        )
+    )
+
+
+def _ranks():
+    return np.arange(N, dtype=np.int32).reshape(N, 1)
+
+
+def _run_rh(parts, order, mode, nparts=1, balanced=True):
+    tab = rh.layout_table(_devices(order), balanced)
+    rows = parts.shape[1]
+    f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts), 2)
+    out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
+    return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
+
+
+def _run_flat(parts, direct_rows):
+    rows = parts.shape[1]
+    f = _shard(lambda x, r: flat.all_reduce(x, r, N, direct_rows), 2)
+    out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
+    return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
+
+
+def _random_parts(rows, hidden, seed=7):
+    rng = np.random.default_rng(seed)
+    return np.asarray(
+        jnp.asarray(rng.standard_normal((N, rows, hidden)), jnp.bfloat16).astype(
+            jnp.float32
+        )
+    )
+
+
+def _bf16(a):
+    return np.asarray(jnp.asarray(a, jnp.bfloat16).astype(jnp.float32))
+
+
+def _rank_order_sum(parts):
+    acc = parts[0].astype(np.float32)
+    for i in range(1, N):
+        acc = acc + parts[i].astype(np.float32)
+    return _bf16(acc)
+
+
+@pytest.mark.parametrize(
+    "rows,direct_rows", [(96, 0), (128, 16), (160, 0), (192, 16), (256, 0)]
+)
+def test_flat_kernel_exact_at_large_rows(interpret, rows, direct_rows):
+    """Regression (D1 report of max_rel 1e28 at rows >= 96): the flat kernel
+    returns the f32 rank-order sum rounded once, on every core, on the [16, w]
+    view and on the direct layout. The 1e28 came from dividing by exact zeros
+    of the psum reference, not from the kernel."""
+    parts = _random_parts(rows, H, seed=rows)
+    got = _run_flat(parts, direct_rows)
+    want = _rank_order_sum(parts)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("mode", rh.MODES)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(8, 1), (16, 2), (24, 3)])
+def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts):
+    """Every chunk part lands in its place on every core."""
+    hidden = 3072
+    d = np.arange(N)[:, None, None]
+    r = np.arange(rows)[None, :, None]
+    c = np.arange(hidden)[None, None, :] // 128
+    parts = (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(np.float32)
+    out = _run_rh(parts, order, mode, nparts)
+    for i in range(N):
+        np.testing.assert_array_equal(out[i], parts.sum(0))
+
+
+def _tree_ref(parts, order, mode, balanced=True):
+    """The kernel's reduction tree, chunk by chunk, on the host."""
+    devs = _devices(order)
+    tab = rh.layout_table(devs, balanced)
+    w = parts.shape[2] // N
+    rnd = (lambda a: a) if mode == "f32" else _bf16
+    out = np.zeros(parts.shape[1:], np.float32)
+    for i in range(N):
+        k = int(tab[rh.OWN, i])
+        sl = slice(k * w, (k + 1) * w)
+        p2, p3 = int(tab[rh.P2, i]), int(tab[rh.P3, i])
+
+        def s1(j):
+            sib = int(tab[rh.SIB, j])
+            return rnd(parts[j][:, sl] + parts[sib][:, sl])
+
+        def s2(j):
+            return rnd(s1(j) + s1(int(tab[rh.P2, j])))
+
+        del p2
+        out[:, sl] = _bf16(s2(i) + s2(p3))
+    return out
+
+
+@pytest.mark.parametrize("mode", rh.MODES)
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("rows,nparts", [(32, 1), (96, 2)])
+def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts):
+    parts = _random_parts(rows, H, seed=rows + 3)
+    got = _run_rh(parts, order, mode, nparts)
+    want = _tree_ref(parts, order, mode)
+    for i in range(N):
+        np.testing.assert_array_equal(got[i], want)
+
+
+@pytest.mark.parametrize("rows", [96, 128, 160, 192, 256])
+def test_rh_precision_at_large_rows(interpret, rows):
+    """Mode f32: within the error of one rounding of the exact sum (it differs
+    from the flat kernel only in the f32 add order); mode bf16: a bf16 tree."""
+    parts = _random_parts(rows, H, seed=rows + 11)
+    exact = parts.astype(np.float64).sum(0)
+    rel1 = np.linalg.norm(_bf16(exact) - exact) / np.linalg.norm(exact)
+    for mode, bound in (("f32", 1.05), ("bf16", 2.5)):
+        got = _run_rh(parts, ORDERS[1], mode, 2)
+        for i in range(1, N):
+            np.testing.assert_array_equal(got[i], got[0])
+        rel = np.linalg.norm(got[0] - exact) / np.linalg.norm(exact)
+        assert rel < bound * rel1, (mode, rel, rel1)
+    flat_out = _run_flat(parts, 16)
+    got = _run_rh(parts, ORDERS[0], "f32", 2)
+    # Same precision class as the flat kernel: at most 1 bf16 ulp apart.
+    assert (
+        np.max(np.abs(got[0] - flat_out[0]) / np.maximum(np.abs(flat_out[0]), 2.0**-8))
+        <= 2.0**-7
+    )
+
+
+def _add_norm_ref(y, res, w, eps):
+    r = (res.astype(jnp.float32) + y.astype(jnp.float32)).astype(jnp.bfloat16)
+    rf = r.astype(jnp.float32)
+    inv = lax.rsqrt(jnp.mean(rf * rf, -1, keepdims=True) + eps)
+    return (rf * inv * w).astype(jnp.bfloat16), r
+
+
+@pytest.mark.parametrize("rows", [8, 96])
+def test_rh_add_norm(interpret, rows):
+    """The fused epilogue: r is bitwise res + AR; normed within 1 bf16 ulp of
+    the XLA formula on the same r."""
+    eps = 1e-6
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    parts = _random_parts(rows, H, seed=5)
+    rng = np.random.default_rng(1)
+    res = jnp.asarray(4 * rng.standard_normal((rows, H)), jnp.bfloat16)
+    w = jnp.asarray(1 + 0.1 * rng.standard_normal((H,)), jnp.float32)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x, r, res_, w_):
+        normed, rr = rh.all_reduce_add_norm(x, res_, w_, r, tab, eps, "f32", 2)
+        y = rh.all_reduce(x, r, tab, "f32", 2)
+        rn, rr_ref = _add_norm_ref(y, res_, w_, eps)
+        return normed, rr, rn, rr_ref
+
+    f = jax.jit(
+        jax.shard_map(
+            fn,
+            mesh=mesh,
+            in_specs=(P("x"), P("x"), P(), P()),
+            out_specs=(P("x"),) * 4,
+            check_vma=False,
+        )
+    )
+    x = jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16)
+    normed, rr, rn, rr_ref = (
+        np.asarray(a.astype(jnp.float32)) for a in f(x, _ranks(), res, w)
+    )
+    np.testing.assert_array_equal(rr, rr_ref)
+    ulp = np.maximum(np.abs(rn), 2.0**-100) * 2.0**-7
+    assert np.all(np.abs(normed - rn) <= ulp)
+
+
+@pytest.mark.parametrize("kind,rows", [("flat", 96), ("f32", 16), ("bf16", 16)])
+def test_no_races(monkeypatch, kind, rows):
+    """Interpret-mode race detection over the 8 cores' DMAs and buffers."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ip
+
+    for m in (rh, flat):
+        monkeypatch.setattr(
+            m.pl,
+            "pallas_call",
+            functools.partial(
+                pl.pallas_call, interpret=pltpu.InterpretParams(detect_races=True)
+            ),
+        )
+    rh._call.cache_clear()
+    flat._call.cache_clear()
+    try:
+        parts = _random_parts(rows, H, seed=2)
+        out = (
+            _run_flat(parts, 0)
+            if kind == "flat"
+            else _run_rh(parts, ORDERS[1], kind, 2)
+        )
+        assert np.isfinite(out).all()
+        assert not ip.races.races_found
+    finally:
+        rh._call.cache_clear()
+        flat._call.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "rows,max_bytes,rh_min,want",
+    [
+        (96, 589824, 0, "psum"),  # rh off: unchanged
+        (96, 4194304, 0, "pallas"),  # cap raised, rh off
+        (96, 589824, 64, "rh"),  # rh range does not depend on the byte cap
+        (256, 589824, 64, "rh"),
+        (32, 589824, 64, "hier"),  # below the rh minimum
+        (64, 589824, 64, "rh"),
+        (64, 4194304, 64, "rh"),  # rh before hier
+        (312, 589824, 64, "rh"),
+        (320, 589824, 64, "qar"),  # qar first
+        (100, 589824, 64, "psum"),  # rows not a multiple of 8
+        (100, 4194304, 64, "pallas"),
+    ],
+)
+def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
+    par = pytest.importorskip(
+        "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
+    )
+    calls = []
+    monkeypatch.setattr(
+        par.kernel, "all_reduce", lambda x, r, n, d=0: calls.append("pallas") or x
+    )
+    monkeypatch.setattr(
+        par.hier_ar,
+        "all_reduce",
+        lambda x, r, t, d=0, m="ag": calls.append("hier") or x,
+    )
+    monkeypatch.setattr(
+        par.rh_ar, "all_reduce", lambda x, r, t, m="f32", p=1: calls.append("rh") or x
+    )
+    monkeypatch.setattr(
+        par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x
+    )
+    monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
+    devs = _devices(range(N))
+    body = par._body(
+        N,
+        max_bytes,
+        "x",
+        direct_rows=16,
+        qar_min_rows=320,
+        qar_tab=object(),
+        hier_rows=64,
+        hier_tab=hier.layout_table(devs),
+        hier_min_rows=32,
+        rh_tab=rh.layout_table(devs),
+        rh_min_rows=rh_min,
+    )
+    body(np.zeros((rows, H), np.float32), None)
+    assert calls == [want]
+
+
+def test_rh_kernel_cap():
+    par = pytest.importorskip(
+        "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
+    )
+    assert par.rh_applies(336, H, N, 64)  # 4128768 B
+    assert not par.rh_applies(344, H, N, 64)  # above 4 MiB
+    assert not par.rh_applies(96, H + 128, N, 64)
+    assert not par.rh_applies(96, H, 4, 64)
+
+
+def test_flag_default_off(monkeypatch):
+    par = pytest.importorskip(
+        "vllm_torchtpu.models.minimax_m3.experimental.collectives.pallas_all_reduce"
+    )
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS", raising=False)
+    assert par.envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS == 0
+    assert par._rh_table(None, 8) is None
