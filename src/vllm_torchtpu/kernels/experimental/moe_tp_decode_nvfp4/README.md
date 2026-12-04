@@ -116,6 +116,7 @@ first.
 | `TPU_MOE_TP_DECODE_PAD_ROWS` | `0` | A count between two buckets runs the next bucket with trailing padding rows instead of `_tp_chain` (each row's output equals the larger bucket's). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS` | `0` | From this padded row count, layers with one expert per ring slot (`g = 1`, e.g. `I_rank >= 512` at `EP2xTP4`) run the compact schedule (bitwise identical to the dense schedule). |
+| `TPU_MOE_TP_DECODE_RS_PAIRS` | `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows reduce-scatter in two stages by chip pairs and all-gather by chip pairs. Each chip's sum is rounded to `bf16` once more than the flat sum, so the output is not bitwise equal to the flat all-reduce's. Needs mesh indices `2i` and `2i + 1` on one chip (checked at arming). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
 ## Compact schedule

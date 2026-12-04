@@ -728,6 +728,8 @@ def test_kept_levers_tpu7x_lowering(monkeypatch):
         hlo = lower_case(cfg, 32, fast=True, ag_pairs=32, exchange_pieces=16)
         assert "-pairs_32-pieces_16-fast" in hlo
         assert "-m_96-" in lower_case(cfg, 96, fast=True)
+        hlo = lower_case(cfg, 32, fast=True, ag_pairs=32, rs_pairs=32)
+        assert "-pairs_32-rspairs_32-fast" in hlo
 
 
 def test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants(monkeypatch):
@@ -4321,6 +4323,42 @@ def test_op_body_passes_the_chip_pair_and_piece_settings(monkeypatch):
     )
     jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
     assert set(seen) == {("can_use", 16, 32), ("kernel", 16, 32)}
+
+
+def test_arm_runs_the_chip_pair_reduce_scatter(monkeypatch):
+    """TPU_MOE_TP_DECODE_RS_PAIRS reaches the NVFP4 op's statics, the chip-pair
+    check and the self-test, whose buckets it keys apart from the flat ones."""
+    h = _build_precedence_harness(monkeypatch)
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+        "TPU_MOE_TP_DECODE_RS_PAIRS": "32",
+    }.items():
+        monkeypatch.setenv(k, v)
+    devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
+    mesh = SimpleNamespace(size=N_RANKS, axis_names=("d",), devices=devices)
+    monkeypatch.setattr(
+        h.pm.fp8_decode, "_topology", lambda: SimpleNamespace(mesh=mesh, mesh_index=0)
+    )
+    places = [((d // 2, 0, 0), d % 2) for d in range(N_RANKS)]
+    monkeypatch.setattr(h.pm.fp8_decode, "_chip_places", lambda _topo: places)
+    checked: list[Any] = []
+    monkeypatch.setattr(h.pm.fp8_decode.all_reduce, "check_chip_pairs", checked.append)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        h.pm.fp8_decode,
+        "_selftest",
+        lambda _topo, buckets, _dev, *rest, **kw: calls.append((rest, kw)) or [],
+    )
+    monkeypatch.setattr(h.pm.fp8_decode, "_SELFTESTED_BUCKETS", {(16, 2048, 0, 0)})
+
+    h.arm_in_runner_order(h.Model(h.make_runner("model.layers.0.mlp", "nvfp4")))
+    assert checked == [places]
+    assert calls == [((0, 0), {"rs_pair_rows": 32})]
+    assert (16, 2048, 0, 0, ("rs_pair_rows", 32)) in h.pm.fp8_decode._SELFTESTED_BUCKETS
+    assert h.nvfp4_statics[-1].rs_pairs == 32
 
 
 def test_c1_pre_load_admission_preserves_block16_and_bit_exact_fallback(monkeypatch):

@@ -168,10 +168,22 @@ def _fake_epilogue(spec, rank, n_valid, partial, out_ref, scr) -> None:
     out_ref[...] = arr
 
 
-def _fake_epilogue_staged(spec, rank, n_valid, out_ref, scr) -> None:
+def _fake_epilogue_staged(
+    spec, rank, n_valid, out_ref, scr, *, stage_all=None, stage_chunk=None
+) -> None:
     """The compact schedule stages its partial in out_ref itself (rows >=
-    n_valid +0), which is what _fake_epilogue writes: nothing left to do."""
-    del spec, rank, n_valid, out_ref, scr
+    n_valid +0), which is what _fake_epilogue writes: stage it, at once or
+    (_STAGE_BY_CHUNK) one column chunk at a time, as a chip-paired path
+    does."""
+    del rank, scr
+    if _STAGE_BY_CHUNK[0]:
+        for t in range(spec.n):
+            stage_chunk(jnp.int32(t), spec.m, n_valid)
+    else:
+        stage_all()
+
+
+_STAGE_BY_CHUNK = [False]
 
 
 class _JnpWithMatmul:
@@ -516,6 +528,34 @@ def test_compact_bitwise_vs_dense_xla_cpu_dots(cpu_kernel):
     _cp_parity(cpu_kernel, "ep2tp4", 64, "uniform", matmul=_row_chunked_matmul, seed=5)
 
 
+def test_compact_stages_by_chunk_as_at_once(cpu_kernel):
+    """_stage_partial_chunk over every column chunk writes the bits
+    _stage_partial does."""
+    cfg = _CFGS["ep2tp4_b256"]
+    weights = _weights(cfg, 9)
+    routing = _routing(cfg, 48, "uniform", 45, 10)
+    outs = []
+    for by_chunk in (False, True):
+        _STAGE_BY_CHUNK[0] = by_chunk
+        cpu_kernel(_exact_matmul)
+        try:
+            outs.append(
+                _run_cpu_kernel(
+                    cfg,
+                    weights,
+                    routing,
+                    48,
+                    45,
+                    fast=True,
+                    w2_n_chunk=256,
+                    compact=True,
+                )[0]
+            )
+        finally:
+            _STAGE_BY_CHUNK[0] = False
+    np.testing.assert_array_equal(outs[0].view(np.uint16), outs[1].view(np.uint16))
+
+
 def test_compact_dense_pass_geometry(cpu_kernel):
     """A hot expert (routed more rows than the slab holds) gets one dense pass
     over all m rows beside its empty slab pass; the other experts keep
@@ -594,6 +634,7 @@ def test_compact_tpu7x_lowering(monkeypatch):
                 fast=True,
                 hbm_operands=True,
                 compact=True,
+                rs_pairs=32,
             )
 
         fn = jax.jit(
@@ -603,7 +644,7 @@ def test_compact_tpu7x_lowering(monkeypatch):
         )
         hlo = fn.trace(*args).lower(lowering_platforms=("tpu",)).as_text()
         assert "tpu_custom_call" in hlo
-        assert f"-m_{m}-" in hlo and "-fast-cp" in hlo
+        assert f"-m_{m}-" in hlo and f"-rspairs_{m}-fast-cp" in hlo
     tp8 = _shapes(64, GLM52_TP8)
     assert not kernel.can_use_moe_tp_decode_nvfp4(
         *tp8, topk=8, n_ranks=N_RANKS, compact=True

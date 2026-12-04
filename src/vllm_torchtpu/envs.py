@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 0
+    TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
     USE_MOE_TP_DECODE_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_KERNEL: bool = False
     FUSED_MOE_PREFILL_NVFP4_ACT_MODE: str = "w4a16"
@@ -1514,6 +1515,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS": env_nonnegative_int(
         "TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS", 0
     ),
+    # moe_tp_decode_nvfp4: the in-kernel all-reduce's trim and full paths that
+    # exchange at least this many rows (0 = off) reduce-scatter in two stages
+    # by chip pairs: each core adds its chip-mate's copy of the chunks its
+    # parity owns, and sends each chip's sum (rounded to bf16) to the owning
+    # core of its parity, which halves the reduce-scatter's inter-chip copies
+    # and bytes; the all-gather then runs by chip pairs. One more bf16
+    # rounding than the flat sum. Needs mesh indices 2i and 2i + 1 on one chip
+    # (checked at arming). Kernel names gain -rspairs_<rows>.
+    "TPU_MOE_TP_DECODE_RS_PAIRS": env_nonnegative_int("TPU_MOE_TP_DECODE_RS_PAIRS", 0),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering
