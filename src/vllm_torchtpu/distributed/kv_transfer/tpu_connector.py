@@ -4782,7 +4782,7 @@ class TPURaidenConnectorWorker:
                         dcp_rank=transfer_rank % dst_dcp_size,
                         dst_unit=transfer_rank,
                         live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
+                        block_ids=scheduler_ids,
                     )
                     for tag in transfer_tags
                 ]
