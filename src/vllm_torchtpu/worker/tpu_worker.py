@@ -66,7 +66,7 @@ from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
 if TYPE_CHECKING:
-    from vllm_torchtpu.rl.weight_installer import ShardingCoords
+    from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
 
@@ -188,7 +188,7 @@ def _drop_traced_module_refs() -> None:
 
 def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
     """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
-    from vllm_torchtpu.rl.weight_installer import resolve_sharding_coords
+    from vllm_torchtpu.weight_sync.weight_installer import resolve_sharding_coords
 
     pc = worker.parallel_config
     tp_size = int(get_tensor_model_parallel_world_size())
@@ -1102,7 +1102,7 @@ class TPUWorker(WorkerBase):
 
     def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
         """Return the serialized ``weight_mapping`` JSON manifest for this model."""
-        from vllm_torchtpu.rl.manifest_generator import generate_manifest
+        from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest
 
         return generate_manifest(
             self.get_model(),
@@ -1120,12 +1120,15 @@ class TPUWorker(WorkerBase):
         """Local test/debug RPC: install pre-converted global tensors in place.
 
         Delegates manifest validation, rank slicing, and exact key/shape/dtype
-        checks to :func:`vllm_torchtpu.rl.weight_installer.stage_converted_weights`,
+        checks to
+        :func:`vllm_torchtpu.weight_sync.weight_installer.stage_converted_weights`,
         then copies shards in-place without calling ``load_weights()`` or
         ``process_weights_after_loading()`` and materializes TPU buffers via
         ``synchronize_tensors()``.
         """
-        from vllm_torchtpu.rl.weight_installer import stage_converted_weights
+        from vllm_torchtpu.weight_sync.weight_installer import (
+            stage_converted_weights,
+        )
 
         manifest_str = (
             manifest_json

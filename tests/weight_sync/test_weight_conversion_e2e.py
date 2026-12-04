@@ -24,7 +24,7 @@ produces identical greedy tokens and matching logprobs compared to a baseline
 ``LLM(...)`` loaded through standard vLLM ``load_model()``.
 
 Run via pytest (on a TPU host):
-    pytest tests/rl/test_weight_conversion_e2e.py -v
+    pytest tests/weight_sync/test_weight_conversion_e2e.py -v
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_torchtpu.rl.weight_conversion import from_hf, validate_manifest
+from vllm_torchtpu.weight_sync.weight_conversion import from_hf, validate_manifest
 
 
 # Check availability without importing torch_tpu or initializing JAX/PJRT at
