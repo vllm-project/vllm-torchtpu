@@ -153,7 +153,8 @@ if hasattr(torch, "float4_e2m1fn_x2"):
 _concat_fp4_ops: dict[int, object] = {}
 
 # Set on a RoutedExperts layer once its weights are requantized:
-# (requant_dtype_name, requant_block_size, scale_desc, force_fp8).
+# (requant_dtype_name, requant_block_size, scale_desc, force_fp8, nvfp4_tp),
+# where nvfp4_tp: moe_tp_decode_nvfp4 admitted the layer before requantization.
 MOE_REQUANT_RECORD_ATTR = "_tpu_moe_weights_requanted"
 
 
@@ -209,6 +210,22 @@ def _mtp_moe_keeps_fp8(prefix: str, num_hidden_layers: int | None = None) -> boo
         and not envs.VLLM_TPU_MOE_REQUANT_MTP
         and _is_mtp_moe_layer(prefix, num_hidden_layers)
     )
+
+
+def _fp4_default_block(*, fp8_checkpoint: bool, unpacked: bool) -> int:
+    """FP4 requantization block when MOE_REQUANTIZE_BLOCK_SIZE is unset."""
+    if fp8_checkpoint:
+        return 512
+    return 64 if unpacked else 128
+
+
+def _nvfp4_tp_block(k: int, block: int) -> int:
+    """FP4 scale block along a contracting dimension of size `k` for the NVFP4
+    TP op: a `k` narrower than `block`, a multiple of 128 that divides it, is
+    one block (w2 at TP8: 2048 / 8 = 256)."""
+    if k < block and block % k == 0 and k % 128 == 0:
+        return k
+    return block
 
 
 def _build_concat_fp4_fn(arity: int) -> Callable:
@@ -513,11 +530,13 @@ def _quantize_and_format_single_moe_weight(
     block_size: int | None,
     activation: str = "",
     pack_for_gmm: bool | None = None,
+    nvfp4_tp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a float32 MoE weight tensor to FP8/FP4 and format for the kernel.
 
     Handles swigluoai deinterleaving (for w13), 128-alignment padding,
     block alignment validation, quantization, transpose, and scale reshaping.
+    `nvfp4_tp`: the layer is for the NVFP4 TP op (see `_nvfp4_tp_block`).
     """
     if activation == "swigluoai" and name == "w13":
         w1 = w[:, ::2, :]
@@ -544,6 +563,18 @@ def _quantize_and_format_single_moe_weight(
     )
     if is_fp4 and block_size is None:
         block_size = 512
+    if is_fp4 and nvfp4_tp and block_size is not None:
+        k_block = _nvfp4_tp_block(w.shape[-1], block_size)
+        if k_block != block_size:
+            logger.info_once(
+                "NVFP4 TP MoE: %s contracting slice %d is quantized as one "
+                "block (block %d -> %d)",
+                name,
+                w.shape[-1],
+                block_size,
+                k_block,
+            )
+            block_size = k_block
 
     if block_size is not None and w.shape[-1] % block_size != 0:
         raise ValueError(
@@ -700,12 +731,14 @@ def _process_fp8_moe_weights(
     force_fp8: bool = False,
     release_inputs: bool = False,
     pack_for_gmm: bool | None = None,
+    nvfp4_tp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Dequantize and requantize FP8 MoE weights for the TPU GMM kernel.
 
     With `release_inputs`, the layer's checkpoint weight and scale storage is
     released as soon as each of w13 and w2 is requantized, for a caller that
-    replaces those parameters with the results.
+    replaces those parameters with the results. `nvfp4_tp` is as for
+    _quantize_and_format_single_moe_weight.
 
     Returns (w13_weight, w13_scale, w2_weight, w2_scale,
              requant_dtype_name, requant_block_size).
@@ -719,7 +752,7 @@ def _process_fp8_moe_weights(
         and requant_dtype == torch.float4_e2m1fn_x2
         and requant_block_size is None
     ):
-        requant_block_size = 512
+        requant_block_size = _fp4_default_block(fp8_checkpoint=True, unpacked=True)
 
     # Dequantize from checkpoint FP8 to float32
     w13_scale_param = getattr(
@@ -817,6 +850,7 @@ def _process_fp8_moe_weights(
         block_size=requant_block_size,
         activation=activation,
         pack_for_gmm=pack_for_gmm,
+        nvfp4_tp=nvfp4_tp,
     )
     assert w13_scale is not None
     if release_inputs:
@@ -835,6 +869,7 @@ def _process_fp8_moe_weights(
         block_size=requant_block_size,
         activation=activation,
         pack_for_gmm=pack_for_gmm,
+        nvfp4_tp=nvfp4_tp,
     )
     assert w2_scale is not None
     if release_inputs:
@@ -853,12 +888,13 @@ def _quantize_bf16_moe_weights(
     force_fp8: bool = False,
     release_inputs: bool = False,
     pack_for_gmm: bool | None = None,
+    nvfp4_tp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str, int | None]:
     """Quantize BF16 MoE weights to FP8/FP4 for the TPU kernel.
 
     Same output format as _process_fp8_moe_weights but starts from BF16
-    weights instead of dequantizing from FP8 first. `release_inputs` is as
-    for _process_fp8_moe_weights.
+    weights instead of dequantizing from FP8 first. `release_inputs` and
+    `nvfp4_tp` are as for _process_fp8_moe_weights.
     """
     desired_quant_dtype, requant_dtype, requant_block_size = _get_moe_quant_config(
         "[MoE online FP8]: quantizing BF16 MoE weights",
@@ -874,7 +910,9 @@ def _quantize_bf16_moe_weights(
             if pack_for_gmm is not None
             else (envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_ENABLE_W4A8)
         )
-        requant_block_size = 64 if use_unpacked else 128
+        requant_block_size = _fp4_default_block(
+            fp8_checkpoint=False, unpacked=bool(use_unpacked)
+        )
 
     def to_fp32(w: torch.Tensor, _scale: torch.Tensor | None) -> torch.Tensor:
         return w.to(torch.float32)
@@ -889,6 +927,7 @@ def _quantize_bf16_moe_weights(
         block_size=requant_block_size,
         activation=activation,
         pack_for_gmm=pack_for_gmm,
+        nvfp4_tp=nvfp4_tp,
     )
     assert w13_scale is not None
     if release_inputs:
@@ -906,6 +945,7 @@ def _quantize_bf16_moe_weights(
         block_size=requant_block_size,
         activation=activation,
         pack_for_gmm=pack_for_gmm,
+        nvfp4_tp=nvfp4_tp,
     )
     assert w2_scale is not None
     if release_inputs:
@@ -1244,11 +1284,55 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
     def is_monolithic(self) -> bool:
         return True
 
+    def _nvfp4_tp_admits(self, layer: TpuRoutedExperts, block: int) -> bool:
+        """Whether moe_tp_decode_nvfp4 will arm `layer` once its routed experts
+        are requantized to unpacked K-major FP4 with `block`, as nvfp4.py
+        decides before its own requantization. Collective, like arming. The
+        narrowing is `_nvfp4_tp_block`, which the requantization applies, not
+        nvfp4.py's `min(block, K)`."""
+        from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+            precheck_proposed_admission,
+        )
+
+        experts, _, hidden = layer.w13_weight.shape
+        inter = (layer.w2_weight.shape[-1] + 127) // 128 * 128
+        b13, b2 = _nvfp4_tp_block(hidden, block), _nvfp4_tp_block(inter, block)
+        refusal = (
+            f"hidden {hidden} / intermediate {inter} is not divisible by block {block}"
+            if hidden % b13 or inter % b2
+            else precheck_proposed_admission(
+                layer,
+                (
+                    jax.ShapeDtypeStruct(
+                        (experts, hidden, 2 * inter), jnp.float4_e2m1fn
+                    ),
+                    jax.ShapeDtypeStruct((experts, inter, hidden), jnp.float4_e2m1fn),
+                    (
+                        jax.ShapeDtypeStruct(
+                            (experts, hidden // b13, 1, 2 * inter), jnp.float32
+                        ),
+                        jax.ShapeDtypeStruct(
+                            (experts, inter // b2, 1, hidden), jnp.float32
+                        ),
+                    ),
+                ),
+            )
+        )
+        if refusal is not None:
+            logger.warning_once(
+                "moe_tp_decode_nvfp4: packing FP4-requantized MoE experts for GMM "
+                "(refused before requantization: %s)",
+                refusal,
+            )
+        return refusal is None
+
     def requantize_moe_layer_weights(self, layer: torch.nn.Module) -> bool:
         """Requantize one RoutedExperts layer's weights and scales in place.
 
-        Pure per-rank tensor conversion (no cross-rank collectives), so it may
-        run either per layer during streaming load or at end-of-load. Returns
+        Per-rank tensor conversion, so it may run either per layer during
+        streaming load or at end-of-load. With USE_MOE_TP_DECODE_NVFP4_KERNEL,
+        `_nvfp4_tp_admits` gathers every rank's device id over the TP group
+        (layer-independent payloads, once per FP4 layer on every rank). Returns
         False if the layer was already requantized.
         """
         if getattr(layer, MOE_REQUANT_RECORD_ATTR, None) is not None:
@@ -1269,12 +1353,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 "to FP4 (set VLLM_TPU_MOE_REQUANT_MTP=1 to requantize it too).",
                 self.prefix,
             )
-        pack_for_gmm = not (
-            envs.USE_MOE_FUSED_EP_KERNEL
-            and envs.MOE_FUSED_EP_ENABLE_W4A8
-            and layer.moe_config.moe_parallel_config.use_ep
-        )
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
+        # Admission is judged at the block the unpacked requantization uses.
+        nvfp4_tp = (
+            envs.USE_MOE_TP_DECODE_NVFP4_KERNEL
+            and not force_fp8
+            and is_moe_fp4_requant_enabled()
+            and self._nvfp4_tp_admits(
+                layer,
+                envs.MOE_REQUANTIZE_BLOCK_SIZE
+                or _fp4_default_block(fp8_checkpoint=is_fp8_serialized, unpacked=True),
+            )
+        )
+        pack_for_gmm = not (
+            (
+                envs.USE_MOE_FUSED_EP_KERNEL
+                and envs.MOE_FUSED_EP_ENABLE_W4A8
+                and layer.moe_config.moe_parallel_config.use_ep
+            )
+            or nvfp4_tp
+        )
         if is_fp8_serialized:
             moe_block_shape = getattr(self, "moe_block_shape", self.weight_block_size)
             weight_block_size = (
@@ -1290,6 +1388,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     force_fp8=force_fp8,
                     release_inputs=True,
                     pack_for_gmm=pack_for_gmm,
+                    nvfp4_tp=nvfp4_tp,
                 )
             )
         else:
@@ -1300,6 +1399,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                     force_fp8=force_fp8,
                     release_inputs=True,
                     pack_for_gmm=pack_for_gmm,
+                    nvfp4_tp=nvfp4_tp,
                 )
             )
 
@@ -1334,6 +1434,11 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         scale_desc = (
             "per-channel" if requant_block_size is None else str(requant_block_size)
         )
+        if nvfp4_tp:
+            # The effective K-major blocks, which `_nvfp4_tp_block` may narrow.
+            b13 = w13.shape[1] // w13_scale.shape[1]
+            b2 = w2.shape[1] // w2_scale.shape[1]
+            scale_desc = str(b13) if b13 == b2 else f"{b13}/{b2}"
         logger.info_once(
             "FP8 weights transposed for GMM kernel: "
             f"w13={list(layer.w13_weight.shape)}, "
@@ -1347,7 +1452,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         setattr(
             layer,
             MOE_REQUANT_RECORD_ATTR,
-            (requant_dtype_name, requant_block_size, scale_desc, force_fp8),
+            (requant_dtype_name, requant_block_size, scale_desc, force_fp8, nvfp4_tp),
         )
         return True
 
@@ -1360,7 +1465,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         self.requantize_moe_layer_weights(layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        _, requant_block_size, scale_desc, force_fp8 = getattr(
+        _, requant_block_size, scale_desc, force_fp8, nvfp4_tp = getattr(
             layer, MOE_REQUANT_RECORD_ATTR
         )
         self._use_adaptive_fused_moe = (
@@ -1427,7 +1532,9 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             rhs_qb=requant_block_size if is_fp4_weight else None,
             weights=ep_weights,
         )
-        if is_fp4_weight and _ep_op is None:
+        # Unpacked FP4 the NVFP4 TP op admitted before requantization is
+        # armed after loading.
+        if is_fp4_weight and _ep_op is None and not nvfp4_tp:
             raise ValueError(
                 f"MoE layer {self.prefix!r} was requantized to unpacked FP4 "
                 "(float4_e2m1fn_x2) for USE_MOE_FUSED_EP_KERNEL=1 + "
@@ -1522,6 +1629,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
+        if envs.USE_MOE_TP_DECODE_NVFP4_KERNEL:
+            from vllm_torchtpu.layers.adapter.moe_tp_decode_nvfp4 import (
+                moe_tp_decode_nvfp4_forward,
+                moe_tp_decode_nvfp4_supported,
+            )
+
+            if moe_tp_decode_nvfp4_supported(self):
+                return moe_tp_decode_nvfp4_forward(self, layer, x, router_logits)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE

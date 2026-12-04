@@ -4026,6 +4026,64 @@ def test_flag_precedence_fused_ep_and_token_count_dispatch(monkeypatch):
     ]
 
 
+def test_arm_fp4_requantized_fp8_layer_and_keep_fp8_drafter(monkeypatch):
+    """FP8 layers requantized to unpacked FP4 arm moe_tp_decode_nvfp4 and run it
+    on their ``*_weight_scale_inv`` scales; the FP8 drafter is refused."""
+    h = _build_precedence_harness(monkeypatch)
+    t = h.pm.torch
+    for k, v in {
+        "USE_MOE_TP_DECODE_NVFP4_KERNEL": "1",
+        "TPU_MOE_SKIP_PADDED_TOKENS": "1",
+        "USE_MOE_TP_DECODE_KERNEL": "1",
+        "FUSED_MOE_DECODE_KERNEL": "0",
+        "FUSED_MOE_PREFILL_KERNEL": "0",
+        "USE_MOE_FUSED_EP_KERNEL": "0",
+        "TPU_MOE_FP8_ALL_GATHER": "0",
+        "TPU_MOE_COLLECTION_CHUNK_SIZE": "0",
+        "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+
+    # TP8 with I_rank = 256: w2's contracting slice is one 256-row block.
+    fp4_runner = h.make_runner("model.layers.3.mlp", "fp8")
+    layer = fp4_runner.routed_experts
+    layer.w13_weight = _zeros_fp4(t, 16, 2048, 256)
+    layer.w2_weight = _zeros_fp4(t, 16, 256, 1024)
+    layer.w13_weight_scale_inv = t.ones(16, 4, 1, 512, dtype=t.float32)
+    layer.w2_weight_scale_inv = t.ones(16, 1, 1, 2048, dtype=t.float32)
+    drafter = h.make_runner("model.layers.78.mlp", "fp8")
+
+    reason = h.pm.adapter._admit(drafter, N_RANKS)
+    assert isinstance(reason, str) and "not unpacked FP4" in reason
+
+    # Before requantization the layer still holds FP8: the proposal decides.
+    pre = h.make_runner("model.layers.4.mlp", "fp8")
+    h.pm.fp8_decode.bind_routed_experts_runner(pre)
+    sds = jax.ShapeDtypeStruct
+    scales = (
+        sds((16, 4, 1, 512), jnp.float32),
+        sds((16, 1, 1, 2048), jnp.float32),
+    )
+    for dtype, admitted in ((jnp.float4_e2m1fn, True), (jnp.float8_e4m3fn, False)):
+        proposed = (sds((16, 2048, 512), dtype), sds((16, 256, 2048), dtype), scales)
+        reason = h.pm.adapter.precheck_proposed_admission(pre.routed_experts, proposed)
+        assert (reason is None) == admitted, reason
+
+    h.arm_in_runner_order(h.Model(fp4_runner), h.Model(drafter))
+    assert h.armed_owners(fp4_runner) == ["moe_tp_decode_nvfp4"]
+    assert h.armed_owners(drafter) == ["moe_tp_decode"]
+
+    captured: list[tuple] = []
+    qm = fp4_runner._quant_method
+    setattr(qm, h.pm.adapter._OP_ATTR, lambda *args: captured.append(args) or args[0])
+    x = t.zeros(16, 2048, dtype=t.bfloat16)
+    logits = t.zeros(16, 16, dtype=t.float32)
+    assert h.pm.adapter.moe_tp_decode_nvfp4_forward(qm, layer, x, logits) is x
+    assert captured[0][6] is layer.w13_weight_scale_inv
+    assert captured[0][7] is layer.w2_weight_scale_inv
+
+
 def test_selftest_covers_only_untested_buckets(monkeypatch):
     """NVFP4 arm self-tests any (rows, hidden) buckets FP8 did not cover."""
     h = _build_precedence_harness(monkeypatch)

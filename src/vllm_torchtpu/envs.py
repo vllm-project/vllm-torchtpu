@@ -1233,6 +1233,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Other MoE paths retain their default, including explicit requantization.
     # FP4 requantization (MOE_REQUANTIZE_WEIGHT_DTYPE=fp4) defaults to 512 for
     # FP8 checkpoints; for BF16 weights, 64 under fused EP W4A8, else 128.
+    # On an FP8 layer USE_MOE_TP_DECODE_NVFP4_KERNEL admits, an FP4 contracting
+    # slice narrower than the block, such as w2 at TP8, is quantized as one
+    # block when the block is a multiple of the slice and the slice is a
+    # multiple of 128 (w2 is padded to a multiple of 128 first).
     "MOE_REQUANTIZE_BLOCK_SIZE": lambda: int(block_size)
     if (block_size := os.getenv("MOE_REQUANTIZE_BLOCK_SIZE")) is not None
     else None,
@@ -1502,7 +1506,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # expert, W4A8 block-quantized routed weights) with one op covering
     # routing, the shared expert, the routed experts and the all-reduce up to
     # 64 tokens, and the GMM path plus a psum above that
-    # (layers/adapter/moe_tp_decode_nvfp4.py). Also clamps
+    # (layers/adapter/moe_tp_decode_nvfp4.py). FP8 checkpoints qualify with
+    # MOE_REQUANTIZE_WEIGHT_DTYPE=fp4: a layer this op admits before
+    # requantization keeps its routed experts unpacked for it, the others are
+    # loaded as without this flag. Also clamps
     # MOE_REQUANTIZE_BLOCK_SIZE per matrix on non-EP-fused NVFP4 MoE layers
     # (b13=512, b2=min(512, I_rank): 512/512 at EP2xTP4, 512/256 at TP8) so TP
     # slices narrower than the block stay unpadded. Needs
@@ -1511,9 +1518,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "USE_MOE_TP_DECODE_NVFP4_KERNEL": env_bool("USE_MOE_TP_DECODE_NVFP4_KERNEL"),
     # With USE_MOE_TP_DECODE_NVFP4_KERNEL: serve mixed / prefill buckets at or
     # above the mode's measured crossover (2048 tokens for w4a16, 512 for w4a8)
-    # on admitted NVFP4 TP or EP x TP MoE layers with fused_moe_prefill_nvfp4
-    # (Stage A) inside the same jax_op instead of the GMM + shared-expert TP
-    # chain plus psum. Default off.
+    # on admitted NVFP4 or FP4-requantized FP8 TP or EP x TP MoE layers with
+    # fused_moe_prefill_nvfp4 (Stage A) inside the same jax_op instead of the
+    # GMM + shared-expert TP chain plus psum. Default off.
     "FUSED_MOE_PREFILL_NVFP4_KERNEL": env_bool("FUSED_MOE_PREFILL_NVFP4_KERNEL"),
     # Activation mode for fused_moe_prefill_nvfp4 when
     # FUSED_MOE_PREFILL_NVFP4_KERNEL=1: "w4a16" (default, BF16 activations and

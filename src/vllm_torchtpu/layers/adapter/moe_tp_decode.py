@@ -335,8 +335,10 @@ def _admit_common(
     ],
     proposed_routed: tuple[Any, Any, tuple[Any, Any]] | None = None,
     pre_load: bool = False,
+    accept_qm: Callable[[Any, Any], str | None] | None = None,
 ) -> _Admitted | str:
-    """Shared admission checks across TP decode MoE adapters."""
+    """Shared admission checks across TP decode MoE adapters. `accept_qm(qm,
+    layer)` admits a quant method other than `quant_cls`, or returns why not."""
     from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
         ZeroExpertRouter,
     )
@@ -348,7 +350,13 @@ def _admit_common(
     cfg = runner.moe_config
     par = cfg.moe_parallel_config
     if type(qm) is not quant_cls:
-        return f"quant method {type(qm).__name__} is not {quant_cls.__name__}"
+        reason = (
+            f"quant method {type(qm).__name__} is not {quant_cls.__name__}"
+            if accept_qm is None
+            else accept_qm(qm, layer)
+        )
+        if reason is not None:
+            return reason
     if qm._tpu_activation_str != "silu":
         return f"activation {qm._tpu_activation_str!r} is not silu"
     if qm._use_adaptive_fused_moe or fused_moe_ep_supported(qm):

@@ -1341,7 +1341,8 @@ class TestFp4MoERequantization:
 
     A block-FP8 checkpoint's routed experts become K-major FP4 with one scale
     per 512 rows of K: packed two to a byte for the GMM path, unpacked
-    `float4_e2m1fn_x2` for the fused EP W4A8 kernel. MTP layers stay FP8
+    `float4_e2m1fn_x2` for the fused EP W4A8 kernel and the NVFP4 TP op
+    (USE_MOE_TP_DECODE_NVFP4_KERNEL). MTP layers stay FP8
     unless VLLM_TPU_MOE_REQUANT_MTP is set. CPU-only: the torch_tpu op
     boundary is replaced by a JAX call on CPU.
     """
@@ -1782,6 +1783,197 @@ class TestFp4MoERequantization:
         )
         with pytest.raises(ValueError, match="prebuild_fused_moe_ep refused"):
             method_refused.process_weights_after_loading(layer_refused)
+
+    def test_tp_subblock_w2_is_quantized_as_one_block(self):
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            _quantize_and_format_single_moe_weight,
+        )
+
+        # w2 at TP8 under block 512: each rank holds K = 2048 / 8 = 256.
+        gen = torch.Generator().manual_seed(3)
+        w2 = torch.randn(self.E, self.H, 256, generator=gen)
+        kwargs = dict(
+            name="w2",
+            quant_dtype=torch.float4_e2m1fn_x2,
+            pack_for_gmm=False,
+            nvfp4_tp=True,
+        )
+        w, scale = _quantize_and_format_single_moe_weight(w2, block_size=512, **kwargs)
+        want_w, want_scale = _quantize_and_format_single_moe_weight(
+            w2, block_size=256, **kwargs
+        )
+        assert scale.shape == (self.E, 1, 1, self.H)
+        assert torch.equal(w.view(torch.uint8), want_w.view(torch.uint8))
+        assert torch.equal(scale, want_scale)
+
+        # Only for the NVFP4 TP op: the GMM path raises as before.
+        with pytest.raises(ValueError, match="not divisible by block_size"):
+            _quantize_and_format_single_moe_weight(
+                w2, block_size=512, **(kwargs | {"nvfp4_tp": False})
+            )
+        with pytest.raises(ValueError, match="not divisible by block_size"):
+            _quantize_and_format_single_moe_weight(
+                torch.randn(self.E, self.H, 384), block_size=512, **kwargs
+            )
+        # A dimension that is not a multiple of 128 is not clamped.
+        with pytest.raises(ValueError, match="not divisible by block_size"):
+            _quantize_and_format_single_moe_weight(
+                torch.randn(self.E, 256, 64),
+                block_size=512,
+                **(kwargs | {"name": "w13"}),
+            )
+
+    def _load_with_nvfp4_precheck(
+        self, monkeypatch, refusal, *, flag="USE_MOE_TP_DECODE_NVFP4_KERNEL", **kw
+    ):
+        """Load one layer with `flag` set and the NVFP4 TP pre-admission
+        returning `refusal`; returns the layer, method and proposals checked."""
+        from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv(flag, "1")
+        monkeypatch.setattr(
+            fp8_mod.moe_routing,
+            "register_experts_start_buffer",
+            lambda mod, device: mod.register_buffer(
+                "_experts_start", torch.tensor(0, dtype=torch.int32)
+            ),
+        )
+        monkeypatch.setattr(
+            fp8_mod.moe_routing, "validate_linear_ep_placement", lambda _layer: None
+        )
+        monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **_kw: None)
+        proposals = []
+        monkeypatch.setattr(
+            moe_tp_decode_nvfp4,
+            "precheck_proposed_admission",
+            lambda _layer, proposed: proposals.append(proposed) or refusal,
+        )
+        layer, method = self._routed_layer_and_method(monkeypatch, **kw)
+        method.process_weights_after_loading(layer)
+        return layer, method, proposals
+
+    def test_load_keeps_admitted_layer_unpacked_with_tp_subblock(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+        self.INTER = 256  # TP8: w2's contracting slice is half the 512 block
+        layer, _, proposals = self._load_with_nvfp4_precheck(
+            monkeypatch, None, use_ep=False
+        )
+        E, inter, H = self.E, self.INTER, self.H
+        assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+        assert layer.w2_weight.dtype == torch.float4_e2m1fn_x2
+        assert layer.w13_weight_scale_inv.shape == (E, 1, 1, 2 * inter)
+        assert layer.w2_weight_scale_inv.shape == (E, 1, 1, H)
+        # The pre-admission saw the shapes the requantization produced.
+        ((w13, w2, (s13, s2)),) = proposals
+        assert w13.shape == (E, H, 2 * inter) and w2.shape == (E, inter, H)
+        assert w13.dtype == jnp.float4_e2m1fn
+        assert s13.shape == layer.w13_weight_scale_inv.shape
+        assert s2.shape == layer.w2_weight_scale_inv.shape
+        assert getattr(layer, fp8_mod.MOE_REQUANT_RECORD_ATTR) == (
+            "fp4",
+            512,
+            "512/256",
+            False,
+            True,
+        )
+
+    def test_load_packs_refused_layer_for_gmm(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+        layer, _, proposals = self._load_with_nvfp4_precheck(
+            monkeypatch, "refused for the test", use_ep=False
+        )
+        assert len(proposals) == 1
+        assert layer.w13_weight.dtype == torch.uint8
+        assert layer.w2_weight.dtype == torch.uint8
+        assert getattr(layer, fp8_mod.MOE_REQUANT_RECORD_ATTR)[2:] == (
+            "512",
+            False,
+            False,
+        )
+        # A refused TP8 layer gets no sub-block: packed GMM raises as before.
+        self.INTER = 256
+        with pytest.raises(ValueError, match="not divisible by block_size=512"):
+            self._load_with_nvfp4_precheck(
+                monkeypatch, "refused for the test", use_ep=False
+            )
+
+    def test_nvfp4_tp_admits_refuses_indivisible_slice_without_precheck(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
+
+        self.INTER = 384  # neither a multiple of 512 nor a divisor of it
+        monkeypatch.setattr(
+            moe_tp_decode_nvfp4,
+            "precheck_proposed_admission",
+            lambda *_a: pytest.fail("precheck ran on an indivisible slice"),
+        )
+        layer, method = self._routed_layer_and_method(monkeypatch, use_ep=False)
+        assert not method._nvfp4_tp_admits(layer, 512)
+
+    @pytest.mark.parametrize(
+        ("flag", "prefix"),
+        [
+            ("FUSED_MOE_PREFILL_NVFP4_KERNEL", "model.layers.3.mlp.experts"),
+            ("USE_MOE_TP_DECODE_NVFP4_KERNEL", "model.layers.78.mlp.experts"),
+        ],
+    )
+    def test_load_skips_precheck_without_decode_flag_or_for_fp8_drafter(
+        self, monkeypatch, flag, prefix
+    ):
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+        monkeypatch.delenv("VLLM_TPU_MOE_REQUANT_MTP", raising=False)
+        layer, _, proposals = self._load_with_nvfp4_precheck(
+            monkeypatch, None, flag=flag, prefix=prefix, use_ep=False
+        )
+        assert proposals == []
+        assert layer.w13_weight.dtype in (torch.uint8, torch.float8_e4m3fn)
+
+    @pytest.mark.parametrize("nvfp4_refusal", [None, "refused for the test"])
+    def test_fused_ep_refusal_raises_only_when_nvfp4_tp_refused_too(
+        self, monkeypatch, nvfp4_refusal
+    ):
+        from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+        monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+        monkeypatch.setattr(
+            fused_moe_ep, "prebuild_fused_moe_ep", lambda *a, **kw: None
+        )
+        if nvfp4_refusal is None:
+            layer, method, _ = self._load_with_nvfp4_precheck(
+                monkeypatch, nvfp4_refusal, use_ep=True
+            )
+            assert layer.w13_weight.dtype == torch.float4_e2m1fn_x2
+            assert getattr(method, fused_moe_ep.FUSED_MOE_EP_OP_ATTR) is None
+        else:
+            with pytest.raises(ValueError, match="prebuild_fused_moe_ep refused"):
+                self._load_with_nvfp4_precheck(monkeypatch, nvfp4_refusal, use_ep=True)
+
+    def test_apply_monolithic_runs_armed_nvfp4_tp_op(self, monkeypatch):
+        from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4
+
+        monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+        layer, method, _ = self._load_with_nvfp4_precheck(
+            monkeypatch, None, use_ep=False
+        )
+        # Arming (moe_tp_decode_nvfp4.arm) sets the op after loading.
+        setattr(method, moe_tp_decode_nvfp4._OP_ATTR, object())
+        calls, result = [], torch.zeros((4, self.H), dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            moe_tp_decode_nvfp4,
+            "moe_tp_decode_nvfp4_forward",
+            lambda qm, lyr, _x, _logits: calls.append((qm, lyr)) or result,
+        )
+        x = torch.zeros((4, self.H), dtype=torch.bfloat16)
+        logits = torch.zeros((4, self.E), dtype=torch.float32)
+        assert method.apply_monolithic(layer, x, logits) is result
+        assert calls == [(method, layer)]
 
     def test_force_fp8_mtp_layer_skips_fused_ep_prebuild(self, monkeypatch):
         from vllm_torchtpu.layers.adapter import fused_moe_ep

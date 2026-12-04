@@ -72,7 +72,16 @@ def moe_tp_decode_nvfp4(
 
 `layers/adapter/moe_tp_decode_nvfp4.py` arms eligible `VllmNvfp4MoEMethod`
 layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
-`TPU_MOE_SKIP_PADDED_TOKENS=1`:
+`TPU_MOE_SKIP_PADDED_TOKENS=1`. It also arms `VllmFp8MoEMethodTPU` layers of
+an FP8 checkpoint loaded with `MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`. As for NVFP4
+layers, admission is checked per layer before requantization
+(`precheck_proposed_admission`): `quantization/fp8.py` keeps an admitted
+layer's requantized routed experts as unpacked K-major FP4 and packs the others
+for GMM, as without the flag. An admitted layer's block is
+`MOE_REQUANTIZE_BLOCK_SIZE` (default 512). A contracting dimension narrower than
+the block is one block instead, when the block is a multiple of it and it is a
+multiple of 128. w2's contracting dimension is padded to a multiple of 128
+first.
 
 - **Decode (`n <= 64`):** `n in (16, 32, 64)` calls `moe_tp_decode_nvfp4`
   directly; `n < 16` pads `x` and `scores` to `m = 16`, runs the `m = 16`
@@ -81,11 +90,13 @@ layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
   (`fused_moe_func` -> `gmm_v2` W4A16 + online-FP8 shared expert + `lax.psum`)
   inside the same custom op on the same K-major FP4 weights and 4D block scales,
   with zero weight duplication.
-- **Drafter / non-NVFP4 layers:** layers that do not use `VllmNvfp4MoEMethod`
-  (such as GLM-5.2's BF16 MTP drafter layer 78) are refused by `_admit` and
-  keep their existing execution path. When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0`
-  (the default), weight loading, custom-op dispatch, and HLO renders are
-  unchanged. Although this kernel quantizes routed-expert decode activations to
+- **Drafter / non-NVFP4 layers:** layers that neither use `VllmNvfp4MoEMethod`
+  nor hold FP4-requantized FP8 experts (such as GLM-5.2's BF16 MTP drafter
+  layer 78, or its FP8 drafter, which stays FP8 unless
+  `VLLM_TPU_MOE_REQUANT_MTP=1`) are refused by `_admit` and keep their existing
+  execution path. When `USE_MOE_TP_DECODE_NVFP4_KERNEL=0` (the default),
+  weight loading, custom-op dispatch, and HLO renders are unchanged. Although
+  this kernel quantizes routed-expert decode activations to
   FP8 (W4A8) where `_tp_chain` (`gmm_v2`) keeps BF16 activations (W4A16), 5-shot
   GSM8K accuracy and real MTP acceptance match the `gmm_v2` W4A16 fallback (see
   [End-to-end model quality](#end-to-end-model-quality) below); the flag stays
@@ -95,7 +106,7 @@ layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 | :--- | :--- | :--- |
 | `USE_MOE_TP_DECODE_NVFP4_KERNEL` | `0` | Enables per-matrix K-major FP4 block requantization at load time and arms the fused NVFP4 TP decode op. |
 | `TPU_MOE_SKIP_PADDED_TOKENS` | `0` | Required (`=1`) so `token_padding` provides the valid-token mask consumed as `n_valid`. |
-| `MOE_REQUANTIZE_BLOCK_SIZE` | `512` (when kernel flag is `1`) | Target K-block size; clamped per matrix to `min(block, K_matrix)` when the fused EP W4A8 kernel is not used. |
+| `MOE_REQUANTIZE_BLOCK_SIZE` | `512` (when kernel flag is `1`) | Target K-block size; clamped per matrix to `min(block, K_matrix)` when the fused EP W4A8 kernel is not used. For FP8 checkpoints requantized to FP4, on admitted layers a `K_matrix` narrower than the block is one block when the block is a multiple of it and it is a multiple of `128` (w2 is padded to a multiple of `128` first); refused layers are packed for GMM, where narrower widths raise at load. |
 | `TPU_MOE_TP_DECODE_FAST` | `1` | Uses packed-key top-k routing, vector active-expert compaction, and peeled 4-slot ring scheduling (bitwise identical to `0`). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
@@ -104,9 +115,11 @@ layers after model load when `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and
 
 When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` and `TPU_MOE_SKIP_PADDED_TOKENS=1` are
 set alongside other MoE kernel flags, admission is partitioned per layer by
-quantization method (`VllmNvfp4MoEMethod` for NVFP4 layers,
-`VllmFp8MoEMethodTPU` for FP8 layers, `VllmUnquantizedFusedMoEMethod` for BF16
-layers):
+quantization method and routed-expert dtype (`VllmNvfp4MoEMethod` for NVFP4
+layers, `VllmFp8MoEMethodTPU` for FP8 layers, `VllmUnquantizedFusedMoEMethod`
+for BF16 layers). `VllmFp8MoEMethodTPU` layers whose routed experts were
+requantized to unpacked FP4 (`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`) follow the
+NVFP4 columns:
 
 | Co-enabled flag(s) | NVFP4 layers (`n <= 64`) | NVFP4 layers (`n > 64`) | FP8 layers (`n <= 64`) | FP8 layers (`n > 64`) | BF16 layers (all `n`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -135,7 +148,11 @@ layers):
 When `USE_MOE_TP_DECODE_NVFP4_KERNEL=1`, `nvfp4._prepare_moe_weights` clamps
 the requantization block size per matrix (`b13 = min(block, H)` and
 `b2 = min(block, I_rank)`) and uses `requant_load_kmajor_fp4` without padding
-`I_rank` up to `512`. For GLM-5.2 (`H = 6144, E = 256, I_tp8 = 256,
+`I_rank` up to `512`. For FP8 checkpoints loaded with
+`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`, `quantization/fp8.py` gives admitted layers
+the same blocks for the layouts below. It quantizes a contracting dimension
+narrower than the block as one block only when the block is a multiple of it and
+it is a multiple of `128`; the pre-admission refuses other narrower widths. For GLM-5.2 (`H = 6144, E = 256, I_tp8 = 256,
 I_shared_tp8 = 256`, 8 TPU7x ranks):
 
 | Layout | Sharding | Per-rank experts (`E_local`) | `I_rank` | Requant blocks (`b13 / b2`) | Group `g` | Ring slot (4-slot ring) | VMEM need (`m = 16 / 32 / 64`) | VMEM limit (`m = 16 / 32 / 64`) |
