@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 from types import SimpleNamespace
 from unittest import mock
 
@@ -45,7 +46,7 @@ from vllm_torchtpu.platforms.tpu_platform import _get_token_paddings
 from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode import dflash as dflash_module
 from vllm_torchtpu.spec_decode import utils as spec_decode_utils
-from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer, TpuContextKVFromAuxList
 from vllm_torchtpu.spec_decode.eagle3 import DraftChunkInputs
 
 
@@ -145,6 +146,70 @@ def test_load_model_vocab_weights_follow_tp_layout(draft_tp, target_tp, monkeypa
         )
         assert draft.lm_head is not target.lm_head
         assert torch.equal(draft.lm_head.weight, target.lm_head.weight)
+
+
+@pytest.mark.parametrize(
+    "draft_tp, target_tp, draft_filter",
+    [
+        (1, 8, False),
+        (8, 8, True),
+        (1, 1, True),
+    ],
+)
+def test_replicated_draft_load_disables_ep_weight_filter(
+    monkeypatch, draft_tp, target_tp, draft_filter
+):
+    """A draft replicated below target TP (draft_tp=1, target_tp>1) forces tp=1
+    while parallel_config stays at target TP, so loading must disable
+    enable_ep_weight_filter on the active draft config without mutating the
+    target config. Sharded drafts and target_tp=1 drafts keep the filter."""
+    proposer = _make_proposer(draft_tp=draft_tp, target_tp=target_tp)
+    proposer.vllm_config.parallel_config.enable_ep_weight_filter = True
+    proposer.vllm_config.load_config = object()
+    active_config = [None]
+    observed = {}
+
+    @contextlib.contextmanager
+    def _fake_set_current_vllm_config(cfg):
+        prev = active_config[0]
+        active_config[0] = cfg
+        try:
+            yield
+        finally:
+            active_config[0] = prev
+
+    class _Loader:
+        def load_model(self, *, vllm_config, model_config):
+            observed["current_vllm_config"] = active_config[0]
+            observed["arg_vllm_config"] = vllm_config
+            return object()
+
+    monkeypatch.setattr(dflash_module, "get_model_loader", lambda _cfg: _Loader())
+    monkeypatch.setattr(
+        dflash_module, "set_model_tag", lambda _tag: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dflash_module, "set_current_vllm_config", _fake_set_current_vllm_config
+    )
+    monkeypatch.setattr(
+        dflash_module,
+        "set_vllm_model_wrapper_context",
+        lambda **_kw: contextlib.nullcontext(),
+    )
+    monkeypatch.setattr(
+        dflash_module, "_force_draft_tp1", lambda: contextlib.nullcontext()
+    )
+
+    proposer._load_draft_model()
+
+    # Both model loaders read enable_ep_weight_filter via get_current_vllm_config().
+    assert observed["current_vllm_config"] is not None
+    assert observed["current_vllm_config"] is observed["arg_vllm_config"]
+    assert (
+        observed["current_vllm_config"].parallel_config.enable_ep_weight_filter
+        is draft_filter
+    )
+    assert proposer.vllm_config.parallel_config.enable_ep_weight_filter is True
 
 
 def test_propose_empty_batch():
@@ -362,8 +427,9 @@ def _add_request(scheduler: Scheduler, request_id: str, num_prompt_tokens: int):
     [
         # TPU block drafter: vLLM charges it no drafting slots.
         ("dspark", 40),
-        # PARD has no TPU block drafter and keeps its K-slot charge.
-        ("draft_model", 40 - NUM_SPEC_TOKENS),
+        # A draft model has no TPU block drafter and keeps vLLM's one-slot
+        # charge for its unsliced input token.
+        ("draft_model", 40 - 1),
     ],
 )
 def test_tpu_block_drafter_slots_go_to_prefill(method, expected_prefill):
@@ -552,6 +618,81 @@ def test_tpu_precompute_context_kv_uses_explicit_tpu_hook(device):
     assert result is expected
     tpu_hook.assert_called_once_with(hidden_states, positions, metadata)
     upstream_hook.assert_not_called()
+
+
+class _AuxListDrafter(TpuContextKVFromAuxList):
+    def __init__(self, result):
+        self.model = SimpleNamespace()
+        self.result = result
+        self.calls = []
+
+    def tpu_precompute_and_store_context_kv(
+        self, hidden_states, positions, draft_md_tuple
+    ):
+        self.calls.append((hidden_states, positions, draft_md_tuple))
+        return self.result
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_tpu_precompute_context_kv_passes_aux_list_to_opted_in_drafter(container):
+    proposer = _make_proposer(draft_tp=1)
+    aux = container([torch.randn(3, 8), torch.randn(3, 8)])
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    drafter = _AuxListDrafter(expected)
+    proposer.draft_model = drafter
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, aux, positions, metadata)
+
+    assert result is expected
+    [(hidden_states, got_positions, got_metadata)] = drafter.calls
+    assert isinstance(hidden_states, list)
+    assert len(hidden_states) == 2
+    assert all(h is a for h, a in zip(hidden_states, aux, strict=True))
+    assert got_positions is positions
+    assert got_metadata is metadata
+
+
+def test_tpu_precompute_context_kv_wraps_single_tensor_for_opted_in_drafter():
+    proposer = _make_proposer(draft_tp=1)
+    hidden = torch.randn(3, 8)
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    drafter = _AuxListDrafter(expected)
+    proposer.draft_model = drafter
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, hidden, positions, metadata)
+
+    assert result is expected
+    [(hidden_states, _, _)] = drafter.calls
+    assert isinstance(hidden_states, list)
+    assert len(hidden_states) == 1 and hidden_states[0] is hidden
+
+
+def test_tpu_precompute_context_kv_concatenates_aux_for_other_drafters():
+    proposer = _make_proposer(draft_tp=1)
+    aux = [torch.randn(3, 8), torch.randn(3, 8)]
+    positions = torch.arange(3)
+    metadata = (SimpleNamespace(),)
+    expected = torch.randn(3, 4)
+    tpu_hook = mock.Mock(return_value=expected)
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(), tpu_precompute_and_store_context_kv=tpu_hook
+    )
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    result = fn_eager(proposer, aux, positions, metadata)
+
+    assert result is expected
+    tpu_hook.assert_called_once()
+    (hidden_states, got_positions, got_metadata) = tpu_hook.call_args.args
+    assert torch.equal(hidden_states, torch.cat(aux, dim=-1))
+    assert got_positions is positions
+    assert got_metadata is metadata
 
 
 def _make_chunk(
@@ -871,6 +1012,21 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     )
 
     assert mask == [True] * 8
+
+
+def test_dummy_kv_update_names_its_one_request():
+    """Row 0 holds every dummy token, so the distribution names one request;
+    naming `num_reqs` would point RPA at rows past the ones a small token
+    bucket keeps."""
+    proposer = _make_proposer(draft_tp=1)
+    proposer.vllm_config.model_config.get_hidden_size = lambda: 4
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=torch.empty(1, 1)))
+    )
+
+    _, md = proposer._dummy_kv_update_inputs(num_tokens=8, num_reqs=16, num_blocks=4)
+
+    assert md.request_distribution.tolist() == [0, 0, 1]
 
 
 def test_build_draft_layer_metadata_rejects_an_unresolved_layer():
