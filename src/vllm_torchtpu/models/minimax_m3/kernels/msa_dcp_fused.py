@@ -115,6 +115,9 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #   (rls + one, 4-bit max-free, served-like unions of 9-35 pages a tile, kernel
 #   bench on one core: -0.3..-10% a call at T16..128.)
 # The same pages into the same slots and the same per-tile softmax: bitwise.
+#   pv1: the attention body's p @ v runs one dot a page, chained in the MXU
+#     result buffer (K16 "pv1": 16 fewer pops and adds a page). Not bitwise
+#     against the unfused call: f32 rounding apart.
 #   g32: groups of `_G32_PAGES` pages, at widths `_G32_WIDTHS` below: a tile
 #     whose union holds 25-32 pages runs one group, not a full 24-page group
 #     and a second one. Not bitwise against the unfused call (whose 24-page
@@ -122,7 +125,7 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs", "rls",
-    "one", "g32",
+    "one", "pv1", "g32",
 )
 _G32_PAGES = 32
 _G32_WIDTHS = (8, 16, 24)
@@ -221,8 +224,8 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
 
 def _body_levers(opt: frozenset) -> frozenset:
     """The attention body's K16 levers (`msa_attention_lse._kernel`'s
-    `precision`) of `fused_opt` items "rls" / "one"."""
-    levers = {"k16:" + x for x in ("rls", "one") if x in opt}
+    `precision`) of `fused_opt` items "rls" / "one" / "pv1"."""
+    levers = {"k16:" + x for x in ("rls", "one", "pv1") if x in opt}
     return frozenset(levers | {"k16"}) if levers else frozenset()
 
 
