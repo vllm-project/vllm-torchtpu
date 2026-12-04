@@ -186,6 +186,17 @@ PATCHES = (
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
     Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),
+    # q38 DKV-E producer draft-KV caching and (stage 2) its host-tier lookup
+    # and load window in the connector scheduler (both inert unless
+    # QWEN4_EXP_PD_DRAFT_CACHE=1).
+    Patch(
+        "vllm_torchtpu.core.producer_draft_cache:patch_producer_draft_cache",
+        _ENGINE,
+    ),
+    Patch(
+        "vllm_torchtpu.core.producer_draft_cache:patch_draft_tier",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
