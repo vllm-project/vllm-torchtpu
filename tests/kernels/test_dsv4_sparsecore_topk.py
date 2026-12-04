@@ -56,6 +56,7 @@ from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk import (
     LANES,
     MAX_SLICE_WORDS,
     _align_to,
+    _batch_partition,
     _pick_partition,
     sparsecore_topk,
 )
@@ -355,6 +356,163 @@ def test_topk_concentrated_in_the_last_partition():
     scores[:, -(k + 64) :] = rng.standard_normal((b, k + 64)).astype(np.float32)
     row_lengths = np.full(b, n, np.int32)
     assert _mismatch(scores, _run(scores, k, row_lengths), k, row_lengths) is None
+
+
+# TPU_SC_TOPK_RUNTIME_P. (b, n, longest row, P the kernel should pick): rows
+# far shorter than the width, in each band of the longest row.
+# `_batch_partition` and `_pick_partition` bound the P the kernel picks; inside
+# a range, P = 1 runs the lone-subcore body and anything larger a runtime
+# cooperative P. The last rows are the bands of a PP prefill chunk at 1M
+# (1,024 rows there; 64 here, which also start the range at 1).
+SHORT_ROWS = [
+    pytest.param(64, N_128K, 40000, 1, id="p1of1to4-b64-n133120"),
+    pytest.param(64, N_128K, 2 * MAX_SLICE_WORDS, 1, id="p1of1to4-b64-longest64K"),
+    pytest.param(64, N_128K, 2 * MAX_SLICE_WORDS + 16, 2, id="p2of1to4-b64"),
+    pytest.param(256, N_128K, 9000, 1, id="p1of1to4-b256-8waves"),
+    pytest.param(16, N_128K, 9000, 2, id="p2of2to4-b16"),
+    pytest.param(16, N_1M, 300000, 8, id="p8of2to16-b16-n1M"),
+    pytest.param(64, N_1M, 9000, 1, id="p1of1to16-b64-n1M"),
+    pytest.param(64, N_1M, 100000, 2, id="p2of1to16-b64-n1M"),
+    pytest.param(64, N_1M, 250000, 4, id="p4of1to16-b64-n1M"),
+    pytest.param(64, N_1M, 400000, 8, id="p8of1to16-b64-n1M"),
+]
+
+
+def _short_rows_case(b, n, longest, p, kind, rng):
+    """Lengths straddling P's part boundaries, the longest row first, and huge
+    words past the longest row, so a part read past its row's length shows."""
+    part = -(-longest // p)
+    edges = sorted(
+        {
+            min(max(e, 0), longest)
+            for e in (0, 1, LANES, 2048, part - 1, part, part + 1, longest - 1, longest)
+        }
+    )
+    row_lengths = np.array([edges[i % len(edges)] for i in range(b)], np.int32)
+    row_lengths[0] = longest
+    scores = np.full((b, n), 1e30, np.float32)
+    scores[:, :longest] = _scores(kind, b, longest, rng)
+    return scores, row_lengths
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("b,n,longest,p", SHORT_ROWS)
+def test_short_rows_in_a_wide_score_matrix(b, n, longest, p):
+    """P follows the longest row, not the width n.
+
+    n follows max-model-len, but the rows are usually far shorter, so the
+    kernel picks the smallest P whose parts of its longest row fit a subcore,
+    within [`_batch_partition`, `_pick_partition`].
+    """
+    k = 2048
+    assert _batch_partition(b, n, k) <= p <= _pick_partition(b, n, k)
+    rng = np.random.default_rng(SEED)
+    for kind in ("random", "heavy_ties"):
+        scores, row_lengths = _short_rows_case(b, n, longest, p, kind, rng)
+        idx = np.asarray(
+            sparsecore_topk(
+                jnp.asarray(scores), k, jnp.asarray(row_lengths), runtime_p=True
+            )
+        )
+        assert _mismatch(scores, idx, k, row_lengths) is None, kind
+
+
+@pytest.mark.parametrize("b,n,longest,p", SHORT_ROWS)
+def test_kernel_picks_p_from_the_longest_row(b, n, longest, p):
+    """The P each SHORT_ROWS case names is the one the kernel computes.
+
+    `_runtime_log_p` is the kernel's own choice from its longest row, so this
+    pins the band on CPU; the TPU tests check what that P selects.
+    """
+    k = 2048
+    log_p = sc_module._runtime_log_p(
+        jnp.int32(min(longest, n)),
+        p=_batch_partition(b, n, k),
+        p_max=_pick_partition(b, n, k),
+    )
+    assert 1 << int(log_p) == p
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("b,n,longest,p", SHORT_ROWS)
+def test_runtime_p_is_bitwise_the_width_p(b, n, longest, p):
+    """P from the longest row returns exactly what P from the width returns:
+    the same indices in the same order, and the same keys.
+
+    Every P takes the boundary ties at the lowest columns and joins its parts
+    in column order, so heavy ties must not change a bit.
+    """
+    k = 2048
+    assert p < _pick_partition(b, n, k)
+    scores, row_lengths = _short_rows_case(
+        b, n, longest, p, "heavy_ties", np.random.default_rng(SEED)
+    )
+    s, lens = jnp.asarray(scores), jnp.asarray(row_lengths)
+
+    def run(runtime_p):
+        return sparsecore_topk(
+            s, k, lens, return_scores=True, one_subcore_capacity=0, runtime_p=runtime_p
+        )
+
+    for got, want in zip(run(True), run(False)):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize(
+    "b,n,expected",
+    [
+        # The served PP prefill chunk and buckets at 1M: P ranges from 1 (from
+        # 32 rows) or from the batch's own floor up to the width's 16.
+        (1024, N_1M, (1, 16)),
+        (256, N_1M, (1, 16)),
+        (16, N_1M, (2, 16)),
+        (4, N_1M, (8, 16)),
+        # Two rows already fill 32 subcores at P = 16: no range, the width's P.
+        (2, N_1M, None),
+        # Widths that fit one subcore keep their static P.
+        (64, N_64K, None),
+        (64, N_SHORT, None),
+        (16, N_SHORT, None),
+    ],
+)
+def test_runtime_p_routing(monkeypatch, b, n, expected):
+    """TPU_SC_TOPK_RUNTIME_P passes a P range only when P can vary; off (and on
+    a call whose range is one P) the call is the width's static P."""
+    k = 2048
+    seen: list[dict] = []
+
+    def _stub(scores, k_, row_lengths, **kwargs):
+        del row_lengths
+        seen.append(kwargs)
+        return jnp.zeros((scores.shape[0], k_), jnp.int32)
+
+    monkeypatch.setattr(sc_module, "_sc_topk_direct", _stub)
+    scores = jax.ShapeDtypeStruct((b, n), jnp.float32)
+    for runtime_p in (False, True):
+        jax.eval_shape(
+            lambda s, r=runtime_p: sc_module.sparsecore_topk.__wrapped__(
+                s, k, runtime_p=r, one_subcore_capacity=0
+            ),
+            scores,
+        )
+    off, on = seen
+    assert off["p"] == _pick_partition(b, n, k) and "p_max" not in off
+    if expected is None:
+        assert on == off
+    else:
+        assert (on["p"], on["p_max"]) == expected
+        assert on["one_subcore_capacity"] == 0
+
+
+def test_pick_partition_tops_the_batch_partition():
+    """`_pick_partition` is `_batch_partition` raised until a part of an n-word
+    row fits a subcore: the range's two ends agree once rows fit."""
+    k = 2048
+    for b in (1, 2, 3, 4, 8, 16, 17, 32, 64, 1024):
+        for n in (N_SHORT, N_64K, N_128K, 4 * N_64K, N_1M):
+            p_min = min(16, -(-n // (2 * MAX_SLICE_WORDS)))
+            want = max(_batch_partition(b, n, k), 1 << (p_min - 1).bit_length())
+            assert _pick_partition(b, n, k) == want, (b, n)
 
 
 @pytest.mark.tpu_test

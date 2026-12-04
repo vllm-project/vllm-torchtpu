@@ -246,6 +246,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_COOP_V2: bool = True
     TPU_SC_TOPK_COOP_MERGE: bool = True
     TPU_SC_TOPK_ONE_SUBCORE_CAPACITY: int = 0
+    TPU_SC_TOPK_RUNTIME_P: bool = False
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
     TPU_INDEXER_TOPK_SHARED_READ: bool = True
@@ -2255,6 +2256,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY": env_nonnegative_int(
         "TPU_SC_TOPK_ONE_SUBCORE_CAPACITY", 0
     ),
+    # `sparsecore_topk` without the DCP merge: pick the partition factor P from
+    # each call's longest row instead of from its width, which follows
+    # max-model-len (P = 16 on every call at 1M), and write rows in place into
+    # the (b, k) output. 1,024 prefill rows of 100-400K run 2-8x fewer waves
+    # at P = 2-8 than at P = 16. A call that picks P at run time runs without
+    # TPU_SC_TOPK_COOP_V2's level loop and gather, even on shapes where that
+    # path would apply. Bitwise identical. Off by default.
+    "TPU_SC_TOPK_RUNTIME_P": env_bool("TPU_SC_TOPK_RUNTIME_P", default=False),
     # With TPU_SC_TOPK_DCP_MERGE_FLAT's flat path, buckets T <= 8
     # (streamindex_topk.SMALL_AG_MAX_TOKENS): the DCP
     # indexer's candidate all-gather (dcp x T * k int32 words) as one Pallas

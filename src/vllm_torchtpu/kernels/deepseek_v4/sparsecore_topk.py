@@ -42,6 +42,15 @@ Single-stage multi-subcore selection with VMEM_SHARED global histogram:
    longer than the capacity. Bitwise identical: both bodies take the boundary
    ties at the lowest columns, and P > 1 joins its parts in column order.
 
+7. ``TPU_SC_TOPK_RUNTIME_P`` (no DCP merge): P comes from the call's longest
+   row, not from N: the smallest power of two whose parts of it fit a subcore,
+   but no less than a small batch needs to fill all 32 subcores. N only bounds
+   the range. P = 1 runs the lone subcore's own body, a larger P one
+   cooperative body with P a runtime value. Rows are read at stride N with no
+   padding and written whole into the (B, k) output. Bitwise identical, for
+   the same reasons as 6; the capacity of 6 then only adds a P = 1 body below
+   a range that starts above 1 (16 rows or fewer).
+
 Output rows are the top-k column indices in unspecified order, ``-1``
 suffix-padded, matching an exact top-k over the given scores as a set (equal
 boundary scores may be broken differently). ``-inf`` scores and positions at
@@ -90,6 +99,34 @@ def _cdiv_dyn(x):
     return jnp.right_shift(x + (LANES - 1), 4)
 
 
+def _runtime_log_p(
+    longest,  # i32[], the longest row of the call, at most n
+    *,
+    p: int,
+    p_max: int,
+    one_subcore_capacity: int = 0,
+    p_split: int = 1,
+):
+    """log2 of the P a range kernel runs: the smallest power of two in
+    [p, p_max] whose parts of the longest row fit a subcore.
+
+    With ``one_subcore_capacity`` (then ``p == 1``), the cooperative range
+    starts at ``p_split`` (`_batch_partition`) and P = 1 runs only when no row
+    is longer than the capacity.
+    """
+    log_p = sum(
+        (longest > (2 * MAX_SLICE_WORDS << i)).astype(jnp.int32) for i in range(4)
+    )
+    log_p = jnp.clip(log_p, p.bit_length() - 1, p_max.bit_length() - 1)
+    if one_subcore_capacity:
+        log_p = jnp.where(
+            longest <= one_subcore_capacity,
+            0,
+            jnp.maximum(log_p, p_split.bit_length() - 1),
+        )
+    return log_p
+
+
 def _topk_body(
     scores_hbm,  # i32[padded_b * p * slice_len] (fp32 score bits)
     lengths_hbm,  # i32[padded_b + LANES]; the DCP merge: i32[padded_b * LANES]
@@ -132,14 +169,19 @@ def _topk_body(
     p1_compact_cap: int = 0,
 ):
     dcp_merge = local_idxs_hbm is not None
+    # A runtime P (`_p_from_longest_row`) is a cooperative group of 2 to 16 on
+    # the plain wave loop, with the serial winner gather.
+    runtime_p = not isinstance(p, int)
+    assert not runtime_p or not (dcp_merge or coop_v2 or merge_coop_dcp)
+    lone = not runtime_p and p == 1
     use_p1_compact = (
-        p == 1
+        lone
         and not dcp_merge
         and p1_compact_cap > 0
         and cand_key_vmem is not None
         and cand_col_vmem is not None
     )
-    use_p1_async_out = p == 1 and not dcp_merge and out_sems is not None
+    use_p1_async_out = lone and not dcp_merge and out_sems is not None
     out_stride = k + LANES
     if rank_major_dcp:
         # Unpadded DCP merge (see `_sc_topk_direct`): one wave at P = 1, the
@@ -162,20 +204,41 @@ def _topk_body(
     fused_reduce = (coop_v2 or merge_coop) and p > 1
     num_subcores = 16
     num_sc_cores = 2
+    # The runtime-P shifts below need power-of-two counts.
+    log_subcores = num_subcores.bit_length() - 1
+    log_chip_subcores = (num_sc_cores * num_subcores).bit_length() - 1
+    assert num_subcores == 1 << log_subcores
+    assert num_sc_cores * num_subcores == 1 << log_chip_subcores
     core = lax.axis_index("core")
     sub = lax.axis_index("subcore")
     flat = core * num_subcores + sub
 
-    groups_per_core = num_subcores // p
-    groups_per_chip = num_sc_cores * groups_per_core
-    if p == num_subcores:
-        group_id = jnp.int32(0)
-        s = sub
-        group_base = jnp.int32(0)
-    else:
-        group_id = jnp.right_shift(sub, int(np.log2(p)))
-        s = jnp.bitwise_and(sub, jnp.int32(p - 1))
+    if runtime_p:
+        log_p = sum(
+            jnp.asarray(p > (1 << i)).astype(jnp.int32) for i in range(log_subcores)
+        )
+        groups_per_core = jnp.right_shift(num_subcores, log_p)
+        groups_per_chip = num_sc_cores * groups_per_core
+        group_id = jnp.right_shift(sub, log_p)
+        s = jnp.bitwise_and(sub, p - 1)
         group_base = group_id * p
+        # The wave loop runs the waves of this P, at most `num_waves`:
+        # ceil(b / groups_per_chip), where groups_per_chip is
+        # 2**(log_chip_subcores - log_p).
+        waves = jnp.right_shift(b + groups_per_chip - 1, log_chip_subcores - log_p)
+    else:
+        log_p = p.bit_length() - 1
+        groups_per_core = num_subcores // p
+        groups_per_chip = num_sc_cores * groups_per_core
+        if p == num_subcores:
+            group_id = jnp.int32(0)
+            s = sub
+            group_base = jnp.int32(0)
+        else:
+            group_id = jnp.right_shift(sub, int(np.log2(p)))
+            s = jnp.bitwise_and(sub, jnp.int32(p - 1))
+            group_base = group_id * p
+        waves = num_waves
     col_base = s * slice_len
 
     lane_iota = jnp.arange(LANES, dtype=jnp.int32)
@@ -183,6 +246,15 @@ def _topk_body(
 
     def vec_at(ref, idx):
         return ref[pl.ds(idx, LANES)][0]
+
+    def out_rows(row):
+        """The (out, keys) destinations of output row `row`: whole rows of
+        (b, k) outputs, else k-word slices of flat ones."""
+        if len(out_hbm.shape) == 2:
+            return out_hbm.at[row], (keys_hbm.at[row] if return_scores else None)
+        out_off = pl.multiple_of(row * k, LANES)
+        keys_row = keys_hbm.at[pl.ds(out_off, k)] if return_scores else None
+        return out_hbm.at[pl.ds(out_off, k)], keys_row
 
     def monotone_key(bits):
         m = jnp.bitwise_and(jnp.right_shift(bits, 31), jnp.int32(MONO_MASK))
@@ -207,7 +279,7 @@ def _topk_body(
 
     def sync_and_reduce_hist(slot: int, active_hist):
         """Syncs per-subcore histograms via VMEM_SHARED, reducing across P slices."""
-        if p == 1:
+        if lone:
             return
 
         @pl.when(active_hist)
@@ -345,7 +417,7 @@ def _topk_body(
             w = pl.program_id(0)
         row = (
             w * (num_sc_cores * num_subcores) + flat
-            if p == 1
+            if lone
             else w * groups_per_chip + core * groups_per_core + group_id
         )
         active = row < b
@@ -358,7 +430,7 @@ def _topk_body(
         row_eff_len = jnp.where(active, row_eff_len, 0)
         lo = col_base if col_lo is None else col_lo
 
-        if p == 1:
+        if lone:
             i_hi = jnp.where(row_eff_len > 0, jnp.minimum(slice_len, row_eff_len), 0)
         else:
             cap = slice_len if col_cap is None else col_cap
@@ -535,7 +607,7 @@ def _topk_body(
                 exchange_hist(slot, ~done)
                 sub_total = cnt
                 _, b2 = reduce_scan(hist_bound, cnt - quota)
-            elif p == 1 and (use_p1_compact or use_p1_async_out):
+            elif lone and (use_p1_compact or use_p1_async_out):
                 sub_total = cnt
                 _, b2 = scan_and_find(hist_bound, cnt - quota)
             else:
@@ -604,7 +676,7 @@ def _topk_body(
                     (LANES,), BITS_NEG_INF, jnp.int32
                 )
 
-        if p == 1:
+        if lone:
             fill_bound = (
                 k // LANES if dcp_merge else jnp.where(total < k, k // LANES, 0)
             )
@@ -631,7 +703,7 @@ def _topk_body(
                     )
 
         lo_excl, hi_incl = key_window(prefix, shift)
-        if p == 1:
+        if lone:
             my_take = jnp.where(keep_all, 0, quota)
             take_all_ties = keep_all | (my_take >= cnt)
             gate = jnp.where(take_all_ties, lo_excl, hi_incl)
@@ -708,7 +780,7 @@ def _topk_body(
                 sel = sel & (col_offset >= 0)
             else:
                 col_offset = (
-                    i * LANES + lane_iota if p == 1 else lo + i * LANES + lane_iota
+                    i * LANES + lane_iota if lone else lo + i * LANES + lane_iota
                 )
             return emit_with_col(woff, key, col_offset, sel)
 
@@ -829,18 +901,14 @@ def _topk_body(
                 )
 
             return
-        if p == 1 and out_vmem is None:
+        if lone and out_vmem is None:
             if not use_p1_async_out:
                 # The wave loop has no pipeline output block: write the row out.
-                out_off = pl.multiple_of(row * k, LANES)
-                pltpu.sync_copy(
-                    rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)]
-                )
+                out_dst, keys_dst = out_rows(row)
+                pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_dst)
                 if return_scores:
-                    pltpu.sync_copy(
-                        keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)]
-                    )
-        elif p == 1:
+                    pltpu.sync_copy(keybuf_vmem.at[pl.ds(0, k)], keys_dst)
+        elif lone:
 
             def copy_out(i):
                 out_vmem[pl.ds(i * LANES, LANES)] = rowbuf_vmem[pl.ds(i * LANES, LANES)]
@@ -933,21 +1001,11 @@ def _topk_body(
 
                 @pl.when((s == 0) & should_write)
                 def _():
-                    out_off = pl.multiple_of(row * k, LANES)
+                    out_dst, keys_dst = out_rows(row)
                     go = pl.multiple_of(grp_out, LANES)
-                    pairs = [
-                        (
-                            shared_idx_vmem.at[pl.ds(go, k)],
-                            out_hbm.at[pl.ds(out_off, k)],
-                        )
-                    ]
+                    pairs = [(shared_idx_vmem.at[pl.ds(go, k)], out_dst)]
                     if return_scores:
-                        pairs.append(
-                            (
-                                shared_key_vmem.at[pl.ds(go, k)],
-                                keys_hbm.at[pl.ds(out_off, k)],
-                            )
-                        )
+                        pairs.append((shared_key_vmem.at[pl.ds(go, k)], keys_dst))
                     copies(pairs, gather_sems)
 
                 return
@@ -1111,12 +1169,10 @@ def _topk_body(
                         gather_peer
                     )  # pytype: disable=bad-argument-type
 
-                out_off = pl.multiple_of(row * k, LANES)
-                pairs = [(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])]
+                out_dst, keys_dst = out_rows(row)
+                pairs = [(rowbuf_vmem.at[pl.ds(0, k)], out_dst)]
                 if return_scores:
-                    pairs.append(
-                        (keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)])
-                    )
+                    pairs.append((keybuf_vmem.at[pl.ds(0, k)], keys_dst))
                 if gather_mode == "async":
                     copies(pairs, gather_sems)
                 else:
@@ -1312,12 +1368,10 @@ def _topk_body(
 
         plsc.parallel_loop(0, k // LANES, unroll=4)(fill)
         if not use_p1_async_out:
-            out_off = pl.multiple_of(row * k, LANES)
-            pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
+            out_dst, keys_dst = out_rows(row)
+            pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_dst)
             if return_scores:
-                pltpu.sync_copy(
-                    keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)]
-                )
+                pltpu.sync_copy(keybuf_vmem.at[pl.ds(0, k)], keys_dst)
 
     # Each row is split over its group's p subcores by its OWN length, not by
     # the width of the score matrix: rows are usually far shorter than
@@ -1336,7 +1390,7 @@ def _topk_body(
         """Row length, busy flag and this subcore's column range."""
         core_first = wave * groups_per_chip + core * groups_per_core
         row_len = jnp.minimum(vec_at(lengths_vmem, core_first + group_id), n)
-        if p == 1:
+        if lone:
             # A lone subcore has no barriers to keep in step with, so it skips
             # its own empty rows.
             busy = row_len > 0
@@ -1348,7 +1402,7 @@ def _topk_body(
             core_lens = lengths_vmem[pl.ds(core_first, LANES)]
             live = (lane_iota < groups_per_core) & (core_lens > 0)
             busy = plsc.all_reduce_population_count(live)[0] > 0
-        part = _cdiv_dyn(jnp.right_shift(row_len + (p - 1), p.bit_length() - 1))
+        part = _cdiv_dyn(jnp.right_shift(row_len + (p - 1), log_p))
         part = jnp.minimum(pl.multiple_of(part * LANES, LANES), slice_len)
         lo = pl.multiple_of(s * part, LANES)
         words = jnp.clip(row_len - lo, 0, part)
@@ -1375,8 +1429,8 @@ def _topk_body(
         """One wave whose part sits at `off`; returns where the next one goes."""
         off = pl.multiple_of(off, LANES)
         row_len, busy, part, lo, words = wave_info(wave)
-        has_next = wave + 1 < num_waves
-        next_words = wave_info(jnp.minimum(wave + 1, num_waves - 1))[4]
+        has_next = wave + 1 < waves
+        next_words = wave_info(jnp.minimum(wave + 1, waves - 1))[4]
         # Double-buffering is decided per wave from the parts' real lengths,
         # not once from the width n. The buffer is two halves of `half` words
         # (MAX_SLICE_WORDS once n is wide), and `off` says which half holds
@@ -1432,20 +1486,18 @@ def _topk_body(
                 if num_waves > 1
                 else jnp.int32(0)
             )
-            out_off = pl.multiple_of(r * k, LANES)
+            out_dst, keys_dst = out_rows(r)
             sem_base = 2 * oslot if num_waves > 1 else jnp.int32(0)
             cps = [
                 pltpu.make_async_copy(
-                    rowbuf_vmem.at[pl.ds(ob, k)],
-                    out_hbm.at[pl.ds(out_off, k)],
-                    out_sems.at[sem_base],
+                    rowbuf_vmem.at[pl.ds(ob, k)], out_dst, out_sems.at[sem_base]
                 )
             ]
             if return_scores:
                 cps.append(
                     pltpu.make_async_copy(
                         keybuf_vmem.at[pl.ds(ob, k)],
-                        keys_hbm.at[pl.ds(out_off, k)],
+                        keys_dst,
                         out_sems.at[sem_base + 1],
                     )
                 )
@@ -1543,7 +1595,7 @@ def _topk_body(
         return
 
     start_fetch(jnp.int32(0), jnp.int32(0))
-    lax.fori_loop(0, num_waves, wave_body, jnp.int32(0))
+    lax.fori_loop(0, waves, wave_body, jnp.int32(0))
 
 
 def _one_subcore_when_rows_fit(
@@ -1579,6 +1631,64 @@ def _one_subcore_when_rows_fit(
 
     pl.when(long_rows == 0)(functools.partial(run, one_subcore))
     pl.when(long_rows > 0)(functools.partial(run, split))
+
+
+def _p_from_longest_row(
+    scores_hbm,
+    lengths_hbm,
+    *refs,
+    n: int,
+    p: int,
+    p_max: int,
+    one_subcore_capacity: int,
+    p_split: int,
+    one_subcore,
+    split,
+):
+    """Runs the P = 1 body `one_subcore` (None when ``p > 1``) or the
+    cooperative body `split` at a runtime P: the smallest power of two in
+    [p, p_max] whose parts of the call's longest row fit a subcore
+    (`_runtime_log_p`).
+
+    The row lengths land in the last scratch buffer, zero past the call's
+    rows, and the body reads them instead of copying them again. Every subcore
+    finds the same longest row, so all of them take the same body and P, and
+    the cooperative barriers still pair. The kernel holds both bodies and runs
+    one: P = 1 is the lone subcore's own code, whose DMAs no barrier or peer
+    exchange makes conditional.
+    """
+    *refs, lengths_vmem = refs
+    rows_words = lengths_hbm.shape[0]
+    pltpu.sync_copy(lengths_hbm, lengths_vmem.at[pl.ds(0, rows_words)])
+
+    def zero_rest(i):
+        lengths_vmem[pl.ds(rows_words + i * LANES, LANES)] = jnp.zeros(
+            (LANES,), jnp.int32
+        )
+
+    plsc.parallel_loop(0, (lengths_vmem.shape[0] - rows_words) // LANES)(zero_rest)
+
+    def row_max(i, longest):
+        return jnp.maximum(longest, lengths_vmem[pl.ds(i * LANES, LANES)])
+
+    longest = plsc.parallel_loop(
+        0, rows_words // LANES, carry=jnp.zeros((LANES,), jnp.int32)
+    )(row_max)  # pytype: disable=bad-argument-type
+    longest = jnp.minimum(jnp.max(longest), n)
+    log_p = _runtime_log_p(
+        longest,
+        p=p,
+        p_max=p_max,
+        one_subcore_capacity=one_subcore_capacity,
+        p_split=p_split,
+    )
+
+    def run(body, **kwargs):
+        body(scores_hbm, lengths_hbm, *refs, lengths_vmem=lengths_vmem, **kwargs)
+
+    if one_subcore is not None:
+        pl.when(log_p == 0)(functools.partial(run, one_subcore))
+    pl.when(log_p > 0)(functools.partial(run, split, p=jnp.left_shift(1, log_p)))
 
 
 # (b, n, p) shapes on which TPU_SC_TOPK_COOP_V2 is proven bitwise on hardware:
@@ -1623,6 +1733,7 @@ def _sc_topk_direct(
     *,
     local_idxs: jax.Array | None = None,  # i32[b, k]
     p: int = 1,
+    p_max: int | None = None,
     write_empty: bool = True,
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
@@ -1651,6 +1762,13 @@ def _sc_topk_direct(
     body, with a slice buffer of that many words per subcore and rows still
     ``p * slice_len`` words apart, and runs it when no row is longer than the
     capacity. Same output.
+
+    ``p_max`` (TPU_SC_TOPK_RUNTIME_P; wave loop only, above ``p`` or the P = 1
+    of ``one_subcore_capacity``): the kernel picks P in ``[p, p_max]`` from its
+    longest row (`_p_from_longest_row`). Rows are read at stride ``n``, so the
+    scores need no padding, and go whole into a ``(b, k)`` output when ``k``
+    fills 128-lane tiles. ``one_subcore_capacity`` then puts P = 1 below the
+    range (`_runtime_log_p`). Same output.
     """
     if rank_major_dcp:
         if local_idxs is None or p != 1 or scores.ndim != 1:
@@ -1674,25 +1792,48 @@ def _sc_topk_direct(
         if scores.dtype == jnp.int32
         else jax.lax.bitcast_convert_type(scores, jnp.int32)
     )
-    groups_per_chip = 32 // p
-    slice_len = _align_to(n // p, LANES)
+    range_call = p_max is not None
+    p_lo = 1 if one_subcore_capacity else p
+    if range_call:
+        if local_idxs is not None or rank_major_dcp or not p_lo < p_max <= 16:
+            raise ValueError(
+                f"p_max={p_max} needs the wave loop and a P range above {p_lo}"
+            )
+        # Sized for every P the kernel may pick: the most waves come at p_max,
+        # the longest part at p_lo, unless the longest row forces P up.
+        groups_per_chip = 32 // p_max
+        slice_len = min(
+            _align_to(n // p_lo, LANES),
+            max(2 * MAX_SLICE_WORDS, _align_to(n // p_max, LANES)),
+        )
+    else:
+        groups_per_chip = 32 // p
+        slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     # The rank-major merge fetches only its b rows: nothing is padded.
     padded_b = b if rank_major_dcp else num_waves * groups_per_chip
     pad_b = padded_b - b
     pad_n = slice_len * p - n
-    if not rank_major_dcp and (pad_b > 0 or pad_n > 0):
+    # A range call reads its rows at stride n, just their valid prefix.
+    if not (rank_major_dcp or range_call) and (pad_b > 0 or pad_n > 0):
         words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
     one_subcore_waves = _cdiv(b, 32)
     length_rows = one_subcore_waves * 32 if one_subcore_capacity else padded_b
-    lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, length_rows - b))
     wave_loop = local_idxs is None
-    if wave_loop:
-        # One flat copy, padded for the 16-lane reads at its end.
-        lengths_in = jnp.pad(lengths, (0, LANES))
+    if range_call:
+        # The lengths only round up to whole vectors: the kernel zeroes the
+        # words past them itself.
+        lengths_in = row_lengths.astype(jnp.int32)
+        if b % LANES:
+            lengths_in = jnp.pad(lengths_in, (0, LANES - b % LANES))
     else:
-        lengths_in = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1))).reshape(-1)
+        lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, length_rows - b))
+        if wave_loop:
+            # One flat copy, padded for the 16-lane reads at its end.
+            lengths_in = jnp.pad(lengths, (0, LANES))
+        else:
+            lengths_in = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1))).reshape(-1)
 
     extra_inputs = ()
     if local_idxs is not None:
@@ -1707,7 +1848,10 @@ def _sc_topk_direct(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    slot_type = jax.ShapeDtypeStruct((padded_b * k,), jnp.int32)
+    # A range call writes whole rows into (b, k) when k fills 128-lane tiles,
+    # with no TensorCore relayout after the call.
+    rows_2d = range_call and k % 128 == 0
+    slot_type = jax.ShapeDtypeStruct((b, k) if rows_2d else (padded_b * k,), jnp.int32)
     out_type = (slot_type, slot_type if return_scores else None)
 
     # TPU_SC_TOPK_COOP_V2's gather (see `_topk_body`): "shared" at p >= 4 needs
@@ -1723,6 +1867,7 @@ def _sc_topk_direct(
     # the default path.
     coop_v2 = (
         coop_v2
+        and not range_call
         and 1 < p <= 8
         and wave_loop
         and num_waves == 1
@@ -1732,14 +1877,21 @@ def _sc_topk_direct(
     async_gather = coop_v2 and p < 4
     peer_n = p if async_gather else 1
     slice_words = _slice_buffer(num_waves, slice_len)[0]
-    if one_subcore_capacity:
-        slice_words = max(
-            slice_words, _slice_buffer(one_subcore_waves, one_subcore_capacity)[0]
+    if range_call:
+        # P = 1, when the range starts there, has its own waves.
+        has_p1_wave = p_lo == 1
+        p1_multi_wave = has_p1_wave and one_subcore_waves >= 2
+    else:
+        if one_subcore_capacity:
+            slice_words = max(
+                slice_words, _slice_buffer(one_subcore_waves, one_subcore_capacity)[0]
+            )
+        has_p1_wave = wave_loop and (p == 1 or one_subcore_capacity > 0)
+        p1_multi_wave = (p == 1 and num_waves >= 2) or (
+            one_subcore_capacity > 0 and one_subcore_waves >= 2
         )
-    has_p1_wave = wave_loop and (p == 1 or one_subcore_capacity > 0)
-    p1_multi_wave = (p == 1 and num_waves >= 2) or (
-        one_subcore_capacity > 0 and one_subcore_waves >= 2
-    )
+    # Peer buffers for the largest P the kernel may run.
+    p_top = p_max if range_call else p
     # Single-subcore wave-loop wins:
     # - `p1_async_out`: fused single-pass histogram scan_and_find + concurrent
     #   async idx/score output DMAs (double-buffered across waves when
@@ -1765,29 +1917,29 @@ def _sc_topk_direct(
         pltpu.VMEM((out_buf_mult * (k + LANES),), jnp.int32)
         if return_scores
         else None,  # keybuf_vmem
-        pltpu.VMEM((p * NUM_BUCKETS + LANES,), jnp.int32)
-        if p > 1
+        pltpu.VMEM((p_top * NUM_BUCKETS + LANES,), jnp.int32)
+        if p_top > 1
         else None,  # peer_hist_vmem
         pltpu.VMEM((peer_n * (k + LANES),), jnp.int32)
-        if p > 1
+        if p_top > 1
         else None,  # peer_idx_vmem
         pltpu.VMEM((peer_n * (k + LANES),), jnp.int32)
-        if (p > 1 and return_scores)
+        if (p_top > 1 and return_scores)
         else None,  # peer_key_vmem
         pltpu.VMEM_SHARED((2 * sc.num_subcores * NUM_BUCKETS,), jnp.int32)
-        if p > 1
+        if p_top > 1
         else None,  # shared_hist_vmem
         pltpu.VMEM_SHARED((2 * sc.num_subcores * LANES,), jnp.int32)
-        if p > 1
+        if p_top > 1
         else None,  # shared_counts_vmem
         pltpu.VMEM_SHARED((2 * sc.num_subcores * k,), jnp.int32)
-        if p > 1
+        if p_top > 1
         else None,  # shared_idx_vmem
         pltpu.VMEM_SHARED((2 * sc.num_subcores * k,), jnp.int32)
-        if (p > 1 and return_scores)
+        if (p_top > 1 and return_scores)
         else None,  # shared_key_vmem
         pltpu.VMEM((padded_b + LANES,), jnp.int32)
-        if wave_loop and not one_subcore_capacity
+        if wave_loop and not (one_subcore_capacity or range_call)
         else None,  # meta_vmem
         pltpu.VMEM((slice_words,), jnp.int32) if wave_loop else None,  # slices_vmem
         pltpu.SemaphoreType.DMA((2,)) if wave_loop else None,  # slice_sems
@@ -1838,7 +1990,45 @@ def _sc_topk_direct(
             return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
 
     name = f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}{'_v2' if coop_v2 else ''}"
-    if one_subcore_capacity:
+    if range_call:
+        common = dict(
+            b=b,
+            n=n,
+            k=k,
+            slice_len=slice_len,
+            write_empty=write_empty,
+            return_scores=return_scores,
+            row_stride=n,
+        )
+        # The row lengths, zero up to the most rows any P's waves cover.
+        scratch_types = (
+            *scratch_types,
+            pltpu.VMEM(
+                (_align_to(_align_to(b, 32 // p_lo), LANES) + LANES,), jnp.int32
+            ),
+        )
+        body_fn = functools.partial(
+            _p_from_longest_row,
+            n=n,
+            p=p_lo,
+            p_max=p_max,
+            one_subcore_capacity=one_subcore_capacity,
+            p_split=p,
+            one_subcore=functools.partial(
+                _topk_body,
+                p=1,
+                num_waves=one_subcore_waves,
+                p1_compact_cap=p1_compact_cap,
+                **common,
+            )
+            if p_lo == 1
+            else None,
+            split=functools.partial(_topk_body, num_waves=num_waves, **common),
+        )
+        name = f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}to{p_max}" + (
+            f"_p1upto{one_subcore_capacity}" if one_subcore_capacity else ""
+        )
+    elif one_subcore_capacity:
         scratch_types = (
             *scratch_types,
             pltpu.VMEM((length_rows + LANES,), jnp.int32),  # the row lengths
@@ -1892,6 +2082,8 @@ def _sc_topk_direct(
     # pl.kernel and set_xla_metadata are untyped upstream; both return the
     # out_type pytree here.
     slots, keys = cast(tuple[jax.Array, jax.Array | None], out)
+    if rows_2d:
+        return (slots, keys) if return_scores else slots
     slots_2d = slots.reshape(padded_b, k)[:b]
     if return_scores:
         assert keys is not None
@@ -1932,7 +2124,27 @@ def _pick_partition(b: int, n: int, k: int) -> int:
     return p
 
 
-def _one_subcore_capacity(b: int, n: int, k: int, capacity: int) -> int:
+def _batch_partition(b: int, n: int, k: int) -> int:
+    """The power-of-two partition factor P that spreads b rows over all 32
+    subcores (1 from 32 rows), while the parts of an n-word row stay >= k.
+
+    The bottom of the range a TPU_SC_TOPK_RUNTIME_P kernel picks P from;
+    `_pick_partition` is its top.
+    """
+    max_p = min(16, 32 // b) if b < 32 else 1
+    p = 1
+    while p * 2 <= max_p:
+        next_np = n // (p * 2)
+        if next_np >= k and next_np >= LANES and (n % (p * 2)) == 0:
+            p *= 2
+        else:
+            break
+    return p
+
+
+def _one_subcore_capacity(
+    b: int, n: int, k: int, capacity: int, runtime_p: bool = False
+) -> int:
     """``capacity`` when `_pick_partition` splits rows of width ``n`` over
     P > 1 subcores but would run rows of ``capacity`` words at P = 1, else 0.
 
@@ -1940,13 +2152,18 @@ def _one_subcore_capacity(b: int, n: int, k: int, capacity: int) -> int:
     so such a call can take the P = 1 body whenever its rows fit. A lone
     subcore holds up to 2 * MAX_SLICE_WORDS words; calls of 16 rows or fewer
     split even short rows, to keep all 32 subcores busy.
+
+    With ``runtime_p`` the kernel already runs P = 1 whenever its longest row
+    fits a lone subcore if its P range starts at 1 (`_batch_partition`, 17
+    rows or more), so only a range starting above 1 takes the capacity.
     """
     if capacity % LANES or not 0 <= capacity <= 2 * MAX_SLICE_WORDS:
         raise ValueError(
             f"one-subcore capacity {capacity} must be a multiple of {LANES}"
             f" from 0 to {2 * MAX_SLICE_WORDS}"
         )
-    if capacity == 0 or _pick_partition(b, n, k) == 1:
+    split = _batch_partition(b, n, k) if runtime_p else _pick_partition(b, n, k)
+    if capacity == 0 or split == 1:
         return 0
     return capacity if _pick_partition(b, capacity, k) == 1 else 0
 
@@ -1960,6 +2177,7 @@ def _one_subcore_capacity(b: int, n: int, k: int, capacity: int) -> int:
         "return_scores",
         "coop_v2",
         "one_subcore_capacity",
+        "runtime_p",
     ),
 )
 def sparsecore_topk(
@@ -1972,6 +2190,7 @@ def sparsecore_topk(
     return_scores: bool = False,
     coop_v2: bool | None = None,
     one_subcore_capacity: int | None = None,
+    runtime_p: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -1982,6 +2201,12 @@ def sparsecore_topk(
     0 is off): a call whose width splits every row over ``p > 1`` subcores
     runs one subcore per row whenever no row is longer than this many words
     (`_one_subcore_capacity`). Bitwise identical.
+
+    ``runtime_p`` (None reads ``TPU_SC_TOPK_RUNTIME_P``): a call whose P may
+    range over [`_batch_partition`, `_pick_partition`] picks it from its
+    longest row instead of running every row at the top of the range, and
+    writes its rows in place (`_sc_topk_direct`'s ``p_max``). Bitwise
+    identical.
 
     When ``p > 1`` (for ``b < 32`` or ``n > 64K``), subcores on the same
     SparseCore cooperatively compute a global histogram in ``VMEM_SHARED`` to
@@ -2010,7 +2235,25 @@ def sparsecore_topk(
         coop_v2 = envs.TPU_SC_TOPK_COOP_V2
     if one_subcore_capacity is None:
         one_subcore_capacity = envs.TPU_SC_TOPK_ONE_SUBCORE_CAPACITY
+    if runtime_p is None:
+        runtime_p = envs.TPU_SC_TOPK_RUNTIME_P
     p = _pick_partition(b, n, k)
+    if runtime_p:
+        p_lo = _batch_partition(b, n, k)
+        capacity = _one_subcore_capacity(b, n, k, one_subcore_capacity, runtime_p=True)
+        if p_lo < p or capacity:
+            return _sc_topk_direct(
+                scores,
+                k,
+                row_lengths,
+                p=p_lo,
+                p_max=p,
+                write_empty=write_empty_rows,
+                return_scores=return_scores,
+                scheduling_group_id=scheduling_group_id,
+                coop_v2=coop_v2,
+                one_subcore_capacity=capacity,
+            )
     return _sc_topk_direct(
         scores,
         k,
