@@ -2198,7 +2198,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Seconds; 0 (default) disables. A pipeline engine with a KV connector
     # logs, once per interval, the finished requests whose KV blocks wait on
-    # the connector's finished_sending (core/pp_early_load_completion.py).
+    # the connector's finished_sending (core/pp_early_load_completion.py), and
+    # every runner logs per-window sums of its stage timings that no TPU KV
+    # connector exports (runner/stage_timing_log.py).
     "TPU_STAGE_TIMING_LOG_INTERVAL": env_float("TPU_STAGE_TIMING_LOG_INTERVAL", 0.0),
     # Enable pre-compile rotation to speed up the startup time.
     "TPU_PARALLEL_PRECOMPILE": env_bool("TPU_PARALLEL_PRECOMPILE", default=False),
