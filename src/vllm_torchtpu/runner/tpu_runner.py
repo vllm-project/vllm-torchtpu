@@ -258,6 +258,11 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+if envs.VLLM_TPU_SAMPLING_COPY_FULL:
+    from vllm_torchtpu.runner import sampling_copy_full as _sampling_copy_full
+
+    _sampling_copy_full.install()
+
 
 @dataclass
 class ExecuteModelState:
