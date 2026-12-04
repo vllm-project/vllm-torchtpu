@@ -89,6 +89,22 @@ class TestTpuCompilerCache:
 
         assert unprofiled == phased
 
+    def test_tpu_hash_ignores_the_raiden_advertise_host(self):
+        """The advertised host is the pod address: hashing it gives every pod its
+        own compile cache, so a cache restored from an earlier pod misses."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            with patch.dict(os.environ, {"TPU_RAIDEN_ADVERTISE_HOST": "10.0.0.1"}):
+                first_pod = compute_tpu_compilation_hash(self._config())
+            with patch.dict(os.environ, {"TPU_RAIDEN_ADVERTISE_HOST": "10.0.0.2"}):
+                second_pod = compute_tpu_compilation_hash(self._config())
+
+        assert first_pod == second_pod
+
     def test_tpu_hash_covers_native_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
@@ -235,6 +251,10 @@ class TestTpuCompilerCache:
             "VLLM_TPU_SKIP_TOKENIZER_ID_RANGE_CHECK",
             "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS",
             "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE",
+            "TPU_OFFLOAD_KEEP_EAGLE_TAIL",
+            "TPU_RAIDEN_ADVERTISE_HOST",
+            "TPU_RAIDEN_RESHARD_PORT_BASE",
+            "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
             "TPU_DEFER_STEP",
             "TPU_PREFIX_AWARE_HOLD_SHARED_PREFIX",
             "TPU_PREFIX_AWARE_SHORT_PROMPTS",
