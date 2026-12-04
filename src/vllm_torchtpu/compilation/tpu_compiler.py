@@ -278,6 +278,12 @@ _TPU_COMPILE_ENV_IGNORED = {
     # are the same.
     "TPU_PP_EARLY_LOAD_COMPLETION",
     "TPU_STAGE_TIMING_LOG_INTERVAL",
+    # Which draft program the last stage runs under TPU_PP_MTP_PREFILL_KV: a
+    # host-side choice. The KV-only pass it selects compiles under its own
+    # prefix (mtp_pass1_only), so no artifact of another draft program can be
+    # loaded for it; the target's programs do not change; and the HBM the MLP
+    # release frees reaches the key through num_gpu_blocks.
+    "TPU_PP_MTP_PASS1_ONLY",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the
