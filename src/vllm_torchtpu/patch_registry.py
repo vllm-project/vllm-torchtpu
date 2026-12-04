@@ -193,6 +193,10 @@ PATCHES = (
     Patch("vllm_torchtpu.offload.victim:patch_block_pool_victims", _ENGINE),
     # Refresh cached prefix LRU on arrival (inert unless VLLM_TPU_ARRIVAL_TOUCH).
     Patch("vllm_torchtpu.core.arrival_touch:patch_arrival_touch", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

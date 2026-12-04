@@ -259,6 +259,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_kv_decode_fast_path",
         "patch_block_pool_victims",
         "patch_arrival_touch",
+        "patch_kv_cache_manager_for_twins",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_kv_coord",
     ]
