@@ -259,6 +259,56 @@ def _note_bounded(
     )
 
 
+_UNIFORM_SEEN: set = set()
+
+
+def uniform_cond_enabled() -> bool:
+    """VLLM_TPU_PLE_UNIFORM_COND: device-side uniform-window choice."""
+    return bool(envs.VLLM_TPU_PLE_UNIFORM_COND)
+
+
+def uniform_window_pred(starts: jax.Array, rows: int, window: int) -> jax.Array:
+    """True iff every token sits in one of the L <= rows leading rows, each
+    holding exactly ``window`` tokens."""
+    lengths = starts[1:] - starts[:-1]
+    live = starts[-1] // window
+    lead = jnp.arange(lengths.shape[0], dtype=starts.dtype) < live
+    lead_ok = jnp.all(jnp.where(lead, lengths == window, True))
+    tail_ok = jnp.all(jnp.where(lead, True, lengths == 0))
+    return (live <= rows) & lead_ok & tail_ok
+
+
+def _note_uniform(
+    kind: str, token_count: int, count: int, rows: int, window: int, why: str = ""
+) -> None:
+    """Trace-time engagement line, once per traced shape and kind."""
+    key = (kind, token_count, count, rows, window, why)
+    if key in _UNIFORM_SEEN:
+        return
+    _UNIFORM_SEEN.add(key)
+    from vllm_torchtpu.logger import init_logger
+
+    if kind == "cond":
+        init_logger(__name__).info(
+            "q38 PLE-UNIFORM-COND traced: %d tokens, device-side cond between the "
+            "uniform path (%d of %d request rows, window %d, static slices) and "
+            "the stock path",
+            token_count,
+            rows,
+            count,
+            window,
+        )
+    else:
+        init_logger(__name__).info(
+            "q38 PLE-UNIFORM-COND static fallback: %d tokens, %d request rows, "
+            "window %d (%s); stock path, no cond",
+            token_count,
+            count,
+            window,
+            why,
+        )
+
+
 def pooled_short_conv_speculative(
     x: jax.Array,
     weight: jax.Array,
@@ -288,6 +338,76 @@ def pooled_short_conv_speculative(
     channels = x.shape[-1]
     count, window = ckpt_ids.shape
     token_path = x.shape[0] <= count * window
+    if not bounded and uniform_cond_enabled():
+        token_count = x.shape[0]
+        rows = token_count // window
+        why = (
+            "VLLM_TPU_PLE_SKIP_IDLE_ROWS"
+            if getattr(envs, "VLLM_TPU_PLE_SKIP_IDLE_ROWS", False)
+            else "T % window != 0"
+            if token_count % window
+            else "state_len != (taps - 1) * dilation"
+            if state_len != (weight.shape[-1] - 1) * dilation
+            else "request path (T // window > rows)"
+            if not 0 < rows <= count
+            else ""
+        )
+        if why:
+            _note_uniform("fallback", token_count, count, rows, window, why)
+        else:
+            starts, ids, initial, read_ids, ckpt_ids, windowed = step_request_rows(
+                token_count, starts, ids, initial, read_ids, ckpt_ids, windowed
+            )
+            count = ckpt_ids.shape[0]
+            _note_uniform("cond", token_count, count, rows, window)
+            pred = uniform_window_pred(starts, rows, window)
+
+            def uniform(_):
+                history = read_region(
+                    pool,
+                    read_ids[:rows],
+                    elements=state_len * channels,
+                    dtype=jnp.bfloat16,
+                ).reshape(rows, state_len, channels)
+                return uniform_window_conv(
+                    x,
+                    weight,
+                    history,
+                    starts[: rows + 1],
+                    ids[:rows],
+                    initial[:rows],
+                    ckpt_ids[:rows],
+                    windowed[:rows],
+                    dilation=dilation,
+                )
+
+            def stock(_):
+                lengths = starts[1:] - starts[:-1]
+                active = (ids > 0) & (lengths > 0)
+                history = read_region(
+                    pool,
+                    read_ids,
+                    elements=state_len * channels,
+                    dtype=jnp.bfloat16,
+                ).reshape(count, state_len, channels)
+                slots = jnp.where(active, jnp.arange(count, dtype=jnp.int32), -1)
+                output, _final = short_conv(
+                    x,
+                    weight,
+                    history,
+                    starts,
+                    slots,
+                    initial,
+                    dilation=dilation,
+                    request_owned_history=True,
+                )
+                values, targets = token_checkpoints(
+                    x, history, starts, initial, active, ckpt_ids, windowed
+                )
+                return output, values, targets
+
+            output, values, targets = jax.lax.cond(pred, uniform, stock, None)
+            return write_region(pool, values, targets), output
     if bounded and token_path:
         rows = bounded_request_rows(x.shape[0], count, window)
         _note_bounded(bounded, x.shape[0], count, rows, window)
