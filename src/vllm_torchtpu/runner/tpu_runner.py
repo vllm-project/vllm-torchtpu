@@ -94,6 +94,7 @@ from vllm_torchtpu import envs, rope_in_graph_flag, rope_patch, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.core import host_knobs as _host_knobs
 from vllm_torchtpu.core import newreq_blkarr
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
@@ -6088,6 +6089,8 @@ class TPUModelRunner(GPUModelRunner):
             _agree.tick(self)
         if hostdiet.any_enabled():
             hostdiet.step()
+        if _host_knobs.ENABLED:
+            _host_knobs.on_step("worker")  # q38 D1e VLLM_TPU_HOST_GC
         _d98_tick = self.__dict__.get("_d98_step_tick")
         if _d98_tick is not None:
             _d98_tick()

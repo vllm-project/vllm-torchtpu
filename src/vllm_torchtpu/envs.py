@@ -340,6 +340,9 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_CPU_PIN_RESERVE: int = 2
     VLLM_TPU_CPU_PROBE_S: float = 0.0
+    VLLM_TPU_HOST_GC: str = ""
+    VLLM_TPU_HOST_GC_AFTER: int = 500
+    VLLM_TPU_HOST_GC_GEN0: int = 50000
     VLLM_TPU_STAGED_WALK_CLASS_GATHER: bool = False
     VLLM_TPU_WARMED_SUBSTITUTE_SOURCE: bool = False
     VLLM_TPU_QSA_DECODE_REQUEST_SHARD: bool = False
@@ -2096,6 +2099,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_CPU_PROBE_S": lambda: max(
         0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
     ),
+    # q38 D1e (RBPAR port, core/host_knobs.py): "threshold" raises CPython's
+    # gen-0 GC threshold to VLLM_TPU_HOST_GC_GEN0 after VLLM_TPU_HOST_GC_AFTER
+    # steps, in each worker and the engine core; "freeze" also runs a one-shot
+    # gc.collect() + gc.freeze() first. "" (default) off. Gens 1 / 2 keep their
+    # thresholds. Host-only.
+    "VLLM_TPU_HOST_GC": env_str("VLLM_TPU_HOST_GC", ""),
+    "VLLM_TPU_HOST_GC_AFTER": env_nonnegative_int("VLLM_TPU_HOST_GC_AFTER", 500),
+    "VLLM_TPU_HOST_GC_GEN0": env_nonnegative_int("VLLM_TPU_HOST_GC_GEN0", 50000),
     # Staged walk: one gather per mamba geometry class instead of per group.
     "VLLM_TPU_STAGED_WALK_CLASS_GATHER": env_bool(
         "VLLM_TPU_STAGED_WALK_CLASS_GATHER", default=False
