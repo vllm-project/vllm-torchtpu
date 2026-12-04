@@ -41,6 +41,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
+    disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
     fit_rows,
     maybe_share_embeddings,
@@ -67,6 +68,24 @@ def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     if is_mixture_of_experts(draft_model):
         return True
     return any(isinstance(m, MoERunner) for m in draft_model.modules())
+
+
+class TpuContextKVFromAuxList:
+    """Drafter capability: build the context KV from the aux hidden-state list.
+
+    A drafter that inherits this receives the target's auxiliary hidden
+    states as a list in ``tpu_precompute_and_store_context_kv``, before they
+    are concatenated, so it can slice first and concatenate only what it
+    needs. Drafters without it get the concatenated tensor.
+    """
+
+    def tpu_precompute_and_store_context_kv(
+        self,
+        hidden_states: list[torch.Tensor],
+        positions: torch.Tensor,
+        draft_md_tuple: tuple[AttentionMetadata, ...],
+    ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
+        raise NotImplementedError
 
 
 class DFlashProposer:
@@ -279,6 +298,8 @@ class DFlashProposer:
             _force_draft_tp1() if self._draft_replicated else contextlib.nullcontext()
         )
         draft_vllm_config = copy.copy(self.vllm_config)
+        if self._draft_replicated and not self._draft_tp_matches_target:
+            disable_ep_weight_filter_for_replicated_draft(draft_vllm_config)
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
         with (
@@ -797,8 +818,10 @@ class DFlashProposer:
         )
         query_start_loc[1:] = num_tokens
 
+        # One request, row 0, holds every token: RPA requires each request
+        # the distribution names to hold one.
         request_distribution = torch.tensor(
-            [0, 0, num_reqs], dtype=torch.int32, device=runner.device
+            [0, 0, 1], dtype=torch.int32, device=runner.device
         )
 
         dummy_attn_metadata = AttentionMetadata(
@@ -1006,6 +1029,23 @@ class DFlashProposer:
         """
         assert self.draft_model is not None
         self_model = self.draft_model.model
+        if isinstance(self.draft_model, TpuContextKVFromAuxList):
+            # The drafter takes the aux hidden-state list and concatenates it
+            # itself (or slices first, then concatenates); a single tensor is
+            # a one-element list.
+            aux = (
+                list(hidden_states)
+                if isinstance(hidden_states, (list, tuple))
+                else [hidden_states]
+            )
+            return self.draft_model.tpu_precompute_and_store_context_kv(
+                aux, positions, draft_md_tuple
+            )
+        # Only opt into TPU-specific hooks; upstream methods with a similar
+        # name may call GPU custom ops. Other drafts use the TPU path below.
+        tpu_precompute = getattr(
+            self.draft_model, "tpu_precompute_and_store_context_kv", None
+        )
         if isinstance(hidden_states, (list, tuple)):
             target_hidden = (
                 hidden_states[0]
@@ -1015,11 +1055,6 @@ class DFlashProposer:
         else:
             target_hidden = hidden_states
 
-        # Only opt into TPU-specific hooks; upstream methods with a similar
-        # name may call GPU custom ops. Other drafts use the TPU path below.
-        tpu_precompute = getattr(
-            self.draft_model, "tpu_precompute_and_store_context_kv", None
-        )
         if callable(tpu_precompute):
             return tpu_precompute(target_hidden, positions, draft_md_tuple)
         if getattr(type(self.draft_model), "owns_context_kv", False):
