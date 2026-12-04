@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-# TODO(DRZDONG): drop this guard once #2608, #2627, #3566, #4192 are on main. Until then
+# TODO(DRZDONG): drop this guard once #2608, #4212, #3566, #4192 are on main. Until then
 # the shared code this module needs is missing there and the module is skipped.
 try:
     from vllm_torchtpu.compilation.graph_fingerprint import (
@@ -35,7 +35,7 @@ try:
     from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
 except ImportError:
     pytest.skip(
-        "needs #2608, #2627, #3566, #4192 (not on main yet)",
+        "needs #2608, #4212, #3566, #4192 (not on main yet)",
         allow_module_level=True,
     )
 
