@@ -831,6 +831,1106 @@
       "concise_description": "No matching overload found for function `vllm.model_executor.layers.fused_moe.routed_experts.RoutedExperts.weight_loader` called with arguments: (Unknown, Tensor, Unknown, Unknown, Unknown, Unknown, return_success=bool | Unknown)"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `list[None]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`m` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`acc` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`m` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`mass_terms` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`acc` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`mass` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`acc` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`written` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`written` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`written` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "Cannot set item in `None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`rank` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`own_words` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`own_words` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`table` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`active_tiles` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`active_counts` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "unbound-name",
+      "concise_description": "`min_lengths` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/block_sparse_gqa_prefill.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Unknown, Unknown] | Unknown` is not assignable to parameter `x` with type `Array` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.rounding.bf16`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`xqf_ref` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`block` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_v` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`lists` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`gm_ref` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_s` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_sem` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_hbm` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_sem` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_s` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `list[AsyncCopyDescriptor]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `list[AsyncCopyDescriptor]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "not-callable",
+      "concise_description": "Expected a callable, got `list[AsyncCopyDescriptor]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`ar2d_refs` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unsupported-operation",
+      "concise_description": "`%` is not supported between `bool` and `Literal['table']`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`block` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`pipeline` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Literal[1, 2], Literal['table'] | bool | Unknown, Unknown]` is not assignable to parameter `shape` with type `Sequence[int]` in function `jax._src.pallas.mosaic.core.MemorySpace.__call__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tile_rows` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Literal[1, 2], Literal['table'] | bool | Unknown, Unknown]` is not assignable to parameter `shape` with type `Sequence[int]` in function `jax._src.pallas.mosaic.core.MemorySpace.__call__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Literal[1, 2], Unknown, Literal['table'] | bool | Unknown, Literal[128]]` is not assignable to parameter `shape` with type `Sequence[int]` in function `jax._src.pallas.mosaic.core.MemorySpace.__call__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Literal[1, 2], Literal['table'] | bool | Unknown, Unknown]` is not assignable to parameter `shape` with type `Sequence[int]` in function `jax._src.pallas.mosaic.core.MemorySpace.__call__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`lists` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`tab_rows` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/fused_moe_decode/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`lanes_e` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `_ScalarType` is not assignable to declared return type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `_ScalarType` is not assignable to declared return type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array` is not assignable to parameter `cfg` with type `GDNConfig` in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 8 positional arguments, got 10 in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array` is not assignable to parameter `cfg` with type `GDNConfig` in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 8 positional arguments, got 10 in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array` is not assignable to parameter `cfg` with type `GDNConfig` in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/compute_gdn.py",
+      "name": "bad-argument-count",
+      "concise_description": "Expected 8 positional arguments, got 10 in function `_chunk_inter`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/config.py",
+      "name": "bad-assignment",
+      "concise_description": "`tuple[MemoryRef, MemoryRef, MemoryRef]` is not assignable to dict key `window_scratch_refs` with type `MemoryRef | dict[str, MemoryRef] | tuple[MemoryRef, SemaphoreType] | None`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/memory_ref.py",
+      "name": "bad-override",
+      "concise_description": "Class member `BaseBufferedRef.create` overrides parent class `BufferedRef` in an inconsistent manner"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pcp_wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pcp_wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `ndim`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pcp_wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pcp_wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, float | int | str]` is not assignable to parameter `metadata` with type `dict[str, str] | None` in function `jax._src.pallas.pallas_call.pallas_call`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pool_state_source.py",
+      "name": "bad-function-definition",
+      "concise_description": "Default `_ScalarType` is not assignable to parameter `recurrent_state_dtype` with type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/pool_state_source.py",
+      "name": "bad-function-definition",
+      "concise_description": "Default `_ScalarType` is not assignable to parameter `conv_state_dtype` with type `dtype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/vmem_ldst.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Ref` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/vmem_ldst.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Ref` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `None` is not assignable to parameter `recurrent_state_ref` with type `Array` in function `outer_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array | None` is not assignable to parameter `_` with type `Array` in function `outer_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `None` is not assignable to parameter `recurrent_state_out_ref` with type `Array` in function `outer_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `_ScalarType | dtype` is not assignable to parameter `recurrent_state_dtype` with type `dtype` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.gdn_v3.tiling.get_tile_sizes`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `tuple[Array, Array] | tuple[Array, ...] | None` is not assignable to parameter `prefill_ckpt` with type `tuple[Array, Array] | None` in function `kernel_metadata`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, float | int | str]` is not assignable to parameter `metadata` with type `dict[str, str] | None` in function `jax._src.pallas.pallas_call.pallas_call`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `ShapeDtypeStruct` is not assignable to parameter `in_act` with type `Array | None` in function `make_cfg_and_metadata`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `dict[str, float | int | str]` is not assignable to parameter `metadata` with type `dict[str, str] | None` in function `jax._src.pallas.pallas_call.pallas_call`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array | None` is not assignable to parameter `in_conv_state` with type `Array` in function `call_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array | None` is not assignable to parameter `in_conv_state` with type `Array` in function `call_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | None, Unknown]` is not assignable to declared return type `Array | tuple[Array, Array] | tuple[tuple[Array, Array], Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array | None` is not assignable to parameter `in_conv_state` with type `Array` in function `call_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `Array | None` is not assignable to parameter `in_conv_state` with type `Array` in function `call_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `astype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "unbound-name",
+      "concise_description": "`conv_out_dtype` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "unbound-name",
+      "concise_description": "`conv_state_shape` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `astype`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/gdn_v3/wrapper.py",
+      "name": "unbound-name",
+      "concise_description": "`recurrent_out_dtype` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_full.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `list` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_resources.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `_ScalarType` is not assignable to parameter `dtype` with type `dtype` in function `jax._src.tpu_info.TpuInfo.get_sublane_tiling`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_resources.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `_ScalarType` is not assignable to parameter `dtype` with type `dtype` in function `jax._src.tpu_info.TpuInfo.get_sublane_tiling`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/hc_resources.py",
+      "name": "unsupported-operation",
+      "concise_description": "`+` is not supported between `tuple[int, ...]` and `int`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | Unknown, Array | Unknown, Array] | tuple[Unknown, Array | tuple[Unknown, Unknown] | Unknown, Array | Unknown, Array]` is not assignable to declared return type `tuple[Array, ...]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array | tuple[Unknown, Unknown] | Unknown, Unknown] | tuple[Array, Array | Unknown] | tuple[Array, Array, Unknown] (of size 2) into 3 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array | tuple[Unknown, Unknown] | Unknown, Unknown] | tuple[Array, Array | Unknown] | tuple[Array, Array, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `tuple` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | Unknown, Array | Unknown, Array] | tuple[Unknown, Array | tuple[Unknown, Unknown] | Unknown, Array | Unknown, Array]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | Unknown, Array | Unknown, Array] | tuple[Unknown, Array | tuple[Unknown, Unknown] | Unknown, Array | Unknown, Array]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | Unknown, Array | Unknown, Array] | tuple[Unknown, Array | tuple[Unknown, Unknown] | Unknown, Array | Unknown, Array]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array, Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array | Unknown, Array | Unknown, Array] | tuple[Unknown, Array | tuple[Unknown, Unknown] | Unknown, Array | Unknown, Array]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/pooled_qsa.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `tuple[Array, ...]` is not assignable to declared return type `tuple[Array, Array, Array]`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "missing-module-attribute",
+      "concise_description": "Could not import `sparse_gqa_decode` from `vllm_torchtpu.kernels`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "missing-import",
+      "concise_description": "Cannot find module `vllm_torchtpu.kernels.sparse_gqa_decode`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int | Unknown` is not assignable to parameter `return_lse` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int | Unknown` is not assignable to parameter `ascending` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int | Unknown` is not assignable to parameter `return_lse` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int | Unknown` is not assignable to parameter `ascending` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array, Array, Unknown] | tuple[Array, Unknown] | tuple[tuple[Unknown, Unknown], Unknown] | tuple[Unknown, Unknown, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array, Array, Unknown] | tuple[Array, Unknown] | tuple[tuple[Unknown, Unknown], Unknown] | tuple[Unknown, Unknown, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array | tuple[Unknown, Unknown] | Unknown, Unknown] | tuple[Array, Array | Unknown] | tuple[Array, Array, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_rpa.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `tuple` has no attribute `reshape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unbound-name",
+      "concise_description": "`physw_stage` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `at`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `shape`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int` is not assignable to parameter `return_lse` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "bad-argument-type",
+      "concise_description": "Unpacked keyword argument `int` is not assignable to parameter `ascending` with type `bool` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array, Array, Unknown] | tuple[Array, Unknown] | tuple[Unknown, Unknown, Unknown] (of size 2) into 3 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unbound-name",
+      "concise_description": "`served_qb` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unbound-name",
+      "concise_description": "`rows` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unbound-name",
+      "concise_description": "`rows` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "unbound-name",
+      "concise_description": "`rows` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_dense.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array, Array, Unknown] | tuple[Array, Unknown] | tuple[Unknown, Unknown, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_prefill.py",
+      "name": "bad-unpacking",
+      "concise_description": "Cannot unpack tuple[Array, Array, Unknown] | tuple[Array, Unknown] | tuple[Unknown, Unknown, Unknown] (of size 3) into 2 values"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_prefill.py",
+      "name": "unexpected-keyword",
+      "concise_description": "Unexpected keyword argument `small_query_block` in function `vllm_torchtpu.models.qwen4_exp.experimental.kernels.block_sparse_gqa_prefill.block_sparse_gqa_attention`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `part_ranks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `part_ranks`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `GatherPlan | None` is not assignable to parameter `plan` with type `GatherPlan` in function `item_live_steps`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `items`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `streams`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `parts`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `GatherPlan | None` is not assignable to parameter `plan` with type `GatherPlan` in function `_gather_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `streams`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `GatherPlan | None` is not assignable to parameter `plan` with type `GatherPlan` in function `item_live_steps`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `items`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `streams`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `parts`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `GatherPlan | None` is not assignable to parameter `plan` with type `GatherPlan` in function `_lines_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `tiles_per_step`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `TablePlan | None` is not assignable to parameter `plan` with type `TablePlan` in function `_tables_kernel`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `total`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/qsa_union_sc_gather.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `tiles_per_step`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/bref_override.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/bref_override.py",
+      "name": "not-iterable",
+      "concise_description": "Type `None` is not iterable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/bref_override.py",
+      "name": "unsupported-operation",
+      "concise_description": "`+` is not supported between `None` and `int`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/bref_override.py",
+      "name": "unsupported-operation",
+      "concise_description": "`+` is not supported between `None` and `int`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/streamindex_topk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `dense_step`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/streamindex_topk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `keys`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/streamindex_topk/streamindex_topk.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `NoneType` has no attribute `schedule`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/union_probe.py",
+      "name": "unsupported-operation",
+      "concise_description": "`None` is not subscriptable"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen4_exp/experimental/kernels/union_probe.py",
+      "name": "bad-assignment",
+      "concise_description": "`tuple[int, ...]` is not assignable to dict key `key` with type `None`"
+    },
+    {
       "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
       "name": "bad-assignment",
       "concise_description": "`(*args: Unknown, **kwargs: Unknown) -> None` is not assignable to attribute `Event` with type `type[Event]`"
