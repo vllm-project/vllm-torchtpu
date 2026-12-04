@@ -1106,6 +1106,33 @@ class RaidenOffloadingManager(OffloadingManager):
                 break
         return resident // self._device_block_size_factor
 
+    def _resident_matches(self, key: OffloadKey) -> list | None:
+        """`key`'s probe matches when its whole sub-hash chain is
+        host- or cluster-resident (HOST/HOST_AND_HBM/REMOTE), else None:
+        what `prepare_store` skips."""
+        resident_statuses = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+            self._block_status.REMOTE,
+        )
+        sub_hashes = self._sub_hashes(key)
+        matches = self._probe(sub_hashes)
+        if len(matches) == len(sub_hashes) and all(
+            block.status in resident_statuses for _, block in matches
+        ):
+            return matches
+        return None
+
+    def keys_to_store(self, keys: Sequence[OffloadKey]) -> set[OffloadKey]:
+        """The `keys` `prepare_store` would save now. Unpinned probes, so it
+        refreshes nothing, unlike `prepare_store`'s refresh of resident keys."""
+        return {
+            key
+            for key in keys
+            if key not in self._inflight_store_keys
+            and self._resident_matches(key) is None
+        }
+
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
         # the Most Recently Used position, so probe-then-release is the touch:
@@ -1318,20 +1345,12 @@ class RaidenOffloadingManager(OffloadingManager):
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
         keys_to_store: list[OffloadKey] = []
-        resident_statuses = (
-            self._block_status.HOST,
-            self._block_status.HOST_AND_HBM,
-            self._block_status.REMOTE,
-        )
         resident_keys: list[OffloadKey] = []
         for key in keys:
             if key in self._inflight_store_keys:
                 continue
-            sub_hashes = self._sub_hashes(key)
-            matches = self._probe(sub_hashes)
-            if len(matches) == len(sub_hashes) and all(
-                block.status in resident_statuses for _, block in matches
-            ):
+            matches = self._resident_matches(key)
+            if matches is not None:
                 if all(
                     block.status != self._block_status.REMOTE for _, block in matches
                 ):
