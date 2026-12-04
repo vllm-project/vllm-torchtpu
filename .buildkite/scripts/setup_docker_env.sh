@@ -40,6 +40,13 @@ fi
 BASE_TAG="${COMMIT_HASH}-${VLLM_COMMIT_HASH}${IMAGE_SUFFIX}"
 BASE_IMAGE_TAG="${IMAGE_REPO}:${BASE_TAG}"
 
+# CI_IMAGE replaces the dev image outright, so it would silently drop the
+# wheel layering that BASE_IMAGE_OVERRIDE (below) asks for.
+if [[ -n "${CI_IMAGE:-}" && -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
+  echo "[FATAL] Set CI_IMAGE or BASE_IMAGE_OVERRIDE, not both." >&2
+  exit 1
+fi
+
 # CI_IMAGE=<image> (the dev target only): publish that image as this build's
 # and build nothing, as K3_ENGINE_IMAGE does for the Kimi-K3 engine image. The
 # image's code is what the steps run, so give one built from a commit whose
@@ -148,9 +155,9 @@ case "${CANARY_LEG}" in
 esac
 
 # BASE_IMAGE_OVERRIDE=<image> (the dev target only): layer the wheel over that
-# image - the qualified LKG dev image vllm-torchtpu-nightly promotes, say
-# <registry>/vllm-torchtpu-dev:lkg - instead of this commit's own image, so a
-# failure points at the bumped wheel alone. A tag is pinned to its digest
+# image instead of this commit's own image, so a failure points at the bumped
+# wheel alone. Meant for the qualified LKG dev image,
+# <registry>/vllm-torchtpu-dev:lkg, once vllm-torchtpu-nightly publishes it. A tag is pinned to its digest
 # first, so every step of the build tests the same base. The -omni image stays
 # per-commit.
 if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
@@ -172,7 +179,8 @@ if [[ -n "${BASE_IMAGE_OVERRIDE:-}" && -z "${IMAGE_SUFFIX}" ]]; then
   BASE_IMAGE_TAG="${BASE_NAME}@${BASE_DIGEST}"
   BASE_TAG="base-${BASE_DIGEST:7:12}"
   echo "--- Base image given: ${BASE_IMAGE_TAG} (from ${BASE_IMAGE_OVERRIDE})"
-  buildkite-agent meta-data set "CANARY_BASE_IMAGE" "${BASE_IMAGE_TAG}"
+  buildkite-agent annotate --style info --context "canary-base-image" \
+    "Canary base image: \`${BASE_IMAGE_TAG}\` (from \`${BASE_IMAGE_OVERRIDE}\`)"
 else
   echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
   if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then

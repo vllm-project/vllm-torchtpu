@@ -2578,18 +2578,24 @@ class TestBootstrapUnits(unittest.TestCase):
             ({"CI_SUITE": "perf"}, False),
             ({"CI_SUITE": "perf", "NIGHTLY": "1"}, True),
             # A build's HEAVY_PERF (a schedule or trigger env) decides when
-            # the suite does not; the suite's own choice wins.
+            # the suite does not; a value that agrees with the suite's is fine.
             ({"CI_SUITE": "perf", "HEAVY_PERF": "1"}, True),
             ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, False),
-            ({"CI_SUITE": "functional", "HEAVY_PERF": "1"}, False),
+            ({"CI_SUITE": "performance", "HEAVY_PERF": "1"}, True),
         ):
             with self.subTest(env=env):
                 self.assertEqual(heavy(self._run_bootstrap(env)), expected)
 
-        # Anything but 0 or 1 fails rather than being read as 0.
-        self._run_bootstrap(
-            {"CI_SUITE": "perf", "HEAVY_PERF": "true"}, raises=bp.BootstrapError
-        )
+        # Anything but 0 or 1 fails rather than being read as 0, and a value
+        # that contradicts the suite's own choice fails rather than being
+        # ignored.
+        for env in (
+            {"CI_SUITE": "perf", "HEAVY_PERF": "true"},
+            {"CI_SUITE": "functional", "HEAVY_PERF": "1"},
+            {"CI_SUITE": "performance", "HEAVY_PERF": "0"},
+        ):
+            with self.subTest(env=env):
+                self._run_bootstrap(env, raises=bp.BootstrapError)
 
         # A later stage's uploader gets HEAVY_PERF in its step env.
         # The run-perf-eval + HEAVY_PERF=1 case differs from NIGHTLY, so it
@@ -2637,16 +2643,20 @@ class TestBootstrapUnits(unittest.TestCase):
             ({"NIGHTLY": "1", "HEAVY_PERF": "0"}, False),
             ({"NIGHTLY": "1"}, True),
             ({}, False),
+            ({"HEAVY_PERF": "yes"}, bp.BootstrapError),
         ):
             with (
                 self.subTest(env=env),
                 mock.patch.object(bp, "_agent"),
                 mock.patch.object(bp, "upload_with_priority") as upload,
             ):
-                rc = bp.run_bootstrap_dev(
-                    {"DEV_PIPELINE_FILE": ".buildkite/pipeline_perf.yml", **env}
-                )
-                self.assertEqual(rc, 0)
+                dev_env = {"DEV_PIPELINE_FILE": ".buildkite/pipeline_perf.yml", **env}
+                if expected is bp.BootstrapError:
+                    with self.assertRaises(bp.BootstrapError):
+                        bp.run_bootstrap_dev(dev_env)
+                    upload.assert_not_called()
+                    continue
+                self.assertEqual(bp.run_bootstrap_dev(dev_env), 0)
                 self.assertEqual(upload.call_args.kwargs["heavy_perf"], expected)
 
     def test_pipeline_yaml_validation_and_nightly_report_keys(self) -> None:

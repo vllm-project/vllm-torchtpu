@@ -38,13 +38,15 @@ publishes canonical `torch-tpu` or `tpu-sync` to Buildkite meta-data
 4. `TORCHTPU_NIGHTLY=1`: legacy boolean canary flag; defaults the leg to
    `torch-tpu` when none of the inputs above selects a leg.
 
-**Wheel canaries over the LKG image:** with
-`BASE_IMAGE_OVERRIDE=<image>` (for example
-`us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-dev:lkg`),
+**Wheel canaries over the LKG image:** with `BASE_IMAGE_OVERRIDE=<image>`,
 `setup_docker_env.sh` layers the leg's wheel over that image instead of this
-commit's own `dev` image, so a failure points at the bumped wheel alone. It pins
-a tag (or checks a digest) first, publishing it as `CANARY_BASE_IMAGE`
-meta-data, and refuses a build with no wheel leg. The `-omni` image stays per-commit.
+commit's own `dev` image, so a failure points at the bumped wheel alone. It is
+meant for the qualified LKG image,
+`us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu/vllm-torchtpu-dev:lkg`,
+once `vllm-torchtpu-nightly` publishes it (pending). It pins a tag (or checks a
+digest) first and annotates the build with the pinned image. It refuses a build
+with no wheel leg, or one that also sets `CI_IMAGE`. The `-omni` image stays
+per-commit.
 
 **Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
 (aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->

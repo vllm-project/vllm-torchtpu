@@ -142,6 +142,14 @@ def _env_or(env: Mapping[str, str], key: str, default: str) -> str:
     return val if val else default
 
 
+def _heavy_perf_env(env: Mapping[str, str], *, nightly: bool) -> bool:
+    """The build's HEAVY_PERF (0 or 1), following `nightly` when unset."""
+    val = env.get("HEAVY_PERF", "")
+    if val not in ("", "0", "1"):
+        raise BootstrapError(f"ERROR: HEAVY_PERF must be 0 or 1, not '{val}'")
+    return _env_or(env, "HEAVY_PERF", "1" if nightly else "0") == "1"
+
+
 def _split_labels(raw: str) -> tuple[str, ...]:
     return tuple(item for item in raw.split(",") if item)
 
@@ -1267,7 +1275,7 @@ def upload_stages(
     nightly = _env_or(child_env, "NIGHTLY", "0") == "1"
     # run_bootstrap exports HEAVY_PERF; without it (an uploader run by hand),
     # the heavy perf steps follow NIGHTLY.
-    heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
+    heavy_perf = _heavy_perf_env(child_env, nightly=nightly)
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before
@@ -1528,15 +1536,18 @@ def run_bootstrap(
     nightly = ctx.nightly_env or suite.nightly
     # The suite decides the heavy perf steps; otherwise a build's HEAVY_PERF
     # (a schedule or trigger step env) does, else they follow NIGHTLY.
-    heavy_perf_env = child_env.get("HEAVY_PERF", "")
-    if heavy_perf_env not in ("", "0", "1"):
-        raise BootstrapError(
-            f"ERROR: HEAVY_PERF must be 0 or 1, not '{heavy_perf_env}'"
-        )
+    heavy_perf = _heavy_perf_env(child_env, nightly=nightly)
     if suite.heavy_perf is not None:
+        # A suite that decides it refuses a build env that says otherwise,
+        # rather than ignoring it.
+        if child_env.get("HEAVY_PERF") and heavy_perf != suite.heavy_perf:
+            raise BootstrapError(
+                f"ERROR: HEAVY_PERF={child_env['HEAVY_PERF']} conflicts with "
+                f"CI suite '{suite.name}', which "
+                f"{'always' if suite.heavy_perf else 'never'} runs the heavy "
+                "perf steps"
+            )
         heavy_perf = suite.heavy_perf
-    else:
-        heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
@@ -1659,7 +1670,7 @@ def run_bootstrap_dev(
         repo_root=repo_root,
         job_priority=job_priority,
         nightly=nightly,
-        heavy_perf=_env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1",
+        heavy_perf=_heavy_perf_env(child_env, nightly=nightly),
         pr_tpu_concurrency_group=child_env.get("PR_TPU_CONCURRENCY_GROUP") or None,
         env=child_env,
     )

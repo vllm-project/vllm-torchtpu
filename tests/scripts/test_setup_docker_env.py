@@ -419,23 +419,35 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(
                     _meta_sets(calls),
                     [
-                        ("CANARY_BASE_IMAGE", pinned),
                         ("CI_IMAGE_TAG", delta),
                         ("TORCH_TPU_VERSION", "0.2.0.dev20261122+abc"),
                     ],
                 )
+                notes = [
+                    c["args"][-1]
+                    for c in calls
+                    if c["cmd"] == "buildkite-agent"
+                    and c["args"][:1] == ["annotate"]
+                    and "canary-base-image" in c["args"]
+                ]
+                self.assertEqual(len(notes), 1)
+                self.assertIn(pinned, notes[0])
 
     def test_base_image_override_fails_fast(self) -> None:
         for label, meta_leg, digest, err_substr in (
             ("no_leg", "", "sha256:" + "0" * 64, "not a torch-tpu or tpu-sync canary"),
             ("missing_image", "tpu-sync", "", "Could not resolve BASE_IMAGE_OVERRIDE"),
             ("bad_digest", "tpu-sync", "latest", "not a sha256 digest"),
+            ("with_ci_image", "tpu-sync", "sha256:" + "0" * 64, "not both"),
         ):
             with self.subTest(case=label):
+                extra_env = {"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"}
+                if label == "with_ci_image":
+                    extra_env["CI_IMAGE"] = "example.com/ci:tag"
                 proc, calls = self._run(
                     meta_leg=meta_leg,
                     manifest_rc=0,
-                    extra_env={"BASE_IMAGE_OVERRIDE": "example.com/img:lkg"},
+                    extra_env=extra_env,
                     base_digest=digest,
                 )
                 self.assertEqual(proc.returncode, 1)

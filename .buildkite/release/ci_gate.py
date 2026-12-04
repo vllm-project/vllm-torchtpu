@@ -20,8 +20,9 @@ Reads the commit's GitHub statuses, which Buildkite posts for every build of
 it, so no Buildkite token is needed on the release agent. Any one of these
 vouches for a release, checked in this order:
 
-1. The newest buildkite/vllm-torchtpu-nightly status is success: that build
-   promoted nothing unless its functional and performance builds both passed.
+1. The newest buildkite/vllm-torchtpu-nightly status is success. That
+   aggregator passes only if its trigger steps, pinned to this commit and
+   waiting for the result, saw the functional and performance builds pass.
 2. The newest buildkite/vllm-torchtpu-functional status is success with a
    nightly-only TPU v7x step passed in that build, and the newest
    buildkite/vllm-torchtpu-performance status is success with a heavy
@@ -143,7 +144,9 @@ def check(sha, all_statuses):
     if reason.startswith(f"no {CONTEXT} build"):
         reason = (
             f"no {CONTEXT} build of {sha}. Run a full build first: "
-            f"vllm-torchtpu-ci on this commit with NIGHTLY=1."
+            "vllm-torchtpu-nightly, vllm-torchtpu-functional and "
+            "vllm-torchtpu-performance, or vllm-torchtpu-ci with NIGHTLY=1, "
+            "on this commit."
         )
     elif "no nightly v7x step ran" in reason:
         reason += (
