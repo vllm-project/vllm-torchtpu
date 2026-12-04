@@ -895,6 +895,81 @@ class RunnerSteps(ModelHooks):
             else:
                 synchronize_tensors(fn(*args))
 
+    def _candidate_sampling_params(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`TPUModelRunner._padded_sampling_params` with top_k 1 (not 0) on the
+        padding rows: the candidate draw needs a cutoff on every row. Same memo
+        (its own slot), uploads and reuse slots as the shared helper; the
+        temperature and top_p slots are the shared ones (same values)."""
+        runner = self.runner
+        features = model_features.current()
+        ib = runner.input_batch
+        s, e = cur_start_idx, cur_end_idx
+        memo = slot = values = None
+        if features.sampling_params_memo:
+            slot = (s, e, padded_num_reqs, dtype, str(device), 1)
+            values = (
+                ib.temperature_cpu[s:e].tobytes(),
+                ib.top_k_cpu[s:e].tobytes(),
+                ib.top_p_cpu[s:e].tobytes(),
+            )
+            memo = runner.__dict__.setdefault("_sampling_params_memo", {})
+            hit = memo.get(slot)
+            if hit is not None and hit[0] == values:
+                return hit[1]
+        num_active_reqs = e - s
+        temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
+        top_k_cpu = torch.ones(padded_num_reqs, dtype=torch.int32)
+        top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
+        temps_cpu[:num_active_reqs].copy_(ib.temperature_cpu_tensor[s:e])
+        active_top_k = ib.top_k_cpu_tensor[s:e]
+        top_k_cpu[:num_active_reqs].copy_(
+            torch.where(
+                active_top_k >= runner.vocab_size,
+                torch.zeros_like(active_top_k),
+                active_top_k,
+            )
+        )
+        top_p_cpu[:num_active_reqs].copy_(ib.top_p_cpu_tensor[s:e])
+        out: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        if features.sampling_params_reuse and device.type == runner.device.type:
+            # Blocking copies, as in the shared helper (after the input fence).
+            out = (
+                runner._upload_unless_unchanged(
+                    f"sampling_temps_{s}",
+                    temps_cpu.unsqueeze(1),
+                    non_blocking=False,
+                    values=temps_cpu.float().numpy().tobytes(),
+                ),
+                runner._upload_unless_unchanged(
+                    f"sampling_top_k_{s}_p1",
+                    top_k_cpu.unsqueeze(1),
+                    non_blocking=False,
+                ),
+                runner._upload_unless_unchanged(
+                    f"sampling_top_p_{s}",
+                    top_p_cpu.unsqueeze(1),
+                    non_blocking=False,
+                ),
+            )
+        else:
+            out = (
+                temps_cpu.unsqueeze(1).to(device, non_blocking=True),
+                top_k_cpu.unsqueeze(1).to(device, non_blocking=True),
+                top_p_cpu.unsqueeze(1).to(device, non_blocking=True),
+            )
+        if memo is not None:
+            if len(memo) > 16:
+                memo.clear()
+            memo[slot] = (values, out)
+        return out
+
     def _sample_spec_verify_candidates(
         self,
         local_logits: torch.Tensor | None,
@@ -930,13 +1005,8 @@ class RunnerSteps(ModelHooks):
         assert dtype_source is not None
         device = dtype_source.device
         # Padding rows keep top_k = 1, so every row has a top-k cutoff.
-        temps, top_k, top_p = self.runner._padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            num_bonus,
-            dtype_source.dtype,
-            device,
-            pad_top_k=1,
+        temps, top_k, top_p = self._candidate_sampling_params(
+            cur_start_idx, cur_end_idx, num_bonus, dtype_source.dtype, device
         )
         width = candidate_width(head.tp_size)
         # One draw for the bonus, accept and recover uniforms and the key of
