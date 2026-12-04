@@ -5396,8 +5396,19 @@ class TPUModelRunner(GPUModelRunner):
         """Whether this verify chunk's rows divide over the TP ranks."""
         if md is None or self.rejection_sampler is None:
             return False
-        split = self.rejection_sampler.verify_row_split
-        return split is not None and md.target_logits_indices.shape[0] % split[1] == 0
+        return self._verify_rows_split(md.target_logits_indices.shape[0])
+
+    def _verify_rows_split(self, rows: int) -> bool:
+        """Whether the rejection sampler splits a verify of ``rows`` rows
+        over the TP ranks: the same shape test as its `_row_split_args`
+        (rows divide evenly, at least TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS), so
+        the split head never delivers a block the sampler would not split."""
+        split = getattr(self.rejection_sampler, "verify_row_split", None)
+        return (
+            split is not None
+            and rows % split[1] == 0
+            and rows >= envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+        )
 
     def _synthetic_verify_logits(
         self,
@@ -8238,8 +8249,7 @@ class TPUModelRunner(GPUModelRunner):
         sampler variants the full logits are warmed in."""
         if not (
             envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
-            and getattr(self.rejection_sampler, "verify_row_split", None) is not None
-            and num_tokens % self.rejection_sampler.verify_row_split[1] == 0
+            and self._verify_rows_split(num_tokens)
         ):
             return
         hidden = torch.zeros(
