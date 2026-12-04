@@ -34,11 +34,16 @@ the bonus slot.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from vllm_torchtpu.logger import init_logger
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
 
 DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
@@ -291,6 +296,7 @@ def patch_scheduler() -> None:
     SchedulerOutput.scheduled_spec_decode_flags = None
     original_schedule = Scheduler.schedule
 
+    @functools.wraps(original_schedule)
     def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not is_enabled(self.vllm_config):
             return original_schedule(self, *args, **kwargs)
