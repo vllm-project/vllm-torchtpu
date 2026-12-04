@@ -64,8 +64,10 @@ _DEPTH = 3
 # wait splits its steps (a wait between steps serializes them).
 _TURN = 12
 # Page slots: this turn's, the next turn's and the stage-2 blocks still
-# reading theirs.
-_RING = 3 * _TURN
+# reading theirs. Block j takes slot (j - 2) % _RING, so a turn's slots are
+# its base slot plus static offsets.
+_TURNS = 3
+_RING = _TURNS * _TURN
 # Words per copy of the pair lists into SMEM.
 _COPY_WORDS = 1024
 _NONE = jnp.iinfo(jnp.int32).max
@@ -313,7 +315,7 @@ def _kernel(
             copy.start()
 
     for j in range(_TURN + 2):
-        start_copy(j, j)
+        start_copy(j, (j - 2) % _RING)
 
     for copy in q_copies:
         copy.wait()
@@ -427,30 +429,33 @@ def _kernel(
     # the stages' ring index is static (a dynamic one would order each stage
     # after the last); only page slots, which no step writes, are dynamic.
     # No step branches or waits.
-    wait_copy(0)
-    wait_copy(1)
-    scores(0, 0, 0)
-    scores(1, 1, 1)
-    values(0, 0)
+    wait_copy(_RING - 2)
+    wait_copy(_RING - 1)
+    scores(0, 0, _RING - 2)
+    scores(1, 1, _RING - 1)
+    values(0, _RING - 2)
 
     def turn(k, carry):
         # The pages of the blocks this turn scores, and the next turn's copies:
         # no copy or wait between the steps, so they schedule as one region.
         first = k * _TURN + 2
+        base = k % _TURNS * _TURN  # slot of block first
+        after = (k + 1) % _TURNS * _TURN  # slot of block first + _TURN
         for r in range(_TURN):
-            wait_copy((first + r) % _RING)
+            wait_copy(base + r)
         for r in range(_TURN):
-            start_copy(first + _TURN + r, (first + _TURN + r) % _RING)
+            start_copy(first + _TURN + r, after + r)
+        before = jnp.where(base == 0, _RING - 1, base - 1)  # slot of block first - 1
         for r in range(_TURN):
             j = k * _TURN + r
-            scores(j + 2, (r + 2) % _DEPTH, (j + 2) % _RING)
-            values((r + 1) % _DEPTH, (j + 1) % _RING)
+            scores(j + 2, (r + 2) % _DEPTH, base + r)
+            values((r + 1) % _DEPTH, before if r == 0 else base + r - 1)
             add(r % _DEPTH)
         return carry
 
     jax.lax.fori_loop(0, turns, turn, 0)
     for r in range(_TURN):  # the copies started for the turn after the last
-        wait_copy((turns * _TURN + 2 + r) % _RING)
+        wait_copy(turns % _TURNS * _TURN + r)
 
     tiny = float(jnp.finfo(jnp.float32).tiny)
     eye = jax.lax.broadcasted_iota(
