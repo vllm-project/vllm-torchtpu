@@ -74,6 +74,9 @@ _COPY_WORDS = 1024
 _PAIR_BITS = 15
 # A pair's info word: its token's row | visible slots << _ROW_BITS.
 _ROW_BITS = 16
+# Query heads per kernel call are padded to a multiple of this: a token's
+# rows (t * H + h) must start on an f32 sublane tile.
+_HEAD_ALIGN = 8
 _NONE = jnp.iinfo(jnp.int32).max
 _LOG2_E = math.log2(math.e)
 _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
@@ -538,6 +541,29 @@ def msa_sparse_attention_lse_pairs(
     num_heads, num_tokens, head_dim = (
         q.shape if q_head_major else q.shape[1::-1] + q.shape[2:]
     )
+    if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
+        extra = -num_heads % _HEAD_ALIGN
+        out, lse = msa_sparse_attention_lse_pairs(
+            jnp.pad(
+                q,
+                ((0, extra), (0, 0), (0, 0))
+                if q_head_major
+                else ((0, 0), (0, extra), (0, 0)),
+            ),
+            kv_cache,
+            selected,
+            local_page,
+            local_limit,
+            page_table,
+            sm_scale=sm_scale,
+            scale_cache=msa_fp4.with_row0(scale_cache, row0),
+            head=head,
+            k_scale_row=k_scale_row,
+            v_scale_row=v_scale_row,
+            q_head_major=q_head_major,
+            interpret=interpret,
+        )
+        return out[:num_heads], lse[:num_heads]
     topk = selected.shape[1]
     # CHUNK_TOKENS at 16 query heads; fewer tokens per step with more heads.
     chunk = max(128, CHUNK_TOKENS * 16 // num_heads // 128 * 128)
