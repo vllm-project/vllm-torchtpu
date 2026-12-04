@@ -120,11 +120,18 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #   kr: the tiles' key rows by sublane-strided loads of each slot's rows,
 #     put side by side, instead of one single-row store per token row: the
 #     same [tiles, 8 * topk] rows. Bitwise.
+#   rls: 4-bit pages read through their u32 words (`msa_attention_lse.k16_levers`
+#     "rls": no relayout of the page rows) in the attention body.
+#   one: 4-bit max-free calls run one step body per width for one-group and
+#     carried groups (K16 "one"): half the bodies, and the last group of a
+#     tile of several runs at its own width instead of the full one.
+#   (rls + one, 4-bit max-free, served-like unions of 9-35 pages a tile, kernel
+#   bench on one core: -0.3..-10% a call at T16..128.)
 # The same pages into the same slots and the same per-tile softmax: bitwise.
 FUSED_OPT_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT"
 _FUSED_OPT_ITEMS = (
     "rows", "pair", "mt", "es", "pk", "sh", "wu", "rp", "et", "ai", "cs",
-    "qx", "rk", "kr",
+    "qx", "rk", "kr", "rls", "one",
 )
 
 
@@ -253,6 +260,13 @@ def eligible(num_tokens: int, max_tokens: int, *, dcp: int, kv_heads: int) -> bo
             or not msa_attention_lse.decode_opt()
         )
     )
+
+
+def _body_levers(opt: frozenset) -> frozenset:
+    """The attention body's K16 levers (`msa_attention_lse._kernel`'s
+    `precision`) of `fused_opt` items "rls" / "one"."""
+    levers = {"k16:" + x for x in ("rls", "one") if x in opt}
+    return frozenset(levers | {"k16"}) if levers else frozenset()
 
 
 def _layout(num_tokens: int, topk: int):
@@ -464,6 +478,7 @@ def _body(
     exchange_late: bool = False,
     merge_rank: bool = False,
     key_rows_strided: bool = False,
+    levers: frozenset = frozenset(),
 ):
     """``selection`` (MSA index reuse, `msa_dcp.SELECTIONS`): "candidates"
     as served; "return" also writes the merged selection to `sel_out_ref`
@@ -738,7 +753,7 @@ def _body(
             step_widths=msa_dcp.DECODE_STEP_WIDTHS,
             carry_full_width=True,
             pages_per_step=pages_per_step,
-            precision=msa_attention_lse.max_free_levers() | attn_probe,
+            precision=msa_attention_lse.max_free_levers() | attn_probe | levers,
             table_rows=table_rows,
             pair=pair,
             **({"row_split": 2, "on_write": attn_write} if early_send else {}),
@@ -1143,6 +1158,7 @@ def fused_attend_and_merge(
             **({"static_head": True} if "sh" in opt else {}),
             **({"union_sub": True} if "wu" in opt else {}),
             **({"probes": probes} if probes else {}),
+            levers=_body_levers(opt),
             axis=axis,
             sm_scale=sm_scale,
             topk=topk,
