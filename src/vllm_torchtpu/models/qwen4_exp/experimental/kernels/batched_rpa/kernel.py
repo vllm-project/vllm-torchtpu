@@ -889,6 +889,7 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += "-sel"
     if serve.read_only_cache:
         name += "-ro"
+    name += configs.KV_FETCH_MODES[serve.kv_fetch_mode]
     return name
 
 
@@ -900,6 +901,7 @@ def get_kernel_metadata(
     # program and its cache key, they had before the fields.
     for field in (
         "kv_skip_group",
+        "kv_fetch_mode",
         "selection_mask",
         "selection_word_rows",
         "read_only_cache",
