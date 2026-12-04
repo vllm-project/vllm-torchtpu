@@ -37,10 +37,24 @@ What it costs and changes:
 
 The connector also reads optional host-store tuning keys. Each key is off by default: a config without them keeps the connector's default behavior. The connector parses them into `HostStoreTuning` (`vllm_torchtpu/offload/raiden_store.py`) when it starts, and a bad value or a key whose required key is missing raises at startup.
 
-When any key is set, the scheduler logs `host-store tuning on:` with the keys that differ from their defaults.
+When any key is set, the scheduler logs `host-store tuning on:` with the keys that differ from their defaults. The nightly `dsv4-offload-correctness-host-store-tuning` integration step runs `scripts/vllm/integration/run_dsv4_offload_correctness.sh` with `STAGING_BLOCKS=64 HOST_STORE_TUNING=1`, which turns every key on and checks that stored blocks reload as the same bytes.
 
 Values can be JSON values or strings as an environment variable would carry them: an integer key takes an int or its decimal string (`3`, `"3"`), and a boolean key takes a bool or one of `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. A missing key, `null` or `""` reads as the default.
 
+```bash
+vllm serve ... --kv-transfer-config '{
+  "kv_connector": "TPURaidenOffloadingConnector",
+  "kv_connector_module_path": "vllm_torchtpu.offload.raiden_connector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cpu_bytes_to_use": 200000000000,
+    "host_order_dma": true
+  }
+}'
+```
+
 ### Keys
 
-No key yet: each key comes with the change that adds its mechanism.
+| Key | Type | Default | Needs | Effect |
+| :--- | :--- | :--- | :--- | :--- |
+| `host_order_dma` | bool | `false` | | A load's fresh device blocks go to its keys in host-block order, loads run in host-block order and stores in device-block order, so runs that are consecutive on host and device move as one copy per KV array. The device blocks are reordered only when one KV cache group is offloaded; with more groups (attention plus Mamba, for example) they keep allocation order, and the connector logs this once. |
