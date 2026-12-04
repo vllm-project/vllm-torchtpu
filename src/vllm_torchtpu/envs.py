@@ -2808,13 +2808,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES", 64
     ),
     # MiniMax M3 DCP decode candidates (`msa_dcp.msa_write_and_candidates_dcp`
-    # on a decode step): N > 0 picks each rank's top-k with
-    # `msa_dcp.decode_candidates_packed` (one pass keeps the N best of 32
-    # column slots per row, further passes only where a slot ran out; each
-    # row block scans and copies only the columns its rows see, and the
-    # kernel writes the packed candidates). Same candidates bit for bit.
-    # 0 (default): `local_candidates` (16 passes over the full width). 6 was
-    # fastest at c48/c64 decode shapes (j-c7551a68: -17..-34% per call).
+    # on a decode step, and each part of `msa_dcp.split_candidates`): N > 0
+    # picks each rank's top-k with `msa_dcp.decode_candidates_packed` (one
+    # pass keeps the N best of 32 column slots per row, further passes only
+    # where a slot ran out; each row block scans and copies only the columns
+    # its rows see, and the kernel writes the packed candidates). Same
+    # candidates bit for bit. 0 (default): `local_candidates` (16 passes over
+    # the full width). 6 was fastest at c48/c64 decode shapes (j-c7551a68:
+    # -17..-34% per call).
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
     ),
