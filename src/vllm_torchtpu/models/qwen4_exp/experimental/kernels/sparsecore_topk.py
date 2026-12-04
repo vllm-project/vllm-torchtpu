@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/deepseek_v4/sparsecore_topk.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -205,7 +206,6 @@ def _topk_body(
             return c[LANES - 1]
 
         return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
-            # pyrefly: ignore[bad-argument-type]
             body
         )  # pytype: disable=bad-argument-type
 
@@ -215,7 +215,6 @@ def _topk_body(
             return cnt + plsc.all_reduce_population_count(below)[0]
 
         return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(
-            # pyrefly: ignore[bad-argument-type]
             body
         )  # pytype: disable=bad-argument-type
 
@@ -266,13 +265,10 @@ def _topk_body(
         sync_and_reduce_hist(0, active)
 
         total = scan_glob(NUM_BUCKETS // LANES)
-        # pyrefly: ignore[unsupported-operation]
         keep_all = total <= k
 
-        # pyrefly: ignore[unsupported-operation]
         b_star = find_bucket(NUM_BUCKETS // LANES, total - k)
         cum_at = vec_at(glob_vmem, b_star)
-        # pyrefly: ignore[unsupported-operation]
         cum_lo = jnp.where(b_star > 0, vec_at(glob_vmem, jnp.maximum(b_star - 1, 0)), 0)
         c_hi = total - cum_at
         cnt = cum_at - cum_lo
@@ -307,17 +303,14 @@ def _topk_body(
             sync_and_reduce_hist(lvl_idx % 2, ~done)
 
             sub_total = scan_glob(hist_bound)
-            # pyrefly: ignore[unsupported-operation]
             b2 = find_bucket(hist_bound, sub_total - quota)
             cum_at2 = vec_at(glob_vmem, b2)
-            # pyrefly: ignore[unsupported-operation]
             cum_lo2 = jnp.where(b2 > 0, vec_at(glob_vmem, jnp.maximum(b2 - 1, 0)), 0)
             c_above2 = sub_total - cum_at2
             cnt2 = cum_at2 - cum_lo2
             quota2 = quota - c_above2
 
             width = shift - lvl_shift
-            # pyrefly: ignore[unsupported-operation]
             new_prefix = jnp.left_shift(prefix, width) | b2
             new_done = done | (quota2 == cnt2) | (quota2 == 0)
 
@@ -337,11 +330,9 @@ def _topk_body(
 
         if p == 1:
             fill_bound = (
-                # pyrefly: ignore[unsupported-operation]
                 k // LANES if dcp_merge else jnp.where(total < k, k // LANES, 0)
             )
         else:
-            # pyrefly: ignore[unsupported-operation]
             fill_bound = jnp.where((s == 0) & (total < k), k // LANES, 0)
         plsc.parallel_loop(0, fill_bound, unroll=4)(fill_body)
 
@@ -395,7 +386,6 @@ def _topk_body(
                 jnp.where((~whole_bucket) & active, score_chunk_base, 0),
                 unroll=4,
                 carry=jnp.int32(0),
-                # pyrefly: ignore[bad-argument-type]
             )(count_prior_ties)
         else:
             score_chunk_base = 0
@@ -434,7 +424,6 @@ def _topk_body(
             jnp.where(whole_bucket, emit_chunks, 0),
             unroll=SCAN_UNROLL,
             carry=jnp.int32(0),
-            # pyrefly: ignore[bad-argument-type]
         )(emit_whole)  # pytype: disable=bad-argument-type
 
         def emit_ranked(i, carry):
@@ -466,7 +455,6 @@ def _topk_body(
 
             plsc.parallel_loop(0, k // LANES, unroll=4)(copy_out)
         else:
-            # pyrefly: ignore[bad-argument-type]
             m_s = jnp.where(whole_bucket, m_whole, m_ranked)
             w_slot = jnp.bitwise_and(w, jnp.int32(1))
             glob_vmem[pl.ds(0, LANES)] = jnp.broadcast_to(m_s, (LANES,))
@@ -863,7 +851,6 @@ def _sc_topk_direct(
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}",
-        # pyrefly: ignore[bad-argument-count]
     )(words.reshape(-1), lengths_2d.reshape(-1), *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(

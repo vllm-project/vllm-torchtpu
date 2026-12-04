@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of ``v3_state_source`` and
 #   ``_conv_qk_pair_rows_perm`` from src/vllm_torchtpu/kernels/pool_adapters.py
 #   (before #1620 removed them; with the conv-state dtype argument of

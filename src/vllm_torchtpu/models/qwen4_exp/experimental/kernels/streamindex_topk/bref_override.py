@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/bref_override.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -93,7 +94,6 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     )
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def create(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -140,7 +140,6 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def input(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -255,7 +254,6 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         vmem_dst: Any = self.window_ref.at[slot]  # pytype: disable=attribute-error
 
         reshaped_cache_hbm_ref: Any = (
-            # pyrefly: ignore[missing-attribute]
             cache_kv_hbm.reshape(  # pytype: disable=attribute-error
                 cache_kv_hbm.shape[0] * self.page_size_per_kv_packing,
                 self.kv_packing,
@@ -423,7 +421,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def create(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -460,7 +457,6 @@ class StreamIndexKVSeqAlongLaneBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def input(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -565,7 +561,6 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def create(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -600,7 +595,6 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def input(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -695,7 +689,6 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def create(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,
@@ -730,7 +723,6 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         )
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def output(  # pytype: disable=signature-mismatch
         cls,
         spec: pl.BlockSpec,

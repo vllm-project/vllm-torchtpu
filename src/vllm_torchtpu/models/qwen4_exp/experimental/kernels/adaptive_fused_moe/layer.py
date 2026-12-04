@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 #   src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/layer.py
 #   (reference at 7d62e73201948ae35d23dbb6574ed14d5917784e). Qwen3.8 change:

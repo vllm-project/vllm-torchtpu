@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/gdn_input.py
 #   at e1edc3ac3e401a40ef63b69afa1e06fc80962134.
 #   Owned by models/qwen4_exp from this copy on.

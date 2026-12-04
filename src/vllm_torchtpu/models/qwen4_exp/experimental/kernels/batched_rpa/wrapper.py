@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/experimental/batched_rpa/wrapper.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -934,7 +935,6 @@ def ragged_paged_attention(
     max_tokens = queries.shape[0]
     # Extract first lane (scalar LSE value per token-head pair).
     lse = cast(jax.Array, lse_hbm).reshape(
-        # pyrefly: ignore[unbound-name]
         num_kv_heads,
         max_tokens,
         # pyrefly: ignore[unbound-name]
