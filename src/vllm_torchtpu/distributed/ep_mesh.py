@@ -71,8 +71,8 @@ def _record_device_placement(
 ) -> None:
     if _PLACEMENT_KEY_READ and _GATHERED_DEVICE_IDS.get(ranks) != device_ids:
         raise RuntimeError(
-            "EP device placement gathered after the compile cache key was taken, "
-            "so the key does not cover it. Either an EP mesh is built after "
+            "TPU device placement recorded after the compile cache key was taken, "
+            "so the key does not cover it. Either a Pallas mesh is built after "
             "weight load, or the compile cache key is read before weight load. "
             f"ranks={ranks}, device_ids={device_ids}"
         )

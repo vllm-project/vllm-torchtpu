@@ -11,11 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""8-device parity for the fused MoE decode kernel (routed + shared expert +
-in-kernel all-reduce, or its all-to-all + local sum DP mode), with the experts
-TP-sliced (every rank holds all E) or EP-sharded (rank r holds global experts
-[r*E, (r+1)*E)), whole or streamed in intermediate blocks; the shared expert is
-always a TP slice, gated (Qwen3.5) or ungated with a routed scale (GLM-5.2)."""
+"""1-device (n_ranks=1) and 8-device parity for the fused MoE decode kernel
+(routed + shared expert + in-kernel all-reduce or local-only epilogue, or its
+all-to-all + local sum DP mode), with the experts TP-sliced (every rank holds
+all E) or EP-sharded (rank r holds global experts [r*E, (r+1)*E)), whole or
+streamed in intermediate blocks; the shared expert is always a TP slice, gated
+(Qwen3.5) or ungated with a routed scale (GLM-5.2)."""
 
 import functools
 
@@ -351,11 +352,12 @@ def test_vmem_bound_matches_build_limits():
         assert plan_weight_ring(m, 4096, 1024, 128, 64, 8, F8)[0] is None
     assert plan_weight_ring(16, 6144, 2048, 128, 16, 16, F8) == (256, 6)
     assert vmem_bytes(256, 6144, 2048, 128, 16, 16, F8) <= have
-    # TP=1 Qwen3.5-35B-A3B shape fits default cap and omits collective scratch.
-    assert vmem_bytes(256, 2048, 512, 512, 256, 1, F8) <= have
-    assert vmem_bytes(256, 2048, 512, 512, 256, 1, F8) < vmem_bytes(
-        256, 2048, 512, 512, 256, 8, F8
-    )
+    # TP=1 Qwen3.5-35B-A3B shape fits default cap and omits collective scratch
+    # (acc_bf16 [m, h] + recv [n, m, h/n] + red [m, h/n] in bf16).
+    vmem_1 = vmem_bytes(256, 2048, 512, 512, 256, 1, F8)
+    vmem_8 = vmem_bytes(256, 2048, 512, 512, 256, 8, F8)
+    assert vmem_1 <= have
+    assert vmem_8 - vmem_1 == 256 * (2 * 2048 + 2048 // 8) * 2
 
 
 @pytest.mark.parametrize("m", [8, 32, 128])
