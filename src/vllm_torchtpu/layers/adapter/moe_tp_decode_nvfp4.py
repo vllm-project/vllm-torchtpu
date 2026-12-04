@@ -6,12 +6,15 @@ Mirrors ``layers/adapter/moe_tp_decode.py`` for ``VllmNvfp4MoEMethod`` layers
 and ``VllmFp8MoEMethodTPU`` layers requantized to unpacked K-major FP4
 (``MOE_REQUANTIZE_WEIGHT_DTYPE=fp4``) behind ``USE_MOE_TP_DECODE_NVFP4_KERNEL``
 (default off):
-  - At ``n < 16``, pads ``x`` and ``scores`` to ``m = 16``, runs
+  - At ``n < 16`` (and between two row counts with
+    ``TPU_MOE_TP_DECODE_PAD_ROWS=1``), pads ``x`` and ``scores`` to the next
+    ``m in ROW_BUCKETS``, runs
     ``moe_tp_decode_nvfp4`` (W4A8 grouped FP4 decode kernel + in-kernel
     all-reduce, with ``moe_tp_decode``'s chip-pair and piece settings), and
     slices ``[:n]``.
-  - At ``n in (16, 32, 64)``, runs ``moe_tp_decode_nvfp4`` directly.
-  - At ``n > 64`` (mixed / prefill buckets), runs
+  - At ``n in (16, 32, 48, 64, 80, 96)``, runs ``moe_tp_decode_nvfp4``
+    directly.
+  - At ``n > 96`` (mixed / prefill buckets), runs
     ``fused_moe_prefill_nvfp4_stage_a`` (W4A16 default, Stage-A whole-expert
     ring + fused online-FP8 shared expert + chunked RS/AG combine) when
     ``FUSED_MOE_PREFILL_NVFP4_KERNEL`` is enabled, the layer and traced
@@ -258,6 +261,7 @@ def _admit(
             split_meta=bool(envs.TPU_MOE_TP_DECODE_SPLIT_META),
             ag_pairs=ag_pairs,
             exchange_pieces=exchange_pieces,
+            pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
         )
 
     return fp8_decode._admit_common(

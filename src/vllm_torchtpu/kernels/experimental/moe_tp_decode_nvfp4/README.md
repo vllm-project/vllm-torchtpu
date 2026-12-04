@@ -9,7 +9,7 @@ W4A16 and does not fit 4-chip HBM).
 
 One Pallas call per rank that runs a MoE layer's router top-k, its
 online-FP8 shared expert, its W4A8 block-scaled routed experts, and the
-in-kernel cross-rank all-reduce for decode batches (`n <= 64`). Opt-in with
+in-kernel cross-rank all-reduce for decode batches (`n <= 96`). Opt-in with
 `USE_MOE_TP_DECODE_NVFP4_KERNEL=1` (default `0`) and
 `TPU_MOE_SKIP_PADDED_TOKENS=1`.
 
@@ -27,7 +27,7 @@ from vllm_torchtpu.kernels.experimental.moe_tp_decode_nvfp4 import (
 
 # Signature (call inside jax.shard_map over an n_ranks-device 1D mesh):
 def moe_tp_decode_nvfp4(
-    x,                        # [m, H] bf16, m in ROW_BUCKETS = (16, 32, 64), replicated
+    x,                        # [m, H] bf16, replicated; m in ROW_BUCKETS = (16, 32, 48, 64, 80, 96)
     scores,                   # [m, E] f32 post-sigmoid router scores, replicated
     bias,                     # [E] f32 router e_score_correction_bias, replicated
     n_valid,                  # int32[], valid token count in [0, m]
@@ -65,8 +65,8 @@ def moe_tp_decode_nvfp4(
   (`min(4, E_local, max(1, 1024 // (2 * I_rank)))`: `g = 2` when
   `I_rank == 256`, `g = 1` when `I_rank >= 512`), keeping
   `g * 2 * I_rank <= 1024` and the 4-slot weight ring within
-  `20.25–21.00 MiB` of VMEM (`35.03–44.73 MiB` total VMEM limit across
-  `m in (16, 32, 64)` vs the `56.00 MiB` budget cap).
+  `20.25–21.00 MiB` of VMEM (`35.03–50.72 MiB` total VMEM limit across
+  `m in ROW_BUCKETS` vs the `56.00 MiB` budget cap).
 
 ## When it runs and flags
 
@@ -83,10 +83,11 @@ the block is one block instead, when the block is a multiple of it and it is a
 multiple of 128. w2's contracting dimension is padded to a multiple of 128
 first.
 
-- **Decode (`n <= 64`):** `n in (16, 32, 64)` calls `moe_tp_decode_nvfp4`
-  directly; `n < 16` pads `x` and `scores` to `m = 16`, runs the `m = 16`
-  bucket, and slices `[:n]`.
-- **Mixed / prefill (`n > 64`):** calls `moe_tp_decode._tp_chain`
+- **Decode (`n <= 96`):** `n in (16, 32, 48, 64, 80, 96)` calls
+  `moe_tp_decode_nvfp4` directly; `n < 16` (and, with
+  `TPU_MOE_TP_DECODE_PAD_ROWS=1`, a count between two buckets) pads `x` and
+  `scores` to the next bucket, runs it, and slices `[:n]`.
+- **Mixed / prefill (`n > 96`):** calls `moe_tp_decode._tp_chain`
   (`fused_moe_func` -> `gmm_v2` W4A16 + online-FP8 shared expert + `lax.psum`)
   inside the same custom op on the same K-major FP4 weights and 4D block scales,
   with zero weight duplication.
@@ -109,6 +110,7 @@ first.
 | `MOE_REQUANTIZE_BLOCK_SIZE` | `512` (when kernel flag is `1`) | Target K-block size; clamped per matrix to `min(block, K_matrix)` when the fused EP W4A8 kernel is not used. For FP8 checkpoints requantized to FP4, on admitted layers a `K_matrix` narrower than the block is one block when the block is a multiple of it and it is a multiple of `128` (w2 is padded to a multiple of `128` first); refused layers are packed for GMM, where narrower widths raise at load. |
 | `TPU_MOE_TP_DECODE_FAST` | `1` | Uses packed-key top-k routing, vector active-expert compaction, and peeled 4-slot ring scheduling (bitwise identical to `0`). |
 | `TPU_MOE_TP_DECODE_AG_PAIRS` / `TPU_MOE_TP_DECODE_EXCHANGE_PIECES` | `0` / `0` | The in-kernel all-reduce's trim and full paths that exchange at least this many rows all-gather by chip pairs / exchange in lane-group pieces, as in `moe_tp_decode` (bitwise identical; kernel names gain `-pairs_<rows>` / `-pieces_<rows>`). |
+| `TPU_MOE_TP_DECODE_PAD_ROWS` | `0` | A count between two buckets runs the next bucket with trailing padding rows instead of `_tp_chain` (each row's output equals the larger bucket's). |
 | `TPU_MOE_TP_DECODE_HBM_OPERANDS` | `drafter` | Pins large weight operands to HBM on armed layers (`''`, `'0'`, `'drafter'`, or `'all'`). |
 | `ENABLE_EXPERT_PARALLEL` / `TPU_MOE_EP_TP_SIZE` | `false` / unset | Configures `EP x TP` sharding (`ep_size * tp_size == n_ranks`, e.g. `EP2xTP4` with `TPU_MOE_EP_TP_SIZE=4`). |
 
@@ -122,7 +124,7 @@ for BF16 layers). `VllmFp8MoEMethodTPU` layers whose routed experts were
 requantized to unpacked FP4 (`MOE_REQUANTIZE_WEIGHT_DTYPE=fp4`) follow the
 NVFP4 columns:
 
-| Co-enabled flag(s) | NVFP4 layers (`n <= 64`) | NVFP4 layers (`n > 64`) | FP8 layers (`n <= 64`) | FP8 layers (`n > 64`) | BF16 layers (all `n`) |
+| Co-enabled flag(s) | NVFP4 layers (`n <= 96`) | NVFP4 layers (`n > 96`) | FP8 layers (`n <= 64`) | FP8 layers (`n > 64`) | BF16 layers (all `n`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | *(none)* | `moe_tp_decode_nvfp4` | `_tp_chain` (`gmm_v2` W4A16 + `psum`) | Unarmed (`fused_moe_gmm`) | Unarmed (`fused_moe_gmm`) | Unarmed (`fused_moe_gmm`) |
 | `USE_MOE_TP_DECODE_KERNEL=1` | `moe_tp_decode_nvfp4` | `_tp_chain` (`gmm_v2` W4A16 + `psum`) | `moe_tp_decode` | `_tp_chain` (`n <= 256` or EP); `fused_moe_prefill` (`n > 256`, TP, prefill on) | Unarmed (`fused_moe_gmm`) |
@@ -140,9 +142,11 @@ NVFP4 columns:
   (`USE_MOE_FUSED_EP_KERNEL=1` with `MOE_FUSED_EP_ENABLE_W4A8=1`, or
   `MOE_FUSED_EP_KERNEL_IMPL=adaptive`) or collective chunking
   (`TPU_MOE_COLLECTION_CHUNK_SIZE > 0`).
-- **Sub-bucket decode counts (`n <= 64`):** on armed NVFP4 layers, `n in (16,
-  32, 64)` invokes `moe_tp_decode_nvfp4` directly, `n < 16` pads to `16` and
-  slices `[:n]`, and any non-bucket `16 < n < 64` falls back to `_tp_chain`.
+- **Sub-bucket decode counts (`n <= 96`):** on armed NVFP4 layers, `n in (16,
+  32, 48, 64, 80, 96)` invokes `moe_tp_decode_nvfp4` directly, `n < 16` pads
+  to `16` and slices `[:n]`, and any non-bucket `16 < n < 96` pads to the next
+  bucket with `TPU_MOE_TP_DECODE_PAD_ROWS=1` and falls back to `_tp_chain`
+  without it.
 
 ## Supported layouts (`TP8` and `EP2xTP4`)
 
@@ -160,6 +164,9 @@ I_shared_tp8 = 256`, 8 TPU7x ranks):
 | :--- | :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- |
 | `TP8` | `ep=1, tp=8` | `256` (`e0 = 0`) | `256` | `512 / 256` (`12` / `1` blocks) | `2` | `5.25 MiB` (`21.00 MiB`) | `28.77 / 30.98 / 35.78 MiB` | `35.97 / 38.73 / 44.73 MiB` |
 | `EP2xTP4` | `ep=2, tp=4` | `128` (`e0 in {0, 128}`) | `512` | `512 / 512` (`12` / `1` blocks) | `1` | `5.06 MiB` (`20.25 MiB`) | `28.02 / 30.23 / 35.03 MiB` | `35.03 / 37.79 / 43.79 MiB` |
+
+At `m = 48 / 80 / 96` the VMEM limit is `41.96 / 47.96 / 50.72 MiB` at `TP8` and
+`41.03 / 47.02 / 49.79 MiB` at `EP2xTP4`.
 
 `s13` and `s2` stay 4D (`[E_local, B, 1, cols]`) across the `pallas_call` HBM
 operands and VMEM scratch slots so the size-1 sublane-guard dimension is
@@ -263,7 +270,7 @@ overhead subtracted; `n = 4, 8` run via `pad_to_m = 16`):
   same synthetic weights requantized to per-channel FP8, so it is a timing
   reference, not an accuracy reference.
 - **Schedule notes:** The 4-slot weight ring with `g = 1` (`EP2xTP4`) / `g = 2`
-  (`TP8`) fits `m = 64` at `43.79–44.73 MiB` against the `56.00 MiB` VMEM budget
+  (`TP8`) fits `m = 96` at `49.79–50.72 MiB` against the `56.00 MiB` VMEM budget
   cap; `w2_n_chunk=2048` and `w2_n_chunk=6144` stay within `0.02–1.02 us` across
   all uniform token counts.
 

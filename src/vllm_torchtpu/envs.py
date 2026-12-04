@@ -1500,13 +1500,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # trailing padding rows and keeps its own rows, as calls below 16 rows
     # always do, instead of the grouped-matmul path and a psum. Rows are
     # independent and padding rows get zero weight, so each row's output
-    # equals the larger bucket's bit for bit. Default off.
+    # equals the larger bucket's bit for bit. moe_tp_decode_nvfp4 takes it too
+    # (row counts 16, 32, 48, 64, 80, 96). Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
     # Serve eligible NVFP4 TP or EP x TP (TPU_MOE_EP_TP_SIZE) MoE layers
     # (sigmoid + correction-bias top-k with renormalization, one FP8 shared
     # expert, W4A8 block-quantized routed weights) with one op covering
     # routing, the shared expert, the routed experts and the all-reduce up to
-    # 64 tokens, and the GMM path plus a psum above that
+    # 96 tokens, and the GMM path plus a psum above that
     # (layers/adapter/moe_tp_decode_nvfp4.py). FP8 checkpoints qualify with
     # MOE_REQUANTIZE_WEIGHT_DTYPE=fp4: a layer this op admits before
     # requantization keeps its routed experts unpacked for it, the others are

@@ -6,9 +6,9 @@ Covers:
   - Trace-time admission & refusal rules (TP8 w13 b512 / w2 b256, EP2xTP4 w13
     b512 / w2 b512 and b256, small shape, invalid block sizes, dtypes, ranks).
   - Direct kernel & adapter ``_op_body`` correctness vs an ``f32`` dequantized
-    reference and a plain-JAX W4A8 oracle across ``n = 1, 2, 4, 8, 16, 32, 64``
-    (including ``< 16`` pad-to-16-and-slice, ``n_valid = 0``, partial padding,
-    NaN-poisoned padded rows, and ``n > 64`` ``_tp_chain`` fallback).
+    reference and a plain-JAX W4A8 oracle across ``n = 1, 2, 4, 8, 16, 32, 48,
+    64, 80, 96`` (including ``< 16`` pad-to-16-and-slice, ``n_valid = 0``, partial padding,
+    NaN-poisoned padded rows, and ``n > 96`` ``_tp_chain`` fallback).
   - Uniform, concentrated (``count = topk``, non-multiple-of-4 tail ``count =
     5``, partial single-group ``count = 3``, and EP remote-only ``count = 0``),
     and tied-score routing, plus ``fast=True`` vs ``fast=False``,
@@ -508,7 +508,16 @@ def _metrics(
 )
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [
+        (16, True),
+        (32, True),
+        (48, True),
+        (64, True),
+        (80, True),
+        (96, True),
+        (8, False),
+        (112, False),
+    ],
 )
 def test_admits_decode_buckets(monkeypatch, cfg, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -631,7 +640,7 @@ def test_default_vmem_headroom_and_kernel_name(monkeypatch):
     )
 
     # VMEM plan & admission across EP2xTP4 (g=1, nb=4) and TP8 (g=2, nb=4) at
-    # m=16,32,64 with >11 MiB headroom below the 56 MiB cap.
+    # every row bucket with >5 MiB headroom below the 56 MiB cap.
     cap_bytes = int(info.vmem_capacity_bytes * nvfp4_kernel_impl.VMEM_FRACTION)
     for cfg, exp_g in ((GLM52_EP2TP4, 1), (GLM52_TP8, 2)):
         g_def = kernel.group_size(cfg["i"], cfg["e"] // cfg["ep"])
@@ -654,7 +663,7 @@ def test_default_vmem_headroom_and_kernel_name(monkeypatch):
                 spec,
             )
             assert plan_def is not None
-            assert cap_bytes - plan_def[1] >= 11 * 2**20
+            assert cap_bytes - plan_def[1] >= 5 * 2**20
             assert kernel.can_use_moe_tp_decode_nvfp4(
                 *shps, topk=cfg["topk"], n_ranks=N_RANKS
             )
@@ -718,6 +727,7 @@ def test_kept_levers_tpu7x_lowering(monkeypatch):
             assert "tpu_custom_call" in hlo
         hlo = lower_case(cfg, 32, fast=True, ag_pairs=32, exchange_pieces=16)
         assert "-pairs_32-pieces_16-fast" in hlo
+        assert "-m_96-" in lower_case(cfg, 96, fast=True)
 
 
 def test_cpu_kernel_fast_vs_slow_bitwise_and_dma_invariants(monkeypatch):
@@ -1618,7 +1628,7 @@ def test_small_shape_kernel_padding_and_buckets(rows: int, n_valid: int):
 
 @pytest.mark.tpu_test
 @pytest.mark.multichip
-@pytest.mark.parametrize("n", [1, 2, 4, 8, 16, 32, 64])
+@pytest.mark.parametrize("n", [1, 2, 4, 8, 16, 32, 48, 64, 80, 96])
 def test_op_body_across_decode_token_counts(n: int):
     mesh = _require_tpu_mesh()
     from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4 as adapter
@@ -1626,7 +1636,7 @@ def test_op_body_across_decode_token_counts(n: int):
     cfg = SMALL_TP8
     ws = _build_sharded_weights(mesh, cfg, seed=2)
     x, scores, bias = _make_routing_inputs(n, cfg, mode="uniform", seed=200 + n)
-    pad_mask = jnp.zeros((64,), dtype=jnp.bool_)
+    pad_mask = jnp.zeros((96,), dtype=jnp.bool_)
     statics = adapter._OpStatics(
         topk=cfg["topk"],
         routed_scale=ROUTED_SCALE,
@@ -1683,7 +1693,7 @@ def test_op_body_across_decode_token_counts(n: int):
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize("cfg", [SMALL_TP8, SMALL_EP2TP4])
-def test_op_body_above_64_falls_back_to_tp_chain(cfg: dict):
+def test_op_body_above_96_falls_back_to_tp_chain(cfg: dict):
     mesh = _require_tpu_mesh()
     from vllm_torchtpu.layers.adapter import moe_tp_decode_nvfp4 as adapter
 
@@ -3926,9 +3936,9 @@ def test_flag_precedence_fused_ep_and_token_count_dispatch(monkeypatch):
     assert h.armed_owners(tp8_nvfp4_runner) == ["moe_tp_decode_nvfp4"]
     assert h.armed_owners(ep2_nvfp4_runner) == ["moe_tp_decode_nvfp4"]
 
-    # 3. Token-count dispatch (n <= 64 vs n > 64) on armed NVFP4 and FP8 ops:
+    # 3. Token-count dispatch on armed NVFP4 and FP8 ops:
     #    - NVFP4 op runs moe_tp_decode_nvfp4 for n in (8, 16, 64) and _tp_chain
-    #      for all n > 64 (128, 512), unaffected by FUSED_MOE_PREFILL_KERNEL=1.
+    #      for n > 96 (128, 512), unaffected by FUSED_MOE_PREFILL_KERNEL=1.
     #    - FP8 moe_tp_decode op runs moe_tp_decode for n in (16, 64), _tp_chain
     #      for 64 < n <= 256 (128), and _prefill_chain for n > 256 (512) on TP.
     nvfp4_tags: list[tuple[str, int]] = []
@@ -4136,12 +4146,12 @@ def test_selftest_covers_only_untested_buckets(monkeypatch):
     nvfp4_runner = h.make_runner("model.layers.0.mlp", "nvfp4")
     monkeypatch.setenv("USE_MOE_TP_DECODE_KERNEL", "0")
     h.arm_in_runner_order(h.Model(nvfp4_runner))
-    assert tested == [[(32, 2048), (64, 2048)]]
+    new = [(m, 2048) for m in (32, 48, 64, 80, 96)]
+    assert tested == [new]
     got_buckets = set(h.pm.fp8_decode._SELFTESTED_BUCKETS)
     assert got_buckets == {
         (16, 2048, 0, 0),
-        (32, 2048, 0, 0),
-        (64, 2048, 0, 0),
+        *((m, k, 0, 0) for m, k in new),
         (32, 4096, 0, 0),
         (64, 2048, 16, 0),
     }
@@ -4150,6 +4160,70 @@ def test_selftest_covers_only_untested_buckets(monkeypatch):
     nvfp4_runner2 = h.make_runner("model.layers.1.mlp", "nvfp4")
     h.arm_in_runner_order(h.Model(nvfp4_runner2))
     assert len(tested) == 1
+
+
+def test_op_body_pads_between_row_counts_up_to_96(monkeypatch):
+    """With TPU_MOE_TP_DECODE_PAD_ROWS a count between two row counts runs the
+    kernel on the next one, up to 96 rows; above 96 (or without it) the op
+    keeps _tp_chain."""
+    pm = _load_precedence_modules(monkeypatch)
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        pm.adapter.kernel,
+        "moe_tp_decode_nvfp4",
+        lambda x_in, *_a, **_k: calls.append(("kernel", x_in.shape[0]))
+        or jnp.zeros_like(x_in),
+    )
+    monkeypatch.setattr(
+        pm.fp8_decode,
+        "_tp_chain",
+        lambda x_in, *_a, **_k: calls.append(("tp_chain", x_in.shape[0]))
+        or jnp.zeros_like(x_in),
+    )
+    weights = (
+        jnp.zeros((16, 2048, 512), FP4),
+        jnp.zeros((16, 256, 2048), FP4),
+        jnp.ones((16, 4, 1, 512), F32),
+        jnp.ones((16, 1, 1, 2048), F32),
+        jnp.zeros((2048, 256), FP8),
+        jnp.ones((256,), F32),
+        jnp.zeros((128, 2048), FP8),
+        jnp.ones((2048,), F32),
+    )
+
+    def run(n_tok: int, pad_rows: bool) -> tuple[str, int]:
+        body = pm.adapter._op_body(
+            pm.adapter._OpStatics(
+                topk=4,
+                routed_scale=ROUTED_SCALE,
+                activation="silu",
+                use_sparse_core=False,
+                onehot_threshold=0,
+                pad_rows=pad_rows,
+            ),
+            n_ranks=N_RANKS,
+            axis="d",
+        )
+        ops = (
+            jnp.zeros((n_tok, 2048), BF16),
+            jnp.zeros((n_tok, 16), F32),
+            jnp.zeros((16,), F32),
+            jnp.zeros((128,), jnp.bool_),
+            *weights,
+            jnp.zeros((1, 1), jnp.int32),
+            jnp.zeros((1, 1), jnp.int32),
+        )
+        calls.clear()
+        out = jax.vmap(body, axis_name="d")(*(jnp.stack([a, a]) for a in ops))
+        assert out.shape == (2, n_tok, 2048)
+        return calls[-1]
+
+    for n_tok, want in ((40, 48), (72, 80), (88, 96), (96, 96)):
+        assert run(n_tok, pad_rows=True) == ("kernel", want)
+    assert run(100, pad_rows=True) == ("tp_chain", 100)
+    assert run(72, pad_rows=False) == ("tp_chain", 72)
+    assert run(80, pad_rows=False) == ("kernel", 80)
 
 
 def test_arm_runs_the_chip_pair_and_piece_settings(monkeypatch):
@@ -4163,6 +4237,7 @@ def test_arm_runs_the_chip_pair_and_piece_settings(monkeypatch):
         "TPU_MOE_TP_DECODE_HBM_OPERANDS": "0",
         "TPU_MOE_TP_DECODE_AG_PAIRS": "16",
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES": "32",
+        "TPU_MOE_TP_DECODE_PAD_ROWS": "1",
     }.items():
         monkeypatch.setenv(k, v)
     devices = np.asarray([SimpleNamespace(id=d) for d in range(N_RANKS)])
@@ -4195,6 +4270,7 @@ def test_arm_runs_the_chip_pair_and_piece_settings(monkeypatch):
     assert settings == [(16, 32)]
     statics = h.nvfp4_statics[-1]
     assert (statics.ag_pairs, statics.exchange_pieces) == (16, 32)
+    assert statics.pad_rows
 
 
 def test_op_body_passes_the_chip_pair_and_piece_settings(monkeypatch):
