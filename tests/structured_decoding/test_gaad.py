@@ -116,7 +116,7 @@ def _plan(model_draft, k=7, tokenizer=None, matcher=None):
 
 
 def test_grammar_fills_a_row_without_a_drafter():
-    assert _plan([]) == ([1, 2, 3], [G, G, G])
+    assert _plan([], k=7) == ([1, 2, 3], [G, G, G])
 
 
 def test_row_stops_at_the_budget():
@@ -210,6 +210,11 @@ def test_plan_request_leaves_the_last_output_token_out_of_the_budget():
         {"is_prefill_chunk": True},
         {"num_output_placeholders": 1},
         {"structured_output_request": None},
+        {
+            "structured_output_request": SimpleNamespace(
+                grammar=SimpleNamespace(is_terminated=lambda: False)
+            )
+        },
         {"sampling_params": SimpleNamespace(logprobs=1)},
         {
             "sampling_params": SimpleNamespace(

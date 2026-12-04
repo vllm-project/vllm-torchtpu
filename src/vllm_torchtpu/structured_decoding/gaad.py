@@ -129,7 +129,12 @@ class GrammarCursor:
         return self._run[0] if self._run else None
 
     def advance(self, token: int) -> bool:
-        """Advances past ``token`` if the grammar allows it."""
+        """Advances past ``token`` if the grammar allows it.
+
+        Returns:
+            True if ``token`` was accepted and the cursor advanced, False
+            otherwise.
+        """
         if not self._matcher.accept_token(token):
             return False
         self._advanced += 1
@@ -141,6 +146,7 @@ class GrammarCursor:
         return True
 
     def rollback(self) -> None:
+        """Rolls the matcher back past every token advanced by this cursor."""
         if self._advanced:
             self._matcher.rollback(self._advanced)
         self._advanced = 0
