@@ -226,3 +226,56 @@ def test_the_engine_side_leaves_the_lockstep_ring_patch_alone(monkeypatch, queue
     assert not getattr(queue, "_tpu_pp_wave_patch", False)
     assert queue._tpu_pp_rings_widened
     assert pp_push._ring_chunks_needed == 0
+
+
+def _handoff_calls(monkeypatch):
+    """Record which engine side each dispatcher installs."""
+    from vllm_torchtpu.distributed import pp_push
+
+    calls = []
+    monkeypatch.setattr(
+        pp_engine,
+        "patch_executor_for_pp_buffered",
+        lambda config: calls.append(("buffered", config)),
+    )
+    monkeypatch.setattr(
+        pp_engine, "widen_message_rings", lambda config: calls.append(("rings", config))
+    )
+    monkeypatch.setattr(
+        pp_push,
+        "patch_executor_for_pp_wave",
+        lambda config: calls.append(("wave", config)),
+    )
+    monkeypatch.setattr(
+        pp_push,
+        "widen_message_rings",
+        lambda config: calls.append(("wave rings", config)),
+    )
+    return calls
+
+
+def test_the_lockstep_engine_side_stays_the_default(monkeypatch):
+    monkeypatch.delenv("TPU_PP_HANDOFF", raising=False)
+    calls = _handoff_calls(monkeypatch)
+    config = _config(8)
+    pp_engine.patch_executor_for_pp_handoff(config)
+    pp_engine.widen_handoff_message_rings(config)
+    assert not pp_engine.buffered_handoff()
+    assert calls == [("wave", config), ("wave rings", config)]
+
+
+def test_the_buffered_handoff_installs_its_engine_side_alone(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
+    calls = _handoff_calls(monkeypatch)
+    config = _config(8)
+    pp_engine.patch_executor_for_pp_handoff(config)
+    pp_engine.widen_handoff_message_rings(config)
+    assert pp_engine.buffered_handoff()
+    # no lockstep push and no second ring widening
+    assert calls == [("buffered", config), ("rings", config)]
+
+
+def test_an_unknown_handoff_is_refused(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+    with pytest.raises(ValueError, match="TPU_PP_HANDOFF"):
+        pp_engine.buffered_handoff()

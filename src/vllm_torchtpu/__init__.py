@@ -681,12 +681,12 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     from vllm_torchtpu.core.raiden_scheduler_completion import (
         patch_engine_core_for_scheduler_completion,
     )
-    from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+    from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_handoff
     from vllm_torchtpu.platforms.pp_validation import (
         patch_engine_core_for_pp_mtp_prefill_kv,
     )
 
-    patch_executor_for_pp_wave(kwargs.get("vllm_config"))
+    patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_mtp_prefill_kv(kwargs.get("vllm_config"))
