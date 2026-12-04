@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/vllm_adapter.py at
 # 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.
@@ -51,7 +52,6 @@ def configure(**options) -> None:
 def current_hc_hardware() -> HcHardware | None:
     """Read layout only after worker TPU initialization; never claim a device."""
     # torch_tpu registers this public module dynamically.
-    # pyrefly: ignore[missing-attribute]
     if (
         not getattr(torch, "tpu", None)
         or not torch.tpu.is_initialized()

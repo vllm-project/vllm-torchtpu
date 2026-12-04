@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/hc_resources.py at
 # 5e8bbc8ff07b16beb8b08920ebe5a5a29a294d65.

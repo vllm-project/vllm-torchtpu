@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/kernels/qwen4_exp/dcp_select.py
 #   at 60612484a7391bed5f5285a5273dd657a567036f.

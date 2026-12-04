@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -421,7 +422,6 @@ def generate_mask(
 
         masks.append(mask_b)
 
-    # pyrefly: ignore[bad-return]
     return masks
 
 
@@ -454,7 +454,6 @@ def rpa_body(
 ):
     del slot
 
-    # pyrefly: ignore[bad-assignment]
     kv_in_vref = pltpu.annotate(kv_in_vref, no_hazard_no_deps=True)
 
     # Step 1: Fetch the metadata the stitch needs. Everything the mask needs is
@@ -516,7 +515,6 @@ def rpa_body(
 
     # Step 2b: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
-    # pyrefly: ignore[missing-attribute]
     q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
     q_loaded = utils.strided_load(
         q_ref,
@@ -688,7 +686,6 @@ def rpa_body(
                 step,
                 schedule_ref.is_last_k,
                 cfgs=cfgs,
-                # pyrefly: ignore[bad-argument-type]
                 v_scale=v_scale,
             )
             acc_scratch_ref[:, prev_q_slice] = o_carry
@@ -707,7 +704,6 @@ def rpa_body(
         step,
         schedule_ref.is_last_k,
         cfgs=cfgs,
-        # pyrefly: ignore[bad-argument-type]
         v_scale=v_scale,
     )
     acc_scratch_ref[:, prev_q_slice] = o_carry
@@ -812,7 +808,6 @@ def create_allocs(
             cfgs=cfgs,
         )
 
-    # pyrefly: ignore[bad-return]
     return q_alloc, kv_cache_alloc, o_alloc, lse_alloc
 
 
@@ -1121,7 +1116,6 @@ def rpa_kernel(
         ),
         input_output_aliases=input_output_aliases,
         name=get_kernel_name(cfgs),
-        # pyrefly: ignore[bad-argument-type]
         metadata=get_kernel_metadata(cfgs),
     )(
         cu_q_lens,

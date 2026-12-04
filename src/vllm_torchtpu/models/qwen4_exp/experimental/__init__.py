@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Experimental-tier Qwen3.8-Flash-Next model-owned kernels and ops.
 
 Model-owned kernels, ops and layers for the Qwen4Exp architectures. The

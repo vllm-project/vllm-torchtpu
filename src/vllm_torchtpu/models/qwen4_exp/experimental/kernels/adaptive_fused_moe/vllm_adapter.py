@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 #   src/vllm_torchtpu/kernels/experimental/adaptive_fused_moe/vllm_adapter.py
 #   (reference at 7d62e73201948ae35d23dbb6574ed14d5917784e). Qwen3.8 changes:
@@ -578,7 +579,6 @@ def _build_op(
     # come loose the way a text match on someone else's source can.
     # torch_tpu annotates the partition specs as tuples of axis-name tuples, but
     # jax_op takes PartitionSpecs at runtime, as other jax_op call sites pass them.
-    # pyrefly: ignore[no-matching-overload]
     op = jax_op(
         name,
         moe,

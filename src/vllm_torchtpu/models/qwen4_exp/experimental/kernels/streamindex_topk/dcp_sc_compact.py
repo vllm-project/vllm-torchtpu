@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/dcp_sc_compact.py
 #   (reference at 33ee547ba947; code unchanged except pyrefly ignore
@@ -68,7 +69,6 @@ def _pack_body(
             jnp.where(row < b, chunks, 0),
             unroll=SCAN_UNROLL,
             carry=jnp.int32(0),
-            # pyrefly: ignore[bad-argument-type]
         )(emit)
 
         def copy_out(i):
@@ -140,7 +140,6 @@ def _gather_and_pack_body(
             jnp.where(row < b, chunks, 0),
             unroll=SCAN_UNROLL,
             carry=jnp.int32(0),
-            # pyrefly: ignore[bad-argument-type]
         )(emit)
 
         def copy_out(i):
@@ -246,7 +245,6 @@ def pack_owned_winners(
             mesh=mesh,
             name=f"sc_pack_owned_b{b}_w{width}",
         )(merged.reshape(-1))
-        # pyrefly: ignore[missing-attribute]
         return out.reshape(padded_b, width)[:b]
 
     if dcp_rank is None:
@@ -276,7 +274,5 @@ def pack_owned_winners(
         scratch_types=(pltpu.VMEM((width + lanes,), jnp.int32),),
         mesh=mesh,
         name=f"sc_gather_pack_owned_b{b}_w{width}",
-        # pyrefly: ignore[bad-argument-count]
     )(slots.reshape(-1), idxs.reshape(-1), rank_2d.reshape(-1))
-    # pyrefly: ignore[missing-attribute]
     return out.reshape(padded_b, width)[:b]

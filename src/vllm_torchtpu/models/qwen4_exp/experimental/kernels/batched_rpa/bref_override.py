@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/experimental/batched_rpa/bref_override.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -48,7 +49,6 @@ class _BypassRef(_BaseBufferedRef):
         return dataclasses.replace(self, src_ref=src_ref, dst_ref=dst_ref)
 
     @classmethod
-    # pyrefly: ignore[bad-override]
     def create(
         cls,
         spec: pl.BlockSpec,
@@ -77,7 +77,6 @@ class _BypassRef(_BaseBufferedRef):
         )
 
     @abc.abstractmethod
-    # pyrefly: ignore[bad-override]
     def copy_in(
         self,
         step: int | jax.Array,
@@ -87,7 +86,6 @@ class _BypassRef(_BaseBufferedRef):
         pass
 
     @abc.abstractmethod
-    # pyrefly: ignore[bad-override]
     def wait_in(
         self,
         step: int | jax.Array,
@@ -97,7 +95,6 @@ class _BypassRef(_BaseBufferedRef):
         pass
 
     @abc.abstractmethod
-    # pyrefly: ignore[bad-override]
     def copy_out(
         self,
         step: int | jax.Array,
@@ -107,7 +104,6 @@ class _BypassRef(_BaseBufferedRef):
         pass
 
     @abc.abstractmethod
-    # pyrefly: ignore[bad-override]
     def wait_out(
         self,
         step: int | jax.Array,

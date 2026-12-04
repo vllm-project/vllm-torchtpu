@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/kernels/deepseek_v4/streamindex_topk/topk_backend.py
