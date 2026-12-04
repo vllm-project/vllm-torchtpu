@@ -326,6 +326,7 @@ if TYPE_CHECKING:
     TPU_PREFIX_AWARE_STEP_FILL: bool = False
     TPU_OFFLOAD_KEEP_EAGLE_TAIL: bool = False
     TPU_RAIDEN_INLINE_LOAD: bool = False
+    TPU_RAIDEN_SCHEDULER_COMPLETION: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
     KDA_MANUAL_H0_DMA: bool | None = None
@@ -2619,6 +2620,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),
+    # Complete finished Raiden offload loads on the scheduler at the start of
+    # each schedule() instead of through the worker echo
+    # (core/raiden_scheduler_completion.py).
+    "TPU_RAIDEN_SCHEDULER_COMPLETION": env_bool(
+        "TPU_RAIDEN_SCHEDULER_COMPLETION", default=False
+    ),
     # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
     "QUANTIZE_ON_LOAD_PREFIXES": lambda: [
