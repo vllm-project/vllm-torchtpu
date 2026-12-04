@@ -2554,7 +2554,11 @@ def streamindex_topk_dcp(
     small_ag_hbm = _envs.TPU_SMALL_COLL_HBM_OPERAND
     small_ag_mode = (
         "pairs"
-        if (_envs.TPU_SMALL_ALL_GATHER_CHIP_PAIRS and dcp_size >= 4 and dcp_size % 2 == 0)
+        if (
+            _envs.TPU_SMALL_ALL_GATHER_CHIP_PAIRS
+            and dcp_size >= 4
+            and dcp_size % 2 == 0
+        )
         else "oneshot"
     )
     lane_axes = tuple(a for a in mesh.axis_names if a != dcp_axis_name)

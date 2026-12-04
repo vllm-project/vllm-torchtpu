@@ -3246,9 +3246,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1024 with nbuf=3; e.g. 2048 uses nbuf=2 for 2x longer contiguous HBM
     # bursts and slices the epilogue norm/quant by NORM_ROWS to avoid VREG
     # spills). Must divide hidden and be a multiple of 128.
-    "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int(
-        "TPU_FUSED_NORM_QKVA_TILE_K", 0
-    ),
+    "TPU_FUSED_NORM_QKVA_TILE_K": env_nonnegative_int("TPU_FUSED_NORM_QKVA_TILE_K", 0),
     # Skip O(prompt_len) host copies of already-computed prompt tokens in
     # InputBatch.add_request / swap_states / condense when no penalties, prompt
     # logprobs, prompt embeddings, or host-context draft proposers are active,
