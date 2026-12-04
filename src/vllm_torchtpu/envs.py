@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ORDER_WAITING: bool = False
+    VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1618,6 +1619,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the rest, the longest waiting first.
     "VLLM_TPU_SRPT_ORDER_WAITING": env_bool(
         "VLLM_TPU_SRPT_ORDER_WAITING", default=False
+    ),
+    # Do not charge DSpark's K - 1 drafting slots per request to the
+    # scheduler's token budget: on TPU the drafter's query blocks have buffers
+    # of their own (spec_decode/draft_slots.py).
+    "VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET": env_bool(
+        "VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET", default=False
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request

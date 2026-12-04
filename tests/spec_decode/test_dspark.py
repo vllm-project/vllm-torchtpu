@@ -325,3 +325,33 @@ def test_model_sampler_fallback_retains_vocab_remapping_and_hidden(sampler_mode)
         args = proposer._decode_samples.call_args.args
         torch.testing.assert_close(args[0], hidden)
         assert args[1] is ids and args[2] == 4
+
+
+@pytest.mark.parametrize(
+    ("method", "enabled", "slots"),
+    [
+        ("dspark", "0", 4),
+        ("dspark", "1", 0),
+        ("dflash", "1", 5),
+    ],
+)
+def test_dspark_slots_outside_budget(monkeypatch, method, enabled, slots):
+    """VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET stops charging DSpark's K - 1
+    drafting slots to the scheduler budget; other methods keep upstream's."""
+    from vllm.config.speculative import SpeculativeConfig
+
+    from vllm_torchtpu.spec_decode import draft_slots
+
+    monkeypatch.setattr(
+        SpeculativeConfig,
+        "max_num_new_slots_for_drafting",
+        SpeculativeConfig.max_num_new_slots_for_drafting,
+    )
+    monkeypatch.setenv("VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET", enabled)
+    draft_slots.install_if_enabled()
+    config = object.__new__(SpeculativeConfig)
+    object.__setattr__(config, "method", method)
+    object.__setattr__(config, "num_speculative_tokens", 5)
+    object.__setattr__(config, "parallel_drafting", True)
+    object.__setattr__(config, "draft_model_config", None)
+    assert config.max_num_new_slots_for_drafting == slots

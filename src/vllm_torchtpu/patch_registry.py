@@ -164,6 +164,9 @@ PATCHES = (
     # servers (platform activation) when VLLM_TPU_PACKED_PROMPT_IDS is set, and
     # decoded in every engine core.
     Patch("vllm_torchtpu.core.packed_prompt_ids:install", _ENGINE),
+    # Scheduler budget without DSpark's drafting slots
+    # (VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET); read by every scheduler.
+    Patch("vllm_torchtpu.spec_decode.draft_slots:install_if_enabled", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
