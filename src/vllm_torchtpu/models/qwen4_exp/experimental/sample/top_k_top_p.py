@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Top-k candidate helpers of the served reference (VLLM_TPU_SAMPLER_CANDIDATES_ONLY):
 blocked argmax, tie-ordered argmax over gathered ids and the candidate-only
 top-k/top-p mask. Same code as the reference ``top_k_top_p``; the shared

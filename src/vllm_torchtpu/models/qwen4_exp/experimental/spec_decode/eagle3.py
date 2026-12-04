@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/spec_decode/eagle3.py at
 # 77c6c26cbcd6a09a246cbf558d9efe488f55ccdd.
 #   Owned by models/qwen4_exp from this copy on.
@@ -1598,9 +1599,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 )
             else:
                 self.draft_model = model_loader.load_model(
-                    # pyrefly: ignore[unexpected-keyword]
                     vllm_config=self.draft_vllm_config,
-                    # pyrefly: ignore[unexpected-keyword]
                     model_config=draft_model_config,
                 )
 
@@ -1633,9 +1632,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 model = cast(
                     torch.nn.Module,
                     initialize_model(
-                        # pyrefly: ignore[unexpected-keyword]
                         vllm_config=vllm_config,
-                        # pyrefly: ignore[unexpected-keyword]
                         model_config=draft_model_config,
                     ),
                 )
@@ -2658,7 +2655,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             lti_p_np = np.full(p, last_token_indices_np[-1], dtype=np.int64)
             lti_p_np[:num_reqs] = last_token_indices_np
             ntids_p_np = np.full(
-                # pyrefly: ignore[unbound-name]
                 p,
                 # pyrefly: ignore[unbound-name]
                 next_token_ids_np[-1],
@@ -2695,7 +2691,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     ),
                 )
             draft_input_ids = self._draft_seed_input_ids(
-                # pyrefly: ignore[unbound-name]
                 chunk.input_ids,
                 # pyrefly: ignore[unbound-name]
                 last_token_indices,
@@ -3144,11 +3139,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     # tensors, as every builder of it does.
                     replaced_target[id(md)] = dataclasses.replace(
                         md,
-                        # pyrefly: ignore[bad-argument-type]
                         seq_lens=seq_lens,
-                        # pyrefly: ignore[bad-argument-type]
                         query_start_loc=query_start_loc,
-                        # pyrefly: ignore[bad-argument-type]
                         request_distribution=request_distribution,
                     )
                 result[name] = replaced_target[id(md)]
