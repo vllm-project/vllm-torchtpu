@@ -43,7 +43,7 @@ from vllm.distributed.kv_transfer import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
 )
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.rotary_embedding import (
@@ -135,6 +135,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
+from vllm_torchtpu.platforms.tpu_platform import DP_DECODE_ONLY_ROWS_KEY
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -919,6 +920,9 @@ class TPUModelRunner(GPUModelRunner):
         # slices (`_shard_samples_eligible`).
         self._dp_step_shard_samples: bool = False
         self._dp_step_has_encoder_inputs = False
+        # The DP-wide max of scheduled tokens on a step with no prompt rows on
+        # any rank and one forward per rank, else None (DP_DECODE_ONLY_ROWS_KEY).
+        self._dp_step_decode_only_rows: int | None = None
         # The coordinated step counter (one per _dp_coordinated_step call,
         # identical on every rank) and the dynamic expert re-layout
         # controller the worker arms after warm-up (expert_relayout.py).
@@ -3901,6 +3905,23 @@ class TPUModelRunner(GPUModelRunner):
             num_chunks += 1
         return num_chunks, max_chunk_reqs
 
+    def _schedules_prompt_rows(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether a scheduled request still computes prompt tokens."""
+        batch = self.input_batch
+        for req_id in scheduler_output.num_scheduled_tokens:
+            index = batch.req_id_to_index[req_id]
+            if batch.num_computed_tokens_cpu[index] < batch.num_prompt_tokens[index]:
+                return True
+        return False
+
+    def _set_dp_decode_only_rows(self) -> None:
+        """Publish the step's decode-only row agreement to its one forward."""
+        if self._dp_step_decode_only_rows is not None:
+            get_forward_context().additional_kwargs[DP_DECODE_ONLY_ROWS_KEY] = (
+                self._dp_step_decode_only_rows
+            )
+            self._dp_step_decode_only_rows = None
+
     def _needs_draft_proposals(self, scheduler_output: "SchedulerOutput") -> bool:
         """DFlash/DSpark candidates are useful only once a prompt is complete."""
         if not isinstance(self.drafter, DFlashProposer):
@@ -3970,6 +3991,8 @@ class TPUModelRunner(GPUModelRunner):
             shard_samples=self._shard_samples_eligible(
                 scheduler_output, local_num_chunks
             ),
+            has_prompt_rows=self._dp_lockstep_enabled()
+            and self._schedules_prompt_rows(scheduler_output),
         )
         self._dp_step_num_chunks = target_num_chunks
         return num_decode_reqs, num_windowed_reqs, target_num_chunks
@@ -3985,9 +4008,11 @@ class TPUModelRunner(GPUModelRunner):
         # True for an idle rank (execute_dummy_batch): it must not veto. An
         # all-idle step reduces to True but runs no target chunk (0 chunks).
         shard_samples: bool = True,
+        has_prompt_rows: bool = False,
     ) -> "tuple[int | None, int]":
         """Return the DP-wide padded token bucket and forward chunk count."""
         self._draft_proposals_needed = needs_draft_proposals
+        self._dp_step_decode_only_rows = None
         # Every rank reaches this point once per step, dummy steps included,
         # which is what makes a step-cadenced collection land on all of them
         # at once instead of 32 independent pauses.
@@ -4004,9 +4029,10 @@ class TPUModelRunner(GPUModelRunner):
         # (expert_relayout.py): its plan hash twice (max and -min say whether
         # every rank solved the same plan), -staged generation (the max is
         # -the slowest rank's), -tokens and -requests (the min over ranks)
-        # and, last, prefill requests (the max over ranks), the last three for
+        # and prefill requests (the max over ranks), the last three for
         # `step_phase`. Between them, -shard_samples (the min: every rank must
-        # take the same target head). The vector's length is the same on every
+        # take the same target head). The last field says whether any rank
+        # schedules prompt rows. The vector's length is the same on every
         # rank.
         controller = self._expert_relayout
         relayout = controller.fields() if controller is not None else (0, 0, 0)
@@ -4022,6 +4048,7 @@ class TPUModelRunner(GPUModelRunner):
                 -int(local_num_reqs),
                 -int(shard_samples),
                 int(local_prefill_reqs),
+                int(has_prompt_rows),
             ],
             dtype=torch.int64,
             device="cpu",
@@ -4053,6 +4080,8 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_has_encoder_inputs = bool(t[3].item())
         self._draft_proposals_needed = bool(t[4].item())
         self._dp_step_shard_samples = int(t[10].item()) == -1
+        if int(t[12].item()) == 0 and int(t[1].item()) <= 1:
+            self._dp_step_decode_only_rows = int(t[0].item())
         return bucket, int(t[1].item())
 
     def _execute_dp_mm_encoder(
@@ -4438,6 +4467,7 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 self._stage_timing.stage("main_forward"),
             ):
+                self._set_dp_decode_only_rows()
                 hidden_states, aux_hidden_states = self.forward_model(
                     input_ids=input_ids,
                     positions=self.position_ids,
@@ -5954,6 +5984,8 @@ class TPUModelRunner(GPUModelRunner):
         ):
             if self.supports_mm_inputs and self._pp_is_first:
                 input_ids, inputs_embeds = self._get_model_inputs(input_ids, None)
+            if dp_lockstep and not profiling:
+                self._set_dp_decode_only_rows()
             if profiling:
                 # The inputs reach the device before the clock starts.
                 inputs = [t for t in (input_ids, inputs_embeds) if t is not None]

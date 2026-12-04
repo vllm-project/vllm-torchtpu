@@ -444,8 +444,9 @@ def test_ced_coordinates_buckets_while_the_encoder_is_dispatched(monkeypatch):
         assert all(a is b for a, b in zip(tensors, (hidden, mix, auxiliary)))
         order.append("dispatch")
 
-    def coordinate(plan, count, fuse=False):
+    def coordinate(plan, count, *, fuse, compile_sizes, fused_sizes, decode_only_rows):
         assert plan is None and count == 4 and not fuse
+        assert decode_only_rows is None
         order.append("coordinate")
 
         def finish():
@@ -466,6 +467,7 @@ def test_ced_coordinates_buckets_while_the_encoder_is_dispatched(monkeypatch):
         start_layer=0,
         _ced_boundary=1,
         _ced_enabled=True,
+        _ced_compile_sizes=(4,),
         _has_cpu_offloaded_engram=lambda: False,
         _stage_uses_sequence_parallel=lambda stage: False,
         encoder_stage=encoder,

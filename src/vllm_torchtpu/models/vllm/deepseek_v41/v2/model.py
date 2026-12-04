@@ -34,7 +34,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.platforms.tpu_platform import uniform_num_tokens_across_dp
+from vllm_torchtpu.platforms.tpu_platform import (
+    DP_DECODE_ONLY_ROWS_KEY,
+    uniform_num_tokens_across_dp,
+)
 from vllm_torchtpu.utils import synchronize_tensors
 
 from ..common.mhc import (
@@ -1176,6 +1179,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     plan,
                     positions.shape[0],
                     fuse=self._votes_to_fuse(plan, first, positions.shape[0]),
+                    compile_sizes=self._ced_compile_sizes,
+                    # Every rank's vote needs identity replay (_replays_in_place).
+                    fused_sizes=(
+                        self._fused_decode_sizes
+                        if envs.TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY
+                        else ()
+                    ),
+                    decode_only_rows=context.additional_kwargs.get(
+                        DP_DECODE_ONLY_ROWS_KEY
+                    ),
                 )
                 # pyrefly: ignore[unbound-name]
                 if context.dp_metadata is not None

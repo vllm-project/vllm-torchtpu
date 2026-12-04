@@ -36,7 +36,13 @@ class DecoderReplayPlan:
 
 
 def start_decoder_replay_coordination(
-    plan: DecoderReplayPlan | None, num_tokens: int, *, fuse: bool = False
+    plan: DecoderReplayPlan | None,
+    num_tokens: int,
+    *,
+    fuse: bool = False,
+    compile_sizes=(),
+    fused_sizes=(),
+    decode_only_rows: int | None = None,
 ) -> Callable[[], DecoderReplayPlan | None]:
     """Start agreeing on one decoder row bucket across EP participants.
 
@@ -46,6 +52,11 @@ def start_decoder_replay_coordination(
     same token bucket. The returned call waits for the DP all-reduce and gives
     the coordinated plan, so the caller can enqueue other work while the
     replicas meet.
+
+    ``decode_only_rows`` is the step's DP-wide max of scheduled tokens when no
+    rank computes prompt tokens and every rank runs one forward at the same
+    token bucket. Every rank then keeps all its rows in place, so the agreed
+    bucket and every peer's vote follow from it without an all-reduce.
     """
     group = get_dp_group()
     if group.world_size == 1:
@@ -54,6 +65,19 @@ def start_decoder_replay_coordination(
             if plan
             else None
         )
+    if decode_only_rows is not None:
+        # Every rank carries a plan here (serving metadata; an idle rank's has
+        # zero rows), so none would have forced the full bucket.
+        if plan is None:
+            raise ValueError("A decode-only DP step needs every rank's replay plan")
+        padded = decoder_bucket(decode_only_rows, num_tokens, compile_sizes)
+        fused = padded == num_tokens and num_tokens in fused_sizes
+        if fused and not fuse:
+            # Every peer derives `fused` from the same numbers: a rank that
+            # could not fuse here would desynchronize the EP programs.
+            raise RuntimeError("A decode-only DP step must replay in place")
+        coordinated = replace(plan, padded_num_tokens=padded, fused=fused)
+        return lambda: coordinated
     # One MAX all-reduce: the decoder bucket, a veto, and the token bucket's
     # maximum and (negated) minimum.
     count = torch.tensor(
@@ -91,6 +115,13 @@ def decoder_buckets(num_tokens: int, compile_sizes) -> list[int]:
     return sorted({num_tokens, *sizes})
 
 
+def decoder_bucket(kept: int, num_tokens: int, compile_sizes) -> int:
+    """The smallest decoder row bucket holding ``kept`` rows (0 for none)."""
+    if not kept:
+        return 0
+    return next(n for n in decoder_buckets(num_tokens, compile_sizes) if n >= kept)
+
+
 def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
     """Keep the same prompt-tail window across every chunk and later decode.
 
@@ -126,12 +157,7 @@ def plan_decoder_replay(metadata, window, num_tokens, compile_sizes):
         indices.extend(range(start + skip, end))
         replay_starts.append(replay_start)
         output_bounds.append(len(indices))
-    kept = len(indices)
-    padded = (
-        next(n for n in decoder_buckets(num_tokens, compile_sizes) if n >= kept)
-        if kept
-        else 0
-    )
+    padded = decoder_bucket(len(indices), num_tokens, compile_sizes)
     return DecoderReplayPlan(
         tuple(indices), tuple(output_bounds), tuple(replay_starts), padded
     )

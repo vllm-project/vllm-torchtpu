@@ -139,9 +139,11 @@ def test_dp_draft_decision_includes_ready_peers_and_idle_ranks(peer_needs_draft)
     runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist() == [0] * 10 + [-1, 0]
+        assert tensor.tolist() == [0] * 10 + [-1, 0, 0]
         tensor.copy_(
-            torch.tensor([2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0, -1, 0])
+            torch.tensor(
+                [2048, 2, 1, 0, int(peer_needs_draft), 0, 0, 0, 0, 0, -1, 0, 0]
+            )
         )
 
     with (
@@ -180,9 +182,9 @@ def test_dp_step_carries_the_relayout_fields_and_calls_the_controller():
     runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
 
     def reduce(tensor, **kwargs):
-        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0, -1, 0]
+        assert tensor.tolist()[5:] == [0x5A5A, -0x5A5A, -3, 0, 0, -1, 0, 0]
         tensor.copy_(
-            torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1, -1, 0])
+            torch.tensor([128, 1, 1, 0, 1, 0x5A5A, -0x5A5A, -2, -128, -1, -1, 0, 0])
         )
 
     with (
@@ -217,6 +219,57 @@ def test_dp_step_samples_on_the_slices_only_when_every_rank_can(peer_eligible):
         group.return_value.cpu_group = "cpu-group"
         TPUModelRunner._dp_coordinated_step(runner, 12, 1, shard_samples=True)
     assert runner._dp_step_shard_samples is peer_eligible
+
+
+@pytest.mark.parametrize(
+    "peer_prompt_rows,chunks,expected", [(0, 1, 14), (1, 1, None), (0, 2, None)]
+)
+def test_dp_step_agrees_decode_only_rows(peer_prompt_rows, chunks, expected):
+    runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True,
+        num_tokens_paddings=[16, 2048],
+        _expert_relayout=None,
+        _dp_step_index=0,
+        _dp_step_reduce=False,
+    )
+    runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
+
+    def reduce(tensor, **kwargs):
+        assert tensor.tolist()[12] == 0  # this rank schedules decode rows only
+        tensor[0], tensor[1], tensor[12] = 14, chunks, peer_prompt_rows
+
+    with (
+        patch("vllm.distributed.parallel_state.get_dp_group") as group,
+        patch.object(torch.distributed, "all_reduce", side_effect=reduce),
+    ):
+        group.return_value.cpu_group = "cpu-group"
+        TPUModelRunner._dp_coordinated_step(runner, 12, 1, has_prompt_rows=False)
+    assert runner._dp_step_decode_only_rows == expected
+
+
+@pytest.mark.parametrize(
+    "computed,prompts,scheduled,expected",
+    [
+        ([300, 90], [300, 90], [6, 6], False),  # decode rows only
+        ([300, 40], [300, 90], [6, 50], True),  # one request still in its prompt
+        ([300, 40], [300, 90], [6, 0], False),  # the prompt request is not scheduled
+    ],
+)
+def test_schedules_prompt_rows(computed, prompts, scheduled, expected):
+    ids = [str(i) for i in range(len(computed))]
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(
+            req_id_to_index={key: i for i, key in enumerate(ids)},
+            num_computed_tokens_cpu=np.array(computed),
+            num_prompt_tokens=np.array(prompts),
+        )
+    )
+    output = SimpleNamespace(
+        num_scheduled_tokens={
+            key: n for key, n in zip(ids, scheduled, strict=True) if n
+        }
+    )
+    assert TPUModelRunner._schedules_prompt_rows(runner, output) is expected
 
 
 def _shard_samples_runner(**batch):
@@ -2539,6 +2592,7 @@ class TestInputStagingFence:
             _dp_num_tokens_across_dp=lambda n: None,
             # a0567106's _dummy_run also asks whether DP lockstep is on.
             _dp_lockstep_enabled=lambda: False,
+            _dp_step_decode_only_rows=None,
             forward_model=forward_model,
             compute_selected_logits=lambda out, idx: out,
             _dp_logits_rows=lambda rows: None,
@@ -2549,6 +2603,7 @@ class TestInputStagingFence:
             "_record_input_staging_fence",
             "_wait_input_staging_fence",
             "_pp_take_topk_indices",
+            "_set_dp_decode_only_rows",
         ):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
         bt = MagicMock()

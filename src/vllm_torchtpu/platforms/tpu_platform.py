@@ -377,6 +377,12 @@ def _num_tokens_across_dp_on_device(
     return torch.tensor(sizes, dtype=dtype).to("tpu")
 
 
+# Forward-context key, set by the runner on an EP-DP lockstep step where no
+# rank computes prompt tokens and every rank runs one forward: the DP-wide max
+# of the ranks' scheduled tokens (each rank's rows are all decode rows).
+DP_DECODE_ONLY_ROWS_KEY = "tpu_dp_decode_only_rows"
+
+
 def uniform_num_tokens_across_dp(like: torch.Tensor, num_tokens: int) -> torch.Tensor:
     """``torch.full_like(like, num_tokens)``; on TPU the cached upload, so a
     stage's DP metadata costs no device program per step."""

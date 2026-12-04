@@ -80,6 +80,65 @@ def test_dp_fused_decode_needs_every_vote_and_one_bucket(
     assert coordinated.padded_num_tokens == max(16, peer_tokens)
 
 
+@pytest.mark.parametrize(
+    "decode_only_rows,num_tokens,expected,fused",
+    [
+        (6, 16, 16, True),  # steady decode: the token bucket is the decoder's
+        (40, 64, 64, True),
+        (6, 64, 16, False),  # decoder bucket below the token bucket
+        (40, 128, 64, False),  # token bucket the fused program has no size for
+        (0, 16, 0, False),  # no rank decodes
+    ],
+)
+def test_dp_decoder_bucket_from_decode_only_rows(
+    monkeypatch, decode_only_rows, num_tokens, expected, fused
+):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import ced
+
+    group = SimpleNamespace(world_size=8, cpu_group=object())
+    monkeypatch.setattr(ced, "get_dp_group", lambda: group)
+
+    def reduce(*args, **kwargs):
+        raise AssertionError("a decode-only step needs no decoder-bucket all-reduce")
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    plan = ced.DecoderReplayPlan((0, 1, 2, 3, 4, 5), (0, 6), (0,), 16)
+    coordinated = ced.start_decoder_replay_coordination(
+        plan,
+        num_tokens,
+        fuse=True,
+        compile_sizes=(16, 32, 64, 128),
+        fused_sizes=(16, 32, 64),
+        decode_only_rows=decode_only_rows,
+    )()
+    assert coordinated.padded_num_tokens == expected
+    assert coordinated.fused is fused
+    assert coordinated.indices == plan.indices
+    with pytest.raises(ValueError, match="replay plan"):
+        ced.start_decoder_replay_coordination(
+            None, 64, compile_sizes=(16,), decode_only_rows=6
+        )
+    # Without identity replay no rank votes to fuse and no size is offered.
+    split = ced.start_decoder_replay_coordination(
+        plan,
+        16,
+        fuse=False,
+        compile_sizes=(16,),
+        fused_sizes=(),
+        decode_only_rows=6,
+    )()
+    assert split.padded_num_tokens == 16 and not split.fused
+    with pytest.raises(RuntimeError, match="in place"):
+        ced.start_decoder_replay_coordination(
+            plan,
+            16,
+            fuse=False,
+            compile_sizes=(16,),
+            fused_sizes=(16,),
+            decode_only_rows=6,
+        )
+
+
 def _plan_metadata(bounds, lengths, prompts, hits=None):
     return SimpleNamespace(
         query_start_loc_cpu=tuple(bounds),
