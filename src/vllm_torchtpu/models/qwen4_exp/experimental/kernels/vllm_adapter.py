@@ -330,6 +330,7 @@ def _decode_mix_choice(
     wide: int = 0,
     inject_fold: bool = False,
     w1_sched: bool = False,
+    wide_min_rows: int = 0,
 ):
     """Select the fused decode HC mix kernel and its op-name tag."""
     if inject_fold and wide != 1:
@@ -351,18 +352,30 @@ def _decode_mix_choice(
             raise ValueError(
                 "TPU_QWEN4_HC_DECODE_WIDE and TPU_QWEN4_HC_DECODE_COMPARE are exclusive"
             )
+        mr_tag = f"_mr{wide_min_rows}" if wide_min_rows > 0 else ""
+        mr_kw = {"min_rows": wide_min_rows} if wide_min_rows > 0 else {}
         if w1_sched:
-            tag = "_w1fs" if inject_fold else "_w1s"
+            tag = ("_w1fs" if inject_fold else "_w1s") + mr_tag
             _log_w1_sched(tag)
             return (
                 functools.partial(
-                    hc_decode_mix_wide_auto, mode=1, fold=inject_fold, sched=True
+                    hc_decode_mix_wide_auto,
+                    mode=1,
+                    fold=inject_fold,
+                    sched=True,
+                    **mr_kw,
                 ),
                 tag,
             )
         if inject_fold:
-            return functools.partial(hc_decode_mix_wide_auto, mode=1, fold=True), "_w1f"
-        return functools.partial(hc_decode_mix_wide_auto, mode=wide), f"_w{wide}"
+            return (
+                functools.partial(hc_decode_mix_wide_auto, mode=1, fold=True, **mr_kw),
+                f"_w1f{mr_tag}",
+            )
+        return (
+            functools.partial(hc_decode_mix_wide_auto, mode=wide, **mr_kw),
+            f"_w{wide}{mr_tag}",
+        )
     if cmp:
         return hc_decode_mix_auto, "_cmp"
     return hc_decode_mix, ""
@@ -380,6 +393,8 @@ def build_decode_mix_op(
     wide: int = 0,
     inject_fold: bool = False,
     w1_sched: bool = False,
+    up_t: bool = False,
+    wide_min_rows: int = 0,
 ):
     """Register the fused decode HC mix; callers gate it on decode_token_tile.
 
@@ -388,22 +403,29 @@ def build_decode_mix_op(
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
     mix, impl_tag = _decode_mix_choice(
-        cmp=cmp, wide=wide, inject_fold=inject_fold, w1_sched=w1_sched
+        cmp=cmp,
+        wide=wide,
+        inject_fold=inject_fold,
+        w1_sched=w1_sched,
+        wide_min_rows=wide_min_rows,
     )
     if cmp or wide:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
         _up = _up_operand(up_transposed)
+        up_t_tag = ""
     else:
+        kernel_up_t = up_t or up_transposed
         static = dict(
             branches=branches,
             hidden=hidden,
             eps=eps,
             max_tile=max_tile,
-            up_transposed=up_transposed,
+            up_transposed=kernel_up_t,
         )
-        _up = _up_operand(False)
+        _up = _up_operand(up_t and not up_transposed)
+        up_t_tag = "_upt" if up_t else ""
     tile_tag = f"_r{max_tile}" if max_tile else ""
     if inject:
 
@@ -425,7 +447,8 @@ def build_decode_mix_op(
 
     op = pallas.jax_op(
         f"qwen4_exp::hc_decode_c{branches}_h{hidden}_e{eps_tag}"
-        f"{'_inj' if inject else ''}_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1",
+        f"{'_inj' if inject else ''}_ut{int(up_transposed)}{up_t_tag}"
+        f"{tile_tag}{impl_tag}_v1",
         core,
     )
 
@@ -460,6 +483,8 @@ def build_decode_combine_mix_op(
     wide: int = 0,
     inject_fold: bool = False,
     w1_sched: bool = False,
+    up_t: bool = False,
+    wide_min_rows: int = 0,
 ):
     """The previous HC's combine fused ahead of this HC's decode mix.
 
@@ -468,22 +493,29 @@ def build_decode_combine_mix_op(
     """
     eps_tag = hashlib.sha1(repr(eps).encode()).hexdigest()[:8]
     mix, impl_tag = _decode_mix_choice(
-        cmp=cmp, wide=wide, inject_fold=inject_fold, w1_sched=w1_sched
+        cmp=cmp,
+        wide=wide,
+        inject_fold=inject_fold,
+        w1_sched=w1_sched,
+        wide_min_rows=wide_min_rows,
     )
     if cmp or wide:
         static: dict = dict(
             branches=branches, hidden=hidden, eps=eps, max_tile=max_tile
         )
         _up = _up_operand(up_transposed)
+        up_t_tag = ""
     else:
+        kernel_up_t = up_t or up_transposed
         static = dict(
             branches=branches,
             hidden=hidden,
             eps=eps,
             max_tile=max_tile,
-            up_transposed=up_transposed,
+            up_transposed=kernel_up_t,
         )
-        _up = _up_operand(False)
+        _up = _up_operand(up_t and not up_transposed)
+        up_t_tag = "_upt" if up_t else ""
     tile_tag = f"_r{max_tile}" if max_tile else ""
     if inject:
 
@@ -509,7 +541,7 @@ def build_decode_combine_mix_op(
 
         op_name = (
             f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
-            f"_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1"
+            f"_ut{int(up_transposed)}{up_t_tag}{tile_tag}{impl_tag}_v1"
         )
     else:
 
@@ -534,7 +566,7 @@ def build_decode_combine_mix_op(
 
         op_name = (
             f"qwen4_exp::hc_decode_combine_c{branches}_h{hidden}_e{eps_tag}"
-            f"_noinj_ut{int(up_transposed)}{tile_tag}{impl_tag}_v1"
+            f"_noinj_ut{int(up_transposed)}{up_t_tag}{tile_tag}{impl_tag}_v1"
         )
 
     op = pallas.jax_op(op_name, core)

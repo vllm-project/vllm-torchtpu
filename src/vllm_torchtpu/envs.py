@@ -318,6 +318,8 @@ if TYPE_CHECKING:
     VLLM_TPU_QSA_DECODE_RPA_UNION_O1S: int = 0
     VLLM_TPU_RPA_SCHEDULE_HBM_O1S: bool = False
     VLLM_TPU_QSA_DECODE_RPA_FETCH: str = ""
+    TPU_QWEN4_HC_DECODE_UP_T: bool = False
+    TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS: int = 0
 
 
 def env_with_choices(
@@ -1960,6 +1962,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Batched RPA KV fetch mode with compact schedule ("" default, "fast").
     "VLLM_TPU_QSA_DECODE_RPA_FETCH": env_str("VLLM_TPU_QSA_DECODE_RPA_FETCH", ""),
+    # Transposed up-weight operand in fused HC decode kernel.
+    "TPU_QWEN4_HC_DECODE_UP_T": env_bool("TPU_QWEN4_HC_DECODE_UP_T", default=False),
+    # Minimum token rows to engage HC wide decode kernel (0 = default MIN_TOKENS).
+    "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS": env_nonnegative_int(
+        "TPU_QWEN4_HC_DECODE_WIDE_MIN_ROWS", 0
+    ),
 }
 
 
