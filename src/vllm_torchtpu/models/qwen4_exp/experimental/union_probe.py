@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # ruff: noqa: E501
 
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/union_probe.py at

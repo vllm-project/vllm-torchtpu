@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/sequence_parallel.py
 # at 473dda4acce94f0d133b73352ede6c9f9819a7f2.

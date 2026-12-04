@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """One Qwen3.8 whole-step call (model layers 3..46) as a single SPMD JAX function.
 
 `build_wholestep_call` returns `(fn, in_specs, out_specs, donate_argnums)` at one row

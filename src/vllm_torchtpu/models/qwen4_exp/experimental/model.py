@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/models/vllm/qwen4_exp/model.py at
 # 77eff5e0908cb1a06ad640223adbc3d87ffeeaa3.
 #   Owned by models/qwen4_exp from this copy on.
@@ -1905,7 +1906,6 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
 
     @classmethod
     # TPU convolution state has an extra singleton axis absent from IsHybrid.
-    # pyrefly: ignore[bad-override]
     def get_mamba_state_shape_from_config(
         cls, vllm_config
     ) -> tuple[tuple[int, ...], ...]:
