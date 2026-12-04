@@ -53,6 +53,9 @@ SMALL_EP = dict(h=2048, e=16, i=256, fs=128, topk=4, ep=4)
 # GLM-5.2-FP8 at EP 4 x TP 4 (TPU_MOE_EP_TP_SIZE=4 on 16 ranks): 64 experts
 # per rank at I = 2048 / 4 = 512.
 GLM52_EP4TP4 = dict(h=6144, e=256, i=512, fs=128, topk=8, ep=4)
+# GLM-5.2-FP8 at EP 2 x TP 4 on 8 ranks (one 2x2x1 slice): 128 experts per
+# rank at I = 512 and the shared expert at 2048 / 8 = 256 columns.
+GLM52_EP2TP4 = dict(h=6144, e=256, i=512, fs=256, topk=8, ep=2)
 EP_CASES = ((16, 16), (32, 12), (64, 33), (16, 0))
 # (rows, n_valid) called directly: zero and full for 16 rows; fold, trim and
 # full for 32; fold (8, the most rows that fold), trim (16) and full with
@@ -78,9 +81,11 @@ FAST_CASES = ((16, 0), (16, 16), (32, 12))
 # A token count the kernel does not admit: the op body's psum path.
 CHAIN_ROWS = 128
 # (rows, n_valid) between two kernel sizes, through the op body with
-# TPU_MOE_TP_DECODE_PAD_ROWS: the kernel runs on the next size (32, 64). 48:36
-# is a batch-9 decode step (9 requests x 4 tokens) in a 48-token bucket.
-PAD_CASES = ((24, 20), (48, 36))
+# TPU_MOE_TP_DECODE_PAD_ROWS and TPU_MOE_TP_DECODE_ROWS_ABOVE_64: the kernel
+# runs on the next size (32, 64, 80, 96). 48:36 is a batch-9 decode step (9
+# requests x 4 tokens) in a 48-token bucket, 72:68 and 88:84 batch-17 and
+# batch-21 steps. Worker "c" runs the cases up to 64 rows, "d" the others.
+PAD_CASES = ((24, 20), (48, 36), (72, 68), (88, 84))
 # Row 0 of OUTLIER_CASE gets OUTLIER at OUTLIER_COLUMN (inside the second
 # 512-column block), and every weight on that column is zeroed, so it moves
 # nothing but quantization scales.
@@ -130,12 +135,22 @@ def _glm52_ep_shapes(rows, ep=4):
 
 
 @pytest.mark.parametrize(
-    "rows, admitted", [(16, True), (32, True), (64, True), (48, False)]
+    "rows, admitted", [(16, True), (32, True), (64, True), (96, True), (48, False)]
 )
 def test_admits_an_expert_range_at_glm52_ep4_tp4_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
     shapes = _glm52_ep_shapes(rows)
     assert kernel.can_use_moe_tp_decode(*shapes, topk=8, n_ranks=N_RANKS) is admitted
+
+
+@pytest.mark.parametrize("rows", [80, 96])
+def test_admits_80_and_96_rows_at_glm52_ep2_tp4_shapes(monkeypatch, rows):
+    monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
+    c = GLM52_EP2TP4
+    shapes = _shapes(
+        rows, c["h"], c["e"] // c["ep"], c["i"], c["fs"], score_experts=c["e"]
+    )
+    assert kernel.can_use_moe_tp_decode(*shapes, topk=8, n_ranks=8)
 
 
 def test_refuses_an_expert_block_that_does_not_tile_the_router(monkeypatch):
@@ -154,7 +169,16 @@ def test_expert_range_kernel_name(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows, admitted",
-    [(16, True), (32, True), (64, True), (8, False), (48, False), (128, False)],
+    [
+        (16, True),
+        (32, True),
+        (64, True),
+        (80, True),
+        (96, True),
+        (8, False),
+        (48, False),
+        (112, False),
+    ],
 )
 def test_admits_the_decode_buckets_at_glm52_shapes(monkeypatch, rows, admitted):
     monkeypatch.setattr(pltpu, "get_tpu_info", _tpu7x)
@@ -422,11 +446,15 @@ def on_16_devices_c():
     return _run_worker("c")
 
 
+@pytest.fixture(scope="module")
+def on_16_devices_d():
+    return _run_worker("d")
+
+
 @pytest.mark.parametrize("rows, n_valid", PAD_CASES)
-def test_op_body_pads_between_kernel_sizes_on_16_devices(
-    on_16_devices_c, rows, n_valid
-):
-    case = on_16_devices_c["pad"][f"{rows}:{n_valid}"]
+def test_op_body_pads_between_kernel_sizes_on_16_devices(request, rows, n_valid):
+    worker = "on_16_devices_d" if rows > 64 else "on_16_devices_c"
+    case = request.getfixturevalue(worker)["pad"][f"{rows}:{n_valid}"]
     assert case["ranks_identical"], case
     assert case["padding_rows_positive_zero"], case
     assert not case["races_found"], case
@@ -875,20 +903,24 @@ def _worker(part):
         )
 
     result = {"cases": {}, "fast": {}}
-    if part == "c":
-        run_body_pad = jax.jit(
-            jax.shard_map(
-                adapter._op_body(
-                    dataclasses.replace(statics, pad_rows=True), N_RANKS, "d"
-                ),
-                mesh=mesh,
-                in_specs=body_specs,
-                out_specs=P("d"),
-                check_vma=False,
+    if part in ("c", "d"):
+        above = dataclasses.replace(statics, rows_above_64=True)
+        run_body_pad, run_body_above = (
+            jax.jit(
+                jax.shard_map(
+                    adapter._op_body(st, N_RANKS, "d"),
+                    mesh=mesh,
+                    in_specs=body_specs,
+                    out_specs=P("d"),
+                    check_vma=False,
+                )
             )
+            for st in (dataclasses.replace(above, pad_rows=True), above)
         )
         result["pad"] = {}
         for rows, n_valid in PAD_CASES:
+            if (rows > 64) != (part == "d"):
+                continue
             bucket = adapter._kernel_rows(rows, True)
             x, scores = inputs(rows)
             start = time.monotonic()
@@ -897,7 +929,9 @@ def _worker(part):
             more_x, more_scores = inputs(bucket)
             x_next = jnp.concatenate([x, more_x[rows:]])
             scores_next = jnp.concatenate([scores, more_scores[rows:]])
-            main, _ = _interpret(run_body, *body_operands(x_next, scores_next, n_valid))
+            main, _ = _interpret(
+                run_body_above, *body_operands(x_next, scores_next, n_valid)
+            )
             mine = np.asarray(out).reshape(N_RANKS, rows, c["h"])
             main = np.asarray(main).reshape(N_RANKS, bucket, c["h"])[:, :rows]
             case["bitwise_vs_next_bucket"] = bool(
@@ -910,20 +944,21 @@ def _worker(part):
                 x
             )
 
-        adapter._tp_chain = ones_on_real_rows
-        rows, n_valid = PAD_CASES[-1]
-        x, scores = inputs(rows)
-        out = np.asarray(
-            jax.block_until_ready(run_body(*body_operands(x, scores, n_valid)))
-        ).astype(np.float32)
-        want = np.zeros((rows, c["h"]), np.float32)
-        want[:n_valid] = N_RANKS
-        result["pad_off_chain_exact"] = bool(
-            np.array_equal(
-                out.reshape(N_RANKS, rows, c["h"]),
-                np.broadcast_to(want, (N_RANKS, rows, c["h"])),
+        if part == "c":
+            adapter._tp_chain = ones_on_real_rows
+            rows, n_valid = PAD_CASES[1]
+            x, scores = inputs(rows)
+            out = np.asarray(
+                jax.block_until_ready(run_body(*body_operands(x, scores, n_valid)))
+            ).astype(np.float32)
+            want = np.zeros((rows, c["h"]), np.float32)
+            want[:n_valid] = N_RANKS
+            result["pad_off_chain_exact"] = bool(
+                np.array_equal(
+                    out.reshape(N_RANKS, rows, c["h"]),
+                    np.broadcast_to(want, (N_RANKS, rows, c["h"])),
+                )
             )
-        )
         print("RESULT " + json.dumps(result))
         return
     if part == "a":

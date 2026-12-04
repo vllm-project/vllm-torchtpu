@@ -4,10 +4,11 @@
 
 Under MoE tensor parallelism vLLM runs the shared expert, scales and adds the
 routed output, and all-reduces the sum over the TP group. For an armed layer
-one torch op does all of it: at the token counts the kernel admits (16, 32 and 64)
-one Pallas call per rank covers routing, the shared expert, the routed experts
-and the all-reduce (counts below 16, and with TPU_MOE_TP_DECODE_PAD_ROWS counts
-between two of them, run it on the next count with trailing padding rows);
+one torch op does all of it: at the token counts the kernel admits (16, 32 and 64,
+and 80 and 96 with TPU_MOE_TP_DECODE_ROWS_ABOVE_64) one Pallas call per rank
+covers routing, the shared expert, the routed experts and the all-reduce
+(counts below 16, and with TPU_MOE_TP_DECODE_PAD_ROWS counts between two of
+them, run it on the next count with trailing padding rows);
 every other count runs the usual TP path (router top-k, fused_moe_func, the
 shared expert's linears) and a psum in the same exported program. The token
 count is static there, so one torch op serves every bucket. The op's output
@@ -169,6 +170,9 @@ class _OpStatics:
     # TPU_MOE_TP_DECODE_PAD_ROWS: a token count between two kernel row counts
     # runs the kernel on the next one (see _kernel_rows). Same bits per row.
     pad_rows: bool = False
+    # TPU_MOE_TP_DECODE_ROWS_ABOVE_64 (moe_tp_decode): the kernel also runs at
+    # 80 and 96 rows (see _row_buckets).
+    rows_above_64: bool = False
     # TPU_MOE_TP_DECODE_AR_HOP_OPT: the diagonal chip's index XOR on a 2x2
     # chip torus, found at arming (all_reduce.detect_2x2_diag_xor; 0: none).
     hop_xor: int = 0
@@ -488,6 +492,12 @@ def _admit_common(
     )
 
 
+def _row_buckets(rows_above_64: bool) -> tuple[int, ...]:
+    """moe_tp_decode's row counts in use: up to 64, and 80 and 96 with
+    TPU_MOE_TP_DECODE_ROWS_ABOVE_64."""
+    return tuple(m for m in kernel.ROW_BUCKETS if rows_above_64 or m <= 64)
+
+
 def _admit(runner, n_ranks: int) -> _Admitted | str:
     """What arming needs for this runner, or why it keeps the usual path."""
     from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -507,6 +517,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             )
         return None
 
+    rows_above_64 = bool(envs.TPU_MOE_TP_DECODE_ROWS_ABOVE_64)
     return _admit_common(
         runner,
         n_ranks,
@@ -516,7 +527,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             layer.w13_weight_scale_inv,
             layer.w2_weight_scale_inv,
         ),
-        row_buckets=kernel.ROW_BUCKETS,
+        row_buckets=_row_buckets(rows_above_64),
         can_use_fn=kernel.can_use_moe_tp_decode,
         no_rows_msg=lambda w13, _scales, shared: (
             f"the kernel admits no token count (w13 {list(w13.shape)} "
@@ -534,6 +545,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
             ag_pairs=int(envs.TPU_MOE_TP_DECODE_AG_PAIRS),
             exchange_pieces=int(envs.TPU_MOE_TP_DECODE_EXCHANGE_PIECES),
             pad_rows=bool(envs.TPU_MOE_TP_DECODE_PAD_ROWS),
+            rows_above_64=rows_above_64,
         ),
     )
 
@@ -876,13 +888,17 @@ def _op_body(statics: _OpStatics, n_ranks: int, axis: str):
             *prequant,
         )
 
+    row_buckets = _row_buckets(statics.rows_above_64)
     return _make_op_body(
         statics,
         n_ranks,
         axis,
-        row_buckets=kernel.ROW_BUCKETS,
-        can_use_fn=lambda x, scores, bias, *weights: kernel.can_use_moe_tp_decode(
-            x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+        row_buckets=row_buckets,
+        can_use_fn=lambda x, scores, bias, *weights: (
+            x.shape[0] in row_buckets
+            and kernel.can_use_moe_tp_decode(
+                x, scores, bias, *weights, topk=statics.topk, n_ranks=n_ranks
+            )
         ),
         decode_fn=lambda x, scores, bias, n_valid, rank, *weights_and_e0: (
             kernel.moe_tp_decode(

@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     TPU_MOE_TP_DECODE_AG_PAIRS: int = 0
     TPU_MOE_TP_DECODE_EXCHANGE_PIECES: int = 0
     TPU_MOE_TP_DECODE_PAD_ROWS: bool = False
+    TPU_MOE_TP_DECODE_ROWS_ABOVE_64: bool = False
     TPU_MOE_TP_DECODE_NVFP4_COMPACT_MIN_ROWS: int = 0
     TPU_MOE_TP_DECODE_RS_PAIRS: int = 0
     TPU_MOE_TP_DECODE_AR_FLAT_OPT: bool = False
@@ -1439,8 +1440,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Serve eligible tensor-parallel MoE layers (sigmoid + correction-bias
     # top-k with renormalization, one shared expert, FP8 per-channel weights)
     # with one op that also covers the shared expert and the TP all-reduce:
-    # at 16, 32 and 64 tokens a single Pallas kernel per rank, at other token
-    # counts the usual path plus a psum (layers/adapter/moe_tp_decode.py).
+    # at 16, 32 and 64 tokens (and 80 and 96 with
+    # TPU_MOE_TP_DECODE_ROWS_ABOVE_64) a single Pallas kernel per rank, at
+    # other token counts the usual path plus a psum
+    # (layers/adapter/moe_tp_decode.py).
     # Armed once after load; needs TPU_MOE_SKIP_PADDED_TOKENS=1 (the op reads
     # the real token count from its padding mask), otherwise every layer keeps
     # the usual path; fused_moe_decode then arms only the layers it refused.
@@ -1502,14 +1505,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_TP_DECODE_EXCHANGE_PIECES", 0
     ),
     # moe_tp_decode: a call whose token count lies between two of the kernel's
-    # row counts (16, 32, 64), e.g. a 48-token decode bucket from
-    # TPU_TOKEN_BUCKET_EXTRA, runs the kernel on the next row count with
-    # trailing padding rows and keeps its own rows, as calls below 16 rows
-    # always do, instead of the grouped-matmul path and a psum. Rows are
+    # row counts (16, 32, 64, and 80, 96 with TPU_MOE_TP_DECODE_ROWS_ABOVE_64),
+    # e.g. a 48-token decode bucket from TPU_TOKEN_BUCKET_EXTRA, runs the
+    # kernel on the next row count with trailing padding rows and keeps its
+    # own rows, as calls below 16 rows always do, instead of the
+    # grouped-matmul path and a psum. Rows are
     # independent and padding rows get zero weight, so each row's output
     # equals the larger bucket's bit for bit. moe_tp_decode_nvfp4 takes it too
     # (row counts 16, 32, 48, 64, 80, 96). Default off.
     "TPU_MOE_TP_DECODE_PAD_ROWS": env_bool("TPU_MOE_TP_DECODE_PAD_ROWS", False),
+    # moe_tp_decode: also run the kernel at 80 and 96 rows (e.g. the 20- and
+    # 24-request decode steps of MTP with 3 draft tokens), which otherwise take
+    # the usual path and a psum. With TPU_MOE_TP_DECODE_PAD_ROWS, 65 to 95 rows
+    # pad to the next of them. Each row's arithmetic is the 64-row bucket's.
+    # Off by default until the kernel's time and outputs at these sizes are
+    # measured on TPU.
+    "TPU_MOE_TP_DECODE_ROWS_ABOVE_64": env_bool(
+        "TPU_MOE_TP_DECODE_ROWS_ABOVE_64", False
+    ),
     # moe_tp_decode_nvfp4: decode calls whose padded row count is at least this
     # (0 = off) on layers with one expert per ring slot (e.g. I_rank >= 512 at
     # EP2xTP4) run the kernel's compact schedule: each active expert's gate_up
