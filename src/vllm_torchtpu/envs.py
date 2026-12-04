@@ -212,6 +212,39 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_POSTFWD_FUSED: bool = False
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
+    VLLM_TPU_DEFER_FIN: bool = False
+    VLLM_TPU_FANIN_LATE: bool = False
+    VLLM_TPU_PREPROC_IN_WAIT: int = 0
+    VLLM_TPU_NEWREQ_BLKARR: bool = False
+    VLLM_TPU_PAM_INCR: bool = False
+    VLLM_TPU_GC_WORKER: int = 0
+    VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_HD_REQVEC: bool = False
+    VLLM_TPU_HD_STAGE_CPU: bool = False
+    VLLM_TPU_L6_SEED_SPEC: bool = False
+    TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
+    VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
+    VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
+    VLLM_TPU_STAGE_TIMING_OFF: bool = False
+    VLLM_TPU_CPU_PIN: str = "off"
+    VLLM_TPU_CPU_PIN_RESERVE: int = 2
+    VLLM_TPU_CPU_PIN_MIGRATE: bool = False
+    VLLM_TPU_CPU_PIN_SKIP_CPUS: str = ""
+    VLLM_TPU_CPU_IRQ_DUMP_S: float = 0.0
+    VLLM_TPU_CPU_PROBE_S: float = 0.0
+    VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
+    VLLM_TPU_KVL_INWAIT: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
+    VLLM_TPU_KV_TWIN_GROUPS: bool = False
+    VLLM_TPU_SAMPLING_COPY_FULL: bool = False
+    VLLM_TPU_L6_FENCE_SKIP: bool = False
 
 
 def env_with_choices(
@@ -1365,6 +1398,127 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # High-concurrency decode host-cycle, scheduler, and compiler optimizations
+    # (all default-OFF):
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Fuse deferred rejected-draft subtraction, placeholder substitution, and
+    # draft-token extraction into one compiled program per chunk.
+    "VLLM_TPU_POSTFWD_FUSED": env_bool("VLLM_TPU_POSTFWD_FUSED", default=False),
+    # Direct cache-entry dispatch for eligible torch.compile(backend="tpu") helpers.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool(
+        "VLLM_TPU_FAST_COMPILED_CALL", default=False
+    ),
+    # Memoize fast-call cache entry per argument signature ("", "1", or "check").
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_str("VLLM_TPU_FAST_CALL_GUARD_MEMO", ""),
+    # Compile eligible helpers without Dynamo's GLOBAL_STATE guard.
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # Log fast-call engagement every N runner steps (0 = off).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
+    # Defer finished-request KV block frees and Request deallocation from
+    # update_from_output() to the engine core's message-queue waits.
+    "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
+    # Read non-output ranks' step RPC replies one call late in
+    # MultiprocExecutor.collective_rpc.
+    "VLLM_TPU_FANIN_LATE": env_bool("VLLM_TPU_FANIN_LATE", default=False),
+    # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
+    # hashing into the engine core's token waits (0 disables).
+    "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
+    # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
+    "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
+    # Row-incremental target-walk block-table packing into two dedicated host
+    # buffers.
+    "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
+    # Worker lockstep generation-2 GC period in steps (0 disables policy).
+    "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Install worker GC counters and periodic stats logging without changing GC
+    # policy.
+    "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
+    # Vectorize per-request input-preparation, async substitution, and
+    # previous-results commit loops when batch size >= 48.
+    "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
+    # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
+    # TpuEvent pairs.
+    "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
+    # Stage canonical block-edge GDN seed copies speculatively without waiting
+    # on the previous step's sampled-token D2H copy.
+    "VLLM_TPU_L6_SEED_SPEC": env_bool("VLLM_TPU_L6_SEED_SPEC", default=False),
+    # Disable XLA deduplicated call outlining for static token buckets with
+    # size <= limit (0 disables).
+    "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
+    # Enable dynamic claim-based peer replay scheduling during parallel
+    # precompile.
+    "VLLM_TPU_PEER_REPLAY_CLAIMS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_CLAIMS", default=False
+    ),
+    # Group same-host ranks by graph fingerprint during static snake-deal peer
+    # replay so ranks only wait on peers tracing the same subgraph.
+    "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
+    ),
+    # Disable runner stage timing completely (no TpuEvent.record() even with a
+    # KV connector sink).
+    "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
+    # Worker CPU pinning mode ("off", "numa", "slice", or "core") + reserve cores
+    # + skip CPUs + NUMA page migration + IRQ dump + probe.
+    "VLLM_TPU_CPU_PIN": lambda: os.getenv("VLLM_TPU_CPU_PIN", "off").strip().lower()
+    or "off",
+    "VLLM_TPU_CPU_PIN_RESERVE": env_nonnegative_int("VLLM_TPU_CPU_PIN_RESERVE", 2),
+    # Move each pinned worker's private pages to its chip's NUMA node
+    # (migrate_pages) and prefer that node for the step thread's new
+    # allocations (worker/cpu_pinning.py, default off).
+    "VLLM_TPU_CPU_PIN_MIGRATE": env_bool("VLLM_TPU_CPU_PIN_MIGRATE", default=False),
+    # CPU list (e.g. "0", "0-23") whose physical cores are omitted from worker
+    # slices and the engine reserve while keeping each slice's size.
+    "VLLM_TPU_CPU_PIN_SKIP_CPUS": lambda: os.getenv(
+        "VLLM_TPU_CPU_PIN_SKIP_CPUS", ""
+    ),
+    # Rank 0 logs /proc/interrupts and /proc/softirqs (gzip + base64) every N s
+    # (0 = off). Read-only, log-only.
+    "VLLM_TPU_CPU_IRQ_DUMP_S": lambda: max(
+        0.0, float(os.getenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0") or 0)
+    ),
+    "VLLM_TPU_CPU_PROBE_S": lambda: max(
+        0.0, float(os.getenv("VLLM_TPU_CPU_PROBE_S", "0") or 0)
+    ),
+    # Let only one thread synchronize a sampled-token copy at a time (the
+    # async-output thread and the deferred previous-results wait share one).
+    "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
+        "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
+    ),
+    # Staged PD consumer: plan landed loads' repacks inside host waits
+    # (token copy, message queue, Stage-3 admission collective) and run the
+    # step's Stage-3 submit pass before deferred repacks. Host-only.
+    "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
+    # Incremental block-table staging (layers/core/attention_metadata.py):
+    # track dirty rows per BlockTable and pack only mutated rows when geometry
+    # is unchanged.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC", default=False
+    ),
+    # Compare each of the first N incremental packs with a full pack and raise
+    # on any difference (0 = off).
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK", 0
+    ),
+    # KV cache groups of one class skip per-request coordinator work when the
+    # class's representative group did nothing (core/kv_twin_groups.py).
+    "VLLM_TPU_KV_TWIN_GROUPS": env_bool("VLLM_TPU_KV_TWIN_GROUPS", default=False),
+    # Copy full fixed-length 1-D sampling parameter buffers in InputBatch
+    # instead of [:num_reqs] slices (runner/sampling_copy_full.py).
+    "VLLM_TPU_SAMPLING_COPY_FULL": env_bool(
+        "VLLM_TPU_SAMPLING_COPY_FULL", default=False
+    ),
+    # Skip recording _record_input_staging_fence when no non-blocking H2D
+    # upload occurred since the previous fence site (runner/l6_fskip.py).
+    "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
 }
 
 
