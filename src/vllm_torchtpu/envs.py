@@ -240,6 +240,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_ORDER_WAITING: bool = False
     VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET: bool = False
+    VLLM_TPU_DSPARK_FUSED_VERIFY: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1625,6 +1626,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of their own (spec_decode/draft_slots.py).
     "VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET": env_bool(
         "VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET", default=False
+    ),
+    # Verify DSpark's sampled drafts (draft_sample_method="probabilistic") in
+    # one program that samples one row per request, from the draft logprobs
+    # the drafter emits as it samples, instead of the separate programs over
+    # every verify row (rejection_sampler.sample_and_verify).
+    "VLLM_TPU_DSPARK_FUSED_VERIFY": env_bool(
+        "VLLM_TPU_DSPARK_FUSED_VERIFY", default=False
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request

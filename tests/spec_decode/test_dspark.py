@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-from types import SimpleNamespace
+import inspect
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import TEMPERATURE_EPS
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 
@@ -355,3 +358,59 @@ def test_dspark_slots_outside_budget(monkeypatch, method, enabled, slots):
     object.__setattr__(config, "parallel_drafting", True)
     object.__setattr__(config, "draft_model_config", None)
     assert config.max_num_new_slots_for_drafting == slots
+
+
+def test_fused_verify_cache_holds_the_drawn_logprobs(monkeypatch):
+    """With the fused verify on, each draft is drawn from its cached (bf16)
+    q row and the drafter emits that row's log q(x) at the request's
+    temperature, in a cache shaped as the verify's warmup compiles it."""
+    monkeypatch.setenv("VLLM_TPU_DSPARK_FUSED_VERIFY", "1")
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, **_LAYER_IDS},
+        draft_sample_method="probabilistic",
+    )
+    num_reqs, block, vocab = 2, 4, 16
+    runner = proposer.runner
+    runner.vocab_size = vocab
+    runner.num_reqs_paddings = [2, 4]
+    runner.num_reqs_max_model_len = 4
+    runner.num_reqs_most_model_len = None
+    runner.input_batch.req_ids = ["a", "b"]
+    runner.input_batch.temperature_cpu_tensor = torch.tensor([0.7, 1.3])
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((num_reqs * block, vocab), generator=gen) * 3
+    model = mock.Mock(return_value=torch.zeros((num_reqs * block, 2)))
+    model.markov_head.markov_w2.weight = torch.zeros((vocab, 1))
+    proposer.draft_model = SimpleNamespace(
+        model=model,
+        compute_draft_logits=lambda hidden: logits,
+        markov_embed=lambda ids: ids,
+        markov_bias=lambda ids: torch.zeros((ids.shape[0], vocab)),
+        map_draft_to_target=lambda ids: ids,
+    )
+    proposer._sampled_forward_compiled = MethodType(
+        inspect.unwrap(DSparkProposer._sampled_forward_compiled), proposer
+    )
+    proposer._cur_chunk = SimpleNamespace(start_index=0, num_reqs=num_reqs)
+    ids = torch.zeros(num_reqs * block, dtype=torch.int64)
+    tokens, _ = proposer._sampled_forward_and_sample(ids, ids, block)
+    proposer._finish_q_cache()
+
+    drafts = proposer.sampled_drafts(
+        ["a", "b"],
+        np.array([block, block]),
+        tokens.reshape(-1).to(torch.int32),
+    )
+    temps = drafts.temperatures.unsqueeze(1) + TEMPERATURE_EPS
+    q = torch.log_softmax(drafts.logits.float() / temps, dim=-1)
+    torch.testing.assert_close(
+        drafts.logprobs, q.gather(1, drafts.token_ids.long().unsqueeze(1)).squeeze(1)
+    )
+    assert torch.equal(drafts.token_ids, tokens.reshape(-1).to(torch.int32))
+    assert drafts.rows.tolist() == list(range(num_reqs * block))
+
+    def signature(d):
+        return tuple((t.dtype, tuple(t.shape)) for t in d)
+
+    warmed = {signature(d) for d in proposer.dummy_sampled_drafts(num_reqs * block)}
+    assert signature(drafts) in warmed

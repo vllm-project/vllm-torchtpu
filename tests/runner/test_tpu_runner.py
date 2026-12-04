@@ -3619,7 +3619,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     seen_states: list[torch.Tensor] = []
 
     def fake_sample_and_verify(*args):
-        seen_states.append(args[-1])
+        seen_states.append(args[11])
         return torch.zeros((2, 2), dtype=torch.int32), next_state
 
     spec_runner = SimpleNamespace(

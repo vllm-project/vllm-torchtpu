@@ -32,6 +32,8 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.sample import rejection_sampler
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import compile_draft_model_call
@@ -52,10 +54,15 @@ class DSparkProposer(DFlashProposer):
         # shadows the greedy compiled method that DFlashProposer.propose and
         # the precompile path call.
         self.sampled_draft = speculative_config.draft_sample_method == "probabilistic"
+        # Sampled drafts verify in one program from the draft logprobs the
+        # drafter emits (rejection_sampler.SampledDrafts).
+        self.fused_verify = self.sampled_draft and envs.VLLM_TPU_DSPARK_FUSED_VERIFY
         self._cur_chunk = None
         self._q_entries: list = []
         self._q_all: torch.Tensor | None = None
         self._q_tok_all: torch.Tensor | None = None
+        # (temperatures, logprobs) per _q_all row, for the fused verify.
+        self._q_fused: tuple[torch.Tensor, torch.Tensor] | None = None
         self._q_rows: dict[str, int] = {}
         # Draft temperature scale tau: drafts come from softmax(q / (tau * T)).
         # Any q keeps the output distribution exact; tau > 1 flattens an
@@ -250,11 +257,19 @@ class DSparkProposer(DFlashProposer):
         inv_tau = torch.full(
             (1,), 1.0 / self.draft_temp_scale, dtype=torch.float32
         ).to(input_ids.device)
-        tokens, hidden, q_logits = self._sampled_forward_compiled(
-            input_ids, positions, block_size, temps, gumbel_u, inv_tau
+        tokens, hidden, q_logits, q_fused = self._sampled_forward_compiled(
+            input_ids,
+            positions,
+            block_size,
+            temps,
+            gumbel_u,
+            inv_tau,
+            self.fused_verify,
         )
         if chunk is not None:
-            self._q_entries.append((chunk.start_index, chunk.num_reqs, q_logits, tokens))
+            self._q_entries.append(
+                (chunk.start_index, chunk.num_reqs, q_logits, tokens, q_fused)
+            )
         return tokens, hidden
 
     def _draft_vocab_size(self) -> int:
@@ -272,13 +287,22 @@ class DSparkProposer(DFlashProposer):
         temps: torch.Tensor,
         gumbel_u: torch.Tensor,
         inv_tau: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        fused_verify: bool,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor] | None,
+    ]:
         """Backbone forward + sequential Markov sampling from q, in-graph.
 
         x_k = argmax(q_k + T * G_k), q_k = base_k + markov(x_{k-1}), which is
         a draw from softmax(q_k / T) (T = 0 rows: argmax, the greedy draft).
-        Returns the drafts, the hidden states and the pre-temperature draft
-        logits q [padded_num_reqs, block_size, vocab] (bf16).
+        Returns the drafts, the hidden states, the pre-temperature draft
+        logits q [padded_num_reqs, block_size, vocab] (bf16) and, with
+        ``fused_verify``, each row's temperature and log q(x_k)
+        ([padded_num_reqs * block_size] f32 each). Then q_k is drawn from as
+        cached (bf16), so the verify reads the distribution drafted from.
         """
         assert self.draft_model is not None
         hidden = self.draft_model.model(input_ids=input_ids, positions=positions)
@@ -295,21 +319,38 @@ class DSparkProposer(DFlashProposer):
         prev = ids_3d[:, 0]
         draft_tokens = []
         q_list = []
+        logq_list = []
+        scale = (temps + rejection_sampler.TEMPERATURE_EPS).view(padded_num_reqs, 1)
         for i in range(block_size):
             bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
             # Cached q is already divided by tau, so the rejection sampler's
             # softmax(q / T) is exactly the distribution sampled here.
             q_i = (logits_3d[:, i] + bias.to(torch.float32)) * inv_tau
-            step = self.draft_model.map_draft_to_target(
-                (q_i + noise[:, i]).argmax(dim=-1)
-            )
-            draft_tokens.append(step)
             q_list.append(q_i.to(torch.bfloat16))
+            if fused_verify:
+                q_i = q_list[-1].to(torch.float32)
+            draft = (q_i + noise[:, i]).argmax(dim=-1)
+            if fused_verify:
+                # log q(x) by a logsumexp over the row already in hand.
+                z = q_i / scale
+                logq_list.append(
+                    z.gather(1, draft.unsqueeze(1)).squeeze(1) - z.logsumexp(-1)
+                )
+            step = self.draft_model.map_draft_to_target(draft)
+            draft_tokens.append(step)
             prev = step
+        q_fused = None
+        if fused_verify:
+            # [padded_num_reqs, block_size] -> one entry per cached q row.
+            q_fused = (
+                temps.repeat_interleave(block_size),
+                torch.stack(logq_list, dim=1).reshape(-1),
+            )
         return (
             torch.stack(draft_tokens, dim=1),
             hidden,
             torch.stack(q_list, dim=1),
+            q_fused,
         )
 
     def _finish_q_cache(self) -> None:
@@ -318,7 +359,10 @@ class DSparkProposer(DFlashProposer):
         qs, toks = [], []
         offset = 0
         req_ids = self.runner.input_batch.req_ids
-        for start, num_reqs, q, tok in self._q_entries:
+        # One chunk's cache has a warmed shape (a draft bucket); a
+        # concatenation of several does not, so it verifies unfused.
+        self._q_fused = self._q_entries[0][4] if len(self._q_entries) == 1 else None
+        for start, num_reqs, q, tok, _ in self._q_entries:
             padded, k, vocab = q.shape
             for r in range(num_reqs):
                 rid = req_ids[start + r]
@@ -350,17 +394,9 @@ class DSparkProposer(DFlashProposer):
         """
         if not self.sampled_draft or self._q_all is None:
             return None
-        padded_len = draft_token_ids.shape[0]
-        idx = np.zeros(padded_len, dtype=np.int64)
-        has = np.zeros(padded_len, dtype=np.bool_)
-        pos = 0
-        for rid, n in zip(req_ids, draft_lengths_cpu):
-            n = int(n)
-            base = self._q_rows.get(rid)
-            if base is not None and n > 0:
-                idx[pos : pos + n] = base + np.arange(n)
-                has[pos : pos + n] = True
-            pos += n
+        rows = self._draft_rows(req_ids, draft_lengths_cpu, draft_token_ids.shape[0])
+        has = rows >= 0
+        idx = np.maximum(rows, 0).astype(np.int64)
         device = draft_token_ids.device
         idx_t = torch.from_numpy(idx).to(device)
         has_t = torch.from_numpy(has).to(device)
@@ -380,3 +416,61 @@ class DSparkProposer(DFlashProposer):
                     100.0 * n_valid / max(n_has, 1),
                 )
         return rows, valid
+
+    def sampled_drafts(
+        self,
+        req_ids: list,
+        draft_lengths_cpu: np.ndarray,
+        draft_token_ids: torch.Tensor,
+    ) -> rejection_sampler.SampledDrafts | None:
+        """The last draft's distribution for the fused verify of ``req_ids``
+        (in batch order, ``draft_lengths_cpu`` drafts each), or None when the
+        fused verify is off or that draft ran as several chunks."""
+        if not self.fused_verify or self._q_fused is None:
+            return None
+        assert self._q_all is not None and self._q_tok_all is not None
+        # The verify subtracts q from p row by row: a reduced draft vocabulary
+        # (d2t remap) does not line up.
+        assert self._q_all.shape[-1] == self.runner.vocab_size
+        rows = self._draft_rows(req_ids, draft_lengths_cpu, draft_token_ids.shape[0])
+        return rejection_sampler.SampledDrafts(
+            self._q_all,
+            *self._q_fused,
+            self._q_tok_all,
+            torch.from_numpy(rows).to(draft_token_ids.device),
+        )
+
+    def dummy_sampled_drafts(
+        self, num_slots: int
+    ) -> list[rejection_sampler.SampledDrafts]:
+        """Zero ``SampledDrafts`` at every shape ``sampled_drafts`` returns
+        for ``num_slots`` verify slots, for the verify's warmup: one cache row
+        per query token of a draft bucket."""
+        device = self.runner.device
+        return [
+            rejection_sampler.SampledDrafts(
+                torch.zeros(
+                    (rows, self.runner.vocab_size), dtype=torch.bfloat16, device=device
+                ),
+                torch.zeros(rows, dtype=torch.float32, device=device),
+                torch.zeros(rows, dtype=torch.float32, device=device),
+                torch.zeros(rows, dtype=torch.int32, device=device),
+                torch.zeros(num_slots, dtype=torch.int32, device=device),
+            )
+            for rows in self._draft_token_paddings()
+        ]
+
+    def _draft_rows(
+        self, req_ids: list, draft_lengths_cpu: np.ndarray, num_slots: int
+    ) -> np.ndarray:
+        """The q-cache row of each of ``num_slots`` verify slots (int32), -1
+        for a slot whose request the last draft did not run."""
+        rows = np.full(num_slots, -1, dtype=np.int32)
+        pos = 0
+        for rid, n in zip(req_ids, draft_lengths_cpu):
+            n = int(n)
+            base = self._q_rows.get(rid)
+            if base is not None and n > 0:
+                rows[pos : pos + n] = base + np.arange(n)
+            pos += n
+        return rows

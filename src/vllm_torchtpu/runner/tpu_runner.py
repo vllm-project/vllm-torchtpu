@@ -116,6 +116,7 @@ from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import (
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     SAMPLING_EPS,
     RejectionSampler,
+    SampledDrafts,
     gumbel_sample,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
@@ -4868,6 +4869,31 @@ class TPUModelRunner(GPUModelRunner):
             return logits
         return min_tokens_mask.apply_stop_table(logits, *table)
 
+    def _fused_verify_drafts(
+        self,
+        logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> SampledDrafts | None:
+        """The sampled drafts' distribution when the chunk verifies them in
+        one program (``sample_and_verify``), else None: a request filters
+        with top-k / top-p (the accept test would need filtered rows of p and
+        q), or the drafter has no single-chunk cache to read."""
+        params = self._build_padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            logits,
+            padded_num_reqs=md.bonus_logits_indices.shape[0],
+        )
+        if params.use_top_k or params.use_top_p:
+            return None
+        return self.drafter.sampled_drafts(
+            self.input_batch.req_ids[cur_start_idx:cur_end_idx],
+            md.draft_lengths_cpu,
+            md.draft_token_ids,
+        )
+
     def _sample_spec_verify_chunk(
         self,
         logits: torch.Tensor | GreedyTokenIds | RowTokenIds,
@@ -4928,6 +4954,13 @@ class TPUModelRunner(GPUModelRunner):
             )
             return next_tokens
         head_ids = not isinstance(logits, torch.Tensor)
+        drafts = None
+        if (
+            getattr(self.drafter, "fused_verify", False)
+            and grammar_output is None
+            and not (all_greedy or head_ids)
+        ):
+            drafts = self._fused_verify_drafts(logits, md, cur_start_idx, cur_end_idx)
         if (all_greedy or head_ids) and grammar_output is None:
             assert self.rejection_sampler is not None
             assert self.speculative_config is not None
@@ -4967,8 +5000,8 @@ class TPUModelRunner(GPUModelRunner):
                 max_draft_tokens=self.speculative_config.num_speculative_tokens,
                 accept_u=accept_u,
             )
-        elif grammar_output is None and not getattr(
-            self.drafter, "sampled_draft", False
+        elif grammar_output is None and (
+            drafts is not None or not getattr(self.drafter, "sampled_draft", False)
         ):
             assert isinstance(logits, torch.Tensor)
             assert self.rejection_sampler is not None
@@ -4993,13 +5026,15 @@ class TPUModelRunner(GPUModelRunner):
                     params.top_k if params.use_top_k else None,
                     params.top_p if params.use_top_p else None,
                     self._get_verify_rng_state(),
+                    drafts,
                 )
             )
             return next_tokens
         else:
             # Grammar-masked chunks (the masks apply between the gather and
-            # the samplers) and sampled DSpark drafts (verified against their
-            # draft distribution) keep the separate programs.
+            # the samplers) and sampled DSpark drafts outside the fused verify
+            # (verified against their draft distribution) keep the separate
+            # programs.
             assert isinstance(logits, torch.Tensor)
             bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
                 logits, md.bonus_logits_indices, md.target_logits_indices
@@ -7219,6 +7254,36 @@ class TPUModelRunner(GPUModelRunner):
                                 warm_req_top_k if use_top_k else None,
                                 warm_req_top_p if use_top_p else None,
                                 warm_rng_state,
+                                None,
+                            )
+                            synchronize_tensors(out)
+                    # Sampled drafts verified in one program (no top-k /
+                    # top-p): one per shape of the drafter's cache.
+                    if getattr(self.drafter, "fused_verify", False):
+                        logger.info(
+                            "Rejection warmup: stage=fused_sampled_verify rows=%d "
+                            "reqs=%d",
+                            num_tokens,
+                            num_reqs,
+                        )
+                        warm_req_temps = torch.zeros(
+                            (num_reqs, 1), dtype=self._hidden_states_dtype
+                        ).to(self.device)
+                        for drafts in self.drafter.dummy_sampled_drafts(num_tokens):
+                            out, _ = self.rejection_sampler.sample_and_verify(
+                                dummy_logits,
+                                bonus_logits_indices,
+                                target_logits_indices,
+                                draft_token_ids,
+                                draft_lengths,
+                                segment_ids,
+                                group_indices,
+                                k,
+                                warm_req_temps,
+                                None,
+                                None,
+                                self._get_verify_rng_state(),
+                                drafts,
                             )
                             synchronize_tensors(out)
                     logger.info(

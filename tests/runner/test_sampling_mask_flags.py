@@ -242,7 +242,7 @@ def _record_verify(calls):
     def sample_and_verify(*args):
         top_k, top_p = args[9:11]
         flags = {"use_top_k": top_k is not None, "use_top_p": top_p is not None}
-        calls.append(("verify", flags))
+        calls.append(("verify", dict(flags, drafts=args[12])))
 
     return sample_and_verify
 
@@ -256,9 +256,14 @@ def _grammar_manager():
 
 @pytest.mark.parametrize("use_top_k, use_top_p", MASK_FLAG_COMBINATIONS)
 @pytest.mark.parametrize("grammar", [False, True])
-def test_verify_chunk_passes_the_flags_to_both_samplers(grammar, use_top_k, use_top_p):
+@pytest.mark.parametrize("sampled_drafts", [False, True])
+def test_verify_chunk_passes_the_flags_to_both_samplers(
+    sampled_drafts, grammar, use_top_k, use_top_p
+):
     """Without grammar the chunk verifies in one program; grammar-masked chunks
-    keep the bonus sampler and the rejection sampler."""
+    keep the bonus sampler and the rejection sampler. Sampled DSpark drafts
+    under the fused verify take the one program with their distribution, and
+    the separate programs when a row applies top-k or top-p."""
     calls = []
     logits = torch.zeros((2, VOCAB))
     params = PaddedSamplingParams(
@@ -282,7 +287,19 @@ def test_verify_chunk_passes_the_flags_to_both_samplers(grammar, use_top_k, use_
         _get_verify_rng_state=lambda: torch.zeros(1),
         structured_decoding_manager=_grammar_manager(),
         drafter=None,
+        input_batch=SimpleNamespace(req_ids=["a", "b"]),
     )
+    runner._fused_verify_drafts = MethodType(
+        TPUModelRunner._fused_verify_drafts, runner
+    )
+    drafts = object()
+    if sampled_drafts:
+        runner.drafter = SimpleNamespace(
+            sampled_draft=True,
+            fused_verify=True,
+            sampled_drafts=lambda *args: drafts,
+            sampled_draft_rows=lambda *args: None,
+        )
     md = SimpleNamespace(
         bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
         target_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
@@ -303,10 +320,14 @@ def test_verify_chunk_passes_the_flags_to_both_samplers(grammar, use_top_k, use_
         all_greedy=False,
         sampling_generator=None,
     )
-    expected = ["sample", "reject"] if grammar else ["verify"]
-    assert [kind for kind, _ in calls] == expected
-    for _, kwargs in calls:
+    fused = not grammar and not (sampled_drafts and (use_top_k or use_top_p))
+    assert [kind for kind, _ in calls] == (
+        ["verify"] if fused else ["sample", "reject"]
+    )
+    for kind, kwargs in calls:
         assert (kwargs["use_top_k"], kwargs["use_top_p"]) == (use_top_k, use_top_p)
+        if kind == "verify":
+            assert kwargs["drafts"] is (drafts if sampled_drafts else None)
 
 
 def test_warmup_compiles_every_flag_combination(monkeypatch):
@@ -573,9 +594,9 @@ def _sample_tokens_runner(spec_decode_metadata_list, params_by_start, calls):
         _get_sampling_generator=lambda: None,
         # No request has min_tokens (epic's #3397 state).
         _min_tokens_batch_state=lambda: {},
-        _build_padded_sampling_params=lambda start, end, logits, **kw: (
-            params_by_start[start]
-        ),
+        _build_padded_sampling_params=lambda start, end, logits, **kw: params_by_start[
+            start
+        ],
         sample_from_logits_func=_record(calls),
         rejection_sampler=_RejectionSampler(rejection_sampler, _record_verify(calls)),
         _get_verify_rng_state=lambda: torch.zeros(1),
