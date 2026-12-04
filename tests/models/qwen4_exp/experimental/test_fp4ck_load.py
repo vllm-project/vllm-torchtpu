@@ -100,7 +100,18 @@ def test_expert_chain_is_exact():
 def test_unpaired_tensor_raises():
     q, _ = _ckpt_pair(8, 16, 3)
     with pytest.raises(ValueError, match="unpaired"):
-        list(fp4ck_load.rewrite([("a.weight", q)], lambda base: None))
+        list(fp4ck_load.rewrite(
+            [("model.language_model.layers.3.linear_attn.out_proj.weight", q)], lambda base: None
+        ))
+
+
+def test_other_weight_scale_passes_through():
+    """The FP8 PLE n-gram embedding carries its own `.weight_scale` (j-8e7330ba-7dbb-430b-add9)."""
+    s = torch.ones(4)
+    w = torch.zeros(4, 8, dtype=torch.uint8)
+    base = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_3"
+    out = list(fp4ck_load.rewrite([(base + ".weight", w), (base + ".weight_scale", s)], lambda b: None))
+    assert [n for n, _ in out] == [base + ".weight", base + ".weight_scale"]
 
 
 def test_remote_expert_dropped_and_scale_skip():
