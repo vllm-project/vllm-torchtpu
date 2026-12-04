@@ -139,3 +139,33 @@ def test_completed_stages_are_drained_in_record_order(events):
         [],
         [("0", "main_forward", 0.001), ("0", "sample", 0.002)],
     )
+
+
+@pytest.mark.parametrize("hd_stage_cpu", ["0", "1"])
+@pytest.mark.parametrize("only_with_sink", ["0", "1"])
+def test_stage_timing_off_records_nothing(
+    events, monkeypatch, hd_stage_cpu, only_with_sink
+):
+    # q38 D1b (VLLM_TPU_STAGE_TIMING_OFF): no TpuEvent and no sample, whatever
+    # the other stage-timing keys say and even with a KV connector.
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_OFF", "1")
+    monkeypatch.setenv("VLLM_TPU_HD_STAGE_CPU", hd_stage_cpu)
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_ONLY_WITH_SINK", only_with_sink)
+    monkeypatch.setattr(stage_timing, "has_kv_transfer_group", lambda: True)
+    timing = stage_timing.RunnerStageTiming(1)
+    ran = []
+    with timing.stage("main_forward"):
+        ran.append("stage")
+    with timing.host_stage("output_assembly"):
+        ran.append("host_stage")
+    assert ran == ["stage", "host_stage"]
+    events.assert_not_called()
+    assert timing.take_samples() == ([], [])
+
+
+def test_stage_timing_off_unset_keeps_the_events(events, monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_OFF", "0")
+    timing = stage_timing.RunnerStageTiming(1)
+    with timing.stage("main_forward"):
+        pass
+    assert len(events.events) == 2
