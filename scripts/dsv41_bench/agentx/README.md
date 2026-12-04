@@ -16,14 +16,19 @@ us-central1-docker.pkg.dev/cloud-ullm-inference-ci-cd/vllm-torchtpu-ci/vllm-torc
 ```
 
 ```bash
-set -a; . scripts/dsv41_bench/agentx/recipe_c256_v7x8.env; set +a
-bash .buildkite/scripts/run_dsv41_benchmark.sh decode_agentx \
-  gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash "$OUT/run"
+bash scripts/dsv41_bench/agentx/run_agentx.sh "$OUT"        # 3600 s
+bash scripts/dsv41_bench/agentx/run_agentx.sh "$OUT" 900    # a one-variable A/B
 ```
 
-Pass every variable in the recipe. `--gpu-memory-utilization 0.93` alone
-does not reproduce the memory layout, because the premapped host buffer,
-the slots per rank and the libtpu flags change it too.
+`run_agentx.sh` loads every variable in the recipe. `--gpu-memory-utilization
+0.93` alone does not reproduce the memory layout, because the premapped host
+buffer, the slots per rank and the libtpu flags change it too.
+
+The script stops if torch-tpu, libtpu or jax differ from the image above;
+set `AGENTX_ALLOW_OTHER_STACK=1` to run anyway. It also writes
+`$OUT/provenance.txt` with the tree, the stack and the recipe hash.
+
+To test one change, edit one line of the recipe and compare 900 s runs.
 
 The server takes about 12 minutes to start with a warm compile cache, and
 longer when the cache is cold. It then runs a fixed decode bench as a
@@ -35,8 +40,7 @@ about 37 minutes. The sweep writes
 - x = 1000 / p90 TPOT (ms)
 - tokens per $ = tok/s / 4 chips × 3600 / $1.21 per chip-hour
 
-To check a single change, set `DSV41_AGENTX_SECONDS=900` and change one
-variable. Compare against GPUs only at 3600 s.
+Compare against GPUs only at 3600 s.
 
 ## Expected (v7x-8, c256)
 
