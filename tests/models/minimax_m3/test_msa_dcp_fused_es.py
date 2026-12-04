@@ -298,9 +298,10 @@ def test_from_scores_matches_candidates_call_bitwise(tokens):
     assert not row["fault"]["bitwise_vs_chain"], row
 
 
-def _cs_dcp_op(monkeypatch, cs):
-    """The 4-bit DCP op with the fused call on (32 rows), slot candidates 6,
-    and the stack with or without ``cs``; records each fused op's calls."""
+def _cs_dcp_op(monkeypatch, cs, max_tokens=32, fallback=False):
+    """The 4-bit DCP op with the fused call on (`max_tokens` rows, default
+    32), slot candidates 6, and the stack with or without ``cs`` (and the
+    per-call row fallback); records each fused op's calls."""
     from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
     from vllm_torchtpu import envs
     from vllm_torchtpu.distributed import dcp as dcp_mod
@@ -322,12 +323,17 @@ def _cs_dcp_op(monkeypatch, cs):
         return op
 
     monkeypatch.setattr(msa_ops, "_get_msa_dcp_attend_merge_op", spy)
-    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", 32, raising=False)
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS", max_tokens, raising=False
+    )
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK", fallback, raising=False)
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 6, raising=False)
     monkeypatch.setenv(msa_dcp_fused.FUSED_OPT_ENV, STACK + ("+cs" if cs else ""))
     monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: ft._Group())
     op = msa_ops.get_msa_dcp_op(
-        ft.SCALE * (3.0 + 0.125 * cs), ft.TOPK, 0, 1, 2, 2, fp4=True, decode_rows=8
+        # A distinct scale per config: get_msa_dcp_op is cached per argument.
+        ft.SCALE * (3.0 + 0.125 * cs + 0.25 * (max_tokens != 32) + 0.5 * fallback),
+        ft.TOPK, 0, 1, 2, 2, fp4=True, decode_rows=8,
     )
     return op, built
 
@@ -409,3 +415,61 @@ def test_cs_keeps_placeholders_and_dynamo_fullgraph(monkeypatch):
     torch._dynamo.reset()
     out = torch.compile(lambda *a: _cs_call(op, *a) + 1, backend="eager", fullgraph=True)(*meta)
     assert out.shape[0] == 16
+
+
+# c32 (FUSED_DECODE_MAX_TOKENS=256) sends 96..256-row steps to the fused call.
+_CS_WIDE = (96, 128, 160, 256)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_cs_row_fallback_routes_wide_steps_plain(monkeypatch, fallback):
+    """TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK: with ``cs`` and the fused call
+    at 256 rows, steps of <= 128 rows (96 / 128) keep the scores-in fused op,
+    160 / 256 take the plain fused op with packed candidates (the path
+    without ``cs``). Off, 160 / 256 reach the scores-in op, whose kernel
+    raises "one 128-row block at most" on TPU (c32 j-f2bcf38d)."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from tests.models.minimax_m3 import test_msa_dcp_fused_fake_tracing as ft
+
+    op, built = _cs_dcp_op(monkeypatch, True, max_tokens=256, fallback=fallback)
+    for num in _CS_WIDE:
+        with FakeTensorMode():
+            out = _cs_call(op, *_cs_args(num))
+        assert out.shape == (num, ft.HEADS * ft.HEAD_DIM)
+    cs_rows = [c[0] for c in built.get("cs", [])]
+    plain = built.get("plain", [])
+    width = -(-ft.PPS // 128) * 128
+    assert all(c == (c[0], 1, width) for c in built.get("cs", [])), built
+    if fallback:
+        assert cs_rows == [96, 128], built
+        assert [c[0] for c in plain] == [160, 256], built
+        assert all(c == (c[0], 2 * ft.TOPK) for c in plain), plain
+    else:
+        assert cs_rows == list(_CS_WIDE), built
+        assert not plain, built
+
+
+def test_cs_row_fallback_wide_steps_trace_as_without_cs(monkeypatch):
+    """Bitwise by construction: under the fallback, a 160 / 256-row step's
+    compiled region inputs (placeholders) are the ones the stack without
+    ``cs`` traces; 96 / 128 rows keep the ``cs`` region (same as fallback off)."""
+    from tests.utils.placeholder_signature import compare, trace_placeholders
+
+    def trace(cs, fallback, sizes):
+        op, _ = _cs_dcp_op(monkeypatch, cs, max_tokens=256, fallback=fallback)
+        return trace_placeholders(
+            lambda *a, op=op: _cs_call(op, *a) + 1,
+            lambda t: [x.to("meta") for x in _cs_args(t)],
+            sizes,
+            label=f"cs={cs} fb={fallback}",
+        )
+
+    wide = (160, 256)
+    plain, fb = trace(False, False, wide), trace(True, True, wide)
+    problems = [p for a, b in zip(plain, fb) if (p := compare(a, b))]
+    assert not problems, "\n".join(problems)
+    narrow = (96, 128)
+    on, fb = trace(True, False, narrow), trace(True, True, narrow)
+    problems = [p for a, b in zip(on, fb) if (p := compare(a, b))]
+    assert not problems, "\n".join(problems)

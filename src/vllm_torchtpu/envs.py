@@ -404,6 +404,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
+    TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK: bool = False
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -2868,6 +2869,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fastest at c48/c64 decode shapes (j-c7551a68: -17..-34% per call).
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
+    ),
+    # TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT item "cs" picks the candidates inside
+    # the fused call, which holds one 128-row slot block: a fused step of more
+    # rows (FUSED_DECODE_MAX_TOKENS > 128, e.g. c32's 256) raises ValueError
+    # "from_scores: one 128-row block at most" at warmup. 1: such a step takes
+    # the plain score op + plain fused call (the path without "cs"), per call;
+    # steps of <= 128 rows keep "cs". Same values: bitwise. 0 (default): as before.
+    "TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK": env_bool(
+        "TPU_MINIMAX_M3_DCP_FUSED_CS_ROW_FALLBACK", False
     ),
     # MiniMax M3 head-parallel DCP prefill attention (`msa_dcp_heads`, steps of
     # at least 2,048 tokens at DCP 8) kernel config, "<block_q>:<pages per
