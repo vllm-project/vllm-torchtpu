@@ -286,24 +286,21 @@ def _unit_test_steps(path: str, repo_root: pathlib.Path) -> frozenset[str]:
 
 
 def _imported_by_other_tests(path: str, repo_root: pathlib.Path) -> bool:
-    """True if another file under tests/ imports the test module at `path`.
+    """True if another file under tests/ may import the test module at `path`.
 
     Its markers then say nothing about the steps that run the importers, so
-    the change needs the full build.
+    the change needs the full build. Any whole-word mention of the module name
+    counts, which also covers `from pkg import test_x` and imports split over
+    lines; a mention that is not an import only costs a full build.
     """
-    stem = re.escape(pathlib.PurePath(path).stem)
-    imports = re.compile(
-        rf"^\s*(?:from\s+[\w.]*\b{stem}\b[\w.]*\s+import\b"
-        rf"|import\s+[\w.]*\b{stem}\b)",
-        re.MULTILINE,
-    )
+    mention = re.compile(rf"\b{re.escape(pathlib.PurePath(path).stem)}\b")
     tests_dir = repo_root / "tests"
     if not tests_dir.is_dir():
         return False
     for other in tests_dir.rglob("*.py"):
         if other.relative_to(repo_root).as_posix() == path:
             continue
-        if imports.search(other.read_text(encoding="utf-8", errors="replace")):
+        if mention.search(other.read_text(encoding="utf-8", errors="replace")):
             return True
     return False
 

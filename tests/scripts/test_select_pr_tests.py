@@ -161,6 +161,12 @@ class SelectPrTestsTest(unittest.TestCase):
                     "from tests.foo.test_base import TOL\n"
                     "@pytest.mark.multichip\ndef test_y(): ...\n"
                 ),
+                # Imported the other way, split over lines.
+                "tests/foo/test_base2.py": "TOL = 1e-3\n",
+                "tests/foo/test_user2.py": (
+                    "from tests.foo import (\n    test_base2,\n)\n"
+                    "@pytest.mark.tpu_test\ndef test_z(): ...\n"
+                ),
             }
         )
         self.addCleanup(self.repo.close)
@@ -272,6 +278,7 @@ class SelectPrTestsTest(unittest.TestCase):
             "src/vllm_torchtpu/envs.py",
             "tests/foo/helpers.py",
             "tests/foo/test_base.py",
+            "tests/foo/test_base2.py",
             "tests/conftest.py",
             "examples/disagg/launch.sh",
             ".buildkite/ci_paths.yaml",
