@@ -53,7 +53,11 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    KVCacheConfig,
+    MambaSpec,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -89,6 +93,12 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
+)
+from vllm_torchtpu.kv_cache_materializer import (
+    # The per-layer spec behind a `UniformTypeKVCacheSpecs` group. Spec type
+    # checks (`CircularBufferSpec`, `MambaSpec`) and attributes have to read
+    # the leaf, since the wrapper only reports the group's block size.
+    select_representative_kv_cache_spec as _stage3_leaf_spec,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -177,21 +187,72 @@ def _select_committed_mamba_blocks(
 
 @dataclass(frozen=True)
 class _Stage3TransferGroup:
-    """One paged KV cache group Stage 3 moves, and the size of its pages.
+    """One KV cache group Stage 3 moves, and its page or slot size.
 
-    A cache group is the set of layers the scheduler pages together: one
-    request gets one block table per group, and every layer in the group
-    reads the same page numbers.
+    A cache group is the set of layers the scheduler allocates together: one
+    request gets one block table per group, and every layer in the group reads
+    the same block IDs. Token-paged groups carry ``page_tokens`` tokens per
+    page; ring-buffer slot groups (``slot=True``) carry one whole block per
+    request.
     """
 
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    # Ring-buffer state group (`CircularBufferSpec`): one non-null block per
+    # request, indexed modulo page_tokens. Not paged by tokens, never trimmed
+    # by a sliding window, and always transferred whole as a single block.
+    slot: bool = False
 
 
 # vLLM reserves block 0 as the null block and points every freed sliding-window
 # entry at it, so a transfer range containing it is a range whose KV is gone.
 _STAGE3_NULL_BLOCK_ID = 0
+
+
+def _stage3_slot_block(block_ids: Sequence[int], *, group_label: str) -> list[int]:
+    """The single state block of a ring-buffer group, validated.
+
+    The contract is exactly one non-null block per request. Rejecting empty,
+    null, or multi-block tables prevents silently dropping trailing state when
+    an allocator contract changes.
+    """
+    ids = [int(block_id) for block_id in block_ids]
+    if not ids:
+        raise ValueError(
+            f"Stage-3 ring-buffer state group {group_label} has no block: "
+            "the allocator must hand each request exactly one state slot"
+        )
+    if len(ids) != 1:
+        raise ValueError(
+            f"Stage-3 ring-buffer state group {group_label} must have exactly "
+            f"one state block, got {len(ids)}: ids={ids}"
+        )
+    if ids[0] <= _STAGE3_NULL_BLOCK_ID:
+        raise ValueError(
+            f"Stage-3 ring-buffer state group {group_label} points at a null or "
+            f"negative block: ids={ids}"
+        )
+    return ids
+
+
+def _stage3_primary_transfer_group_pos(
+    groups: Sequence[_Stage3TransferGroup],
+) -> int:
+    """Index of the first paged (non-slot) group in ``groups``."""
+    for pos, group in enumerate(groups):
+        if not group.slot:
+            return pos
+    raise ValueError(
+        "Stage-3 resharding requires at least one paged (non-slot) KV cache group"
+    )
+
+
+def _stage3_primary_transfer_group(
+    groups: Sequence[_Stage3TransferGroup],
+) -> _Stage3TransferGroup:
+    """First paged (non-slot) transfer group carrying the request page table."""
+    return groups[_stage3_primary_transfer_group_pos(groups)]
 
 
 def _stage3_skipped_window_pages(
@@ -273,14 +334,9 @@ def _stage3_recycled_transfer_pages(
     )
 
 
-def _stage3_group_window_tokens(group_spec: Any) -> int | None:
-    """The sliding window of a cache group, or None if it is full attention."""
-    # A UniformTypeKVCacheSpecs wrapper has no sliding_window of its own, and
-    # its layers are uniform, so any one of them answers for the group.
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs:
-        group_spec = next(iter(specs.values()))
-    window = getattr(group_spec, "sliding_window", None)
+def _stage3_group_window_tokens(leaf_spec: Any) -> int | None:
+    """The sliding window of a group's leaf spec, or None if it has none."""
+    window = getattr(leaf_spec, "sliding_window", None)
     return int(window) if window else None
 
 
@@ -297,27 +353,37 @@ def _stage3_transfer_groups(
 
     Each group carries its own ``page_tokens`` because DSv4's groups page at
     different sizes, its SWA block being an eighth of its CSA block, so no one
-    connector-wide page size validates them all.
+    connector-wide page size validates them all. A ring-buffer state group
+    (``CircularBufferSpec``) is kept as a slot group: it moves one whole block
+    per request, and ``page_tokens`` is its ring length.
 
     ``multi_group`` is checked both ways. Qwen3.5 and GLM must have exactly one
     group; DSv4 must have several. A single-group DSv4 plan would otherwise
     fail much later, in the worker, looking for the per-group block tables the
     scheduler never sent.
     """
-    groups = tuple(
-        _Stage3TransferGroup(
-            cache_group_index=index,
-            page_tokens=int(group.kv_cache_spec.block_size),
-            window_tokens=_stage3_group_window_tokens(group.kv_cache_spec),
+    group_list: list[_Stage3TransferGroup] = []
+    for index, group in enumerate(kv_cache_groups):
+        leaf = _stage3_leaf_spec(group.kv_cache_spec)
+        if isinstance(leaf, MambaSpec):
+            continue
+        is_slot = isinstance(leaf, CircularBufferSpec)
+        group_list.append(
+            _Stage3TransferGroup(
+                cache_group_index=index,
+                page_tokens=int(leaf.block_size),
+                # A slot group is never trimmed, so it carries no window.
+                window_tokens=None if is_slot else _stage3_group_window_tokens(leaf),
+                slot=is_slot,
+            )
         )
-        for index, group in enumerate(kv_cache_groups)
-        if not isinstance(group.kv_cache_spec, MambaSpec)
-    )
+    groups = tuple(group_list)
     if not groups:
         raise ValueError(
             "Stage-3 resharding requires at least one non-Mamba KV cache "
             f"group, got {len(tuple(kv_cache_groups))} group(s)"
         )
+    _stage3_primary_transfer_group(groups)
     if not multi_group and len(groups) != 1:
         raise ValueError(
             "Stage-3 Qwen3.5 resharding requires exactly one "
@@ -358,7 +424,8 @@ class _Stage3Dsv4GroupPages:
     """One cache group's transferable pages, and the tokens they hold.
 
     A windowed group's table opens with null blocks, so the dead pages and the
-    tokens they would have covered come off the front together.
+    tokens they would have covered come off the front together. A ring-buffer
+    slot group has one page, and its token count is the ring length.
     """
 
     pages: list[int]
@@ -519,6 +586,26 @@ def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
     if parallel_config is None:
         return 1
     return int(parallel_config.pipeline_parallel_size or 1)
+
+
+def _dsv4_dp_attention_violation(vllm_config: VllmConfig, tp_size: int) -> str | None:
+    """The sizes that break DSv4's DP-attention sharding, or None if it holds.
+
+    DSv4 Stage 3 moves whole requests between DP ranks, so nothing may be
+    striped across TP, context-parallel or pipeline ranks.
+    """
+    parallel_config = vllm_config.parallel_config
+    pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
+    dcp_size = int(parallel_config.decode_context_parallel_size or 1)
+    pp_size = _pipeline_parallel_size(vllm_config)
+    if tp_size == 1 and pcp_size == 1 and dcp_size == 1 and pp_size == 1:
+        return None
+    return (
+        f"tensor_parallel_size={tp_size}, "
+        f"prefill_context_parallel_size={pcp_size}, "
+        f"decode_context_parallel_size={dcp_size}, "
+        f"pipeline_parallel_size={pp_size}"
+    )
 
 
 def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
@@ -715,11 +802,13 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
                 multi_group=_use_raiden_dsv4_admission(),
             )
         )
-        self._stage3_fa_group_index = self._stage3_transfer_groups[0].cache_group_index
+        self._stage3_fa_group_index = _stage3_primary_transfer_group(
+            self._stage3_transfer_groups
+        ).cache_group_index
         self._stage3_mamba_group_indices: list[int] = []
         speculative_depths: set[int] = set()
         for index, group in enumerate(kv_cache_config.kv_cache_groups):
-            spec = group.kv_cache_spec
+            spec = _stage3_leaf_spec(group.kv_cache_spec)
             if isinstance(spec, MambaSpec):
                 self._stage3_mamba_group_indices.append(index)
                 speculative_depths.add(spec.num_speculative_blocks)
@@ -1007,13 +1096,15 @@ class TPURaidenConnectorScheduler:
         ahead of what it publishes, and anything derived from how far P ran
         disagrees with the transfer extent.
 
-        Two things depend on that. Mamba state advances with every token, so
+        Three things depend on that. Mamba state advances with every token, so
         shipping h(N) would have D advance the recurrence over token N a second
         time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
         sliding window frees pages against `num_computed_tokens` while the
         connector skips those pages against the transfer extent, and the two
         disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
+        feeds both formulas the same input. A ring-buffer slot travels whole
+        and holds whatever P last wrote, so stopping at N-1 keeps the ring at
+        the transfer extent.
         """
         if request.num_prompt_tokens <= 1:
             return
@@ -1035,12 +1126,13 @@ class TPURaidenConnectorScheduler:
     def _stage3_truncates_prompt(self) -> bool:
         """Whether P must stop one token short of the prompt.
 
-        Mamba state and sliding-window page recycling both key off how far P
-        actually ran. A model with neither can run to the end of the prompt,
-        where the extra token changes nothing anyone reads.
+        Mamba state, ring-buffer slot state, and sliding-window page recycling
+        all key off how far P actually ran. A model with none of them can run
+        to the end of the prompt, where the extra token changes nothing anyone
+        reads.
         """
         return bool(self._stage3_mamba_group_indices) or any(
-            group.window_tokens for group in self._stage3_transfer_groups
+            group.window_tokens or group.slot for group in self._stage3_transfer_groups
         )
 
     def _stage3_register_ahead_enabled(self) -> bool:
@@ -1141,6 +1233,19 @@ class TPURaidenConnectorScheduler:
             return "Stage-3 source transfer parallelism must be a positive integer"
         tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
         dcp_size = int(self.vllm_config.parallel_config.decode_context_parallel_size)
+        if _use_raiden_dsv4_admission():
+            # Worker admission refuses the same topology at startup. The
+            # scheduler runs in another process and reads its own config, so
+            # it repeats the check rather than trust that one; the producer's
+            # parallelism is the only part that arrives with the request.
+            violation = _dsv4_dp_attention_violation(self.vllm_config, tp_size)
+            if src_parallelism != 1 or violation is not None:
+                return (
+                    "Stage-3 DSv4 admission supports DP attention only "
+                    "(tp1/pcp1/dcp1/pp1, src_parallelism=1); got "
+                    f"src_parallelism={src_parallelism}"
+                    + (f", {violation}" if violation is not None else "")
+                )
         if not _uses_tp_stage3_source(self.vllm_config) and (
             _as_int(params.get("dst_tp_size")) != tp_size
             or _as_int(params.get("dst_dcp_size")) != dcp_size
@@ -1298,7 +1403,7 @@ class TPURaidenConnectorScheduler:
         local_block_ids = list(grouped_block_ids[self._stage3_fa_group_index])
         multi_group = len(self._stage3_transfer_groups) > 1
         primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
+            _stage3_primary_transfer_group(self._stage3_transfer_groups).page_tokens
             if multi_group
             else logical_block_tokens
         )
@@ -1324,6 +1429,17 @@ class TPURaidenConnectorScheduler:
             group_block_ids = []
             for group in self._stage3_transfer_groups:
                 ids = list(grouped_block_ids[group.cache_group_index])
+                if group.slot:
+                    try:
+                        group_block_ids.append(
+                            _stage3_slot_block(
+                                ids, group_label=f"g{group.cache_group_index}"
+                            )
+                        )
+                    except ValueError as exc:
+                        self._fail_load(request, local_block_ids, str(exc))
+                        return
+                    continue
                 reason = _incomplete_pages(ids, group.page_tokens)
                 if reason is not None:
                     self._fail_load(request, local_block_ids, reason)
@@ -1745,10 +1861,10 @@ class TPURaidenConnectorScheduler:
             return False, {}
 
         # Multi-group models page each group at its own size, so the primary
-        # block table is trimmed against group 0's page rather than the
-        # cache-config default.
+        # block table is trimmed against the primary paged group's page rather
+        # than the cache-config default.
         primary_page_tokens = (
-            self._stage3_transfer_groups[0].page_tokens
+            _stage3_primary_transfer_group(self._stage3_transfer_groups).page_tokens
             if group_block_ids
             else self.block_size
         )
@@ -1793,6 +1909,38 @@ class TPURaidenConnectorScheduler:
                 )
             normalized_group_block_ids = []
             for group, ids in zip(self._stage3_transfer_groups, group_block_ids):
+                if group.slot:
+                    if computed_tokens != num_tokens:
+                        # A ring holds whatever the producer last wrote, so
+                        # past the handoff it is no longer the state at
+                        # num_tokens, and no page table shows that.
+                        logger.error(
+                            "Stage-3 skipping the send for req=%s: the "
+                            "producer ran to %d computed tokens, past the "
+                            "%d-token transfer prefix, so ring-buffer group "
+                            "g%d no longer holds the state at the handoff. "
+                            "The decode replica will prefill this request "
+                            "itself.",
+                            request.request_id,
+                            computed_tokens,
+                            num_tokens,
+                            group.cache_group_index,
+                        )
+                        return False, {}
+                    try:
+                        slot_ids = _stage3_slot_block(
+                            ids, group_label=f"g{group.cache_group_index}"
+                        )
+                    except ValueError as exc:
+                        logger.error(
+                            "Stage-3 producer cannot publish req_id=%s: %s; "
+                            "skipping the transfer",
+                            request.request_id,
+                            exc,
+                        )
+                        return False, {}
+                    normalized_group_block_ids.append(slot_ids)
+                    continue
                 normalized = _normalize(ids, group.page_tokens)
                 if normalized is None:
                     return False, {}
@@ -1803,6 +1951,9 @@ class TPURaidenConnectorScheduler:
             for group, ids in zip(
                 self._stage3_transfer_groups, normalized_group_block_ids
             ):
+                if group.slot:
+                    # One validated non-null block: nothing a window recycles.
+                    continue
                 dead = _stage3_recycled_transfer_pages(
                     ids,
                     num_tokens=num_tokens,
@@ -2256,7 +2407,7 @@ class TPURaidenConnectorWorker:
         group_ordinals: dict[str, int] = {}
         ordinal = 0
         for group in kv_cache_groups:
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            if not isinstance(_stage3_leaf_spec(group.kv_cache_spec), MambaSpec):
                 continue
             for layer_name in group.layer_names:
                 group_ordinals[layer_name] = ordinal
@@ -2754,9 +2905,7 @@ class TPURaidenConnectorWorker:
                 _Stage3Dsv4Pool(
                     tag=tag,
                     plan_position=position,
-                    page_tokens=int(
-                        kv_cache_groups[group_index].kv_cache_spec.block_size
-                    ),
+                    page_tokens=transfer_groups[position].page_tokens,
                     live_bytes_per_block=int(geometry[tag]["live_bytes_per_block"]),
                     row_bytes=int(region.unit_bytes),
                 )
@@ -2770,14 +2919,12 @@ class TPURaidenConnectorWorker:
         """Step 1: P and D run the same DP-attention sharding, so each rank
         owns whole requests and there is nothing to stripe."""
         parallel_config = self.vllm_config.parallel_config
-        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
-        tp_size = int(self.tp_size)
         dp_size = int(parallel_config.data_parallel_size or 1)
-        if pcp_size != 1 or tp_size != 1:
+        violation = _dsv4_dp_attention_violation(self.vllm_config, int(self.tp_size))
+        if violation is not None:
             raise ValueError(
                 "Raiden DSv4 admission supports DP attention only "
-                f"(tp1/pcp1); got tensor_parallel_size={tp_size}, "
-                f"prefill_context_parallel_size={pcp_size}"
+                f"(tp1/pcp1/dcp1/pp1); got {violation}"
             )
         return f"dp{dp_size}_prefill" if self.is_producer else f"dp{dp_size}_decode"
 
@@ -3979,7 +4126,8 @@ class TPURaidenConnectorWorker:
         and each reads this table separately. Trimming once here keeps them
         agreeing; trimming per pool is how a duplicate null block reached
         the controller. The trim does not have to be per-tag, since tags at
-        one plan position share a block table and drop the same pages.
+        one plan position share a block table and drop the same pages. A
+        ring-buffer slot group is not trimmed: its one block goes whole.
         """
         groups = self._stage3_dsv4_transfer_groups
         group_block_ids = req_meta.group_block_ids
@@ -3996,6 +4144,16 @@ class TPURaidenConnectorWorker:
             )
         trimmed: list[_Stage3Dsv4GroupPages] = []
         for group, ids in zip(groups, group_block_ids):
+            if group.slot:
+                trimmed.append(
+                    _Stage3Dsv4GroupPages(
+                        pages=_stage3_slot_block(
+                            ids, group_label=f"g{group.cache_group_index}"
+                        ),
+                        num_tokens=int(group.page_tokens),
+                    )
+                )
+                continue
             pages = _stage3_trim_window_pages(
                 ids,
                 num_tokens=num_tokens,
@@ -4032,6 +4190,9 @@ class TPURaidenConnectorWorker:
             raise RuntimeError("DSv4 pool plan is missing; admission did not complete")
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
+        primary_pos = _stage3_primary_transfer_group_pos(
+            self._stage3_dsv4_transfer_groups
+        )
 
         now = time.time()
         for req_id in [
@@ -4073,7 +4234,9 @@ class TPURaidenConnectorWorker:
             # The controller keys D5 on one block list per request, so the
             # per-tag pages ride in the span registrations and this list is
             # the primary group's.
-            registered_ids = tuple(group_blocks[0].pages) if owned_spans else ()
+            registered_ids = (
+                tuple(group_blocks[primary_pos].pages) if owned_spans else ()
+            )
             if not owned_spans:
                 pool_spans = []
             terminal = self._stage3_terminal_sends.get(req_id)

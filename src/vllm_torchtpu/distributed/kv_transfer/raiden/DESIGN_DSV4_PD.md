@@ -55,9 +55,9 @@ running DP4/DP4 DeepSeek-V4-Flash pair
     5    dsv4.state.hca.g5       32 tokens   128 tokens
 ```
 
-Page size in tokens is just `group.kv_cache_spec.block_size`. The 128 comes from
-`_swa_block_size` in `deepseek_v4_attention_op.py`, which clamps a page to the
-window.
+Page size in tokens is the `block_size` of the group's per-layer spec. The 128
+comes from `_swa_block_size` in `deepseek_v4_attention_op.py`, which clamps a
+page to the window.
 
 Every group's page is the same size in bytes, and vLLM asserts it
 (`get_uniform_page_size` in `kv_cache_utils.py`). What differs is how many
@@ -102,8 +102,8 @@ byte range and a list of integers.
 
 **Each cache group gets its own transfer record.** Stage 3 used to hold a single
 page size for the whole model. It now builds one `_Stage3TransferGroup` per
-group, carrying that group's index, page size and window
-(`_Stage3TransferGroup` in `tpu_connector.py`):
+group, carrying that group's index, page size, window, and whether it is a
+single-block ring-buffer slot (`_Stage3TransferGroup` in `tpu_connector.py`):
 
 ```python
 @dataclass(frozen=True)
@@ -111,7 +111,24 @@ class _Stage3TransferGroup:
     cache_group_index: int
     page_tokens: int
     window_tokens: int | None = None
+    slot: bool = False
 ```
+
+**Ring-buffer slot groups travel whole as one block.** A `CircularBufferSpec`
+group holds one ring slot per request rather than token-paged blocks, so it
+sets `slot=True` (unwrapped via `_stage3_leaf_spec` when inside
+`UniformTypeKVCacheSpecs`). Both scheduler and worker validate it with
+`_stage3_slot_block` (exactly one positive block ID), transfer the full slot
+block whole (`num_tokens=page_tokens`), and skip sliding-window trimming and
+recycled-page checks. Because a slot group is never token-paged,
+`_stage3_primary_transfer_group` (and `_stage3_primary_transfer_group_pos`)
+always selects the first non-slot group as the primary group for
+`_stage3_fa_group_index`, `primary_page_tokens`, and worker producer block
+registration, failing fast on slot-only configs. A ring holds whatever the
+producer last wrote, so a producer that ran past the handoff drops the send
+(`_stage3_publish_send`) and the decode replica prefills the request itself.
+None of DeepSeek-V4-Flash's six groups is a slot group; the slot path is there
+for models that add a ring-buffer state cache.
 
 **Every pool tag names its group,** via a `.g<N>` suffix (`dsv4_group_tag` in
 `tags.py`). This is the fix for 2b: `dsv4.swa.g1` reads page
@@ -191,7 +208,8 @@ So the connector drops the dead prefix using the allocator's own formula
 request length and page geometry, which keeps their page lists paired entry for
 entry. Each group carries its own `window_tokens` in `_Stage3TransferGroup`.
 DSv4 wraps its groups in `UniformTypeKVCacheSpecs`, which has no
-`sliding_window`, so `_stage3_group_window_tokens` unwraps it and asks a layer.
+`sliding_window`, so `_stage3_transfer_groups` unwraps it with
+`_stage3_leaf_spec` and `_stage3_group_window_tokens` asks a layer.
 
 ### 4c. The two numbers have to be one number
 
@@ -222,7 +240,9 @@ separate arithmetic landing on the same answer.
 Mamba needed this first, for its own reason: its state advances every token, so
 a producer running to N ships h(N) and the decode replica advances the
 recurrence twice. The trigger was keyed to Mamba groups, and
-`_stage3_truncates_prompt` widens it to any group with a window.
+`_stage3_truncates_prompt` widens it to any group with a window or a
+ring-buffer slot (the ring travels whole, so the producer stops before the
+final prompt token and the ring holds exactly the transfer extent).
 
 ### 4d. When prefill runs past the handoff
 

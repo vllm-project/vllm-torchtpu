@@ -23,6 +23,14 @@ values and silently weaken the dead-storage check).
 
 import types
 
+import torch
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroupSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+)
+
 
 class FakeStorage:
     """Duck-typed untyped_storage() stand-in with a unique data pointer."""
@@ -71,11 +79,13 @@ class FakeTensor:
 KIMI_KV_ITEMSIZE = {"bfloat16": 2, "float8_e4m3fn": 1}
 
 
-def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16"):
+def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16", wrap_groups=None):
     """The stock full K3 unified pool for a local KDA head count.
 
     ``kv_dtype`` is the pool's attention KV dtype. The KDA state regions are
     sized the same for either: conv stays bf16 and SSM stays f32.
+    ``wrap_groups`` maps the cache groups before the build, for tests that
+    put each spec under a wrapper.
     """
     from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
     from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
@@ -110,6 +120,8 @@ def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16"):
             ),
         ),
     ]
+    if wrap_groups is not None:
+        groups = wrap_groups(groups)
     return rpm.build_kimi_k3_pool_manifest(
         named_kv_caches={state_layer: [pool], fa_layer: pool},
         kv_cache_groups=groups,
@@ -161,16 +173,8 @@ def dsv4_kv_cache_groups():
     """The three real DSv4 attention groups: CSA, indexer, then SWA.
 
     Page sizes differ per group by design, so no single connector-wide page
-    size can validate all three. torch and vLLM are imported here rather than
-    at module scope so the fake-tensor helpers above stay importable without
-    them.
+    size can validate all three.
     """
-    import torch
-    from vllm.v1.kv_cache_interface import (
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-    )
 
     def mla(head_size):
         return MLAAttentionSpec(
@@ -227,17 +231,26 @@ class FakeDsv4Spec:
         self.block_size = self.num_states * self.tokens_per_state
 
 
-class FakeUniformTypeSpecs:
-    """Duck-typed `UniformTypeKVCacheSpecs`, how vLLM hands DSv4 its groups.
+class FakeUniformTypeSpecs(UniformTypeKVCacheSpecs):
+    """`UniformTypeKVCacheSpecs` over duck-typed layer specs, how vLLM hands
+    DSv4 its groups.
 
     The wrapper reports the uncompressed `block_size` and carries no
     `tokens_per_state`, so anything reading role geometry off it sees every
     layer as an uncompressed page. Callers have to unwrap per layer.
+
+    It subclasses the real wrapper so `isinstance` unwrapping sees it, and
+    skips the dataclass constructor because its members are duck-typed.
     """
 
     def __init__(self, specs):
-        self.kv_cache_specs = dict(specs)
-        self.block_size = max(spec.block_size for spec in self.kv_cache_specs.values())
+        members = dict(specs)
+        object.__setattr__(self, "kv_cache_specs", members)
+        object.__setattr__(
+            self,
+            "block_size",
+            max(getattr(spec, "block_size", 0) for spec in members.values()),
+        )
 
 
 def _dsv4_group(layer_names, spec):
