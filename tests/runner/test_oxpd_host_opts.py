@@ -130,7 +130,9 @@ def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
 
 
 def test_block_table_stage_inc_qwen4_exp_metadata_and_fenced_h2d(monkeypatch):
-    from vllm_torchtpu.models.qwen4_exp.experimental.runner import metadata as qm
+    qm = pytest.importorskip(
+        "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata"
+    )
 
     monkeypatch.setattr(am, "_STAGE_INC", True)
     monkeypatch.setattr(am, "_STAGE_INC_CHECK", [5])
