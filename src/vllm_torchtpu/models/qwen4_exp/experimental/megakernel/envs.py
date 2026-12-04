@@ -220,6 +220,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Active target-curve QSA whole-step lean/idx/write-all knobs (conc 4..64).
     "VLLM_TPU_MK_UNION_BOUNDED": env_bool("VLLM_TPU_MK_UNION_BOUNDED"),
     "VLLM_TPU_MK_UNION_LEAN": env_bool("VLLM_TPU_MK_UNION_LEAN"),
+    # Whole-step QSA with union_attn=True: skip dead per-row compact_row,
+    # qi_id/qi_ids scratch, and shrink sharded selection exchange width 5x.
+    "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT": env_bool(
+        "VLLM_TPU_MK_UNION_SKIP_ROWCOMPACT"
+    ),
     "VLLM_TPU_MK_SLOT_BATCH": env_bool("VLLM_TPU_MK_SLOT_BATCH"),
     "VLLM_TPU_MK_SCORE_CHUNK": env_with_choices(
         "VLLM_TPU_MK_SCORE_CHUNK", "0", ["0", "32", "64", "128"]
@@ -262,6 +267,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_MK_MOE_AR2D_MIN_TOKENS", 64
     ),
     "VLLM_TPU_MK_MOE_AR2D_ANY16": env_bool("VLLM_TPU_MK_MOE_AR2D_ANY16"),
+    # Synchronous HIER=4 AR2D: use 1 scratch/semaphore slot instead of 2.
+    "VLLM_TPU_MK_AR2D_SINGLE_SLOT": env_bool("VLLM_TPU_MK_AR2D_SINGLE_SLOT"),
     "VLLM_TPU_MK_MOE_EXACT_WIDTH": env_bool("VLLM_TPU_MK_MOE_EXACT_WIDTH"),
     "VLLM_TPU_MK_MOE_SKIP_PAD": env_bool("VLLM_TPU_MK_MOE_SKIP_PAD"),
     "VLLM_TPU_MK_MOE_DIRECT_STORE": env_bool("VLLM_TPU_MK_MOE_DIRECT_STORE"),
@@ -276,6 +283,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_MK_HIER": env_str("VLLM_TPU_MK_HIER", ""),
     "VLLM_TPU_MK_RINGS": env_str("VLLM_TPU_MK_RINGS", ""),
     "VLLM_TPU_MK_RING_S1": env_str("VLLM_TPU_MK_RING_S1", ""),
+    # Share disjoint SwitchSlot (GDN vs QSA) exact-tiled local VMEM scratch
+    # onto a single uint8 slab via pool_alias.view (zero extra DMA waits).
+    "VLLM_TPU_MK_SCRATCH_ALIAS": env_bool("VLLM_TPU_MK_SCRATCH_ALIAS"),
+    # Largest whole-step bucket (rows): default 96, at most 128; 0 = default.
+    "VLLM_TPU_MK_WHOLE_MAX_ROWS": env_nonnegative_int(
+        "VLLM_TPU_MK_WHOLE_MAX_ROWS", 96
+    ),
+    # Main-KV DCP > 1 whole-step buckets of 128+ rows: drop one expert ring
+    # slot (nbe - 1) unless single-slot HIER=4 AR2D is active.
+    "VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE": env_bool("VLLM_TPU_MK_WHOLE_DCP_TRIM_NBE"),
+    # Enable exact Tiles.rel_fetch=True on whole-step buckets B >= 48.
+    "VLLM_TPU_MK_REL_FETCH_LARGE": env_bool("VLLM_TPU_MK_REL_FETCH_LARGE"),
+    # Whole-step megakernel VMEM cut tokens (comma-separated, applied for
+    # B >= VLLM_TPU_MK_VMEM_CUT_ROWS): supports `alias`, `vmem64`, `ring`.
+    "VLLM_TPU_MK_VMEM_CUTS": env_str("VLLM_TPU_MK_VMEM_CUTS", ""),
+    "VLLM_TPU_MK_VMEM_CUT_ROWS": env_nonnegative_int("VLLM_TPU_MK_VMEM_CUT_ROWS", 0),
     "VLLM_TPU_MK_XLAYER_PREFETCH": env_bool("VLLM_TPU_MK_XLAYER_PREFETCH"),
     "VLLM_TPU_MK_DRAFT_ATTN": env_bool("VLLM_TPU_MK_DRAFT_ATTN"),
     "VLLM_TPU_MK_DRAFT_CLEAN_OPERANDS": env_bool("VLLM_TPU_MK_DRAFT_CLEAN_OPERANDS"),

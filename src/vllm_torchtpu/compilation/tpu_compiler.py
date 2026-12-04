@@ -708,6 +708,11 @@ def _tpu_compile_env_factors() -> dict[str, Any]:
             logger.warning(
                 "Skipping TPU compile environment variable %s: %s", name, exc
             )
+    # FP4MK (megakernel/core/dma/pool_alias.py:fp4_decode_experts): unregistered
+    # so it keys the compile cache only when set; unset leaves factors unchanged.
+    fp4_decode = os.environ.get("VLLM_TPU_FP4_DECODE_EXPERTS", "").strip()
+    if fp4_decode:
+        factors["VLLM_TPU_FP4_DECODE_EXPERTS"] = fp4_decode
     return factors
 
 
