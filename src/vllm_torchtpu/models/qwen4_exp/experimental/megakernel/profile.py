@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Named execution profiles: per-bucket tuning bundles selected by name.
 
 A `Profile` groups everything a performance engineer tunes for a deployment

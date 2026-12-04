@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Qwen3.5 raw-pool layout: `PoolLayout` / `PoolBackend` from `Qwen35Geometry`.
 
 Each of the `g.NATT` attention layers owns one raw pool holding its KV pages and

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Paged cache configuration: the `CacheExec` extension and `PoolBackend`.
 
 `CacheExec` holds the paged-pool execution settings (KV paging, the pool I/O

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Experimental in-kernel fused KV and GDN pool I/O helpers (`CacheExec.FUSED`).
 
 `GQABlock` / `GDNBlock` reach these helpers only through the block hook

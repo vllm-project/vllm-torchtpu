@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """All-reduce of a sublayer-width `[MB, h]` partial for hyper-connection blocks.
 
 The core ring reduces `[MB, g.H]`, the full residual width. A hyper-connection

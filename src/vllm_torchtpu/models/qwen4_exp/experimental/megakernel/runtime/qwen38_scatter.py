@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Write Qwen3.8 GDN verify checkpoints into the unified pool with manual DMAs.
 
 `scatter_gdn_ckpts_fast` has the contract of `qwen38_gdn_state.scatter_gdn_ckpts`

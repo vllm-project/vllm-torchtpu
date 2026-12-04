@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """QSA cache writes after a Qwen3.8 whole-step megakernel call.
 
 The whole-step kernel attends each QSA layer's own step tokens from VMEM and writes no

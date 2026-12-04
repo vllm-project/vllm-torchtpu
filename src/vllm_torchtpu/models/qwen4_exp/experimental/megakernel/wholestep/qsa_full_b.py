@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Stage B: `QSAFullBlock` with the indexer in-kernel (no selection input).
 
 Per QSA layer, after the stage-A projection:

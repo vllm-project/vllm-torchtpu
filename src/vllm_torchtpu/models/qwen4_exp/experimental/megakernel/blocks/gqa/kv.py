@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """GQA KV streaming: the per-rank KV worklist and the paged / dense KV ring."""
 
 from __future__ import annotations

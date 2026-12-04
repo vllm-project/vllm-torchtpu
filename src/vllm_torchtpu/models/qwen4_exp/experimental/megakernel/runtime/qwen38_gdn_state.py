@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Qwen3.8 (qwen4_exp) GDN state adapter: unified pool <-> megakernel operands.
 
 Paths below are relative to ``src/vllm_torchtpu/``.

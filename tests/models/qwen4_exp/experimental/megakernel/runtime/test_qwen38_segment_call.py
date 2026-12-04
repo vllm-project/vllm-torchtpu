@@ -41,8 +41,22 @@ os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
+import pytest
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
+
+# TODO(DRZDONG): drop this guard once #2608, #2627 are on main. Until then the shared
+# code this module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.compilation.graph_fingerprint import (
+        mark_rank_dependent,  # noqa: F401
+    )
+    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #2608, #2627 (not on main yet)",
+        allow_module_level=True,
+    )
 
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import kernel  # noqa: E402
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (

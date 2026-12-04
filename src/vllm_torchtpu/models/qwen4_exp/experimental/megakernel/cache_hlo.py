@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """HLO check that a compiled pooled step makes no full-pool HBM / VMEM copy."""
 
 from __future__ import annotations

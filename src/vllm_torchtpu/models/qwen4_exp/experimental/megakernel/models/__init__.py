@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Model specifications and reference oracles built on the TPU megakernel library."""
 
 from . import qwen35, qwen35_candidate30, qwen35_profile

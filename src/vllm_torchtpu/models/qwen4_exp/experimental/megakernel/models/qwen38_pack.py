@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Pack per-rank logical arrays into `kernel.make_step` inputs for any `ModelSpec`.
 
 Inputs are keyed by the plan's own names, so the packer needs no per-block

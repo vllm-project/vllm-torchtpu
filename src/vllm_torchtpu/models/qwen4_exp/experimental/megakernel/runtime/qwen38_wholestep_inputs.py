@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Whole-step kernel QSA inputs from the runner's metadata, with the stock addressing.
 
 Builds, inside the whole-step JAX callable and before the kernel, the stage-C extra

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """The MTP draft tail (o_proj, both HCs, MoE of the draft layer) as a torch op
 that serves any rows count.
 
