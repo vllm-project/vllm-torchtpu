@@ -55,9 +55,8 @@ def reference(x, weight, down, up):
 @pytest.mark.parametrize(
     "kernel,tokens",
     # 127 is not a whole tile. The full mix starts its first DMAs before the
-    # tile loop, so it also rejects an empty step (0) and one tile of 128 (it
-    # double-buffers and needs an even tile count).
-    [("norm", 127), ("up", 127), ("full", 127), ("full", 0), ("full", 128)],
+    # tile loop, so it also rejects an empty step (0).
+    [("norm", 127), ("up", 127), ("full", 127), ("full", 0)],
 )
 def test_hc_rejects_partial_token_tiles(kernel, tokens):
     shape = jax.ShapeDtypeStruct
@@ -79,8 +78,8 @@ def test_hc_rejects_partial_token_tiles(kernel, tokens):
         jax.eval_shape(fn, *args)
 
 
-@pytest.mark.parametrize("token_tile", [16, 48])
-def test_hc_combine_rejects_tiles_not_multiple_of_32(token_tile):
+@pytest.mark.parametrize("token_tile", [16, 48, 192])
+def test_hc_combine_rejects_tiles_not_multiple_of_128(token_tile):
     shape = jax.ShapeDtypeStruct
     tokens = 4 * token_tile
     x, weight, down, up = [shape(a.shape, jnp.bfloat16) for a in inputs(tokens)]
@@ -94,7 +93,7 @@ def test_hc_combine_rejects_tiles_not_multiple_of_32(token_tile):
         token_tile=token_tile,
         up_t=False,
     )
-    with pytest.raises(ValueError, match="multiple of 32"):
+    with pytest.raises(ValueError, match="128-aligned token tiles"):
         jax.eval_shape(fn, x, block, gates, weight, down, up)
 
 
@@ -275,20 +274,3 @@ def test_gated_residual_matches_numpy_interpret():
 @pytest.mark.tpu_test
 def test_gated_residual_matches_numpy():
     _gated_residual_matches(jax.devices("tpu")[0])
-
-
-def test_full_mix_small_tile_matches_wide_tile_interpret():
-    """token_tile < 32 takes the whole-tile normalization branch; rows are
-    independent, so it must match the 32-row-chunk branch bit for bit."""
-    with pytest.MonkeyPatch.context() as mp:
-        _interpret(mp)
-        _full_mix.clear_cache()
-        try:
-            x, weight, down, up = (jnp.asarray(a, jnp.bfloat16) for a in inputs(64))
-            static = dict(branches=4, hidden=128, eps=1e-6)
-            _bitwise(
-                _full_mix(x, weight, down, up, **static, token_tile=16),
-                _full_mix(x, weight, down, up, **static, token_tile=32),
-            )
-        finally:
-            _full_mix.clear_cache()

@@ -58,6 +58,7 @@ def test_lean_fetch_reaches_rpa(
         return reference(*args, **kwargs)
 
     monkeypatch.setattr(wrapper, "ragged_paged_attention", rpa)
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_LEAN_FETCH", True)
     rng = np.random.default_rng(5)
     args, starts = _verify_step(rng, [300, 0, 41, 129, 7], 4, 20, 16, 128, 3)
     out, _ = jax.jit(
@@ -140,6 +141,9 @@ def test_schedule_lands_tile_pages_consecutively(monkeypatch):
 @pytest.mark.parametrize("offset", [0, 1])
 def test_lean_fetch_lowers_for_tpu7x(monkeypatch, offset):
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: TPU7X)
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_LEAN_FETCH", True)
+    # The served decode options: one decode-only schedule for both slots.
+    monkeypatch.setitem(qsa_rpa._OPTIONS, "VLLM_TPU_QSA_DECODE_SHARED_SCHEDULE", True)
     rows, columns = 32, 64
     shape = jax.ShapeDtypeStruct
     specs = (

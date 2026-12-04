@@ -138,8 +138,10 @@ def test_sharded_decode_matches_replicated(
     q_lens, context, tokens = DECODE_CASES[case]
     args = inputs(len(case) + size, q_lens, context, tokens, data)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 4)
-    monkeypatch.setattr(pooled_qsa, "DECODE_QUERY_BLOCK", query_block)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", kv_block)
+    monkeypatch.setitem(
+        pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", query_block
+    )
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", kv_block)
     monkeypatch.setitem(
         pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", single_kv_block
     )

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Shared-stream decode indexer: the decode/verify tokens of a request share
-one stream over its compressed keys (``pooled_qsa.DECODE_QUERY_BLOCK``). The
+one stream over its compressed keys (``VLLM_TPU_QSA_DECODE_QUERY_BLOCK``). The
 real StreamIndex scoring kernel runs in TPU interpret mode on CPU; a JAX top-k
 stands in for the SparseCore selector.
 """
@@ -211,7 +211,7 @@ def test_token_windows_cut_requests_and_keep_positions(monkeypatch, interpret, c
         "streamindex_topk",
         functools.partial(streamindex.streamindex_topk, topk_backend=ReferenceTopK()),
     )
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 256)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 256)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 1 << 20)
     expected = select(args)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: chunk)
@@ -237,7 +237,9 @@ def test_request_window_trims_cut_requests():
 
 
 def test_rejects_unaligned_kv_block(monkeypatch):
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 96)
+    # The shared-stream indexer (served query block 4) owns these checks.
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 4)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 96)
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 1 << 20)
     args = inputs(0, [1, 0], [8, 0], 2)
     with pytest.raises(ValueError, match="DECODE_KV_BLOCK"):
@@ -264,8 +266,10 @@ def test_shared_stream_lowers_to_one_query_block_per_request(
     """Decode/verify tokens lower to a ragged bq pass on TPU7x."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
-    monkeypatch.setattr(pooled_qsa, "DECODE_QUERY_BLOCK", query_block)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", kv_block)
+    monkeypatch.setitem(
+        pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", query_block
+    )
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", kv_block)
     shape = jax.ShapeDtypeStruct
     args = (
         shape((32, 4, 128), jnp.bfloat16),
@@ -297,7 +301,9 @@ def test_single_token_block_only_on_single_token_steps(monkeypatch, tokens, expe
     256 keys."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 1024)
+    # The shared-stream indexer (served query block 4) owns these checks.
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 4)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 1024)
     monkeypatch.setitem(
         pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_SINGLE_KV_BLOCK", 1024
     )
@@ -348,7 +354,7 @@ def test_indexer_step_flags_keep_the_selection(monkeypatch, interpret, case, fla
         functools.partial(streamindex.streamindex_topk, topk_backend=ReferenceTopK()),
     )
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: 1 << 20)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 256)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 256)
     expected = select(args)
     for flag in flags:
         monkeypatch.setitem(pooled_qsa._OPTIONS, flag, True)
@@ -402,7 +408,7 @@ def test_pool_page_table_keeps_the_selection(
         functools.partial(streamindex.streamindex_topk, topk_backend=ReferenceTopK()),
     )
     monkeypatch.setattr(pooled_qsa, "decode_query_chunk_size", lambda pages: chunk)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", kv_block)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", kv_block)
 
     def run():
         return np.asarray(
@@ -422,7 +428,9 @@ def test_mixed_only_lowers_without_decode_passes(monkeypatch):
     """VLLM_TPU_QSA_INDEXER_MIXED_ONLY drops the one-token decode passes."""
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
-    monkeypatch.setattr(pooled_qsa, "DECODE_KV_BLOCK", 1024)
+    # The shared-stream indexer (served query block 4) owns these checks.
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 4)
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_KV_BLOCK", 1024)
     monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_INDEXER_MIXED_ONLY", True)
     shape = jax.ShapeDtypeStruct
     args = (
@@ -467,6 +475,8 @@ def test_sc_bounded_copy_flag_selects_the_backend(monkeypatch, bounded):
         seen.append(kwargs.get("topk_backend"))
         raise Stop
 
+    # The shared-stream indexer (served query block 4) owns these checks.
+    monkeypatch.setitem(pooled_qsa._OPTIONS, "VLLM_TPU_QSA_DECODE_QUERY_BLOCK", 4)
     monkeypatch.setattr(pooled_qsa, "streamindex_topk", capture)
     monkeypatch.setitem(
         pooled_qsa._OPTIONS, "VLLM_TPU_QSA_INDEXER_SC_BOUNDED_COPY", bounded
