@@ -6382,6 +6382,33 @@ class TPUModelRunner(GPUModelRunner):
 
             prefill_token_split.arm(self.model, self.num_tokens_paddings)
 
+        # Last: after every hook above that reads the draft's MoE (the drafter
+        # load, the fused MoE decode, moe_tp_decode and its nvfp4 arming, the
+        # prequant pairing and the prefill split), and before the KV cache is
+        # sized, so the HBM it frees goes to KV blocks.
+        self._release_pass1_only_mtp_mlp()
+
+    def _release_pass1_only_mtp_mlp(self) -> None:
+        """Free the MTP layer's MLP where the drafter runs pass 1 alone
+        (TPU_PP_MTP_PASS1_ONLY on a pipeline's last stage): nothing there
+        calls it. The drafter's own flag decides, so a drafter that fell back
+        to the full layer keeps it; EPLB keeps it too. The target goes in so
+        that buffers the MoE arming shares between its layers and the draft's
+        count as kept, not as survivors (spec_decode/mtp_mlp_release.py)."""
+        if not (getattr(self, "_pp_mtp_kv_only", False) and envs.TPU_PP_MTP_PASS1_ONLY):
+            return
+        from vllm_torchtpu.spec_decode.mtp_mlp_release import (
+            release_pass1_only_mtp_mlp,
+        )
+
+        release_pass1_only_mtp_mlp(
+            self.drafter,
+            self.vllm_config,
+            self.parallel_config,
+            self.device,
+            target_model=self.model,
+        )
+
     def _initialize_pallas_kernels(self):
         self._initialize_attention_kernels()
         self._initialize_quantization_kernels()
@@ -6952,6 +6979,15 @@ class TPUModelRunner(GPUModelRunner):
             self.vllm_config.compilation_config.compile_sizes = list(
                 self.num_tokens_paddings
             )
+            # The draft compiles under its own copy of the compilation config,
+            # taken when it was loaded, and pass 1 under the draft's. The last
+            # stage drafts from hidden states padded to these buckets, so both
+            # need a graph for every one of them, whichever of the two runs.
+            drafter = getattr(self, "drafter", None)
+            if getattr(self, "_pp_mtp_kv_only", False) and isinstance(
+                drafter, Eagle3Proposer
+            ):
+                drafter.set_draft_compile_sizes(self.num_tokens_paddings)
         logger.info(
             "Pipeline chunks: granularity %d tokens (KV block %d, block "
             "aligned %s), buckets added %s",
@@ -8109,6 +8145,11 @@ class TPUModelRunner(GPUModelRunner):
             if self._is_async_drafter:
                 self._async_drafter.precompile()
                 if self._pp_mtp_kv_only:
+                    # Before the first prefill compiles the draft (or pass 1)
+                    # at whatever buckets its config holds. Only the last
+                    # stage holds a drafter, and the hand-off warmups above
+                    # are done, so a refusal here leaves no stage waiting.
+                    self._check_draft_buckets()
                     # The real-path warmups run the target forward on this
                     # stage alone, which would wait on a hand-off no other
                     # stage sends; and no step verifies drafts here. The
@@ -8133,6 +8174,28 @@ class TPUModelRunner(GPUModelRunner):
                     # request would otherwise compile new graphs. Warm those
                     # through the real two-phase spec-decode path.
                     self._warmup_spec_decode()
+
+    def _check_draft_buckets(self) -> None:
+        """Refuse to start a stage whose MTP draft lacks a target token bucket.
+
+        The draft runs on the target's padded hidden states, so a step can
+        reach it at any bucket in num_tokens_paddings. It compiles one graph
+        per size in its own copy of the compilation config (which pass 1
+        shares), and a size without one compiles while serving, with every
+        other stage waiting, or fails there.
+        """
+        drafter = getattr(self, "drafter", None)
+        if not isinstance(drafter, Eagle3Proposer):
+            return
+        compile_sizes = drafter.draft_vllm_config.compilation_config.compile_sizes
+        draft_sizes = sorted(int(size) for size in compile_sizes or ())
+        missing = sorted(set(self.num_tokens_paddings) - set(draft_sizes))
+        if missing:
+            raise RuntimeError(
+                f"the MTP draft has no compiled graph for token buckets {missing}: "
+                f"target buckets {self.num_tokens_paddings}, draft compile "
+                f"sizes {draft_sizes}"
+            )
 
     def _warmup_pcp_mtp_prefill(self) -> None:
         """Warm the real PCP MTP K1 prefill proposal and nothing else.
