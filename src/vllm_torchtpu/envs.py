@@ -304,6 +304,7 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS: bool = False
+    TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -2271,6 +2272,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs TPU_OFFLOAD_KEEP_EAGLE_TAIL. Host-only.
     "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS": env_bool(
         "VLLM_TPU_OFFLOAD_STORE_PARTIAL_BLOCKS", default=False
+    ),
+    # Lazy KV offloading: when a cached HBM block nears eviction and the
+    # offload tier already holds it, move the tier's copy to the Most Recently
+    # Used end instead of skipping it. HBM is about to drop its copy, so the
+    # tier's copy becomes the only one; without the refresh it keeps the age
+    # of its first store and can be evicted from the tier soon after HBM drops
+    # the block. Host-only.
+    "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE": env_bool(
+        "TPU_OFFLOAD_REFRESH_RESIDENT_ON_STORE", default=False
     ),
     # Secret for the KV-transfer IPC socket; "" derives one from the host.
     # Read raw, not through env_str: a secret's bytes must not be trimmed.
