@@ -758,7 +758,7 @@ def test_ple_storage_rejects_missing_and_duplicate_rows(monkeypatch):
         embedding.ngram_embedding.finalize_weights()
 
 
-@pytest.mark.parametrize("storage", ["resident", "host", "shared"])
+@pytest.mark.parametrize("storage", ["resident", "resident_hoisted", "host", "shared"])
 def test_ple_native_adapter_reuses_common_math_and_checkpoint(
     monkeypatch, tmp_path, storage
 ):
@@ -828,7 +828,7 @@ def test_ple_native_adapter_reuses_common_math_and_checkpoint(
             "ple",
             parallel=parallel,
             table_group=group,
-            cpu_offload=storage != "resident",
+            cpu_offload=not storage.startswith("resident"),
             shared=shared,
         )
     weights = dict(reference.state_dict())
@@ -869,6 +869,9 @@ def test_ple_native_adapter_reuses_common_math_and_checkpoint(
             raw = (
                 adapted.lookup_for_model(inputs, valid) if adapted.cpu_offload else None
             )
+            if storage == "resident_hoisted":
+                # VLLM_TPU_PLE_LOOKUP_HOIST: the backbone looks the rows up first.
+                raw = adapted.lookup_resident(inputs, valid)
             actual = adapted.forward_with_history(
                 hidden, inputs, slots, initial, valid, raw
             )

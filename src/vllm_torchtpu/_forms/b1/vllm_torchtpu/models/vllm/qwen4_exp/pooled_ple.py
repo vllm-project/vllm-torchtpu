@@ -152,6 +152,15 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
             self.prefix,
         )
 
+    def lookup_resident(
+        self, inputs: PLEInputs, valid_tokens: torch.Tensor
+    ) -> torch.Tensor:
+        """Looks up this rank's raw rows of the HBM table for the step."""
+        # VLLM_TPU_PLE_LOOKUP_HOIST: forward_with_history takes them as
+        # ``raw_embeddings`` and combines them.
+        assert not self.cpu_offload
+        return self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
+
     def lookup_start(self, inputs: PLEInputs, valid_tokens: torch.Tensor) -> torch.Tensor:
         """Device ids, then start their copy to the host (see ple_offload)."""
         assert self.cpu_offload
@@ -204,6 +213,9 @@ class Qwen4ExpPooledPLE(Qwen4ExpPLELayer):
                 * (self.ple_embedding.ngram_size - 1)
                 * self.ple_embedding.heads_per_ngram,
             ).clone()
+        elif raw_embeddings is not None:
+            # lookup_resident's rows, looked up at the start of the step.
+            raw = raw_embeddings
         else:
             raw = self.storage.lookup_raw(self._lookup_ids(inputs, valid_tokens))
         raw = self.parallel.combine(raw, num_tokens)

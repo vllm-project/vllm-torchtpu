@@ -282,6 +282,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PLE_SKIP_IDLE_ROWS: bool = False
     VLLM_TPU_PLE_HISTORY_ROW_KERNEL: bool = False
     VLLM_TPU_PLE_WRDEFER: str = "0"
+    VLLM_TPU_PLE_LOOKUP_HOIST: bool = False
     VLLM_TPU_PLE_UNIFORM_COND: bool = False
     VLLM_TPU_PLE_CHANNEL_SHARD: str = "0"
     VLLM_TPU_PLE_CHANNEL_SHARD_BENCH_ADMIT: bool = False
@@ -1544,6 +1545,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PLE_WRDEFER": env_with_choices(
         "VLLM_TPU_PLE_WRDEFER", "0", ["0", "1", "2", "4", "8"]
     ),
+    # q38 ix-r2: the decode PLE lookup of a resident (HBM) table is issued at
+    # the start of the model forward instead of inside the PLE layer, so its
+    # SparseCore gather can overlap the embedding and the earlier layers. Same
+    # ops and values. Compile-hashed.
+    "VLLM_TPU_PLE_LOOKUP_HOIST": env_bool("VLLM_TPU_PLE_LOOKUP_HOIST"),
     # q38 PLE-UNIFORM-COND (layer U; port of L1's D07-b2 uniform_window_conv onto the R form):
     # a token-path PLE bucket of T % window == 0 chooses on the device (lax.cond) between the
     # uniform-window path (history for the T // window leading rows, static slices) and the

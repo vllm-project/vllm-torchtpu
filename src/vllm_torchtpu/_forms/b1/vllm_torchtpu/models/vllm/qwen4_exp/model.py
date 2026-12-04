@@ -685,6 +685,19 @@ class Qwen4ExpBackbone(nn.Module):
             ),
             None,
         )
+        # VLLM_TPU_PLE_LOOKUP_HOIST: the stage's PLE layer when it is the only
+        # one and its table is on HBM. The hoisted rows reach every layer, so a
+        # stage with two PLE layers keeps the lookup inside each.
+        ple_layers = [
+            i
+            for i in self.stage
+            if cast(Qwen4ExpDecoderLayer, self.layers[i]).ple is not None
+        ]
+        self.resident_ple_index = (
+            ple_layers[0]
+            if len(ple_layers) == 1 and self.host_ple_index is None
+            else None
+        )
         # All QSA layers in this model use the same position/rotation config.
         # Share the immutable device buffer so XLA can reuse position gathers;
         # request-owned KV, ring and tags remain separate for every layer.
@@ -824,6 +837,21 @@ class Qwen4ExpBackbone(nn.Module):
                 ple_raw_embeddings = ple.lookup_for_model(
                     ple_inputs, query_start_loc[-1:]
                 )
+        if (
+            envs.VLLM_TPU_PLE_LOOKUP_HOIST
+            and self.resident_ple_index is not None
+            and not sequence_parallel
+        ):
+            # The resident table lookup reads only the step's inputs: issued
+            # here, ahead of the embedding and the layers before the PLE layer,
+            # its SparseCore gather can run under them. The PLE layer takes the
+            # raw rows and combines them as before.
+            ple = cast(Qwen4ExpDecoderLayer, self.layers[self.resident_ple_index]).ple
+            assert ple is not None
+            ple_raw_embeddings = ple.lookup_resident(
+                PLEInputs(input_ids.to(torch.int64), query_start_loc, ngram_context),
+                query_start_loc[-1:],
+            )
         num_tokens = input_ids.shape[0]
         sp_pad = self.sp_pad_rows if sequence_parallel else 0
         if self.first_stage:
