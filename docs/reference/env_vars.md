@@ -214,3 +214,22 @@ structured outputs, `min_tokens`, `repetition_penalty`, or
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
 `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
 log one warning at load and fall back to full logits.
+
+---
+
+## 8. RL Weight Synchronization
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `TPU_RAIDEN_DATA_NICS` | `""` | Comma-separated NIC names (e.g. `"eth0"`) forwarded to Ray workers via `TpuPlatform.additional_env_vars`. Read directly inside native `tpu_sync` during NUMA-local NIC discovery (no Python constructor parameter exists on `tpu_sync.WeightSynchronizer` to pass a NIC allowlist, so it must travel via the worker process environment). |
+
+### `--additional-config` & RPC options
+
+Runtime knobs for `RaidenWorkerSync` are passed through `init_weight_transfer_engine(init_info)` / `bind_raiden_sync(...)` or defaulted via `--additional-config` (all four keys are excluded from the TPU compile cache key):
+
+| `--additional-config` key | Type / Default | Description |
+| :--- | :--- | :--- |
+| `tpu_raiden_rl_auto_h2d` | `bool` (`True`) | When `True`, `tpu_sync` runs H2D automatically on transfer arrival; set `False` for explicit two-phase H2H + H2D (`sync.h2d()`). |
+| `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when the RPC caller leaves `parallelism=None`. |
+| `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when the RPC caller leaves `bind_ip=None` (falls back to `get_ip()`). |
+| `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `bind_raiden_sync` and returns per-worker L1 checksums from `raiden_h2d`. |
