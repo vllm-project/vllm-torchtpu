@@ -154,26 +154,74 @@ def generate_max_steps(
     return max_steps_ub
 
 
+# Each scalar-prefetch operand takes whole 512-byte units of SMEM, and the
+# compiled program adds spill slots and globals on top (2.7 KiB measured for the
+# StreamIndex top-k program on TPU7x, libtpu 0.0.50; 3200 keeps headroom).
+_SMEM_OPERAND_ALIGN_BYTES = 512
+_SMEM_FIXED_OVERHEAD_BYTES = 3200
+# Headroom kept below SMEM capacity.
+_SMEM_MARGIN_BYTES = 32 * 1024
+
+
+def _schedule_smem_bytes(
+    max_steps: int, num_seqs: int, pages_per_seq: int, num_chunks: int = 1
+) -> int:
+    """SMEM of the scoring kernel's int32 scalar-prefetch operands
+    (`run_scores_kernel` in streamindex_topk.py), plus the compiler's own."""
+    operand_words = (
+        num_seqs,  # seq_lens
+        num_seqs * pages_per_seq,  # page_indices
+        num_seqs + 1,  # cu_q_lens
+        3,  # start_seq_idx, end_seq_idx, chunk_token_start
+        num_chunks,  # num_steps
+        max_steps,  # batch_tile_idx
+        max_steps,  # bq_idx
+        max_steps,  # bkv_idx
+        1,  # cp_rank
+    )
+    align = _SMEM_OPERAND_ALIGN_BYTES
+    return (
+        sum((4 * words + align - 1) // align * align for words in operand_words)
+        + _SMEM_FIXED_OVERHEAD_BYTES
+    )
+
+
+def _smem_capacity_bytes() -> int | None:
+    """SMEM capacity of the TPU in context, or None without one (CPU tests)."""
+    try:
+        return pltpu.get_tpu_info().smem_capacity_bytes
+    except ValueError:
+        return None
+
+
 def _check_smem_budget(
     max_steps: int,
     num_seqs: int,
     pages_per_seq: int,
     page_size: int,
     cp_size: int,
+    num_chunks: int = 1,
 ) -> None:
-    """Fail with the knob to turn, not an opaque XLA smem OOM at compile time."""
-    try:
-        smem_max_steps = generate_max_steps(num_seqs, pages_per_seq)
-    except ValueError:
+    """Fail with the knob to turn, not an opaque XLA smem OOM at compile time.
+
+    The kernel's operands are checked against the full SMEM less a margin.
+    `generate_max_steps` budgets half of it; it only steers the block sizes
+    `_streamidx_block_sizes` picks.
+    """
+    smem_capacity = _smem_capacity_bytes()
+    if smem_capacity is None:
         # No TPU in context, so there is no smem budget to enforce.
         return
-    if max_steps <= smem_max_steps:
+    need = _schedule_smem_bytes(max_steps, num_seqs, pages_per_seq, num_chunks)
+    limit = smem_capacity - _SMEM_MARGIN_BYTES
+    if need <= limit:
         return
     raise ValueError(
-        f"StreamIndex top-k needs max_steps={max_steps} but smem holds "
-        f"{smem_max_steps} at pages_per_seq={pages_per_seq} "
-        f"(page_size={page_size}, cp_size={cp_size}, num_seqs={num_seqs}). "
-        f"Raise --block-size to cut pages_per_seq."
+        f"StreamIndex top-k needs {need} bytes of smem (max_steps={max_steps}, "
+        f"pages_per_seq={pages_per_seq}, page_size={page_size}, "
+        f"cp_size={cp_size}, num_seqs={num_seqs}, chunks={num_chunks}), more "
+        f"than the {limit} available. Raise TPU_STREAMIDX_MIXED_KV_PAGES, or "
+        f"--block-size to cut pages_per_seq."
     )
 
 
@@ -263,7 +311,9 @@ def compute_batched_seq_metadata(
     req_max_steps = pl.cdiv(req_max_steps, 1024) * 1024
 
     max_steps = max(1024, req_max_steps)
-    _check_smem_budget(max_steps, max_num_seqs, pages_per_seq, page_size, cp_size)
+    _check_smem_budget(
+        max_steps, max_num_seqs, pages_per_seq, page_size, cp_size, num_chunks
+    )
 
     is_empty_pass = jnp.greater_equal(start_seq_idx, end_seq_idx)
 
