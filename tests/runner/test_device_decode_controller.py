@@ -390,6 +390,29 @@ def test_dry_steps_run_each_decode_shape_on_the_null_block(monkeypatch):
     )
 
 
+def test_dry_steps_need_no_ascending_shape_order(monkeypatch):
+    """Each dry step marks only its own `num_reqs` rows live, so a shape that
+    runs after a larger one feeds the backbone no rows left from it."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner, controller = engine.runner, engine.controller
+    metadata = []
+
+    def record(attn_metadata, *_args, **_kwargs):
+        metadata.append(attn_metadata["attn.0"])
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(controller_mod, "set_forward_context", record)
+    shapes = DecodeShape.all_decode_shapes(runner)[::-1]
+    assert shapes[0].num_reqs > shapes[-1].num_reqs
+    controller._dry_steps(shapes)
+    assert len(metadata) == len(shapes)
+    for shape, md in zip(shapes, metadata):
+        num_reqs = shape.num_reqs
+        assert md.request_distribution.tolist() == [num_reqs] * 3
+        assert md.seq_lens[:num_reqs].tolist() == [1] * num_reqs
+        assert not md.seq_lens[num_reqs:].any()
+
+
 def test_every_token_substitution_has_a_warmed_shape(monkeypatch):
     """Under async scheduling, the stock step after a device step substitutes
     the head's tokens, which come as the stock sampler's int64 [rows, 1]. So
@@ -905,6 +928,30 @@ def test_a_check_where_the_mirrors_agree_ends_the_mismatch_run(monkeypatch):
     controller.registry.update(registry)
     engine.run(1)
     assert controller.counters()["device_steps"] == 2
+
+
+def test_a_preempted_request_leaves_the_logits_processor_requests(monkeypatch):
+    """A preempted request leaves `_logits_processor_reqs` with its slot, as
+    a finished one does, and is back in it once it resumes as a new
+    request."""
+    engine = SimEngine(monkeypatch, async_scheduling=False, device=True)
+    runner, controller = engine.runner, engine.controller
+
+    def update_states():
+        output = engine.sched.schedule()
+        runner._update_states(output)
+        controller.on_states_updated(output)
+
+    engine.add("b", 5, temperature=0.8, min_p=0.1)
+    update_states()
+    assert controller._logits_processor_reqs == {"b"}
+    engine.sched.preempt("b")
+    update_states()
+    assert controller.slots.slot_of("b") == NO_SLOT
+    assert controller._logits_processor_reqs == set()
+    update_states()
+    assert controller.slots.slot_of("b") != NO_SLOT
+    assert controller._logits_processor_reqs == {"b"}
 
 
 def test_a_zero_token_step_frees_the_slots_it_preempts(monkeypatch):
