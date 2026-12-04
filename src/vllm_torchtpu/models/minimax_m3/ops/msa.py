@@ -1402,6 +1402,7 @@ def _get_msa_dcp_fp4_op(
     if (
         fused_op is not None
         and "cs" in msa_dcp_fused.fused_opt()
+        and "pair" not in msa_dcp_fused.fused_opt()
         and envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS > 0
     ):
 
@@ -1831,6 +1832,7 @@ def _get_msa_dcp_fp4_op(
                     and msa_dcp_fused.eligible(
                         k.shape[0], fused_max, dcp=dcp, kv_heads=kv_heads
                     )
+                    and "cs" in msa_dcp_fused.effective_opt(k.shape[0])
                 )
                 if cs_step:
                     score = score_cs_op

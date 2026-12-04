@@ -45,6 +45,7 @@ merge repeats `merge_partials`' f32 ops element by element).
 """
 
 import functools
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -127,6 +128,34 @@ _FUSED_OPT_ITEMS = (
 )
 
 
+# Items that do not run with "pair" (its own group loop: no early-send hook,
+# and its first table-row copies do not adopt "rp"'s entry windows, which then
+# stay unwaited: a semaphore left nonzero at exit, j-2f9c4c80) and "cs"
+# (scores in; tested without pair, and one 128-row block at most).
+_NOT_WITH_PAIR = ("es", "et", "rp", "cs")
+CS_MAX_TOKENS = 128
+
+
+def effective_opt(num_tokens: int, spec: str | None = None) -> frozenset:
+    """`fused_opt` minus the items a step of `num_tokens` rows cannot run
+    (logged once per dropped item): with "pair", `_NOT_WITH_PAIR`; "cs" past
+    `CS_MAX_TOKENS` rows."""
+    opt = fused_opt(spec)
+    drop = set()
+    if "pair" in opt and not _ALLOW_UNSAFE_PAIR:
+        drop |= opt & set(_NOT_WITH_PAIR)
+    if "cs" in opt and num_tokens > CS_MAX_TOKENS:
+        drop.add("cs")
+    for item in sorted(drop):
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).warning_once(
+            "%s: item %r is off for this step (pair mode or %d rows > %d for cs)",
+            FUSED_OPT_ENV, item, num_tokens, CS_MAX_TOKENS,
+        )
+    return opt - drop
+
+
 def fused_opt(spec: str | None = None) -> frozenset:
     """`FUSED_OPT_ENV` (or `spec`) as a set of items."""
     import os
@@ -191,6 +220,12 @@ MAX_TOKENS = 256
 # Smallest scoped-VMEM limit candidate (`tight_vmem`): larger limits cost
 # ~2.5 us per call on v7x.
 _VMEM_LIMIT_BYTES = 32 * 1024 * 1024
+# Tests (CPU interpret): read every DMA semaphore at exit and fail if any is
+# nonzero (a started copy with no wait halts a TPU core: j-2f9c4c80).
+_CHECK_SEMS = False
+_SEM_LOG: list = []
+# Tests: let `effective_opt` keep items pair mode drops (to reproduce faults).
+_ALLOW_UNSAFE_PAIR = False
 # Tests: "es" sends this rank's own half instead of the partner's (a fault
 # the bitwise oracle must catch).
 _MUTATE_ES = False
@@ -730,8 +765,12 @@ def _body(
             part_lse, recv_lse, send_sem.at[3], recv_sem.at[3], axis, other, interpret
         ).start()
     _SC.enter("x_out")
+    # Per-tile sends ("es" / "et"): the CPU interpreter counts a semaphore in
+    # int16 elements and clamps one wait at 32767, so there it waits tile by
+    # tile (same bytes; one wait on TPU).
+    tiled = interpret and (early_send or tile_send)
     if xout:
-        _wait(recv_o, recv_sem.at[2])
+        _wait_rows(recv_o, recv_sem.at[2], tiled)
         _wait(recv_lse, recv_sem.at[3])
 
     # The LSE merge (`msa_dcp._merge_partials_kernel`), ranks in order. The
@@ -746,7 +785,7 @@ def _body(
         for h in range(num_heads):
             o_ref[:, h * head_dim : (h + 1) * head_dim] = own_part[h].astype(o_ref.dtype)
         _SC.close()
-        _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
+        _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout, tiled)
         return
     first = me == 0
     if early_send:  # this rank's heads only: own lanes past the partner's,
@@ -795,7 +834,30 @@ def _body(
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
     _SC.close()
-    _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout)
+    _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin, xout, tiled)
+    if interpret and _CHECK_SEMS:
+        # The page-ring semaphores are left out: the CPU interpreter leaves
+        # them nonzero for the served (TPU-clean) configurations too, its
+        # count for the bit-sized waits differs; the table-row ring, the
+        # exchange and local ones count exactly (`rp` in pair mode: 4 x 3072).
+        sems = [send_sem, recv_sem, local_sem]
+        if table_rows is not None:
+            sems.append(table_rows[1])
+        vals = []
+        for ref in sems:
+            for idx in itertools.product(*(range(n) for n in ref.shape)):
+                vals.append(pl.semaphore_read(ref.at[idx]))
+        jax.debug.callback(_sems_at_exit, jnp.stack(vals))
+
+
+def _sems_at_exit(vals):
+    """Test hook (`_CHECK_SEMS`): every DMA semaphore is back to 0 at exit."""
+    import numpy as np
+
+    vals = np.asarray(vals)
+    _SEM_LOG.append(vals)
+    if vals.any():
+        raise AssertionError(f"DMA semaphores nonzero at exit: {vals.tolist()}")
 
 
 class _Scopes:
@@ -817,14 +879,25 @@ class _Scopes:
             self.cur = None
 
 
-def _final_waits(q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True):
+def _wait_rows(ref, sem, tiled):
+    """`_wait` of ``ref [H, T, D]``, tile by tile when `tiled`."""
+    if not tiled:
+        _wait(ref, sem)
+        return
+    for t in range(ref.shape[1] // _BLOCK_Q):
+        _wait(ref.at[:, pl.ds(t * _BLOCK_Q, _BLOCK_Q)], sem)
+
+
+def _final_waits(
+    q_ref, cand_ref, recv_o, part_lse, send_sem, given, xin=True, xout=True, tiled=False
+):
     """This rank's sends are done (their buffers outlive the call)."""
     if xin:
         _wait(q_ref, send_sem.at[0])
     if xin and not given:
         _wait(cand_ref, send_sem.at[1])
     if xout:
-        _wait(recv_o, send_sem.at[2])
+        _wait_rows(recv_o, send_sem.at[2], tiled)
         _wait(part_lse, send_sem.at[3])
 
 
@@ -892,13 +965,13 @@ def fused_attend_and_merge(
     group_heads = 2 * num_heads
     rows = group_heads * _BLOCK_Q
     ring = 1 + (msa_attention_lse._FP4_PREFETCH if scale_cache is not None else 1)
-    opt = fused_opt()
+    opt = effective_opt(num_tokens)
     probes = probe()
     pair = "pair" in opt
     if "sh" in opt and kv_cache.shape[-1] != 2 * head_dim:
         raise ValueError(f"{FUSED_OPT_ENV}: sh needs one KV head in the cache rows")
-    if pair and ("es" in opt or "et" in opt):
-        raise ValueError(f"{FUSED_OPT_ENV}: es / et do not run with pair")
+    if from_scores is not None and "cs" not in opt and "cs" in fused_opt():
+        raise ValueError(f"{FUSED_OPT_ENV}: scores in, but cs is off for this step")
     if pair:  # `_pair_loop`: two running groups + two in flight
         ring = 4
     table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
@@ -940,7 +1013,12 @@ def fused_attend_and_merge(
         else 0
     )
     if "rp" in opt and not rows_ahead:
-        raise ValueError(f"{FUSED_OPT_ENV}: rp needs pk, rows and an unpacked table")
+        from vllm_torchtpu.logger import init_logger
+
+        init_logger(__name__).warning_once(
+            "%s: rp is off (needs pk, rows, an unpacked table of >= one window)",
+            FUSED_OPT_ENV,
+        )
     ahead = []
     for d in range(rows_ahead):
         if d < tiles:
