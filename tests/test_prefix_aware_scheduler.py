@@ -643,6 +643,7 @@ def make_scheduler(
     async_scheduling: bool = True,
     pipeline_parallel_size: int = 1,
     scheduler_cls: type = PrefixAwareScheduler,
+    chunk: int = CHUNK,
 ) -> PrefixAwareScheduler:
     model_config = ModelConfig(
         model="facebook/opt-125m",
@@ -656,7 +657,7 @@ def make_scheduler(
         max_num_batched_tokens=budget,
         policy=policy,
         max_model_len=max_model_len,
-        long_prefill_token_threshold=CHUNK,
+        long_prefill_token_threshold=chunk,
         enable_chunked_prefill=True,
         async_scheduling=async_scheduling,
         is_encoder_decoder=False,
