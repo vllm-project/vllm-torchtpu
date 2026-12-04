@@ -210,8 +210,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
-    # Scheduler arrival prefix-cache LRU refresh (host-only).
+    # Scheduler arrival prefix-cache LRU refresh and waiting prefix pinning (host-only).
     "VLLM_TPU_ARRIVAL_TOUCH",
+    "VLLM_TPU_PIN_WAITING_PREFIX",
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC",
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

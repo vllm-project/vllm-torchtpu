@@ -274,6 +274,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_block_pool",
         "patch_block_pool_victims",
         "patch_arrival_touch",
+        "patch_pin_waiting_prefix",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (
