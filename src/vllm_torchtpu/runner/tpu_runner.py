@@ -2401,6 +2401,13 @@ class TPUModelRunner(GPUModelRunner):
                 # Only near a block edge can the correction change the seed
                 # destination; reuse the pending sampling copy in that case.
                 if end_position // col_stride != (end_position - drafts) // col_stride:
+                    # previous_row counts the padded rows of earlier chunks;
+                    # the draft map and the sampled copy agree with it only
+                    # when the previous step ran as one chunk.
+                    assert previous.num_chunks == 1, (
+                        "seed-copy rejection correction needs a single-chunk "
+                        f"previous step, got {previous.num_chunks} chunks"
+                    )
                     if sampled_cpu is None:
                         sampled_cpu = previous.wait_for_copy()
                         assert sampled_cpu is not None
@@ -6575,6 +6582,7 @@ class TPUModelRunner(GPUModelRunner):
                     copy_state=copy_state,
                     spec_decode_num_rejected_tokens=spec_num_rejected,
                     num_draft_per_req=num_draft_per_req,
+                    num_chunks=len(next_tokens_tpu_chunks),
                 )
             else:
                 self._pre_async_results = None

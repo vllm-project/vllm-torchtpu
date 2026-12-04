@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -24,7 +25,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 
-from vllm_torchtpu import model_features
+from vllm_torchtpu import envs, model_features
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -47,37 +48,33 @@ def valid_token_lists(tokens_cpu: torch.Tensor) -> list[list[int]]:
     ]
 
 
-# SharedFeatures.pinned_token_copy: per (shape, dtype) a ring of preallocated
+# SharedFeatures.pinned_token_copy: per (shape, dtype) free list of reusable
 # pinned host buffers the sampled tokens are copied into, instead of a fresh
 # pageable tensor whose pages the driver would have to pin and map on every
-# step. Only one-chunk steps use it, so a buffer is reused after
-# _PINNED_RING steps; `sampled_token_ids_cpu` copies out of it at wait time,
-# well within that window. A step with several chunks takes a fresh tensor
-# per chunk: its chunks would otherwise advance the ring within the step.
+# step. Only one-chunk steps use it; a buffer is returned to the pool only
+# after `wait()` has synchronized and copied the tokens out, so in-flight
+# copies are never overwritten. A step with several chunks takes a fresh
+# tensor per chunk.
 _PINNED_RING = 8
+_pinned_lock = threading.Lock()
+_pinned_free: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = {}
 
 
-@dataclass
-class _PinnedRing:
-    buffers: list[torch.Tensor]
-    turn: int = 0
-
-
-_pinned: dict[tuple, _PinnedRing] = {}
-
-
-def _pinned_buffer(like: torch.Tensor) -> torch.Tensor:
+def _acquire_pinned_buffer(like: torch.Tensor) -> torch.Tensor:
     key = (tuple(like.shape), like.dtype)
-    ring = _pinned.get(key)
-    if ring is None:
-        ring = _pinned[key] = _PinnedRing([])
-    if len(ring.buffers) < _PINNED_RING:
-        ring.buffers.append(torch.empty(like.shape, dtype=like.dtype, pin_memory=True))
-        out = ring.buffers[-1]
-    else:
-        out = ring.buffers[ring.turn % _PINNED_RING]
-    ring.turn += 1
-    return out
+    with _pinned_lock:
+        free = _pinned_free.get(key)
+        if free:
+            return free.pop()
+    return torch.empty(like.shape, dtype=like.dtype, pin_memory=True)
+
+
+def _release_pinned_buffer(buf: torch.Tensor) -> None:
+    key = (tuple(buf.shape), buf.dtype)
+    with _pinned_lock:
+        free = _pinned_free.setdefault(key, [])
+        if len(free) < _PINNED_RING:
+            free.append(buf)
 
 
 @dataclass
@@ -163,6 +160,12 @@ class AsyncTPUCopyState:
     _logprobs_tpu: list[LogprobsTensors] | None = None
     # The chunks live in reused pinned buffers (pinned_token_copy).
     pinned: bool = False
+    # VLLM_TPU_SERIALIZE_COPY_WAIT: the worker's async-output thread
+    # (get_output) and its main thread (the deferred previous-results wait)
+    # can wait on the same state at once; the lock lets only one synchronize.
+    _wait_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @classmethod
     def from_device_chunks(
@@ -175,7 +178,8 @@ class AsyncTPUCopyState:
         pinned = model_features.current().pinned_token_copy and len(chunks_tpu) == 1
         if pinned:
             chunks_cpu = [
-                _pinned_buffer(t).copy_(t, non_blocking=True) for t in chunks_tpu
+                _acquire_pinned_buffer(t).copy_(t, non_blocking=True)
+                for t in chunks_tpu
             ]
         else:
             chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
@@ -215,10 +219,36 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        if not (self.pinned or envs.VLLM_TPU_SERIALIZE_COPY_WAIT):
+            self._wait()
+            return
+        with self._wait_lock:
+            if not self.completed:
+                self._wait()
+
+    def _wait(self) -> None:
         self.copy_ready_event.synchronize()
+        if self.pinned:
+            self._materialize_sampled_token_ids_cpu()
+            for buf in self.chunks_cpu:
+                _release_pinned_buffer(buf)
+            self.chunks_cpu = []
+            self.pinned = False
         self.chunks_tpu = None
         self._logprobs_tpu = None
         self.completed = True
+
+    def _materialize_sampled_token_ids_cpu(self) -> torch.Tensor:
+        if self._sampled_token_ids_cpu is None:
+            trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
+            if len(trimmed) == 1:
+                # Pinned buffers are reused: copy the tokens out of the pool.
+                self._sampled_token_ids_cpu = (
+                    trimmed[0].clone() if self.pinned else trimmed[0]
+                )
+            else:
+                self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
+        return self._sampled_token_ids_cpu
 
     @property
     def sampled_token_ids_cpu(self) -> torch.Tensor:
@@ -227,16 +257,7 @@ class AsyncTPUCopyState:
         Performed lazily after `wait()`; trims each bucketed chunk to its real
         length on the host (no device recompile).
         """
-        if self._sampled_token_ids_cpu is None:
-            trimmed = [t[:n] for t, n in zip(self.chunks_cpu, self.chunk_real_lens)]
-            if len(trimmed) == 1:
-                # Pinned buffers are reused: copy the tokens out of the ring.
-                self._sampled_token_ids_cpu = (
-                    trimmed[0].clone() if self.pinned else trimmed[0]
-                )
-            else:
-                self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
-        return self._sampled_token_ids_cpu
+        return self._materialize_sampled_token_ids_cpu()
 
 
 @dataclass
@@ -256,6 +277,10 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # Input chunks of this step. `req_id_to_index_copy` positions count the
+    # padded rows of earlier chunks; `num_draft_per_req` keys and the sampled
+    # copy's rows agree with them only for a single chunk.
+    num_chunks: int = 1
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:

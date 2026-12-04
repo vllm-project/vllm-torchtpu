@@ -272,6 +272,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-side copy-wait serialization only; never affects compiled graphs.
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

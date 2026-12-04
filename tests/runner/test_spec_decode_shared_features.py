@@ -448,31 +448,38 @@ def test_pinned_tokens_are_copied_out_of_the_ring(pinned):
     assert (tokens.data_ptr() == ring.data_ptr()) is not pinned
 
 
-def test_pinned_buffer_ring(monkeypatch):
-    monkeypatch.setattr(async_output, "_pinned", {})
+def test_pinned_buffer_pool(monkeypatch):
+    monkeypatch.setattr(async_output, "_pinned_free", {})
     monkeypatch.setattr(
         torch,
         "empty",
         lambda shape, dtype, pin_memory: torch.zeros(shape, dtype=dtype),
     )
     like = torch.zeros(4, dtype=torch.int32)
-    seen = [async_output._pinned_buffer(like) for _ in range(10)]
-    assert len({id(b) for b in seen}) == async_output._PINNED_RING
-    assert seen[8] is seen[0] and seen[9] is seen[1]
+    in_flight = [async_output._acquire_pinned_buffer(like) for _ in range(10)]
+    # In-flight buffers are distinct and never clobbered even past _PINNED_RING.
+    assert len({id(b) for b in in_flight}) == 10
+    for buf in in_flight:
+        async_output._release_pinned_buffer(buf)
+    # Pool retains at most _PINNED_RING released buffers and reuses them.
+    key = ((4,), torch.int32)
+    assert len(async_output._pinned_free[key]) == async_output._PINNED_RING
+    reused = async_output._acquire_pinned_buffer(like)
+    assert reused is in_flight[async_output._PINNED_RING - 1]
 
 
 @pytest.mark.parametrize("num_chunks", [1, 9])
 def test_pinned_ring_only_for_one_chunk_steps(monkeypatch, num_chunks):
-    """A step's chunks never share the ring: with several chunks (more than
-    the ring holds) each takes its own fresh host tensor."""
+    """A step's chunks never share the pool: with several chunks (more than
+    the pool holds) each takes its own fresh host tensor."""
     _features(monkeypatch, pinned_token_copy=True)
-    monkeypatch.setattr(async_output, "_pinned", {})
+    monkeypatch.setattr(async_output, "_pinned_free", {})
     monkeypatch.setattr(
         torch,
         "empty",
         lambda shape, dtype, pin_memory: torch.zeros(shape, dtype=dtype),
     )
-    event = SimpleNamespace(record=lambda: None)
+    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
     )
@@ -485,11 +492,11 @@ def test_pinned_ring_only_for_one_chunk_steps(monkeypatch, num_chunks):
 
 
 def test_pinned_ring_reuse_keeps_waited_tokens(monkeypatch):
-    """Async scheduling waits on each step's copy before the step that is
-    `_PINNED_RING` steps later reuses its buffer: the tokens a waited state
-    returns stay intact after the ring wraps around."""
+    """Async scheduling waits on each step's copy before the buffer returns
+    to the free list: the tokens a waited state returns stay intact across
+    subsequent steps reusing the buffer."""
     _features(monkeypatch, pinned_token_copy=True)
-    monkeypatch.setattr(async_output, "_pinned", {})
+    monkeypatch.setattr(async_output, "_pinned_free", {})
     monkeypatch.setattr(
         torch,
         "empty",
@@ -505,18 +512,18 @@ def test_pinned_ring_reuse_keeps_waited_tokens(monkeypatch):
         state = AsyncTPUCopyState.from_device_chunks([torch.full((2, 1), step)], [2])
         assert state.pinned
         waited.append(state.sampled_token_ids_cpu)
-    assert len(async_output._pinned) == 1
+    assert len(async_output._pinned_free) == 1
     assert [t[:, 0].tolist() for t in waited] == [[s, s] for s in range(steps)]
 
 
 @pytest.mark.tpu_test
 def test_pinned_token_copy_from_tpu_chunks(monkeypatch):
     """On a TPU host, with pinned_token_copy on, `from_device_chunks` copies
-    a TPU chunk into the ring's real `torch.empty(..., pin_memory=True)`
+    a TPU chunk into the pool's real `torch.empty(..., pin_memory=True)`
     buffer (not replaced here), and each waited step keeps its tokens after
-    the ring wraps around."""
+    the buffer is reused."""
     _features(monkeypatch, pinned_token_copy=True)
-    monkeypatch.setattr(async_output, "_pinned", {})
+    monkeypatch.setattr(async_output, "_pinned_free", {})
     device = torch.device("tpu")
     steps = async_output._PINNED_RING + 2
     waited = []
@@ -525,7 +532,7 @@ def test_pinned_token_copy_from_tpu_chunks(monkeypatch):
         state = AsyncTPUCopyState.from_device_chunks([chunk], [3])
         assert state.pinned
         waited.append(state.sampled_token_ids_cpu)
-    assert len(async_output._pinned) == 1
+    assert len(async_output._pinned_free) == 1
     assert [t.tolist() for t in waited] == [
         [[step] * (K + 1)] * 3 for step in range(steps)
     ]
