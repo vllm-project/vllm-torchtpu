@@ -51,7 +51,7 @@ from vllm_torchtpu.logger import init_logger
 
 from .. import plan
 from ..kernels.candidate_sampling import candidate_verify
-from ..ops.jax_ops import build_jax_op
+from ..ops.jax_ops import qwen4_exp_op
 
 logger = init_logger(__name__)
 
@@ -157,8 +157,8 @@ def candidate_verify_op(vocab_size: int, synthetic: bool):
         )
 
     spec = PartitionSpec(TP_AXIS)
-    op = build_jax_op(
-        f"qwen4_exp::candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
+    op = qwen4_exp_op(
+        f"candidate_verify_v{vocab_size}_tp{mesh.size}_s{int(synthetic)}"
         f"_o{int(oneshot)}",
         fn,
         mesh=mesh,
