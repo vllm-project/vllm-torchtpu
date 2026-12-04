@@ -17,6 +17,16 @@ EAGLE/MTP proposer."""
 import pytest
 import torch
 
+# TODO(DRZDONG): drop this guard once #4192 is on main. Until then the shared code this
+# module needs is missing there and the module is skipped.
+try:
+    from vllm_torchtpu.spec_decode.utils import DraftColumns  # noqa: F401
+except ImportError:
+    pytest.skip(
+        "needs #4192 (not on main yet)",
+        allow_module_level=True,
+    )
+
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )

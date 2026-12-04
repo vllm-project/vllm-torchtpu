@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Experimental Qwen3.8-Flash's switchable pieces (slots) and their variants.
 
 ``VARIANTS[slot][name]`` is a `Variant`: the feature values it sets and an

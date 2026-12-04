@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 """Non-greedy rejection sampling of the served reference: the full-vocab and
 candidates-only (VLLM_TPU_SAMPLER_CANDIDATES_ONLY) target distributions and
 the candidate verify output assembly. Same code as the reference

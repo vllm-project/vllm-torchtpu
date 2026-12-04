@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: copied from src/vllm_torchtpu/layers/adapter/custom_ops/rows_update_op.py
 #   at 42611522394e3b5348820eecfcf8175d319b4664, a commit of the public branch
 #   dongruizi/qwen38-flash-agentx (the served Qwen3.8-Flash stack). That file

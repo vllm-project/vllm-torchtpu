@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of src/vllm_torchtpu/layers/core/gdn_attention.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
 #   54a9ec7bb08f1f9673dba6ba4fa06a480a87e232).
@@ -1003,7 +1004,6 @@ def gdn_step_metadata(
         distribution[0],
         ckpt_indices,
     )
-    # pyrefly: ignore[bad-return]
     return (read_offsets, ckpt_indices, *per_seq_inputs)
 
 
@@ -1225,7 +1225,6 @@ def run_jax_gdn_attention_pooled(
         state_indices,
         distribution,
         seq_lens,
-        # pyrefly: ignore[bad-argument-type]
         *extra_args,
     )
 

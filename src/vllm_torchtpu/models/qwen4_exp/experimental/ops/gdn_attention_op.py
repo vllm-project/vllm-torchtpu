@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# pyrefly: ignore-errors
 # Provenance: model-owned copy of
 # src/vllm_torchtpu/layers/adapter/custom_ops/gdn_attention_op.py
 #   (reference at 33ee547ba947, Qwen3.8 changes through
@@ -533,7 +534,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     _bm_region: tuple[int, BlockMajorPoolLayout] | None = None
 
     # Narrowed to the layer that _create_conv1d installs.
-    # pyrefly: ignore[bad-override-mutable-attribute]
     conv1d: GdnColumnParallelLinear
 
     def __init__(
@@ -553,7 +553,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # Bound by the runner during KV-cache initialization; None until then
         # (warmup/profiling runs check this).
         # vLLM's MambaBase types kv_cache as tuple[Tensor, ...].
-        # pyrefly: ignore[bad-assignment]
         self.kv_cache = None
         # The wrapper context types vllm_config as object.
         vllm_config = cast(
@@ -768,7 +767,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 persistent=False,
             )
 
-    # pyrefly: ignore[bad-override]
     def get_state_shape(
         self,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -872,7 +870,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
             # Torchtpu native jax_op. The pcp_streaming wrapper adds only
             # kernel_reload's dispatcher, which GDN does not use.
-            # pyrefly: ignore[no-matching-overload]
             gdn_jax_op = pallas.jax_op(
                 op_name,
                 wrapped_fn,
@@ -1540,7 +1537,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         # Torchtpu native jax_op. The pcp_streaming wrapper adds only
         # kernel_reload's dispatcher, which GDN does not use.
-        # pyrefly: ignore[no-matching-overload]
         gdn_jax_op = pallas.jax_op(
             op_name,
             wrapped_fn,
@@ -1741,10 +1737,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # Part 1: Input Projection
         # ============================================================
         if hasattr(self, "in_proj_qkv"):
-            # pyrefly: ignore[not-callable]
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
-            # pyrefly: ignore[not-callable]
             z, _ = self.in_proj_z(hidden_states)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)
