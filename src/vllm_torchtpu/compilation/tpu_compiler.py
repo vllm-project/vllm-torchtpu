@@ -274,6 +274,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Engine-side timing of the pipeline pushes; the workers' programs are
     # the same either way.
     "TPU_PP_LAZY_PUSH",
+    # The hand-off between pipeline stages and its depth: it runs outside the
+    # compiled forwards, which take the same inputs either way.
+    "TPU_PP_HANDOFF",
+    "TPU_PP_HANDOFF_DEPTH",
     # Which draft program the last stage runs under TPU_PP_MTP_PREFILL_KV: a
     # host-side choice. The KV-only pass it selects compiles under its own
     # prefix (mtp_pass1_only), so no artifact of another draft program can be

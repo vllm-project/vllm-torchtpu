@@ -44,7 +44,17 @@ from typing import Any, cast
 
 from vllm.logger import init_logger
 
+from vllm_torchtpu import envs
+
 logger = init_logger(__name__)
+
+
+def buffered_handoff() -> bool:
+    """Whether pipeline stages hand activations on point to point
+    (``pp_buffered``, with this module's engine side), opted into with
+    ``TPU_PP_HANDOFF=buffered``; otherwise they run the lockstep wave
+    (``pp_wave``, with ``pp_push``'s engine side)."""
+    return envs.TPU_PP_HANDOFF == "buffered"
 
 
 def buffered_extra_steps(stages: int) -> int:

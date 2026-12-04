@@ -318,6 +318,8 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
     worker.model_runner = MagicMock(is_pooling_model=False)
+    # No buffered pipeline hand-off, so no buffers are reserved for it.
+    worker.model_runner.pp_handoff_hbm_reserve_bytes.return_value = 0
     return worker
 
 

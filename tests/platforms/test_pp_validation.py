@@ -421,3 +421,39 @@ def test_models_without_an_indexer_skip_the_topk_check(monkeypatch):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     plain = SimpleNamespace(layer_types=None, num_hidden_layers=78)
     validate_pipeline_parallel_config(_config(pp=2, hf_config=plain))
+
+
+def test_the_lockstep_handoff_ignores_the_buffered_depth(monkeypatch):
+    monkeypatch.delenv("TPU_PP_HANDOFF", raising=False)
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "0")
+    validate_pipeline_parallel_config(_config(pp=8))
+
+
+def test_the_buffered_handoff_needs_a_depth_of_at_least_one(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "0")
+    with pytest.raises(ValueError, match="TPU_PP_HANDOFF_DEPTH must be at least 1"):
+        validate_pipeline_parallel_config(_config(pp=2))
+
+
+def test_the_buffered_handoff_depth_stays_within_the_receive_flags(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "6")
+    validate_pipeline_parallel_config(_config(pp=8))
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "7")
+    with pytest.raises(ValueError, match="at most 8 receives can be outstanding"):
+        validate_pipeline_parallel_config(_config(pp=8))
+    # four stages keep six steps in flight; the last of two holds one
+    validate_pipeline_parallel_config(_config(pp=4))
+    validate_pipeline_parallel_config(_config(pp=2))
+
+
+def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch):
+    monkeypatch.setenv("TPU_PP_HANDOFF", "buffered")
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "3")
+    validate_pipeline_parallel_config(_config(pp=4))
+    sparse = SimpleNamespace(layer_types=None, index_topk=2048)
+    with pytest.raises(ValueError, match="2 per forward"):
+        validate_pipeline_parallel_config(_config(pp=4, hf_config=sparse))
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    validate_pipeline_parallel_config(_config(pp=4, hf_config=sparse))
