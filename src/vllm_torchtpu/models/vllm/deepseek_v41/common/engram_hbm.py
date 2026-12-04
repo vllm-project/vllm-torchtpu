@@ -212,17 +212,19 @@ def make_lookup(
             axis_index_groups=groups,
         ).reshape(node_size, num_tokens, h.shape[1])
         heads = head_start[me] + jnp.arange(part_cols, dtype=jnp.int32)
-        ids = jnp.take(hashes, jnp.clip(heads, 0, n_cols - 1), axis=2)
+        # Indices are clipped into range already; "clip" is XLA's native gather,
+        # where the default "fill" adds an out-of-bounds select over the rows.
+        ids = jnp.take(hashes, jnp.clip(heads, 0, n_cols - 1), axis=2, mode="clip")
         valid = (
             (heads < n_cols)[None, None, :]
             & (ids >= vocab_start[me])
             & (ids < vocab_end[me])
         )
         row = jnp.clip(ids - vocab_start[me], 0, rows - 1).reshape(-1)
-        raw = jnp.take(table, row, axis=0).reshape(
+        raw = jnp.take(table, row, axis=0, mode="clip").reshape(
             node_size, num_tokens, part_cols, dim
         )
-        scale = jnp.take(scales, row, axis=0).reshape(
+        scale = jnp.take(scales, row, axis=0, mode="clip").reshape(
             node_size, num_tokens, part_cols, blocks
         )
         scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
