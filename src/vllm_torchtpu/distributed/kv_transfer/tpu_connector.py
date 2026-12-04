@@ -610,6 +610,10 @@ def _use_per_layer_pool_tags() -> bool:
     return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER)
 
 
+def _use_per_stage_pool_tags() -> bool:
+    return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_STAGE)
+
+
 def _pipeline_parallel_size(vllm_config: VllmConfig) -> int:
     parallel_config = vllm_config.parallel_config
     if parallel_config is None:
@@ -2821,6 +2825,10 @@ class TPURaidenConnectorWorker:
         self.named_kv_caches: dict[str, Any] | None = None
         self._raiden_admission_summary: dict[str, Any] | None = None
         self._raiden_manifest: Any | None = None
+        # Under TPU_RAIDEN_POOL_TAGS_PER_STAGE, every GLM stage tag's layer
+        # list, as the model config gives it (declared in the layout
+        # fingerprint; admission checked the part this leg holds).
+        self._raiden_pool_tag_layers: dict[str, tuple[int, ...]] | None = None
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
         self._raiden_controller_facade: Any | None = None
@@ -3015,6 +3023,20 @@ class TPURaidenConnectorWorker:
             )
         if kimi_admission and _use_per_layer_pool_tags():
             raise ValueError("Kimi K3 does not support TPU_RAIDEN_POOL_TAGS_PER_LAYER")
+        if _use_per_stage_pool_tags() and (
+            qwen_admission or kimi_admission or dsv4_admission
+        ):
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE groups GLM pools only "
+                "(TPU_RAIDEN_GLM_ADMISSION=1)"
+            )
+        if _use_per_stage_pool_tags() and not glm_admission:
+            logger.warning(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 has no effect without Raiden "
+                "GLM admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and "
+                "TPU_RAIDEN_GLM_ADMISSION=1); a GLM peer that groups its pool "
+                "tags by stage will not pair with this leg"
+            )
         if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
             raise ValueError(
                 "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
@@ -3233,6 +3255,112 @@ class TPURaidenConnectorWorker:
             len(manifest.storages),
         )
 
+    def _raiden_pool_tag_stages(self) -> tuple[tuple[int, ...], int | None] | None:
+        """(stage layer counts, this engine's stage) for per-stage GLM pool
+        tags, or None when TPU_RAIDEN_POOL_TAGS_PER_STAGE is off.
+
+        A pipeline stage derives the partition from the layer split its model
+        is built with (vLLM's get_pp_indices, which honours
+        VLLM_PP_LAYER_PARTITION) and refuses a different
+        TPU_RAIDEN_PRODUCER_STAGE_LAYERS; the manifest then checks that the
+        stage holds exactly its share. An engine that is not a pipeline stage
+        (the decode) holds every layer and groups them by
+        TPU_RAIDEN_PRODUCER_STAGE_LAYERS, which it must be given.
+        """
+        if not _use_per_stage_pool_tags():
+            return None
+        if not _use_per_layer_pool_tags():
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 groups the per-layer pool "
+                "tags by pipeline stage; set TPU_RAIDEN_POOL_TAGS_PER_LAYER=1 "
+                "too, on both peers"
+            )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            parse_stage_layer_counts,
+        )
+
+        text = str(tpu_envs.TPU_RAIDEN_PRODUCER_STAGE_LAYERS or "").strip()
+        declared = parse_stage_layer_counts(text) if text else None
+        num_layers = self._model_config_int("num_hidden_layers", 0)
+        if not _engine_is_pipeline(self.vllm_config):
+            if declared is None:
+                raise ValueError(
+                    "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 on an engine that is not "
+                    "a pipeline stage groups its layers by the producer's "
+                    "stages: set TPU_RAIDEN_PRODUCER_STAGE_LAYERS to the "
+                    "producer's layer count per stage (e.g. "
+                    "9,10,10,10,10,10,10,9)"
+                )
+            if num_layers > 0 and sum(declared) != num_layers:
+                raise ValueError(
+                    f"TPU_RAIDEN_PRODUCER_STAGE_LAYERS={text!r} covers "
+                    f"{sum(declared)} layers, but this model has {num_layers}"
+                )
+            return declared, None
+        if num_layers <= 0:
+            raise ValueError(
+                "TPU_RAIDEN_POOL_TAGS_PER_STAGE=1 needs the model's "
+                "num_hidden_layers to derive the pipeline's stage partition"
+            )
+        from vllm.distributed.parallel_state import get_pp_group
+        from vllm.distributed.utils import get_pp_indices
+
+        pp_size = _pipeline_parallel_size(self.vllm_config)
+        derived = tuple(
+            end - start
+            for start, end in (
+                get_pp_indices(num_layers, stage, pp_size) for stage in range(pp_size)
+            )
+        )
+        if declared is not None and declared != derived:
+            raise ValueError(
+                f"TPU_RAIDEN_PRODUCER_STAGE_LAYERS={text!r} does not match this "
+                f"pipeline's layer split {','.join(map(str, derived))} "
+                f"({num_layers} layers over {pp_size} stages)"
+            )
+        return derived, int(get_pp_group().rank_in_group)
+
+    def _raiden_glm_draft_layers(self) -> int:
+        """MTP draft layers this deployment caches after the target's layers.
+
+        vLLM's MTP proposer builds the checkpoint's num_nextn_predict_layers
+        draft layers, numbered from num_hidden_layers on. Without a speculative
+        config there are none; a draft of another kind is taken to add no GLM
+        pools. Admission checks the result against the pools it tagged.
+        """
+        spec = getattr(self.vllm_config, "speculative_config", None)
+        if spec is None or "mtp" not in str(getattr(spec, "method", "") or ""):
+            return 0
+        return self._model_config_int("num_nextn_predict_layers", 0)
+
+    def _raiden_expected_pool_tag_layers(
+        self, stage_layer_counts: tuple[int, ...]
+    ) -> dict[str, tuple[int, ...]]:
+        """Every per-stage tag's layer list, as the model config gives it.
+
+        Built from the stage partition, vLLM's indexer rule over the model
+        config and the MTP draft layer count, for the stages this leg does not
+        hold too, so every leg can declare the same whole table.
+        """
+        from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+        model_config = self.vllm_config.model_config
+        hf_config = model_config.hf_config
+        if hf_config is None:
+            hf_config = model_config
+        text_config = getattr(hf_config, "text_config", hf_config)
+        num_target = sum(stage_layer_counts)
+        num_draft = self._raiden_glm_draft_layers()
+        return rpm.glm_stage_tag_layers(
+            stage_layer_counts,
+            indexer_layers=rpm.glm_indexer_layers(
+                text_config,
+                num_target_layers=num_target,
+                num_draft_layers=num_draft,
+            ),
+            num_draft_layers=num_draft,
+        )
+
     def _admit_raiden_glm_kv_cache(self, runner: TPUModelRunner) -> None:
         """Constructs Raiden engine over the GLM MLA cache classes
         (MLA latent + DSA indexer)."""
@@ -3286,6 +3414,15 @@ class TPURaidenConnectorWorker:
                     "VLLM_TPU_INDEXER_KV_CACHE_MODE=has"
                 )
             self._validate_glm_seq_along_lane_decode(topology)
+        # Per-stage tags: the stage partition. Off, the manifest call is
+        # exactly the per-layer one.
+        stages = self._raiden_pool_tag_stages()
+        stage_tag_args: dict[str, Any] = {}
+        if stages is not None:
+            stage_tag_args = {
+                "stage_layer_counts": stages[0],
+                "pipeline_stage": stages[1],
+            }
         manifest = rpm.build_glm_mla_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
@@ -3293,7 +3430,15 @@ class TPURaidenConnectorWorker:
             per_layer_tags=_use_per_layer_pool_tags(),
             indexer_seq_along_lane=indexer_seq_along_lane,
             nope_tokens_per_row=nope_tokens_per_row,
+            **stage_tag_args,
         )
+        # Every stage tag's layers as the config gives them, declared whole in
+        # the layout fingerprint; the tags this leg holds must match its pools.
+        self._raiden_pool_tag_layers = None
+        if stages is not None:
+            expected = self._raiden_expected_pool_tag_layers(stages[0])
+            rpm.check_stage_tag_layers(manifest, expected, pipeline_stage=stages[1])
+            self._raiden_pool_tag_layers = expected
         rpm.verify_storage_binding(
             manifest=manifest,
             named_kv_caches=named_kv_caches,
@@ -3321,6 +3466,14 @@ class TPURaidenConnectorWorker:
         # Per-tag (live_bytes_per_block, row_bytes) is fixed by the admitted manifest;
         # cache it here because the producer's span lowering reads it every step.
         self._stage3_row_geometry = self._measure_glm_tag_geometry(manifest)
+        if stages is not None:
+            logger.info(
+                "Raiden GLM per-stage pool tags: stage partition %s, stage %s, "
+                "%d transfer tags",
+                ",".join(str(count) for count in stages[0]),
+                "all" if stages[1] is None else stages[1],
+                len(self._stage3_row_geometry),
+            )
 
         counts = manifest.tag_counts()
         geometry = manifest.geometry_by_tag()
@@ -3717,6 +3870,7 @@ class TPURaidenConnectorWorker:
         indexer_seq_along_lane: bool = False,
         nope_tokens_per_row: int = 1,
         rope_half_split: tuple[bool, bool] = (False, False),
+        pool_tag_layers: dict[str, tuple[int, ...]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
@@ -3727,6 +3881,11 @@ class TPURaidenConnectorWorker:
         # SEQ_ALONG_LANE indexer is then declared instead, so a packed-row peer
         # never pairs with it. A DCP identity peer holds every layer, and its
         # indexer layout (packed rows or SEQ_ALONG_LANE) must match.
+        # Per-stage tags (which refine per-layer tags) also declare every stage
+        # tag's layer list; without them nothing is added.
+        stage_tags: dict[str, Any] = {}
+        if pool_tag_layers is not None:
+            stage_tags["pool_tag_layers"] = pool_tag_layers
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
@@ -3735,6 +3894,7 @@ class TPURaidenConnectorWorker:
             nope_tokens_per_row=nope_tokens_per_row,
             mla_rope_half_split=rope_half_split[0],
             indexer_rope_half_split=rope_half_split[1],
+            **stage_tags,
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
@@ -3798,6 +3958,7 @@ class TPURaidenConnectorWorker:
                     if _raiden_glm_dcp_identity()
                     else _glm_rope_half_split(getattr(self.runner, "model", None))
                 ),
+                pool_tag_layers=self._raiden_pool_tag_layers,
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -4826,8 +4987,8 @@ class TPURaidenConnectorWorker:
                 if tag == "dsa.idx" and _use_per_layer_pool_tags():
                     continue
                 raise RuntimeError(f"Stage-3 GLM manifest is missing tag {tag!r}")
-            # One entry per exact pool tag: the class tag, or one per layer
-            # under per-layer tags.
+            # One entry per exact pool tag: the class tag, one per layer under
+            # per-layer tags, or one per stage under per-stage tags.
             for pool in manifest.pools_of_class(tag):
                 (region,) = pool.regions
                 result.setdefault(
