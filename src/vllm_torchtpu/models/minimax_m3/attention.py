@@ -351,12 +351,45 @@ def extend_index_q_columns(attn: "MiniMaxM3SparseAttention") -> None:
     extra, extra_scale = extra_index_q_columns(
         cols, scales, attn.index_q_own_head, attn.kv_head_replicas
     )
+    extra_scale = extra_scale.to(scale.dtype).to(device)
+    if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE:
+        # Its own [K, (H - 1) * D] GEMM on split-window steps only; the qkv
+        # GEMM keeps its weight.
+        attn.index_q_extra_proj = _IndexQExtraProj(
+            extra.to(device).contiguous(), extra_scale, lin
+        )
+        if device.type == "tpu":
+            synchronize_tensors(
+                [attn.index_q_extra_proj.weight, attn.index_q_extra_proj.weight_scale]
+            )
+        return
     weight = torch.cat([w, extra.to(device)], dim=1)
-    new_scale = torch.cat([scale, extra_scale.to(scale.dtype).to(device)])
+    new_scale = torch.cat([scale, extra_scale])
     replace_parameter(lin, "weight", nn.Parameter(weight, requires_grad=False))
     replace_parameter(lin, "weight_scale", nn.Parameter(new_scale, requires_grad=False))
     if device.type == "tpu":
         synchronize_tensors([lin.weight, lin.weight_scale])
+
+
+class _IndexQExtraProj(nn.Module):
+    """TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE: the other index heads'
+    index_q columns as their own e4m3 linear, run through qkv_proj's quant
+    method (same paths, same per-column math)."""
+
+    def __init__(self, weight: torch.Tensor, scale: torch.Tensor, qkv_proj: nn.Module):
+        super().__init__()
+        self.weight = nn.Parameter(weight, requires_grad=False)
+        self.weight_scale = nn.Parameter(scale, requires_grad=False)
+        self.prefix = qkv_proj.prefix.replace("qkv_proj", "index_q_extra_proj")
+        setattr(self, WEIGHT_FLIPPED_ATTR, True)
+        object.__setattr__(self, "quant_method", qkv_proj.quant_method)
+
+    def forward(
+        self, hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        if isinstance(hidden_states, tuple):
+            return self.quant_method.apply_e4m3_rows(self, *hidden_states)
+        return self.quant_method.apply(self, hidden_states)
 
 
 def extend_all_index_q_columns(root: nn.Module) -> int:
@@ -375,12 +408,19 @@ def extend_all_index_q_columns(root: nn.Module) -> int:
         )
         logger.warning(
             "TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL=1: %d layers compute all %d index heads' "
-            "index_q locally (qkv_proj +%d columns, %s; own head %d) for split "
+            "index_q locally (%s +%d columns, %s; own head %d) for split "
             "steps of %d..%d tokens, no index_q TP all-gather.",
             count,
             m.index_q_extra_heads + 1,
+            "separate GEMM" if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE else "qkv_proj",
             m.index_q_extra_heads * m.head_dim,
-            tuple(m.qkv_proj.weight.shape),
+            tuple(
+                (
+                    m.index_q_extra_proj
+                    if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE
+                    else m.qkv_proj
+                ).weight.shape
+            ),
             m.index_q_own_head,
             max(1, envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MIN_TOKENS),
             envs.TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS,
@@ -627,8 +667,14 @@ class MiniMaxM3SparseAttention(nn.Module):
                     "head per rank."
                 )
         norm_rope_args = (self.num_heads, self.num_kv_heads, self.head_dim, eps)
+        # Fused (default): qkv_proj always carries the extra columns.
+        # TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE: only the local op's
+        # input does (qkv + the separate GEMM's columns).
+        fused_extra = (
+            0 if envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE else self.index_q_extra_heads
+        )
         self.norm_rope_op = get_qk_norm_rope_op(
-            *norm_rope_args, self.q_head_major, self.index_q_extra_heads
+            *norm_rope_args, self.q_head_major, fused_extra
         )
         self.norm_rope_local_op = None
         if self.index_q_extra_heads:
@@ -717,8 +763,14 @@ class MiniMaxM3SparseAttention(nn.Module):
         local = self.norm_rope_local_op is not None and index_q_local_window(
             num_tokens
         )
+        qkv_in = qkv
+        if local and envs.TPU_MINIMAX_M3_MSA_INDEX_Q_LOCAL_SEPARATE:
+            if isinstance(hidden_states, (torch.Tensor, tuple)):
+                qkv_in = torch.cat([qkv, self.index_q_extra_proj(hidden_states)], dim=1)
+            else:  # precomputed qkv / SP row pieces: the all-gather path
+                local = False
         heads = norm_rope_heads(
-            qkv,
+            qkv_in,
             positions,
             self.num_heads,
             self.num_kv_heads,
