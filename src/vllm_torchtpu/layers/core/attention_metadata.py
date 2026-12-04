@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -39,6 +40,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -692,6 +696,225 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
 
 
+# VLLM_TPU_BLOCK_TABLE_STAGE_INC: with the flag on, the BlockTable patch below
+# records, per BlockTable, the rows each mutation touched (`_q38_dirty`;
+# `_q38_dirty_all` after clear()), so the staged pack can copy just those rows.
+# Read at import; tests set the module globals.
+_STAGE_INC = envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC
+_STAGE_INC_CHECK = [envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK]
+_STAGE_INC_STATS = {"inc": 0, "full": 0, "rows": 0, "logged": False}
+_INC_LOG_EVERY = 10000
+
+
+def _mark_rows(bt: Any, *rows: int) -> None:
+    dirty = bt.__dict__.get("_q38_dirty")
+    if dirty is None:
+        dirty = bt._q38_dirty = set()
+    dirty.update(int(r) for r in rows)
+
+
+def _patch_block_table_cls_dirty(block_table_cls: Any) -> None:
+    if getattr(block_table_cls, "_q38_dirty_patch", False):
+        return
+
+    def track_if_blocks(orig):
+        @functools.wraps(orig)
+        def append_row(self, block_ids, row_idx):
+            if len(block_ids) and _STAGE_INC:
+                _mark_rows(self, row_idx)
+            return orig(self, block_ids, row_idx)
+
+        return append_row
+
+    def track(orig, rows_of):
+        @functools.wraps(orig)
+        def wrapper(self, *args, **kwargs):
+            if _STAGE_INC:
+                rows = rows_of(*args, **kwargs)
+                if rows is None:
+                    self._q38_dirty_all = True
+                else:
+                    _mark_rows(self, *rows)
+            return orig(self, *args, **kwargs)
+
+        return wrapper
+
+    # The rows each mutation writes (move_row also clears its source row).
+    rows_of = {
+        "add_row": lambda block_ids, row_idx: (row_idx,),
+        "clear_row": lambda row_idx: (row_idx,),
+        "move_row": lambda src, tgt: (src, tgt),
+        "swap_row": lambda src, tgt: (src, tgt),
+        "clear": lambda: None,
+    }
+    block_table_cls.append_row = track_if_blocks(block_table_cls.append_row)
+    for name in ("add_row", "clear_row", "move_row", "swap_row", "clear"):
+        setattr(
+            block_table_cls,
+            name,
+            track(getattr(block_table_cls, name), rows_of[name]),
+        )
+    block_table_cls._q38_dirty_patch = True
+
+
+def _install_block_table_dirty_tracking() -> None:
+    try:
+        from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+            BlockTable as VendoredBlockTable,
+        )
+
+        _patch_block_table_cls_dirty(VendoredBlockTable)
+    except ImportError:
+        pass
+    try:
+        from vllm.v1.worker.block_table import BlockTable as UpstreamBlockTable
+
+        _patch_block_table_cls_dirty(UpstreamBlockTable)
+    except ImportError:
+        pass
+
+
+_install_block_table_dirty_tracking()
+
+
+def _inc_upload(flat: torch.Tensor, device: Any) -> torch.Tensor:
+    """The staged block-table H2D, used by the full and the incremental pack
+    alike (tests swap it for a copy so a stale reused upload is visible on CPU)."""
+    return flat.to(device, non_blocking=True)
+
+
+def _inc_geometry(ctx, entries, num_reqs_padded, table_geom, scratch):
+    """Everything the scratch's current contents depend on besides the rows."""
+    return (
+        tuple(id(bt) for _, bt, _ in entries),
+        ctx.start_index,
+        ctx.num_reqs,
+        num_reqs_padded,
+        tuple(table_geom),
+        scratch.data_ptr(),
+    )
+
+
+def _clear_marks(entries) -> None:
+    for _, bt, _ in entries:
+        d = bt.__dict__
+        if d.get("_q38_dirty"):
+            d["_q38_dirty"].clear()
+        d.pop("_q38_dirty_all", None)
+
+
+def _check_against_full(ctx, entries, num_reqs_padded, flat) -> None:
+    """VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: rebuild the full pack and require
+    the incremental scratch to match it byte for byte."""
+    ref = torch.zeros_like(flat)
+    offset = 0
+    for _, block_table_obj, target_num_blocks in entries:
+        rows = ref[offset : offset + num_reqs_padded * target_num_blocks].view(
+            num_reqs_padded, target_num_blocks
+        )
+        rows[: ctx.num_reqs] = block_table_obj.get_cpu_tensor()[
+            ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+        ]
+        offset += num_reqs_padded * target_num_blocks
+    if not torch.equal(ref, flat):
+        bad = int((ref != flat).sum())
+        raise RuntimeError(
+            f"BT-INC: incremental block-table pack differs from the full pack in "
+            f"{bad} entries (a block-table write bypassed BlockTable's methods?); "
+            "unset VLLM_TPU_BLOCK_TABLE_STAGE_INC"
+        )
+
+
+def _pack_incremental(runner, ctx, entries, num_reqs_padded, flat, geom):
+    """BT-INC: the scratch still holds the previous pack of this exact geometry,
+    so copy only the rows mutated since then and upload once (or reuse the
+    previous upload when none of this chunk's rows changed). Returns None to
+    fall back to the full pack."""
+    state = runner.__dict__.get("_bt_inc_state")
+    if (
+        ctx.position_ids_override is not None
+        or state is None
+        or state[0] is None
+        or state[0] != geom
+    ):
+        return None
+    if any(bt.__dict__.get("_q38_dirty_all") for _, bt, _ in entries):
+        return None
+    lo, hi = ctx.start_index, ctx.start_index + ctx.num_reqs
+    copied = 0
+    offset = 0
+    for _, bt, width in entries:
+        dirty = bt.__dict__.get("_q38_dirty")
+        if dirty:
+            source = bt.get_cpu_tensor()
+            for row in dirty:
+                if lo <= row < hi:
+                    base = offset + (row - lo) * width
+                    flat[base : base + width] = source[row, :width]
+                    copied += 1
+        offset += num_reqs_padded * width
+    _clear_marks(entries)
+    if _STAGE_INC_CHECK[0] > 0:
+        _STAGE_INC_CHECK[0] -= 1
+        _check_against_full(ctx, entries, num_reqs_padded, flat)
+    staged_dev = _inc_upload(flat, runner.device) if copied else state[1]
+    runner._bt_inc_state = (geom, staged_dev)
+    st = _STAGE_INC_STATS
+    st["inc"] += 1
+    st["rows"] += copied
+    if not st["logged"] or st["inc"] % _INC_LOG_EVERY == 0:
+        st["logged"] = True
+        logger.info(
+            "Block-table staging: incremental (VLLM_TPU_BLOCK_TABLE_STAGE_INC=1): "
+            "%d incremental packs, %d full, %d rows copied",
+            st["inc"],
+            st["full"],
+            st["rows"],
+        )
+    return staged_dev
+
+
+def _pack_and_upload_inc(runner, ctx, entries, num_reqs_padded):
+    """Pack and upload using a persistent CPU scratch buffer for BT-INC."""
+    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+    scratch = runner.__dict__.get("_block_table_stage_cpu")
+    if scratch is None or scratch.numel() < total:
+        scratch = torch.zeros(
+            (total,), dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
+        )
+        runner._block_table_stage_cpu = scratch
+    flat = scratch[:total]
+    table_geom = tuple((num_reqs_padded, tnb) for _, _, tnb in entries)
+    inc_geom = _inc_geometry(ctx, entries, num_reqs_padded, table_geom, scratch)
+    staged = _pack_incremental(runner, ctx, entries, num_reqs_padded, flat, inc_geom)
+    if staged is not None:
+        return staged
+    flat.zero_()
+
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
+        offset = 0
+        for _, block_table_obj, target_num_blocks in entries:
+            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                num_reqs_padded, target_num_blocks
+            )
+            source = block_table_obj.get_cpu_tensor()
+            rows[: ctx.num_reqs] = source[
+                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+            ]
+            offset += num_reqs_padded * target_num_blocks
+
+    staged_dev = _inc_upload(flat, runner.device)
+    runner._bt_inc_state = (
+        inc_geom if ctx.position_ids_override is None else None,
+        staged_dev,
+    )
+    _clear_marks(entries)
+    _STAGE_INC_STATS["full"] += 1
+    return staged_dev
+
+
 def _pack_and_upload(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
@@ -700,6 +923,8 @@ def _pack_and_upload(
 ) -> torch.Tensor:
     """Pack participating groups' block-table rows into one CPU buffer and
     stage a single non-blocking H2D upload."""
+    if _STAGE_INC:
+        return _pack_and_upload_inc(runner, ctx, entries, num_reqs_padded)
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
     # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
     # drains, so a later chunk or draft walk must not refill a shared scratch

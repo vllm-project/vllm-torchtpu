@@ -269,6 +269,12 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
+        "patch_newreq_blkarr",
+        "patch_preproc_in_wait",
+        "patch_defer_fin",
+        "patch_fanin_late",
+        "patch_admit_off",
+        "patch_kv_cache_manager_for_twins",
         "_patch_vllm_merge_multimodal_embeddings",
     ]
     assert stages["platform_activation"] == (

@@ -240,6 +240,9 @@ if TYPE_CHECKING:
     VLLM_TPU_CPU_PROBE_S: float = 0.0
     VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
     VLLM_TPU_KVL_INWAIT: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
+    VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
+    VLLM_TPU_KV_TWIN_GROUPS: bool = False
 
 
 def env_with_choices(
@@ -1492,6 +1495,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (token copy, message queue, Stage-3 admission collective) and run the
     # step's Stage-3 submit pass before deferred repacks. Host-only.
     "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
+    # Incremental block-table staging (layers/core/attention_metadata.py):
+    # track dirty rows per BlockTable and pack only mutated rows when geometry
+    # is unchanged.
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC": env_bool(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC", default=False
+    ),
+    # Compare each of the first N incremental packs with a full pack and raise
+    # on any difference (0 = off).
+    "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK": env_nonnegative_int(
+        "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK", 0
+    ),
+    # KV cache groups of one class skip per-request coordinator work when the
+    # class's representative group did nothing (core/kv_twin_groups.py).
+    "VLLM_TPU_KV_TWIN_GROUPS": env_bool("VLLM_TPU_KV_TWIN_GROUPS", default=False),
 }
 
 
