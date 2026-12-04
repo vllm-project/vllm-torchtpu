@@ -90,6 +90,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_QKV: bool = False
     TPU_MINIMAX_M3_FUSED_RESIDUAL_AR_FOLD: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
+    TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -1053,6 +1054,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # precedence over TPU_MINIMAX_M3_FP8_SPLIT_BF16. Default off.
     "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM": env_bool(
         "TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM", default=False
+    ),
+    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM's VMEM-weight dot for more split-e4m3
+    # linears: comma-separated module-name suffixes, each optionally limited
+    # to token buckets of lo..hi rows with "@lo-hi" (e.g.
+    # "qkv_proj@48-96,o_proj@32-48"; a bare suffix also matches the dense and
+    # draft MLPs, "shared_experts.down_proj" only the shared expert), each
+    # taken where its call fits the same 32 MiB limit; same values. "name@lo"
+    # means lo rows and up; under TPU_MINIMAX_M3_FP8_SPLIT_BF16 a listed
+    # linear's XLA-split buckets keep the bf16 split. A listed qkv_proj keeps
+    # TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM in its other buckets. "" (default)
+    # leaves only the QKV flag.
+    "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
     ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small
