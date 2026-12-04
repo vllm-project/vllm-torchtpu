@@ -154,6 +154,31 @@ def test_fused_opt_matches_unfused_bitwise(opt, ctx):
     _run("fp4", ctx, "8" if "700" in ctx else "0", "0", "shared,maxfree,opt=" + opt)
 
 
+# Contexts whose tiles' rank unions hold 25-38 pages: tiles of two groups.
+_WIDE_UNIONS = "12000,9000,15000,7000"
+
+
+@pytest.mark.parametrize("ctx", ["6000,2600,4100,900", _WIDE_UNIONS])
+def test_fused_opt_k16_levers_match_unfused_bitwise(ctx):
+    """TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT "rls" + "one" (the attention body's
+    u32 page read and one body per width, so the last group of a tile of
+    several runs at its own width): still bit for bit the unfused call's."""
+    _run("fp4", ctx, "0", "0", "shared,maxfree,opt=pair+rows+mt+rls+one")
+
+
+def test_fused_opt_g32_close_to_unfused():
+    """"g32" (32-page groups): tiles of 25-32 pages run one group instead of
+    two, so the sums round differently; within bf16 rounding of the unfused
+    call."""
+    _run("fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+g32")
+
+
+def test_fused_opt_g32_bitwise_below_24_pages():
+    """With every union under 25 pages "g32" runs the same groups and widths:
+    bit for bit."""
+    _run("fp4", "5000,3000,4100,900", "0", "0", "shared,maxfree,opt=pair+rows+mt+g32")
+
+
 def test_fused_opt_rows_mutation_detected():
     """A wrong page through the table-row ring changes the fused output: the
     "rows" call really reads its pages through the ring."""
@@ -164,6 +189,7 @@ def test_fused_opt_parse():
     assert msa_dcp_fused.fused_opt("") == frozenset()
     assert msa_dcp_fused.fused_opt("pair+rows") == {"pair", "rows"}
     assert msa_dcp_fused.fused_opt("pair+rows+mt") == {"pair", "rows", "mt"}
+    assert msa_dcp_fused.fused_opt("pair+rls+one+g32") == {"pair", "rls", "one", "g32"}
     with pytest.raises(ValueError):
         msa_dcp_fused.fused_opt("bogus")
 
