@@ -20,6 +20,7 @@ import http.client
 import http.server
 import importlib.util
 import json
+import os
 import pathlib
 import socket
 import stat
@@ -117,6 +118,7 @@ class _MockDisaggEndpoint:
         required_api_key: str | None = None,
         models_raw_body: bytes | None = None,
         serve_metrics: bool = True,
+        fail_models_if_exists: pathlib.Path | None = None,
     ):
         self.prefix = prefix
         self.model_ids = model_ids if model_ids is not None else [model_id]
@@ -124,6 +126,7 @@ class _MockDisaggEndpoint:
         self.required_api_key = required_api_key
         self.models_raw_body = models_raw_body
         self.serve_metrics = serve_metrics
+        self.fail_models_if_exists = fail_models_if_exists
         self.requests: list[tuple[str, str]] = []
         self.seen_auth_headers: list[str | None] = []
         endpoint = self
@@ -169,6 +172,12 @@ class _MockDisaggEndpoint:
                         "text/plain",
                     )
                 elif self.path == f"{endpoint.prefix}/v1/models":
+                    if (
+                        endpoint.fail_models_if_exists is not None
+                        and endpoint.fail_models_if_exists.exists()
+                    ):
+                        self._send(503, b'{"error":"server down"}', "application/json")
+                        return
                     if endpoint.models_raw_body is not None:
                         self._send(200, endpoint.models_raw_body, "application/json")
                         return
@@ -395,19 +404,31 @@ def test_agentx_eval_client_remote_url_and_schema_normalization(
     assert ("POST", "/gw/v1/chat/completions") in endpoint.requests
 
     # kimi_vendor_eval.py's exact_match,strict-match (hyphen) is copied to
-    # acc,none so check_regression.load_eval_results() reads it. Its constant
-    # 0.0 stderr is not copied: it is not a measurement.
-    schema_res = json.loads(
-        (results_dir / "results_kimi_tool_call_schema_full.json").read_text()
-    )
+    # acc,none in gate/results_<suite>.json so check_regression.load_eval_results
+    # reads only normalized files without racing raw per-suite outputs. Its
+    # constant 0.0 stderr is not copied: it is not a measurement.
+    gate_dir = results_dir / "gate"
+    gate_file = gate_dir / "results_kimi_tool_call_schema_full.json"
+    assert not (results_dir / "results_kimi_tool_call_schema_full.json").exists()
+    schema_res = json.loads(gate_file.read_text())
     assert schema_res["results"]["kimi_tool_call_schema_full"] == {
         "exact_match,strict-match": 0.965,
         "exact_match_stderr,strict-match": 0.0,
         "acc,none": 0.965,
     }
 
+    # Even if a copy (e.g. downloaded from GCS) gives the raw vendor file a
+    # newer mtime than the normalized file, gating on results_dir/gate keeps
+    # the normalized acc,none entry.
+    raw_files = list(
+        (results_dir / "kimi_tool_call_schema_full").rglob("results_kimi_vendor_*.json")
+    )
+    assert len(raw_files) == 1
+    newer_mtime = gate_file.stat().st_mtime + 3600
+    os.utime(raw_files[0], (newer_mtime, newer_mtime))
+
     check_reg = _load_module("check_reg_r2", _CHECK_REG_SCRIPT)
-    loaded = check_reg.load_eval_results(results_dir)
+    loaded = check_reg.load_eval_results(gate_dir)
     assert loaded["kimi_tool_call_schema_full"] == {"acc,none": 0.965}
     gate = check_reg.check_eval(
         loaded,
@@ -442,8 +463,8 @@ def test_agentx_eval_client_drains_between_suites_on_endpoint_without_metrics(
     assert proc.returncode == 0, _output(proc)
     assert ("GET", "/metrics") in endpoint.requests
     assert "did not drain" not in proc.stdout
-    assert (results_dir / "results_gsm8k.json").exists()
-    assert (results_dir / "results_kimi_tool_call_schema.json").exists()
+    assert (results_dir / "gate" / "results_gsm8k.json").exists()
+    assert (results_dir / "gate" / "results_kimi_tool_call_schema.json").exists()
 
 
 @pytest.mark.parametrize("suite", ["bogus", "mmlu_pro"])
@@ -515,11 +536,14 @@ def test_agentx_eval_client_fails_and_removes_stale_results_json(
     ix, env = _client_env(tmp_path)
     _write_run_eval_stub(ix, None, rc=rc)
     results_dir = tmp_path / "eval_results_stale"
-    results_dir.mkdir()
-    stale_file = results_dir / "results_gsm8k.json"
-    stale_file.write_text(
-        json.dumps({"results": {"gsm8k": {"exact_match,strict-match": 0.99}}})
+    (results_dir / "gate").mkdir(parents=True)
+    stale_gate_file = results_dir / "gate" / "results_gsm8k.json"
+    stale_legacy_file = results_dir / "results_gsm8k.json"
+    stale_payload = json.dumps(
+        {"results": {"gsm8k": {"exact_match,strict-match": 0.99, "acc,none": 0.99}}}
     )
+    stale_gate_file.write_text(stale_payload)
+    stale_legacy_file.write_text(stale_payload)
 
     proc = _run_client(
         [
@@ -534,11 +558,159 @@ def test_agentx_eval_client_fails_and_removes_stale_results_json(
         env,
     )
     assert proc.returncode == 1
-    assert not stale_file.exists()
+    assert not stale_gate_file.exists()
+    assert not stale_legacy_file.exists()
     summary = (results_dir / "summary.md").read_text()
     assert "### gsm8k: FAIL (eval rc=1, validate rc=0)" in summary
     if error is not None:
         assert error in proc.stderr
+
+
+def _seed_stale_suite(results_dir: pathlib.Path, suite: str) -> None:
+    """Populate stale gate, legacy, and raw per-suite files for ``suite``."""
+    payload = json.dumps({"results": {suite: {"acc,none": 0.99}}})
+    (results_dir / "gate").mkdir(parents=True, exist_ok=True)
+    (results_dir / "gate" / f"results_{suite}.json").write_text(payload)
+    (results_dir / f"results_{suite}.json").write_text(payload)
+    raw_dir = results_dir / suite / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / f"results_{suite}.json").write_text(payload)
+
+
+@pytest.mark.parametrize("failure_mode", ["checkout_fail", "server_unreachable"])
+def test_agentx_eval_client_clears_stale_results_before_early_exit(
+    tmp_path, make_endpoint, failure_mode
+):
+    results_dir = tmp_path / f"early_stale_{failure_mode}"
+    _seed_stale_suite(results_dir, "gsm8k")
+    _seed_stale_suite(results_dir, "kimi_tool_call_schema")
+    _seed_stale_suite(results_dir, "kimi_tool_call_schema_full")
+
+    extra_args: list[str] = []
+    if failure_mode == "checkout_fail":
+        endpoint = make_endpoint()
+        server_url = endpoint.url
+        env = {
+            **_TOPOLOGY_ENV,
+            "PATH": "/usr/bin:/bin",
+            "AGENTX_SCRATCH_DIR": str(tmp_path / "empty_scratch"),
+        }
+        # Abbreviated commit ref fails inside ix_checkout before the suite loop.
+        extra_args = ["--ix-ref", "deadbeef"]
+        expected_rc = 2
+    else:
+        server_url = f"http://127.0.0.1:{_free_port()}"
+        _, env = _client_env(tmp_path)
+        expected_rc = 1
+
+    proc = _run_client(
+        [
+            "--suites",
+            "gsm8k,kimi_tool_call_schema",
+            "--server-url",
+            server_url,
+            *_REQUIRED_ARGS,
+            "--results-dir",
+            str(results_dir),
+            *extra_args,
+        ],
+        env,
+    )
+    assert proc.returncode == expected_rc, _output(proc)
+    for cleared in ("gsm8k", "kimi_tool_call_schema"):
+        assert not (results_dir / "gate" / f"results_{cleared}.json").exists()
+        assert not (results_dir / f"results_{cleared}.json").exists()
+        assert not (results_dir / cleared).exists()
+    # Unlisted suites stay untouched.
+    assert (results_dir / "gate" / "results_kimi_tool_call_schema_full.json").exists()
+
+
+def test_agentx_eval_client_clears_stale_later_suites_when_server_dies_mid_loop(
+    tmp_path, make_endpoint
+):
+    kill_marker = tmp_path / "kill_server"
+    endpoint = make_endpoint(fail_models_if_exists=kill_marker)
+    ix, env = _client_env(tmp_path)
+    (ix / "benchmarks" / "benchmark_lib.sh").write_text(
+        f"""#!/bin/bash
+run_eval() {{
+    mkdir -p "$EVAL_RESULT_DIR"
+    cat > "$EVAL_RESULT_DIR/results_gsm8k.json" << 'JSON'
+{{
+  "results": {{
+    "gsm8k": {{
+      "exact_match,flexible-extract": 0.92,
+      "exact_match_stderr,flexible-extract": 0.01
+    }}
+  }}
+}}
+JSON
+    touch "{kill_marker}"
+}}
+"""
+    )
+    results_dir = tmp_path / "mid_loop_stale"
+    for suite in ("gsm8k", "kimi_tool_call_schema", "kimi_tool_call_schema_full"):
+        _seed_stale_suite(results_dir, suite)
+
+    proc = _run_client(
+        [
+            "--suites",
+            "gsm8k,kimi_tool_call_schema,kimi_tool_call_schema_full",
+            "--server-url",
+            endpoint.url,
+            *_REQUIRED_ARGS,
+            "--results-dir",
+            str(results_dir),
+        ],
+        env,
+    )
+    assert proc.returncode == 1, _output(proc)
+    assert "FATAL: server down before kimi_tool_call_schema" in proc.stdout
+    assert (results_dir / "gate" / "results_gsm8k.json").exists()
+    # Neither the broken suite nor the never-reached third suite retains stale
+    # gate files or raw folders.
+    for skipped in ("kimi_tool_call_schema", "kimi_tool_call_schema_full"):
+        assert not (results_dir / "gate" / f"results_{skipped}.json").exists()
+        assert not (results_dir / f"results_{skipped}.json").exists()
+        assert not (results_dir / skipped).exists()
+
+
+def test_agentx_eval_client_gsm8k_limit_skips_gate_file_and_clears_stale(
+    tmp_path, make_endpoint
+):
+    endpoint = make_endpoint()
+    _, env = _client_env(tmp_path)
+    results_dir = tmp_path / "gsm8k_smoke_results"
+    _seed_stale_suite(results_dir, "gsm8k")
+
+    proc = _run_client(
+        [
+            "--suites",
+            "gsm8k,kimi_tool_call_schema",
+            "--gsm8k-limit",
+            "8",
+            "--server-url",
+            endpoint.url,
+            *_REQUIRED_ARGS,
+            "--results-dir",
+            str(results_dir),
+        ],
+        env,
+    )
+    assert proc.returncode == 0, _output(proc)
+    assert not (results_dir / "gate" / "results_gsm8k.json").exists()
+    assert not (results_dir / "results_gsm8k.json").exists()
+    assert (results_dir / "gsm8k" / "eval.log").exists()
+    summary = (results_dir / "summary.md").read_text()
+    assert "### gsm8k: PASS - limit 8, a smoke, not the gate" in summary
+    # Vendor suites ignore --gsm8k-limit and still write their gate file.
+    assert (results_dir / "gate" / "results_kimi_tool_call_schema.json").exists()
+
+    check_reg = _load_module("check_reg_smoke", _CHECK_REG_SCRIPT)
+    loaded = check_reg.load_eval_results(results_dir / "gate")
+    assert "gsm8k" not in loaded
+    assert loaded["kimi_tool_call_schema"] == {"acc,none": 0.965}
 
 
 def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_endpoint):
@@ -562,6 +734,7 @@ def test_agentx_eval_client_fails_when_results_lack_the_suite(tmp_path, make_end
     )
     assert proc.returncode == 1
     assert "does not contain a valid accuracy metric" in proc.stderr
+    assert not (results_dir / "gate" / "results_kimi_tool_call_schema.json").exists()
     assert not (results_dir / "results_kimi_tool_call_schema.json").exists()
 
 
@@ -590,36 +763,209 @@ def test_agentx_eval_client_fails_fast_when_forwarder_exits_early(
     assert "exited before binding a port" in proc.stdout
 
 
+def _install_tracing_run_eval(
+    ix: pathlib.Path, lm_eval_record: pathlib.Path, port_record: pathlib.Path
+) -> None:
+    """Write a run_eval stub that mimics InferenceX's set -x api_key tracing."""
+    (ix / "benchmarks" / "benchmark_lib.sh").write_text(
+        f"""#!/bin/bash
+run_eval() {{
+    local port=""
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --port) port="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    printf '%s\\t%s\\t%s\\n' \\
+        "$port" "${{OPENAI_API_KEY:-}}" "${{_UPSTREAM_API_KEY:-}}" >> "{port_record}"
+    (
+        set -x
+        printf '%s\\n' \\
+            "lm_eval" "--model_args" "api_key=${{OPENAI_API_KEY:-}}" \\
+            >> "{lm_eval_record}"
+    )
+    curl -sf --max-time 10 -H "Authorization: Bearer ${{OPENAI_API_KEY:-}}" \\
+        "http://127.0.0.1:${{port}}/v1/models" >/dev/null || return 1
+    mkdir -p "${{EVAL_RESULT_DIR:-.}}"
+    if [[ "${{EVAL_FRAMEWORK:-}}" == "kimi-vendor" ]]; then
+        local sse
+        sse=$(curl -sfN --max-time 10 -H "Content-Type: application/json" \\
+            -H "Authorization: Bearer ${{OPENAI_API_KEY:-}}" \\
+            -d '{{"model":"m","messages":[],"stream":true}}' \\
+            "http://127.0.0.1:${{port}}/v1/chat/completions") || return 1
+        [[ "$sse" == *"[DONE]"* ]] || return 1
+        cat > "${{EVAL_RESULT_DIR:-.}}/results_kimi_vendor_20260401_120000.json" << JSON
+{{
+  "results": {{
+    "${{EVAL_SUITE}}": {{
+      "exact_match,strict-match": 0.965,
+      "exact_match_stderr,strict-match": 0.0
+    }}
+  }}
+}}
+JSON
+    else
+        cat > "${{EVAL_RESULT_DIR:-.}}/results_gsm8k.json" << 'JSON'
+{{
+  "results": {{
+    "gsm8k": {{
+      "exact_match,flexible-extract": 0.92,
+      "exact_match_stderr,flexible-extract": 0.01
+    }}
+  }}
+}}
+JSON
+    fi
+}}
+"""
+    )
+
+
 def test_agentx_eval_client_preserves_openai_api_key_for_auth_gateway(
     tmp_path, make_endpoint
 ):
+    secret = "gw-secret-key"
     endpoint = make_endpoint(
         prefix="/gw",
         model_id="moonshotai/Kimi-K3",
-        required_api_key="gw-secret-key",
+        required_api_key=secret,
     )
-    ix, env = _client_env(tmp_path, OPENAI_API_KEY="gw-secret-key")
-    # InferenceX's runtime_settings.sh resets OPENAI_API_KEY=EMPTY; the
-    # server_alive probes after it would get a 401 unless the key is restored.
+    ix, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
+    # InferenceX's runtime_settings.sh resets OPENAI_API_KEY=EMPTY. Keep that
+    # placeholder in run_eval so set -x never logs the gateway secret while
+    # _curl_api and loopback_forwarder.py still authenticate every request.
     (ix / "benchmarks" / "runtime_settings.sh").write_text(
         "#!/bin/bash\nexport OPENAI_API_KEY=EMPTY\n"
+    )
+    lm_eval_record = tmp_path / "lm_eval.argv"
+    port_record = tmp_path / "run_eval.env"
+    _install_tracing_run_eval(ix, lm_eval_record, port_record)
+    results_dir = tmp_path / "auth_results"
+
+    proc = _run_client(
+        [
+            "--suites",
+            "kimi_tool_call_schema,kimi_tool_call_schema_full",
+            "--server-url",
+            endpoint.url,
+            *_REQUIRED_ARGS,
+            "--results-dir",
+            str(results_dir),
+        ],
+        env,
+    )
+    assert proc.returncode == 0, _output(proc)
+    assert ("GET", "/gw/metrics") in endpoint.requests
+    assert ("POST", "/gw/v1/chat/completions") in endpoint.requests
+    assert endpoint.seen_auth_headers
+    assert all(h == f"Bearer {secret}" for h in endpoint.seen_auth_headers)
+
+    argv_text = lm_eval_record.read_text()
+    assert "api_key=EMPTY" in argv_text
+    assert secret not in argv_text
+    assert secret not in proc.stdout
+    assert secret not in proc.stderr
+    for suite in ("kimi_tool_call_schema", "kimi_tool_call_schema_full"):
+        eval_log = (results_dir / suite / "eval.log").read_text()
+        assert "api_key=EMPTY" in eval_log
+        assert secret not in eval_log
+        assert (results_dir / "gate" / f"results_{suite}.json").exists()
+    for line in port_record.read_text().splitlines():
+        port_seen, api_key_seen, upstream_key_seen = line.split("\t")
+        assert port_seen != str(endpoint.port)
+        assert api_key_seen == "EMPTY"
+        assert upstream_key_seen == ""
+
+
+@pytest.mark.parametrize("target_mode", ["server_url", "port"])
+def test_agentx_eval_client_authenticated_loopback_uses_forwarder_without_leaking_key(
+    tmp_path, make_endpoint, target_mode
+):
+    secret = "loopback-secret-key"
+    endpoint = make_endpoint(
+        model_id="moonshotai/Kimi-K3",
+        required_api_key=secret,
+    )
+    ix, env = _client_env(tmp_path, OPENAI_API_KEY=secret)
+    (ix / "benchmarks" / "runtime_settings.sh").write_text(
+        "#!/bin/bash\nexport OPENAI_API_KEY=EMPTY\n"
+    )
+    lm_eval_record = tmp_path / "lm_eval.argv"
+    port_record = tmp_path / "run_eval.env"
+    _install_tracing_run_eval(ix, lm_eval_record, port_record)
+    results_dir = tmp_path / f"loopback_auth_{target_mode}"
+    target_args = (
+        ["--server-url", endpoint.url]
+        if target_mode == "server_url"
+        else ["--port", str(endpoint.port)]
     )
 
     proc = _run_client(
         [
             "--suites",
-            "kimi_tool_call_schema_full",
-            "--server-url",
-            endpoint.url,
+            "gsm8k,kimi_tool_call_schema",
+            *target_args,
             *_REQUIRED_ARGS,
             "--results-dir",
-            str(tmp_path / "auth_results"),
+            str(results_dir),
         ],
         env,
     )
     assert proc.returncode == 0, _output(proc)
+    assert ("GET", "/metrics") in endpoint.requests
+    assert ("POST", "/v1/chat/completions") in endpoint.requests
     assert endpoint.seen_auth_headers
-    assert all(h == "Bearer gw-secret-key" for h in endpoint.seen_auth_headers)
+    assert all(h == f"Bearer {secret}" for h in endpoint.seen_auth_headers)
+
+    argv_text = lm_eval_record.read_text()
+    assert "api_key=EMPTY" in argv_text
+    assert secret not in argv_text
+    assert secret not in proc.stdout
+    assert secret not in proc.stderr
+    for suite in ("gsm8k", "kimi_tool_call_schema"):
+        eval_log = (results_dir / suite / "eval.log").read_text()
+        assert "api_key=EMPTY" in eval_log
+        assert secret not in eval_log
+        assert (results_dir / "gate" / f"results_{suite}.json").exists()
+    for line in port_record.read_text().splitlines():
+        port_seen, api_key_seen, upstream_key_seen = line.split("\t")
+        assert port_seen != str(endpoint.port)
+        assert api_key_seen == "EMPTY"
+        assert upstream_key_seen == ""
+
+
+def test_agentx_eval_client_save_now_uploads_gate_directory(tmp_path, make_endpoint):
+    endpoint = make_endpoint()
+    _, env = _client_env(tmp_path)
+    fake_bin = tmp_path / "bin"
+    gsutil_log = tmp_path / "gsutil.log"
+    gsutil_stub = fake_bin / "gsutil"
+    gsutil_stub.write_text(f'#!/bin/bash\necho "$*" >> "{gsutil_log}"\n')
+    gsutil_stub.chmod(gsutil_stub.stat().st_mode | stat.S_IXUSR)
+    results_dir = tmp_path / "gcs_results"
+
+    proc = _run_client(
+        [
+            "--suites",
+            "gsm8k",
+            "--server-url",
+            endpoint.url,
+            "--gcs-root",
+            "gs://example-bucket/prefix",
+            *_REQUIRED_ARGS,
+            "--results-dir",
+            str(results_dir),
+        ],
+        env,
+    )
+    assert proc.returncode == 0, _output(proc)
+    calls = gsutil_log.read_text().splitlines()
+    assert any(
+        f"cp -r {results_dir / 'gate'} gs://example-bucket/prefix/local/gcs_results/"
+        in call
+        for call in calls
+    )
 
 
 def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
@@ -650,7 +996,7 @@ def test_agentx_eval_client_gsm8k_requires_max_model_len_unless_overridden(
     )
     assert ok_proc.returncode == 0, _output(ok_proc)
     assert "served model: model-b, context 32768" in ok_proc.stdout
-    assert (results_dir / "results_gsm8k.json").exists()
+    assert (results_dir / "gate" / "results_gsm8k.json").exists()
 
 
 def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models(
@@ -675,7 +1021,7 @@ def test_agentx_eval_client_selects_and_validates_requested_model_from_v1_models
     ok_proc = _run_client([*args, "--model", "model-b"], env)
     assert ok_proc.returncode == 0, _output(ok_proc)
     assert "served model: model-b, context 65536" in ok_proc.stdout
-    assert (results_dir / "results_gsm8k.json").exists()
+    assert (results_dir / "gate" / "results_gsm8k.json").exists()
 
     bad_proc = _run_client([*args, "--model", "model-missing"], env)
     assert bad_proc.returncode == 1
@@ -715,7 +1061,7 @@ def test_agentx_eval_client_normalizes_single_task_gsm8k_variant_key(
     )
     assert proc.returncode == 0, _output(proc)
     check_reg = _load_module("check_reg_gsm8k_cot", _CHECK_REG_SCRIPT)
-    loaded = check_reg.load_eval_results(results_dir)
+    loaded = check_reg.load_eval_results(results_dir / "gate")
     assert loaded["gsm8k"] == {"acc,none": 0.91, "acc_stderr,none": 0.015}
 
 
@@ -1117,6 +1463,10 @@ def test_forwarder_substitutes_openai_api_key_when_missing_or_empty(
         resp = conn.getresponse()
         assert resp.status == 200
         resp.read()
+        conn.request("GET", "/v1/models", headers={"Authorization": "Bearer "})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        resp.read()
         conn.request(
             "GET", "/v1/models", headers={"Authorization": "Bearer explicit-caller"}
         )
@@ -1127,6 +1477,7 @@ def test_forwarder_substitutes_openai_api_key_when_missing_or_empty(
         conn.close()
 
     assert ep.seen_auth_headers == [
+        "Bearer real-gw-token",
         "Bearer real-gw-token",
         "Bearer real-gw-token",
         "Bearer explicit-caller",

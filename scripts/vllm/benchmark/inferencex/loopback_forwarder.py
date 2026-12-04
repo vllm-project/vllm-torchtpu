@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Loopback HTTP forwarder for InferenceX eval suites targeting remote URLs."""
+"""Loopback HTTP forwarder for remote or authenticated InferenceX eval targets."""
 
 from __future__ import annotations
 
@@ -161,9 +161,11 @@ def create_server(
                 if auth_key is not None:
                     parts = fwd_headers[auth_key].strip().split()
                     replace_auth = (
-                        len(parts) == 2
+                        bool(parts)
                         and parts[0].lower() == "bearer"
-                        and parts[1] == "EMPTY"
+                        and (
+                            len(parts) == 1 or (len(parts) == 2 and parts[1] == "EMPTY")
+                        )
                     )
                 if replace_auth:
                     if auth_key is not None:

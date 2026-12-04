@@ -35,20 +35,24 @@
 # at their commit with the reasoning patch, fetches the pinned verifier
 # (sha256-checked), applies their budgets, writes meta_env.json and stages the
 # results; the verdict is their validate_scores.py with their thresholds.yaml,
-# keyed by --model-prefix. The one pin here is the InferenceX ref. Every suite
-# also writes results_<suite>.json in --results-dir so check_regression.py
-# --mode eval gates them uniformly.
+# keyed by --model-prefix. The one pin here is the InferenceX ref. Every full
+# suite also writes gate/results_<suite>.json in --results-dir so
+# check_regression.py --mode eval --results-dir <results-dir>/gate reads only
+# normalized files without racing the raw per-suite outputs.
 #
-# run_eval addresses 127.0.0.1:$PORT. A loopback --server-url with a port is
-# used directly. Any other one (a remote host, https, or a path prefix) is
-# bridged by loopback_forwarder.py, which listens on a local ephemeral port;
-# AGENTX_FORWARD_TIMEOUT_SEC overrides its upstream request timeout.
+# run_eval addresses 127.0.0.1:$PORT. An unauthenticated loopback --server-url
+# with a port is used directly. Any other target (a remote host, https, a path
+# prefix, or any endpoint with a non-empty OPENAI_API_KEY) is bridged by
+# loopback_forwarder.py on a local ephemeral port so run_eval keeps
+# OPENAI_API_KEY as InferenceX sets it and never traces a gateway secret into
+# eval.log; AGENTX_FORWARD_TIMEOUT_SEC overrides its upstream request timeout.
 #
 # --eval-conc is the deployment's eval concurrency: InferenceX takes a
 # multi-node deployment's highest throughput concurrency of 16 or more, else
 # its highest (infx/matrix/generate.py); the caller derives it from its ladder.
 # --gsm8k-limit N is InferenceX's EVAL_LIMIT smoke slice, not a result the row
-# can carry; the gate is the whole split. The vendor suites ignore both.
+# can carry; the gate is the whole split, so --gsm8k-limit skips writing
+# gate/results_gsm8k.json. The vendor suites ignore both.
 #
 # AGENTX_SCRATCH_DIR (default /tmp/.agentx_scratch) holds the InferenceX
 # checkout and TMPDIR. Tests point it at a temporary directory.
@@ -133,6 +137,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCHMARKING_DIR="$(cd "$SCRIPT_DIR/../../benchmarking" && pwd)"
 ENDPOINT_URL_PY="$BENCHMARKING_DIR/endpoint_url.py"
 
+# Keep the caller's real key out of the exported environment so run_eval
+# (whose set -x traces api_key=${OPENAI_API_KEY} into eval.log, which save_now
+# uploads to GCS) only sees InferenceX's EMPTY placeholder. Only _curl_api and
+# loopback_forwarder.py use _UPSTREAM_API_KEY.
+_UPSTREAM_API_KEY="${OPENAI_API_KEY:-}"
+_UPSTREAM_API_KEY="${_UPSTREAM_API_KEY#"${_UPSTREAM_API_KEY%%[![:space:]]*}"}"
+_UPSTREAM_API_KEY="${_UPSTREAM_API_KEY%"${_UPSTREAM_API_KEY##*[![:space:]]}"}"
+[ "$_UPSTREAM_API_KEY" != "EMPTY" ] || _UPSTREAM_API_KEY=""
+unset OPENAI_API_KEY
+
 # run_eval only addresses 127.0.0.1:$PORT (benchmark_lib.sh run_lm_eval and
 # _run_kimi_tool_call_schema_eval), so PORT has to be the server's port, or the
 # forwarder's, rather than the default a bare --port would leave.
@@ -165,6 +179,14 @@ else:
         PORT="$_loopback_port"
     fi
 fi
+# Authenticated loopback servers also go through the forwarder so run_eval
+# sends Bearer EMPTY and never receives the real key in its environment.
+if [ -n "$_UPSTREAM_API_KEY" ]; then
+    NEEDS_LOCAL_FORWARDER=1
+    if [ -z "$IX_SERVER_URL" ]; then
+        IX_SERVER_URL="http://127.0.0.1:$PORT"
+    fi
+fi
 export IX_SERVER_URL
 # Where /metrics is read from to drain between suites; a P/D proxy has none.
 IX_ENGINE_URL="${IX_ENGINE_URL:-}"
@@ -180,8 +202,8 @@ IX_REF="${IX_REF:-$IX_DEFAULT_REF}"
 ix_require_topology || exit 2
 
 _curl_api() {
-    if [ -n "${OPENAI_API_KEY:-}" ]; then
-        curl -H "Authorization: Bearer ${OPENAI_API_KEY}" "$@"
+    if [ -n "$_UPSTREAM_API_KEY" ]; then
+        curl -H "Authorization: Bearer ${_UPSTREAM_API_KEY}" "$@"
     else
         curl "$@"
     fi
@@ -203,6 +225,14 @@ ix_engine_queue_depth() {
 
 mkdir -p "$RESULTS_DIR"
 RESULTS_DIR="$(cd "$RESULTS_DIR" && pwd)"
+GATE_DIR="$RESULTS_DIR/gate"
+# Remove any prior run's outputs for the requested suites right away so an
+# early exit (unreachable server, failed InferenceX checkout, or mid-loop
+# server death) cannot leave stale files for check_regression.py to pick up.
+for _suite in "${SUITE_LIST[@]}"; do
+    rm -rf "${RESULTS_DIR:?}/${_suite:?}"
+    rm -f "$GATE_DIR/results_${_suite}.json" "$RESULTS_DIR/results_${_suite}.json"
+done
 ix_set_gcs_root "$GCS_ARG"
 
 _forward_pid=""
@@ -227,11 +257,13 @@ if ! server_alive; then
     exit 1
 fi
 
-# InferenceX's run_eval addresses 127.0.0.1:$PORT directly, so bridge a remote
-# or path-prefixed --server-url onto a local ephemeral port.
+# InferenceX's run_eval addresses 127.0.0.1:$PORT directly and traces
+# OPENAI_API_KEY into eval.log, so bridge remote, path-prefixed, or
+# authenticated targets onto a local ephemeral port.
 if [ "$NEEDS_LOCAL_FORWARDER" = 1 ]; then
     _forward_port_file=$(mktemp)
-    python3 "$SCRIPT_DIR/loopback_forwarder.py" \
+    OPENAI_API_KEY="$_UPSTREAM_API_KEY" \
+        python3 "$SCRIPT_DIR/loopback_forwarder.py" \
         "$IX_SERVER_URL" "$_forward_port_file" \
         ${AGENTX_FORWARD_TIMEOUT_SEC:+--timeout "$AGENTX_FORWARD_TIMEOUT_SEC"} &
     _forward_pid=$!
@@ -247,8 +279,10 @@ if [ "$NEEDS_LOCAL_FORWARDER" = 1 ]; then
         fi
         sleep 0.1
     done
-    # PORT keeps its 8000 default until the port file appears; never probe that.
-    if [ ! -s "$_forward_port_file" ] || ! _curl_api -sf --max-time 10 "http://127.0.0.1:${PORT}/v1/models" >/dev/null; then
+    # PORT is still the upstream or default port until the port file appears;
+    # never probe that. Probe without _curl_api so forwarder auth injection is
+    # exercised too.
+    if [ ! -s "$_forward_port_file" ] || ! curl -sf --max-time 10 "http://127.0.0.1:${PORT}/v1/models" >/dev/null; then
         log "FATAL: local loopback forwarder to $IX_SERVER_URL did not come up"
         exit 1
     fi
@@ -326,19 +360,16 @@ for f in benchmarks/benchmark_lib.sh benchmarks/runtime_settings.sh \
 done
 
 # ---- InferenceX's eval library -----------------------------------------------
-# Their runtime defaults first (OPENAI_API_KEY, the endpoint-ready timeouts
-# run_eval waits with), then the library, as agentx_client.sh does for the
-# replay. The library does not touch the server when sourced. Their default
-# OPENAI_API_KEY is EMPTY, so a key the caller set for a gateway is put back.
-_SAVED_OPENAI_API_KEY="${OPENAI_API_KEY:-}"
+# Their runtime defaults first (OPENAI_API_KEY=EMPTY, the endpoint-ready
+# timeouts run_eval waits with), then the library, as agentx_client.sh does for
+# the replay. The library does not touch the server when sourced. Leave
+# OPENAI_API_KEY as InferenceX sets it; _UPSTREAM_API_KEY stays private to
+# _curl_api and loopback_forwarder.py.
 # shellcheck disable=SC1091
 source "$IX_ROOT/benchmarks/runtime_settings.sh"
 export INFMAX_CONTAINER_WORKSPACE="$IX_ROOT"
 # shellcheck disable=SC1091
 source "$IX_ROOT/benchmarks/benchmark_lib.sh"
-if [ -n "$_SAVED_OPENAI_API_KEY" ]; then
-    export OPENAI_API_KEY="$_SAVED_OPENAI_API_KEY"
-fi
 
 # What run_eval, _write_lm_eval_meta_json and validate_scores read, with the
 # names multi_node/srt_eval.sh and llm-d/server.sh hand them. The deployment's
@@ -423,6 +454,7 @@ if not ensure_check_regression_metric(metrics, copy_stderr=suite == "gsm8k"):
     sys.exit(
         f"{lm_jsons[-1]} does not contain a valid accuracy metric for {suite}"
     )
+out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(payload, indent=2) + "\n")
 ' "$suite" "$suite_dir" "$out_json" "$BENCHMARKING_DIR"
 }
@@ -437,18 +469,19 @@ FAIL=0
 for idx in "${!SUITE_LIST[@]}"; do
     suite="${SUITE_LIST[$idx]}"
     dir="$RESULTS_DIR/$suite"
+    gate_json="$GATE_DIR/results_${suite}.json"
     rm -rf "$dir"
-    rm -f "$RESULTS_DIR/results_${suite}.json"
-    mkdir -p "$dir"
+    rm -f "$gate_json" "$RESULTS_DIR/results_${suite}.json"
     log "===== $suite ($((idx+1))/${#SUITE_LIST[@]}) ====="
     if ! server_alive; then log "FATAL: server down before $suite"; FAIL=1; break; fi
+    mkdir -p "$dir"
     case "$suite" in
         gsm8k)                  export EVAL_FRAMEWORK=lm-eval; unset EVAL_SUITE ;;
         kimi_tool_call_schema*) export EVAL_FRAMEWORK=kimi-vendor EVAL_SUITE="$suite" ;;
     esac
     export EVAL_RESULT_DIR="$dir/raw"
     T0=$(date +%s)
-    ( cd "$dir" && run_eval --port "$PORT" ) > "$dir/eval.log" 2>&1
+    ( cd "$dir" && unset _UPSTREAM_API_KEY && run_eval --port "$PORT" ) > "$dir/eval.log" 2>&1
     rc=$?
     tail -25 "$dir/eval.log" | cut -c1-300
     log "$suite: run_eval rc=$rc wall $(( $(date +%s) - T0 )) s"
@@ -461,8 +494,10 @@ for idx in "${!SUITE_LIST[@]}"; do
     cat "$dir/validate.log"
 
     if [ "$rc" -eq 0 ]; then
-        if ! normalize_suite_results "$suite" "$dir" "$RESULTS_DIR/results_${suite}.json"; then
-            log "ERROR: failed to write normalized results_${suite}.json for $suite"
+        if [ "$suite" = gsm8k ] && [ -n "$GSM8K_LIMIT" ]; then
+            log "$suite: skipping $gate_json (--gsm8k-limit=$GSM8K_LIMIT is a smoke slice)"
+        elif ! normalize_suite_results "$suite" "$dir" "$gate_json"; then
+            log "ERROR: failed to write normalized gate/results_${suite}.json for $suite"
             rc=1
         fi
     fi
@@ -477,8 +512,8 @@ for idx in "${!SUITE_LIST[@]}"; do
         || verdict="$verdict - limit $GSM8K_LIMIT, a smoke, not the gate"
     { echo "### $suite: $verdict"; echo
       grep -E '^(PASS|FAIL|WARN)' "$dir/validate.log" | sed 's/^/    /'; echo; } >> "$RESULTS_DIR/summary.md"
-    if [ -f "$RESULTS_DIR/results_${suite}.json" ]; then
-        save_now "$dir" "$RESULTS_DIR/results_${suite}.json" "$RESULTS_DIR/summary.md"
+    if [ -f "$gate_json" ]; then
+        save_now "$dir" "$GATE_DIR" "$RESULTS_DIR/summary.md"
     else
         save_now "$dir" "$RESULTS_DIR/summary.md"
     fi
